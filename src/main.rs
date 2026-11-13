@@ -15,7 +15,6 @@ mod account_status;
 mod agent_home;
 mod agent_proc;
 mod always_allow;
-mod approval_hook;
 mod approval_server;
 mod attachments;
 mod availability;
@@ -81,11 +80,6 @@ fn main() -> glib::ExitCode {
             concat!("agent-terminal/", env!("CARGO_PKG_VERSION")),
         );
         return glib::ExitCode::from(code.clamp(0, 255) as u8);
-    }
-    // agy's PreToolUse gate: a short-lived blocking client, before logging or any GTK setup.
-    if std::env::args().nth(1).as_deref() == Some("--approval-hook") {
-        approval_hook::main();
-        return glib::ExitCode::SUCCESS;
     }
     // A terminal conversation, not an instance: before logging, so the journal's lines do not
     // interleave with its questions.

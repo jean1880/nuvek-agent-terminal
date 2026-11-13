@@ -1,7 +1,6 @@
 //! The unix-socket server behind agy's PreToolUse approval hook.
 //!
-//! agy runs with `--dangerously-skip-permissions`, so `agent-terminal --approval-hook` (see
-//! [`crate::approval_hook`]) is the ONLY gate, and it is installed with a catch-all matcher: every
+//! Previously invoked by `agent-terminal --approval-hook`, which is installed with a catch-all matcher: every
 //! tool call reaches this server, which therefore decides policy per tool and per [`Mode`]
 //! ([`policy`]). Read-only tools are answered without bothering the user; mutating or executing
 //! tools are denied (plan mode) or put to the user as an `ApprovalRequested` envelope.
@@ -40,8 +39,7 @@ use crate::delegation::seam::{ApprovalGate, GateVerdict};
 /// an installed (possibly older) `agent-terminal` on PATH.
 pub const ENV_HOOK_BIN: &str = "AGENT_TERMINAL_HOOK_BIN";
 /// How long the user has to answer. The server replies deny and expires the card at this point,
-/// before the hook client's own timeout ([`crate::approval_hook::REPLY_TIMEOUT`], 590 s) and the
-/// hook's configured `timeout` (600 s).
+/// before the 600 s hook timeout.
 pub const DEFAULT_DEADLINE: Duration = Duration::from_secs(570);
 /// How long a connected hook may take to send its query.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(10);

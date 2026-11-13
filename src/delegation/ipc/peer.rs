@@ -140,8 +140,8 @@ impl ProcRoot {
 }
 
 /// The pids that are direct children of `agy_pid`, run the bridge executable `bridge_exe`
-/// (`(dev, ino)`) and have a bridge argv: exactly `--cross-agent-mcp` after argv[0], so the
-/// app's own `--approval-hook` child (same executable, same parent) is never counted. Each
+/// (`(dev, ino)`) and have a bridge argv: exactly `--cross-agent-mcp` after argv[0], so other
+/// modes on the same executable and parent are never counted. Each
 /// child's ppid is re-read from its `stat`, since the children list and the reads are not
 /// atomic; a process that vanished between them is skipped.
 pub(crate) fn census(p: &dyn ProcFacts, agy_pid: u32, bridge_exe: (u64, u64)) -> Vec<u32> {
@@ -205,7 +205,7 @@ mod tests {
             b"/usr/bin/agent-terminal\0--cross-agent-mcp\0",
         );
         f.write("11/cmdline", b"/usr/bin/agent-terminal\0--cross-agent-mcp");
-        f.write("12/cmdline", b"/usr/bin/agent-terminal\0--approval-hook\0");
+        f.write("12/cmdline", b"/usr/bin/agent-terminal\0--uninstall\0");
         let root = f.root();
         for (pid, bridge) in [(10, true), (11, true), (12, false)] {
             let c = root.cmdline(pid).expect("cmdline");
@@ -318,8 +318,8 @@ mod tests {
     fn census_counts_only_bridge_argv_children_running_the_bridge() {
         let mut p = FakeProc::default();
         p.add(200, AGY, BRIDGE, b"agent-terminal\0--cross-agent-mcp\0");
-        // The app's own approval hook: same exe, same parent, never a bridge.
-        p.add(201, AGY, BRIDGE, b"agent-terminal\0--approval-hook\0");
+        // Another mode of the same exe, same parent: never a bridge.
+        p.add(201, AGY, BRIDGE, b"agent-terminal\0--uninstall\0");
         // Another executable with a bridge argv.
         p.add(202, AGY, (8, 1), b"agent-terminal\0--cross-agent-mcp");
         // A grandchild bridge.

@@ -179,8 +179,8 @@ pub fn stat_ppid(stat: &str) -> Option<u32> {
 }
 
 /// `/proc/<pid>/cmdline`: the NUL-separated argv after argv[0] is exactly
-/// `["--cross-agent-mcp"]` (a trailing NUL is optional). The approval hook
-/// (`--approval-hook`, same executable) is never a bridge.
+/// `["--cross-agent-mcp"]` (a trailing NUL is optional). Other modes on the same executable are
+/// never a bridge.
 pub fn is_bridge_cmdline(cmdline: &[u8]) -> bool {
     let trimmed = cmdline.strip_suffix(b"\0").unwrap_or(cmdline);
     let mut fields = trimmed.split(|b| *b == 0);
@@ -384,7 +384,7 @@ mod tests {
     fn bridge_cmdlines() {
         assert!(is_bridge_cmdline(b"agent-terminal\0--cross-agent-mcp\0"));
         assert!(is_bridge_cmdline(b"agent-terminal\0--cross-agent-mcp"));
-        assert!(!is_bridge_cmdline(b"agent-terminal\0--approval-hook\0"));
+        assert!(!is_bridge_cmdline(b"agent-terminal\0--uninstall\0"));
         assert!(!is_bridge_cmdline(
             b"agent-terminal\0--cross-agent-mcp\0extra\0"
         ));

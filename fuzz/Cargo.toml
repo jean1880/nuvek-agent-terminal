@@ -1,0 +1,64 @@
+[package]
+name = "agent-core-fuzz"
+version = "0.0.0"
+edition = "2021"
+license = "MIT"
+publish = false
+description = "cargo-fuzz targets for agent-core's parsers and redaction"
+
+[package.metadata]
+cargo-fuzz = true
+
+# A workspace of its own: the fuzz targets need nightly and libFuzzer, so the app's workspace,
+# its gate and `cargo deb` never build them.
+[workspace]
+members = ["."]
+
+[dependencies]
+libfuzzer-sys = "=0.4.13"
+agent-core = { path = "../crates/agent-core" }
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "redact"
+path = "fuzz_targets/redact.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "search_query"
+path = "fuzz_targets/search_query.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "thread_tag"
+path = "fuzz_targets/thread_tag.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "remote"
+path = "fuzz_targets/remote.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "saved_prompts"
+path = "fuzz_targets/saved_prompts.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "commands"
+path = "fuzz_targets/commands.rs"
+test = false
+doc = false
+bench = false

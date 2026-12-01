@@ -20,12 +20,14 @@ publish = false
 [workspace]
 # The root package is the GTK app; the pure and git logic live in crates/.
 members = ["crates/*"]
+# The cargo-fuzz targets are a workspace of their own (nightly and libFuzzer): fuzz.yml runs them.
+exclude = ["fuzz"]
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tracing = "0.1"
-rmcp = { version = "=3.11.0", default-features = false }
+rmcp = { version = "=3.12.0", default-features = false }
 tokio = { version = "1", default-features = false }
 # Markdown for assistant messages, and the reply-question reader in agent-core. Default
 # features off: no HTML renderer, no getopts binary.

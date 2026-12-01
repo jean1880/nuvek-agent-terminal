@@ -1211,7 +1211,10 @@ The graph is a snapshot: confirm what it says in the source before editing. Refr
    targets' private display (`testutil::require_virtual_display`, the `AGENT_TERMINAL_TEST_DISPLAY`
    marker). Mutation testing (`cargo mutants`) runs
    in CI only (`mutants.yml`), never on a developer machine. Mutation tests run only in
-   resource-limited CI because mutants may allocate without bound. Details: `tests/qa/README.md`.
+   resource-limited CI because mutants may allocate without bound. Fuzzing (`cargo fuzz`, the
+   `fuzz/` crate: a workspace of its own on a dated nightly, targets for `agent-core`'s parsers
+   and redaction) likewise runs only in CI (`fuzz.yml`, 2 GiB RSS a run); a new parser of
+   untrusted text gets a target there. Details: `tests/qa/README.md`.
 6. **Installation**: do **NOT** run `make install` on developer/daily-driver
    machines. Deployment is the distribution packages built by the release workflow.
    A manual `make install` shadows the packaged install in PATH, so the machine silently keeps
@@ -1230,7 +1233,9 @@ switch, omitted `libadwaita-1-0` entirely from every shipped package.
 **Releases** (`.github/workflows/release.yml`): a `v*` tag builds the `.deb` (Ubuntu 24.04,
 cargo-deb), the `.rpm` (Fedora 42, cargo-generate-rpm, `[package.metadata.generate-rpm]`) and the
 Arch package (`packaging/arch/PKGBUILD`, makepkg), each by `packaging/build-<kind>.sh` in a clean
-container of its distribution, and publishes them with `SHA256SUMS` as a GitHub Release. The tag
+container of its distribution, and publishes them with `SHA256SUMS` and the signed provenance
+attestation's bundle (`agent-terminal-<version>.intoto.jsonl`, added after `SHA256SUMS`, which
+it attests) as a GitHub Release, made as a draft and then published. The tag
 must equal `v` + the Cargo.toml version, and `docs/releases/<tag>.md` must exist (the release
 notes): the workflow refuses otherwise. Run it by hand (workflow_dispatch) for a dry run that
 builds everything and publishes nothing. The same scripts build locally:

@@ -26,11 +26,18 @@ desktop.ini
 /target/
 # Built packages (packaging/build-*.sh, the release workflow)
 /dist/
+# cargo-fuzz output: build, grown corpora and crash inputs (fuzz.yml uploads the crashes)
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+/fuzz/coverage/
 **/*.rs.bk
 *.pdb
 
 # Repository-owned QA helpers use Python's standard library.
 __pycache__/
+# The Codex CLI the compatibility probe installs (tests/qa/codex, npm ci)
+/tests/qa/codex/node_modules/
 
 # Agent overlays and local settings
 .claude/

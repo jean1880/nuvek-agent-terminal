@@ -44,6 +44,9 @@ jobs:
         # unmutated tests failed) mean the run itself is broken.
         run: |
           ulimit -v 6291456
+          # cargo-mutants creates only the last component of --output; a fresh checkout has
+          # no target/ yet.
+          mkdir -p target/mutants-out
           status=0
           cargo mutants --package "${{ matrix.package }}" --jobs 2 --output target/mutants-out || status=$?
           echo "cargo-mutants exit: $status"

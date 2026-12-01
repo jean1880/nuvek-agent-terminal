@@ -966,6 +966,12 @@ impl Row {
             Body::Plan { .. } => {
                 let holder = list_item(gtk4::Orientation::Vertical, 0);
                 let root = gtk4::Expander::new(None);
+                // The title wraps, so a long one ("Plan ended with unfinished steps") at a large
+                // text scale never sets the thread's minimum width.
+                let title = label("", &[]);
+                wrap_words(&title);
+                title.set_xalign(0.0);
+                root.set_label_widget(Some(&title));
                 holder.append(&root);
                 let steps = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
                 steps.set_margin_start(12);
@@ -1228,7 +1234,10 @@ impl Row {
             ) => {
                 use agent_core::event::StepStatus;
                 let title = plan_title(steps, *outcome);
-                root.set_label(Some(title));
+                match root.label_widget().and_downcast::<gtk4::Label>() {
+                    Some(words) => words.set_label(title),
+                    None => root.set_label(Some(title)),
+                }
                 if root.is_expanded() != item.expanded {
                     updating.set(true);
                     root.set_expanded(item.expanded);

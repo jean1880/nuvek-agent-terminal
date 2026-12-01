@@ -138,9 +138,12 @@ impl AgentTerminalWindow {
                 terminal,
                 terminal_roots,
                 tab.diff_panel.content.clone().upcast::<gtk4::Widget>(),
+                // Only while on show beside the page, as the sidebar: hidden, it may still be
+                // mapped on its way out (libadwaita 1.5 keeps it so).
+                tab.diff_panel.is_beside(),
             )
         });
-        let Some((view, terminal, terminal_roots, diff)) = parts else {
+        let Some((view, terminal, terminal_roots, diff, diff_beside)) = parts else {
             return regions;
         };
         if let Some((transcript, composer, field)) = view.and_then(|v| v.region_widgets()) {
@@ -166,7 +169,7 @@ impl AgentTerminalWindow {
                 take: Take::Widget(terminal),
             });
         }
-        if here(&diff) {
+        if diff_beside && here(&diff) {
             regions.push(Region {
                 name: "changes",
                 roots: vec![diff],

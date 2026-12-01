@@ -1,0 +1,9 @@
+{
+  "name": "agent-terminal-codex-probe",
+  "private": true,
+  "description": "The Codex CLI version codex-compatibility.yml probes; installed with npm ci from the lockfile.",
+  "license": "MIT",
+  "dependencies": {
+    "@openai/codex": "0.172.0"
+  }
+}

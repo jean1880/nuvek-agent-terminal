@@ -1,12 +1,11 @@
 name: Opt-in Codex Linux SSH compatibility
 
+# Probes the Codex CLI version pinned in tests/qa/codex/package-lock.json (by hash, installed
+# with npm ci). To probe another version, change that pin in a pull request; Dependabot moves it
+# weekly.
+
 on:
   workflow_dispatch:
-    inputs:
-      codex_version:
-        description: Exact npm @openai/codex version to probe, no inference
-        required: true
-        type: string
 
 permissions:
   contents: read
@@ -20,12 +19,12 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
-      - name: Install the explicitly selected Codex CLI
-        env:
-          CODEX_VERSION: ${{ inputs.codex_version }}
+      - name: Install the pinned Codex CLI
+        working-directory: tests/qa/codex
         run: |
-          [[ "$CODEX_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]
-          npm install --global "@openai/codex@$CODEX_VERSION"
+          npm ci --ignore-scripts --no-audit --no-fund
+          echo "$PWD/node_modules/.bin" >> "$GITHUB_PATH"
+          node_modules/.bin/codex --version
       - name: Parse synthetic SSH configuration inside and outside the sandbox
         run: python3 tests/qa/codex_ssh_probe.py
       - name: Preserve compatibility evidence

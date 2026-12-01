@@ -572,6 +572,26 @@ fn uncommittable_tick() -> gtk4::CheckButton {
 }
 
 /// The words beside a usable Commit button.
+/// The status page's words for a folder outside any repository.
+pub const NOT_A_REPO: &str = "Changes are tracked only inside a git repository, and this \
+folder is not in one. To track them, run git init in it.";
+
+/// The status page's words while "This session" has no checkpoint yet.
+pub const SESSION_NOT_STARTED: &str = "This session's changes are tracked from the moment \
+its first turn starts.";
+
+/// The panel's session line, e.g. `This session: 3 files changed, +12 −4`.
+pub fn session_words(stat: crate::git::SessionStat) -> String {
+    if stat.files == 0 {
+        return "This session: no files changed".to_owned();
+    }
+    let noun = if stat.files == 1 { "file" } else { "files" };
+    format!(
+        "This session: {} {noun} changed, +{} −{}",
+        stat.files, stat.added, stat.deleted
+    )
+}
+
 pub fn chosen_words(chosen: usize, listed: usize) -> String {
     match (chosen, listed) {
         (1, 1) => "1 file to commit".to_owned(),
@@ -984,6 +1004,10 @@ pub struct DiffPanel {
     stack: gtk4::Stack,
     status: adw::StatusPage,
     retry: gtk4::Button,
+    /// On the status page while "This session" has nothing to show: switches to Uncommitted.
+    show_uncommitted: gtk4::Button,
+    /// Under the header: what this session changed, whatever base is on show.
+    session_total: gtk4::Label,
     /// The folder headers and file rows of the diff on show.
     files: gtk4::Box,
     /// Under the files: why some diffs are not shown (too large, cut short).
@@ -1005,12 +1029,9 @@ pub struct DiffPanel {
     edit_handler: Rc<RefCell<Option<EditHandler>>>,
     /// The diff on show, for the rows' open buttons.
     shown_sides: Rc<RefCell<Option<Sides>>>,
-    /// Whether the saved width has been applied since the panel was last
-    /// shown. Until it has, the divider is where GTK put it, not where the
-    /// user did, and must not be saved as their choice.
-    placed: Rc<Cell<bool>>,
-    /// Set while code moves the divider, so that move is not taken for a drag.
-    placing: Rc<Cell<bool>>,
+    /// The split view the panel sits in beside its page (`attach`), whose `show-sidebar` is
+    /// whether it is on show there. Without one, the panel's own visibility is.
+    split: Rc<RefCell<Option<glib::WeakRef<adw::OverlaySplitView>>>>,
     /// The file row the user last expanded or moved focus to: what a saved prompt's `{file}`
     /// falls back to. Kept across a refresh while the file is still listed.
     focused: Rc<RefCell<Option<String>>>,
@@ -1154,8 +1175,21 @@ impl DiffPanel {
             .css_classes(["pill"])
             .visible(false)
             .build();
+        let show_uncommitted = gtk4::Button::builder()
+            .label("Show Uncommitted")
+            .halign(gtk4::Align::Center)
+            .css_classes(["pill"])
+            .visible(false)
+            .build();
+        let status_buttons = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(6)
+            .halign(gtk4::Align::Center)
+            .build();
+        status_buttons.append(&retry);
+        status_buttons.append(&show_uncommitted);
         let status = adw::StatusPage::builder()
-            .child(&retry)
+            .child(&status_buttons)
             .vexpand(true)
             .build();
         status.add_css_class("compact");
@@ -1198,6 +1232,17 @@ impl DiffPanel {
             .build();
         content.update_property(&[gtk4::accessible::Property::Label("Changes")]);
         content.append(&header);
+        // Read whatever base is on show, so "did this session change anything" is always answered.
+        let session_total = gtk4::Label::builder()
+            .xalign(0.0)
+            .margin_start(8)
+            .margin_end(8)
+            .margin_bottom(6)
+            .ellipsize(gtk4::pango::EllipsizeMode::End)
+            .css_classes(["caption", "diff-session-total"])
+            .visible(false)
+            .build();
+        content.append(&session_total);
         content.append(&gtk4::Separator::new(gtk4::Orientation::Horizontal));
         content.append(&stack);
         let review_bar = review::bar();
@@ -1235,8 +1280,7 @@ impl DiffPanel {
             .build();
         content.append(&merge_separator);
         content.append(&merge_bar);
-        // No width request: the paned lets the panel narrow in a small window. MIN_WIDTH is only
-        // the floor for a width the user drags it to.
+        // No width request: the split view beside the page sizes it.
         let root = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
             .build();
@@ -1278,6 +1322,8 @@ impl DiffPanel {
             stack,
             status,
             retry,
+            show_uncommitted,
+            session_total,
             files,
             note,
             chunks: Rc::new(RefCell::new(Vec::new())),
@@ -1288,12 +1334,21 @@ impl DiffPanel {
             open_handler: Rc::new(RefCell::new(None)),
             edit_handler: Rc::new(RefCell::new(None)),
             shown_sides: Rc::new(RefCell::new(None)),
-            placed: Rc::new(Cell::new(false)),
-            placing: Rc::new(Cell::new(false)),
+            split: Rc::new(RefCell::new(None)),
             focused: Rc::new(RefCell::new(None)),
         };
         panel.set_colours(colours);
         panel.show_pop_state();
+        // A change of base refreshes (`connect_refresh`).
+        let base = panel.base.clone();
+        panel.show_uncommitted.connect_clicked(move |_| {
+            if let Some(pos) = DiffBase::ALL
+                .iter()
+                .position(|b| *b == DiffBase::Uncommitted)
+            {
+                base.set_selected(pos as u32);
+            }
+        });
 
         let review = panel.review.clone();
         review_send.connect_clicked(move |_| review.send_now());
@@ -1424,26 +1479,16 @@ impl DiffPanel {
                 handler();
             }
         });
-        // A breakpoint that un-applies restores the place's visibility, which while popped out
-        // would show an empty place beside the thread: keep it hidden.
-        let detached = Rc::clone(&panel.detached);
-        panel.root.connect_visible_notify(move |root| {
-            if root.is_visible() && detached.borrow().is_some() {
-                let root = root.downgrade();
-                glib::idle_add_local_once(move || {
-                    if let Some(root) = root.upgrade() {
-                        root.set_visible(false);
-                    }
-                });
-            }
-        });
         panel
     }
 
     /// The pop-out button's icon and words for where the panel is.
     fn show_pop_state(&self) {
         let (icon, words) = if self.is_detached() {
-            ("at-sidebar-show-symbolic", "Put back beside the thread")
+            (
+                crate::icons::CHANGES_PANEL_ICON,
+                "Put back beside the thread",
+            )
         } else {
             (crate::icons::POP_OUT_ICON, "Open in its own window")
         };
@@ -1469,7 +1514,45 @@ impl DiffPanel {
 
     /// Whether the panel is on show: beside the thread, or in its own window.
     pub fn is_shown(&self) -> bool {
-        self.root.is_visible() || self.is_detached()
+        self.is_beside() || self.is_detached()
+    }
+
+    /// Whether the panel is on show beside its page: docked, or laid over the page in a
+    /// narrow window.
+    pub fn is_beside(&self) -> bool {
+        match self.split() {
+            Some(split) => split.shows_sidebar() && !self.is_detached(),
+            None => self.root.get_visible(),
+        }
+    }
+
+    /// Puts the panel in `split`, the page's split view, as its end sidebar: from then on that
+    /// view's `show-sidebar` is whether the panel is shown beside the page.
+    pub fn attach(&self, split: &adw::OverlaySplitView) {
+        split.set_sidebar(Some(&self.root));
+        *self.split.borrow_mut() = Some(split.downgrade());
+        // A split view that stops laying its sidebar over the page shows it again by itself;
+        // while the panel is in its own window that would be an empty place: keep it hidden.
+        let detached = Rc::clone(&self.detached);
+        split.connect_show_sidebar_notify(move |split| {
+            if split.shows_sidebar() && detached.borrow().is_some() {
+                let split = split.downgrade();
+                let detached = Rc::clone(&detached);
+                glib::idle_add_local_once(move || {
+                    if let Some(split) = split.upgrade().filter(|_| detached.borrow().is_some()) {
+                        split.set_show_sidebar(false);
+                    }
+                });
+            }
+        });
+    }
+
+    /// The split view the panel sits in, while it lives.
+    pub fn split(&self) -> Option<adw::OverlaySplitView> {
+        self.split
+            .borrow()
+            .as_ref()
+            .and_then(glib::WeakRef::upgrade)
     }
 
     /// Calls `pop` when the pop-out button is clicked (out, or back in when popped out).
@@ -1500,7 +1583,7 @@ impl DiffPanel {
         // A dialog over the popped-out panel closes on a press outside it, as Escape does.
         crate::dialogs::close_dialogs_on_outside_click(&window);
         *self.detached.borrow_mut() = Some(window.clone());
-        self.root.set_visible(false);
+        self.set_shown(false);
 
         let panel = self.clone();
         window.connect_close_request(move |_| {
@@ -1834,36 +1917,12 @@ impl DiffPanel {
         })
     }
 
-    /// Shows or hides the panel. A shown panel gets its saved width again at
-    /// the next [`Self::place`], once the paned has measured the new layout.
+    /// Shows or hides the panel beside its page (its split view's sidebar, once attached).
     pub fn set_shown(&self, shown: bool) {
-        self.placed.set(false);
-        self.root.set_visible(shown);
-    }
-
-    /// Gives the panel `width` pixels of `paned`, if that has not been done
-    /// since it was shown and `paned` has a size to take them from. Called
-    /// from the paned's layout notifications until it succeeds.
-    pub fn place(&self, paned: &gtk4::Paned, width: i32) {
-        // `placing`: set_position re-enters through the position handler.
-        if self.placed.get() || self.placing.get() || !self.root.is_visible() || paned.width() <= 0
-        {
-            return;
+        match self.split() {
+            Some(split) => split.set_show_sidebar(shown),
+            None => self.root.set_visible(shown),
         }
-        self.placing.set(true);
-        paned.set_position((paned.width() - width).max(0));
-        self.placing.set(false);
-        self.placed.set(true);
-    }
-
-    /// The width the user has dragged the panel to, when a position change
-    /// is that: not a placement, not a hidden or unplaced panel.
-    pub fn dragged_width(&self, paned: &gtk4::Paned) -> Option<i32> {
-        if !self.placed.get() || self.placing.get() || !self.root.is_visible() {
-            return None;
-        }
-        let width = paned.width() - paned.position();
-        (paned.width() > 0 && width >= MIN_WIDTH).then_some(width)
     }
 
     /// The base currently chosen in the dropdown.
@@ -1875,13 +1934,26 @@ impl DiffPanel {
     }
 
     /// Selects [`DiffBase::Uncommitted`] in the dropdown.
-    pub fn select_uncommitted(&self) {
-        if let Some(pos) = DiffBase::ALL
-            .iter()
-            .position(|b| *b == DiffBase::Uncommitted)
-        {
+    /// Shows `base`, e.g. "This session" for a new thread's panel.
+    pub fn select_base(&self, base: DiffBase) {
+        if let Some(pos) = DiffBase::ALL.iter().position(|b| *b == base) {
             self.base.set_selected(pos as u32);
         }
+    }
+
+    /// Shows what this session changed (`None`: not known, the line is hidden).
+    pub fn set_session_stat(&self, stat: Option<crate::git::SessionStat>) {
+        match stat {
+            Some(stat) => {
+                self.session_total.set_text(&session_words(stat));
+                self.session_total.set_visible(true);
+            }
+            None => self.session_total.set_visible(false),
+        }
+    }
+
+    pub fn select_uncommitted(&self) {
+        self.select_base(DiffBase::Uncommitted);
     }
 
     /// Calls `refresh` when the user asks for one: the refresh button, the
@@ -1982,15 +2054,24 @@ impl DiffPanel {
             Ok(DiffOutcome::NotRepo) => self.show_status(
                 "at-folder-symbolic",
                 "Not a git repository",
-                "This tab's folder is not inside a repository.",
+                NOT_A_REPO,
                 false,
             ),
-            Ok(DiffOutcome::Unavailable(reason)) => self.show_status(
-                "at-document-open-recent-symbolic",
-                "Nothing to show yet",
-                &reason,
-                false,
-            ),
+            Ok(DiffOutcome::Unavailable(reason)) => {
+                let session = self.begun_base.get() == DiffBase::ThisTab;
+                let reason = if session {
+                    SESSION_NOT_STARTED.to_owned()
+                } else {
+                    reason
+                };
+                self.show_status(
+                    "at-document-open-recent-symbolic",
+                    "Nothing to show yet",
+                    &reason,
+                    false,
+                );
+                self.show_uncommitted.set_visible(session);
+            }
             Ok(DiffOutcome::Ready(diff)) if diff.stats.is_empty() => {
                 self.show_status("at-object-select-symbolic", "No changes", "", false)
             }
@@ -2011,6 +2092,7 @@ impl DiffPanel {
         self.status
             .set_description(Some(&glib::markup_escape_text(description)));
         self.retry.set_visible(retry);
+        self.show_uncommitted.set_visible(false);
         self.stack.set_visible_child_name("status");
     }
 
@@ -2477,6 +2559,27 @@ impl DiffPanel {
 pub(crate) mod tests {
     use super::*;
     use agent_kit::github::GithubRepo;
+
+    #[test]
+    fn the_session_line_says_what_the_session_changed() {
+        let stat = |files, added, deleted| crate::git::SessionStat {
+            files,
+            added,
+            deleted,
+        };
+        assert_eq!(
+            session_words(stat(0, 0, 0)),
+            "This session: no files changed"
+        );
+        assert_eq!(
+            session_words(stat(1, 2, 0)),
+            "This session: 1 file changed, +2 −0"
+        );
+        assert_eq!(
+            session_words(stat(5, 120, 30)),
+            "This session: 5 files changed, +120 −30"
+        );
+    }
 
     fn state(push: PushState) -> PrState {
         PrState {
@@ -3627,16 +3730,25 @@ index 1111111..2222222 100644
     /// branch and hands the clicked state over.
     pub(crate) fn the_panel_pops_out_docks_and_offers_a_pr(parent: &gtk4::Window) {
         let panel = DiffPanel::new(&crate::theme::Theme::diff_colours(Default::default()));
-        let slot = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        slot.append(&panel.root);
+        let split = adw::OverlaySplitView::new();
+        panel.attach(&split);
         panel.set_shown(true);
+        assert!(panel.is_beside() && split.shows_sidebar());
 
         panel.pop_out(parent, "My thread");
         assert!(panel.is_detached());
         assert!(panel.is_shown());
         assert!(
-            !panel.root.is_visible(),
+            !split.shows_sidebar() && !panel.is_beside(),
             "the place beside the thread is hidden"
+        );
+        // Shown again by the split view itself (as it does when it stops overlaying): hidden
+        // again while the panel is out.
+        split.set_show_sidebar(true);
+        crate::testutil::settle(&glib::MainContext::default());
+        assert!(
+            !split.shows_sidebar(),
+            "no empty place beside the thread while popped out"
         );
         assert!(panel.root.first_child().is_none(), "and empty");
         let window = panel
@@ -3655,7 +3767,7 @@ index 1111111..2222222 100644
         // Closing the window docks the panel back, shown.
         window.close();
         assert!(!panel.is_detached());
-        assert!(panel.root.is_visible());
+        assert!(panel.is_beside() && split.shows_sidebar());
         assert_eq!(
             panel.root.first_child().as_ref(),
             Some(panel.content.upcast_ref::<gtk4::Widget>())

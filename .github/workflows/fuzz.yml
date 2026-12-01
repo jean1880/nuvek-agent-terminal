@@ -11,6 +11,7 @@ on:
   schedule:
     - cron: "23 7 * * 1"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - "fuzz/**"
       - "crates/agent-core/**"
@@ -32,6 +33,8 @@ env:
 jobs:
   fuzz:
     name: Fuzz (${{ matrix.target }})
+    # A draft is fuzzed once it is marked ready for review.
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:

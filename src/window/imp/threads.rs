@@ -823,6 +823,9 @@ impl ChatTab {
 
 pub(super) struct ChatTab {
     pub(super) thread: String,
+    /// The newest top-level item the thread's agent started (a queued prompt aside): at a turn's
+    /// end, its last, which its changes summary is shown after.
+    turn_tail: Option<String>,
     /// The agent when the page was opened, until the session reports its own.
     pub(super) driver: Driver,
     pub(super) title: String,
@@ -3722,25 +3725,53 @@ impl AgentTerminalWindow {
                 .bind_property("show-sidebar", &toggle, "active")
                 .bidirectional()
                 .build();
+            // Shown or hidden, the sidebar changes the room a page has beside the Changes panel.
             split.connect_notify_local(
                 Some("show-sidebar"),
                 glib::clone!(
                     #[weak]
                     obj,
-                    move |_, _| obj.imp().update_sidebar_toggle_attention()
+                    move |_, _| {
+                        let imp = obj.imp();
+                        imp.update_sidebar_toggle_attention();
+                        imp.sync_diff_toggle();
+                    }
                 ),
             );
-            // Only a user's toggle is remembered, not the narrow-width overlay closing itself.
+            // Only a user's toggle beside the pages is remembered: not the narrow-width overlay
+            // closing itself, nor a click while it is laid over the page (as F9).
             toggle.connect_clicked(glib::clone!(
                 #[weak]
                 obj,
                 move |t| {
                     let imp = obj.imp();
-                    imp.remember_sidebar(t.is_active());
+                    let overlaid = imp
+                        .split_view
+                        .borrow()
+                        .as_ref()
+                        .is_some_and(adw::OverlaySplitView::is_collapsed);
+                    if !overlaid {
+                        imp.remember_sidebar(t.is_active());
+                    }
                     imp.update_sidebar_toggle_attention();
                 }
             ));
-            header.pack_start(&toggle);
+            // The count while the sidebar is hidden, as the Changes toggle has; clicks go through.
+            let badge = gtk4::Label::builder()
+                .halign(gtk4::Align::End)
+                .valign(gtk4::Align::Start)
+                .can_target(false)
+                .visible(false)
+                .css_classes(["panel-count-badge"])
+                .accessible_role(gtk4::AccessibleRole::Presentation)
+                .build();
+            let overlay = gtk4::Overlay::builder().child(&toggle).build();
+            overlay.add_overlay(&badge);
+            *self.sidebar_badge.borrow_mut() = Some(badge);
+            match self.sidebar_slot.borrow().as_ref() {
+                Some(slot) => slot.append(&overlay),
+                None => header.pack_start(&overlay),
+            }
             self.shell_controls
                 .borrow_mut()
                 .push(toggle.clone().upcast());
@@ -4045,23 +4076,29 @@ impl AgentTerminalWindow {
             .borrow()
             .as_ref()
             .is_some_and(|s| s.shows_sidebar());
+        let counts = (!sidebar_shown).then(|| self.sidebar_attention_counts());
+        if let Some(badge) = self.sidebar_badge.borrow().as_ref() {
+            let (needs, unread) = counts.unwrap_or((0, 0));
+            match super::sidebar_badge(sidebar_shown, needs, unread) {
+                Some((text, attention)) => {
+                    badge.set_text(&text);
+                    if attention {
+                        badge.add_css_class("attention");
+                    } else {
+                        badge.remove_css_class("attention");
+                    }
+                    badge.set_visible(true);
+                }
+                None => badge.set_visible(false),
+            }
+        }
         if sidebar_shown {
             toggle.remove_css_class("needs-attention");
             toggle.remove_css_class("has-unread");
             set_toggle_words(&toggle, "Show or Hide Threads (F9)");
             return;
         }
-        let rows = self.sidebar_rows();
-        let selected = self.selected_row_key();
-        let focused = self.obj().is_active();
-        let needs_attn = rows
-            .iter()
-            .filter(|r| needs_attention(r, selected.as_ref(), focused))
-            .count();
-        let unread = rows
-            .iter()
-            .filter(|r| Some(&r.key) != selected.as_ref() && r.badge == Some(Badge::Unread))
-            .count();
+        let (needs_attn, unread) = counts.unwrap_or((0, 0));
 
         if needs_attn > 0 {
             toggle.add_css_class("needs-attention");
@@ -4084,6 +4121,22 @@ impl AgentTerminalWindow {
             toggle.remove_css_class("has-unread");
             set_toggle_words(&toggle, "Show or Hide Threads (F9)");
         }
+    }
+
+    /// Threads other than the one on show that need approval, and that are unread.
+    fn sidebar_attention_counts(&self) -> (usize, usize) {
+        let rows = self.sidebar_rows();
+        let selected = self.selected_row_key();
+        let focused = self.obj().is_active();
+        let needs = rows
+            .iter()
+            .filter(|r| needs_attention(r, selected.as_ref(), focused))
+            .count();
+        let unread = rows
+            .iter()
+            .filter(|r| Some(&r.key) != selected.as_ref() && r.badge == Some(Badge::Unread))
+            .count();
+        (needs, unread)
     }
 
     fn build_empty_state(&self, split: &adw::OverlaySplitView) -> gtk4::Widget {
@@ -4447,6 +4500,9 @@ impl AgentTerminalWindow {
                     remote,
                     tags: row_tags(&s.tags, &colours),
                     compare_source: self.compare_sources.borrow().get(&s.id).cloned(),
+                    changed_files: tab
+                        .and_then(|t| t.session_stat)
+                        .map_or(0, |stat| stat.files),
                 }
             })
             .collect();
@@ -4475,6 +4531,7 @@ impl AgentTerminalWindow {
                 remote: tab.remote.is_some(),
                 tags: Vec::new(),
                 compare_source: None,
+                changed_files: tab.session_stat.map_or(0, |stat| stat.files),
             });
         }
         rows
@@ -5138,6 +5195,17 @@ impl AgentTerminalWindow {
                     display_title(&summary.title)
                 )));
             }
+        }
+        if let Some((text, description)) =
+            crate::window::sidebar_model::changes_marker(row.changed_files)
+        {
+            let marker = Label::builder()
+                .label(&text)
+                .css_classes(["caption", "thread-changes"])
+                .tooltip_text(&description)
+                .build();
+            marker.update_property(&[gtk4::accessible::Property::Label(&description)]);
+            line.append(&marker);
         }
         if let Some(schedule) = row.schedule {
             let description =
@@ -6252,23 +6320,16 @@ impl AgentTerminalWindow {
             .build();
 
         let diff_panel = DiffPanel::new(&Theme::diff_colours(config.theme));
-        // A remote thread has no local repository to diff.
-        diff_panel.set_shown(config.diff_panel_visible && remote.is_none());
-        // No fixed sizes: the thread needs only what its view needs, and the diff panel narrows
-        // (rather than pushing the thread out of the window) when there is no room for it.
-        let paned = gtk4::Paned::builder()
-            .orientation(Orientation::Horizontal)
-            .start_child(&drawer_paned)
-            .end_child(&diff_panel.root)
-            .resize_start_child(true)
-            .resize_end_child(false)
-            // The chat's transcript and composer scroll internally. Let the pane itself shrink
-            // at the window minimum rather than setting a larger minimum for the whole window.
-            .shrink_start_child(true)
-            .shrink_end_child(true)
-            .vexpand(true)
-            .build();
-        self.wire_diff_panel(&diff_panel, &paned);
+        // A thread opens on what its session changed (its own baseline, checkpoints or not).
+        diff_panel.select_base(crate::diff::DiffBase::ThisTab);
+        // A remote thread has no local repository to diff. The panel sits at the page's end as
+        // the Threads sidebar sits at the window's start, laid over the page when it is narrow.
+        let paned = self.changes_split(
+            &drawer_paned,
+            &diff_panel,
+            config.diff_panel_visible && remote.is_none(),
+        );
+        self.wire_diff_panel(&diff_panel);
 
         let rate_banner = adw::Banner::builder().use_markup(false).build();
         let thread_id = thread.to_owned();
@@ -6394,6 +6455,7 @@ impl AgentTerminalWindow {
             worktree: None,
             chat: Some(ChatTab {
                 thread: thread.to_owned(),
+                turn_tail: None,
                 driver,
                 title: summary.title.clone(),
                 holder,
@@ -6443,9 +6505,12 @@ impl AgentTerminalWindow {
             discovered_repo: None,
             // A remote thread's Changes toggle is shown insensitive (`sync_diff_toggle`).
             in_repo: None,
+            session_stat: None,
+            panel_choice: None,
+            session_gen: 0,
             remote,
         });
-        if diff_panel.root.is_visible() {
+        if diff_panel.is_shown() {
             self.refresh_diff(&page);
         }
         self.register_thread(thread);
@@ -7596,10 +7661,27 @@ impl AgentTerminalWindow {
         if super::spending::moves_real_money(&env.event) {
             self.check_spending_budget();
         }
+        if let (
+            Event::ItemStarted {
+                kind,
+                title,
+                parent: None,
+                ..
+            },
+            Some(item),
+        ) = (&env.event, &env.item)
+        {
+            let queued = *kind == agent_core::event::ItemKind::UserMessage && title == "queued";
+            if !queued {
+                self.with_chat_mut(thread, |c| c.turn_tail = Some(item.clone()));
+            }
+        }
         if matches!(env.event, Event::TurnCompleted { .. }) {
             if let Some(supervisor) = crate::delegation::supervisor() {
                 supervisor.on_root_turn_end(thread);
             }
+            // Every turn that ends, a failed or rate-limited one included, says what it changed.
+            self.record_turn_changes(thread);
         }
         // A model change (the user's pick, a port) may settle or raise a retirement question.
         if matches!(env.event, Event::ModelChanged { .. }) {
@@ -8245,6 +8327,92 @@ impl AgentTerminalWindow {
     /// Runs `f` on `thread`'s chat page, if it is open here. The registry stays borrowed while
     /// `f` runs, so `f` returns owned data and calls nothing that can re-enter the window (a
     /// setter that notifies, the session, GApplication): the caller does that afterwards.
+    /// Reads, off the main thread, what `thread`'s turn changed (from its baseline to the working
+    /// tree now) and records it in the thread ([`Event::TurnChanges`]). A turn with no baseline
+    /// (no repository, a folder on another machine) records nothing.
+    fn record_turn_changes(&self, thread: &str) {
+        // The ended turn, held now: a queued turn starting meanwhile has its own, and its
+        // baseline is where this one ended.
+        let Some((turn, slot, after)) = self
+            .with_chat(thread, |c| {
+                c.diffs
+                    .turn_mark()
+                    .map(|m| (m, c.slot.clone(), c.turn_tail.clone()))
+            })
+            .flatten()
+        else {
+            return;
+        };
+        let thread = thread.to_owned();
+        glib::MainContext::default().spawn_local(async move {
+            let Some(base) = turn.base().await else {
+                return;
+            };
+            let toplevel = base.toplevel.clone();
+            let from = base.rev.clone();
+            let read = off_main("the turn's changes", move || {
+                crate::git::changes_since(&toplevel, &from)
+            })
+            .await;
+            // A turn that started before that read finished may have edited files already: this
+            // turn ended at that turn's baseline, so the changes are read up to it instead.
+            let read = match turn.next() {
+                None => read,
+                Some(next) => match next.base().await {
+                    Some(end) => {
+                        let (toplevel, from) = (base.toplevel.clone(), base.rev.clone());
+                        off_main("the turn's changes", move || {
+                            crate::git::changes_between(&toplevel, &from, &end.rev)
+                        })
+                        .await
+                    }
+                    // Where it ended is not known: no summary rather than one with the next
+                    // turn's work in it.
+                    None => Ok(None),
+                },
+            };
+            // Looked up now: the page may have moved to another window, or closed. A thread
+            // closed meanwhile has closed out its history: nothing is added after it.
+            let Some(obj) = thread_owner(&thread) else {
+                return;
+            };
+            let imp = obj.imp();
+            // The session's count too, wherever the thread is: a background turn, or a baseline
+            // that was still being taken at its first count.
+            if let Some(page) = imp.page_of_thread(&thread) {
+                imp.refresh_session_stat(&page);
+            }
+            let stats = match read {
+                Ok(Some(stats)) => stats,
+                Ok(None) => return,
+                Err(err) => {
+                    warn!("could not read the turn's changes: {err}");
+                    return;
+                }
+            };
+            let still_open = imp
+                .with_chat(&thread, |c| Rc::ptr_eq(&c.slot, &slot))
+                .unwrap_or(false);
+            let Some(session) = still_open.then(|| slot.get()).flatten() else {
+                return;
+            };
+            let (files, added, deleted) = crate::diff::totals(&stats);
+            let paths: Vec<String> = stats.iter().map(|s| s.path.clone()).collect();
+            session.record_turn_changes(
+                u32::try_from(files).unwrap_or(u32::MAX),
+                added,
+                deleted,
+                &paths,
+                after,
+            );
+            // Seen as it lands in the thread being looked at: it leaves the thread read.
+            let in_view = imp.selected_row_key() == Some(RowKey::Thread(thread.clone()));
+            if in_view && obj.is_active() {
+                imp.write_store("mark the thread read", move |s| s.mark_read(&thread));
+            }
+        });
+    }
+
     pub(super) fn with_chat<R>(&self, thread: &str, f: impl FnOnce(&ChatTab) -> R) -> Option<R> {
         self.tabs
             .borrow()
@@ -8760,6 +8928,11 @@ impl AgentTerminalWindow {
                 );
             }
             ViewAction::ReviewComment(comment) => self.add_card_comment(thread, comment.clone()),
+            ViewAction::ShowChanges => {
+                if let Some(page) = self.page_of_thread(thread) {
+                    self.show_changes(&page);
+                }
+            }
             ViewAction::MergeWorker(worker) => {
                 self.merge_worker_branch(thread.to_owned(), worker.clone())
             }
@@ -9091,6 +9264,7 @@ impl AgentTerminalWindow {
                         std::path::Path::new(&dir),
                         key,
                         crate::diff::DiffBase::LastTurn,
+                        &crate::diff::SessionStart::BeforeFirstCheckpoint,
                     )
                 })
                 .await;

@@ -60,6 +60,13 @@ pub enum Body {
         text: String,
         tone: Tone,
     },
+    /// What a finished turn changed in the repository ([`Event::TurnChanges`]).
+    TurnChanges {
+        files: u32,
+        added: u64,
+        deleted: u64,
+        paths: Vec<String>,
+    },
     Compaction {
         manual: bool,
         before: u64,
@@ -1480,6 +1487,22 @@ impl Transcript {
         format!("{prefix}:{}", self.seq)
     }
 
+    /// Where a summary of the turn that ended with top-level item `after` goes: before the first
+    /// row after it that is not another turn's summary (the next turn, prompted or not). `None`:
+    /// at the end (`after` unknown, or nothing since).
+    fn row_after_turn(&self, after: &str) -> Option<ItemId> {
+        let at = self.order.iter().position(|id| id == after)?;
+        self.order[at + 1..]
+            .iter()
+            .find(|id| {
+                !self
+                    .items
+                    .get(*id)
+                    .is_some_and(|item| matches!(item.body, Body::TurnChanges { .. }))
+            })
+            .cloned()
+    }
+
     /// Inserts a top-level item just before `anchor` when that is a known top-level item; else at
     /// the end, like [`Self::insert`]. An approval goes before the step it asks about: that step's
     /// card usually started first, so its result (a failure, say) read above the approval that
@@ -2512,6 +2535,29 @@ impl Transcript {
                 if !says_switch && !self.newest_notice_is(text) {
                     out.extend(self.push_notice(text.clone(), Tone::Info));
                 }
+            }
+            Event::TurnChanges {
+                files,
+                added,
+                deleted,
+                paths,
+                after,
+            } => {
+                let id = self.next_id("changes");
+                let body = Body::TurnChanges {
+                    files: *files,
+                    added: *added,
+                    deleted: *deleted,
+                    paths: paths.clone(),
+                };
+                // Read after its turn ended, it may come once the next turn has begun (prompted or
+                // automatic): shown right after its own turn's last item.
+                let next_turn = after.as_deref().and_then(|a| self.row_after_turn(a));
+                out.push(Change::Added(self.insert_before(
+                    id,
+                    body,
+                    next_turn.as_deref(),
+                )));
             }
             Event::ControlResult { ok, error } => {
                 if let Some(request) = env.request.clone() {
@@ -3989,6 +4035,61 @@ mod tests {
         })
         .item(step)
         .request(request)
+    }
+
+    /// A turn's changes are read after it ends, so the summary may come once the next turn has
+    /// begun: it is shown at the end of its own turn, before the next prompt; with no anchor (or
+    /// one not shown) it goes last.
+    #[test]
+    fn a_late_turn_summary_lands_at_the_end_of_its_own_turn() {
+        let changes = |n: &str, after: Option<&str>| {
+            ev(Event::TurnChanges {
+                files: 1,
+                added: 1,
+                deleted: 0,
+                paths: vec![n.to_owned()],
+                after: after.map(str::to_owned),
+            })
+        };
+        let mut t = Transcript::new();
+        t.apply(&started("u1", ItemKind::UserMessage, None), Driver::Claude);
+        t.apply(&started("a1", ItemKind::Command, None), Driver::Claude);
+        t.apply(&started("u2", ItemKind::UserMessage, None), Driver::Claude);
+        t.apply(&started("a2", ItemKind::Command, None), Driver::Claude);
+        // Turn two's summary first, then turn one's: each under its own turn.
+        t.apply(&changes("two", Some("a2")), Driver::Claude);
+        t.apply(&changes("one", Some("a1")), Driver::Claude);
+        let rows: Vec<String> = t
+            .order()
+            .iter()
+            .map(|id| match &t.items[id].body {
+                Body::TurnChanges { paths, .. } => paths[0].clone(),
+                _ => id.clone(),
+            })
+            .collect();
+        assert_eq!(rows, ["u1", "a1", "one", "u2", "a2", "two"]);
+        // Turns with no prompt between them (an agent's own follow-up), finishing in reverse.
+        let mut t = Transcript::new();
+        t.apply(&started("u1", ItemKind::UserMessage, None), Driver::Claude);
+        t.apply(&started("a1", ItemKind::Command, None), Driver::Claude);
+        t.apply(&started("a2", ItemKind::Command, None), Driver::Claude);
+        t.apply(&changes("two", Some("a2")), Driver::Claude);
+        t.apply(&changes("one", Some("a1")), Driver::Claude);
+        let rows: Vec<String> = t
+            .order()
+            .iter()
+            .map(|id| match &t.items[id].body {
+                Body::TurnChanges { paths, .. } => paths[0].clone(),
+                _ => id.clone(),
+            })
+            .collect();
+        assert_eq!(rows, ["u1", "a1", "one", "a2", "two"]);
+        t.apply(&changes("loose", Some("gone")), Driver::Claude);
+        t.apply(&changes("none", None), Driver::Claude);
+        let last: Vec<_> = t.order().iter().rev().take(2).cloned().collect();
+        assert!(last
+            .iter()
+            .all(|id| matches!(t.items[id].body, Body::TurnChanges { .. })));
     }
 
     /// The approval reads before the step it let run, so a failure lands below "Allowed", not

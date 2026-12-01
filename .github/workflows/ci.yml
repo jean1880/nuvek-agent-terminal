@@ -1,9 +1,14 @@
 name: CI
 
+# One run of the suite per event. A pull request gets the gate (`make check`, the required
+# check); a push to master or a beta branch gets the suite once under coverage, which also
+# proves the merged result and holds COVERAGE_FLOOR. A release runs both on its own commit
+# (release.yml). A draft pull request runs nothing until it is marked ready for review.
 on:
   push:
     branches: [master, "beta/**"]
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
 
 # A newer push to a pull request cancels its older run. Every other run gets a group of its own,
@@ -17,8 +22,9 @@ permissions:
 
 jobs:
   gate:
+    if: github.event_name != 'push' && !github.event.pull_request.draft
     uses: ./.github/workflows/quality-gate.yml
 
-  # A coverage drop shows on the PR, not first at release.
   coverage:
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
     uses: ./.github/workflows/coverage.yml

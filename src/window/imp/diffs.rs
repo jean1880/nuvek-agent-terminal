@@ -52,6 +52,25 @@ fn path_to_open(dir: &str, path: &str) -> String {
 #[derive(Default)]
 struct BaseSlot {
     state: RefCell<BaseState>,
+    /// The next turn's slot, once that turn starts: its baseline is where this turn ended.
+    next: RefCell<Option<Rc<BaseSlot>>>,
+}
+
+/// One turn, held after it ends: its baseline, and the next turn's once one has started.
+pub(super) struct TurnMark(Rc<BaseSlot>);
+
+impl TurnMark {
+    /// The turn's baseline, once known (waits for one still being taken).
+    pub(super) async fn base(&self) -> Option<TurnBase> {
+        let slot = self.0.clone();
+        wait_until(BASE_WAIT, Duration::from_millis(100), || !slot.pending()).await;
+        slot.ready()
+    }
+
+    /// The turn that started after this one, if one has: its baseline is this turn's end.
+    pub(super) fn next(&self) -> Option<TurnMark> {
+        self.0.next.borrow().clone().map(TurnMark)
+    }
 }
 
 #[derive(Default, Clone)]
@@ -86,6 +105,9 @@ pub(super) struct ThreadDiffs {
     label: String,
     bases: RefCell<HashMap<String, Rc<BaseSlot>>>,
     current: RefCell<Option<Rc<BaseSlot>>>,
+    /// The session's baseline: the first turn's that could be taken. Never a checkpoint, so
+    /// none taken, skipped or pruned moves it.
+    session: RefCell<Option<Rc<BaseSlot>>>,
     in_turn: Cell<bool>,
     toast: Toast,
     /// Itself, so the async halves of the [`DiffSource`] methods can keep it alive.
@@ -106,6 +128,7 @@ impl ThreadDiffs {
             label: label.to_owned(),
             bases: RefCell::default(),
             current: RefCell::default(),
+            session: RefCell::default(),
             in_turn: Cell::new(false),
             toast,
             remote: agent_core::remote::is_remote_cwd(dir),
@@ -135,7 +158,20 @@ impl ThreadDiffs {
             return;
         }
         let slot = Rc::new(BaseSlot::default());
-        *self.current.borrow_mut() = Some(slot.clone());
+        if let Some(previous) = self.current.replace(Some(slot.clone())) {
+            *previous.next.borrow_mut() = Some(slot.clone());
+        }
+        // The first baseline taken is the session's; one that could not be taken (no repository
+        // then) gives way to the next turn's.
+        {
+            let mut session = self.session.borrow_mut();
+            if session
+                .as_ref()
+                .is_none_or(|s| !s.pending() && s.ready().is_none())
+            {
+                *session = Some(slot.clone());
+            }
+        }
         let (dir, key, label) = (self.dir.clone(), self.key, self.label.clone());
         glib::MainContext::default().spawn_local(async move {
             let taken = gtk4::gio::spawn_blocking(move || {
@@ -167,6 +203,19 @@ impl ThreadDiffs {
                 .borrow_mut()
                 .entry(item.to_owned())
                 .or_insert(slot);
+        }
+    }
+
+    /// The turn in progress or the last one, held so its end can be told from what follows it.
+    pub(super) fn turn_mark(&self) -> Option<TurnMark> {
+        self.current.borrow().clone().map(TurnMark)
+    }
+
+    /// Where this thread's session starts, for "This session": its baseline once taken.
+    pub(super) fn session_start(&self) -> crate::diff::SessionStart {
+        match self.session.borrow().as_ref().and_then(|s| s.ready()) {
+            Some(base) => crate::diff::SessionStart::At(base.rev),
+            None => crate::diff::SessionStart::NotStarted,
         }
     }
 

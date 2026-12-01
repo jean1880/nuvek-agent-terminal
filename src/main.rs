@@ -622,6 +622,24 @@ pub(crate) const GLOBAL_CSS: &str = "
             font-size: 61%;
             margin: 3px 3px 0 0;
         }
+        .thread-changes {
+            color: @at_accent;
+            font-weight: bold;
+        }
+        /* A count over a panel's toggle (Threads, Changes): what is waiting while it is hidden. */
+        .panel-count-badge {
+            background-color: @at_accent;
+            color: @at_bg;
+            border-radius: 999px;
+            font-size: 61%;
+            font-weight: bold;
+            min-width: 1.4em;
+            padding: 0 3px;
+            margin: 1px 1px 0 0;
+        }
+        .panel-count-badge.attention {
+            background-color: @at_warning;
+        }
         .thread-list row.active-divider {
             padding: 8px 0 2px 0;
             min-height: 0;

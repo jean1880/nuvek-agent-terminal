@@ -77,7 +77,7 @@ action-unavailable, applications-engineering, chat-message-new, dialog-error, di
 dialog-question, dialog-warning, document-edit, document-open-recent, document-properties,
 document-save, edit-copy, edit-undo, emblem-system, folder, format-text-italic, go-bottom, go-down,
 go-next, go-previous, go-up, image-missing, list-add, mail-attachment, media-playback-stop, network-server, object-select, pan-down, pan-end, pan-up, security-high,
-security-medium, sidebar-show, system-search, system-users, utilities-terminal,
+security-medium, sidebar-show, sidebar-show-right, system-search, system-users, utilities-terminal,
 view-list-bullet, view-refresh, window-close, x-office-document, zoom-original.
 
 ### GNOME Icon Development Kit (CC0 1.0)

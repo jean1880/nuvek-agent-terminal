@@ -68,6 +68,8 @@ pub const EXTERNAL_ICON: &str = "agent-external-symbolic";
 pub const PULL_REQUEST_ICON: &str = "agent-pull-request-symbolic";
 pub const POP_OUT_ICON: &str = "agent-pop-out-symbolic";
 pub const GIT_ICON: &str = "agent-git-symbolic";
+/// The Changes panel's toggle: the mirror of the Threads sidebar's `at-sidebar-show-symbolic`.
+pub const CHANGES_PANEL_ICON: &str = "at-sidebar-show-right-symbolic";
 pub const PIN_ICON: &str = "agent-pin-symbolic";
 
 /// The icons this app owns (brand marks and original glyphs). Code takes these names from

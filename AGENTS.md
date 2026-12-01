@@ -16,9 +16,15 @@ Architectural mandates, standards, and workflows for this codebase.
   terminal program keeps F6) and Ctrl+F6/Ctrl+Shift+F6 (`win.focus-next-region`/
   `-previous-region`) cycle the shown regions: sidebar (Navigation "Threads", only while
   shown), transcript (Region), composer (Region), terminal (a thread's drawer box or a terminal
-  page's terminal and search bar), docked diff panel; none while a dialog is open or the window
-  closes, and leaving an overlaid sidebar hides it once another region has the focus (never
-  when none took it). A new pane needs a role, a label and an entry there. Display tests press
+  page's terminal and search bar), Changes panel beside the page; none while a dialog is open or
+  the window closes, and leaving an overlaid sidebar or Changes panel hides it once another
+  region has the focus (never when none took it). The two panels are mirrors: each an
+  `adw::OverlaySplitView` (Threads at the window's start, Changes at each page's end,
+  `changes_split`), each toggled by a pressed-while-shown toggle at its outer edge of the header
+  (`at-sidebar-show-symbolic` / `at-sidebar-show-right-symbolic`) with a `panel-count-badge`
+  while hidden, each laid over the page when there is no room (Threads at
+  `SIDEBAR_COLLAPSE_SP`, Changes by `changes_overlaid`), and neither keeps an overlaid toggle as
+  a preference. A new pane needs a role, a label and an entry there. Display tests press
   real keys through `testutil::XKeyboard` (XTest, libXtst loaded with `dlopen`; a test without
   it says so and skips on a developer machine, and fails on CI, where `libxtst6` is installed). The text scale (`font_scale`) is the whole app's: one provider,
   `style::set_text_scale` (`window { font-size: N% }`), so app CSS font sizes are relative, never

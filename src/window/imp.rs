@@ -67,11 +67,39 @@ const MIN_WINDOW: (i32, i32) = (360, 294);
 const STARTING_DIRECTORY_HELP: &str = "Where new tabs and threads open (blank: your home folder)";
 const WORKTREE_ROOT_HELP: &str =
     "Where new worktrees go, as &lt;folder&gt;/&lt;repo&gt;/&lt;branch&gt; (blank: a hidden folder beside the repository)";
-/// At or below this width the header drops its panel toggles ([`AgentTerminalWindow::add_narrow_breakpoint`]).
+/// At or below this width the header drops the drawer's toggle and "+"
+/// ([`AgentTerminalWindow::add_narrow_breakpoint`]).
 const NARROW_SP: f64 = 480.0;
-/// Below this width a visible diff panel would compete with the thread sidebar for horizontal
-/// space. It is temporarily hidden by a breakpoint and returns when the window grows again.
-const DIFF_HIDE_SP: f64 = 880.0;
+/// The Changes panel's width range beside a page, and its share of the page between them: the
+/// Threads sidebar's approach (an `adw::OverlaySplitView`), at the other end.
+const CHANGES_MIN_WIDTH: f64 = 360.0;
+const CHANGES_MAX_WIDTH: f64 = 640.0;
+const CHANGES_WIDTH_FRACTION: f64 = 0.4;
+/// The narrowest a page is left beside the docked Changes panel. Narrower, the panel is laid
+/// over the page instead, as the Threads sidebar is below its own breakpoint.
+const PAGE_MIN_BESIDE_CHANGES: i32 = 400;
+/// The Threads sidebar's width range and share of the window (`threads::setup_shell`; the share
+/// is libadwaita's default), for working out what is left for a page.
+const THREADS_MIN_WIDTH: f64 = 240.0;
+const THREADS_MAX_WIDTH: f64 = 340.0;
+const THREADS_WIDTH_FRACTION: f64 = 0.25;
+
+/// Whether the Changes panel is laid over its page rather than beside it, in a window `width`
+/// pixels wide with the Threads sidebar beside the pages (`threads_beside`) or not: overlaid
+/// once the page would be left narrower than [`PAGE_MIN_BESIDE_CHANGES`].
+fn changes_overlaid(width: i32, threads_beside: bool) -> bool {
+    let threads = if threads_beside {
+        (f64::from(width) * THREADS_WIDTH_FRACTION).clamp(THREADS_MIN_WIDTH, THREADS_MAX_WIDTH)
+    } else {
+        0.0
+    };
+    f64::from(width) - threads < CHANGES_MIN_WIDTH + f64::from(PAGE_MIN_BESIDE_CHANGES)
+}
+
+/// Whether `panel` is laid over its page (a collapsed split view) rather than docked beside it.
+fn panel_overlaid(panel: &DiffPanel) -> bool {
+    panel.split().is_some_and(|s| s.is_collapsed())
+}
 
 /// A transcript path: the remembered one while its file is still there, else a fresh search
 /// (the file was moved, rotated or removed, so the old answer is not trusted).
@@ -471,9 +499,19 @@ struct TabState {
     /// Discovered enclosing git repository when `dir` is not a git repo (e.g. root home directory).
     discovered_repo: Option<String>,
     /// Whether this tab's diff has a repository to read (`dir`'s, or for a thread the one its
-    /// edits are in). `None`: not read yet, or git failed. Only `Some(false)` hides the Changes
-    /// toggle ([`AgentTerminalWindow::sync_diff_toggle`]).
+    /// edits are in). `None`: not read yet, or git failed. The Changes toggle shows either way;
+    /// the panel explains a folder outside a repository.
     in_repo: Option<bool>,
+    /// What this page's session has changed so far ([`crate::git::session_stat`]); `None`: not
+    /// read yet, no repository or no checkpoint. Drives the Changes badge, the panel's session
+    /// line, the sidebar marker and the panel opening on a first change.
+    session_stat: Option<crate::git::SessionStat>,
+    /// The user's own last choice for this page's panel: `Some(false)` hid it (a first change
+    /// does not open it again), `Some(true)` opened it (learning the folder is outside a
+    /// repository does not hide it). `None`: no choice made here.
+    panel_choice: Option<bool>,
+    /// Bumped by every session count started for this page, so only the newest one is shown.
+    session_gen: u64,
     /// Set for a terminal page on another machine (`ssh -t`). Its `dir` is only the local
     /// folder the `ssh` process starts in: nothing local (checkpoints, diffs, hand-offs, a new
     /// thread "in this folder") reads it.
@@ -596,6 +634,93 @@ impl IndicatorKind {
 
 /// Whether a tab in `dir` has a repository to diff: `dir`'s, or for `thread`, outside one, the
 /// one the files its edits touched are in (as `refresh_diff` finds it). `None`: git failed.
+/// What the Changes button says for a session count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ChangesButtonWords {
+    /// The count over the button; `None` when nothing is known to have changed.
+    badge: Option<String>,
+    /// The button's accessible name.
+    name: String,
+    tooltip: String,
+}
+
+/// A count as a panel toggle's badge shows it: up to 99, then `99+`.
+pub(super) fn count_badge(n: usize) -> String {
+    if n > 99 {
+        "99+".to_owned()
+    } else {
+        n.to_string()
+    }
+}
+
+/// The Threads toggle's badge while the sidebar is hidden: threads needing approval (`true`:
+/// drawn in the warning colour), else unread ones, else none. A shown sidebar lists them itself.
+pub(super) fn sidebar_badge(
+    shown: bool,
+    needs_attention: usize,
+    unread: usize,
+) -> Option<(String, bool)> {
+    if shown {
+        None
+    } else if needs_attention > 0 {
+        Some((count_badge(needs_attention), true))
+    } else if unread > 0 {
+        Some((count_badge(unread), false))
+    } else {
+        None
+    }
+}
+
+fn changes_button_words(stat: Option<crate::git::SessionStat>) -> ChangesButtonWords {
+    const SHORTCUT: &str = "(Ctrl+Shift+D)";
+    match stat {
+        Some(stat) if stat.files > 0 => {
+            let noun = if stat.files == 1 { "file" } else { "files" };
+            let count = format!("{} {noun} changed this session", stat.files);
+            ChangesButtonWords {
+                badge: Some(count_badge(stat.files)),
+                name: format!("Show or hide changes, {count}"),
+                tooltip: format!(
+                    "Show or Hide Changes {SHORTCUT}: {count}, +{} −{}",
+                    stat.added, stat.deleted
+                ),
+            }
+        }
+        Some(_) => ChangesButtonWords {
+            badge: None,
+            name: "Show or hide changes, no files changed this session".to_owned(),
+            tooltip: format!("Show or Hide Changes {SHORTCUT}: no files changed this session"),
+        },
+        None => ChangesButtonWords {
+            badge: None,
+            name: "Show or hide changes".to_owned(),
+            tooltip: format!("Show or Hide Changes {SHORTCUT}"),
+        },
+    }
+}
+
+/// Whether a new session count opens the docked panel: the session's first change, the panel
+/// not on show, and the user not having hidden it on this page.
+fn opens_on_first_change(
+    before: Option<crate::git::SessionStat>,
+    now: crate::git::SessionStat,
+    shown: bool,
+    hidden_by_user: bool,
+) -> bool {
+    let had_changes = before.is_some_and(|b| b.files > 0);
+    !had_changes && now.files > 0 && !shown && !hidden_by_user
+}
+
+/// Where a page's session starts: a thread's own baseline (its first turn's, taken before the
+/// agent changed anything); a terminal page's first checkpoint, taken after output, so from
+/// before it.
+fn page_session_start(tab: &TabState) -> crate::diff::SessionStart {
+    match tab.chat.as_ref() {
+        Some(chat) => chat.diffs.session_start(),
+        None => crate::diff::SessionStart::BeforeFirstCheckpoint,
+    }
+}
+
 async fn repo_present(dir: String, thread: Option<String>) -> Option<bool> {
     let found = gtk4::gio::spawn_blocking(move || crate::git::discover(std::path::Path::new(&dir)))
         .await
@@ -1613,9 +1738,19 @@ pub struct AgentTerminalWindow {
         RefCell<Option<std::collections::HashMap<String, super::sidebar_model::ScheduleBadge>>>,
     /// The toggle button in the header bar controlling the sidebar.
     pub(super) sidebar_toggle: RefCell<Option<gtk4::ToggleButton>>,
-    /// The header's Changes toggle, in a holder of its own: hidden while the page on show has
-    /// no repository to diff, apart from the narrow breakpoint hiding the button itself.
+    /// Where the sidebar toggle goes: first in the header, at its outer edge.
+    pub(super) sidebar_slot: RefCell<Option<gtk4::Box>>,
+    /// The count over the sidebar toggle while the sidebar is hidden: threads needing approval,
+    /// else unread ones (`update_sidebar_toggle_attention`).
+    pub(super) sidebar_badge: RefCell<Option<gtk4::Label>>,
+    /// Where the Changes toggle goes: last in the header, at its outer edge.
+    changes_slot: RefCell<Option<gtk4::Box>>,
+    /// The header's Changes toggle, in a holder of its own: hidden while no page is on show.
     diff_toggle: RefCell<Option<gtk4::Widget>>,
+    /// The Changes button itself, whose name says the selected page's session count.
+    diff_button: RefCell<Option<gtk4::ToggleButton>>,
+    /// The count over the Changes button: files the selected page's session changed.
+    diff_badge: RefCell<Option<gtk4::Label>>,
     /// The tab view, or the empty state when no page is open.
     pages_stack: RefCell<Option<gtk4::Stack>>,
     /// The last session's threads are still being reopened: an empty tab view shows a loading
@@ -2698,6 +2833,11 @@ impl AgentTerminalWindow {
                 imp.show_preferences();
             }
         ));
+        // The Changes toggle goes last, at the outer edge, as the Threads toggle is first at the
+        // other (`build_shell` fills it).
+        let changes_slot = Box::new(Orientation::Horizontal, 0);
+        header.pack_end(&changes_slot);
+        *self.changes_slot.borrow_mut() = Some(changes_slot);
         header.pack_end(&settings_btn);
 
         // Configured status indicators, if any.
@@ -2927,6 +3067,11 @@ impl AgentTerminalWindow {
         // and an animated hamburger menu for thread creation options, handoffs, and resumes.
         let mut panel_buttons = Vec::new();
         if let Some(header) = self.header.borrow().as_ref() {
+            // The Threads toggle goes first, at the outer edge, as the Changes toggle is last at
+            // the other (`threads::setup_shell` fills it once the sidebar exists).
+            let sidebar_slot = gtk4::Box::new(Orientation::Horizontal, 0);
+            header.pack_start(&sidebar_slot);
+            *self.sidebar_slot.borrow_mut() = Some(sidebar_slot);
             let menu_btn = animated_menu::build_animated_menu_button(&self.build_new_menu());
             // A yellow dot over the button while a newer release is known (see
             // `show_known_update`); clicks go through to the button.
@@ -2966,32 +3111,46 @@ impl AgentTerminalWindow {
             drawer_btn.update_property(&[gtk4::accessible::Property::Label(
                 "Show or hide the terminal drawer",
             )]);
-            let diff_btn = Button::builder()
-                .icon_name(crate::icons::GIT_ICON)
+            // The mirror of the Threads toggle: pressed while the panel is on show
+            // (`sync_diff_toggle`).
+            let diff_btn = gtk4::ToggleButton::builder()
+                .icon_name(crate::icons::CHANGES_PANEL_ICON)
                 .tooltip_text("Show or Hide Changes (Ctrl+Shift+D)")
                 .action_name("win.toggle-diff")
                 .build();
             diff_btn.update_property(&[gtk4::accessible::Property::Label("Show or hide changes")]);
-            // No page is on show yet: `sync_diff_toggle` reveals it. The holder also follows the
-            // button, which the narrow breakpoint hides, so an empty holder never takes the
-            // header's spacing.
+            // How many files the selected page's session changed (`sync_diff_badge`); clicks go
+            // through to the button, and the button's own name says the count.
+            let diff_badge = gtk4::Label::builder()
+                .halign(Align::End)
+                .valign(Align::Start)
+                .can_target(false)
+                .visible(false)
+                .css_classes(["panel-count-badge"])
+                .accessible_role(gtk4::AccessibleRole::Presentation)
+                .build();
+            let diff_overlay = gtk4::Overlay::builder().child(&diff_btn).build();
+            diff_overlay.add_overlay(&diff_badge);
+            *self.diff_badge.borrow_mut() = Some(diff_badge);
+            *self.diff_button.borrow_mut() = Some(diff_btn.clone());
+            // No page is on show yet: `sync_diff_toggle` reveals it.
             let diff_holder = gtk4::Box::builder().visible(false).build();
-            diff_holder.append(&diff_btn);
-            diff_btn.connect_visible_notify(glib::clone!(
-                #[weak]
-                obj,
-                move |_| obj.imp().sync_diff_toggle()
-            ));
-            header.pack_end(&diff_holder);
+            diff_holder.append(&diff_overlay);
+            match self.changes_slot.borrow().as_ref() {
+                Some(slot) => slot.append(&diff_holder),
+                None => header.pack_end(&diff_holder),
+            }
             header.pack_end(&drawer_btn);
             *self.diff_toggle.borrow_mut() = Some(diff_holder.upcast());
             self.shell_controls.borrow_mut().extend([
                 menu_btn.upcast::<gtk4::Widget>(),
-                new_btn.upcast::<gtk4::Widget>(),
+                new_btn.clone().upcast::<gtk4::Widget>(),
                 diff_btn.clone().upcast(),
                 drawer_btn.clone().upcast(),
             ]);
-            panel_buttons.extend([diff_btn, drawer_btn]);
+            // Both panels' toggles stay at every width, as the Threads one always has; the
+            // drawer's toggle and "+" (New Thread is in the menu too) make room.
+            panel_buttons.extend([drawer_btn, new_btn.clone()]);
         }
         self.setup_shell(container, &tab_view);
         self.add_narrow_breakpoint(&panel_buttons);
@@ -3180,8 +3339,8 @@ impl AgentTerminalWindow {
     }
 
     /// The narrowest windows (down to [`MIN_WINDOW`]): the sidebar overlaid, as below the collapse
-    /// breakpoint, and the header's panel toggles (drawer, diff) hidden so the header fits. Both
-    /// panels stay on their shortcuts. Added after the collapse breakpoint, so it wins where
+    /// breakpoint, and the drawer's toggle and "+" hidden so the header fits (both stay on their
+    /// shortcuts, New Thread in the menu too). Also where every resize places the Changes panel beside or over its page. Added after the collapse breakpoint, so it wins where
     /// both match.
     fn add_narrow_breakpoint(&self, panel_buttons: &[Button]) {
         let Some(split) = self.split_view.borrow().clone() else {
@@ -3217,6 +3376,12 @@ impl AgentTerminalWindow {
         };
         update_visibility();
         on_window_resized(obj.upcast_ref(), update_visibility);
+        let weak = obj.downgrade();
+        on_window_resized(obj.upcast_ref(), move || {
+            if let Some(obj) = weak.upgrade() {
+                obj.imp().sync_diff_toggle();
+            }
+        });
     }
 
     /// (Re)fills "New Thread With" with the agents that are installed and enabled. Detection is
@@ -3848,27 +4013,17 @@ impl AgentTerminalWindow {
                 last_output.set(std::time::Instant::now());
             }
         ));
-        // The terminal and, beside it, the tab's diff panel. The panel keeps
-        // its width as the window resizes; the terminal takes the rest, and
-        // the panel narrows once the terminal is down to its minimum.
+        // The terminal and, at the end, the tab's Changes panel, as a thread has it.
         let (diff_panel, paned) = {
             let config = self.config.borrow();
             let panel = DiffPanel::new(&Theme::diff_colours(config.theme));
             // A remote page has no local repository to diff.
-            panel.set_shown(config.diff_panel_visible && remote.is_none());
-            let paned = gtk4::Paned::builder()
-                .orientation(Orientation::Horizontal)
-                .start_child(&stack)
-                .end_child(&panel.root)
-                .resize_start_child(true)
-                .resize_end_child(false)
-                .shrink_start_child(false)
-                .shrink_end_child(true)
-                .vexpand(true)
-                .build();
-            (panel, paned)
+            let shown = config.diff_panel_visible && remote.is_none();
+            drop(config);
+            let split = self.changes_split(&stack, &panel, shown);
+            (panel, split)
         };
-        self.wire_diff_panel(&diff_panel, &paned);
+        self.wire_diff_panel(&diff_panel);
         let tab_content = Box::builder().orientation(Orientation::Vertical).build();
         tab_content.append(&quota_banner);
         tab_content.append(&exit_bar);
@@ -3962,6 +4117,9 @@ impl AgentTerminalWindow {
             discovered_repo: None,
             // Known outright: the Changes toggle stays hidden, and nothing asks git.
             in_repo: remote.as_ref().map(|_| false),
+            session_stat: None,
+            panel_choice: None,
+            session_gen: 0,
             remote: remote.clone(),
         });
 
@@ -3974,7 +4132,7 @@ impl AgentTerminalWindow {
             Some(remote) => self.spawn_remote_session(&terminal, &stack, remote, &work_dir),
             None => self.spawn_session(&terminal, &stack, profile, &work_dir, launch),
         }
-        if diff_panel.root.is_visible() {
+        if diff_panel.is_shown() {
             self.refresh_diff(&page);
         }
         // Selected before it was registered: list it and title the window now.
@@ -6755,12 +6913,16 @@ impl AgentTerminalWindow {
         if manual {
             self.show_toast(&report.toast);
         }
-        // A new checkpoint moves the "last turn" and "this tab" bases.
-        if matches!(
-            result,
-            CheckpointResult::Done(crate::git::CheckpointOutcome::Created(..))
-        ) {
-            self.refresh_diff(page);
+        // A new checkpoint moves the "last turn" and "this session" bases (and `refresh_diff`
+        // counts the session again); an unchanged one still answers "nothing changed".
+        match result {
+            CheckpointResult::Done(crate::git::CheckpointOutcome::Created(..)) => {
+                self.refresh_diff(page);
+            }
+            CheckpointResult::Done(crate::git::CheckpointOutcome::Unchanged) => {
+                self.refresh_session_stat(page);
+            }
+            _ => {}
         }
 
         // Optional turn command: runs asynchronously on turn quiescence.
@@ -6791,20 +6953,40 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Connects a new tab's diff panel: its refresh requests, its first
-    /// placement, and remembering the width it is dragged to.
-    fn wire_diff_panel(&self, panel: &DiffPanel, paned: &gtk4::Paned) {
-        // Hiding only the header toggle at small sizes left an already-open panel consuming
-        // horizontal space. Adwaita restores the panel's previous visibility when this
-        // breakpoint un-applies, so this does not overwrite the user's saved choice.
-        let fit = adw::Breakpoint::new(adw::BreakpointCondition::new_length(
-            adw::BreakpointConditionLengthType::MaxWidth,
-            DIFF_HIDE_SP,
-            adw::LengthUnit::Px,
-        ));
-        fit.add_setter(&panel.root, "visible", Some(&false.to_value()));
-        self.obj().add_breakpoint(fit);
+    /// A page's `content` with its Changes panel at the end, shown or not: an
+    /// `adw::OverlaySplitView`, as the Threads sidebar is at the start, so the two panels size,
+    /// slide and lay themselves over the page the same way. Whether it is laid over the page is
+    /// [`changes_overlaid`]'s, kept current by [`Self::sync_diff_toggle`].
+    fn changes_split(
+        &self,
+        content: &impl IsA<gtk4::Widget>,
+        panel: &DiffPanel,
+        shown: bool,
+    ) -> adw::OverlaySplitView {
+        let split = adw::OverlaySplitView::builder()
+            .sidebar_position(gtk4::PackType::End)
+            .min_sidebar_width(CHANGES_MIN_WIDTH)
+            .max_sidebar_width(CHANGES_MAX_WIDTH)
+            .sidebar_width_fraction(CHANGES_WIDTH_FRACTION)
+            .collapsed(self.changes_overlaid_now().unwrap_or(false))
+            .content(content)
+            .vexpand(true)
+            .build();
+        panel.attach(&split);
+        split.set_show_sidebar(shown);
+        // However it was shown or hidden (the toggle, a click outside the overlay, a pop-out),
+        // the header's toggle follows.
+        split.connect_show_sidebar_notify(|split| {
+            if let Some(obj) = window_of(split) {
+                obj.imp().sync_diff_toggle();
+            }
+        });
+        split
+    }
 
+    /// Connects a new tab's diff panel: its refresh requests, pop-out, PR, commit, review,
+    /// editor and undo actions.
+    fn wire_diff_panel(&self, panel: &DiffPanel) {
         // Found at click time, like the exit bar's buttons: the tab may have
         // been dragged to another window since.
         let root = panel.root.clone();
@@ -6977,48 +7159,18 @@ impl AgentTerminalWindow {
             let imp = obj.imp();
             let page = imp.tab_by_panel(&root, |t| t.page.clone());
             let to = match base_of.base() {
-                crate::diff::DiffBase::ThisTab => "how they were when this tab started",
+                crate::diff::DiffBase::ThisTab => "how they were when this session started",
                 _ => "how they were before the last turn",
             };
             if let Some(page) = page {
                 imp.confirm_restore(&page, target, to);
             }
         });
-
-        // A Paned cannot be told "give the end child N pixels" before it has
-        // measured its layout, and showing the panel changes that layout. So
-        // the saved width is applied from the paned's own layout notifications,
-        // once per show (DiffPanel::place), and only a later move that is a
-        // real drag is saved (DiffPanel::dragged_width). The handlers go when
-        // the paned is disposed with its tab.
-        let placer = panel.clone();
-        paned.connect_notify_local(Some("max-position"), move |paned, _| {
-            if let Some(obj) = window_of(paned) {
-                let width = obj.imp().config.borrow().diff_panel_width;
-                placer.place(paned, width);
-            }
-        });
-        let watcher = panel.clone();
-        paned.connect_position_notify(move |paned| {
-            let Some(obj) = window_of(paned) else {
-                return;
-            };
-            let imp = obj.imp();
-            let saved = imp.config.borrow().diff_panel_width;
-            // A layout change can arrive as a position change alone.
-            watcher.place(paned, saved);
-            let Some(width) = watcher.dragged_width(paned) else {
-                return;
-            };
-            if width != saved {
-                imp.config.borrow_mut().diff_panel_width = width;
-                imp.schedule_config_save();
-            }
-        });
     }
 
-    /// Shows or hides the current tab's diff panel. The choice also becomes
-    /// the default for new tabs.
+    /// Ctrl+Shift+D: shows or hides the current tab's Changes panel, as F9 does the Threads
+    /// sidebar. Beside the page, the choice is kept for that page and becomes the default for new
+    /// ones; laid over a narrow page it is not a preference, so nothing is kept.
     fn toggle_diff_panel(&self) {
         let Some(page) = self.selected_page() else {
             return;
@@ -7030,21 +7182,49 @@ impl AgentTerminalWindow {
         };
         if remote {
             self.show_toast(NOT_ON_REMOTE);
+            self.sync_diff_toggle();
             return;
         }
-        // A panel in its own window is on show already: bring that window up.
+        // A panel in its own window is on show already: bring that window up (and keep the
+        // toggle pressed, which the click let go of).
+        if panel.is_detached() {
+            panel.present();
+            self.sync_diff_toggle();
+            return;
+        }
+        let visible = !panel.is_beside();
+        panel.set_shown(visible);
+        if !panel_overlaid(&panel) {
+            self.with_page_tab_mut(&page, |t| t.panel_choice = Some(visible));
+            self.config.borrow_mut().diff_panel_visible = visible;
+            self.schedule_config_save();
+        }
+        if visible {
+            self.refresh_diff(&page);
+        }
+    }
+
+    /// Shows `page`'s Changes panel (never hides it): beside the page, laid over it in a narrow
+    /// window, or its own window brought up when it is popped out.
+    pub(super) fn show_changes(&self, page: &adw::TabPage) {
+        let Some((panel, remote)) =
+            self.with_page_tab(page, |t| (t.diff_panel.clone(), t.remote.is_some()))
+        else {
+            return;
+        };
+        if remote {
+            self.show_toast(NOT_ON_REMOTE);
+            return;
+        }
         if panel.is_detached() {
             panel.present();
             return;
         }
-        let visible = !panel.root.is_visible();
-        // Placed by the paned's layout notifications once it has re-measured.
-        panel.set_shown(visible);
-        self.config.borrow_mut().diff_panel_visible = visible;
-        self.schedule_config_save();
-        if visible {
-            self.refresh_diff(&page);
+        panel.set_shown(true);
+        if !panel_overlaid(&panel) {
+            self.with_page_tab_mut(page, |t| t.panel_choice = Some(true));
         }
+        self.refresh_diff(page);
     }
 
     /// Recomputes `page`'s diff off the main thread, if its panel is showing.
@@ -7068,6 +7248,8 @@ impl AgentTerminalWindow {
         else {
             return;
         };
+        // The session count follows every refresh, panel on show or not.
+        self.refresh_session_stat(page);
         if !panel.is_shown() {
             // No panel to read it for, but the subtitle still follows the branch.
             self.refresh_branch(page);
@@ -7078,13 +7260,17 @@ impl AgentTerminalWindow {
             bind_review(&panel, thread);
         }
         let base = panel.base();
+        let start = self
+            .with_page_tab(page, page_session_start)
+            .unwrap_or_default();
         let generation = panel.begin();
         let obj = self.obj().downgrade();
         let page = page.clone();
         glib::MainContext::default().spawn_local(async move {
             let initial = off_main("the diff thread", {
                 let dir = dir.clone();
-                move || crate::git::tab_diff(std::path::Path::new(&dir), key, base)
+                let start = start.clone();
+                move || crate::git::tab_diff(std::path::Path::new(&dir), key, base, &start)
             })
             .await;
 
@@ -7093,7 +7279,7 @@ impl AgentTerminalWindow {
                     if let Some(Some(repo_dir)) = thread_enclosing_repo(tid).await {
                         let diffed = repo_dir.clone();
                         let result = off_main("the diff thread", move || {
-                            crate::git::tab_diff(&diffed, key, base)
+                            crate::git::tab_diff(&diffed, key, base, &start)
                         })
                         .await;
                         (result, repo_dir)
@@ -7140,6 +7326,7 @@ impl AgentTerminalWindow {
     /// the Changes toggle to match. The last answer stays on show meanwhile.
     pub(super) fn refresh_repo_presence(&self, page: &adw::TabPage) {
         self.sync_diff_toggle();
+        self.refresh_session_stat(page);
         // A remote page's answer is fixed: no local repository.
         let Some((dir, thread_id)) = self
             .with_page_tab(page, |t| {
@@ -7168,12 +7355,18 @@ impl AgentTerminalWindow {
         let Some(present) = presence else {
             return;
         };
-        let Some((was, panel)) =
-            self.with_page_tab_mut(page, |t| (t.in_repo.replace(present), t.diff_panel.clone()))
-        else {
+        let Some((was, panel, choice)) = self.with_page_tab_mut(page, |t| {
+            (
+                t.in_repo.replace(present),
+                t.diff_panel.clone(),
+                t.panel_choice,
+            )
+        }) else {
             return;
         };
-        if !present && panel.root.is_visible() {
+        // Hidden only when first learnt and never against the user's own opening, so a panel
+        // opened there (to read why it is empty) stays open.
+        if !present && was.is_none() && choice != Some(true) && panel.is_beside() {
             panel.set_shown(false);
         } else if present
             && was == Some(false)
@@ -7186,14 +7379,13 @@ impl AgentTerminalWindow {
         self.sync_diff_toggle();
     }
 
-    /// Shows the Changes toggle, and enables its action, only while a page is on show that is
-    /// not known to be outside a repository.
+    /// Shows the Changes toggle, and enables its action, while a page is on show. A folder
+    /// outside a repository keeps it: the panel says why it has nothing to show.
     pub(super) fn sync_diff_toggle(&self) {
         let selected = self.selected_page();
-        let usable = selected.as_ref().is_some_and(|page| {
-            self.with_page_tab(page, |t| t.in_repo != Some(false))
-                .unwrap_or(false)
-        });
+        let usable = selected
+            .as_ref()
+            .is_some_and(|page| self.with_page_tab(page, |_| ()).is_some());
         // A page on another machine shows the toggle insensitive, saying why; its shortcut stays
         // live and answers with the same reason (`toggle_diff_panel`).
         let remote = selected.is_some_and(|page| {
@@ -7201,17 +7393,161 @@ impl AgentTerminalWindow {
                 .unwrap_or(false)
         });
         if let Some(toggle) = self.diff_toggle.borrow().as_ref() {
-            let fits = toggle.first_child().is_some_and(|b| b.is_visible());
-            toggle.set_visible(usable && fits);
+            toggle.set_visible(usable);
             toggle.set_sensitive(!remote);
             toggle.set_tooltip_text(remote.then_some(NOT_ON_REMOTE));
         }
+        // The panel laid over the page or beside it for the window as it is now, and the toggle
+        // pressed while the panel is on show (beside the page or in its own window), as the
+        // Threads toggle is while the sidebar is.
+        let panel = self
+            .selected_page()
+            .and_then(|page| self.with_page_tab(&page, |t| t.diff_panel.clone()));
+        if let (Some(split), Some(overlaid)) = (
+            panel.as_ref().and_then(DiffPanel::split),
+            self.changes_overlaid_now(),
+        ) {
+            if split.is_collapsed() != overlaid {
+                split.set_collapsed(overlaid);
+            }
+        }
+        if let Some(button) = self.diff_button.borrow().as_ref() {
+            let shown = panel.as_ref().is_some_and(DiffPanel::is_shown);
+            if button.is_active() != shown {
+                button.set_active(shown);
+            }
+        }
+        self.sync_diff_badge();
         if let Some(action) = self
             .obj()
             .lookup_action("toggle-diff")
             .and_downcast::<gtk4::gio::SimpleAction>()
         {
             action.set_enabled(usable);
+        }
+    }
+
+    /// Whether a page's Changes panel is laid over it in this window as it is now
+    /// ([`changes_overlaid`]); `None` before the window has a size.
+    fn changes_overlaid_now(&self) -> Option<bool> {
+        let width = self.obj().width();
+        if width <= 0 {
+            return None;
+        }
+        let threads_beside = f64::from(width) > threads::SIDEBAR_COLLAPSE_SP
+            && self
+                .split_view
+                .borrow()
+                .as_ref()
+                .is_some_and(adw::OverlaySplitView::shows_sidebar);
+        Some(changes_overlaid(width, threads_beside))
+    }
+
+    /// Shows the selected page's session count in the Changes button's name, and over it while
+    /// the panel is hidden (shown, its own header says it), as the Threads toggle's badge is.
+    fn sync_diff_badge(&self) {
+        let Some((stat, shown)) = self.selected_page().and_then(|page| {
+            self.with_page_tab(&page, |t| (t.session_stat, t.diff_panel.is_shown()))
+        }) else {
+            if let Some(badge) = self.diff_badge.borrow().as_ref() {
+                badge.set_visible(false);
+            }
+            return;
+        };
+        let words = changes_button_words(stat);
+        if let Some(badge) = self.diff_badge.borrow().as_ref() {
+            match words.badge.as_deref().filter(|_| !shown) {
+                Some(text) => {
+                    badge.set_text(text);
+                    badge.set_visible(true);
+                }
+                None => badge.set_visible(false),
+            }
+        }
+        if let Some(button) = self.diff_button.borrow().as_ref() {
+            button.update_property(&[gtk4::accessible::Property::Label(&words.name)]);
+            button.set_tooltip_text(Some(&words.tooltip));
+        }
+    }
+
+    /// Counts, off the main thread, what `page`'s session has changed, then shows it: the badge,
+    /// the panel's session line, the sidebar marker, and the panel opening on a first change.
+    pub(super) fn refresh_session_stat(&self, page: &adw::TabPage) {
+        let Some((dir, key, start, generation)) = self
+            .with_page_tab_mut(page, |t| {
+                t.remote.is_none().then(|| {
+                    t.session_gen += 1;
+                    (t.repo_dir(), t.key, page_session_start(t), t.session_gen)
+                })
+            })
+            .flatten()
+        else {
+            return;
+        };
+        let child = page.child();
+        glib::MainContext::default().spawn_local(async move {
+            let read = blocking_or(
+                move || crate::git::session_stat(std::path::Path::new(&dir), key, &start),
+                Err("the session count panicked".to_owned()),
+            )
+            .await;
+            let stat = match read {
+                Ok(stat) => stat,
+                Err(err) => {
+                    debug!("could not count the session's changes: {err}");
+                    return;
+                }
+            };
+            // Looked up afterwards: the page may have moved to another window, or closed.
+            let Some(obj) = window_of(&child) else {
+                return;
+            };
+            let page = obj
+                .imp()
+                .tabs
+                .borrow()
+                .iter()
+                .find(|t| t.page.child() == child)
+                .map(|t| t.page.clone());
+            if let Some(page) = page {
+                obj.imp().apply_session_stat(&page, generation, stat);
+            }
+        });
+    }
+
+    fn apply_session_stat(
+        &self,
+        page: &adw::TabPage,
+        generation: u64,
+        stat: Option<crate::git::SessionStat>,
+    ) {
+        // No answer (git busy, no baseline yet): the last count stands.
+        let Some(stat) = stat else {
+            return;
+        };
+        // A newer count was started meanwhile: it, not this older one, is shown.
+        let Some(Some((before, panel, choice))) = self.with_page_tab_mut(page, |t| {
+            (t.session_gen == generation).then(|| {
+                (
+                    t.session_stat.replace(stat),
+                    t.diff_panel.clone(),
+                    t.panel_choice,
+                )
+            })
+        }) else {
+            return;
+        };
+        panel.set_session_stat(Some(stat));
+        // Never laid over the page unasked: in a narrow window the badge says it instead.
+        if opens_on_first_change(before, stat, panel.is_shown(), choice == Some(false))
+            && !self.changes_overlaid_now().unwrap_or(false)
+        {
+            panel.set_shown(true);
+            self.refresh_diff(page);
+        }
+        if before != Some(stat) {
+            self.sync_diff_badge();
+            self.refresh_sidebar();
         }
     }
 
@@ -8840,6 +9176,84 @@ fn excerpt_toast(
 mod tests {
     use super::*;
 
+    fn stat(files: usize) -> crate::git::SessionStat {
+        crate::git::SessionStat {
+            files,
+            added: 10,
+            deleted: 2,
+        }
+    }
+
+    #[test]
+    fn the_changes_panel_is_laid_over_a_page_left_too_narrow_beside_it() {
+        // Threads hidden: the page keeps 400 px beside the panel's 360.
+        assert!(!changes_overlaid(760, false));
+        assert!(changes_overlaid(759, false));
+        // Threads beside the pages take a quarter of the window first (240 to 340 px).
+        assert!(changes_overlaid(1013, true), "253 + 360 + 400 is more");
+        assert!(!changes_overlaid(1014, true));
+        assert!(changes_overlaid(900, true), "240 at least");
+        assert!(!changes_overlaid(1600, true), "340 at most");
+        assert!(changes_overlaid(360, false), "the narrowest window");
+    }
+
+    #[test]
+    fn the_threads_badge_counts_what_waits_only_while_the_sidebar_is_hidden() {
+        assert_eq!(sidebar_badge(true, 3, 5), None, "the list shows them");
+        assert_eq!(sidebar_badge(false, 0, 0), None);
+        assert_eq!(sidebar_badge(false, 0, 5), Some(("5".to_owned(), false)));
+        assert_eq!(
+            sidebar_badge(false, 2, 5),
+            Some(("2".to_owned(), true)),
+            "approvals first, in the warning colour"
+        );
+        assert_eq!(
+            sidebar_badge(false, 0, 140),
+            Some(("99+".to_owned(), false))
+        );
+        assert_eq!(count_badge(99), "99");
+        assert_eq!(count_badge(100), "99+");
+    }
+
+    #[test]
+    fn the_changes_button_counts_what_the_session_changed_and_names_it() {
+        let words = changes_button_words(Some(stat(3)));
+        assert_eq!(words.badge.as_deref(), Some("3"));
+        assert_eq!(
+            words.name,
+            "Show or hide changes, 3 files changed this session"
+        );
+        assert!(words.tooltip.contains("+10 −2"), "{}", words.tooltip);
+        assert_eq!(
+            changes_button_words(Some(stat(1))).name,
+            "Show or hide changes, 1 file changed this session"
+        );
+        assert_eq!(
+            changes_button_words(Some(stat(250))).badge.as_deref(),
+            Some("99+")
+        );
+        // Nothing changed, or nothing known: no badge, and the name says which.
+        let none = changes_button_words(Some(stat(0)));
+        assert_eq!(none.badge, None);
+        assert!(none.name.ends_with("no files changed this session"));
+        let unknown = changes_button_words(None);
+        assert_eq!(unknown.badge, None);
+        assert_eq!(unknown.name, "Show or hide changes");
+    }
+
+    #[test]
+    fn the_panel_opens_once_on_a_sessions_first_change_unless_the_user_hid_it() {
+        // The first change opens it.
+        assert!(opens_on_first_change(None, stat(1), false, false));
+        assert!(opens_on_first_change(Some(stat(0)), stat(2), false, false));
+        // Already on show, hidden by the user, or no change: it stays as it is.
+        assert!(!opens_on_first_change(None, stat(1), true, false));
+        assert!(!opens_on_first_change(None, stat(1), false, true));
+        assert!(!opens_on_first_change(None, stat(0), false, false));
+        // A later change, after the user closed it, never reopens it.
+        assert!(!opens_on_first_change(Some(stat(1)), stat(2), false, false));
+    }
+
     /// The shortcuts window shows the region keys as they are bound: the bare key, then the
     /// accelerator spelled as the table spells it (`<Primary>`, the Command key on macOS).
     #[test]
@@ -10141,6 +10555,32 @@ mod tests {
                             "Changes toggle holder at {state}"
                         );
                     }
+                    // Both panels' toggles stay at every width, and the Changes panel sits beside
+                    // its page or over it by the room the page has, as the sidebar does.
+                    assert!(
+                        imp.sidebar_toggle
+                            .borrow()
+                            .as_ref()
+                            .is_some_and(|t| t.is_visible()),
+                        "Threads toggle at {state}"
+                    );
+                    let page_panel = imp
+                        .selected_page()
+                        .and_then(|page| imp.with_page_tab(&page, |t| t.diff_panel.clone()));
+                    if let Some(panel) = page_panel {
+                        assert!(
+                            imp.diff_button.borrow().as_ref().is_some_and(
+                                |b| b.is_visible() && b.is_active() == panel.is_shown()
+                            ),
+                            "Changes toggle, pressed while the panel shows, at {state}"
+                        );
+                        let threads_beside = !split.is_collapsed() && split.shows_sidebar();
+                        assert_eq!(
+                            panel.split().map(|s| s.is_collapsed()),
+                            Some(changes_overlaid(width, threads_beside)),
+                            "Changes panel placement at {state}"
+                        );
+                    }
                     if width == MIN_WINDOW.0 || width == 950 {
                         crate::testutil::capture_window(
                             window.upcast_ref(),
@@ -10666,7 +11106,8 @@ mod tests {
         fork_compare::tests::a_worktree_left_behind_is_named_when_no_thread_opens(window);
     }
 
-    /// A folder outside any repository has nothing to diff: no Changes toggle, no shortcut.
+    /// A folder outside any repository keeps its Changes toggle and shortcut: the panel opens
+    /// and says why it has nothing to show, rather than the toggle vanishing.
     fn changes_toggle_needs_a_repository(window: &super::super::AgentTerminalWindow) {
         let imp = window.imp();
         let plain = tempfile::tempdir().unwrap();
@@ -10683,14 +11124,36 @@ mod tests {
                 .any(|t| t.dir == plain_s && t.in_repo == Some(false))
         });
         assert!(learnt, "the thread learnt it is outside a repository");
-        assert!(imp
-            .diff_toggle
-            .borrow()
-            .as_ref()
-            .is_some_and(|t| !t.is_visible()));
+        // The toggle itself is on show, not only its action: it used to stay hidden for good.
+        assert!(
+            imp.diff_toggle
+                .borrow()
+                .as_ref()
+                .is_some_and(|t| t.get_visible()),
+            "the Changes toggle shows with a page open"
+        );
         assert!(window
             .lookup_action("toggle-diff")
-            .is_some_and(|a| !a.is_enabled()));
+            .is_some_and(|a| a.is_enabled()));
+        let panel = imp
+            .tabs
+            .borrow()
+            .iter()
+            .find(|t| t.dir == plain_s)
+            .map(|t| t.diff_panel.clone())
+            .unwrap();
+        if !panel.is_shown() && !panel.is_detached() {
+            imp.toggle_diff_panel();
+        }
+        let explained = crate::testutil::pump_until(&glib::MainContext::default(), 10, || {
+            panel.visible_state().1 == "Not a git repository"
+        });
+        assert!(explained, "the panel says why it is empty");
+        // Put back as it was for the checks after this one.
+        if panel.is_detached() {
+            panel.dock();
+        }
+        panel.set_shown(false);
     }
 
     #[test]
@@ -10835,12 +11298,6 @@ mod tests {
             .expect("a note, not a diff");
         assert!(hidden.text().contains("cut short"), "{}", hidden.text());
 
-        // Before the paned has a size, nothing is placed and no position is
-        // taken for the user's choice of width.
-        let paned = gtk4::Paned::builder()
-            .orientation(Orientation::Horizontal)
-            .end_child(&panel.root)
-            .build();
         panel.set_shown(false);
         assert_eq!(
             panel.focused_file(),
@@ -10849,8 +11306,6 @@ mod tests {
         );
         panel.set_shown(true);
         assert_eq!(panel.focused_file().as_deref(), Some("src/b.rs"));
-        panel.place(&paned, 400);
-        assert_eq!(panel.dragged_width(&paned), None);
 
         // A slow refresh finishing after a newer one started is dropped.
         let stale = panel.begin();

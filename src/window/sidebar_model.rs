@@ -670,6 +670,20 @@ pub struct SidebarRow {
     pub tags: Vec<RowTag>,
     /// Ask Several source; separate from the user's searchable tags.
     pub compare_source: Option<String>,
+    /// Files an open page's session has changed so far (0: none, or not known).
+    pub changed_files: usize,
+}
+
+/// An open thread's "changed this session" marker: its text and what it says to a screen
+/// reader. `None` while nothing is known to have changed.
+pub fn changes_marker(files: usize) -> Option<(String, String)> {
+    (files > 0).then(|| {
+        let noun = if files == 1 { "file" } else { "files" };
+        (
+            format!("±{files}"),
+            format!("{files} {noun} changed this session"),
+        )
+    })
 }
 
 /// Whether `row` passes `query`: its plain text (case-insensitive) is in the title, the folder
@@ -1547,6 +1561,19 @@ pub fn parse_driver(name: &str) -> Option<Driver> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_changes_marker_shows_only_a_session_that_changed_files() {
+        assert_eq!(changes_marker(0), None);
+        assert_eq!(
+            changes_marker(1),
+            Some(("±1".into(), "1 file changed this session".into()))
+        );
+        assert_eq!(
+            changes_marker(12),
+            Some(("±12".into(), "12 files changed this session".into()))
+        );
+    }
+
     use super::*;
 
     fn q(text: &str) -> SearchQuery {
@@ -1615,6 +1642,7 @@ mod tests {
             remote: false,
             tags: Vec::new(),
             compare_source: None,
+            changed_files: 0,
         }
     }
 
@@ -1872,6 +1900,7 @@ mod tests {
             remote: false,
             tags: Vec::new(),
             compare_source: None,
+            changed_files: 0,
         }
     }
 

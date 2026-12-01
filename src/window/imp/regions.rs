@@ -1,12 +1,12 @@
 //! F6 and Shift+F6: keyboard focus moves between the window's regions, as in other GTK and
 //! GNOME apps. The regions, in order, are those shown: the thread sidebar, the thread's
 //! transcript, its message box, the terminal (a terminal page, or a thread's drawer while
-//! open) and the diff panel while docked beside the thread. A region with nothing that can take
-//! focus (an empty transcript) is passed over.
+//! open) and the Changes panel while it is on show beside the page (docked, or laid over it).
+//! A region with nothing that can take focus (an empty transcript) is passed over.
 //!
 //! Bare F6 is not an application accelerator: it is matched in the window's capture phase
 //! ([`AgentTerminalWindow::install_region_keys`]), before any widget inside has it, since a
-//! `GtkPaned` (a thread's drawer split, the diff panel split) binds F6 itself and would take it
+//! `GtkPaned` (a thread's drawer split) binds F6 itself and would take it
 //! on the way back up. It is left to the focused widget when that is a terminal, so a terminal
 //! program (mc, htop, vim) still gets its F6, and goes on unhandled when there is nowhere to
 //! move (one region, a dialog open, the window closing). Ctrl+F6 and Ctrl+Shift+F6 are the
@@ -138,9 +138,12 @@ impl AgentTerminalWindow {
                 terminal,
                 terminal_roots,
                 tab.diff_panel.content.clone().upcast::<gtk4::Widget>(),
+                // Only while on show beside the page, as the sidebar: hidden, it may still be
+                // mapped on its way out (libadwaita 1.5 keeps it so).
+                tab.diff_panel.is_beside(),
             )
         });
-        let Some((view, terminal, terminal_roots, diff)) = parts else {
+        let Some((view, terminal, terminal_roots, diff, diff_beside)) = parts else {
             return regions;
         };
         if let Some((transcript, composer, field)) = view.and_then(|v| v.region_widgets()) {
@@ -166,7 +169,7 @@ impl AgentTerminalWindow {
                 take: Take::Widget(terminal),
             });
         }
-        if here(&diff) {
+        if diff_beside && here(&diff) {
             regions.push(Region {
                 name: "changes",
                 roots: vec![diff],
@@ -193,6 +196,12 @@ impl AgentTerminalWindow {
             .as_ref()
             .filter(|s| s.is_collapsed() && s.shows_sidebar())
             .cloned();
+        // The Changes panel laid over the page, likewise.
+        let changes_overlaid = self
+            .selected_page()
+            .and_then(|page| self.with_page_tab(&page, |t| t.diff_panel.split()))
+            .flatten()
+            .filter(|s| s.is_collapsed() && s.shows_sidebar());
         let mut at = current;
         for _ in 0..regions.len() {
             at = step(regions.len(), at, forward);
@@ -202,16 +211,22 @@ impl AgentTerminalWindow {
             }
             let region = &regions[i];
             if region.focus() {
-                if region.name != "sidebar" {
-                    if let Some(split) = overlaid.as_ref() {
-                        split.set_show_sidebar(false);
-                        // Hiding the overlay can hand the focus on to whatever the window
-                        // picks; the region chosen is where it belongs.
-                        let held = gtk4::prelude::GtkWindowExt::focus(&*self.obj())
-                            .is_some_and(|f| region.holds(&f));
-                        if !held {
-                            region.focus();
-                        }
+                // Leaving a panel laid over the page hides it, so focus never stays behind it.
+                let leaving = [
+                    ("sidebar", overlaid.as_ref()),
+                    ("changes", changes_overlaid.as_ref()),
+                ];
+                for (name, split) in leaving {
+                    let Some(split) = split.filter(|_| region.name != name) else {
+                        continue;
+                    };
+                    split.set_show_sidebar(false);
+                    // Hiding the overlay can hand the focus on to whatever the window picks; the
+                    // region chosen is where it belongs.
+                    let held = gtk4::prelude::GtkWindowExt::focus(&*self.obj())
+                        .is_some_and(|f| region.holds(&f));
+                    if !held {
+                        region.focus();
                     }
                 }
                 return Some(region.name);

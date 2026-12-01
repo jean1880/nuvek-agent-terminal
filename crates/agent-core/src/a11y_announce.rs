@@ -118,6 +118,13 @@ pub fn announce(event: &Event, cx: &Context<'_>) -> Option<Announcement> {
         } else {
             format!("{} hit its usage limit.", quoted(cx.thread))
         }),
+        // Said only to someone looking: the thread's own finish already speaks for the rest.
+        Event::TurnChanges { files, .. } => {
+            (cx.looking && *files > 0).then_some(()).and_then(|()| {
+                let noun = if *files == 1 { "file" } else { "files" };
+                polite(format!("{files} {noun} changed."))
+            })
+        }
         Event::SessionExited { expected, code } => {
             (!expected && *code != Some(0)).then_some(())?;
             polite(if cx.looking {
@@ -365,6 +372,26 @@ mod tests {
 
     fn text(event: &Event, cx: &Context<'_>) -> Option<String> {
         announce(event, cx).map(|a| a.text)
+    }
+
+    #[test]
+    fn a_turns_changes_are_said_only_to_someone_looking_and_only_when_there_are_some() {
+        let changes = |files| Event::TurnChanges {
+            files,
+            added: 4,
+            deleted: 1,
+            paths: vec!["src/a.rs".into()],
+            after: None,
+        };
+        let said = announce(&changes(3), &cx(true)).unwrap();
+        assert_eq!(said.text, "3 files changed.");
+        assert_eq!(said.urgency, Urgency::Polite);
+        assert_eq!(
+            text(&changes(1), &cx(true)).as_deref(),
+            Some("1 file changed.")
+        );
+        assert_eq!(text(&changes(0), &cx(true)), None);
+        assert_eq!(text(&changes(3), &cx(false)), None);
     }
 
     #[test]

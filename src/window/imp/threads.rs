@@ -6787,6 +6787,13 @@ impl AgentTerminalWindow {
         ));
         view.set_account_status(AccountStatus::shared());
         self.attach_compare_strip(&thread, &view);
+        // The Changes panel's Activity page summarises what this thread did.
+        if let (Some(summary), Some(panel)) = (
+            view.activity_summary(),
+            self.with_page_tab(page, |t| t.diff_panel.clone()),
+        ) {
+            panel.set_activity(&summary);
+        }
         view.set_diff_source(diffs);
         view.set_prompt_source(Rc::new(ThreadPrompts {
             thread: thread.clone(),

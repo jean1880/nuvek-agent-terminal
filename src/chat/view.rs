@@ -15,6 +15,7 @@
 //! so no `RefCell` borrow is ever held across a backend call.
 
 mod activity_map;
+mod activity_summary;
 mod background;
 mod cards;
 mod composer;
@@ -304,6 +305,8 @@ pub(crate) struct Inner {
     activity_queued: Cell<bool>,
     /// Listeners told when the fold moved (the Activity tab).
     activity_listeners: RefCell<Vec<Rc<dyn Fn()>>>,
+    /// The Activity tab's summary, once the window asked for it.
+    summary: RefCell<Option<Rc<activity_summary::ActivitySummary>>>,
 }
 
 impl Inner {
@@ -542,6 +545,7 @@ impl ChatView {
                     .build(),
                 activity_queued: Cell::new(false),
                 activity_listeners: RefCell::new(Vec::new()),
+                summary: RefCell::new(None),
             }
         });
 
@@ -777,6 +781,33 @@ impl ChatView {
             ms = started.elapsed().as_millis() as u64,
             "chat view: replayed history"
         );
+    }
+
+    /// The thread's activity summary for the Changes panel's Activity page: built once, then
+    /// redrawn whenever the fold moves while it is on screen.
+    pub fn activity_summary(&self) -> Option<gtk4::Widget> {
+        let inner = self.inner()?;
+        if let Some(summary) = inner.summary.borrow().as_ref() {
+            return Some(summary.root.clone().upcast());
+        }
+        let summary = activity_summary::ActivitySummary::new(inner.activity.clone());
+        let weak = Rc::downgrade(&summary);
+        inner.activity_listeners.borrow_mut().push(Rc::new(move || {
+            if let Some(summary) = weak.upgrade().filter(|s| s.root.is_mapped()) {
+                summary.refresh();
+            }
+        }));
+        // Shown after the fold moved while hidden: catch up then.
+        let weak = Rc::downgrade(&summary);
+        summary.root.connect_map(move |_| {
+            if let Some(summary) = weak.upgrade() {
+                summary.refresh();
+            }
+        });
+        summary.refresh();
+        let root = summary.root.clone().upcast();
+        *inner.summary.borrow_mut() = Some(summary);
+        Some(root)
     }
 
     /// Where the backend delivers envelopes. Holds the view weakly.

@@ -137,7 +137,7 @@ impl AgentTerminalWindow {
                 view,
                 terminal,
                 terminal_roots,
-                tab.diff_panel.content.clone().upcast::<gtk4::Widget>(),
+                tab.diff_panel.region_root(),
                 // Only while on show beside the page, as the sidebar: hidden, it may still be
                 // mapped on its way out (libadwaita 1.5 keeps it so).
                 tab.diff_panel.is_beside(),

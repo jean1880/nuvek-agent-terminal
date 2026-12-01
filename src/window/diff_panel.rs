@@ -960,6 +960,14 @@ pub struct DiffPanel {
     pub root: gtk4::Box,
     /// Everything the panel shows: in `root`, or in its own window when popped out.
     pub(in crate::window) content: gtk4::Box,
+    /// Where `content` sits while docked: the Changes page of `pages`.
+    changes_page: gtk4::Box,
+    /// The Activity page: the thread's activity summary, put there by the window.
+    activity_page: gtk4::Box,
+    /// Changes and Activity, one shown at a time under the panel's switch.
+    pages: gtk4::Stack,
+    #[cfg_attr(not(test), allow(dead_code))]
+    show_activity: gtk4::ToggleButton,
     /// The window the panel is popped out into, if it is.
     detached: Rc<RefCell<Option<adw::Window>>>,
     /// The parent window's destroy handler while popped out, to drop on docking.
@@ -1284,11 +1292,58 @@ impl DiffPanel {
         let root = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
             .build();
-        root.append(&content);
+        // Changes and the thread's Activity share the panel; a thread opens on Changes.
+        let show_changes = gtk4::ToggleButton::builder()
+            .label("Changes")
+            .active(true)
+            .hexpand(true)
+            .build();
+        let show_activity = gtk4::ToggleButton::builder()
+            .label("Activity")
+            .hexpand(true)
+            .group(&show_changes)
+            .tooltip_text("What the thread did: its turns, branches, files and tools")
+            .build();
+        let switch = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .css_classes(["linked", "diff-panel-switch"])
+            .margin_start(8)
+            .margin_end(8)
+            .margin_top(6)
+            .margin_bottom(2)
+            .build();
+        switch.update_property(&[gtk4::accessible::Property::Label("Panel")]);
+        switch.append(&show_changes);
+        switch.append(&show_activity);
+        let changes_page = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .vexpand(true)
+            .build();
+        changes_page.append(&content);
+        let activity_page = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .vexpand(true)
+            .build();
+        let pages = gtk4::Stack::builder().vexpand(true).build();
+        pages.add_named(&changes_page, Some("changes"));
+        pages.add_named(&activity_page, Some("activity"));
+        pages.set_visible_child_name("changes");
+        let shown = pages.downgrade();
+        show_activity.connect_toggled(move |b| {
+            if let Some(pages) = shown.upgrade() {
+                pages.set_visible_child_name(if b.is_active() { "activity" } else { "changes" });
+            }
+        });
+        root.append(&switch);
+        root.append(&pages);
 
         let panel = Self {
             root,
             content,
+            changes_page,
+            activity_page,
+            pages,
+            show_activity,
             detached: Rc::new(RefCell::new(None)),
             parent_watch: Rc::new(RefCell::new(None)),
             pop,
@@ -1526,6 +1581,36 @@ impl DiffPanel {
         }
     }
 
+    /// Puts the thread's activity summary on the panel's Activity page (once).
+    pub fn set_activity(&self, widget: &impl IsA<gtk4::Widget>) {
+        if self.activity_page.first_child().is_none() {
+            self.activity_page.append(widget);
+        }
+    }
+
+    /// Shows the Activity page (`true`) or Changes, as the panel's switch does (tests).
+    #[cfg(test)]
+    pub fn show_activity(&self, activity: bool) {
+        self.show_activity.set_active(activity);
+        if !activity {
+            self.pages.set_visible_child_name("changes");
+        }
+    }
+
+    /// Whether the Activity page is the one shown.
+    pub fn activity_shown(&self) -> bool {
+        self.pages.visible_child_name().as_deref() == Some("activity")
+    }
+
+    /// What F6 reaches in the panel: the page on show (Changes, or the Activity summary).
+    pub fn region_root(&self) -> gtk4::Widget {
+        if self.activity_shown() {
+            self.activity_page.clone().upcast()
+        } else {
+            self.content.clone().upcast()
+        }
+    }
+
     /// Puts the panel in `split`, the page's split view, as its end sidebar: from then on that
     /// view's `show-sidebar` is whether the panel is shown beside the page.
     pub fn attach(&self, split: &adw::OverlaySplitView) {
@@ -1568,7 +1653,7 @@ impl DiffPanel {
             window.present();
             return;
         }
-        self.root.remove(&self.content);
+        self.changes_page.remove(&self.content);
         let header = adw::HeaderBar::new();
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&header);
@@ -1617,7 +1702,7 @@ impl DiffPanel {
         if let Some(toolbar) = window.content().and_downcast::<adw::ToolbarView>() {
             toolbar.set_content(None::<&gtk4::Widget>);
         }
-        self.root.append(&self.content);
+        self.changes_page.append(&self.content);
         self.show_pop_state();
         self.set_shown(true);
         Some(window)
@@ -2813,6 +2898,54 @@ pub(crate) mod tests {
         assert_eq!(presses.get(), 1, "not while a merge runs");
         panel.set_merging(false);
         assert_eq!(panel.merge_view().map(|v| (v.2, v.3)), Some((true, false)));
+    }
+
+    /// The panel's Activity page holds the thread's summary: the switch shows it, it then is
+    /// what F6 reaches in the panel, it follows the thread's events, and the pop-out still
+    /// moves only Changes.
+    #[test]
+    #[ignore = "native GTK layout; run alone in an isolated display"]
+    fn native_the_activity_page_shows_the_threads_summary() {
+        let ctx = crate::testutil::native_init();
+        let panel = DiffPanel::new(&crate::theme::Theme::diff_colours(Default::default()));
+        let view = crate::chat::view::ChatView::new(crate::chat::view::demo::demo_backend());
+        let summary = view.activity_summary().expect("a summary");
+        panel.set_activity(&summary);
+        let window = gtk4::Window::new();
+        window.set_default_size(420, 640);
+        window.set_child(Some(&panel.root));
+        window.present();
+        crate::testutil::settle(&ctx);
+        assert!(!panel.activity_shown(), "the panel opens on Changes");
+        assert_eq!(
+            panel.region_root(),
+            panel.content.clone().upcast::<gtk4::Widget>()
+        );
+        panel.show_activity(true);
+        crate::testutil::settle(&ctx);
+        assert!(panel.activity_shown());
+        assert!(summary.is_mapped());
+        assert!(panel.region_root().is_ancestor(&panel.root));
+        assert_ne!(
+            panel.region_root(),
+            panel.content.clone().upcast::<gtk4::Widget>()
+        );
+        // The thread's history reaches the summary once replayed.
+        view.replay(&crate::chat::view::demo::DemoBackend::script_envelopes());
+        crate::testutil::settle(&ctx);
+        let texts: Vec<String> = crate::testutil::descendants(&summary)
+            .into_iter()
+            .filter_map(|w| w.downcast::<gtk4::Label>().ok())
+            .map(|l| l.label().to_string())
+            .collect();
+        assert!(
+            texts.iter().any(|t| t.starts_with("Turn 1")),
+            "the session strip lists the turns: {texts:?}"
+        );
+        panel.show_activity(false);
+        crate::testutil::settle(&ctx);
+        assert!(!panel.activity_shown());
+        window.destroy();
     }
 
     #[test]

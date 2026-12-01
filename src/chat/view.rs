@@ -14,6 +14,7 @@
 //! Re-entrancy rule: a backend may call the sink synchronously from inside any trait method,
 //! so no `RefCell` borrow is ever held across a backend call.
 
+mod activity_map;
 mod background;
 mod cards;
 mod composer;
@@ -289,6 +290,20 @@ pub(crate) struct Inner {
     /// The agent process's [`crate::chat::Lifecycle`] as the header last showed it: an envelope
     /// that moves it (the agent answering, exiting) refreshes the header.
     shown_lifecycle: Cell<crate::chat::Lifecycle>,
+    /// What the thread and its branches did, folded for the Map and the Activity tab.
+    activity: Rc<RefCell<agent_core::activity::Activity>>,
+    /// The Map, beside the conversation in `views`.
+    map: Rc<activity_map::ActivityMap>,
+    /// The conversation and the Map: one shown at a time.
+    views: gtk4::Stack,
+    /// The header's Conversation / Map switch.
+    show_conversation: gtk4::ToggleButton,
+    show_map: gtk4::ToggleButton,
+    /// "N need you": requests waiting on the user, the Map's included.
+    needs_button: gtk4::Button,
+    activity_queued: Cell<bool>,
+    /// Listeners told when the fold moved (the Activity tab).
+    activity_listeners: RefCell<Vec<Rc<dyn Fn()>>>,
 }
 
 impl Inner {
@@ -431,6 +446,7 @@ impl ChatView {
 
         let inner = Rc::new_cyclic(|weak: &Weak<Inner>| {
             let sink: RowSink = Rc::new(on_inner(weak, |inner, e| inner.row_event(e)));
+            let activity = Rc::new(RefCell::new(agent_core::activity::Activity::new()));
             let subagent_button =
                 subagents::SubagentButton::new(on_inner_ref(weak, |inner, id: &str| {
                     inner.open_subagent(id)
@@ -505,6 +521,27 @@ impl ChatView {
                 file_seq: Cell::new(0),
                 file_index: RefCell::new(workspace_files::Index::default()),
                 shown_lifecycle: Cell::new(crate::chat::Lifecycle::default()),
+                map: activity_map::ActivityMap::new(
+                    activity.clone(),
+                    Rc::new(on_inner(weak, |inner, e| inner.map_event(e))),
+                ),
+                activity,
+                views: gtk4::Stack::builder()
+                    .vexpand(true)
+                    .transition_type(gtk4::StackTransitionType::Crossfade)
+                    .build(),
+                show_conversation: gtk4::ToggleButton::builder()
+                    .label("Conversation")
+                    .active(true)
+                    .build(),
+                show_map: gtk4::ToggleButton::builder().label("Map").build(),
+                needs_button: gtk4::Button::builder()
+                    .visible(false)
+                    .css_classes(["pill", "activity-needs"])
+                    .valign(gtk4::Align::Center)
+                    .build(),
+                activity_queued: Cell::new(false),
+                activity_listeners: RefCell::new(Vec::new()),
             }
         });
 
@@ -522,7 +559,15 @@ impl ChatView {
         // action is (see `ChatView::toast_overlay`).
         let toasts = adw::ToastOverlay::new();
         toasts.set_vexpand(true);
-        toasts.set_child(Some(inner.transcript.widget()));
+        // The conversation and the Map share the composer, the shelves and the stream: a
+        // thread always opens on the conversation.
+        inner
+            .views
+            .add_named(inner.transcript.widget(), Some("conversation"));
+        inner.views.add_named(&inner.map.root, Some("map"));
+        inner.views.set_visible_child_name("conversation");
+        toasts.set_child(Some(&inner.views));
+        inner.connect_view_switch();
         view.append(&toasts);
         *view.imp().toasts.borrow_mut() = Some(toasts);
         let bottom = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
@@ -633,8 +678,14 @@ impl ChatView {
     /// field, which takes the focus.
     pub fn region_widgets(&self) -> Option<(gtk4::Widget, gtk4::Widget, gtk4::Widget)> {
         let inner = self.inner()?;
+        // The Map stands in for the transcript while it is shown.
+        let conversation: gtk4::Widget = if inner.map_shown() {
+            inner.map.root.clone().upcast()
+        } else {
+            inner.transcript.widget().clone().upcast()
+        };
         Some((
-            inner.transcript.widget().clone().upcast(),
+            conversation,
             inner.composer.widget().clone().upcast(),
             inner.composer.field(),
         ))
@@ -689,9 +740,14 @@ impl ChatView {
         let current = status.driver;
         {
             let mut model = inner.model.borrow_mut();
+            let mut activity = inner.activity.borrow_mut();
             for (driver, env) in envs {
                 model.apply(env, driver.unwrap_or(current));
+                // Stored history has no times the view saw: its steps are placed by order.
+                activity.apply_root(env, None);
             }
+            drop(activity);
+            inner.queue_activity();
             // With no live agent behind the view (it is built before its session starts), what
             // the history left open can never finish: settle it now, before any row is built. A
             // session that starts (and resumes) afterwards emits fresh events of its own.
@@ -1041,6 +1097,10 @@ impl Inner {
     }
 
     fn apply(self: &Rc<Self>, env: &Envelope) {
+        self.activity
+            .borrow_mut()
+            .apply_root(env, Some(activity_map::now_ms()));
+        self.queue_activity();
         let driver = self.backend.status().driver;
         // Clone out of the cell: observers repaint widgets, which must not re-enter this borrow.
         let account = self.account.borrow().clone();

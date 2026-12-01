@@ -277,6 +277,7 @@ pub struct Header {
     /// breakpoints can drop each.
     usage_slot: gtk4::Box,
     subagent_slot: gtk4::Box,
+    view_slot: gtk4::Box,
     activity_text: gtk4::Label,
     /// Process lifecycle hints stay visible when breakpoints hide ordinary work details.
     lifecycle_text: gtk4::Label,
@@ -400,6 +401,10 @@ impl Header {
         pending_mode.set_visible(false);
         mode_box.append(&pending_mode);
         root.append(&mode_box);
+        // The Conversation / Map switch: never dropped as the strip narrows.
+        let view_slot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        view_slot.set_valign(gtk4::Align::Center);
+        root.append(&view_slot);
 
         let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
@@ -597,6 +602,7 @@ impl Header {
             activity,
             usage_slot,
             subagent_slot,
+            view_slot,
             activity_text,
             lifecycle_text,
             spinner,
@@ -617,6 +623,12 @@ impl Header {
             self.usage_slot.remove(&old);
         }
         self.usage_slot.append(widget);
+        self.fit_height();
+    }
+
+    /// Puts the thread's view switch after the mode picker.
+    pub fn set_view_switch(&self, widget: &impl IsA<gtk4::Widget>) {
+        self.view_slot.append(widget);
         self.fit_height();
     }
 

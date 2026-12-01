@@ -71,7 +71,7 @@ impl JoinKind {
             Self::Wait => "by waiting",
             Self::Read => "by reading its result",
             Self::Wake => "when it woke the thread",
-            Self::Returned => "returned",
+            Self::Returned => "with its result",
         }
     }
 }
@@ -665,9 +665,9 @@ impl Activity {
                     self.folds[stream].thinking += 1;
                 }
             }
-            Event::ItemCompleted { status, .. } => {
+            Event::ItemCompleted { status, output, .. } => {
                 if let Some(id) = env.item.as_deref() {
-                    self.item_completed(stream, id, *status, at);
+                    self.item_completed(stream, id, *status, output.as_deref(), at);
                 }
             }
             Event::TurnStarted { .. } => self.turn_started(stream, at),
@@ -996,7 +996,14 @@ impl Activity {
         self.touch();
     }
 
-    fn item_completed(&mut self, stream: TrackId, id: &str, status: ItemStatus, at: Option<u64>) {
+    fn item_completed(
+        &mut self,
+        stream: TrackId,
+        id: &str,
+        status: ItemStatus,
+        output: Option<&str>,
+        at: Option<u64>,
+    ) {
         let status = match status {
             ItemStatus::Completed => StepStatus::Completed,
             ItemStatus::Failed => StepStatus::Failed,
@@ -1010,6 +1017,13 @@ impl Activity {
             }
             Some(ItemRef::Agent(s, child)) => {
                 self.finish_step(s, status, at);
+                // A sub-agent's result is what its call returned, when it said nothing else.
+                if let Some(out) = output.filter(|o| !o.trim().is_empty()) {
+                    let last = &mut self.tracks[child].last_reply;
+                    if last.as_ref().is_none_or(|r| r.trim().is_empty()) {
+                        *last = Some(cap(out.to_owned(), RESULT_MAX));
+                    }
+                }
                 if self.tracks[child].state.is_live() {
                     let parent = self.tracks[child].parent.unwrap_or(MAIN);
                     match status {

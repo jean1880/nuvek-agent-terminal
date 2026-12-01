@@ -205,6 +205,11 @@ impl Workers {
         self.records.iter().map(Worker::summary).collect()
     }
 
+    /// The run a worker's actions go to now, when it has a live one.
+    pub(super) fn live_scope_of(&self, id: &str) -> Option<Scope> {
+        self.worker(id).and_then(Worker::live_scope)
+    }
+
     pub(super) fn has_worker(&self, id: &str) -> bool {
         self.worker(id).is_some()
     }
@@ -465,6 +470,15 @@ impl Subscriber {
         let Some(inner) = view.imp().inner.borrow().clone() else {
             return;
         };
+        if envelope.scope.worker != envelope.scope.root {
+            let at = (!replayed).then(super::activity_map::now_ms);
+            inner.activity.borrow_mut().apply_worker(
+                envelope.scope.worker.as_str(),
+                &envelope.envelope,
+                at,
+            );
+            inner.queue_activity();
+        }
         let scope = inner.backend.worker_scope(&envelope.scope.worker);
         let mut state = inner.delegation.borrow_mut();
         state.set_scope(&envelope.scope.worker, scope);
@@ -774,7 +788,7 @@ impl Inner {
         });
     }
 
-    fn worker_notice(&self, message: &str) {
+    pub(super) fn worker_notice(&self, message: &str) {
         #[cfg(test)]
         LAST_WORKER_NOTICE.with(|last| *last.borrow_mut() = Some(message.to_owned()));
         if let Some(overlay) = self.widget.upgrade().and_then(|view| view.toast_overlay()) {

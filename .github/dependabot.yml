@@ -1,4 +1,6 @@
-# Weekly dependency updates. Minor and patch bumps arrive as one grouped PR per ecosystem;
+# Monthly dependency updates (each PR runs the whole CI, so fewer, larger batches; security
+# updates still arrive as soon as an advisory is published). Minor and patch bumps arrive as one
+# grouped PR per ecosystem;
 # majors stay separate so each can be read on its own. The gtk-rs crates move in lockstep
 # (gtk4, libadwaita, vte4, sourceview5 and glib-build-tools all pin the same glib), so they
 # are grouped across every update type: a lone bump of one of them can never build. The group
@@ -9,8 +11,7 @@ updates:
   - package-ecosystem: cargo
     directory: /
     schedule:
-      interval: weekly
-      day: monday
+      interval: monthly
     open-pull-requests-limit: 10
     # Indirect dependencies too, so the -sys crates (and other lockfile-only crates) can move.
     allow:
@@ -40,8 +41,7 @@ updates:
   - package-ecosystem: cargo
     directory: /fuzz
     schedule:
-      interval: weekly
-      day: monday
+      interval: monthly
     allow:
       - dependency-type: all
     commit-message:
@@ -54,16 +54,14 @@ updates:
   - package-ecosystem: npm
     directory: /tests/qa/codex
     schedule:
-      interval: weekly
-      day: monday
+      interval: monthly
     commit-message:
       prefix: "chore(deps)"
 
   - package-ecosystem: github-actions
     directory: /
     schedule:
-      interval: weekly
-      day: monday
+      interval: monthly
     commit-message:
       prefix: "ci(deps)"
     groups:

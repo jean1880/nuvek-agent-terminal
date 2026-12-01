@@ -1,7 +1,8 @@
 name: make coverage
 
 # The whole suite (and the display tests) under instrumentation, held to COVERAGE_FLOOR in the
-# Makefile. Runs on every PR; a release requires it on the exact release commit.
+# Makefile. Runs on every push to master or a beta branch; a release requires it on the exact
+# release commit.
 on:
   workflow_call:
     outputs:

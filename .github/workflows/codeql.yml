@@ -8,6 +8,7 @@ on:
     branches: [master]
   pull_request:
     branches: [master]
+    types: [opened, synchronize, reopened, ready_for_review]
   schedule:
     - cron: "23 6 * * 1"
   workflow_dispatch:
@@ -23,6 +24,8 @@ permissions:
 jobs:
   analyze:
     name: Analyze (${{ matrix.language }})
+    # A draft is analysed once it is marked ready for review (it cannot merge before).
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     # actions: read lets the upload look up its own workflow run, which a Dependabot pull

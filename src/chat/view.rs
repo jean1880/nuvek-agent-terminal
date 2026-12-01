@@ -84,6 +84,8 @@ use usage::UsageIndicator;
 pub enum ViewAction {
     /// `/clear`, `/new`.
     NewThread,
+    /// A turn's changes row: show this thread's Changes panel.
+    ShowChanges,
     /// `/handoff [agent]`.
     Handoff { target: Option<Driver> },
     /// `/fork`.
@@ -1777,6 +1779,7 @@ impl Inner {
             }
             RowEvent::LoadDiff { id } => self.load_diff(&id),
             RowEvent::ReviewComment(comment) => self.emit(ViewAction::ReviewComment(comment)),
+            RowEvent::ShowChanges => self.emit(ViewAction::ShowChanges),
             RowEvent::OpenDiff { id } => {
                 let source = self.diffs.borrow().clone();
                 if let (Some(source), Some(ask)) = (source, self.diff_ask(&id)) {

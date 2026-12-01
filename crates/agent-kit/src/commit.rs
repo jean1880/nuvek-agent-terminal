@@ -1126,7 +1126,13 @@ mod tests {
             assert!(!before.is_empty());
             commit(dir, "Commit the turn", &["a.txt"]).unwrap();
             assert_eq!(refs(), before);
-            let diff = crate::git::tab_diff(dir, 7, crate::diff::DiffBase::LastTurn).unwrap();
+            let diff = crate::git::tab_diff(
+                dir,
+                7,
+                crate::diff::DiffBase::LastTurn,
+                &crate::diff::SessionStart::BeforeFirstCheckpoint,
+            )
+            .unwrap();
             assert!(
                 matches!(diff, crate::git::DiffOutcome::Ready(_)),
                 "{diff:?}"

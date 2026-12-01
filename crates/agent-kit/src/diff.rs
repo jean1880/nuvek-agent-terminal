@@ -16,8 +16,23 @@ pub enum DiffBase {
     TargetBranch,
     /// The tab's latest checkpoint against the one before it.
     LastTurn,
-    /// Where the tab's first checkpoint started against the working tree now.
+    /// Where the tab's session started against the working tree now ([`SessionStart`]).
     ThisTab,
+}
+
+/// Where a tab's session starts, for [`DiffBase::ThisTab`].
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum SessionStart {
+    /// At this tree-ish: a chat thread's own baseline, the working tree as its first turn
+    /// started, before the agent changed anything. Work left uncommitted before the session is
+    /// not the session's, and no checkpoint (nor its pruning) moves it.
+    At(String),
+    /// A chat thread whose first turn has not started: nothing to show yet.
+    NotStarted,
+    /// Where the first checkpoint started (its parent, HEAD): a terminal page's first
+    /// checkpoint is taken after output, so it already holds the session's first changes.
+    #[default]
+    BeforeFirstCheckpoint,
 }
 
 impl DiffBase {
@@ -34,7 +49,7 @@ impl DiffBase {
             DiffBase::Uncommitted => "Uncommitted",
             DiffBase::TargetBranch => "Target branch",
             DiffBase::LastTurn => "Last turn",
-            DiffBase::ThisTab => "This tab",
+            DiffBase::ThisTab => "This session",
         }
     }
 
@@ -72,6 +87,7 @@ pub enum Unavailable {
 /// must be asked of git rather than hard-coded.
 pub fn diff_range(
     base: DiffBase,
+    start: &SessionStart,
     head: Option<&str>,
     checkpoints: &[CheckpointCommit],
     current: &str,
@@ -89,10 +105,14 @@ pub fn diff_range(
             let last = checkpoints.last().ok_or(Unavailable::NoCheckpoints)?;
             Ok((or_empty(last.parent.as_deref()), last.commit.clone()))
         }
-        DiffBase::ThisTab => {
-            let first = checkpoints.first().ok_or(Unavailable::NoCheckpoints)?;
-            Ok((or_empty(first.parent.as_deref()), current.to_string()))
-        }
+        DiffBase::ThisTab => match start {
+            SessionStart::At(rev) => Ok((rev.clone(), current.to_string())),
+            SessionStart::NotStarted => Err(Unavailable::NoCheckpoints),
+            SessionStart::BeforeFirstCheckpoint => {
+                let first = checkpoints.first().ok_or(Unavailable::NoCheckpoints)?;
+                Ok((or_empty(first.parent.as_deref()), current.to_string()))
+            }
+        },
     }
 }
 
@@ -1051,7 +1071,15 @@ mod tests {
     fn ranges_follow_the_base() {
         let cps = [cp("c1", Some("head")), cp("c2", Some("c1"))];
         let range = |base, head, cps: &[CheckpointCommit]| {
-            diff_range(base, head, cps, "now", "E", Some("target"))
+            diff_range(
+                base,
+                &SessionStart::BeforeFirstCheckpoint,
+                head,
+                cps,
+                "now",
+                "E",
+                Some("target"),
+            )
         };
         assert_eq!(
             range(DiffBase::Uncommitted, Some("head"), &cps),
@@ -1072,9 +1100,64 @@ mod tests {
     }
 
     #[test]
+    fn a_thread_session_starts_at_its_own_baseline_not_before_it() {
+        // Work left uncommitted before the session sits between HEAD and the baseline: a
+        // thread's "This session" leaves it out, a terminal page's keeps its first changes.
+        let cps = [cp("c1", Some("head")), cp("c2", Some("c1"))];
+        let range = |start: &SessionStart, cps: &[CheckpointCommit]| {
+            diff_range(
+                DiffBase::ThisTab,
+                start,
+                Some("head"),
+                cps,
+                "now",
+                "E",
+                None,
+            )
+        };
+        let at = SessionStart::At("base".into());
+        assert_eq!(range(&at, &cps), Ok(("base".into(), "now".into())));
+        // No checkpoint needed, and none (pruned or never taken) moves it.
+        assert_eq!(range(&at, &[]), Ok(("base".into(), "now".into())));
+        assert_eq!(
+            range(&SessionStart::NotStarted, &cps),
+            Err(Unavailable::NoCheckpoints)
+        );
+        assert_eq!(
+            range(&SessionStart::BeforeFirstCheckpoint, &cps),
+            Ok(("head".into(), "now".into()))
+        );
+        // The start never moves the other bases.
+        for base in [DiffBase::Uncommitted, DiffBase::LastTurn] {
+            assert_eq!(
+                diff_range(base, &at, Some("head"), &cps, "now", "E", None),
+                diff_range(
+                    base,
+                    &SessionStart::BeforeFirstCheckpoint,
+                    Some("head"),
+                    &cps,
+                    "now",
+                    "E",
+                    None
+                ),
+            );
+        }
+    }
+
+    #[test]
     fn a_missing_parent_or_head_diffs_against_the_empty_tree() {
         let cps = [cp("c1", None)];
-        let range = |base, head| diff_range(base, head, &cps, "now", "E", Some("target"));
+        let range = |base, head| {
+            diff_range(
+                base,
+                &SessionStart::BeforeFirstCheckpoint,
+                head,
+                &cps,
+                "now",
+                "E",
+                Some("target"),
+            )
+        };
         assert_eq!(
             range(DiffBase::Uncommitted, None),
             Ok(("E".into(), "now".into()))
@@ -1097,12 +1180,28 @@ mod tests {
     fn checkpoint_bases_need_a_checkpoint() {
         for base in [DiffBase::LastTurn, DiffBase::ThisTab] {
             assert_eq!(
-                diff_range(base, Some("h"), &[], "now", "E", None),
+                diff_range(
+                    base,
+                    &SessionStart::BeforeFirstCheckpoint,
+                    Some("h"),
+                    &[],
+                    "now",
+                    "E",
+                    None
+                ),
                 Err(Unavailable::NoCheckpoints)
             );
         }
         assert_eq!(
-            diff_range(DiffBase::TargetBranch, Some("h"), &[], "now", "E", None),
+            diff_range(
+                DiffBase::TargetBranch,
+                &SessionStart::BeforeFirstCheckpoint,
+                Some("h"),
+                &[],
+                "now",
+                "E",
+                None
+            ),
             Err(Unavailable::NoTargetBranch)
         );
     }

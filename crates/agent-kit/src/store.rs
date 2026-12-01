@@ -344,6 +344,9 @@ pub struct TranscriptMessage {
 pub const INHERITED_ROLE: &str = "inherited";
 
 /// `role` and `kind` of the [`TranscriptMessage`] a notice becomes ([`FoldOptions::keep_notices`]).
+/// The item id prefix of a turn's changes notice in a folded transcript.
+const TURN_CHANGES_PREFIX: &str = "changes:";
+
 pub const NOTICE_ROLE: &str = "notice";
 
 /// What [`Store::transcript_items`] keeps of a thread. The default is what a hand-off reads:
@@ -4109,6 +4112,60 @@ impl TranscriptFold {
                         first_seq: seq,
                     });
                 }
+                // What a turn changed reads as the app's notice: exported, and left out wherever
+                // notices are. Read after its turn ended, it may come once the next turn has
+                // begun: placed right after its own turn's last item, as the transcript shows it.
+                Event::TurnChanges {
+                    files,
+                    added,
+                    deleted,
+                    paths,
+                    after,
+                } if options.keep_notices => {
+                    let mut text = agent_core::event::turn_changes_text(*files, *added, *deleted);
+                    if !paths.is_empty() {
+                        text.push_str(": ");
+                        text.push_str(&paths.join(", "));
+                        let more = (*files as usize).saturating_sub(paths.len());
+                        if more > 0 {
+                            text.push_str(&format!(" and {more} more"));
+                        }
+                    }
+                    let item = TranscriptItem {
+                        message: TranscriptMessage {
+                            role: NOTICE_ROLE.to_owned(),
+                            kind: NOTICE_ROLE.to_owned(),
+                            text,
+                            item_id: format!("{TURN_CHANGES_PREFIX}{seq}"),
+                            status: "completed".to_owned(),
+                            title: String::new(),
+                        },
+                        agent: driver.clone(),
+                        first_seq: seq,
+                    };
+                    let at = after.as_deref().and_then(|after| {
+                        let at = self.out.iter().rposition(|i| i.message.item_id == after)?;
+                        Some(
+                            at + 1
+                                + self.out[at + 1..]
+                                    .iter()
+                                    .take_while(|i| {
+                                        i.message.item_id.starts_with(TURN_CHANGES_PREFIX)
+                                    })
+                                    .count(),
+                        )
+                    });
+                    match at {
+                        Some(at) => {
+                            self.out.insert(at, item);
+                            // Every item after it moved down one: its index must follow.
+                            for i in self.index.values_mut().filter(|i| **i >= at) {
+                                *i += 1;
+                            }
+                        }
+                        None => self.out.push(item),
+                    }
+                }
                 Event::ItemStarted {
                     kind: ItemKind::UserMessage,
                     input,
@@ -6186,6 +6243,99 @@ mod tests {
                 (NOTICE_ROLE, NOTICE_ROLE),
                 ("user", "user_message"),
             ]
+        );
+    }
+
+    #[test]
+    fn a_late_turn_summary_is_exported_after_its_own_turn() {
+        let s = store();
+        let t = s.create_thread("/", None).expect("t");
+        let reply = |id: &str, text: &str| {
+            [
+                started(id, ItemKind::AssistantMessage),
+                delta(id, text),
+                completed(id, ItemStatus::Completed),
+            ]
+        };
+        let changes = |path: &str, after: &str| {
+            Envelope::new(Event::TurnChanges {
+                files: 1,
+                added: 1,
+                deleted: 0,
+                paths: vec![path.to_owned()],
+                after: Some(after.to_owned()),
+            })
+        };
+        let a2 = [
+            started("a2", ItemKind::AssistantMessage),
+            delta("a2", "sec"),
+        ];
+        for env in reply("a1", "first").into_iter().chain(a2) {
+            s.append_event(&t, None, &env).expect("reply");
+        }
+        // The second turn's read finished first, and the first turn's lands before a2 while a2
+        // is still streaming: its later text and completion still reach a2, not the summary.
+        s.append_event(&t, None, &changes("two.rs", "a2"))
+            .expect("two");
+        s.append_event(&t, None, &changes("one.rs", "a1"))
+            .expect("one");
+        for env in [delta("a2", "ond"), completed("a2", ItemStatus::Completed)] {
+            s.append_event(&t, None, &env).expect("rest of a2");
+        }
+        let texts: Vec<String> = s
+            .transcript_items(&t, KEEP_ALL)
+            .expect("items")
+            .into_iter()
+            .map(|i| i.message.text)
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "first",
+                "Changed 1 file (+1 −0): one.rs",
+                "second",
+                "Changed 1 file (+1 −0): two.rs",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_turns_changes_are_exported_as_a_notice_naming_its_files() {
+        let s = store();
+        let t = s.create_thread("/", None).expect("t");
+        let changes = |files, paths: &[&str]| {
+            Envelope::new(Event::TurnChanges {
+                files,
+                added: 4,
+                deleted: 1,
+                paths: paths.iter().map(|p| (*p).to_owned()).collect(),
+                after: None,
+            })
+        };
+        s.append_event(&t, None, &changes(2, &["a.rs", "b.rs"]))
+            .expect("two");
+        s.append_event(&t, None, &changes(10, &["c.rs"]))
+            .expect("ten");
+        s.append_event(&t, None, &changes(0, &[])).expect("none");
+        let notices = |options| {
+            s.transcript_items(&t, options)
+                .expect("items")
+                .into_iter()
+                .filter(|i| i.message.role == NOTICE_ROLE)
+                .map(|i| i.message.text)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            notices(KEEP_ALL),
+            [
+                "Changed 2 files (+4 −1): a.rs, b.rs",
+                "Changed 10 files (+4 −1): c.rs and 9 more",
+                "No file changes in this turn",
+            ]
+        );
+        assert!(
+            notices(FoldOptions::default()).is_empty(),
+            "a hand-off leaves them out, as it does every notice"
         );
     }
 

@@ -52,6 +52,8 @@ pub enum RowEvent {
     DismissQuickReplies,
     /// "Don't suggest these" on the quick-reply chips.
     StopQuickReplies,
+    /// A turn's changes row asked for the Changes panel.
+    ShowChanges,
     /// A file-change card was asked to show its diff.
     LoadDiff {
         id: String,
@@ -797,6 +799,7 @@ pub fn row_label(body: &Body) -> String {
             }
         }
         Body::Notice { .. } => "Notice".to_owned(),
+        Body::TurnChanges { .. } => "Changes".to_owned(),
         Body::Compaction { .. } => "Compaction".to_owned(),
         Body::TurnError { .. } => "Error".to_owned(),
         Body::Switch { driver, .. } => format!("Now {}", driver.info().label),
@@ -928,6 +931,12 @@ impl Row {
             Body::Reasoning { .. } => Self::Reasoning(ReasoningRow::new(&item.id, sink)),
             Body::Tool(_) => Self::Tool(ToolCard::new(&item.id, sink)),
             Body::Notice { text, tone } => Self::Static(notice(text, *tone).upcast()),
+            Body::TurnChanges {
+                files,
+                added,
+                deleted,
+                paths,
+            } => Self::Static(turn_changes_row(*files, *added, *deleted, paths, sink).upcast()),
             Body::Compaction {
                 manual,
                 before,
@@ -1299,6 +1308,59 @@ fn notice(text: &str, tone: Tone) -> gtk4::Box {
     wrapping(&l);
     l.set_selectable(true);
     root.append(&l);
+    root
+}
+
+pub use agent_core::event::turn_changes_text;
+
+/// The paths a turn changed, one a line, for the row's tooltip; `more` says how many are left.
+pub fn turn_changes_paths(files: u32, paths: &[String]) -> Option<String> {
+    if paths.is_empty() {
+        return None;
+    }
+    let mut text = paths.join("\n");
+    let more = (files as usize).saturating_sub(paths.len());
+    if more > 0 {
+        text.push_str(&format!("\nand {more} more"));
+    }
+    Some(text)
+}
+
+/// The row closing a turn: what it changed in the repository, and a way to the Changes panel.
+fn turn_changes_row(
+    files: u32,
+    added: u64,
+    deleted: u64,
+    paths: &[String],
+    sink: &RowSink,
+) -> gtk4::Box {
+    let root = list_item(gtk4::Orientation::Horizontal, 8);
+    root.add_css_class("turn-changes-row");
+    if files == 0 {
+        root.add_css_class("unchanged");
+    }
+    let icon = gtk4::Image::from_icon_name(crate::icons::GIT_ICON);
+    icon.set_valign(gtk4::Align::Center);
+    icon.add_css_class("notice-icon");
+    root.append(&icon);
+    let words = label(
+        &turn_changes_text(files, added, deleted),
+        &["turn-changes-text"],
+    );
+    wrapping(&words);
+    words.set_selectable(true);
+    words.set_tooltip_text(turn_changes_paths(files, paths).as_deref());
+    root.append(&words);
+    if files > 0 {
+        let show = gtk4::Button::builder()
+            .label("Show Changes")
+            .valign(gtk4::Align::Center)
+            .css_classes(["flat", "small"])
+            .build();
+        let sink = sink.clone();
+        show.connect_clicked(move |_| sink(RowEvent::ShowChanges));
+        root.append(&show);
+    }
     root
 }
 
@@ -3336,6 +3398,8 @@ impl QuestionCardWidget {
 
         let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let status = label("", &["approval-outcome"]);
+        // Beside the submit button, a long outcome wraps rather than widening the thread.
+        wrap_words(&status);
         status.set_hexpand(true);
         footer.append(&status);
         footer.append(&submit);
@@ -3809,6 +3873,28 @@ pub(super) fn pattern_error(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn a_turns_changes_row_says_what_changed_or_that_nothing_did() {
+        assert_eq!(turn_changes_text(0, 0, 0), "No file changes in this turn");
+        assert_eq!(turn_changes_text(1, 3, 0), "Changed 1 file (+3 −0)");
+        assert_eq!(turn_changes_text(4, 40, 12), "Changed 4 files (+40 −12)");
+        assert_eq!(turn_changes_paths(0, &[]), None);
+        let paths = vec!["a.rs".to_owned(), "b.rs".to_owned()];
+        assert_eq!(turn_changes_paths(2, &paths).as_deref(), Some("a.rs\nb.rs"));
+        assert_eq!(
+            turn_changes_paths(12, &paths).as_deref(),
+            Some("a.rs\nb.rs\nand 10 more")
+        );
+        let body = Body::TurnChanges {
+            files: 2,
+            added: 1,
+            deleted: 1,
+            paths,
+        };
+        assert_eq!(row_label(&body), "Changes");
+        assert!(!row_busy(&body));
+    }
 
     /// A link the system would open: any in a local thread, only a plain web link in a thread on
     /// another machine, whose transcript the other machine wrote.

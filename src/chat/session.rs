@@ -1662,6 +1662,31 @@ impl ChatSession {
         self.inner.notice(text);
     }
 
+    /// Records what a finished turn changed in the repository (stored and shown like any
+    /// event). Paths are redacted and at most [`agent_core::event::TURN_CHANGES_PATHS`] kept;
+    /// `after` is the turn's last top-level item, where its summary is shown.
+    pub fn record_turn_changes(
+        &self,
+        files: u32,
+        added: u64,
+        deleted: u64,
+        paths: &[String],
+        after: Option<String>,
+    ) {
+        let paths = paths
+            .iter()
+            .take(agent_core::event::TURN_CHANGES_PATHS)
+            .map(|p| agent_core::redact::redact(p))
+            .collect();
+        self.inner.emit(Envelope::new(Event::TurnChanges {
+            files,
+            added,
+            deleted,
+            paths,
+            after,
+        }));
+    }
+
     /// Stops the agent on purpose and closes the thread's history out: open items end
     /// Interrupted, pending approvals are cancelled, and a turn in flight is completed as
     /// Interrupted, followed by the session's exit. Every envelope is persisted before it reaches

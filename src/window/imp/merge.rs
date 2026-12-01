@@ -1177,14 +1177,9 @@ impl AgentTerminalWindow {
             MergeTarget::WorkerBranch { .. } => return,
         };
         panel.select_uncommitted();
-        if panel.is_detached() {
-            panel.present();
-        } else if !panel.root.is_visible() {
-            panel.set_shown(true);
-            owner.imp().config.borrow_mut().diff_panel_visible = true;
-            owner.imp().schedule_config_save();
-        }
-        owner.imp().refresh_diff(&page);
+        // Shown as the Changes toggle shows it: beside the page, over it when narrow, or its own
+        // window brought up.
+        owner.imp().show_changes(&page);
     }
 
     /// Runs `choice` on `plan` once what is open is checked again: a turn may have

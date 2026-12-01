@@ -987,8 +987,6 @@ pub struct TerminalConfig {
     pub checkpoints: bool,
     /// Whether new tabs open with the diff panel showing. Set by toggling it.
     pub diff_panel_visible: bool,
-    /// The diff panel's width in pixels, as last dragged.
-    pub diff_panel_width: i32,
     /// Where New Tab in Worktree puts worktrees, as `<root>/<repo>/<branch>`.
     /// Blank means a hidden sibling of the repository,
     /// `<parent>/.<repo>.worktrees/<branch>`.
@@ -1453,7 +1451,6 @@ impl Default for TerminalConfig {
             restore_session: false,
             checkpoints: true,
             diff_panel_visible: false,
-            diff_panel_width: 520,
             worktree_root: String::new(),
             default_merge_method: MergeMethod::default(),
             indicators: Vec::new(),

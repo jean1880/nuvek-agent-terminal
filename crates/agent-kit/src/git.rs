@@ -1053,21 +1053,138 @@ pub fn find_target_branch(repo: &RepoInfo) -> Option<String> {
     None
 }
 
-/// Builds the diff for tab `key`, rooted in `dir`, against `base`. Blocking.
-pub fn tab_diff(dir: &Path, key: u64, base: crate::diff::DiffBase) -> Result<DiffOutcome, String> {
-    use crate::diff::{CheckpointCommit, DiffBase, Unavailable};
+/// Tab `key`'s checkpoints as the diff ranges need them, oldest first.
+fn checkpoint_commits(
+    repo: &RepoInfo,
+    key: u64,
+) -> Result<Vec<crate::diff::CheckpointCommit>, String> {
+    let entries = list_refs(repo)?;
+    Ok(checkpoints_of(&entries, key)
+        .into_iter()
+        .map(|(_, entry)| crate::diff::CheckpointCommit {
+            commit: entry.commit.clone(),
+            parent: entry.parent.clone(),
+        })
+        .collect())
+}
+
+/// What tab `key`'s session has changed so far: files, lines added and lines deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SessionStat {
+    pub files: usize,
+    pub added: u64,
+    pub deleted: u64,
+}
+
+/// Counts what tab `key`'s session changed, from where it started ([`crate::diff::SessionStart`])
+/// to the working tree now: numstat only, never the diff text. `Ok(None)`: no repository, no
+/// checkpoint yet, or git busy (the last count stands). Blocking.
+pub fn session_stat(
+    dir: &Path,
+    key: u64,
+    start: &crate::diff::SessionStart,
+) -> Result<Option<SessionStat>, String> {
+    if *start == crate::diff::SessionStart::NotStarted {
+        return Ok(None);
+    }
+    let Some(repo) = discover(dir)? else {
+        return Ok(None);
+    };
+    let checkpoints = checkpoint_commits(&repo, key)?;
+    static STAT_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = STAT_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let current = match snapshot_tree(&repo, &format!("stat-{key}-{call}"))? {
+        SnapshotOutcome::Taken(snapshot) => snapshot.tree,
+        SnapshotOutcome::Busy => return Ok(None),
+    };
+    let empty = empty_tree(&repo)?;
+    let Ok((from, to)) = crate::diff::diff_range(
+        crate::diff::DiffBase::ThisTab,
+        start,
+        repo.head.as_deref(),
+        &checkpoints,
+        &current,
+        &empty,
+        None,
+    ) else {
+        return Ok(None);
+    };
+    let numstat = git_raw(
+        &repo.toplevel,
+        DIFF.iter().copied().chain(["--numstat", "-z", &from, &to]),
+        &[],
+        SNAPSHOT_TIMEOUT_SECS,
+    )?;
+    let stats = crate::diff::parse_numstat(&numstat);
+    let (files, added, deleted) = crate::diff::totals(&stats);
+    Ok(Some(SessionStat {
+        files,
+        added,
+        deleted,
+    }))
+}
+
+/// What changed in the repository at `toplevel` since `rev` (a commit or tree: a turn's
+/// baseline), to the working tree now: numstat only, untracked files included, secret-looking
+/// ones never captured. `Ok(None)`: no repository there any more, or git busy. Blocking.
+pub fn changes_since(
+    toplevel: &Path,
+    rev: &str,
+) -> Result<Option<Vec<crate::diff::FileStat>>, String> {
+    let Some(repo) = discover(toplevel)? else {
+        return Ok(None);
+    };
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let current = match snapshot_tree(&repo, &format!("turn-end-{call}"))? {
+        SnapshotOutcome::Taken(snapshot) => snapshot.tree,
+        SnapshotOutcome::Busy => return Ok(None),
+    };
+    let numstat = git_raw(
+        &repo.toplevel,
+        DIFF.iter()
+            .copied()
+            .chain(["--numstat", "-z", rev, &current]),
+        &[],
+        SNAPSHOT_TIMEOUT_SECS,
+    )?;
+    Ok(Some(crate::diff::parse_numstat(&numstat)))
+}
+
+/// What changed in the repository at `toplevel` from `from` to `to` (two recorded states:
+/// commits or trees), per file: a turn that ended when the next one began, whose own end is that
+/// turn's baseline. `None` outside a repository. Blocking.
+pub fn changes_between(
+    toplevel: &Path,
+    from: &str,
+    to: &str,
+) -> Result<Option<Vec<crate::diff::FileStat>>, String> {
+    let Some(repo) = discover(toplevel)? else {
+        return Ok(None);
+    };
+    let numstat = git_raw(
+        &repo.toplevel,
+        DIFF.iter().copied().chain(["--numstat", "-z", from, to]),
+        &[],
+        SNAPSHOT_TIMEOUT_SECS,
+    )?;
+    Ok(Some(crate::diff::parse_numstat(&numstat)))
+}
+
+/// Builds the diff for tab `key`, rooted in `dir`, against `base`; `start` is where its session
+/// began ([`crate::diff::SessionStart`]). Blocking.
+pub fn tab_diff(
+    dir: &Path,
+    key: u64,
+    base: crate::diff::DiffBase,
+    start: &crate::diff::SessionStart,
+) -> Result<DiffOutcome, String> {
+    use crate::diff::{DiffBase, Unavailable};
 
     let Some(repo) = discover(dir)? else {
         return Ok(DiffOutcome::NotRepo);
     };
-    let entries = list_refs(&repo)?;
-    let checkpoints: Vec<CheckpointCommit> = checkpoints_of(&entries, key)
-        .into_iter()
-        .map(|(_, entry)| CheckpointCommit {
-            commit: entry.commit.clone(),
-            parent: entry.parent.clone(),
-        })
-        .collect();
+    let checkpoints = checkpoint_commits(&repo, key)?;
 
     // A fresh snapshot stands in for "the working tree now". Its private
     // index is unique to this call: refreshes can overlap (a base change
@@ -1097,6 +1214,7 @@ pub fn tab_diff(dir: &Path, key: u64, base: crate::diff::DiffBase) -> Result<Dif
     let empty = empty_tree(&repo)?;
     let (from, to) = match crate::diff::diff_range(
         base,
+        start,
         repo.head.as_deref(),
         &checkpoints,
         &current,
@@ -1852,7 +1970,15 @@ mod tests {
                     std::thread::spawn(move || {
                         (0..3)
                             .map(|_| {
-                                let diff = ready(tab_diff(&dir, 9, DiffBase::Uncommitted).unwrap());
+                                let diff = ready(
+                                    tab_diff(
+                                        &dir,
+                                        9,
+                                        DiffBase::Uncommitted,
+                                        &crate::diff::SessionStart::BeforeFirstCheckpoint,
+                                    )
+                                    .unwrap(),
+                                );
                                 paths(&diff).join(",")
                             })
                             .collect::<Vec<_>>()
@@ -1873,7 +1999,15 @@ mod tests {
             let Some(tmp) = new_repo() else { return };
             fs::write(tmp.path().join("a.txt"), "two\n").unwrap();
             fs::write(tmp.path().join("new.txt"), "fresh\n").unwrap();
-            let diff = ready(tab_diff(tmp.path(), 1, DiffBase::Uncommitted).unwrap());
+            let diff = ready(
+                tab_diff(
+                    tmp.path(),
+                    1,
+                    DiffBase::Uncommitted,
+                    &crate::diff::SessionStart::BeforeFirstCheckpoint,
+                )
+                .unwrap(),
+            );
             assert_eq!(paths(&diff), vec!["a.txt", "new.txt"]);
             assert!(diff.text.contains("+fresh"), "{}", diff.text);
             assert!(diff.text.contains("-one"), "{}", diff.text);
@@ -1886,7 +2020,13 @@ mod tests {
             let Some(tmp) = new_repo() else { return };
             let dir = tmp.path();
             assert!(matches!(
-                tab_diff(dir, 5, DiffBase::LastTurn).unwrap(),
+                tab_diff(
+                    dir,
+                    5,
+                    DiffBase::LastTurn,
+                    &crate::diff::SessionStart::BeforeFirstCheckpoint
+                )
+                .unwrap(),
                 DiffOutcome::Unavailable(_)
             ));
 
@@ -1897,13 +2037,65 @@ mod tests {
             take_checkpoint(&repo, 5, "Claude").unwrap();
             fs::write(dir.join("c.txt"), "since\n").unwrap();
 
-            let last = ready(tab_diff(dir, 5, DiffBase::LastTurn).unwrap());
+            let last = ready(
+                tab_diff(
+                    dir,
+                    5,
+                    DiffBase::LastTurn,
+                    &crate::diff::SessionStart::BeforeFirstCheckpoint,
+                )
+                .unwrap(),
+            );
             assert_eq!(paths(&last), vec!["b.txt"]);
-            let tab = ready(tab_diff(dir, 5, DiffBase::ThisTab).unwrap());
+            let tab = ready(
+                tab_diff(
+                    dir,
+                    5,
+                    DiffBase::ThisTab,
+                    &crate::diff::SessionStart::BeforeFirstCheckpoint,
+                )
+                .unwrap(),
+            );
             assert_eq!(paths(&tab), vec!["a.txt", "b.txt", "c.txt"]);
+            // A thread's session starts at its own baseline (here the first checkpoint's tree):
+            // a.txt, changed before it, is left out.
+            let first = crate::diff::SessionStart::At(
+                checkpoint_commits(&repo, 5).unwrap()[0].commit.clone(),
+            );
+            let thread = ready(tab_diff(dir, 5, DiffBase::ThisTab, &first).unwrap());
+            assert_eq!(paths(&thread), vec!["b.txt", "c.txt"]);
+            let stat = session_stat(dir, 5, &first).unwrap().unwrap();
+            assert_eq!((stat.files, stat.added, stat.deleted), (2, 2, 0));
+            assert_eq!(
+                session_stat(dir, 6, &crate::diff::SessionStart::NotStarted).unwrap(),
+                None,
+                "a session not started has no count"
+            );
+            // A turn's changes are read from its baseline to the working tree now.
+            let base = crate::filediff::latest_commit(&list_refs(&repo).unwrap(), 5).unwrap();
+            fs::write(dir.join("d.txt"), "turn three\n").unwrap();
+            let changed = changes_since(dir, &base).unwrap().unwrap();
+            let names: Vec<_> = changed.iter().map(|s| s.path.as_str()).collect();
+            assert_eq!(names, vec!["c.txt", "d.txt"]);
+            // Ended when the next began: only what lay between the two recorded states, never
+            // the working tree's later edits.
+            let first = checkpoint_commits(&repo, 5).unwrap()[0].commit.clone();
+            let between = changes_between(dir, &first, &base).unwrap().unwrap();
+            let names: Vec<_> = between.iter().map(|s| s.path.as_str()).collect();
+            assert!(!names.contains(&"d.txt"), "{names:?}");
+            assert_eq!(
+                changes_between(dir, &base, &base).unwrap().unwrap(),
+                Vec::new()
+            );
             // Another tab's checkpoints are not this one's.
             assert!(matches!(
-                tab_diff(dir, 6, DiffBase::LastTurn).unwrap(),
+                tab_diff(
+                    dir,
+                    6,
+                    DiffBase::LastTurn,
+                    &crate::diff::SessionStart::BeforeFirstCheckpoint
+                )
+                .unwrap(),
                 DiffOutcome::Unavailable(_)
             ));
         }
@@ -1917,7 +2109,15 @@ mod tests {
             let tmp = tempfile::tempdir().unwrap();
             sh(tmp.path(), &["init", "-q"]);
             fs::write(tmp.path().join("first.txt"), "1\n").unwrap();
-            let diff = ready(tab_diff(tmp.path(), 1, DiffBase::Uncommitted).unwrap());
+            let diff = ready(
+                tab_diff(
+                    tmp.path(),
+                    1,
+                    DiffBase::Uncommitted,
+                    &crate::diff::SessionStart::BeforeFirstCheckpoint,
+                )
+                .unwrap(),
+            );
             assert_eq!(paths(&diff), vec!["first.txt"]);
         }
 
@@ -1929,7 +2129,13 @@ mod tests {
             }
             let tmp = tempfile::tempdir().unwrap();
             assert_eq!(
-                tab_diff(tmp.path(), 1, DiffBase::Uncommitted).unwrap(),
+                tab_diff(
+                    tmp.path(),
+                    1,
+                    DiffBase::Uncommitted,
+                    &crate::diff::SessionStart::BeforeFirstCheckpoint
+                )
+                .unwrap(),
                 DiffOutcome::NotRepo
             );
         }

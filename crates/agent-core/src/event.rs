@@ -115,6 +115,18 @@ impl Envelope {
     }
 }
 
+/// The most paths an [`Event::TurnChanges`] names.
+pub const TURN_CHANGES_PATHS: usize = 8;
+
+/// What an [`Event::TurnChanges`] says: `Changed 3 files (+40 −12)`, or that nothing changed.
+pub fn turn_changes_text(files: u32, added: u64, deleted: u64) -> String {
+    match files {
+        0 => "No file changes in this turn".to_owned(),
+        1 => format!("Changed 1 file (+{added} −{deleted})"),
+        n => format!("Changed {n} files (+{added} −{deleted})"),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
@@ -348,6 +360,20 @@ pub enum Event {
     /// Text the CLI produced itself (local slash command output, synthetic messages).
     Notice {
         text: String,
+    },
+    /// What a finished turn changed in the thread's repository, read by the app from the
+    /// working tree before and after it (so edits made through a shell count too). Zero `files`:
+    /// the turn changed nothing. `paths` holds at most [`TURN_CHANGES_PATHS`] of them. Read
+    /// after the turn ends, it may arrive after the next turn's items: `after` is the turn's last
+    /// top-level item, so it is shown at the end of its own turn.
+    TurnChanges {
+        files: u32,
+        added: u64,
+        deleted: u64,
+        #[serde(default)]
+        paths: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after: Option<String>,
     },
     /// A message between delegated workers. Delegated data: never a `UserMessage` item.
     DelegatedMessage {

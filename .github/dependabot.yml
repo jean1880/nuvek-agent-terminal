@@ -36,6 +36,29 @@ updates:
       cargo-minor-patch:
         update-types: [minor, patch]
 
+  # The fuzz targets' own workspace (fuzz/Cargo.lock): libfuzzer-sys and agent-core's tree.
+  - package-ecosystem: cargo
+    directory: /fuzz
+    schedule:
+      interval: weekly
+      day: monday
+    allow:
+      - dependency-type: all
+    commit-message:
+      prefix: "chore(deps)"
+    groups:
+      fuzz:
+        patterns: ["*"]
+
+  # The Codex CLI the opt-in compatibility probe installs, pinned by tests/qa/codex's lockfile.
+  - package-ecosystem: npm
+    directory: /tests/qa/codex
+    schedule:
+      interval: weekly
+      day: monday
+    commit-message:
+      prefix: "chore(deps)"
+
   - package-ecosystem: github-actions
     directory: /
     schedule:

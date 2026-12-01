@@ -20,6 +20,8 @@ publish = false
 [workspace]
 # The root package is the GTK app; the pure and git logic live in crates/.
 members = ["crates/*"]
+# The cargo-fuzz targets are a workspace of their own (nightly and libFuzzer): fuzz.yml runs them.
+exclude = ["fuzz"]
 
 [workspace.dependencies]
 serde = { version = "1.0", features = ["derive"] }

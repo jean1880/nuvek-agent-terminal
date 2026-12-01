@@ -153,10 +153,25 @@ jobs:
       # workflow run, commit and tag. Users check one with `gh attestation verify <file>
       # --repo jean1880/nuvek-agent-terminal`.
       - name: Attest build provenance
+        id: attest
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
         with:
           subject-checksums: dist/SHA256SUMS
 
+      # The attestation's Sigstore bundle ships with the release too, so it can be checked
+      # offline (`gh attestation verify <file> --bundle agent-terminal-<version>.intoto.jsonl
+      # --repo jean1880/nuvek-agent-terminal`). It is added after SHA256SUMS is written: it
+      # attests those files and is not one of them.
+      - name: Add the provenance bundle
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          test -s "$BUNDLE"
+          jq -c . "$BUNDLE" > "dist/agent-terminal-$VERSION.intoto.jsonl"
+
+      # Made as a draft, filled, then published: a published release takes no new files once
+      # release immutability is on.
       - name: Create the GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -164,6 +179,8 @@ jobs:
           VERSION: ${{ needs.version.outputs.version }}
         run: |
           gh release create "$TAG" dist/* \
+            --draft \
             --verify-tag \
             --title "Agent Terminal $VERSION" \
             --notes-file "docs/releases/$TAG.md"
+          gh release edit "$TAG" --draft=false

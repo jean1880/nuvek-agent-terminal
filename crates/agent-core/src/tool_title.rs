@@ -278,7 +278,7 @@ fn mcp_name(name: &str, args: &Value) -> String {
 
 /// Every path an edit names: one (`file_path`, `TargetFile`, …), Codex's `changes[].path`, or an
 /// array of changes as the input itself.
-fn edit_paths(args: &Value) -> Vec<String> {
+pub fn edit_paths(args: &Value) -> Vec<String> {
     let changes = args
         .as_array()
         .or_else(|| args.get("changes").and_then(Value::as_array));

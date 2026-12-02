@@ -954,7 +954,7 @@ mod tests {
         placed(&s, "src", &main_s, "Plan", None, None);
         let link = ForkLink {
             base_tree: Some(made.baseline.tree.clone()),
-            base_commit: Some(made.baseline.commit.clone()),
+            base_commit: Some(made.baseline.commit),
             ..link("src", 0)
         };
         placed(
@@ -1059,7 +1059,7 @@ mod tests {
             None,
         );
         assert_eq!(s.worktree_occupant(&info.path, "fork").unwrap(), None);
-        placed(&s, "src2", &fork_s, "Also here", Some(link.clone()), None);
+        placed(&s, "src2", &fork_s, "Also here", Some(link), None);
         took(s.keep_fork("src2", "fork", false).expect("siblings"));
         assert_eq!(
             s.worktree_occupant(&info.path, "fork").unwrap().as_deref(),

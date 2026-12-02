@@ -284,7 +284,7 @@ fn a_remote_card_offers_allow_once_and_deny_and_no_rule_answers_it() {
             "no rule is recorded to keep from an answer"
         );
         // A Codex permission request names paths there: it can only be denied.
-        let permission = card(agent_core::codex::PERMISSIONS_TOOL, every.clone());
+        let permission = card(agent_core::codex::PERMISSIONS_TOOL, every);
         let generation = session.inner.generation.get();
         let held = session
             .inner

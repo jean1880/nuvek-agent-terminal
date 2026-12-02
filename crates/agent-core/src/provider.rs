@@ -1169,7 +1169,7 @@ mod tests {
         for name in CLAUDE_MODEL_VARS {
             assert_eq!(env[name], "qwen3-coder", "{name}");
         }
-        let mut unbound = launch.args.clone();
+        let mut unbound = launch.args;
         bind_thread_model_args(&mut unbound, None);
         let env = overlay_env(&unbound).unwrap();
         assert!(CLAUDE_MODEL_VARS.iter().all(|n| !env.contains_key(*n)));
@@ -1237,7 +1237,7 @@ mod tests {
         let why =
             with_profile_settings(&own("/home/u/claude.json"), launch.args.clone()).unwrap_err();
         assert!(why.contains("inline JSON"), "{why}");
-        assert!(with_profile_settings(&["--settings".to_owned()], launch.args.clone()).is_err());
+        assert!(with_profile_settings(&["--settings".to_owned()], launch.args).is_err());
 
         // No overlay (a vendor launch, Codex): the profile's arguments go through as they are.
         let codex = at(ProviderKind::Ollama, "http://nas:11434", None)

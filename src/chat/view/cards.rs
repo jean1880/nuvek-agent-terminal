@@ -2003,7 +2003,7 @@ impl ToolCard {
 
         let id = id.to_owned();
         let sink = sink.clone();
-        let (detail_id, detail_sink) = (id.to_owned(), sink.clone());
+        let (detail_id, detail_sink) = (id.clone(), sink.clone());
         let edit = is_edit.clone();
         let diff_toggle = diff.toggle.clone();
         header.connect_clicked(glib::clone!(
@@ -3091,7 +3091,8 @@ impl ApprovalCard {
                 }
                 let sink = self.sink.clone();
                 let request = a.request.clone();
-                let popover = popover.clone();
+                // Weak: the popover may hold this button, which would then keep it forever.
+                let popover = popover.downgrade();
                 if rule_menu && matches!(d, Decision::AllowAlways | Decision::AllowForSession) {
                     let tool = a.tool.clone();
                     let input_val = a.input.clone();
@@ -3101,14 +3102,15 @@ impl ApprovalCard {
                         .or_else(|| input_val.get("cwd"))
                         .and_then(Value::as_str)
                         .map(str::to_owned);
-                    let b_clone = b.clone();
-                    b.connect_clicked(move |_| {
-                        popover.popdown();
+                    b.connect_clicked(move |b| {
+                        if let Some(popover) = popover.upgrade() {
+                            popover.popdown();
+                        }
                         let confirm =
                             !cfg!(test) && crate::always_allow::confirm_rule_modification();
                         if confirm && !initial_cmd.is_empty() {
                             confirm_approval_rule(
-                                &b_clone,
+                                b,
                                 request.clone(),
                                 tool.clone(),
                                 initial_cmd.clone(),
@@ -3126,7 +3128,9 @@ impl ApprovalCard {
                     });
                 } else {
                     b.connect_clicked(move |_| {
-                        popover.popdown();
+                        if let Some(popover) = popover.upgrade() {
+                            popover.popdown();
+                        }
                         sink(RowEvent::Approve {
                             request: request.clone(),
                             decision: d,
@@ -3650,8 +3654,7 @@ pub(super) fn suggestion_flow(
     }
 
     {
-        let buttons = weak_buttons.clone();
-        let in_sync = in_sync.clone();
+        let buttons = weak_buttons;
         entry.connect_changed(move |ent| {
             if in_sync.get() {
                 return;
@@ -4196,7 +4199,7 @@ pub(crate) mod tests {
                 title: "Bash".into(),
                 input: Some(serde_json::json!({"command": "seq 100"})),
                 input_text: String::new(),
-                output: output.clone(),
+                output,
                 error: Some("exit status 1".into()),
                 status: ToolStatus::Failed,
                 reported_model: None,
@@ -4228,7 +4231,7 @@ pub(crate) mod tests {
 
         // The approval card's details, raw request and diff, and the error row.
         let approval = ApprovalCard::new(&sink);
-        let missing = crate::testutil::blocks_without_copy(&approval.root.clone().upcast());
+        let missing = crate::testutil::blocks_without_copy(&approval.root.upcast());
         assert!(missing.is_empty(), "{missing:?}");
         let failed = error_row("boom");
         let copies = crate::testutil::descendants(failed.upcast_ref())
@@ -4912,7 +4915,7 @@ pub(crate) mod tests {
     /// suggestion buttons.
     pub(crate) fn click_targets_hold_no_selectable_labels() {
         let events = Rc::new(RefCell::new(Vec::new()));
-        let received = events.clone();
+        let received = events;
         let sink: RowSink = Rc::new(move |event| received.borrow_mut().push(event));
         let mut transcript = super::super::model::Transcript::new();
         for env in super::super::demo::DemoBackend::script_envelopes() {

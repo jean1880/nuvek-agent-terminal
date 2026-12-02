@@ -450,7 +450,7 @@ impl AgyAdapter {
             }
         }
         let title = match kind {
-            ItemKind::FileChange => name.clone(),
+            ItemKind::FileChange => name,
             _ => tool_title(&name, params.as_ref()),
         };
         self.start_item_with(out, &id, kind, title, params);
@@ -1525,7 +1525,7 @@ mod tests {
             })
             .collect();
         assert!(text.starts_with("Rivers are the vascular system"));
-        let text_all = text.clone();
+        let text_all = text;
         // agy's own "error: interrupted" is the user's stop, never an error card ("Turn failed").
         assert!(!ev.iter().any(|e| matches!(&e.event, Event::Error { .. })));
         // The open response is cut short (its whole text snapshotted first), then the turn is

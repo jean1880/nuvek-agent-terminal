@@ -213,7 +213,7 @@ mod tests {
         };
         let mut found: Vec<_> = hits.into_iter().map(|h| h.thread_id).collect();
         found.sort();
-        let mut want = threads.clone();
+        let mut want = threads;
         want.sort();
         assert_eq!(found, want);
         assert_eq!(writer.failures().0, 0);

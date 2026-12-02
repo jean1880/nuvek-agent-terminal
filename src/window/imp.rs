@@ -2359,17 +2359,30 @@ impl AgentTerminalWindow {
         }
 
         // New Thread in Isolated Git Worktree, as the active profile or a named one.
-        // Disabled (greyed out in menus) if git is not installed on the system.
-        let git_available = agent_kit::git::git_installed();
-        self.add_win_action("new-tab-worktree", |imp| {
+        // Disabled (greyed out in menus) if git is not installed on the system. Looking runs
+        // `git --version`, so it is done off the main thread; until it answers, both are off.
+        let worktree = self.add_win_action("new-tab-worktree", |imp| {
             debug!("Action: New Thread in Isolated Git Worktree");
             imp.new_tab_in_worktree(None);
-        })
-        .set_enabled(git_available);
-        self.add_profile_action("new-tab-worktree-profile", |imp, profile| {
-            imp.new_tab_in_worktree(Some(profile));
-        })
-        .set_enabled(git_available);
+        });
+        let worktree_profile =
+            self.add_profile_action("new-tab-worktree-profile", |imp, profile| {
+                imp.new_tab_in_worktree(Some(profile));
+            });
+        worktree.set_enabled(false);
+        worktree_profile.set_enabled(false);
+        let (worktree, worktree_profile) = (worktree.downgrade(), worktree_profile.downgrade());
+        glib::MainContext::default().spawn_local(async move {
+            let found = gtk4::gio::spawn_blocking(agent_kit::git::git_installed)
+                .await
+                .unwrap_or(false);
+            for action in [worktree.upgrade(), worktree_profile.upgrade()]
+                .into_iter()
+                .flatten()
+            {
+                action.set_enabled(found);
+            }
+        });
 
         // Ctrl+Alt+1..9 open the Nth profile, so switching CLI (e.g. to Gemini
         // when Claude runs out of tokens) needs no menu. Indexed because an
@@ -3145,12 +3158,12 @@ impl AgentTerminalWindow {
             self.shell_controls.borrow_mut().extend([
                 menu_btn.upcast::<gtk4::Widget>(),
                 new_btn.clone().upcast::<gtk4::Widget>(),
-                diff_btn.clone().upcast(),
+                diff_btn.upcast(),
                 drawer_btn.clone().upcast(),
             ]);
             // Both panels' toggles stay at every width, as the Threads one always has; the
             // drawer's toggle and "+" (New Thread is in the menu too) make room.
-            panel_buttons.extend([drawer_btn, new_btn.clone()]);
+            panel_buttons.extend([drawer_btn, new_btn]);
         }
         self.setup_shell(container, &tab_view);
         self.add_narrow_breakpoint(&panel_buttons);
@@ -6179,7 +6192,7 @@ impl AgentTerminalWindow {
             return;
         };
         let Some(store) = profile.session_store.clone() else {
-            self.show_resume_id_dialog(Some(profile.name.clone()));
+            self.show_resume_id_dialog(Some(profile.name));
             return;
         };
         let title_pointer = profile.session_title.clone();
@@ -6332,7 +6345,7 @@ impl AgentTerminalWindow {
             }
         ));
 
-        let id_profile = profile.name.clone();
+        let id_profile = profile.name;
         enter_id.connect_clicked(glib::clone!(
             #[weak]
             obj,
@@ -9607,7 +9620,7 @@ mod tests {
             .unwrap();
         let ctx = glib::MainContext::default();
         let found = ctx
-            .block_on(thread_enclosing_repo(thread.to_string()))
+            .block_on(thread_enclosing_repo(thread))
             .expect("the discovery thread answered")
             .expect("the session's repository");
         assert_eq!(
@@ -10443,7 +10456,7 @@ mod tests {
         }
         crate::chat::view::demo::observe_demo_quota(&crate::account_status::AccountStatus::shared());
         window.present();
-        let root: gtk4::Widget = content.clone().upcast();
+        let root: gtk4::Widget = content.upcast();
         let mut failures = Vec::new();
         let mut report = String::new();
         // As it opens, at its default size: nothing in the first frames may want more either.
@@ -11074,8 +11087,7 @@ mod tests {
         imp.reload_summaries();
         let rows = imp.sidebar_rows();
         assert_eq!(rows.iter().filter(|r| r.archived).count(), 1);
-        let hidden =
-            crate::window::sidebar_model::group_rows(rows.clone(), &Default::default(), false);
+        let hidden = crate::window::sidebar_model::group_rows(rows, &Default::default(), false);
         assert_eq!(
             hidden.iter().map(|(_, r)| r.len()).sum::<usize>(),
             2,

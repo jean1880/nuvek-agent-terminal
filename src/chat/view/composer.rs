@@ -665,9 +665,12 @@ impl Composer {
         });
 
         let weak = Rc::downgrade(self);
-        let popover = self.send_popover.clone();
+        // Weak: the popover holds this button, so a strong capture would keep both forever.
+        let popover = self.send_popover.downgrade();
         self.ask_several_btn.connect_clicked(move |_| {
-            popover.popdown();
+            if let Some(popover) = popover.upgrade() {
+                popover.popdown();
+            }
             let Some(c) = weak.upgrade() else {
                 return;
             };
@@ -915,7 +918,7 @@ impl Composer {
         let formats = clipboard.formats();
         if formats.contains_type(gdk::FileList::static_type()) {
             let weak = Rc::downgrade(self);
-            let clipboard = clipboard.clone();
+            let clipboard = clipboard;
             glib::spawn_future_local(async move {
                 let Ok(Some(value)) = clipboard
                     .read_value_future(gdk::FileList::static_type(), glib::Priority::DEFAULT)
@@ -1028,7 +1031,7 @@ impl Composer {
                 // Debounced: each keystroke restarts the timer and drops the in-flight reply.
                 self.files.borrow_mut().cancel();
                 self.cancel_file_timer();
-                let query = trigger.query.clone();
+                let query = trigger.query;
                 let host = Rc::downgrade(&host);
                 let files = Rc::downgrade(&self.files);
                 let timer = Rc::downgrade(&self.file_timer);
@@ -1185,7 +1188,7 @@ impl Composer {
                 match builtin {
                     Some(b) if super::typeahead::runs_immediately(b) => {
                         // Run locally; the typed trigger goes away.
-                        let (new, cursor) = apply_completion(&text, trigger.range.clone(), "");
+                        let (new, cursor) = apply_completion(&text, trigger.range, "");
                         self.replace(&new, cursor);
                         if let Some(host) = self.host() {
                             host.run_builtin(b.name);
@@ -1194,22 +1197,21 @@ impl Composer {
                     _ => {
                         // Needs an argument: complete the name and let the user type it.
                         let (new, cursor) =
-                            apply_completion(&text, trigger.range.clone(), &item.insert_text);
+                            apply_completion(&text, trigger.range, &item.insert_text);
                         self.replace(&new, cursor);
                     }
                 }
             }
             Entry::Command(item) if item.kind == CompletionKind::Saved => {
-                self.expand_saved(&item.name, &text, trigger.range.clone());
+                self.expand_saved(&item.name, &text, trigger.range);
             }
             Entry::Command(item) => {
-                let (new, cursor) =
-                    apply_completion(&text, trigger.range.clone(), &item.insert_text);
+                let (new, cursor) = apply_completion(&text, trigger.range, &item.insert_text);
                 self.replace(&new, cursor);
             }
             Entry::File(path) => {
                 let insert = format!("@{path} ");
-                let (new, cursor) = apply_completion(&text, trigger.range.clone(), &insert);
+                let (new, cursor) = apply_completion(&text, trigger.range, &insert);
                 self.replace(&new, cursor);
             }
         }
@@ -1423,6 +1425,40 @@ pub(super) mod tests {
         assert_eq!(block_with_separators("typed\n\n", "B", ""), "B\n");
         assert_eq!(block_with_separators("typed", "B", "more"), "\n\nB\n\n");
         assert_eq!(block_with_separators("", "B", "\nmore"), "B\n");
+    }
+
+    #[test]
+    #[ignore = "native GTK; run alone in an isolated display"]
+    fn native_send_popover_is_freed_with_its_composer() {
+        crate::testutil::gtk_init().expect("GTK init");
+        crate::testutil::in_loop(|ctx| {
+            let composer = Composer::new();
+            let popover = composer.send_popover.downgrade();
+            let button = composer.ask_several_btn.downgrade();
+            let window = gtk4::Window::new();
+            window.set_child(Some(composer.widget()));
+            window.present();
+            crate::testutil::settle(ctx);
+            // As the view does: GtkTextView's own dispose never lets go of the typeahead.
+            composer.dispose();
+            assert_eq!(
+                Rc::strong_count(&composer),
+                1,
+                "something else holds the composer"
+            );
+            let root = composer.widget().downgrade();
+            drop(composer);
+            window.destroy();
+            drop(window);
+            assert!(
+                crate::testutil::pump_until(ctx, 5, || root.upgrade().is_none()),
+                "the composer's root outlived its window"
+            );
+            let freed = crate::testutil::pump_until(ctx, 5, || {
+                button.upgrade().is_none() && popover.upgrade().is_none()
+            });
+            assert!(freed, "the send popover outlived its composer's window");
+        });
     }
 
     #[test]

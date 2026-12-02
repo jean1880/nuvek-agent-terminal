@@ -452,9 +452,7 @@ pub fn detect_install(exe: &Path, home: &Path) -> Install {
             name,
         };
     }
-    Install::Unmanaged {
-        exe: exe.to_path_buf(),
-    }
+    Install::Unmanaged { exe: exe.clone() }
 }
 
 /// Whether `cmdline` (`/proc/<pid>/cmdline`: NUL-separated) runs the app itself rather than one
@@ -1046,7 +1044,7 @@ mod tests {
         }
         let i = inputs(home);
         let folders = candidate_folders(&i);
-        assert_eq!(store_files(&i), vec![path.clone()]);
+        assert_eq!(store_files(&i), vec![path]);
         let mut stack = vec![home.to_path_buf()];
         while let Some(dir) = stack.pop() {
             for entry in fs::read_dir(&dir).unwrap().flatten() {

@@ -824,7 +824,7 @@ impl AgentTerminalWindow {
         }
         revalidate();
 
-        let rows_cleanup = rows.clone();
+        let rows_cleanup = rows;
         let buffer_weak = buffer.downgrade();
         let collect_for_ask = collect_specs;
         // Keep `add_row` and `revalidate` alive while the dialog is open, then clear row
@@ -850,7 +850,7 @@ impl AgentTerminalWindow {
             if validate_choices(&choices, false).is_err() || prompt.is_empty() {
                 return;
             }
-            imp.launch_ask_several(source_thread.clone(), prompt, choices);
+            imp.launch_ask_several(source_thread, prompt, choices);
         });
     }
 
@@ -1127,7 +1127,7 @@ impl AgentTerminalWindow {
 
             let prompt_for_write = prompt.clone();
             let count = specs.len();
-            let group_id_for_done = group_id.clone();
+            let group_id_for_done = group_id;
             let write_fn = move |s: &agent_kit::store::Store| {
                 s.atomically(|s| {
                     let mut group_to_save = group;
@@ -2368,7 +2368,7 @@ pub(super) mod tests {
             crate::chat::session::undelivered_handoff(events.iter().map(|(_, e)| e)).unwrap();
         let finish_old_build = super::super::threads::tests::pause_answer_build(&imp.obj(), &src);
         let preparing_undo = Rc::new(GroupKeepDone {
-            group_id: group.id.clone(),
+            group_id: group.id,
             kept: "Claude".into(),
             kept_thread: p1.clone(),
             source_thread: src.clone(),

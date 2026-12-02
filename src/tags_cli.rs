@@ -510,7 +510,7 @@ mod tests {
     #[test]
     fn profile_names_resolve_whole_and_case_insensitively() {
         let e = env();
-        let mut profiles = e.profiles.clone();
+        let mut profiles = e.profiles;
         assert_eq!(
             resolve_profile(&profiles, "p-big").map(|p| p.id.as_str()),
             Ok("p-big")

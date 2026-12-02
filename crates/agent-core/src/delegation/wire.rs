@@ -2287,7 +2287,7 @@ mod tests {
         let five: Vec<Value> = (0..5)
             .map(|i| json!({"path": format!("/abs/{i}.png"), "caption": "é".repeat(500)}))
             .collect();
-        match parse(t, json!({ "images": five.clone() })) {
+        match parse(t, json!({ "images": five })) {
             Ok(ToolRequest::ShowImage(r)) => {
                 assert_eq!(r.images.len(), 5);
                 assert_eq!(r.images[0].path, "/abs/0.png");
@@ -2296,7 +2296,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         // Too many, none, or not a list.
-        let mut six = five.clone();
+        let mut six = five;
         six.push(json!({"path": "x.png"}));
         assert_invalid(t, json!({ "images": six }), "images");
         assert_invalid(t, json!({"images": []}), "images");
@@ -2920,7 +2920,7 @@ mod tests {
         assert_eq!(replayed.delivery, DeliveryState::Submitted);
         assert!(replayed.receipt.replayed);
         assert_eq!(replayed.receipt.dispatch, DispatchState::Confirmed);
-        let mut expected = accepted.clone();
+        let mut expected = accepted;
         expected.receipt.replayed = true;
         expected.receipt.dispatch = DispatchState::Confirmed;
         assert_eq!(replayed, expected);

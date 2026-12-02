@@ -6558,7 +6558,7 @@ mod tests {
             crate::tool_title::classify(kind, &title, input.as_ref()).text(),
             "Run ls -la"
         );
-        let mut read = item.clone();
+        let mut read = item;
         read["commandActions"] =
             json!([{"type": "read", "command": "cat a.rs", "name": "a.rs", "path": "/w/a.rs"}]);
         let (kind, title, input) = item_info(&read);

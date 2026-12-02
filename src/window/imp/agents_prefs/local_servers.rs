@@ -29,8 +29,9 @@ const HEADROOM_PROBE_HELP: &str = "Optional. A command that prints one number, s
 const LOW_BELOW_HELP: &str = "The probe's reading under which this server is busy, in the \
      probe's own unit, e.g. 4096";
 
-/// Fills the server list again (after an add or a removal).
-type Refill = Rc<dyn Fn()>;
+/// Fills the server list again (after an add or a removal). Weak: the list's rows hold it, and
+/// it holds the rows, so only the Add button keeps it alive.
+type Refill = std::rc::Weak<dyn Fn()>;
 
 /// What "Models on the Server" says about a scan of `base` that found `models`: how many a
 /// thread can run on, which (marked when the server says one cannot call tools), and how many
@@ -213,7 +214,7 @@ impl AgentTerminalWindow {
                 }
             }
         ));
-        *rebuild.borrow_mut() = Some(fill.clone());
+        *rebuild.borrow_mut() = Some(Rc::downgrade(&fill));
         fill();
         add.connect_clicked(glib::clone!(
             #[weak]
@@ -244,7 +245,7 @@ impl AgentTerminalWindow {
         server: &Profile,
         dialog: &adw::PreferencesDialog,
         switches: &Rc<delegation::Switches>,
-        rebuild: Option<Rc<dyn Fn()>>,
+        rebuild: Option<Refill>,
     ) -> adw::ExpanderRow {
         let obj = self.obj();
         let id: Rc<str> = server.id.as_str().into();
@@ -486,7 +487,7 @@ impl AgentTerminalWindow {
 
         let kind_id = id.clone();
         let kind_scan = scan.clone();
-        let kind_free = (free_row.downgrade(), free_quiet.clone());
+        let kind_free = (free_row.downgrade(), free_quiet);
         let kind_row = self.choice_row(
             "Server Type",
             SERVER_TYPE_HELP,
@@ -707,7 +708,8 @@ impl AgentTerminalWindow {
                                 imp.refresh_profile_selection();
                                 imp.refresh_agent_data(super::super::threads::Probes::Force);
                             }
-                            if let Some(rebuild) = &rebuild {
+                            if let Some(rebuild) = rebuild.as_ref().and_then(std::rc::Weak::upgrade)
+                            {
                                 rebuild();
                             }
                             imp.refresh_master_switch(&switches);

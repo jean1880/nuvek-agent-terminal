@@ -129,11 +129,8 @@ pub fn build_animated_menu_button(menu_model: &impl IsA<gio::MenuModel>) -> gtk4
         .build();
 
     let start_animation = {
-        let area = drawing_area.clone();
-        let progress = progress.clone();
+        let area = drawing_area;
         let target = target.clone();
-        let animating = animating.clone();
-        let last_frame_time = last_frame_time.clone();
 
         move || {
             // Animations off: jump straight to the new shape.
@@ -335,8 +332,8 @@ pub fn build_animated_menu_button(menu_model: &impl IsA<gio::MenuModel>) -> gtk4
 
     if let Some(popover) = menu_btn.popover() {
         configure_popover(&menu_btn, &popover);
-        let target_for_pop = target.clone();
-        let start_anim_for_pop = start_animation.clone();
+        let target_for_pop = target;
+        let start_anim_for_pop = start_animation;
         popover.connect_closed(move |_| {
             target_for_pop.set(0.0);
             start_anim_for_pop();

@@ -2386,7 +2386,7 @@ impl AlwaysRules {
 
     fn sync_permissions_toml(&self, path: &Path, write: bool) -> std::io::Result<usize> {
         let content = std::fs::read_to_string(path)?;
-        let mut new_content = content.clone();
+        let mut new_content = content;
         let mut added = 0;
         for r in self.exportable() {
             let (array, entry) = match &r.target {
@@ -3953,7 +3953,7 @@ mod tests {
         )
         .unwrap();
         assert!(!legacy.matches(&action, &local));
-        let mut revised = action.clone();
+        let mut revised = action;
         if let Action::LocalMcp { grant } = &mut revised {
             grant.schema_revision = "c".repeat(64);
         }
@@ -5470,7 +5470,7 @@ mod tests {
                 "grep_search",
                 &serde_json::json!({"Path": a, "SearchPath": a})
             ),
-            Some(Action::Read { path: a.clone() }),
+            Some(Action::Read { path: a }),
             "the same path twice is one path"
         );
     }
@@ -5642,7 +5642,7 @@ mod tests {
         let path = dir.path().join(FILE_NAME);
         let c = ctx("codex", Path::new("/w"), Some("/w"));
         let first = Rule::from_action(&shell("ls"), &c).expect("rule");
-        AlwaysRules::remember(&path, first.clone()).expect("save");
+        AlwaysRules::remember(&path, first).expect("save");
         let (mut rules, snapshot) = AlwaysRules::read(&path).expect("read");
         // Someone else writes in between.
         let other = Rule::from_action(&shell("pwd"), &c).expect("rule");
@@ -6878,7 +6878,7 @@ host_executable(name="ls", paths=["/bin/ls"])
         );
         let checked = CodexExported {
             checked: true,
-            ..out.clone()
+            ..out
         };
         assert!(!checked.summary().contains("not checked"));
 
@@ -6912,7 +6912,7 @@ host_executable(name="ls", paths=["/bin/ls"])
             &[],
             Some(&CodexTarget {
                 program: None,
-                ..target.clone()
+                ..target
             }),
         )
         .expect("export");
@@ -6975,7 +6975,7 @@ host_executable(name="ls", paths=["/bin/ls"])
             Err("starlark error: Parse error".to_owned())
         };
         let out = rules_of(vec![global("ls *")]).export_codex(&target, &pinned, &reject);
-        let error = out.outcome.clone().expect_err("rejected");
+        let error = out.outcome.expect_err("rejected");
         assert!(error.contains("the previous file was kept"), "{error}");
         assert!(error.contains("starlark error"), "{error}");
         assert_eq!(
@@ -7167,7 +7167,7 @@ host_executable(name="ls", paths=["/bin/ls"])
         )
         .expect("user rules");
         let imported = AlwaysRules::default().import_codex_rules(&target);
-        assert_eq!((imported.added, imported.codex_refused.clone()), (1, None));
+        assert_eq!((imported.added, imported.codex_refused), (1, None));
 
         // A file the parser rejects is never installed.
         let before = std::fs::read_to_string(&file).expect("read");

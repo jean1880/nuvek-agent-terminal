@@ -172,14 +172,7 @@ fn a_strict_steer_has_no_next_turn_to_wait_for() {
     let (child, first) = (op.worker.expect("w"), op.run.expect("r"));
     f.s.advance_delegation_run(&first, RunState::Running, None)
         .expect("running");
-    let strict = send_with(
-        &f.s,
-        &f.root.worker,
-        &child,
-        "this_run",
-        Some(first.clone()),
-        "s1",
-    );
+    let strict = send_with(&f.s, &f.root.worker, &child, "this_run", Some(first), "s1");
     let message = strict.message.clone().expect("m");
     f.s.reserve_delegation_dispatch(&strict.operation)
         .expect("s")
@@ -242,7 +235,7 @@ fn a_restart_fails_undispatched_work_for_a_child_and_leaves_a_childs_mailbox_alo
     assert!(rec.operations.contains(&instruction.operation));
     assert!(!rec.operations.contains(&report.operation));
     assert_eq!(op_state(&s, &instruction.operation), "failed");
-    let message = instruction.message.clone().expect("m");
+    let message = instruction.message.expect("m");
     assert_eq!(delivery(&s, &message).0, "failed");
     assert!(rec.messages.contains(&message));
     // A retry of the instruction gets its failure, saying why; nothing is sent again.
@@ -333,7 +326,7 @@ fn a_close_cancels_only_its_subtree_and_carries_the_siblings_work_to_the_new_epo
         "s3",
     ));
     let revoked =
-        f.s.revoke_delegation(&f.root.worker, &RevocationEvent::Close(closed.clone()))
+        f.s.revoke_delegation(&f.root.worker, &RevocationEvent::Close(closed))
             .expect("revoke");
     assert_eq!(revoked.authority_epoch, 1);
     for op in [&to_closed, &to_grandchild] {
@@ -375,11 +368,8 @@ fn a_close_cancels_only_its_subtree_and_carries_the_siblings_work_to_the_new_epo
         "e",
         "s5",
     ));
-    f.s.revoke_delegation(
-        &f.root.worker,
-        &RevocationEvent::GenerationExited(sibling.clone()),
-    )
-    .expect("exit");
+    f.s.revoke_delegation(&f.root.worker, &RevocationEvent::GenerationExited(sibling))
+        .expect("exit");
     let error =
         f.s.delegation_operation(late.operation.as_str())
             .expect("q")
@@ -416,10 +406,7 @@ fn a_mode_restriction_still_cancels_queued_work_across_the_tree() {
     )
     .expect("restrict");
     assert_eq!(op_state(&f.s, &queued.operation), "failed");
-    assert_eq!(
-        delivery(&f.s, &queued.message.clone().expect("m")).0,
-        "cancelled"
-    );
+    assert_eq!(delivery(&f.s, &queued.message.expect("m")).0, "cancelled");
 }
 
 #[test]

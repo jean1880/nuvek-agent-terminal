@@ -373,7 +373,7 @@ mod tests {
         let rev = head(&top);
         std::fs::write(top.join("-dash.txt"), "after\n").expect("edit");
         let req = OpenRequest {
-            toplevel: top.clone(),
+            toplevel: top,
             path: "-dash.txt".into(),
             old_rev: rev.clone(),
             new_side: NewSide::Rev(rev),
@@ -421,9 +421,9 @@ mod tests {
             );
         }
         let req = OpenRequest {
-            toplevel: top.clone(),
+            toplevel: top,
             path: "my file.txt".into(),
-            old_rev: rev.clone(),
+            old_rev: rev,
             new_side: NewSide::Working,
         };
         let err = prepare(&tool(&["nonesuch", "{old}", "{new}"]), &req, |_| None, run)

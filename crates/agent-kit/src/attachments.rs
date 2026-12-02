@@ -994,7 +994,7 @@ mod tests {
         assert_eq!(store.path_of(&bad), None);
         assert!(store.read(&bad).is_err());
         // Bytes that do not match their id are never stored.
-        let mut forged = n.clone();
+        let mut forged = n;
         forged.bytes.push(0);
         assert!(store.put(&forged).is_err());
     }

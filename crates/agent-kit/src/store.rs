@@ -4988,7 +4988,7 @@ mod tests {
             ..ThreadRecord::new(&t, "/r/.main.worktrees/feat-x")
         })
         .unwrap();
-        assert_eq!(s.active_provider_thread(&t).unwrap(), Some(pt.clone()));
+        assert_eq!(s.active_provider_thread(&t).unwrap(), Some(pt));
         let providers = s.provider_threads(&t).unwrap();
         assert_eq!(providers.len(), 1);
         assert_eq!(providers[0].model, "default", "the one sentinel");
@@ -5205,7 +5205,7 @@ mod tests {
             .into_iter()
             .map(|t| t.id)
             .collect();
-        assert_eq!(ids, vec![b.clone(), a.clone()]);
+        assert_eq!(ids, vec![b, a.clone()]);
 
         s.rename_thread(&a, "renamed").expect("rename");
         let list = s.list_threads(false).expect("list");
@@ -5573,7 +5573,7 @@ mod tests {
             .into_iter()
             .map(|t| t.id)
             .collect();
-        assert_eq!(ids, vec![fresh.clone(), old.clone()]);
+        assert_eq!(ids, vec![fresh, old.clone()]);
 
         let pt = s
             .add_provider_thread(&old, "claude", "default")

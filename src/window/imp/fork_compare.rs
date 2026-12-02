@@ -1335,7 +1335,7 @@ pub(super) mod tests {
         // A compaction takes the same path and is linked to nothing.
         let known: std::collections::HashSet<String> =
             before.iter().cloned().chain([fork.clone()]).collect();
-        imp.fork_thread(&source, Driver::Claude, Some(dir_s.clone()), true);
+        imp.fork_thread(&source, Driver::Claude, Some(dir_s), true);
         let mut compacted = None;
         assert!(
             crate::testutil::pump_until(&ctx, 20, || {
@@ -1600,7 +1600,7 @@ pub(super) mod tests {
             .into_iter()
             .map(|t| t.id)
             .collect();
-        imp.fork_thread(&source, Driver::Claude, Some(dir_s.clone()), false);
+        imp.fork_thread(&source, Driver::Claude, Some(dir_s), false);
         let mut fork = None;
         assert!(
             crate::testutil::pump_until(&ctx, 20, || {
@@ -1618,7 +1618,7 @@ pub(super) mod tests {
         let fork = fork.unwrap_or_default();
         let link = store.fork_link(&fork).expect("read").expect("a link");
         let tree = link.base_tree.clone().expect("a baseline tree");
-        let commit = link.base_commit.clone().expect("a baseline commit");
+        let commit = link.base_commit.expect("a baseline commit");
         let refname = crate::git::fork_ref(&fork).expect("a ref name");
         assert!(
             crate::testutil::pump_until(&ctx, 20, || {
@@ -1748,7 +1748,7 @@ pub(super) mod tests {
             .collect();
         let plan = crate::worktree::plan_fork(&main, "Worktree source", None).expect("a plan");
         assert_eq!(plan.branch, "fork/worktree-source-1");
-        imp.fork_thread_into(&source, Driver::Claude, main_s.clone(), plan.clone());
+        imp.fork_thread_into(&source, Driver::Claude, main_s, plan.clone());
         let mut fork = None;
         assert!(
             crate::testutil::pump_until(&ctx, 30, || {
@@ -1779,7 +1779,7 @@ pub(super) mod tests {
         );
         let link = attributes.fork.expect("a fork link");
         assert_eq!(link.source_thread, source);
-        let commit = link.base_commit.clone().expect("a baseline");
+        let commit = link.base_commit.expect("a baseline");
         assert_eq!(
             git(&info.path, &["rev-parse", "HEAD"]),
             head,

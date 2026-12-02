@@ -1224,12 +1224,7 @@ impl AgentTerminalWindow {
         import_row.add_suffix(&import_btn);
         group.add(&import_row);
 
-        self.connect_sync_button(
-            &export_btn,
-            RulesSync::Export,
-            export_text.clone(),
-            sync_cb.clone(),
-        );
+        self.connect_sync_button(&export_btn, RulesSync::Export, export_text, sync_cb.clone());
         export_row.add_suffix(&export_btn);
         group.add(&export_row);
         group.add(&codex_row);
@@ -1600,7 +1595,7 @@ impl AgentTerminalWindow {
 
         let root = parent.root();
         let obj = self.obj();
-        let p = path.clone();
+        let p = path;
         glib::MainContext::default().spawn_local(glib::clone!(
             #[weak]
             obj,
@@ -2391,7 +2386,7 @@ impl AgentTerminalWindow {
         fill_models();
         {
             // Disconnected when the dialog closes: the catalogue is app-wide.
-            let fill = fill_models.clone();
+            let fill = fill_models;
             let id = ModelCatalog::shared().connect_changed(move || fill());
             dialog.connect_closed(move |_| ModelCatalog::shared().disconnect(id));
         }

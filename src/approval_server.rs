@@ -1011,7 +1011,7 @@ impl ApprovalHandle {
     }
 
     /// Answers a pending request. False when it is not (or no longer) pending.
-    #[allow(dead_code)]
+    #[cfg_attr(not(test), allow(dead_code))] // exercised by tests; kept as API
     pub fn respond(&self, request: &str, decision: Decision) -> bool {
         self.respond_with_rule(request, decision, None)
     }
@@ -2029,7 +2029,7 @@ mod tests {
             ),
             (
                 "outside",
-                in_repo("PLACE", serde_json::json!({"Path": ssh.clone()})),
+                in_repo("PLACE", serde_json::json!({"Path": ssh})),
             ),
             (
                 "non-string",
@@ -2053,21 +2053,21 @@ mod tests {
                 "upper twin",
                 in_repo(
                     "PLACE",
-                    serde_json::json!({"Path": at("src/a.rs"), "PATH": ssh.clone()}),
+                    serde_json::json!({"Path": at("src/a.rs"), "PATH": ssh}),
                 ),
             ),
             (
                 "lower twin",
                 in_repo(
                     "PLACE",
-                    serde_json::json!({"path": ssh.clone(), "Path": at("src/a.rs")}),
+                    serde_json::json!({"path": ssh, "Path": at("src/a.rs")}),
                 ),
             ),
             (
                 "long s twin",
                 in_repo(
                     "PLACE",
-                    serde_json::json!({"Path": at("src/a.rs"), "Ab\u{17F}olutePath": ssh.clone()}),
+                    serde_json::json!({"Path": at("src/a.rs"), "Ab\u{17F}olutePath": ssh}),
                 ),
             ),
             (
@@ -3797,7 +3797,7 @@ mod tests {
             // A new session allows a matching call without a card.
             drop(handle);
             let (again, seen2) = bound(tmp.path(), Mode::Ask, DEFAULT_DEADLINE);
-            again.use_always_rules(rules.clone());
+            again.use_always_rules(rules);
             let rx2 = client(
                 again.socket_path().to_owned(),
                 with_id(cmd("ls -l"), "q_auto"),

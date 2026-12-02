@@ -961,7 +961,7 @@ impl ChatView {
         self.inner()
             .map(|inner| {
                 let text = inner.composer.text();
-                let draft = (!text.trim().is_empty()).then(|| text.to_string());
+                let draft = (!text.trim().is_empty()).then(|| text.clone());
                 (draft, inner.composer.has_images())
             })
             .unwrap_or((None, false))
@@ -977,7 +977,7 @@ impl ChatView {
     #[cfg(test)]
     pub(crate) fn draft(&self) -> String {
         self.inner()
-            .map(|inner| inner.composer.text().to_string())
+            .map(|inner| inner.composer.text())
             .unwrap_or_default()
     }
 
@@ -3330,7 +3330,7 @@ pub(crate) mod tests {
             None
         });
         let editor = with_text("edit1", &|t| t.comment_on()).expect("the editor");
-        let root = editor.clone().upcast::<gtk4::Widget>();
+        let root = editor.upcast::<gtk4::Widget>();
         let entry: gtk4::TextView = crate::testutil::find_first(&root).expect("an entry");
         entry.buffer().set_text("Name these.");
         crate::testutil::find_all::<gtk4::Button>(&root)
@@ -6456,7 +6456,7 @@ pub(crate) mod tests {
         let start: Rc<Cell<Option<Instant>>> = Rc::default();
         let s = start.clone();
         clock.connect_before_paint(move |_| s.set(Some(Instant::now())));
-        let (s, f) = (start.clone(), frames.clone());
+        let (s, f) = (start, frames.clone());
         clock.connect_after_paint(move |_| {
             if let Some(t) = s.take() {
                 f.borrow_mut().push(t.elapsed().as_secs_f64() * 1e3);

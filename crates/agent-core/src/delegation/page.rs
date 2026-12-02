@@ -470,7 +470,7 @@ mod tests {
         let c = assemble(
             env,
             Some(&snapshot),
-            &[big.clone(), unit(10, UnitKind::Event, "y")],
+            &[big, unit(10, UnitKind::Event, "y")],
             100,
             1024,
             OUTPUT_BUDGET,

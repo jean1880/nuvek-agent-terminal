@@ -208,12 +208,9 @@ where
             return None;
         }
         loop {
-            let line = match self.reader.next_frame().await {
-                Ok(Some(line)) => line,
-                _ => {
-                    self.ended = true;
-                    return None;
-                }
+            let Ok(Some(line)) = self.reader.next_frame().await else {
+                self.ended = true;
+                return None;
             };
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;

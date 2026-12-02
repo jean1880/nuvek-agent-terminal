@@ -426,7 +426,7 @@ mod tests {
     fn a_changed_command_forgets_the_old_reading_and_a_removed_server_goes() {
         let st = Rc::new(LocalHeadroom::default());
         let p = probe("probe-free", 1.0);
-        st.sync(&[("a".into(), p.clone()), ("b".into(), p.clone())]);
+        st.sync(&[("a".into(), p.clone()), ("b".into(), p)]);
         st.finish("a", None, Some(5.0), NOW);
         assert_eq!(st.reading("a").and_then(|r| r.value), Some(5.0));
         // A new threshold keeps the number; a new command drops it.

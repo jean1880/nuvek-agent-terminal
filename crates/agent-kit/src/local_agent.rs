@@ -313,17 +313,13 @@ pub fn read_commands(input: impl std::io::Read + Send + 'static) -> Receiver<Run
             // Includes startup configuration (bounded again, tighter, by its validation);
             // oversized or unterminated frames end the input. The cap fits a prompt with the
             // most images a message may carry at their largest (`MAX_COMMAND_BYTES`).
-            let count = match std::io::Read::take(
+            let Ok(count) = std::io::Read::take(
                 &mut reader,
                 agent_core::local_context::MAX_COMMAND_BYTES as u64 + 1,
             )
-            .read_until(b'\n', &mut bytes)
-            {
-                Ok(count) => count,
-                Err(_) => {
-                    let _ = tx.send(RunnerInput::Invalid("Could not read Local command input."));
-                    return;
-                }
+            .read_until(b'\n', &mut bytes) else {
+                let _ = tx.send(RunnerInput::Invalid("Could not read Local command input."));
+                return;
             };
             if count == 0 {
                 break;
@@ -2118,7 +2114,7 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
         // while it works.
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let worker = {
-            let (cancel, input, target) = (cancel.clone(), input.clone(), target.clone());
+            let (cancel, input, target) = (cancel.clone(), input, target);
             std::thread::spawn(move || {
                 crate::local_tools::run_judged(
                     tool,
@@ -2566,9 +2562,8 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
                 }
             }
         }
-        let arguments = match input {
-            Ok(Value::Object(arguments)) => arguments,
-            _ => return failed(self, "Invalid MCP arguments.", ItemStatus::Failed),
+        let Ok(Value::Object(arguments)) = input else {
+            return failed(self, "Invalid MCP arguments.", ItemStatus::Failed);
         };
         let Some(session) = &self.mcp else {
             return failed(
@@ -3679,7 +3674,7 @@ mod tests {
         for attachments in [
             vec![wrong_size],
             vec![bad_id],
-            vec![good.clone(); agent_core::attachment::MAX_PER_MESSAGE + 1],
+            vec![good; agent_core::attachment::MAX_PER_MESSAGE + 1],
         ] {
             run.send(Command::Prompt {
                 text: "look".into(),
@@ -4159,7 +4154,7 @@ mod tests {
                 Command::ConfigureLocal {
                     context: Box::default(),
                     bridge: None,
-                    child: Some(policy.clone()),
+                    child: Some(policy),
                 },
             ] {
                 let run = start_with_frame(
@@ -5074,7 +5069,7 @@ mod tests {
         ]);
         let run = start(
             args(work.path(), Mode::AcceptEdits),
-            script.clone(),
+            script,
             state.path().into(),
         );
         run.send(prompt("write both"));
@@ -5355,7 +5350,7 @@ mod tests {
         });
         assert_eq!(options, APPROVAL_OPTIONS);
         run.send(Command::Approve {
-            request: request.clone(),
+            request,
             decision: Decision::Deny,
             updated_input: None,
             message: None,

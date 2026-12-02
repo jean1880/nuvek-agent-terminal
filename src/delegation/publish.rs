@@ -455,7 +455,7 @@ impl ChildPublish for Publisher {
             };
             if self.sanitiser.borrow().saturated() {
                 let worker = self.worker.clone();
-                let s = sup.clone();
+                let s = sup;
                 gtk4::glib::spawn_future_local(async move {
                     s.fail_worker(
                         &worker,

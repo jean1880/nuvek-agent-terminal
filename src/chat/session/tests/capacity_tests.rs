@@ -347,7 +347,7 @@ fn a_delegation_roots_new_local_settings_wait_for_its_sub_agents() {
                 }),
             },
         );
-        child.stage_local_context(Ok(context.clone()));
+        child.stage_local_context(Ok(context));
         assert!(child.inner.pending_local_context.borrow().is_none());
     });
 }

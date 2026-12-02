@@ -3406,7 +3406,7 @@ mod tests {
         // Unset is not written; a set path survives a save and load.
         let unset = serde_json::to_value(&loaded).unwrap();
         assert!(unset.get("model_tags_path").is_none());
-        let mut set = loaded.clone();
+        let mut set = loaded;
         set.model_tags_path = Some("~/tags.json".into());
         let text = serde_json::to_string(&set).unwrap();
         std::fs::write(&path, text).unwrap();
@@ -3438,7 +3438,7 @@ mod tests {
         );
         let unset = serde_json::to_value(&loaded).unwrap();
         assert!(unset.get("user_model_tags_path").is_none());
-        let mut set = loaded.clone();
+        let mut set = loaded;
         set.user_model_tags_path = Some("~/mine.json".into());
         std::fs::write(&path, serde_json::to_string(&set).unwrap()).unwrap();
         assert_eq!(

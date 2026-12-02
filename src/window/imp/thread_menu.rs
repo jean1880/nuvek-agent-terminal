@@ -726,21 +726,36 @@ impl AgentTerminalWindow {
         }
         dialog.set_extra_child(Some(&content));
         let rows = Rc::new(rows);
+        // Weak widgets in `chosen` and `validate`: the entry and the boxes hold them in their
+        // handlers, and the dialog holds the entry and the boxes.
         let chosen = {
-            let (rows, entry) = (rows.clone(), entry.clone());
+            let checks: Vec<_> = rows
+                .iter()
+                .map(|(tag, check, _, _)| (tag.clone(), check.downgrade()))
+                .collect();
+            let entry = entry.downgrade();
             move || {
+                let text = entry
+                    .upgrade()
+                    .map(|e| e.text().to_string())
+                    .unwrap_or_default();
                 chosen_tags(
-                    rows.iter()
-                        .filter(|(_, check, _, _)| check.is_active())
-                        .map(|(tag, _, _, _)| tag.as_str()),
-                    &entry.text(),
+                    checks
+                        .iter()
+                        .filter(|(_, check)| check.upgrade().is_some_and(|c| c.is_active()))
+                        .map(|(tag, _)| tag.as_str()),
+                    &text,
                 )
             }
         };
         let chosen = Rc::new(chosen);
         let validate = {
-            let (chosen, dialog, problem) = (chosen.clone(), dialog.clone(), problem.clone());
+            let (chosen, dialog, problem) =
+                (chosen.clone(), dialog.downgrade(), problem.downgrade());
             move || {
+                let (Some(dialog), Some(problem)) = (dialog.upgrade(), problem.upgrade()) else {
+                    return;
+                };
                 let outcome = chosen();
                 if let Err(why) = &outcome {
                     problem.set_text(&why.to_string());

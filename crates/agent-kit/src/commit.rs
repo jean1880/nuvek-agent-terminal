@@ -1481,13 +1481,13 @@ mod tests {
                 paths: Vec::new(),
                 patches: vec![HunkPatch {
                     path: "bin.txt".into(),
-                    patch: patch.clone(),
+                    patch,
                     chosen: 1,
                     total: 2,
                 }],
                 expected: Expected {
                     branch: r.branch.clone(),
-                    head: r.head.clone(),
+                    head: r.head,
                 },
             };
             commit_partial_with(dir, &req, &env(), COMMIT_TIMEOUT_SECS).unwrap();

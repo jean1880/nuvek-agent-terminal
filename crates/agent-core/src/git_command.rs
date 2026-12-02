@@ -1541,7 +1541,7 @@ fn git_reset(rest: &[String]) -> GitAction {
         let files = if args.paths.is_empty() {
             args.positionals[1..].to_vec()
         } else {
-            args.paths.clone()
+            args.paths
         };
         a.kind = Kind::Stage;
         a.title = "Unstage files".to_owned();
@@ -1970,7 +1970,7 @@ fn git_pick(rest: &[String], kind: Kind, verb: &str, label: &'static str) -> Git
         a.title = format!("{step} the {noun} in progress");
         return a;
     }
-    let commits = args.positionals.clone();
+    let commits = args.positionals;
     a.title = if kind == Kind::Revert {
         format!("Revert {} with new commits", commits.join(", "))
     } else {
@@ -2220,13 +2220,11 @@ fn gh(args: &[String]) -> Option<GitAction> {
                     );
                     a.detail(
                         "From branch",
-                        head.clone()
-                            .unwrap_or_else(|| "the current branch".to_owned()),
+                        head.unwrap_or_else(|| "the current branch".to_owned()),
                     );
                     a.detail(
                         "Into",
-                        base.clone()
-                            .unwrap_or_else(|| "the default branch".to_owned()),
+                        base.unwrap_or_else(|| "the default branch".to_owned()),
                     );
                     a.list("Reviewers", &parsed.values(&["-r", "--reviewer"]));
                     a.list("Labels", &parsed.values(&["-l", "--label"]));

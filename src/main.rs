@@ -457,7 +457,7 @@ fn load_css() {
     // The agents' colours (`@brand_claude`…), which no theme changes.
     brand::install();
     let provider = CssProvider::new();
-    provider.load_from_data(&[GLOBAL_CSS, &palette::tag_chip_css()].concat());
+    provider.load_from_data(&[GLOBAL_CSS, &palette::tag_chip_css(), &palette::kind_css()].concat());
     gtk4::style_context_add_provider_for_display(
         &gdk::Display::default().expect("Could not connect to a display."),
         &provider,

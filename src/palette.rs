@@ -243,6 +243,109 @@ pub const SYSTEM_COLOURS: [(&str, &str); 28] = [
     ("at_focus", "@accent_color"),
 ];
 
+/// The colour of each kind of agent action (the Map's and the Activity tab's icons, dots and
+/// bars), by [`StepSort::index`]. Palette names like every other, kept beside
+/// [`Chrome::named`]: a bundled scheme defines them from its own state colours
+/// ([`Chrome::kind`]), the system theme as the same recipe over the desktop's
+/// ([`system_kind_value`]), and desktop high contrast as its text colour.
+pub const KIND_NAMES: [&str; 8] = [
+    "at_kind_read",
+    "at_kind_search",
+    "at_kind_edit",
+    "at_kind_command",
+    "at_kind_mcp",
+    "at_kind_web",
+    "at_kind_agent",
+    "at_kind_other",
+];
+
+/// The style class that draws a widget's foreground (a symbolic icon) in its kind's colour.
+const KIND_CLASSES: [&str; 8] = [
+    "kind-read",
+    "kind-search",
+    "kind-edit",
+    "kind-command",
+    "kind-mcp",
+    "kind-web",
+    "kind-agent",
+    "kind-other",
+];
+
+/// What a kind's colour is made from: one of the scheme's state colours, or its dim text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tone {
+    Info,
+    Success,
+    Warning,
+    Danger,
+    Dim,
+}
+
+/// Each kind's colour, by [`StepSort::index`]: tone `a`, moved `t` of the way to tone `b`.
+/// Reads are the info blue, searches lean violet, edits orange, shell commands green, MCP calls
+/// yellow, web calls teal, sub-agents rose, and anything else the dim text.
+const KIND_RECIPES: [(Tone, Tone, f64); 8] = [
+    (Tone::Info, Tone::Info, 0.0),
+    (Tone::Info, Tone::Danger, 0.35),
+    (Tone::Danger, Tone::Warning, 0.45),
+    (Tone::Success, Tone::Success, 0.0),
+    (Tone::Warning, Tone::Warning, 0.0),
+    (Tone::Success, Tone::Info, 0.5),
+    (Tone::Danger, Tone::Info, 0.35),
+    (Tone::Dim, Tone::Dim, 0.0),
+];
+
+/// A tone as the system theme names it: libadwaita's own state colours, which it already tunes
+/// for a light and a dark window (its info is the accent, as [`SYSTEM_COLOURS`] has it).
+fn system_tone(tone: Tone) -> &'static str {
+    match tone {
+        Tone::Info => "@accent_color",
+        Tone::Success => "@success_color",
+        Tone::Warning => "@warning_color",
+        Tone::Danger => "@error_color",
+        Tone::Dim => "alpha(@window_fg_color, 0.8)",
+    }
+}
+
+/// Kind `index`'s colour under the system theme: [`KIND_RECIPES`] over the desktop's colours;
+/// under high contrast, the window's text, so no kind leans on a colour.
+fn system_kind_value(index: usize, high_contrast: bool) -> String {
+    if high_contrast {
+        return "@window_fg_color".to_owned();
+    }
+    let (a, b, t) = KIND_RECIPES[index % KIND_RECIPES.len()];
+    if a == b {
+        system_tone(a).to_owned()
+    } else {
+        format!("mix({}, {}, {t})", system_tone(a), system_tone(b))
+    }
+}
+
+/// The class that draws a widget in `sort`'s colour ([`kind_css`]).
+pub fn kind_class(sort: agent_core::activity::StepSort) -> &'static str {
+    KIND_CLASSES[sort.index()]
+}
+
+/// `sort`'s colour in the scheme in use, for what draws it as a value (the Map's dots, the
+/// Activity tab's bars).
+pub fn kind_rgb(sort: agent_core::activity::StepSort) -> Rgb {
+    let chrome = current();
+    if HIGH_CONTRAST_OVERRIDE.with(Cell::get) {
+        // As the stylesheet draws it ([`system_kind_value`]): the text colour.
+        return chrome.fg;
+    }
+    chrome.kind(sort.index())
+}
+
+/// One rule per kind: its class draws the foreground in its palette name, never a literal.
+pub fn kind_css() -> String {
+    KIND_CLASSES
+        .iter()
+        .zip(KIND_NAMES)
+        .map(|(class, name)| format!(".{class} {{ color: @{name}; }}\n"))
+        .collect()
+}
+
 /// How much of a tag's colour tints its chip's ground (the rest is the row beneath). The chip
 /// text contrast test decides it: low enough that the strong text colour still reads at AA on
 /// every scheme, on a plain, hovered, selected or glowing row.
@@ -320,6 +423,12 @@ fn system_css(high_contrast: bool) -> String {
             value
         };
         css.push_str(&format!("@define-color {name} {value};\n"));
+    }
+    for (index, name) in KIND_NAMES.iter().enumerate() {
+        css.push_str(&format!(
+            "@define-color {name} {};\n",
+            system_kind_value(index, high_contrast)
+        ));
     }
     css.push_str(&format!("@define-color {SHADOW_NAME} {SYSTEM_SHADOW};\n"));
     for (name, _) in SYSTEM_COLOURS {
@@ -672,11 +781,42 @@ impl Chrome {
         ]
     }
 
+    fn tone(&self, tone: Tone) -> Rgb {
+        match tone {
+            Tone::Info => self.info,
+            Tone::Success => self.success,
+            Tone::Warning => self.warning,
+            Tone::Danger => self.danger,
+            Tone::Dim => self.fg_dim,
+        }
+    }
+
+    /// Kind `index`'s colour ([`KIND_RECIPES`]), lifted to [`MIN_NON_TEXT_CONTRAST`] on every
+    /// [`Self::control_grounds`] the way the state colours are: an icon, a dot or a bar must be
+    /// seen.
+    pub fn kind(&self, index: usize) -> Rgb {
+        let (a, b, t) = KIND_RECIPES[index % KIND_RECIPES.len()];
+        let mixed = self.tone(a).mix(self.tone(b), t);
+        let grounds = self.control_grounds();
+        let toward_fg = mixed.readable_on_all(&grounds, self.fg, MIN_NON_TEXT_CONTRAST);
+        if toward_fg.reads_on_all(&grounds, MIN_NON_TEXT_CONTRAST) {
+            toward_fg
+        } else {
+            toward_fg.readable_on_all(&grounds, self.fg_strong, MIN_NON_TEXT_CONTRAST)
+        }
+    }
+
     /// The stylesheet that defines every name, and maps libadwaita's own colours onto them.
     pub fn css(&self) -> String {
         let mut css = String::new();
         for (name, colour) in self.named() {
             css.push_str(&format!("@define-color {name} {};\n", colour.hex()));
+        }
+        for (index, name) in KIND_NAMES.iter().enumerate() {
+            css.push_str(&format!(
+                "@define-color {name} {};\n",
+                self.kind(index).hex()
+            ));
         }
         css.push_str(&format!("@define-color {SHADOW_NAME} {PALETTE_SHADOW};\n"));
         // libadwaita before 1.6 reads these names; 1.6 and later the variables below.
@@ -1527,6 +1667,134 @@ mod tests {
         }
         for literal in ["#", "rgb(", "rgba("] {
             assert!(!css.contains(literal), "{literal}");
+        }
+    }
+
+    /// The kind names and classes follow [`StepSort::index`], every scheme defines every one
+    /// (the system theme from the desktop's colours only, its text under high contrast), and
+    /// the classes draw only those names.
+    #[test]
+    fn every_scheme_defines_each_kind_of_action() {
+        use agent_core::activity::StepSort;
+        for sort in StepSort::ALL {
+            let key = KIND_CLASSES[sort.index()].trim_start_matches("kind-");
+            assert_eq!(
+                KIND_NAMES[sort.index()],
+                format!("at_kind_{key}"),
+                "{sort:?}"
+            );
+            assert_eq!(kind_class(sort), KIND_CLASSES[sort.index()]);
+        }
+        for choice in ThemeChoice::ALL {
+            let Some(chrome) = Chrome::for_choice(choice) else {
+                continue;
+            };
+            let css = chrome.css();
+            for name in KIND_NAMES {
+                assert!(
+                    css.contains(&format!("@define-color {name} #")),
+                    "{choice}: {name}"
+                );
+            }
+        }
+        for high_contrast in [false, true] {
+            let css = system_css(high_contrast);
+            for (index, name) in KIND_NAMES.iter().enumerate() {
+                let value = system_kind_value(index, high_contrast);
+                assert!(css.contains(&format!("@define-color {name} {value};")));
+                assert!(
+                    !value.contains('#') && value.contains('@'),
+                    "{name}: {value}"
+                );
+                if high_contrast {
+                    assert_eq!(
+                        value, "@window_fg_color",
+                        "{name}: a colour under high contrast"
+                    );
+                }
+            }
+        }
+        let rules = kind_css();
+        for (class, name) in KIND_CLASSES.iter().zip(KIND_NAMES) {
+            assert!(rules.contains(&format!(".{class} {{ color: @{name}; }}")));
+        }
+        for literal in ["#", "rgb(", "rgba("] {
+            assert!(!rules.contains(literal), "{literal}");
+        }
+    }
+
+    /// In every bundled scheme each kind's colour is seen (3:1) on every surface it is drawn on,
+    /// and no two coloured kinds share a colour.
+    #[test]
+    fn every_bundled_schemes_kinds_are_seen_and_apart() {
+        for choice in ThemeChoice::ALL {
+            let Some(c) = Chrome::for_choice(choice) else {
+                continue;
+            };
+            for (index, name) in KIND_NAMES.iter().enumerate() {
+                for ground in c.control_grounds() {
+                    let ratio = c.kind(index).contrast(ground);
+                    assert!(
+                        ratio >= MIN_NON_TEXT_CONTRAST,
+                        "{choice}: {name} on {} at {ratio:.2}:1",
+                        ground.hex()
+                    );
+                }
+            }
+            // The last is "other", drawn in the dim text.
+            let coloured: std::collections::HashSet<String> =
+                (0..KIND_NAMES.len() - 1).map(|i| c.kind(i).hex()).collect();
+            assert_eq!(
+                coloured.len(),
+                KIND_NAMES.len() - 1,
+                "{choice}: two kinds alike"
+            );
+        }
+    }
+
+    /// The system theme's kinds are seen (3:1) on libadwaita's own light and dark windows and
+    /// headers, from its own state colours, and stay apart.
+    #[test]
+    fn a_system_themes_kinds_are_seen_on_adwaita() {
+        let h = Rgb::from_hex;
+        // (accent, success, warning, error), and the grounds: window and header.
+        for (mode, tones, grounds) in [
+            (
+                "light",
+                [h(0x1c71d8), h(0x1b8553), h(0x9c6e03), h(0xc01c28)],
+                [h(0xfafafb), h(0xffffff)],
+            ),
+            (
+                "dark",
+                [h(0x78aeed), h(0x8ff0a4), h(0xf8e45c), h(0xff7b63)],
+                [h(0x222226), h(0x2e2e32)],
+            ),
+        ] {
+            let tone = |t: Tone| match t {
+                Tone::Info => tones[0],
+                Tone::Success => tones[1],
+                Tone::Warning => tones[2],
+                Tone::Danger => tones[3],
+                Tone::Dim => unreachable!("only the last kind is dim"),
+            };
+            let mut seen = std::collections::HashSet::new();
+            for (index, (a, b, t)) in KIND_RECIPES[..KIND_RECIPES.len() - 1].iter().enumerate() {
+                let colour = tone(*a).mix(tone(*b), *t);
+                for ground in grounds {
+                    let ratio = colour.contrast(ground);
+                    assert!(
+                        ratio >= MIN_NON_TEXT_CONTRAST,
+                        "{mode}: {} at {ratio:.2}:1",
+                        KIND_NAMES[index]
+                    );
+                }
+                assert!(
+                    seen.insert(colour.hex()),
+                    "{mode}: {} alike",
+                    KIND_NAMES[index]
+                );
+            }
+            assert_eq!(KIND_RECIPES[KIND_RECIPES.len() - 1].0, Tone::Dim);
         }
     }
 

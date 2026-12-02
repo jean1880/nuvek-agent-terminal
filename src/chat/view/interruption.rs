@@ -285,10 +285,13 @@ impl InterruptionShelf {
                     b.add_css_class("pill");
                     let sink = self.sink.clone();
                     let active = self.active.clone();
-                    let popover = self.more_popover.clone();
+                    // Weak: the popover holds this button.
+                    let popover = self.more_popover.downgrade();
                     let decision = *d;
                     b.connect_clicked(move |_| {
-                        popover.popdown();
+                        if let Some(popover) = popover.upgrade() {
+                            popover.popdown();
+                        }
                         answer_active(&active, &sink, decision);
                     });
                     self.more_box.append(&b);

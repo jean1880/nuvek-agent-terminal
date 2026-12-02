@@ -665,9 +665,12 @@ impl Composer {
         });
 
         let weak = Rc::downgrade(self);
-        let popover = self.send_popover.clone();
+        // Weak: the popover holds this button, so a strong capture would keep both forever.
+        let popover = self.send_popover.downgrade();
         self.ask_several_btn.connect_clicked(move |_| {
-            popover.popdown();
+            if let Some(popover) = popover.upgrade() {
+                popover.popdown();
+            }
             let Some(c) = weak.upgrade() else {
                 return;
             };
@@ -1423,6 +1426,40 @@ pub(super) mod tests {
         assert_eq!(block_with_separators("typed\n\n", "B", ""), "B\n");
         assert_eq!(block_with_separators("typed", "B", "more"), "\n\nB\n\n");
         assert_eq!(block_with_separators("", "B", "\nmore"), "B\n");
+    }
+
+    #[test]
+    #[ignore = "native GTK; run alone in an isolated display"]
+    fn native_send_popover_is_freed_with_its_composer() {
+        crate::testutil::gtk_init().expect("GTK init");
+        crate::testutil::in_loop(|ctx| {
+            let composer = Composer::new();
+            let popover = composer.send_popover.downgrade();
+            let button = composer.ask_several_btn.downgrade();
+            let window = gtk4::Window::new();
+            window.set_child(Some(composer.widget()));
+            window.present();
+            crate::testutil::settle(ctx);
+            // As the view does: GtkTextView's own dispose never lets go of the typeahead.
+            composer.dispose();
+            assert_eq!(
+                Rc::strong_count(&composer),
+                1,
+                "something else holds the composer"
+            );
+            let root = composer.widget().downgrade();
+            drop(composer);
+            window.destroy();
+            drop(window);
+            assert!(
+                crate::testutil::pump_until(ctx, 5, || root.upgrade().is_none()),
+                "the composer's root outlived its window"
+            );
+            let freed = crate::testutil::pump_until(ctx, 5, || {
+                button.upgrade().is_none() && popover.upgrade().is_none()
+            });
+            assert!(freed, "the send popover outlived its composer's window");
+        });
     }
 
     #[test]

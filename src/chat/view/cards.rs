@@ -3091,7 +3091,8 @@ impl ApprovalCard {
                 }
                 let sink = self.sink.clone();
                 let request = a.request.clone();
-                let popover = popover.clone();
+                // Weak: the popover may hold this button, which would then keep it forever.
+                let popover = popover.downgrade();
                 if rule_menu && matches!(d, Decision::AllowAlways | Decision::AllowForSession) {
                     let tool = a.tool.clone();
                     let input_val = a.input.clone();
@@ -3101,14 +3102,15 @@ impl ApprovalCard {
                         .or_else(|| input_val.get("cwd"))
                         .and_then(Value::as_str)
                         .map(str::to_owned);
-                    let b_clone = b.clone();
-                    b.connect_clicked(move |_| {
-                        popover.popdown();
+                    b.connect_clicked(move |b| {
+                        if let Some(popover) = popover.upgrade() {
+                            popover.popdown();
+                        }
                         let confirm =
                             !cfg!(test) && crate::always_allow::confirm_rule_modification();
                         if confirm && !initial_cmd.is_empty() {
                             confirm_approval_rule(
-                                &b_clone,
+                                b,
                                 request.clone(),
                                 tool.clone(),
                                 initial_cmd.clone(),
@@ -3126,7 +3128,9 @@ impl ApprovalCard {
                     });
                 } else {
                     b.connect_clicked(move |_| {
-                        popover.popdown();
+                        if let Some(popover) = popover.upgrade() {
+                            popover.popdown();
+                        }
                         sink(RowEvent::Approve {
                             request: request.clone(),
                             decision: d,

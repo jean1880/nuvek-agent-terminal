@@ -89,7 +89,7 @@ impl Owned {
     }
 }
 
-/// One model's row and what it shows.
+/// One model's row and what it shows. Its widgets' handlers own it, so it holds them weakly.
 struct ModelRow {
     window: glib::WeakRef<crate::window::AgentTerminalWindow>,
     id: String,
@@ -101,10 +101,10 @@ struct ModelRow {
     /// Set while code moves a widget: its handler then does nothing.
     quiet: Cell<bool>,
     saved_best_for: RefCell<String>,
-    row: adw::ExpanderRow,
-    tier: adw::ComboRow,
-    toggles: Vec<(String, gtk4::ToggleButton)>,
-    best_for: adw::EntryRow,
+    row: glib::WeakRef<adw::ExpanderRow>,
+    tier: glib::WeakRef<adw::ComboRow>,
+    toggles: Vec<(String, glib::WeakRef<gtk4::ToggleButton>)>,
+    best_for: glib::WeakRef<adw::EntryRow>,
 }
 
 impl ModelRow {
@@ -130,19 +130,28 @@ impl ModelRow {
 
     /// Shows `e` (the model's effective tags) in the widgets, without writing anything.
     fn show(&self, e: Option<&Effective>) {
+        let (Some(row), Some(tier_row), Some(best_for)) = (
+            self.row.upgrade(),
+            self.tier.upgrade(),
+            self.best_for.upgrade(),
+        ) else {
+            return;
+        };
         self.quiet.set(true);
-        self.row.set_subtitle(&summary(e));
+        row.set_subtitle(&summary(e));
         let tier = e
             .and_then(|e| e.tier.as_deref())
             .and_then(|t| TIERS.iter().position(|x| *x == t))
             .map_or(0, |i| i as u32 + 1);
-        self.tier.set_selected(tier);
+        tier_row.set_selected(tier);
         for (tag, button) in &self.toggles {
-            button.set_active(e.is_some_and(|e| e.tags.contains(tag)));
+            if let Some(button) = button.upgrade() {
+                button.set_active(e.is_some_and(|e| e.tags.contains(tag)));
+            }
         }
         let note = e.and_then(|e| e.best_for.clone()).unwrap_or_default();
-        if self.best_for.text() != note {
-            self.best_for.set_text(&note);
+        if best_for.text() != note {
+            best_for.set_text(&note);
         }
         *self.saved_best_for.borrow_mut() = note;
         self.quiet.set(false);
@@ -399,7 +408,7 @@ impl AgentTerminalWindow {
         }
         for model in models {
             let row = self.model_tag_row(profile, driver, model, tags, timer);
-            out.push(row.row.clone().upcast());
+            out.push(row.upcast());
         }
         out
     }
@@ -411,7 +420,7 @@ impl AgentTerminalWindow {
         model: &agent_core::catalog::CatalogModel,
         tags: &agent_core::model_tags::ModelTags,
         timer: &Rc<EditDebounce>,
-    ) -> Rc<ModelRow> {
+    ) -> adw::ExpanderRow {
         let seen = tag_edit::effective(
             tags,
             Target {
@@ -489,10 +498,13 @@ impl AgentTerminalWindow {
             every_switch: RefCell::new(None),
             quiet: Cell::new(false),
             saved_best_for: RefCell::default(),
-            row: row.clone(),
-            tier: tier.clone(),
-            toggles,
-            best_for: best_for.clone(),
+            row: row.downgrade(),
+            tier: tier.downgrade(),
+            toggles: toggles
+                .iter()
+                .map(|(tag, button)| (tag.clone(), button.downgrade()))
+                .collect(),
+            best_for: best_for.downgrade(),
         });
         state.show(seen.as_ref());
 
@@ -516,7 +528,7 @@ impl AgentTerminalWindow {
                 }
             }
         ));
-        for (_, button) in &state.toggles {
+        for (_, button) in &toggles {
             button.connect_toggled(glib::clone!(
                 #[strong]
                 state,
@@ -527,7 +539,7 @@ impl AgentTerminalWindow {
                     let chosen: Vec<String> = state
                         .toggles
                         .iter()
-                        .filter(|(_, b)| b.is_active())
+                        .filter(|(_, b)| b.upgrade().is_some_and(|b| b.is_active()))
                         .map(|(t, _)| t.clone())
                         .collect();
                     state.write(Edit {
@@ -596,7 +608,7 @@ impl AgentTerminalWindow {
             move |_| state.reset()
         ));
         row.add_row(&reset_row);
-        state
+        row
     }
 }
 

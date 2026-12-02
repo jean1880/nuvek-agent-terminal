@@ -98,10 +98,9 @@ impl ProcFacts for ProcRoot {
     }
 
     fn children_of(&self, ppid: u32) -> Vec<u32> {
-        let tasks = match std::fs::read_dir(self.pid_dir(ppid).join("task")) {
-            Ok(t) => t,
-            // The parent is gone: it has no children to count.
-            Err(_) => return Vec::new(),
+        // The parent is gone: it has no children to count.
+        let Ok(tasks) = std::fs::read_dir(self.pid_dir(ppid).join("task")) else {
+            return Vec::new();
         };
         let mut out = Vec::new();
         let mut supported = true;

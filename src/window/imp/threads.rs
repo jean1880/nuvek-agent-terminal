@@ -7168,10 +7168,7 @@ impl AgentTerminalWindow {
         // last choice wins on reopen.
         let chosen = self.with_page_chat(page, |c| c.chosen_mode).flatten();
         let mode = start_mode(chosen, view.replayed_mode(), profile.default_mode);
-        let program = resolved
-            .program
-            .clone()
-            .unwrap_or_else(|| profile.command.clone());
+        let program = resolved.program.unwrap_or_else(|| profile.command.clone());
         let open = OpenSession {
             program: program.clone(),
             extra_args,
@@ -7570,7 +7567,7 @@ impl AgentTerminalWindow {
             session.shutdown(true);
             return;
         }
-        let clear_for = clear.clone();
+        let clear_for = clear;
         session.set_adapter_factory(Rc::new(move |asked, profile| {
             remote_agent_launch(driver, asked, profile, &clear_for)
         }));
@@ -11410,7 +11407,7 @@ pub(super) mod tests {
         assert_eq!(
             of(Driver::Claude),
             [
-                (Some(claude_id.clone()), "Claude".to_owned(), false),
+                (Some(claude_id), "Claude".to_owned(), false),
                 (Some(gateway_id.clone()), "Gateway".to_owned(), false),
             ],
             "Claude on its vendor and on the gateway, each its own group"
@@ -11731,7 +11728,7 @@ pub(super) mod tests {
         );
         assert_eq!(
             profile_source(&config, Some("claude-local"), Driver::Claude),
-            Some(ollama.clone().into())
+            Some(ollama.into())
         );
         // Switched to Codex, the local Claude thread runs Codex's own profile.
         assert_eq!(
@@ -11863,7 +11860,7 @@ pub(super) mod tests {
             .imp()
             .create_chat_thread(NewThread {
                 dir: Some(folder.path().to_string_lossy().into_owned()),
-                profile_id: Some(profile.id.clone()),
+                profile_id: Some(profile.id),
                 ..NewThread::new(Driver::Claude)
             })
             .unwrap();
@@ -13140,7 +13137,7 @@ pub(super) mod tests {
                 old_model = profile.default_model.replace("qwen3.5:9b".to_owned());
             }
         }
-        imp.new_chat_thread(Some(Driver::Codex), Some(folder.clone()), None);
+        imp.new_chat_thread(Some(Driver::Codex), Some(folder), None);
         let free_thread = imp
             .tabs
             .borrow()
@@ -13576,7 +13573,7 @@ pub(super) mod tests {
         );
         let view = ChatView::new(slot.clone());
         *slot.view.borrow_mut() = Some(view.downgrade());
-        let refused = view.clone();
+        let refused = view;
         crate::window::diff_panel::tests::a_refused_review_is_kept(move |text| {
             refused.submit_review(&text)
         });
@@ -14081,7 +14078,7 @@ pub(super) mod tests {
             let mut vendor = crate::config::new_agent_profile(Driver::Codex);
             vendor.id = "vendor-codex".into();
             config.borrow_mut().profiles = vec![free.clone(), paid, vendor];
-            let key = (free.command.clone(), free.env_file.clone());
+            let key = (free.command.clone(), free.env_file);
             let old = RESOLVED.with(|r| {
                 r.borrow_mut().insert(
                     key.clone(),
@@ -14129,7 +14126,7 @@ pub(super) mod tests {
                 .map(str::to_owned)
                 .collect();
             let profile = crate::config::new_agent_profile(Driver::Agy);
-            let key = (profile.command.clone(), profile.env_file.clone());
+            let key = (profile.command.clone(), profile.env_file);
             let old = RESOLVED.with(|r| {
                 r.borrow_mut().insert(
                     key.clone(),
@@ -14868,8 +14865,7 @@ pub(super) mod tests {
                 },
             )
         });
-        AgentAvailability::shared()
-            .set(Driver::Claude, Availability::Ready(profile.command.clone()));
+        AgentAvailability::shared().set(Driver::Claude, Availability::Ready(profile.command));
         imp.create_chat_thread(NewThread {
             dir: Some(dir.to_string_lossy().into_owned()),
             title: Some(title.into()),
@@ -15025,8 +15021,8 @@ pub(super) mod tests {
         let order = [
             ("sidebar", sidebar.clone()),
             ("transcript", transcript.clone()),
-            ("shelf", shelf.clone()),
-            ("composer", composer.clone()),
+            ("shelf", shelf),
+            ("composer", composer),
             ("drawer", drawer_box.clone()),
         ];
         for _ in 0..5 {
@@ -15809,7 +15805,7 @@ pub(super) mod tests {
             model: None,
             effort: None,
             mode: None,
-            ..spec.clone()
+            ..spec
         };
         let stored = StoredChoices {
             model: Some("default".into()),

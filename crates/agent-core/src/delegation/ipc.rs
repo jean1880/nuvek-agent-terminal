@@ -314,9 +314,8 @@ impl FrameDecoder {
         let body = std::mem::take(&mut self.body);
         self.body_len = None;
         self.header_len = 0;
-        let text = match String::from_utf8(body) {
-            Ok(t) => t,
-            Err(_) => return Some(Err(self.poison(FrameError::Utf8))),
+        let Ok(text) = String::from_utf8(body) else {
+            return Some(Err(self.poison(FrameError::Utf8)));
         };
         Some(serde_json::from_str::<Frame>(&text).map_err(|e| self.poison(json_error(&e))))
     }

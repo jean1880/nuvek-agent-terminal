@@ -412,7 +412,7 @@ fn frame_after(ctx: &glib::MainContext, window: &gtk4::Window, action: impl FnOn
     let took = Rc::new(Cell::new(None::<Duration>));
     let s = started.clone();
     let before = clock.connect_before_paint(move |_| s.set(Some(Instant::now())));
-    let (s, t) = (started.clone(), took.clone());
+    let (s, t) = (started, took.clone());
     let after = clock.connect_after_paint(move |_| {
         if let (Some(at), None) = (s.get(), t.get()) {
             t.set(Some(at.elapsed()));

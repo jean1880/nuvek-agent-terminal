@@ -629,7 +629,7 @@ impl Inner {
                 let Some(turn) = native_turn else {
                     return DelegatedOutcome::Refused(ErrorCode::StaleRun);
                 };
-                let tag = input.tag.clone();
+                let tag = input.tag;
                 if self.command(Command::DelegatedSteer {
                     text,
                     turn,

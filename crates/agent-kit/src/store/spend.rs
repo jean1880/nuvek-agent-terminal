@@ -817,7 +817,7 @@ mod tests {
         s.ensure_spend_index().expect("index");
         let (t, pt) = thread(&s, "/a", "claude", "opus");
         turn(&s, &t, &pt, Some(1.0), 1, NOON);
-        let other = path.clone();
+        let other = path;
         *s.between_spend_reads.borrow_mut() = Some(Box::new(move || {
             let writer = Store::open(&other).expect("second connection");
             writer.delete_thread(&t).expect("delete meanwhile");

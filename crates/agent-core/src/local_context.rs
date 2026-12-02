@@ -1372,7 +1372,7 @@ mod tests {
             context_tokens: 10_752,
             ..image_budget()
         };
-        let mut long = history.clone();
+        let mut long = history;
         long[2].content = "x".repeat(1000);
         let plan = plan_request("m", "p", &[], &long, &tight).unwrap();
         assert_eq!(plan.history_start, 4);

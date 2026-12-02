@@ -1808,7 +1808,7 @@ pub(super) mod tests {
         );
         assert!(!detached_parts.dialog.has_response("ask-agent"));
         assert!(!detached_parts.dialog.has_response("commit-first"));
-        let mut odd_base = conflicted.clone();
+        let mut odd_base = conflicted;
         odd_base.base = "release candidate".into();
         assert!(
             conflict_handoff_prompt(&odd_base).contains("git merge 'refs/heads/release candidate'")

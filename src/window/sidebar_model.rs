@@ -1787,7 +1787,7 @@ mod tests {
         for next in [
             model_of(rows.clone(), Some("a"), false),
             model_of(rows.clone(), Some("b"), true),
-            model_of(rows.clone(), None, true),
+            model_of(rows, None, true),
         ] {
             assert_eq!(redraw_for(Some(&drawn), &next), Redraw::Restyle);
         }
@@ -1910,11 +1910,7 @@ mod tests {
         let mut child = row("child", "/worktree", 30);
         child.compare_source = Some("source".into());
         let other = row("other", "/source", 20);
-        let group = group_rows(
-            vec![child.clone(), other.clone(), source.clone()],
-            &q(""),
-            false,
-        );
+        let group = group_rows(vec![child.clone(), other, source.clone()], &q(""), false);
         assert_eq!(group.len(), 1);
         assert_eq!(group[0].0, "/source");
         assert_eq!(

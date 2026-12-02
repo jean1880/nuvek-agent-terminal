@@ -1703,7 +1703,7 @@ mod tests {
             },
             ChildPolicyEcho {
                 mode: Mode::AcceptEdits,
-                ..echo.clone()
+                ..echo
             },
         ] {
             assert!(!child_echo_ok(&policy, &bad), "{bad:?}");
@@ -1862,7 +1862,7 @@ mod tests {
         let shown = image(b"png-bytes", 4, 2, true);
         let missing = image(b"other", 3, 1, false);
         let message = ChatMessage {
-            images: vec![shown.clone(), missing.clone()],
+            images: vec![shown.clone(), missing],
             ..ChatMessage::new("user", "what is this?")
         };
         let body = chat_request("m", std::slice::from_ref(&message), &[]);
@@ -1932,7 +1932,7 @@ mod tests {
         );
         assert_eq!(encode_stored_image(&good.meta, b"pixelz"), None, "hash");
         assert_eq!(encode_stored_image(&good.meta, b"pixels!"), None, "size");
-        let mut gif = good.meta.clone();
+        let mut gif = good.meta;
         gif.mime = "image/gif".into();
         assert_eq!(encode_stored_image(&gif, b"pixels"), None);
     }

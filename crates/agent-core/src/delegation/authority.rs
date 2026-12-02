@@ -680,7 +680,7 @@ mod tests {
         assert_eq!(a.depth, 1);
         assert_eq!(a.epoch, root.epoch);
         let b = a.child(w("bbbbbbbb"), TaskMode::Plan, lease()).expect("b");
-        assert_eq!(b.parent, Some(a.worker.clone()));
+        assert_eq!(b.parent, Some(a.worker));
         assert_eq!(b.root, root.worker);
         assert_eq!(b.depth, 2);
         assert_eq!(

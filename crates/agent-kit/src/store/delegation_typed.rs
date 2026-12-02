@@ -555,7 +555,7 @@ impl Store {
     pub fn delegation_subtree(&self, w: &WorkerId) -> Result<Vec<WorkerId>> {
         let row = self.worker_row(w)?;
         let all = self.delegation_workers_of_root(&row.root_id)?;
-        let mut out = vec![row.id.clone()];
+        let mut out = vec![row.id];
         let mut i = 0;
         while i < out.len() {
             let parent = out[i].clone();
@@ -797,7 +797,7 @@ impl Store {
         self.insert_delegation_operation(&OperationRow {
             id: op.to_string(),
             root_id: root.id.clone(),
-            principal_worker_id: principal.id.clone(),
+            principal_worker_id: principal.id,
             kind: name_of(&kind),
             idempotency_key: key,
             authority_epoch: root.authority_epoch,
@@ -1034,7 +1034,7 @@ impl Store {
             root_id: root.id.clone(),
             operation_id: None,
             sender_worker_id: principal.id.clone(),
-            recipient_worker_id: recipient.id.clone(),
+            recipient_worker_id: recipient.id,
             kind: name_of(&req.kind),
             reply_to: req.reply_to.as_ref().map(ToString::to_string),
             body: redact(&req.text),
@@ -2647,7 +2647,7 @@ impl Store {
         self.insert_delegation_operation(&OperationRow {
             id: op.to_string(),
             root_id: root.id.clone(),
-            principal_worker_id: principal.id.clone(),
+            principal_worker_id: principal.id,
             kind: name_of(&kind),
             idempotency_key: key,
             authority_epoch: root.authority_epoch,
@@ -2796,7 +2796,7 @@ impl Store {
     ) -> Result<String> {
         self.atomically(|s| {
             let w = s.worker_row(worker)?;
-            let Some(thread) = w.backing_thread_id.clone() else {
+            let Some(thread) = w.backing_thread_id else {
                 return Err(StoreError::Failed(
                     "only a supervised child has a backing thread".into(),
                 ));
@@ -3692,7 +3692,7 @@ mod tests {
     fn reserving_after_a_revocation_fails_the_operation_with_stale_epoch() {
         let f = fx();
         let child = spawn(&f.s, &f.root.worker, "k1");
-        let child_id = child.worker.clone().expect("worker");
+        let child_id = child.worker.expect("worker");
         let sent = new_op(send(
             &f.s,
             &f.root.worker,
@@ -3954,7 +3954,7 @@ mod tests {
         let s = open(&path);
         let retry = s
             .acknowledge_delegation_messages(&AckRequest {
-                principal: root.worker.clone(),
+                principal: root.worker,
                 request: ack_req(&[&report], "a1"),
             })
             .expect("s")
@@ -3995,7 +3995,7 @@ mod tests {
             .expect("running");
         // The run ends in the provider, but the app dies before step 5 commits.
         s.conn.execute_batch("BEGIN IMMEDIATE").expect("begin");
-        let child = op.worker.clone().expect("w");
+        let child = op.worker.expect("w");
         let thread = s
             .delegation_worker(child.as_str())
             .expect("q")
@@ -4038,7 +4038,7 @@ mod tests {
         let s = open(&path);
         let rec = s.reconcile_delegation_after_restart().expect("reconcile");
         assert_eq!(rec.runs, vec![run.clone()]);
-        assert_eq!(rec.workers, vec![child.clone()]);
+        assert_eq!(rec.workers, vec![child]);
         let r = s.delegation_run(run.as_str()).expect("q").expect("row");
         assert_eq!(r.state, "unknown", "never re-run, never guessed completed");
         let n: i64 = s
@@ -4075,7 +4075,7 @@ mod tests {
                 .backing_thread_id
                 .expect("thread");
         let link = LinkSpec {
-            worker: child.clone(),
+            worker: child,
             process_generation: 7,
             run: Some(run.clone()),
             category: EventCategory::Lifecycle,
@@ -4172,7 +4172,7 @@ mod tests {
         );
         // A second completion of the same run is refused and changes nothing.
         let c2 = f.s.complete_delegation_run(&Completion {
-            run: run.clone(),
+            run,
             state: RunState::Failed,
             worker_state: WorkerState::Failed,
             reason: None,
@@ -4185,7 +4185,7 @@ mod tests {
                 envelope: Envelope::new(Event::Notice { text: "x".into() }),
                 links: vec![LinkSpec {
                     process_generation: 0,
-                    worker: child.clone(),
+                    worker: child,
                     run: None,
                     category: EventCategory::Result,
                     invocation: None,
@@ -4285,7 +4285,7 @@ mod tests {
                 &f.root.worker,
                 &f.root.worker,
                 scope.clone(),
-                Some(c0.clone()),
+                Some(c0),
             ))
             .expect("s")
             .expect("page");
@@ -4302,7 +4302,7 @@ mod tests {
                     e2.seq,
                     LinkSpec {
                         process_generation: 0,
-                        worker: child.clone(),
+                        worker: child,
                         run: None,
                         category: EventCategory::Activity,
                         invocation: None,
@@ -4371,7 +4371,7 @@ mod tests {
             &root.worker,
             &root.worker,
             vec![root.worker.clone()],
-            Some(cursor.clone()),
+            Some(cursor),
         );
         assert!(s.read_delegation_page(&q2).expect("s").is_ok());
         drop(s);
@@ -4621,7 +4621,7 @@ mod tests {
         let mut q = query(
             &f.root.worker,
             &f.root.worker,
-            vec![f.root.worker.clone(), child.clone()],
+            vec![f.root.worker.clone(), child],
             None,
         );
         q.max_events = 500;
@@ -4716,9 +4716,9 @@ mod tests {
                 .expect("revoke");
         assert_eq!(r.authority_epoch, 1);
         assert_eq!(r.closed, vec![child.clone(), grandchild.clone()]);
-        assert!(r.cancelled.contains(&queued.message.clone().expect("m")));
+        assert!(r.cancelled.contains(&queued.message.expect("m")));
         assert!(
-            !r.cancelled.contains(&report.message.clone().expect("m")),
+            !r.cancelled.contains(&report.message.expect("m")),
             "child→parent data stays"
         );
         assert!(r.effect.kill_tokens.contains(&child));
@@ -4787,7 +4787,7 @@ mod tests {
                 .expect("s")
                 .expect("revoked");
         assert_eq!(r.closed, {
-            let mut v = vec![child.clone(), grandchild.clone()];
+            let mut v = vec![child, grandchild];
             v.sort();
             v
         });
@@ -5256,10 +5256,10 @@ mod tests {
         let f = fx();
         let a_child = spawn(&f.s, &f.root.worker, "k1");
         let a_worker = a_child.worker.clone().expect("w");
-        let a_run = a_child.run.clone().expect("r");
+        let a_run = a_child.run.expect("r");
         let (b, b_thread, b_child) = second_root(&f.s);
         let b_worker = b_child.worker.clone().expect("w");
-        let b_run = b_child.run.clone().expect("r");
+        let b_run = b_child.run.expect("r");
         let b_pt =
             f.s.add_provider_thread(&b_thread, "codex", "gpt")
                 .expect("pt");
@@ -5336,11 +5336,7 @@ mod tests {
         let refused = [
             f.s.relink_delegation_history(&f.root.worker, &[], &[alias(&a_pt, &b_worker)]),
             f.s.relink_delegation_history(&f.root.worker, &[], &[alias(&b_pt, &a_worker)]),
-            f.s.relink_delegation_history(
-                &f.root.worker,
-                &[(a_event.seq, link(Some(b_run.clone())))],
-                &[],
-            ),
+            f.s.relink_delegation_history(&f.root.worker, &[(a_event.seq, link(Some(b_run)))], &[]),
             f.s.relink_delegation_history(&f.root.worker, &[(b_event.seq, link(None))], &[]),
         ];
         for (i, r) in refused.iter().enumerate() {
@@ -5475,10 +5471,7 @@ mod tests {
         let a = spawn(&f.s, &f.root.worker, "k1");
         let a_worker = a.worker.clone().expect("w");
         let (_b, _b_thread, b_child) = second_root(&f.s);
-        let (b_worker, b_run) = (
-            b_child.worker.clone().expect("w"),
-            b_child.run.clone().expect("r"),
-        );
+        let (b_worker, b_run) = (b_child.worker.clone().expect("w"), b_child.run.expect("r"));
         let count =
             |sql: &str| -> i64 { f.s.conn.query_row(sql, [], |r| r.get(0)).expect("count") };
         let events = count("SELECT COUNT(*) FROM events");
@@ -5511,7 +5504,7 @@ mod tests {
         };
         assert!(f
             .s
-            .complete_delegation_run(&completion(b_run.clone(), vec![a_link.clone()]))
+            .complete_delegation_run(&completion(b_run.clone(), vec![a_link]))
             .is_err());
         // A's own run with an event that does not name A's worker is refused too.
         let root_link = LinkSpec {
@@ -5585,7 +5578,7 @@ mod tests {
             ),
             (
                 "another root's run",
-                b_child.run.clone().expect("r"),
+                b_child.run.expect("r"),
                 DeliveryState::ProviderConfirmed,
             ),
             (
@@ -5595,7 +5588,7 @@ mod tests {
             ),
             (
                 "a sibling's run",
-                sibling.run.clone().expect("r"),
+                sibling.run.expect("r"),
                 DeliveryState::ProviderConfirmed,
             ),
         ] {
@@ -5717,11 +5710,11 @@ mod tests {
                 AcceptPlan::Cancel,
             )
         };
-        for (key, run) in [("c1", b_child.run.clone()), ("c2", sibling.run.clone())] {
+        for (key, run) in [("c1", b_child.run), ("c2", sibling.run)] {
             let r = cancel(key, vec![run.expect("r")]);
             assert!(r.is_err(), "{key}: {r:?}");
         }
-        let ok = new_op(cancel("c3", vec![a.run.clone().expect("r")]));
+        let ok = new_op(cancel("c3", vec![a.run.expect("r")]));
         assert_eq!(ok.receipt["state"], json!("stopping"));
         // A child's hidden thread cannot be made a root.
         let hidden =

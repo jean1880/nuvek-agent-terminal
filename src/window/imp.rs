@@ -3158,12 +3158,12 @@ impl AgentTerminalWindow {
             self.shell_controls.borrow_mut().extend([
                 menu_btn.upcast::<gtk4::Widget>(),
                 new_btn.clone().upcast::<gtk4::Widget>(),
-                diff_btn.clone().upcast(),
+                diff_btn.upcast(),
                 drawer_btn.clone().upcast(),
             ]);
             // Both panels' toggles stay at every width, as the Threads one always has; the
             // drawer's toggle and "+" (New Thread is in the menu too) make room.
-            panel_buttons.extend([drawer_btn, new_btn.clone()]);
+            panel_buttons.extend([drawer_btn, new_btn]);
         }
         self.setup_shell(container, &tab_view);
         self.add_narrow_breakpoint(&panel_buttons);
@@ -6192,7 +6192,7 @@ impl AgentTerminalWindow {
             return;
         };
         let Some(store) = profile.session_store.clone() else {
-            self.show_resume_id_dialog(Some(profile.name.clone()));
+            self.show_resume_id_dialog(Some(profile.name));
             return;
         };
         let title_pointer = profile.session_title.clone();
@@ -6345,7 +6345,7 @@ impl AgentTerminalWindow {
             }
         ));
 
-        let id_profile = profile.name.clone();
+        let id_profile = profile.name;
         enter_id.connect_clicked(glib::clone!(
             #[weak]
             obj,
@@ -9620,7 +9620,7 @@ mod tests {
             .unwrap();
         let ctx = glib::MainContext::default();
         let found = ctx
-            .block_on(thread_enclosing_repo(thread.to_string()))
+            .block_on(thread_enclosing_repo(thread))
             .expect("the discovery thread answered")
             .expect("the session's repository");
         assert_eq!(
@@ -10456,7 +10456,7 @@ mod tests {
         }
         crate::chat::view::demo::observe_demo_quota(&crate::account_status::AccountStatus::shared());
         window.present();
-        let root: gtk4::Widget = content.clone().upcast();
+        let root: gtk4::Widget = content.upcast();
         let mut failures = Vec::new();
         let mut report = String::new();
         // As it opens, at its default size: nothing in the first frames may want more either.
@@ -11087,8 +11087,7 @@ mod tests {
         imp.reload_summaries();
         let rows = imp.sidebar_rows();
         assert_eq!(rows.iter().filter(|r| r.archived).count(), 1);
-        let hidden =
-            crate::window::sidebar_model::group_rows(rows.clone(), &Default::default(), false);
+        let hidden = crate::window::sidebar_model::group_rows(rows, &Default::default(), false);
         assert_eq!(
             hidden.iter().map(|(_, r)| r.len()).sum::<usize>(),
             2,

@@ -1394,7 +1394,7 @@ impl super::AgentTerminalWindow {
         dialog.set_child(Some(&toolbar));
 
         type RefreshSlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
-        let filter = Rc::new(RefCell::new(filter_thread.clone()));
+        let filter = Rc::new(RefCell::new(filter_thread));
         let refresh: RefreshSlot = Rc::new(RefCell::new(None));
         let refresh_fn: Rc<dyn Fn()> = Rc::new({
             let obj = self.obj().downgrade();
@@ -1412,7 +1412,7 @@ impl super::AgentTerminalWindow {
                 let list_w = list_w.clone();
                 let stack_w = stack_w.clone();
                 let empty_w = empty_w.clone();
-                let obj_c = obj.clone();
+                let obj_c = obj;
                 let dialog_c = dialog_w.clone();
                 let refresh_w = self_refresh_w.clone();
                 glib::MainContext::default().spawn_local(async move {
@@ -1494,7 +1494,7 @@ impl super::AgentTerminalWindow {
                                 return;
                             }
                             let id_fetch = id_run.clone();
-                            let w_c = w.clone();
+                            let w_c = w;
                             glib::MainContext::default().spawn_local(async move {
                                 let id_q = id_fetch.clone();
                                 let fresh =
@@ -1656,7 +1656,6 @@ impl super::AgentTerminalWindow {
 
         let open_new = {
             let obj = self.obj().downgrade();
-            let filter = filter.clone();
             let refresh_w = Rc::downgrade(&refresh);
             move || {
                 if let Some(w) = obj.upgrade() {
@@ -1972,7 +1971,7 @@ impl super::AgentTerminalWindow {
             }
         };
         sync_target_fields();
-        let sync_t = sync_target_fields.clone();
+        let sync_t = sync_target_fields;
         target_row.connect_selected_notify(move |_| sync_t());
 
         // When group
@@ -2178,14 +2177,14 @@ impl super::AgentTerminalWindow {
         sync_when_fields();
         let s1 = sync_when_fields.clone();
         kind_row.connect_selected_notify(move |_| s1());
-        let s2 = sync_when_fields.clone();
+        let s2 = sync_when_fields;
         ends_row.connect_selected_notify(move |_| s2());
 
         toolbar.set_content(Some(&page));
         dialog.set_child(Some(&toolbar));
 
         // Live secret preview notice
-        let sw = secret_warn.clone();
+        let sw = secret_warn;
         buffer.connect_changed(move |buf| {
             let text = buf.text(&buf.start_iter(), &buf.end_iter(), false);
             let has_secret = redact(&text) != text.as_str();
@@ -2242,7 +2241,7 @@ impl super::AgentTerminalWindow {
 
                 let target = if is_new_thread {
                     Target::NewThread {
-                        folder: folder.clone(),
+                        folder,
                         driver,
                         profile_id: profile_row
                             .selected()
@@ -2318,14 +2317,14 @@ impl super::AgentTerminalWindow {
                     _ => {
                         let (y, m, d) = parse_ymd(&end_date_row.text())
                             .ok_or("Enter a valid end date (YYYY-MM-DD).")?;
-                        let at = match GlibLocalClock.resolve_local(y, m, d, 23, 59) {
-                            agent_core::schedule::ResolveLocal::Exact(at)
-                            | agent_core::schedule::ResolveLocal::SkippedSpringForward(at)
-                            | agent_core::schedule::ResolveLocal::AmbiguousFallBack {
-                                first: at,
-                                ..
-                            } => at,
-                            _ => return Err("That end date is invalid."),
+                        let (agent_core::schedule::ResolveLocal::Exact(at)
+                        | agent_core::schedule::ResolveLocal::SkippedSpringForward(at)
+                        | agent_core::schedule::ResolveLocal::AmbiguousFallBack {
+                            first: at,
+                            ..
+                        }) = GlibLocalClock.resolve_local(y, m, d, 23, 59)
+                        else {
+                            return Err("That end date is invalid.");
                         };
                         Ends::OnDate { at }
                     }
@@ -2358,7 +2357,7 @@ impl super::AgentTerminalWindow {
             let save = save_btn.downgrade();
             let error = error_label.downgrade();
             let saving = saving.clone();
-            let generation = validation_generation.clone();
+            let generation = validation_generation;
             move || {
                 if saving.get() {
                     return;

@@ -918,7 +918,7 @@ impl Composer {
         let formats = clipboard.formats();
         if formats.contains_type(gdk::FileList::static_type()) {
             let weak = Rc::downgrade(self);
-            let clipboard = clipboard.clone();
+            let clipboard = clipboard;
             glib::spawn_future_local(async move {
                 let Ok(Some(value)) = clipboard
                     .read_value_future(gdk::FileList::static_type(), glib::Priority::DEFAULT)
@@ -1031,7 +1031,7 @@ impl Composer {
                 // Debounced: each keystroke restarts the timer and drops the in-flight reply.
                 self.files.borrow_mut().cancel();
                 self.cancel_file_timer();
-                let query = trigger.query.clone();
+                let query = trigger.query;
                 let host = Rc::downgrade(&host);
                 let files = Rc::downgrade(&self.files);
                 let timer = Rc::downgrade(&self.file_timer);
@@ -1188,7 +1188,7 @@ impl Composer {
                 match builtin {
                     Some(b) if super::typeahead::runs_immediately(b) => {
                         // Run locally; the typed trigger goes away.
-                        let (new, cursor) = apply_completion(&text, trigger.range.clone(), "");
+                        let (new, cursor) = apply_completion(&text, trigger.range, "");
                         self.replace(&new, cursor);
                         if let Some(host) = self.host() {
                             host.run_builtin(b.name);
@@ -1197,22 +1197,21 @@ impl Composer {
                     _ => {
                         // Needs an argument: complete the name and let the user type it.
                         let (new, cursor) =
-                            apply_completion(&text, trigger.range.clone(), &item.insert_text);
+                            apply_completion(&text, trigger.range, &item.insert_text);
                         self.replace(&new, cursor);
                     }
                 }
             }
             Entry::Command(item) if item.kind == CompletionKind::Saved => {
-                self.expand_saved(&item.name, &text, trigger.range.clone());
+                self.expand_saved(&item.name, &text, trigger.range);
             }
             Entry::Command(item) => {
-                let (new, cursor) =
-                    apply_completion(&text, trigger.range.clone(), &item.insert_text);
+                let (new, cursor) = apply_completion(&text, trigger.range, &item.insert_text);
                 self.replace(&new, cursor);
             }
             Entry::File(path) => {
                 let insert = format!("@{path} ");
-                let (new, cursor) = apply_completion(&text, trigger.range.clone(), &insert);
+                let (new, cursor) = apply_completion(&text, trigger.range, &insert);
                 self.replace(&new, cursor);
             }
         }

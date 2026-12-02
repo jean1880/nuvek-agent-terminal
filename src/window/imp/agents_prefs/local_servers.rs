@@ -487,7 +487,7 @@ impl AgentTerminalWindow {
 
         let kind_id = id.clone();
         let kind_scan = scan.clone();
-        let kind_free = (free_row.downgrade(), free_quiet.clone());
+        let kind_free = (free_row.downgrade(), free_quiet);
         let kind_row = self.choice_row(
             "Server Type",
             SERVER_TYPE_HELP,

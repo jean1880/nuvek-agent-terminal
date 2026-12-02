@@ -1935,7 +1935,7 @@ pub(crate) mod tests {
 
         // A request arriving while in Bypass is answered too.
         subscriber.scoped(&ScopedEnvelope {
-            scope: live.clone(),
+            scope: live,
             envelope: approval("later", vec![Decision::Allow, Decision::Deny]),
         });
         inner.allow_worker_requests();

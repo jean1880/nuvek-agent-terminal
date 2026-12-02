@@ -532,7 +532,7 @@ mod tests {
         );
         // The Local runner takes nothing into a running turn: it waits for the next, and a
         // this_run message is refused.
-        let local = target(Driver::Local, Some(run.clone()));
+        let local = target(Driver::Local, Some(run));
         assert_eq!(
             plan_delivery(&local, Delivery::ThisRun, None),
             Err(ErrorCode::UnsupportedDelivery)
@@ -559,7 +559,7 @@ mod tests {
             plan_delivery(&idle, Delivery::NextTurn, None),
             Ok(DeliveryPlan::StartTurn)
         );
-        let mut dead = claude.clone();
+        let mut dead = claude;
         dead.process_alive = false;
         assert_eq!(
             plan_delivery(&dead, Delivery::ThisRun, None),
@@ -571,7 +571,7 @@ mod tests {
             Err(ErrorCode::StaleRun)
         );
         // A closed target.
-        let mut closed = codex.clone();
+        let mut closed = codex;
         closed.closed = true;
         assert_eq!(
             plan_delivery(&closed, Delivery::Auto, None),

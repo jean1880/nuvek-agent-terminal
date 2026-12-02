@@ -1738,7 +1738,7 @@ mod tests {
             0,
             "its caller reports it, not the writer"
         );
-        let t3 = t.clone();
+        let t3 = t;
         let ok = writer.call_result("a good job", move |s| s.rename_thread(&t3, "ok"));
         assert!(ok.recv().expect("answered").is_ok());
     }
@@ -2081,7 +2081,7 @@ mod tests {
             .item("a1"),
             Envelope::new(Event::ContentDelta {
                 stream: StreamKind::Assistant,
-                text: line.clone(),
+                text: line,
             })
             .item("a1"),
         ] {

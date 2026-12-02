@@ -1934,7 +1934,7 @@ mod tests {
             let Some(f) = fixture() else { return };
             let info = WorktreeInfo {
                 base: None,
-                ..f.info.clone()
+                ..f.info
             };
             let p = preflight_with(&info, &env()).unwrap();
             assert_eq!(p.base, "main");
@@ -2293,7 +2293,7 @@ mod tests {
                 .contains("cannot start with '-'"));
             let same = WorktreeInfo {
                 base: Some("feat".into()),
-                ..f.info.clone()
+                ..f.info
             };
             assert!(preflight_with(&same, &env()).is_err());
         }

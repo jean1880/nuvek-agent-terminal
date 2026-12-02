@@ -809,7 +809,7 @@ mod tests {
             t.sort();
             t
         };
-        let mut both = vec![one.clone(), two.clone()];
+        let mut both = vec![one.clone(), two];
         both.sort();
         assert_eq!(threads("deploy"), both);
         assert_eq!(threads("deploy #review"), std::slice::from_ref(&one));
@@ -1046,7 +1046,7 @@ mod tests {
         let reader = Rc::new(Store::open(&path).expect("reader"));
         let writer = StoreWriter::spawn(&path).expect("writer");
         let queued = StoreHandle::Queued {
-            reader: reader.clone(),
+            reader,
             writer: writer.clone(),
         };
         let inline = StoreHandle::Inline(Rc::new(store()));

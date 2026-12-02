@@ -1577,7 +1577,7 @@ mod tests {
         // The whole pair commits together.
         let rw = worker(&r.root_worker_id, "ro", None, "root", 0);
         s.insert_delegation_root(&r, &rw).expect("root");
-        assert_eq!(s.delegation_root("ro").expect("q"), Some(r.clone()));
+        assert_eq!(s.delegation_root("ro").expect("q"), Some(r));
         assert_eq!(
             s.delegation_root_of_thread(&thread)
                 .expect("q")
@@ -2043,7 +2043,7 @@ mod tests {
                 .collect()
         };
         assert_eq!(offered(&root_thread), [(visible.clone(), Relation::Fork)]);
-        assert_eq!(offered(&visible), [(root_thread.clone(), Relation::Source)]);
+        assert_eq!(offered(&visible), [(root_thread, Relation::Source)]);
         assert!(
             offered(&from_hidden).is_empty(),
             "a hidden source is never offered"

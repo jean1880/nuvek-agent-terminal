@@ -472,7 +472,7 @@ mod tests {
         root_req.child_mcp = grants.clone();
         let root = prepare_with(&root_req, [10; 32], 12).expect("root");
         assert!(root.child_mcp.is_empty());
-        let root_path = root.overlay.clone().expect("overlay");
+        let root_path = root.overlay.expect("overlay");
         let root_json: Value =
             serde_json::from_slice(&std::fs::read(&root_path).expect("read")).expect("json");
         assert!(root_json["mcpServers"].get("discussion").is_none());

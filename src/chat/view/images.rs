@@ -537,8 +537,7 @@ pub fn open_viewer(
     let current = Rc::new(Cell::new(index.min(refs.len().saturating_sub(1))));
     let shown: Rc<RefCell<Option<gdk::Texture>>> = Rc::default();
     let show = {
-        let (refs, agent, current, shown) =
-            (refs.clone(), agent.clone(), current.clone(), shown.clone());
+        let (refs, agent, current, shown) = (refs.clone(), agent, current.clone(), shown.clone());
         // Weak: the buttons hold `step`, which holds this; strong widgets here would be a cycle
         // that keeps every viewer (and its texture) alive after it closes.
         let (title, picture, prev, next, counter) = (

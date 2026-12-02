@@ -1264,7 +1264,7 @@ impl DiffPanel {
         content.append(&review_bar.region);
         let shared_colours = Rc::new(RefCell::new(colours.clone()));
         let review = review::Review::new(&review_bar, Rc::clone(&shared_colours));
-        let (review_send, review_discard) = (review_bar.send.clone(), review_bar.discard.clone());
+        let (review_send, review_discard) = (review_bar.send.clone(), review_bar.discard);
         let commit = CommitBar::new();
         let commit_separator = gtk4::Separator::new(gtk4::Orientation::Horizontal);
         commit
@@ -3392,7 +3392,7 @@ index 1111111..2222222 100644
             None,
             "another thread's drafts are not taken"
         );
-        panel.restore_review("t1", vec![stored.clone()]);
+        panel.restore_review("t1", vec![stored]);
         assert!(saved.borrow().is_empty());
         assert_eq!(
             panel.review.bar_view(),
@@ -4063,7 +4063,7 @@ index 1111111..2222222 100644
         );
 
         // The real check, off the main thread.
-        let (folder, root) = (sub.clone(), top.clone());
+        let (folder, root) = (sub, top);
         ctx.spawn_local(async move {
             let found = gtk4::gio::spawn_blocking(move || {
                 agent_kit::review_check::check(&folder, Some(&root), &asks)

@@ -474,7 +474,7 @@ mod tests {
     #[test]
     fn a_baseline_round_trips_and_a_malformed_one_is_dropped_not_the_link() {
         let l = based("src", 3, TREE);
-        assert_eq!(ForkLink::parse(&l.to_json()), Some(l.clone()));
+        assert_eq!(ForkLink::parse(&l.to_json()), Some(l));
         let sha256 = "a".repeat(64);
         assert_eq!(
             ForkLink::parse(&based("src", 3, &sha256).to_json())
@@ -516,7 +516,7 @@ mod tests {
             }),
             ..link("src", 3)
         };
-        assert_eq!(ForkLink::parse(&kept.to_json()), Some(kept.clone()));
+        assert_eq!(ForkLink::parse(&kept.to_json()), Some(kept));
         assert!(
             !link("src", 3).to_json().contains("kept"),
             "an unsettled link is written as before"
@@ -714,7 +714,7 @@ mod tests {
         // Undone: only links that still record exactly that are cleared.
         let undone = unsettle("b", Some(&over_sibling), "c", Some(&sibling));
         assert_eq!(undone.len(), 1);
-        assert_eq!(undone[0], ("b".to_owned(), fork.clone()));
+        assert_eq!(undone[0], ("b".to_owned(), fork));
         assert!(unsettle("c", Some(&sibling), "b", Some(&over_sibling)).is_empty());
     }
 

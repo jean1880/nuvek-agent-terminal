@@ -700,7 +700,7 @@ impl Prompts {
             name: fields.name.clone(),
             name_row: fields.name_row.clone(),
             folder: fields.folder.clone(),
-            folder_row: fields.folder_row.clone(),
+            folder_row: fields.folder_row,
         };
         shown.name(&label);
         shown

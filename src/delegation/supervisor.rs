@@ -264,7 +264,7 @@ mod tests {
             ..Default::default()
         };
         let local = TEST_LOCAL.with(|l| l.borrow_mut().take());
-        let mut profiles = vec![profile.clone()];
+        let mut profiles = vec![profile];
         if local.is_some() {
             profiles.push(Profile {
                 id: "local".into(),
@@ -290,7 +290,7 @@ mod tests {
             profiles
         };
         let services = AppServices {
-            handle: store.clone().into(),
+            handle: store.into(),
             store_path: None,
             app_pid: std::process::id(),
             bridge_command: PathBuf::from("/usr/bin/agent-terminal"),
@@ -3615,7 +3615,7 @@ impl Supervisor {
                                 }
                                 bytes += serde_json::to_vec(&envelope)?.len();
                                 if bytes > HISTORY_BYTES || out.len() >= HISTORY_EVENTS {
-                                    out.push(agent_core::delegation::scope::ScopedEnvelope{scope:agent_core::delegation::scope::Scope{root:root_id.clone(),worker:worker.clone(),generation,run:run.clone()},envelope:agent_core::event::Envelope::new(agent_core::event::Event::Notice{text:format!("Inspector replay truncated before event {seq}; older history remains available through paginated worker read.")})});
+                                    out.push(agent_core::delegation::scope::ScopedEnvelope{scope:agent_core::delegation::scope::Scope{root:root_id.clone(),worker,generation,run},envelope:agent_core::event::Envelope::new(agent_core::event::Event::Notice{text:format!("Inspector replay truncated before event {seq}; older history remains available through paginated worker read.")})});
                                     break 'workers;
                                 }
                                 out.push(agent_core::delegation::scope::ScopedEnvelope {

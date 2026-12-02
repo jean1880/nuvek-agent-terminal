@@ -833,7 +833,7 @@ pub fn model_picker(ctx: &PanelCtx) {
             // to the source and forwards to whoever is registered here. An unchanged list is
             // not rebuilt, so a background refresh keeps the scroll position.
             let live = {
-                let (groups, render) = (groups.clone(), render.clone());
+                let (groups, render) = (groups, render.clone());
                 Rc::new(move || {
                     let now = read();
                     if *groups.borrow() != now {

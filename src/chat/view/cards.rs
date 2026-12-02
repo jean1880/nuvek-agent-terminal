@@ -2003,7 +2003,7 @@ impl ToolCard {
 
         let id = id.to_owned();
         let sink = sink.clone();
-        let (detail_id, detail_sink) = (id.to_owned(), sink.clone());
+        let (detail_id, detail_sink) = (id.clone(), sink.clone());
         let edit = is_edit.clone();
         let diff_toggle = diff.toggle.clone();
         header.connect_clicked(glib::clone!(
@@ -3654,8 +3654,7 @@ pub(super) fn suggestion_flow(
     }
 
     {
-        let buttons = weak_buttons.clone();
-        let in_sync = in_sync.clone();
+        let buttons = weak_buttons;
         entry.connect_changed(move |ent| {
             if in_sync.get() {
                 return;
@@ -4200,7 +4199,7 @@ pub(crate) mod tests {
                 title: "Bash".into(),
                 input: Some(serde_json::json!({"command": "seq 100"})),
                 input_text: String::new(),
-                output: output.clone(),
+                output,
                 error: Some("exit status 1".into()),
                 status: ToolStatus::Failed,
                 reported_model: None,
@@ -4232,7 +4231,7 @@ pub(crate) mod tests {
 
         // The approval card's details, raw request and diff, and the error row.
         let approval = ApprovalCard::new(&sink);
-        let missing = crate::testutil::blocks_without_copy(&approval.root.clone().upcast());
+        let missing = crate::testutil::blocks_without_copy(&approval.root.upcast());
         assert!(missing.is_empty(), "{missing:?}");
         let failed = error_row("boom");
         let copies = crate::testutil::descendants(failed.upcast_ref())
@@ -4916,7 +4915,7 @@ pub(crate) mod tests {
     /// suggestion buttons.
     pub(crate) fn click_targets_hold_no_selectable_labels() {
         let events = Rc::new(RefCell::new(Vec::new()));
-        let received = events.clone();
+        let received = events;
         let sink: RowSink = Rc::new(move |event| received.borrow_mut().push(event));
         let mut transcript = super::super::model::Transcript::new();
         for env in super::super::demo::DemoBackend::script_envelopes() {

@@ -1722,7 +1722,7 @@ mod runner {
         run.send(Command::Control {
             id: "enable-busy".into(),
             control: agent_core::adapter::Control::McpToggle {
-                server: server.clone(),
+                server,
                 enabled: true,
             },
         });

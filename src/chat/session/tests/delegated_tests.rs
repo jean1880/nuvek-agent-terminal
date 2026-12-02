@@ -857,7 +857,7 @@ fn agy_final_launch_refusal_exposes_no_process_or_successful_facts() {
             LaunchEnv::default(),
             SessionOptions {
                 generation_base: ProcessGeneration(0),
-                hooks: Some(hooks.clone()),
+                hooks: Some(hooks),
                 child: None,
             },
         );
@@ -1857,7 +1857,7 @@ fn a_rebind_around_a_roots_switch_lets_the_switch_start_the_new_agent() {
                 child: None,
             },
         );
-        let factory = new.clone();
+        let factory = new;
         session.set_adapter_factory(Rc::new(move |d, _| {
             launch_of(FakeAdapter::boxed(d, &factory))
         }));
@@ -1914,7 +1914,7 @@ fn a_root_is_woken_by_news_only_when_idle_within_the_cap_and_never_after_a_stop(
             minimal_env(dir.path()),
             SessionOptions {
                 generation_base: ProcessGeneration(0),
-                hooks: Some(hooks.clone()),
+                hooks: Some(hooks),
                 child: None,
             },
         );
@@ -2830,7 +2830,7 @@ fn held_news_rides_on_a_live_message_written_mid_turn() {
             minimal_env(dir.path()),
             SessionOptions {
                 generation_base: ProcessGeneration(0),
-                hooks: Some(hooks.clone()),
+                hooks: Some(hooks),
                 child: None,
             },
         );

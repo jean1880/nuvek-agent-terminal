@@ -724,7 +724,7 @@ fn model_schema() -> Value {
                                         the user's own tag file, the shared tag file or the \
                                         built-in list; null when it has none."},
         "effort_for": {"type": ["object", "null"], "properties": {
-            "fast": tier_effort.clone(), "standard": tier_effort.clone(), "deep": tier_effort},
+            "fast": tier_effort, "standard": tier_effort, "deep": tier_effort},
             "description": "The effort to spawn this model with, per task tier (effort_policy \
                             clamped to the model's efforts); null without a policy or efforts."}},
         "required": ["id", "efforts"]})
@@ -736,7 +736,7 @@ fn effort_policy_schema() -> Value {
     json!({"type": "object", "properties": {
         "ladder": {"type": "array", "items": {"type": "string"}, "maxItems": 16,
                    "description": "Efforts from least to most."},
-        "fast": tier_effort.clone(), "standard": tier_effort.clone(), "deep": tier_effort,
+        "fast": tier_effort, "standard": tier_effort, "deep": tier_effort,
         "reserved": {"type": "array", "items": {"type": "string"}, "maxItems": 16,
                      "description": "Only for work that needs them: effort multiplies quota burn."}},
         "required": ["ladder", "reserved"]})
@@ -1161,7 +1161,7 @@ mod tests {
             m.remove("effort");
         }
         assert!(validate(&schema, &page(no_identity_field), "list").is_err());
-        let mut no_path = summary.clone();
+        let mut no_path = summary;
         if let Some(m) = no_path["workspace"].as_object_mut() {
             m.remove("path");
         }

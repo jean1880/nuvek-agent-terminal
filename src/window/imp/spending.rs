@@ -774,7 +774,7 @@ fn show_loaded(
     let period = Rc::new(Cell::new(0usize));
     let group = Rc::new(Cell::new(0usize));
     let redraw: Rc<dyn Fn()> = {
-        let (content, loaded, names, plan) = (content.clone(), loaded.clone(), names, plan);
+        let (content, loaded, names, plan) = (content.clone(), loaded, names, plan);
         let (period, group) = (period.clone(), group.clone());
         Rc::new(move || {
             if let Some(report) = loaded.report(period.get(), group.get()) {
@@ -811,7 +811,7 @@ fn show_loaded(
     by.set_halign(gtk4::Align::End);
     by.set_hexpand(true);
     {
-        let (group, redraw) = (group.clone(), redraw.clone());
+        let (group, redraw) = (group, redraw.clone());
         by.connect_selected_notify(move |d| {
             let i = d.selected() as usize;
             if i < Group::ALL.len() && group.get() != i {

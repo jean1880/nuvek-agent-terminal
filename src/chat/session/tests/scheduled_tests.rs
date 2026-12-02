@@ -202,7 +202,7 @@ fn async_hook_check_failure_cancels_pending_scheduled_prompt() {
         let session = ChatSession::new(
             Box::new(AgyAdapter::new("agy")),
             open,
-            store.clone(),
+            store,
             thread,
             sink,
             Some(handle),
@@ -304,7 +304,7 @@ fn reentrant_permissions_forced_sink_does_not_have_new_prompt_cleared_by_old_can
         let session = ChatSession::new(
             Box::new(AgyAdapter::new("agy")),
             open,
-            store.clone(),
+            store,
             thread,
             sink,
             Some(handle),

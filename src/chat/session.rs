@@ -5556,21 +5556,15 @@ impl Inner {
             if keeps_rule {
                 let weak = Rc::downgrade(self);
                 let answered = request.to_owned();
-                handle.respond_with_rule_then(
-                    request,
-                    decision,
-                    custom_rule.clone(),
-                    move |decision| {
-                        if let Some(inner) = weak.upgrade() {
-                            inner.emit(
-                                Envelope::new(Event::ApprovalResolved { decision })
-                                    .request(answered),
-                            );
-                        }
-                    },
-                );
+                handle.respond_with_rule_then(request, decision, custom_rule, move |decision| {
+                    if let Some(inner) = weak.upgrade() {
+                        inner.emit(
+                            Envelope::new(Event::ApprovalResolved { decision }).request(answered),
+                        );
+                    }
+                });
             } else {
-                let answered = handle.respond_with_rule(request, decision, custom_rule.clone());
+                let answered = handle.respond_with_rule(request, decision, custom_rule);
                 self.finish_hook_approval(request, decision, answered);
             }
             return; // the hook owns agy's answers; a taken request is no longer pending
@@ -6037,7 +6031,7 @@ impl Inner {
             // Transport writes are asynchronous: even a known native session might never
             // have received the latest task. Carry bounded context as well as native history.
             self.arm_switch_continuation(revision, driver);
-            let asked_model = model.clone();
+            let asked_model = model;
             self.with_thread_handoff(driver, driver, move |inner, handoff| {
                 // The turn ended on its own while the thread was read: nothing is left to
                 // continue, and a continuation would only redo finished work. The switch is an
@@ -6547,7 +6541,7 @@ impl Inner {
         self.notice(text);
         if let Some(m) = model {
             self.state.borrow_mut().model = None;
-            self.prepare_model_change(m.clone(), effort.clone(), true);
+            self.prepare_model_change(m.clone(), effort, true);
             self.emit(Envelope::new(Event::ModelChangeRequested { model: m }));
         }
         if mode_changed {
@@ -9854,7 +9848,7 @@ mod tests {
                 FakeAdapter::boxed(Driver::Claude, &log),
                 open_on("qwen3.5:4b"),
                 store.clone(),
-                thread.clone(),
+                thread,
                 sink,
                 Err(None),
                 LaunchEnv {
@@ -10024,7 +10018,7 @@ mod tests {
             let session = ChatSession::new(
                 Box::new(AgyAdapter::new("agy")),
                 open,
-                store.clone(),
+                store,
                 thread,
                 sink,
                 Some(handle.clone()),
@@ -10823,7 +10817,7 @@ mod tests {
                 &store,
                 &thread,
             );
-            let codex_log = log.clone();
+            let codex_log = log;
             session.set_adapter_factory(Rc::new(move |d, _| {
                 let launch = agent_core::provider::ModelProvider::new(
                     agent_core::provider::ProviderKind::Ollama,
@@ -10870,7 +10864,7 @@ mod tests {
             );
             let made: Rc<Cell<usize>> = Rc::default();
             let count = made.clone();
-            let agy_log = log.clone();
+            let agy_log = log;
             session.set_adapter_factory(Rc::new(move |d, _| {
                 count.set(count.get() + 1);
                 Ok(AgentLaunch {
@@ -12839,7 +12833,7 @@ mod tests {
         assert!(
             canary_trips(
                 &[("manage_task", status.clone())],
-                &[("manage_task", status.clone()), ("manage_task", kill)]
+                &[("manage_task", status), ("manage_task", kill)]
             ),
             "a consumed status query covered a later unhooked kill"
         );
@@ -13256,7 +13250,7 @@ mod tests {
                 let thread = fresh(&store, "/w");
                 let writer = StoreWriter::spawn(&path).expect("writer");
                 let handle = StoreHandle::Queued {
-                    reader: store.clone(),
+                    reader: store,
                     writer: writer.clone(),
                 };
                 let log: Log = Rc::default();
@@ -13652,7 +13646,7 @@ mod tests {
                     state: TurnState::Failed,
                     usage: None,
                     cost_usd: None,
-                    error: Some(leak.clone()),
+                    error: Some(leak),
                     model: None,
                     billing: None,
                 },
@@ -14213,7 +14207,7 @@ mod tests {
                 change("/etc/hosts".into(), null.clone())]}),
             serde_json::json!({"changes": [change(p("a.txt").into(), "/etc/hosts".into())]}),
             serde_json::json!({"changes": [change(serde_json::json!(7), null.clone())]}),
-            serde_json::json!({"changes": [change(p("AGENTS.md").into(), null.clone())]}),
+            serde_json::json!({"changes": [change(p("AGENTS.md").into(), null)]}),
             serde_json::json!({"changes": []}),
             serde_json::json!({}),
         ] {
@@ -14394,7 +14388,7 @@ mod tests {
                 Box::new(agent_core::claude::ClaudeAdapter::new()),
             );
             let log: Log = Rc::default();
-            let log2 = log.clone();
+            let log2 = log;
             session
                 .set_adapter_factory(Rc::new(move |d, _| launch_of(FakeAdapter::boxed(d, &log2))));
             feed(&session, &can_use_tool("r1", "touch b.tmp"));

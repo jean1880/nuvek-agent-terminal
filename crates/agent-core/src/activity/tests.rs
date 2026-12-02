@@ -175,6 +175,45 @@ fn consecutive_steps_of_one_kind_fold_into_one_phase_and_a_reply_splits_them() {
 }
 
 #[test]
+fn shell_commands_and_mcp_calls_are_phases_of_their_own() {
+    let mut a = Activity::new();
+    prompt(&mut a, "u1", "Look around");
+    for (id, kind, title, input) in [
+        ("c1", ItemKind::Command, "Bash", json!({"command": "ls"})),
+        (
+            "c2",
+            ItemKind::Command,
+            "Bash",
+            json!({"command": "git status"}),
+        ),
+        (
+            "m1",
+            ItemKind::McpTool,
+            "mcp__github__list_issues",
+            json!({}),
+        ),
+        ("m2", ItemKind::McpTool, "mcp__github__get_issue", json!({})),
+        ("c3", ItemKind::Command, "Bash", json!({"command": "make"})),
+        ("m3", ItemKind::McpTool, "mcp__github__get_issue", json!({})),
+        ("m4", ItemKind::McpTool, "mcp__grafana__query", json!({})),
+    ] {
+        a.apply_root(&started(id, kind, title, input), Some(2));
+        a.apply_root(&done(id, ItemStatus::Completed), Some(3));
+    }
+    assert_eq!(
+        kinds(&a),
+        vec![
+            "turn1:Look around",
+            "Main:Ran · 2 commands",
+            "Main:Called · 2 MCP calls · github",
+            "Main:Ran · 1 command · Run make",
+            "Main:Called · 2 MCP calls",
+        ],
+        "a shell command never shares a row with an MCP call; one server is named"
+    );
+}
+
+#[test]
 fn a_queued_prompt_opens_its_turn_only_when_sent() {
     let mut a = Activity::new();
     a.apply_root(
@@ -335,11 +374,11 @@ fn a_supervised_worker_forks_at_its_spawn_and_joins_where_it_is_waited_for() {
         kinds(&a),
         vec![
             "turn1:Delegate",
-            "Main:Ran · 1 MCP call · agent_terminal/cross_agent_spawn",
+            "Main:Called · 1 MCP call · agent_terminal/cross_agent_spawn",
             "Main:fork:W1",
             "W1:Ran · 1 command · Run cargo test",
             "W1:reply:All green.",
-            "Main:Ran · 1 MCP call · agent_terminal/cross_agent_wait",
+            "Main:Called · 1 MCP call · agent_terminal/cross_agent_wait",
             "Main:join:W1:Wait",
         ]
     );

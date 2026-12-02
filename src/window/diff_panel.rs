@@ -3883,7 +3883,10 @@ index 1111111..2222222 100644
             !split.shows_sidebar(),
             "no empty place beside the thread while popped out"
         );
-        assert!(panel.root.first_child().is_none(), "and empty");
+        assert!(
+            panel.changes_page.first_child().is_none(),
+            "and its Changes page empty"
+        );
         let window = panel
             .content
             .root()
@@ -3902,7 +3905,7 @@ index 1111111..2222222 100644
         assert!(!panel.is_detached());
         assert!(panel.is_beside() && split.shows_sidebar());
         assert_eq!(
-            panel.root.first_child().as_ref(),
+            panel.changes_page.first_child().as_ref(),
             Some(panel.content.upcast_ref::<gtk4::Widget>())
         );
         panel.pop_out(parent, "My thread");

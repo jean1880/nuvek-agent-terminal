@@ -565,9 +565,15 @@ impl ChatView {
         toasts.set_vexpand(true);
         // The conversation and the Map share the composer, the shelves and the stream: a
         // thread always opens on the conversation.
-        inner
-            .views
-            .add_named(inner.transcript.widget(), Some("conversation"));
+        // In a page of its own: hiding the transcript itself must never make the stack switch
+        // to the Map.
+        let conversation = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .vexpand(true)
+            .build();
+        inner.transcript.widget().set_vexpand(true);
+        conversation.append(inner.transcript.widget());
+        inner.views.add_named(&conversation, Some("conversation"));
         inner.views.add_named(&inner.map.root, Some("map"));
         inner.views.set_visible_child_name("conversation");
         toasts.set_child(Some(&inner.views));

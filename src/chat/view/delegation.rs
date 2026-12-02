@@ -459,6 +459,17 @@ impl WorkerSubscriber for Subscriber {
         }
         drop(state);
         inner.queue_worker_flush();
+        let at = Some(super::activity_map::now_ms());
+        let revision = inner.activity.borrow().revision;
+        {
+            let mut activity = inner.activity.borrow_mut();
+            for worker in workers {
+                activity.set_worker(&agent_core::activity::WorkerFacts::of(worker), at);
+            }
+        }
+        if inner.activity.borrow().revision != revision {
+            inner.queue_activity();
+        }
     }
 }
 
@@ -472,8 +483,16 @@ impl Subscriber {
         };
         if envelope.scope.worker != envelope.scope.root {
             let at = (!replayed).then(super::activity_map::now_ms);
-            inner.activity.borrow_mut().apply_worker(
-                envelope.scope.worker.as_str(),
+            // A worker's ids are its own, and may come again in a later process or run.
+            let scope = &envelope.scope;
+            let run = format!(
+                "{}/{}",
+                scope.generation.0,
+                scope.run.as_ref().map_or("", |r| r.as_str())
+            );
+            inner.activity.borrow_mut().apply_worker_in(
+                scope.worker.as_str(),
+                &run,
                 &envelope.envelope,
                 at,
             );

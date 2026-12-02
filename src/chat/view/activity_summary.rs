@@ -281,9 +281,9 @@ impl ActivitySummary {
         this
     }
 
-    /// Redraw from the fold; cheap no-op when `activity.revision` is unchanged since the last refresh.
+    /// Redraw from the fold; cheap no-op when `activity.shape` is unchanged since the last refresh.
     pub(super) fn refresh(self: &Rc<Self>) {
-        let rev = self.activity.borrow().revision;
+        let rev = self.activity.borrow().shape;
         if self.last_revision.get() == Some(rev) {
             return;
         }

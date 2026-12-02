@@ -656,3 +656,189 @@ fn garbage_in_any_order_never_panics() {
     let a = fold_all(&events);
     assert!(a.tracks.len() <= 2);
 }
+
+fn facts<'a>(id: &'a str, parent: Option<&'a str>, state: WorkerState) -> WorkerFacts<'a> {
+    WorkerFacts {
+        id,
+        parent,
+        name: "Port the parser",
+        agent: Some("Codex"),
+        state,
+        doing: Some("Running the tests"),
+    }
+}
+
+fn wait_for(a: &mut Activity, id: &str, input: Value) {
+    a.apply_root(
+        &started(
+            id,
+            ItemKind::McpTool,
+            "mcp__agent_terminal__cross_agent_wait",
+            input,
+        ),
+        Some(6),
+    );
+    a.apply_root(&done(id, ItemStatus::Completed), Some(7));
+}
+
+fn approval(request: String) -> Envelope {
+    Envelope::new(Event::ApprovalRequested {
+        tool: "Bash".to_owned(),
+        title: None,
+        input: json!({}),
+        reason: None,
+        options: vec![Decision::Allow, Decision::Deny],
+        response: ResponseCapability::Live,
+        remembers: None,
+    })
+    .request(request)
+}
+
+#[test]
+fn the_registry_names_a_worker_and_says_when_it_finished() {
+    let mut a = Activity::new();
+    prompt(&mut a, "u1", "Delegate");
+    a.set_worker(&facts("w_one", None, WorkerState::Running), Some(2));
+    let t = a.worker_track("w_one").expect("a branch");
+    assert_eq!(a.tracks[t].name.as_deref(), Some("Port the parser"));
+    assert_eq!(a.tracks[t].agent.as_deref(), Some("Codex"));
+    assert_eq!(a.tracks[t].activity.as_deref(), Some("Running the tests"));
+    assert_eq!(a.tracks[t].state, TrackState::Running);
+    // A nested worker forks off its parent's branch.
+    a.set_worker(
+        &facts("w_two", Some("w_one"), WorkerState::Running),
+        Some(2),
+    );
+    let nested = a.worker_track("w_two").expect("a branch");
+    assert_eq!(a.tracks[nested].parent, Some(t));
+    // The same listing again changes nothing.
+    let rev = a.revision;
+    a.set_worker(&facts("w_one", None, WorkerState::Running), Some(3));
+    assert_eq!(a.revision, rev);
+    a.set_worker(&facts("w_one", None, WorkerState::Completed), Some(4));
+    assert_eq!(a.tracks[t].state, TrackState::Uncollected);
+}
+
+#[test]
+fn a_workers_finished_turn_leaves_it_waiting_to_be_collected() {
+    let mut a = Activity::new();
+    a.set_worker(&facts("w_one", None, WorkerState::Running), Some(2));
+    a.apply_worker(
+        "w_one",
+        &Envelope::new(Event::TurnCompleted {
+            state: TurnState::Completed,
+            usage: None,
+            cost_usd: None,
+            error: None,
+            model: None,
+            billing: None,
+        }),
+        Some(3),
+    );
+    let t = a.worker_track("w_one").expect("a branch");
+    assert_eq!(a.tracks[t].state, TrackState::Uncollected);
+}
+
+#[test]
+fn a_workers_later_run_reusing_an_id_is_a_step_of_its_own() {
+    let mut a = Activity::new();
+    for run in ["1/r_a", "1/r_b"] {
+        a.apply_worker_in(
+            "w_one",
+            run,
+            &started("t1", ItemKind::Command, "Bash", json!({"command": "ls"})),
+            Some(2),
+        );
+        a.apply_worker_in("w_one", run, &done("t1", ItemStatus::Completed), Some(3));
+    }
+    assert_eq!(a.steps.len(), 2, "each run's t1 is its own step");
+    assert!(a.steps.iter().all(|s| s.status == StepStatus::Completed));
+    // A request keeps the id it is answered by.
+    a.apply_worker_in("w_one", "1/r_b", &approval("q1".to_owned()), Some(4));
+    assert_eq!(a.needs.len(), 1);
+    assert_eq!(a.needs[0].request, "q1");
+}
+
+#[test]
+fn a_wait_naming_workers_collects_only_those() {
+    let mut a = Activity::new();
+    prompt(&mut a, "u1", "Delegate");
+    a.set_worker(&facts("w_one", None, WorkerState::Completed), Some(2));
+    a.set_worker(&facts("w_two", None, WorkerState::Completed), Some(2));
+    wait_for(&mut a, "wt1", json!({"workers": ["w_one"]}));
+    let one = a.worker_track("w_one").expect("one");
+    let two = a.worker_track("w_two").expect("two");
+    assert_eq!(a.tracks[one].state, TrackState::Joined(JoinKind::Wait));
+    assert_eq!(a.tracks[two].state, TrackState::Uncollected);
+    a.apply_root(
+        &started(
+            "rd",
+            ItemKind::McpTool,
+            "mcp__agent_terminal__cross_agent_read",
+            json!({"target": "w_two"}),
+        ),
+        Some(8),
+    );
+    a.apply_root(&done("rd", ItemStatus::Completed), Some(8));
+    assert_eq!(a.tracks[two].state, TrackState::Joined(JoinKind::Read));
+}
+
+#[test]
+fn a_branch_working_again_never_shares_a_lane_taken_meanwhile() {
+    let mut a = Activity::new();
+    prompt(&mut a, "u1", "Delegate");
+    a.set_worker(&facts("w_one", None, WorkerState::Completed), Some(2));
+    wait_for(&mut a, "wt1", json!({}));
+    // Another branch takes the lane w_one gave back.
+    a.set_worker(&facts("w_two", None, WorkerState::Running), Some(3));
+    // w_one is told more and works again while w_two still runs.
+    a.set_worker(&facts("w_one", None, WorkerState::Running), Some(4));
+    a.apply_worker(
+        "w_one",
+        &started("t1", ItemKind::Command, "Bash", json!({"command": "ls"})),
+        Some(5),
+    );
+    let layout = a.layout();
+    let one = a.worker_track("w_one").expect("one");
+    let two = a.worker_track("w_two").expect("two");
+    let last_one = a.rows.iter().rposition(|r| r.track == one).expect("a row");
+    let lane_two = layout.track_lanes[two].expect("a lane");
+    assert_ne!(layout.rows[last_one].lane, lane_two);
+    assert!(layout.rows[last_one].through.contains(&lane_two));
+}
+
+#[test]
+fn ids_and_requests_past_their_caps_are_not_kept() {
+    let mut a = Activity::new();
+    for i in 0..(NEEDS_MAX + 10) {
+        a.apply_root(&approval(format!("r{i}")), None);
+    }
+    assert_eq!(a.needs.len(), NEEDS_MAX);
+    for i in 0..(ITEMS_MAX + 10) {
+        a.apply_root(
+            &started(&format!("x{i}"), ItemKind::Reasoning, "", Value::Null),
+            None,
+        );
+    }
+    assert_eq!(a.items_kept, ITEMS_MAX);
+}
+
+#[test]
+fn a_replys_streamed_text_moves_the_revision_but_not_the_shape() {
+    let mut a = Activity::new();
+    a.apply_root(
+        &started("m", ItemKind::AssistantMessage, "", Value::Null),
+        Some(1),
+    );
+    let (rev, shape) = (a.revision, a.shape);
+    a.apply_root(
+        &Envelope::new(Event::ContentDelta {
+            stream: StreamKind::Assistant,
+            text: "Hello".to_owned(),
+        })
+        .item("m"),
+        Some(2),
+    );
+    assert_ne!(a.revision, rev);
+    assert_eq!(a.shape, shape);
+}

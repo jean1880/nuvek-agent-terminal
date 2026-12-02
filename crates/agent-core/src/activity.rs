@@ -34,6 +34,12 @@ pub const STEPS_MAX: usize = 50_000;
 pub const ROWS_MAX: usize = 20_000;
 /// Tracks kept (the main thread included).
 pub const TRACKS_MAX: usize = 512;
+/// Requests kept for the needs-you list; past it a request is not tracked.
+pub const NEEDS_MAX: usize = 2_000;
+/// Item ids remembered over all streams; past it a new item is folded without being kept.
+pub const ITEMS_MAX: usize = 200_000;
+/// What joins a run's scope to an item or request id it reuses across runs.
+const RUN_SEP: char = '\u{1f}';
 
 /// A track's index in [`Activity::tracks`]. The main thread is always 0.
 pub type TrackId = usize;
@@ -371,6 +377,33 @@ struct TrackFold {
     items: HashMap<String, ItemRef>,
     /// Open requests by id, into `needs`.
     requests: HashMap<String, usize>,
+    /// A `cross_agent_wait` or `cross_agent_read` step's named workers, when it named any.
+    collects: HashMap<usize, Vec<String>>,
+}
+
+/// What the supervisor's registry says of one worker.
+#[derive(Debug, Clone, Copy)]
+pub struct WorkerFacts<'a> {
+    pub id: &'a str,
+    pub parent: Option<&'a str>,
+    pub name: &'a str,
+    /// The agent's display name.
+    pub agent: Option<&'a str>,
+    pub state: WorkerState,
+    pub doing: Option<&'a str>,
+}
+
+impl<'a> WorkerFacts<'a> {
+    pub fn of(w: &'a crate::delegation::wire::WorkerSummary) -> Self {
+        Self {
+            id: w.worker_id.as_str(),
+            parent: w.parent_id.as_ref().map(|p| p.as_str()),
+            name: &w.name,
+            agent: w.identity.as_ref().map(|i| i.driver.info().label),
+            state: w.state,
+            doing: w.last_activity.as_deref(),
+        }
+    }
 }
 
 /// The whole fold.
@@ -395,6 +428,10 @@ pub struct Activity {
     worker_count: usize,
     /// Bumped on every change, so a view redraws only when something moved.
     pub revision: u64,
+    /// Bumped on every change but a reply's streamed text, for views that draw no reply.
+    pub shape: u64,
+    /// Item ids kept over all streams (bounded by [`ITEMS_MAX`]).
+    items_kept: usize,
 }
 
 impl Default for Activity {
@@ -483,6 +520,24 @@ fn target_of(
     }
 }
 
+/// The workers a `cross_agent_wait` (`workers`) or `cross_agent_read` (`target`) names.
+fn named_workers(input: &Value) -> Vec<String> {
+    let mut names: Vec<String> = input
+        .get("workers")
+        .and_then(Value::as_array)
+        .map(|a| {
+            a.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(t) = input.get("target").and_then(Value::as_str) {
+        names.push(t.to_owned());
+    }
+    names
+}
+
 fn worker_state_label(origin: TrackOrigin) -> &'static str {
     match origin {
         TrackOrigin::Main => "Main",
@@ -521,6 +576,8 @@ impl Activity {
             native_count: 0,
             worker_count: 0,
             revision: 0,
+            shape: 0,
+            items_kept: 0,
         }
     }
 
@@ -549,8 +606,80 @@ impl Activity {
         self.apply_on(track, env, at);
     }
 
+    /// One envelope of a worker's run: `run` names the process and run it came from, so ids
+    /// a worker reuses in a later run never meet an earlier run's.
+    pub fn apply_worker_in(&mut self, worker: &str, run: &str, env: &Envelope, at: Option<u64>) {
+        if run.is_empty() {
+            return self.apply_worker(worker, env, at);
+        }
+        let scoped = |id: &str| format!("{run}{RUN_SEP}{id}");
+        let mut event = env.event.clone();
+        if let Event::ItemStarted {
+            parent: Some(p), ..
+        } = &mut event
+        {
+            *p = scoped(p);
+        }
+        let env = Envelope {
+            item: env.item.as_deref().map(scoped),
+            request: env.request.as_deref().map(scoped),
+            event,
+            raw: None,
+        };
+        self.apply_worker(worker, &env, at);
+    }
+
+    /// A worker as the supervisor's registry lists it (never the root itself): its branch made
+    /// under its parent's when new, then its name, agent, state and doing brought up to date.
+    pub fn set_worker(&mut self, w: &WorkerFacts<'_>, at: Option<u64>) {
+        let parent = w
+            .parent
+            .and_then(|p| self.by_key.get(p).copied())
+            .unwrap_or(MAIN);
+        let Some(t) = self.ensure_track(w.id, TrackOrigin::Supervised, parent, at) else {
+            return;
+        };
+        let name = (!w.name.trim().is_empty()).then(|| summary(w.name, 120));
+        let agent = w.agent.map(str::to_owned);
+        let activity = w.doing.map(|a| summary(a, 200));
+        let track = &mut self.tracks[t];
+        let mut moved = false;
+        for (slot, new) in [
+            (&mut track.name, name),
+            (&mut track.agent, agent),
+            (&mut track.activity, activity),
+        ] {
+            if new.is_some() && *slot != new {
+                *slot = new;
+                moved = true;
+            }
+        }
+        let before = self.tracks[t].state;
+        self.worker_state(t, w.state, at);
+        if moved || self.tracks[t].state != before {
+            self.touch();
+        }
+    }
+
     fn touch(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+        self.shape = self.shape.wrapping_add(1);
+    }
+
+    /// A change only a reply's text shows.
+    fn touch_text(&mut self) {
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    /// Keeps where item `id` of `stream` lives, unless [`ITEMS_MAX`] ids are kept already.
+    fn remember(&mut self, stream: TrackId, id: String, r: ItemRef) {
+        let items = &mut self.folds[stream].items;
+        if let Some(slot) = items.get_mut(&id) {
+            *slot = r;
+        } else if self.items_kept < ITEMS_MAX {
+            items.insert(id, r);
+            self.items_kept += 1;
+        }
     }
 
     fn push_row(&mut self, track: TrackId, kind: RowKind, at: Option<u64>) -> Option<usize> {
@@ -660,7 +789,7 @@ impl Activity {
                     .is_some_and(|id| !self.folds[stream].items.contains_key(id));
                 if fresh {
                     if let Some(id) = env.item.clone() {
-                        self.folds[stream].items.insert(id, ItemRef::Other);
+                        self.remember(stream, id, ItemRef::Other);
                     }
                     self.folds[stream].thinking += 1;
                 }
@@ -812,13 +941,18 @@ impl Activity {
         let Some(request) = env.request.clone() else {
             return;
         };
-        if self.folds[track].requests.contains_key(&request) {
+        if self.folds[track].requests.contains_key(&request) || self.needs.len() >= NEEDS_MAX {
             return;
         }
         let n = self.needs.len();
+        // The id the request is answered by, without the run it was scoped to.
+        let own = request
+            .split_once(RUN_SEP)
+            .map_or(request.as_str(), |(_, r)| r)
+            .to_owned();
         self.needs.push(Need {
             track,
-            request: request.clone(),
+            request: own,
             kind,
             title: summary(title, 200),
             open: true,
@@ -851,9 +985,9 @@ impl Activity {
             );
             if stream == MAIN && !queued && !sent {
                 let row = self.user_prompt(at);
-                self.folds[stream].items.insert(id, ItemRef::Prompt(row));
+                self.remember(stream, id, ItemRef::Prompt(row));
             } else if !sent {
-                self.folds[stream].items.insert(id, ItemRef::Prompt(None));
+                self.remember(stream, id, ItemRef::Prompt(None));
             }
             return;
         }
@@ -874,22 +1008,32 @@ impl Activity {
                     at,
                 );
                 let r = row.map_or(ItemRef::Other, ItemRef::Reply);
-                self.folds[stream].items.insert(id, r);
+                self.remember(stream, id, r);
                 self.tracks[track].last_reply = Some(String::new());
                 self.touch();
             }
             ItemKind::Reasoning => {
-                self.folds[stream].items.insert(id, ItemRef::Other);
+                self.remember(stream, id, ItemRef::Other);
                 self.folds[track].thinking += 1;
             }
             _ => {
                 let t = classify(kind, title, input);
                 let sort = sort_of(t.kind, kind);
                 let target = target_of(t.kind, kind, &t.action, &t.target, input);
+                let collects = match &target {
+                    Target::Mcp { tool, .. }
+                        if tool == "cross_agent_wait" || tool == "cross_agent_read" =>
+                    {
+                        input.map(named_workers)
+                    }
+                    _ => None,
+                };
                 let Some(step) = self.add_step(track, &id, sort, t.text(), target, at) else {
-                    self.folds[stream].items.insert(id, ItemRef::Other);
                     return;
                 };
+                if let Some(names) = collects.filter(|n| !n.is_empty()) {
+                    self.folds[track].collects.insert(step, names);
+                }
                 if sort == StepSort::Agent && kind == ItemKind::Subagent {
                     if let Some(child) = self.ensure_track(&id, TrackOrigin::Native, track, at) {
                         let name = match &self.steps[step].target {
@@ -897,13 +1041,11 @@ impl Activity {
                             _ => None,
                         };
                         self.tracks[child].name = name;
-                        self.folds[stream]
-                            .items
-                            .insert(id, ItemRef::Agent(step, child));
+                        self.remember(stream, id, ItemRef::Agent(step, child));
                         return;
                     }
                 }
-                self.folds[stream].items.insert(id, ItemRef::Step(step));
+                self.remember(stream, id, ItemRef::Step(step));
             }
         }
     }
@@ -993,7 +1135,7 @@ impl Activity {
         if let Some(RowKind::Reply { text }) = self.rows.get_mut(row).map(|r| &mut r.kind) {
             *text = summary(&full, TEXT_MAX);
         }
-        self.touch();
+        self.touch_text();
     }
 
     fn item_completed(
@@ -1065,14 +1207,28 @@ impl Activity {
             _ => return,
         };
         let parent = step.track;
-        self.collect(parent, how, at);
+        let named = self.folds[parent].collects.remove(&s);
+        self.collect_named(parent, how, named.as_deref(), at);
     }
 
     fn collect(&mut self, parent: TrackId, how: JoinKind, at: Option<u64>) {
+        self.collect_named(parent, how, None, at);
+    }
+
+    /// Joins `parent`'s finished branches: those `named` (worker ids), or every one.
+    fn collect_named(
+        &mut self,
+        parent: TrackId,
+        how: JoinKind,
+        named: Option<&[String]>,
+        at: Option<u64>,
+    ) {
         let ready: Vec<TrackId> = (0..self.tracks.len())
             .filter(|&t| {
-                self.tracks[t].parent == Some(parent)
-                    && self.tracks[t].state == TrackState::Uncollected
+                let track = &self.tracks[t];
+                track.parent == Some(parent)
+                    && track.state == TrackState::Uncollected
+                    && named.is_none_or(|n| n.contains(&track.key))
             })
             .collect();
         for child in ready {
@@ -1168,6 +1324,16 @@ impl Activity {
     fn turn_completed(&mut self, stream: TrackId, state: TurnState, _at: Option<u64>) {
         self.close_phase(stream);
         if stream != MAIN {
+            // A worker's finished run waits to be collected, as the registry says once it
+            // catches up.
+            let track = &mut self.tracks[stream];
+            if state == TurnState::Completed
+                && track.origin == TrackOrigin::Supervised
+                && track.state == TrackState::Running
+            {
+                track.state = TrackState::Uncollected;
+                self.touch();
+            }
             return;
         }
         self.turn_open = false;
@@ -1434,6 +1600,7 @@ pub struct Layout {
 fn layout(a: &Activity) -> Layout {
     let mut lane_of: Vec<Option<usize>> = vec![None; a.tracks.len()];
     lane_of[MAIN] = Some(0);
+    let mut last_lane = lane_of.clone();
     let mut used: Vec<bool> = vec![true];
     let mut rows = Vec::with_capacity(a.rows.len());
     let mut width = 1;
@@ -1441,9 +1608,13 @@ fn layout(a: &Activity) -> Layout {
         let lane = match lane_of.get(row.track).copied().flatten() {
             Some(l) => l,
             None => {
-                // A track seen before its fork (a fork row dropped): give it a lane now.
+                // A track seen before its fork (a fork row dropped), or working again after it
+                // joined or ended: a lane free now.
                 let l = take_lane(&mut used);
                 if let Some(slot) = lane_of.get_mut(row.track) {
+                    *slot = Some(l);
+                }
+                if let Some(slot) = last_lane.get_mut(row.track) {
                     *slot = Some(l);
                 }
                 l
@@ -1459,10 +1630,13 @@ fn layout(a: &Activity) -> Layout {
                 if let Some(slot) = lane_of.get_mut(*child) {
                     *slot = Some(l);
                 }
+                if let Some(slot) = last_lane.get_mut(*child) {
+                    *slot = Some(l);
+                }
                 lanes.fork_to = Some(l);
             }
             RowKind::Join { child, .. } => {
-                if let Some(l) = lane_of.get(*child).copied().flatten() {
+                if let Some(l) = lane_of.get_mut(*child).and_then(Option::take) {
                     lanes.join_from = Some(l);
                     if let Some(u) = used.get_mut(l) {
                         *u = false;
@@ -1474,6 +1648,9 @@ fn layout(a: &Activity) -> Layout {
                 if lane != 0 {
                     if let Some(u) = used.get_mut(lane) {
                         *u = false;
+                    }
+                    if let Some(slot) = lane_of.get_mut(row.track) {
+                        *slot = None;
                     }
                 }
             }
@@ -1491,7 +1668,7 @@ fn layout(a: &Activity) -> Layout {
     Layout {
         rows,
         width,
-        track_lanes: lane_of,
+        track_lanes: last_lane,
     }
 }
 

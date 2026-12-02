@@ -1037,6 +1037,75 @@ impl super::Inner {
         slot.append(&switch);
         slot.append(&self.needs_button);
         self.header.set_view_switch(&slot);
+        // A narrow strip (its gauge dropped) has room for the switch's icons, not its words; the
+        // names stay as the buttons' accessible names and tooltips.
+        for (button, name) in [
+            (&self.show_conversation, "Conversation"),
+            (&self.show_map, "Map"),
+        ] {
+            button.update_property(&[gtk4::accessible::Property::Label(name)]);
+        }
+        // A narrow strip shows only the way to the other view.
+        let narrow = Rc::new(Cell::new(false));
+        let fit = {
+            let weak = Rc::downgrade(self);
+            let narrow = narrow.clone();
+            move || {
+                let Some(inner) = weak.upgrade() else { return };
+                for button in [&inner.show_conversation, &inner.show_map] {
+                    button.set_visible(!narrow.get() || !button.is_active());
+                }
+            }
+        };
+        let fit = Rc::new(fit);
+        for button in [&self.show_conversation, &self.show_map] {
+            let fit = fit.clone();
+            button.connect_toggled(move |_| fit());
+        }
+        let weak = Rc::downgrade(self);
+        self.header.connect_narrow(move |now| {
+            let Some(inner) = weak.upgrade() else { return };
+            narrow.set(now);
+            fit();
+            inner.label_needs(now);
+            let narrow = now;
+            for (button, name, icon) in [
+                (
+                    &inner.show_conversation,
+                    "Conversation",
+                    "at-chat-message-new-symbolic",
+                ),
+                (&inner.show_map, "Map", "agent-subagent-symbolic"),
+            ] {
+                if narrow {
+                    button.set_icon_name(icon);
+                } else {
+                    button.set_label(name);
+                }
+            }
+        });
+    }
+
+    /// The header's "needs you" button: shown while a request waits, its words cut to the count
+    /// on a narrow strip (the words stay its accessible name and tooltip).
+    fn label_needs(&self, narrow: bool) {
+        let open = self.activity.borrow().open_needs().count();
+        self.needs_button.set_visible(open > 0);
+        if open == 0 {
+            return;
+        }
+        let text = needs_text(open);
+        let shown = if narrow {
+            open.to_string()
+        } else {
+            text.clone()
+        };
+        self.needs_button.set_label(&shown);
+        self.needs_button
+            .update_property(&[gtk4::accessible::Property::Label(&text)]);
+        self.needs_button.set_tooltip_text(Some(&format!(
+            "{text}: show the first request waiting for you on the Map"
+        )));
     }
 
     /// The fold moved: redraw the Map (when shown) and tell the Activity tab, once a frame.
@@ -1048,15 +1117,7 @@ impl super::Inner {
         glib::idle_add_local_once(move || {
             let Some(inner) = weak.upgrade() else { return };
             inner.activity_queued.set(false);
-            let open = inner.activity.borrow().open_needs().count();
-            inner.needs_button.set_visible(open > 0);
-            if open > 0 {
-                let text = needs_text(open);
-                inner.needs_button.set_label(&text);
-                inner
-                    .needs_button
-                    .set_tooltip_text(Some("Show the first request waiting for you on the Map"));
-            }
+            inner.label_needs(inner.header.is_narrow());
             if inner.map_shown() {
                 inner.map.refresh();
             }

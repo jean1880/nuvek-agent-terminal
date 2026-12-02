@@ -3059,7 +3059,16 @@ pub(super) mod tests {
                 current, control,
                 "{title} is reused on an unchanged refresh"
             );
-            assert!(control.has_focus(), "{title} retains keyboard focus");
+            // The window's focus widget, which is what a refresh could move. Not `has_focus`:
+            // that also needs the window to hold the display's input focus, which on a display
+            // with no window manager follows the pointer, whatever the app does.
+            let holder = gtk4::prelude::GtkWindowExt::focus(&window)
+                .map_or_else(|| "nothing".to_owned(), |w| w.type_().name().to_owned());
+            assert!(
+                control.is_focus(),
+                "{title} retains keyboard focus (focus on {holder}, window active {})",
+                window.is_active(),
+            );
         }
         let resume = crate::testutil::find_all::<gtk4::Button>(views[0].upcast_ref())
             .into_iter()

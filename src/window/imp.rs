@@ -2359,17 +2359,30 @@ impl AgentTerminalWindow {
         }
 
         // New Thread in Isolated Git Worktree, as the active profile or a named one.
-        // Disabled (greyed out in menus) if git is not installed on the system.
-        let git_available = agent_kit::git::git_installed();
-        self.add_win_action("new-tab-worktree", |imp| {
+        // Disabled (greyed out in menus) if git is not installed on the system. Looking runs
+        // `git --version`, so it is done off the main thread; until it answers, both are off.
+        let worktree = self.add_win_action("new-tab-worktree", |imp| {
             debug!("Action: New Thread in Isolated Git Worktree");
             imp.new_tab_in_worktree(None);
-        })
-        .set_enabled(git_available);
-        self.add_profile_action("new-tab-worktree-profile", |imp, profile| {
-            imp.new_tab_in_worktree(Some(profile));
-        })
-        .set_enabled(git_available);
+        });
+        let worktree_profile =
+            self.add_profile_action("new-tab-worktree-profile", |imp, profile| {
+                imp.new_tab_in_worktree(Some(profile));
+            });
+        worktree.set_enabled(false);
+        worktree_profile.set_enabled(false);
+        let (worktree, worktree_profile) = (worktree.downgrade(), worktree_profile.downgrade());
+        glib::MainContext::default().spawn_local(async move {
+            let found = gtk4::gio::spawn_blocking(agent_kit::git::git_installed)
+                .await
+                .unwrap_or(false);
+            for action in [worktree.upgrade(), worktree_profile.upgrade()]
+                .into_iter()
+                .flatten()
+            {
+                action.set_enabled(found);
+            }
+        });
 
         // Ctrl+Alt+1..9 open the Nth profile, so switching CLI (e.g. to Gemini
         // when Claude runs out of tokens) needs no menu. Indexed because an

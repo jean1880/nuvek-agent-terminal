@@ -40,34 +40,11 @@ pub(super) enum MapEvent {
     BringResult(TrackId),
 }
 
-/// What a sort of step is drawn in: dark and light steps of one hue, never the only cue.
-pub(super) fn sort_colour(sort: StepSort, dark: bool) -> (f64, f64, f64) {
-    let hex = match (sort, dark) {
-        (StepSort::Read, true) => 0x3987e5,
-        (StepSort::Read, false) => 0x2a78d6,
-        (StepSort::Search, true) => 0x9085e9,
-        (StepSort::Search, false) => 0x6250d6,
-        (StepSort::Edit, true) => 0xd95926,
-        (StepSort::Edit, false) => 0xeb6834,
-        (StepSort::Command, true) => 0x199e70,
-        (StepSort::Command, false) => 0x1baf7a,
-        (StepSort::Mcp, true) => 0xc98500,
-        (StepSort::Mcp, false) => 0xeda100,
-        (StepSort::Web, true) => 0x0ca30c,
-        (StepSort::Web, false) => 0x008300,
-        (StepSort::Agent, true) => 0xd55181,
-        (StepSort::Agent, false) => 0xe87ba4,
-        (StepSort::Other, _) => 0x898781,
-    };
-    rgb(hex)
-}
-
-fn rgb(hex: u32) -> (f64, f64, f64) {
-    (
-        f64::from((hex >> 16) & 0xff) / 255.0,
-        f64::from((hex >> 8) & 0xff) / 255.0,
-        f64::from(hex & 0xff) / 255.0,
-    )
+/// What a sort of step is drawn in, from the scheme in use (never the only cue: its glyph and
+/// its dot's shape say it too).
+pub(super) fn sort_colour(sort: StepSort) -> (f64, f64, f64) {
+    let c = crate::palette::kind_rgb(sort);
+    (c.0, c.1, c.2)
 }
 
 /// A track's name as a row says it: `W1 (Port the parser)`.
@@ -195,6 +172,134 @@ fn row_sort(a: &Activity, index: usize) -> Option<StepSort> {
         .filter(|s| counts[s.index()] > 0)
 }
 
+/// The glyph a sort of step is drawn with: the one its transcript card carries.
+pub(super) fn sort_icon(sort: StepSort) -> &'static str {
+    match sort {
+        StepSort::Read => "at-x-office-document-symbolic",
+        StepSort::Search => "at-system-search-symbolic",
+        StepSort::Edit => "at-document-edit-symbolic",
+        StepSort::Command => "at-utilities-terminal-symbolic",
+        StepSort::Mcp => crate::icons::MCP_ICON,
+        StepSort::Web => "at-network-server-symbolic",
+        StepSort::Agent => crate::icons::SUBAGENT_ICON,
+        StepSort::Other => "at-applications-engineering-symbolic",
+    }
+}
+
+/// A row's leading glyph and what it stands for (its tooltip): a phase shows its busiest sort,
+/// every other row what kind of row it is.
+pub(super) fn row_icon(a: &Activity, index: usize) -> (&'static str, &'static str) {
+    let Some(row) = a.rows.get(index) else {
+        return ("at-applications-engineering-symbolic", "");
+    };
+    match &row.kind {
+        RowKind::Turn { .. } => ("at-chat-message-new-symbolic", "Your prompt"),
+        RowKind::Phase(_) => row_sort(a, index).map_or(
+            ("at-applications-engineering-symbolic", "Tool calls"),
+            |s| (sort_icon(s), s.title()),
+        ),
+        RowKind::Reply { .. } => ("at-view-list-bullet-symbolic", "Reply"),
+        RowKind::Fork { .. } => (crate::icons::SUBAGENT_ICON, "Branch started"),
+        RowKind::Join { .. } => ("at-object-select-symbolic", "Branch came back"),
+        RowKind::End { how } => match how {
+            EndKind::Failed => ("at-dialog-error-symbolic", "Branch failed"),
+            EndKind::Stopped => ("at-media-playback-stop-symbolic", "Branch stopped"),
+            EndKind::Closed => ("at-window-close-symbolic", "Branch closed"),
+        },
+        RowKind::Message { .. } => ("at-go-next-symbolic", "Message"),
+        RowKind::Need(n) => match a.needs.get(*n).map(|n| n.kind) {
+            Some(NeedKind::Question) => ("at-dialog-question-symbolic", "Question"),
+            Some(NeedKind::Form) => ("at-document-properties-symbolic", "Form"),
+            _ => ("at-security-medium-symbolic", "Approval"),
+        },
+    }
+}
+
+/// A phase row's chips: each sort it holds with its count, in [`StepSort::ALL`] order, and its
+/// failures (empty for any other row).
+pub(super) fn row_chips(a: &Activity, index: usize) -> (Vec<(StepSort, usize)>, usize) {
+    let Some(RowKind::Phase(p)) = a.rows.get(index).map(|r| &r.kind) else {
+        return (Vec::new(), 0);
+    };
+    let Some(phase) = a.phases.get(*p) else {
+        return (Vec::new(), 0);
+    };
+    let (counts, failed) = a.phase_counts(phase);
+    let chips = StepSort::ALL
+        .iter()
+        .filter(|s| counts[s.index()] > 0)
+        .map(|&s| (s, counts[s.index()]))
+        .collect();
+    (chips, failed)
+}
+
+/// A sort's glyph drawn in its colour ([`crate::palette::kind_class`]), its name the tooltip.
+pub(super) fn sort_glyph(sort: StepSort) -> gtk4::Image {
+    gtk4::Image::builder()
+        .icon_name(sort_icon(sort))
+        .tooltip_text(sort.title())
+        .css_classes([crate::palette::kind_class(sort)])
+        .accessible_role(gtk4::AccessibleRole::Presentation)
+        .build()
+}
+
+/// A sort's chip: its coloured glyph and its count, the words in the tooltip.
+pub(super) fn sort_chip(sort: StepSort, n: usize) -> gtk4::Box {
+    chip(
+        sort_icon(sort),
+        n,
+        &sort.noun(n),
+        None,
+        Some(crate::palette::kind_class(sort)),
+    )
+}
+
+/// One chip: a glyph (in `glyph_class`, when given) and a number, its words in the tooltip;
+/// `class` styles the whole chip.
+fn chip(
+    icon: &str,
+    n: usize,
+    tooltip: &str,
+    class: Option<&str>,
+    glyph_class: Option<&str>,
+) -> gtk4::Box {
+    let chip = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(2)
+        .tooltip_text(tooltip)
+        .accessible_role(gtk4::AccessibleRole::Presentation)
+        .build();
+    let image = gtk4::Image::from_icon_name(icon);
+    image.set_pixel_size(12);
+    if let Some(glyph_class) = glyph_class {
+        image.add_css_class(glyph_class);
+    }
+    chip.append(&image);
+    let label = gtk4::Label::builder()
+        .label(n.to_string())
+        .css_classes(["caption", "numeric"])
+        .build();
+    chip.append(&label);
+    if let Some(class) = class {
+        chip.add_css_class(class);
+    }
+    chip
+}
+
+/// The style classes a row's label takes from its kind: a turn reads as a heading, a reply
+/// and an answered request recede, a branch's end in failure reads as an error.
+fn row_classes(a: &Activity, index: usize) -> &'static [&'static str] {
+    match a.rows.get(index).map(|r| &r.kind) {
+        Some(RowKind::Turn { .. }) => &["heading"],
+        Some(RowKind::Reply { .. }) => &["dim-label"],
+        Some(RowKind::End {
+            how: EndKind::Failed,
+        }) => &["error"],
+        Some(RowKind::Need(n)) if !a.needs.get(*n).is_some_and(|n| n.open) => &["dim-label"],
+        _ => &[],
+    }
+}
+
 /// Everything a gutter's draw function reads: the layout, which track is hovered or focused,
 /// and each row's track and dot.
 #[derive(Default)]
@@ -213,9 +318,34 @@ struct Gutters {
 struct Built {
     row: gtk4::ListBoxRow,
     gutter: gtk4::DrawingArea,
+    icon: gtk4::Image,
     label: gtk4::Label,
+    chips: gtk4::Box,
     review: gtk4::Button,
     text: String,
+    /// What the glyph, chips and classes were drawn from, so a refresh redraws only a change.
+    look: Look,
+}
+
+/// A row's glyph, its chips and its label's classes.
+#[derive(Clone, PartialEq, Default)]
+struct Look {
+    icon: (&'static str, &'static str),
+    /// The sort whose colour the glyph takes (a phase's busiest).
+    kind: Option<StepSort>,
+    chips: (Vec<(StepSort, usize)>, usize),
+    classes: &'static [&'static str],
+}
+
+impl Look {
+    fn of(a: &Activity, index: usize) -> Self {
+        Self {
+            icon: row_icon(a, index),
+            kind: row_sort(a, index),
+            chips: row_chips(a, index),
+            classes: row_classes(a, index),
+        }
+    }
 }
 
 pub(super) struct ActivityMap {
@@ -437,7 +567,6 @@ impl ActivityMap {
             return;
         }
         let a = self.activity.borrow();
-        let dark = adw::StyleManager::default().is_dark();
         let layout = a.layout();
         let first = a.rows.len().saturating_sub(SHOWN_MAX);
         if first != self.first.get() {
@@ -472,6 +601,7 @@ impl ActivityMap {
         let mut built = self.built.borrow_mut();
         for index in first..a.rows.len() {
             let text = row_text(&a, index);
+            let look = Look::of(&a, index);
             let local = index - first;
             if let Some(b) = built.get_mut(local) {
                 if b.text != text {
@@ -480,18 +610,24 @@ impl ActivityMap {
                         .update_property(&[gtk4::accessible::Property::Label(&text)]);
                     b.text = text;
                 }
+                if b.look != look {
+                    apply_look(b, &look);
+                    b.look = look;
+                }
                 b.review.set_visible(open_need(&a, index));
                 b.gutter.set_content_width(gutter_width(width));
                 b.gutter.queue_draw();
                 continue;
             }
-            let b = self.build_row(index, &text, width, dark);
+            let mut b = self.build_row(index, &text, width);
+            apply_look(&b, &look);
+            b.look = look;
             b.review.set_visible(open_need(&a, index));
             self.list.append(&b.row);
             built.push(b);
         }
         drop(built);
-        self.refresh_now(&a, dark);
+        self.refresh_now(&a);
         drop(a);
         if let Some(i) = self.selected.get() {
             self.show_detail(i);
@@ -502,7 +638,7 @@ impl ActivityMap {
         }
     }
 
-    fn build_row(self: &Rc<Self>, index: usize, text: &str, width: usize, dark: bool) -> Built {
+    fn build_row(self: &Rc<Self>, index: usize, text: &str, width: usize) -> Built {
         let gutter = gtk4::DrawingArea::builder()
             .content_width(gutter_width(width))
             .vexpand(true)
@@ -510,7 +646,7 @@ impl ActivityMap {
             .build();
         let gutters = Rc::clone(&self.gutters);
         gutter.set_draw_func(move |area, cr, w, h| {
-            draw_gutter(&gutters.borrow(), index, area, cr, w, h, dark);
+            draw_gutter(&gutters.borrow(), index, area, cr, w, h);
         });
         let label = gtk4::Label::builder()
             .label(text)
@@ -535,9 +671,24 @@ impl ActivityMap {
                 map.review(index);
             }
         });
+        // The row's kind at a glance: its glyph (a phase's busiest sort), then the words, then a
+        // phase's count of each sort it holds.
+        let icon = gtk4::Image::builder()
+            .valign(gtk4::Align::Center)
+            .accessible_role(gtk4::AccessibleRole::Presentation)
+            .build();
+        let chips = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(8)
+            .valign(gtk4::Align::Center)
+            .visible(false)
+            .accessible_role(gtk4::AccessibleRole::Presentation)
+            .build();
         let content = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         content.append(&gutter);
+        content.append(&icon);
         content.append(&label);
+        content.append(&chips);
         content.append(&review);
         content.set_margin_end(8);
         let row = gtk4::ListBoxRow::builder().child(&content).build();
@@ -560,9 +711,12 @@ impl ActivityMap {
         Built {
             row,
             gutter,
+            icon,
             label,
+            chips,
             review,
             text: text.to_owned(),
+            look: Look::default(),
         }
     }
 
@@ -584,11 +738,10 @@ impl ActivityMap {
 
     /// The live branches under the list: each one's latest activity, so what is running now is
     /// always at the bottom.
-    fn refresh_now(self: &Rc<Self>, a: &Activity, dark: bool) {
+    fn refresh_now(self: &Rc<Self>, a: &Activity) {
         while let Some(child) = self.now.first_child() {
             self.now.remove(&child);
         }
-        let _ = dark;
         for (t, track) in a.tracks.iter().enumerate() {
             if t == MAIN || !track.state.is_live() {
                 continue;
@@ -748,6 +901,7 @@ impl ActivityMap {
                     PhaseKind::Explored => "What it read and searched",
                     PhaseKind::Changed => "What it changed",
                     PhaseKind::Ran => "What it ran",
+                    PhaseKind::Called => "The MCP tools it called",
                     PhaseKind::Delegated => "What it handed off",
                 };
                 let label = gtk4::Label::builder()
@@ -771,16 +925,27 @@ impl ActivityMap {
                         _ => "",
                     };
                     let text = format!("{mark} {}{target}", step.title);
+                    // The step's own sort glyph, so a phase mixing reads, searches and web
+                    // calls tells each apart.
+                    let line = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+                    let glyph = sort_glyph(step.sort);
+                    glyph.set_valign(gtk4::Align::Start);
+                    glyph.set_margin_top(2);
+                    line.append(&glyph);
+                    let words = gtk4::Label::builder()
+                        .label(&text)
+                        .xalign(0.0)
+                        .hexpand(true)
+                        .wrap(true)
+                        .wrap_mode(gtk4::pango::WrapMode::WordChar)
+                        .build();
+                    if step.status.failed() {
+                        words.add_css_class("error");
+                    }
+                    line.append(&words);
                     if row.track == MAIN {
                         let button = gtk4::Button::builder()
-                            .child(
-                                &gtk4::Label::builder()
-                                    .label(&text)
-                                    .xalign(0.0)
-                                    .wrap(true)
-                                    .wrap_mode(gtk4::pango::WrapMode::WordChar)
-                                    .build(),
-                            )
+                            .child(&line)
                             .tooltip_text("Show in conversation")
                             .css_classes(["flat"])
                             .build();
@@ -792,14 +957,7 @@ impl ActivityMap {
                         button.connect_clicked(move |_| events(MapEvent::ShowItem(item.clone())));
                         steps.append(&button);
                     } else {
-                        steps.append(
-                            &gtk4::Label::builder()
-                                .label(&text)
-                                .xalign(0.0)
-                                .wrap(true)
-                                .wrap_mode(gtk4::pango::WrapMode::WordChar)
-                                .build(),
-                        );
+                        steps.append(&line);
                     }
                 }
                 if phase.steps.len() > 200 {
@@ -1209,6 +1367,97 @@ impl super::Inner {
     }
 }
 
+/// Draws `look` on a built row: its glyph and tooltip, its chips, its label's classes.
+fn apply_look(b: &Built, look: &Look) {
+    let (icon, what) = look.icon;
+    b.icon.set_icon_name(Some(icon));
+    b.icon.set_tooltip_text((!what.is_empty()).then_some(what));
+    // A phase's glyph takes its busiest sort's colour; any other row's stays the text's.
+    for sort in StepSort::ALL {
+        b.icon.remove_css_class(crate::palette::kind_class(sort));
+    }
+    if let Some(sort) = look.kind {
+        b.icon.add_css_class(crate::palette::kind_class(sort));
+    }
+    for class in ["heading", "dim-label", "error"] {
+        b.label.remove_css_class(class);
+    }
+    for class in look.classes {
+        b.label.add_css_class(class);
+    }
+    while let Some(child) = b.chips.first_child() {
+        b.chips.remove(&child);
+    }
+    let (chips, failed) = &look.chips;
+    for &(sort, n) in chips {
+        b.chips.append(&sort_chip(sort, n));
+    }
+    if *failed > 0 {
+        b.chips.append(&chip(
+            "at-dialog-error-symbolic",
+            *failed,
+            &format!("{failed} failed"),
+            Some("error"),
+            None,
+        ));
+    }
+    b.chips.set_visible(!chips.is_empty());
+}
+
+/// The mark a row's dot takes, so a sort reads by its shape as well as its colour.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mark {
+    Dot,
+    /// Edits: the change that matters most stands out.
+    Diamond,
+    /// Shell commands.
+    Square,
+    /// MCP calls.
+    Triangle,
+    /// Sub-agents.
+    Ring,
+}
+
+pub(super) fn mark_of(sort: Option<StepSort>) -> Mark {
+    match sort {
+        Some(StepSort::Edit) => Mark::Diamond,
+        Some(StepSort::Command) => Mark::Square,
+        Some(StepSort::Mcp) => Mark::Triangle,
+        Some(StepSort::Agent) => Mark::Ring,
+        _ => Mark::Dot,
+    }
+}
+
+/// Traces `mark` centred on (`cx`, `cy`) and fills it (a ring is stroked).
+pub(super) fn draw_mark(cr: &gtk4::cairo::Context, mark: Mark, cx: f64, cy: f64, r: f64) {
+    match mark {
+        Mark::Dot => cr.arc(cx, cy, r, 0.0, std::f64::consts::TAU),
+        Mark::Ring => {
+            cr.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
+            cr.set_line_width(2.0);
+            let _ = cr.stroke();
+            return;
+        }
+        Mark::Diamond => {
+            let r = r + 1.0;
+            cr.move_to(cx, cy - r);
+            cr.line_to(cx + r, cy);
+            cr.line_to(cx, cy + r);
+            cr.line_to(cx - r, cy);
+            cr.close_path();
+        }
+        Mark::Square => cr.rectangle(cx - r, cy - r, 2.0 * r, 2.0 * r),
+        Mark::Triangle => {
+            let r = r + 1.5;
+            cr.move_to(cx, cy - r);
+            cr.line_to(cx + r, cy + r * 0.8);
+            cr.line_to(cx - r, cy + r * 0.8);
+            cr.close_path();
+        }
+    }
+    let _ = cr.fill();
+}
+
 fn open_need(a: &Activity, index: usize) -> bool {
     matches!(a.rows.get(index).map(|r| &r.kind), Some(RowKind::Need(n)) if a.needs.get(*n).is_some_and(|n| n.open))
 }
@@ -1226,7 +1475,6 @@ fn draw_gutter(
     cr: &gtk4::cairo::Context,
     _w: i32,
     h: i32,
-    dark: bool,
 ) {
     let (Some(lanes), Some(&(track, sort, need))) = (g.layout.rows.get(index), g.rows.get(index))
     else {
@@ -1283,14 +1531,18 @@ fn draw_gutter(
     let dim = g.follow.is_some_and(|f| f != track);
     let alpha = if dim { 0.3 } else { 1.0 };
     let (dr, dg, db) = if need {
-        rgb(0xfab219)
+        let w = crate::palette::current().warning;
+        (w.0, w.1, w.2)
     } else {
-        sort.map_or((r, gr, b), |s| sort_colour(s, dark))
+        sort.map_or((r, gr, b), sort_colour)
     };
     cr.set_source_rgba(dr, dg, db, alpha);
-    let radius = if need { 5.0 } else { 4.0 };
-    cr.arc(x(lanes.lane), mid, radius, 0.0, std::f64::consts::TAU);
-    let _ = cr.fill();
+    let (mark, radius) = if need {
+        (Mark::Dot, 5.0)
+    } else {
+        (mark_of(sort), 4.0)
+    };
+    draw_mark(cr, mark, x(lanes.lane), mid, radius);
 }
 
 #[cfg(test)]
@@ -1361,6 +1613,78 @@ mod tests {
         assert_eq!(needs_text(3), "3 need you");
     }
 
+    /// Edits, reads, shell commands and MCP calls each have their own glyph and dot shape, a
+    /// shell command never shares a row with an MCP call, and a phase's chips count each sort.
+    #[test]
+    fn each_sort_of_action_has_its_own_glyph_chips_and_mark() {
+        let mut a = Activity::new();
+        a.apply_root(
+            &started("u", ItemKind::UserMessage, "", serde_json::Value::Null),
+            None,
+        );
+        for (id, kind, title, input) in [
+            (
+                "r1",
+                ItemKind::FileRead,
+                "Read",
+                json!({"file_path": "a.rs"}),
+            ),
+            (
+                "s1",
+                ItemKind::FileRead,
+                "Grep",
+                json!({"pattern": "fn", "path": "src"}),
+            ),
+            (
+                "r2",
+                ItemKind::FileRead,
+                "Read",
+                json!({"file_path": "b.rs"}),
+            ),
+            (
+                "e1",
+                ItemKind::FileChange,
+                "Edit",
+                json!({"file_path": "a.rs", "old_string": "a", "new_string": "b"}),
+            ),
+            ("c1", ItemKind::Command, "Bash", json!({"command": "ls"})),
+            ("m1", ItemKind::McpTool, "mcp__github__get_issue", json!({})),
+        ] {
+            a.apply_root(&started(id, kind, title, input), None);
+        }
+        // Turn, explored, changed, ran, called.
+        assert_eq!(a.rows.len(), 5, "{:?}", a.rows);
+        let icons: Vec<&str> = (0..a.rows.len()).map(|i| row_icon(&a, i).0).collect();
+        assert_eq!(
+            icons,
+            vec![
+                "at-chat-message-new-symbolic",
+                sort_icon(StepSort::Read),
+                sort_icon(StepSort::Edit),
+                sort_icon(StepSort::Command),
+                sort_icon(StepSort::Mcp),
+            ]
+        );
+        let glyphs: std::collections::HashSet<&str> =
+            StepSort::ALL.iter().map(|&s| sort_icon(s)).collect();
+        assert_eq!(
+            glyphs.len(),
+            StepSort::ALL.len(),
+            "no two sorts share a glyph"
+        );
+        assert_eq!(
+            row_chips(&a, 1),
+            (vec![(StepSort::Read, 2), (StepSort::Search, 1)], 0)
+        );
+        assert_eq!(row_chips(&a, 0), (Vec::new(), 0), "a turn has no chips");
+        assert_eq!(row_classes(&a, 0), &["heading"]);
+        let marks: Vec<Mark> = (1..5).map(|i| mark_of(row_sort(&a, i))).collect();
+        assert_eq!(
+            marks,
+            vec![Mark::Dot, Mark::Diamond, Mark::Square, Mark::Triangle]
+        );
+    }
+
     /// The header's switch shows the Map in the conversation's place, its rows follow the
     /// stream, picking a branch shows its actions, and Bring Result puts the branch's result in
     /// the draft, redacted and fenced, and sends nothing.
@@ -1426,6 +1750,70 @@ mod tests {
         assert!(buttons.contains(&"Open Full Transcript".to_owned()));
         // A provider's own sub-agent cannot be messaged or stopped from here.
         assert!(!buttons.contains(&"Stop".to_owned()));
+
+        // Each sort of action gets its own row glyph and its chips.
+        for (id, kind, title, input) in [
+            (
+                "r1",
+                ItemKind::FileRead,
+                "Read",
+                json!({"file_path": "src/a.rs"}),
+            ),
+            (
+                "r2",
+                ItemKind::FileRead,
+                "Read",
+                json!({"file_path": "src/b.rs"}),
+            ),
+            (
+                "e1",
+                ItemKind::FileChange,
+                "Edit",
+                json!({"file_path": "src/a.rs", "old_string": "a", "new_string": "b"}),
+            ),
+            (
+                "c1",
+                ItemKind::Command,
+                "Bash",
+                json!({"command": "cargo test"}),
+            ),
+            ("m1", ItemKind::McpTool, "mcp__github__get_issue", json!({})),
+            (
+                "m2",
+                ItemKind::McpTool,
+                "mcp__github__list_issues",
+                json!({}),
+            ),
+        ] {
+            view.apply(&started(id, kind, title, input));
+        }
+        crate::testutil::settle(&ctx);
+        let rows = inner.map.shown_rows();
+        assert_eq!(rows.len(), 8, "{rows:?}");
+        let icons: Vec<String> = inner.map.built.borrow()[4..]
+            .iter()
+            .filter_map(|b| b.icon.icon_name().map(|n| n.to_string()))
+            .collect();
+        assert_eq!(
+            icons,
+            [
+                StepSort::Read,
+                StepSort::Edit,
+                StepSort::Command,
+                StepSort::Mcp
+            ]
+            .map(|s| sort_icon(s).to_owned())
+        );
+        assert!(inner.map.built.borrow()[4].chips.is_visible());
+        inner.map.pick(7);
+        crate::testutil::settle(&ctx);
+        crate::testutil::capture_window(&window, "activity-map-sorts");
+        crate::palette::apply(
+            crate::config::ThemeChoice::AgentTerminalLight,
+            crate::config::ThemePair::default(),
+        );
+        crate::testutil::settle(&ctx);
+        crate::testutil::capture_window(&window, "activity-map-sorts-light");
 
         inner.map_event(MapEvent::BringResult(1));
         crate::testutil::settle(&ctx);

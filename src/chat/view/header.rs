@@ -148,7 +148,9 @@ const HIDE_ACTIVITY_WORDS_BELOW: f64 = 976.0;
 // The complete strip measures 741 px with a thread sidebar open. Hide the gauge before the
 // content pane reaches that size so its parent never has to expand beyond the window.
 const HIDE_GAUGE_BELOW: f64 = 760.0;
-const COMPACT_BELOW: f64 = 520.0;
+// Without the gauge, the strip (the view switch included) measures 530 px under libadwaita 1.5.
+// Go compact with room to spare, so a header just wider than that never holds a strip it cannot.
+const COMPACT_BELOW: f64 = 560.0;
 /// The narrowest the strip supports: the whole window at its minimum.
 const MIN_WIDTH: i32 = 340;
 

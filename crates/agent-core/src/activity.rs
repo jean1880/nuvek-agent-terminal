@@ -176,8 +176,23 @@ impl StepSort {
         match self {
             Self::Read | Self::Search | Self::Web => PhaseKind::Explored,
             Self::Edit => PhaseKind::Changed,
-            Self::Command | Self::Mcp | Self::Other => PhaseKind::Ran,
+            Self::Command | Self::Other => PhaseKind::Ran,
+            Self::Mcp => PhaseKind::Called,
             Self::Agent => PhaseKind::Delegated,
+        }
+    }
+
+    /// Its name as a heading or tooltip says it ("Shell command").
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Read => "Read",
+            Self::Search => "Search",
+            Self::Edit => "Edit",
+            Self::Command => "Shell command",
+            Self::Mcp => "MCP tool",
+            Self::Web => "Web",
+            Self::Agent => "Sub-agent",
+            Self::Other => "Other tool",
         }
     }
 }
@@ -241,7 +256,10 @@ pub struct Step {
 pub enum PhaseKind {
     Explored,
     Changed,
+    /// Shell commands (and tools of no known sort).
     Ran,
+    /// MCP tool calls: a phase of their own, so they never read as shell commands.
+    Called,
     Delegated,
 }
 
@@ -251,6 +269,7 @@ impl PhaseKind {
             Self::Explored => "Explored",
             Self::Changed => "Changed",
             Self::Ran => "Ran",
+            Self::Called => "Called",
             Self::Delegated => "Delegated",
         }
     }
@@ -1392,6 +1411,16 @@ impl Activity {
             .collect();
         if steps.len() == 1 {
             return Some(steps[0].title.clone());
+        }
+        // MCP calls to one server: that server.
+        let mut servers = steps.iter().map(|s| match &s.target {
+            Target::Mcp { server, .. } if !server.is_empty() => Some(server.as_str()),
+            _ => None,
+        });
+        if let Some(Some(first)) = servers.next() {
+            if servers.all(|s| s == Some(first)) {
+                return Some(first.to_owned());
+            }
         }
         let files: Vec<&str> = steps
             .iter()

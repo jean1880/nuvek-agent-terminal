@@ -10,6 +10,8 @@ use agent_core::activity::{
 use gtk4::glib;
 use gtk4::prelude::*;
 
+use super::activity_map::{draw_mark, mark_of, sort_chip, sort_colour, sort_glyph};
+
 const TABLE_ROW_CAP: usize = 500;
 const FILES_FOLDER_CAP: usize = 12;
 const MCP_NAMED_TOOLS_CAP: usize = 8;
@@ -361,6 +363,18 @@ impl ActivitySummary {
 
             self.drawing_areas.borrow_mut().push(area.clone());
             row.append(&area);
+            let chips = gtk4::Box::builder()
+                .orientation(gtk4::Orientation::Horizontal)
+                .spacing(8)
+                .accessible_role(gtk4::AccessibleRole::Presentation)
+                .build();
+            for sort in StepSort::ALL {
+                let n = entry.counts[sort.index()];
+                if n > 0 {
+                    chips.append(&sort_chip(sort, n));
+                }
+            }
+            row.append(&chips);
             self.strip_box.append(&row);
         }
     }
@@ -462,11 +476,10 @@ impl ActivitySummary {
             return;
         }
 
-        let dark = adw::StyleManager::default().is_dark();
         let fg = area.color();
         let font_px = timeline_font_px(area);
         let lane_h = (font_px * 1.8).round().max(f64::from(TIMELINE_LANE_HEIGHT));
-        let label_w = (font_px * 7.6).max(TIMELINE_LABEL_WIDTH);
+        let label_w = (font_px * 7.6 + 16.0).max(TIMELINE_LABEL_WIDTH);
         let plot_left = label_w.min(width * 0.4);
         let plot_width = (width - plot_left - 4.0).max(1.0);
 
@@ -492,14 +505,17 @@ impl ActivitySummary {
                 let _ = cr.fill();
             }
 
-            // Lane label at left.
+            // Lane label at left, after its sort's mark (the Map's dot shape and colour).
+            let (r, g, b) = sort_colour(*sort);
+            cr.set_source_rgb(r, g, b);
+            draw_mark(cr, mark_of(Some(*sort)), 9.0, y + lane_h / 2.0, 4.0);
             cr.set_source_rgba(
                 f64::from(fg.red()),
                 f64::from(fg.green()),
                 f64::from(fg.blue()),
                 0.85,
             );
-            cr.move_to(4.0, y + lane_h * 0.72);
+            cr.move_to(20.0, y + lane_h * 0.72);
             let _ = cr.show_text(sort_lane_label(*sort));
         }
 
@@ -510,7 +526,7 @@ impl ActivitySummary {
             let y = tick.lane_idx as f64 * lane_h + bar_pad;
             let x = plot_left + tick.x_frac * plot_width;
             let w = (tick.w_frac * plot_width).max(3.0);
-            let (r, g, b) = sort_color(tick.sort, dark);
+            let (r, g, b) = sort_colour(tick.sort);
             cr.set_source_rgba(r, g, b, if tick.failed { 1.0 } else { 0.85 });
             cr.rectangle(x, y, w, bar_h);
             let _ = cr.fill();
@@ -577,6 +593,15 @@ impl ActivitySummary {
                 .css_classes(status_classes)
                 .build();
 
+            let glyph = match item.sort {
+                Some(sort) => sort_glyph(sort),
+                None => gtk4::Image::builder()
+                    .icon_name("at-dialog-question-symbolic")
+                    .tooltip_text("Request for you")
+                    .accessible_role(gtk4::AccessibleRole::Presentation)
+                    .build(),
+            };
+            row_box.append(&glyph);
             row_box.append(&track_label);
             row_box.append(&title_label);
             row_box.append(&status_label);
@@ -707,7 +732,10 @@ impl ActivitySummary {
                 .halign(gtk4::Align::Start)
                 .css_classes(["heading"])
                 .build();
-            box_.append(&heading);
+            let heading_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+            heading_row.append(&sort_glyph(StepSort::Mcp));
+            heading_row.append(&heading);
+            box_.append(&heading_row);
 
             for line in &group.lines {
                 let lbl = gtk4::Label::builder()
@@ -754,7 +782,6 @@ fn draw_strip_bar(
     counts: &[usize; 8],
     total: usize,
 ) {
-    let dark = adw::StyleManager::default().is_dark();
     if total == 0 {
         let fg = area.color();
         cr.set_source_rgba(
@@ -775,7 +802,7 @@ fn draw_strip_bar(
             continue;
         }
         let w = (count as f64 / total as f64) * width;
-        let (r, g, b) = sort_color(sort, dark);
+        let (r, g, b) = sort_colour(sort);
         cr.set_source_rgb(r, g, b);
         cr.rectangle(x, 0.0, w, height);
         let _ = cr.fill();
@@ -826,31 +853,6 @@ fn turn_strip_entries(turn_counts: &[[usize; 8]]) -> Vec<TurnStripEntry> {
         });
     }
     out
-}
-
-fn sort_color(sort: StepSort, dark: bool) -> (f64, f64, f64) {
-    let (r, g, b) = match (sort, dark) {
-        (StepSort::Read, true) => (0x39, 0x87, 0xe5),
-        (StepSort::Read, false) => (0x2a, 0x78, 0xd6),
-        (StepSort::Search, true) => (0x90, 0x85, 0xe9),
-        (StepSort::Search, false) => (0x62, 0x50, 0xd6),
-        (StepSort::Edit, true) => (0xd9, 0x59, 0x26),
-        (StepSort::Edit, false) => (0xeb, 0x68, 0x34),
-        (StepSort::Command, true) => (0x19, 0x9e, 0x70),
-        (StepSort::Command, false) => (0x1b, 0xaf, 0x7a),
-        (StepSort::Mcp, true) => (0xc9, 0x85, 0x00),
-        (StepSort::Mcp, false) => (0xed, 0xa1, 0x00),
-        (StepSort::Web, true) => (0x0c, 0xa3, 0x0c),
-        (StepSort::Web, false) => (0x00, 0x83, 0x00),
-        (StepSort::Agent, true) => (0xd5, 0x51, 0x81),
-        (StepSort::Agent, false) => (0xe8, 0x7b, 0xa4),
-        (StepSort::Other, _) => (0x89, 0x87, 0x81),
-    };
-    (
-        f64::from(r) / 255.0,
-        f64::from(g) / 255.0,
-        f64::from(b) / 255.0,
-    )
 }
 
 fn sort_lane_label(sort: StepSort) -> &'static str {
@@ -977,6 +979,8 @@ fn timeline_accessible_label(lanes: &[(StepSort, usize)]) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TableRow {
+    /// The step's sort; `None` for a request waiting on the user.
+    sort: Option<StepSort>,
     track_label: String,
     title: String,
     status: String,
@@ -1018,6 +1022,7 @@ fn table_rows(activity: &Activity, query: &str, failures_only: bool) -> (Vec<Tab
         total += 1;
         if rows.len() < TABLE_ROW_CAP {
             rows.push(TableRow {
+                sort: Some(step.sort),
                 track_label: track_label.to_owned(),
                 title: step.title.clone(),
                 status: step_status_label(step.status).to_owned(),
@@ -1037,6 +1042,7 @@ fn table_rows(activity: &Activity, query: &str, failures_only: bool) -> (Vec<Tab
         total += 1;
         if rows.len() < TABLE_ROW_CAP {
             rows.push(TableRow {
+                sort: None,
                 track_label: track_label.to_owned(),
                 title: need.title.clone(),
                 status: if need.open {
@@ -1186,6 +1192,99 @@ mod tests {
             ended,
             turn: 1,
         }
+    }
+
+    /// The Activity tab shows each kind of action by its coloured glyph: a chip per kind under
+    /// each turn's bar, a glyph on each step of the table, and the MCP glyph on each server.
+    #[test]
+    #[ignore = "native GTK layout; run alone in an isolated display"]
+    fn native_the_activity_tab_shows_each_kind_by_its_glyph() {
+        let ctx = crate::testutil::native_init();
+        let mut a = Activity::new();
+        a.apply_root(
+            &Envelope::new(Event::ItemStarted {
+                kind: ItemKind::UserMessage,
+                title: String::new(),
+                input: None,
+                parent: None,
+            })
+            .item("u"),
+            None,
+        );
+        for (id, kind, title, input) in [
+            (
+                "r1",
+                ItemKind::FileRead,
+                "Read",
+                json!({"file_path": "src/a.rs"}),
+            ),
+            (
+                "e1",
+                ItemKind::FileChange,
+                "Edit",
+                json!({"file_path": "src/a.rs", "old_string": "a", "new_string": "b"}),
+            ),
+            (
+                "c1",
+                ItemKind::Command,
+                "Bash",
+                json!({"command": "cargo test"}),
+            ),
+            ("m1", ItemKind::McpTool, "mcp__github__get_issue", json!({})),
+        ] {
+            a.apply_root(
+                &Envelope::new(Event::ItemStarted {
+                    kind,
+                    title: title.to_owned(),
+                    input: Some(input),
+                    parent: None,
+                })
+                .item(id),
+                None,
+            );
+            a.apply_root(
+                &Envelope::new(Event::ItemCompleted {
+                    status: ItemStatus::Completed,
+                    output: None,
+                    error: None,
+                })
+                .item(id),
+                None,
+            );
+        }
+        let summary = ActivitySummary::new(Rc::new(RefCell::new(a)));
+        summary.stack.set_visible_child_name("table");
+        summary.rebuild_table();
+        let window = gtk4::Window::new();
+        window.set_default_size(420, 900);
+        window.set_child(Some(&summary.root));
+        window.present();
+        crate::testutil::settle(&ctx);
+        let classes: HashSet<String> =
+            crate::testutil::find_all::<gtk4::Image>(&summary.root.clone().upcast())
+                .iter()
+                .flat_map(|i| i.css_classes())
+                .map(|c| c.to_string())
+                .collect();
+        for sort in [
+            StepSort::Read,
+            StepSort::Edit,
+            StepSort::Command,
+            StepSort::Mcp,
+        ] {
+            assert!(
+                classes.contains(crate::palette::kind_class(sort)),
+                "{sort:?}: {classes:?}"
+            );
+        }
+        crate::testutil::capture_window(&window, "activity-tab-sorts");
+        crate::palette::apply(
+            crate::config::ThemeChoice::AgentTerminalLight,
+            crate::config::ThemePair::default(),
+        );
+        crate::testutil::settle(&ctx);
+        crate::testutil::capture_window(&window, "activity-tab-sorts-light");
+        window.destroy();
     }
 
     #[test]

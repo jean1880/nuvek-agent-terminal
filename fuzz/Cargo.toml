@@ -62,3 +62,10 @@ path = "fuzz_targets/commands.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "activity"
+path = "fuzz_targets/activity.rs"
+test = false
+doc = false
+bench = false

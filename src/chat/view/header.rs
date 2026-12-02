@@ -148,7 +148,9 @@ const HIDE_ACTIVITY_WORDS_BELOW: f64 = 976.0;
 // The complete strip measures 741 px with a thread sidebar open. Hide the gauge before the
 // content pane reaches that size so its parent never has to expand beyond the window.
 const HIDE_GAUGE_BELOW: f64 = 760.0;
-const COMPACT_BELOW: f64 = 500.0;
+// Without the gauge, the strip (the view switch included) measures 530 px under libadwaita 1.5.
+// Go compact with room to spare, so a header just wider than that never holds a strip it cannot.
+const COMPACT_BELOW: f64 = 560.0;
 /// The narrowest the strip supports: the whole window at its minimum.
 const MIN_WIDTH: i32 = 340;
 
@@ -277,6 +279,7 @@ pub struct Header {
     /// breakpoints can drop each.
     usage_slot: gtk4::Box,
     subagent_slot: gtk4::Box,
+    view_slot: gtk4::Box,
     activity_text: gtk4::Label,
     /// Process lifecycle hints stay visible when breakpoints hide ordinary work details.
     lifecycle_text: gtk4::Label,
@@ -400,6 +403,10 @@ impl Header {
         pending_mode.set_visible(false);
         mode_box.append(&pending_mode);
         root.append(&mode_box);
+        // The Conversation / Map switch: never dropped as the strip narrows.
+        let view_slot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        view_slot.set_valign(gtk4::Align::Center);
+        root.append(&view_slot);
 
         let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         spacer.set_hexpand(true);
@@ -597,6 +604,7 @@ impl Header {
             activity,
             usage_slot,
             subagent_slot,
+            view_slot,
             activity_text,
             lifecycle_text,
             spinner,
@@ -618,6 +626,35 @@ impl Header {
         }
         self.usage_slot.append(widget);
         self.fit_height();
+    }
+
+    /// Puts the thread's view switch after the mode picker.
+    pub fn set_view_switch(&self, widget: &impl IsA<gtk4::Widget>) {
+        self.view_slot.append(widget);
+        self.fit_height();
+    }
+
+    /// Whether the strip has dropped its gauge (or more): too narrow for words that can be
+    /// icons.
+    pub fn is_narrow(&self) -> bool {
+        let current = self.bin.current_breakpoint();
+        self.breakpoints[1..]
+            .iter()
+            .any(|b| current.as_ref() == Some(b))
+    }
+
+    /// Calls `f` with whether the strip is narrow ([`Self::is_narrow`]): now, and whenever that
+    /// changes.
+    pub fn connect_narrow(&self, f: impl Fn(bool) + 'static) {
+        let f = Rc::new(f);
+        f(self.is_narrow());
+        let bin = self.bin.downgrade();
+        let narrow: Vec<adw::Breakpoint> = self.breakpoints[1..].to_vec();
+        self.bin.connect_current_breakpoint_notify(move |_| {
+            let Some(bin) = bin.upgrade() else { return };
+            let current = bin.current_breakpoint();
+            f(narrow.iter().any(|b| current.as_ref() == Some(b)));
+        });
     }
 
     /// Puts the sub-agents button before the context gauge.

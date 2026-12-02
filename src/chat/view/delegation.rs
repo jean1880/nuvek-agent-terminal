@@ -205,6 +205,11 @@ impl Workers {
         self.records.iter().map(Worker::summary).collect()
     }
 
+    /// The run a worker's actions go to now, when it has a live one.
+    pub(super) fn live_scope_of(&self, id: &str) -> Option<Scope> {
+        self.worker(id).and_then(Worker::live_scope)
+    }
+
     pub(super) fn has_worker(&self, id: &str) -> bool {
         self.worker(id).is_some()
     }
@@ -454,6 +459,17 @@ impl WorkerSubscriber for Subscriber {
         }
         drop(state);
         inner.queue_worker_flush();
+        let at = Some(super::activity_map::now_ms());
+        let revision = inner.activity.borrow().revision;
+        {
+            let mut activity = inner.activity.borrow_mut();
+            for worker in workers {
+                activity.set_worker(&agent_core::activity::WorkerFacts::of(worker), at);
+            }
+        }
+        if inner.activity.borrow().revision != revision {
+            inner.queue_activity();
+        }
     }
 }
 
@@ -465,6 +481,23 @@ impl Subscriber {
         let Some(inner) = view.imp().inner.borrow().clone() else {
             return;
         };
+        if envelope.scope.worker != envelope.scope.root {
+            let at = (!replayed).then(super::activity_map::now_ms);
+            // A worker's ids are its own, and may come again in a later process or run.
+            let scope = &envelope.scope;
+            let run = format!(
+                "{}/{}",
+                scope.generation.0,
+                scope.run.as_ref().map_or("", |r| r.as_str())
+            );
+            inner.activity.borrow_mut().apply_worker_in(
+                scope.worker.as_str(),
+                &run,
+                &envelope.envelope,
+                at,
+            );
+            inner.queue_activity();
+        }
         let scope = inner.backend.worker_scope(&envelope.scope.worker);
         let mut state = inner.delegation.borrow_mut();
         state.set_scope(&envelope.scope.worker, scope);
@@ -774,7 +807,7 @@ impl Inner {
         });
     }
 
-    fn worker_notice(&self, message: &str) {
+    pub(super) fn worker_notice(&self, message: &str) {
         #[cfg(test)]
         LAST_WORKER_NOTICE.with(|last| *last.borrow_mut() = Some(message.to_owned()));
         if let Some(overlay) = self.widget.upgrade().and_then(|view| view.toast_overlay()) {

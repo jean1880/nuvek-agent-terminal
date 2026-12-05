@@ -1001,6 +1001,7 @@ pub(super) mod tests {
             archived: false,
             pin_rank: None,
             tags: Vec::new(),
+            error: Default::default(),
         }
     }
 

@@ -691,6 +691,22 @@ pub(crate) const GLOBAL_CSS: &str = "
         /* Background work (sub-agents, background commands) the main agent is waiting on. */
         .thread-background { color: @at_info; }
         .thread-badge.badge-limited { color: @at_danger; }
+        /* A thread whose work ended on an error: a filled pill, and the row tinted with a bar at
+           its start, so it stands out until a turn completes or the error is dismissed. Still,
+           never animated: it waits for you, it does not call. */
+        .thread-badge.badge-failed {
+            color: @at_bg;
+            background-color: @at_danger;
+            border-radius: 999px;
+            padding: 0 6px;
+            font-weight: bold;
+        }
+        row.thread-failed {
+            background-color: alpha(@at_danger, 0.14);
+            box-shadow: inset 3px 0 0 @at_danger;
+            border-radius: 6px;
+        }
+        row.thread-failed .thread-title { color: @at_fg_strong; }
         .thread-badge.badge-unread { color: @at_accent; }
         /* The agent starting; a quiet colour, so it never reads as work running. */
         .thread-starting { color: @at_fg_soft; }

@@ -286,6 +286,7 @@ impl StoreWriter {
                         let _ = ready_tx.send(Ok(()));
                         ensure_search_index(&store);
                         mark_trusted_costs(&store);
+                        ensure_outcome_index(&store);
                         run(store, rx, &thread_shared);
                     }
                     Err(e) => {
@@ -732,6 +733,15 @@ fn ensure_search_index(store: &Store) {
 fn mark_trusted_costs(store: &Store) {
     if let Err(e) = store.ensure_spend_cost_marker() {
         tracing::error!(error = %e, "could not record where per-turn costs begin");
+    }
+}
+
+/// Makes sure the index the thread list reads error marks through exists
+/// ([`Store::ensure_outcome_index`]), before any queued write. Once it exists this is one read. A
+/// failure is logged and stops nothing: the list reads the marks without it, only slower.
+fn ensure_outcome_index(store: &Store) {
+    if let Err(e) = store.ensure_outcome_index() {
+        tracing::error!(error = %e, "could not create the thread outcome index");
     }
 }
 

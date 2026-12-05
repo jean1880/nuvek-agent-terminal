@@ -283,6 +283,7 @@ impl AgentTerminalWindow {
                 return; // deleted meanwhile
             };
             let remote = agent_core::remote::is_remote_cwd(&summary.cwd);
+            let input_thread = thread.clone();
             let input = ThreadMenuInput {
                 thread,
                 archived: summary.archived,
@@ -294,6 +295,9 @@ impl AgentTerminalWindow {
                 agents: imp.menu_agents(),
                 remote,
                 worktree_base,
+                errored: imp
+                    .with_chat(&input_thread, |c| c.error.is_set())
+                    .unwrap_or_else(|| summary.error.is_set()),
             };
             let menu = to_gio_menu(&thread_menu(&input));
             let popover = gtk4::PopoverMenu::from_model(Some(&menu));
@@ -389,7 +393,18 @@ impl AgentTerminalWindow {
                 self.obj().clipboard().set_text(&thread);
                 self.show_toast("Copied the thread id");
             }
+            ThreadAction::DismissError(thread) => self.dismiss_thread_error(&thread),
         }
+    }
+
+    /// Clears a thread's error mark: at once on its open page, and in the store, so the closed
+    /// row and the next start agree. Only what happens after this can mark it again.
+    pub(super) fn dismiss_thread_error(&self, thread: &str) {
+        self.with_chat_mut(thread, |c| c.error = Default::default());
+        let id = thread.to_owned();
+        // The writer reloads the list once it lands; the open row moves now.
+        self.write_store("dismiss a thread's error", move |s| s.dismiss_error(&id));
+        self.refresh_sidebar();
     }
 
     /// The agent `thread` runs on: its open session's, else the one its `summary` recorded.
@@ -1423,6 +1438,7 @@ pub(super) mod tests {
             compare_group: false,
             remote: false,
             worktree_base: None,
+            errored: false,
             agents: vec![MenuAgent {
                 driver: Driver::Claude,
                 models: Vec::new(),

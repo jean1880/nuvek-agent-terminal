@@ -39,11 +39,12 @@ use crate::chat::{ChatBackend, EnvelopeSink, SessionStatus};
 use crate::config::{profile_driver, Profile};
 use crate::model_catalog::{retirement_banner, ModelCatalog};
 use crate::window::sidebar_model::{
-    badge_for, busy_reason, continue_label, display_title, fold_groups, forbids_unasked_edits,
-    held_finish_due, is_busy, limit_over, needs_attention, parse_driver, react, redraw_for,
-    relative_time, resume_as, row_tooltip, safe_handoff_target, sidebar_sections, stop_heading,
-    stored_model, thread_title, turn_finishes_thread, Attention, Badge, ChildAsks, FolderGroup,
-    OpenState, Redraw, ResumeAs, RowKey, SidebarModel, SidebarRow, SidebarSections,
+    badge_for, badge_text, busy_reason, continue_label, display_title, fold_groups,
+    forbids_unasked_edits, held_finish_due, is_busy, limit_over, needs_attention, parse_driver,
+    react, redraw_for, relative_time, resume_as, row_tooltip, safe_handoff_target,
+    sidebar_sections, stop_heading, stored_model, thread_title, turn_finishes_thread, Attention,
+    Badge, ChildAsks, FolderGroup, OpenState, Redraw, ResumeAs, RowKey, SidebarModel, SidebarRow,
+    SidebarSections,
 };
 use crate::window::sidebar_model::{
     empty_sidebar_text, image_title, limit_wait_text, reopen_offer, row_tags, sessions_added_toast,
@@ -868,6 +869,9 @@ pub(super) struct ChatTab {
     child_asks: ChildAsks,
     rate_limited: bool,
     pub(super) unread: bool,
+    /// Whether the thread's work ended on an error: the store's mark when the page was made, then
+    /// kept live from its events; cleared by Dismiss Error.
+    pub(super) error: agent_core::thread_error::ErrorMark,
     /// A "stop and close?" question is already on screen for this thread.
     pub(super) confirming_close: bool,
     /// A "stop and switch?" question is already on screen for this thread.
@@ -4442,6 +4446,8 @@ impl AgentTerminalWindow {
             .map(|s| {
                 let tab = open.get(s.id.as_str()).copied();
                 let chat = tab.and_then(|t| t.chat.as_ref());
+                // An open thread's own mark is live; a closed one's is the store's.
+                let error = chat.map_or(&s.error, |c| &c.error).reason();
                 let badge = match chat {
                     Some(c) => badge_for(
                         c.running,
@@ -4450,10 +4456,18 @@ impl AgentTerminalWindow {
                         ),
                         c.waiting_on_user(),
                         c.rate_limited,
+                        error.is_some(),
                         c.unread,
                     ),
                     // A closed thread with events nobody has seen.
-                    None => badge_for(false, false, false, false, s.unread && s.updated_at > 0),
+                    None => badge_for(
+                        false,
+                        false,
+                        false,
+                        false,
+                        error.is_some(),
+                        s.unread && s.updated_at > 0,
+                    ),
                 };
                 let title = match chat {
                     Some(c) if !c.title.is_empty() => c.title.clone(),
@@ -4503,6 +4517,7 @@ impl AgentTerminalWindow {
                     changed_files: tab
                         .and_then(|t| t.session_stat)
                         .map_or(0, |stat| stat.files),
+                    error,
                 }
             })
             .collect();
@@ -4532,6 +4547,7 @@ impl AgentTerminalWindow {
                 tags: Vec::new(),
                 compare_source: None,
                 changed_files: tab.session_stat.map_or(0, |stat| stat.files),
+                error: None,
             });
         }
         rows
@@ -5276,6 +5292,14 @@ impl AgentTerminalWindow {
                 }
                 spinner.set_tooltip_text(Some(&row_tooltip(badge, &row.background)));
                 line.append(&spinner);
+            } else if badge == Badge::Failed {
+                // Words, not only a colour: an error must read as one in any theme.
+                let mark = Label::builder()
+                    .label("Error")
+                    .css_classes(["thread-badge", badge.css_class(), "caption"])
+                    .tooltip_text(badge_text(row).unwrap_or_default())
+                    .build();
+                line.append(&mark);
             } else {
                 let mark = Label::builder()
                     .label("●")
@@ -5325,10 +5349,10 @@ impl AgentTerminalWindow {
             line.append(&close);
         }
         let widget = gtk4::ListBoxRow::builder().child(&line).build();
-        let mut state = row
-            .badge
-            .map(|b| row_tooltip(b, &row.background))
-            .unwrap_or_else(|| row.open.description().to_owned());
+        if row.badge == Some(Badge::Failed) {
+            widget.add_css_class("thread-failed");
+        }
+        let mut state = badge_text(row).unwrap_or_else(|| row.open.description().to_owned());
         if let Some(activity) = row
             .activity
             .filter(|a| matches!(a, ThreadActivity::Starting | ThreadActivity::Paused))
@@ -6483,6 +6507,7 @@ impl AgentTerminalWindow {
                 // rule as a closed row in `sidebar_rows`: an empty thread (updated_at 0) has
                 // nothing to read.
                 unread: summary.unread && summary.updated_at > 0,
+                error: summary.error.clone(),
                 confirming_close: false,
                 confirming_switch: false,
                 title_item: None,
@@ -7763,6 +7788,10 @@ impl AgentTerminalWindow {
             }
             // Heard from: idle suspension counts from the thread's last event too.
             chat.last_seen.set(std::time::Instant::now());
+            // Whether its work ended on an error: the same rule the store's summary reads.
+            let was_errored = chat.error.is_set();
+            chat.error.observe(&env.event);
+            let error_changed = was_errored != chat.error.is_set();
             if chat.rate_limited && limit_over(&env.event) {
                 chat.rate_limited = false;
                 chat.rate_banner.set_revealed(false);
@@ -7976,9 +8005,10 @@ impl AgentTerminalWindow {
             // The notification is the thread's, its sub-agents' asks included: the agent's own
             // answer or turn end leaves it while a sub-agent still waits on the user.
             withdraw_ask &= !chat.child_asks.any();
-            // A switch to the other agent recolours the row.
+            // A switch to the other agent recolours the row; an error mark set or cleared (a
+            // process started again) moves it.
             match after {
-                After::Nothing if switched => After::Sidebar,
+                After::Nothing if switched || error_changed => After::Sidebar,
                 other => other,
             }
         };
@@ -13239,6 +13269,7 @@ pub(super) mod tests {
                 archived: false,
                 pin_rank: None,
                 tags: Vec::new(),
+                error: Default::default(),
             })
             .collect();
         *imp.summaries.borrow_mut() = Some(list);

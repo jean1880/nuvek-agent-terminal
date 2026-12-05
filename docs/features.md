@@ -104,11 +104,15 @@ A thread belongs to the work, not to an agent. At any point you can hand it to a
   it. `#review` in the search keeps only the threads tagged `review`, and several `#` words
   must all match. See [tagging threads](reference.md#tagging-threads).
   Threads that are working,
-  waiting for an approval, rate limited or running background work sit above the folders in
-  an **Active** section, most urgent first, each naming its folder; a pinned thread that is
-  also active is listed under Pinned only, keeps its badge, and is counted in the Active
-  header. Each row shows the
-  agent, the title, how long ago it was active, and a badge: working, needs approval,
+  waiting for an approval, rate limited, running background work or whose work **ended on an
+  error** sit above the folders in an **Active** section, most urgent first, each naming its
+  folder; a pinned thread that is also active is listed under Pinned only, keeps its badge, and
+  is counted in the Active header. A thread ends on an error when its last turn failed (a lost
+  connection, a usage limit it did not wait out, a crash) or its agent stopped unexpectedly and
+  did not start again: its row is tinted with a red **Error** badge whose tooltip says what
+  went wrong, and it stays up, across restarts, until a turn completes in it or you pick
+  **Dismiss Error** from its menu. A turn you stop yourself is never an error. Each row shows the
+  agent, the title, how long ago it was active, and a badge: working, needs approval, error,
   rate limited or unread. `F9` or `Ctrl+Shift+B` shows or hides it. It overlays the
   thread when the window is narrow. When hidden, its toggle still signals unread
   activity or a thread needing your attention.

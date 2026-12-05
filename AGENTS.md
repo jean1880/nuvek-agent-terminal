@@ -114,7 +114,10 @@ Architectural mandates, standards, and workflows for this codebase.
     makes only the plain words an FTS5 query: quoted phrases, the last a prefix, never a syntax
     error) and `thread_tag` (a thread's tags: one lowercased word of at most 32 characters, at
     most 8 a thread, refused, never masked, when redaction would change it; and `TagColour`, a
-    tag's optional colour as a theme token)
+    tag's optional colour as a theme token) and `thread_error` (`ErrorMark`: whether a thread's
+    work ended on an error, its last turn to end failed or its process exited unexpectedly and
+    none started since; a completed turn clears it, an interrupted one changes nothing; the
+    sidebar's `Badge::Failed`, which puts the thread in the Active section)
     and `saved_prompts` (the user's saved prompts: name, body and folder rules, the typeahead's
     items, and the one placeholder resolver, `parse`/`resolve`/`Values`, which redacts every
     value before it caps it) and `commit_message` (a diff-panel commit's message check, its
@@ -232,10 +235,14 @@ Architectural mandates, standards, and workflows for this codebase.
     weaker than the scan's.
     Schema v11 adds `threads.pin_rank` and the `thread_tags`, `search_items`, `search_state`,
     `schedules`, `spend_ledger` and `review_drafts` tables (empty until their features fill them,
-    redacting text on write); two objects are made after open, never in a migration:
+    redacting text on write); three objects are made after open, never in a migration:
     `Store::ensure_search_fts` (the FTS5 index, by the writer before its first job; no FTS5 is
-    `SearchIndex::Unavailable`, never a failed open) and `Store::ensure_spend_index`
-    (`events_turns`, on first use).
+    `SearchIndex::Unavailable`, never a failed open), `Store::ensure_spend_index`
+    (`events_turns`, on first use) and `Store::ensure_outcome_index` (`events_outcomes`, by the
+    writer before its first job: the thread list reads each thread's `ThreadSummary::error`
+    through it, the `agent_core::thread_error` rule in SQL, its WHERE term repeated literally;
+    `Store::dismiss_error` records the newest seq in `thread_error_dismissed:<thread>`, a
+    per-thread meta key, and only later events count).
     `store/search.rs` fills the search tables: `Store::index_thread` is the only way in (queued
     on the writer after a turn's or session's end, a user message and an import; in place on an
     inline store), folding the stored, scrubbed rows after the thread's watermark with the

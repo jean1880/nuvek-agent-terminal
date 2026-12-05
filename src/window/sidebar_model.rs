@@ -14,10 +14,14 @@ pub enum RowKey {
     Terminal(u64),
 }
 
-/// A row's state badge, in priority order: only the most urgent one shows.
+/// A row's state badge. Only one shows, chosen by [`badge_for`]; the Active section lists its
+/// rows in this order, so a thread that ended on an error sits just under one waiting for you.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Badge {
     NeedsApproval,
+    /// The thread's work ended on an error ([`agent_core::thread_error::ErrorMark`]) and nothing
+    /// has run since: it stays up until a turn completes or the user dismisses it.
+    Failed,
     RateLimited,
     Running,
     /// The main agent is idle but background work (sub-agents, background commands) still runs:
@@ -30,6 +34,7 @@ impl Badge {
     pub fn css_class(self) -> &'static str {
         match self {
             Badge::NeedsApproval => "badge-approval",
+            Badge::Failed => "badge-failed",
             Badge::RateLimited => "badge-limited",
             Badge::Running => "badge-running",
             Badge::Background => "badge-background",
@@ -40,6 +45,7 @@ impl Badge {
     pub fn tooltip(self) -> &'static str {
         match self {
             Badge::NeedsApproval => "Needs your approval",
+            Badge::Failed => "Ended on an error",
             Badge::RateLimited => "Rate limited",
             Badge::Running => "Working",
             Badge::Background => "Background tasks running",
@@ -48,12 +54,15 @@ impl Badge {
     }
 }
 
-/// The badge for a thread's state, or none. `background`: background tasks still run.
+/// The badge for a thread's state, or none. `background`: background tasks still run. `failed`:
+/// its work ended on an error; work running again (or a limit wait) shows instead, the mark
+/// coming back if that ends without a completed turn.
 pub fn badge_for(
     running: bool,
     background: bool,
     approval: bool,
     rate_limited: bool,
+    failed: bool,
     unread: bool,
 ) -> Option<Badge> {
     [
@@ -61,6 +70,7 @@ pub fn badge_for(
         (rate_limited, Badge::RateLimited),
         (running, Badge::Running),
         (background, Badge::Background),
+        (failed, Badge::Failed),
         (unread, Badge::Unread),
     ]
     .into_iter()
@@ -583,6 +593,16 @@ pub fn row_tooltip(badge: Badge, background: &[String]) -> String {
     }
 }
 
+/// What a row's badge says (its tooltip, and its state to a screen reader): an error mark says
+/// what went wrong, the rest [`row_tooltip`]. `None` without a badge.
+pub fn badge_text(row: &SidebarRow) -> Option<String> {
+    let badge = row.badge?;
+    Some(match (badge, &row.error) {
+        (Badge::Failed, Some(reason)) => reason.clone(),
+        _ => row_tooltip(badge, &row.background),
+    })
+}
+
 /// The window-close question's title for `n` busy threads.
 pub fn stop_heading(n: usize) -> String {
     match n {
@@ -672,6 +692,9 @@ pub struct SidebarRow {
     pub compare_source: Option<String>,
     /// Files an open page's session has changed so far (0: none, or not known).
     pub changed_files: usize,
+    /// Why the thread is marked as having ended on an error
+    /// ([`agent_core::thread_error::ErrorMark::reason`]); `None` when it is not.
+    pub error: Option<String>,
 }
 
 /// An open thread's "changed this session" marker: its text and what it says to a screen
@@ -804,12 +827,19 @@ fn order_comparisons(rows: &mut Vec<SidebarRow>) {
         .collect();
 }
 
-/// Whether a row is live work: a turn running, background work going, an approval waiting or a
-/// rate limit holding it. These sit in the sidebar's own "Active" section.
+/// Whether a row is live work or needs you: a turn running, background work going, an approval
+/// waiting, a rate limit holding it, or its work ended on an error. These sit in the sidebar's own
+/// "Active" section.
 pub fn is_active(row: &SidebarRow) -> bool {
     matches!(
         row.badge,
-        Some(Badge::NeedsApproval | Badge::RateLimited | Badge::Running | Badge::Background)
+        Some(
+            Badge::NeedsApproval
+                | Badge::Failed
+                | Badge::RateLimited
+                | Badge::Running
+                | Badge::Background
+        )
     )
 }
 
@@ -1154,6 +1184,8 @@ pub enum ThreadAction {
     ClearTags(String),
     /// Opens schedules for this thread (create or manage).
     Schedules(String),
+    /// Clears the thread's error mark, so it goes back to its folder.
+    DismissError(String),
 }
 
 /// Separates the fields of an encoded [`ThreadAction`] (never part of an id, model or effort).
@@ -1209,6 +1241,7 @@ impl ThreadAction {
             Self::EditTags(t) => simple("tags", t),
             Self::ClearTags(t) => simple("clear-tags", t),
             Self::Schedules(t) => simple("schedules", t),
+            Self::DismissError(t) => simple("dismiss-error", t),
         }
     }
 
@@ -1267,6 +1300,7 @@ impl ThreadAction {
             "tags" => simple(Self::EditTags(thread)),
             "clear-tags" => simple(Self::ClearTags(thread)),
             "schedules" => simple(Self::Schedules(thread)),
+            "dismiss-error" => simple(Self::DismissError(thread)),
             _ => None,
         }
     }
@@ -1320,6 +1354,8 @@ pub struct ThreadMenuInput {
     /// `Some(base)` when the thread lives in an isolated git worktree (`base` is the recorded
     /// base branch name, if known); `None` for normal non-worktree threads.
     pub worktree_base: Option<Option<String>>,
+    /// The thread is marked as having ended on an error: it offers Dismiss Error.
+    pub errored: bool,
 }
 
 /// The popover tooltip of a remote thread's menu: why its greyed entries are greyed.
@@ -1505,14 +1541,21 @@ pub fn thread_menu(input: &ThreadMenuInput) -> Vec<MenuEntry> {
             .collect(),
         ),
         MenuEntry::Section({
-            let mut entries = vec![
+            let mut entries = Vec::new();
+            if input.errored {
+                entries.push(item(
+                    "Dismiss Error",
+                    ThreadAction::DismissError(thread.clone()),
+                ));
+            }
+            entries.extend([
                 item("Rename…", ThreadAction::Rename(thread.clone())),
                 if input.pinned {
                     item("Unpin", ThreadAction::Unpin(thread.clone()))
                 } else {
                     item("Pin to Top", ThreadAction::Pin(thread.clone()))
                 },
-            ];
+            ]);
             if input.pinned {
                 entries.push(item("Move Up", ThreadAction::PinMove(thread.clone(), -1)));
                 entries.push(item("Move Down", ThreadAction::PinMove(thread.clone(), 1)));
@@ -1643,6 +1686,7 @@ mod tests {
             tags: Vec::new(),
             compare_source: None,
             changed_files: 0,
+            error: None,
         }
     }
 
@@ -1901,6 +1945,7 @@ mod tests {
             tags: Vec::new(),
             compare_source: None,
             changed_files: 0,
+            error: None,
         }
     }
 
@@ -2042,12 +2087,13 @@ mod tests {
             with(row("unread", "/w/two", 20), Badge::Unread),
             with(row("run-new", "/w/two", 40), Badge::Running),
             with(row("limited", "/w/four", 1), Badge::RateLimited),
+            with(row("broke", "/w/five", 2), Badge::Failed),
         ];
         let SidebarSections { active, groups, .. } = sidebar_sections(rows.clone(), &q(""), false);
         assert_eq!(
             active.iter().map(id).collect::<Vec<_>>(),
-            ["ask", "limited", "run-new", "run-old", "bg"],
-            "approval, rate limit, working (newest first), background"
+            ["ask", "broke", "limited", "run-new", "run-old", "bg"],
+            "approval, ended on an error, rate limit, working (newest first), background"
         );
         let shape: Vec<(String, Vec<String>)> = groups
             .iter()
@@ -2183,7 +2229,47 @@ mod tests {
             ],
             remote: false,
             worktree_base: None,
+            errored: false,
         }
+    }
+
+    /// An error mark's badge says what went wrong; a retry running over it says it works.
+    #[test]
+    fn an_error_badge_says_what_went_wrong() {
+        let mut r = row("x", "/w", 1);
+        assert_eq!(badge_text(&r), None);
+        r.error = Some("Turn failed: Can't reach the API server".into());
+        r.badge = Some(Badge::Failed);
+        assert_eq!(
+            badge_text(&r).as_deref(),
+            Some("Turn failed: Can't reach the API server")
+        );
+        r.badge = Some(Badge::Running);
+        assert_eq!(badge_text(&r).as_deref(), Some("Working"));
+        r.badge = Some(Badge::Failed);
+        r.error = None;
+        assert_eq!(badge_text(&r).as_deref(), Some("Ended on an error"));
+    }
+
+    /// Only a thread marked as having ended on an error offers Dismiss Error, first in its group.
+    #[test]
+    fn dismiss_error_is_offered_only_for_a_thread_that_ended_on_an_error() {
+        let offered = |input: &ThreadMenuInput| {
+            thread_menu(input).iter().find_map(|entry| match entry {
+                MenuEntry::Section(entries) => entries.iter().position(|e| {
+                    matches!(e, MenuEntry::Item {
+                        action: ThreadAction::DismissError(t), enabled: true, ..
+                    } if t == "t1")
+                }),
+                _ => None,
+            })
+        };
+        assert_eq!(offered(&input(true, false)), None);
+        let errored = ThreadMenuInput {
+            errored: true,
+            ..input(true, false)
+        };
+        assert_eq!(offered(&errored), Some(0));
     }
 
     /// A thread on another machine greys out what needs a local folder or another agent, and
@@ -2446,6 +2532,7 @@ mod tests {
             agents: Vec::new(),
             remote: false,
             worktree_base: Some(Some("main".into())),
+            errored: false,
         };
         assert!(section_labels(&named_wt).contains(&"Merge into main…".to_owned()));
         let unnamed_wt = ThreadMenuInput {
@@ -2493,6 +2580,7 @@ mod tests {
             ThreadAction::PinMove("t".into(), 1),
             ThreadAction::EditTags("t".into()),
             ThreadAction::ClearTags("t".into()),
+            ThreadAction::DismissError("t".into()),
         ]);
         for a in actions {
             assert_eq!(ThreadAction::decode(&a.encode()), Some(a.clone()), "{a:?}");
@@ -2988,27 +3076,33 @@ mod tests {
     #[test]
     fn the_most_urgent_badge_wins() {
         assert_eq!(
-            badge_for(true, true, true, true, true),
+            badge_for(true, true, true, true, true, true),
             Some(Badge::NeedsApproval)
         );
         assert_eq!(
-            badge_for(true, true, false, true, true),
+            badge_for(true, true, false, true, true, true),
             Some(Badge::RateLimited)
         );
+        // A retry running shows as work; the error mark is still there underneath.
         assert_eq!(
-            badge_for(true, true, false, false, true),
+            badge_for(true, true, false, false, true, true),
             Some(Badge::Running)
         );
         // The main agent is done but sub-agents still run: not finished, and not "new" yet.
         assert_eq!(
-            badge_for(false, true, false, false, true),
+            badge_for(false, true, false, false, true, true),
             Some(Badge::Background)
         );
+        // An error outranks a plain "new activity".
         assert_eq!(
-            badge_for(false, false, false, false, true),
+            badge_for(false, false, false, false, true, true),
+            Some(Badge::Failed)
+        );
+        assert_eq!(
+            badge_for(false, false, false, false, false, true),
             Some(Badge::Unread)
         );
-        assert_eq!(badge_for(false, false, false, false, false), None);
+        assert_eq!(badge_for(false, false, false, false, false, false), None);
     }
 
     #[test]
@@ -3351,6 +3445,7 @@ mod message_search_tests {
             archived: false,
             pin_rank: None,
             tags: Vec::new(),
+            error: Default::default(),
         }
     }
 

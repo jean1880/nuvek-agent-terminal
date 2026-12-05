@@ -161,6 +161,14 @@ pub(crate) const SPEND_INDEX: &str = "events_turns";
 pub(crate) const SPEND_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS events_turns ON events(at)
      WHERE json_extract(envelope_json, '$.event.type') = 'turn_completed'";
 
+/// The partial index the thread list reads each thread's last turn outcome and process start or
+/// exit through ([`super::Store::ensure_outcome_index`]), for its error mark. The summary query
+/// repeats the WHERE term literally, so its plan uses the index.
+pub(crate) const OUTCOME_INDEX: &str = "events_outcomes";
+pub(crate) const OUTCOME_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS events_outcomes
+     ON events(thread_id, seq)
+     WHERE json_extract(envelope_json, '$.event.type') IN ('turn_completed', 'session_started', 'session_exited')";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -588,9 +596,11 @@ mod tests {
             let s = Store::open(&dir.path().join("threads.db")).expect("open");
             assert_eq!(s.ensure_search_fts().expect("fts"), SearchIndex::Ready);
             s.ensure_spend_index().expect("index");
+            s.ensure_outcome_index().expect("index");
             let made = objects(&s);
             assert_eq!(s.ensure_search_fts().expect("again"), SearchIndex::Ready);
             s.ensure_spend_index().expect("again");
+            s.ensure_outcome_index().expect("again");
             assert_eq!(objects(&s), made, "a second run changes nothing");
         }
         let (s, _other) = locked(&dir);
@@ -599,6 +609,29 @@ mod tests {
             SearchIndex::Ready
         );
         s.ensure_spend_index().expect("a read only");
+        s.ensure_outcome_index().expect("a read only");
+    }
+
+    #[test]
+    fn the_thread_list_reads_error_marks_through_events_outcomes() {
+        let s = store();
+        s.ensure_outcome_index().expect("index");
+        let plan: Vec<String> = s
+            .conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {} WHERE t.id = ?1",
+                super::super::SUMMARY_SQL
+            ))
+            .expect("prepare")
+            .query_map(["x"], |r| r.get::<_, String>(3))
+            .expect("query")
+            .collect::<rusqlite::Result<_>>()
+            .expect("plan");
+        let uses = plan
+            .iter()
+            .filter(|step| step.contains("USING INDEX events_outcomes"))
+            .count();
+        assert_eq!(uses, 2, "{plan:#?}");
     }
 
     /// The control for the test above: making a missing object asks for the lock, so there the

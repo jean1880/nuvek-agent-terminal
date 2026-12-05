@@ -103,14 +103,24 @@ pub fn thread_fork_key(thread: &str) -> String {
 /// What every [`thread_fork_key`] starts with.
 const THREAD_FORK_PREFIX: &str = "thread_fork:";
 
+/// The [`Store::meta`] key of the last event seq of a thread when the user dismissed its error
+/// mark ([`Store::dismiss_error`]): only events after it can mark the thread again.
+pub fn thread_error_dismissed_key(thread: &str) -> String {
+    format!("{THREAD_ERROR_DISMISSED_PREFIX}{thread}")
+}
+
+/// What every [`thread_error_dismissed_key`] starts with; the summary query builds the key from it.
+const THREAD_ERROR_DISMISSED_PREFIX: &str = "thread_error_dismissed:";
+
 /// Every per-thread [`Store::meta`] key: what deleting a thread removes with it.
-fn thread_meta_keys(thread: &str) -> [String; 5] {
+fn thread_meta_keys(thread: &str) -> [String; 6] {
     [
         pending_prompt_key(thread),
         thread_profile_key(thread),
         thread_worktree_key(thread),
         thread_fork_key(thread),
         agent_core::ask_several::participant_meta_key(thread),
+        thread_error_dismissed_key(thread),
     ]
 }
 const MAX_DISMISSED_NATIVES: usize = 500;
@@ -287,6 +297,9 @@ pub struct ThreadSummary {
     pub pin_rank: Option<i64>,
     /// The user's tags for the thread, sorted ([`Store::set_tags`]).
     pub tags: Vec<String>,
+    /// Whether the thread's work ended on an error since the user last dismissed one
+    /// ([`agent_core::thread_error`], [`Store::dismiss_error`]).
+    pub error: agent_core::thread_error::ErrorMark,
 }
 
 /// [`Store::meta`] key of the tags' colours: a JSON object from tag to colour token
@@ -2896,6 +2909,35 @@ impl Store {
         tx.commit()
     }
 
+    /// Makes sure `events_outcomes` exists: the partial index over turn ends and process starts
+    /// and exits that the thread list reads each thread's error mark through. Idempotent: when it
+    /// exists, this is one read of `sqlite_master` and takes no write lock. Building it parses
+    /// every stored event once, so the store writer makes it after open, off the main thread;
+    /// never in a migration (an older build ignores it). Without it the list is only slower.
+    pub fn ensure_outcome_index(&self) -> Result<()> {
+        if self.has_objects(&[schema_v11::OUTCOME_INDEX])? {
+            return Ok(());
+        }
+        let tx = self.write_txn()?;
+        self.conn.execute_batch(schema_v11::OUTCOME_INDEX_SQL)?;
+        tx.commit()
+    }
+
+    /// Clears a thread's error mark (Dismiss Error): records its newest event's seq, so only what
+    /// happens after this can mark it again. Its rows and `updated_at` are left alone.
+    pub fn dismiss_error(&self, thread: &str) -> Result<()> {
+        let tx = self.write_txn()?;
+        let newest: Option<i64> = self.conn.query_row(
+            "SELECT MAX(seq) FROM events WHERE thread_id = ?1",
+            params![thread],
+            |r| r.get(0),
+        )?;
+        if let Some(seq) = newest {
+            self.set_meta(&thread_error_dismissed_key(thread), &seq.to_string())?;
+        }
+        tx.commit()
+    }
+
     // ---- provider threads ----
 
     pub fn add_provider_thread(
@@ -4483,7 +4525,24 @@ const SUMMARY_SQL: &str = "SELECT t.id, t.title, t.cwd, t.updated_at,
             p.driver, p.model,
             EXISTS (SELECT 1 FROM events e WHERE e.thread_id = t.id AND e.seq > t.read_seq),
             t.archived, t.pin_rank,
-            (SELECT group_concat(g.tag, char(31)) FROM thread_tags g WHERE g.thread_id = t.id)
+            (SELECT group_concat(g.tag, char(31)) FROM thread_tags g WHERE g.thread_id = t.id),
+            (SELECT json_array(e.seq, json_extract(e.envelope_json, '$.event')) FROM events e
+             WHERE e.thread_id = t.id
+               AND json_extract(e.envelope_json, '$.event.type') IN ('turn_completed', 'session_started', 'session_exited')
+               AND json_extract(e.envelope_json, '$.event.type') = 'turn_completed'
+               AND json_extract(e.envelope_json, '$.event.state') IN ('failed', 'completed')
+               AND e.seq > COALESCE((SELECT CAST(m.value AS INTEGER) FROM meta m
+                                     WHERE m.key = 'thread_error_dismissed:' || t.id), 0)
+             ORDER BY e.seq DESC LIMIT 1),
+            (SELECT json_array(e.seq, json_extract(e.envelope_json, '$.event')) FROM events e
+             WHERE e.thread_id = t.id
+               AND json_extract(e.envelope_json, '$.event.type') IN ('turn_completed', 'session_started', 'session_exited')
+               AND (json_extract(e.envelope_json, '$.event.type') = 'session_started'
+                    OR (json_extract(e.envelope_json, '$.event.type') = 'session_exited'
+                        AND json_extract(e.envelope_json, '$.event.expected') = 0))
+               AND e.seq > COALESCE((SELECT CAST(m.value AS INTEGER) FROM meta m
+                                     WHERE m.key = 'thread_error_dismissed:' || t.id), 0)
+             ORDER BY e.seq DESC LIMIT 1)
      FROM threads t
      LEFT JOIN provider_threads p ON p.id = COALESCE(
          t.active_provider_thread,
@@ -4515,7 +4574,26 @@ fn summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSummary> {
             tags.sort();
             tags
         },
+        error: error_mark(&[r.get(10)?, r.get(11)?]),
     })
+}
+
+/// A thread's [`ErrorMark`](agent_core::thread_error::ErrorMark) from the summary query's two
+/// outcome columns: its last turn to end, and its last process start or unexpected exit, each
+/// `[seq, event]` (or `NULL`), taken in the order they were stored. An unreadable column counts as
+/// none: the mark is a pointer to the thread, never its only record.
+fn error_mark(columns: &[Option<String>]) -> agent_core::thread_error::ErrorMark {
+    let mut outcomes: Vec<(i64, Event)> = columns
+        .iter()
+        .flatten()
+        .filter_map(|json| serde_json::from_str(json).ok())
+        .collect();
+    outcomes.sort_by_key(|(seq, _)| *seq);
+    let mut mark = agent_core::thread_error::ErrorMark::default();
+    for (_, event) in &outcomes {
+        mark.observe(event);
+    }
+    mark
 }
 
 fn require_row(changed: usize, what: &str) -> Result<()> {
@@ -4847,6 +4925,75 @@ mod tests {
 
     fn store() -> Store {
         Store::open_in_memory().expect("open")
+    }
+
+    #[test]
+    fn a_thread_whose_work_ended_on_an_error_is_marked_until_dismissed_or_done() {
+        let s = store();
+        s.ensure_outcome_index().expect("index");
+        let t = s.create_thread("/w", None).unwrap();
+        let mark = |s: &Store| s.thread_summary(&t).unwrap().expect("thread").error;
+        let event = |e: Event| s.append_event(&t, None, &Envelope::new(e)).unwrap();
+        let failed = |why: &str| Envelope::turn_completed(TurnState::Failed, Some(why));
+        assert!(!mark(&s).is_set(), "a new thread");
+
+        s.append_event(&t, None, &failed("Can't reach the API server"))
+            .unwrap();
+        // Noise after it changes nothing: an interrupt, a stray error, an expected exit.
+        s.append_event(
+            &t,
+            None,
+            &Envelope::turn_completed(TurnState::Interrupted, None),
+        )
+        .unwrap();
+        event(Event::Error {
+            message: "invalid command".into(),
+        });
+        event(Event::SessionExited {
+            code: Some(0),
+            expected: true,
+        });
+        assert_eq!(mark(&s).turn.as_deref(), Some("Can't reach the API server"));
+        assert!(
+            s.list_threads(false).unwrap()[0].error.is_set(),
+            "the list says so too"
+        );
+
+        // Dismissed: cleared, without touching the thread's place in the list.
+        let updated = s.thread_summary(&t).unwrap().unwrap().updated_at;
+        s.dismiss_error(&t).unwrap();
+        assert!(!mark(&s).is_set());
+        assert_eq!(s.thread_summary(&t).unwrap().unwrap().updated_at, updated);
+
+        // A process that dies and stays dead marks it again; a start clears that.
+        event(Event::SessionExited {
+            code: Some(1),
+            expected: false,
+        });
+        assert_eq!(mark(&s).exit, Some(Some(1)));
+        event(Event::SessionStarted {
+            native_id: "n".into(),
+            model: None,
+            cwd: None,
+        });
+        assert!(!mark(&s).is_set());
+
+        // A failure, then a completed turn: done.
+        s.append_event(&t, None, &failed("boom")).unwrap();
+        assert!(mark(&s).is_set());
+        s.append_event(
+            &t,
+            None,
+            &Envelope::turn_completed(TurnState::Completed, None),
+        )
+        .unwrap();
+        assert!(!mark(&s).is_set());
+
+        // The dismissal goes with the thread.
+        s.dismiss_error(&t).unwrap();
+        assert!(s.meta(&thread_error_dismissed_key(&t)).unwrap().is_some());
+        s.delete_thread(&t).unwrap();
+        assert_eq!(s.meta(&thread_error_dismissed_key(&t)).unwrap(), None);
     }
 
     #[test]

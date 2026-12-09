@@ -60,7 +60,10 @@ pub fn sandboxed_commands(
 /// worktree. So does an allow rule for a writing tool (`Edit`, `Write`, `MultiEdit`,
 /// `NotebookEdit`), in the settings' `permissions.allow` or in `--allowedTools`/`--allowed-tools`:
 /// Claude adds the paths of `Edit` allow rules to what its sandbox may write, and a rule with no
-/// path is not documented either way, so any such rule counts. A `WebFetch` rule with a
+/// path is not documented either way, so any such rule counts. So does any `Bash` allow rule:
+/// one that matches approves the command's unsandboxed retry without asking. Such a profile's
+/// rules are the user's own and are left as they are; its worker asks as before. A `WebFetch`
+/// rule with a
 /// specifier (`WebFetch(domain:…)`) is merged into the sandbox's network allowlist, so it counts
 /// too. (A profile's own `sandbox` block is replaced whole by the worker's when merged, so none of
 /// it survives.)
@@ -126,14 +129,17 @@ pub fn profile_blocks_sandbox(driver: Driver, args: &[String]) -> Option<&'stati
 const CLAUDE_WRITE_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
 
 /// Whether one Claude permission rule (`Tool` or `Tool(specifier)`) widens the command sandbox:
-/// any rule for a writing tool, with or without a path, or a `WebFetch` rule with a specifier.
+/// any rule for a writing tool, with or without a path; any `Bash` rule, bare or not, since a
+/// matching native allow rule approves a command's unsandboxed retry
+/// (`dangerouslyDisableSandbox`) without asking, so it would run unconfined with no card; or a
+/// `WebFetch` rule with a specifier.
 fn rule_widens_sandbox(rule: &str) -> bool {
     let rule = rule.trim();
     let (tool, specified) = match rule.find('(') {
         Some(at) => (rule[..at].trim(), true),
         None => (rule, false),
     };
-    CLAUDE_WRITE_TOOLS.contains(&tool) || (tool == "WebFetch" && specified)
+    CLAUDE_WRITE_TOOLS.contains(&tool) || tool == "Bash" || (tool == "WebFetch" && specified)
 }
 
 /// Every rule a command line's `--allowedTools`/`--allowed-tools` names, in both the `=` and
@@ -335,7 +341,8 @@ mod tests {
         }
         // Allow rules: one for a writing tool (Claude adds `Edit` rules' paths to what its
         // sandbox may write; a bare one is not documented, so it counts), or a `WebFetch`
-        // domain (merged into its network allowlist), in settings or on the command line.
+        // domain (merged into its network allowlist), or any `Bash` rule (a matching one approves
+        // a command's unsandboxed retry without asking), in settings or on the command line.
         for rule in [
             "Edit(//tmp/shared-output/**)",
             "Edit",
@@ -344,13 +351,17 @@ mod tests {
             "NotebookEdit(//x.ipynb)",
             " Edit (//tmp/**)",
             "WebFetch(domain:example.com)",
+            "Bash(curl *)",
+            "Bash(npm test)",
+            "Bash(git status:*)",
+            "Bash",
         ] {
             let settings = json!({"permissions": {"allow": ["Read", rule]}}).to_string();
             for blocked in [
                 args(&["--settings", &settings]),
                 args(&["--allowedTools", rule]),
                 args(&["--allowed-tools", "Read", rule, "--verbose"]),
-                args(&[&format!("--allowedTools=Bash(ls),{rule}")]),
+                args(&[&format!("--allowedTools=Read,{rule}")]),
                 args(&[&format!("--allowed-tools=Read {rule}")]),
             ] {
                 assert!(!eligible(Driver::Claude, &blocked), "{blocked:?}");
@@ -359,10 +370,11 @@ mod tests {
         for fine in [
             args(&[
                 "--settings",
-                r#"{"permissions":{"allow":["Read","Bash(npm test)","WebFetch"]}}"#,
+                r#"{"permissions":{"allow":["Read","Grep(*)","WebFetch"]}}"#,
             ]),
-            args(&["--allowedTools", "Read,Grep", "Bash(git status)"]),
+            args(&["--allowedTools", "Read,Grep", "Glob"]),
             args(&["--allowedTools=Read", "--model", "Edit"]),
+            args(&["--settings", r#"{"permissions":{"deny":["Bash(curl *)"]}}"#]),
             args(&[
                 "--settings",
                 r#"{"permissions":{"deny":["Edit(//etc/**)"]}}"#,

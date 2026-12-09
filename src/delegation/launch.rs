@@ -250,7 +250,8 @@ mod tests {
 
     /// A Claude worker whose profile passes `--settings` as a file (which cannot be merged with
     /// a sandbox block), or widens where it may write (`--add-dir`, `additionalDirectories`, an
-    /// allow rule for a writing tool in its settings or `--allowedTools`), is
+    /// allow rule for a writing tool in its settings or `--allowedTools`), or allows `Bash`
+    /// natively (a matching rule would approve an unsandboxed retry unasked), is
     /// not eligible: its launch carries no sandbox `--settings`, and what Claude is started with
     /// is the profile's own settings alone. One whose inline settings widen nothing is: its
     /// launch carries the sandbox, merged with the profile's into one `--settings`.
@@ -295,6 +296,15 @@ mod tests {
                 false,
             ),
             (args(&["--allowed-tools=Write"]), false),
+            // A native `Bash` allow rule would approve an unsandboxed retry without asking.
+            (
+                args(&[
+                    "--settings",
+                    r#"{"permissions":{"allow":["Bash(curl *)"]}}"#,
+                ]),
+                false,
+            ),
+            (args(&["--allowedTools", "Bash(curl *)"]), false),
             (args(&["--settings", r#"{"env":{"A":"1"}}"#]), true),
         ]
         .into_iter()

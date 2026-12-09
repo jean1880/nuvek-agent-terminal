@@ -696,8 +696,10 @@ Architectural mandates, standards, and workflows for this codebase.
   (`sandbox::profile_blocks_sandbox`: Claude's `--settings` as a file or not an object,
   `--add-dir`, `permissions.additionalDirectories`, an allow rule for `Edit`, `Write`,
   `MultiEdit` or `NotebookEdit` (with a path or bare, since Claude adds `Edit` rules' paths to
-  what its sandbox may write) or a `WebFetch(…)` rule (merged into its network allowlist), in
-  `permissions.allow` or `--allowedTools`/`--allowed-tools`; Codex's `--add-dir` or a
+  what its sandbox may write), any `Bash` rule, bare or not (a matching native rule approves a
+  command's unsandboxed `dangerouslyDisableSandbox` retry without asking; the user's rules are
+  never rewritten, the worker just asks as before) or a `WebFetch(…)` rule (merged into its
+  network allowlist), in `permissions.allow` or `--allowedTools`/`--allowed-tools`; Codex's `--add-dir` or a
   `sandbox_workspace_write` override), checked on what the profile resolves to at spawn and again
   before every later process. Codex runs `on-request` with `workspaceWrite`
   (`codex::child_mode_policy`), so it runs sandboxed commands itself and asks only to leave the

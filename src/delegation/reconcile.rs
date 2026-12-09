@@ -112,7 +112,17 @@ impl Supervisor {
                 .unwrap_or_else(|| WorkspaceScope::Shared {
                     root: cwd.to_string_lossy().into_owned(),
                 });
+            let capabilities = stored_capabilities(&launch);
+            // Restored in a new app process: decided again from the setting as it is now.
+            let sandboxed = super::child::sandboxed_for(
+                (self.services.sandboxed_commands)(),
+                driver,
+                mode,
+                &scope,
+                capabilities.as_deref(),
+            );
             let spec = super::child::ChildSpec {
+                sandboxed,
                 worker: worker.clone(),
                 root: root.clone(),
                 parent,
@@ -120,7 +130,7 @@ impl Supervisor {
                 profile,
                 driver,
                 mode,
-                capabilities: stored_capabilities(&launch),
+                capabilities,
                 model: launch
                     .get("model")
                     .and_then(|v| v.as_str())

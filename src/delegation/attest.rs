@@ -454,6 +454,15 @@ impl DelegationHooks for Hooks {
         if let Event::ControlResult { .. } = env.event {
             sup.delivery_control(&self.worker, env);
         }
+        if let Event::ItemCompleted { output, error, .. } = &env.event {
+            let failed = [output, error]
+                .into_iter()
+                .flatten()
+                .any(|text| agent_core::delegation::sandbox::sandbox_failed(text));
+            if failed {
+                sup.claude_sandbox_failed(&self.worker);
+            }
+        }
     }
     fn turn(&self, generation: ProcessGeneration, boundary: TurnBoundary<'_>) {
         let Some(sup) = self.supervisor.upgrade() else {

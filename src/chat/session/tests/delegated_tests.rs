@@ -307,6 +307,7 @@ fn codex_child(mode: Mode, gate: Rc<TestGate>, prepare: impl FnOnce(&Path)) -> C
                 gate,
                 publish: publish.clone(),
                 mode,
+                sandboxed: None,
             }),
         },
     );
@@ -350,6 +351,7 @@ fn claude_child(
                 gate,
                 publish: Rc::new(TestPublish::default()),
                 mode,
+                sandboxed: None,
             }),
         },
     );
@@ -630,6 +632,45 @@ fn an_ask_only_card_offers_no_grant_and_is_never_auto_allowed() {
         session.respond_approval("r1", Decision::AllowForSession);
         assert_eq!(resolution(&seen, "r1"), Some(Decision::Allow));
         assert_eq!(session.inner.session_rules.borrow().rules.len(), 1);
+        session.shutdown(false);
+    });
+}
+
+/// An `Allow` verdict (a sandboxed worker's command that stays in its sandbox) is answered allow
+/// at once, with no card shown and no rule kept; a `Defer` beside it still shows its card.
+#[test]
+fn an_allow_verdict_is_answered_without_a_card_or_a_rule() {
+    in_loop(|ctx| {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let gate = TestGate::new(
+            |_, input| {
+                if input["command"] == "ls" {
+                    GateVerdict::Allow {
+                        reason: "sandboxed".into(),
+                    }
+                } else {
+                    GateVerdict::Defer
+                }
+            },
+            true,
+        );
+        let (session, seen) = claude_child(ctx, tmp.path(), Mode::Ask, gate);
+        feed(&session, &can_use_tool("r1", "ls"));
+        assert!(stdin_has(ctx, tmp.path(), "\"behavior\":\"allow\""));
+        assert!(stdin_log(tmp.path()).contains("\"r1\""));
+        assert!(
+            !seen
+                .borrow()
+                .iter()
+                .any(|e| e.request.as_deref() == Some("r1")
+                    && matches!(e.event, Event::ApprovalRequested { .. })),
+            "no card for a sandboxed command"
+        );
+        assert!(session.inner.session_rules.borrow().rules.is_empty());
+        assert!(session.inner.pending_rules.borrow().get("r1").is_none());
+        feed(&session, &can_use_tool("r2", "touch b.tmp"));
+        assert!(!pump_until(ctx, 1, || resolution(&seen, "r2").is_some()));
+        assert!(offered(&seen, "r2").contains(&Decision::Allow));
         session.shutdown(false);
     });
 }
@@ -1149,6 +1190,7 @@ fn an_agy_child_whose_hook_does_not_prove_runs_forced() {
                         gate: TestGate::defer(false),
                         publish: Rc::new(TestPublish::default()),
                         mode,
+                        sandboxed: None,
                     }),
                 },
             );

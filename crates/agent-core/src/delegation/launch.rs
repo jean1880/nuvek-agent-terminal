@@ -362,9 +362,18 @@ fn child_tools(mode: TaskMode) -> &'static [&'static str] {
 }
 
 /// `--restricted --strict-mcp-config --permission-prompt-tool stdio --permission-mode default
-/// --mcp-config <overlay> --tools <list>`.
-pub fn claude_child_args(mode: TaskMode, overlay_path: &str) -> Vec<String> {
-    [
+/// --mcp-config <overlay> [--settings <sandbox>] --tools <list>`. `--restricted` keeps the
+/// user's, project's and local settings files out (only managed settings and `--settings`
+/// apply), so no `sandbox.excludedCommands` of theirs can run a command outside the sandbox. A
+/// worker that runs its commands sandboxed ([`super::sandbox::sandboxed_commands`]) gets its
+/// sandbox in `--settings` ([`super::sandbox::claude_sandbox_settings`]); the session merges
+/// it with any other `--settings` of the profile into one (`provider::collapse_settings`).
+pub fn claude_child_args(
+    mode: TaskMode,
+    overlay_path: &str,
+    sandbox: Option<super::sandbox::SandboxedCommands>,
+) -> Vec<String> {
+    let mut args: Vec<String> = [
         "--restricted",
         "--strict-mcp-config",
         "--permission-prompt-tool",
@@ -373,12 +382,17 @@ pub fn claude_child_args(mode: TaskMode, overlay_path: &str) -> Vec<String> {
         "default",
         "--mcp-config",
         overlay_path,
-        "--tools",
-        &child_tools(mode).join(","),
     ]
     .iter()
     .map(|s| (*s).to_owned())
-    .collect()
+    .collect();
+    if let Some(sandbox) = sandbox.filter(|_| mode.writes()) {
+        args.push("--settings".to_owned());
+        args.push(super::sandbox::claude_sandbox_settings(sandbox).to_string());
+    }
+    args.push("--tools".to_owned());
+    args.push(child_tools(mode).join(","));
+    args
 }
 
 /// What a root agent is told about the other agents: appended to Claude's system prompt, added
@@ -646,7 +660,7 @@ mod tests {
 
     #[test]
     fn claude_child_args_follow_the_mode() {
-        let plan = claude_child_args(TaskMode::Plan, "/run/o.json");
+        let plan = claude_child_args(TaskMode::Plan, "/run/o.json", None);
         assert!(plan.contains(&"--restricted".to_owned()));
         assert!(plan.contains(&"--strict-mcp-config".to_owned()));
         let tools = plan.last().cloned().unwrap_or_default();
@@ -654,7 +668,7 @@ mod tests {
         for forbidden in ["Edit", "Write", "Bash"] {
             assert!(!tools.split(',').any(|t| t == forbidden));
         }
-        let write = claude_child_args(TaskMode::AcceptEdits, "/run/o.json");
+        let write = claude_child_args(TaskMode::AcceptEdits, "/run/o.json", None);
         assert!(write.last().is_some_and(|t| t.contains("Bash")));
         assert_eq!(
             claude_parent_args("/run/o.json"),
@@ -688,6 +702,46 @@ mod tests {
         assert!(!is_own_bridge_call("other", Some("dynamic")));
     }
 
+    /// A sandboxed worker's arguments carry exactly one `--settings`, its sandbox block (network
+    /// only when declared), still under `--restricted`; any other child carries none.
+    #[test]
+    fn a_sandboxed_claude_child_gets_one_settings_with_its_sandbox() {
+        use super::super::sandbox::SandboxedCommands;
+        let settings_of = |args: &[String]| -> Vec<Value> {
+            args.iter()
+                .enumerate()
+                .filter(|(_, a)| a.as_str() == "--settings")
+                .map(|(i, _)| serde_json::from_str(&args[i + 1]).expect("json"))
+                .collect()
+        };
+        for network in [false, true] {
+            for mode in [TaskMode::Ask, TaskMode::AcceptEdits] {
+                let args =
+                    claude_child_args(mode, "/run/o.json", Some(SandboxedCommands { network }));
+                assert!(args.contains(&"--restricted".to_owned()));
+                let settings = settings_of(&args);
+                assert_eq!(settings.len(), 1, "{args:?}");
+                let sandbox = &settings[0]["sandbox"];
+                assert_eq!(sandbox["enabled"], true);
+                assert_eq!(sandbox["autoAllowBashIfSandboxed"], false);
+                assert_eq!(sandbox["allowUnsandboxedCommands"], true);
+                assert_eq!(sandbox.get("network").is_some(), network);
+                // The tools list stays last.
+                assert!(args.last().is_some_and(|t| t.contains("Bash")));
+            }
+        }
+        for mode in TaskMode::ALL {
+            assert!(settings_of(&claude_child_args(mode, "/run/o.json", None)).is_empty());
+        }
+        // A plan child never runs commands: no sandbox, even if asked.
+        let plan = claude_child_args(
+            TaskMode::Plan,
+            "/run/o.json",
+            Some(SandboxedCommands { network: false }),
+        );
+        assert!(settings_of(&plan).is_empty());
+    }
+
     #[test]
     fn child_read_backs_refuse_extras() {
         let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
@@ -717,7 +771,7 @@ mod tests {
                 super::super::ToolName::ShowImage.as_str()
             ));
             assert!(claude_child_init_ok(mode, &own, &servers), "{mode:?}");
-            let args = claude_child_args(mode, "/run/o.json");
+            let args = claude_child_args(mode, "/run/o.json", None);
             assert!(!args.iter().any(|a| a.contains("mcp__")), "{mode:?}");
         }
         assert!(!claude_child_init_ok(TaskMode::Plan, &tools[1..], &servers));

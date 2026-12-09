@@ -337,6 +337,45 @@ fn settings_flags(args: &[String]) -> Result<Vec<(usize, usize, String)>, String
     Ok(found)
 }
 
+/// Every `--settings` in a command line made one, since Claude Code reads only the last: the
+/// objects merged in order, a later one's top-level key replacing an earlier one's whole (so an
+/// app-made block, a delegated worker's `sandbox`, is never mixed with a `sandbox` of the
+/// profile's), kept where the last flag was. One or none: unchanged. With more than one, a
+/// value that is not an inline JSON object (a file) is `Err`, since it cannot be merged without
+/// reading it.
+pub fn collapse_settings(args: Vec<String>) -> Result<Vec<String>, String> {
+    let found = settings_flags(&args)?;
+    if found.len() < 2 {
+        return Ok(args);
+    }
+    let mut merged = serde_json::Map::new();
+    for (_, _, value) in &found {
+        let object = serde_json::from_str::<serde_json::Value>(value)
+            .ok()
+            .and_then(|v| v.as_object().cloned())
+            .ok_or_else(|| {
+                "A --settings that is not inline JSON cannot be merged with the app's own \
+                 settings: give it as inline JSON instead"
+                    .to_owned()
+            })?;
+        merged.extend(object);
+    }
+    let Some(&(last_flag, _, _)) = found.last() else {
+        return Ok(args);
+    };
+    let skip: Vec<usize> = found.iter().flat_map(|(a, b, _)| *a..=*b).collect();
+    let mut out = Vec::with_capacity(args.len());
+    for (i, arg) in args.into_iter().enumerate() {
+        if i == last_flag {
+            out.push("--settings".to_owned());
+            out.push(serde_json::Value::Object(merged.clone()).to_string());
+        } else if !skip.contains(&i) {
+            out.push(arg);
+        }
+    }
+    Ok(out)
+}
+
 /// A profile's own arguments (`profile_args`) followed by what its provider launch adds
 /// (`launch_args`). Claude Code reads only the last `--settings`, so when the launch carries its
 /// overlay ([`ModelProvider::args`]) a `--settings` of the profile's own is not passed beside it
@@ -1378,5 +1417,54 @@ mod tests {
             "x".repeat(MAX_MODEL_ID + 1)
         );
         assert!(parse_models(&long).unwrap().is_empty());
+    }
+
+    /// A model server's overlay (or a profile's own settings) and a worker's sandbox become one
+    /// `--settings`, the later block replacing an earlier one whole; one is left alone, and a
+    /// file beside another is refused.
+    #[test]
+    fn collapse_settings_merges_every_settings_into_one() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let overlay = r#"{"apiKeyHelper":"cat /run/k","env":{"A":"1"},"sandbox":{"enabled":false,"excludedCommands":["git"]}}"#;
+        let sandbox = r#"{"sandbox":{"enabled":true}}"#;
+        let args = s(&[
+            "claude",
+            "--settings",
+            overlay,
+            "--restricted",
+            "--settings",
+            sandbox,
+            "--tools",
+            "Bash",
+        ]);
+        let out = collapse_settings(args).expect("merged");
+        let at: Vec<usize> = out
+            .iter()
+            .enumerate()
+            .filter(|(_, a)| a.as_str() == "--settings")
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(at.len(), 1, "{out:?}");
+        assert_eq!(&out[..2], &s(&["claude", "--restricted"])[..]);
+        assert_eq!(&out[out.len() - 2..], &s(&["--tools", "Bash"])[..]);
+        let merged: serde_json::Value = serde_json::from_str(&out[at[0] + 1]).unwrap();
+        assert_eq!(merged["apiKeyHelper"], "cat /run/k");
+        assert_eq!(merged["env"]["A"], "1");
+        // The profile's sandbox, its excluded commands included, is gone.
+        assert_eq!(merged["sandbox"], serde_json::json!({"enabled": true}));
+
+        let one = s(&["claude", "--settings=/home/u/s.json", "--tools", "Bash"]);
+        assert_eq!(collapse_settings(one.clone()).unwrap(), one);
+        let none = s(&["claude", "--tools", "Bash"]);
+        assert_eq!(collapse_settings(none.clone()).unwrap(), none);
+        let file = s(&[
+            "claude",
+            "--settings",
+            "/home/u/s.json",
+            "--settings",
+            sandbox,
+        ]);
+        assert!(collapse_settings(file).is_err());
+        assert!(collapse_settings(s(&["claude", "--settings", sandbox, "--settings"])).is_err());
     }
 }

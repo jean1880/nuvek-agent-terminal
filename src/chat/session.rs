@@ -1195,6 +1195,9 @@ impl ChatSession {
             // A child requests a child's policies, starts in no mode wider than its task's, and
             // its approval socket judges every call by its gate first.
             adapter.supervise_as_child();
+            if let Some(sandbox) = child.sandboxed {
+                adapter.sandbox_child_commands(sandbox);
+            }
             if !mode_within(open.mode, child.mode) {
                 open.mode = child.mode;
             }
@@ -2604,6 +2607,22 @@ impl Inner {
                 argv.push("--replay-user-messages".to_owned());
             }
             argv.extend(binding.argv_tail.iter().cloned());
+            // A sandboxed Claude worker's `--settings` and its profile's (or its model server's
+            // overlay) become one, as Claude reads only the last. One that cannot be merged (a
+            // file) leaves the worker's own out: its startup check then finds no sandbox and
+            // stops it, rather than lose the profile's settings or run commands unsandboxed.
+            if driver == Driver::Claude && binding.argv_tail.iter().any(|a| a == "--settings") {
+                match agent_core::provider::collapse_settings(argv.clone()) {
+                    Ok(merged) => argv = merged,
+                    Err(why) => {
+                        warn!(%why, "a worker's sandbox settings could not be merged");
+                        // The worker's own is the last: it came with the binding, at the end.
+                        if let Some(at) = argv.iter().rposition(|a| a == "--settings") {
+                            argv.drain(at..(at + 2).min(argv.len()));
+                        }
+                    }
+                }
+            }
         }
         let launch = self.launch_env.borrow();
         if let Some(remote) = &self.remote {
@@ -6949,7 +6968,9 @@ impl Inner {
             Some(GateVerdict::AskOnly { .. }) => {
                 self.ask_only.borrow_mut().insert(request.clone());
             }
-            Some(GateVerdict::Defer) | None => {}
+            // Only a Claude worker's sandboxed command is allowed outright; a permission
+            // request is never one, so it is shown as any other.
+            Some(GateVerdict::Defer | GateVerdict::Allow { .. }) | None => {}
         }
         let shown = self
             .codex_permissions
@@ -7397,6 +7418,8 @@ impl Inner {
                 self.ask_only.borrow_mut().insert(request.to_owned());
                 Decision::Allow
             }
+            // A sandboxed command keeps no rule: allowed once.
+            Some(GateVerdict::Allow { .. }) => Decision::Allow,
             Some(GateVerdict::Defer) | None => decision,
         }
     }
@@ -7470,6 +7493,18 @@ impl Inner {
             Some(GateVerdict::AskOnly { .. }) => {
                 self.ask_only.borrow_mut().insert(request);
                 Some(env)
+            }
+            // A sandboxed worker's command that stays in its sandbox: allowed at once, with no
+            // card, offering and keeping no rule. Should the agent not take the answer (the
+            // request already gone), the card is shown as any other.
+            Some(GateVerdict::Allow { .. }) => {
+                let sent = self.command(Command::Approve {
+                    request,
+                    decision: Decision::Allow,
+                    updated_input: None,
+                    message: None,
+                });
+                (!sent).then_some(env)
             }
             Some(GateVerdict::Defer) | None => Some(env),
         }

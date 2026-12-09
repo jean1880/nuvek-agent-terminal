@@ -1047,6 +1047,13 @@ pub struct TerminalConfig {
     /// on the chips turns it off.
     #[serde(default = "default_true")]
     pub suggest_quick_replies: bool,
+    /// A delegated Claude or Codex worker in its own worktree, in a writing mode and allowed to
+    /// run commands, runs them in its agent's own sandbox without asking (limited to the
+    /// worktree; network only if its parent allowed it); a command that would leave the sandbox
+    /// still asks. Read when a worker is spawned, so a change applies to workers spawned after
+    /// it. On by default (an older config opts in); off, every worker command asks.
+    #[serde(default = "default_true")]
+    pub worker_sandboxed_commands: bool,
     /// Extra files in `permissions.toml` form that "Import Agent Permissions" reads and "Export"
     /// writes, beside the agents' own settings files. Empty by default: the app names no
     /// project's layout. Paths are absolute or start with `~/`; see
@@ -1467,6 +1474,7 @@ impl Default for TerminalConfig {
             pattern_auto_approval: true,
             confirm_rule_modification: true,
             suggest_quick_replies: true,
+            worker_sandboxed_commands: true,
             permission_sources: Vec::new(),
             model_tags_path: None,
             user_model_tags_path: None,
@@ -4617,6 +4625,28 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("\"suggest_quick_replies\": false"), "{text}");
         assert!(!TerminalConfig::load_from(&path).suggest_quick_replies);
+    }
+
+    #[test]
+    fn worker_sandboxed_commands_default_on_and_round_trip_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        assert!(TerminalConfig::default().worker_sandboxed_commands);
+        // An older file, with no such key, keeps the default.
+        std::fs::write(&path, br#"{"scrollback_lines": 5000}"#).unwrap();
+        let mut config = TerminalConfig::load_from(&path);
+        assert!(config.worker_sandboxed_commands, "an older file has it on");
+        config.worker_sandboxed_commands = false;
+        config.save_to(&path);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains("\"worker_sandboxed_commands\": false"),
+            "{text}"
+        );
+        assert!(!TerminalConfig::load_from(&path).worker_sandboxed_commands);
+        config.worker_sandboxed_commands = true;
+        config.save_to(&path);
+        assert!(TerminalConfig::load_from(&path).worker_sandboxed_commands);
     }
 
     #[test]

@@ -37,6 +37,30 @@ pub(super) struct ChildSpec {
     pub provider: String,
     pub lease: Option<super::workspace::WorktreeLease>,
     pub resume: Option<String>,
+    /// The worker runs its commands in its agent's sandbox without asking: decided when it was
+    /// spawned (or restored), and what both its launch and its gate are given.
+    pub sandboxed: Option<agent_core::delegation::sandbox::SandboxedCommands>,
+}
+
+/// Said once in a root's thread when Claude's command sandbox is found not to run here.
+pub(super) const CLAUDE_SANDBOX_BROKEN_NOTICE: &str =
+    "Claude's command sandbox cannot run on this system, so sub-agents' commands ask again.";
+
+/// [`ChildSpec::sandboxed`] for a worker, from the setting as it is now.
+pub(super) fn sandboxed_for(
+    setting: bool,
+    driver: Driver,
+    mode: TaskMode,
+    scope: &WorkspaceScope,
+    capabilities: Option<&[agent_core::delegation::authority::Capability]>,
+) -> Option<agent_core::delegation::sandbox::SandboxedCommands> {
+    agent_core::delegation::sandbox::sandboxed_commands(
+        setting,
+        driver,
+        mode,
+        matches!(scope, WorkspaceScope::Lease { .. }),
+        capabilities,
+    )
 }
 impl Supervisor {
     /// Makes `worker` ready to take `input`, starting a new generation when it has no live
@@ -150,7 +174,8 @@ impl Supervisor {
                 .ok_or_else(|| error(ErrorCode::NotFound, "worker closed"))?;
             w.readback = super::readback::Readback::child(spec.driver, spec.mode)
                 .with_capabilities(spec.capabilities.clone())
-                .with_child_mcp(child_mcp.clone());
+                .with_child_mcp(child_mcp.clone())
+                .with_sandboxed(spec.sandboxed);
             Ok(())
         };
         let session = if let Some(session) = session {
@@ -516,6 +541,19 @@ impl Supervisor {
                 return Ok(accepted.receipt);
             }
         };
+        let scope = lease
+            .as_ref()
+            .map(super::workspace::scope)
+            .unwrap_or_else(|| WorkspaceScope::Shared {
+                root: child_cwd.to_string_lossy().into_owned(),
+            });
+        let sandboxed = sandboxed_for(
+            (self.services.sandboxed_commands)(),
+            driver,
+            r.task_mode,
+            &scope,
+            capabilities.as_deref(),
+        );
         let spec = ChildSpec {
             worker: worker.clone(),
             root: root.clone(),
@@ -527,23 +565,20 @@ impl Supervisor {
             capabilities,
             model,
             effort,
-            scope: lease
-                .as_ref()
-                .map(super::workspace::scope)
-                .unwrap_or_else(|| WorkspaceScope::Shared {
-                    root: child_cwd.to_string_lossy().into_owned(),
-                }),
+            scope,
             cwd: child_cwd,
             thread: row.backing_thread_id.clone().unwrap_or_default(),
             provider,
             lease,
             resume: None,
+            sandboxed,
         };
         let mut runtime = self.worker_rt(row, root, spec.cwd.clone());
         runtime.run = accepted.run.clone();
         runtime.readback = super::readback::Readback::child(driver, r.task_mode)
             .with_capabilities(spec.capabilities.clone())
-            .with_child_mcp(child_mcp.clone());
+            .with_child_mcp(child_mcp.clone())
+            .with_sandboxed(spec.sandboxed);
         runtime.pending = Some(DelegatedInput {
             operation: accepted.operation.clone(),
             epoch,
@@ -705,6 +740,8 @@ impl Supervisor {
             home: authority_home(&resolved.env),
             live,
             child_mcp,
+            sandboxed: spec.sandboxed,
+            claude_sandbox_broken: Rc::new(super::authority::claude_sandbox_broken),
         }));
         let publisher = Rc::new(super::publish::Publisher::new(
             self.weak.clone(),
@@ -773,6 +810,7 @@ impl Supervisor {
                     gate,
                     publish: publisher,
                     mode: spec.mode.as_mode(),
+                    sandboxed: spec.sandboxed,
                 }),
             },
         );
@@ -928,6 +966,35 @@ impl Supervisor {
             }
         });
     }
+    /// A command result of `worker` says Claude's command sandbox cannot run on this system.
+    /// For a sandboxed Claude worker, the sandbox is marked broken for the rest of the app's
+    /// process (every Claude worker's commands ask again), and the first time, its root's
+    /// thread is told once. Nothing ran: such a command fails closed.
+    pub(super) fn claude_sandbox_failed(self: &Rc<Self>, worker: &WorkerId) {
+        let root_session = {
+            let state = self.state.borrow();
+            let sandboxed = state
+                .child_specs
+                .get(worker)
+                .is_some_and(|spec| spec.driver == Driver::Claude && spec.sandboxed.is_some());
+            if !sandboxed {
+                return;
+            }
+            state
+                .workers
+                .get(worker)
+                .and_then(|w| state.workers.get(&w.root))
+                .and_then(|root| root.session())
+        };
+        if !super::authority::mark_claude_sandbox_broken() {
+            return;
+        }
+        tracing::warn!(%worker, "Claude's command sandbox cannot run on this system; worker commands ask again");
+        if let Some(session) = root_session {
+            session.note(CLAUDE_SANDBOX_BROKEN_NOTICE.to_owned());
+        }
+    }
+
     pub(super) fn fail_worker(self: &Rc<Self>, worker: &WorkerId, e: ToolError) {
         tracing::warn!(%worker, code = %e.code, reason = %e.message, "delegated worker failed");
         let data = {

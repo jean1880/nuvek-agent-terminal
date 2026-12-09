@@ -309,6 +309,22 @@ impl AgentTerminalWindow {
         row
     }
 
+    /// "Run worker commands without asking inside their worktree": read when a worker is spawned
+    /// (`AppServices::sandboxed_commands`), so it applies to workers spawned after the change.
+    /// A security switch, so it is written at once.
+    fn worker_sandbox_row(&self) -> adw::SwitchRow {
+        self.config_switch(
+            "Run worker commands without asking inside their worktree",
+            "A Claude or Codex sub-agent with a worktree of its own, allowed to change files and \
+             run commands, runs its commands in the agent's own sandbox: limited to its \
+             worktree, with network access only if its parent allowed it. A command that would \
+             leave the sandbox still asks. Applies to sub-agents started afterwards.",
+            |c| c.worker_sandboxed_commands,
+            SaveWhen::Now(|c, on| c.worker_sandboxed_commands = on),
+            |_, _| {},
+        )
+    }
+
     /// The delegation group, and the [`Switches`] the agent groups' own switches join.
     pub(super) fn delegation_group(
         &self,
@@ -332,6 +348,7 @@ impl AgentTerminalWindow {
             withdrawn: Cell::new(false),
         });
         group.add(&self.master_delegation_row(&switches));
+        group.add(&self.worker_sandbox_row());
         let runtime = adw::ActionRow::builder().title("Application binding")
             .subtitle(if crate::delegation::supervisor().is_some() {
                 "Supervisor available. Each enabled thread receives its own binding when opened."

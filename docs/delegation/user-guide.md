@@ -85,6 +85,15 @@ are absent. Session and Always grants remain confined to the child's workspace a
 parent authority. The app does not merge child edits automatically. Keep the worktree
 to inspect or integrate them; removal requires a clean worktree and never forces it.
 
+A Claude or Codex sub-agent with a worktree of its own, allowed to change files and run
+commands, runs its commands without asking: they run in the agent's own sandbox, which keeps
+writes to its worktree and allows network access only if its parent allowed it. A command that
+would leave the sandbox still shows a card. A Codex sub-agent also changes files inside its
+worktree without asking. If Claude's sandbox cannot run on your system, the parent thread says
+so once and Claude sub-agents' commands ask again. Turn this off in Settings → Agents → Cross-agent
+delegation ("Run worker commands without asking inside their worktree"); the change applies to
+sub-agents started afterwards.
+
 **Stop** cancels the current root work and its supervised descendants. Closing the
 root page stops its children. Moving a page to another window stops its descendants
 and restarts the root with fresh credentials. The app waits for observed process

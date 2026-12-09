@@ -370,6 +370,8 @@ mod tests {
             committed: TEST_COMMITTED
                 .with(|c| c.borrow_mut().take())
                 .unwrap_or_else(|| Rc::new(|_| {})),
+            // Workers ask for every command, as the fakes' startup frames expect.
+            sandboxed_commands: Rc::new(|| false),
             catalog: TEST_CATALOG
                 .with(|c| c.borrow_mut().take())
                 .unwrap_or_default(),
@@ -3211,7 +3213,7 @@ impl Supervisor {
             };
             self.settled_epoch_for(worker, before).await?
         };
-        let (driver, role, task_mode) = {
+        let (driver, role, task_mode, sandboxed) = {
             let state = self.state.borrow();
             let w = state
                 .workers
@@ -3225,6 +3227,10 @@ impl Supervisor {
                     Role::Child
                 },
                 w.row.task_mode_kind(),
+                state
+                    .child_specs
+                    .get(worker)
+                    .and_then(|spec| spec.sandboxed),
             )
         };
         let req = BindingRequest {
@@ -3243,6 +3249,7 @@ impl Supervisor {
             } else {
                 agent_core::delegation::launch::ChildMcpGrants::default()
             },
+            sandboxed: sandboxed.filter(|_| role == Role::Child && driver == Driver::Claude),
         };
         if !opted_in(profile) {
             return Err(error(

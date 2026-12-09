@@ -562,6 +562,7 @@ fn scheduled_prompt_refuses_delegated_child_and_remote_thread() {
                     gate: Rc::new(NoopGate),
                     publish: Rc::new(NoopPublish),
                     mode: Mode::AcceptEdits,
+                    sandboxed: None,
                 }),
             },
         );

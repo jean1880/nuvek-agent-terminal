@@ -30,6 +30,9 @@ pub(crate) struct AppServices {
     /// Told of every event a worker's store receipt committed (its no-op sink reaches no
     /// window): what the window watches for there, such as a metered turn's cost.
     pub committed: Rc<dyn Fn(&agent_core::event::Event)>,
+    /// Settings → Agents → "Run worker commands without asking inside their worktree", as it
+    /// is now: read when a worker is spawned or restored.
+    pub sandboxed_commands: Rc<dyn Fn() -> bool>,
     /// Models, tags and usage for `cross_agent_capabilities`.
     pub catalog: CatalogServices,
 }

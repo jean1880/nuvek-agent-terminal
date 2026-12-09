@@ -686,6 +686,30 @@ Architectural mandates, standards, and workflows for this codebase.
   stay judged. Its launch check accepts that shape (the skip flag with `hook_proven` false needs no
   hookless allow rules), but still refuses a workspace that plants agy configuration
   (`agy_l2::scan`), which guards the delegation capability, not the tool gate.
+- **A worker's commands run unasked only inside its agent's own sandbox**: with
+  `worker_sandboxed_commands` on (default; Settings → Agents → Cross-agent delegation), a Claude
+  or Codex worker with a lease worktree, a writing task mode and `exec` allowed (nothing declared,
+  or declared) is decided eligible at spawn (`agent_core::delegation::sandbox::sandboxed_commands`,
+  `ChildSpec::sandboxed`, given alike to its launch, its gate and its read-back); network only
+  when its parent declared `network`. Codex runs `on-request` with `workspaceWrite`
+  (`codex::child_mode_policy`), so it runs sandboxed commands itself and asks only to leave the
+  sandbox, an ordinary approval that reaches `judge` and a card; its read-back requires
+  `on-request` and no network beyond the declaration. Claude gets `--settings` with its sandbox
+  on and `autoAllowBashIfSandboxed` false (merged into one `--settings` with the profile's,
+  `provider::collapse_settings`; one that cannot be merged is left out and the read-back stops
+  the worker), under `--restricted`, so no user or project `sandbox.excludedCommands` applies;
+  its `init` must report `sandbox_enabled`. Its `Bash` calls still reach `judge`, which answers one
+  without `dangerouslyDisableSandbox` `GateVerdict::Allow`: allowed once, no card, no rule offered
+  or kept; one asking to leave the sandbox, every other command tool, and everything after the
+  holds, agent-CLI, plan and undeclared checks keep today's verdicts. A command result showing the
+  sandbox cannot start here (`sandbox::sandbox_failed`: `apply-seccomp`, `nested userns`; it
+  fails closed) marks Claude's sandbox broken for the app's process
+  (`authority::mark_claude_sandbox_broken`), so Claude commands ask again, and the root's thread
+  is told once. Off: every worker command asks, as before. **Residual risk:** the sandbox is the
+  vendor's, not the app's; a Codex worker's sandboxed commands (and its in-worktree edits, which
+  `on-request` does not ask for) never reach `judge`; managed (administrator) settings still
+  apply to a Claude worker, its `excludedCommands` included. `authority::tests::
+  a_sandboxed_worker_runs_its_commands_unasked_only_inside_the_sandbox` proves the gate.
 - **`show_image` shows the user an image file, and reads only what a read may without
   asking**: the bridge's ninth tool (`ToolName::ShowImage`, 1 to 5 paths, a caption each) needs
   no delegation (it is in `DEGRADED_TOOLS`) and is a read for `ChildAuthority::judge`, so a plan

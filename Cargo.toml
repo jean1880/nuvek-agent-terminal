@@ -155,3 +155,9 @@ assets = [
     { source = "assets/icons/scalable/apps/ca.nuvek.AgentTerminal-symbolic.svg", dest = "/usr/share/icons/hicolor/symbolic/apps/ca.nuvek.AgentTerminal-symbolic.svg", mode = "644" },
     { source = "LICENSE", dest = "/usr/share/licenses/agent-terminal/LICENSE", mode = "644", doc = true },
 ]
+
+# Beside the auto-derived ones: GTK 4 dlopens libGLESv2/libEGL at runtime, so auto-req cannot see
+# them, and without them the app aborts at launch on an install that lacks Mesa's GL stack.
+[package.metadata.generate-rpm.requires]
+libglvnd-gles = "*"
+libglvnd-egl = "*"

@@ -95,7 +95,10 @@ when its profile adds no settings or options beyond display and model choices (`
 `--fallback-model`, `--effort`, `--append-system-prompt`, `--verbose`, and inline `--settings`
 keys such as `model`, `theme` or `outputStyle`). A profile that adds anything else, such as
 hooks, plugins, permission rules or extra folders, could let a command leave the sandbox
-unasked, so its sub-agents ask for every command; your settings are left as they are. A
+unasked, so its sub-agents ask for every command; your settings are left as they are. The
+same goes for environment variables that load plugins or another settings folder, or turn
+permission checks off (such as `CLAUDE_CODE_PLUGIN_DIRS` or `CLAUDE_CONFIG_DIR`), whether set
+in the profile's environment file or inherited by the app. A
 model server set on the profile does not count. A Codex sub-agent whose profile adds writable
 folders asks for every command, as does one allowed to run commands but not to change files. Turn this off in Settings → Agents → Cross-agent delegation ("Run worker
 commands without asking inside their worktree"): running sub-agents ask for every command again

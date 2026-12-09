@@ -152,6 +152,53 @@ fn claude_profile_blocks_sandbox(args: &[String]) -> Option<&'static str> {
     None
 }
 
+/// Environment variables that, set to anything but an empty string in the environment a Claude
+/// worker starts with, rule its commands out of running unasked. From Claude Code's
+/// environment variable reference (<https://code.claude.com/docs/en/env-vars>):
+/// - `CLAUDE_CODE_PLUGIN_DIRS`: plugin directories loaded "the way a `--plugin-dir` flag loads
+///   it", whose hooks could approve a command's unsandboxed retry;
+/// - `CLAUDE_CODE_PLUGIN_SEED_DIR`: marketplaces registered and pre-cached plugins used at
+///   startup;
+/// - `CLAUDE_CODE_PLUGIN_CACHE_DIR`: the plugins root, marketplaces and cache included;
+/// - `CLAUDE_CONFIG_DIR`: the folder "all settings, session history, and plugins are stored
+///   under";
+/// - `CLAUDE_CODE_SHELL_PREFIX`: a command that wraps every Bash tool call and hook command;
+/// - `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS`, `CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT`,
+///   `CLAUDE_CODE_DISABLE_INLINE_SHELL_RM_PROMPT`, `CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT`
+///   and `CLAUDE_CODE_DISABLE_MOUNTED_DRIVE_RM_PROMPT`: permission checks and prompts turned off.
+///
+/// The reference names no variable that points Claude at a hooks file, a settings file or
+/// managed settings, nor one that turns its sandbox off.
+pub const CLAUDE_ENV_BLOCKING_SANDBOX: [&str; 10] = [
+    "CLAUDE_CODE_PLUGIN_DIRS",
+    "CLAUDE_CODE_PLUGIN_SEED_DIR",
+    "CLAUDE_CODE_PLUGIN_CACHE_DIR",
+    "CLAUDE_CONFIG_DIR",
+    "CLAUDE_CODE_SHELL_PREFIX",
+    "CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS",
+    "CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT",
+    "CLAUDE_CODE_DISABLE_INLINE_SHELL_RM_PROMPT",
+    "CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT",
+    "CLAUDE_CODE_DISABLE_MOUNTED_DRIVE_RM_PROMPT",
+];
+
+/// Which variable of the environment a worker starts with rules its commands out of running
+/// sandboxed without asking, or `None`. `value` is the variable's value in that environment
+/// exactly as the process will get it (the app's own, less what is unset, plus the profile's),
+/// `None` when it is not set. Claude only: [`CLAUDE_ENV_BLOCKING_SANDBOX`]; nothing is stripped
+/// or rewritten, the worker just asks as before.
+pub fn env_blocks_sandbox(
+    driver: Driver,
+    value: impl Fn(&str) -> Option<String>,
+) -> Option<&'static str> {
+    match driver {
+        Driver::Claude => CLAUDE_ENV_BLOCKING_SANDBOX
+            .into_iter()
+            .find(|name| value(name).is_some_and(|v| !v.is_empty())),
+        Driver::Codex | Driver::Agy | Driver::Local => None,
+    }
+}
+
 /// The `--settings` object an eligible Claude child is started with: its command sandbox on,
 /// every sandboxed command still through the permission flow (`autoAllowBashIfSandboxed`
 /// false, so the app's gate sees each one), and a command that asks to leave the sandbox
@@ -275,6 +322,38 @@ mod tests {
                 exec_only(Driver::Codex, &[Capability::Exec, Capability::Network]),
                 None
             );
+        }
+    }
+
+    /// A Claude worker whose environment loads plugins, moves its settings or turns permission
+    /// checks off asks for every command; an empty value, an unrelated variable or another agent
+    /// does not.
+    #[test]
+    fn an_environment_that_loads_plugins_or_settings_rules_a_claude_worker_out() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, v)| (*v).to_owned())
+            }
+        };
+        assert_eq!(env_blocks_sandbox(Driver::Claude, env(&[])), None);
+        assert_eq!(
+            env_blocks_sandbox(
+                Driver::Claude,
+                env(&[
+                    ("PATH", "/usr/bin"),
+                    ("ANTHROPIC_MODEL", "m"),
+                    ("CLAUDE_CODE_PLUGIN_DIRS", "")
+                ])
+            ),
+            None
+        );
+        for name in CLAUDE_ENV_BLOCKING_SANDBOX {
+            let value = |n: &str| (n == name).then(|| "/x".to_owned());
+            assert_eq!(env_blocks_sandbox(Driver::Claude, value), Some(name));
+            assert_eq!(env_blocks_sandbox(Driver::Codex, value), None);
         }
     }
 

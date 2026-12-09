@@ -326,6 +326,14 @@ mod tests {
                 &lease,
                 None,
                 Some(&profile),
+                // Whatever the test process inherited, none of the variables that rule a worker
+                // out.
+                Some(&crate::agent_proc::AgentEnv {
+                    env: Vec::new(),
+                    unset: agent_core::delegation::sandbox::CLAUDE_ENV_BLOCKING_SANDBOX
+                        .map(String::from)
+                        .to_vec(),
+                }),
             );
             assert_eq!(sandboxed.is_some(), eligible, "{profile:?}");
             let mut req = request(Driver::Claude, Role::Child, dir.clone());

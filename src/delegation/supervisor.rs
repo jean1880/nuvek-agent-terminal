@@ -349,10 +349,19 @@ mod tests {
                         unset: std::env::vars_os()
                             .map(|(k, _)| k.to_string_lossy().into_owned())
                             .collect(),
-                        env: vec![
+                        env: [
                             ("HOME".into(), cwd.to_string_lossy().into_owned()),
                             ("PATH".into(), "/usr/bin:/bin".into()),
-                        ],
+                        ]
+                        .into_iter()
+                        // A test has the profile load a plugin folder with this file.
+                        .chain(cwd.join("plugin-dirs").exists().then(|| {
+                            (
+                                "CLAUDE_CODE_PLUGIN_DIRS".into(),
+                                cwd.join("plugins").to_string_lossy().into_owned(),
+                            )
+                        }))
+                        .collect(),
                     },
                     default_model: Some("synthetic-model".into()),
                     default_effort: None,

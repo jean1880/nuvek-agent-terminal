@@ -704,7 +704,11 @@ Architectural mandates, standards, and workflows for this codebase.
   worker just asks as before; nothing of the user's is rewritten. Codex is ruled out by its
   `--add-dir` or a `sandbox_workspace_write` override. Only the profile's own arguments
   (`Profile::args`) are judged, never what the app adds (a model server's overlay), at spawn
-  and again before every later process. Codex runs `on-request` with `workspaceWrite`
+  and again before every later process; so is the environment the Claude process gets (the
+  app's, less what is unset, plus the profile's), where a non-empty
+  `sandbox::CLAUDE_ENV_BLOCKING_SANDBOX` variable (`CLAUDE_CODE_PLUGIN_DIRS`,
+  `CLAUDE_CONFIG_DIR`, a shell prefix, permission checks turned off) rules it out, judged again
+  in `build_child` where the session fixes it and honoured by the launch's final snapshot. Codex runs `on-request` with `workspaceWrite`
   (`codex::child_mode_policy`), so it runs sandboxed commands itself and asks only to leave the
   sandbox, an ordinary approval that reaches `judge` and a card; its read-back requires
   `on-request`, `networkAccess` exactly as declared (a boolean, never missing) and empty

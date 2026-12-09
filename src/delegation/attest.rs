@@ -260,15 +260,20 @@ impl DelegationHooks for Hooks {
         let mut launch = prep.launch;
         // The one final snapshot of the worker's sandboxed commands, taken as its process is about
         // to start (the session withdraws its adapter's sandbox right after, from the same state):
-        // the setting may have been turned off, or Claude's sandbox found broken, while the launch
-        // was prepared. Then the launch, the startup check and the record all ask for every
+        // the setting may have been turned off, Claude's sandbox found broken, or the session's
+        // environment found to load plugins or settings (`build_child`), while the launch was
+        // prepared. Then the launch, the startup check and the record all ask for every
         // command, rather than read back a sandbox the process was never given.
-        let lost = state.child_specs.get(&self.worker).is_some_and(|spec| {
+        let prepared_sandboxed = state
+            .workers
+            .get(&self.worker)
+            .is_some_and(|w| w.readback.sandboxed());
+        let holds = state.child_specs.get(&self.worker).is_some_and(|spec| {
             spec.sandboxed.is_some()
-                && !(sup.sandbox_setting_holds(spec.sandbox_since)
-                    && !(spec.driver == Driver::Claude
-                        && super::authority::claude_sandbox_broken()))
+                && sup.sandbox_setting_holds(spec.sandbox_since)
+                && !(spec.driver == Driver::Claude && super::authority::claude_sandbox_broken())
         });
+        let lost = prepared_sandboxed && !holds;
         if lost {
             if let Some(spec) = state.child_specs.get_mut(&self.worker) {
                 spec.sandboxed = None;

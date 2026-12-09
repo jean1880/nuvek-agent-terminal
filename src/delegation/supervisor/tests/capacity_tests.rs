@@ -524,6 +524,73 @@ fn the_setting_turned_off_while_a_launch_is_prepared_starts_the_worker_asking() 
     });
 }
 
+/// The environment a Claude worker's process gets is judged where its session fixes it: a
+/// plugin folder its profile's environment names by the time its launch is built starts it
+/// asking for every command (the launch's final snapshot drops the sandbox it was prepared
+/// with), and one named before it is spawned makes it ineligible from the start.
+#[test]
+fn a_plugin_folder_in_the_workers_environment_starts_it_asking() {
+    in_context(async {
+        TEST_SANDBOX.with(|s| s.set(true));
+        let (dir, sup, root) = harness();
+        agent_kit::test_support::init_repo_at(dir.path(), &[("README.md", b"x\n")]);
+        sup.state.borrow_mut().workers.get_mut(&root).unwrap().mode = Mode::AcceptEdits;
+        let request = |key: &str| {
+            let mut request = spawn_request(key);
+            request.task_mode = TaskMode::AcceptEdits;
+            request.workspace = WorkspaceRequest::IsolatedWorktree { base: None };
+            request
+        };
+        let launches = || {
+            std::fs::read_to_string(dir.path().join("launches.ndjson"))
+                .unwrap_or_default()
+                .lines()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["sandbox"] == true)
+                .collect::<Vec<_>>()
+        };
+        let finished = |worker: &WorkerId| {
+            let state = sup.state.borrow();
+            let w = &state.workers[worker];
+            assert_ne!(w.row.state, "failed", "{:?}", w.row.delegation_reason);
+            w.row.state == "completed" && w.run.is_none() && !w.generations.is_empty()
+        };
+        // Eligible at spawn; the plugin folder appears while its launch is prepared.
+        let hold = Rc::new(std::cell::Cell::new(true));
+        sup.state.borrow_mut().hold_launch = Some(hold.clone());
+        let out = {
+            let (sup, root, request) = (sup.clone(), root.clone(), request("env-at-launch"));
+            run_beside(async move { sup.spawn_worker(&root, request).await })
+        };
+        // At the launch barrier, past its last check before it: still sandboxed.
+        pump_until(|| !sup.state.borrow().child_specs.is_empty()).await;
+        glib::timeout_future(Duration::from_millis(50)).await;
+        assert!(sup
+            .state
+            .borrow()
+            .child_specs
+            .values()
+            .all(|spec| spec.sandboxed.is_some()));
+        std::fs::write(dir.path().join("plugin-dirs"), b"").unwrap();
+        hold.set(false);
+        pump_until(|| out.borrow().is_some()).await;
+        let worker = spawned(out.borrow().as_ref().unwrap().as_ref().expect("spawn"));
+        pump_until(|| finished(&worker)).await;
+        assert_eq!(launches(), vec![false]);
+        assert_eq!(sup.state.borrow().child_specs[&worker].sandboxed, None);
+        // Named before the spawn: never eligible.
+        sup.state.borrow_mut().hold_launch = None;
+        let later = spawned(
+            &sup.spawn_worker(&root, request("env-at-spawn"))
+                .await
+                .expect("spawn"),
+        );
+        assert_eq!(sup.state.borrow().child_specs[&later].sandboxed, None);
+        pump_until(|| finished(&later)).await;
+        assert_eq!(launches(), vec![false, false]);
+        stop(&sup).await;
+    });
+}
+
 /// A worker idle since its run ended is as recent as that end, however quiet the run was.
 #[test]
 fn a_run_ending_makes_its_worker_recently_active() {

@@ -49,8 +49,9 @@ pub(super) struct ChildSpec {
 pub(super) const CLAUDE_SANDBOX_BROKEN_NOTICE: &str =
     "Claude's command sandbox cannot run on this system, so sub-agents' commands ask again.";
 
-/// [`ChildSpec::sandboxed`] for a worker, from the setting as it is now and the arguments its
-/// profile starts it with (`None` when they cannot be resolved: not eligible).
+/// [`ChildSpec::sandboxed`] for a worker, from the setting as it is now, the arguments its
+/// profile adds and the environment it starts with (`None` when that cannot be resolved: not
+/// eligible).
 pub(super) fn sandboxed_for(
     setting: bool,
     driver: Driver,
@@ -58,6 +59,7 @@ pub(super) fn sandboxed_for(
     scope: &WorkspaceScope,
     capabilities: Option<&[agent_core::delegation::authority::Capability]>,
     profile_args: Option<&[String]>,
+    env: Option<&crate::agent_proc::AgentEnv>,
 ) -> Option<agent_core::delegation::sandbox::SandboxedCommands> {
     agent_core::delegation::sandbox::sandboxed_commands(
         setting,
@@ -67,6 +69,39 @@ pub(super) fn sandboxed_for(
         capabilities,
         profile_args,
     )
+    .filter(|_| env.is_some_and(|env| env_keeps_sandbox(driver, env, inherited_var)))
+}
+
+/// The app's own value of `name`, which a child inherits unless its environment unsets it.
+fn inherited_var(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
+}
+
+/// Whether the environment a worker's process gets (`inherited`, the app's own, less what `env`
+/// unsets, plus what it sets, the last value winning) leaves its sandbox alone
+/// ([`agent_core::delegation::sandbox::env_blocks_sandbox`]).
+pub(super) fn env_keeps_sandbox(
+    driver: Driver,
+    env: &crate::agent_proc::AgentEnv,
+    inherited: impl Fn(&str) -> Option<String>,
+) -> bool {
+    let value = |name: &str| {
+        env.env
+            .iter()
+            .rev()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v.clone())
+            .or_else(|| {
+                (!env.unset.iter().any(|n| n == name))
+                    .then(|| inherited(name))
+                    .flatten()
+            })
+    };
+    let blocking = agent_core::delegation::sandbox::env_blocks_sandbox(driver, value);
+    if let Some(name) = blocking {
+        tracing::info!(%name, "a worker's environment keeps its commands asking");
+    }
+    blocking.is_none()
 }
 impl Supervisor {
     /// Makes `worker` ready to take `input`, starting a new generation when it has no live
@@ -561,6 +596,7 @@ impl Supervisor {
             &scope,
             capabilities.as_deref(),
             Some(profile.args.as_slice()),
+            Some(&resolved.env),
         );
         let spec = ChildSpec {
             worker: worker.clone(),
@@ -682,6 +718,18 @@ impl Supervisor {
                 "child environment is unavailable",
             )
         })?;
+        // The session keeps this environment for every process it starts, so it is judged here,
+        // where it is fixed: one that loads plugins or settings or turns permission checks off
+        // takes the worker's sandboxed commands away for good. The launch's final snapshot
+        // (`attest::Hooks::binding`) then starts it without its sandbox.
+        let sandboxed = spec
+            .sandboxed
+            .filter(|_| env_keeps_sandbox(spec.driver, &resolved.env, inherited_var));
+        if sandboxed.is_none() && spec.sandboxed.is_some() {
+            if let Some(stored) = self.state.borrow_mut().child_specs.get_mut(&spec.worker) {
+                stored.sandboxed = None;
+            }
+        }
         let weak = self.weak.clone();
         let worker = spec.worker.clone();
         let epoch = self.epoch(&spec.parent).unwrap_or(AuthorityEpoch(u64::MAX));
@@ -749,7 +797,7 @@ impl Supervisor {
             home: authority_home(&resolved.env),
             live,
             child_mcp,
-            sandboxed: spec.sandboxed,
+            sandboxed,
             sandbox_live: self.sandbox_live(&worker),
             claude_sandbox_broken: Rc::new(super::authority::claude_sandbox_broken),
         }));
@@ -820,7 +868,7 @@ impl Supervisor {
                     gate,
                     publish: publisher,
                     mode: spec.mode.as_mode(),
-                    sandboxed: spec.sandboxed.map(|commands| super::seam::ChildSandbox {
+                    sandboxed: sandboxed.map(|commands| super::seam::ChildSandbox {
                         commands,
                         live: self.sandbox_live(&worker),
                     }),
@@ -1012,12 +1060,14 @@ impl Supervisor {
 
     /// Before a worker's next process: its sandboxed commands are taken away (never given) when
     /// the setting was turned off since they were decided, Claude's sandbox was found not to run
-    /// here, or its profile adds settings or options beyond display and model choices. The
-    /// launch, the startup check and the gate then agree that every command asks.
+    /// here, its profile adds settings or options beyond display and model choices, or the
+    /// environment it would start with loads plugins or settings or turns permission checks off.
+    /// The launch, the startup check and the gate then agree that every command asks.
     pub(super) fn narrow_sandbox(&self, spec: &mut ChildSpec) {
         if spec.sandboxed.is_none() {
             return;
         }
+        let env = (self.services.resolve)(&spec.profile).map(|r| r.env);
         let holds = self.sandbox_setting_holds(spec.sandbox_since)
             && !(spec.driver == Driver::Claude && super::authority::claude_sandbox_broken())
             && sandboxed_for(
@@ -1027,6 +1077,7 @@ impl Supervisor {
                 &spec.scope,
                 spec.capabilities.as_deref(),
                 Some(spec.profile.args.as_slice()),
+                env.as_ref(),
             )
             .is_some();
         if !holds {
@@ -1201,6 +1252,74 @@ mod tests {
             unset: vec!["HOME".into()],
         };
         assert_eq!(authority_home(&proven), Some("/profile/home".into()));
+    }
+
+    /// A Claude worker is judged on the environment its process gets: a plugin folder its profile
+    /// sets, or one the app inherited and does not unset, keeps it asking; an unrelated
+    /// variable, an unset inherited one or an empty profile value does not.
+    #[test]
+    fn a_claude_worker_is_judged_on_the_environment_it_starts_with() {
+        let plugins = "CLAUDE_CODE_PLUGIN_DIRS";
+        let none = |_: &str| None;
+        let inherited = |name: &str| (name == plugins).then(|| "/plugins".to_owned());
+        let env = |env: &[(&str, &str)], unset: &[&str]| AgentEnv {
+            env: env
+                .iter()
+                .map(|(n, v)| ((*n).to_owned(), (*v).to_owned()))
+                .collect(),
+            unset: unset.iter().map(|n| (*n).to_owned()).collect(),
+        };
+        // Profile-supplied, whatever the app has.
+        let profile = env(&[(plugins, "/plugins")], &[plugins]);
+        assert!(!env_keeps_sandbox(Driver::Claude, &profile, none));
+        let settings_dir = env(&[("CLAUDE_CONFIG_DIR", "/elsewhere")], &[]);
+        assert!(!env_keeps_sandbox(Driver::Claude, &settings_dir, none));
+        // Inherited from the app.
+        assert!(!env_keeps_sandbox(
+            Driver::Claude,
+            &env(&[], &[]),
+            inherited
+        ));
+        // Unrelated, removed, or emptied by the profile.
+        let unrelated = env(&[("ANTHROPIC_MODEL", "m"), ("PATH", "/usr/bin")], &[]);
+        assert!(env_keeps_sandbox(Driver::Claude, &unrelated, none));
+        assert!(env_keeps_sandbox(
+            Driver::Claude,
+            &env(&[], &[plugins]),
+            inherited
+        ));
+        assert!(env_keeps_sandbox(
+            Driver::Claude,
+            &env(&[(plugins, "")], &[]),
+            inherited
+        ));
+        // Codex is judged on its arguments only.
+        assert!(env_keeps_sandbox(Driver::Codex, &profile, inherited));
+        // Spawn, restore and revalidation pass it through.
+        let lease = WorkspaceScope::Lease {
+            worktree: "/w".into(),
+            source_repo: "/r".into(),
+            base_commit: "abc".into(),
+            allowed_relative: Vec::new(),
+        };
+        let decide = |e: Option<&AgentEnv>| {
+            sandboxed_for(
+                true,
+                Driver::Claude,
+                TaskMode::Ask,
+                &lease,
+                None,
+                Some(&[]),
+                e,
+            )
+        };
+        assert!(decide(Some(&profile)).is_none());
+        assert!(decide(None).is_none());
+        assert!(decide(Some(&env(
+            &[],
+            &agent_core::delegation::sandbox::CLAUDE_ENV_BLOCKING_SANDBOX
+        )))
+        .is_some());
     }
 
     #[test]

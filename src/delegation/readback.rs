@@ -81,6 +81,11 @@ impl Readback {
         self.sandbox_network = false;
     }
 
+    /// The launch being read back was prepared to run its commands sandboxed.
+    pub(super) fn sandboxed(&self) -> bool {
+        self.sandboxed
+    }
+
     /// The policy a Local child's runner must report it applied.
     fn local_policy(&self) -> agent_core::local_agent::LocalChildPolicy {
         agent_core::local_agent::LocalChildPolicy {

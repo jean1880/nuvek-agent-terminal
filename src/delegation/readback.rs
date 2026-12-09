@@ -74,6 +74,13 @@ impl Readback {
         self
     }
 
+    /// The launch's final snapshot found the worker's sandboxed commands gone: its process is
+    /// started, and read back, asking for every command.
+    pub(super) fn drop_sandbox(&mut self) {
+        self.sandboxed = false;
+        self.sandbox_network = false;
+    }
+
     /// The policy a Local child's runner must report it applied.
     fn local_policy(&self) -> agent_core::local_agent::LocalChildPolicy {
         agent_core::local_agent::LocalChildPolicy {

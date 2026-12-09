@@ -249,7 +249,8 @@ mod tests {
     }
 
     /// A Claude worker whose profile passes `--settings` as a file (which cannot be merged with
-    /// a sandbox block), or widens where it may write (`--add-dir`, `additionalDirectories`), is
+    /// a sandbox block), or widens where it may write (`--add-dir`, `additionalDirectories`, an
+    /// allow rule for a writing tool in its settings or `--allowedTools`), is
     /// not eligible: its launch carries no sandbox `--settings`, and what Claude is started with
     /// is the profile's own settings alone. One whose inline settings widen nothing is: its
     /// launch carries the sandbox, merged with the profile's into one `--settings`.
@@ -282,6 +283,18 @@ mod tests {
                 ]),
                 false,
             ),
+            (
+                args(&[
+                    "--settings",
+                    r#"{"permissions":{"allow":["Edit(//tmp/shared-output/**)"]}}"#,
+                ]),
+                false,
+            ),
+            (
+                args(&["--allowedTools", "Read,Edit(//tmp/shared-output/**)"]),
+                false,
+            ),
+            (args(&["--allowed-tools=Write"]), false),
             (args(&["--settings", r#"{"env":{"A":"1"}}"#]), true),
         ]
         .into_iter()

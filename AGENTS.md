@@ -694,7 +694,10 @@ Architectural mandates, standards, and workflows for this codebase.
   given alike to its launch, its gate and its read-back); network only when its parent declared
   `network`. Profile arguments that would lose or widen the sandbox make it ineligible
   (`sandbox::profile_blocks_sandbox`: Claude's `--settings` as a file or not an object,
-  `--add-dir`, `permissions.additionalDirectories`; Codex's `--add-dir` or a
+  `--add-dir`, `permissions.additionalDirectories`, an allow rule for `Edit`, `Write`,
+  `MultiEdit` or `NotebookEdit` (with a path or bare, since Claude adds `Edit` rules' paths to
+  what its sandbox may write) or a `WebFetch(…)` rule (merged into its network allowlist), in
+  `permissions.allow` or `--allowedTools`/`--allowed-tools`; Codex's `--add-dir` or a
   `sandbox_workspace_write` override), checked on what the profile resolves to at spawn and again
   before every later process. Codex runs `on-request` with `workspaceWrite`
   (`codex::child_mode_policy`), so it runs sandboxed commands itself and asks only to leave the
@@ -713,7 +716,11 @@ Architectural mandates, standards, and workflows for this codebase.
   and by the session before every start and command): Claude's next `Bash` call asks, Codex's
   adapter is withdrawn (`Adapter::withdraw_child_sandbox`) so its next turn requests `untrusted`
   in the same process, and its next process is launched and read back asking
-  (`Supervisor::narrow_sandbox`); turning it on reaches only workers spawned afterwards. A command
+  (`Supervisor::narrow_sandbox`); turning it on reaches only workers spawned afterwards. A Codex
+  turn already running when the setting goes off keeps its sandboxed policy until that turn ends,
+  and the next turn asks. A launch takes the worker's sandbox, its adapter's policy and its
+  read-back expectation from one final snapshot as its process starts (`Hooks::binding`), so a
+  change made while the launch was prepared is never read back as a mismatch. A command
   result showing the sandbox cannot start here (`sandbox::sandbox_failed`: `apply-seccomp`,
   `nested userns`, or a `bwrap:` line refused while setting up; it fails closed) marks Claude's
   sandbox broken for the app's process (`authority::mark_claude_sandbox_broken`), so Claude

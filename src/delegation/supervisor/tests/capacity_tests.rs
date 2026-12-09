@@ -461,6 +461,67 @@ fn an_admitted_start_reserves_its_slot_until_its_process_exists() {
     });
 }
 
+/// The setting turned off while a worker's next launch is being prepared: the launch, the
+/// adapter and the startup check are all taken from one snapshot as its process starts, so it
+/// starts asking for every command and takes its instruction, rather than be read back for a
+/// sandbox it was never given and fail.
+#[test]
+fn the_setting_turned_off_while_a_launch_is_prepared_starts_the_worker_asking() {
+    use agent_core::delegation::sandbox::SandboxedCommands;
+    in_context(async {
+        TEST_SANDBOX.with(|s| s.set(true));
+        let (dir, sup, root) = harness();
+        agent_kit::test_support::init_repo_at(dir.path(), &[("README.md", b"x\n")]);
+        sup.state.borrow_mut().workers.get_mut(&root).unwrap().mode = Mode::AcceptEdits;
+        let mut request = spawn_request("held-sandbox");
+        request.task_mode = TaskMode::AcceptEdits;
+        request.workspace = WorkspaceRequest::IsolatedWorktree { base: None };
+        let worker = spawned(&sup.spawn_worker(&root, request).await.expect("spawn"));
+        pump_until(|| {
+            let state = sup.state.borrow();
+            let w = &state.workers[&worker];
+            assert_ne!(w.row.state, "failed", "{:?}", w.row.delegation_reason);
+            w.row.state == "completed" && w.run.is_none() && !w.generations.is_empty()
+        })
+        .await;
+        let launches = || {
+            std::fs::read_to_string(dir.path().join("launches.ndjson"))
+                .unwrap_or_default()
+                .lines()
+                .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap()["sandbox"] == true)
+                .collect::<Vec<_>>()
+        };
+        // Eligible at spawn: started with its sandbox, which it reported on.
+        assert_eq!(
+            sup.state.borrow().child_specs[&worker].sandboxed,
+            Some(SandboxedCommands { network: false })
+        );
+        assert_eq!(launches(), vec![true]);
+        idle_for(&sup, &worker, 1000);
+        assert_eq!(sup.stop_idle_children(500), 1);
+        pump_until(|| !live(&sup, &worker)).await;
+        let hold = Rc::new(std::cell::Cell::new(true));
+        sup.state.borrow_mut().hold_launch = Some(hold.clone());
+        sup.send_worker(&root, instruction(&worker, "AFTER_HELD_OFF", "held-off"))
+            .await
+            .expect("send");
+        // At the launch barrier, past its last check before it: still sandboxed.
+        glib::timeout_future(Duration::from_millis(50)).await;
+        assert!(!live(&sup, &worker));
+        assert!(sup.state.borrow().child_specs[&worker].sandboxed.is_some());
+        // Turned off (the switch's callback with it) while the launch is held.
+        TEST_SANDBOX.with(|s| s.set(false));
+        crate::delegation::withdraw_worker_sandboxes();
+        hold.set(false);
+        pump_until(|| frames(&dir).contains("AFTER_HELD_OFF")).await;
+        // Started without its sandbox, read back so, and recorded so.
+        assert_eq!(launches(), vec![true, false]);
+        assert_eq!(sup.state.borrow().child_specs[&worker].sandboxed, None);
+        assert_ne!(sup.state.borrow().workers[&worker].row.state, "failed");
+        stop(&sup).await;
+    });
+}
+
 /// A worker idle since its run ended is as recent as that end, however quiet the run was.
 #[test]
 fn a_run_ending_makes_its_worker_recently_active() {

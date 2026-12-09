@@ -10,6 +10,25 @@ tools = sys.argv[sys.argv.index("--tools") + 1].split(",") if "--tools" in sys.a
 model = (root / "reported-model").read_text() if (root / "reported-model").exists() else "synthetic-model"
 
 
+def sandbox_settings():
+    """Whether a `--settings` on the command line turns the command sandbox on, as Claude
+    reports in its `init` (`sandbox_enabled`)."""
+    for at, arg in enumerate(sys.argv[:-1]):
+        if arg == "--settings":
+            try:
+                if json.loads(sys.argv[at + 1]).get("sandbox", {}).get("enabled") is True:
+                    return True
+            except (ValueError, AttributeError):
+                pass
+    return False
+
+
+sandbox = sandbox_settings()
+# One line per process: whether it was started with its command sandbox on.
+with (root / "launches.ndjson").open("a") as launches:
+    launches.write(json.dumps({"sandbox": sandbox}) + "\n")
+
+
 def result_text():
     """The task's answer: a test's own (`task-result`), else the fixed one."""
     path = root / "task-result"
@@ -48,6 +67,7 @@ for line in sys.stdin:
         init_tools = tools + (["Agent"] if (root / "bad-init").exists() else [])
         emit({"type": "system", "subtype": "init", "session_id": "synthetic-session",
               "model": model, "cwd": str(root), "tools": init_tools,
+              "sandbox_enabled": sandbox,
               "mcp_servers": [{"name": "agent_terminal", "status": "connected"}]})
         emit({"type": "user", "isReplay": True, "message": {"role": "user", "content": text}})
         if bootstrap and (root / "bootstrap-tool").exists():

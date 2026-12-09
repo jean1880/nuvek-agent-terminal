@@ -92,7 +92,8 @@ would leave the sandbox still shows a card. A Codex sub-agent also changes files
 worktree without asking. If Claude's sandbox cannot run on your system, the parent thread says
 so once and Claude sub-agents' commands ask again. A sub-agent whose profile adds folders
 (`--add-dir`, `additionalDirectories`, or for Codex its writable folders) or passes Claude's
-`--settings` as a file asks for every command, as does a Codex sub-agent allowed to run commands
+`--settings` as a file, or whose Claude permission rules allow file edits or web fetches, asks
+for every command, as does a Codex sub-agent allowed to run commands
 but not to change files. Turn this off in Settings → Agents → Cross-agent delegation ("Run worker
 commands without asking inside their worktree"): running sub-agents ask for every command again
 from their next command or turn. Turning it back on applies to sub-agents started afterwards.

@@ -57,8 +57,13 @@ pub fn sandboxed_commands(
 /// Claude: a `--settings` that is not an inline JSON object (a file) cannot be merged with the
 /// worker's own sandbox block, which would then be lost; `--add-dir`, or a settings object whose
 /// `permissions.additionalDirectories` names a folder, widens where its sandbox may write past the
-/// worktree. (A profile's own `sandbox` block is replaced whole by the worker's when merged, so
-/// none of it survives.)
+/// worktree. So does an allow rule for a writing tool (`Edit`, `Write`, `MultiEdit`,
+/// `NotebookEdit`), in the settings' `permissions.allow` or in `--allowedTools`/`--allowed-tools`:
+/// Claude adds the paths of `Edit` allow rules to what its sandbox may write, and a rule with no
+/// path is not documented either way, so any such rule counts. A `WebFetch` rule with a
+/// specifier (`WebFetch(domain:…)`) is merged into the sandbox's network allowlist, so it counts
+/// too. (A profile's own `sandbox` block is replaced whole by the worker's when merged, so none of
+/// it survives.)
 /// Codex: `--add-dir` or any `sandbox_workspace_write` override (`writable_roots`) widens its
 /// writable roots the same way.
 pub fn profile_blocks_sandbox(driver: Driver, args: &[String]) -> Option<&'static str> {
@@ -84,6 +89,23 @@ pub fn profile_blocks_sandbox(driver: Driver, args: &[String]) -> Option<&'stati
                 if extra.is_some_and(|d| d.as_array().is_none_or(|d| !d.is_empty())) {
                     return Some("the profile's settings add folders (additionalDirectories)");
                 }
+                match object.pointer("/permissions/allow") {
+                    None => {}
+                    Some(Value::Array(rules)) => {
+                        if rules
+                            .iter()
+                            .any(|r| r.as_str().is_none_or(rule_widens_sandbox))
+                        {
+                            return Some(
+                                "the profile's settings allow a rule that widens the sandbox",
+                            );
+                        }
+                    }
+                    Some(_) => return Some("the profile's permissions.allow is not a list"),
+                }
+            }
+            if allowed_tools(args).iter().any(|r| rule_widens_sandbox(r)) {
+                return Some("the profile's --allowedTools allows a rule that widens the sandbox");
             }
             None
         }
@@ -97,6 +119,50 @@ pub fn profile_blocks_sandbox(driver: Driver, args: &[String]) -> Option<&'stati
         }
         Driver::Agy | Driver::Local => None,
     }
+}
+
+/// The tool names Claude reads as writing files: their allow rules may feed its sandbox's
+/// writable paths.
+const CLAUDE_WRITE_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
+
+/// Whether one Claude permission rule (`Tool` or `Tool(specifier)`) widens the command sandbox:
+/// any rule for a writing tool, with or without a path, or a `WebFetch` rule with a specifier.
+fn rule_widens_sandbox(rule: &str) -> bool {
+    let rule = rule.trim();
+    let (tool, specified) = match rule.find('(') {
+        Some(at) => (rule[..at].trim(), true),
+        None => (rule, false),
+    };
+    CLAUDE_WRITE_TOOLS.contains(&tool) || (tool == "WebFetch" && specified)
+}
+
+/// Every rule a command line's `--allowedTools`/`--allowed-tools` names, in both the `=` and
+/// separate forms: a separate flag takes every following argument up to the next option, and a
+/// value is a comma- or space-separated list. (A specifier holding a space or comma is split
+/// too; only a piece that starts with a tool name can count, so that errs toward asking.)
+fn allowed_tools(args: &[String]) -> Vec<&str> {
+    let mut values: Vec<&str> = Vec::new();
+    let mut taking = false;
+    for arg in args {
+        if let Some(value) = ["--allowedTools=", "--allowed-tools="]
+            .iter()
+            .find_map(|flag| arg.strip_prefix(flag))
+        {
+            values.push(value);
+            taking = false;
+        } else if arg == "--allowedTools" || arg == "--allowed-tools" {
+            taking = true;
+        } else if taking && !arg.starts_with('-') {
+            values.push(arg);
+        } else {
+            taking = false;
+        }
+    }
+    values
+        .into_iter()
+        .flat_map(|v| v.split(|c: char| c == ',' || c.is_whitespace()))
+        .filter(|r| !r.is_empty())
+        .collect()
 }
 
 /// The `--settings` object an eligible Claude child is started with: its command sandbox on,
@@ -266,6 +332,50 @@ mod tests {
         ] {
             assert!(!eligible(Driver::Claude, &blocked), "{blocked:?}");
             assert!(profile_blocks_sandbox(Driver::Claude, &blocked).is_some());
+        }
+        // Allow rules: one for a writing tool (Claude adds `Edit` rules' paths to what its
+        // sandbox may write; a bare one is not documented, so it counts), or a `WebFetch`
+        // domain (merged into its network allowlist), in settings or on the command line.
+        for rule in [
+            "Edit(//tmp/shared-output/**)",
+            "Edit",
+            "Write(/out/**)",
+            "MultiEdit",
+            "NotebookEdit(//x.ipynb)",
+            " Edit (//tmp/**)",
+            "WebFetch(domain:example.com)",
+        ] {
+            let settings = json!({"permissions": {"allow": ["Read", rule]}}).to_string();
+            for blocked in [
+                args(&["--settings", &settings]),
+                args(&["--allowedTools", rule]),
+                args(&["--allowed-tools", "Read", rule, "--verbose"]),
+                args(&[&format!("--allowedTools=Bash(ls),{rule}")]),
+                args(&[&format!("--allowed-tools=Read {rule}")]),
+            ] {
+                assert!(!eligible(Driver::Claude, &blocked), "{blocked:?}");
+            }
+        }
+        for fine in [
+            args(&[
+                "--settings",
+                r#"{"permissions":{"allow":["Read","Bash(npm test)","WebFetch"]}}"#,
+            ]),
+            args(&["--allowedTools", "Read,Grep", "Bash(git status)"]),
+            args(&["--allowedTools=Read", "--model", "Edit"]),
+            args(&[
+                "--settings",
+                r#"{"permissions":{"deny":["Edit(//etc/**)"]}}"#,
+            ]),
+            args(&["--disallowedTools", "Edit"]),
+        ] {
+            assert!(eligible(Driver::Claude, &fine), "{fine:?}");
+        }
+        for malformed in [
+            args(&["--settings", r#"{"permissions":{"allow":"Edit"}}"#]),
+            args(&["--settings", r#"{"permissions":{"allow":[1]}}"#]),
+        ] {
+            assert!(!eligible(Driver::Claude, &malformed), "{malformed:?}");
         }
         // Codex: its writable roots widened from the command line.
         assert!(eligible(Driver::Codex, &args(&["-c", "model=\"m\""])));

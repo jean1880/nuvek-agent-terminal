@@ -257,7 +257,36 @@ impl DelegationHooks for Hooks {
         if let Some(path) = stale {
             gio::spawn_blocking(move || super::launch::unlink_overlay(&path));
         }
-        Some(prep.launch)
+        let mut launch = prep.launch;
+        // The one final snapshot of the worker's sandboxed commands, taken as its process is about
+        // to start (the session withdraws its adapter's sandbox right after, from the same state):
+        // the setting may have been turned off, or Claude's sandbox found broken, while the launch
+        // was prepared. Then the launch, the startup check and the record all ask for every
+        // command, rather than read back a sandbox the process was never given.
+        let lost = state.child_specs.get(&self.worker).is_some_and(|spec| {
+            spec.sandboxed.is_some()
+                && !(sup.sandbox_setting_holds(spec.sandbox_since)
+                    && !(spec.driver == Driver::Claude
+                        && super::authority::claude_sandbox_broken()))
+        });
+        if lost {
+            if let Some(spec) = state.child_specs.get_mut(&self.worker) {
+                spec.sandboxed = None;
+            }
+            if let Some(w) = state.workers.get_mut(&self.worker) {
+                w.readback.drop_sandbox();
+            }
+            if driver == Driver::Claude {
+                // The binding's own `--settings` is the sandbox block, and nothing else.
+                if let Some(at) = launch.argv_tail.iter().position(|a| a == "--settings") {
+                    launch
+                        .argv_tail
+                        .drain(at..(at + 2).min(launch.argv_tail.len()));
+                }
+            }
+            tracing::info!(worker = %self.worker, "a worker's commands ask again: its sandbox was withdrawn before it started");
+        }
+        Some(launch)
     }
     fn launch_abandoned(&self, generation: ProcessGeneration) {
         let Some(sup) = self.supervisor.upgrade() else {

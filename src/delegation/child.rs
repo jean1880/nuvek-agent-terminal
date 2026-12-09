@@ -1007,7 +1007,7 @@ impl Supervisor {
 
     /// The setting is on, and has not been turned off since `since`
     /// ([`super::authority::sandbox_withdrawals`]).
-    fn sandbox_setting_holds(&self, since: u64) -> bool {
+    pub(super) fn sandbox_setting_holds(&self, since: u64) -> bool {
         (self.services.sandboxed_commands)() && super::authority::sandbox_withdrawals() == since
     }
 

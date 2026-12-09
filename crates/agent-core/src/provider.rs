@@ -319,7 +319,7 @@ pub fn bind_thread_model(env: &mut Vec<(String, String)>, model: Option<&str>) {
 
 /// Where a `--settings` flag is in `args`: the index of the flag and its value (`--settings
 /// <value>` or `--settings=<value>`). A flag with no value is `Err`.
-fn settings_flags(args: &[String]) -> Result<Vec<(usize, usize, String)>, String> {
+pub(crate) fn settings_flags(args: &[String]) -> Result<Vec<(usize, usize, String)>, String> {
     let mut found = Vec::new();
     let mut i = 0;
     while i < args.len() {

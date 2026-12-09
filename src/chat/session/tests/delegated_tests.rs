@@ -285,6 +285,16 @@ impl Child {
 
 /// A supervised Codex child over the scripted app-server, with `gate` and `mode`.
 fn codex_child(mode: Mode, gate: Rc<TestGate>, prepare: impl FnOnce(&Path)) -> Child {
+    codex_child_with(mode, gate, prepare, None)
+}
+
+/// [`codex_child`], running its commands sandboxed when `sandboxed` is given.
+fn codex_child_with(
+    mode: Mode,
+    gate: Rc<TestGate>,
+    prepare: impl FnOnce(&Path),
+    sandboxed: Option<crate::delegation::seam::ChildSandbox>,
+) -> Child {
     let dir = tempfile::tempdir().expect("dir");
     prepare(dir.path());
     let store = Rc::new(Store::open(&dir.path().join("threads.sqlite")).expect("store"));
@@ -307,7 +317,7 @@ fn codex_child(mode: Mode, gate: Rc<TestGate>, prepare: impl FnOnce(&Path)) -> C
                 gate,
                 publish: publish.clone(),
                 mode,
-                sandboxed: None,
+                sandboxed,
             }),
         },
     );
@@ -418,6 +428,82 @@ fn a_delegated_task_starts_a_labelled_turn_and_is_never_a_user_message_or_queued
             .expect("events");
         assert!(stored.is_empty(), "{stored:?}");
         assert!(child.session.inner.queued_prompts.borrow().is_empty());
+        child.session.shutdown(false);
+    });
+}
+
+/// A sandboxed Codex worker asks for `on-request` until its sandbox stops holding (the setting
+/// turned off): from its very next turn, in the same process, it asks for every command
+/// (`untrusted`), and it never goes back even if the sandbox would hold again.
+#[test]
+fn a_codex_worker_whose_sandbox_is_withdrawn_asks_again_from_its_next_turn() {
+    in_loop(|ctx| {
+        let live = Rc::new(Cell::new(true));
+        let sandbox = crate::delegation::seam::ChildSandbox {
+            commands: agent_core::delegation::sandbox::SandboxedCommands { network: false },
+            live: {
+                let live = live.clone();
+                Rc::new(move || live.get())
+            },
+        };
+        let child = codex_child_with(
+            Mode::AcceptEdits,
+            TestGate::defer(false),
+            |_| {},
+            Some(sandbox),
+        );
+        let completed = |n: usize| {
+            child
+                .publish
+                .persisted
+                .borrow()
+                .iter()
+                .filter(|e| matches!(e.event, Event::TurnCompleted { .. }))
+                .count()
+                >= n
+        };
+        assert_eq!(
+            child.session.deliver_delegated(task("first\nsuccess")),
+            DelegatedOutcome::TurnStarted
+        );
+        assert!(pump_until(ctx, 10, || completed(1)));
+        assert_eq!(
+            child.sent("thread/start")[0]["params"]["approvalPolicy"],
+            "on-request"
+        );
+        assert_eq!(
+            child.sent("turn/start")[0]["params"]["approvalPolicy"],
+            "on-request"
+        );
+        // Turned off mid-run: the next turn asks for every command.
+        live.set(false);
+        assert_eq!(
+            child
+                .session
+                .deliver_delegated(instruction(DeliveryPlan::StartTurn, "second\nsuccess")),
+            DelegatedOutcome::TurnStarted
+        );
+        assert!(pump_until(ctx, 10, || completed(2)));
+        let starts = child.sent("turn/start");
+        assert_eq!(starts.len(), 2, "{starts:?}");
+        assert_eq!(starts[1]["params"]["approvalPolicy"], "untrusted");
+        assert_eq!(
+            starts[1]["params"]["sandboxPolicy"]["type"],
+            "workspaceWrite"
+        );
+        // Holding again changes nothing for this worker.
+        live.set(true);
+        let mut third = instruction(DeliveryPlan::StartTurn, "third\nsuccess");
+        third.tag = "third".into();
+        assert_eq!(
+            child.session.deliver_delegated(third),
+            DelegatedOutcome::TurnStarted
+        );
+        assert!(pump_until(ctx, 10, || completed(3)));
+        assert_eq!(
+            child.sent("turn/start")[2]["params"]["approvalPolicy"],
+            "untrusted"
+        );
         child.session.shutdown(false);
     });
 }

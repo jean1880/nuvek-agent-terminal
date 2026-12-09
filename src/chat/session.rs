@@ -487,6 +487,8 @@ struct Inner {
     hooks: Option<Rc<dyn DelegationHooks>>,
     /// A supervised child's gate, publication boundary and fixed task mode.
     child: Option<ChildPolicy>,
+    /// The child's sandboxed commands were withdrawn from its adapter (for good).
+    sandbox_withdrawn: Cell<bool>,
     /// The contract's process generation: bumped only when a process starts (unlike
     /// `generation`, which a stop bumps too).
     process_generation: Cell<u64>,
@@ -1195,8 +1197,8 @@ impl ChatSession {
             // A child requests a child's policies, starts in no mode wider than its task's, and
             // its approval socket judges every call by its gate first.
             adapter.supervise_as_child();
-            if let Some(sandbox) = child.sandboxed {
-                adapter.sandbox_child_commands(sandbox);
+            if let Some(sandbox) = &child.sandboxed {
+                adapter.sandbox_child_commands(sandbox.commands);
             }
             if !mode_within(open.mode, child.mode) {
                 open.mode = child.mode;
@@ -1326,6 +1328,7 @@ impl ChatSession {
             reply_turn: RefCell::default(),
             hooks: opts.hooks,
             child: opts.child,
+            sandbox_withdrawn: Cell::new(false),
             process_generation: Cell::new(opts.generation_base.0),
             stopped_generation: Cell::new(opts.generation_base.0),
             watches: RefCell::new(Vec::new()),
@@ -2582,6 +2585,7 @@ impl Inner {
             self.unspawned_binding.set(Some(next.0));
         }
         self.open.borrow_mut().delegation = binding.as_ref().and_then(|b| b.open.clone());
+        self.refresh_child_sandbox();
         let open = self.open.borrow();
         let mut argv = self.adapter.borrow().argv(&open);
         // The Local runner takes this generation's binding into its startup frame (and nothing,
@@ -4605,6 +4609,22 @@ impl Inner {
 
     // ---- commands ----
 
+    /// A supervised child whose sandboxed commands no longer hold (the setting turned off, or
+    /// its worker narrowed) has them withdrawn from its adapter before its next start or command,
+    /// for good: Codex then requests the ordinary child policy, which asks for every command,
+    /// from its next turn.
+    fn refresh_child_sandbox(&self) {
+        let Some(sandbox) = self.child.as_ref().and_then(|c| c.sandboxed.as_ref()) else {
+            return;
+        };
+        if self.sandbox_withdrawn.get() || (sandbox.live)() {
+            return;
+        }
+        self.sandbox_withdrawn.set(true);
+        self.adapter.borrow_mut().withdraw_child_sandbox();
+        info!("a worker's commands ask again: its sandbox was withdrawn");
+    }
+
     /// Encodes and carries out one command. False when the adapter refused it.
     fn command(self: &Rc<Self>, command: Command) -> bool {
         if self.answer_adopting.get() {
@@ -4637,6 +4657,7 @@ impl Inner {
             }
             return true;
         }
+        self.refresh_child_sandbox();
         let result = self.adapter.borrow_mut().encode(command);
         match result {
             Ok(actions) => {

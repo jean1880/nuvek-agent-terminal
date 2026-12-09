@@ -101,6 +101,9 @@ mod tests {
         static TEST_LOCAL: RefCell<Option<(PathBuf, String)>> = const { RefCell::new(None) };
         /// For the next harness on this thread: what hears each committed worker event.
         static TEST_COMMITTED: RefCell<Option<CommittedHook>> = const { RefCell::new(None) };
+        /// The "Run worker commands without asking" setting every harness on this thread reads
+        /// live (default off).
+        static TEST_SANDBOX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
     type CommittedHook = Rc<dyn Fn(&agent_core::event::Event)>;
     /// `request` as the bridge sends it, with call id `id`.
@@ -370,8 +373,9 @@ mod tests {
             committed: TEST_COMMITTED
                 .with(|c| c.borrow_mut().take())
                 .unwrap_or_else(|| Rc::new(|_| {})),
-            // Workers ask for every command, as the fakes' startup frames expect.
-            sandboxed_commands: Rc::new(|| false),
+            // Workers ask for every command, as the fakes' startup frames expect, unless a test
+            // turns the setting on.
+            sandboxed_commands: Rc::new(|| TEST_SANDBOX.with(std::cell::Cell::get)),
             catalog: TEST_CATALOG
                 .with(|c| c.borrow_mut().take())
                 .unwrap_or_default(),
@@ -2020,6 +2024,97 @@ mod tests {
             stop(&sup).await;
         });
     }
+    /// Turning the setting off while a worker runs takes its sandboxed commands away at once
+    /// (what its gate and session read), and for good: turning it on again reaches only workers
+    /// spawned afterwards. Its next process is then launched, read back and judged asking for
+    /// every command (`narrow_sandbox`).
+    #[test]
+    fn turning_the_setting_off_narrows_a_running_worker_for_good() {
+        use agent_core::delegation::sandbox::SandboxedCommands;
+        in_context(async {
+            TEST_SANDBOX.with(|s| s.set(true));
+            let (_dir, sup, root) = harness();
+            let worker = spawned(&sup.spawn_worker(&root, spawn_request("w")).await.unwrap());
+            pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
+            // Eligible as far as the setting goes (the harness's workspace is shared, so set by
+            // hand).
+            {
+                let mut state = sup.state.borrow_mut();
+                let spec = state.child_specs.get_mut(&worker).unwrap();
+                spec.sandboxed = Some(SandboxedCommands { network: false });
+                spec.sandbox_since = super::super::authority::sandbox_withdrawals();
+            }
+            let live = sup.sandbox_live(&worker);
+            assert!(live());
+            // Off: at once.
+            TEST_SANDBOX.with(|s| s.set(false));
+            assert!(!live());
+            // On again (the switch's callback ran on the way off): still asks.
+            super::super::authority::withdraw_worker_sandboxes();
+            TEST_SANDBOX.with(|s| s.set(true));
+            assert!(!live());
+            // Its next process asks for every command too.
+            let mut spec = sup.state.borrow().child_specs[&worker].clone();
+            sup.narrow_sandbox(&mut spec);
+            assert_eq!(spec.sandboxed, None);
+            assert_eq!(sup.state.borrow().child_specs[&worker].sandboxed, None);
+            // A worker spawned afterwards holds again.
+            let later = spawned(
+                &sup.spawn_worker(&root, spawn_request("later"))
+                    .await
+                    .unwrap(),
+            );
+            {
+                let mut state = sup.state.borrow_mut();
+                let spec = state.child_specs.get_mut(&later).unwrap();
+                assert_eq!(
+                    spec.sandbox_since,
+                    super::super::authority::sandbox_withdrawals()
+                );
+                spec.sandboxed = Some(SandboxedCommands { network: false });
+            }
+            assert!(sup.sandbox_live(&later)());
+            stop(&sup).await;
+        });
+    }
+
+    /// A command result that says Claude's sandbox cannot run (bubblewrap refused while setting
+    /// up) reaches the supervisor through the session hook: for a sandboxed Claude worker it marks
+    /// the sandbox broken; for a worker that asks for every command it changes nothing.
+    #[test]
+    fn a_bwrap_failure_seen_by_the_session_hook_marks_the_sandbox_broken() {
+        use agent_core::delegation::sandbox::SandboxedCommands;
+        use agent_core::event::{Envelope, ItemStatus};
+        in_context(async {
+            let (_dir, sup, root) = harness();
+            let worker = spawned(&sup.spawn_worker(&root, spawn_request("w")).await.unwrap());
+            pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
+            let hooks = super::super::attest::Hooks {
+                supervisor: Rc::downgrade(&sup),
+                worker: worker.clone(),
+            };
+            let generation = sup.state.borrow().workers[&worker].generation;
+            let failed = Envelope::item_completed(
+                "i1",
+                ItemStatus::Failed,
+                Some("bwrap: setting up uid map: Permission denied"),
+                None,
+            );
+            use super::super::seam::DelegationHooks;
+            hooks.observed(generation, &failed);
+            assert!(!super::super::authority::claude_sandbox_broken());
+            sup.state
+                .borrow_mut()
+                .child_specs
+                .get_mut(&worker)
+                .unwrap()
+                .sandboxed = Some(SandboxedCommands { network: false });
+            hooks.observed(generation, &failed);
+            assert!(super::super::authority::claude_sandbox_broken());
+            stop(&sup).await;
+        });
+    }
+
     #[test]
     fn declared_capabilities_are_stored_and_bind_the_children_a_worker_starts() {
         use agent_core::delegation::authority::Capability;

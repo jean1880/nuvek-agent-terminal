@@ -233,8 +233,12 @@ pub(crate) struct AuthorityParams {
     /// Active generation's validated child MCP grants (updated on generation bind; Claude only).
     pub child_mcp: Rc<RefCell<ChildMcpGrants>>,
     /// The worker runs its commands in its agent's sandbox without asking (decided at spawn,
-    /// the same value its launch was given).
+    /// the same value its first launch was given).
     pub sandboxed: Option<SandboxedCommands>,
+    /// Whether that still holds, read at every judgement: false once the setting is turned off
+    /// (and for good, even if it is turned on again) or the worker was narrowed to ask for every
+    /// command (`ChildSpec::sandboxed` cleared).
+    pub sandbox_live: Rc<dyn Fn() -> bool>,
     /// Whether Claude's command sandbox is known not to run on this system (then every Claude
     /// command asks again).
     pub claude_sandbox_broken: Rc<dyn Fn() -> bool>,
@@ -327,7 +331,17 @@ pub(crate) struct ChildPolicy {
     pub mode: Mode,
     /// The worker runs its commands in its agent's sandbox without asking (Codex: the adapter
     /// requests `on-request`).
-    pub sandboxed: Option<SandboxedCommands>,
+    pub sandboxed: Option<ChildSandbox>,
+}
+
+/// A child's sandboxed commands, and whether they still hold.
+#[derive(Clone)]
+pub(crate) struct ChildSandbox {
+    pub commands: SandboxedCommands,
+    /// Read before every start and every command the session sends its agent: once false, the
+    /// adapter's sandbox is withdrawn for good (Codex then requests the ordinary policy, which
+    /// asks for every command, from its next turn).
+    pub live: Rc<dyn Fn() -> bool>,
 }
 
 #[derive(Default)]

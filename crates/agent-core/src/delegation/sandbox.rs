@@ -21,21 +21,82 @@ pub struct SandboxedCommands {
 }
 
 /// Whether a worker runs its commands sandboxed without asking: the setting is on, the agent is
-/// Claude or Codex, it has a worktree of its own (`lease`), its task mode writes, and it may run
-/// commands (nothing declared, or `exec` declared). `None`: every command asks, as before.
-/// Network only when the parent declared it.
+/// Claude or Codex, it has a worktree of its own (`lease`), its task mode writes, it may run
+/// commands (nothing declared, or `exec` declared), and its profile's arguments (`profile_args`,
+/// what its process is started with; `None` when they cannot be known) widen neither the sandbox
+/// nor what it may write ([`profile_blocks_sandbox`]). A Codex worker must also be allowed to
+/// edit (nothing declared, or `edit` declared): its sandbox lets it write the worktree without
+/// asking, which an exec-only limit forbids; a Claude worker's edits still go through the gate.
+/// `None`: every command asks, as before. Network only when the parent declared it.
 pub fn sandboxed_commands(
     setting: bool,
     driver: Driver,
     mode: TaskMode,
     lease: bool,
     capabilities: Option<&[Capability]>,
+    profile_args: Option<&[String]>,
 ) -> Option<SandboxedCommands> {
-    let exec = capabilities.is_none_or(|c| c.contains(&Capability::Exec));
-    (setting && matches!(driver, Driver::Claude | Driver::Codex) && lease && mode.writes() && exec)
+    let declared = |cap| capabilities.is_none_or(|c: &[Capability]| c.contains(&cap));
+    let edit = driver != Driver::Codex || declared(Capability::Edit);
+    let args_keep = profile_args.is_some_and(|args| profile_blocks_sandbox(driver, args).is_none());
+    (setting
+        && matches!(driver, Driver::Claude | Driver::Codex)
+        && lease
+        && mode.writes()
+        && declared(Capability::Exec)
+        && edit
+        && args_keep)
         .then(|| SandboxedCommands {
             network: capabilities.is_some_and(|c| c.contains(&Capability::Network)),
         })
+}
+
+/// Why a worker's profile arguments rule its commands out of running sandboxed without asking,
+/// or `None` when they do not.
+///
+/// Claude: a `--settings` that is not an inline JSON object (a file) cannot be merged with the
+/// worker's own sandbox block, which would then be lost; `--add-dir`, or a settings object whose
+/// `permissions.additionalDirectories` names a folder, widens where its sandbox may write past the
+/// worktree. (A profile's own `sandbox` block is replaced whole by the worker's when merged, so
+/// none of it survives.)
+/// Codex: `--add-dir` or any `sandbox_workspace_write` override (`writable_roots`) widens its
+/// writable roots the same way.
+pub fn profile_blocks_sandbox(driver: Driver, args: &[String]) -> Option<&'static str> {
+    let add_dir = args
+        .iter()
+        .any(|a| a == "--add-dir" || a.starts_with("--add-dir="));
+    match driver {
+        Driver::Claude => {
+            if add_dir {
+                return Some("the profile adds a folder (--add-dir)");
+            }
+            let Ok(settings) = crate::provider::settings_flags(args) else {
+                return Some("the profile's --settings has no value");
+            };
+            for (_, _, value) in settings {
+                let Some(object) = serde_json::from_str::<Value>(&value)
+                    .ok()
+                    .filter(Value::is_object)
+                else {
+                    return Some("the profile's --settings is not inline JSON");
+                };
+                let extra = object.pointer("/permissions/additionalDirectories");
+                if extra.is_some_and(|d| d.as_array().is_none_or(|d| !d.is_empty())) {
+                    return Some("the profile's settings add folders (additionalDirectories)");
+                }
+            }
+            None
+        }
+        Driver::Codex => {
+            if add_dir {
+                return Some("the profile adds a folder (--add-dir)");
+            }
+            args.iter()
+                .any(|a| a.contains("sandbox_workspace_write") || a.contains("writable_roots"))
+                .then_some("the profile changes the sandbox's writable folders")
+        }
+        Driver::Agy | Driver::Local => None,
+    }
 }
 
 /// The `--settings` object an eligible Claude child is started with: its command sandbox on,
@@ -70,9 +131,18 @@ pub fn claude_bash_stays_sandboxed(input: &Value) -> bool {
 
 /// Whether a command's output says Claude's sandbox could not start on this system (seen on
 /// a kernel that refuses nested user namespaces to unprivileged processes): such a command
-/// failed closed, and every later one will too.
+/// failed closed, and every later one will too. Either the seccomp helper's own words, or a
+/// line in which bubblewrap itself (`bwrap:` at its start) reports that it was refused while
+/// setting up (`Permission denied`, `Operation not permitted`, `setting up uid map`).
 pub fn sandbox_failed(output: &str) -> bool {
-    output.contains("apply-seccomp") || output.contains("nested userns")
+    output.contains("apply-seccomp")
+        || output.contains("nested userns")
+        || output.lines().any(|line| {
+            line.trim_start().starts_with("bwrap:")
+                && (line.contains("Permission denied")
+                    || line.contains("Operation not permitted")
+                    || line.contains("setting up uid map"))
+        })
 }
 
 #[cfg(test)]
@@ -82,7 +152,7 @@ mod tests {
     #[test]
     fn eligibility_needs_every_condition() {
         let ok = |setting, driver, mode, lease, caps: Option<&[Capability]>| {
-            sandboxed_commands(setting, driver, mode, lease, caps)
+            sandboxed_commands(setting, driver, mode, lease, caps, Some(&[]))
         };
         for driver in [Driver::Claude, Driver::Codex] {
             for mode in [TaskMode::Ask, TaskMode::AcceptEdits] {
@@ -91,7 +161,13 @@ mod tests {
                     Some(SandboxedCommands { network: false })
                 );
                 assert_eq!(
-                    ok(true, driver, mode, true, Some(&[Capability::Exec])),
+                    ok(
+                        true,
+                        driver,
+                        mode,
+                        true,
+                        Some(&[Capability::Exec, Capability::Edit])
+                    ),
                     Some(SandboxedCommands { network: false })
                 );
                 assert_eq!(
@@ -100,9 +176,14 @@ mod tests {
                         driver,
                         mode,
                         true,
-                        Some(&[Capability::Exec, Capability::Network])
+                        Some(&[Capability::Exec, Capability::Edit, Capability::Network])
                     ),
                     Some(SandboxedCommands { network: true })
+                );
+                // Profile arguments that cannot be known.
+                assert_eq!(
+                    sandboxed_commands(true, driver, mode, true, None, None),
+                    None
                 );
                 // The setting off, a shared workspace, exec not declared.
                 assert_eq!(ok(false, driver, mode, true, None), None);
@@ -117,6 +198,83 @@ mod tests {
         }
         for driver in [Driver::Agy, Driver::Local] {
             assert_eq!(ok(true, driver, TaskMode::Ask, true, None), None);
+        }
+    }
+
+    /// An exec-only worker (no `edit` declared): Claude's edits still reach the gate, so its
+    /// commands may run sandboxed; Codex's sandbox would let it write unasked, so it may not.
+    #[test]
+    fn an_exec_only_codex_worker_is_not_eligible_but_claude_is() {
+        for mode in [TaskMode::Ask, TaskMode::AcceptEdits] {
+            let exec_only = |driver, caps: &[Capability]| {
+                sandboxed_commands(true, driver, mode, true, Some(caps), Some(&[]))
+            };
+            assert_eq!(
+                exec_only(Driver::Claude, &[Capability::Exec]),
+                Some(SandboxedCommands { network: false })
+            );
+            assert_eq!(
+                exec_only(Driver::Claude, &[Capability::Exec, Capability::Network]),
+                Some(SandboxedCommands { network: true })
+            );
+            assert_eq!(exec_only(Driver::Codex, &[Capability::Exec]), None);
+            assert_eq!(
+                exec_only(Driver::Codex, &[Capability::Exec, Capability::Network]),
+                None
+            );
+        }
+    }
+
+    /// Profile arguments that would lose the worker's sandbox block, or widen where it may
+    /// write, make it ask for every command, for Claude and Codex alike.
+    #[test]
+    fn profile_arguments_that_widen_or_hide_the_sandbox_rule_it_out() {
+        let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let eligible = |driver, a: &[String]| {
+            sandboxed_commands(true, driver, TaskMode::Ask, true, None, Some(a)).is_some()
+        };
+        // Claude: inline settings that widen nothing are kept (and merged at launch).
+        for fine in [
+            args(&[]),
+            args(&["--verbose"]),
+            args(&["--settings", r#"{"env":{"A":"1"}}"#]),
+            args(&[r#"--settings={"model":"m"}"#]),
+            args(&[
+                "--settings",
+                r#"{"permissions":{"additionalDirectories":[]}}"#,
+            ]),
+            args(&[
+                "--settings",
+                r#"{"sandbox":{"filesystem":{"allowWrite":["/"]}}}"#,
+            ]),
+        ] {
+            assert!(eligible(Driver::Claude, &fine), "{fine:?}");
+            assert_eq!(profile_blocks_sandbox(Driver::Claude, &fine), None);
+        }
+        for blocked in [
+            args(&["--settings", "/home/u/settings.json"]),
+            args(&["--settings=./s.json"]),
+            args(&["--settings", "[1]"]),
+            args(&["--settings"]),
+            args(&["--add-dir", "/elsewhere"]),
+            args(&["--add-dir=/elsewhere"]),
+            args(&[
+                "--settings",
+                r#"{"permissions":{"additionalDirectories":["/elsewhere"]}}"#,
+            ]),
+            args(&[r#"--settings={"permissions":{"additionalDirectories":"/x"}}"#]),
+        ] {
+            assert!(!eligible(Driver::Claude, &blocked), "{blocked:?}");
+            assert!(profile_blocks_sandbox(Driver::Claude, &blocked).is_some());
+        }
+        // Codex: its writable roots widened from the command line.
+        assert!(eligible(Driver::Codex, &args(&["-c", "model=\"m\""])));
+        for blocked in [
+            args(&["--add-dir", "/elsewhere"]),
+            args(&["-c", "sandbox_workspace_write.writable_roots=[\"/x\"]"]),
+            args(&["--config", "sandbox_workspace_write.network_access=true"]),
+        ] {
+            assert!(!eligible(Driver::Codex, &blocked), "{blocked:?}");
         }
     }
 
@@ -160,5 +318,30 @@ mod tests {
         assert!(!sandbox_failed("total 0\ndrwxr-xr-x 2 u u 40 ."));
         assert!(!sandbox_failed(""));
         assert!(!sandbox_failed("seccomp filter applied"));
+        // bubblewrap refused while setting itself up.
+        assert!(sandbox_failed(
+            "bwrap: setting up uid map: Permission denied"
+        ));
+        assert!(sandbox_failed(
+            "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted"
+        ));
+        assert!(sandbox_failed(
+            "some output\n  bwrap: Creating new namespace failed: Operation not permitted\n"
+        ));
+        assert!(sandbox_failed(
+            "bwrap: No permissions to creating new namespace, setting up uid map"
+        ));
+        // Kept narrow: only bubblewrap's own line, and only a refusal.
+        assert!(!sandbox_failed("cat: /root/x: Permission denied"));
+        assert!(!sandbox_failed(
+            "rm: cannot remove 'x': Operation not permitted"
+        ));
+        assert!(!sandbox_failed(
+            "bwrap: Can't find source path /nix: No such file"
+        ));
+        assert!(!sandbox_failed("echo 'bwrap: x' && ls: Permission denied"));
+        assert!(!sandbox_failed(
+            "grep found bwrap: Permission denied in a log"
+        ));
     }
 }

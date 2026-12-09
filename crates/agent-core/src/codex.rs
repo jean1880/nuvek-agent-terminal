@@ -2924,6 +2924,10 @@ impl Adapter for CodexAdapter {
     fn sandbox_child_commands(&mut self, sandbox: crate::delegation::sandbox::SandboxedCommands) {
         self.child_sandbox = Some(sandbox);
     }
+
+    fn withdraw_child_sandbox(&mut self) {
+        self.child_sandbox = None;
+    }
 }
 
 /// The approval tool name of a Codex permission request. The session keeps no rule for it and
@@ -4037,6 +4041,23 @@ mod tests {
             assert_eq!(turn["params"]["sandboxPolicy"]["type"], "workspaceWrite");
             assert_eq!(turn["params"]["sandboxPolicy"]["networkAccess"], network);
             assert_eq!(child.workspace_writable(), Some(true));
+            // Withdrawn mid-run (the setting turned off): the next turn asks for every
+            // command again, in the same process, and so does a later start.
+            child.withdraw_child_sandbox();
+            child.feed(r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t1","status":"completed"}}}"#);
+            let next = prompt(&mut child, "more");
+            assert_eq!(next["params"]["approvalPolicy"], "untrusted");
+            assert_eq!(next["params"]["sandboxPolicy"]["type"], "workspaceWrite");
+            assert!(next["params"]["sandboxPolicy"]
+                .get("networkAccess")
+                .is_none());
+            child.argv(&session(Mode::AcceptEdits, None));
+            let lines = child.handshake();
+            let restart: Value = serde_json::from_str(&lines[2]).expect("thread/start");
+            assert_eq!(restart["params"]["approvalPolicy"], "untrusted");
+            assert!(restart["params"]["config"]
+                .get("sandbox_workspace_write.network_access")
+                .is_none());
         }
         // Not eligible: untrusted, and no network key at all.
         let mut child = CodexAdapter::new();

@@ -248,6 +248,79 @@ mod tests {
         unlink_overlay(&root.overlay.expect("overlay"));
     }
 
+    /// A Claude worker whose profile passes `--settings` as a file (which cannot be merged with
+    /// a sandbox block), or widens where it may write (`--add-dir`, `additionalDirectories`), is
+    /// not eligible: its launch carries no sandbox `--settings`, and what Claude is started with
+    /// is the profile's own settings alone. One whose inline settings widen nothing is: its
+    /// launch carries the sandbox, merged with the profile's into one `--settings`.
+    #[test]
+    fn a_profile_that_would_lose_or_widen_the_sandbox_launches_without_it() {
+        use agent_core::delegation::authority::{TaskMode, WorkspaceScope};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = private_rundir(tmp.path());
+        let lease = WorkspaceScope::Lease {
+            worktree: tmp.path().to_string_lossy().into_owned(),
+            source_repo: tmp.path().to_string_lossy().into_owned(),
+            base_commit: "abc".into(),
+            allowed_relative: Vec::new(),
+        };
+        let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let settings_values = |argv: &[String]| -> Vec<String> {
+            argv.iter()
+                .enumerate()
+                .filter(|(_, a)| a.as_str() == "--settings")
+                .map(|(i, _)| argv[i + 1].clone())
+                .collect()
+        };
+        for (n, (profile, eligible)) in [
+            (args(&["--settings", "/home/u/claude-settings.json"]), false),
+            (args(&["--add-dir", "/elsewhere"]), false),
+            (
+                args(&[
+                    "--settings",
+                    r#"{"permissions":{"additionalDirectories":["/elsewhere"]}}"#,
+                ]),
+                false,
+            ),
+            (args(&["--settings", r#"{"env":{"A":"1"}}"#]), true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sandboxed = super::super::child::sandboxed_for(
+                true,
+                Driver::Claude,
+                TaskMode::Ask,
+                &lease,
+                None,
+                Some(&profile),
+            );
+            assert_eq!(sandboxed.is_some(), eligible, "{profile:?}");
+            let mut req = request(Driver::Claude, Role::Child, dir.clone());
+            req.sandboxed = sandboxed;
+            let p = prepare_with(&req, [6 + n as u8; 32], 40 + n as u64).expect("child");
+            // What the session starts Claude with: the profile's arguments, then the binding's,
+            // made one `--settings`.
+            let mut argv = profile.clone();
+            argv.extend(p.launch.argv_tail.iter().cloned());
+            let argv = agent_core::provider::collapse_settings(argv).expect("collapses");
+            let found = settings_values(&argv);
+            if eligible {
+                assert_eq!(found.len(), 1, "{argv:?}");
+                let merged: Value = serde_json::from_str(&found[0]).expect("json");
+                assert_eq!(merged["sandbox"]["enabled"], true);
+                assert_eq!(merged["env"]["A"], "1");
+            } else {
+                assert!(
+                    found.iter().all(|v| !v.contains("\"sandbox\"")),
+                    "{profile:?}: {argv:?}"
+                );
+                assert_eq!(settings_values(&p.launch.argv_tail), Vec::<String>::new());
+            }
+            unlink_overlay(&p.overlay.expect("overlay"));
+        }
+    }
+
     fn secret_of(p: &PreparedBinding) -> String {
         p.token.expose_secret().to_owned()
     }

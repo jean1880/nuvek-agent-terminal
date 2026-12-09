@@ -199,15 +199,24 @@ impl Readback {
                         },
                         result,
                     );
-                    // A sandboxed worker's network is what its parent declared, never more.
-                    if self.sandboxed
-                        && !self.sandbox_network
-                        && result
-                            .pointer("/sandbox/networkAccess")
-                            .and_then(Value::as_bool)
-                            == Some(true)
-                    {
-                        self.policy = false;
+                    // A sandboxed worker's commands run unasked only inside its sandbox, so the
+                    // sandbox read back must be exactly the one asked for: its network what the
+                    // parent declared (a boolean, never missing), and no folder writable beside
+                    // the worktree. Codex reports both on a `workspaceWrite` sandbox (recorded in
+                    // tests/fixtures/real/delegation/codex).
+                    if self.sandboxed {
+                        let sandbox = result.get("sandbox");
+                        let network = sandbox
+                            .and_then(|s| s.get("networkAccess"))
+                            .and_then(Value::as_bool);
+                        let roots = sandbox
+                            .and_then(|s| s.get("writableRoots"))
+                            .and_then(Value::as_array);
+                        if network != Some(self.sandbox_network)
+                            || roots.is_none_or(|r| !r.is_empty())
+                        {
+                            self.policy = false;
+                        }
                     }
                     if !self.policy {
                         return self.stop(
@@ -430,14 +439,22 @@ mod tests {
         assert!(matches!(guard.line(&json!({"method":"mcpServer/startupStatus/updated","params":{"name":"foreign","status":"ready"}})),Step::Stop(_)));
         assert!(!guard.ready);
     }
-    /// A sandboxed Codex worker must read back `on-request`; one that asks for every command
-    /// still `untrusted`; either the other way round, or network it was not given, stops it.
+    /// A sandboxed Codex worker must read back `on-request`, its declared network exactly and
+    /// no writable folder beside its worktree; one that asks for every command still
+    /// `untrusted`. Either the other way round, network it was not given or that is missing or
+    /// malformed, or an extra writable root, stops it.
     #[test]
     fn a_sandboxed_codex_child_reads_back_on_request() {
         use agent_core::delegation::sandbox::SandboxedCommands;
+        // The shape Codex reports (tests/fixtures/real/delegation/codex).
         let result = |policy: &str, network: bool| {
             json!({"result":{"thread":{"id":"t"},"approvalPolicy":policy,
-                   "sandbox":{"type":"workspaceWrite","networkAccess":network}}})
+                   "sandbox":{"type":"workspaceWrite","writableRoots":[],"networkAccess":network,
+                              "excludeTmpdirEnvVar":false,"excludeSlashTmp":false}}})
+        };
+        let with_sandbox = |sandbox: Value| {
+            json!({"result":{"thread":{"id":"t"},"approvalPolicy":"on-request",
+                   "sandbox":sandbox}})
         };
         let ready = json!({"method":"mcpServer/startupStatus/updated",
                            "params":{"name":"agent_terminal","status":"ready"}});
@@ -462,6 +479,27 @@ mod tests {
         for (mut guard, line) in [
             (sandboxed(false), result("untrusted", false)),
             (sandboxed(false), result("on-request", true)),
+            (sandboxed(true), result("on-request", false)),
+            (
+                sandboxed(false),
+                with_sandbox(json!({"type":"workspaceWrite","writableRoots":[]})),
+            ),
+            (
+                sandboxed(false),
+                with_sandbox(
+                    json!({"type":"workspaceWrite","writableRoots":[],"networkAccess":"false"}),
+                ),
+            ),
+            (
+                sandboxed(false),
+                with_sandbox(json!({"type":"workspaceWrite","networkAccess":false})),
+            ),
+            (
+                sandboxed(true),
+                with_sandbox(
+                    json!({"type":"workspaceWrite","writableRoots":["/elsewhere"],"networkAccess":true}),
+                ),
+            ),
             (
                 Readback::child(Driver::Codex, TaskMode::Ask),
                 result("on-request", false),

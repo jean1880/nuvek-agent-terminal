@@ -113,16 +113,20 @@ impl Supervisor {
                     root: cwd.to_string_lossy().into_owned(),
                 });
             let capabilities = stored_capabilities(&launch);
-            // Restored in a new app process: decided again from the setting as it is now.
+            // Restored in a new app process: decided again from the setting as it is now, and
+            // from the arguments its profile resolves to.
+            let profile_args = (self.services.resolve)(&profile).map(|r| r.extra_args);
             let sandboxed = super::child::sandboxed_for(
                 (self.services.sandboxed_commands)(),
                 driver,
                 mode,
                 &scope,
                 capabilities.as_deref(),
+                profile_args.as_deref(),
             );
             let spec = super::child::ChildSpec {
                 sandboxed,
+                sandbox_since: super::authority::sandbox_withdrawals(),
                 worker: worker.clone(),
                 root: root.clone(),
                 parent,

@@ -40,19 +40,24 @@ pub(super) struct ChildSpec {
     /// The worker runs its commands in its agent's sandbox without asking: decided when it was
     /// spawned (or restored), and what both its launch and its gate are given.
     pub sandboxed: Option<agent_core::delegation::sandbox::SandboxedCommands>,
+    /// [`super::authority::sandbox_withdrawals`] when `sandboxed` was decided: once it moves on
+    /// (the setting turned off), the worker asks for every command again, for good.
+    pub sandbox_since: u64,
 }
 
 /// Said once in a root's thread when Claude's command sandbox is found not to run here.
 pub(super) const CLAUDE_SANDBOX_BROKEN_NOTICE: &str =
     "Claude's command sandbox cannot run on this system, so sub-agents' commands ask again.";
 
-/// [`ChildSpec::sandboxed`] for a worker, from the setting as it is now.
+/// [`ChildSpec::sandboxed`] for a worker, from the setting as it is now and the arguments its
+/// profile starts it with (`None` when they cannot be resolved: not eligible).
 pub(super) fn sandboxed_for(
     setting: bool,
     driver: Driver,
     mode: TaskMode,
     scope: &WorkspaceScope,
     capabilities: Option<&[agent_core::delegation::authority::Capability]>,
+    profile_args: Option<&[String]>,
 ) -> Option<agent_core::delegation::sandbox::SandboxedCommands> {
     agent_core::delegation::sandbox::sandboxed_commands(
         setting,
@@ -60,6 +65,7 @@ pub(super) fn sandboxed_for(
         mode,
         matches!(scope, WorkspaceScope::Lease { .. }),
         capabilities,
+        profile_args,
     )
 }
 impl Supervisor {
@@ -141,6 +147,7 @@ impl Supervisor {
             // A removed profile must not carry its old MCP grants into a new generation.
             spec.profile.child_mcp_servers.clear();
         }
+        self.narrow_sandbox(&mut spec);
         let child_mcp = snapshot_child_mcp(spec.driver, &spec.profile)?;
         if spec.provider.is_empty() {
             let thread = spec.thread.clone();
@@ -547,12 +554,14 @@ impl Supervisor {
             .unwrap_or_else(|| WorkspaceScope::Shared {
                 root: child_cwd.to_string_lossy().into_owned(),
             });
+        let profile_args = (self.services.resolve)(&profile).map(|r| r.extra_args);
         let sandboxed = sandboxed_for(
             (self.services.sandboxed_commands)(),
             driver,
             r.task_mode,
             &scope,
             capabilities.as_deref(),
+            profile_args.as_deref(),
         );
         let spec = ChildSpec {
             worker: worker.clone(),
@@ -572,6 +581,7 @@ impl Supervisor {
             lease,
             resume: None,
             sandboxed,
+            sandbox_since: super::authority::sandbox_withdrawals(),
         };
         let mut runtime = self.worker_rt(row, root, spec.cwd.clone());
         runtime.run = accepted.run.clone();
@@ -741,6 +751,7 @@ impl Supervisor {
             live,
             child_mcp,
             sandboxed: spec.sandboxed,
+            sandbox_live: self.sandbox_live(&worker),
             claude_sandbox_broken: Rc::new(super::authority::claude_sandbox_broken),
         }));
         let publisher = Rc::new(super::publish::Publisher::new(
@@ -810,7 +821,10 @@ impl Supervisor {
                     gate,
                     publish: publisher,
                     mode: spec.mode.as_mode(),
-                    sandboxed: spec.sandboxed,
+                    sandboxed: spec.sandboxed.map(|commands| super::seam::ChildSandbox {
+                        commands,
+                        live: self.sandbox_live(&worker),
+                    }),
                 }),
             },
         );
@@ -970,6 +984,63 @@ impl Supervisor {
     /// For a sandboxed Claude worker, the sandbox is marked broken for the rest of the app's
     /// process (every Claude worker's commands ask again), and the first time, its root's
     /// thread is told once. Nothing ran: such a command fails closed.
+    /// Whether `worker`'s sandboxed commands still hold, read live by its gate and its session:
+    /// the setting on and not turned off since the worker's were decided, and its spec still
+    /// sandboxed (a relaunch may have narrowed it). The spec is not read while the supervisor's
+    /// state is borrowed elsewhere; the setting and the count, which narrow every worker, still
+    /// are.
+    pub(super) fn sandbox_live(&self, worker: &WorkerId) -> Rc<dyn Fn() -> bool> {
+        let weak = self.weak.clone();
+        let worker = worker.clone();
+        Rc::new(move || {
+            let Some(s) = weak.upgrade() else {
+                return false;
+            };
+            let Ok(state) = s.state.try_borrow() else {
+                return (s.services.sandboxed_commands)();
+            };
+            state.child_specs.get(&worker).is_some_and(|spec| {
+                spec.sandboxed.is_some() && s.sandbox_setting_holds(spec.sandbox_since)
+            })
+        })
+    }
+
+    /// The setting is on, and has not been turned off since `since`
+    /// ([`super::authority::sandbox_withdrawals`]).
+    fn sandbox_setting_holds(&self, since: u64) -> bool {
+        (self.services.sandboxed_commands)() && super::authority::sandbox_withdrawals() == since
+    }
+
+    /// Before a worker's next process: its sandboxed commands are taken away (never given) when
+    /// the setting was turned off since they were decided, Claude's sandbox was found not to run
+    /// here, or the arguments its profile now resolves to would widen or lose the sandbox. The
+    /// launch, the startup check and the gate then agree that every command asks.
+    pub(super) fn narrow_sandbox(&self, spec: &mut ChildSpec) {
+        if spec.sandboxed.is_none() {
+            return;
+        }
+        let args = (self.services.resolve)(&spec.profile).map(|r| r.extra_args);
+        let holds = self.sandbox_setting_holds(spec.sandbox_since)
+            && !(spec.driver == Driver::Claude && super::authority::claude_sandbox_broken())
+            && sandboxed_for(
+                true,
+                spec.driver,
+                spec.mode,
+                &spec.scope,
+                spec.capabilities.as_deref(),
+                args.as_deref(),
+            )
+            .is_some();
+        if !holds {
+            tracing::info!(worker = %spec.worker, "a worker's commands ask again from its next process");
+            spec.sandboxed = None;
+            self.state
+                .borrow_mut()
+                .child_specs
+                .insert(spec.worker.clone(), spec.clone());
+        }
+    }
+
     pub(super) fn claude_sandbox_failed(self: &Rc<Self>, worker: &WorkerId) {
         let root_session = {
             let state = self.state.borrow();

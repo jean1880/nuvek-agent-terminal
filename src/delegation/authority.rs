@@ -188,6 +188,22 @@ pub(crate) fn mark_claude_sandbox_broken() -> bool {
     !CLAUDE_SANDBOX_BROKEN.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
+/// How many times the user has turned "Run worker commands without asking inside their
+/// worktree" off in this app process. A worker spawned under one count keeps its sandboxed
+/// commands only while the count is unchanged, so turning the setting off narrows every running
+/// worker at once, and turning it on again reaches only workers spawned afterwards.
+static SANDBOX_WITHDRAWALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The current [`SANDBOX_WITHDRAWALS`] count, recorded by each worker at spawn.
+pub(crate) fn sandbox_withdrawals() -> u64 {
+    SANDBOX_WITHDRAWALS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The setting was turned off: every running worker's sandboxed commands ask again.
+pub(crate) fn withdraw_worker_sandboxes() {
+    SANDBOX_WITHDRAWALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
 /// The gate a supervised child's approvals pass first.
 pub(crate) struct ChildAuthority {
     params: AuthorityParams,
@@ -285,6 +301,7 @@ impl ChildAuthority {
             && self.params.task_mode.writes()
             && self.allows(Capability::Exec)
             && agent_core::delegation::sandbox::claude_bash_stays_sandboxed(input)
+            && (self.params.sandbox_live)()
             && !(self.params.claude_sandbox_broken)()
     }
 
@@ -616,6 +633,8 @@ mod tests {
         sandboxed: Cell<Option<agent_core::delegation::sandbox::SandboxedCommands>>,
         /// This fixture's stand-in for the process-wide broken-sandbox flag.
         broken: Rc<Cell<bool>>,
+        /// Whether the worker's sandboxed commands still hold (the setting not turned off).
+        sandbox_live: Rc<Cell<bool>>,
     }
 
     impl Fixture {
@@ -635,6 +654,7 @@ mod tests {
                 live: Rc::new(Cell::new(fixed_live(true, false, Mode::AcceptEdits))),
                 sandboxed: Cell::new(None),
                 broken: Rc::new(Cell::new(false)),
+                sandbox_live: Rc::new(Cell::new(true)),
             }
         }
 
@@ -663,6 +683,10 @@ mod tests {
             let broken = self.broken.clone();
             ChildAuthority::new(AuthorityParams {
                 sandboxed: self.sandboxed.get(),
+                sandbox_live: {
+                    let live = self.sandbox_live.clone();
+                    Rc::new(move || live.get())
+                },
                 claude_sandbox_broken: Rc::new(move || broken.get()),
                 inherited: InheritedAuthority {
                     worker: WorkerId::parse("w_child000").expect("id"),
@@ -1537,6 +1561,7 @@ mod tests {
                 agent_core::delegation::launch::ChildMcpGrants::default(),
             )),
             sandboxed: None,
+            sandbox_live: Rc::new(|| true),
             claude_sandbox_broken: Rc::new(|| false),
         });
         assert!(gate.rule_may_apply(&Action::Read { path: f.outside() }, None));
@@ -1769,6 +1794,11 @@ mod tests {
         f.broken.set(true);
         assert_eq!(gate.judge("Bash", &ls, None), GateVerdict::Defer);
         f.broken.set(false);
+        // The setting turned off while the worker runs: its very next command asks.
+        f.sandbox_live.set(false);
+        assert_eq!(gate.judge("Bash", &ls, None), GateVerdict::Defer);
+        f.sandbox_live.set(true);
+        assert!(is_allow(&gate.judge("Bash", &ls, None)));
         // Codex runs its own sandbox: its approvals are the escalations, which still ask.
         let codex = f.gate(Driver::Codex, TaskMode::AcceptEdits);
         assert_eq!(
@@ -1807,6 +1837,7 @@ mod tests {
                 agent_core::delegation::launch::ChildMcpGrants::default(),
             )),
             sandboxed: Some(SandboxedCommands { network: false }),
+            sandbox_live: Rc::new(|| true),
             claude_sandbox_broken: Rc::new(|| false),
         });
         assert_eq!(shared.judge("Bash", &ls, None), GateVerdict::Defer);

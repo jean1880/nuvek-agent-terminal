@@ -554,14 +554,13 @@ impl Supervisor {
             .unwrap_or_else(|| WorkspaceScope::Shared {
                 root: child_cwd.to_string_lossy().into_owned(),
             });
-        let profile_args = (self.services.resolve)(&profile).map(|r| r.extra_args);
         let sandboxed = sandboxed_for(
             (self.services.sandboxed_commands)(),
             driver,
             r.task_mode,
             &scope,
             capabilities.as_deref(),
-            profile_args.as_deref(),
+            Some(profile.args.as_slice()),
         );
         let spec = ChildSpec {
             worker: worker.clone(),
@@ -1013,13 +1012,12 @@ impl Supervisor {
 
     /// Before a worker's next process: its sandboxed commands are taken away (never given) when
     /// the setting was turned off since they were decided, Claude's sandbox was found not to run
-    /// here, or the arguments its profile now resolves to would widen or lose the sandbox. The
+    /// here, or its profile adds settings or options beyond display and model choices. The
     /// launch, the startup check and the gate then agree that every command asks.
     pub(super) fn narrow_sandbox(&self, spec: &mut ChildSpec) {
         if spec.sandboxed.is_none() {
             return;
         }
-        let args = (self.services.resolve)(&spec.profile).map(|r| r.extra_args);
         let holds = self.sandbox_setting_holds(spec.sandbox_since)
             && !(spec.driver == Driver::Claude && super::authority::claude_sandbox_broken())
             && sandboxed_for(
@@ -1028,7 +1026,7 @@ impl Supervisor {
                 spec.mode,
                 &spec.scope,
                 spec.capabilities.as_deref(),
-                args.as_deref(),
+                Some(spec.profile.args.as_slice()),
             )
             .is_some();
         if !holds {

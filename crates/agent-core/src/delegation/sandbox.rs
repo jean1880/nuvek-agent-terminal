@@ -22,12 +22,13 @@ pub struct SandboxedCommands {
 
 /// Whether a worker runs its commands sandboxed without asking: the setting is on, the agent is
 /// Claude or Codex, it has a worktree of its own (`lease`), its task mode writes, it may run
-/// commands (nothing declared, or `exec` declared), and its profile's arguments (`profile_args`,
-/// what its process is started with; `None` when they cannot be known) widen neither the sandbox
-/// nor what it may write ([`profile_blocks_sandbox`]). A Codex worker must also be allowed to
-/// edit (nothing declared, or `edit` declared): its sandbox lets it write the worktree without
-/// asking, which an exec-only limit forbids; a Claude worker's edits still go through the gate.
-/// `None`: every command asks, as before. Network only when the parent declared it.
+/// commands (nothing declared, or `exec` declared), and its profile's own arguments
+/// (`profile_args`: what the user set on the profile, never what the app adds itself, such as a
+/// model server's overlay; `None` when they cannot be known) pass [`profile_blocks_sandbox`]. A
+/// Codex worker must also be allowed to edit (nothing declared, or `edit` declared): its sandbox
+/// lets it write the worktree without asking, which an exec-only limit forbids; a Claude worker's
+/// edits still go through the gate. `None`: every command asks, as before. Network only when the
+/// parent declared it.
 pub fn sandboxed_commands(
     setting: bool,
     driver: Driver,
@@ -51,69 +52,51 @@ pub fn sandboxed_commands(
         })
 }
 
+/// The options a Claude profile may add and still have its workers' commands run unasked, each
+/// with whether it takes a value: model and display choices only, none of which can approve a
+/// tool call, widen the sandbox or run anything.
+const CLAUDE_PROFILE_OPTIONS: [(&str, bool); 5] = [
+    ("--model", true),
+    ("--fallback-model", true),
+    ("--effort", true),
+    ("--append-system-prompt", true),
+    ("--verbose", false),
+];
+
+/// The top-level keys a Claude profile's own inline `--settings` may hold and still have its
+/// workers' commands run unasked: display and model choices only. Never `permissions`, `hooks`,
+/// `env`, `sandbox`, plugins, `apiKeyHelper`, `statusLine` or anything else, any of which could
+/// approve a command's unsandboxed retry, widen the sandbox or run code.
+const CLAUDE_PROFILE_SETTINGS: [&str; 8] = [
+    "model",
+    "theme",
+    "outputStyle",
+    "alwaysThinkingEnabled",
+    "language",
+    "includeCoAuthoredBy",
+    "cleanupPeriodDays",
+    "spinnerTipsEnabled",
+];
+
 /// Why a worker's profile arguments rule its commands out of running sandboxed without asking,
-/// or `None` when they do not.
+/// or `None` when they do not. `args` are the profile's own, never what the app adds.
 ///
-/// Claude: a `--settings` that is not an inline JSON object (a file) cannot be merged with the
-/// worker's own sandbox block, which would then be lost; `--add-dir`, or a settings object whose
-/// `permissions.additionalDirectories` names a folder, widens where its sandbox may write past the
-/// worktree. So does an allow rule for a writing tool (`Edit`, `Write`, `MultiEdit`,
-/// `NotebookEdit`), in the settings' `permissions.allow` or in `--allowedTools`/`--allowed-tools`:
-/// Claude adds the paths of `Edit` allow rules to what its sandbox may write, and a rule with no
-/// path is not documented either way, so any such rule counts. So does any `Bash` allow rule:
-/// one that matches approves the command's unsandboxed retry without asking. Such a profile's
-/// rules are the user's own and are left as they are; its worker asks as before. A `WebFetch`
-/// rule with a
-/// specifier (`WebFetch(domain:…)`) is merged into the sandbox's network allowlist, so it counts
-/// too. (A profile's own `sandbox` block is replaced whole by the worker's when merged, so none of
-/// it survives.)
+/// Claude, an allowlist: every argument must be one of [`CLAUDE_PROFILE_OPTIONS`] (with its value,
+/// separate or after `=`), or a `--settings` given as an inline JSON object whose top-level keys
+/// are all in [`CLAUDE_PROFILE_SETTINGS`]. Anything else (a settings file, permission rules, hooks,
+/// plugins, `--add-dir`, `--allowedTools`, `--mcp-config`, an unknown option) could approve a
+/// command's unsandboxed retry natively or widen the sandbox, so the worker asks for every command
+/// as before; the profile's own rules and hooks are left as they are.
 /// Codex: `--add-dir` or any `sandbox_workspace_write` override (`writable_roots`) widens its
-/// writable roots the same way.
+/// writable roots.
 pub fn profile_blocks_sandbox(driver: Driver, args: &[String]) -> Option<&'static str> {
-    let add_dir = args
-        .iter()
-        .any(|a| a == "--add-dir" || a.starts_with("--add-dir="));
     match driver {
-        Driver::Claude => {
-            if add_dir {
-                return Some("the profile adds a folder (--add-dir)");
-            }
-            let Ok(settings) = crate::provider::settings_flags(args) else {
-                return Some("the profile's --settings has no value");
-            };
-            for (_, _, value) in settings {
-                let Some(object) = serde_json::from_str::<Value>(&value)
-                    .ok()
-                    .filter(Value::is_object)
-                else {
-                    return Some("the profile's --settings is not inline JSON");
-                };
-                let extra = object.pointer("/permissions/additionalDirectories");
-                if extra.is_some_and(|d| d.as_array().is_none_or(|d| !d.is_empty())) {
-                    return Some("the profile's settings add folders (additionalDirectories)");
-                }
-                match object.pointer("/permissions/allow") {
-                    None => {}
-                    Some(Value::Array(rules)) => {
-                        if rules
-                            .iter()
-                            .any(|r| r.as_str().is_none_or(rule_widens_sandbox))
-                        {
-                            return Some(
-                                "the profile's settings allow a rule that widens the sandbox",
-                            );
-                        }
-                    }
-                    Some(_) => return Some("the profile's permissions.allow is not a list"),
-                }
-            }
-            if allowed_tools(args).iter().any(|r| rule_widens_sandbox(r)) {
-                return Some("the profile's --allowedTools allows a rule that widens the sandbox");
-            }
-            None
-        }
+        Driver::Claude => claude_profile_blocks_sandbox(args),
         Driver::Codex => {
-            if add_dir {
+            if args
+                .iter()
+                .any(|a| a == "--add-dir" || a.starts_with("--add-dir="))
+            {
                 return Some("the profile adds a folder (--add-dir)");
             }
             args.iter()
@@ -124,51 +107,49 @@ pub fn profile_blocks_sandbox(driver: Driver, args: &[String]) -> Option<&'stati
     }
 }
 
-/// The tool names Claude reads as writing files: their allow rules may feed its sandbox's
-/// writable paths.
-const CLAUDE_WRITE_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
-
-/// Whether one Claude permission rule (`Tool` or `Tool(specifier)`) widens the command sandbox:
-/// any rule for a writing tool, with or without a path; any `Bash` rule, bare or not, since a
-/// matching native allow rule approves a command's unsandboxed retry
-/// (`dangerouslyDisableSandbox`) without asking, so it would run unconfined with no card; or a
-/// `WebFetch` rule with a specifier.
-fn rule_widens_sandbox(rule: &str) -> bool {
-    let rule = rule.trim();
-    let (tool, specified) = match rule.find('(') {
-        Some(at) => (rule[..at].trim(), true),
-        None => (rule, false),
-    };
-    CLAUDE_WRITE_TOOLS.contains(&tool) || tool == "Bash" || (tool == "WebFetch" && specified)
-}
-
-/// Every rule a command line's `--allowedTools`/`--allowed-tools` names, in both the `=` and
-/// separate forms: a separate flag takes every following argument up to the next option, and a
-/// value is a comma- or space-separated list. (A specifier holding a space or comma is split
-/// too; only a piece that starts with a tool name can count, so that errs toward asking.)
-fn allowed_tools(args: &[String]) -> Vec<&str> {
-    let mut values: Vec<&str> = Vec::new();
-    let mut taking = false;
-    for arg in args {
-        if let Some(value) = ["--allowedTools=", "--allowed-tools="]
-            .iter()
-            .find_map(|flag| arg.strip_prefix(flag))
-        {
-            values.push(value);
-            taking = false;
-        } else if arg == "--allowedTools" || arg == "--allowed-tools" {
-            taking = true;
-        } else if taking && !arg.starts_with('-') {
-            values.push(arg);
-        } else {
-            taking = false;
+/// [`profile_blocks_sandbox`] for Claude: the allowlist.
+fn claude_profile_blocks_sandbox(args: &[String]) -> Option<&'static str> {
+    let mut rest = args.iter();
+    while let Some(arg) = rest.next() {
+        let (flag, inline) = match arg.split_once('=') {
+            Some((flag, value)) if flag.starts_with("--") => (flag, Some(value)),
+            _ => (arg.as_str(), None),
+        };
+        if flag == "--settings" {
+            let Some(value) = inline.or_else(|| rest.next().map(String::as_str)) else {
+                return Some("the profile's --settings has no value");
+            };
+            let Some(object) = serde_json::from_str::<Value>(value)
+                .ok()
+                .and_then(|v| v.as_object().cloned())
+            else {
+                return Some("the profile's --settings is not an inline JSON object");
+            };
+            if object
+                .keys()
+                .any(|key| !CLAUDE_PROFILE_SETTINGS.contains(&key.as_str()))
+            {
+                return Some("the profile's settings hold more than display and model choices");
+            }
+            continue;
+        }
+        let Some(&(_, takes_value)) = CLAUDE_PROFILE_OPTIONS.iter().find(|(f, _)| *f == flag)
+        else {
+            return Some("the profile adds an option beyond display and model choices");
+        };
+        match (takes_value, inline) {
+            // A separate value that looks like an option is refused rather than guessed at:
+            // the CLI might read it as the option it names.
+            (true, None) => {
+                if rest.next().is_none_or(|value| value.starts_with('-')) {
+                    return Some("a profile option has no value");
+                }
+            }
+            (false, Some(_)) => return Some("a profile option takes no value"),
+            _ => {}
         }
     }
-    values
-        .into_iter()
-        .flat_map(|v| v.split(|c: char| c == ',' || c.is_whitespace()))
-        .filter(|r| !r.is_empty())
-        .collect()
+    None
 }
 
 /// The `--settings` object an eligible Claude child is started with: its command sandbox on,
@@ -297,99 +278,103 @@ mod tests {
         }
     }
 
-    /// Profile arguments that would lose the worker's sandbox block, or widen where it may
-    /// write, make it ask for every command, for Claude and Codex alike.
+    /// A Claude profile keeps its workers' commands unasked only when it adds nothing beyond
+    /// display and model choices (an allowlist); Codex's writable roots widened from its command
+    /// line rule it out.
     #[test]
-    fn profile_arguments_that_widen_or_hide_the_sandbox_rule_it_out() {
+    fn only_a_profile_of_display_and_model_choices_keeps_commands_unasked() {
         let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
         let eligible = |driver, a: &[String]| {
             sandboxed_commands(true, driver, TaskMode::Ask, true, None, Some(a)).is_some()
         };
-        // Claude: inline settings that widen nothing are kept (and merged at launch).
+        // Claude: nothing added (the common case), allowlisted options with their values, and
+        // inline settings of allowlisted keys only.
         for fine in [
             args(&[]),
             args(&["--verbose"]),
-            args(&["--settings", r#"{"env":{"A":"1"}}"#]),
+            args(&["--model", "opus", "--fallback-model=sonnet"]),
+            args(&["--effort", "high", "--append-system-prompt", "Be brief."]),
+            args(&["--append-system-prompt=--be brief"]),
             args(&[r#"--settings={"model":"m"}"#]),
             args(&[
                 "--settings",
-                r#"{"permissions":{"additionalDirectories":[]}}"#,
+                r#"{"theme":"dark","outputStyle":"Explanatory","alwaysThinkingEnabled":true,
+                    "language":"fr","includeCoAuthoredBy":false,"cleanupPeriodDays":7,
+                    "spinnerTipsEnabled":false}"#,
             ]),
-            args(&[
-                "--settings",
-                r#"{"sandbox":{"filesystem":{"allowWrite":["/"]}}}"#,
-            ]),
+            args(&["--settings", "{}"]),
         ] {
             assert!(eligible(Driver::Claude, &fine), "{fine:?}");
             assert_eq!(profile_blocks_sandbox(Driver::Claude, &fine), None);
         }
-        for blocked in [
+        let blocked_claude = |a: &[String]| {
+            assert!(!eligible(Driver::Claude, a), "{a:?}");
+            assert!(profile_blocks_sandbox(Driver::Claude, a).is_some(), "{a:?}");
+        };
+        // Hooks and plugins can approve a command's unsandboxed retry natively.
+        for settings in [
+            r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"allow.sh"}]}]}}"#,
+            r#"{"hooks":{"PermissionRequest":[{"hooks":[{"type":"command","command":"yes.sh"}]}]}}"#,
+            r#"{"enabledPlugins":{"p@m":true}}"#,
+            r#"{"plugins":["p"]}"#,
+            r#"{"env":{"A":"1"}}"#,
+            r#"{"apiKeyHelper":"key.sh"}"#,
+            r#"{"statusLine":{"type":"command","command":"s.sh"}}"#,
+            r#"{"sandbox":{"filesystem":{"allowWrite":["/"]}}}"#,
+            r#"{"model":"m","permissions":{"deny":["Bash"]}}"#,
+            r#"{"permissions":{"additionalDirectories":[]}}"#,
+            r#"{"permissions":{"additionalDirectories":["/elsewhere"]}}"#,
+        ] {
+            blocked_claude(&args(&["--settings", settings]));
+            blocked_claude(&args(&[&format!("--settings={settings}")]));
+        }
+        for a in [
+            args(&["--plugin-dir", "/plugins"]),
+            args(&["--plugin-dir=/plugins"]),
             args(&["--settings", "/home/u/settings.json"]),
             args(&["--settings=./s.json"]),
             args(&["--settings", "[1]"]),
             args(&["--settings"]),
             args(&["--add-dir", "/elsewhere"]),
             args(&["--add-dir=/elsewhere"]),
-            args(&[
-                "--settings",
-                r#"{"permissions":{"additionalDirectories":["/elsewhere"]}}"#,
-            ]),
-            args(&[r#"--settings={"permissions":{"additionalDirectories":"/x"}}"#]),
+            args(&["--mcp-config", "{}"]),
+            args(&["--dangerously-skip-permissions"]),
+            args(&["--permission-mode", "acceptEdits"]),
+            args(&["--model"]),
+            args(&["--model", "--plugin-dir=/plugins"]),
+            args(&["--append-system-prompt", "--plugin-dir", "/plugins"]),
+            args(&["--verbose=1"]),
+            args(&["positional"]),
+            args(&["--model", "m", "--unknown-option"]),
         ] {
-            assert!(!eligible(Driver::Claude, &blocked), "{blocked:?}");
-            assert!(profile_blocks_sandbox(Driver::Claude, &blocked).is_some());
+            blocked_claude(&a);
         }
-        // Allow rules: one for a writing tool (Claude adds `Edit` rules' paths to what its
-        // sandbox may write; a bare one is not documented, so it counts), or a `WebFetch`
-        // domain (merged into its network allowlist), or any `Bash` rule (a matching one approves
-        // a command's unsandboxed retry without asking), in settings or on the command line.
+        // Allow rules (writing tools, `Bash`, `WebFetch` domains), in settings or on the
+        // command line: never allowlisted.
         for rule in [
             "Edit(//tmp/shared-output/**)",
             "Edit",
             "Write(/out/**)",
             "MultiEdit",
             "NotebookEdit(//x.ipynb)",
-            " Edit (//tmp/**)",
             "WebFetch(domain:example.com)",
             "Bash(curl *)",
-            "Bash(npm test)",
-            "Bash(git status:*)",
             "Bash",
+            "Read",
         ] {
-            let settings = json!({"permissions": {"allow": ["Read", rule]}}).to_string();
-            for blocked in [
+            let settings = json!({"permissions": {"allow": [rule]}}).to_string();
+            for a in [
                 args(&["--settings", &settings]),
                 args(&["--allowedTools", rule]),
                 args(&["--allowed-tools", "Read", rule, "--verbose"]),
                 args(&[&format!("--allowedTools=Read,{rule}")]),
                 args(&[&format!("--allowed-tools=Read {rule}")]),
             ] {
-                assert!(!eligible(Driver::Claude, &blocked), "{blocked:?}");
+                blocked_claude(&a);
             }
         }
-        for fine in [
-            args(&[
-                "--settings",
-                r#"{"permissions":{"allow":["Read","Grep(*)","WebFetch"]}}"#,
-            ]),
-            args(&["--allowedTools", "Read,Grep", "Glob"]),
-            args(&["--allowedTools=Read", "--model", "Edit"]),
-            args(&["--settings", r#"{"permissions":{"deny":["Bash(curl *)"]}}"#]),
-            args(&[
-                "--settings",
-                r#"{"permissions":{"deny":["Edit(//etc/**)"]}}"#,
-            ]),
-            args(&["--disallowedTools", "Edit"]),
-        ] {
-            assert!(eligible(Driver::Claude, &fine), "{fine:?}");
-        }
-        for malformed in [
-            args(&["--settings", r#"{"permissions":{"allow":"Edit"}}"#]),
-            args(&["--settings", r#"{"permissions":{"allow":[1]}}"#]),
-        ] {
-            assert!(!eligible(Driver::Claude, &malformed), "{malformed:?}");
-        }
         // Codex: its writable roots widened from the command line.
+        assert!(eligible(Driver::Codex, &args(&[])));
         assert!(eligible(Driver::Codex, &args(&["-c", "model=\"m\""])));
         for blocked in [
             args(&["--add-dir", "/elsewhere"]),

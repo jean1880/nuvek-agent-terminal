@@ -464,7 +464,9 @@ fn an_admitted_start_reserves_its_slot_until_its_process_exists() {
 /// The setting turned off while a worker's next launch is being prepared: the launch, the
 /// adapter and the startup check are all taken from one snapshot as its process starts, so it
 /// starts asking for every command and takes its instruction, rather than be read back for a
-/// sandbox it was never given and fail.
+/// sandbox it was never given and fail. Its first launch is sandboxed although the arguments
+/// the profile resolves to are not on the allowlist: only the profile's own arguments (none
+/// here) are judged, never what the app adds, such as a model server's overlay.
 #[test]
 fn the_setting_turned_off_while_a_launch_is_prepared_starts_the_worker_asking() {
     use agent_core::delegation::sandbox::SandboxedCommands;

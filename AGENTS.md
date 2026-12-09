@@ -692,16 +692,19 @@ Architectural mandates, standards, and workflows for this codebase.
   or declared; for Codex `edit` too, since its sandbox writes the worktree unasked) is decided
   eligible at spawn (`agent_core::delegation::sandbox::sandboxed_commands`, `ChildSpec::sandboxed`,
   given alike to its launch, its gate and its read-back); network only when its parent declared
-  `network`. Profile arguments that would lose or widen the sandbox make it ineligible
-  (`sandbox::profile_blocks_sandbox`: Claude's `--settings` as a file or not an object,
-  `--add-dir`, `permissions.additionalDirectories`, an allow rule for `Edit`, `Write`,
-  `MultiEdit` or `NotebookEdit` (with a path or bare, since Claude adds `Edit` rules' paths to
-  what its sandbox may write), any `Bash` rule, bare or not (a matching native rule approves a
-  command's unsandboxed `dangerouslyDisableSandbox` retry without asking; the user's rules are
-  never rewritten, the worker just asks as before) or a `WebFetch(…)` rule (merged into its
-  network allowlist), in `permissions.allow` or `--allowedTools`/`--allowed-tools`; Codex's `--add-dir` or a
-  `sandbox_workspace_write` override), checked on what the profile resolves to at spawn and again
-  before every later process. Codex runs `on-request` with `workspaceWrite`
+  `network`. A Claude profile keeps it only by adding nothing beyond display and model choices,
+  an allowlist (`sandbox::profile_blocks_sandbox`): its own arguments may be only `--model`,
+  `--fallback-model`, `--effort`, `--append-system-prompt` (each with its value, a separate one
+  never starting with `-`), `--verbose`
+  and an inline `--settings` object whose keys are only `model`, `theme`, `outputStyle`,
+  `alwaysThinkingEnabled`, `language`, `includeCoAuthoredBy`, `cleanupPeriodDays` and
+  `spinnerTipsEnabled`. Anything else (hooks, plugins, `--plugin-dir`, permissions and allow
+  rules, `env`, `apiKeyHelper`, a settings file, `--add-dir`, an unknown option) could approve a
+  command's unsandboxed `dangerouslyDisableSandbox` retry natively or widen the sandbox, so the
+  worker just asks as before; nothing of the user's is rewritten. Codex is ruled out by its
+  `--add-dir` or a `sandbox_workspace_write` override. Only the profile's own arguments
+  (`Profile::args`) are judged, never what the app adds (a model server's overlay), at spawn
+  and again before every later process. Codex runs `on-request` with `workspaceWrite`
   (`codex::child_mode_policy`), so it runs sandboxed commands itself and asks only to leave the
   sandbox, an ordinary approval that reaches `judge` and a card; its read-back requires
   `on-request`, `networkAccess` exactly as declared (a boolean, never missing) and empty

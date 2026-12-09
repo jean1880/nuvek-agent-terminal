@@ -90,12 +90,14 @@ commands, runs its commands without asking: they run in the agent's own sandbox,
 writes to its worktree and allows network access only if its parent allowed it. A command that
 would leave the sandbox still shows a card. A Codex sub-agent also changes files inside its
 worktree without asking. If Claude's sandbox cannot run on your system, the parent thread says
-so once and Claude sub-agents' commands ask again. A sub-agent whose profile adds folders
-(`--add-dir`, `additionalDirectories`, or for Codex its writable folders) or passes Claude's
-`--settings` as a file, or whose Claude permission rules allow file edits, web fetches or any
-`Bash` command (such a rule would also let a command leave the sandbox unasked; your rules are
-left as they are), asks for every command, as does a Codex sub-agent allowed to run commands
-but not to change files. Turn this off in Settings → Agents → Cross-agent delegation ("Run worker
+so once and Claude sub-agents' commands ask again. A Claude sub-agent runs commands unasked only
+when its profile adds no settings or options beyond display and model choices (`--model`,
+`--fallback-model`, `--effort`, `--append-system-prompt`, `--verbose`, and inline `--settings`
+keys such as `model`, `theme` or `outputStyle`). A profile that adds anything else, such as
+hooks, plugins, permission rules or extra folders, could let a command leave the sandbox
+unasked, so its sub-agents ask for every command; your settings are left as they are. A
+model server set on the profile does not count. A Codex sub-agent whose profile adds writable
+folders asks for every command, as does one allowed to run commands but not to change files. Turn this off in Settings → Agents → Cross-agent delegation ("Run worker
 commands without asking inside their worktree"): running sub-agents ask for every command again
 from their next command or turn. Turning it back on applies to sub-agents started afterwards.
 

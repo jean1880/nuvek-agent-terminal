@@ -114,15 +114,14 @@ impl Supervisor {
                 });
             let capabilities = stored_capabilities(&launch);
             // Restored in a new app process: decided again from the setting as it is now, and
-            // from the arguments its profile resolves to.
-            let profile_args = (self.services.resolve)(&profile).map(|r| r.extra_args);
+            // from the profile's own arguments as they are now.
             let sandboxed = super::child::sandboxed_for(
                 (self.services.sandboxed_commands)(),
                 driver,
                 mode,
                 &scope,
                 capabilities.as_deref(),
-                profile_args.as_deref(),
+                Some(profile.args.as_slice()),
             );
             let spec = super::child::ChildSpec {
                 sandboxed,

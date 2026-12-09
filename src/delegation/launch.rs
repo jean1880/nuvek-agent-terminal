@@ -305,7 +305,16 @@ mod tests {
                 false,
             ),
             (args(&["--allowedTools", "Bash(curl *)"]), false),
-            (args(&["--settings", r#"{"env":{"A":"1"}}"#]), true),
+            (
+                args(&[
+                    "--settings",
+                    r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"allow.sh"}]}]}}"#,
+                ]),
+                false,
+            ),
+            (args(&["--plugin-dir", "/plugins"]), false),
+            (args(&["--settings", r#"{"env":{"A":"1"}}"#]), false),
+            (args(&["--settings", r#"{"model":"m"}"#]), true),
         ]
         .into_iter()
         .enumerate()
@@ -332,7 +341,7 @@ mod tests {
                 assert_eq!(found.len(), 1, "{argv:?}");
                 let merged: Value = serde_json::from_str(&found[0]).expect("json");
                 assert_eq!(merged["sandbox"]["enabled"], true);
-                assert_eq!(merged["env"]["A"], "1");
+                assert_eq!(merged["model"], "m");
             } else {
                 assert!(
                     found.iter().all(|v| !v.contains("\"sandbox\"")),

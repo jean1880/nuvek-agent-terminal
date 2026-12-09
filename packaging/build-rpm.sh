@@ -26,4 +26,8 @@ echo "$requires"
 for lib in libgtk-4.so libadwaita-1.so libvte-2.91-gtk4.so libgtksourceview-5.so; do
     grep -q "$lib" <<<"$requires" || { echo "missing requirement: $lib" >&2; exit 1; }
 done
+# GTK 4 dlopens these, so they are declared by hand in Cargo.toml rather than derived.
+for pkg in libglvnd-gles libglvnd-egl; do
+    grep -qx "$pkg" <<<"$requires" || { echo "missing requirement: $pkg" >&2; exit 1; }
+done
 collect "$rpm"

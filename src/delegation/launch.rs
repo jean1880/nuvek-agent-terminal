@@ -73,7 +73,7 @@ fn prepare_with(
                     Role::Root => Ok(claude_parent_args(path)),
                     Role::Child => req
                         .task_mode
-                        .map(|mode| claude_child_args(mode, path))
+                        .map(|mode| claude_child_args(mode, path, req.sandboxed))
                         .ok_or_else(|| "a Claude child binding needs its task mode".to_owned()),
                 }
             };
@@ -204,6 +204,160 @@ mod tests {
             instance: InstanceNonce::from_bytes([7; 16]),
             rundir,
             child_mcp: ChildMcpGrants::default(),
+            sandboxed: None,
+        }
+    }
+
+    /// A sandboxed Claude worker's launch carries exactly one `--settings`, its sandbox (network
+    /// only when declared); a root or a worker that asks for every command carries none.
+    #[test]
+    fn a_sandboxed_claude_child_launches_with_its_sandbox_settings() {
+        use agent_core::delegation::sandbox::SandboxedCommands;
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = private_rundir(tmp.path());
+        let settings = |argv: &[String]| -> Vec<Value> {
+            argv.iter()
+                .enumerate()
+                .filter(|(_, a)| a.as_str() == "--settings")
+                .map(|(i, _)| serde_json::from_str(&argv[i + 1]).expect("json"))
+                .collect()
+        };
+        for network in [false, true] {
+            let mut req = request(Driver::Claude, Role::Child, dir.clone());
+            req.sandboxed = Some(SandboxedCommands { network });
+            let p = prepare_with(&req, [3; 32], 21 + u64::from(network)).expect("child");
+            let found = settings(&p.launch.argv_tail);
+            assert_eq!(found.len(), 1, "{:?}", p.launch.argv_tail);
+            assert_eq!(found[0]["sandbox"]["enabled"], true);
+            assert_eq!(found[0]["sandbox"]["autoAllowBashIfSandboxed"], false);
+            assert_eq!(found[0]["sandbox"].get("network").is_some(), network);
+            assert!(p.launch.argv_tail.contains(&"--restricted".to_owned()));
+            unlink_overlay(&p.overlay.expect("overlay"));
+        }
+        let plain = prepare_with(
+            &request(Driver::Claude, Role::Child, dir.clone()),
+            [4; 32],
+            30,
+        )
+        .expect("plain child");
+        assert!(settings(&plain.launch.argv_tail).is_empty());
+        unlink_overlay(&plain.overlay.expect("overlay"));
+        let root =
+            prepare_with(&request(Driver::Claude, Role::Root, dir), [5; 32], 31).expect("root");
+        assert!(settings(&root.launch.argv_tail).is_empty());
+        unlink_overlay(&root.overlay.expect("overlay"));
+    }
+
+    /// A Claude worker whose profile passes `--settings` as a file (which cannot be merged with
+    /// a sandbox block), or widens where it may write (`--add-dir`, `additionalDirectories`, an
+    /// allow rule for a writing tool in its settings or `--allowedTools`), or allows `Bash`
+    /// natively (a matching rule would approve an unsandboxed retry unasked), is
+    /// not eligible: its launch carries no sandbox `--settings`, and what Claude is started with
+    /// is the profile's own settings alone. One whose inline settings widen nothing is: its
+    /// launch carries the sandbox, merged with the profile's into one `--settings`.
+    #[test]
+    fn a_profile_that_would_lose_or_widen_the_sandbox_launches_without_it() {
+        use agent_core::delegation::authority::{TaskMode, WorkspaceScope};
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = private_rundir(tmp.path());
+        let lease = WorkspaceScope::Lease {
+            worktree: tmp.path().to_string_lossy().into_owned(),
+            source_repo: tmp.path().to_string_lossy().into_owned(),
+            base_commit: "abc".into(),
+            allowed_relative: Vec::new(),
+        };
+        let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let settings_values = |argv: &[String]| -> Vec<String> {
+            argv.iter()
+                .enumerate()
+                .filter(|(_, a)| a.as_str() == "--settings")
+                .map(|(i, _)| argv[i + 1].clone())
+                .collect()
+        };
+        for (n, (profile, eligible)) in [
+            (args(&["--settings", "/home/u/claude-settings.json"]), false),
+            (args(&["--add-dir", "/elsewhere"]), false),
+            (
+                args(&[
+                    "--settings",
+                    r#"{"permissions":{"additionalDirectories":["/elsewhere"]}}"#,
+                ]),
+                false,
+            ),
+            (
+                args(&[
+                    "--settings",
+                    r#"{"permissions":{"allow":["Edit(//tmp/shared-output/**)"]}}"#,
+                ]),
+                false,
+            ),
+            (
+                args(&["--allowedTools", "Read,Edit(//tmp/shared-output/**)"]),
+                false,
+            ),
+            (args(&["--allowed-tools=Write"]), false),
+            // A native `Bash` allow rule would approve an unsandboxed retry without asking.
+            (
+                args(&[
+                    "--settings",
+                    r#"{"permissions":{"allow":["Bash(curl *)"]}}"#,
+                ]),
+                false,
+            ),
+            (args(&["--allowedTools", "Bash(curl *)"]), false),
+            (
+                args(&[
+                    "--settings",
+                    r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"allow.sh"}]}]}}"#,
+                ]),
+                false,
+            ),
+            (args(&["--plugin-dir", "/plugins"]), false),
+            (args(&["--settings", r#"{"env":{"A":"1"}}"#]), false),
+            (args(&["--settings", r#"{"model":"m"}"#]), true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let sandboxed = super::super::child::sandboxed_for(
+                true,
+                Driver::Claude,
+                TaskMode::Ask,
+                &lease,
+                None,
+                Some(&profile),
+                // Whatever the test process inherited, none of the variables that rule a worker
+                // out.
+                Some(&crate::agent_proc::AgentEnv {
+                    env: Vec::new(),
+                    unset: agent_core::delegation::sandbox::CLAUDE_ENV_BLOCKING_SANDBOX
+                        .map(String::from)
+                        .to_vec(),
+                }),
+            );
+            assert_eq!(sandboxed.is_some(), eligible, "{profile:?}");
+            let mut req = request(Driver::Claude, Role::Child, dir.clone());
+            req.sandboxed = sandboxed;
+            let p = prepare_with(&req, [6 + n as u8; 32], 40 + n as u64).expect("child");
+            // What the session starts Claude with: the profile's arguments, then the binding's,
+            // made one `--settings`.
+            let mut argv = profile.clone();
+            argv.extend(p.launch.argv_tail.iter().cloned());
+            let argv = agent_core::provider::collapse_settings(argv).expect("collapses");
+            let found = settings_values(&argv);
+            if eligible {
+                assert_eq!(found.len(), 1, "{argv:?}");
+                let merged: Value = serde_json::from_str(&found[0]).expect("json");
+                assert_eq!(merged["sandbox"]["enabled"], true);
+                assert_eq!(merged["model"], "m");
+            } else {
+                assert!(
+                    found.iter().all(|v| !v.contains("\"sandbox\"")),
+                    "{profile:?}: {argv:?}"
+                );
+                assert_eq!(settings_values(&p.launch.argv_tail), Vec::<String>::new());
+            }
+            unlink_overlay(&p.overlay.expect("overlay"));
         }
     }
 

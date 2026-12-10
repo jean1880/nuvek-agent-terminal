@@ -487,6 +487,8 @@ struct Inner {
     hooks: Option<Rc<dyn DelegationHooks>>,
     /// A supervised child's gate, publication boundary and fixed task mode.
     child: Option<ChildPolicy>,
+    /// The child's sandboxed commands were withdrawn from its adapter (for good).
+    sandbox_withdrawn: Cell<bool>,
     /// The contract's process generation: bumped only when a process starts (unlike
     /// `generation`, which a stop bumps too).
     process_generation: Cell<u64>,
@@ -1195,6 +1197,9 @@ impl ChatSession {
             // A child requests a child's policies, starts in no mode wider than its task's, and
             // its approval socket judges every call by its gate first.
             adapter.supervise_as_child();
+            if let Some(sandbox) = &child.sandboxed {
+                adapter.sandbox_child_commands(sandbox.commands);
+            }
             if !mode_within(open.mode, child.mode) {
                 open.mode = child.mode;
             }
@@ -1323,6 +1328,7 @@ impl ChatSession {
             reply_turn: RefCell::default(),
             hooks: opts.hooks,
             child: opts.child,
+            sandbox_withdrawn: Cell::new(false),
             process_generation: Cell::new(opts.generation_base.0),
             stopped_generation: Cell::new(opts.generation_base.0),
             watches: RefCell::new(Vec::new()),
@@ -2579,6 +2585,7 @@ impl Inner {
             self.unspawned_binding.set(Some(next.0));
         }
         self.open.borrow_mut().delegation = binding.as_ref().and_then(|b| b.open.clone());
+        self.refresh_child_sandbox();
         let open = self.open.borrow();
         let mut argv = self.adapter.borrow().argv(&open);
         // The Local runner takes this generation's binding into its startup frame (and nothing,
@@ -2604,6 +2611,22 @@ impl Inner {
                 argv.push("--replay-user-messages".to_owned());
             }
             argv.extend(binding.argv_tail.iter().cloned());
+            // A sandboxed Claude worker's `--settings` and its profile's (or its model server's
+            // overlay) become one, as Claude reads only the last. One that cannot be merged (a
+            // file) leaves the worker's own out: its startup check then finds no sandbox and
+            // stops it, rather than lose the profile's settings or run commands unsandboxed.
+            if driver == Driver::Claude && binding.argv_tail.iter().any(|a| a == "--settings") {
+                match agent_core::provider::collapse_settings(argv.clone()) {
+                    Ok(merged) => argv = merged,
+                    Err(why) => {
+                        warn!(%why, "a worker's sandbox settings could not be merged");
+                        // The worker's own is the last: it came with the binding, at the end.
+                        if let Some(at) = argv.iter().rposition(|a| a == "--settings") {
+                            argv.drain(at..(at + 2).min(argv.len()));
+                        }
+                    }
+                }
+            }
         }
         let launch = self.launch_env.borrow();
         if let Some(remote) = &self.remote {
@@ -4586,6 +4609,22 @@ impl Inner {
 
     // ---- commands ----
 
+    /// A supervised child whose sandboxed commands no longer hold (the setting turned off, or
+    /// its worker narrowed) has them withdrawn from its adapter before its next start or command,
+    /// for good: Codex then requests the ordinary child policy, which asks for every command,
+    /// from its next turn.
+    fn refresh_child_sandbox(&self) {
+        let Some(sandbox) = self.child.as_ref().and_then(|c| c.sandboxed.as_ref()) else {
+            return;
+        };
+        if self.sandbox_withdrawn.get() || (sandbox.live)() {
+            return;
+        }
+        self.sandbox_withdrawn.set(true);
+        self.adapter.borrow_mut().withdraw_child_sandbox();
+        info!("a worker's commands ask again: its sandbox was withdrawn");
+    }
+
     /// Encodes and carries out one command. False when the adapter refused it.
     fn command(self: &Rc<Self>, command: Command) -> bool {
         if self.answer_adopting.get() {
@@ -4618,6 +4657,7 @@ impl Inner {
             }
             return true;
         }
+        self.refresh_child_sandbox();
         let result = self.adapter.borrow_mut().encode(command);
         match result {
             Ok(actions) => {
@@ -6949,7 +6989,9 @@ impl Inner {
             Some(GateVerdict::AskOnly { .. }) => {
                 self.ask_only.borrow_mut().insert(request.clone());
             }
-            Some(GateVerdict::Defer) | None => {}
+            // Only a Claude worker's sandboxed command is allowed outright; a permission
+            // request is never one, so it is shown as any other.
+            Some(GateVerdict::Defer | GateVerdict::Allow { .. }) | None => {}
         }
         let shown = self
             .codex_permissions
@@ -7397,6 +7439,8 @@ impl Inner {
                 self.ask_only.borrow_mut().insert(request.to_owned());
                 Decision::Allow
             }
+            // A sandboxed command keeps no rule: allowed once.
+            Some(GateVerdict::Allow { .. }) => Decision::Allow,
             Some(GateVerdict::Defer) | None => decision,
         }
     }
@@ -7470,6 +7514,18 @@ impl Inner {
             Some(GateVerdict::AskOnly { .. }) => {
                 self.ask_only.borrow_mut().insert(request);
                 Some(env)
+            }
+            // A sandboxed worker's command that stays in its sandbox: allowed at once, with no
+            // card, offering and keeping no rule. Should the agent not take the answer (the
+            // request already gone), the card is shown as any other.
+            Some(GateVerdict::Allow { .. }) => {
+                let sent = self.command(Command::Approve {
+                    request,
+                    decision: Decision::Allow,
+                    updated_input: None,
+                    message: None,
+                });
+                (!sent).then_some(env)
             }
             Some(GateVerdict::Defer) | None => Some(env),
         }

@@ -586,6 +586,15 @@ pub trait Adapter {
     /// (Codex: [`crate::codex::child_mode_policy`]) instead of a root's. Set before the first
     /// launch; the default ignores it.
     fn supervise_as_child(&mut self) {}
+    /// A supervised child runs its commands in its agent's own sandbox without asking (Codex:
+    /// `on-request`, [`crate::codex::child_mode_policy`]). Set with
+    /// [`Self::supervise_as_child`], before the first launch; the default ignores it (Claude's
+    /// sandbox is in its launch arguments).
+    fn sandbox_child_commands(&mut self, _sandbox: crate::delegation::sandbox::SandboxedCommands) {}
+    /// Takes back [`Self::sandbox_child_commands`] for good (the setting was turned off, or the
+    /// worker was narrowed): the next start or turn requests the ordinary child policy, which
+    /// asks for every command. The default ignores it.
+    fn withdraw_child_sandbox(&mut self) {}
     /// The provider explicitly identifies this pending approval as our dynamically bound
     /// bridge. The host must additionally prove that this generation received its binding.
     fn is_own_bridge_approval(&self, _request: &str) -> bool {

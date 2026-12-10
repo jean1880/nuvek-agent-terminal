@@ -161,6 +161,7 @@ fn a_worker_pauses_only_when_idle_with_its_supervisors_consent_and_resumes_its_s
                     gate: Rc::new(Defer),
                     publish: Rc::new(Pass),
                     mode: Mode::Plan,
+                    sandboxed: None,
                 }),
             },
         );
@@ -344,6 +345,7 @@ fn a_delegation_roots_new_local_settings_wait_for_its_sub_agents() {
                     gate: Rc::new(Defer),
                     publish: Rc::new(Pass),
                     mode: Mode::Plan,
+                    sandboxed: None,
                 }),
             },
         );

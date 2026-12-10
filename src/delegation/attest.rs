@@ -257,7 +257,41 @@ impl DelegationHooks for Hooks {
         if let Some(path) = stale {
             gio::spawn_blocking(move || super::launch::unlink_overlay(&path));
         }
-        Some(prep.launch)
+        let mut launch = prep.launch;
+        // The one final snapshot of the worker's sandboxed commands, taken as its process is about
+        // to start (the session withdraws its adapter's sandbox right after, from the same state):
+        // the setting may have been turned off, Claude's sandbox found broken, or the session's
+        // environment found to load plugins or settings (`build_child`), while the launch was
+        // prepared. Then the launch, the startup check and the record all ask for every
+        // command, rather than read back a sandbox the process was never given.
+        let prepared_sandboxed = state
+            .workers
+            .get(&self.worker)
+            .is_some_and(|w| w.readback.sandboxed());
+        let holds = state.child_specs.get(&self.worker).is_some_and(|spec| {
+            spec.sandboxed.is_some()
+                && sup.sandbox_setting_holds(spec.sandbox_since)
+                && !(spec.driver == Driver::Claude && super::authority::claude_sandbox_broken())
+        });
+        let lost = prepared_sandboxed && !holds;
+        if lost {
+            if let Some(spec) = state.child_specs.get_mut(&self.worker) {
+                spec.sandboxed = None;
+            }
+            if let Some(w) = state.workers.get_mut(&self.worker) {
+                w.readback.drop_sandbox();
+            }
+            if driver == Driver::Claude {
+                // The binding's own `--settings` is the sandbox block, and nothing else.
+                if let Some(at) = launch.argv_tail.iter().position(|a| a == "--settings") {
+                    launch
+                        .argv_tail
+                        .drain(at..(at + 2).min(launch.argv_tail.len()));
+                }
+            }
+            tracing::info!(worker = %self.worker, "a worker's commands ask again: its sandbox was withdrawn before it started");
+        }
+        Some(launch)
     }
     fn launch_abandoned(&self, generation: ProcessGeneration) {
         let Some(sup) = self.supervisor.upgrade() else {
@@ -453,6 +487,15 @@ impl DelegationHooks for Hooks {
         }
         if let Event::ControlResult { .. } = env.event {
             sup.delivery_control(&self.worker, env);
+        }
+        if let Event::ItemCompleted { output, error, .. } = &env.event {
+            let failed = [output, error]
+                .into_iter()
+                .flatten()
+                .any(|text| agent_core::delegation::sandbox::sandbox_failed(text));
+            if failed {
+                sup.claude_sandbox_failed(&self.worker);
+            }
         }
     }
     fn turn(&self, generation: ProcessGeneration, boundary: TurnBoundary<'_>) {

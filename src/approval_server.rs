@@ -932,7 +932,9 @@ impl ApprovalHandle {
                 return false;
             }
             Some(GateVerdict::AskOnly { .. }) => pending.ask_only = true,
-            Some(GateVerdict::Defer) | None => {}
+            // Only a Claude worker's sandboxed command is allowed outright, and that never comes
+            // through this socket: here it asks as anything else would.
+            Some(GateVerdict::Defer | GateVerdict::Allow { .. }) | None => {}
         }
         // Automatic Pattern Approvals off: an "Always allow" (the card may predate the switch) is
         // allowed once, keeping nothing, its typed pattern included.
@@ -1364,7 +1366,9 @@ async fn serve(weak: Weak<ServerInner>, conn: gio::SocketConnection, generation:
     let ask_only = match inner.judge(&query) {
         Some(GateVerdict::Deny { reason }) => return deny(conn, &reason),
         Some(GateVerdict::AskOnly { .. }) => true,
-        Some(GateVerdict::Defer) | None => false,
+        // Only a Claude worker's sandboxed command is allowed outright, and that never comes
+        // through this socket: the mode and the rules decide here, as for anything else.
+        Some(GateVerdict::Defer | GateVerdict::Allow { .. }) | None => false,
     };
     match policy_with_home(
         inner.mode.get(),

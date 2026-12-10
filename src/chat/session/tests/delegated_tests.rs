@@ -285,6 +285,16 @@ impl Child {
 
 /// A supervised Codex child over the scripted app-server, with `gate` and `mode`.
 fn codex_child(mode: Mode, gate: Rc<TestGate>, prepare: impl FnOnce(&Path)) -> Child {
+    codex_child_with(mode, gate, prepare, None)
+}
+
+/// [`codex_child`], running its commands sandboxed when `sandboxed` is given.
+fn codex_child_with(
+    mode: Mode,
+    gate: Rc<TestGate>,
+    prepare: impl FnOnce(&Path),
+    sandboxed: Option<crate::delegation::seam::ChildSandbox>,
+) -> Child {
     let dir = tempfile::tempdir().expect("dir");
     prepare(dir.path());
     let store = Rc::new(Store::open(&dir.path().join("threads.sqlite")).expect("store"));
@@ -307,6 +317,7 @@ fn codex_child(mode: Mode, gate: Rc<TestGate>, prepare: impl FnOnce(&Path)) -> C
                 gate,
                 publish: publish.clone(),
                 mode,
+                sandboxed,
             }),
         },
     );
@@ -350,6 +361,7 @@ fn claude_child(
                 gate,
                 publish: Rc::new(TestPublish::default()),
                 mode,
+                sandboxed: None,
             }),
         },
     );
@@ -416,6 +428,82 @@ fn a_delegated_task_starts_a_labelled_turn_and_is_never_a_user_message_or_queued
             .expect("events");
         assert!(stored.is_empty(), "{stored:?}");
         assert!(child.session.inner.queued_prompts.borrow().is_empty());
+        child.session.shutdown(false);
+    });
+}
+
+/// A sandboxed Codex worker asks for `on-request` until its sandbox stops holding (the setting
+/// turned off): from its very next turn, in the same process, it asks for every command
+/// (`untrusted`), and it never goes back even if the sandbox would hold again.
+#[test]
+fn a_codex_worker_whose_sandbox_is_withdrawn_asks_again_from_its_next_turn() {
+    in_loop(|ctx| {
+        let live = Rc::new(Cell::new(true));
+        let sandbox = crate::delegation::seam::ChildSandbox {
+            commands: agent_core::delegation::sandbox::SandboxedCommands { network: false },
+            live: {
+                let live = live.clone();
+                Rc::new(move || live.get())
+            },
+        };
+        let child = codex_child_with(
+            Mode::AcceptEdits,
+            TestGate::defer(false),
+            |_| {},
+            Some(sandbox),
+        );
+        let completed = |n: usize| {
+            child
+                .publish
+                .persisted
+                .borrow()
+                .iter()
+                .filter(|e| matches!(e.event, Event::TurnCompleted { .. }))
+                .count()
+                >= n
+        };
+        assert_eq!(
+            child.session.deliver_delegated(task("first\nsuccess")),
+            DelegatedOutcome::TurnStarted
+        );
+        assert!(pump_until(ctx, 10, || completed(1)));
+        assert_eq!(
+            child.sent("thread/start")[0]["params"]["approvalPolicy"],
+            "on-request"
+        );
+        assert_eq!(
+            child.sent("turn/start")[0]["params"]["approvalPolicy"],
+            "on-request"
+        );
+        // Turned off mid-run: the next turn asks for every command.
+        live.set(false);
+        assert_eq!(
+            child
+                .session
+                .deliver_delegated(instruction(DeliveryPlan::StartTurn, "second\nsuccess")),
+            DelegatedOutcome::TurnStarted
+        );
+        assert!(pump_until(ctx, 10, || completed(2)));
+        let starts = child.sent("turn/start");
+        assert_eq!(starts.len(), 2, "{starts:?}");
+        assert_eq!(starts[1]["params"]["approvalPolicy"], "untrusted");
+        assert_eq!(
+            starts[1]["params"]["sandboxPolicy"]["type"],
+            "workspaceWrite"
+        );
+        // Holding again changes nothing for this worker.
+        live.set(true);
+        let mut third = instruction(DeliveryPlan::StartTurn, "third\nsuccess");
+        third.tag = "third".into();
+        assert_eq!(
+            child.session.deliver_delegated(third),
+            DelegatedOutcome::TurnStarted
+        );
+        assert!(pump_until(ctx, 10, || completed(3)));
+        assert_eq!(
+            child.sent("turn/start")[2]["params"]["approvalPolicy"],
+            "untrusted"
+        );
         child.session.shutdown(false);
     });
 }
@@ -630,6 +718,45 @@ fn an_ask_only_card_offers_no_grant_and_is_never_auto_allowed() {
         session.respond_approval("r1", Decision::AllowForSession);
         assert_eq!(resolution(&seen, "r1"), Some(Decision::Allow));
         assert_eq!(session.inner.session_rules.borrow().rules.len(), 1);
+        session.shutdown(false);
+    });
+}
+
+/// An `Allow` verdict (a sandboxed worker's command that stays in its sandbox) is answered allow
+/// at once, with no card shown and no rule kept; a `Defer` beside it still shows its card.
+#[test]
+fn an_allow_verdict_is_answered_without_a_card_or_a_rule() {
+    in_loop(|ctx| {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let gate = TestGate::new(
+            |_, input| {
+                if input["command"] == "ls" {
+                    GateVerdict::Allow {
+                        reason: "sandboxed".into(),
+                    }
+                } else {
+                    GateVerdict::Defer
+                }
+            },
+            true,
+        );
+        let (session, seen) = claude_child(ctx, tmp.path(), Mode::Ask, gate);
+        feed(&session, &can_use_tool("r1", "ls"));
+        assert!(stdin_has(ctx, tmp.path(), "\"behavior\":\"allow\""));
+        assert!(stdin_log(tmp.path()).contains("\"r1\""));
+        assert!(
+            !seen
+                .borrow()
+                .iter()
+                .any(|e| e.request.as_deref() == Some("r1")
+                    && matches!(e.event, Event::ApprovalRequested { .. })),
+            "no card for a sandboxed command"
+        );
+        assert!(session.inner.session_rules.borrow().rules.is_empty());
+        assert!(session.inner.pending_rules.borrow().get("r1").is_none());
+        feed(&session, &can_use_tool("r2", "touch b.tmp"));
+        assert!(!pump_until(ctx, 1, || resolution(&seen, "r2").is_some()));
+        assert!(offered(&seen, "r2").contains(&Decision::Allow));
         session.shutdown(false);
     });
 }
@@ -1149,6 +1276,7 @@ fn an_agy_child_whose_hook_does_not_prove_runs_forced() {
                         gate: TestGate::defer(false),
                         publish: Rc::new(TestPublish::default()),
                         mode,
+                        sandboxed: None,
                     }),
                 },
             );

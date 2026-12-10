@@ -576,6 +576,7 @@ impl AgentTerminalWindow {
         let profiles = config.clone();
         let tags_config = config.clone();
         let probe_config = config.clone();
+        let sandbox_config = config.clone();
         let weak = self.obj().downgrade();
         // usage.json for tools outside the app; once per process.
         crate::usage_file::install();
@@ -704,6 +705,10 @@ impl AgentTerminalWindow {
                         super::super::spending::check_spending_budget_on(weak.upgrade());
                     }
                 }
+            }),
+            sandboxed_commands: Rc::new({
+                let config = sandbox_config;
+                move || config.borrow().worker_sandboxed_commands
             }),
             make_adapter: Rc::new(make_adapter),
             tab_open_in: Rc::new(tab_open_in),

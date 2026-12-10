@@ -11,6 +11,7 @@ use agent_core::delegation::authority::{InheritedAuthority, TaskMode};
 use agent_core::delegation::ipc::{Call, CallOutcome, Hello, Welcome};
 use agent_core::delegation::launch::ChildMcpGrants;
 use agent_core::delegation::mailbox::{DeliveryPlan, MessageKind};
+use agent_core::delegation::sandbox::SandboxedCommands;
 use agent_core::delegation::scope::ScopedEnvelope;
 use agent_core::delegation::wire::WorkerSummary;
 use agent_core::delegation::{
@@ -98,6 +99,8 @@ pub(crate) struct BindingRequest {
     pub rundir: RuntimeDir,
     /// Snapshot of validated explicit child MCP grants for this generation (Claude children only).
     pub child_mcp: ChildMcpGrants,
+    /// A Claude child that runs its commands sandboxed gets its sandbox in its arguments.
+    pub sandboxed: Option<SandboxedCommands>,
 }
 
 /// A fully prepared, immutable binding: token minted, Claude overlay already written.
@@ -190,6 +193,11 @@ pub(crate) enum GateVerdict {
     Deny {
         reason: String,
     },
+    /// Answered allow at once, with no card, offering and keeping no rule: a sandboxed worker's
+    /// command that stays in its agent's sandbox (`delegation::sandbox`).
+    Allow {
+        reason: String,
+    },
 }
 
 /// The supervisor's live view of a child's authority, read on every judgement.
@@ -224,6 +232,16 @@ pub(crate) struct AuthorityParams {
     pub live: Rc<dyn Fn() -> LiveAuthority>,
     /// Active generation's validated child MCP grants (updated on generation bind; Claude only).
     pub child_mcp: Rc<RefCell<ChildMcpGrants>>,
+    /// The worker runs its commands in its agent's sandbox without asking (decided at spawn,
+    /// the same value its first launch was given).
+    pub sandboxed: Option<SandboxedCommands>,
+    /// Whether that still holds, read at every judgement: false once the setting is turned off
+    /// (and for good, even if it is turned on again) or the worker was narrowed to ask for every
+    /// command (`ChildSpec::sandboxed` cleared).
+    pub sandbox_live: Rc<dyn Fn() -> bool>,
+    /// Whether Claude's command sandbox is known not to run on this system (then every Claude
+    /// command asks again).
+    pub claude_sandbox_broken: Rc<dyn Fn() -> bool>,
 }
 
 // ---- session seam (A implements, B calls) ------------------------------------------------------
@@ -311,6 +329,19 @@ pub(crate) struct ChildPolicy {
     pub publish: Rc<dyn ChildPublish>,
     /// The fixed task mode; `set_mode` never widens past it and never enters Bypass.
     pub mode: Mode,
+    /// The worker runs its commands in its agent's sandbox without asking (Codex: the adapter
+    /// requests `on-request`).
+    pub sandboxed: Option<ChildSandbox>,
+}
+
+/// A child's sandboxed commands, and whether they still hold.
+#[derive(Clone)]
+pub(crate) struct ChildSandbox {
+    pub commands: SandboxedCommands,
+    /// Read before every start and every command the session sends its agent: once false, the
+    /// adapter's sandbox is withdrawn for good (Codex then requests the ordinary policy, which
+    /// asks for every command, from its next turn).
+    pub live: Rc<dyn Fn() -> bool>,
 }
 
 #[derive(Default)]

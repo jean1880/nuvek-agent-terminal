@@ -686,6 +686,60 @@ Architectural mandates, standards, and workflows for this codebase.
   stay judged. Its launch check accepts that shape (the skip flag with `hook_proven` false needs no
   hookless allow rules), but still refuses a workspace that plants agy configuration
   (`agy_l2::scan`), which guards the delegation capability, not the tool gate.
+- **A worker's commands run unasked only inside its agent's own sandbox**: with
+  `worker_sandboxed_commands` on (default; Settings → Agents → Cross-agent delegation), a Claude
+  or Codex worker with a lease worktree, a writing task mode and `exec` allowed (nothing declared,
+  or declared; for Codex `edit` too, since its sandbox writes the worktree unasked) is decided
+  eligible at spawn (`agent_core::delegation::sandbox::sandboxed_commands`, `ChildSpec::sandboxed`,
+  given alike to its launch, its gate and its read-back); network only when its parent declared
+  `network`. A Claude profile keeps it only by adding nothing beyond display and model choices,
+  an allowlist (`sandbox::profile_blocks_sandbox`): its own arguments may be only `--model`,
+  `--fallback-model`, `--effort`, `--append-system-prompt` (each with its value, a separate one
+  never starting with `-`), `--verbose`
+  and an inline `--settings` object whose keys are only `model`, `theme`, `outputStyle`,
+  `alwaysThinkingEnabled`, `language`, `includeCoAuthoredBy`, `cleanupPeriodDays` and
+  `spinnerTipsEnabled`. Anything else (hooks, plugins, `--plugin-dir`, permissions and allow
+  rules, `env`, `apiKeyHelper`, a settings file, `--add-dir`, an unknown option) could approve a
+  command's unsandboxed `dangerouslyDisableSandbox` retry natively or widen the sandbox, so the
+  worker just asks as before; nothing of the user's is rewritten. Codex is ruled out by its
+  `--add-dir` or a `sandbox_workspace_write` override. Only the profile's own arguments
+  (`Profile::args`) are judged, never what the app adds (a model server's overlay), at spawn
+  and again before every later process; so is the environment the Claude process gets (the
+  app's, less what is unset, plus the profile's), where a non-empty
+  `sandbox::CLAUDE_ENV_BLOCKING_SANDBOX` variable (`CLAUDE_CODE_PLUGIN_DIRS`,
+  `CLAUDE_CONFIG_DIR`, a shell prefix, permission checks turned off) rules it out, judged again
+  in `build_child` where the session fixes it and honoured by the launch's final snapshot. Codex runs `on-request` with `workspaceWrite`
+  (`codex::child_mode_policy`), so it runs sandboxed commands itself and asks only to leave the
+  sandbox, an ordinary approval that reaches `judge` and a card; its read-back requires
+  `on-request`, `networkAccess` exactly as declared (a boolean, never missing) and empty
+  `writableRoots`. Claude gets `--settings` with its sandbox on and `autoAllowBashIfSandboxed`
+  false (merged into one `--settings` with the profile's inline object,
+  `provider::collapse_settings`, its `sandbox` block replacing the profile's whole), under
+  `--restricted`, so no user or project `sandbox.excludedCommands` applies; its `init` must report
+  `sandbox_enabled`. Its `Bash` calls still reach `judge`, which answers one without
+  `dangerouslyDisableSandbox` `GateVerdict::Allow`: allowed once, no card, no rule offered or
+  kept; one asking to leave the sandbox, every other command tool, and everything after the
+  holds, agent-CLI, plan and undeclared checks keep today's verdicts. Turning the setting off
+  narrows running workers at once and for good (`authority::withdraw_worker_sandboxes`, a count
+  each worker records at spawn; `Supervisor::sandbox_live`, read by the gate at every judgement
+  and by the session before every start and command): Claude's next `Bash` call asks, Codex's
+  adapter is withdrawn (`Adapter::withdraw_child_sandbox`) so its next turn requests `untrusted`
+  in the same process, and its next process is launched and read back asking
+  (`Supervisor::narrow_sandbox`); turning it on reaches only workers spawned afterwards. A Codex
+  turn already running when the setting goes off keeps its sandboxed policy until that turn ends,
+  and the next turn asks. A launch takes the worker's sandbox, its adapter's policy and its
+  read-back expectation from one final snapshot as its process starts (`Hooks::binding`), so a
+  change made while the launch was prepared is never read back as a mismatch. A command
+  result showing the sandbox cannot start here (`sandbox::sandbox_failed`: `apply-seccomp`,
+  `nested userns`, or a `bwrap:` line refused while setting up; it fails closed) marks Claude's
+  sandbox broken for the app's process (`authority::mark_claude_sandbox_broken`), so Claude
+  commands ask again, and the root's thread is told once. Off: every worker command asks, as
+  before. **Residual risk:** the sandbox is the vendor's, not the app's (its own temporary
+  folders stay writable as it allows); a Codex worker's sandboxed commands (and its in-worktree
+  edits, which `on-request` does not ask for) never reach `judge`; managed (administrator)
+  settings still apply to a Claude worker, its `excludedCommands` included.
+  `authority::tests::a_sandboxed_worker_runs_its_commands_unasked_only_inside_the_sandbox`
+  proves the gate, `turning_the_setting_off_narrows_a_running_worker_for_good` the narrowing.
 - **`show_image` shows the user an image file, and reads only what a read may without
   asking**: the bridge's ninth tool (`ToolName::ShowImage`, 1 to 5 paths, a caption each) needs
   no delegation (it is in `DEGRADED_TOOLS`) and is a read for `ChildAuthority::judge`, so a plan

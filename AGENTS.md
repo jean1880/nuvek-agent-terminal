@@ -459,7 +459,11 @@ Architectural mandates, standards, and workflows for this codebase.
     worker's latest history (`Workers::nested`), and who a running one hangs from stays docked
     with it. A background task is a card under the sub-agent whose call started it
     (`PanelTask`, `Transcript::starter_of`; the session until that is known), gone when it ends,
-    its time what this view has seen, since no agent says when it began. Arrow keys move along the tree (`Tree::step`). The cards are real buttons (Tab, a focus ring, an
+    its time what this view has seen, since no agent says when it began. A message is a pulse along its line, towards whom it is for
+    (`CardCanvas::pulse`; a lit line with an arrowhead when animations are off): a delegated
+    worker's tasks and messages as the supervisor accepts them (`WorkerSubscriber::spoke`, live
+    news only, never replayed), a provider's own sub-agent's start and end, all it tells us. Its
+    frame clock runs only while one moves, and nothing is shown late when the panel opens. Arrow keys move along the tree (`Tree::step`). The cards are real buttons (Tab, a focus ring, an
     accessible name and description; a state is always said in words), kept across updates, on
     `card_canvas.rs`, a widget that places them and draws only the lines between them, in its CSS
     `color`. Where cards and lines go is `agent_core::panel_layout`, pure geometry whose test

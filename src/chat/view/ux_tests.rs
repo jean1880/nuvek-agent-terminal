@@ -1360,3 +1360,104 @@ fn native_agent_cards_fit_and_take_the_keyboard() {
     let warnings = warnings.take();
     assert!(warnings.is_empty(), "{warnings:#?}");
 }
+
+/// What happens between a sub-agent and its starter runs once along their line, the way it went,
+/// and the frame clock stops after it; a burst is one pulse; a closed panel and a reopened
+/// thread show none; with animations off the line is lit instead, and nothing runs.
+#[test]
+#[ignore = "native GTK; run alone in an isolated display"]
+fn native_a_message_runs_along_its_line_once_and_stops() {
+    use super::activity_panel::{Key, News};
+    use super::card_canvas::Way;
+    let ctx = crate::testutil::native_init();
+    let settings = gtk4::Settings::default().expect("settings");
+    let animations = settings.is_gtk_enable_animations();
+    settings.set_gtk_enable_animations(true);
+    let agent = |id: &str| {
+        item_started(
+            id,
+            ItemKind::Subagent,
+            "Task",
+            serde_json::json!({"subagent_type": "Explore", "description": "Look"}),
+        )
+    };
+    let (window, view) = shown_view(700, &[], &ctx);
+    let inner = view.inner().expect("inner");
+    let panel = inner.activity_panel.clone();
+    let key = Key::Agent("a".to_owned());
+    panel.set_expanded(true);
+    view.apply(&Envelope::new(Event::TurnStarted { model: None }));
+
+    let until = |what: &str, f: &dyn Fn() -> bool| {
+        assert!(crate::testutil::pump_until(&ctx, 5, f), "{what}");
+    };
+    let over = || panel.pulses() == (Vec::new(), false);
+    view.apply(&agent("a"));
+    until("starting it sent nothing down", &|| {
+        panel.pulses() == (vec![(key.clone(), Way::Down)], true)
+    });
+    until("the frame clock runs on after the pulse", &over);
+
+    // Named again while it runs, and redrawn: not news.
+    view.apply(&agent("a"));
+    view.refresh_status();
+    inner.refresh_subagents(&[]);
+    assert!(over());
+
+    for _ in 0..20 {
+        panel.tell(News::Told("a".to_owned()));
+        panel.tell(News::Said("a".to_owned()));
+        inner.refresh_subagents(&[]);
+    }
+    let both = [Way::Down, Way::Up].map(|way| (key.clone(), way));
+    assert_eq!(panel.pulses(), (both.to_vec(), true));
+    until("a burst left something behind", &over);
+
+    // The end: one up, and the card says how for a moment.
+    view.apply(&Envelope::item_completed(
+        "a",
+        agent_core::event::ItemStatus::Completed,
+        None,
+        None,
+    ));
+    until("its end sent nothing up", &|| {
+        panel.pulses().0 == [(key.clone(), Way::Up)]
+    });
+    let session: gtk4::Box = find_with_class(panel.revealer(), "session-card");
+    let card = session.next_sibling().expect("the card");
+    assert!(card.has_css_class("ended-well"));
+    until("it stayed outlined", &|| !card.has_css_class("ended-well"));
+    until("the end's pulse stayed", &over);
+
+    // With nothing allowed to move: lit, no frame clock, and gone by itself.
+    settings.set_gtk_enable_animations(false);
+    panel.tell(News::Told("a".to_owned()));
+    inner.refresh_subagents(&[]);
+    assert_eq!(panel.pulses(), (vec![(key.clone(), Way::Down)], false));
+    settle(&ctx);
+    crate::testutil::capture_window(&window, "activity-panel-lit");
+    until("the line stayed lit", &over);
+    settings.set_gtk_enable_animations(true);
+
+    // Closed half-way: over at once, and nothing runs behind a closed panel.
+    panel.tell(News::Told("a".to_owned()));
+    inner.refresh_subagents(&[]);
+    assert!(panel.pulses().1);
+    panel.set_expanded(false);
+    until("it ran on in a closed panel", &over);
+    panel.tell(News::Told("a".to_owned()));
+    inner.refresh_subagents(&[]);
+    assert!(over());
+    window.destroy();
+
+    // A thread opened with one still running: shown, with nothing happening.
+    let (window, view) = shown_view(700, &[agent("a")], &ctx);
+    let inner = view.inner().expect("inner");
+    inner.activity_panel.set_expanded(true);
+    for _ in 0..5 {
+        settle(&ctx);
+        assert_eq!(inner.activity_panel.pulses(), (Vec::new(), false));
+    }
+    window.destroy();
+    settings.set_gtk_enable_animations(animations);
+}

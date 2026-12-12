@@ -644,6 +644,7 @@ impl Supervisor {
             self.note_run_started(run);
         }
         self.notify_registry();
+        self.notify_spoke(caller, &worker);
         let prepared = self
             .prepare_launch(&spec, ProcessGeneration(1), child_mcp)
             .await;

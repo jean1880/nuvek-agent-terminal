@@ -1,8 +1,14 @@
 //! The surface of the activity panel (`activity_panel.rs`): real widgets for the cards, so each
 //! takes the keyboard and has a name, and under them only the lines that join them, drawn here.
 //! Where everything goes is [`agent_core::panel_layout`]'s.
+//!
+//! A message between two agents runs along their line as a short train of dots ([`Pulse`]), drawn
+//! on the frame clock only while one is on its way. With the desktop's animations off nothing
+//! moves: the line is lit for a moment, with an arrowhead at the end the message went to.
 
-use agent_core::panel_layout::{Layout, Metrics, Point, Tree};
+use std::time::{Duration, Instant};
+
+use agent_core::panel_layout::{along, Layout, Metrics, Point, Tree};
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
@@ -16,6 +22,47 @@ const LANE: f64 = 18.0;
 const INDENT: f64 = 18.0;
 const CORNER: f64 = 7.0;
 
+/// How long one dot takes from end to end, and how long after it the next one leaves.
+const TRAVEL: Duration = Duration::from_millis(700);
+const BEHIND: Duration = Duration::from_millis(90);
+const DOTS: u32 = 3;
+/// How long a line stays lit when nothing may move.
+const STILL: Duration = Duration::from_millis(1200);
+/// Messages the same way along the same line this close together are one pulse.
+const TOGETHER: Duration = Duration::from_millis(300);
+/// A message seen this shortly before the panel shows is shown then: the panel may be opening for
+/// the very agent it is about.
+const OPENING: Duration = Duration::from_millis(500);
+/// The most pulses at once; past it a message is not shown.
+const PULSES_MAX: usize = 48;
+
+/// Which way a message went along a card's line.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Way {
+    /// To the card, from the one that started it.
+    Down,
+    /// From the card, back to the one that started it.
+    Up,
+}
+
+/// A message on its way along `card`'s line.
+pub struct Pulse {
+    card: gtk4::Widget,
+    way: Way,
+    since: Instant,
+}
+
+impl Pulse {
+    fn over(&self, moving: bool) -> bool {
+        let lasts = if moving {
+            TRAVEL + BEHIND * (DOTS - 1)
+        } else {
+            STILL
+        };
+        self.since.elapsed() >= lasts
+    }
+}
+
 mod imp {
     use super::*;
     use std::cell::RefCell;
@@ -28,6 +75,11 @@ mod imp {
         pub tree: RefCell<Tree>,
         /// As last allocated: what the lines are drawn from.
         pub layout: RefCell<Option<Layout>>,
+        pub pulses: RefCell<Vec<Pulse>>,
+        /// Asked for while nothing showed: shown if that changes at once, else dropped.
+        pub early: RefCell<Vec<Pulse>>,
+        /// Runs only while a pulse moves.
+        pub tick: RefCell<Option<gtk4::TickCallbackId>>,
     }
 
     #[glib::object_subclass]
@@ -87,6 +139,26 @@ mod imp {
             let tree = self.tree.borrow();
             agent_core::panel_layout::layout(f64::from(width), &tree, &self.metrics())
         }
+
+        /// Draws what the pulses on their way show now.
+        fn draw_pulses(&self, cr: &gtk4::cairo::Context, layout: &Layout) {
+            let pulses = self.pulses.borrow();
+            let moving = crate::brand::animations_enabled();
+            let cards = self.cards.borrow();
+            let crate::palette::Rgb(r, g, b) = crate::palette::current().accent;
+            cr.set_source_rgb(r, g, b);
+            for pulse in pulses.iter().filter(|p| !p.over(moving)) {
+                let at = cards.iter().position(|c| *c == pulse.card);
+                let Some(line) = at.and_then(|at| layout.lines.get(at)) else {
+                    continue;
+                };
+                if moving {
+                    dots(cr, line, pulse);
+                } else {
+                    lit(cr, line, pulse.way);
+                }
+            }
+        }
     }
 
     impl WidgetImpl for CardCanvas {
@@ -144,8 +216,27 @@ mod imp {
                 if let Err(e) = cr.stroke() {
                     tracing::debug!("The activity panel's lines were not drawn: {e}");
                 }
+                self.draw_pulses(&cr, layout);
             }
             self.parent_snapshot(snapshot);
+        }
+
+        fn map(&self) {
+            self.parent_map();
+            for pulse in self.early.take() {
+                if pulse.since.elapsed() < OPENING {
+                    self.obj().pulse(&pulse.card, pulse.way);
+                }
+            }
+        }
+
+        /// Closed, or its page left: what was on its way is over.
+        fn unmap(&self) {
+            self.parent_unmap();
+            self.pulses.borrow_mut().clear();
+            if let Some(tick) = self.tick.take() {
+                tick.remove();
+            }
         }
     }
 }
@@ -173,6 +264,58 @@ fn trace(cr: &gtk4::cairo::Context, points: &[Point]) {
         cr.curve_to(b.x, b.y, b.x, b.y, leave.x, leave.y);
     }
     cr.line_to(last.x, last.y);
+}
+
+/// The train of dots of a moving pulse.
+fn dots(cr: &gtk4::cairo::Context, line: &[Point], pulse: &Pulse) {
+    for dot in 0..DOTS {
+        let Some(gone) = pulse.since.elapsed().checked_sub(BEHIND * dot) else {
+            continue;
+        };
+        let part = gone.as_secs_f64() / TRAVEL.as_secs_f64();
+        if part > 1.0 {
+            continue;
+        }
+        let part = match pulse.way {
+            Way::Down => part,
+            Way::Up => 1.0 - part,
+        };
+        if let Some((at, _)) = along(line, part) {
+            cr.new_sub_path();
+            cr.arc(
+                at.x,
+                at.y,
+                3.2 - 0.6 * f64::from(dot),
+                0.0,
+                std::f64::consts::TAU,
+            );
+        }
+    }
+    if let Err(e) = cr.fill() {
+        tracing::debug!("a pulse was not drawn: {e}");
+    }
+}
+
+/// The whole line lit, with an arrowhead at the end the message went to.
+fn lit(cr: &gtk4::cairo::Context, line: &[Point], way: Way) {
+    cr.set_line_width(2.5);
+    trace(cr, line);
+    let drawn = cr.stroke();
+    let (end, turn) = match way {
+        Way::Down => (1.0, 1.0),
+        Way::Up => (0.0, -1.0),
+    };
+    if let Some((tip, run)) = along(line, end) {
+        let (x, y) = (run.x * turn, run.y * turn);
+        let (back, half) = (8.0, 5.0);
+        cr.move_to(tip.x, tip.y);
+        cr.line_to(tip.x - x * back - y * half, tip.y - y * back + x * half);
+        cr.line_to(tip.x - x * back + y * half, tip.y - y * back - x * half);
+        cr.close_path();
+    }
+    if let Err(e) = drawn.and_then(|()| cr.fill()) {
+        tracing::debug!("a lit line was not drawn: {e}");
+    }
 }
 
 glib::wrapper! {
@@ -204,6 +347,69 @@ impl CardCanvas {
             before = Some(card.clone());
         }
         self.queue_resize();
+    }
+
+    /// Shows a message going along `card`'s line. Nothing while the panel is closed or its page
+    /// is not the one shown: it is never shown late.
+    pub fn pulse(&self, card: &gtk4::Widget, way: Way) {
+        let imp = self.imp();
+        let shows = self.is_mapped();
+        {
+            let held = if shows { &imp.pulses } else { &imp.early };
+            let mut pulses = held.borrow_mut();
+            if !shows {
+                pulses.retain(|p| p.since.elapsed() < OPENING);
+            }
+            let same = |p: &Pulse| p.card == *card && p.way == way && p.since.elapsed() < TOGETHER;
+            if pulses.len() >= PULSES_MAX || pulses.iter().any(same) {
+                return;
+            }
+            pulses.push(Pulse {
+                card: card.clone(),
+                way,
+                since: Instant::now(),
+            });
+        }
+        if !shows {
+            return;
+        }
+        self.queue_draw();
+        if !crate::brand::animations_enabled() {
+            // Drawn once lit, and once more without it.
+            let weak = self.downgrade();
+            glib::timeout_add_local_once(STILL, move || {
+                if let Some(this) = weak.upgrade() {
+                    this.settle_pulses();
+                }
+            });
+        } else if imp.tick.borrow().is_none() {
+            let tick = self.add_tick_callback(|this, _| {
+                if this.settle_pulses() {
+                    glib::ControlFlow::Continue
+                } else {
+                    this.imp().tick.replace(None);
+                    glib::ControlFlow::Break
+                }
+            });
+            imp.tick.replace(Some(tick));
+        }
+    }
+
+    /// Drops the pulses that are over and draws again. False once none is left.
+    fn settle_pulses(&self) -> bool {
+        let moving = crate::brand::animations_enabled();
+        let mut pulses = self.imp().pulses.borrow_mut();
+        pulses.retain(|p| !p.over(moving));
+        self.queue_draw();
+        !pulses.is_empty()
+    }
+
+    /// The pulses shown now, and whether the frame clock runs for them (tests).
+    #[cfg(test)]
+    pub fn pulses(&self) -> (Vec<(gtk4::Widget, Way)>, bool) {
+        let pulses = self.imp().pulses.borrow();
+        let shown = pulses.iter().map(|p| (p.card.clone(), p.way)).collect();
+        (shown, self.imp().tick.borrow().is_some())
     }
 
     /// Where the cards and lines last went (tests).

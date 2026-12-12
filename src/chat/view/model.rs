@@ -788,6 +788,23 @@ impl Activity {
 /// Most background task names the status line lists before "and N more".
 const STATUS_TASKS: usize = 3;
 
+/// The item ids of the sub-agents `env` says were started or are at work. One it named before
+/// is named again: whoever asks tells the new ones apart.
+pub fn begun(env: &Envelope, driver: Driver) -> Vec<ItemId> {
+    match &env.event {
+        Event::ItemStarted {
+            kind: ItemKind::Subagent,
+            ..
+        } => env.item.iter().cloned().collect(),
+        Event::WorkersUpdated { workers, .. } => workers
+            .iter()
+            .filter(|w| matches!(w.state, WorkerState::Starting | WorkerState::Running))
+            .map(|w| Transcript::worker_item_id(driver, &w.id))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// A background task as the status names it: its description's first line, else what kind of
 /// task it is.
 pub fn task_name(task: &BackgroundTask) -> String {

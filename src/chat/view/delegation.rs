@@ -22,6 +22,7 @@ use agent_core::delegation::WorkerId;
 use agent_core::event::{Decision, Envelope, Event, WorkerDelegation, WorkerOrigin, WorkerState};
 use gtk4::subclass::prelude::*;
 
+use super::activity_panel::News;
 use super::cards::{RowEvent, RowSink};
 use super::model::{Activity, PendingInterruption, SubagentSummary, ToolStatus, Transcript};
 use super::subagents::SubagentPanel;
@@ -46,6 +47,8 @@ pub(super) struct Workers {
     overflowed: bool,
     /// The overflow notice is shown once per backlog, not once per dropped envelope.
     overflow_noticed: bool,
+    /// The sub-agents workers' own providers were just seen to start, by their card's id.
+    begun: Vec<String>,
 }
 
 struct Worker {
@@ -250,6 +253,18 @@ impl Workers {
                     })
             })
             .collect()
+    }
+
+    /// What a message `from` one worker `to` another says of their cards: told by the one that
+    /// started it, or said back to that one.
+    fn heard(&self, from: &WorkerId, to: &WorkerId) -> News {
+        let starter = self.worker(from.as_str());
+        let up = starter.is_some_and(|w| w.summary.parent_id.as_ref() == Some(to));
+        if up {
+            News::Said(from.as_str().to_owned())
+        } else {
+            News::Told(to.as_str().to_owned())
+        }
     }
 
     pub(super) fn summaries(&self) -> Vec<SubagentSummary> {
@@ -458,6 +473,16 @@ impl Workers {
                 worker.histories.push(history);
                 worker.histories.len() - 1
             });
+        if !replayed {
+            let history = &mut worker.histories[at];
+            let named = super::model::begun(&scoped.envelope, driver);
+            // A call's id is the history's own for it; a listed worker's is its own already.
+            let call = matches!(scoped.envelope.event, Event::ItemStarted { .. });
+            for id in named {
+                let id = if call { history.item_id(&id) } else { id };
+                self.begun.push(nested_id(&history.scope, &id));
+            }
+        }
         worker.histories[at].apply(&scoped.envelope, driver);
         if replayed
             && (matches!(
@@ -483,6 +508,15 @@ impl WorkerSubscriber for Subscriber {
     }
     fn replayed(&self, envelope: &ScopedEnvelope) {
         self.apply(envelope, true);
+    }
+    fn spoke(&self, from: &WorkerId, to: &WorkerId) {
+        let view = self.view.upgrade();
+        let Some(inner) = view.and_then(|view| view.imp().inner.borrow().clone()) else {
+            return;
+        };
+        let news = inner.delegation.borrow().heard(from, to);
+        inner.activity_panel.tell(news);
+        inner.queue_worker_flush();
     }
     fn registry(&self, root_thread: &str, workers: &[WorkerSummary]) {
         if root_thread != self.root_thread {
@@ -554,7 +588,11 @@ impl Subscriber {
         let mut state = inner.delegation.borrow_mut();
         state.set_scope(&envelope.scope.worker, scope);
         state.apply(envelope, replayed);
+        let begun = std::mem::take(&mut state.begun);
         drop(state);
+        for id in begun {
+            inner.activity_panel.tell(News::Began(id));
+        }
         inner.queue_worker_flush();
         if inner.delegation.borrow_mut().take_overflow_notice() {
             inner.worker_notice("Some worker activity could not be shown here.");
@@ -1539,6 +1577,12 @@ pub(crate) mod tests {
             ProfileId::parse("test").expect("profile"),
         ));
         workers.registry(&[first, second]);
+        // Whichever of the two a message is between is the one whose line it runs along.
+        let [root, one, two] = ["w_rootroot", "w_childone", "w_childtwo"]
+            .map(|id| WorkerId::parse(id).expect("worker"));
+        assert_eq!(workers.heard(&one, &two), News::Told("w_childtwo".into()));
+        assert_eq!(workers.heard(&two, &one), News::Said("w_childtwo".into()));
+        assert_eq!(workers.heard(&root, &one), News::Told("w_childone".into()));
         let parents: Vec<_> = workers.summaries().into_iter().map(|a| a.parent).collect();
         assert_eq!(
             parents,
@@ -1558,6 +1602,8 @@ pub(crate) mod tests {
             listed("outer"),
         );
         let nested = workers.nested();
+        let ids: Vec<String> = nested.iter().map(|a| a.id.clone()).collect();
+        assert_eq!(workers.begun, ids, "each seen to start, by its card's id");
         let names: Vec<_> = nested.iter().map(|a| a.name.as_str()).collect();
         assert_eq!(names, ["outer", "inner", "outer"]);
         assert_eq!(nested[0].parent.as_deref(), Some("w_childone"));

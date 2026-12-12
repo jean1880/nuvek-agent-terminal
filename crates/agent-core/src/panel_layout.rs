@@ -67,6 +67,37 @@ pub struct Layout {
     pub height: f64,
 }
 
+/// The point `part` (0 to 1) of the way along `line`, and the direction the line runs there, one
+/// unit long. `None`: the line has no length.
+pub fn along(line: &[Point], part: f64) -> Option<(Point, Point)> {
+    let length = |a: Point, b: Point| (b.x - a.x).hypot(b.y - a.y);
+    let total: f64 = line.windows(2).map(|s| length(s[0], s[1])).sum();
+    let mut left = total * part.clamp(0.0, 1.0);
+    let mut found = None;
+    for stretch in line.windows(2) {
+        let (a, b) = (stretch[0], stretch[1]);
+        let len = length(a, b);
+        if len <= 0.0 {
+            continue;
+        }
+        let run = Point {
+            x: (b.x - a.x) / len,
+            y: (b.y - a.y) / len,
+        };
+        let step = left.min(len);
+        let at = Point {
+            x: a.x + run.x * step,
+            y: a.y + run.y * step,
+        };
+        found = Some((at, run));
+        if left <= len {
+            break;
+        }
+        left -= len;
+    }
+    found
+}
+
 /// The cards as a tree: who each one hangs from (`None`: the session), and what hangs from it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tree {
@@ -393,6 +424,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_point_moves_along_a_line_and_round_its_corners() {
+        let line = corners([(0.0, 0.0), (0.0, 10.0), (30.0, 10.0)]);
+        let at = |part| along(&line, part).expect("a line");
+        let (right, down) = (Point { x: 1.0, y: 0.0 }, Point { x: 0.0, y: 1.0 });
+        assert_eq!(at(0.0), (Point { x: 0.0, y: 0.0 }, down));
+        assert_eq!(at(0.5), (Point { x: 10.0, y: 10.0 }, right));
+        assert_eq!(at(7.0), (Point { x: 30.0, y: 10.0 }, right));
+        assert_eq!(along(&[], 0.5), None);
+        assert_eq!(along(&[line[0], line[0]], 0.5), None);
     }
 
     #[test]

@@ -24,7 +24,7 @@ use gtk4::glib;
 use gtk4::prelude::*;
 
 use super::background::{kind_icon, kind_text};
-use super::card_canvas::CardCanvas;
+use super::card_canvas::{CardCanvas, Way};
 use super::cards::label;
 use super::model::{task_name, Activity, Body, SubagentSummary, ToolStatus, Transcript};
 use super::payload;
@@ -35,6 +35,31 @@ use super::subagents::{counts, set_if_changed};
 const PANEL_HEIGHT: i32 = 340;
 /// How often the cards of background tasks say anew how long those have run, in seconds.
 const CLOCK_SECS: u32 = 15;
+
+/// How long a card is outlined in the colour of how its sub-agent ended.
+const ENDED: Duration = Duration::from_millis(1500);
+/// How long news waits for the card it is about, which the registry may list a moment later.
+const NEWS_WAITS: Duration = Duration::from_secs(3);
+
+/// Something seen happening just now (never in replayed history) between a sub-agent and the one
+/// that started it, by the sub-agent's card id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum News {
+    /// It was sent a message or its task.
+    Told(String),
+    /// It sent a message back.
+    Said(String),
+    /// It was started. Only a card that is new says so.
+    Began(String),
+}
+
+impl News {
+    fn about(&self) -> &str {
+        match self {
+            Self::Told(id) | Self::Said(id) | Self::Began(id) => id,
+        }
+    }
+}
 
 /// What a card stands for.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -242,6 +267,8 @@ struct Card {
     face: Face,
     /// The name of the card its line comes from.
     starter: RefCell<String>,
+    /// It was last drawn at work.
+    working: Cell<bool>,
 }
 
 impl Card {
@@ -273,7 +300,24 @@ impl Card {
             widget,
             face,
             starter: RefCell::default(),
+            working: Cell::new(false),
         })
+    }
+
+    /// Outlines the card for a moment in the colour of how its sub-agent ended.
+    fn flash(&self, state: &str) {
+        let class = match state {
+            "completed" => "ended-well",
+            "failed" | "declined" => "ended-badly",
+            _ => "ended",
+        };
+        self.widget.add_css_class(class);
+        let weak = self.widget.downgrade();
+        glib::timeout_add_local_once(ENDED, move || {
+            if let Some(widget) = weak.upgrade() {
+                widget.remove_css_class(class);
+            }
+        });
     }
 
     fn fill_agent(&self, agent: &SubagentSummary, step: Option<&str>) {
@@ -362,6 +406,8 @@ pub struct ActivityPanel {
     /// What runs in the background, and when this panel first saw each, by its id.
     tasks: RefCell<Vec<PanelTask>>,
     seen: RefCell<HashMap<String, Instant>>,
+    /// What happened since the cards were last drawn, and when.
+    news: RefCell<Vec<(News, Instant)>>,
     /// The clock of the tasks' times runs.
     clock: Cell<bool>,
     /// "Clear finished": shown while a finished sub-agent is docked.
@@ -410,6 +456,7 @@ impl ActivityPanel {
             docked: RefCell::new(HashSet::new()),
             tasks: RefCell::default(),
             seen: RefCell::default(),
+            news: RefCell::default(),
             clock: Cell::new(false),
             clear,
             open: Rc::new(open),
@@ -574,7 +621,56 @@ impl ActivityPanel {
             self.tree.replace(tree.clone());
             self.canvas.set_cards(widgets, tree);
         }
+        self.show_news(&shown, &old);
         self.run_clock();
+    }
+
+    /// Keeps `news` for the next [`Self::set`], which the caller sees to.
+    pub fn tell(&self, news: News) {
+        let mut waiting = self.news.borrow_mut();
+        // A burst says no more than its first few: they are shown together.
+        if waiting.len() < 64 && !waiting.iter().any(|(n, _)| *n == news) {
+            waiting.push((news, Instant::now()));
+        }
+    }
+
+    /// Runs a pulse along the lines of the cards something just happened to: the news, and each
+    /// sub-agent of `shown` that was at work when last drawn and has ended. `old`: the cards
+    /// there were before.
+    fn show_news(&self, shown: &[&SubagentSummary], old: &[Rc<Card>]) {
+        let cards = self.cards.borrow().clone();
+        let card_of = |id: &str| {
+            cards
+                .iter()
+                .find(|c| matches!(&c.key, Key::Agent(at) if at == id))
+        };
+        let mut waiting = self.news.take();
+        waiting.retain(|(news, since)| {
+            let Some(card) = card_of(news.about()) else {
+                return since.elapsed() < NEWS_WAITS;
+            };
+            let way = match news {
+                News::Told(_) => Some(Way::Down),
+                News::Said(_) => Some(Way::Up),
+                News::Began(_) => (!old.iter().any(|c| Rc::ptr_eq(c, card))).then_some(Way::Down),
+            };
+            if let Some(way) = way {
+                self.canvas.pulse(&card.widget, way);
+            }
+            false
+        });
+        // Nothing redraws the view from in here, so nothing was told meanwhile.
+        self.news.replace(waiting);
+        for agent in shown {
+            let Some(card) = card_of(&agent.id) else {
+                continue;
+            };
+            let worked = card.working.replace(agent.running());
+            if worked && (agent.finished() || agent.idle()) {
+                self.canvas.pulse(&card.widget, Way::Up);
+                card.flash(state_text(agent));
+            }
+        }
     }
 
     fn seen_for(&self, listed: &PanelTask) -> Duration {
@@ -631,6 +727,20 @@ impl ActivityPanel {
                 (text(&c.face.name), text(&c.face.state), opens)
             })
             .collect()
+    }
+
+    /// The pulses on their way: whose card each is about and which way it goes; and whether the
+    /// frame clock runs for them (tests).
+    #[cfg(test)]
+    pub fn pulses(&self) -> (Vec<(Key, Way)>, bool) {
+        let (pulses, ticking) = self.canvas.pulses();
+        let cards = self.cards.borrow();
+        let key = |w: &gtk4::Widget| cards.iter().find(|c| c.widget == *w).map(|c| c.key.clone());
+        let pulses = pulses
+            .iter()
+            .filter_map(|(w, way)| Some((key(w)?, *way)))
+            .collect();
+        (pulses, ticking)
     }
 
     /// The name of the card that the line to `key`'s card comes from (tests).

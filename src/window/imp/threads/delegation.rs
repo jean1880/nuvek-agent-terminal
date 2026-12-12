@@ -194,6 +194,13 @@ impl WorkerSubscriber for ThreadWorkerSubscriber {
     fn replayed(&self, event: &ScopedEnvelope) {
         self.view.replayed(event);
     }
+    fn spoke(
+        &self,
+        from: &agent_core::delegation::WorkerId,
+        to: &agent_core::delegation::WorkerId,
+    ) {
+        self.view.spoke(from, to);
+    }
     fn registry(&self, root: &str, workers: &[WorkerSummary]) {
         self.view.registry(root, workers);
         if let Some(window) = thread_owner(root) {

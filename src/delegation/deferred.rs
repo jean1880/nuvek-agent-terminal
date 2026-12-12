@@ -191,6 +191,7 @@ impl Supervisor {
             Accepted::Replay(r) => return super::ops::replay_value(r),
             Accepted::New(a) => a,
         };
+        self.notify_spoke(caller, &target);
         if direction == Direction::ChildToParent {
             // Queued for the parent's mailbox; a root also hears it without asking.
             if let Some(id) = a.message.clone() {

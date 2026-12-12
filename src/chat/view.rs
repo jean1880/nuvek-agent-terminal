@@ -1127,11 +1127,14 @@ impl Inner {
 
     fn apply(self: &Rc<Self>, env: &Envelope) {
         self.note_image(env);
+        let driver = self.backend.status().driver;
+        for id in model::begun(env, driver) {
+            self.activity_panel.tell(activity_panel::News::Began(id));
+        }
         self.activity
             .borrow_mut()
             .apply_root(env, Some(activity_map::now_ms()));
         self.queue_activity();
-        let driver = self.backend.status().driver;
         // Clone out of the cell: observers repaint widgets, which must not re-enter this borrow.
         let account = self.account.borrow().clone();
         if let Some(account) = account {

@@ -147,6 +147,10 @@
 button.agent-card:hover { border-color: @at_border_hover; }
 .agent-card.waiting { border-color: @at_warning; }
 .agent-card.failed { border-color: @at_danger; }
+/* For a moment after it ended, in the colour of how. */
+.agent-card.ended { border-color: @at_fg_soft; box-shadow: 0 0 0 1px @at_fg_soft; }
+.agent-card.ended-well { border-color: @at_success; box-shadow: 0 0 0 1px @at_success; }
+.agent-card.ended-badly { border-color: @at_danger; box-shadow: 0 0 0 1px @at_danger; }
 .agent-card-state { font-size: 0.85em; color: @at_fg_soft; }
 .agent-card-now { font-family: monospace; font-size: 0.85em; color: @at_fg_soft; }
 .approval-remembers { font-size: 0.85em; }

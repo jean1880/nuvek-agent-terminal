@@ -429,9 +429,20 @@ Architectural mandates, standards, and workflows for this codebase.
     imports that keep `crate::git::…` paths).
   - Chat: `chat/session.rs` (one thread's backend: adapter, process, store,
     switching, handoff), `chat/view/` (the GTK view; it only talks to
-    `ChatBackend`; `view/images.rs` draws every image and the viewer, `view/tray.rs` the
-    composer's staged images), `attachments.rs` (taking images in and loading them as textures,
-    off the main thread), `agent_proc.rs` (gio process transport),
+    `ChatBackend`; `view/images.rs` draws every image and the viewer, `view/image_gallery.rs`
+    the page of all a thread's images (the Changes panel's Images page; a dialog from `/images`
+    on a remote thread, which has no panel), `view/thread_images.rs` their one list: read through
+    `ImageSource` from `Store::thread_images` (the thread and every worker under it, in one
+    statement, through `store_job`), since a view replays only part of a long history; read again
+    only after an event brought an image; a failed read is said, never shown as no images. An
+    image is placed by conversation, run, item and image together, since a worker's item ids are
+    its own and may come again in another run; Show in Conversation scrolls the transcript or
+    opens the worker's inspector on exactly that run at that step, and when the loaded history
+    does not reach it, opens the stored events around it (`Store::events_around`, bounded, that
+    run's only) in a read-only dialog with a reducer of its own: nothing there is answered and no
+    file is opened. Gallery tiles draw small copies (`attachments::thumbnail`), never the full image.
+    `view/tray.rs` is the composer's staged images), `attachments.rs` (taking images in and
+    loading them as textures, off the main thread), `agent_proc.rs` (gio process transport),
     `approval_server.rs` / `approval_hook.rs` (agy's approval socket and the
     `--approval-hook` client), `hook_config.rs` (is the hook installed in
     `~/.gemini/config/hooks.json`), `model_catalog.rs`, `account_status.rs`,
@@ -637,7 +648,10 @@ Architectural mandates, standards, and workflows for this codebase.
   (its sha256 id, size, name),
   never bytes: `Event::ToolImage` (an adapter's image, base64 or a path) is transient, stored as a
   blob by the session and replaced by `Event::Attachments` before anything is persisted or shown,
-  and the store refuses it; a `raw` frame over 256 KB is replaced by its size. Base64 never passes
+  and the store refuses it; a `raw` frame over 256 KB is replaced by its size. The run, item and
+  turn count an image belongs to are taken when it arrives, before it is stored off the main
+  thread (`Inner::child_scope`, `ShownFrom`), and its link to its run applies to its own event only
+  (replay and `store/images.rs` never carry it on): the next run may have begun. Base64 never passes
   through `redact` (it would corrupt it). Because an image cannot be redacted, one reaches an agent
   only when the user attached it, with its thumbnail in view, and an agent that cannot take images
   (agy: its stream input is text only) keeps the message in the composer and says so, never

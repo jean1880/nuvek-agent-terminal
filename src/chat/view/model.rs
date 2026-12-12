@@ -827,6 +827,25 @@ pub enum Change {
     },
 }
 
+/// One image in a thread and the transcript item that holds it ([`Transcript::images`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadImage {
+    /// The delegated worker whose own conversation holds it; `None`: this one.
+    pub worker: Option<String>,
+    /// The worker's process and run it came in, when recorded: the ids of one may come again in
+    /// another.
+    pub run: Option<agent_kit::store::ImageRun>,
+    /// The item in that conversation, by its stored id.
+    pub item: Option<ItemId>,
+    /// Where its event is stored; `None` for one only this view holds.
+    pub place: Option<agent_kit::store::ImagePlace>,
+    pub image: AttachmentRef,
+    /// The agent it came from, by name, when one had spoken.
+    pub agent: Option<String>,
+    /// The sub-agent it came from, by name: a delegated worker or a provider's own.
+    pub within: Option<String>,
+}
+
 #[derive(Debug, Default)]
 pub struct Transcript {
     items: HashMap<ItemId, Item>,
@@ -911,6 +930,54 @@ impl Transcript {
                 _ => None,
             })
             .collect()
+    }
+
+    /// Every image in the thread in display order, a card's nested steps after the card: the
+    /// user's, a reply's, a tool's result and what an agent showed. `agent` names the agent the
+    /// image came from (the one last heard before it), for the viewer's "from …".
+    pub fn images(&self) -> Vec<ThreadImage> {
+        fn walk(
+            t: &Transcript,
+            ids: &[ItemId],
+            agent: &mut Option<Driver>,
+            out: &mut Vec<ThreadImage>,
+        ) {
+            for id in ids {
+                let Some(item) = t.items.get(id) else {
+                    continue;
+                };
+                let held: &[AttachmentRef] = match &item.body {
+                    Body::User { attachments, .. } => attachments,
+                    Body::Assistant { driver, images, .. } => {
+                        *agent = Some(*driver);
+                        images
+                    }
+                    Body::Switch { driver, .. } => {
+                        *agent = Some(*driver);
+                        &[]
+                    }
+                    Body::Tool(tool) => &tool.images,
+                    _ => &[],
+                };
+                let label = agent.or(t.last_driver).map(|d| d.info().label.to_owned());
+                if !held.is_empty() {
+                    let within = t.subagent_around(id);
+                    out.extend(held.iter().map(|r| ThreadImage {
+                        worker: None,
+                        run: None,
+                        item: Some(id.clone()),
+                        place: None,
+                        image: r.clone(),
+                        agent: label.clone(),
+                        within: within.clone(),
+                    }));
+                }
+                walk(t, &item.children, agent, out);
+            }
+        }
+        let mut out = Vec::new();
+        walk(self, &self.order, &mut None, &mut out);
+        out
     }
 
     /// Shows the choices a reply ended with, replacing any chips still showing. Nothing pends on
@@ -1054,6 +1121,31 @@ impl Transcript {
             next = item.parent.as_deref();
         }
         false
+    }
+
+    /// The name of the provider's own sub-agent that item `id` is a step of, the nearest one.
+    pub fn subagent_around(&self, id: &str) -> Option<String> {
+        let mut next = self.items.get(id)?.parent.as_deref();
+        while let Some(item) = next.and_then(|id| self.items.get(id)) {
+            if let Body::Tool(t) = &item.body {
+                if t.kind == ItemKind::Subagent {
+                    return Some(SubagentSummary::of(item, t).name);
+                }
+            }
+            next = item.parent.as_deref();
+        }
+        None
+    }
+
+    /// Whether item `id` holds the stored image `image`.
+    pub fn holds_image(&self, id: &str, image: &str) -> bool {
+        let held: &[AttachmentRef] = match self.items.get(id).map(|item| &item.body) {
+            Some(Body::User { attachments, .. }) => attachments,
+            Some(Body::Assistant { images, .. }) => images,
+            Some(Body::Tool(tool)) => &tool.images,
+            _ => &[],
+        };
+        held.iter().any(|r| r.id == image)
     }
 
     /// Every sub-agent the thread started, nested ones and agents its shell commands launched
@@ -1901,6 +1993,19 @@ impl Transcript {
         if let Some(item) = self.items.get_mut(id) {
             item.expanded = expanded;
         }
+    }
+
+    /// Opens every card item `id` sits in, so its row is built in sight; their ids, innermost
+    /// first.
+    pub fn open_around(&mut self, id: &str) -> Vec<ItemId> {
+        let mut owners: Vec<ItemId> = Vec::new();
+        let mut next = self.get(id).and_then(|i| i.parent.clone());
+        while let Some(parent) = next.filter(|p| !owners.contains(p)) {
+            self.set_expanded(&parent, true);
+            next = self.get(&parent).and_then(|i| i.parent.clone());
+            owners.push(parent);
+        }
+        owners
     }
 
     /// Retire the shelf without inferring that pending work was completed.
@@ -4215,6 +4320,72 @@ mod tests {
             Driver::Claude,
         );
         assert_eq!(t.order().len(), before);
+    }
+
+    /// The thread's images come in display order, a sub-agent's after its card and before what
+    /// follows it, each with the item that holds it and who it came from.
+    #[test]
+    fn a_threads_images_are_listed_in_display_order() {
+        use agent_core::attachment::{user_message_input, Origin};
+        let mut t = Transcript::new();
+        assert!(t.images().is_empty());
+        let shot = image('a', Origin::User);
+        t.apply(
+            &Envelope::item_started(
+                "u",
+                ItemKind::UserMessage,
+                "look",
+                user_message_input(false, std::slice::from_ref(&shot)),
+                None,
+            ),
+            Driver::Claude,
+        );
+        t.apply(&started("task", ItemKind::Subagent, None), Driver::Claude);
+        t.apply(
+            &started("read", ItemKind::FileRead, Some("task")),
+            Driver::Claude,
+        );
+        t.apply(&started("show", ItemKind::FileRead, None), Driver::Claude);
+        let nested = image('b', Origin::ToolResult);
+        let shown = image('c', Origin::AgentShown);
+        // The later item's image arrives first: order is the transcript's, not arrival's.
+        for (item, r) in [("show", &shown), ("read", &nested)] {
+            t.apply(
+                &Envelope::new(Event::Attachments {
+                    refs: vec![r.clone()],
+                })
+                .item(item),
+                Driver::Claude,
+            );
+        }
+        let images = t.images();
+        let got: Vec<_> = images
+            .iter()
+            .map(|i| (i.item.as_deref().unwrap_or_default(), &i.image))
+            .collect();
+        assert_eq!(got, [("u", &shot), ("read", &nested), ("show", &shown)]);
+        // No agent has spoken yet: none is named.
+        assert!(images.iter().all(|i| i.agent.is_none()), "{images:?}");
+        // Only the sub-agent's step is in a sub-agent.
+        assert!(images[0].within.is_none() && images[2].within.is_none());
+        assert!(images[1].within.is_some());
+        assert!(t.holds_image("read", &nested.id) && !t.holds_image("show", &nested.id));
+        // After a reply, a tool's image is that agent's.
+        t.apply(
+            &started("reply", ItemKind::AssistantMessage, None),
+            Driver::Codex,
+        );
+        t.apply(&started("after", ItemKind::FileRead, None), Driver::Codex);
+        t.apply(
+            &Envelope::new(Event::Attachments {
+                refs: vec![image('d', Origin::AgentShown)],
+            })
+            .item("after"),
+            Driver::Codex,
+        );
+        let images = t.images();
+        assert_eq!(images.len(), 4);
+        assert_eq!(images[3].agent.as_deref(), Some(Driver::Codex.info().label));
     }
 
     fn delta(id: Option<&str>, stream: StreamKind, text: &str) -> Envelope {

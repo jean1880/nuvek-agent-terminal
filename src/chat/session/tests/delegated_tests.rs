@@ -11,6 +11,7 @@ use crate::delegation::seam::{
 };
 use agent_core::codex::CodexAdapter;
 use agent_core::delegation::mailbox::{DeliveryPlan, MessageKind};
+use agent_core::delegation::scope::Scope;
 use agent_core::delegation::{AuthorityEpoch, MessageId, OperationId, RunId, WorkerId};
 use serde_json::{json, Value};
 
@@ -75,9 +76,20 @@ struct TestPublish {
     published: RefCell<Vec<Envelope>>,
     persisted: RefCell<Vec<Envelope>>,
     cancelled: RefCell<Vec<u64>>,
+    /// The run the worker is in, and that of each event persisted in a run of its own.
+    scope: RefCell<Option<Scope>>,
+    placed: RefCell<Vec<(Scope, Envelope)>>,
 }
 
 impl ChildPublish for TestPublish {
+    fn scope(&self) -> Option<Scope> {
+        self.scope.borrow().clone()
+    }
+
+    fn persist_in(&self, scope: &Scope, _thread: &str, _provider: Option<&str>, env: &Envelope) {
+        self.placed.borrow_mut().push((scope.clone(), env.clone()));
+    }
+
     fn publish(&self, _generation: ProcessGeneration, env: Envelope) -> Option<Envelope> {
         self.published.borrow_mut().push(env.clone());
         Some(env)
@@ -428,6 +440,60 @@ fn a_delegated_task_starts_a_labelled_turn_and_is_never_a_user_message_or_queued
             .expect("events");
         assert!(stored.is_empty(), "{stored:?}");
         assert!(child.session.inner.queued_prompts.borrow().is_empty());
+        child.session.shutdown(false);
+    });
+}
+
+/// An image is stored off the main thread: it belongs to the run it came in, though the
+/// worker's next one began meanwhile.
+#[test]
+fn a_workers_image_belongs_to_the_run_it_came_in() {
+    in_loop(|ctx| {
+        let child = codex_child(Mode::Ask, TestGate::defer(false), |_| {});
+        let scope = |run: &str| Scope {
+            root: worker("parent001"),
+            worker: worker("child0001"),
+            generation: ProcessGeneration(1),
+            run: Some(RunId::from_suffix(run).expect("run id")),
+        };
+        let pixels = [10, 20, 30, 255].repeat(4);
+        let image = agent_kit::attachments::normalise_rgba(
+            2,
+            2,
+            pixels,
+            None,
+            agent_core::attachment::Origin::ToolResult,
+        )
+        .expect("image");
+        let image = agent_core::attachment::ToolImageSource::Inline {
+            mime: "image/png".into(),
+            data_base64: agent_kit::attachments::to_base64(&image.bytes),
+        };
+        *child.publish.scope.borrow_mut() = Some(scope("run000001"));
+        child
+            .session
+            .inner
+            .emit(Envelope::new(Event::ToolImage { image }).item("card"));
+        let from = child.session.shown_from(Some("shown".into()));
+        *child.publish.scope.borrow_mut() = Some(scope("run000002"));
+        assert!(pump_until(ctx, 10, || !child
+            .publish
+            .placed
+            .borrow()
+            .is_empty()));
+        let placed = child.publish.placed.borrow();
+        assert_eq!(placed[0].0, scope("run000001"));
+        assert!(matches!(placed[0].1.event, Event::Attachments { .. }));
+        let Event::Attachments { refs } = placed[0].1.event.clone() else {
+            unreachable!()
+        };
+        drop(placed);
+        // The same for a `show_image` call whose file was still being read.
+        assert_eq!(child.session.show_agent_images(from, refs), Ok(1));
+        let placed = child.publish.placed.borrow();
+        assert_eq!(placed[1].0, scope("run000001"));
+        assert_eq!(placed[1].1.item.as_deref(), Some("shown"));
+        drop(placed);
         child.session.shutdown(false);
     });
 }

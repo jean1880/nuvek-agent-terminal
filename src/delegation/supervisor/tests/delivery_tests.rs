@@ -1375,6 +1375,63 @@ fn a_worker_on_a_free_profile_stamps_its_turns_free() {
     });
 }
 
+/// An image stored once the worker's next run has begun is recorded, and delivered, in the run
+/// it came in.
+#[test]
+fn a_late_image_is_recorded_in_the_run_it_came_in() {
+    use crate::delegation::seam::ChildPublish;
+    in_context(async {
+        let (_dir, sup, root) = harness();
+        let worker = spawn_idle(&sup, &root, "late-image").await;
+        let publisher =
+            crate::delegation::publish::Publisher::new(Rc::downgrade(&sup), worker.clone());
+        let origin = ChildPublish::scope(&publisher).expect("scope");
+        assert!(origin.run.is_some());
+        let thread = {
+            let mut state = sup.state.borrow_mut();
+            let w = state.workers.get_mut(&worker).expect("worker");
+            w.run = Some(RunId::parse("r_laterRunAA").expect("run"));
+            w.row.backing_thread_id.clone().expect("thread")
+        };
+        assert_ne!(ChildPublish::scope(&publisher), Some(origin.clone()));
+        let image = Envelope::new(Event::Attachments { refs: Vec::new() }).item("card");
+        publisher.persist_in(&origin, "t", None, &image);
+        let mut link = None;
+        for _ in 0..100 {
+            let store = sup.services.handle.reader();
+            link = store
+                .events(&thread, None, 1024)
+                .expect("events")
+                .into_iter()
+                .find(|(_, e)| matches!(e.event, Event::Attachments { .. }))
+                .and_then(|(seq, _)| {
+                    store
+                        .delegation_event_links(seq)
+                        .expect("links")
+                        .into_iter()
+                        .find(|l| l.worker_id == worker.as_str())
+                });
+            if link.is_some() {
+                break;
+            }
+            gtk4::glib::timeout_future(Duration::from_millis(20)).await;
+        }
+        let link = link.expect("the image was stored with its link");
+        assert_eq!(
+            link.run_id.as_deref(),
+            origin.run.as_ref().map(RunId::as_str)
+        );
+        assert_eq!(link.process_generation, origin.generation.0 as i64);
+        sup.state
+            .borrow_mut()
+            .workers
+            .get_mut(&worker)
+            .expect("worker")
+            .run = None;
+        stop(&sup).await;
+    });
+}
+
 /// Two items still held by the stream sanitiser at the turn's end are released in the order
 /// they began.
 #[test]

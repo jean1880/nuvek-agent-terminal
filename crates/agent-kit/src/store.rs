@@ -31,6 +31,7 @@ use crate::heal_tail::HealTails;
 mod compare;
 pub mod delegation;
 pub mod delegation_typed;
+mod images;
 mod preflight;
 mod review;
 mod schedules;
@@ -42,6 +43,7 @@ mod spend;
 pub use compare::{
     kept_notice, CompareColumn, ForkColumns, KeepGroupOutcome, KeepOutcome, KeptFork, KeptGroup,
 };
+pub use images::{ImagePlace, ImageRun, ImageWorker, StoredImage};
 pub use preflight::{BACKUP_DIR, PRE_V4_BACKUP_KEY};
 pub use review::ReviewDraft;
 pub use schedules::{NewSchedule, ScheduleRecord, ScheduleRunUpdate};

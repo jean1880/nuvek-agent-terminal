@@ -964,10 +964,13 @@ pub struct DiffPanel {
     changes_page: gtk4::Box,
     /// The Activity page: the thread's activity summary, put there by the window.
     activity_page: gtk4::Box,
-    /// Changes and Activity, one shown at a time under the panel's switch.
+    /// The Images page: the thread's images, put there by the window.
+    images_page: gtk4::Box,
+    /// Changes, Activity and Images, one shown at a time under the panel's switch.
     pages: gtk4::Stack,
     #[cfg_attr(not(test), allow(dead_code))]
     show_activity: gtk4::ToggleButton,
+    show_images: gtk4::ToggleButton,
     /// The window the panel is popped out into, if it is.
     detached: Rc<RefCell<Option<adw::Window>>>,
     /// The parent window's destroy handler while popped out, to drop on docking.
@@ -1292,7 +1295,8 @@ impl DiffPanel {
         let root = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
             .build();
-        // Changes and the thread's Activity share the panel; a thread opens on Changes.
+        // Changes, the thread's Activity and its Images share the panel; a thread opens on
+        // Changes.
         let show_changes = gtk4::ToggleButton::builder()
             .label("Changes")
             .active(true)
@@ -1303,6 +1307,14 @@ impl DiffPanel {
             .hexpand(true)
             .group(&show_changes)
             .tooltip_text("What the thread did: its turns, branches, files and tools")
+            .build();
+        let show_images = gtk4::ToggleButton::builder()
+            .label("Images")
+            .hexpand(true)
+            .group(&show_changes)
+            .tooltip_text(
+                "Every image in the thread and its sub-agents: screenshots, images read and shown",
+            )
             .build();
         let switch = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Horizontal)
@@ -1315,6 +1327,7 @@ impl DiffPanel {
         switch.update_property(&[gtk4::accessible::Property::Label("Panel")]);
         switch.append(&show_changes);
         switch.append(&show_activity);
+        switch.append(&show_images);
         let changes_page = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
             .vexpand(true)
@@ -1324,16 +1337,28 @@ impl DiffPanel {
             .orientation(gtk4::Orientation::Vertical)
             .vexpand(true)
             .build();
+        let images_page = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .vexpand(true)
+            .build();
         let pages = gtk4::Stack::builder().vexpand(true).build();
         pages.add_named(&changes_page, Some("changes"));
         pages.add_named(&activity_page, Some("activity"));
+        pages.add_named(&images_page, Some("images"));
         pages.set_visible_child_name("changes");
-        let shown = pages.downgrade();
-        show_activity.connect_toggled(move |b| {
-            if let Some(pages) = shown.upgrade() {
-                pages.set_visible_child_name(if b.is_active() { "activity" } else { "changes" });
-            }
-        });
+        // The three toggles are a group: the one turned on names the page.
+        for (button, page) in [
+            (&show_changes, "changes"),
+            (&show_activity, "activity"),
+            (&show_images, "images"),
+        ] {
+            let shown = pages.downgrade();
+            button.connect_toggled(move |b| {
+                if let Some(pages) = shown.upgrade().filter(|_| b.is_active()) {
+                    pages.set_visible_child_name(page);
+                }
+            });
+        }
         root.append(&switch);
         root.append(&pages);
 
@@ -1342,8 +1367,10 @@ impl DiffPanel {
             content,
             changes_page,
             activity_page,
+            images_page,
             pages,
             show_activity,
+            show_images,
             detached: Rc::new(RefCell::new(None)),
             parent_watch: Rc::new(RefCell::new(None)),
             pop,
@@ -1597,17 +1624,31 @@ impl DiffPanel {
         }
     }
 
-    /// Whether the Activity page is the one shown.
+    /// Whether the Activity page is the one shown (tests).
+    #[cfg(test)]
     pub fn activity_shown(&self) -> bool {
         self.pages.visible_child_name().as_deref() == Some("activity")
     }
 
-    /// What F6 reaches in the panel: the page on show (Changes, or the Activity summary).
+    /// Puts the thread's images on the panel's Images page (once).
+    pub fn set_images(&self, widget: &impl IsA<gtk4::Widget>) {
+        if self.images_page.first_child().is_none() {
+            self.images_page.append(widget);
+        }
+    }
+
+    /// Shows the Images page, as the panel's switch does.
+    pub fn show_images(&self) {
+        self.show_images.set_active(true);
+    }
+
+    /// What F6 reaches in the panel: the page on show (Changes, the Activity summary or the
+    /// Images).
     pub fn region_root(&self) -> gtk4::Widget {
-        if self.activity_shown() {
-            self.activity_page.clone().upcast()
-        } else {
-            self.content.clone().upcast()
+        match self.pages.visible_child_name().as_deref() {
+            Some("activity") => self.activity_page.clone().upcast(),
+            Some("images") => self.images_page.clone().upcast(),
+            _ => self.content.clone().upcast(),
         }
     }
 
@@ -2945,6 +2986,65 @@ pub(crate) mod tests {
         panel.show_activity(false);
         crate::testutil::settle(&ctx);
         assert!(!panel.activity_shown());
+        window.destroy();
+    }
+
+    /// The Images page gathers every image in the thread as a tile, once the history is
+    /// replayed, and F6 reaches it while it is the page shown.
+    #[test]
+    #[ignore = "native GTK layout; run alone in an isolated display"]
+    fn native_the_images_page_shows_every_image_in_the_thread() {
+        let ctx = crate::testutil::native_init();
+        let panel = DiffPanel::new(&crate::theme::Theme::diff_colours(Default::default()));
+        let view = crate::chat::view::ChatView::new(crate::chat::view::demo::demo_backend());
+        let gallery = view.image_gallery().expect("a gallery");
+        assert_eq!(view.image_gallery().as_ref(), Some(&gallery), "built once");
+        panel.set_images(&gallery);
+        let window = gtk4::Window::new();
+        window.set_default_size(420, 640);
+        window.set_child(Some(&panel.root));
+        window.present();
+        crate::testutil::settle(&ctx);
+        // Replayed while the page is hidden: shown, it catches up. The refs name no stored
+        // blob, so each tile says it is unavailable; the page still lists them.
+        use agent_core::attachment::{user_message_input, AttachmentKind, AttachmentRef, Origin};
+        use agent_core::event::{Envelope, Event, ItemKind};
+        let image = |c: char, origin| AttachmentRef {
+            id: c.to_string().repeat(64),
+            kind: AttachmentKind::Image,
+            mime: "image/png".into(),
+            width: 640,
+            height: 480,
+            bytes: 1000,
+            name: None,
+            origin,
+        };
+        view.replay(&[
+            Envelope::item_started(
+                "u",
+                ItemKind::UserMessage,
+                "",
+                user_message_input(false, &[image('a', Origin::User), image('b', Origin::User)]),
+                None,
+            ),
+            Envelope::item_started("read", ItemKind::FileRead, "Read", None, None),
+            Envelope::new(Event::Attachments {
+                refs: vec![image('c', Origin::ToolResult)],
+            })
+            .item("read"),
+        ]);
+        panel.show_images();
+        crate::testutil::settle(&ctx);
+        assert!(gallery.is_mapped());
+        assert_eq!(
+            panel.region_root(),
+            panel.images_page.clone().upcast::<gtk4::Widget>()
+        );
+        let tiles = crate::testutil::descendants(&gallery)
+            .into_iter()
+            .filter(|w| w.has_css_class("gallery-tile"))
+            .count();
+        assert_eq!(tiles, 3);
         window.destroy();
     }
 

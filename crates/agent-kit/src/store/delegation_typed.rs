@@ -3183,6 +3183,10 @@ fn event_summary(env: &Envelope) -> (String, Option<StateRef>) {
             None,
         ),
         Event::DelegatedMessage { text, .. } => (text.clone(), None),
+        Event::Attachments { refs } => match refs.len() {
+            1 => ("showed an image".to_owned(), None),
+            n => (format!("showed {n} images"), None),
+        },
         // Never a token stream: content is summarised by its item, not its deltas.
         Event::ContentDelta { .. } | Event::ContentSnapshot { .. } => ("activity".to_owned(), None),
         other => (super::event_kind(other), None),

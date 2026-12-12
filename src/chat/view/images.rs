@@ -71,6 +71,15 @@ pub fn from_whom(r: &AttachmentRef, agent: Option<&str>) -> String {
     }
 }
 
+/// [`from_whom`], and the sub-agent it happened in: "from a tool, in sub-agent reviewer".
+pub fn source_text(r: &AttachmentRef, agent: Option<&str>, within: Option<&str>) -> String {
+    let from = from_whom(r, agent);
+    match within {
+        Some(name) => format!("{from}, in sub-agent {name}"),
+        None => from,
+    }
+}
+
 /// A byte count as people read it ("1.2 MB", "84 KB").
 pub fn human_size(bytes: u64) -> String {
     match bytes {
@@ -80,13 +89,55 @@ pub fn human_size(bytes: u64) -> String {
     }
 }
 
-/// A group of images drawn at `place`. `agent` names who showed them, for the viewer.
-pub fn group(refs: &[AttachmentRef], place: Place, agent: Option<&str>) -> gtk4::Widget {
+/// Opens image `r` (pressed in widget `from`) with the rest of its thread's images around it.
+/// A tile given none opens the viewer on its own group (the composer's tray, a test).
+pub type Open = Rc<dyn Fn(&gtk4::Widget, &AttachmentRef)>;
+
+/// Goes to where the image at this place in the viewer's list sits ("Show in Conversation").
+pub type Jump = Rc<dyn Fn(usize)>;
+
+/// Which texture a tile draws.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Detail {
+    /// The stored image: a conversation shows few at once.
+    Full,
+    /// A small copy, for a page of many.
+    Thumbnail,
+}
+
+/// One image as the viewer steps through it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Viewed {
+    pub image: AttachmentRef,
+    /// Who showed it, by name, for "from …".
+    pub agent: Option<String>,
+    /// The sub-agent it came from, by name, when it was one.
+    pub within: Option<String>,
+    /// Whether the viewer can go to where it sits.
+    pub placed: bool,
+}
+
+/// A group of images drawn at `place`. `agent` names who showed them, for the viewer; `open`
+/// opens one among the thread's images rather than only this group's.
+pub fn group(
+    refs: &[AttachmentRef],
+    place: Place,
+    agent: Option<&str>,
+    open: Option<&Open>,
+) -> gtk4::Widget {
     let refs: Rc<[AttachmentRef]> = refs.into();
     let agent: Rc<Option<String>> = Rc::new(agent.map(str::to_owned));
     if refs.len() == 1 {
         let (w, h) = fitted(refs[0].width, refs[0].height, place.single());
-        let tile = tile(&refs, 0, (w, h), gtk4::ContentFit::Contain, &agent);
+        let tile = tile(
+            &refs,
+            0,
+            (w, h),
+            gtk4::ContentFit::Contain,
+            &agent,
+            open,
+            Detail::Full,
+        );
         tile.add_css_class("image-group");
         tile.set_halign(gtk4::Align::Start);
         return tile.upcast();
@@ -99,7 +150,15 @@ pub fn group(refs: &[AttachmentRef], place: Place, agent: Option<&str>) -> gtk4:
     let cols = columns(refs.len());
     let side = place.tile();
     for i in 0..refs.len() {
-        let t = tile(&refs, i, (side, side), gtk4::ContentFit::Cover, &agent);
+        let t = tile(
+            &refs,
+            i,
+            (side, side),
+            gtk4::ContentFit::Cover,
+            &agent,
+            open,
+            Detail::Full,
+        );
         let i = i32::try_from(i).unwrap_or(0);
         grid.attach(&t, i % cols, i / cols, 1, 1);
     }
@@ -111,13 +170,21 @@ pub fn group(refs: &[AttachmentRef], place: Place, agent: Option<&str>) -> gtk4:
 }
 
 /// Up to three small thumbnails and "+N" for a collapsed tool card's header.
-pub fn strip(refs: &[AttachmentRef]) -> gtk4::Box {
+pub fn strip(refs: &[AttachmentRef], open: Option<&Open>) -> gtk4::Box {
     let refs: Rc<[AttachmentRef]> = refs.into();
     let agent = Rc::new(None);
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 3);
     row.add_css_class("image-strip");
     for i in 0..refs.len().min(3) {
-        let t = tile(&refs, i, (24, 24), gtk4::ContentFit::Cover, &agent);
+        let t = tile(
+            &refs,
+            i,
+            (24, 24),
+            gtk4::ContentFit::Cover,
+            &agent,
+            open,
+            Detail::Full,
+        );
         t.add_css_class("thumb");
         row.append(&t);
     }
@@ -136,6 +203,8 @@ pub fn tile(
     size: (i32, i32),
     fit: gtk4::ContentFit,
     agent: &Rc<Option<String>>,
+    open: Option<&Open>,
+    detail: Detail,
 ) -> gtk4::Overlay {
     let r = refs[index].clone();
     let frame = gtk4::Overlay::new();
@@ -186,10 +255,17 @@ pub fn tile(
         #[strong]
         texture,
         async move {
-            match crate::attachments::texture(&r).await {
+            let loaded = match detail {
+                Detail::Full => crate::attachments::texture(&r).await,
+                Detail::Thumbnail => crate::attachments::thumbnail(&r).await,
+            };
+            match loaded {
                 Ok(t) => {
                     picture.set_paintable(Some(&t));
-                    *texture.borrow_mut() = Some(t);
+                    // A small copy is only drawn: never copied or dragged out as the image.
+                    if detail == Detail::Full {
+                        *texture.borrow_mut() = Some(t);
+                    }
                 }
                 Err(why) => {
                     let gone = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
@@ -208,10 +284,12 @@ pub fn tile(
         }
     ));
 
-    let open = {
-        let refs = refs.clone();
-        let agent = agent.clone();
-        move |from: &gtk4::Overlay| open_viewer(from, refs.clone(), index, agent.clone())
+    let open: Rc<dyn Fn(&gtk4::Overlay)> = {
+        let (refs, agent, thread) = (refs.clone(), agent.clone(), open.cloned());
+        Rc::new(move |from: &gtk4::Overlay| match &thread {
+            Some(open) => open(from.upcast_ref(), &refs[index]),
+            None => open_viewer(from, viewed(&refs, agent.as_deref()), index, None),
+        })
     };
     let click = gtk4::GestureClick::new();
     click.set_button(gdk::BUTTON_PRIMARY);
@@ -230,6 +308,8 @@ pub fn tile(
     keys.connect_key_pressed(glib::clone!(
         #[weak]
         frame,
+        #[strong]
+        open,
         #[upgrade_or]
         glib::Propagation::Proceed,
         move |_, key, _, _| match key {
@@ -249,12 +329,10 @@ pub fn tile(
         #[strong]
         refs,
         #[strong]
-        agent,
-        #[strong]
-        texture,
+        open,
         move |g, _, x, y| {
             g.set_state(gtk4::EventSequenceState::Claimed);
-            context_menu(&frame, &refs, index, &agent, &texture, (x, y));
+            context_menu(&frame, &refs[index], &open, (x, y));
         }
     ));
     frame.add_controller(menu_click);
@@ -277,10 +355,8 @@ pub fn tile(
 /// The image menu: Open, Copy Image, Save As….
 fn context_menu(
     from: &gtk4::Overlay,
-    refs: &Rc<[AttachmentRef]>,
-    index: usize,
-    agent: &Rc<Option<String>>,
-    texture: &Rc<RefCell<Option<gdk::Texture>>>,
+    r: &AttachmentRef,
+    open_viewer: &Rc<dyn Fn(&gtk4::Overlay)>,
     at: (f64, f64),
 ) {
     let popover = gtk4::Popover::new();
@@ -340,33 +416,34 @@ fn context_menu(
         #[weak]
         from,
         #[strong]
-        refs,
-        #[strong]
-        agent,
+        open_viewer,
         move |_| {
             popover.popdown();
-            open_viewer(&from, refs.clone(), index, agent.clone());
+            open_viewer(&from);
         }
     ));
+    let r = r.clone();
     copy.connect_clicked(glib::clone!(
         #[weak]
         popover,
         #[weak]
         from,
         #[strong]
-        texture,
+        r,
         move |_| {
             popover.popdown();
-            match texture.borrow().as_ref() {
-                Some(t) => {
-                    from.clipboard().set_texture(t);
-                    toast(&from, "Image copied");
+            let r = r.clone();
+            glib::spawn_future_local(async move {
+                match crate::attachments::texture(&r).await {
+                    Ok(t) => {
+                        from.clipboard().set_texture(&t);
+                        toast(&from, "Image copied");
+                    }
+                    Err(why) => toast(&from, &format!("Couldn't copy the image: {why}")),
                 }
-                None => toast(&from, "The image isn't loaded yet"),
-            }
+            });
         }
     ));
-    let r = refs[index].clone();
     save.connect_clicked(glib::clone!(
         #[weak]
         popover,
@@ -462,15 +539,52 @@ fn open_externally(from: &impl IsA<gtk4::Widget>, r: &AttachmentRef) {
     });
 }
 
-/// The viewer: the image fitted to the window (a click or Z shows it at 100 %), its siblings a
-/// Left/Right away, and Copy Image, Save As… and Open in Image Viewer in its header. Closes on
-/// Escape or a click outside, as every dialog does.
+/// A group's images as the viewer steps through them, all from `agent`, in no item.
+pub fn viewed(refs: &[AttachmentRef], agent: Option<&str>) -> Rc<[Viewed]> {
+    refs.iter()
+        .map(|r| Viewed {
+            image: r.clone(),
+            agent: agent.map(str::to_owned),
+            within: None,
+            placed: false,
+        })
+        .collect()
+}
+
+/// Where a step of `delta` from `current` lands among `len` images: `Home`/`End` are
+/// `isize::MIN`/`isize::MAX`. `None` when it would leave the list or stay put.
+pub fn stepped(current: usize, delta: isize, len: usize) -> Option<usize> {
+    if len == 0 {
+        return None;
+    }
+    let target = match delta {
+        isize::MIN => 0,
+        isize::MAX => len - 1,
+        d => {
+            let i = current as isize + d;
+            if i < 0 || i as usize >= len {
+                return None;
+            }
+            i as usize
+        }
+    };
+    (target != current).then_some(target)
+}
+
+/// The viewer: the image fitted to the window (a click or Z shows it at 100 %), the others a
+/// Left/Right away (Home and End: the first and last), and Copy Image, Save As… and Open in
+/// Image Viewer in its header. Given `jump`, an image in a transcript item offers Show in
+/// Conversation, which closes the viewer and goes there. Closes on Escape or a click outside,
+/// as every dialog does.
 pub fn open_viewer(
     from: &impl IsA<gtk4::Widget>,
-    refs: Rc<[AttachmentRef]>,
+    images: Rc<[Viewed]>,
     index: usize,
-    agent: Rc<Option<String>>,
+    jump: Option<Jump>,
 ) {
+    if images.is_empty() {
+        return;
+    }
     let dialog = adw::Dialog::new();
     dialog.add_css_class("image-viewer");
     dialog.set_content_width(960);
@@ -491,10 +605,16 @@ pub fn open_viewer(
     zoom.set_icon_name("at-zoom-original-symbolic");
     zoom.set_tooltip_text(Some("Actual Size (Z)"));
     zoom.update_property(&[gtk4::accessible::Property::Label("Actual size")]);
+    let locate = gtk4::Button::with_label("Show in Conversation");
+    locate.set_tooltip_text(Some(
+        "Close the viewer and go to the message this image is in",
+    ));
+    locate.set_visible(false);
     header.pack_end(&external);
     header.pack_end(&save);
     header.pack_end(&copy);
     header.pack_start(&zoom);
+    header.pack_start(&locate);
 
     let picture = gtk4::Picture::new();
     picture.set_content_fit(gtk4::ContentFit::Contain);
@@ -534,31 +654,35 @@ pub fn open_viewer(
     toolbar.set_content(Some(&toasts));
     dialog.set_child(Some(&toolbar));
 
-    let current = Rc::new(Cell::new(index.min(refs.len().saturating_sub(1))));
+    let current = Rc::new(Cell::new(index.min(images.len() - 1)));
     let shown: Rc<RefCell<Option<gdk::Texture>>> = Rc::default();
+    let has_jump = jump.is_some();
     let show = {
-        let (refs, agent, current, shown) = (refs.clone(), agent, current.clone(), shown.clone());
+        let (images, current, shown) = (images.clone(), current.clone(), shown.clone());
         // Weak: the buttons hold `step`, which holds this; strong widgets here would be a cycle
         // that keeps every viewer (and its texture) alive after it closes.
-        let (title, picture, prev, next, counter) = (
+        let (title, picture, prev, next, counter, locate) = (
             title.downgrade(),
             picture.downgrade(),
             prev.downgrade(),
             next.downgrade(),
             counter.downgrade(),
+            locate.downgrade(),
         );
         Rc::new(move || {
-            let (Some(title), Some(picture), Some(prev), Some(next), Some(counter)) = (
+            let (Some(title), Some(picture), Some(prev), Some(next), Some(counter), Some(locate)) = (
                 title.upgrade(),
                 picture.upgrade(),
                 prev.upgrade(),
                 next.upgrade(),
                 counter.upgrade(),
+                locate.upgrade(),
             ) else {
                 return;
             };
             let i = current.get();
-            let r = refs[i].clone();
+            let seen = &images[i];
+            let r = seen.image.clone();
             let heading = r.name.clone().unwrap_or_else(|| "Image".to_owned());
             title.set_title(&heading);
             title.set_subtitle(&format!(
@@ -566,15 +690,16 @@ pub fn open_viewer(
                 r.width,
                 r.height,
                 human_size(r.bytes),
-                from_whom(&r, agent.as_deref())
+                source_text(&r, seen.agent.as_deref(), seen.within.as_deref())
             ));
-            let many = refs.len() > 1;
+            locate.set_visible(has_jump && seen.placed);
+            let many = images.len() > 1;
             prev.set_visible(many);
             next.set_visible(many);
             counter.set_visible(many);
             prev.set_sensitive(i > 0);
-            next.set_sensitive(i + 1 < refs.len());
-            counter.set_text(&format!("{} of {}", i + 1, refs.len()));
+            next.set_sensitive(i + 1 < images.len());
+            counter.set_text(&format!("{} of {}", i + 1, images.len()));
             picture.set_paintable(None::<&gdk::Paintable>);
             picture.update_property(&[gtk4::accessible::Property::Label(&r.accessible_label())]);
             *shown.borrow_mut() = None;
@@ -601,15 +726,26 @@ pub fn open_viewer(
         })
     };
     let step = {
-        let (current, refs, show) = (current.clone(), refs.clone(), show.clone());
+        let (current, len, show) = (current.clone(), images.len(), show.clone());
         Rc::new(move |delta: isize| {
-            let i = current.get() as isize + delta;
-            if i >= 0 && (i as usize) < refs.len() {
-                current.set(i as usize);
+            if let Some(i) = stepped(current.get(), delta, len) {
+                current.set(i);
                 show();
             }
         })
     };
+    if let Some(jump) = jump {
+        locate.connect_clicked(glib::clone!(
+            #[weak]
+            dialog,
+            #[strong]
+            current,
+            move |_| {
+                dialog.close();
+                jump(current.get());
+            }
+        ));
+    }
     prev.connect_clicked(glib::clone!(
         #[strong]
         step,
@@ -665,6 +801,14 @@ pub fn open_viewer(
                 step(1);
                 glib::Propagation::Stop
             }
+            gdk::Key::Home | gdk::Key::KP_Home => {
+                step(isize::MIN);
+                glib::Propagation::Stop
+            }
+            gdk::Key::End | gdk::Key::KP_End => {
+                step(isize::MAX);
+                glib::Propagation::Stop
+            }
             gdk::Key::z | gdk::Key::Z => {
                 zoom.set_active(!zoom.is_active());
                 glib::Propagation::Stop
@@ -690,19 +834,19 @@ pub fn open_viewer(
         #[weak]
         toasts,
         #[strong]
-        refs,
+        images,
         #[strong]
         current,
-        move |_| save_as(&toasts, &refs[current.get()])
+        move |_| save_as(&toasts, &images[current.get()].image)
     ));
     external.connect_clicked(glib::clone!(
         #[weak]
         toasts,
         #[strong]
-        refs,
+        images,
         #[strong]
         current,
-        move |_| open_externally(&toasts, &refs[current.get()])
+        move |_| open_externally(&toasts, &images[current.get()].image)
     ));
     show();
     dialog.present(Some(from.as_ref()));
@@ -739,6 +883,23 @@ mod tests {
     }
 
     #[test]
+    fn the_viewer_steps_within_the_list_and_home_and_end_reach_its_ends() {
+        assert_eq!(stepped(0, 1, 3), Some(1));
+        assert_eq!(stepped(2, 1, 3), None);
+        assert_eq!(stepped(0, -1, 3), None);
+        assert_eq!(stepped(1, isize::MIN, 3), Some(0));
+        assert_eq!(stepped(1, isize::MAX, 3), Some(2));
+        // Already there: nothing to redraw.
+        assert_eq!(stepped(2, isize::MAX, 3), None);
+        assert_eq!(stepped(0, isize::MIN, 3), None);
+        assert_eq!(stepped(0, 1, 0), None);
+        let refs = [r(None, 1, 1, Origin::AgentShown)];
+        let seen = viewed(&refs, Some("Codex"));
+        assert_eq!(seen[0].agent.as_deref(), Some("Codex"));
+        assert!(!seen[0].placed);
+    }
+
+    #[test]
     fn the_viewer_says_whose_image_and_how_big() {
         assert_eq!(from_whom(&r(None, 1, 1, Origin::User), None), "from you");
         assert_eq!(
@@ -748,6 +909,10 @@ mod tests {
         assert_eq!(
             from_whom(&r(None, 1, 1, Origin::ToolResult), None),
             "from a tool"
+        );
+        assert_eq!(
+            source_text(&r(None, 1, 1, Origin::ToolResult), None, Some("reviewer")),
+            "from a tool, in sub-agent reviewer"
         );
         assert_eq!(human_size(1_234_567), "1.2 MB");
         assert_eq!(human_size(84_200), "84 KB");

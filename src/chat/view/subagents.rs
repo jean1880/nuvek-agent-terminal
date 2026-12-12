@@ -435,6 +435,7 @@ pub struct SubagentPanel {
     status: gtk4::Label,
     asked: gtk4::Box,
     asked_text: gtk4::Label,
+    scroller: gtk4::ScrolledWindow,
     /// Where the sub-agent's own steps go, in order.
     steps: gtk4::Box,
     empty: gtk4::Label,
@@ -496,6 +497,7 @@ impl SubagentPanel {
         let dialog = follow_dialog("", 760, 640, &scroller);
         Rc::new_cyclic(|this| Self {
             dialog,
+            scroller,
             id: id.to_owned(),
             sink,
             title,
@@ -609,6 +611,68 @@ impl SubagentPanel {
         }
     }
 
+    /// Lets the lists of `owners` (cards, or the panel itself under its own id) build all their
+    /// steps at the next refresh, not only the newest.
+    pub(super) fn uncap(&self, owners: impl IntoIterator<Item = String>) {
+        self.uncapped.borrow_mut().extend(owners);
+    }
+
+    /// Brings step `id` to the top of the panel once it is laid out. The panel opens on its
+    /// end and its cards settle over a few frames, so the place is held until it stays put.
+    /// False when the step is not built.
+    pub(super) fn show_step(&self, id: &str) -> bool {
+        const MARGIN: f64 = 12.0;
+        /// Frames in a row the step must already be in place.
+        const SETTLED: u32 = 5;
+        /// Frames after which the panel is left as it is.
+        const LIMIT: u32 = 180;
+        let Some(row) = self.rows.borrow().get(id).map(Row::widget) else {
+            return false;
+        };
+        let row = row.downgrade();
+        let (held, frames) = (std::cell::Cell::new(0), std::cell::Cell::new(0));
+        self.scroller.add_tick_callback(move |scroller, _| {
+            frames.set(frames.get() + 1);
+            let Some(row) = row.upgrade().filter(|_| frames.get() <= LIMIT) else {
+                return gtk4::glib::ControlFlow::Break;
+            };
+            let Some(bounds) = row
+                .compute_bounds(scroller)
+                .filter(|_| row.is_mapped() && row.height() > 0)
+            else {
+                return gtk4::glib::ControlFlow::Continue;
+            };
+            let adj = scroller.vadjustment();
+            let target = (adj.value() + f64::from(bounds.y()) - MARGIN).clamp(
+                adj.lower(),
+                (adj.upper() - adj.page_size()).max(adj.lower()),
+            );
+            if (adj.value() - target).abs() < 1.0 {
+                held.set(held.get() + 1);
+                if held.get() >= SETTLED {
+                    return gtk4::glib::ControlFlow::Break;
+                }
+            } else {
+                held.set(0);
+                adj.set_value(target);
+            }
+            gtk4::glib::ControlFlow::Continue
+        });
+        true
+    }
+
+    /// Whether step `id` is in the panel's visible part (tests).
+    #[cfg(test)]
+    pub fn step_in_view(&self, id: &str) -> bool {
+        self.row_widget(id)
+            .filter(|row| row.is_mapped())
+            .and_then(|row| row.compute_bounds(&self.scroller))
+            .is_some_and(|b| {
+                b.y() + b.height() > 0.0
+                    && f64::from(b.y()) < self.scroller.vadjustment().page_size()
+            })
+    }
+
     /// A supervised worker owns its own reducer. Its turn/model/usage state never enters the
     /// root reducer; this panel renders its top-level rows using the identical card builder.
     pub(super) fn refresh_scoped(
@@ -627,6 +691,26 @@ impl SubagentPanel {
         self.error.set_visible(false);
         self.empty.set_text("No activity recorded for this run.");
         self.empty.set_visible(model.order().is_empty());
+        self.sync_list(model, &self.id, model.order(), &self.steps, changed);
+    }
+
+    /// Shows `model`, a part of a stored conversation, under `title` and a line saying what it
+    /// is.
+    pub(super) fn refresh_excerpt(
+        &self,
+        model: &Transcript,
+        title: &str,
+        what: &str,
+        changed: &[String],
+    ) {
+        self.dialog.set_title(title);
+        set_if_changed(&self.title, title);
+        set_if_changed(&self.status, what);
+        for hidden in [&self.asked, &self.reported, &self.error] {
+            hidden.set_visible(false);
+        }
+        self.identity.set_visible(false);
+        self.empty.set_visible(false);
         self.sync_list(model, &self.id, model.order(), &self.steps, changed);
     }
 

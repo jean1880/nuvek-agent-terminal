@@ -207,6 +207,45 @@ impl crate::chat::PromptSource for ThreadPrompts {
     }
 }
 
+/// Every image of a thread and its workers, read from the store.
+struct ThreadImageSource {
+    thread: String,
+}
+
+impl crate::chat::ImageSource for ThreadImageSource {
+    fn read(&self) -> crate::chat::ImagesRead {
+        let thread = self.thread.clone();
+        std::boxed::Box::pin(async move {
+            match store_job(move |s| s.thread_images(&thread)).await {
+                Some(Ok(images)) => Ok(images),
+                Some(Err(e)) => {
+                    warn!("Cannot read a thread's images: {e}");
+                    Err("the thread store could not be read".to_owned())
+                }
+                None => Err("the thread store did not answer".to_owned()),
+            }
+        })
+    }
+
+    fn around(
+        &self,
+        place: &agent_kit::store::ImagePlace,
+        run: Option<&agent_kit::store::ImageRun>,
+    ) -> crate::chat::AroundRead {
+        let (place, run) = (place.clone(), run.cloned());
+        std::boxed::Box::pin(async move {
+            match store_job(move |s| s.events_around(&place, run.as_ref())).await {
+                Some(Ok(events)) => Ok(events),
+                Some(Err(e)) => {
+                    warn!("Cannot read the conversation around an image: {e}");
+                    Err("the thread store could not be read".to_owned())
+                }
+                None => Err("the thread store did not answer".to_owned()),
+            }
+        })
+    }
+}
+
 pub(super) fn thread_owner(thread: &str) -> Option<super::super::AgentTerminalWindow> {
     OPEN_THREADS.with(|registry| {
         registry_owner(&mut registry.borrow_mut(), thread, |weak| {
@@ -6819,6 +6858,13 @@ impl AgentTerminalWindow {
         ) {
             panel.set_activity(&summary);
         }
+        // And its Images page gathers the thread's images.
+        if let (Some(gallery), Some(panel)) = (
+            view.image_gallery(),
+            self.with_page_tab(page, |t| t.diff_panel.clone()),
+        ) {
+            panel.set_images(&gallery);
+        }
         view.set_diff_source(diffs);
         view.set_prompt_source(Rc::new(ThreadPrompts {
             thread: thread.clone(),
@@ -6830,7 +6876,12 @@ impl AgentTerminalWindow {
             view.set_workspace(std::path::Path::new(&dir));
         }
         if demo.is_some() {
+            // Its script is never stored: the view lists the images it holds itself.
             crate::chat::view::demo::configure_demo_view(&view);
+        } else {
+            view.set_image_source(Rc::new(ThreadImageSource {
+                thread: thread.clone(),
+            }));
         }
         view.replay_by_agent(&history);
         // The loading skeleton (see `add_thread_page`) gives way to the view.
@@ -8962,6 +9013,27 @@ impl AgentTerminalWindow {
                 );
             }
             ViewAction::ReviewComment(comment) => self.add_card_comment(thread, comment.clone()),
+            ViewAction::ShowImages => {
+                // A thread on another machine has no Changes panel: its images get a dialog.
+                if remote.is_some() {
+                    if let Some(view) = self.with_chat(thread, |c| c.view.clone()).flatten() {
+                        view.show_images_dialog();
+                    }
+                } else if let Some(page) = self.page_of_thread(thread) {
+                    self.show_changes(&page);
+                    if let Some(panel) = self.with_page_tab(&page, |t| t.diff_panel.clone()) {
+                        panel.show_images();
+                    }
+                }
+            }
+            ViewAction::ConversationShown => {
+                // A panel laid over the page would hide where the transcript just went.
+                if let Some(panel) = self.with_thread_tab(thread, |t| t.diff_panel.clone()) {
+                    if super::panel_overlaid(&panel) && panel.is_beside() {
+                        panel.set_shown(false);
+                    }
+                }
+            }
             ViewAction::ShowChanges => {
                 if let Some(page) = self.page_of_thread(thread) {
                     self.show_changes(&page);

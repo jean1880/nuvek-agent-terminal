@@ -28,6 +28,7 @@ mod form_card;
 mod form_draft;
 mod git_card;
 mod header;
+mod image_gallery;
 mod images;
 mod interruption;
 pub(crate) mod markdown;
@@ -40,6 +41,7 @@ mod shelf;
 mod subagent_shelf;
 mod subagents;
 mod thinking;
+mod thread_images;
 mod transcript;
 mod tray;
 mod typeahead;
@@ -88,6 +90,10 @@ pub enum ViewAction {
     NewThread,
     /// A turn's changes row: show this thread's Changes panel.
     ShowChanges,
+    /// `/images`: every image of the thread and its sub-agents.
+    ShowImages,
+    /// The transcript went to a place the user asked for: what covers it gives way.
+    ConversationShown,
     /// `/handoff [agent]`.
     Handoff { target: Option<Driver> },
     /// `/fork`.
@@ -307,6 +313,8 @@ pub(crate) struct Inner {
     activity_listeners: RefCell<Vec<Rc<dyn Fn()>>>,
     /// The Activity tab's summary, once the window asked for it.
     summary: RefCell<Option<Rc<activity_summary::ActivitySummary>>>,
+    /// Every image of the thread and its workers, and the galleries showing them.
+    images: thread_images::ThreadImages,
 }
 
 impl Inner {
@@ -546,6 +554,7 @@ impl ChatView {
                 activity_queued: Cell::new(false),
                 activity_listeners: RefCell::new(Vec::new()),
                 summary: RefCell::new(None),
+                images: thread_images::ThreadImages::default(),
             }
         });
 
@@ -1134,6 +1143,7 @@ impl Inner {
     }
 
     fn apply(self: &Rc<Self>, env: &Envelope) {
+        self.note_image(env);
         self.activity
             .borrow_mut()
             .apply_root(env, Some(activity_map::now_ms()));
@@ -1895,6 +1905,15 @@ impl Inner {
                     source.open_location(location, self.transcript.widget().clone().upcast());
                 }
             }
+            RowEvent::OpenImage { item, image } => {
+                let from = self.transcript.widget().clone().upcast();
+                let place = image_gallery::OpenedFrom {
+                    worker: None,
+                    run: None,
+                    item: &item,
+                };
+                self.open_image(&from, place, &image);
+            }
         }
     }
 
@@ -2028,6 +2047,7 @@ impl Inner {
                 }
             },
             BuiltinAction::CompareForks => self.emit(ViewAction::CompareForks),
+            BuiltinAction::OpenImages => self.emit(ViewAction::ShowImages),
             BuiltinAction::AskSeveral => {
                 let draft = args.trim();
                 let initial = (!draft.is_empty()).then(|| draft.to_owned());
@@ -5585,6 +5605,7 @@ pub(crate) mod tests {
         subagents::tests::a_long_sub_agent_opens_on_its_newest_steps();
         subagents::tests::names_are_never_squeezed_into_a_column();
         delegation::tests::ui_checks();
+        image_gallery::tests::gallery_ui_checks();
         let backend = StubBackend::new(Driver::Claude);
         let view = ChatView::new(backend.clone());
         // A focus-chasing viewport scrolled back up to a spent card and let go of the bottom.
@@ -7243,6 +7264,17 @@ pub(crate) mod tests {
                 BuiltinAction::CompareForks,
                 "{driver:?}"
             );
+        }
+    }
+
+    /// `/images` is a built-in for every agent, run locally, never sent to the agent as text.
+    #[test]
+    fn slash_images_is_a_local_builtin_for_every_agent() {
+        use agent_core::adapter::Driver;
+        for driver in Driver::ALL {
+            let caps = agent_core::caps::Capabilities::of(driver);
+            let line = typeahead::parse_command_line("/images", &caps).expect("a built-in");
+            assert_eq!(line.builtin.action, BuiltinAction::OpenImages, "{driver:?}");
         }
     }
 

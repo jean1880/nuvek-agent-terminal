@@ -69,8 +69,12 @@ impl Supervisor {
                         if events.is_empty() {
                             break;
                         }
-                        for (seq, _) in events {
+                        for (seq, env) in events {
                             after = Some(seq);
+                            // An image may be stored once a later run began.
+                            if matches!(env.event, agent_core::event::Event::Attachments { .. }) {
+                                continue;
+                            }
                             for link in s
                                 .delegation_event_links(seq)?
                                 .into_iter()

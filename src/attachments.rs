@@ -131,7 +131,7 @@ pub fn ingest_tool_image(
     Ok(normalised.meta)
 }
 
-/// Stored images kept decoded, newest last, within [`CACHE_BUDGET`] bytes of pixels.
+/// Stored images kept decoded, newest last, within a budget of bytes of pixels.
 #[derive(Default)]
 struct TextureCache {
     textures: HashMap<String, gdk::Texture>,
@@ -142,6 +142,10 @@ struct TextureCache {
 /// What decoded images may hold in memory at once (RGBA): a long thread's images are decoded
 /// again when scrolled back to rather than all kept.
 const CACHE_BUDGET: usize = 64 * 1024 * 1024;
+/// The same for the gallery's small copies.
+const THUMB_BUDGET: usize = 24 * 1024 * 1024;
+/// A small copy's short side, in pixels: a gallery tile on a 2x display.
+const THUMB_EDGE: u32 = 300;
 
 fn pixel_bytes(texture: &gdk::Texture) -> usize {
     let w = usize::try_from(texture.width()).unwrap_or(0);
@@ -157,14 +161,15 @@ impl TextureCache {
         Some(texture)
     }
 
-    fn put(&mut self, id: &str, texture: gdk::Texture) {
+    /// Keeps `texture`, letting the oldest go past `budget` bytes of pixels.
+    fn put(&mut self, id: &str, texture: gdk::Texture, budget: usize) {
         if self.textures.contains_key(id) {
             return;
         }
         self.pixels = self.pixels.saturating_add(pixel_bytes(&texture));
         self.textures.insert(id.to_owned(), texture);
         self.order.push_back(id.to_owned());
-        while self.pixels > CACHE_BUDGET && self.order.len() > 1 {
+        while self.pixels > budget && self.order.len() > 1 {
             let Some(old) = self.order.pop_front() else {
                 break;
             };
@@ -177,6 +182,45 @@ impl TextureCache {
 
 thread_local! {
     static CACHE: RefCell<TextureCache> = RefCell::default();
+    static THUMBS: RefCell<TextureCache> = RefCell::default();
+}
+
+/// The stored bytes of `r`, checked against its content address; the error is a sentence.
+fn stored_bytes(r: &AttachmentRef) -> Result<Vec<u8>, String> {
+    let store = blob_store().ok_or_else(|| "No data folder".to_owned())?;
+    store.read(r).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => "The image file was removed.".to_owned(),
+        _ => format!("The image couldn't be read: {e}"),
+    })
+}
+
+/// A small copy of the stored image of `r`, for a page of many: [`texture`] would hold each at
+/// full size. Decoded on a worker, a few at a time.
+pub async fn thumbnail(r: &AttachmentRef) -> Result<gdk::Texture, String> {
+    if let Some(t) = THUMBS.with(|c| c.borrow_mut().get(&r.id)) {
+        return Ok(t);
+    }
+    let wanted = r.clone();
+    let texture = gio::spawn_blocking(move || -> Result<gdk::Texture, String> {
+        let bytes = stored_bytes(&wanted)?;
+        let (width, height, rgba) =
+            agent_kit::attachments::thumbnail(&bytes, THUMB_EDGE).map_err(|e| e.to_string())?;
+        // Held by its edge, so it always fits; a wrong size is said, never a panic.
+        let side = |v: u32| i32::try_from(v).map_err(|_| "The image is too large.".to_owned());
+        let (w, h) = (side(width)?, side(height)?);
+        Ok(gdk::MemoryTexture::new(
+            w,
+            h,
+            gdk::MemoryFormat::R8g8b8a8,
+            &glib::Bytes::from_owned(rgba),
+            width as usize * 4,
+        )
+        .upcast())
+    })
+    .await
+    .unwrap_or_else(|_| Err("The image couldn't be read.".to_owned()))?;
+    THUMBS.with(|c| c.borrow_mut().put(&r.id, texture.clone(), THUMB_BUDGET));
+    Ok(texture)
 }
 
 /// The stored image of `r` as a texture: from the cache, or read (checked against its content
@@ -187,17 +231,13 @@ pub async fn texture(r: &AttachmentRef) -> Result<gdk::Texture, String> {
     }
     let wanted = r.clone();
     let texture = gio::spawn_blocking(move || -> Result<gdk::Texture, String> {
-        let store = blob_store().ok_or_else(|| "No data folder".to_owned())?;
-        let bytes = store.read(&wanted).map_err(|e| match e.kind() {
-            std::io::ErrorKind::NotFound => "The image file was removed.".to_owned(),
-            _ => format!("The image couldn't be read: {e}"),
-        })?;
+        let bytes = stored_bytes(&wanted)?;
         gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes))
             .map_err(|e| format!("The image couldn't be decoded: {e}"))
     })
     .await
     .unwrap_or_else(|_| Err("The image couldn't be read.".to_owned()))?;
-    CACHE.with(|c| c.borrow_mut().put(&r.id, texture.clone()));
+    CACHE.with(|c| c.borrow_mut().put(&r.id, texture.clone(), CACHE_BUDGET));
     Ok(texture)
 }
 

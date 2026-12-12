@@ -225,6 +225,27 @@ fn decode(input: &[u8], format: ImageFormat) -> Result<DynamicImage, AttachError
     Ok(image)
 }
 
+/// A small copy of a stored image's `bytes` to draw as a tile: its width, height and straight
+/// RGBA, decoded under the same limits. Its short side is at most `edge` (so it still fills a
+/// square tile that size), its long side at most four times that; never enlarged.
+pub fn thumbnail(bytes: &[u8], edge: u32) -> Result<(u32, u32, Vec<u8>), AttachError> {
+    let format = image::guess_format(bytes).map_err(|_| AttachError::NotAnImage)?;
+    let _slot = DecodeSlot::take();
+    let image = decode(bytes, format)?;
+    let (w, h) = (image.width().max(1), image.height().max(1));
+    let edge = f64::from(edge.max(1));
+    let scale = (edge / f64::from(w.min(h)))
+        .min(4.0 * edge / f64::from(w.max(h)))
+        .min(1.0);
+    let side = |v: u32| (f64::from(v) * scale).round().max(1.0) as u32;
+    let small = if scale < 1.0 {
+        image.thumbnail_exact(side(w), side(h))
+    } else {
+        image
+    };
+    Ok((small.width(), small.height(), small.into_rgba8().into_raw()))
+}
+
 /// Scales `image` down so its long edge is at most [`MAX_EDGE`], keeping its aspect. A very
 /// large image is first averaged down to twice that (cheap, and no large float buffer), then
 /// filtered to size.
@@ -766,6 +787,26 @@ mod tests {
 
     fn has(hay: &[u8], needle: &[u8]) -> bool {
         hay.windows(needle.len()).any(|w| w == needle)
+    }
+
+    #[test]
+    fn a_thumbnail_fills_its_tile_and_is_never_enlarged() {
+        let png = |w, h| {
+            let pixels = vec![200; (w * h * 4) as usize];
+            normalise_rgba(w, h, pixels, None, Origin::User)
+                .expect("png")
+                .bytes
+        };
+        let sized = |w, h| {
+            let (w, h, rgba) = thumbnail(&png(w, h), 100).expect("thumbnail");
+            assert_eq!(rgba.len(), (w * h * 4) as usize);
+            (w, h)
+        };
+        assert_eq!(sized(800, 400), (200, 100));
+        assert_eq!(sized(60, 30), (60, 30));
+        // A long strip is held by its long side.
+        assert_eq!(sized(2000, 100), (400, 20));
+        assert_eq!(thumbnail(b"no", 100), Err(AttachError::NotAnImage));
     }
 
     #[test]

@@ -1,27 +1,24 @@
-//! The background task explorer: a shelf above the composer listing what runs in the background
-//! (shell commands, and sub-agents the sub-agent shelf does not already show), and a dialog that
-//! follows one shell task's output.
+//! Background tasks: what the activity panel's cards call them, and [`TaskOutputPanel`], a dialog
+//! that follows one shell task's output.
 //!
-//! A row opens a sub-agent in the sub-agent panel; a shell task opens [`TaskOutputPanel`],
-//! which the view fills by polling the agent (`Control::TaskOutput`) while the dialog is open.
+//! The view fills the dialog by polling the agent (`Control::TaskOutput`) while it is open.
 //! The agent hands back only the end of the output (Claude: the last 8 KiB), so the panel says
 //! when it shows part of it.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 
 use adw::prelude::AdwDialogExt;
-use agent_core::event::{BackgroundTask, BackgroundTaskKind};
+use agent_core::event::BackgroundTaskKind;
 use gtk4::prelude::*;
 
+use super::activity_panel::{PanelTask, TaskKey};
 use super::cards::{label, wrapped_text};
 use super::model::task_name;
 use super::panels::{follow_dialog, scrolled};
 use super::payload::TaskOutput;
-use super::shelf::Shelf;
-use super::subagents::set_if_changed;
 
-/// What a task is, as its row says.
+/// What a task is, as its card says.
 pub fn kind_text(kind: BackgroundTaskKind) -> &'static str {
     match kind {
         BackgroundTaskKind::Agent => "Sub-agent",
@@ -30,142 +27,33 @@ pub fn kind_text(kind: BackgroundTaskKind) -> &'static str {
     }
 }
 
-fn kind_icon(kind: BackgroundTaskKind) -> &'static str {
+pub fn kind_icon(kind: BackgroundTaskKind) -> &'static str {
     match kind {
         BackgroundTaskKind::Agent => "agent-subagent-symbolic",
         BackgroundTaskKind::Shell | BackgroundTaskKind::Other => "at-utilities-terminal-symbolic",
     }
 }
 
-/// One task as the list shows it; `openable`: selecting it shows something.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ListedTask {
-    pub task: BackgroundTask,
-    pub openable: bool,
-}
-
-/// The shelf's one-line summary.
-pub fn title_text(n: usize) -> String {
-    match n {
-        1 => "1 task in the background".to_owned(),
-        n => format!("{n} tasks in the background"),
-    }
-}
-
-/// What a task's row says under its name.
-fn now_text(listed: &ListedTask) -> &'static str {
-    match (listed.openable, listed.task.kind) {
-        (true, BackgroundTaskKind::Agent) => "Open to follow this sub-agent",
-        (true, _) => "Open to follow its output",
-        (false, _) => "Nothing to show",
-    }
-}
-
-/// The background tasks' shelf above the composer, stacked with the sub-agents' and built from
-/// the same parts (`shelf.rs`): a one-line summary, collapsed by default; opened, a row per task
-/// that runs, which opens its output (or its sub-agent). Shown while any runs.
-pub struct BackgroundShelf {
-    shelf: Shelf,
-    tasks: RefCell<Vec<ListedTask>>,
-}
-
-impl BackgroundShelf {
-    /// `open` is called with the task the user picked.
-    pub fn new(open: impl Fn(&BackgroundTask) + 'static) -> Rc<Self> {
-        let shelf = Shelf::new(
-            "at-utilities-terminal-symbolic",
-            "what runs in the background",
-            None,
-        );
-        shelf.fold.card.add_css_class("background-shelf");
-        let this = Rc::new(Self {
-            shelf,
-            tasks: RefCell::new(Vec::new()),
-        });
-        let weak = Rc::downgrade(&this);
-        this.shelf.list.connect_row_activated(move |_, row| {
-            let Some(this) = weak.upgrade() else { return };
-            let picked = usize::try_from(row.index())
-                .ok()
-                .and_then(|i| this.tasks.borrow().get(i).cloned())
-                .filter(|t| t.openable);
-            if let Some(picked) = picked {
-                open(&picked.task);
-            }
-        });
-        this
-    }
-
-    /// The shelf, for the stack above the composer.
-    pub fn revealer(&self) -> &gtk4::Revealer {
-        &self.shelf.revealer
-    }
-
-    /// Shows `tasks`, or hides the shelf when there are none. Rows are rebuilt only when the
-    /// list changed.
-    pub fn set(&self, tasks: Vec<ListedTask>) {
-        self.shelf.show(!tasks.is_empty());
-        if tasks.is_empty() || *self.tasks.borrow() == tasks {
-            *self.tasks.borrow_mut() = tasks;
-            return;
-        }
-        set_if_changed(&self.shelf.title, &title_text(tasks.len()));
-        let rows = self.shelf.rebuild(tasks.len());
-        for (row, listed) in rows.iter().zip(&tasks) {
-            let name = task_name(&listed.task);
-            let kind = kind_text(listed.task.kind);
-            let now = now_text(listed);
-            row.mark.set_icon_name(Some(kind_icon(listed.task.kind)));
-            row.set_running(true, "");
-            row.set_text(&name, kind, now);
-            row.describe(
-                &format!("{name}\n{kind}\n{now}"),
-                &name,
-                &format!("{kind}; {now}"),
-            );
-            row.row.set_activatable(listed.openable);
-        }
-        *self.tasks.borrow_mut() = tasks;
-    }
-
-    /// Opens or closes the shelf's list (demo scenes).
-    pub(crate) fn set_expanded(&self, expanded: bool) {
-        self.shelf.set_expanded(expanded);
-    }
-
-    /// Whether the shelf shows (tests).
-    #[cfg(test)]
-    pub fn shown(&self) -> bool {
-        self.shelf.shown()
-    }
-
-    /// The listed task names and whether each opens, in order (tests).
-    #[cfg(test)]
-    pub fn listed(&self) -> Vec<(String, bool)> {
-        self.tasks
-            .borrow()
-            .iter()
-            .map(|t| (task_name(&t.task), t.openable))
-            .collect()
-    }
-}
-
 /// One background shell task's output, in a dialog that follows it until closed.
 pub struct TaskOutputPanel {
     dialog: adw::Dialog,
-    task_id: String,
+    task: TaskKey,
     status: gtk4::Label,
     note: gtk4::Label,
     buffer: gtk4::TextBuffer,
-    /// A read is out: the next poll waits for it.
+    /// A read is out: the next poll waits for it. Every read is answered, at worst with an error
+    /// after a while, so there is never a second one whose answer an older one could undo.
     in_flight: Cell<bool>,
     /// The task has left the list; one last read, then the poll stops.
     ended: Cell<bool>,
+    /// The worker whose task it is cannot be asked any more.
+    lost: Cell<bool>,
     closed: Cell<bool>,
 }
 
 impl TaskOutputPanel {
-    pub fn new(task: &BackgroundTask) -> Rc<Self> {
+    pub fn new(listed: &PanelTask) -> Rc<Self> {
+        let task = &listed.task;
         let body = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
         body.set_margin_top(12);
         body.set_margin_bottom(18);
@@ -173,7 +61,7 @@ impl TaskOutputPanel {
         body.set_margin_end(18);
         let title = wrapped_text(&task_name(task), &["subagent-panel-title"]);
         title.set_selectable(true);
-        let status = label("Reading output…", &["dim-label"]);
+        let status = wrapped_text("Reading output…", &["dim-label"]);
         // It may hold a read error worth copying.
         status.set_selectable(true);
         body.append(&title);
@@ -200,12 +88,13 @@ impl TaskOutputPanel {
         let dialog = follow_dialog(&task_name(task), 760, 560, &body);
         let this = Rc::new(Self {
             dialog,
-            task_id: task.id.clone(),
+            task: listed.key(),
             status,
             note,
             buffer,
             in_flight: Cell::new(false),
             ended: Cell::new(false),
+            lost: Cell::new(false),
             closed: Cell::new(false),
         });
         let weak = Rc::downgrade(&this);
@@ -221,8 +110,8 @@ impl TaskOutputPanel {
         &self.dialog
     }
 
-    pub fn task_id(&self) -> &str {
-        &self.task_id
+    pub fn task(&self) -> &TaskKey {
+        &self.task
     }
 
     pub fn closed(&self) -> bool {
@@ -239,6 +128,15 @@ impl TaskOutputPanel {
         true
     }
 
+    /// The worker was closed, paused or lost: what was read last stays, and nothing more comes.
+    pub fn mark_lost(&self) {
+        self.lost.set(true);
+        self.status.set_text(
+            "This worker is no longer running, so its output can no longer be read. This is the \
+             last of it that was read.",
+        );
+    }
+
     /// The task left the background list: the next read is the last.
     pub fn mark_ended(&self) {
         self.ended.set(true);
@@ -252,6 +150,9 @@ impl TaskOutputPanel {
     /// why it could not be read.
     pub fn show(&self, result: Result<TaskOutput, String>) {
         self.in_flight.set(false);
+        if self.lost.get() {
+            return;
+        }
         let state = if self.ended.get() {
             "Finished"
         } else {

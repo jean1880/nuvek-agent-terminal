@@ -113,9 +113,10 @@ fn native_the_context_gauge_is_polled_after_a_turn_for_agents_that_do_not_push_i
     }
 }
 
-/// The background shelf lists every task the sub-agent shelf does not; a shell task opens its output, read from the agent
+/// The activity panel has a card for every background task that is not a sub-agent it already
+/// shows, under whoever started it once that is known; a shell task opens its output, read from the agent
 /// once a second (escapes stripped) until it ends, then once more, and never again after that.
-/// A sub-agent task whose item is not in the thread has nothing to open.
+/// A sub-agent task whose item is not in the thread has nothing to open, and no button.
 #[test]
 #[ignore = "native GTK; run alone in an isolated display"]
 fn native_background_tasks_are_listed_and_a_shell_task_shows_its_output() {
@@ -129,9 +130,9 @@ fn native_background_tasks_are_listed_and_a_shell_task_shows_its_output() {
     window.present();
     assert!(pump_until(&ctx, || view.width() > 0), "shown");
     let inner = view.inner().expect("built view");
-    let shelf = inner.background_shelf.clone();
-    assert!(!shelf.shown(), "nothing in the background yet");
-    assert!(!inner.shelves.widget.is_visible(), "no shelf, no frame");
+    let panel = inner.activity_panel.clone();
+    assert!(!panel.state().0, "nothing in the background yet");
+    assert!(!panel.widget().is_visible(), "no panel, no frame");
 
     let tasks = |tasks: Vec<BackgroundTask>| {
         view.apply(&Envelope::new(Event::BackgroundTasks { tasks }));
@@ -151,17 +152,68 @@ fn native_background_tasks_are_listed_and_a_shell_task_shows_its_output() {
             tool_use_id: Some("toolu_gone".to_owned()),
         },
     ]);
-    assert!(shelf.shown());
-    // Only the background shelf shows: it heads the frame, with no rule above it.
-    assert!(inner.shelves.widget.is_visible());
-    assert_eq!(inner.shelves.showing(), [(false, false), (true, false)]);
+    assert!(panel.state().0, "shown for background tasks alone");
+    assert!(panel.widget().is_visible());
+    let running = |name: &str, opens| (name.to_owned(), "running".to_owned(), opens);
     assert_eq!(
-        shelf.listed(),
-        [
-            ("cargo test".to_owned(), true),
-            ("Review".to_owned(), false)
-        ]
+        panel.listed(),
+        [running("cargo test", true), running("Review", false)]
     );
+
+    // Its starter is not known yet: the session. Once the call is known to be a sub-agent's, it
+    // hangs from that one, also when only the agent's list names the call.
+    let card = activity_panel::Key::Task(activity_panel::TaskKey {
+        worker: None,
+        id: "b1".to_owned(),
+    });
+    assert_eq!(panel.starter(&card).as_deref(), Some("this session"));
+    let started = |id: &str, kind, input, parent| {
+        view.apply(&Envelope::item_started(
+            id,
+            kind,
+            "Tool",
+            Some(input),
+            parent,
+        ));
+    };
+    started(
+        "s1",
+        ItemKind::Subagent,
+        serde_json::json!({"subagent_type": "Explore", "description": "Look"}),
+        None,
+    );
+    started(
+        "toolu_1",
+        ItemKind::Command,
+        serde_json::json!({"command": "cargo test"}),
+        Some("s1"),
+    );
+    assert!(
+        pump_until(&ctx, || panel.starter(&card).as_deref() == Some("Explore")),
+        "it never moved under its sub-agent"
+    );
+    let unnamed = BackgroundTask {
+        tool_use_id: None,
+        ..shell.clone()
+    };
+    tasks(vec![unnamed]);
+    assert_eq!(panel.starter(&card).as_deref(), Some("this session"));
+    tasks(vec![shell.clone()]);
+    assert_eq!(panel.starter(&card).as_deref(), Some("Explore"));
+    // A task that is a sub-agent with a card is not shown again.
+    tasks(vec![
+        shell.clone(),
+        BackgroundTask {
+            id: "a2".to_owned(),
+            kind: BackgroundTaskKind::Agent,
+            description: Some("Look".to_owned()),
+            tool_use_id: Some("s1".to_owned()),
+        },
+    ]);
+    assert_eq!(panel.listed(), [running("cargo test", true)]);
+    panel.set_expanded(true);
+    assert!(pump_until(&ctx, || panel.revealer().is_child_revealed()));
+    crate::testutil::capture_window(&window, "activity-panel-tasks");
 
     let reads = || -> Vec<String> {
         backend
@@ -183,16 +235,16 @@ fn native_background_tasks_are_listed_and_a_shell_task_shows_its_output() {
             .request(id),
         );
     };
-    inner.open_background(&shell);
+    inner.open_card(&card);
     assert_eq!(reads().len(), 1, "read at once");
-    let panel = inner
+    let output = inner
         .task_panel
         .borrow()
         .clone()
         .expect("the output dialog");
     reply(&reads()[0], "\u{1b}[32mok\u{1b}[0m\n");
     assert_eq!(
-        panel.shown(),
+        output.shown(),
         (
             "ok\n".to_owned(),
             "Running · updates every second".to_owned()
@@ -200,15 +252,15 @@ fn native_background_tasks_are_listed_and_a_shell_task_shows_its_output() {
     );
     assert!(pump_until(&ctx, || reads().len() == 2), "polled again");
     reply(&reads()[1], "ok\nmore\n");
-    assert_eq!(panel.shown().0, "ok\nmore\n");
+    assert_eq!(output.shown().0, "ok\nmore\n");
 
     // The task ends: one last read, whose empty answer (the file is gone) keeps what was shown.
     tasks(Vec::new());
-    assert!(!shelf.shown());
+    assert!(panel.listed().is_empty(), "the card goes with its task");
     assert!(pump_until(&ctx, || reads().len() == 3), "the last read");
     reply(&reads()[2], "");
     assert_eq!(
-        panel.shown(),
+        output.shown(),
         ("ok\nmore\n".to_owned(), "Finished".to_owned())
     );
     let deadline = Instant::now() + Duration::from_millis(1500);

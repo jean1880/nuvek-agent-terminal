@@ -129,8 +129,7 @@ pub fn configure_demo_view(view: &ChatView) {
                 }
             }
             "workers" => {
-                inner.subagent_shelf.set_expanded(true);
-                inner.background_shelf.set_expanded(true);
+                inner.activity_panel.set_expanded(true);
             }
             "diff" => {
                 inner.transcript.expand_demo_changes("demo-edit");

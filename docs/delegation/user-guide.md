@@ -73,7 +73,7 @@ and a signed-out agy never. The same usage, without any account details, is kept
 lists each enabled Local server with a headroom probe by profile id: `headroom`, `load`, the
 last `value` read, `low_below`, `read_at` and `probe_failed` (never the probe's command).
 
-Children appear beside native workers in the worker dock. Select one to inspect its
+Children appear beside native workers in the activity panel. Select one to inspect its
 activity, transcript, messages, approvals and file changes. Its provider, requested
 model and reported model are distinguished. Effort is shown with its evidence;
 missing provider metadata stays unknown. An approval belongs to the displayed
@@ -118,7 +118,7 @@ when offered. Persisted and injected text passes through redaction and size limi
 Every agent can use every other as a sub-agent, Codex included. Codex 0.161.0 as a
 **sub-agent** comes with a caveat: it still starts its own built-in sub-agents despite
 its disable settings, and those run outside Agent Terminal's depth, mode and worktree
-limits (the worker dock shows them). The capabilities response reports it as
+limits (the activity panel shows them). The capabilities response reports it as
 `route_caveats: ["codex_native_workers_unsupervised"]`, and the settings say so where
 you turn delegation on. Recorded provider proofs, labelled by provider and evidence type,
 live under `tests/fixtures/real/delegation/`.

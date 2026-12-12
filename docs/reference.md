@@ -917,7 +917,7 @@ anywhere. F6 does nothing while a dialog such as Settings is open, and leaving a
 laid over a narrow window closes it once the focus has moved, so the focus never goes behind
 it (with nowhere else to go, the list stays open). Each is a landmark a screen reader can jump
 to, named "Threads", "Transcript", "Message composer", "Terminal drawer" and "Changes"; the
-sub-agent shelf and the approval bar above the message box are named groups. A request for
+activity panel and the approval bar above the message box are named groups. A request for
 approval that arrives while you type never takes the focus away from the message box: its
 alert is read, and the approval bar's **Jump to card in transcript** button takes you to its
 card.

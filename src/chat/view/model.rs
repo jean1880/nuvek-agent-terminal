@@ -233,6 +233,9 @@ pub struct Tool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubagentSummary {
     pub id: ItemId,
+    /// The sub-agent that started it, by its [`Self::id`]. `None`: the thread's own agent did, or
+    /// who did is not known.
+    pub parent: Option<ItemId>,
     /// The kind of agent (`Explore`, `general-purpose`…), else the tool's title.
     pub name: String,
     /// What it was asked to do: the one-line description, else the prompt's first line.
@@ -352,6 +355,7 @@ impl SubagentSummary {
         };
         Some(Self {
             id: item.id.clone(),
+            parent: None,
             name,
             task: launch
                 .task
@@ -401,6 +405,7 @@ impl SubagentSummary {
             .unwrap_or_default();
         Self {
             id: item.id.clone(),
+            parent: None,
             name,
             task,
             status: tool.status,
@@ -783,6 +788,24 @@ impl Activity {
 /// Most background task names the status line lists before "and N more".
 const STATUS_TASKS: usize = 3;
 
+/// The item ids of the sub-agents `env` says were started or are at work. One it named before
+/// is named again: whoever asks tells the new ones apart. A command that launches one is known
+/// only once its input is ([`Transcript::launches`]).
+pub fn begun(env: &Envelope, driver: Driver) -> Vec<ItemId> {
+    match &env.event {
+        Event::ItemStarted {
+            kind: ItemKind::Subagent,
+            ..
+        } => env.item.iter().cloned().collect(),
+        Event::WorkersUpdated { workers, .. } => workers
+            .iter()
+            .filter(|w| matches!(w.state, WorkerState::Starting | WorkerState::Running))
+            .map(|w| Transcript::worker_item_id(driver, &w.id))
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// A background task as the status names it: its description's first line, else what kind of
 /// task it is.
 pub fn task_name(task: &BackgroundTask) -> String {
@@ -1125,16 +1148,15 @@ impl Transcript {
 
     /// The name of the provider's own sub-agent that item `id` is a step of, the nearest one.
     pub fn subagent_around(&self, id: &str) -> Option<String> {
-        let mut next = self.items.get(id)?.parent.as_deref();
-        while let Some(item) = next.and_then(|id| self.items.get(id)) {
-            if let Body::Tool(t) = &item.body {
-                if t.kind == ItemKind::Subagent {
-                    return Some(SubagentSummary::of(item, t).name);
-                }
-            }
-            next = item.parent.as_deref();
+        let item = self.items.get(&self.starter_of(id)?)?;
+        match &item.body {
+            Body::Tool(tool) => Some(
+                SubagentSummary::of_shell(item, tool)
+                    .unwrap_or_else(|| SubagentSummary::of(item, tool))
+                    .name,
+            ),
+            _ => None,
         }
-        None
     }
 
     /// Whether item `id` holds the stored image `image`.
@@ -1238,7 +1260,45 @@ impl Transcript {
                 .or(worker.driver)
                 .or(self.last_driver);
         }
+        self.name_starters(&mut out);
         out
+    }
+
+    /// Says which sub-agent started each of `agents`: the one whose steps hold its call, or the
+    /// worker its provider or the delegation registry names.
+    fn name_starters(&self, agents: &mut [SubagentSummary]) {
+        let workers: Vec<(String, ItemId)> = agents
+            .iter()
+            .filter_map(|a| {
+                Some((
+                    a.delegation.as_ref()?.worker_id.as_str().to_owned(),
+                    a.id.clone(),
+                ))
+            })
+            .collect();
+        for agent in agents {
+            let named = agent.delegation.as_ref().and_then(|d| d.parent.as_ref());
+            agent.parent = match named {
+                Some(worker) => workers
+                    .iter()
+                    .find(|(id, _)| id == worker.as_str())
+                    .map(|(_, item)| item.clone()),
+                None => self.starter_of(&agent.id),
+            };
+        }
+    }
+
+    /// The sub-agent whose steps item `id` is among, one a shell command launched included
+    /// (`None`: the thread's own, or not known).
+    pub fn starter_of(&self, id: &str) -> Option<ItemId> {
+        let up = |id: &str| self.items.get(id).and_then(|item| item.parent.clone());
+        std::iter::successors(up(id), |at| up(at)).find(|at| {
+            matches!(
+                self.items.get(at).map(|item| &item.body),
+                Some(Body::Tool(tool))
+                    if tool.kind == ItemKind::Subagent || shell_launch(tool).is_some()
+            )
+        })
     }
 
     #[cfg_attr(not(test), allow(dead_code))] // kept as API; exercised by tests
@@ -1376,15 +1436,33 @@ impl Transcript {
         activity
     }
 
-    /// Everything running in the background: the agent's task list, then the provider's workers
-    /// still at work (a worker's id is its sub-agent item's).
-    pub fn background_tasks(&self) -> Vec<BackgroundTask> {
-        self.background_with(&self.subagents())
+    /// Whether `event`, just applied to item `id`, says of a running command that it launches an
+    /// agent: its start, or its input arriving whole after it.
+    pub fn launches(&self, id: &str, event: &Event) -> bool {
+        let whole = match event {
+            Event::ItemStarted {
+                kind: ItemKind::Command,
+                ..
+            } => true,
+            Event::ContentDelta { stream, text } | Event::ContentSnapshot { stream, text } => {
+                *stream == StreamKind::ToolInput && text.trim_end().ends_with('}')
+            }
+            _ => false,
+        };
+        let running =
+            |item: &Item| matches!(&item.body, Body::Tool(t) if t.status == ToolStatus::Running);
+        whole && self.get(id).is_some_and(running) && self.is_launch(id)
     }
 
-    /// [`Self::background_tasks`], with the delegation registry's workers.
-    /// [`Self::background_tasks`], counting `agents` (a [`Self::subagents_with`] the caller
-    /// already has, the delegation registry's workers included).
+    /// Whether item `id` is a command that launches an agent: it has a card as a sub-agent has.
+    pub fn is_launch(&self, id: &str) -> bool {
+        self.get(id)
+            .is_some_and(|item| matches!(&item.body, Body::Tool(t) if shell_launch(t).is_some()))
+    }
+
+    /// Everything running in the background: the agent's task list, then the workers among
+    /// `agents` still at work (a worker's id is its sub-agent item's). `agents` is a
+    /// [`Self::subagents_with`] the caller already has.
     pub fn background_with(&self, agents: &[SubagentSummary]) -> Vec<BackgroundTask> {
         let mut background = self.background.clone();
         for worker in agents
@@ -3240,7 +3318,7 @@ mod tests {
             }),
             Driver::Claude,
         );
-        let tasks = t.background_tasks();
+        let tasks = t.background_with(&t.subagents());
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].tool_use_id.as_deref(), Some(agents[0].id.as_str()));
         // Its next completion finishes it.
@@ -4752,6 +4830,42 @@ mod tests {
         assert!(t
             .apply(&delta(None, StreamKind::ToolOutput, "x"), Driver::Agy)
             .is_empty());
+    }
+
+    #[test]
+    fn an_agent_a_shell_command_launched_is_a_starter_too() {
+        let mut t = Transcript::new();
+        let launch = json!({"command": "codex exec 'look around'"});
+        let start = |id: &str, kind, input: &serde_json::Value, parent| {
+            Envelope::item_started(id, kind, "x", Some(input.clone()), parent)
+        };
+        t.apply(
+            &start("a", ItemKind::Command, &launch, None),
+            Driver::Claude,
+        );
+        t.apply(
+            &start("b", ItemKind::Subagent, &json!({}), Some("a")),
+            Driver::Claude,
+        );
+        let plain = json!({"command": "ls"});
+        t.apply(&start("c", ItemKind::Command, &plain, None), Driver::Claude);
+        t.apply(
+            &start("d", ItemKind::Subagent, &json!({}), Some("c")),
+            Driver::Claude,
+        );
+        let parents: Vec<_> = t
+            .subagents()
+            .into_iter()
+            .map(|s| (s.id, s.parent))
+            .collect();
+        assert_eq!(
+            parents,
+            [
+                ("a".to_owned(), None),
+                ("b".to_owned(), Some("a".to_owned())),
+                ("d".to_owned(), None)
+            ]
+        );
     }
 
     #[test]

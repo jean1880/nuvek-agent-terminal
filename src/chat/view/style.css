@@ -120,26 +120,39 @@
 .subagent-status, .subagent-task { font-size: 0.85em; }
 .subagent-panel-title { font-weight: 700; font-size: 1.15em; color: @at_fg_strong; }
 .subagent-text { color: @at_fg; }
-/* The shelves above the composer (shelf.rs): the sub-agents and the background tasks, joined into
-   one card. The frame draws the border and corners; each shelf after the first is divided from
-   the one above by a rule, so they stack as one surface rather than as loose cards. */
-.shelf-stack {
+/* The shelf above the composer (shelf.rs): the frame draws the border and corners. */
+.shelf-frame {
     background-color: @at_surface;
     border: 1px solid @at_border;
     border-radius: 12px;
 }
-.shelf-stack .shelf { background-color: transparent; border: none; border-radius: 0; }
-.shelf-stack .shelf .plan-toggle { border-radius: 0; }
-.shelf-stack .shelf-joined > .shelf { border-top: 1px solid @at_border; }
+.shelf-frame .shelf { background-color: transparent; border: none; border-radius: 0; }
+.shelf-frame .shelf .plan-toggle { border-radius: 0; }
 .shelf .shelf-title { color: @at_fg_strong; }
-.shelf-list { background-color: transparent; }
-.shelf-list row { border-radius: 8px; margin: 0 6px; }
-.shelf-list row:hover { background-color: alpha(@at_accent, 0.08); }
-.shelf-row { padding: 6px 8px; }
-.shelf-row .shelf-mark { color: @at_fg_dim; }
-.shelf-now { font-family: monospace; font-size: 0.85em; color: @at_fg_soft; margin-left: 22px; }
 .shelf-body { padding-bottom: 6px; }
 .shelf-action { margin-right: 6px; font-size: 0.9em; }
+/* The activity panel (activity_panel.rs): a card for this session, each sub-agent and each
+   background task. The canvas's own colour is its lines' (card_canvas.rs). */
+.card-canvas { color: @at_border_strong; margin: 8px 10px; }
+.agent-card {
+    padding: 6px 10px;
+    border: 1px solid @at_border_strong;
+    border-radius: 10px;
+    background-image: none;
+    background-color: @at_surface_strong;
+    box-shadow: none;
+    color: @at_fg;
+    font-weight: normal;
+}
+button.agent-card:hover { border-color: @at_border_hover; }
+.agent-card.waiting { border-color: @at_warning; }
+.agent-card.failed { border-color: @at_danger; }
+/* For a moment after it ended, in the colour of how. */
+.agent-card.ended { border-color: @at_fg_soft; box-shadow: 0 0 0 1px @at_fg_soft; }
+.agent-card.ended-well { border-color: @at_success; box-shadow: 0 0 0 1px @at_success; }
+.agent-card.ended-badly { border-color: @at_danger; box-shadow: 0 0 0 1px @at_danger; }
+.agent-card-state { font-size: 0.85em; color: @at_fg_soft; }
+.agent-card-now { font-family: monospace; font-size: 0.85em; color: @at_fg_soft; }
 .approval-remembers { font-size: 0.85em; }
 .usage-text.usage-tag { font-size: 0.75em; color: @at_fg_dim; min-width: 2.2em; }
 .usage-text.usage-warn { color: @at_warning; }
@@ -813,6 +826,7 @@ dialog.chat-panel bottom-sheet > sheet,
 .option-button:focus-visible,
 .agent-chip:focus-visible,
 .subagent-button:focus-visible,
+.agent-card:focus-visible,
 .usage-indicator:focus-visible,
 .gauge:focus-visible,
 .code-copy:focus-visible,

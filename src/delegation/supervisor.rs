@@ -53,6 +53,11 @@ impl WorkerSubscriber for ReplayGate {
             s.registry(thread, workers);
         }
     }
+    fn spoke(&self, from: &WorkerId, to: &WorkerId) {
+        if let Some(s) = self.subscriber.upgrade() {
+            s.spoke(from, to);
+        }
+    }
     fn scoped(&self, env: &agent_core::delegation::scope::ScopedEnvelope) {
         self.committed(env, i64::MAX);
     }
@@ -1780,6 +1785,52 @@ mod tests {
                 .borrow_mut()
                 .push(Some(workers.iter().map(|w| w.worker_id.clone()).collect()));
         }
+    }
+    /// Who spoke to whom, as a subscriber hears it.
+    #[derive(Default)]
+    struct Overheard(RefCell<Vec<(WorkerId, WorkerId)>>);
+    impl WorkerSubscriber for Overheard {
+        fn scoped(&self, _env: &agent_core::delegation::scope::ScopedEnvelope) {}
+        fn registry(&self, _thread: &str, _workers: &[WorkerSummary]) {}
+        fn spoke(&self, from: &WorkerId, to: &WorkerId) {
+            self.0.borrow_mut().push((from.clone(), to.clone()));
+        }
+    }
+    /// A task and each message accepted are said once, with who sent them, to the thread they
+    /// are in and no other; a repeated call and history are not.
+    #[test]
+    fn a_threads_views_hear_who_spoke_to_whom() {
+        in_context(async {
+            let (_dir, sup, root) = harness();
+            let thread = sup.state.borrow().roots[&root].row.root_thread_id.clone();
+            let [here, elsewhere, late] = [(); 3].map(|()| Rc::new(Overheard::default()));
+            let subscribe = |to: &str, who: &Rc<Overheard>| {
+                let erased: Rc<dyn WorkerSubscriber> = who.clone();
+                sup.subscribe(to, Rc::downgrade(&erased));
+            };
+            subscribe(&thread, &here);
+            subscribe("another-thread", &elsewhere);
+            let receipt = sup
+                .spawn_worker(&root, spawn_request("spoken"))
+                .await
+                .unwrap();
+            let worker = spawned(&receipt);
+            let told = (root.clone(), worker.clone());
+            assert_eq!(here.0.take(), [told]);
+            pump_until(|| sup.state.borrow().workers[&worker].row.state == "completed").await;
+            sup.spawn_worker(&root, spawn_request("spoken"))
+                .await
+                .unwrap();
+            assert!(here.0.borrow().is_empty(), "a repeated call is no new task");
+            sup.send_worker(&worker, report_to_parent("half-way", "spoken-report"))
+                .await
+                .unwrap();
+            assert_eq!(here.0.take(), [(worker, root)]);
+            subscribe(&thread, &late);
+            glib::timeout_future(Duration::from_millis(300)).await;
+            assert!(late.0.borrow().is_empty() && elsewhere.0.borrow().is_empty());
+            stop(&sup).await;
+        });
     }
     #[test]
     fn replay_for_an_unprepared_root_lists_its_stored_workers_first() {
@@ -4123,6 +4174,22 @@ impl Supervisor {
                     .delegation_safe()
             })
             .unwrap_or(Mode::Plan)
+    }
+    /// Tells the thread's views that `from` sent `to` a task or a message.
+    pub(super) fn notify_spoke(&self, from: &WorkerId, to: &WorkerId) {
+        let hearing: Vec<_> = {
+            let state = self.state.borrow();
+            let root = state.workers.get(from).map(|w| &w.root);
+            let thread = root.and_then(|root| state.roots.get(root));
+            let Some(thread) = thread.map(|r| &r.row.root_thread_id) else {
+                return;
+            };
+            let theirs = state.subscribers.iter().filter(|(t, _)| t == thread);
+            theirs.filter_map(|(_, s)| s.upgrade()).collect()
+        };
+        for sub in hearing {
+            sub.spoke(from, to);
+        }
     }
     pub(super) fn notify_registry(&self) {
         let work = {

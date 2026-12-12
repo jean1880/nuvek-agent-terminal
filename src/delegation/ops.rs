@@ -277,7 +277,7 @@ impl CallDispatcher for Supervisor {
         // A connection its own credential still held: the bridge went away (a rotation or a
         // revocation takes the token first, so neither lands here). Claude's bridge and the
         // Local runner's client may connect again with the same token; the others cannot, so
-        // the worker needs a rebind, and says why, durably, where `list` and the worker dock can
+        // the worker needs a rebind, and says why, durably, where `list` and the activity panel can
         // see it.
         let lost = {
             let mut state = self.state.borrow_mut();

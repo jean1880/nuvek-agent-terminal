@@ -314,6 +314,9 @@ fn accepted_model_choice(driver: Driver, requested: Option<&str>, reported: &str
 /// and the folder its card offered for "Allow for session" (pinned against a later re-resolve).
 type PendingRule = (crate::always_allow::Action, Option<String>, Option<PathBuf>);
 
+/// How long whoever asked for a control's answer itself waits for it.
+const REPLY_WAITS: Duration = Duration::from_secs(30);
+
 struct Inner {
     /// Settings changes are adopted by a resumed Local generation at the next prompt boundary.
     pending_local_context:
@@ -385,6 +388,9 @@ struct Inner {
     /// The hook already enforces this mode; only agy's process restart waits for the turn.
     deferred_mode: Cell<Option<Mode>>,
     ctl_seq: Cell<u64>,
+    /// Whoever asked for a control's answer itself, by its id: that answer goes only there. `None`
+    /// once it was given up on: what still comes is dropped, never shown to anyone else.
+    control_replies: RefCell<HashMap<String, Option<crate::chat::ControlReply>>>,
     /// Bumped on every (re)start and stop: callbacks of an older process are ignored.
     generation: Cell<u64>,
     /// Deliberate teardown must not dispatch queued work from its closing envelopes.
@@ -1319,6 +1325,7 @@ impl ChatSession {
             pending_model: RefCell::new(None),
             deferred_mode: Cell::new(None),
             ctl_seq: Cell::new(0),
+            control_replies: RefCell::default(),
             generation: Cell::new(0),
             stopping: Cell::new(false),
             dispatching_queue: Cell::new(false),
@@ -1918,6 +1925,18 @@ impl Inner {
     /// [`Self::emit`] for an event of `origin`, the run a worker was in when it came, whatever
     /// run it is in by now.
     fn emit_in(&self, origin: Option<agent_core::delegation::scope::Scope>, mut env: Envelope) {
+        if let (Event::ControlResult { .. }, Some(id)) = (&env.event, env.request.as_deref()) {
+            let asked = self.control_replies.borrow_mut().remove(id);
+            if let Some(reply) = asked {
+                let Some(reply) = reply else { return };
+                reply(match crate::approval_server::masked_for_view(env).event {
+                    Event::ControlResult { error: Some(e), .. } => Err(e),
+                    Event::ControlResult { ok, .. } => Ok(ok.unwrap_or_default()),
+                    _ => Err("it could not be masked".to_owned()),
+                });
+                return;
+            }
+        }
         // An agent on another machine never runs in dangerous permissive mode here, whatever it
         // reports: the session keeps its safe mode (so no card is ever auto-answered and no
         // respawn carries it), says so once, and tells the agent that mode once its handlers
@@ -4380,6 +4399,10 @@ impl Inner {
             state.alive = false;
             state.running_turn = false;
         }
+        // What it had not answered it never will.
+        for reply in self.control_replies.take().into_values().flatten() {
+            reply(Err("the agent stopped".to_owned()));
+        }
         self.prompt_in_flight.set(false);
         *self.active_schedule.borrow_mut() = None;
         self.pre_init_prompts.borrow_mut().clear();
@@ -5955,9 +5978,44 @@ impl Inner {
     }
 
     fn control(self: &Rc<Self>, control: Control) -> String {
+        self.control_for(control, None)
+    }
+
+    /// Answers whoever still waits for control `id` with an error, and lets its answer go.
+    fn give_up_control(&self, id: &str) {
+        let waiting = self
+            .control_replies
+            .borrow_mut()
+            .get_mut(id)
+            .and_then(Option::take);
+        if let Some(reply) = waiting {
+            reply(Err("the agent did not answer in time".to_owned()));
+        }
+    }
+
+    /// Asks the agent `control`. With a `reply` the answer, masked as the view's is, goes to it
+    /// alone: never to the view, a delegated worker's publisher or the store. It is always called,
+    /// once: with an error when the process ends first or does not answer in [`REPLY_WAITS`].
+    fn control_for(
+        self: &Rc<Self>,
+        control: Control,
+        reply: Option<crate::chat::ControlReply>,
+    ) -> String {
         let n = self.ctl_seq.get() + 1;
         self.ctl_seq.set(n);
         let id = format!("ctl-{n}");
+        let asked = reply.is_some();
+        if let Some(reply) = reply {
+            self.control_replies
+                .borrow_mut()
+                .insert(id.clone(), Some(reply));
+            let (weak, id) = (Rc::downgrade(self), id.clone());
+            glib::timeout_add_local_once(REPLY_WAITS, move || {
+                if let Some(inner) = weak.upgrade() {
+                    inner.give_up_control(&id);
+                }
+            });
+        }
         let result = self.adapter.borrow_mut().encode(Command::Control {
             id: id.clone(),
             control,
@@ -5968,7 +6026,9 @@ impl Inner {
                 self.drain_outbox();
             }
             Err(e) => {
-                self.report(&e);
+                if !asked {
+                    self.report(&e);
+                }
                 // The panel is waiting on this id.
                 self.emit(
                     Envelope::new(Event::ControlResult {

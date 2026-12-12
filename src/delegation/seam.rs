@@ -415,6 +415,9 @@ pub(crate) trait WorkerSubscriber {
         self.scoped(env);
     }
     fn registry(&self, root_thread: &str, workers: &[WorkerSummary]);
+    /// `from` just sent `to` a task or a message: one of them started the other. Said once, as it
+    /// is accepted, and never for history.
+    fn spoke(&self, _from: &WorkerId, _to: &WorkerId) {}
 }
 
 /// One supervised process the closing window must see exit.

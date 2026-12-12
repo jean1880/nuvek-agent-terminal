@@ -18,10 +18,12 @@ use adw::prelude::*;
 use agent_core::adapter::{Driver, Mode};
 use agent_core::delegation::scope::{Scope, ScopedEnvelope};
 use agent_core::delegation::wire::WorkerSummary;
-use agent_core::delegation::WorkerId;
+use agent_core::delegation::{ProcessGeneration, WorkerId};
+use agent_core::event::{BackgroundTask, BackgroundTaskKind};
 use agent_core::event::{Decision, Envelope, Event, WorkerDelegation, WorkerOrigin, WorkerState};
 use gtk4::subclass::prelude::*;
 
+use super::activity_panel::{News, PanelTask};
 use super::cards::{RowEvent, RowSink};
 use super::model::{Activity, PendingInterruption, SubagentSummary, ToolStatus, Transcript};
 use super::subagents::SubagentPanel;
@@ -46,12 +48,17 @@ pub(super) struct Workers {
     overflowed: bool,
     /// The overflow notice is shown once per backlog, not once per dropped envelope.
     overflow_noticed: bool,
+    /// The sub-agents workers' own providers were just seen to start, by their card's id.
+    begun: Vec<String>,
 }
 
 struct Worker {
     summary: WorkerSummary,
     histories: Vec<History>,
     canonical_scope: Option<Scope>,
+    /// What its process of that generation last said runs in the background, whatever run it is
+    /// in by now, as it names them.
+    background: (ProcessGeneration, Vec<BackgroundTask>),
 }
 
 struct History {
@@ -123,8 +130,16 @@ impl History {
         local.raw = None;
         local.item = envelope.item.as_deref().map(|id| self.item_id(id));
         local.request = envelope.request.as_deref().map(|id| self.request_id(id));
-        if let Event::ItemStarted { parent, .. } = &mut local.event {
-            *parent = parent.as_deref().map(|id| self.item_id(id));
+        match &mut local.event {
+            Event::ItemStarted { parent, .. } => {
+                *parent = parent.as_deref().map(|id| self.item_id(id));
+            }
+            Event::BackgroundTasks { tasks } => {
+                for call in tasks.iter_mut().filter_map(|t| t.tool_use_id.as_mut()) {
+                    *call = self.item_id(call);
+                }
+            }
+            _ => {}
         }
         self.model.apply(&local, driver);
     }
@@ -174,6 +189,11 @@ impl Worker {
         });
         SubagentSummary {
             id: self.summary.worker_id.as_str().to_owned(),
+            parent: self
+                .summary
+                .parent_id
+                .as_ref()
+                .map(|id| id.as_str().to_owned()),
             name: self.summary.name.clone(),
             task: self
                 .histories
@@ -208,7 +228,101 @@ impl Worker {
     }
 }
 
+/// How the activity panel names item `item` of the run `scope`: a worker's item ids are its own,
+/// and come again in its other runs.
+fn nested_id(scope: &Scope, item: &str) -> String {
+    format!(
+        "{}/{}/{}/{item}",
+        scope.worker.as_str(),
+        scope.generation.0,
+        scope.run.as_ref().map_or("", |run| run.as_str())
+    )
+}
+
 impl Workers {
+    /// The sub-agents each worker's own provider started in its latest run, under that worker or
+    /// under the one that started them, for the activity panel. Never a delegated worker: those
+    /// have their own records.
+    pub(super) fn nested(&self) -> Vec<SubagentSummary> {
+        let latest = self.records.iter().filter_map(|w| w.histories.last());
+        latest
+            .flat_map(|history| {
+                let own = history.model.subagents();
+                own.into_iter()
+                    .filter(|agent| {
+                        let worker = agent.delegation.as_ref().map(|d| d.worker_id.as_str());
+                        worker.is_none_or(|id| !self.has_worker(id))
+                    })
+                    .map(|mut agent| {
+                        let step = super::activity_panel::current_step(&history.model, &agent.id);
+                        agent.activity = agent.activity.or(step);
+                        agent.parent = Some(match &agent.parent {
+                            Some(starter) => nested_id(&history.scope, starter),
+                            None => history.scope.worker.as_str().to_owned(),
+                        });
+                        agent.id = nested_id(&history.scope, &agent.id);
+                        agent
+                    })
+            })
+            .collect()
+    }
+
+    /// What runs in the background of each worker, for the activity panel: under the one of its
+    /// own sub-agents that started it, else under the worker. Only while the process that said
+    /// so is up (`running`: the generation of a worker's process), since it ends with it.
+    pub(super) fn tasks(
+        &self,
+        running: impl Fn(&WorkerId) -> Option<ProcessGeneration>,
+    ) -> Vec<PanelTask> {
+        let mut found = Vec::new();
+        for worker in &self.records {
+            let (generation, tasks) = &worker.background;
+            let id = &worker.summary.worker_id;
+            if tasks.is_empty() || running(id) != Some(*generation) {
+                continue;
+            }
+            let readable = worker.summary.identity.as_ref().is_some_and(|identity| {
+                agent_core::caps::Capabilities::of(identity.driver).task_output
+            });
+            // Only its latest run's sub-agents have cards ([`Self::nested`]).
+            let latest = worker.histories.last();
+            let latest = latest.filter(|history| history.scope.generation == *generation);
+            let own = latest.map_or_else(Vec::new, |history| history.model.subagents());
+            for task in tasks {
+                let call = task.tool_use_id.as_deref().unwrap_or(&task.id);
+                let call = latest.and_then(|h| Some((h, h.items.get(call)?)));
+                let agent = task.kind == BackgroundTaskKind::Agent;
+                let carded = call.is_some_and(|(_, call)| own.iter().any(|a| a.id == *call));
+                if agent && (carded || own.iter().any(|a| a.id == task.id)) {
+                    continue;
+                }
+                let starter = call.and_then(|(history, call)| {
+                    let starter = history.model.starter_of(call)?;
+                    Some(nested_id(&history.scope, &starter))
+                });
+                found.push(PanelTask {
+                    task: task.clone(),
+                    worker: Some((id.clone(), *generation)),
+                    owner: starter.or_else(|| Some(id.as_str().to_owned())),
+                    openable: readable && !agent,
+                });
+            }
+        }
+        found
+    }
+
+    /// What a message `from` one worker `to` another says of their cards: told by the one that
+    /// started it, or said back to that one.
+    fn heard(&self, from: &WorkerId, to: &WorkerId) -> News {
+        let starter = self.worker(from.as_str());
+        let up = starter.is_some_and(|w| w.summary.parent_id.as_ref() == Some(to));
+        if up {
+            News::Said(from.as_str().to_owned())
+        } else {
+            News::Told(to.as_str().to_owned())
+        }
+    }
+
     pub(super) fn summaries(&self) -> Vec<SubagentSummary> {
         self.records.iter().map(Worker::summary).collect()
     }
@@ -298,6 +412,7 @@ impl Workers {
                     summary: summary.clone(),
                     histories: Vec::new(),
                     canonical_scope: None,
+                    background: Default::default(),
                 });
             }
         }
@@ -415,7 +530,35 @@ impl Workers {
                 worker.histories.push(history);
                 worker.histories.len() - 1
             });
+        if !replayed {
+            let history = &mut worker.histories[at];
+            let named = super::model::begun(&scoped.envelope, driver);
+            // A call's id is the history's own for it; a listed worker's is its own already.
+            let call = matches!(scoped.envelope.event, Event::ItemStarted { .. });
+            for id in named {
+                let id = if call { history.item_id(&id) } else { id };
+                self.begun.push(nested_id(&history.scope, &id));
+            }
+        }
         worker.histories[at].apply(&scoped.envelope, driver);
+        if !replayed {
+            let history = &worker.histories[at];
+            let native = scoped.envelope.item.as_deref();
+            let item = native.and_then(|id| history.items.get(id));
+            if let Some(id) = item.filter(|i| history.model.launches(i, &scoped.envelope.event)) {
+                self.begun.push(nested_id(&history.scope, id));
+            }
+        }
+        let generation = scoped.scope.generation;
+        match &scoped.envelope.event {
+            Event::BackgroundTasks { tasks } if generation >= worker.background.0 => {
+                worker.background = (generation, tasks.clone());
+            }
+            Event::SessionExited { .. } if generation == worker.background.0 => {
+                worker.background.1.clear();
+            }
+            _ => {}
+        }
         if replayed
             && (matches!(
                 worker.summary.state,
@@ -440,6 +583,15 @@ impl WorkerSubscriber for Subscriber {
     }
     fn replayed(&self, envelope: &ScopedEnvelope) {
         self.apply(envelope, true);
+    }
+    fn spoke(&self, from: &WorkerId, to: &WorkerId) {
+        let view = self.view.upgrade();
+        let Some(inner) = view.and_then(|view| view.imp().inner.borrow().clone()) else {
+            return;
+        };
+        let news = inner.delegation.borrow().heard(from, to);
+        inner.activity_panel.tell(news);
+        inner.queue_worker_flush();
     }
     fn registry(&self, root_thread: &str, workers: &[WorkerSummary]) {
         if root_thread != self.root_thread {
@@ -511,7 +663,11 @@ impl Subscriber {
         let mut state = inner.delegation.borrow_mut();
         state.set_scope(&envelope.scope.worker, scope);
         state.apply(envelope, replayed);
+        let begun = std::mem::take(&mut state.begun);
         drop(state);
+        for id in begun {
+            inner.activity_panel.tell(News::Began(id));
+        }
         inner.queue_worker_flush();
         if inner.delegation.borrow_mut().take_overflow_notice() {
             inner.worker_notice("Some worker activity could not be shown here.");
@@ -1101,9 +1257,32 @@ impl Inner {
                 (h.scope.clone(), id, owners)
             })
         };
-        let Some((scope, id, mut owners)) = found else {
-            return false;
+        found.is_some_and(|(scope, id, owners)| self.show_worker_step(scope, &id, owners))
+    }
+
+    /// Opens the sub-agent [`Workers::nested`] named `id`: its worker's inspector, at that
+    /// sub-agent's card. False when `id` is none of those.
+    pub(super) fn open_nested(self: &Rc<Self>, id: &str) -> bool {
+        let found = {
+            let mut workers = self.delegation.borrow_mut();
+            let mut histories = workers.records.iter_mut().flat_map(|w| &mut w.histories);
+            histories.find_map(|h| {
+                let item = id.strip_prefix(&nested_id(&h.scope, ""))?.to_owned();
+                h.model.get(&item)?;
+                let owners = h.model.open_around(&item);
+                Some((h.scope.clone(), item, owners))
+            })
         };
+        found.is_some_and(|(scope, item, owners)| {
+            self.show_worker_step(scope, &item, owners);
+            true
+        })
+    }
+
+    /// Opens the inspector of `scope`'s worker on that run, at its step `id`, whose capped lists
+    /// are `owners`.
+    fn show_worker_step(self: &Rc<Self>, scope: Scope, id: &str, mut owners: Vec<String>) -> bool {
+        let worker = scope.worker.as_str();
         // The gallery's dialog gives way, and so does another worker's inspector.
         if let Some(dialog) = self.images_dialog() {
             adw::prelude::AdwDialogExt::close(&dialog);
@@ -1128,7 +1307,7 @@ impl Inner {
         owners.push(worker.to_owned());
         inspector.panel.uncap(owners);
         self.refresh_worker_inspector();
-        inspector.panel.show_step(&id)
+        inspector.panel.show_step(id)
     }
 
     fn worker_request(self: &Rc<Self>, scope: &Scope, event: RowEvent) {
@@ -1444,6 +1623,231 @@ pub(crate) mod tests {
         }
     }
 
+    /// Codex's report of one sub-agent of its own.
+    fn listed(id: &str) -> Envelope {
+        Envelope::new(Event::WorkersUpdated {
+            workers: vec![agent_core::event::WorkerSnapshot {
+                id: id.into(),
+                name: Some(id.into()),
+                task: Some("Look".into()),
+                state: WorkerState::Running,
+                activity: None,
+                delegation: None,
+            }],
+            waiting_for: Vec::new(),
+        })
+    }
+
+    /// What a worker's own provider starts hangs from the worker, or from the sub-agent that
+    /// started it, under ids no other run or worker has; a worker started by a worker names it.
+    #[test]
+    fn a_workers_own_sub_agents_hang_from_it() {
+        let mut workers = Workers::default();
+        let mut second = summary("w_childtwo", "r_runother");
+        second.parent_id = Some(WorkerId::parse("w_childone").expect("worker"));
+        let mut first = summary("w_childone", "r_runfirst");
+        // Claude's are calls in its own steps; Codex's, calls it lists as workers of its own.
+        first.identity = Some(Identity::new(
+            Driver::Claude,
+            ProfileId::parse("test").expect("profile"),
+        ));
+        workers.registry(&[first, second]);
+        // Whichever of the two a message is between is the one whose line it runs along.
+        let [root, one, two] = ["w_rootroot", "w_childone", "w_childtwo"]
+            .map(|id| WorkerId::parse(id).expect("worker"));
+        assert_eq!(workers.heard(&one, &two), News::Told("w_childtwo".into()));
+        assert_eq!(workers.heard(&two, &one), News::Said("w_childtwo".into()));
+        assert_eq!(workers.heard(&root, &one), News::Told("w_childone".into()));
+        let parents: Vec<_> = workers.summaries().into_iter().map(|a| a.parent).collect();
+        assert_eq!(
+            parents,
+            [Some("w_rootroot".to_owned()), Some("w_childone".to_owned())]
+        );
+
+        let start = |id: &str, parent: Option<&str>| {
+            let input = json!({"subagent_type": id, "description": "Look"});
+            Envelope::item_started(id, ItemKind::Subagent, "Task", Some(input), parent)
+        };
+        let run = scope("w_childone", 1, "r_runfirst");
+        feed(&mut workers, &run, start("outer", None));
+        feed(&mut workers, &run, start("inner", Some("outer")));
+        feed(
+            &mut workers,
+            &scope("w_childtwo", 1, "r_runother"),
+            listed("outer"),
+        );
+        let nested = workers.nested();
+        let ids: Vec<String> = nested.iter().map(|a| a.id.clone()).collect();
+        assert_eq!(workers.begun, ids, "each seen to start, by its card's id");
+        let names: Vec<_> = nested.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["outer", "inner", "outer"]);
+        assert_eq!(nested[0].parent.as_deref(), Some("w_childone"));
+        assert_eq!(nested[1].parent.as_ref(), Some(&nested[0].id));
+        assert_eq!(nested[2].parent.as_deref(), Some("w_childtwo"));
+        assert_ne!(nested[0].id, nested[2].id);
+
+        // A new run starts again with none.
+        feed(
+            &mut workers,
+            &scope("w_childone", 1, "r_runsecond"),
+            start("later", None),
+        );
+        let names: Vec<_> = workers.nested().into_iter().map(|a| a.name).collect();
+        assert_eq!(names, ["later", "outer"]);
+    }
+
+    fn claude_worker(worker: &str, run: &str) -> WorkerSummary {
+        let mut claude = summary(worker, run);
+        let profile = ProfileId::parse("test").expect("profile");
+        claude.identity = Some(Identity::new(Driver::Claude, profile));
+        claude
+    }
+
+    fn in_background(kind: BackgroundTaskKind, call: Option<&str>) -> Envelope {
+        Envelope::new(Event::BackgroundTasks {
+            tasks: vec![BackgroundTask {
+                id: "b1".into(),
+                kind,
+                description: Some("cargo test".into()),
+                tool_use_id: call.map(Into::into),
+            }],
+        })
+    }
+
+    /// Two workers' tasks of one id are two, each under whichever of its worker's agents started
+    /// it, readable only where the agent shares it; they outlive the run, never the process.
+    #[test]
+    fn a_workers_background_tasks_are_its_own_and_go_with_its_process() {
+        let mut workers = Workers::default();
+        workers.registry(&[
+            claude_worker("w_childone", "r_runfirst"),
+            summary("w_childtwo", "r_runother"),
+        ]);
+        let first = scope("w_childone", 1, "r_runfirst");
+        let input = json!({"subagent_type": "Explore", "description": "Look"});
+        let agent = Envelope::item_started("outer", ItemKind::Subagent, "Task", Some(input), None);
+        let input = json!({"command": "cargo test"});
+        let call = Envelope::item_started(
+            "call",
+            ItemKind::Command,
+            "Bash",
+            Some(input),
+            Some("outer"),
+        );
+        let shell = BackgroundTaskKind::Shell;
+        for envelope in [agent, call, in_background(shell, Some("call"))] {
+            feed(&mut workers, &first, envelope);
+        }
+        feed(
+            &mut workers,
+            &scope("w_childtwo", 1, "r_runother"),
+            in_background(shell, None),
+        );
+        let up = |generation| move |_: &WorkerId| Some(ProcessGeneration(generation));
+        let tasks = workers.tasks(up(1));
+        assert_eq!(tasks.len(), 2);
+        assert_ne!(tasks[0].key(), tasks[1].key(), "one id, two tasks");
+        assert_eq!(tasks[0].owner.as_ref(), Some(&workers.nested()[0].id));
+        assert_eq!(tasks[1].owner.as_deref(), Some("w_childtwo"));
+        assert!(tasks[0].openable);
+        assert!(!tasks[1].openable, "Codex shares no output");
+
+        assert!(workers.tasks(|_| None).is_empty(), "no process, no task");
+        assert!(workers.tasks(up(2)).is_empty(), "nor another process's");
+
+        // A sub-agent with a card of its own is not shown again as a task.
+        let agent = BackgroundTaskKind::Agent;
+        feed(&mut workers, &first, in_background(agent, Some("outer")));
+        assert_eq!(workers.tasks(up(1)).len(), 1);
+        feed(&mut workers, &first, in_background(shell, Some("call")));
+
+        // Its next run has not the sub-agent: the task stays, under the worker.
+        feed(
+            &mut workers,
+            &scope("w_childone", 1, "r_runsecond"),
+            Envelope::new(Event::TurnStarted { model: None }),
+        );
+        let tasks = workers.tasks(up(1));
+        assert_eq!(tasks[0].owner.as_deref(), Some("w_childone"));
+
+        // An older process says nothing of the newer one.
+        feed(
+            &mut workers,
+            &scope("w_childone", 2, "r_runthird"),
+            in_background(shell, None),
+        );
+        feed(
+            &mut workers,
+            &first,
+            Envelope::new(Event::BackgroundTasks { tasks: Vec::new() }),
+        );
+        assert_eq!(workers.tasks(up(2)).len(), 1);
+    }
+
+    /// A worker's background command has a card, and its output is read from that worker alone.
+    /// When the worker is gone the dialog keeps what it read and says no more can be.
+    #[test]
+    #[ignore = "native GTK; run alone in an isolated display"]
+    fn native_a_workers_background_output_is_read_from_it() {
+        let ctx = crate::testutil::native_init();
+        let backend = Rc::new(Backend {
+            actions: RefCell::new(Vec::new()),
+            diff_scopes: RefCell::new(Vec::new()),
+            root_answers: Cell::new(0),
+            mode: Cell::new(Mode::Ask),
+            process: Cell::new(Some(ProcessGeneration(1))),
+            reads: RefCell::default(),
+        });
+        let view = ChatView::new(backend.clone());
+        let inner = view.inner().expect("inner");
+        let window = adw::Window::new();
+        window.set_default_size(700, 700);
+        window.set_content(Some(&view));
+        window.present();
+        let subscriber = view.delegation_subscriber("root-thread");
+        subscriber.registry("root-thread", &[claude_worker("w_workerAA", "r_firstRun")]);
+        subscriber.scoped(&ScopedEnvelope {
+            scope: scope("w_workerAA", 1, "r_firstRun"),
+            envelope: in_background(BackgroundTaskKind::Shell, None),
+        });
+        let panel = inner.activity_panel.clone();
+        let has_card = || panel.listed().iter().any(|(name, ..)| name == "cargo test");
+        assert!(crate::testutil::pump_until(&ctx, 5, has_card));
+        let key = inner.delegation.borrow().tasks(|_| backend.process.get())[0].key();
+        let key = super::super::activity_panel::Key::Task(key);
+        assert_eq!(panel.starter(&key).as_deref(), Some("Builder"));
+        panel.set_expanded(true);
+        crate::testutil::settle(&ctx);
+        crate::testutil::capture_window(window.upcast_ref(), "activity-panel-worker-task");
+
+        inner.open_card(&key);
+        let dialog = inner.task_panel.borrow().clone().expect("the output");
+        let (worker, task, reply) = backend.reads.borrow_mut().pop().expect("read at once");
+        assert_eq!((worker.as_str(), task.as_str()), ("w_workerAA", "b1"));
+        reply(Ok(
+            json!({"output": "ok\n", "total_bytes": 3, "truncated": false}),
+        ));
+        assert_eq!(dialog.shown().0, "ok\n");
+        let asked = || !backend.reads.borrow().is_empty();
+        assert!(crate::testutil::pump_until(&ctx, 5, asked), "read again");
+
+        backend.process.set(None);
+        let lost = || dialog.shown().1.contains("no longer running");
+        assert!(crate::testutil::pump_until(&ctx, 5, lost));
+        let (_, _, late) = backend
+            .reads
+            .borrow_mut()
+            .pop()
+            .expect("the read still out");
+        late(Err("the agent stopped".into()));
+        assert!(lost(), "a late answer changes nothing");
+        assert_eq!(dialog.shown().0, "ok\n", "what was read stays");
+        crate::testutil::settle(&ctx);
+        crate::testutil::capture_window(window.upcast_ref(), "activity-panel-worker-lost");
+        assert!(backend.reads.borrow().is_empty(), "nothing more is asked");
+        window.destroy();
+    }
+
     #[test]
     fn generation_history_keeps_requests_opaque_and_old_cards_expire() {
         let mut workers = Workers::default();
@@ -1590,12 +1994,32 @@ pub(crate) mod tests {
         diff_scopes: RefCell<Vec<Scope>>,
         root_answers: Cell<u32>,
         mode: Cell<Mode>,
+        /// The generation of every worker's process, and what was asked of one.
+        process: Cell<Option<ProcessGeneration>>,
+        reads: RefCell<Vec<(String, String, crate::chat::ControlReply)>>,
     }
 
     impl crate::chat::ChatBackend for Backend {
         fn worker_action(&self, action: WorkerAction) -> bool {
             self.actions.borrow_mut().push(action);
             true
+        }
+        fn worker_process(&self, _: &WorkerId) -> Option<ProcessGeneration> {
+            self.process.get()
+        }
+        fn worker_task_output(
+            &self,
+            worker: &WorkerId,
+            generation: ProcessGeneration,
+            task: &str,
+            reply: crate::chat::ControlReply,
+        ) -> bool {
+            let up = self.process.get() == Some(generation);
+            if up {
+                let read = (worker.as_str().to_owned(), task.to_owned(), reply);
+                self.reads.borrow_mut().push(read);
+            }
+            up
         }
         fn worker_diff_source(&self, scope: &Scope) -> Option<Rc<dyn crate::chat::DiffSource>> {
             self.diff_scopes.borrow_mut().push(scope.clone());
@@ -1657,6 +2081,8 @@ pub(crate) mod tests {
             diff_scopes: RefCell::new(Vec::new()),
             root_answers: Cell::new(0),
             mode: Cell::new(Mode::Ask),
+            process: Cell::new(None),
+            reads: RefCell::default(),
         });
         let view = ChatView::new(backend);
         let inner = view.inner().expect("inner");
@@ -1862,6 +2288,20 @@ pub(crate) mod tests {
             envelope: Envelope::new(Event::Attachments { refs: vec![gone] }).item("step1"),
         });
         assert!(crate::testutil::pump_until(&ctx, 5, || source.1.get() == 2));
+
+        // A sub-agent the worker's own provider started opens the worker at that sub-agent.
+        let run = scope("w_workerAA", 2, "r_nestedRun");
+        subscriber.scoped(&ScopedEnvelope {
+            scope: run.clone(),
+            envelope: listed("own"),
+        });
+        crate::testutil::settle(&ctx);
+        let nested = inner.delegation.borrow().nested();
+        assert_eq!(nested.len(), 1);
+        inner.open_subagent(&nested[0].id);
+        let inspector = inner.worker_inspector.borrow().clone().expect("inspector");
+        assert_eq!(*inspector.selected.borrow(), Some(run));
+        assert!(!inner.open_nested("w_workerAA/2/r_nestedRun/none"));
         window.destroy();
     }
 
@@ -1875,6 +2315,8 @@ pub(crate) mod tests {
             diff_scopes: RefCell::new(Vec::new()),
             root_answers: Cell::new(0),
             mode: Cell::new(Mode::Ask),
+            process: Cell::new(None),
+            reads: RefCell::default(),
         });
         let view = ChatView::new(backend.clone());
         let subscriber = view.delegation_subscriber("root-thread");
@@ -2039,6 +2481,8 @@ pub(crate) mod tests {
             diff_scopes: RefCell::new(Vec::new()),
             root_answers: Cell::new(0),
             mode: Cell::new(Mode::Ask),
+            process: Cell::new(None),
+            reads: RefCell::default(),
         });
         let view = ChatView::new(backend.clone());
         let subscriber = view.delegation_subscriber("root-thread");
@@ -2202,6 +2646,8 @@ pub(crate) mod tests {
             diff_scopes: RefCell::new(Vec::new()),
             root_answers: Cell::new(0),
             mode: Cell::new(Mode::Ask),
+            process: Cell::new(None),
+            reads: RefCell::default(),
         });
         let view = ChatView::new(backend.clone());
         let subscriber = view.delegation_subscriber("root-thread");
@@ -2298,6 +2744,8 @@ pub(crate) mod tests {
             diff_scopes: RefCell::new(Vec::new()),
             root_answers: Cell::new(0),
             mode: Cell::new(Mode::Ask),
+            process: Cell::new(None),
+            reads: RefCell::default(),
         });
         let view = ChatView::new(backend.clone());
         let subscriber = view.delegation_subscriber("root-thread");

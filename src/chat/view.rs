@@ -598,6 +598,14 @@ impl ChatView {
         view.append(&bottom);
 
         inner.transcript.connect_load_older(inner.model.clone());
+        // The conversation takes what the rest leaves, so its height changes with the view's.
+        let panel = Rc::downgrade(&inner.activity_panel);
+        let of = view.downgrade();
+        inner.transcript.connect_height(move || {
+            if let (Some(panel), Some(view)) = (panel.upgrade(), of.upgrade()) {
+                panel.set_room(view.height());
+            }
+        });
         view.add_controller(image_drop_target(&inner.composer));
         let host: Rc<dyn ComposerHost> = inner.clone();
         inner.composer.set_host(Rc::downgrade(&host));

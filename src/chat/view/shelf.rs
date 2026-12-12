@@ -13,6 +13,8 @@ pub struct Shelf {
     pub frame: gtk4::Box,
     pub revealer: gtk4::Revealer,
     pub title: gtk4::Label,
+    /// What the content scrolls in.
+    pub scroller: gtk4::ScrolledWindow,
     pub fold: super::cards::Collapsible,
 }
 
@@ -74,6 +76,7 @@ impl Shelf {
             frame,
             revealer,
             title,
+            scroller,
             fold,
         }
     }

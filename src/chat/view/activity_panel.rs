@@ -31,7 +31,11 @@ use super::payload;
 use super::shelf::Shelf;
 use super::subagents::{counts, set_if_changed};
 
-/// How tall the open panel grows before its cards scroll.
+/// How tall the open panel grows before its cards scroll, in a thread of `height`: a third of it,
+/// so the conversation keeps its place.
+fn cards_height(height: i32) -> i32 {
+    (height / 3).clamp(80, PANEL_HEIGHT)
+}
 const PANEL_HEIGHT: i32 = 340;
 /// How often the cards of background tasks say anew how long those have run, in seconds.
 const CLOCK_SECS: u32 = 15;
@@ -269,6 +273,8 @@ struct Card {
     starter: RefCell<String>,
     /// It was last drawn at work.
     working: Cell<bool>,
+    /// It was last drawn waiting on the user.
+    waiting: Cell<bool>,
 }
 
 impl Card {
@@ -301,6 +307,7 @@ impl Card {
             face,
             starter: RefCell::default(),
             working: Cell::new(false),
+            waiting: Cell::new(false),
         })
     }
 
@@ -489,6 +496,16 @@ impl ActivityPanel {
             }
         });
         this.canvas.add_controller(keys);
+        // Just opened, or back on its page: whoever waits on the user is in view.
+        let weak = Rc::downgrade(&this);
+        this.canvas.connect_map(move |_| {
+            if let Some(this) = weak.upgrade() {
+                let cards = this.cards.borrow().clone();
+                if let Some(card) = cards.iter().find(|c| c.waiting.get()) {
+                    this.bring_into_view(card);
+                }
+            }
+        });
         this
     }
 
@@ -504,6 +521,47 @@ impl ActivityPanel {
             card.widget.grab_focus();
         }
         true
+    }
+
+    /// Fits the open panel to a thread `height` tall.
+    pub fn set_room(&self, height: i32) {
+        let most = cards_height(height);
+        if self.shelf.scroller.max_content_height() != most {
+            self.shelf.scroller.set_max_content_height(most);
+        }
+    }
+
+    /// The pointer is over the panel or the keyboard focus is in it: it is being read.
+    fn in_use(&self) -> bool {
+        let frame = &self.shelf.frame;
+        let focus = frame.root().and_then(|root| root.focus());
+        frame.state_flags().contains(gtk4::StateFlags::PRELIGHT)
+            || focus.is_some_and(|w| w.is_ancestor(frame))
+    }
+
+    /// Scrolls the open panel until `card` shows, once it has its place.
+    fn bring_into_view(&self, card: &Card) {
+        let (scroller, card) = (self.shelf.scroller.downgrade(), card.widget.downgrade());
+        let body = self.shelf.fold.body.downgrade();
+        let placed = Cell::new(false);
+        self.canvas.add_tick_callback(move |canvas, _| {
+            if !canvas.is_mapped() {
+                return glib::ControlFlow::Break;
+            }
+            // A frame's callbacks run before its layout: the next frame has the card's place, or
+            // the one after the panel has slid open.
+            let open = body.upgrade().is_none_or(|b| b.is_child_revealed());
+            if !placed.replace(open) || !open {
+                return glib::ControlFlow::Continue;
+            }
+            if let (Some(scroller), Some(card)) = (scroller.upgrade(), card.upgrade()) {
+                if let Some(at) = card.compute_bounds(canvas) {
+                    let (top, bottom) = (f64::from(at.y()), f64::from(at.y() + at.height()));
+                    scroller.vadjustment().clamp_page(top, bottom);
+                }
+            }
+            glib::ControlFlow::Break
+        });
     }
 
     /// The panel, for the column above the composer.
@@ -622,6 +680,7 @@ impl ActivityPanel {
             self.canvas.set_cards(widgets, tree);
         }
         self.show_news(&shown, &old);
+        self.show_waiting(&shown);
         self.run_clock();
     }
 
@@ -670,6 +729,23 @@ impl ActivityPanel {
                 self.canvas.pulse(&card.widget, Way::Up);
                 card.flash(state_text(agent));
             }
+        }
+    }
+
+    /// Brings a sub-agent of `shown` that has just begun to wait on the user into view, unless the
+    /// panel is in use: it never moves under the pointer or away from the focus.
+    fn show_waiting(&self, shown: &[&SubagentSummary]) {
+        let cards = self.cards.borrow().clone();
+        // The sub-agents' cards come first, in the same order.
+        let mut began = None;
+        for (agent, card) in shown.iter().zip(&cards) {
+            if agent.waiting_on_user && !card.waiting.replace(agent.waiting_on_user) {
+                began = began.or(Some(card));
+            }
+            card.waiting.set(agent.waiting_on_user);
+        }
+        if let Some(card) = began.filter(|_| self.canvas.is_mapped() && !self.in_use()) {
+            self.bring_into_view(card);
         }
     }
 

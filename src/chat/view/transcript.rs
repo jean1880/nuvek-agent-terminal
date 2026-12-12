@@ -465,6 +465,16 @@ impl TranscriptView {
         )
     }
 
+    /// Calls `changed` after each layout that gave the conversation another height.
+    pub fn connect_height(&self, changed: impl Fn() + 'static) {
+        let changed = Rc::new(changed);
+        let adj = self.scroller.vadjustment();
+        adj.connect_page_size_notify(move |_| {
+            let changed = changed.clone();
+            glib::idle_add_local_once(move || changed());
+        });
+    }
+
     pub fn widget(&self) -> &gtk4::Overlay {
         &self.root
     }

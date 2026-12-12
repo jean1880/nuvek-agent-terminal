@@ -1461,3 +1461,133 @@ fn native_a_message_runs_along_its_line_once_and_stops() {
     window.destroy();
     settings.set_gtk_enable_animations(animations);
 }
+
+/// A dozen cards, one started by another, in the smallest windows and at the largest text: none
+/// is over another, the panel neither widens the window nor takes the conversation or pushes the
+/// message box out; the keyboard brings each card into view, and so does waiting on the user,
+/// unless the panel is in use.
+#[test]
+#[ignore = "native GTK layout; run alone in an isolated display"]
+fn native_a_dozen_cards_stay_readable_in_a_small_window() {
+    let ctx = crate::testutil::native_init();
+    for (width, height, scale) in [
+        (360, 294, 1.0),
+        (360, 560, 1.0),
+        (900, 760, 1.0),
+        (600, 560, 2.0),
+        (900, 900, crate::style::TEXT_SCALE_RANGE.1),
+    ] {
+        let at = format!("{width}x{height} at {scale}");
+        let (window, view) = shown_view(width, &demo::queue_envelopes(), &ctx);
+        window.set_default_size(width, height);
+        view.set_text_scale(scale);
+        settle(&ctx);
+        let before = (window.width(), window.height());
+        let inner = view.inner().expect("inner");
+        let panel = inner.activity_panel.clone();
+        view.apply(&Envelope::new(Event::TurnStarted { model: None }));
+        for i in 0..12 {
+            let parent = [1, 2, 5, 7, 8].contains(&i).then(|| format!("w{}", i / 2));
+            view.apply(&Envelope::item_started(
+                format!("w{i}"),
+                ItemKind::Subagent,
+                "Task",
+                Some(serde_json::json!({"subagent_type": "Explore", "description": "Look around"})),
+                parent.as_deref(),
+            ));
+        }
+        panel.set_expanded(true);
+        let show = |waiting: Option<usize>| {
+            let model = inner.model.borrow();
+            let mut agents = model.subagents();
+            if let Some(i) = waiting {
+                agents[i].waiting_on_user = true;
+            }
+            panel.set(&model, &agents);
+        };
+        show(None);
+        assert!(crate::testutil::pump_until(&ctx, 5, || {
+            panel.revealer().is_child_revealed()
+        }));
+        settle(&ctx);
+        crate::testutil::capture_window(&window, &format!("activity-panel-dozen-{width}-{height}"));
+        // The shortest window makes room for the open panel rather than lose the message box.
+        assert_eq!(window.width(), before.0, "{at}: it grew wider");
+        assert!(
+            window.height() == before.1.max(400) || window.height() <= 400,
+            "{at}: it grew to {}",
+            window.height()
+        );
+
+        let session: gtk4::Box = find_with_class(panel.revealer(), "session-card");
+        let canvas = session.parent().expect("the canvas");
+        let scroller: gtk4::ScrolledWindow = ancestor(&canvas);
+        let cards: Vec<gtk4::Button> =
+            std::iter::successors(session.next_sibling(), |w| w.next_sibling())
+                .filter_map(|w| w.downcast().ok())
+                .collect();
+        assert!(cards.len() >= 12, "{at}");
+        let bounds: Vec<_> = cards
+            .iter()
+            .map(|c| c.compute_bounds(&canvas).expect("card bounds"))
+            .collect();
+        for (i, b) in bounds.iter().enumerate() {
+            let inside = b.x() >= 0.0 && b.x() + b.width() <= canvas.width() as f32;
+            assert!(inside, "{at}: card {i} {b:?} spills out");
+            for other in &bounds[i + 1..] {
+                assert!(
+                    b.intersection(other).is_none(),
+                    "{at}: {b:?} over {other:?}"
+                );
+            }
+        }
+        let place = |w: &gtk4::Widget| w.compute_bounds(&window).expect("bounds");
+        let composer = place(inner.composer.widget().upcast_ref());
+        assert!(
+            composer.y() + composer.height() <= window.height() as f32 + 1.0,
+            "{at}: the message box is pushed out: {composer:?}"
+        );
+        let talk = place(inner.transcript.widget().upcast_ref()).height();
+        println!("{at}: conversation {talk}, panel {}", scroller.height());
+        let least = if height < 400 { 40.0 } else { 80.0 };
+        assert!(talk >= least, "{at}: the conversation is left {talk} px");
+
+        // In view: its middle at least, for a view shorter than a card.
+        let seen = |card: &gtk4::Button| {
+            let b = card.compute_bounds(&scroller).expect("bounds");
+            let middle = b.y() + b.height() / 2.0;
+            middle >= 0.0 && middle <= scroller.height() as f32
+        };
+        let until = |what: &str, f: &dyn Fn() -> bool| {
+            assert!(crate::testutil::pump_until(&ctx, 5, f), "{at}: {what}");
+        };
+        let last = cards.len() - 1;
+        assert!(!seen(&cards[last]), "{at}: nothing to scroll");
+        for card in &cards {
+            card.grab_focus();
+            until("the focused card stayed out of view", &|| seen(card));
+        }
+        // The focus is in the panel: it stays where it is.
+        let top = || scroller.vadjustment().set_value(0.0);
+        top();
+        show(Some(11));
+        settle(&ctx);
+        assert_eq!(scroller.vadjustment().value(), 0.0, "{at}: moved in use");
+        show(None);
+        gtk4::prelude::GtkWindowExt::set_focus(&window, gtk4::Widget::NONE);
+        show(Some(11));
+        until("the waiting card stayed out of view", &|| {
+            seen(&cards[last])
+        });
+        // Opened while one waits: there at once.
+        panel.set_expanded(false);
+        settle(&ctx);
+        top();
+        panel.set_expanded(true);
+        until("opened, the waiting card is out of view", &|| {
+            canvas.is_mapped() && seen(&cards[last])
+        });
+        view.set_text_scale(1.0);
+        window.destroy();
+    }
+}

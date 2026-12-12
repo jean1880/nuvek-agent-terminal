@@ -459,7 +459,14 @@ Architectural mandates, standards, and workflows for this codebase.
     worker's latest history (`Workers::nested`), and who a running one hangs from stays docked
     with it. A background task is a card under the sub-agent whose call started it
     (`PanelTask`, `Transcript::starter_of`; the session until that is known), gone when it ends,
-    its time what this view has seen, since no agent says when it began. A message is a pulse along its line, towards whom it is for
+    its time what this view has seen, since no agent says when it began. A delegated worker's own
+    tasks are its process's (`Workers::tasks`, keyed by worker and generation in `TaskKey`, since
+    ids repeat): they outlive its run and go when that process does. Their output is asked of that
+    process alone (`ChatBackend::worker_task_output`, `ChatSession::read_task_output`): no turn,
+    never stored or published, and a paused worker is not started for it; a worker that is gone
+    leaves the open dialog with what it read and says so. The open panel takes at most a third of
+    the thread's height (`cards_height`) and scrolls; the focused card, and one newly waiting on
+    the user, is brought into view. A message is a pulse along its line, towards whom it is for
     (`CardCanvas::pulse`; a lit line with an arrowhead when animations are off): a delegated
     worker's tasks and messages as the supervisor accepts them (`WorkerSubscriber::spoke`, live
     news only, never replayed), a provider's own sub-agent's start and end, all it tells us. Its

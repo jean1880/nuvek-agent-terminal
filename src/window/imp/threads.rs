@@ -1192,6 +1192,24 @@ impl ChatBackend for SessionSlot {
     fn worker_action(&self, action: crate::chat::WorkerAction) -> bool {
         delegation::worker_action(self, action)
     }
+    fn worker_process(
+        &self,
+        worker: &agent_core::delegation::WorkerId,
+    ) -> Option<agent_core::delegation::ProcessGeneration> {
+        let (_, generation) = delegation::running_worker(self, worker)?;
+        Some(generation)
+    }
+    fn worker_task_output(
+        &self,
+        worker: &agent_core::delegation::WorkerId,
+        generation: agent_core::delegation::ProcessGeneration,
+        task: &str,
+        reply: crate::chat::ControlReply,
+    ) -> bool {
+        delegation::running_worker(self, worker)
+            .filter(|(_, running)| *running == generation)
+            .is_some_and(|(session, _)| session.read_task_output(task, reply))
+    }
     fn worker_diff_source(
         &self,
         scope: &agent_core::delegation::scope::Scope,

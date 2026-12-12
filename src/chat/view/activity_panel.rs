@@ -18,6 +18,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use agent_core::adapter::Driver;
+use agent_core::delegation::{ProcessGeneration, WorkerId};
 use agent_core::event::BackgroundTask;
 use agent_core::panel_layout::{Step, Tree};
 use gtk4::glib;
@@ -70,14 +71,24 @@ impl News {
 pub enum Key {
     /// A sub-agent, by its item id.
     Agent(String),
-    /// A background task of the thread's own agent, by its id.
-    Task(String),
+    /// A background task.
+    Task(TaskKey),
+}
+
+/// Which background task: two agents, or two processes of one, may each have one of the same id.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct TaskKey {
+    /// The delegated worker whose process runs it, and which process (`None`: the thread's own).
+    pub worker: Option<(WorkerId, ProcessGeneration)>,
+    pub id: String,
 }
 
 /// A background task as the panel shows it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PanelTask {
     pub task: BackgroundTask,
+    /// Whose it is, when not the thread's own agent's ([`TaskKey::worker`]).
+    pub worker: Option<(WorkerId, ProcessGeneration)>,
     /// The sub-agent whose call started it (`None`: the session, or not known yet).
     pub owner: Option<String>,
     /// Choosing it shows something.
@@ -85,8 +96,11 @@ pub struct PanelTask {
 }
 
 impl PanelTask {
-    fn key(&self) -> Key {
-        Key::Task(self.task.id.clone())
+    pub fn key(&self) -> TaskKey {
+        TaskKey {
+            worker: self.worker.clone(),
+            id: self.task.id.clone(),
+        }
     }
 }
 
@@ -410,11 +424,13 @@ pub struct ActivityPanel {
     /// Every sub-agent seen running since the last prompt or "Clear finished": what stays docked
     /// after it finishes.
     docked: RefCell<HashSet<String>>,
-    /// What runs in the background, and when this panel first saw each, by its id.
+    /// What runs in the background, and when this panel first saw each.
     tasks: RefCell<Vec<PanelTask>>,
-    seen: RefCell<HashMap<String, Instant>>,
+    seen: RefCell<HashMap<TaskKey, Instant>>,
     /// What happened since the cards were last drawn, and when.
     news: RefCell<Vec<(News, Instant)>>,
+    /// How often a card was to be brought into view: only the last still counts.
+    scrolls: Cell<u32>,
     /// The clock of the tasks' times runs.
     clock: Cell<bool>,
     /// "Clear finished": shown while a finished sub-agent is docked.
@@ -464,6 +480,7 @@ impl ActivityPanel {
             tasks: RefCell::default(),
             seen: RefCell::default(),
             news: RefCell::default(),
+            scrolls: Cell::new(0),
             clock: Cell::new(false),
             clear,
             open: Rc::new(open),
@@ -502,7 +519,7 @@ impl ActivityPanel {
             if let Some(this) = weak.upgrade() {
                 let cards = this.cards.borrow().clone();
                 if let Some(card) = cards.iter().find(|c| c.waiting.get()) {
-                    this.bring_into_view(card);
+                    this.bring_into_view(card, true);
                 }
             }
         });
@@ -539,10 +556,13 @@ impl ActivityPanel {
             || focus.is_some_and(|w| w.is_ancestor(frame))
     }
 
-    /// Scrolls the open panel until `card` shows, once it has its place.
-    fn bring_into_view(&self, card: &Card) {
-        let (scroller, card) = (self.shelf.scroller.downgrade(), card.widget.downgrade());
-        let body = self.shelf.fold.body.downgrade();
+    /// Scrolls the open panel until `card`, which waits on the user, shows, once it has its
+    /// place. Not when by then it no longer waits, another is asked for, or the panel is in use:
+    /// while `opening`, only by the focus in a card, since the pointer is on what opened it.
+    fn bring_into_view(self: &Rc<Self>, card: &Rc<Card>, opening: bool) {
+        let asked = self.scrolls.get() + 1;
+        self.scrolls.set(asked);
+        let (this, card) = (Rc::downgrade(self), Rc::downgrade(card));
         let placed = Cell::new(false);
         self.canvas.add_tick_callback(move |canvas, _| {
             if !canvas.is_mapped() {
@@ -550,15 +570,24 @@ impl ActivityPanel {
             }
             // A frame's callbacks run before its layout: the next frame has the card's place, or
             // the one after the panel has slid open.
-            let open = body.upgrade().is_none_or(|b| b.is_child_revealed());
+            let (Some(this), Some(card)) = (this.upgrade(), card.upgrade()) else {
+                return glib::ControlFlow::Break;
+            };
+            let used = if opening {
+                canvas.focus_child().is_some()
+            } else {
+                this.in_use()
+            };
+            if this.scrolls.get() != asked || !card.waiting.get() || used {
+                return glib::ControlFlow::Break;
+            }
+            let open = this.shelf.fold.body.is_child_revealed();
             if !placed.replace(open) || !open {
                 return glib::ControlFlow::Continue;
             }
-            if let (Some(scroller), Some(card)) = (scroller.upgrade(), card.upgrade()) {
-                if let Some(at) = card.compute_bounds(canvas) {
-                    let (top, bottom) = (f64::from(at.y()), f64::from(at.y() + at.height()));
-                    scroller.vadjustment().clamp_page(top, bottom);
-                }
+            if let Some(at) = card.widget.compute_bounds(canvas) {
+                let (top, bottom) = (f64::from(at.y()), f64::from(at.y() + at.height()));
+                this.shelf.scroller.vadjustment().clamp_page(top, bottom);
             }
             glib::ControlFlow::Break
         });
@@ -607,10 +636,9 @@ impl ActivityPanel {
         let changed = *self.tasks.borrow() != tasks;
         if changed {
             let mut seen = self.seen.borrow_mut();
-            seen.retain(|id, _| tasks.iter().any(|t| t.task.id == *id));
+            seen.retain(|key, _| tasks.iter().any(|t| t.key() == *key));
             for listed in &tasks {
-                seen.entry(listed.task.id.clone())
-                    .or_insert_with(Instant::now);
+                seen.entry(listed.key()).or_insert_with(Instant::now);
             }
             self.tasks.replace(tasks);
         }
@@ -667,7 +695,7 @@ impl ActivityPanel {
             cards.push(card);
         }
         for listed in &tasks {
-            let card = card(listed.key(), listed.openable, cards.len());
+            let card = card(Key::Task(listed.key()), listed.openable, cards.len());
             card.fill_task(listed, self.seen_for(listed));
             cards.push(card);
         }
@@ -734,7 +762,7 @@ impl ActivityPanel {
 
     /// Brings a sub-agent of `shown` that has just begun to wait on the user into view, unless the
     /// panel is in use: it never moves under the pointer or away from the focus.
-    fn show_waiting(&self, shown: &[&SubagentSummary]) {
+    fn show_waiting(self: &Rc<Self>, shown: &[&SubagentSummary]) {
         let cards = self.cards.borrow().clone();
         // The sub-agents' cards come first, in the same order.
         let mut began = None;
@@ -745,13 +773,13 @@ impl ActivityPanel {
             card.waiting.set(agent.waiting_on_user);
         }
         if let Some(card) = began.filter(|_| self.canvas.is_mapped() && !self.in_use()) {
-            self.bring_into_view(card);
+            self.bring_into_view(card, false);
         }
     }
 
     fn seen_for(&self, listed: &PanelTask) -> Duration {
         let seen = self.seen.borrow();
-        seen.get(&listed.task.id)
+        seen.get(&listed.key())
             .map_or(Duration::ZERO, Instant::elapsed)
     }
 
@@ -772,7 +800,8 @@ impl ActivityPanel {
             }
             let cards = this.cards.borrow().clone();
             for listed in &tasks {
-                if let Some(card) = cards.iter().find(|c| c.key == listed.key()) {
+                let key = Key::Task(listed.key());
+                if let Some(card) = cards.iter().find(|c| c.key == key) {
                     card.fill_task(listed, this.seen_for(listed));
                 }
             }
@@ -1041,6 +1070,7 @@ pub(crate) mod tests {
                 description: None,
                 tool_use_id: None,
             },
+            worker: None,
             owner: Some("d".into()),
             openable: true,
         };

@@ -1438,6 +1438,46 @@ fn native_a_message_runs_along_its_line_once_and_stops() {
     crate::testutil::capture_window(&window, "activity-panel-lit");
     until("the line stayed lit", &over);
     settings.set_gtk_enable_animations(true);
+    // Turned off half-way: it stops moving at once, and the lit line goes by itself too.
+    panel.tell(News::Told("a".to_owned()));
+    inner.refresh_subagents(&[]);
+    assert!(panel.pulses().1);
+    settings.set_gtk_enable_animations(false);
+    until("the frame clock ran on with animations off", &|| {
+        !panel.pulses().1
+    });
+    assert_eq!(panel.pulses().0.len(), 1, "lit instead");
+    until("the line stayed lit", &over);
+    settings.set_gtk_enable_animations(true);
+
+    // An agent a command launches, known as one only once the command's input has come whole.
+    let command = |text: &str| {
+        Envelope::new(Event::ContentDelta {
+            stream: StreamKind::ToolInput,
+            text: text.to_owned(),
+        })
+        .item("sh")
+    };
+    let empty = serde_json::json!({});
+    view.apply(&item_started("sh", ItemKind::Command, "Bash", empty));
+    view.apply(&command("{\"command\": \"codex exec "));
+    settle(&ctx);
+    assert!(over());
+    view.apply(&command("'look around'\"}"));
+    until("launching it sent nothing down", &|| {
+        panel.pulses().0 == [(Key::Agent("sh".to_owned()), Way::Down)]
+    });
+    until("the launch's pulse stayed", &over);
+    view.apply(&Envelope::item_completed(
+        "sh",
+        agent_core::event::ItemStatus::Completed,
+        None,
+        None,
+    ));
+    until("its end sent nothing up", &|| {
+        panel.pulses().0 == [(Key::Agent("sh".to_owned()), Way::Up)]
+    });
+    until("the end's pulse stayed", &over);
 
     // Closed half-way: over at once, and nothing runs behind a closed panel.
     panel.tell(News::Told("a".to_owned()));
@@ -1579,6 +1619,15 @@ fn native_a_dozen_cards_stay_readable_in_a_small_window() {
         until("the waiting card stayed out of view", &|| {
             seen(&cards[last])
         });
+        // The focus enters a card before the scroll it asked for happens: the focus wins.
+        show(None);
+        top();
+        settle(&ctx);
+        show(Some(11));
+        cards[0].grab_focus();
+        settle(&ctx);
+        assert!(seen(&cards[0]), "{at}: scrolled away from the focus");
+        gtk4::prelude::GtkWindowExt::set_focus(&window, gtk4::Widget::NONE);
         // Opened while one waits: there at once.
         panel.set_expanded(false);
         settle(&ctx);

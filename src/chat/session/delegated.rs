@@ -7,7 +7,7 @@
 
 use std::rc::Rc;
 
-use agent_core::adapter::{Adapter, Command, Driver, Mode, OpenSession};
+use agent_core::adapter::{Adapter, Command, Control, Driver, Mode, OpenSession};
 use agent_core::delegation::mailbox::{DeliveryPlan, DeliveryState, Direction, MessageKind};
 use agent_core::delegation::{ErrorCode, MessageId, OperationId, ProcessGeneration, WorkerId};
 use agent_core::event::{Envelope, Event};
@@ -244,6 +244,20 @@ impl ChatSession {
     /// it. Whether it stopped.
     pub(crate) fn suspend_child_if_idle(&self) -> bool {
         self.inner.suspend(true)
+    }
+
+    /// Reads the end of a background task's output from a worker's running process. It is a
+    /// question to the process, never an instruction: no turn, nothing stored, and a paused or
+    /// stopped one is not started (false, `reply` dropped).
+    pub(crate) fn read_task_output(&self, task: &str, reply: crate::chat::ControlReply) -> bool {
+        if !self.inner.state.borrow().alive {
+            return false;
+        }
+        let control = Control::TaskOutput {
+            task_id: task.to_owned(),
+        };
+        self.inner.control_for(control, Some(reply));
+        true
     }
 
     /// The process was stopped by idle suspension and has not started since: a rebind now is

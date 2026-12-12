@@ -353,10 +353,23 @@ fn claude_child(
     mode: Mode,
     gate: Rc<TestGate>,
 ) -> (Rc<ChatSession>, Seen) {
+    let publish = Rc::new(TestPublish::default());
+    claude_child_running(ctx, dir, mode, gate, "cat > \"$D/stdin.log\"", publish)
+}
+
+/// [`claude_child`], whose process runs the shell text `body`.
+fn claude_child_running(
+    ctx: &glib::MainContext,
+    dir: &Path,
+    mode: Mode,
+    gate: Rc<TestGate>,
+    body: &str,
+    publish: Rc<TestPublish>,
+) -> (Rc<ChatSession>, Seen) {
     let store = Rc::new(Store::open_in_memory().expect("store"));
     let thread = fresh(&store, &dir.to_string_lossy());
     let (sink, seen) = make_sink();
-    let mut open = scripted(dir, "cat > \"$D/stdin.log\"");
+    let mut open = scripted(dir, body);
     open.mode = mode;
     let session = ChatSession::with_options(
         Box::new(agent_core::claude::ClaudeAdapter::new()),
@@ -371,7 +384,7 @@ fn claude_child(
             hooks: None,
             child: Some(ChildPolicy {
                 gate,
-                publish: Rc::new(TestPublish::default()),
+                publish,
                 mode,
                 sandboxed: None,
             }),
@@ -785,6 +798,54 @@ fn an_ask_only_card_offers_no_grant_and_is_never_auto_allowed() {
         assert_eq!(resolution(&seen, "r1"), Some(Decision::Allow));
         assert_eq!(session.inner.session_rules.borrow().rules.len(), 1);
         session.shutdown(false);
+    });
+}
+
+/// A background task's output goes to whoever asked and nowhere else; a worker whose process is
+/// gone is neither asked nor started for it, and one that goes answers with an error.
+#[test]
+fn a_workers_task_output_reaches_only_the_one_who_asked() {
+    in_loop(|ctx| {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let body = r#"while read -r l; do
+  echo "$l" >> "$D/stdin.log"
+  case "$l" in *'"b1"'*)
+    id=$(echo "$l" | sed 's/.*"request_id":"\([^"]*\)".*/\1/')
+    printf '{"type":"control_response","response":{"subtype":"success","request_id":"%s","response":{"output":"all ok"}}}\n' "$id";;
+  esac
+done"#;
+        let publish = Rc::new(TestPublish::default());
+        let (session, seen) = claude_child_running(
+            ctx,
+            tmp.path(),
+            Mode::Ask,
+            TestGate::defer(false),
+            body,
+            publish.clone(),
+        );
+        assert!(pump_until(ctx, 10, || session.status().alive));
+        let got: Rc<RefCell<Vec<Result<Value, String>>>> = Rc::default();
+        let ask = |task: &str| {
+            let got = got.clone();
+            session.read_task_output(task, Box::new(move |r| got.borrow_mut().push(r)))
+        };
+        assert!(ask("b1"));
+        assert!(pump_until(ctx, 10, || !got.borrow().is_empty()));
+        let output = got.borrow_mut().remove(0).expect("an answer").to_string();
+        assert!(output.contains("all ok"), "{output}");
+        let told = |e: &Envelope| format!("{e:?}").contains("all ok");
+        assert!(!seen.borrow().iter().any(told));
+        assert!(!publish.published.borrow().iter().any(told));
+        assert!(!publish.persisted.borrow().iter().any(told));
+        assert!(!session.status().running_turn, "no turn for it");
+
+        assert!(ask("never-answered"));
+        session.shutdown(false);
+        assert!(pump_until(ctx, 10, || !got.borrow().is_empty()));
+        assert!(got.borrow_mut().remove(0).is_err());
+        assert!(!ask("b1"), "a stopped worker is not asked");
+        assert!(!session.status().alive, "nor started");
+        assert!(got.borrow().is_empty());
     });
 }
 

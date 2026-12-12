@@ -162,7 +162,10 @@ fn native_background_tasks_are_listed_and_a_shell_task_shows_its_output() {
 
     // Its starter is not known yet: the session. Once the call is known to be a sub-agent's, it
     // hangs from that one, also when only the agent's list names the call.
-    let card = activity_panel::Key::Task("b1".to_owned());
+    let card = activity_panel::Key::Task(activity_panel::TaskKey {
+        worker: None,
+        id: "b1".to_owned(),
+    });
     assert_eq!(panel.starter(&card).as_deref(), Some("this session"));
     let started = |id: &str, kind, input, parent| {
         view.apply(&Envelope::item_started(

@@ -1149,6 +1149,14 @@ impl Inner {
             account.observe(driver, env);
         }
         let mut changes = self.model.borrow_mut().apply(env, driver);
+        let launched = env.item.as_ref();
+        let launched = launched.filter(|id| self.model.borrow().launches(id, &env.event));
+        if let Some(id) = launched {
+            let began = activity_panel::News::Began(id.clone());
+            self.activity_panel.tell(began);
+            self.subagent_changes.borrow_mut().push(id.clone());
+            self.queue_flush();
+        }
         // A process on another profile or model server has another window, even on the same
         // agent and model id: its predecessor's reading (and crossing) means nothing now. The
         // first start only records where it runs.
@@ -1290,8 +1298,14 @@ impl Inner {
                 for id in ids.iter().filter(|id| seen.insert(id.as_str())) {
                     inner.transcript.updated(&model, id);
                 }
+                let mut changed = std::mem::take(&mut *inner.subagent_changes.borrow_mut());
+                // Read once a frame, not for every piece of a command's output.
+                for id in seen.iter().filter(|id| model.is_launch(id)) {
+                    if !changed.iter().any(|c| c == id) {
+                        changed.push((*id).to_owned());
+                    }
+                }
                 drop(model);
-                let changed = std::mem::take(&mut *inner.subagent_changes.borrow_mut());
                 if !changed.is_empty() {
                     inner.refresh_subagents(&changed);
                 }
@@ -1456,6 +1470,7 @@ impl Inner {
         tasks
             .filter(|task| task.kind != BackgroundTaskKind::Agent || !carded(task))
             .map(|task| activity_panel::PanelTask {
+                worker: None,
                 owner: task
                     .tool_use_id
                     .as_deref()
@@ -1463,6 +1478,7 @@ impl Inner {
                 openable: readable && task.kind != BackgroundTaskKind::Agent,
                 task: task.clone(),
             })
+            .chain(workers.tasks(|worker| self.backend.worker_process(worker)))
             .collect()
     }
 
@@ -1482,24 +1498,23 @@ impl Inner {
     fn open_card(self: &Rc<Self>, key: &activity_panel::Key) {
         match key {
             activity_panel::Key::Agent(id) => self.open_subagent(id),
-            activity_panel::Key::Task(id) => {
-                let task = self
-                    .model
-                    .borrow()
-                    .background
-                    .iter()
-                    .find(|t| t.id == *id)
-                    .cloned();
-                if let Some(task) = task {
+            activity_panel::Key::Task(key) => {
+                if let Some(task) = self.listed_task(key) {
                     self.open_task_output(&task);
                 }
             }
         }
     }
 
+    /// The background task `key` names, while it runs.
+    fn listed_task(&self, key: &activity_panel::TaskKey) -> Option<activity_panel::PanelTask> {
+        let own = self.model.borrow().subagents();
+        self.panel_tasks(&own).into_iter().find(|t| t.key() == *key)
+    }
+
     /// Shows one background task's output in a dialog, read from the agent once a second until
     /// the dialog closes or the task has ended (then once more, for its last lines).
-    fn open_task_output(self: &Rc<Self>, task: &BackgroundTask) {
+    fn open_task_output(self: &Rc<Self>, task: &activity_panel::PanelTask) {
         let panel = background::TaskOutputPanel::new(task);
         if !self.present_dialog(panel.dialog()) {
             return;
@@ -1526,28 +1541,43 @@ impl Inner {
             }
             return glib::ControlFlow::Break;
         }
-        let running = self
-            .model
-            .borrow()
-            .background_tasks()
-            .iter()
-            .any(|t| t.id == panel.task_id());
-        if !running {
+        if let Some((worker, generation)) = &panel.task().worker {
+            if self.backend.worker_process(worker) != Some(*generation) {
+                panel.mark_lost();
+                return glib::ControlFlow::Break;
+            }
+        }
+        if self.listed_task(panel.task()).is_none() {
             panel.mark_ended();
         }
         if !panel.begin_read() {
             return glib::ControlFlow::Continue;
         }
         let weak = Rc::downgrade(panel);
-        let control = Control::TaskOutput {
-            task_id: panel.task_id().to_owned(),
+        let reply = move |result: Result<serde_json::Value, String>| {
+            if let Some(panel) = weak.upgrade() {
+                panel.show(result.map(|v| payload::task_output(&v)));
+            }
         };
-        self.requests
-            .ask(self.backend.as_ref(), control, move |result| {
-                if let Some(panel) = weak.upgrade() {
-                    panel.show(result.map(|v| payload::task_output(&v)));
+        let task_id = panel.task().id.clone();
+        match &panel.task().worker {
+            // The worker's own process is asked: the thread's knows nothing of it, and may have
+            // a task of the same id.
+            Some((worker, generation)) => {
+                let reply = std::boxed::Box::new(reply);
+                let asked = self
+                    .backend
+                    .worker_task_output(worker, *generation, &task_id, reply);
+                if !asked {
+                    panel.mark_lost();
+                    return glib::ControlFlow::Break;
                 }
-            });
+            }
+            None => {
+                let control = Control::TaskOutput { task_id };
+                self.requests.ask(self.backend.as_ref(), control, reply);
+            }
+        }
         if panel.ended() {
             glib::ControlFlow::Break
         } else {

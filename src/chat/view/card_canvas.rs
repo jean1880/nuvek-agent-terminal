@@ -375,24 +375,33 @@ impl CardCanvas {
         }
         self.queue_draw();
         if !crate::brand::animations_enabled() {
-            // Drawn once lit, and once more without it.
-            let weak = self.downgrade();
-            glib::timeout_add_local_once(STILL, move || {
-                if let Some(this) = weak.upgrade() {
-                    this.settle_pulses();
-                }
-            });
+            self.settle_later();
         } else if imp.tick.borrow().is_none() {
             let tick = self.add_tick_callback(|this, _| {
-                if this.settle_pulses() {
-                    glib::ControlFlow::Continue
-                } else {
-                    this.imp().tick.replace(None);
-                    glib::ControlFlow::Break
+                let left = this.settle_pulses();
+                let moving = crate::brand::animations_enabled();
+                if left && moving {
+                    return glib::ControlFlow::Continue;
                 }
+                this.imp().tick.replace(None);
+                if left {
+                    // Animations were turned off while it moved: it is lit instead.
+                    this.settle_later();
+                }
+                glib::ControlFlow::Break
             });
             imp.tick.replace(Some(tick));
         }
+    }
+
+    /// A line that is lit is drawn once so, and once more without it.
+    fn settle_later(&self) {
+        let weak = self.downgrade();
+        glib::timeout_add_local_once(STILL, move || {
+            if let Some(this) = weak.upgrade() {
+                this.settle_pulses();
+            }
+        });
     }
 
     /// Drops the pulses that are over and draws again. False once none is left.

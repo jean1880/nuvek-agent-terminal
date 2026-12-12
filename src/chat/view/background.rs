@@ -7,11 +7,13 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use adw::prelude::AdwDialogExt;
-use agent_core::event::{BackgroundTask, BackgroundTaskKind};
+use agent_core::event::BackgroundTaskKind;
 use gtk4::prelude::*;
 
+use super::activity_panel::{PanelTask, TaskKey};
 use super::cards::{label, wrapped_text};
 use super::model::task_name;
 use super::panels::{follow_dialog, scrolled};
@@ -36,19 +38,25 @@ pub fn kind_icon(kind: BackgroundTaskKind) -> &'static str {
 /// One background shell task's output, in a dialog that follows it until closed.
 pub struct TaskOutputPanel {
     dialog: adw::Dialog,
-    task_id: String,
+    task: TaskKey,
     status: gtk4::Label,
     note: gtk4::Label,
     buffer: gtk4::TextBuffer,
-    /// A read is out: the next poll waits for it.
-    in_flight: Cell<bool>,
+    /// A read is out: the next poll waits for it, [`READ_WAITS`] at most.
+    in_flight: Cell<Option<Instant>>,
     /// The task has left the list; one last read, then the poll stops.
     ended: Cell<bool>,
+    /// The worker whose task it is cannot be asked any more.
+    lost: Cell<bool>,
     closed: Cell<bool>,
 }
 
+/// How long an unanswered read holds back the next. The thread's own are given up on before.
+const READ_WAITS: Duration = Duration::from_secs(35);
+
 impl TaskOutputPanel {
-    pub fn new(task: &BackgroundTask) -> Rc<Self> {
+    pub fn new(listed: &PanelTask) -> Rc<Self> {
+        let task = &listed.task;
         let body = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
         body.set_margin_top(12);
         body.set_margin_bottom(18);
@@ -56,7 +64,7 @@ impl TaskOutputPanel {
         body.set_margin_end(18);
         let title = wrapped_text(&task_name(task), &["subagent-panel-title"]);
         title.set_selectable(true);
-        let status = label("Reading output…", &["dim-label"]);
+        let status = wrapped_text("Reading output…", &["dim-label"]);
         // It may hold a read error worth copying.
         status.set_selectable(true);
         body.append(&title);
@@ -83,12 +91,13 @@ impl TaskOutputPanel {
         let dialog = follow_dialog(&task_name(task), 760, 560, &body);
         let this = Rc::new(Self {
             dialog,
-            task_id: task.id.clone(),
+            task: listed.key(),
             status,
             note,
             buffer,
-            in_flight: Cell::new(false),
+            in_flight: Cell::new(None),
             ended: Cell::new(false),
+            lost: Cell::new(false),
             closed: Cell::new(false),
         });
         let weak = Rc::downgrade(&this);
@@ -104,8 +113,8 @@ impl TaskOutputPanel {
         &self.dialog
     }
 
-    pub fn task_id(&self) -> &str {
-        &self.task_id
+    pub fn task(&self) -> &TaskKey {
+        &self.task
     }
 
     pub fn closed(&self) -> bool {
@@ -115,11 +124,21 @@ impl TaskOutputPanel {
     /// Starts a read unless one is out; false when it should not (one is out, or the panel is
     /// done).
     pub fn begin_read(&self) -> bool {
-        if self.closed.get() || self.in_flight.get() {
+        let waiting = |since: Instant| since.elapsed() < READ_WAITS;
+        if self.closed.get() || self.in_flight.get().is_some_and(waiting) {
             return false;
         }
-        self.in_flight.set(true);
+        self.in_flight.set(Some(Instant::now()));
         true
+    }
+
+    /// The worker was closed, paused or lost: what was read last stays, and nothing more comes.
+    pub fn mark_lost(&self) {
+        self.lost.set(true);
+        self.status.set_text(
+            "This worker is no longer running, so its output can no longer be read. This is the \
+             last of it that was read.",
+        );
     }
 
     /// The task left the background list: the next read is the last.
@@ -134,7 +153,10 @@ impl TaskOutputPanel {
     /// Shows a read's result: the output (following its end unless the user scrolled up), or
     /// why it could not be read.
     pub fn show(&self, result: Result<TaskOutput, String>) {
-        self.in_flight.set(false);
+        self.in_flight.set(None);
+        if self.lost.get() {
+            return;
+        }
         let state = if self.ended.get() {
             "Finished"
         } else {

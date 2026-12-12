@@ -150,6 +150,9 @@ A thread belongs to the work, not to an agent. At any point you can hand it to a
   doing now. A sub-agent started by another hangs below the one that started it. Choose a card
   to open that sub-agent; the arrow keys follow the lines from card to card. A command running in
   the background has a card too, under whoever started it: choose it to follow its output.
+  That includes a command one of your delegated sub-agents runs, where its agent shares the
+  output (Claude does). The open panel takes at most a third of the thread's height and scrolls,
+  and brings a card that needs you into view.
   When one agent hands another a task or a message, a light runs along the line between them
   towards the one it is for; with animations off, the line lights up with an arrowhead instead.
   Finished ones stay until your next prompt or **Clear finished**. `Ctrl+Shift+A` opens or closes every sub-agent card in the thread.

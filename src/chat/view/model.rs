@@ -789,7 +789,8 @@ impl Activity {
 const STATUS_TASKS: usize = 3;
 
 /// The item ids of the sub-agents `env` says were started or are at work. One it named before
-/// is named again: whoever asks tells the new ones apart.
+/// is named again: whoever asks tells the new ones apart. A command that launches one is known
+/// only once its input is ([`Transcript::launches`]).
 pub fn begun(env: &Envelope, driver: Driver) -> Vec<ItemId> {
     match &env.event {
         Event::ItemStarted {
@@ -1435,15 +1436,33 @@ impl Transcript {
         activity
     }
 
-    /// Everything running in the background: the agent's task list, then the provider's workers
-    /// still at work (a worker's id is its sub-agent item's).
-    pub fn background_tasks(&self) -> Vec<BackgroundTask> {
-        self.background_with(&self.subagents())
+    /// Whether `event`, just applied to item `id`, says of a running command that it launches an
+    /// agent: its start, or its input arriving whole after it.
+    pub fn launches(&self, id: &str, event: &Event) -> bool {
+        let whole = match event {
+            Event::ItemStarted {
+                kind: ItemKind::Command,
+                ..
+            } => true,
+            Event::ContentDelta { stream, text } | Event::ContentSnapshot { stream, text } => {
+                *stream == StreamKind::ToolInput && text.trim_end().ends_with('}')
+            }
+            _ => false,
+        };
+        let running =
+            |item: &Item| matches!(&item.body, Body::Tool(t) if t.status == ToolStatus::Running);
+        whole && self.get(id).is_some_and(running) && self.is_launch(id)
     }
 
-    /// [`Self::background_tasks`], with the delegation registry's workers.
-    /// [`Self::background_tasks`], counting `agents` (a [`Self::subagents_with`] the caller
-    /// already has, the delegation registry's workers included).
+    /// Whether item `id` is a command that launches an agent: it has a card as a sub-agent has.
+    pub fn is_launch(&self, id: &str) -> bool {
+        self.get(id)
+            .is_some_and(|item| matches!(&item.body, Body::Tool(t) if shell_launch(t).is_some()))
+    }
+
+    /// Everything running in the background: the agent's task list, then the workers among
+    /// `agents` still at work (a worker's id is its sub-agent item's). `agents` is a
+    /// [`Self::subagents_with`] the caller already has.
     pub fn background_with(&self, agents: &[SubagentSummary]) -> Vec<BackgroundTask> {
         let mut background = self.background.clone();
         for worker in agents
@@ -3299,7 +3318,7 @@ mod tests {
             }),
             Driver::Claude,
         );
-        let tasks = t.background_tasks();
+        let tasks = t.background_with(&t.subagents());
         assert_eq!(tasks.len(), 1);
         assert_eq!(tasks[0].tool_use_id.as_deref(), Some(agents[0].id.as_str()));
         // Its next completion finishes it.

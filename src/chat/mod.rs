@@ -73,6 +73,9 @@ impl PromptInput {
     }
 }
 
+/// Takes a control's answer, or why there is none.
+pub type ControlReply = std::boxed::Box<dyn FnOnce(Result<serde_json::Value, String>)>;
+
 /// What the view can ask of a thread. Results come back as envelopes through the sink given
 /// to the backend at construction (including `ControlResult` for `control`).
 pub trait ChatBackend {
@@ -87,6 +90,25 @@ pub trait ChatBackend {
     /// An operator action on a supervised worker. Backends must recheck the exact generation
     /// and run before dispatch; a stale inspector never acts on a replacement process.
     fn worker_action(&self, _action: WorkerAction) -> bool {
+        false
+    }
+    /// The generation of `worker`'s process while one is up (`None`: paused, closed, lost).
+    fn worker_process(
+        &self,
+        _worker: &agent_core::delegation::WorkerId,
+    ) -> Option<agent_core::delegation::ProcessGeneration> {
+        None
+    }
+    /// Reads the end of background task `task`'s output from `worker`'s own process, and only
+    /// from its `generation`: a later process may have another task of that id. False, `reply`
+    /// never called, when that process is gone.
+    fn worker_task_output(
+        &self,
+        _worker: &agent_core::delegation::WorkerId,
+        _generation: agent_core::delegation::ProcessGeneration,
+        _task: &str,
+        _reply: ControlReply,
+    ) -> bool {
         false
     }
     /// The child's own workspace and turn baseline. Never fall back to the root's diff source.

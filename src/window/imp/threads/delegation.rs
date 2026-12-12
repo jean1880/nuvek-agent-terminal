@@ -277,6 +277,20 @@ fn scope_matches_slot(slot: &SessionSlot, scope: &Scope) -> bool {
     })
 }
 
+/// The session and process generation of `worker`, one of this thread's, while its process is up.
+pub(super) fn running_worker(
+    slot: &SessionSlot,
+    worker: &agent_core::delegation::WorkerId,
+) -> Option<(Rc<ChatSession>, agent_core::delegation::ProcessGeneration)> {
+    let supervisor = crate::delegation::supervisor()?;
+    let scope = supervisor.worker_scope(slot.thread.as_deref()?, worker)?;
+    let session = supervisor.child_session(worker)?;
+    session
+        .status()
+        .alive
+        .then_some((session, scope.generation))
+}
+
 pub(super) fn worker_action(slot: &SessionSlot, action: WorkerAction) -> bool {
     let scope = match &action {
         WorkerAction::Send { scope, .. }

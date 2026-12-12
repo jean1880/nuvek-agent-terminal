@@ -132,6 +132,10 @@ impl Supervisor {
         invocation: Option<&InvocationKey>,
         req: ShowImageRequest,
     ) -> Result<Value, ToolError> {
+        let session_of = || {
+            let state = self.state.borrow();
+            state.workers.get(worker).and_then(|w| w.session())
+        };
         let cwd = self
             .state
             .borrow()
@@ -139,6 +143,8 @@ impl Supervisor {
             .get(worker)
             .map(|w| w.cwd.clone())
             .ok_or_else(|| error(ErrorCode::NotFound, "caller not found"))?;
+        // Where the call belongs, before anything waits: its run may be over once it is read.
+        let from = session_of().map(|s| s.shown_from(invocation.map(item_id)));
         let images = req.images;
         let mut outcomes = gio::spawn_blocking(move || {
             read_images(&cwd, &images, crate::attachments::blob_store().as_ref())
@@ -154,14 +160,8 @@ impl Supervisor {
             })
             .collect();
         if !refs.is_empty() {
-            let session = self
-                .state
-                .borrow()
-                .workers
-                .get(worker)
-                .and_then(|w| w.session());
-            match session {
-                Some(session) => match session.show_agent_images(invocation.map(item_id), refs) {
+            match session_of().zip(from) {
+                Some((session, from)) => match session.show_agent_images(from, refs) {
                     Ok(n) => keep_first(
                         &mut outcomes,
                         n,

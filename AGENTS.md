@@ -648,7 +648,10 @@ Architectural mandates, standards, and workflows for this codebase.
   (its sha256 id, size, name),
   never bytes: `Event::ToolImage` (an adapter's image, base64 or a path) is transient, stored as a
   blob by the session and replaced by `Event::Attachments` before anything is persisted or shown,
-  and the store refuses it; a `raw` frame over 256 KB is replaced by its size. Base64 never passes
+  and the store refuses it; a `raw` frame over 256 KB is replaced by its size. The run, item and
+  turn count an image belongs to are taken when it arrives, before it is stored off the main
+  thread (`Inner::child_scope`, `ShownFrom`), and its link to its run applies to its own event only
+  (replay and `store/images.rs` never carry it on): the next run may have begun. Base64 never passes
   through `redact` (it would corrupt it). Because an image cannot be redacted, one reaches an agent
   only when the user attached it, with its thumbnail in view, and an agent that cannot take images
   (agy: its stream input is text only) keeps the message in the composer and says so, never

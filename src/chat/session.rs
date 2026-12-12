@@ -457,8 +457,9 @@ struct Inner {
     thinking: ThinkingFlag,
     /// User input written before Claude's init, retained only for the thinking-flag retry.
     pre_init_prompts: RefCell<Vec<Sent>>,
-    /// Tool images shown in the running turn ([`agent_core::attachment::MAX_PER_TURN`]).
-    turn_images: Cell<usize>,
+    /// Tool images shown in the running turn ([`agent_core::attachment::MAX_PER_TURN`]): a
+    /// count of its own for each turn, so an image stored late counts in the turn it came in.
+    turn_images: RefCell<Rc<Cell<usize>>>,
     /// The open calls to our own `show_image`, by item id, oldest first: where the images such
     /// a call shows go ([`ChatSession::show_agent_images`]).
     show_image_calls: RefCell<std::collections::VecDeque<String>>,
@@ -1009,30 +1010,63 @@ impl From<Rc<Store>> for SessionStore {
     }
 }
 
+/// Where an agent's `show_image` call came in, taken before its files are read: another run or
+/// turn may have begun by the time they are ([`ChatSession::show_agent_images`]).
+pub struct ShownFrom {
+    /// The item the call's invocation key names.
+    exact: Option<String>,
+    /// The call's item as far as it was known then.
+    item: Option<String>,
+    scope: Option<agent_core::delegation::scope::Scope>,
+    /// The count of the turn it came in.
+    used: Rc<Cell<usize>>,
+}
+
 impl ChatSession {
+    /// Where a `show_image` call arriving now belongs; `exact`: the item its invocation key
+    /// names.
+    pub fn shown_from(&self, exact: Option<String>) -> ShownFrom {
+        ShownFrom {
+            item: self.inner.show_image_item(exact.clone()),
+            exact,
+            scope: self.inner.child_scope(),
+            used: self.inner.turn_images.borrow().clone(),
+        }
+    }
+
     /// Shows images an agent's `show_image` call read (already stored) on that call's own tool
-    /// item, persisted as [`Event::Attachments`]: the item `exact` names (from the call's
-    /// invocation key) when it is an open `show_image` call, else the newest open one
-    /// ([`agent_core::delegation::correlation::show_image_item`]). They count toward the turn's
-    /// [`agent_core::attachment::MAX_PER_TURN`]; returns how many (the first ones) were shown, or
-    /// why none could be when there is no call to show them on.
+    /// item, persisted as [`Event::Attachments`]: the item its invocation key names when that is
+    /// an open `show_image` call, else the newest open one
+    /// ([`agent_core::delegation::correlation::show_image_item`]); once another run or turn has
+    /// begun, only the item known when the call came in, in the run it came in. They count
+    /// toward that turn's [`agent_core::attachment::MAX_PER_TURN`]; returns how many (the first
+    /// ones) were shown, or why none could be when there is no call to show them on.
     pub fn show_agent_images(
         &self,
-        exact: Option<String>,
+        from: ShownFrom,
         refs: Vec<agent_core::attachment::AttachmentRef>,
     ) -> Result<usize, String> {
         use agent_core::attachment::{MAX_PER_ITEM, MAX_PER_TURN};
         let inner = &self.inner;
-        let open: Vec<String> = inner.show_image_calls.borrow().iter().cloned().collect();
-        let item = agent_core::delegation::correlation::show_image_item(exact, &open)
+        let same_turn = Rc::ptr_eq(&from.used, &inner.turn_images.borrow())
+            && inner.child_scope() == from.scope;
+        // The call's item may have been announced only while its files were read.
+        let now = same_turn
+            .then(|| inner.show_image_item(from.exact))
+            .flatten();
+        let item = now
+            .or(from.item)
             .ok_or_else(|| "the tool call to show it on was not found".to_owned())?;
-        let used = inner.turn_images.get();
+        let used = from.used.get();
         let room = MAX_PER_TURN.saturating_sub(used).min(MAX_PER_ITEM);
         let shown: Vec<_> = refs.into_iter().take(room).collect();
         let n = shown.len();
         if n > 0 {
-            inner.turn_images.set(used + n);
-            inner.emit(Envelope::new(Event::Attachments { refs: shown }).item(item));
+            from.used.set(used + n);
+            inner.emit_in(
+                from.scope,
+                Envelope::new(Event::Attachments { refs: shown }).item(item),
+            );
         }
         Ok(n)
     }
@@ -1315,7 +1349,7 @@ impl ChatSession {
             approval_deadline: Cell::new(crate::approval_server::DEFAULT_DEADLINE),
             thinking: ThinkingFlag::default(),
             pre_init_prompts: RefCell::new(Vec::new()),
-            turn_images: Cell::new(0),
+            turn_images: RefCell::default(),
             show_image_calls: RefCell::new(std::collections::VecDeque::new()),
             reply_texts: RefCell::default(),
             image_waits_told: RefCell::default(),
@@ -1938,7 +1972,7 @@ impl Inner {
         }
         let env = self.stamp_turn(env);
         if matches!(env.event, Event::TurnStarted { .. }) {
-            self.turn_images.set(0);
+            *self.turn_images.borrow_mut() = Rc::default();
         }
         self.track_show_image_calls(&env);
         self.track_reply_images(&env);
@@ -7697,6 +7731,12 @@ fn handoff_turn_end(
 /// The stored `HandoffSeeded` for `handoff`: spent only by its acknowledgement
 /// ([`handoff_spent`]).
 impl Inner {
+    /// The item of the `show_image` call `exact` names, else of the newest open one.
+    fn show_image_item(&self, exact: Option<String>) -> Option<String> {
+        let open: Vec<String> = self.show_image_calls.borrow().iter().cloned().collect();
+        agent_core::delegation::correlation::show_image_item(exact, &open)
+    }
+
     /// Keeps [`Inner::show_image_calls`]: a `show_image` call's item while it is open (at most
     /// [`SHOW_IMAGE_CALLS_KEPT`], newest kept), none past its turn.
     fn track_show_image_calls(&self, env: &Envelope) {
@@ -7798,7 +7838,7 @@ impl Inner {
             return;
         }
         let weak = self.weak_self.borrow().clone();
-        let origin = self.child_scope();
+        let (origin, count) = (self.child_scope(), self.turn_images.borrow().clone());
         glib::spawn_future_local(async move {
             let stored = gtk4::gio::spawn_blocking(move || capture_reply_images(&cwd, &paths))
                 .await
@@ -7809,11 +7849,11 @@ impl Inner {
             if stored.is_empty() {
                 return;
             }
-            let used = inner.turn_images.get();
+            let used = count.get();
             let room = agent_core::attachment::MAX_PER_TURN.saturating_sub(used);
             let shown: Vec<_> = stored.into_iter().take(room).collect();
             if !shown.is_empty() {
-                inner.turn_images.set(used + shown.len());
+                count.set(used + shown.len());
                 inner.emit_in(
                     origin,
                     Envelope::new(Event::Attachments { refs: shown }).item(item),
@@ -7834,8 +7874,11 @@ impl Inner {
         let Some(item) = item else {
             return;
         };
-        let n = self.turn_images.get() + 1;
-        self.turn_images.set(n);
+        let n = {
+            let count = self.turn_images.borrow();
+            count.set(count.get() + 1);
+            count.get()
+        };
         if n > agent_core::attachment::MAX_PER_TURN {
             if n == agent_core::attachment::MAX_PER_TURN + 1 {
                 self.emit(Envelope::new(Event::Notice {
@@ -13788,8 +13831,23 @@ mod tests {
                     .map(|r| r.id)
                     .collect()
             };
+            let show = |exact: Option<&str>, refs| {
+                session.show_agent_images(session.shown_from(exact.map(str::to_owned)), refs)
+            };
+            let turn_ended = || {
+                Envelope::new(Event::TurnCompleted {
+                    state: TurnState::Completed,
+                    usage: None,
+                    cost_usd: None,
+                    error: None,
+                    model: None,
+                    billing: None,
+                })
+            };
             // Nothing open yet: nowhere to show it.
-            assert!(session.show_agent_images(None, vec![image(9)]).is_err());
+            assert!(show(None, vec![image(9)]).is_err());
+            // A call whose item is announced only while its files are read.
+            let early = session.shown_from(None);
             session
                 .inner
                 .emit(started("toolu_a", "mcp__agent_terminal__show_image"));
@@ -13800,17 +13858,12 @@ mod tests {
                 .inner
                 .emit(started("toolu_c", "mcp__agent_terminal__cross_agent_list"));
 
-            assert_eq!(
-                session.show_agent_images(Some("toolu_a".into()), vec![image(1)]),
-                Ok(1)
-            );
+            assert_eq!(show(Some("toolu_a"), vec![image(1)]), Ok(1));
             assert_eq!(on("toolu_a"), vec![image(1).id]);
             // A key naming no open call: the newest open call.
-            assert_eq!(
-                session.show_agent_images(Some("00000000:step-7".into()), vec![image(2)]),
-                Ok(1)
-            );
-            assert_eq!(on("toolu_b"), vec![image(2).id]);
+            assert_eq!(show(Some("00000000:step-7"), vec![image(2)]), Ok(1));
+            assert_eq!(session.show_agent_images(early, vec![image(8)]), Ok(1));
+            assert_eq!(on("toolu_b"), vec![image(2).id, image(8).id]);
             assert!(on("toolu_c").is_empty());
 
             session.inner.emit(
@@ -13821,30 +13874,35 @@ mod tests {
                 })
                 .item("toolu_b"),
             );
-            assert_eq!(session.show_agent_images(None, vec![image(3)]), Ok(1));
+            assert_eq!(show(None, vec![image(3)]), Ok(1));
             assert_eq!(on("toolu_a"), vec![image(1).id, image(3).id]);
 
             // Past the turn's cap, only what fits is shown.
-            session.inner.turn_images.set(MAX_PER_TURN - 1);
-            assert_eq!(
-                session.show_agent_images(Some("toolu_a".into()), vec![image(4), image(5)]),
-                Ok(1)
-            );
-            assert_eq!(
-                session.show_agent_images(Some("toolu_a".into()), vec![image(6)]),
-                Ok(0)
-            );
+            session.inner.turn_images.borrow().set(MAX_PER_TURN - 1);
+            let late = session.shown_from(Some("toolu_a".into()));
+            let late_too = session.shown_from(None);
+            assert_eq!(show(Some("toolu_a"), vec![image(4), image(5)]), Ok(1));
+            assert_eq!(show(Some("toolu_a"), vec![image(6)]), Ok(0));
 
             // An ended turn leaves no call open.
-            session.inner.emit(Envelope::new(Event::TurnCompleted {
-                state: TurnState::Completed,
-                usage: None,
-                cost_usd: None,
-                error: None,
-                model: None,
-                billing: None,
-            }));
-            assert!(session.show_agent_images(None, vec![image(7)]).is_err());
+            session.inner.emit(turn_ended());
+            assert!(show(None, vec![image(7)]).is_err());
+
+            // One read only once the next turn began stays the earlier turn's: on its own item,
+            // never the new turn's open call, and within the earlier turn's count.
+            session
+                .inner
+                .emit(Envelope::new(Event::TurnStarted { model: None }));
+            session
+                .inner
+                .emit(started("toolu_d", "mcp__agent_terminal__show_image"));
+            assert_eq!(session.show_agent_images(late, vec![image(10)]), Ok(0));
+            late_too.used.set(0);
+            let before = on("toolu_a").len();
+            assert_eq!(session.show_agent_images(late_too, vec![image(11)]), Ok(1));
+            assert_eq!(on("toolu_a").len(), before + 1);
+            assert!(on("toolu_d").is_empty());
+            assert_eq!(session.inner.turn_images.borrow().get(), 0);
         });
     }
 

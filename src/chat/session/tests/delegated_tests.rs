@@ -474,6 +474,7 @@ fn a_workers_image_belongs_to_the_run_it_came_in() {
             .session
             .inner
             .emit(Envelope::new(Event::ToolImage { image }).item("card"));
+        let from = child.session.shown_from(Some("shown".into()));
         *child.publish.scope.borrow_mut() = Some(scope("run000002"));
         assert!(pump_until(ctx, 10, || !child
             .publish
@@ -483,6 +484,15 @@ fn a_workers_image_belongs_to_the_run_it_came_in() {
         let placed = child.publish.placed.borrow();
         assert_eq!(placed[0].0, scope("run000001"));
         assert!(matches!(placed[0].1.event, Event::Attachments { .. }));
+        let Event::Attachments { refs } = placed[0].1.event.clone() else {
+            unreachable!()
+        };
+        drop(placed);
+        // The same for a `show_image` call whose file was still being read.
+        assert_eq!(child.session.show_agent_images(from, refs), Ok(1));
+        let placed = child.publish.placed.borrow();
+        assert_eq!(placed[1].0, scope("run000001"));
+        assert_eq!(placed[1].1.item.as_deref(), Some("shown"));
         drop(placed);
         child.session.shutdown(false);
     });

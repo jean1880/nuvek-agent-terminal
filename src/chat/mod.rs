@@ -342,6 +342,32 @@ pub trait PromptSource {
     fn focused_file(&self) -> Option<String>;
 }
 
+/// What [`ImageSource::read`] answers with: the images, oldest first, or why they could not be
+/// read (shown to the user).
+pub type ImagesRead = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Vec<agent_kit::store::StoredImage>, String>>>,
+>;
+
+/// What [`ImageSource::around`] answers with: the events, oldest first, or why they could not be
+/// read.
+pub type AroundRead = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Vec<agent_kit::store::StoredEvent>, String>>>,
+>;
+
+/// Where a thread's view reads every image of the thread and of the workers it started,
+/// whatever part of their histories it replays. Implemented by the window (it holds the store).
+pub trait ImageSource {
+    /// Reads them off the main thread, after the writes queued so far.
+    fn read(&self) -> ImagesRead;
+    /// Reads the stored conversation around one, for a part of the history the view does not
+    /// hold ([`agent_kit::store::Store::events_around`]).
+    fn around(
+        &self,
+        place: &agent_kit::store::ImagePlace,
+        run: Option<&agent_kit::store::ImageRun>,
+    ) -> AroundRead;
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SessionStatus {
     pub driver: Driver,

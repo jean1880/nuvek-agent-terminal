@@ -170,9 +170,17 @@ A thread belongs to the work, not to an agent. At any point you can hand it to a
   receive them; Antigravity takes text only, so the message stays in the composer and says so.
   Images an agent looks at (a file it reads, a screenshot from a tool) appear as thumbnails on
   that step's card, and an image an agent chooses to show you appears under its card. Click any
-  image to view it at full size, step through the others, copy it, save it or open it in your
-  image viewer. Images are resized to 2048 pixels and stripped of their metadata before they are
+  image to view it at full size, copy it, save it or open it in your image viewer; `Left` and
+  `Right` step through every image in the thread (`Home` and `End` go to the first and last).
+  Images are resized to 2048 pixels and stripped of their metadata before they are
   stored or sent, are kept only on your machine, and are removed a day after no thread uses them.
+- **Every image in one place.** The **Images** tab beside Changes and Activity, or `/images`,
+  gathers the images of the whole thread and of every sub-agent it started, newest first, each
+  with who it came from. **Show in Conversation**, under each one and in the viewer, goes to the
+  message or step it came with; for a delegated sub-agent's image it opens that sub-agent's
+  steps at the right one, in an earlier run too. An image from further back than the thread has
+  loaded opens the stored conversation around it in a dialog, to read only. In a thread on
+  another machine, `/images` opens them in a dialog.
 - **Saved prompts.** Instructions you repeat ("review {file} for race conditions") are listed
   after `/` in the composer, marked *prompt*. Choosing one puts its text in the draft, with
   `{file}`, `{branch}`, `{selection}` and `{folder}` filled in from the thread, and the first

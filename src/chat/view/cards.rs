@@ -72,9 +72,25 @@ pub enum RowEvent {
     },
     /// A comment written on a file-change card's diff, for the thread's review.
     ReviewComment(super::CardComment),
+    /// An image in item `item` was opened: the viewer shows it among the thread's images.
+    OpenImage {
+        item: String,
+        image: agent_core::attachment::AttachmentRef,
+    },
 }
 
 pub type RowSink = Rc<dyn Fn(RowEvent)>;
+
+/// Opens an image of item `item` through `sink` ([`RowEvent::OpenImage`]).
+fn image_opener(sink: &RowSink, item: &str) -> super::images::Open {
+    let (sink, item) = (sink.clone(), item.to_owned());
+    Rc::new(move |_, r| {
+        sink(RowEvent::OpenImage {
+            item: item.clone(),
+            image: r.clone(),
+        })
+    })
+}
 
 /// Why a file-change card's diff takes no comment when it is the agent's own edit.
 pub const AGENT_EDIT_NO_COMMENTS: &str = "This is the agent's own account of its edit, not a diff \
@@ -829,6 +845,8 @@ pub enum Row {
         /// Where the image group goes; rebuilt only when the refs change.
         images: gtk4::Box,
         shown: RefCell<Vec<String>>,
+        /// Opens one of them among the thread's images.
+        open: super::images::Open,
         text: gtk4::Label,
         scheduled_badge: gtk4::Label,
     },
@@ -839,6 +857,7 @@ pub enum Row {
         /// The local images the reply named, under its text.
         images: gtk4::Box,
         shown: RefCell<Vec<String>>,
+        open: super::images::Open,
     },
     Reasoning(ReasoningRow),
     Tool(ToolCard),
@@ -898,6 +917,7 @@ impl Row {
                     bubble,
                     images,
                     shown: RefCell::default(),
+                    open: image_opener(sink, &item.id),
                     text,
                     scheduled_badge,
                 }
@@ -926,6 +946,7 @@ impl Row {
                     caret,
                     images,
                     shown: RefCell::default(),
+                    open: image_opener(sink, &item.id),
                 }
             }
             Body::Reasoning { .. } => Self::Reasoning(ReasoningRow::new(&item.id, sink)),
@@ -1074,6 +1095,7 @@ impl Row {
                     bubble,
                     images,
                     shown,
+                    open,
                     text: l,
                     scheduled_badge,
                 },
@@ -1104,6 +1126,7 @@ impl Row {
                             attachments,
                             super::images::Place::Bubble,
                             None,
+                            Some(open),
                         ));
                     }
                     images.set_visible(!attachments.is_empty());
@@ -1166,6 +1189,7 @@ impl Row {
                     caret,
                     images: slot,
                     shown,
+                    open,
                     ..
                 },
                 Body::Assistant {
@@ -1187,6 +1211,7 @@ impl Row {
                             images,
                             super::images::Place::Agent,
                             Some(driver.info().label),
+                            Some(open),
                         ));
                     }
                     slot.set_visible(!images.is_empty());
@@ -1625,6 +1650,8 @@ pub struct ToolCard {
     /// The images the agent showed, below the card.
     shown: gtk4::Box,
     images_shown: RefCell<Vec<String>>,
+    /// Opens one of its images among the thread's images.
+    open_image: super::images::Open,
     header: gtk4::Button,
     is_edit: Rc<Cell<bool>>,
     details_guard: Rc<Cell<bool>>,
@@ -1917,6 +1944,7 @@ impl Section {
 
 impl ToolCard {
     fn new(id: &str, sink: &RowSink) -> Self {
+        let open_image = image_opener(sink, id);
         let root = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         root.add_css_class("tool-card");
         root.add_css_class("card");
@@ -2058,6 +2086,7 @@ impl ToolCard {
             media,
             shown,
             images_shown: RefCell::default(),
+            open_image,
             header,
             is_edit,
             details_guard,
@@ -2099,11 +2128,13 @@ impl ToolCard {
             }
         }
         if !results.is_empty() {
-            self.strip.append(&super::images::strip(&results));
+            let open = Some(&self.open_image);
+            self.strip.append(&super::images::strip(&results, open));
             self.media.append(&super::images::group(
                 &results,
                 super::images::Place::Card,
                 None,
+                open,
             ));
         }
         if !shown.is_empty() {
@@ -2111,6 +2142,7 @@ impl ToolCard {
                 &shown,
                 super::images::Place::Agent,
                 None,
+                Some(&self.open_image),
             ));
         }
         self.strip.set_visible(!results.is_empty());

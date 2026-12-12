@@ -186,9 +186,12 @@ pub enum ToolImageSource {
 /// The refs a user message's `ItemStarted.input` (or any item's) carries under `attachments`.
 /// Malformed entries, and refs whose id is not a content address, are dropped.
 pub fn refs_in(input: Option<&Value>) -> Vec<AttachmentRef> {
-    input
-        .and_then(|v| v.get("attachments"))
-        .and_then(Value::as_array)
+    refs_of(input.and_then(|v| v.get("attachments")))
+}
+
+/// The refs in a JSON list of them, under [`refs_in`]'s rules.
+pub fn refs_of(list: Option<&Value>) -> Vec<AttachmentRef> {
+    list.and_then(Value::as_array)
         .map(|items| {
             items
                 .iter()

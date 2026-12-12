@@ -29,6 +29,14 @@ use super::{ChatView, Inner};
 use crate::chat::{DiffAsk, WorkerAction};
 use crate::delegation::seam::WorkerSubscriber;
 
+/// The run of `scope`, as the store names it for an image.
+fn image_run(scope: &Scope) -> agent_kit::store::ImageRun {
+    agent_kit::store::ImageRun {
+        generation: scope.generation.0,
+        run: scope.run.as_ref().map(|run| run.as_str().to_owned()),
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Workers {
     root: Option<WorkerId>,
@@ -482,6 +490,7 @@ impl Subscriber {
             return;
         };
         if envelope.scope.worker != envelope.scope.root {
+            inner.note_image(&envelope.envelope);
             let at = (!replayed).then(super::activity_map::now_ms);
             // A worker's ids are its own, and may come again in a later process or run.
             let scope = &envelope.scope;
@@ -1033,7 +1042,93 @@ impl Inner {
             self.worker_diff(&inspector, &scope, event);
             return;
         }
+        if let RowEvent::OpenImage { item, image } = &event {
+            let native = self
+                .delegation
+                .borrow()
+                .worker(worker_id)
+                .and_then(|w| w.histories.iter().find(|h| h.scope == scope))
+                .and_then(|h| h.native_items.get(item).cloned())
+                .unwrap_or_default();
+            let from = inspector.panel.dialog().clone().upcast();
+            let run = image_run(&scope);
+            let place = super::image_gallery::OpenedFrom {
+                worker: Some(worker_id),
+                run: Some(&run),
+                item: &native,
+            };
+            self.open_image(&from, place, image);
+            return;
+        }
         self.worker_request(&scope, event);
+    }
+
+    /// The open worker inspector's dialog, if one is.
+    pub(super) fn worker_dialog(&self) -> Option<adw::Dialog> {
+        self.worker_inspector
+            .borrow()
+            .as_ref()
+            .map(|inspector| inspector.panel.dialog().clone())
+    }
+
+    /// Opens `worker`'s inspector on `run`, whose item `native` (the worker's own id) holds
+    /// image `image`, at that step. A worker's ids may come again in another run, so only that
+    /// one is taken. False when it, or that part of it, is not loaded.
+    pub(super) fn show_worker_image(
+        self: &Rc<Self>,
+        worker: &str,
+        run: &agent_kit::store::ImageRun,
+        native: &str,
+        image: &str,
+    ) -> bool {
+        let found = {
+            let mut workers = self.delegation.borrow_mut();
+            let history = workers
+                .records
+                .iter_mut()
+                .find(|w| w.summary.worker_id.as_str() == worker)
+                .and_then(|w| {
+                    w.histories.iter_mut().find(|h| {
+                        image_run(&h.scope) == *run
+                            && h.items
+                                .get(native)
+                                .is_some_and(|id| h.model.holds_image(id, image))
+                    })
+                });
+            history.map(|h| {
+                let id = h.items[native].clone();
+                let owners = h.model.open_around(&id);
+                (h.scope.clone(), id, owners)
+            })
+        };
+        let Some((scope, id, mut owners)) = found else {
+            return false;
+        };
+        // The gallery's dialog gives way, and so does another worker's inspector.
+        if let Some(dialog) = self.images_dialog() {
+            adw::prelude::AdwDialogExt::close(&dialog);
+        }
+        let open = self.worker_inspector.borrow().clone();
+        if open.as_ref().is_none_or(|i| i.worker != worker) {
+            if let Some(other) = open {
+                adw::prelude::AdwDialogExt::close(other.panel.dialog());
+            }
+            if !self.open_worker(worker) {
+                return false;
+            }
+        }
+        let Some(inspector) = self.worker_inspector.borrow().clone() else {
+            return false;
+        };
+        inspector.follow_latest.set(false);
+        // As when the user picks another run: its steps are built afresh.
+        if inspector.selected.replace(Some(scope.clone())).as_ref() != Some(&scope) {
+            inspector.panel.reset_steps();
+        }
+        owners.push(worker.to_owned());
+        inspector.panel.uncap(owners);
+        self.refresh_worker_inspector();
+        inspector.panel.show_step(&id)
     }
 
     fn worker_request(self: &Rc<Self>, scope: &Scope, event: RowEvent) {
@@ -1525,6 +1620,243 @@ pub(crate) mod tests {
             status.mode = self.mode.get();
             status
         }
+    }
+
+    /// Every image of the thread and its workers is listed from the store's answer, and its link
+    /// goes to it: an earlier run's step, older than the steps the inspector first builds, is
+    /// opened and brought into view, in its own run though a later one has the same id and
+    /// image; a message of the thread closes what covers it; and one older than the loaded
+    /// history opens the stored conversation around it.
+    #[test]
+    #[ignore = "native GTK layout; run alone in an isolated display"]
+    fn native_an_images_link_goes_to_where_it_sits() {
+        use agent_core::attachment::{user_message_input, AttachmentRef, Origin};
+        use agent_kit::store::{ImagePlace, ImageRun, ImageWorker, StoredEvent, StoredImage};
+
+        struct Source(Vec<StoredImage>, Cell<usize>, Vec<StoredEvent>);
+        impl crate::chat::ImageSource for Source {
+            fn read(&self) -> crate::chat::ImagesRead {
+                self.1.set(self.1.get() + 1);
+                let images = self.0.clone();
+                std::boxed::Box::pin(async move { Ok(images) })
+            }
+            fn around(
+                &self,
+                place: &ImagePlace,
+                run: Option<&ImageRun>,
+            ) -> crate::chat::AroundRead {
+                assert_eq!((place.seq, run.map(|r| r.generation)), (7, Some(1)));
+                let events = self.2.clone();
+                std::boxed::Box::pin(async move { Ok(events) })
+            }
+        }
+
+        let ctx = crate::testutil::native_init();
+        let backend = Rc::new(Backend {
+            actions: RefCell::new(Vec::new()),
+            diff_scopes: RefCell::new(Vec::new()),
+            root_answers: Cell::new(0),
+            mode: Cell::new(Mode::Ask),
+        });
+        let view = ChatView::new(backend);
+        let inner = view.inner().expect("inner");
+        let gallery = view.image_gallery().expect("gallery");
+        let page = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        view.set_hexpand(true);
+        page.append(&view);
+        page.append(&gallery);
+        let window = adw::Window::new();
+        window.set_default_size(1200, 800);
+        window.set_content(Some(&page));
+
+        // Real stored images (in the test's own data folder), so the tiles draw their thumbnails.
+        let store = crate::attachments::blob_store().expect("a data folder");
+        let image = |colour: [u8; 4], origin| -> AttachmentRef {
+            let pixels = colour.repeat(640 * 480);
+            store
+                .ingest_rgba(640, 480, pixels, None, origin)
+                .expect("stored")
+                .meta
+        };
+        let (mine, theirs, gone) = (
+            image([200, 80, 80, 255], Origin::User),
+            image([80, 160, 90, 255], Origin::ToolResult),
+            image([80, 100, 200, 255], Origin::ToolResult),
+        );
+        view.replay(&[Envelope::item_started(
+            "u",
+            ItemKind::UserMessage,
+            "look at this",
+            user_message_input(false, std::slice::from_ref(&mine)),
+            None,
+        )]);
+        let subscriber = view.delegation_subscriber("root-thread");
+        subscriber.registry("root-thread", &[summary("w_workerAA", "r_secondRun")]);
+        let first = scope("w_workerAA", 1, "r_firstRun");
+        let second = scope("w_workerAA", 2, "r_secondRun");
+        for (scope, steps) in [(&first, 90), (&second, 3)] {
+            for i in 0..steps {
+                subscriber.replayed(&ScopedEnvelope {
+                    scope: scope.clone(),
+                    envelope: Envelope::item_started(
+                        format!("step{i}"),
+                        ItemKind::FileRead,
+                        "Read a file",
+                        None,
+                        None,
+                    ),
+                });
+            }
+        }
+        // The same native id holds the same image in both runs.
+        for scope in [&first, &second] {
+            subscriber.replayed(&ScopedEnvelope {
+                scope: scope.clone(),
+                envelope: Envelope::new(Event::Attachments {
+                    refs: vec![theirs.clone()],
+                })
+                .item("step2"),
+            });
+        }
+        let place = ImagePlace {
+            thread: "kid".into(),
+            seq: 7,
+        };
+        let worker = |item: &str, image: &AttachmentRef| StoredImage {
+            worker: Some(ImageWorker {
+                id: "w_workerAA".into(),
+                name: "Reviewer".into(),
+                run: Some(image_run(&first)),
+            }),
+            item: Some(item.into()),
+            image: image.clone(),
+            driver: Some("codex".into()),
+            place: place.clone(),
+        };
+        let mut stored = vec![Envelope::item_started(
+            "agent",
+            ItemKind::Subagent,
+            "Task",
+            None,
+            None,
+        )];
+        stored.extend((0..30).map(|i| {
+            Envelope::item_started(
+                format!("old{i}"),
+                ItemKind::FileRead,
+                "Read a file",
+                None,
+                None,
+            )
+        }));
+        stored.push(Envelope::item_started(
+            "before",
+            ItemKind::FileRead,
+            "Read a picture",
+            None,
+            Some("agent"),
+        ));
+        stored.push(
+            Envelope::new(Event::Attachments {
+                refs: vec![gone.clone()],
+            })
+            .item("before"),
+        );
+        let stored = (1..)
+            .zip(stored)
+            .map(|(seq, envelope)| StoredEvent {
+                seq,
+                driver: Some("codex".into()),
+                envelope,
+            })
+            .collect();
+        let source = Rc::new(Source(
+            vec![
+                worker("before", &gone),
+                StoredImage {
+                    worker: None,
+                    item: Some("u".into()),
+                    image: mine.clone(),
+                    driver: None,
+                    place: place.clone(),
+                },
+                worker("step2", &theirs),
+            ],
+            Cell::new(0),
+            stored,
+        ));
+        view.set_image_source(source.clone());
+        window.present();
+        crate::testutil::settle(&ctx);
+        let links = || -> Vec<gtk4::Button> {
+            let mut links: Vec<_> = crate::testutil::descendants(&gallery)
+                .into_iter()
+                .filter(|w| w.has_css_class("gallery-context"))
+                .filter_map(|w| w.downcast::<gtk4::Button>().ok())
+                .collect();
+            links.sort_by_key(|b| {
+                b.ancestor(gtk4::FlowBoxChild::static_type())
+                    .and_downcast::<gtk4::FlowBoxChild>()
+                    .map_or(-1, |c| c.index())
+            });
+            links
+        };
+        let shown = links();
+        assert_eq!(shown.len(), 3, "the store's whole list, newest first");
+        assert_eq!(source.1.get(), 1);
+        assert!(crate::testutil::pump_until(&ctx, 5, || {
+            !crate::testutil::descendants(&gallery)
+                .iter()
+                .any(|w| w.has_css_class("loading"))
+        }));
+        assert!(!crate::testutil::descendants(&gallery)
+            .iter()
+            .any(|w| w.has_css_class("image-unavailable")));
+        crate::testutil::capture_window(window.upcast_ref(), "thread-images-gallery");
+
+        shown[0].emit_clicked();
+        let inspector = inner.worker_inspector.borrow().clone().expect("inspector");
+        assert_eq!(*inspector.selected.borrow(), Some(first));
+        let id = {
+            let workers = inner.delegation.borrow();
+            let worker = workers.worker("w_workerAA").expect("worker");
+            worker.histories[0].items["step2"].clone()
+        };
+        assert!(crate::testutil::pump_until(&ctx, 5, || inspector
+            .panel
+            .step_in_view(&id)));
+        crate::testutil::capture_window(window.upcast_ref(), "thread-images-context");
+        // It stays there once everything settled, though the panel opened on its end.
+        crate::testutil::settle(&ctx);
+        assert!(inspector.panel.step_in_view(&id));
+
+        shown[1].emit_clicked();
+        assert!(crate::testutil::pump_until(&ctx, 5, || inner
+            .worker_inspector
+            .borrow()
+            .is_none()));
+        assert!(crate::testutil::pump_until(&ctx, 5, || view
+            .item_in_view("u")
+            .0));
+
+        shown[2].emit_clicked();
+        assert!(crate::testutil::pump_until(&ctx, 5, || inner
+            .stored_context()
+            .is_some_and(|panel| panel.step_in_view("before"))));
+        assert!(inner.worker_inspector.borrow().is_none());
+        crate::testutil::capture_window(window.upcast_ref(), "thread-images-earlier");
+        adw::prelude::AdwDialogExt::close(inner.stored_context().expect("open").dialog());
+        assert!(crate::testutil::pump_until(&ctx, 5, || inner
+            .stored_context()
+            .is_none()));
+
+        // A new image of a worker has the shown gallery read again.
+        subscriber.scoped(&ScopedEnvelope {
+            scope: second,
+            envelope: Envelope::new(Event::Attachments { refs: vec![gone] }).item("step1"),
+        });
+        assert!(crate::testutil::pump_until(&ctx, 5, || source.1.get() == 2));
+        window.destroy();
     }
 
     /// Called by the existing construction smoke test on its private display.

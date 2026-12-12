@@ -851,6 +851,9 @@ dialog.chat-panel bottom-sheet > sheet,
 .shown-images { margin-left: 2px; }
 .shown-images .image-tile { border-color: @at_border_strong; }
 
+/* the gallery: each tile with who it came from and its place in the conversation */
+.gallery-context { padding: 2px 6px; min-height: 24px; font-size: 0.85em; font-weight: normal; }
+
 /* the composer's tray */
 .attachment-tray { padding: 2px 2px 0 2px; }
 .attachment-tray .tray-tile { border-radius: 8px; }

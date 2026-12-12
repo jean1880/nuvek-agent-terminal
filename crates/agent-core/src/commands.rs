@@ -89,6 +89,8 @@ pub enum BuiltinAction {
     Fork,
     /// `/compare`: read this thread beside a fork of it (or its source) in a window.
     CompareForks,
+    /// `/images`: every image of the thread and its sub-agents.
+    OpenImages,
     /// `/ask`: ask 2–4 agents the same prompt side by side.
     AskSeveral,
     /// `/schedule`: create or view scheduled/repeating prompts.
@@ -137,6 +139,7 @@ impl Builtin {
             | BuiltinAction::Handoff
             | BuiltinAction::Fork
             | BuiltinAction::CompareForks
+            | BuiltinAction::OpenImages
             | BuiltinAction::AskSeveral
             | BuiltinAction::Schedule
             | BuiltinAction::SetMode
@@ -147,7 +150,7 @@ impl Builtin {
     }
 }
 
-static BUILTINS: [Builtin; 15] = [
+static BUILTINS: [Builtin; 16] = [
     Builtin {
         name: "model",
         aliases: &[],
@@ -196,6 +199,13 @@ static BUILTINS: [Builtin; 15] = [
         description: "Compare this thread with a fork, side by side",
         hint: None,
         action: BuiltinAction::CompareForks,
+    },
+    Builtin {
+        name: "images",
+        aliases: &[],
+        description: "Show every image in this thread and its sub-agents",
+        hint: None,
+        action: BuiltinAction::OpenImages,
     },
     Builtin {
         name: "ask",
@@ -745,7 +755,7 @@ mod tests {
         assert_eq!(
             all,
             [
-                "model", "mcp", "config", "compact", "handoff", "fork", "compare", "ask",
+                "model", "mcp", "config", "compact", "handoff", "fork", "compare", "images", "ask",
                 "schedule", "mode", "usage", "context", "rewind", "clear", "help"
             ]
         );

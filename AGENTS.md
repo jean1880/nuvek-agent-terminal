@@ -457,7 +457,9 @@ Architectural mandates, standards, and workflows for this codebase.
     and one for each docked sub-agent, below the one that started it (`SubagentSummary::parent`;
     an unknown starter is the session). A worker's own provider's sub-agents come from that
     worker's latest history (`Workers::nested`), and who a running one hangs from stays docked
-    with it. Arrow keys move along the tree (`Tree::step`). The cards are real buttons (Tab, a focus ring, an
+    with it. A background task is a card under the sub-agent whose call started it
+    (`PanelTask`, `Transcript::starter_of`; the session until that is known), gone when it ends,
+    its time what this view has seen, since no agent says when it began. Arrow keys move along the tree (`Tree::step`). The cards are real buttons (Tab, a focus ring, an
     accessible name and description; a state is always said in words), kept across updates, on
     `card_canvas.rs`, a widget that places them and draws only the lines between them, in its CSS
     `color`. Where cards and lines go is `agent_core::panel_layout`, pure geometry whose test

@@ -213,14 +213,6 @@ glib::wrapper! {
         @implements gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget, gtk4::Orientable;
 }
 
-/// What picking a background task shows.
-enum BackgroundTarget {
-    /// The sub-agent panel for this item.
-    Subagent(String),
-    /// The task's output, read from the agent.
-    Output,
-}
-
 /// The view's state. Held strongly only by the widget; every handler holds a `Weak`.
 pub(crate) struct Inner {
     backend: Rc<dyn ChatBackend>,
@@ -283,10 +275,6 @@ pub(crate) struct Inner {
     delegation: RefCell<delegation::Workers>,
     worker_inspector: RefCell<Option<Rc<delegation::Inspector>>>,
     worker_flush_queued: Cell<bool>,
-    /// The shelf under the sub-agents' listing the other background tasks.
-    background_shelf: Rc<background::BackgroundShelf>,
-    /// The sub-agent and background shelves, joined into one card above the composer.
-    shelves: Rc<shelf::ShelfStack>,
     /// The background shell task whose output is shown, while its dialog is open.
     task_panel: RefCell<Option<Rc<background::TaskOutputPanel>>>,
     /// The thread's folder: what the app's own `@` file index lists for agents that do not
@@ -465,17 +453,15 @@ impl ChatView {
                 }));
             let w = weak.clone();
             let activity_panel = activity_panel::ActivityPanel::new(
-                on_inner_ref(weak, |inner, id: &str| inner.open_subagent(id)),
+                on_inner_ref(weak, |inner, key: &activity_panel::Key| {
+                    inner.open_card(key)
+                }),
                 move || {
                     if let Some(inner) = w.upgrade() {
                         inner.refresh_subagents(&[]);
                     }
                 },
             );
-            let background_shelf = background::BackgroundShelf::new(on_inner_ref(
-                weak,
-                |inner, task: &BackgroundTask| inner.open_background(task),
-            ));
             let interruption = interruption::InterruptionShelf::new(
                 Rc::new(on_inner(weak, |inner, event| inner.interruption_row(event))),
                 on_inner(weak, |inner, id: String| {
@@ -526,8 +512,6 @@ impl ChatView {
                 delegation: RefCell::new(delegation::Workers::default()),
                 worker_inspector: RefCell::new(None),
                 worker_flush_queued: Cell::new(false),
-                background_shelf,
-                shelves: shelf::ShelfStack::new(),
                 task_panel: RefCell::new(None),
                 workspace: RefCell::new(None),
                 file_seq: Cell::new(0),
@@ -560,8 +544,6 @@ impl ChatView {
         });
 
         inner.header.set_subagents(inner.subagent_button.widget());
-        inner.shelves.push(inner.activity_panel.revealer());
-        inner.shelves.push(inner.background_shelf.revealer());
         view.append(&inner.header.bin);
         inner.schedule_status.set_visible(false);
         inner.schedule_status.set_margin_start(12);
@@ -597,7 +579,7 @@ impl ChatView {
         clamp.set_tightening_threshold(640);
         let column = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
         column.append(&inner.plan.revealer);
-        column.append(&inner.shelves.widget);
+        column.append(inner.activity_panel.widget());
         column.append(&inner.interruption.revealer);
         column.append(&inner.context_offer.revealer);
         inner.compare_strip.set_visible(false);
@@ -711,11 +693,11 @@ impl ChatView {
         ))
     }
 
-    /// The sub-agent and background shelves' card (tests).
+    /// The activity panel (tests).
     #[cfg(test)]
     pub(crate) fn shelf_widget(&self) -> Option<gtk4::Widget> {
         self.inner()
-            .map(|inner| inner.shelves.widget.clone().upcast())
+            .map(|inner| inner.activity_panel.widget().clone().upcast())
     }
 
     /// Where this thread's toasts go: over the transcript, so one never covers the shelves or
@@ -1316,20 +1298,14 @@ impl Inner {
         // with how they ended (a replayed thread, or one whose sub-agents are all done, still
         // lists them).
         self.subagent_button.set(&subagents::running_first(&agents));
-        let nested = self.delegation.borrow().nested();
-        if nested.is_empty() {
-            self.activity_panel.set(&model, &agents);
-        } else {
-            self.activity_panel
-                .set(&model, &[agents.clone(), nested].concat());
-        }
         if let Some(panel) = self.subagent_panel.borrow().as_ref() {
             let summary = agents.iter().find(|a| a.id == panel.id());
             panel.refresh(&model, summary, changed);
         }
         drop(model);
-        // A background sub-agent's row opens once its item is known.
-        self.refresh_background(&own, &agents);
+        // A background task moves under its sub-agent once that is known.
+        self.activity_panel.set_tasks(self.panel_tasks(&own));
+        self.draw_panel(&agents);
     }
 
     /// Expands every sub-agent card in the thread, or collapses them all when every one is
@@ -1453,57 +1429,60 @@ impl Inner {
         true
     }
 
-    /// Where a background task leads: its sub-agent's panel, or its output (`None`: nothing).
-    /// `own`: the model's [`Transcript::subagents`], computed once by the caller.
-    fn background_target(
-        &self,
-        task: &BackgroundTask,
-        own: &[model::SubagentSummary],
-    ) -> Option<BackgroundTarget> {
-        if task.kind == BackgroundTaskKind::Agent {
+    /// What runs in the background, for the activity panel, from the model. `own`: the model's
+    /// [`Transcript::subagents`], which the caller has already computed. A sub-agent the thread
+    /// knows has a card of its own, so it is not listed twice.
+    fn panel_tasks(&self, own: &[model::SubagentSummary]) -> Vec<activity_panel::PanelTask> {
+        let readable = self.backend.status().capabilities.task_output;
+        let model = self.model.borrow();
+        let workers = self.delegation.borrow();
+        let carded = |task: &BackgroundTask| {
             // Claude's tasks name their `Agent` call; a provider worker is its own item.
             let id = task.tool_use_id.as_deref().unwrap_or(&task.id);
-            let known = own.iter().any(|a| a.id == id) || self.delegation.borrow().has_worker(id);
-            return known.then(|| BackgroundTarget::Subagent(id.to_owned()));
-        }
-        self.backend
-            .status()
-            .capabilities
-            .task_output
-            .then_some(BackgroundTarget::Output)
-    }
-
-    /// The background task shelf, from the model. `own` and `agents`: the model's
-    /// [`Transcript::subagents`] and [`Transcript::subagents_with`] the delegation registry's
-    /// workers, which the caller has already computed. A sub-agent the thread knows is on the
-    /// activity panel just above, so it is not listed twice.
-    fn refresh_background(
-        &self,
-        own: &[model::SubagentSummary],
-        agents: &[model::SubagentSummary],
-    ) {
-        let tasks = self.model.borrow().background_with(agents);
-        let listed = tasks
-            .into_iter()
-            .filter_map(|task| {
-                let target = self.background_target(&task, own);
-                (!matches!(target, Some(BackgroundTarget::Subagent(_)))).then(|| {
-                    background::ListedTask {
-                        openable: target.is_some(),
-                        task,
-                    }
-                })
+            own.iter().any(|a| a.id == id) || workers.has_worker(id)
+        };
+        let tasks = model.background.iter();
+        tasks
+            .filter(|task| task.kind != BackgroundTaskKind::Agent || !carded(task))
+            .map(|task| activity_panel::PanelTask {
+                owner: task
+                    .tool_use_id
+                    .as_deref()
+                    .and_then(|call| model.starter_of(call)),
+                openable: readable && task.kind != BackgroundTaskKind::Agent,
+                task: task.clone(),
             })
-            .collect();
-        self.background_shelf.set(listed);
+            .collect()
     }
 
-    fn open_background(self: &Rc<Self>, task: &BackgroundTask) {
-        let own = self.model.borrow().subagents();
-        match self.background_target(task, &own) {
-            Some(BackgroundTarget::Subagent(id)) => self.open_subagent(&id),
-            Some(BackgroundTarget::Output) => self.open_task_output(task),
-            None => {}
+    /// Draws the activity panel. `agents`: the model's sub-agents with the delegation registry's
+    /// workers.
+    fn draw_panel(&self, agents: &[model::SubagentSummary]) {
+        let nested = self.delegation.borrow().nested();
+        let model = self.model.borrow();
+        if nested.is_empty() {
+            self.activity_panel.set(&model, agents);
+        } else {
+            self.activity_panel.set(&model, &[agents, &nested].concat());
+        }
+    }
+
+    /// Opens what a card of the activity panel stands for.
+    fn open_card(self: &Rc<Self>, key: &activity_panel::Key) {
+        match key {
+            activity_panel::Key::Agent(id) => self.open_subagent(id),
+            activity_panel::Key::Task(id) => {
+                let task = self
+                    .model
+                    .borrow()
+                    .background
+                    .iter()
+                    .find(|t| t.id == *id)
+                    .cloned();
+                if let Some(task) = task {
+                    self.open_task_output(&task);
+                }
+            }
         }
     }
 
@@ -1626,7 +1605,9 @@ impl Inner {
         );
         self.thinking.set(&activity, status.driver, &sub_agents);
         self.activity_panel.set_session(status.driver, &activity);
-        self.refresh_background(&own, &agents);
+        if self.activity_panel.set_tasks(self.panel_tasks(&own)) {
+            self.draw_panel(&agents);
+        }
         self.composer.set_running(running, stop_note.as_deref());
         self.refresh_agent_chip();
         self.sync_mode_header(status.mode);

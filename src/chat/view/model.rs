@@ -1130,16 +1130,11 @@ impl Transcript {
 
     /// The name of the provider's own sub-agent that item `id` is a step of, the nearest one.
     pub fn subagent_around(&self, id: &str) -> Option<String> {
-        let mut next = self.items.get(id)?.parent.as_deref();
-        while let Some(item) = next.and_then(|id| self.items.get(id)) {
-            if let Body::Tool(t) = &item.body {
-                if t.kind == ItemKind::Subagent {
-                    return Some(SubagentSummary::of(item, t).name);
-                }
-            }
-            next = item.parent.as_deref();
+        let item = self.items.get(&self.starter_of(id)?)?;
+        match &item.body {
+            Body::Tool(tool) => Some(SubagentSummary::of(item, tool).name),
+            _ => None,
         }
-        None
     }
 
     /// Whether item `id` holds the stored image `image`.
@@ -1250,15 +1245,6 @@ impl Transcript {
     /// Says which sub-agent started each of `agents`: the one whose steps hold its call, or the
     /// worker its provider or the delegation registry names.
     fn name_starters(&self, agents: &mut [SubagentSummary]) {
-        let holder = |id: &ItemId| {
-            let up = |id: &ItemId| self.items.get(id).and_then(|item| item.parent.clone());
-            std::iter::successors(up(id), |at| up(at)).find(|at| {
-                matches!(
-                    self.items.get(at).map(|item| &item.body),
-                    Some(Body::Tool(tool)) if tool.kind == ItemKind::Subagent
-                )
-            })
-        };
         let workers: Vec<(String, ItemId)> = agents
             .iter()
             .filter_map(|a| {
@@ -1275,9 +1261,20 @@ impl Transcript {
                     .iter()
                     .find(|(id, _)| id == worker.as_str())
                     .map(|(_, item)| item.clone()),
-                None => holder(&agent.id),
+                None => self.starter_of(&agent.id),
             };
         }
+    }
+
+    /// The sub-agent whose steps item `id` is among (`None`: the thread's own, or not known).
+    pub fn starter_of(&self, id: &str) -> Option<ItemId> {
+        let up = |id: &str| self.items.get(id).and_then(|item| item.parent.clone());
+        std::iter::successors(up(id), |at| up(at)).find(|at| {
+            matches!(
+                self.items.get(at).map(|item| &item.body),
+                Some(Body::Tool(tool)) if tool.kind == ItemKind::Subagent
+            )
+        })
     }
 
     #[cfg_attr(not(test), allow(dead_code))] // kept as API; exercised by tests

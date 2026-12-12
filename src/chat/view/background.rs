@@ -1,13 +1,11 @@
-//! The background task explorer: a shelf above the composer listing what runs in the background
-//! (shell commands, and sub-agents the activity panel does not already show), and a dialog that
-//! follows one shell task's output.
+//! Background tasks: what the activity panel's cards call them, and [`TaskOutputPanel`], a dialog
+//! that follows one shell task's output.
 //!
-//! A row opens a sub-agent in the sub-agent panel; a shell task opens [`TaskOutputPanel`],
-//! which the view fills by polling the agent (`Control::TaskOutput`) while the dialog is open.
+//! The view fills the dialog by polling the agent (`Control::TaskOutput`) while it is open.
 //! The agent hands back only the end of the output (Claude: the last 8 KiB), so the panel says
 //! when it shows part of it.
 
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
 use std::rc::Rc;
 
 use adw::prelude::AdwDialogExt;
@@ -18,10 +16,8 @@ use super::cards::{label, wrapped_text};
 use super::model::task_name;
 use super::panels::{follow_dialog, scrolled};
 use super::payload::TaskOutput;
-use super::shelf::{self, Shelf};
-use super::subagents::set_if_changed;
 
-/// What a task is, as its row says.
+/// What a task is, as its card says.
 pub fn kind_text(kind: BackgroundTaskKind) -> &'static str {
     match kind {
         BackgroundTaskKind::Agent => "Sub-agent",
@@ -30,128 +26,10 @@ pub fn kind_text(kind: BackgroundTaskKind) -> &'static str {
     }
 }
 
-fn kind_icon(kind: BackgroundTaskKind) -> &'static str {
+pub fn kind_icon(kind: BackgroundTaskKind) -> &'static str {
     match kind {
         BackgroundTaskKind::Agent => "agent-subagent-symbolic",
         BackgroundTaskKind::Shell | BackgroundTaskKind::Other => "at-utilities-terminal-symbolic",
-    }
-}
-
-/// One task as the list shows it; `openable`: selecting it shows something.
-#[derive(Debug, Clone, PartialEq)]
-pub struct ListedTask {
-    pub task: BackgroundTask,
-    pub openable: bool,
-}
-
-/// The shelf's one-line summary.
-pub fn title_text(n: usize) -> String {
-    match n {
-        1 => "1 task in the background".to_owned(),
-        n => format!("{n} tasks in the background"),
-    }
-}
-
-/// What a task's row says under its name.
-fn now_text(listed: &ListedTask) -> &'static str {
-    match (listed.openable, listed.task.kind) {
-        (true, BackgroundTaskKind::Agent) => "Open to follow this sub-agent",
-        (true, _) => "Open to follow its output",
-        (false, _) => "Nothing to show",
-    }
-}
-
-/// The background tasks' shelf above the composer, stacked with the sub-agents' and built from
-/// the same parts (`shelf.rs`): a one-line summary, collapsed by default; opened, a row per task
-/// that runs, which opens its output (or its sub-agent). Shown while any runs.
-pub struct BackgroundShelf {
-    shelf: Shelf,
-    list: gtk4::ListBox,
-    tasks: RefCell<Vec<ListedTask>>,
-}
-
-impl BackgroundShelf {
-    /// `open` is called with the task the user picked.
-    pub fn new(open: impl Fn(&BackgroundTask) + 'static) -> Rc<Self> {
-        let list = shelf::row_list();
-        let shelf = Shelf::new(
-            "at-utilities-terminal-symbolic",
-            "what runs in the background",
-            &list,
-            220,
-            None,
-        );
-        shelf.fold.card.add_css_class("background-shelf");
-        let this = Rc::new(Self {
-            shelf,
-            list,
-            tasks: RefCell::new(Vec::new()),
-        });
-        let weak = Rc::downgrade(&this);
-        this.list.connect_row_activated(move |_, row| {
-            let Some(this) = weak.upgrade() else { return };
-            let picked = usize::try_from(row.index())
-                .ok()
-                .and_then(|i| this.tasks.borrow().get(i).cloned())
-                .filter(|t| t.openable);
-            if let Some(picked) = picked {
-                open(&picked.task);
-            }
-        });
-        this
-    }
-
-    /// The shelf, for the stack above the composer.
-    pub fn revealer(&self) -> &gtk4::Revealer {
-        &self.shelf.revealer
-    }
-
-    /// Shows `tasks`, or hides the shelf when there are none. Rows are rebuilt only when the
-    /// list changed.
-    pub fn set(&self, tasks: Vec<ListedTask>) {
-        self.shelf.show(!tasks.is_empty());
-        if tasks.is_empty() || *self.tasks.borrow() == tasks {
-            *self.tasks.borrow_mut() = tasks;
-            return;
-        }
-        set_if_changed(&self.shelf.title, &title_text(tasks.len()));
-        let rows = shelf::rebuild(&self.list, tasks.len());
-        for (row, listed) in rows.iter().zip(&tasks) {
-            let name = task_name(&listed.task);
-            let kind = kind_text(listed.task.kind);
-            let now = now_text(listed);
-            row.mark.set_icon_name(Some(kind_icon(listed.task.kind)));
-            row.set_running(true, "");
-            row.set_text(&name, kind, now);
-            row.describe(
-                &format!("{name}\n{kind}\n{now}"),
-                &name,
-                &format!("{kind}; {now}"),
-            );
-            row.row.set_activatable(listed.openable);
-        }
-        *self.tasks.borrow_mut() = tasks;
-    }
-
-    /// Opens or closes the shelf's list (demo scenes).
-    pub(crate) fn set_expanded(&self, expanded: bool) {
-        self.shelf.set_expanded(expanded);
-    }
-
-    /// Whether the shelf shows (tests).
-    #[cfg(test)]
-    pub fn shown(&self) -> bool {
-        self.shelf.shown()
-    }
-
-    /// The listed task names and whether each opens, in order (tests).
-    #[cfg(test)]
-    pub fn listed(&self) -> Vec<(String, bool)> {
-        self.tasks
-            .borrow()
-            .iter()
-            .map(|t| (task_name(&t.task), t.openable))
-            .collect()
     }
 }
 

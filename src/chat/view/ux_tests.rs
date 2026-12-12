@@ -610,17 +610,21 @@ fn native_click_matrix() {
         settle(&ctx);
     }
 
-    // A shelf row: the sub-agent's name opens it.
-    inner.subagent_shelf.set_expanded(true);
+    // A card of the activity panel: the sub-agent's name opens it.
+    inner.activity_panel.set_expanded(true);
     settle(&ctx);
-    let name: gtk4::Label = find_with_class(inner.subagent_shelf.revealer(), "subagent-name");
-    let row: gtk4::ListBoxRow = ancestor(&name);
-    press_reaches(&window, &name, &row).unwrap_or_else(|e| panic!("shelf row: {e}"));
-    row.activate();
+    let session: gtk4::Box = find_with_class(inner.activity_panel.revealer(), "session-card");
+    let name: gtk4::Label = session
+        .next_sibling()
+        .map(|card| find_with_class(&card, "subagent-name"))
+        .expect("a sub-agent's card");
+    let card: gtk4::Button = ancestor(&name);
+    press_reaches(&window, &name, &card).unwrap_or_else(|e| panic!("agent card: {e}"));
+    card.emit_clicked();
     settle(&ctx);
     assert!(
         inner.subagent_panel.borrow().is_some(),
-        "the shelf row did not open the sub-agent"
+        "the card did not open the sub-agent"
     );
     window.destroy();
 
@@ -1161,4 +1165,146 @@ fn native_quick_reply_chips_fill_the_composer_and_send_nothing() {
     crate::testutil::settle(&ctx);
     assert!(chips().is_empty());
     window.destroy();
+}
+
+/// The activity panel at a narrow and a wide window: every card inside the panel and clear of the
+/// others, Tab goes through them in order, and each state is said in words.
+#[test]
+#[ignore = "native GTK layout; run alone in an isolated display"]
+fn native_agent_cards_fit_and_take_the_keyboard() {
+    let ctx = crate::testutil::native_init();
+    let warnings = crate::testutil::GtkWarningCapture::start();
+    let agent = |id: &str, name: &str, task: &str| {
+        item_started(
+            id,
+            ItemKind::Subagent,
+            "Task",
+            serde_json::json!({"subagent_type": name, "description": task}),
+        )
+    };
+    let step = |parent: &str, command: &str| {
+        Envelope::item_started(
+            format!("{parent}-step"),
+            ItemKind::Command,
+            "Bash",
+            Some(serde_json::json!({ "command": command })),
+            Some(parent),
+        )
+    };
+    for width in [360, 1000] {
+        let (window, view) = shown_view(width, &[], &ctx);
+        let inner = view.inner().expect("inner");
+        view.apply(&Envelope::new(Event::TurnStarted { model: None }));
+        for (id, name, task, command) in [
+            (
+                "a",
+                "Explore",
+                "Find every writer of the store",
+                "rg write_atomic crates",
+            ),
+            (
+                "b",
+                "general-purpose",
+                "Add the missing tests",
+                "cargo test -p agent-kit store",
+            ),
+            ("c", "rust-reviewer", "Review the change", "git diff master"),
+            ("d", "Explore", "Read the release notes", "ls docs/releases"),
+            (
+                "e",
+                "a worker with a very long name indeed",
+                "Nothing yet",
+                "sleep 5",
+            ),
+        ] {
+            view.apply(&agent(id, name, task));
+            view.apply(&step(id, command));
+        }
+        inner.activity_panel.set_expanded(true);
+        settle(&ctx);
+        // One of each state a card can be in.
+        {
+            let model = inner.model.borrow();
+            let mut agents = model.subagents();
+            agents[1].waiting_on_user = true;
+            agents[2].status = model::ToolStatus::Completed;
+            agents[3].status = model::ToolStatus::Failed;
+            agents[4].lifecycle = Some(agent_core::event::WorkerState::Unknown);
+            inner.activity_panel.set(&model, &agents);
+        }
+        assert!(
+            crate::testutil::pump_until(&ctx, 5, || {
+                inner.activity_panel.revealer().is_child_revealed()
+            }),
+            "the panel never opened at {width}px"
+        );
+        settle(&ctx);
+        let least = |w: &gtk4::Widget| crate::testutil::min_size(w, gtk4::Orientation::Horizontal);
+        assert!(
+            window.width() <= width,
+            "the panel widened the window to {}: it needs {}, the view {}",
+            window.width(),
+            least(inner.activity_panel.revealer().upcast_ref()),
+            least(view.upcast_ref())
+        );
+        let session: gtk4::Box = find_with_class(inner.activity_panel.revealer(), "session-card");
+        let canvas = session.parent().expect("the canvas");
+        let cards: Vec<gtk4::Button> =
+            std::iter::successors(session.next_sibling(), |w| w.next_sibling())
+                .filter_map(|w| w.downcast().ok())
+                .collect();
+        let states: Vec<String> = cards
+            .iter()
+            .map(|c| {
+                find_with_class::<gtk4::Label>(c, "agent-card-state")
+                    .text()
+                    .into()
+            })
+            .collect();
+        assert_eq!(
+            states,
+            [
+                "running",
+                "waiting on you",
+                "completed",
+                "failed",
+                "unknown"
+            ]
+        );
+        let bounds: Vec<_> = std::iter::once(session.upcast_ref::<gtk4::Widget>())
+            .chain(cards.iter().map(|c| c.upcast_ref()))
+            .map(|w| w.compute_bounds(&canvas).expect("card bounds"))
+            .collect();
+        for (i, b) in bounds.iter().enumerate() {
+            assert!(
+                b.x() >= 0.0 && b.x() + b.width() <= canvas.width() as f32,
+                "card {i} {b:?} spills out of the panel at {width}px"
+            );
+            for other in &bounds[i + 1..] {
+                assert!(b.intersection(other).is_none(), "{b:?} over {other:?}");
+            }
+        }
+        cards[0].grab_focus();
+        for next in &cards[1..] {
+            assert!(canvas.child_focus(gtk4::DirectionType::TabForward));
+            assert!(next.has_focus(), "Tab skipped a card at {width}px");
+        }
+        cards[1].grab_focus();
+        gtk4::prelude::GtkWindowExt::set_focus_visible(&window, true);
+        settle(&ctx);
+        crate::testutil::capture_window(&window, &format!("activity-panel-{width}"));
+        crate::palette::apply(
+            crate::config::ThemeChoice::AgentTerminalLight,
+            crate::config::ThemePair::default(),
+        );
+        settle(&ctx);
+        crate::testutil::capture_window(&window, &format!("activity-panel-{width}-light"));
+        crate::palette::apply(
+            crate::config::ThemeChoice::AgentTerminal,
+            crate::config::ThemePair::default(),
+        );
+        window.destroy();
+    }
+    let warnings = warnings.take();
+    assert!(warnings.is_empty(), "{warnings:#?}");
 }

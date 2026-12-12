@@ -453,6 +453,12 @@ Architectural mandates, standards, and workflows for this codebase.
     `clear_env`), so the indicator shows the account a thread would use.
   - Anything that needs `config.rs`, GTK or the command cache stays in the
     app; a crate never depends on the app.
+  - The activity panel above the composer (`chat/view/activity_panel.rs`): a card for the session
+    and one for each docked sub-agent. The cards are real buttons (Tab, a focus ring, an
+    accessible name and description; a state is always said in words), kept across updates, on
+    `card_canvas.rs`, a widget that places them and draws only the lines between them, in its CSS
+    `color`. Where cards and lines go is `agent_core::panel_layout`, pure geometry whose test
+    proves at every width that no card leaves the panel and no line runs behind a card.
 - **Diffs and the external diff tool**: `agent-kit`'s `editdiff` (pure line differ and the
   Claude/agy/Codex edit readers), `filediff` (pre-turn baseline per turn, repo containment, private
   temp files under `$XDG_RUNTIME_DIR/agent-terminal/diff`) and `difftool` (config shape, presets,

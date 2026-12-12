@@ -1,11 +1,12 @@
-//! The sticky "sub-agents at work" shelf above the composer, so what the workers do never gets
-//! lost in the history. It shows a one-line summary ("2 workers active · 1 finished"), collapsed
-//! by default; opened, one row per docked sub-agent with what it is running now (`Run cargo test`,
-//! `Read src/config.rs`) or how it ended. A row opens that sub-agent on its own (the explorer's
-//! dialog). Built from the shared shelf parts (`shelf.rs`), as the background task shelf is.
+//! The activity panel above the composer, so what the workers do never gets lost in the history.
+//! It shows a one-line summary ("2 workers active · 1 finished"), collapsed by default; opened, it
+//! is a card for this session with a line down to a card for each docked sub-agent, saying what
+//! that one is running now (`Run cargo test`, `Read src/config.rs`) or how it ended. A card opens
+//! its sub-agent on its own (the explorer's dialog). The cards are widgets on a `card_canvas.rs`
+//! surface, which draws the lines.
 //!
 //! A sub-agent docks when it is seen running and stays docked after it finishes, until the next
-//! prompt is sent or "Clear finished" is pressed; then the shelf slides away once none runs.
+//! prompt is sent or "Clear finished" is pressed; then the panel slides away once none runs.
 //! Sub-agents that finished before the thread was opened (replayed history) never dock: the
 //! header's sub-agent button lists those.
 
@@ -13,14 +14,20 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::rc::Rc;
 
+use agent_core::adapter::Driver;
 use gtk4::prelude::*;
 
-use super::model::{Body, SubagentSummary, ToolStatus, Transcript};
+use super::card_canvas::CardCanvas;
+use super::cards::label;
+use super::model::{Activity, Body, SubagentSummary, ToolStatus, Transcript};
 use super::payload;
-use super::shelf::{Shelf, ShelfRow};
+use super::shelf::Shelf;
 use super::subagents::{counts, set_if_changed};
 
-/// The shelf's one-line summary: the running ones, then the finished ones still docked.
+/// How tall the open panel grows before its cards scroll.
+const PANEL_HEIGHT: i32 = 340;
+
+/// The panel's one-line summary: the running ones, then the finished ones still docked.
 pub fn title_text(running: usize, finished: usize, unknown: usize) -> String {
     let active = match running {
         1 => "1 worker active".to_owned(),
@@ -61,7 +68,7 @@ pub fn current_step(model: &Transcript, id: &str) -> Option<String> {
         }
     }
     let step = running.or(latest)?;
-    // The step card's own title, so the shelf and the card say the same.
+    // The step card's own title, so the panel and the card say the same.
     Some(
         payload::tool_title(
             step.kind,
@@ -73,61 +80,201 @@ pub fn current_step(model: &Transcript, id: &str) -> Option<String> {
     )
 }
 
-/// Fills one docked sub-agent's row: its brand, whether it runs or how it ended, its task, and
-/// what it does now.
-fn fill(row: &ShelfRow, agent: &SubagentSummary, now: Option<&str>) {
-    super::subagents::set_brand(&row.mark, agent.driver);
-    row.set_running(agent.running(), agent.state_label());
-    let activity = agent.activity.as_deref().or(now);
-    let now = activity
-        .map(|s| format!("Last reported activity: {s}"))
-        .unwrap_or_else(|| "Activity unavailable".to_owned());
-    row.describe(
-        &format!(
+/// What the card says of the agent's state, in words: no state is told by colour alone.
+fn state_text(agent: &SubagentSummary) -> &'static str {
+    match agent.state_label() {
+        _ if agent.waiting_on_user => "waiting on you",
+        "status unknown" => "unknown",
+        state => state,
+    }
+}
+
+/// The inside of one card: a brand mark, a name, a spinner while it works beside its state in
+/// words, what it was asked and what it does now. Its labels are set in place.
+struct Face {
+    body: gtk4::Box,
+    mark: gtk4::Image,
+    name: gtk4::Label,
+    spinner: gtk4::Spinner,
+    state: gtk4::Label,
+    detail: gtk4::Label,
+    now: gtk4::Label,
+}
+
+impl Face {
+    fn new() -> Self {
+        let line = |classes: &[&str]| {
+            let l = label("", classes);
+            l.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            l
+        };
+        let body = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        let mark = super::subagents::brand_slot(14);
+        top.append(&mark);
+        let name = line(&["subagent-name"]);
+        name.set_hexpand(true);
+        top.append(&name);
+        let spinner = gtk4::Spinner::new();
+        spinner.add_css_class("thread-background");
+        spinner.set_visible(false);
+        top.append(&spinner);
+        let state = label("", &["agent-card-state"]);
+        top.append(&state);
+        body.append(&top);
+        let detail = line(&["subagent-task", "dim-label"]);
+        body.append(&detail);
+        let now = line(&["agent-card-now"]);
+        body.append(&now);
+        Self {
+            body,
+            mark,
+            name,
+            spinner,
+            state,
+            detail,
+            now,
+        }
+    }
+
+    fn set(&self, name: &str, state: &str, working: bool, detail: &str, now: &str) {
+        // The widget's own `visible`, not `is_visible()`: that is false for every card while the
+        // panel is collapsed.
+        if self.spinner.property::<bool>("visible") != working {
+            self.spinner.set_visible(working);
+            self.spinner.set_spinning(working);
+        }
+        set_if_changed(&self.name, name);
+        set_if_changed(&self.state, state);
+        set_if_changed(&self.detail, detail);
+        set_if_changed(&self.now, now);
+    }
+}
+
+/// Marks `card` as waiting on the user or failed, for its outline.
+fn set_tone(card: &impl IsA<gtk4::Widget>, waiting: bool, failed: bool) {
+    for (class, on) in [("waiting", waiting), ("failed", failed)] {
+        if on {
+            card.add_css_class(class);
+        } else {
+            card.remove_css_class(class);
+        }
+    }
+}
+
+/// A sub-agent's card: a button that opens it.
+struct AgentCard {
+    id: String,
+    button: gtk4::Button,
+    face: Face,
+}
+
+impl AgentCard {
+    fn new(id: &str, open: &Rc<dyn Fn(&str)>) -> Rc<Self> {
+        let face = Face::new();
+        let button = gtk4::Button::builder()
+            .child(&face.body)
+            .css_classes(["agent-card"])
+            .build();
+        button.connect_clicked({
+            let (id, open) = (id.to_owned(), open.clone());
+            move |_| open(&id)
+        });
+        Rc::new(Self {
+            id: id.to_owned(),
+            button,
+            face,
+        })
+    }
+
+    fn fill(&self, agent: &SubagentSummary, step: Option<&str>) {
+        super::subagents::set_brand(&self.face.mark, agent.driver);
+        let state = state_text(agent);
+        let activity = agent.activity.as_deref().or(step);
+        self.face.set(
+            &agent.name,
+            state,
+            agent.running() && !agent.waiting_on_user,
+            agent.task_text(),
+            activity.unwrap_or("No activity reported"),
+        );
+        let failed = matches!(state, "failed" | "declined");
+        set_tone(&self.button, agent.waiting_on_user, failed);
+        let now = activity
+            .map(|s| format!("Last reported activity: {s}"))
+            .unwrap_or_else(|| "No activity reported".to_owned());
+        self.button.set_tooltip_text(Some(&format!(
             "{}\n{}\n{}\n{now}\nOpen this worker",
             agent.name,
             super::subagents::identity_text(agent),
             agent.task_text()
-        ),
-        &agent.name,
-        &format!("{}; {}; {now}", agent.state_label(), agent.task_text()),
-    );
-    row.set_text(&agent.name, agent.task_text(), &now);
+        )));
+        self.button.update_property(&[
+            gtk4::accessible::Property::Label(&agent.name),
+            gtk4::accessible::Property::Description(&format!(
+                "{state}; {}; {now}",
+                agent.task_text()
+            )),
+        ]);
+    }
 }
 
-pub struct SubagentShelf {
+pub struct ActivityPanel {
     shelf: Shelf,
-    /// The docked sub-agents behind the rows, in order, and their rows.
-    rows: RefCell<Vec<(String, ShelfRow)>>,
+    canvas: CardCanvas,
+    /// This session's card, which every line starts from.
+    session: gtk4::Box,
+    session_face: Face,
+    /// The docked sub-agents' cards, in order.
+    cards: RefCell<Vec<Rc<AgentCard>>>,
     /// Every sub-agent seen running since the last prompt or "Clear finished": what stays docked
     /// after it finishes.
     docked: RefCell<HashSet<String>>,
     /// "Clear finished": shown while a finished sub-agent is docked.
     clear: gtk4::Button,
+    open: Rc<dyn Fn(&str)>,
 }
 
-impl SubagentShelf {
-    /// `open` is called with a sub-agent's item id when its row is chosen; `cleared` after
+impl ActivityPanel {
+    /// `open` is called with a sub-agent's item id when its card is chosen; `cleared` after
     /// "Clear finished" emptied the dock, to redraw it.
     pub fn new(open: impl Fn(&str) + 'static, cleared: impl Fn() + 'static) -> Rc<Self> {
         let clear = gtk4::Button::builder()
             .label("Clear finished")
             .halign(gtk4::Align::End)
             .css_classes(["flat", "shelf-action"])
-            .tooltip_text("Take the finished workers off the dock")
+            .tooltip_text("Take the finished workers off this panel")
             .visible(false)
             .build();
+        let session_face = Face::new();
+        session_face.detail.set_visible(false);
+        let session = gtk4::Box::builder()
+            .accessible_role(gtk4::AccessibleRole::Group)
+            .css_classes(["agent-card", "session-card"])
+            .build();
+        session_face.body.set_hexpand(true);
+        session.append(&session_face.body);
+        let canvas = CardCanvas::new(&session);
+        canvas.update_property(&[gtk4::accessible::Property::Label(
+            "This session and its sub-agents",
+        )]);
         let shelf = Shelf::new(
             crate::icons::SUBAGENT_ICON,
             "what the sub-agents are doing",
+            &canvas,
+            PANEL_HEIGHT,
             Some(&clear),
         );
-        shelf.fold.card.add_css_class("subagent-shelf");
+        shelf.fold.card.add_css_class("activity-panel");
         let this = Rc::new(Self {
             shelf,
-            rows: RefCell::new(Vec::new()),
+            canvas,
+            session,
+            session_face,
+            cards: RefCell::new(Vec::new()),
             docked: RefCell::new(HashSet::new()),
             clear,
+            open: Rc::new(open),
         });
         let weak = Rc::downgrade(&this);
         this.clear.connect_clicked(move |_| {
@@ -136,27 +283,44 @@ impl SubagentShelf {
                 cleared();
             }
         });
-        let weak = Rc::downgrade(&this);
-        this.shelf.list.connect_row_activated(move |_, row| {
-            let Some(this) = weak.upgrade() else { return };
-            let id = usize::try_from(row.index())
-                .ok()
-                .and_then(|i| this.rows.borrow().get(i).map(|(id, _)| id.clone()));
-            if let Some(id) = id {
-                open(&id);
-            }
-        });
         this
     }
 
-    /// The shelf, for the stack above the composer.
+    /// The panel, for the stack above the composer.
     pub fn revealer(&self) -> &gtk4::Revealer {
         &self.shelf.revealer
     }
 
-    /// Follows the thread's sub-agents: a row per docked one (every one seen running since the
+    /// Fills this session's card: the agent it runs on and what its own turn does.
+    pub fn set_session(&self, driver: Driver, activity: &Activity) {
+        super::subagents::set_brand(&self.session_face.mark, Some(driver));
+        let waiting = matches!(activity, Activity::NeedsApproval | Activity::NeedsAnswer);
+        let failed = *activity == Activity::Failed;
+        let state = if waiting {
+            "waiting on you"
+        } else if failed {
+            "failed"
+        } else if activity.busy() {
+            "working"
+        } else {
+            "idle"
+        };
+        let now = activity.text().unwrap_or_else(|| "Ready".to_owned());
+        self.session_face
+            .set("This session", state, activity.busy(), "", &now);
+        set_tone(&self.session, waiting, failed);
+        self.session.update_property(&[
+            gtk4::accessible::Property::Label("This session"),
+            gtk4::accessible::Property::Description(&format!(
+                "{}; {state}; {now}",
+                driver.info().label
+            )),
+        ]);
+    }
+
+    /// Follows the thread's sub-agents: a card per docked one (every one seen running since the
     /// last prompt or "Clear finished"), with its current step or how it ended; shown while any
-    /// is docked. Rows are rebuilt only when the set of docked sub-agents changes.
+    /// is docked. A card lives as long as its sub-agent is docked.
     pub fn set(&self, model: &Transcript, agents: &[SubagentSummary]) {
         let shown: Vec<&SubagentSummary> = {
             let mut docked = self.docked.borrow_mut();
@@ -170,16 +334,22 @@ impl SubagentShelf {
         let (running, finished, unknown) = counts(shown.iter().copied());
         set_if_changed(&self.shelf.title, &title_text(running, finished, unknown));
         self.clear.set_visible(finished > 0);
-        let same = {
-            let rows = self.rows.borrow();
-            rows.len() == shown.len() && rows.iter().zip(&shown).all(|((id, _), a)| *id == a.id)
-        };
+        let old = self.cards.borrow().clone();
+        let cards: Vec<Rc<AgentCard>> = shown
+            .iter()
+            .map(|agent| {
+                let card = old.iter().find(|c| c.id == agent.id).cloned();
+                let card = card.unwrap_or_else(|| AgentCard::new(&agent.id, &self.open));
+                card.fill(agent, current_step(model, &agent.id).as_deref());
+                card
+            })
+            .collect();
+        let same =
+            old.len() == cards.len() && old.iter().zip(&cards).all(|(a, b)| Rc::ptr_eq(a, b));
         if !same {
-            let rows = self.shelf.rebuild(shown.len());
-            *self.rows.borrow_mut() = shown.iter().map(|a| a.id.clone()).zip(rows).collect();
-        }
-        for ((id, row), agent) in self.rows.borrow().iter().zip(&shown) {
-            fill(row, agent, current_step(model, id).as_deref());
+            self.cards.replace(cards.clone());
+            self.canvas
+                .set_cards(cards.iter().map(|c| c.button.clone().upcast()).collect());
         }
     }
 
@@ -189,21 +359,21 @@ impl SubagentShelf {
         self.docked.borrow_mut().clear();
     }
 
-    /// Opens the worker activity disclosure, including deterministic demo scenes.
+    /// Opens the panel, deterministic demo scenes included.
     pub(crate) fn set_expanded(&self, expanded: bool) {
         self.shelf.set_expanded(expanded);
     }
 
-    /// Whether the shelf shows, whether it is open, and each row's current step (tests).
+    /// Whether the panel shows, whether it is open, and each card's current step (tests).
     #[cfg(test)]
     pub fn state(&self) -> (bool, bool, Vec<String>) {
         (
             self.shelf.shown(),
             self.shelf.expanded(),
-            self.rows
+            self.cards
                 .borrow()
                 .iter()
-                .map(|(_, r)| r.now.text().to_string())
+                .map(|c| c.face.now.text().to_string())
                 .collect(),
         )
     }
@@ -212,7 +382,6 @@ impl SubagentShelf {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use agent_core::adapter::Driver;
     use agent_core::event::{Envelope, ItemKind};
 
     #[test]
@@ -220,7 +389,7 @@ pub(crate) mod tests {
     fn native_unknown_worker_has_no_clear_finished_button() {
         crate::testutil::gtk_init().expect("GTK init");
         let t = transcript(&[subagent("s1", "Explore")]);
-        let shelf = SubagentShelf::new(|_| {}, || {});
+        let shelf = ActivityPanel::new(|_| {}, || {});
         let mut workers = t.subagents();
         shelf.set(&t, &workers);
         workers[0].lifecycle = Some(agent_core::event::WorkerState::Unknown);
@@ -349,18 +518,18 @@ pub(crate) mod tests {
         assert_eq!(current_step(&t, "nope"), None);
     }
 
-    /// Shown, collapsed, while a sub-agent runs; a row per running one with its current step,
-    /// rebuilt as the set changes; a row opens its sub-agent (and that may update the shelf
+    /// Shown, collapsed, while a sub-agent runs; a card per running one with its current step,
+    /// following the set as it changes; a card opens its sub-agent (and that may update the panel
     /// re-entrantly); gone once none runs. Needs GTK (run from `chat::view::tests::ui_checks`).
-    pub(crate) fn shelf_follows_running_subagents() {
+    pub(crate) fn panel_follows_running_subagents() {
         let opened = Rc::new(RefCell::new(Vec::<String>::new()));
-        let shelf_slot: Rc<RefCell<Option<Rc<SubagentShelf>>>> = Rc::default();
+        let shelf_slot: Rc<RefCell<Option<Rc<ActivityPanel>>>> = Rc::default();
         let t = transcript(&[
             subagent("s1", "Explore"),
             command("c1", "s1", "rg write_atomic"),
         ]);
         let cleared = Rc::new(std::cell::Cell::new(0));
-        let shelf = SubagentShelf::new(
+        let shelf = ActivityPanel::new(
             {
                 let (opened, shelf_slot) = (opened.clone(), shelf_slot.clone());
                 let t = transcript(&[subagent("s1", "Explore")]);
@@ -385,11 +554,7 @@ pub(crate) mod tests {
         shelf.set(&t, &t.subagents());
         assert_eq!(
             shelf.state(),
-            (
-                true,
-                false,
-                vec!["Last reported activity: Run rg write_atomic".to_owned()]
-            ),
+            (true, false, vec!["Run rg write_atomic".to_owned()]),
             "shown, collapsed by default, with the running command"
         );
         shelf.shelf.fold.toggle.emit_clicked();
@@ -397,9 +562,9 @@ pub(crate) mod tests {
         shelf.shelf.fold.toggle.emit_clicked();
         assert!(!shelf.state().1, "and another closes it");
 
-        let row = shelf.shelf.list.row_at_index(0).expect("a row");
-        row.emit_by_name::<()>("activate", &[]);
-        assert_eq!(*opened.borrow(), ["s1"], "the row opened its sub-agent");
+        let first = shelf.cards.borrow()[0].button.clone();
+        first.emit_clicked();
+        assert_eq!(*opened.borrow(), ["s1"], "the card opened its sub-agent");
 
         let two = transcript(&[
             subagent("s1", "Explore"),
@@ -410,11 +575,13 @@ pub(crate) mod tests {
         assert_eq!(shelf.shelf.title.text(), "2 workers active");
         assert_eq!(
             shelf.state().2,
-            [
-                "Last reported activity: Run rg write_atomic",
-                "Activity unavailable"
-            ],
-            "a row each, in order"
+            ["Run rg write_atomic", "No activity reported"],
+            "a card each, in order"
+        );
+        assert_eq!(
+            shelf.cards.borrow()[0].button,
+            first,
+            "a second sub-agent leaves the first one's card in place"
         );
 
         let finished: Vec<SubagentSummary> = two
@@ -434,18 +601,17 @@ pub(crate) mod tests {
         // card is collapsed here.
         assert!(shelf.clear.property::<bool>("visible"));
         let ended: Vec<String> = shelf
-            .rows
+            .cards
             .borrow()
             .iter()
-            .map(|(_, r)| r.state.text().to_string())
+            .map(|c| c.face.state.text().to_string())
             .collect();
         assert_eq!(ended, ["completed", "completed"]);
         assert!(shelf
-            .rows
+            .cards
             .borrow()
             .iter()
-            .all(|(_, r)| !r.spinner.property::<bool>("visible")
-                && r.state.property::<bool>("visible")));
+            .all(|c| !c.face.spinner.property::<bool>("visible")));
 
         // "Clear finished" takes them off and asks the view to redraw; then the card goes.
         shelf.clear.emit_clicked();
@@ -454,7 +620,7 @@ pub(crate) mod tests {
         assert!(!shelf.state().0, "gone once cleared and none runs");
 
         // A sub-agent that finished before the thread was shown (replayed history) never docks.
-        let fresh = SubagentShelf::new(|_| {}, || {});
+        let fresh = ActivityPanel::new(|_| {}, || {});
         fresh.set(&two, &finished);
         assert!(!fresh.state().0, "replayed finished workers are not docked");
 

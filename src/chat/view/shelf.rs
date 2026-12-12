@@ -1,7 +1,7 @@
-//! The shelves docked above the composer for work that runs beside the turn: the sub-agents
-//! (`subagent_shelf.rs`) and the background tasks (`background.rs`). Both are built from the same
-//! parts so they read as one family: a collapsible header with a one-line summary
-//! ([`Shelf`]), rows of the same shape ([`ShelfRow`]: a mark, a spinner or how it ended, a name,
+//! The shelves docked above the composer for work that runs beside the turn: the sub-agents'
+//! cards (`activity_panel.rs`) and the background tasks (`background.rs`). Both are built from the
+//! same parts so they read as one family: a collapsible header with a one-line summary
+//! ([`Shelf`]), the tasks' rows ([`ShelfRow`]: a mark, a spinner or how it ended, a name,
 //! what it is, and a line saying what it does now), and a [`ShelfStack`] that joins whichever
 //! shelves show into one card, divided by a rule, instead of loose cards each with its own frame.
 
@@ -13,30 +13,34 @@ use gtk4::prelude::*;
 use super::cards::label;
 use super::subagents::set_if_changed;
 
-/// One shelf: a collapsible card whose header says what it holds, over a list of
-/// [`ShelfRow`]s that scrolls inside the card, and an optional action under it.
+/// One shelf: a collapsible card whose header says what it holds, over content that scrolls
+/// inside the card, and an optional action under it.
 pub struct Shelf {
     pub revealer: gtk4::Revealer,
     pub title: gtk4::Label,
     pub fold: super::cards::Collapsible,
-    pub list: gtk4::ListBox,
 }
 
 impl Shelf {
-    /// `icon` and `what` head the card ("Show `what`"); `footer`, if any, sits under the list.
-    /// Collapsed and hidden to start with.
-    pub fn new(icon: &str, what: &'static str, footer: Option<&gtk4::Button>) -> Self {
+    /// `icon` and `what` head the card ("Show `what`"); `footer`, if any, sits under `content`,
+    /// which scrolls past `height` pixels. Collapsed and hidden to start with.
+    pub fn new(
+        icon: &str,
+        what: &'static str,
+        content: &impl IsA<gtk4::Widget>,
+        height: i32,
+        footer: Option<&gtk4::Button>,
+    ) -> Self {
         let title = label("", &["plan-title", "shelf-title"]);
-        let list = gtk4::ListBox::new();
-        list.add_css_class("shelf-list");
-        list.set_selection_mode(gtk4::SelectionMode::None);
-        // A long list scrolls inside the card rather than pushing the composer away.
+        // Every count at once is wider than a narrow window has room for.
+        title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+        // Long content scrolls inside the card rather than pushing the composer away.
         let scroller = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .vscrollbar_policy(gtk4::PolicyType::Automatic)
             .propagate_natural_height(true)
-            .max_content_height(220)
-            .child(&list)
+            .max_content_height(height)
+            .child(content)
             .build();
         let body = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         body.add_css_class("shelf-body");
@@ -55,7 +59,6 @@ impl Shelf {
             revealer,
             title,
             fold,
-            list,
         }
     }
 
@@ -71,20 +74,6 @@ impl Shelf {
         self.revealer.reveals_child()
     }
 
-    /// Replaces the rows with `n` fresh ones (the caller fills them).
-    pub fn rebuild(&self, n: usize) -> Vec<ShelfRow> {
-        while let Some(child) = self.list.first_child() {
-            self.list.remove(&child);
-        }
-        (0..n)
-            .map(|_| {
-                let row = ShelfRow::new();
-                self.list.append(&row.row);
-                row
-            })
-            .collect()
-    }
-
     /// Opens or closes the card.
     pub fn set_expanded(&self, expanded: bool) {
         if self.fold.body.reveals_child() != expanded {
@@ -98,7 +87,29 @@ impl Shelf {
     }
 }
 
-/// One row of a shelf, its labels set in place: `mark` (the agent's brand, or what kind of task
+/// An empty list of [`ShelfRow`]s, for a [`Shelf`]'s content.
+pub fn row_list() -> gtk4::ListBox {
+    let list = gtk4::ListBox::new();
+    list.add_css_class("shelf-list");
+    list.set_selection_mode(gtk4::SelectionMode::None);
+    list
+}
+
+/// Replaces `list`'s rows with `n` fresh ones (the caller fills them).
+pub fn rebuild(list: &gtk4::ListBox, n: usize) -> Vec<ShelfRow> {
+    while let Some(child) = list.first_child() {
+        list.remove(&child);
+    }
+    (0..n)
+        .map(|_| {
+            let row = ShelfRow::new();
+            list.append(&row.row);
+            row
+        })
+        .collect()
+}
+
+/// One row of a shelf's list, its labels set in place: `mark` (the agent's brand, or what kind of task
 /// it is), a spinner while it runs or `state` once it ended, `name`, `detail` (what it was asked,
 /// or what it is) and `now` under them.
 pub struct ShelfRow {
@@ -264,8 +275,20 @@ mod tests {
     fn native_shelves_stack_as_one_card() {
         crate::testutil::gtk_init().expect("GTK init");
         let stack = ShelfStack::new();
-        let top = Shelf::new("at-utilities-terminal-symbolic", "the top", None);
-        let bottom = Shelf::new("at-utilities-terminal-symbolic", "the bottom", None);
+        let top = Shelf::new(
+            "at-utilities-terminal-symbolic",
+            "the top",
+            &row_list(),
+            220,
+            None,
+        );
+        let bottom = Shelf::new(
+            "at-utilities-terminal-symbolic",
+            "the bottom",
+            &row_list(),
+            220,
+            None,
+        );
         stack.push(&top.revealer);
         stack.push(&bottom.revealer);
         assert!(!stack.widget.is_visible(), "no shelf, no frame");

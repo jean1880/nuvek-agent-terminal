@@ -113,7 +113,7 @@ fn native_the_context_gauge_is_polled_after_a_turn_for_agents_that_do_not_push_i
     }
 }
 
-/// The background shelf lists every task the sub-agent shelf does not; a shell task opens its output, read from the agent
+/// The background shelf lists every task the activity panel does not; a shell task opens its output, read from the agent
 /// once a second (escapes stripped) until it ends, then once more, and never again after that.
 /// A sub-agent task whose item is not in the thread has nothing to open.
 #[test]

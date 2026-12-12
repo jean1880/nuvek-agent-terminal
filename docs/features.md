@@ -144,11 +144,13 @@ A thread belongs to the work, not to an agent. At any point you can hand it to a
 - **A native transcript**: markdown, code blocks, tool cards, file-change cards with
   their diffs, inline approvals, a plan panel, sub-agent progress, questions with
   answers to pick, and a composer with typeahead.
-- **Sub-agents stay docked.** A card above the composer lists the sub-agents at work, and
-  keeps the finished ones (with how each ended) until your next prompt or **Clear
-  finished**. `Ctrl+Shift+A` opens or closes every sub-agent card in the thread.
+- **See who is working.** A panel above the composer says in one line how many sub-agents are
+  at work. Open it to see a card for this session with a line down to a card for each
+  sub-agent: which agent it is, whether it works, waits on you or has ended, and what it is
+  doing now. Choose a card to open that sub-agent. Finished ones stay until your next prompt
+  or **Clear finished**. `Ctrl+Shift+A` opens or closes every sub-agent card in the thread.
 - **Delegate between providers.** Opt profiles in from Settings → Agents to give a
-  parent a uniform delegation API. Supervised children use the worker dock and
+  parent a uniform delegation API. Supervised children use the same panel and
   inspector, with provider/model evidence, scoped approvals, messages and diffs.
   Writing children use isolated git worktrees. Only reviewed routes are admitted. Codex
   0.161.0 is admitted as a parent and as a child, with the caveat

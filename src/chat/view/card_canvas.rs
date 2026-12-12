@@ -1,0 +1,206 @@
+//! The surface of the activity panel (`activity_panel.rs`): real widgets for the cards, so each
+//! takes the keyboard and has a name, and under them only the lines that join them, drawn here.
+//! Where everything goes is [`agent_core::panel_layout`]'s.
+
+use agent_core::panel_layout::{Layout, Metrics, Point};
+use gtk4::glib;
+use gtk4::prelude::*;
+use gtk4::subclass::prelude::*;
+
+/// The narrowest an agent's card gets while there is room, and the widest, in characters of the
+/// panel's own font, so both follow the text scale.
+const CARD_CHARS: (i32, i32) = (32, 44);
+const GAP: f64 = 10.0;
+const LEVEL: f64 = 24.0;
+const LANE: f64 = 18.0;
+const CORNER: f64 = 7.0;
+
+mod imp {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    pub struct CardCanvas {
+        pub root: RefCell<Option<gtk4::Widget>>,
+        pub cards: RefCell<Vec<gtk4::Widget>>,
+        /// As last allocated: what the lines are drawn from.
+        pub layout: RefCell<Option<Layout>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for CardCanvas {
+        const NAME: &'static str = "AtCardCanvas";
+        type Type = super::CardCanvas;
+        type ParentType = gtk4::Widget;
+
+        fn class_init(klass: &mut Self::Class) {
+            klass.set_accessible_role(gtk4::AccessibleRole::Group);
+        }
+    }
+
+    impl ObjectImpl for CardCanvas {
+        fn dispose(&self) {
+            for child in self.root.take().into_iter().chain(self.cards.take()) {
+                child.unparent();
+            }
+        }
+    }
+
+    impl CardCanvas {
+        /// The narrowest any card can be drawn.
+        fn narrowest(&self) -> i32 {
+            let width = |w: &gtk4::Widget| w.measure(gtk4::Orientation::Horizontal, -1).0;
+            let cards = self.cards.borrow();
+            let root = self.root.borrow();
+            root.iter()
+                .chain(cards.iter())
+                .map(width)
+                .max()
+                .unwrap_or(0)
+        }
+
+        fn metrics(&self) -> Metrics {
+            let height = |w: &gtk4::Widget| w.measure(gtk4::Orientation::Vertical, -1).1;
+            let fonts = self.obj().pango_context().metrics(None, None);
+            let chars = |n: i32| {
+                f64::from(fonts.approximate_char_width() * n) / f64::from(gtk4::pango::SCALE)
+            };
+            let card_min = chars(CARD_CHARS.0).max(f64::from(self.narrowest()));
+            Metrics {
+                root_height: f64::from(self.root.borrow().as_ref().map_or(0, height)),
+                card_height: f64::from(self.cards.borrow().iter().map(height).max().unwrap_or(0)),
+                card_min,
+                card_max: chars(CARD_CHARS.1).max(card_min),
+                gap: GAP,
+                level: LEVEL,
+                lane: LANE,
+            }
+        }
+
+        fn lay_out(&self, width: i32) -> Layout {
+            let count = self.cards.borrow().len();
+            agent_core::panel_layout::layout(f64::from(width), count, &self.metrics())
+        }
+    }
+
+    impl WidgetImpl for CardCanvas {
+        fn request_mode(&self) -> gtk4::SizeRequestMode {
+            gtk4::SizeRequestMode::HeightForWidth
+        }
+
+        fn measure(&self, orientation: gtk4::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
+            let narrowest = self.narrowest() + LANE.ceil() as i32;
+            if orientation == gtk4::Orientation::Horizontal {
+                let natural = self.metrics().card_max.ceil() as i32;
+                return (narrowest, natural.max(narrowest), -1, -1);
+            }
+            let width = if for_size < 0 { narrowest } else { for_size };
+            let height = self.lay_out(width).height.ceil() as i32;
+            (height, height, -1, -1)
+        }
+
+        fn size_allocate(&self, width: i32, _height: i32, _baseline: i32) {
+            let layout = self.lay_out(width);
+            let place = |child: &gtk4::Widget, r: &agent_core::panel_layout::Rect| {
+                let (x, right) = (r.x.ceil() as i32, r.right().floor() as i32);
+                let at = gtk4::Allocation::new(x, r.y as i32, (right - x).max(1), r.h as i32);
+                child.size_allocate(&at, -1);
+            };
+            if let Some(root) = self.root.borrow().as_ref() {
+                place(root, &layout.root);
+            }
+            for (card, rect) in self.cards.borrow().iter().zip(&layout.cards) {
+                place(card, rect);
+            }
+            self.layout.replace(Some(layout));
+        }
+
+        fn snapshot(&self, snapshot: &gtk4::Snapshot) {
+            let obj = self.obj();
+            if let Some(layout) = self.layout.borrow().as_ref() {
+                let bounds =
+                    gtk4::graphene::Rect::new(0.0, 0.0, obj.width() as f32, obj.height() as f32);
+                let cr = snapshot.append_cairo(&bounds);
+                // The style sheet's colour, so the lines follow every theme and high contrast.
+                let colour = obj.color();
+                cr.set_source_rgba(
+                    f64::from(colour.red()),
+                    f64::from(colour.green()),
+                    f64::from(colour.blue()),
+                    f64::from(colour.alpha()),
+                );
+                cr.set_line_width(1.5);
+                // One path: where lines share a stretch a translucent colour stays even.
+                for line in &layout.lines {
+                    trace(&cr, line);
+                }
+                if let Err(e) = cr.stroke() {
+                    tracing::debug!("The activity panel's lines were not drawn: {e}");
+                }
+            }
+            self.parent_snapshot(snapshot);
+        }
+    }
+}
+
+/// Adds `points` to the path, its corners rounded.
+fn trace(cr: &gtk4::cairo::Context, points: &[Point]) {
+    let toward = |from: Point, to: Point, by: f64| {
+        let length = (to.x - from.x).abs() + (to.y - from.y).abs();
+        let part = if length > 0.0 { by / length } else { 0.0 };
+        Point {
+            x: from.x + (to.x - from.x) * part,
+            y: from.y + (to.y - from.y) * part,
+        }
+    };
+    let length = |a: Point, b: Point| (b.x - a.x).abs() + (b.y - a.y).abs();
+    let (Some(first), Some(last)) = (points.first(), points.last()) else {
+        return;
+    };
+    cr.move_to(first.x, first.y);
+    for corner in points.windows(3) {
+        let (a, b, c) = (corner[0], corner[1], corner[2]);
+        let radius = CORNER.min(length(a, b) / 2.0).min(length(b, c) / 2.0);
+        let (enter, leave) = (toward(b, a, radius), toward(b, c, radius));
+        cr.line_to(enter.x, enter.y);
+        cr.curve_to(b.x, b.y, b.x, b.y, leave.x, leave.y);
+    }
+    cr.line_to(last.x, last.y);
+}
+
+glib::wrapper! {
+    pub struct CardCanvas(ObjectSubclass<imp::CardCanvas>) @extends gtk4::Widget,
+        @implements gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget;
+}
+
+impl CardCanvas {
+    /// A canvas with `root` as the card every line starts from.
+    pub fn new(root: &impl IsA<gtk4::Widget>) -> Self {
+        let this: Self = glib::Object::new();
+        this.add_css_class("card-canvas");
+        root.as_ref().set_parent(&this);
+        this.imp().root.replace(Some(root.as_ref().clone()));
+        this
+    }
+
+    /// Shows exactly `cards`, in this order. One already shown stays the widget it is, so it
+    /// keeps the keyboard focus.
+    pub fn set_cards(&self, cards: Vec<gtk4::Widget>) {
+        let old = self.imp().cards.replace(cards.clone());
+        for gone in old.iter().filter(|c| !cards.contains(c)) {
+            gone.unparent();
+        }
+        let mut before = self.imp().root.borrow().clone();
+        for card in &cards {
+            card.insert_after(self, before.as_ref());
+            before = Some(card.clone());
+        }
+        self.queue_resize();
+    }
+
+    /// Where the cards and lines last went (tests).
+    #[cfg(test)]
+    pub fn layout(&self) -> Option<Layout> {
+        self.imp().layout.borrow().clone()
+    }
+}

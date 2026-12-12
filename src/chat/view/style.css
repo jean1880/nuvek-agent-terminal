@@ -140,6 +140,24 @@
 .shelf-now { font-family: monospace; font-size: 0.85em; color: @at_fg_soft; margin-left: 22px; }
 .shelf-body { padding-bottom: 6px; }
 .shelf-action { margin-right: 6px; font-size: 0.9em; }
+/* The activity panel (activity_panel.rs): a card for this session and one for each sub-agent. The
+   canvas's own colour is its lines' (card_canvas.rs). */
+.card-canvas { color: @at_border_strong; margin: 8px 10px; }
+.agent-card {
+    padding: 6px 10px;
+    border: 1px solid @at_border_strong;
+    border-radius: 10px;
+    background-image: none;
+    background-color: @at_surface_strong;
+    box-shadow: none;
+    color: @at_fg;
+    font-weight: normal;
+}
+button.agent-card:hover { border-color: @at_border_hover; }
+.agent-card.waiting { border-color: @at_warning; }
+.agent-card.failed { border-color: @at_danger; }
+.agent-card-state { font-size: 0.85em; color: @at_fg_soft; }
+.agent-card-now { font-family: monospace; font-size: 0.85em; color: @at_fg_soft; }
 .approval-remembers { font-size: 0.85em; }
 .usage-text.usage-tag { font-size: 0.75em; color: @at_fg_dim; min-width: 2.2em; }
 .usage-text.usage-warn { color: @at_warning; }
@@ -813,6 +831,7 @@ dialog.chat-panel bottom-sheet > sheet,
 .option-button:focus-visible,
 .agent-chip:focus-visible,
 .subagent-button:focus-visible,
+.agent-card:focus-visible,
 .usage-indicator:focus-visible,
 .gauge:focus-visible,
 .code-copy:focus-visible,

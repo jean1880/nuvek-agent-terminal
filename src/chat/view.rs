@@ -15,8 +15,10 @@
 //! so no `RefCell` borrow is ever held across a backend call.
 
 mod activity_map;
+mod activity_panel;
 mod activity_summary;
 mod background;
+mod card_canvas;
 mod cards;
 mod composer;
 mod context_offer;
@@ -38,7 +40,6 @@ mod payload;
 pub(crate) mod permission;
 mod quick_replies;
 mod shelf;
-mod subagent_shelf;
 mod subagents;
 mod thinking;
 mod thread_images;
@@ -274,7 +275,7 @@ pub(crate) struct Inner {
     /// The header's list of the thread's sub-agents.
     subagent_button: Rc<subagents::SubagentButton>,
     /// The sticky card above the composer listing the sub-agents still at work.
-    subagent_shelf: Rc<subagent_shelf::SubagentShelf>,
+    activity_panel: Rc<activity_panel::ActivityPanel>,
     /// The sub-agent shown on its own, while its dialog is open.
     subagent_panel: RefCell<Option<Rc<subagents::SubagentPanel>>>,
     /// Sub-agent items (and their steps) changed since the last flush.
@@ -463,7 +464,7 @@ impl ChatView {
                     inner.open_subagent(id)
                 }));
             let w = weak.clone();
-            let subagent_shelf = subagent_shelf::SubagentShelf::new(
+            let activity_panel = activity_panel::ActivityPanel::new(
                 on_inner_ref(weak, |inner, id: &str| inner.open_subagent(id)),
                 move || {
                     if let Some(inner) = w.upgrade() {
@@ -519,7 +520,7 @@ impl ChatView {
                 widget: view.downgrade(),
                 row_sink: sink,
                 subagent_button,
-                subagent_shelf,
+                activity_panel,
                 subagent_panel: RefCell::new(None),
                 subagent_changes: RefCell::new(Vec::new()),
                 delegation: RefCell::new(delegation::Workers::default()),
@@ -559,7 +560,7 @@ impl ChatView {
         });
 
         inner.header.set_subagents(inner.subagent_button.widget());
-        inner.shelves.push(inner.subagent_shelf.revealer());
+        inner.shelves.push(inner.activity_panel.revealer());
         inner.shelves.push(inner.background_shelf.revealer());
         view.append(&inner.header.bin);
         inner.schedule_status.set_visible(false);
@@ -945,7 +946,7 @@ impl ChatView {
         if running {
             inner.backend.queue_prompt(text);
         } else {
-            inner.subagent_shelf.clear_finished();
+            inner.activity_panel.clear_finished();
             inner.refresh_subagents(&[]);
             inner.backend.send_prompt(text);
         }
@@ -1315,7 +1316,7 @@ impl Inner {
         // with how they ended (a replayed thread, or one whose sub-agents are all done, still
         // lists them).
         self.subagent_button.set(&subagents::running_first(&agents));
-        self.subagent_shelf.set(&model, &agents);
+        self.activity_panel.set(&model, &agents);
         if let Some(panel) = self.subagent_panel.borrow().as_ref() {
             let summary = agents.iter().find(|a| a.id == panel.id());
             panel.refresh(&model, summary, changed);
@@ -1469,7 +1470,7 @@ impl Inner {
     /// The background task shelf, from the model. `own` and `agents`: the model's
     /// [`Transcript::subagents`] and [`Transcript::subagents_with`] the delegation registry's
     /// workers, which the caller has already computed. A sub-agent the thread knows is on the
-    /// sub-agent shelf just above, so it is not listed twice.
+    /// activity panel just above, so it is not listed twice.
     fn refresh_background(
         &self,
         own: &[model::SubagentSummary],
@@ -1618,6 +1619,7 @@ impl Inner {
             status.driver.info().label,
         );
         self.thinking.set(&activity, status.driver, &sub_agents);
+        self.activity_panel.set_session(status.driver, &activity);
         self.refresh_background(&own, &agents);
         self.composer.set_running(running, stop_note.as_deref());
         self.refresh_agent_chip();
@@ -2220,7 +2222,7 @@ impl ComposerHost for Inner {
             }
             self.transcript.scroll_to_end();
             if !status.running_turn {
-                self.subagent_shelf.clear_finished();
+                self.activity_panel.clear_finished();
                 self.refresh_subagents(&[]);
             }
             if status.running_turn && status.capabilities.live_input {
@@ -2256,7 +2258,7 @@ impl ComposerHost for Inner {
         // A prompt that starts a new round of work: the last one's finished workers leave the
         // dock. One sent mid-turn joins the running turn, whose finished workers stay.
         if !status.running_turn {
-            self.subagent_shelf.clear_finished();
+            self.activity_panel.clear_finished();
             self.refresh_subagents(&[]);
         }
         if status.running_turn && status.capabilities.live_input {
@@ -5600,7 +5602,7 @@ pub(crate) mod tests {
         whole_view_has_no_dead_click_targets();
         approval_row_precedes_its_step();
         live_rows_make_an_entrance_and_replayed_rows_do_not();
-        subagent_shelf::tests::shelf_follows_running_subagents();
+        activity_panel::tests::panel_follows_running_subagents();
         subagents::tests::worker_group_updates_without_rebuilding_its_row();
         subagents::tests::a_long_sub_agent_opens_on_its_newest_steps();
         subagents::tests::names_are_never_squeezed_into_a_column();

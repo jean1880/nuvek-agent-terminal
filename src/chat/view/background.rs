@@ -7,7 +7,6 @@
 
 use std::cell::Cell;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
 
 use adw::prelude::AdwDialogExt;
 use agent_core::event::BackgroundTaskKind;
@@ -42,17 +41,15 @@ pub struct TaskOutputPanel {
     status: gtk4::Label,
     note: gtk4::Label,
     buffer: gtk4::TextBuffer,
-    /// A read is out: the next poll waits for it, [`READ_WAITS`] at most.
-    in_flight: Cell<Option<Instant>>,
+    /// A read is out: the next poll waits for it. Every read is answered, at worst with an error
+    /// after a while, so there is never a second one whose answer an older one could undo.
+    in_flight: Cell<bool>,
     /// The task has left the list; one last read, then the poll stops.
     ended: Cell<bool>,
     /// The worker whose task it is cannot be asked any more.
     lost: Cell<bool>,
     closed: Cell<bool>,
 }
-
-/// How long an unanswered read holds back the next. The thread's own are given up on before.
-const READ_WAITS: Duration = Duration::from_secs(35);
 
 impl TaskOutputPanel {
     pub fn new(listed: &PanelTask) -> Rc<Self> {
@@ -95,7 +92,7 @@ impl TaskOutputPanel {
             status,
             note,
             buffer,
-            in_flight: Cell::new(None),
+            in_flight: Cell::new(false),
             ended: Cell::new(false),
             lost: Cell::new(false),
             closed: Cell::new(false),
@@ -124,11 +121,10 @@ impl TaskOutputPanel {
     /// Starts a read unless one is out; false when it should not (one is out, or the panel is
     /// done).
     pub fn begin_read(&self) -> bool {
-        let waiting = |since: Instant| since.elapsed() < READ_WAITS;
-        if self.closed.get() || self.in_flight.get().is_some_and(waiting) {
+        if self.closed.get() || self.in_flight.get() {
             return false;
         }
-        self.in_flight.set(Some(Instant::now()));
+        self.in_flight.set(true);
         true
     }
 
@@ -153,7 +149,7 @@ impl TaskOutputPanel {
     /// Shows a read's result: the output (following its end unless the user scrolled up), or
     /// why it could not be read.
     pub fn show(&self, result: Result<TaskOutput, String>) {
-        self.in_flight.set(None);
+        self.in_flight.set(false);
         if self.lost.get() {
             return;
         }

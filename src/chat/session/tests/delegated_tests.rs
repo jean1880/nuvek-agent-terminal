@@ -839,6 +839,21 @@ done"#;
         assert!(!publish.persisted.borrow().iter().any(told));
         assert!(!session.status().running_turn, "no turn for it");
 
+        // Given up on: an error, and the answer that comes after all reaches nobody.
+        assert!(ask("late"));
+        let id = format!("ctl-{}", session.inner.ctl_seq.get());
+        session.inner.give_up_control(&id);
+        assert!(got.borrow_mut().remove(0).is_err());
+        let late = Event::ControlResult {
+            ok: Some(json!({"output": "all ok, late"})),
+            error: None,
+        };
+        session.inner.emit(Envelope::new(late).request(id));
+        assert!(got.borrow().is_empty());
+        assert!(!seen.borrow().iter().any(told));
+        assert!(!publish.published.borrow().iter().any(told));
+        assert!(session.inner.control_replies.borrow().is_empty());
+
         assert!(ask("never-answered"));
         session.shutdown(false);
         assert!(pump_until(ctx, 10, || !got.borrow().is_empty()));

@@ -290,8 +290,9 @@ impl Placing<'_> {
     fn outline(&mut self, card: usize, column: usize, y: f64) -> f64 {
         let spare = (self.card_w - self.m.card_least).max(0.0);
         let depth = self.tree.depth(card).max(1) as f64;
-        // However deep it goes, a child is set in enough for its line to show.
-        let indent = self.m.indent.min(spare / depth).max(4.0);
+        // However deep it goes, the deepest keeps the width a card needs, so a very long chain
+        // is set in less and less.
+        let indent = self.m.indent.min(spare / depth);
         let x = self.left + (self.card_w + self.m.gap) * column as f64;
         let right = x + self.card_w;
         self.indented(card, x, right, indent, y)
@@ -424,6 +425,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A chain far deeper than any agent makes, ending in two, stays in the panel.
+    #[test]
+    fn a_very_deep_outline_keeps_to_the_panel() {
+        let mut parents: Vec<_> = (0..81_usize).map(|i| i.checked_sub(1)).collect();
+        parents.push(Some(79));
+        let l = layout(360.0, &Tree::new(&parents), &M);
+        for card in &l.cards {
+            assert!(card.w >= M.card_least - 0.01 && card.right() <= 360.01);
+        }
+        assert!(l.cards[81].y >= l.cards[80].bottom());
     }
 
     #[test]

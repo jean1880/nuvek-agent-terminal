@@ -1149,7 +1149,11 @@ impl Transcript {
     pub fn subagent_around(&self, id: &str) -> Option<String> {
         let item = self.items.get(&self.starter_of(id)?)?;
         match &item.body {
-            Body::Tool(tool) => Some(SubagentSummary::of(item, tool).name),
+            Body::Tool(tool) => Some(
+                SubagentSummary::of_shell(item, tool)
+                    .unwrap_or_else(|| SubagentSummary::of(item, tool))
+                    .name,
+            ),
             _ => None,
         }
     }
@@ -1283,13 +1287,15 @@ impl Transcript {
         }
     }
 
-    /// The sub-agent whose steps item `id` is among (`None`: the thread's own, or not known).
+    /// The sub-agent whose steps item `id` is among, one a shell command launched included
+    /// (`None`: the thread's own, or not known).
     pub fn starter_of(&self, id: &str) -> Option<ItemId> {
         let up = |id: &str| self.items.get(id).and_then(|item| item.parent.clone());
         std::iter::successors(up(id), |at| up(at)).find(|at| {
             matches!(
                 self.items.get(at).map(|item| &item.body),
-                Some(Body::Tool(tool)) if tool.kind == ItemKind::Subagent
+                Some(Body::Tool(tool))
+                    if tool.kind == ItemKind::Subagent || shell_launch(tool).is_some()
             )
         })
     }
@@ -4805,6 +4811,42 @@ mod tests {
         assert!(t
             .apply(&delta(None, StreamKind::ToolOutput, "x"), Driver::Agy)
             .is_empty());
+    }
+
+    #[test]
+    fn an_agent_a_shell_command_launched_is_a_starter_too() {
+        let mut t = Transcript::new();
+        let launch = json!({"command": "codex exec 'look around'"});
+        let start = |id: &str, kind, input: &serde_json::Value, parent| {
+            Envelope::item_started(id, kind, "x", Some(input.clone()), parent)
+        };
+        t.apply(
+            &start("a", ItemKind::Command, &launch, None),
+            Driver::Claude,
+        );
+        t.apply(
+            &start("b", ItemKind::Subagent, &json!({}), Some("a")),
+            Driver::Claude,
+        );
+        let plain = json!({"command": "ls"});
+        t.apply(&start("c", ItemKind::Command, &plain, None), Driver::Claude);
+        t.apply(
+            &start("d", ItemKind::Subagent, &json!({}), Some("c")),
+            Driver::Claude,
+        );
+        let parents: Vec<_> = t
+            .subagents()
+            .into_iter()
+            .map(|s| (s.id, s.parent))
+            .collect();
+        assert_eq!(
+            parents,
+            [
+                ("a".to_owned(), None),
+                ("b".to_owned(), Some("a".to_owned())),
+                ("d".to_owned(), None)
+            ]
+        );
     }
 
     #[test]

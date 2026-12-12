@@ -233,6 +233,9 @@ pub struct Tool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubagentSummary {
     pub id: ItemId,
+    /// The sub-agent that started it, by its [`Self::id`]. `None`: the thread's own agent did, or
+    /// who did is not known.
+    pub parent: Option<ItemId>,
     /// The kind of agent (`Explore`, `general-purpose`…), else the tool's title.
     pub name: String,
     /// What it was asked to do: the one-line description, else the prompt's first line.
@@ -352,6 +355,7 @@ impl SubagentSummary {
         };
         Some(Self {
             id: item.id.clone(),
+            parent: None,
             name,
             task: launch
                 .task
@@ -401,6 +405,7 @@ impl SubagentSummary {
             .unwrap_or_default();
         Self {
             id: item.id.clone(),
+            parent: None,
             name,
             task,
             status: tool.status,
@@ -1238,7 +1243,41 @@ impl Transcript {
                 .or(worker.driver)
                 .or(self.last_driver);
         }
+        self.name_starters(&mut out);
         out
+    }
+
+    /// Says which sub-agent started each of `agents`: the one whose steps hold its call, or the
+    /// worker its provider or the delegation registry names.
+    fn name_starters(&self, agents: &mut [SubagentSummary]) {
+        let holder = |id: &ItemId| {
+            let up = |id: &ItemId| self.items.get(id).and_then(|item| item.parent.clone());
+            std::iter::successors(up(id), |at| up(at)).find(|at| {
+                matches!(
+                    self.items.get(at).map(|item| &item.body),
+                    Some(Body::Tool(tool)) if tool.kind == ItemKind::Subagent
+                )
+            })
+        };
+        let workers: Vec<(String, ItemId)> = agents
+            .iter()
+            .filter_map(|a| {
+                Some((
+                    a.delegation.as_ref()?.worker_id.as_str().to_owned(),
+                    a.id.clone(),
+                ))
+            })
+            .collect();
+        for agent in agents {
+            let named = agent.delegation.as_ref().and_then(|d| d.parent.as_ref());
+            agent.parent = match named {
+                Some(worker) => workers
+                    .iter()
+                    .find(|(id, _)| id == worker.as_str())
+                    .map(|(_, item)| item.clone()),
+                None => holder(&agent.id),
+            };
+        }
     }
 
     #[cfg_attr(not(test), allow(dead_code))] // kept as API; exercised by tests

@@ -174,6 +174,11 @@ impl Worker {
         });
         SubagentSummary {
             id: self.summary.worker_id.as_str().to_owned(),
+            parent: self
+                .summary
+                .parent_id
+                .as_ref()
+                .map(|id| id.as_str().to_owned()),
             name: self.summary.name.clone(),
             task: self
                 .histories
@@ -208,7 +213,45 @@ impl Worker {
     }
 }
 
+/// How the activity panel names item `item` of the run `scope`: a worker's item ids are its own,
+/// and come again in its other runs.
+fn nested_id(scope: &Scope, item: &str) -> String {
+    format!(
+        "{}/{}/{}/{item}",
+        scope.worker.as_str(),
+        scope.generation.0,
+        scope.run.as_ref().map_or("", |run| run.as_str())
+    )
+}
+
 impl Workers {
+    /// The sub-agents each worker's own provider started in its latest run, under that worker or
+    /// under the one that started them, for the activity panel. Never a delegated worker: those
+    /// have their own records.
+    pub(super) fn nested(&self) -> Vec<SubagentSummary> {
+        let latest = self.records.iter().filter_map(|w| w.histories.last());
+        latest
+            .flat_map(|history| {
+                let own = history.model.subagents();
+                own.into_iter()
+                    .filter(|agent| {
+                        let worker = agent.delegation.as_ref().map(|d| d.worker_id.as_str());
+                        worker.is_none_or(|id| !self.has_worker(id))
+                    })
+                    .map(|mut agent| {
+                        let step = super::activity_panel::current_step(&history.model, &agent.id);
+                        agent.activity = agent.activity.or(step);
+                        agent.parent = Some(match &agent.parent {
+                            Some(starter) => nested_id(&history.scope, starter),
+                            None => history.scope.worker.as_str().to_owned(),
+                        });
+                        agent.id = nested_id(&history.scope, &agent.id);
+                        agent
+                    })
+            })
+            .collect()
+    }
+
     pub(super) fn summaries(&self) -> Vec<SubagentSummary> {
         self.records.iter().map(Worker::summary).collect()
     }
@@ -1101,9 +1144,32 @@ impl Inner {
                 (h.scope.clone(), id, owners)
             })
         };
-        let Some((scope, id, mut owners)) = found else {
-            return false;
+        found.is_some_and(|(scope, id, owners)| self.show_worker_step(scope, &id, owners))
+    }
+
+    /// Opens the sub-agent [`Workers::nested`] named `id`: its worker's inspector, at that
+    /// sub-agent's card. False when `id` is none of those.
+    pub(super) fn open_nested(self: &Rc<Self>, id: &str) -> bool {
+        let found = {
+            let mut workers = self.delegation.borrow_mut();
+            let mut histories = workers.records.iter_mut().flat_map(|w| &mut w.histories);
+            histories.find_map(|h| {
+                let item = id.strip_prefix(&nested_id(&h.scope, ""))?.to_owned();
+                h.model.get(&item)?;
+                let owners = h.model.open_around(&item);
+                Some((h.scope.clone(), item, owners))
+            })
         };
+        found.is_some_and(|(scope, item, owners)| {
+            self.show_worker_step(scope, &item, owners);
+            true
+        })
+    }
+
+    /// Opens the inspector of `scope`'s worker on that run, at its step `id`, whose capped lists
+    /// are `owners`.
+    fn show_worker_step(self: &Rc<Self>, scope: Scope, id: &str, mut owners: Vec<String>) -> bool {
+        let worker = scope.worker.as_str();
         // The gallery's dialog gives way, and so does another worker's inspector.
         if let Some(dialog) = self.images_dialog() {
             adw::prelude::AdwDialogExt::close(&dialog);
@@ -1128,7 +1194,7 @@ impl Inner {
         owners.push(worker.to_owned());
         inspector.panel.uncap(owners);
         self.refresh_worker_inspector();
-        inspector.panel.show_step(&id)
+        inspector.panel.show_step(id)
     }
 
     fn worker_request(self: &Rc<Self>, scope: &Scope, event: RowEvent) {
@@ -1442,6 +1508,71 @@ pub(crate) mod tests {
             assert!(format!("{:?}", item.body).contains(text));
             assert_eq!(history.native_items[&item.id], "same-native-item");
         }
+    }
+
+    /// Codex's report of one sub-agent of its own.
+    fn listed(id: &str) -> Envelope {
+        Envelope::new(Event::WorkersUpdated {
+            workers: vec![agent_core::event::WorkerSnapshot {
+                id: id.into(),
+                name: Some(id.into()),
+                task: Some("Look".into()),
+                state: WorkerState::Running,
+                activity: None,
+                delegation: None,
+            }],
+            waiting_for: Vec::new(),
+        })
+    }
+
+    /// What a worker's own provider starts hangs from the worker, or from the sub-agent that
+    /// started it, under ids no other run or worker has; a worker started by a worker names it.
+    #[test]
+    fn a_workers_own_sub_agents_hang_from_it() {
+        let mut workers = Workers::default();
+        let mut second = summary("w_childtwo", "r_runother");
+        second.parent_id = Some(WorkerId::parse("w_childone").expect("worker"));
+        let mut first = summary("w_childone", "r_runfirst");
+        // Claude's are calls in its own steps; Codex's, calls it lists as workers of its own.
+        first.identity = Some(Identity::new(
+            Driver::Claude,
+            ProfileId::parse("test").expect("profile"),
+        ));
+        workers.registry(&[first, second]);
+        let parents: Vec<_> = workers.summaries().into_iter().map(|a| a.parent).collect();
+        assert_eq!(
+            parents,
+            [Some("w_rootroot".to_owned()), Some("w_childone".to_owned())]
+        );
+
+        let start = |id: &str, parent: Option<&str>| {
+            let input = json!({"subagent_type": id, "description": "Look"});
+            Envelope::item_started(id, ItemKind::Subagent, "Task", Some(input), parent)
+        };
+        let run = scope("w_childone", 1, "r_runfirst");
+        feed(&mut workers, &run, start("outer", None));
+        feed(&mut workers, &run, start("inner", Some("outer")));
+        feed(
+            &mut workers,
+            &scope("w_childtwo", 1, "r_runother"),
+            listed("outer"),
+        );
+        let nested = workers.nested();
+        let names: Vec<_> = nested.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names, ["outer", "inner", "outer"]);
+        assert_eq!(nested[0].parent.as_deref(), Some("w_childone"));
+        assert_eq!(nested[1].parent.as_ref(), Some(&nested[0].id));
+        assert_eq!(nested[2].parent.as_deref(), Some("w_childtwo"));
+        assert_ne!(nested[0].id, nested[2].id);
+
+        // A new run starts again with none.
+        feed(
+            &mut workers,
+            &scope("w_childone", 1, "r_runsecond"),
+            start("later", None),
+        );
+        let names: Vec<_> = workers.nested().into_iter().map(|a| a.name).collect();
+        assert_eq!(names, ["later", "outer"]);
     }
 
     #[test]
@@ -1862,6 +1993,20 @@ pub(crate) mod tests {
             envelope: Envelope::new(Event::Attachments { refs: vec![gone] }).item("step1"),
         });
         assert!(crate::testutil::pump_until(&ctx, 5, || source.1.get() == 2));
+
+        // A sub-agent the worker's own provider started opens the worker at that sub-agent.
+        let run = scope("w_workerAA", 2, "r_nestedRun");
+        subscriber.scoped(&ScopedEnvelope {
+            scope: run.clone(),
+            envelope: listed("own"),
+        });
+        crate::testutil::settle(&ctx);
+        let nested = inner.delegation.borrow().nested();
+        assert_eq!(nested.len(), 1);
+        inner.open_subagent(&nested[0].id);
+        let inspector = inner.worker_inspector.borrow().clone().expect("inspector");
+        assert_eq!(*inspector.selected.borrow(), Some(run));
+        assert!(!inner.open_nested("w_workerAA/2/r_nestedRun/none"));
         window.destroy();
     }
 

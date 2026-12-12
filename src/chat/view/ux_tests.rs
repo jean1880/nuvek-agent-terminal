@@ -1303,6 +1303,58 @@ fn native_agent_cards_fit_and_take_the_keyboard() {
             crate::config::ThemeChoice::AgentTerminal,
             crate::config::ThemePair::default(),
         );
+
+        // c started by a, d by c: each under its starter, and the arrow keys follow the lines.
+        {
+            let model = inner.model.borrow();
+            let mut agents = model.subagents();
+            agents[2].parent = Some("a".into());
+            agents[3].parent = Some("c".into());
+            inner.activity_panel.set(&model, &agents);
+        }
+        settle(&ctx);
+        let at = |i: usize| cards[i].compute_bounds(&canvas).expect("card bounds");
+        for (child, starter) in [(2, 0), (3, 2)] {
+            assert!(
+                at(child).y() >= at(starter).y() + at(starter).height(),
+                "card {child} is not below {starter} at {width}px"
+            );
+        }
+        for (i, j) in (0..5).flat_map(|i| (i + 1..5).map(move |j| (i, j))) {
+            assert!(
+                at(i).intersection(&at(j)).is_none(),
+                "{i} over {j} at {width}px"
+            );
+        }
+        crate::testutil::capture_window(&window, &format!("activity-panel-{width}-nested"));
+        cards[0].grab_focus();
+        match crate::testutil::XKeyboard::open(&window) {
+            Ok(keyboard) => {
+                use gtk4::gdk::Key;
+                use gtk4::glib::translate::IntoGlib;
+                for (key, to) in [
+                    (Key::Down, 2),
+                    (Key::Down, 3),
+                    (Key::Right, 3),
+                    (Key::Up, 2),
+                    (Key::Up, 0),
+                    (Key::Right, 1),
+                    (Key::Right, 4),
+                    (Key::Left, 1),
+                ] {
+                    keyboard.tap(u64::from(key.into_glib()), false);
+                    settle(&ctx);
+                    assert!(cards[to].has_focus(), "{key:?} did not go to {to}");
+                }
+            }
+            Err(why) => {
+                assert!(
+                    !crate::testutil::real_keys_required(),
+                    "no key presses: {why}"
+                );
+                eprintln!("SKIPPED the arrow keys: {why}");
+            }
+        }
         window.destroy();
     }
     let warnings = warnings.take();

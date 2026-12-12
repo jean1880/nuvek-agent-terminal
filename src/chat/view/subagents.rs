@@ -1038,6 +1038,7 @@ pub(crate) mod tests {
             requested_effort: None,
             reported_model: None,
             waiting_on_user: false,
+            parent: None,
         }
     }
 

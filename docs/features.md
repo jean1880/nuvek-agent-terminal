@@ -147,7 +147,8 @@ A thread belongs to the work, not to an agent. At any point you can hand it to a
 - **See who is working.** A panel above the composer says in one line how many sub-agents are
   at work. Open it to see a card for this session with a line down to a card for each
   sub-agent: which agent it is, whether it works, waits on you or has ended, and what it is
-  doing now. Choose a card to open that sub-agent. Finished ones stay until your next prompt
+  doing now. A sub-agent started by another hangs below the one that started it. Choose a card
+  to open that sub-agent; the arrow keys follow the lines from card to card. Finished ones stay until your next prompt
   or **Clear finished**. `Ctrl+Shift+A` opens or closes every sub-agent card in the thread.
 - **Delegate between providers.** Opt profiles in from Settings → Agents to give a
   parent a uniform delegation API. Supervised children use the same panel and

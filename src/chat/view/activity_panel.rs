@@ -1,7 +1,7 @@
 //! The activity panel above the composer, so what the workers do never gets lost in the history.
 //! It shows a one-line summary ("2 workers active · 1 finished"), collapsed by default; opened, it
-//! is a card for this session with a line down to a card for each docked sub-agent, saying what
-//! that one is running now (`Run cargo test`, `Read src/config.rs`) or how it ended. A card opens
+//! is a card for this session with a line down to a card for each docked sub-agent, each under the
+//! one that started it (the session when that is not known), saying what that one is running now (`Run cargo test`, `Read src/config.rs`) or how it ended. A card opens
 //! its sub-agent on its own (the explorer's dialog). The cards are widgets on a `card_canvas.rs`
 //! surface, which draws the lines.
 //!
@@ -15,6 +15,8 @@ use std::collections::HashSet;
 use std::rc::Rc;
 
 use agent_core::adapter::Driver;
+use agent_core::panel_layout::{Step, Tree};
+use gtk4::glib;
 use gtk4::prelude::*;
 
 use super::card_canvas::CardCanvas;
@@ -78,6 +80,19 @@ pub fn current_step(model: &Transcript, id: &str) -> Option<String> {
         )
         .text(),
     )
+}
+
+/// The sub-agents at work, and everyone above them: who a running one hangs from stays shown.
+fn at_work(agents: &[SubagentSummary]) -> HashSet<String> {
+    let mut found = HashSet::new();
+    for agent in agents.iter().filter(|a| a.running()) {
+        let mut next = Some(agent);
+        while let Some(agent) = next.filter(|a| found.insert(a.id.clone())) {
+            let parent = agent.parent.as_ref();
+            next = parent.and_then(|id| agents.iter().find(|a| a.id == *id));
+        }
+    }
+    found
 }
 
 /// What the card says of the agent's state, in words: no state is told by colour alone.
@@ -187,7 +202,8 @@ impl AgentCard {
         })
     }
 
-    fn fill(&self, agent: &SubagentSummary, step: Option<&str>) {
+    /// `starter`: the name of the card its line comes from.
+    fn fill(&self, agent: &SubagentSummary, step: Option<&str>, starter: &str) {
         super::subagents::set_brand(&self.face.mark, agent.driver);
         let state = state_text(agent);
         let activity = agent.activity.as_deref().or(step);
@@ -212,7 +228,7 @@ impl AgentCard {
         self.button.update_property(&[
             gtk4::accessible::Property::Label(&agent.name),
             gtk4::accessible::Property::Description(&format!(
-                "{state}; {}; {now}",
+                "{state}; started by {starter}; {}; {now}",
                 agent.task_text()
             )),
         ]);
@@ -227,6 +243,8 @@ pub struct ActivityPanel {
     session_face: Face,
     /// The docked sub-agents' cards, in order.
     cards: RefCell<Vec<Rc<AgentCard>>>,
+    /// Who started whom among them.
+    tree: RefCell<Tree>,
     /// Every sub-agent seen running since the last prompt or "Clear finished": what stays docked
     /// after it finishes.
     docked: RefCell<HashSet<String>>,
@@ -272,6 +290,7 @@ impl ActivityPanel {
             session,
             session_face,
             cards: RefCell::new(Vec::new()),
+            tree: RefCell::default(),
             docked: RefCell::new(HashSet::new()),
             clear,
             open: Rc::new(open),
@@ -283,7 +302,42 @@ impl ActivityPanel {
                 cleared();
             }
         });
+        let keys = gtk4::EventControllerKey::new();
+        let weak = Rc::downgrade(&this);
+        keys.connect_key_pressed(move |_, key, _, held| {
+            let step = match key {
+                gtk4::gdk::Key::Up => Step::Starter,
+                gtk4::gdk::Key::Down => Step::Started,
+                gtk4::gdk::Key::Left => Step::Before,
+                gtk4::gdk::Key::Right => Step::After,
+                _ => return glib::Propagation::Proceed,
+            };
+            let plain = !held.intersects(
+                gtk4::gdk::ModifierType::CONTROL_MASK
+                    | gtk4::gdk::ModifierType::ALT_MASK
+                    | gtk4::gdk::ModifierType::SHIFT_MASK,
+            );
+            match weak.upgrade() {
+                Some(this) if plain && this.step(step) => glib::Propagation::Stop,
+                _ => glib::Propagation::Proceed,
+            }
+        });
+        this.canvas.add_controller(keys);
         this
+    }
+
+    /// Moves the focus from the card that has it along the lines, where there is a card that way.
+    /// False when no card has it.
+    fn step(&self, step: Step) -> bool {
+        let cards = self.cards.borrow().clone();
+        let Some(at) = cards.iter().position(|c| c.button.has_focus()) else {
+            return false;
+        };
+        let to = self.tree.borrow().step(at, step);
+        if let Some(card) = to.and_then(|to| cards.get(to)) {
+            card.button.grab_focus();
+        }
+        true
     }
 
     /// The panel, for the stack above the composer.
@@ -324,7 +378,7 @@ impl ActivityPanel {
     pub fn set(&self, model: &Transcript, agents: &[SubagentSummary]) {
         let shown: Vec<&SubagentSummary> = {
             let mut docked = self.docked.borrow_mut();
-            docked.extend(agents.iter().filter(|a| a.running()).map(|a| a.id.clone()));
+            docked.extend(at_work(agents));
             agents.iter().filter(|a| docked.contains(&a.id)).collect()
         };
         self.shelf.show(!shown.is_empty());
@@ -333,23 +387,35 @@ impl ActivityPanel {
         }
         let (running, finished, unknown) = counts(shown.iter().copied());
         set_if_changed(&self.shelf.title, &title_text(running, finished, unknown));
-        self.clear.set_visible(finished > 0);
+        // One that something at work still hangs from stays, so it is not offered.
+        let held = at_work(agents);
+        let clearable = |a: &&SubagentSummary| (a.finished() || a.idle()) && !held.contains(&a.id);
+        self.clear.set_visible(shown.iter().any(clearable));
+        let place = |id: &String| shown.iter().position(|a| a.id == *id);
+        let parents: Vec<Option<usize>> = shown
+            .iter()
+            .map(|a| a.parent.as_ref().and_then(place))
+            .collect();
+        let tree = Tree::new(&parents);
         let old = self.cards.borrow().clone();
         let cards: Vec<Rc<AgentCard>> = shown
             .iter()
-            .map(|agent| {
+            .zip(&tree.parents)
+            .map(|(agent, parent)| {
                 let card = old.iter().find(|c| c.id == agent.id).cloned();
                 let card = card.unwrap_or_else(|| AgentCard::new(&agent.id, &self.open));
-                card.fill(agent, current_step(model, &agent.id).as_deref());
+                let starter = parent.map_or("this session", |p| &shown[p].name);
+                card.fill(agent, current_step(model, &agent.id).as_deref(), starter);
                 card
             })
             .collect();
         let same =
             old.len() == cards.len() && old.iter().zip(&cards).all(|(a, b)| Rc::ptr_eq(a, b));
-        if !same {
+        if !same || *self.tree.borrow() != tree {
             self.cards.replace(cards.clone());
-            self.canvas
-                .set_cards(cards.iter().map(|c| c.button.clone().upcast()).collect());
+            self.tree.replace(tree.clone());
+            let cards = cards.iter().map(|c| c.button.clone().upcast()).collect();
+            self.canvas.set_cards(cards, tree);
         }
     }
 
@@ -516,6 +582,49 @@ pub(crate) mod tests {
         let t = transcript(&[subagent("s1", "Explore")]);
         assert_eq!(current_step(&t, "s1"), None);
         assert_eq!(current_step(&t, "nope"), None);
+    }
+
+    /// One started inside another's steps names it, whatever lies between; one the thread's own
+    /// agent started names none.
+    #[test]
+    fn a_sub_agent_names_the_one_that_started_it() {
+        let mut inner = subagent("s2", "Review");
+        if let agent_core::event::Event::ItemStarted { parent, .. } = &mut inner.event {
+            *parent = Some("s1".into());
+        }
+        let t = transcript(&[subagent("s1", "Explore"), inner, subagent("s3", "Plan")]);
+        let parents: Vec<_> = t
+            .subagents()
+            .into_iter()
+            .map(|a| (a.id, a.parent))
+            .collect();
+        assert_eq!(
+            parents,
+            [
+                ("s1".to_owned(), None),
+                ("s2".to_owned(), Some("s1".to_owned())),
+                ("s3".to_owned(), None)
+            ]
+        );
+    }
+
+    /// A finished sub-agent stays for as long as something under it runs, at any depth.
+    #[test]
+    fn who_a_running_one_hangs_from_is_kept() {
+        let t = transcript(&["a", "b", "c", "d"].map(|id| subagent(id, "Explore")));
+        let mut agents = t.subagents();
+        for agent in &mut agents {
+            agent.status = ToolStatus::Completed;
+        }
+        assert!(at_work(&agents).is_empty());
+        agents[1].parent = Some("a".into());
+        agents[2].parent = Some("b".into());
+        agents[2].status = ToolStatus::Running;
+        let held = at_work(&agents);
+        assert_eq!(held, ["a", "b", "c"].map(str::to_owned).into());
+        // Links that go round end.
+        agents[0].parent = Some("c".into());
+        assert_eq!(at_work(&agents).len(), 3);
     }
 
     /// Shown, collapsed, while a sub-agent runs; a card per running one with its current step,

@@ -2,7 +2,7 @@
 //! takes the keyboard and has a name, and under them only the lines that join them, drawn here.
 //! Where everything goes is [`agent_core::panel_layout`]'s.
 
-use agent_core::panel_layout::{Layout, Metrics, Point};
+use agent_core::panel_layout::{Layout, Metrics, Point, Tree};
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
@@ -13,6 +13,7 @@ const CARD_CHARS: (i32, i32) = (32, 44);
 const GAP: f64 = 10.0;
 const LEVEL: f64 = 24.0;
 const LANE: f64 = 18.0;
+const INDENT: f64 = 18.0;
 const CORNER: f64 = 7.0;
 
 mod imp {
@@ -23,6 +24,8 @@ mod imp {
     pub struct CardCanvas {
         pub root: RefCell<Option<gtk4::Widget>>,
         pub cards: RefCell<Vec<gtk4::Widget>>,
+        /// Who started whom among the cards.
+        pub tree: RefCell<Tree>,
         /// As last allocated: what the lines are drawn from.
         pub layout: RefCell<Option<Layout>>,
     }
@@ -65,21 +68,24 @@ mod imp {
             let chars = |n: i32| {
                 f64::from(fonts.approximate_char_width() * n) / f64::from(gtk4::pango::SCALE)
             };
-            let card_min = chars(CARD_CHARS.0).max(f64::from(self.narrowest()));
+            let card_least = f64::from(self.narrowest());
+            let card_min = chars(CARD_CHARS.0).max(card_least);
             Metrics {
                 root_height: f64::from(self.root.borrow().as_ref().map_or(0, height)),
                 card_height: f64::from(self.cards.borrow().iter().map(height).max().unwrap_or(0)),
+                card_least,
                 card_min,
                 card_max: chars(CARD_CHARS.1).max(card_min),
                 gap: GAP,
                 level: LEVEL,
                 lane: LANE,
+                indent: INDENT,
             }
         }
 
         fn lay_out(&self, width: i32) -> Layout {
-            let count = self.cards.borrow().len();
-            agent_core::panel_layout::layout(f64::from(width), count, &self.metrics())
+            let tree = self.tree.borrow();
+            agent_core::panel_layout::layout(f64::from(width), &tree, &self.metrics())
         }
     }
 
@@ -89,7 +95,8 @@ mod imp {
         }
 
         fn measure(&self, orientation: gtk4::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
-            let narrowest = self.narrowest() + LANE.ceil() as i32;
+            // The lane, and an outline's indents at their least.
+            let narrowest = self.narrowest() + (LANE + INDENT).ceil() as i32;
             if orientation == gtk4::Orientation::Horizontal {
                 let natural = self.metrics().card_max.ceil() as i32;
                 return (narrowest, natural.max(narrowest), -1, -1);
@@ -183,9 +190,10 @@ impl CardCanvas {
         this
     }
 
-    /// Shows exactly `cards`, in this order. One already shown stays the widget it is, so it
-    /// keeps the keyboard focus.
-    pub fn set_cards(&self, cards: Vec<gtk4::Widget>) {
+    /// Shows exactly `cards`, in this order, joined as `tree` says. One already shown stays the
+    /// widget it is, so it keeps the keyboard focus.
+    pub fn set_cards(&self, cards: Vec<gtk4::Widget>, tree: Tree) {
+        self.imp().tree.replace(tree);
         let old = self.imp().cards.replace(cards.clone());
         for gone in old.iter().filter(|c| !cards.contains(c)) {
             gone.unparent();

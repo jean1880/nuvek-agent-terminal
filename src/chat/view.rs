@@ -1316,7 +1316,13 @@ impl Inner {
         // with how they ended (a replayed thread, or one whose sub-agents are all done, still
         // lists them).
         self.subagent_button.set(&subagents::running_first(&agents));
-        self.activity_panel.set(&model, &agents);
+        let nested = self.delegation.borrow().nested();
+        if nested.is_empty() {
+            self.activity_panel.set(&model, &agents);
+        } else {
+            self.activity_panel
+                .set(&model, &[agents.clone(), nested].concat());
+        }
         if let Some(panel) = self.subagent_panel.borrow().as_ref() {
             let summary = agents.iter().find(|a| a.id == panel.id());
             panel.refresh(&model, summary, changed);
@@ -1408,7 +1414,7 @@ impl Inner {
 
     /// Shows one sub-agent on its own, in a dialog that follows it until closed.
     fn open_subagent(self: &Rc<Self>, id: &str) {
-        if self.open_worker(id) {
+        if self.open_worker(id) || self.open_nested(id) {
             return;
         }
         let panel = subagents::SubagentPanel::new(id, self.row_sink.clone());

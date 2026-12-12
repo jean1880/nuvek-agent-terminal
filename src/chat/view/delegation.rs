@@ -1839,6 +1839,12 @@ pub(crate) mod tests {
             .item_in_view("u")
             .0));
 
+        // Going on to another image drops the answer still on its way for the one before.
+        shown[2].emit_clicked();
+        shown[1].emit_clicked();
+        crate::testutil::settle(&ctx);
+        assert!(inner.stored_context().is_none());
+
         shown[2].emit_clicked();
         assert!(crate::testutil::pump_until(&ctx, 5, || inner
             .stored_context()

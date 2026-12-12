@@ -49,6 +49,8 @@ pub(super) struct ThreadImages {
     /// Every gallery there is: the page and an open dialog's.
     galleries: RefCell<Vec<Weak<ImageGallery>>>,
     dialog: glib::WeakRef<adw::Dialog>,
+    /// Times the way to an image was asked for: a slow answer to an earlier one is dropped.
+    asked: Cell<u64>,
     /// The stored conversation around an image, while its dialog is open.
     context: RefCell<Option<Rc<StoredContext>>>,
 }
@@ -333,6 +335,7 @@ impl Inner {
         let Some(item) = t.item.as_deref() else {
             return;
         };
+        self.images.asked.set(self.images.asked.get() + 1);
         if let Some(worker) = t.worker.as_deref() {
             let shown = t
                 .run
@@ -371,9 +374,14 @@ impl Inner {
             return;
         };
         let (weak, t) = (Rc::downgrade(self), t.clone());
+        let asked = self.images.asked.get();
         glib::spawn_future_local(async move {
             let read = source.around(&place, t.run.as_ref()).await;
             let Some(inner) = weak.upgrade() else { return };
+            // The user has gone to another image since.
+            if inner.images.asked.get() != asked {
+                return;
+            }
             match read {
                 Ok(events) => inner.present_stored_context(t, events),
                 Err(why) => inner.worker_notice(&format!(

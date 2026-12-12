@@ -11,11 +11,21 @@ use serde_json::Value;
 
 use super::{Result, Store, StoredEvent};
 
-/// The most events read on each side of an image, and the most bytes of them.
+/// The most events read on each side of an image, and the most bytes of them. The cards around its
+/// item, when they came earlier, have as many bytes again.
 const AROUND_EVENTS: usize = 300;
 const AROUND_BYTES: usize = 4 * 1024 * 1024;
 /// How many cards an item may sit in, one inside the other, and still be found its place.
 const AROUND_DEPTH: usize = 8;
+
+/// The link that says which run event `e` of worker `w` belongs to. Only some kinds of event are
+/// linked (an image and streamed text are not): one without a link of its own belongs to the run
+/// of the thread's last linked event, as the inspector's replay places it.
+const RUN_LINK: &str = "l.worker_id = w.id AND l.event_seq = (
+     SELECT own.event_seq FROM delegation_event_links own
+     JOIN events o ON o.seq = own.event_seq
+     WHERE own.worker_id = w.id AND own.event_seq <= e.seq AND o.thread_id = e.thread_id
+     ORDER BY own.event_seq DESC LIMIT 1)";
 
 /// The process and run of a worker an event belongs to. A worker's item ids are its own and may
 /// come again in another one.
@@ -38,7 +48,7 @@ pub struct ImagePlace {
 pub struct ImageWorker {
     pub id: String,
     pub name: String,
-    /// `None` when the event recorded none.
+    /// `None` when nothing up to the event recorded one.
     pub run: Option<ImageRun>,
 }
 
@@ -62,14 +72,14 @@ impl Store {
     /// snapshot. Run it through a store job, never on the main thread: it reads every event that
     /// could hold an image.
     pub fn thread_images(&self, thread: &str) -> Result<Vec<StoredImage>> {
-        let mut stmt = self.conn.prepare(
+        let mut stmt = self.conn.prepare(&format!(
             "SELECT e.thread_id, w.id, w.name, COALESCE(p.driver, w.driver), e.envelope_json,
                     e.seq, l.process_generation, l.run_id
              FROM events e
              LEFT JOIN provider_threads p ON p.id = e.provider_thread_id
              LEFT JOIN delegation_workers w
                  ON w.backing_thread_id = e.thread_id AND e.thread_id <> ?1
-             LEFT JOIN delegation_event_links l ON l.event_seq = e.seq AND l.worker_id = w.id
+             LEFT JOIN delegation_event_links l ON {RUN_LINK}
              WHERE e.thread_id IN (
                  SELECT ?1
                  UNION SELECT c.backing_thread_id FROM delegation_workers c
@@ -77,7 +87,7 @@ impl Store {
                      WHERE r.root_thread_id = ?1 AND c.backing_thread_id IS NOT NULL)
                AND e.envelope_json LIKE '%\"attachments\"%'
              ORDER BY e.seq",
-        )?;
+        ))?;
         let mut rows = stmt.query(params![thread])?;
         let mut seen: HashMap<(String, Option<ImageRun>, Option<String>, String), usize> =
             HashMap::new();
@@ -141,8 +151,7 @@ impl Store {
 
     /// The stored conversation around an image: the events before and after it, oldest first,
     /// within bounds, led by the start of its item and of the cards that item sits in when they
-    /// came earlier. With `run`, only that run's events (one that recorded no run is left out):
-    /// another run may use the same item ids. A row this build cannot read is passed over. Run
+    /// came earlier. With `run`, only that run's events: another run may use the same item ids. A row this build cannot read is passed over. Run
     /// it through a store job.
     pub fn events_around(
         &self,
@@ -151,17 +160,19 @@ impl Store {
     ) -> Result<Vec<StoredEvent>> {
         let generation = run.map(|r| i64::try_from(r.generation).unwrap_or(i64::MAX));
         let run_id = run.and_then(|r| r.run.as_deref());
-        // `?3` NULL: any run. The thread is one worker's, so its link is the event's own.
-        const OF_RUN: &str = "(?3 IS NULL OR EXISTS (
-             SELECT 1 FROM delegation_event_links l
-             JOIN delegation_workers w ON w.id = l.worker_id
-             WHERE l.event_seq = e.seq AND w.backing_thread_id = e.thread_id
-               AND l.process_generation = ?3 AND l.run_id IS ?4))";
+        // `?3` NULL: any run.
+        let of_run = format!(
+            "(?3 IS NULL OR EXISTS (
+             SELECT 1 FROM delegation_workers w
+             JOIN delegation_event_links l ON {RUN_LINK}
+             WHERE w.backing_thread_id = e.thread_id
+               AND l.process_generation = ?3 AND l.run_id IS ?4))"
+        );
         let side = |upto: &str, order: &str| -> Result<Vec<StoredEvent>> {
             let mut stmt = self.conn.prepare(&format!(
                 "SELECT e.seq, p.driver, e.envelope_json FROM events e
                  LEFT JOIN provider_threads p ON p.id = e.provider_thread_id
-                 WHERE e.thread_id = ?1 AND e.seq {upto} ?2 AND {OF_RUN}
+                 WHERE e.thread_id = ?1 AND e.seq {upto} ?2 AND {of_run}
                  ORDER BY e.seq {order} LIMIT ?5"
             ))?;
             let mut rows = stmt.query(params![
@@ -173,15 +184,15 @@ impl Store {
             ])?;
             let (mut out, mut bytes) = (Vec::new(), 0usize);
             while let Some(row) = rows.next()? {
-                let json: String = row.get(2)?;
+                let (seq, json): (i64, String) = (row.get(0)?, row.get(2)?);
                 bytes = bytes.saturating_add(json.len());
-                // The image's own event comes first on its side, and is always kept.
-                if bytes > AROUND_BYTES && !out.is_empty() {
+                // The image's own event is always kept.
+                if bytes > AROUND_BYTES && seq != place.seq {
                     break;
                 }
                 if let Ok(envelope) = serde_json::from_str(&json) {
                     out.push(StoredEvent {
-                        seq: row.get(0)?,
+                        seq,
                         driver: row.get(1)?,
                         envelope,
                     });
@@ -197,6 +208,7 @@ impl Store {
             .and_then(|e| e.envelope.item.clone());
         out.extend(side(">", "ASC")?);
         // The item may have started long before its image came, and so may the cards around it.
+        let mut bytes = 0usize;
         for _ in 0..AROUND_DEPTH {
             let Some(item) = wanted.take() else { break };
             let parent_of = |e: &Envelope| match &e.event {
@@ -216,7 +228,7 @@ impl Store {
                     &format!(
                         "SELECT e.seq, p.driver, e.envelope_json FROM events e
                          LEFT JOIN provider_threads p ON p.id = e.provider_thread_id
-                         WHERE e.thread_id = ?1 AND e.seq < ?2 AND {OF_RUN}
+                         WHERE e.thread_id = ?1 AND e.seq < ?2 AND {of_run}
                            AND json_extract(e.envelope_json, '$.item') = ?5
                            AND json_extract(e.envelope_json, '$.event.type') = 'item_started'
                          ORDER BY e.seq DESC LIMIT 1"
@@ -234,9 +246,18 @@ impl Store {
             let Some((seq, driver, json)) = start else {
                 break;
             };
-            let Ok(envelope) = serde_json::from_str::<Envelope>(&json) else {
+            let Ok(mut envelope) = serde_json::from_str::<Envelope>(&json) else {
                 break;
             };
+            bytes = bytes.saturating_add(json.len());
+            if bytes > AROUND_BYTES {
+                // Too large to show whole: the card keeps its place and its name.
+                bytes -= json.len();
+                envelope.raw = None;
+                if let Event::ItemStarted { input, .. } = &mut envelope.event {
+                    *input = None;
+                }
+            }
             wanted = parent_of(&envelope).flatten();
             out.insert(
                 0,
@@ -255,7 +276,7 @@ impl Store {
 mod tests {
     use super::*;
     use agent_core::attachment::{user_message_input, AttachmentKind, Origin};
-    use agent_core::event::{Envelope, Event, ItemKind};
+    use agent_core::event::{Envelope, Event, ItemKind, StreamKind};
 
     fn image(c: char, origin: Origin) -> AttachmentRef {
         AttachmentRef {
@@ -363,7 +384,8 @@ mod tests {
     }
 
     /// A worker's two runs may use the same item id for the same image: both are listed, and
-    /// each one's surroundings are its own run's.
+    /// each one's surroundings are its own run's. Only the item's start is linked to its run, as
+    /// the publisher writes it: an image and streamed text have no link of their own.
     #[test]
     fn each_run_keeps_its_own_image_and_surroundings() {
         let s = Store::open_in_memory().expect("open");
@@ -394,9 +416,17 @@ mod tests {
                     None,
                     None,
                 ),
+                Envelope::new(Event::ContentDelta {
+                    stream: StreamKind::Assistant,
+                    text: "said".into(),
+                })
+                .item("reply"),
                 shown("card", 'a'),
             ] {
                 s.append_event(&kid, None, &env).expect("append");
+                if !matches!(env.event, Event::ItemStarted { .. }) {
+                    continue;
+                }
                 s.conn
                     .execute(
                         "INSERT INTO delegation_event_links (event_seq, worker_id, root_id, run_id,
@@ -421,14 +451,18 @@ mod tests {
             let around = s
                 .events_around(&image.place, run.as_ref())
                 .expect("surroundings");
-            assert_eq!(around.len(), 2);
+            assert_eq!(around.len(), 3);
+            assert!(matches!(
+                around[1].envelope.event,
+                Event::ContentDelta { .. }
+            ));
             assert!(matches!(
                 &around[0].envelope.event,
                 Event::ItemStarted { title, .. } if *title == format!("run {generation}")
             ));
         }
         let all = s.events_around(&found[1].place, None).expect("any run");
-        assert_eq!(all.len(), 4);
+        assert_eq!(all.len(), 6);
     }
 
     /// The surroundings are bounded on both sides, and still lead with the item's start and the
@@ -460,5 +494,36 @@ mod tests {
         assert_eq!((item(0), item(1)), (Some("agent"), Some("read")));
         assert!(around.iter().any(|e| e.seq == found[0].place.seq));
         assert!(around.windows(2).all(|w| w[0].seq < w[1].seq));
+    }
+
+    /// An event past the byte bound is left out on either side, and an enclosing card past it
+    /// keeps its place without its input.
+    #[test]
+    fn the_surroundings_are_bounded_in_bytes() {
+        let s = Store::open_in_memory().expect("open");
+        let root = s.create_thread("/w", Some("root")).expect("root");
+        let start = |id: &str, size: usize, parent: Option<&str>| {
+            let input = serde_json::json!({ "text": "x ".repeat(size / 2) });
+            let env = Envelope::item_started(id, ItemKind::Subagent, id, Some(input), parent);
+            s.append_event(&root, None, &env).expect("append");
+        };
+        start("agent", AROUND_BYTES, None);
+        start("read", 10, Some("agent"));
+        start("before", AROUND_BYTES, None);
+        s.append_event(&root, None, &shown("read", 'a'))
+            .expect("append");
+        start("after", AROUND_BYTES, None);
+        let found = s.thread_images(&root).expect("images");
+        let around = s.events_around(&found[0].place, None).expect("around");
+        let items: Vec<_> = around
+            .iter()
+            .map(|e| e.envelope.item.as_deref().unwrap_or_default())
+            .collect();
+        assert_eq!(items, ["agent", "read", "read"]);
+        let input = |i: usize| match &around[i].envelope.event {
+            Event::ItemStarted { input, .. } => input.is_some(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!((input(0), input(1)), (false, true));
     }
 }

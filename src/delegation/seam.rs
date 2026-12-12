@@ -12,7 +12,7 @@ use agent_core::delegation::ipc::{Call, CallOutcome, Hello, Welcome};
 use agent_core::delegation::launch::ChildMcpGrants;
 use agent_core::delegation::mailbox::{DeliveryPlan, MessageKind};
 use agent_core::delegation::sandbox::SandboxedCommands;
-use agent_core::delegation::scope::ScopedEnvelope;
+use agent_core::delegation::scope::{Scope, ScopedEnvelope};
 use agent_core::delegation::wire::WorkerSummary;
 use agent_core::delegation::{
     AuthorityEpoch, CapabilityToken, DelegationBinding, ErrorCode, InstanceNonce, MessageId,
@@ -321,6 +321,15 @@ pub(crate) trait DelegationHooks {
 pub(crate) trait ChildPublish {
     fn publish(&self, generation: ProcessGeneration, env: Envelope) -> Option<Envelope>;
     fn persist(&self, thread: &str, provider: Option<&str>, env: &Envelope);
+    /// The run the worker is in now, for what is persisted only once it has been prepared.
+    fn scope(&self) -> Option<Scope> {
+        None
+    }
+    /// [`Self::persist`] for an event that belongs to `scope`, the run it came in, though
+    /// another may have begun since (an image stored off the main thread).
+    fn persist_in(&self, _scope: &Scope, thread: &str, provider: Option<&str>, env: &Envelope) {
+        self.persist(thread, provider, env);
+    }
     fn cancel_generation(&self, generation: ProcessGeneration);
 }
 

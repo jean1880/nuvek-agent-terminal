@@ -3716,13 +3716,27 @@ impl Supervisor {
                             for (seq, envelope) in page {
                                 if seq>high_water {break 'pages;}
                                 after = Some(seq);
+                                let mut own = None;
                                 for link in s
                                     .delegation_event_links(seq)?
                                     .into_iter()
                                     .filter(|l| l.worker_id == w.id)
                                 {
-                                    generation=ProcessGeneration::from_stored(link.process_generation);
-                                    run=link.run_id.and_then(|r|RunId::parse(&r).ok());
+                                    own = Some((
+                                        ProcessGeneration::from_stored(link.process_generation),
+                                        link.run_id.and_then(|r| RunId::parse(&r).ok()),
+                                    ));
+                                }
+                                let (at_generation, at_run) =
+                                    own.unwrap_or_else(|| (generation, run.clone()));
+                                // An image may be stored once a later run began: its run is its
+                                // own, never that of the events after it.
+                                if !matches!(
+                                    envelope.event,
+                                    agent_core::event::Event::Attachments { .. }
+                                ) {
+                                    generation = at_generation;
+                                    run.clone_from(&at_run);
                                 }
                                 bytes += serde_json::to_vec(&envelope)?.len();
                                 if bytes > HISTORY_BYTES || out.len() >= HISTORY_EVENTS {
@@ -3733,8 +3747,8 @@ impl Supervisor {
                                     scope: agent_core::delegation::scope::Scope {
                                         root: root_id.clone(),
                                         worker: worker.clone(),
-                                        generation,
-                                        run: run.clone(),
+                                        generation: at_generation,
+                                        run: at_run,
                                     },
                                     envelope,
                                 });

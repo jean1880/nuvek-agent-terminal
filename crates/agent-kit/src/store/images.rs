@@ -17,14 +17,19 @@ const AROUND_EVENTS: usize = 300;
 const AROUND_BYTES: usize = 4 * 1024 * 1024;
 /// How many cards an item may sit in, one inside the other, and still be found its place.
 const AROUND_DEPTH: usize = 8;
+/// How much of its title an enclosing card too large to show whole keeps.
+const AROUND_TITLE: usize = 200;
 
-/// The link that says which run event `e` of worker `w` belongs to. Only some kinds of event are
-/// linked (an image and streamed text are not): one without a link of its own belongs to the run
-/// of the thread's last linked event, as the inspector's replay places it.
+/// The link that says which run event `e` of worker `w` belongs to: its own, or for one stored
+/// without (streamed text, and images before they were linked) that of the thread's last linked
+/// event, as the inspector's replay places it. An image's own link is only its own: it may be
+/// stored once a later run began.
 const RUN_LINK: &str = "l.worker_id = w.id AND l.event_seq = (
      SELECT own.event_seq FROM delegation_event_links own
      JOIN events o ON o.seq = own.event_seq
      WHERE own.worker_id = w.id AND own.event_seq <= e.seq AND o.thread_id = e.thread_id
+       AND (own.event_seq = e.seq
+            OR json_extract(o.envelope_json, '$.event.type') <> 'attachments')
      ORDER BY own.event_seq DESC LIMIT 1)";
 
 /// The process and run of a worker an event belongs to. A worker's item ids are its own and may
@@ -249,15 +254,20 @@ impl Store {
             let Ok(mut envelope) = serde_json::from_str::<Envelope>(&json) else {
                 break;
             };
-            bytes = bytes.saturating_add(json.len());
-            if bytes > AROUND_BYTES {
+            let mut size = json.len();
+            if bytes.saturating_add(size) > AROUND_BYTES {
                 // Too large to show whole: the card keeps its place and its name.
-                bytes -= json.len();
                 envelope.raw = None;
-                if let Event::ItemStarted { input, .. } = &mut envelope.event {
+                if let Event::ItemStarted { input, title, .. } = &mut envelope.event {
                     *input = None;
+                    *title = agent_core::text::truncate_bytes(title, AROUND_TITLE).to_owned();
+                }
+                size = serde_json::to_vec(&envelope)?.len();
+                if bytes.saturating_add(size) > AROUND_BYTES {
+                    break;
                 }
             }
+            bytes += size;
             wanted = parent_of(&envelope).flatten();
             out.insert(
                 0,
@@ -296,6 +306,42 @@ mod tests {
             refs: vec![image(c, Origin::AgentShown)],
         })
         .item(item)
+    }
+
+    /// A store with a root thread and one worker under it (`w_kid`): the two threads' ids.
+    fn worker_store() -> (Store, String, String) {
+        let s = Store::open_in_memory().expect("open");
+        let root = s.create_thread("/w", Some("root")).expect("root");
+        let kid = s.create_thread("/w", Some("kid")).expect("kid");
+        s.conn
+            .execute_batch(&format!(
+                "BEGIN;
+                 INSERT INTO delegation_roots (id, root_thread_id, root_worker_id, task_state,
+                     policy_json, continuation_budget, created_at, updated_at)
+                     VALUES ('r1', '{root}', 'w_root', 'active', '{{}}', 3, 1, 2);
+                 INSERT INTO delegation_workers (id, root_id, parent_id, origin, depth, name,
+                     driver, profile_id, launch_json, backing_thread_id, state, workspace_json,
+                     delegation_status, created_at, updated_at)
+                     VALUES ('w_root', 'r1', NULL, 'root', 0, 'root', 'claude', 'p', '{{}}', NULL,
+                             'running', '{{}}', 'available', 1, 2),
+                            ('w_kid', 'r1', 'w_root', 'supervised', 1, 'kid', 'codex', 'p', '{{}}',
+                             '{kid}', 'closed', '{{}}', 'available', 1, 2);
+                 COMMIT;"
+            ))
+            .expect("workers");
+        (s, root, kid)
+    }
+
+    /// Links the newest event to the worker's run of process `generation`.
+    fn link_last(s: &Store, generation: i64) {
+        s.conn
+            .execute(
+                "INSERT INTO delegation_event_links (event_seq, worker_id, root_id, run_id,
+                     category, process_generation)
+                 SELECT MAX(seq), 'w_kid', 'r1', NULL, 'activity', ?1 FROM events",
+                params![generation],
+            )
+            .expect("link");
     }
 
     #[test]
@@ -385,28 +431,10 @@ mod tests {
 
     /// A worker's two runs may use the same item id for the same image: both are listed, and
     /// each one's surroundings are its own run's. Only the item's start is linked to its run, as
-    /// the publisher writes it: an image and streamed text have no link of their own.
+    /// for an image stored before images were linked, and for streamed text always.
     #[test]
     fn each_run_keeps_its_own_image_and_surroundings() {
-        let s = Store::open_in_memory().expect("open");
-        let root = s.create_thread("/w", Some("root")).expect("root");
-        let kid = s.create_thread("/w", Some("kid")).expect("kid");
-        s.conn
-            .execute_batch(&format!(
-                "BEGIN;
-                 INSERT INTO delegation_roots (id, root_thread_id, root_worker_id, task_state,
-                     policy_json, continuation_budget, created_at, updated_at)
-                     VALUES ('r1', '{root}', 'w_root', 'active', '{{}}', 3, 1, 2);
-                 INSERT INTO delegation_workers (id, root_id, parent_id, origin, depth, name,
-                     driver, profile_id, launch_json, backing_thread_id, state, workspace_json,
-                     delegation_status, created_at, updated_at)
-                     VALUES ('w_root', 'r1', NULL, 'root', 0, 'root', 'claude', 'p', '{{}}', NULL,
-                             'running', '{{}}', 'available', 1, 2),
-                            ('w_kid', 'r1', 'w_root', 'supervised', 1, 'kid', 'codex', 'p', '{{}}',
-                             '{kid}', 'closed', '{{}}', 'available', 1, 2);
-                 COMMIT;"
-            ))
-            .expect("workers");
+        let (s, root, kid) = worker_store();
         for generation in [1, 2] {
             for env in [
                 Envelope::item_started(
@@ -427,14 +455,7 @@ mod tests {
                 if !matches!(env.event, Event::ItemStarted { .. }) {
                     continue;
                 }
-                s.conn
-                    .execute(
-                        "INSERT INTO delegation_event_links (event_seq, worker_id, root_id, run_id,
-                             category, process_generation)
-                         SELECT MAX(seq), 'w_kid', 'r1', NULL, 'activity', ?1 FROM events",
-                        params![generation],
-                    )
-                    .expect("link");
+                link_last(&s, generation);
             }
         }
         let found = s.thread_images(&root).expect("images");
@@ -463,6 +484,57 @@ mod tests {
         }
         let all = s.events_around(&found[1].place, None).expect("any run");
         assert_eq!(all.len(), 6);
+    }
+
+    /// An image stored once its worker's next run began is still its own run's, and the events
+    /// after it are the next run's.
+    #[test]
+    fn a_late_image_is_its_own_runs_and_moves_nothing_else() {
+        let (s, root, kid) = worker_store();
+        let start = |generation: i64| {
+            Envelope::item_started(
+                "card",
+                ItemKind::FileRead,
+                format!("run {generation}"),
+                None,
+                None,
+            )
+        };
+        let said = Envelope::new(Event::ContentDelta {
+            stream: StreamKind::Assistant,
+            text: "said".into(),
+        })
+        .item("reply");
+        for (env, link) in [
+            (start(1), Some(1)),
+            (start(2), Some(2)),
+            (shown("card", 'a'), Some(1)),
+            (said, None),
+            (shown("card", 'a'), Some(2)),
+        ] {
+            s.append_event(&kid, None, &env).expect("append");
+            if let Some(generation) = link {
+                link_last(&s, generation);
+            }
+        }
+        let found = s.thread_images(&root).expect("images");
+        let around = |i: usize| -> Vec<&'static str> {
+            let run = found[i].worker.as_ref().expect("worker").run.clone();
+            assert_eq!(run.as_ref().expect("run").generation, i as u64 + 1);
+            s.events_around(&found[i].place, run.as_ref())
+                .expect("around")
+                .iter()
+                .map(|e| match &e.envelope.event {
+                    Event::ItemStarted { .. } => "start",
+                    Event::ContentDelta { .. } => "text",
+                    Event::Attachments { .. } => "image",
+                    other => panic!("{other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(found.len(), 2);
+        assert_eq!(around(0), ["start", "image"]);
+        assert_eq!(around(1), ["start", "text", "image"]);
     }
 
     /// The surroundings are bounded on both sides, and still lead with the item's start and the
@@ -504,7 +576,8 @@ mod tests {
         let root = s.create_thread("/w", Some("root")).expect("root");
         let start = |id: &str, size: usize, parent: Option<&str>| {
             let input = serde_json::json!({ "text": "x ".repeat(size / 2) });
-            let env = Envelope::item_started(id, ItemKind::Subagent, id, Some(input), parent);
+            let title = format!("{id} {}", "t ".repeat(size / 2));
+            let env = Envelope::item_started(id, ItemKind::Subagent, title, Some(input), parent);
             s.append_event(&root, None, &env).expect("append");
         };
         start("agent", AROUND_BYTES, None);
@@ -520,10 +593,11 @@ mod tests {
             .map(|e| e.envelope.item.as_deref().unwrap_or_default())
             .collect();
         assert_eq!(items, ["agent", "read", "read"]);
-        let input = |i: usize| match &around[i].envelope.event {
-            Event::ItemStarted { input, .. } => input.is_some(),
+        let card = |i: usize| match &around[i].envelope.event {
+            Event::ItemStarted { input, title, .. } => (input.is_some(), title.len()),
             other => panic!("{other:?}"),
         };
-        assert_eq!((input(0), input(1)), (false, true));
+        assert_eq!(card(0), (false, AROUND_TITLE));
+        assert_eq!(card(1), (true, "read ".len() + 10));
     }
 }

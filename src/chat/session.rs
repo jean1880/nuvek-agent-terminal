@@ -1871,7 +1871,19 @@ impl Inner {
     }
 
     /// Persists (under the current provider thread), updates the status, then delivers.
-    fn emit(&self, mut env: Envelope) {
+    fn emit(&self, env: Envelope) {
+        self.emit_in(None, env);
+    }
+
+    /// The delegated worker's run now, for what is emitted only once it has been prepared
+    /// ([`Self::emit_in`]); `None` for a thread of the user's.
+    fn child_scope(&self) -> Option<agent_core::delegation::scope::Scope> {
+        self.child.as_ref()?.publish.scope()
+    }
+
+    /// [`Self::emit`] for an event of `origin`, the run a worker was in when it came, whatever
+    /// run it is in by now.
+    fn emit_in(&self, origin: Option<agent_core::delegation::scope::Scope>, mut env: Envelope) {
         // An agent on another machine never runs in dangerous permissive mode here, whatever it
         // reports: the session keeps its safe mode (so no card is ever auto-answered and no
         // respawn carries it), says so once, and tells the agent that mode once its handlers
@@ -1955,7 +1967,12 @@ impl Inner {
         let transient = matches!(env.event, Event::ControlResult { .. });
         if !transient {
             match &self.child {
-                Some(child) => child.publish.persist(&self.thread, provider, &env),
+                Some(child) => match &origin {
+                    Some(origin) => child
+                        .publish
+                        .persist_in(origin, &self.thread, provider, &env),
+                    None => child.publish.persist(&self.thread, provider, &env),
+                },
                 None => {
                     if let Err(e) = self.store.append_event(&self.thread, provider, &env) {
                         warn!(error = %e, "could not persist an event");
@@ -7781,6 +7798,7 @@ impl Inner {
             return;
         }
         let weak = self.weak_self.borrow().clone();
+        let origin = self.child_scope();
         glib::spawn_future_local(async move {
             let stored = gtk4::gio::spawn_blocking(move || capture_reply_images(&cwd, &paths))
                 .await
@@ -7796,7 +7814,10 @@ impl Inner {
             let shown: Vec<_> = stored.into_iter().take(room).collect();
             if !shown.is_empty() {
                 inner.turn_images.set(used + shown.len());
-                inner.emit(Envelope::new(Event::Attachments { refs: shown }).item(item));
+                inner.emit_in(
+                    origin,
+                    Envelope::new(Event::Attachments { refs: shown }).item(item),
+                );
             }
         });
     }
@@ -7827,6 +7848,7 @@ impl Inner {
             return;
         }
         let weak = self.weak_self.borrow().clone();
+        let origin = self.child_scope();
         let cwd = self.open.borrow().cwd.clone();
         glib::spawn_future_local(async move {
             let stored = gtk4::gio::spawn_blocking(move || {
@@ -7842,7 +7864,10 @@ impl Inner {
                 return;
             };
             match stored {
-                Ok(r) => inner.emit(Envelope::new(Event::Attachments { refs: vec![r] }).item(item)),
+                Ok(r) => inner.emit_in(
+                    origin,
+                    Envelope::new(Event::Attachments { refs: vec![r] }).item(item),
+                ),
                 Err(why) => {
                     warn!(error = %why, "a tool's image could not be stored");
                     inner.emit(Envelope::new(Event::Notice {

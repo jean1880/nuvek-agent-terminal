@@ -181,19 +181,25 @@ impl Publisher {
             .collect::<Vec<_>>();
         take_result(&mut { items }).0
     }
-    fn enqueue(&self, env: Envelope) {
+    /// Stores and delivers `env` in the worker's current run, or in `origin`, the one it came in.
+    fn enqueue(&self, env: Envelope, origin: Option<&Scope>) {
         if self.failed.get() {
             return;
         }
         let Some(sup) = self.supervisor.upgrade() else {
             return;
         };
-        let Some(scope) = sup.scope(&self.worker) else {
+        let Some(scope) = origin.cloned().or_else(|| sup.scope(&self.worker)) else {
             return;
         };
-        let Some(event) = sup.publication(&self.worker, env.clone(), category(&env.event)) else {
+        let Some(mut event) = sup.publication(&self.worker, env.clone(), category(&env.event))
+        else {
             return;
         };
+        if let Some(link) = event.links.iter_mut().find(|l| l.worker == self.worker) {
+            link.run.clone_from(&scope.run);
+            link.process_generation = scope.generation.0;
+        }
         let bootstrap = sup
             .state
             .borrow()
@@ -418,7 +424,7 @@ impl Publisher {
                 .and_then(|s| s.scope(&self.worker))
                 .is_some_and(|scope| scope.generation == generation)
             {
-                self.enqueue(env);
+                self.enqueue(env, None);
             }
         }
     }
@@ -490,7 +496,13 @@ impl ChildPublish for Publisher {
         agent_kit::store::scrub_envelope(env).ok()
     }
     fn persist(&self, _thread: &str, _provider: Option<&str>, env: &Envelope) {
-        self.enqueue(env.clone());
+        self.enqueue(env.clone(), None);
+    }
+    fn scope(&self) -> Option<Scope> {
+        self.supervisor.upgrade()?.scope(&self.worker)
+    }
+    fn persist_in(&self, scope: &Scope, _thread: &str, _provider: Option<&str>, env: &Envelope) {
+        self.enqueue(env.clone(), Some(scope));
     }
     fn cancel_generation(&self, generation: ProcessGeneration) {
         self.flush(generation, None, true);
@@ -521,7 +533,9 @@ pub(super) fn category(event: &Event) -> Option<EventCategory> {
         | Event::TurnStarted { .. }
         | Event::TurnCompleted { .. }
         | Event::ModeChanged { .. } => EventCategory::Lifecycle,
-        Event::ItemStarted { .. } | Event::ItemCompleted { .. } => EventCategory::Activity,
+        Event::ItemStarted { .. } | Event::ItemCompleted { .. } | Event::Attachments { .. } => {
+            EventCategory::Activity
+        }
         Event::ApprovalRequested { .. }
         | Event::ApprovalResolved { .. }
         | Event::ApprovalExpired

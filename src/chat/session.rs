@@ -3698,6 +3698,10 @@ impl Inner {
         if !self.reported.get() && self.adapter.borrow().handshake_answered() {
             self.mark_up();
         }
+        self.dispatch_envelopes(generation, envelopes);
+    }
+
+    fn dispatch_envelopes(self: &Rc<Self>, generation: u64, envelopes: Vec<Envelope>) {
         for env in envelopes {
             self.observe(&env);
             if generation != self.generation.get() {
@@ -5018,6 +5022,24 @@ impl Inner {
                 }
                 Action::SideProcess { id, argv } => self.spawn_side(id, argv),
                 Action::Respawn(delta) => self.respawn(&delta),
+                Action::WakeAfter { id, after } => {
+                    let weak = Rc::downgrade(self);
+                    let generation = self.generation.get();
+                    let process_generation = self.process_generation.get();
+                    let epoch = self.adapter_epoch.get();
+                    glib::spawn_future_local(async move {
+                        glib::timeout_future(after).await;
+                        let Some(inner) = weak.upgrade() else { return };
+                        if inner.generation.get() != generation
+                            || inner.process_generation.get() != process_generation
+                            || inner.adapter_epoch.get() != epoch
+                        {
+                            return;
+                        }
+                        let envelopes = inner.adapter.borrow_mut().on_timeout(&id);
+                        inner.dispatch_envelopes(generation, envelopes);
+                    });
+                }
             }
         }
     }
@@ -14528,6 +14550,80 @@ pub(crate) mod tests {
 
     const W0_CODEX_EDIT: &str =
         include_str!("../../tests/fixtures/real/codex/ask-edit-decline.jsonl");
+
+    #[test]
+    fn codex_patch_metadata_deadline_uses_the_approval_gates() {
+        in_loop(|ctx| {
+            let tmp = tempfile::tempdir().expect("tmp");
+            let (session, seen) = recording(
+                ctx,
+                tmp.path(),
+                Box::new(agent_core::codex::CodexAdapter::new()),
+            );
+            session.set_mode(Mode::AcceptEdits);
+            let frames = w0_frames(
+                W0_CODEX_EDIT,
+                tmp.path(),
+                &["item/fileChange/requestApproval"],
+            );
+            feed(&session, &frames[0]);
+            assert!(
+                request_for(&seen, "file_change").is_none(),
+                "metadata is held"
+            );
+            assert!(pump_until(ctx, 10, || request_for(&seen, "file_change").is_some()));
+            let request = request_for(&seen, "file_change").expect("deadline shows the card");
+            assert_eq!(
+                resolution(&seen, &request),
+                None,
+                "pathless edit never auto-allows"
+            );
+            assert!(!stdin_log(tmp.path()).contains(r#""decision":"accept""#));
+        });
+    }
+
+    #[test]
+    fn codex_late_patch_metadata_still_checks_containment() {
+        for outside in [false, true] {
+            in_loop(|ctx| {
+                let tmp = tempfile::tempdir().expect("tmp");
+                let (session, seen) = recording(
+                    ctx,
+                    tmp.path(),
+                    Box::new(agent_core::codex::CodexAdapter::new()),
+                );
+                session.set_mode(Mode::AcceptEdits);
+                let target = if outside {
+                    Path::new("/etc")
+                } else {
+                    tmp.path()
+                };
+                let frames = w0_frames(
+                    W0_CODEX_EDIT,
+                    target,
+                    &["item/started", "item/fileChange/requestApproval"],
+                );
+                let request = frames
+                    .iter()
+                    .find(|f| f.contains("item/fileChange/requestApproval"))
+                    .expect("request");
+                feed(&session, request);
+                assert!(request_for(&seen, "file_change").is_none());
+                for frame in &frames {
+                    if !frame.contains("item/fileChange/requestApproval") {
+                        feed(&session, frame);
+                    }
+                }
+                let request = request_for(&seen, "file_change").expect("metadata releases card");
+                if outside {
+                    assert_eq!(resolution(&seen, &request), None, "outside edit asks");
+                } else {
+                    assert!(pump_until(ctx, 10, || resolution(&seen, &request).is_some()));
+                    assert_eq!(resolution(&seen, &request), Some(Decision::Allow));
+                }
+            });
+        }
+    }
 
     fn claude_tool(id: &str, tool: &str, input: serde_json::Value) -> String {
         serde_json::json!({"type": "control_request", "request_id": id, "request": {

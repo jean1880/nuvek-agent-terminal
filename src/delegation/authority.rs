@@ -728,6 +728,53 @@ mod tests {
         }
     }
 
+    #[test]
+    fn codex_patch_metadata_reaches_the_worktree_gate_without_widening_it() {
+        use agent_core::adapter::{Action as AdapterAction, Adapter};
+        use agent_core::event::Event;
+
+        let f = Fixture::new();
+        let gate = f.gate(Driver::Codex, TaskMode::AcceptEdits);
+        for (path, late, defer) in [
+            (Some(f.inside()), false, true),
+            (Some(f.inside()), true, true),
+            (Some(f.outside()), true, false),
+            (None, false, false),
+        ] {
+            let mut adapter = agent_core::codex::CodexAdapter::new();
+            let started = json!({"method":"item/started","params":{"item":{
+                "type":"fileChange","id":"patch","changes":[{"path":path}]}}})
+            .to_string();
+            if !late && path.is_some() {
+                adapter.feed(&started);
+            }
+            let mut events = adapter.feed(
+                &json!({"id":0,"method":"item/fileChange/requestApproval",
+                "params":{"itemId":"patch"}})
+                .to_string(),
+            );
+            if late {
+                events.extend(adapter.feed(&started));
+            }
+            for action in adapter.drain_outbox().actions {
+                if let AdapterAction::WakeAfter { id, .. } = action {
+                    events.extend(adapter.on_timeout(&id));
+                }
+            }
+            let input = events
+                .iter()
+                .find_map(|e| match &e.event {
+                    Event::ApprovalRequested { input, .. } => Some(input),
+                    _ => None,
+                })
+                .expect("approval");
+            assert_eq!(
+                matches!(gate.judge("file_change", input, None), GateVerdict::Defer),
+                defer
+            );
+        }
+    }
+
     /// One call of each effect for `driver`, editing `file`.
     fn calls(driver: Driver, file: &str) -> Vec<(Effect, &'static str, Value)> {
         match driver {

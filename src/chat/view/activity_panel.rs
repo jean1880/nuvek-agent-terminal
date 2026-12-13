@@ -1149,7 +1149,14 @@ impl ActivityPanel {
     /// entry per card), moves the focus to a neighbour that stays, else to the panel's header: it
     /// is never left on a widget that is taken away.
     fn keep_focus(&self, old: &[Rc<Card>], gone: &[bool], panel_stays: bool) {
-        if !panel_stays && self.grip.has_focus() {
+        // The focus anywhere in the panel (a card, the grip, the header's toggle, "Clear
+        // finished") goes with it when it hides.
+        let frame = &self.shelf.frame;
+        let inside = frame
+            .root()
+            .and_then(|root| root.focus())
+            .is_some_and(|w| w == *frame.upcast_ref::<gtk4::Widget>() || w.is_ancestor(frame));
+        if !panel_stays && inside {
             self.hand_focus_on();
             return;
         }
@@ -1769,6 +1776,60 @@ pub(crate) mod tests {
         window.destroy();
     }
 
+    /// Pressing "Clear finished" from the keyboard, with the panel going when it empties, hands
+    /// the focus on rather than losing it.
+    #[test]
+    #[ignore = "native GTK; run alone in an isolated display"]
+    fn native_clearing_finished_from_the_keyboard_keeps_the_focus() {
+        let ctx = crate::testutil::native_init();
+        CHOSEN_HEIGHT.with(|c| c.set(None));
+        let t = Rc::new(transcript(&[subagent("s1", "Explore")]));
+        let agents: Rc<RefCell<Vec<SubagentSummary>>> = Rc::new(RefCell::new(t.subagents()));
+        let slot: Rc<RefCell<Option<Rc<ActivityPanel>>>> = Rc::default();
+        let panel = ActivityPanel::new(|_| {}, {
+            let (t, agents, slot) = (t.clone(), agents.clone(), slot.clone());
+            move || {
+                if let Some(panel) = slot.borrow().as_ref() {
+                    panel.set(&t, &agents.borrow());
+                }
+            }
+        });
+        // Its card stays for the whole test: only "Clear finished" takes it off.
+        panel.beat.set(Duration::from_secs(3600));
+        *slot.borrow_mut() = Some(panel.clone());
+        let handed = Rc::new(Cell::new(0));
+        panel.set_focus_fallback({
+            let handed = handed.clone();
+            move || handed.set(handed.get() + 1)
+        });
+        let window = gtk4::Window::builder()
+            .default_width(600)
+            .default_height(500)
+            .child(panel.widget())
+            .build();
+        window.present();
+        panel.set(&t, &agents.borrow());
+        agents.borrow_mut()[0].status = ToolStatus::Completed;
+        panel.set(&t, &agents.borrow());
+        panel.set_expanded(true);
+        assert!(crate::testutil::pump_until(&ctx, 5, || panel
+            .revealer()
+            .is_child_revealed()));
+        crate::testutil::settle(&ctx);
+        assert!(panel.clear.is_visible(), "a finished card offers to clear");
+        panel.clear.grab_focus();
+        assert!(panel.clear.has_focus());
+        panel.clear.emit_clicked();
+        assert!(!panel.state().0, "the panel goes once cleared");
+        assert_eq!(
+            handed.get(),
+            1,
+            "the focus went on, not lost with the button"
+        );
+        slot.borrow_mut().take();
+        window.destroy();
+    }
+
     /// The handle is a vertical slider with a name and a value; its keys are the steps.
     #[test]
     #[ignore = "native GTK; run alone in an isolated display"]
@@ -1778,12 +1839,11 @@ pub(crate) mod tests {
         let t = transcript(&[subagent("s1", "Explore")]);
         let panel = ActivityPanel::new(|_| {}, || {});
         let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
-        column.append(
-            &gtk4::Box::builder()
-                .vexpand(true)
-                .height_request(TRANSCRIPT_STANDIN)
-                .build(),
-        );
+        let conversation = gtk4::Box::builder()
+            .vexpand(true)
+            .height_request(TRANSCRIPT_STANDIN)
+            .build();
+        column.append(&conversation);
         column.append(panel.widget());
         let window = gtk4::Window::builder()
             .default_width(600)
@@ -1813,28 +1873,48 @@ pub(crate) mod tests {
         ));
         let (lo, hi) = panel.limits();
         assert!(lo > 0 && hi >= lo, "limits {lo}..{hi}");
-        // Steps from where it is, held to the limits.
-        let start = panel.current_height();
-        for (key, by) in [
-            (gtk4::gdk::Key::Up, RESIZE_STEP),
-            (gtk4::gdk::Key::Page_Up, RESIZE_STEP * 4),
-            (gtk4::gdk::Key::Down, -RESIZE_STEP),
-        ] {
-            let before = CHOSEN_HEIGHT
-                .with(Cell::get)
-                .unwrap_or_else(|| panel.current_height());
-            assert_eq!(key_step(key), Some(by));
-            panel.resize_to(before + by);
-            let after = CHOSEN_HEIGHT.with(Cell::get).expect("chosen");
-            assert_eq!(after, clamp_height(before + by, panel.limits()), "{key:?}");
+        // Real key presses on the handle: each moves the height by its step, held to the limits.
+        assert_eq!(key_step(gtk4::gdk::Key::Up), Some(RESIZE_STEP));
+        assert_eq!(key_step(gtk4::gdk::Key::Page_Up), Some(RESIZE_STEP * 4));
+        assert_eq!(key_step(gtk4::gdk::Key::Down), Some(-RESIZE_STEP));
+        panel.grip.grab_focus();
+        match crate::testutil::XKeyboard::open(&window) {
+            Ok(keyboard) => {
+                use gtk4::glib::translate::IntoGlib;
+                for (key, by) in [
+                    (gtk4::gdk::Key::Up, RESIZE_STEP),
+                    (gtk4::gdk::Key::Page_Up, RESIZE_STEP * 4),
+                    (gtk4::gdk::Key::Down, -RESIZE_STEP),
+                ] {
+                    // As the app does after each layout: the room as it now is.
+                    crate::testutil::settle(&ctx);
+                    panel.set_room(column.height(), conversation.height());
+                    let before = CHOSEN_HEIGHT
+                        .with(Cell::get)
+                        .unwrap_or_else(|| panel.current_height());
+                    let want = clamp_height(before + by, panel.limits());
+                    keyboard.tap(u64::from(key.into_glib()), false);
+                    assert!(
+                        crate::testutil::pump_until(&ctx, 5, || CHOSEN_HEIGHT.with(Cell::get)
+                            == Some(want)),
+                        "{key:?} did not make the panel {want} tall"
+                    );
+                }
+                crate::testutil::settle(&ctx);
+                let now = CHOSEN_HEIGHT.with(Cell::get).expect("chosen");
+                assert!(crate::testutil::has_accessible_value_now(
+                    widget,
+                    f64::from(now)
+                ));
+            }
+            Err(why) => {
+                assert!(
+                    !crate::testutil::real_keys_required(),
+                    "no key presses: {why}"
+                );
+                eprintln!("SKIPPED the handle's keys: {why}");
+            }
         }
-        assert!(CHOSEN_HEIGHT.with(Cell::get).is_some_and(|h| h != start));
-        crate::testutil::settle(&ctx);
-        let now = CHOSEN_HEIGHT.with(Cell::get).expect("chosen");
-        assert!(crate::testutil::has_accessible_value_now(
-            widget,
-            f64::from(now)
-        ));
         window.destroy();
         CHOSEN_HEIGHT.with(|c| c.set(None));
     }

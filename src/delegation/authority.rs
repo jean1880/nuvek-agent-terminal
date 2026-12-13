@@ -212,7 +212,7 @@ pub(crate) fn mark_claude_sandbox_broken() -> bool {
 }
 
 /// How many times the user has turned "Run worker commands without asking inside their
-/// worktree" off in this app process. A worker spawned under one count keeps its sandboxed
+/// sandbox" off in this app process. A worker spawned under one count keeps its sandboxed
 /// commands only while the count is unchanged, so turning the setting off narrows every running
 /// worker at once, and turning it on again reaches only workers spawned afterwards.
 static SANDBOX_WITHDRAWALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);

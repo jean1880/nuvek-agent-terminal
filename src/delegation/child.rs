@@ -47,7 +47,8 @@ pub(super) struct ChildSpec {
 
 /// Said once in a root's thread when Claude's command sandbox is found not to run here.
 pub(super) const CLAUDE_SANDBOX_BROKEN_NOTICE: &str =
-    "Claude's command sandbox cannot run on this system, so sub-agents' commands ask again.";
+    "Claude's command sandbox cannot run on this system, so Claude sub-agents' commands ask \
+     again, and Claude plan sub-agents' commands are refused.";
 
 /// [`ChildSpec::sandboxed`] for a worker, from the setting as it is now, the arguments its
 /// profile adds and the environment it starts with (`None` when that cannot be resolved: not
@@ -1108,7 +1109,7 @@ impl Supervisor {
         if !super::authority::mark_claude_sandbox_broken() {
             return;
         }
-        tracing::warn!(%worker, "Claude's command sandbox cannot run on this system; worker commands ask again");
+        tracing::warn!(%worker, "Claude's command sandbox cannot run on this system; worker commands ask again, plan workers' are refused");
         if let Some(session) = root_session {
             session.note(CLAUDE_SANDBOX_BROKEN_NOTICE.to_owned());
         }

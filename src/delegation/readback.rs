@@ -813,7 +813,7 @@ mod tests {
             "config": {"mcp_servers": {"mine": {"command": "/m"}, "planted": {"command": "/p"}}},
             "layers": [
                 {"name": {"type": "project"}, "config": {"mcp_servers": {"planted": {}}}},
-                {"name": {"type": "user"}, "config": {"mcp_servers": {"mine": {}}}},
+                {"name": {"type": "user"}, "config": {"mcp_servers": {"mine": {"command": "/m"}}}},
             ],
         }})
     }

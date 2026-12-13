@@ -2304,6 +2304,36 @@ mod tests {
         });
     }
     #[test]
+    fn a_live_worker_is_listed_watched_and_leaves_when_closed() {
+        in_context(async {
+            let (_dir, sup, root) = harness();
+            let told = Rc::new(std::cell::Cell::new(0));
+            let watcher: Rc<dyn Fn()> = Rc::new({
+                let told = told.clone();
+                move || told.set(told.get() + 1)
+            });
+            sup.watch_registry(Rc::downgrade(&watcher));
+            let receipt = sup
+                .spawn_worker(&root, spawn_request("listed"))
+                .await
+                .unwrap();
+            let worker = spawned(&receipt);
+            pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
+            let thread = sup.state.borrow().roots[&root].row.root_thread_id.clone();
+            let listed = sup.live_agents();
+            assert_eq!(listed.len(), 1, "the root itself is not a worker");
+            assert_eq!(listed[0].thread, thread);
+            assert_eq!(listed[0].id, worker.to_string());
+            pump_until(|| told.get() > 0).await;
+
+            let before = told.get();
+            let scope = sup.worker_scope(&thread, &worker).unwrap();
+            sup.close_human(&scope);
+            pump_until(|| sup.live_agents().is_empty() && told.get() > before).await;
+            stop(&sup).await;
+        });
+    }
+    #[test]
     fn many_changes_in_one_pass_build_each_threads_registry_once() {
         #[derive(Default)]
         struct Listed(std::cell::Cell<usize>);
@@ -3093,6 +3123,8 @@ pub(super) struct Runtime {
     pub dispatching: HashSet<OperationId>,
     pub waits: HashMap<(ConnId, u64), WorkerId>,
     pub subscribers: Vec<(String, Weak<dyn WorkerSubscriber>)>,
+    /// Told after any tree's registry changed ([`Supervisor::watch_registry`]).
+    pub registry_watchers: Vec<Weak<dyn Fn()>>,
     pub shutting_down: bool,
     /// `commit_revoke` futures not yet finished. Quitting waits for them before the store
     /// writer closes, so the shutdown revocation is saved rather than refused.
@@ -4800,6 +4832,55 @@ impl Supervisor {
             },
         );
     }
+    /// Calls `watcher` after the registry of any tree changes, for as long as it is held.
+    pub(crate) fn watch_registry(&self, watcher: Weak<dyn Fn()>) {
+        self.state.borrow_mut().registry_watchers.push(watcher);
+    }
+    /// Every delegated worker of every tree that is working or whose process is up.
+    pub(crate) fn live_agents(&self) -> Vec<crate::window::LiveAgent> {
+        use crate::window::{Agent, AgentState, LiveAgent};
+        let state = self.state.borrow();
+        state
+            .workers
+            .iter()
+            .filter(|(_, w)| {
+                w.row.parent_id.is_some()
+                    && !matches!(w.row.state.as_str(), "closed" | "failed")
+                    && (w.at_work() || !w.generations.is_empty())
+            })
+            .filter_map(|(id, w)| {
+                let thread = state.roots.get(&w.root)?.row.root_thread_id.clone();
+                let identity = w.parsed.borrow_mut().identity(&w.row);
+                let model = identity.and_then(|i| i.model.effective.or(i.model.requested));
+                let agent_state = if w.waiting_on_user() {
+                    AgentState::Waiting
+                } else if w.row.state == "stopping" {
+                    AgentState::Stopping
+                } else if w.run.is_some() && w.row.state != "starting" {
+                    AgentState::Running
+                } else if w.at_work() {
+                    AgentState::Starting
+                } else {
+                    AgentState::Idle
+                };
+                Some(LiveAgent {
+                    thread,
+                    id: id.to_string(),
+                    parent: w.row.parent_id.clone(),
+                    agent: Agent {
+                        name: w.row.name.clone(),
+                        agent: w.driver.info().label.to_owned(),
+                        model,
+                        state: agent_state,
+                        since: w
+                            .run
+                            .as_ref()
+                            .and_then(|run| state.run_started.get(run).copied()),
+                    },
+                })
+            })
+            .collect()
+    }
     /// Lists each subscribed thread's workers, once per thread, to its subscribers.
     fn publish_registry(&self) {
         let mut threads: BTreeMap<String, Vec<Rc<dyn WorkerSubscriber>>> = BTreeMap::new();
@@ -4822,6 +4903,18 @@ impl Supervisor {
             for sub in subscribers {
                 sub.registry(&thread, &workers);
             }
+        }
+        let watchers: Vec<_> = {
+            let mut state = self.state.borrow_mut();
+            state.registry_watchers.retain(|w| w.strong_count() > 0);
+            state
+                .registry_watchers
+                .iter()
+                .filter_map(Weak::upgrade)
+                .collect()
+        };
+        for watcher in watchers {
+            watcher();
         }
     }
     pub(super) fn summaries(&self, thread: &str) -> Vec<WorkerSummary> {

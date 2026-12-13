@@ -757,6 +757,7 @@ impl WorkerSubscriber for Subscriber {
         }
         drop(state);
         inner.queue_worker_flush();
+        inner.open_pending_inspect();
         let at = Some(super::activity_map::now_ms());
         let revision = inner.activity.borrow().revision;
         {
@@ -814,6 +815,15 @@ impl Subscriber {
 }
 
 impl ChatView {
+    /// Opens `worker` in the inspector, at once or when the registry first lists it.
+    pub(crate) fn inspect_worker(&self, worker: &str) {
+        let Some(inner) = self.imp().inner.borrow().clone() else {
+            return;
+        };
+        *inner.pending_inspect.borrow_mut() = Some(worker.to_owned());
+        inner.open_pending_inspect();
+    }
+
     pub(crate) fn delegation_subscriber(&self, root_thread: &str) -> Rc<dyn WorkerSubscriber> {
         Rc::new(Subscriber {
             root_thread: root_thread.to_owned(),
@@ -1115,6 +1125,25 @@ impl Inner {
         LAST_WORKER_NOTICE.with(|last| *last.borrow_mut() = Some(message.to_owned()));
         if let Some(overlay) = self.widget.upgrade().and_then(|view| view.toast_overlay()) {
             overlay.add_toast(adw::Toast::new(message));
+        }
+    }
+
+    fn open_pending_inspect(self: &Rc<Self>) {
+        let Some(id) = self.pending_inspect.borrow().clone() else {
+            return;
+        };
+        let open = self.worker_inspector.borrow().clone();
+        if let Some(open) = open {
+            if open.worker == id {
+                self.pending_inspect.borrow_mut().take();
+                return;
+            }
+            if self.delegation.borrow().worker(&id).is_some() {
+                open.panel.dialog().force_close();
+            }
+        }
+        if self.open_worker(&id) {
+            self.pending_inspect.borrow_mut().take();
         }
     }
 
@@ -2694,6 +2723,7 @@ pub(crate) mod tests {
     /// Called by the existing construction smoke test on its private display.
     pub(crate) fn ui_checks() {
         worker_shelf_ui_checks();
+        inspect_before_listed_ui_checks();
         bypass_allows_worker_requests_ui_checks();
         requests_across_runs_ui_checks();
         let backend = Rc::new(Backend {
@@ -2877,6 +2907,29 @@ pub(crate) mod tests {
         subscriber.registry("root-thread", &[idle]);
         inner.refresh_status();
         assert_eq!(inner.thinking.shown(), None);
+    }
+
+    /// A worker asked for before the registry lists it is inspected once it does, once.
+    fn inspect_before_listed_ui_checks() {
+        let view = ChatView::new(Rc::new(Backend {
+            actions: RefCell::new(Vec::new()),
+            diff_scopes: RefCell::new(Vec::new()),
+            root_answers: Cell::new(0),
+            mode: Cell::new(Mode::Ask),
+            process: Cell::new(None),
+            reads: RefCell::default(),
+        }));
+        let subscriber = view.delegation_subscriber("root-thread");
+        let inner = view.inner().expect("inner");
+        view.inspect_worker("w_workerAA");
+        assert!(inner.worker_inspector.borrow().is_none());
+        subscriber.registry("root-thread", &[summary("w_workerAA", "r_firstRun")]);
+        let open = inner.worker_inspector.borrow().clone().expect("inspector");
+        assert_eq!(open.worker, "w_workerAA");
+        view.inspect_worker("w_workerAA");
+        let again = inner.worker_inspector.borrow().clone().expect("inspector");
+        assert!(Rc::ptr_eq(&open, &again));
+        open.panel.dialog().force_close();
     }
 
     fn worker_shelf_ui_checks() {

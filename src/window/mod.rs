@@ -1,5 +1,8 @@
 //! Main window implementation for Agent Terminal.
 
+mod agents;
+mod agents_model;
+pub(crate) use agents_model::{Agent, AgentState, Worker as LiveAgent};
 pub(crate) mod compare;
 mod diff_panel;
 mod imp;

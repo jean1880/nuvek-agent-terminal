@@ -102,7 +102,7 @@ fn tab_open_in(path: &std::path::Path) -> bool {
 
 /// Every window of the application, including one holding only terminal tabs, and any window
 /// an open thread is registered to that the application does not list.
-fn every_window() -> Vec<crate::window::AgentTerminalWindow> {
+pub(super) fn every_window() -> Vec<crate::window::AgentTerminalWindow> {
     let mut windows: Vec<crate::window::AgentTerminalWindow> = gtk4::gio::Application::default()
         .and_downcast::<gtk4::Application>()
         .map(|app| {

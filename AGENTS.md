@@ -424,7 +424,11 @@ Architectural mandates, standards, and workflows for this codebase.
     generation of its own and draws each side's diff with the diff panel's read-only file list,
     `diff_panel::read_only_files`; a footer under the columns shows each one's `KeepState`, its
     Keep This One calling the caller back with the column, `connect_keep`; it knows nothing of
-    forks), `window/imp/fork_compare.rs`
+    forks), `window/agents.rs` / `window/agents_model.rs` (the Running Agents window, a window of
+    its own that only reads; the model is GTK-free. It is redrawn, only where rows differ, by
+    `Supervisor::watch_registry` and by a window's `refresh_sidebar`, never by polling, so a new
+    kind of thread state must reach one of them; its one-second tick runs only while it is shown
+    and a run is timed), `window/imp/fork_compare.rs`
     (Compare with… reads any two visible threads, including archived ones, from their first
     message; it offers neither fork changes nor Keep, and hidden delegated backing threads
     never enter its picker or columns. Compare with Fork…, `/compare` and the fork toast's

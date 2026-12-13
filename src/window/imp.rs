@@ -20,7 +20,10 @@ pub(super) mod schedules;
 mod setup;
 mod spending;
 mod thread_menu;
+#[cfg(test)]
+pub(super) use threads::agent_test_support;
 mod threads;
+pub(super) use threads::all_agent_roots;
 mod uninstall_prefs;
 
 #[cfg(test)]
@@ -289,6 +292,12 @@ const SHORTCUTS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
         <child>
           <object class="GtkShortcutsGroup">
             <property name="title">Navigation &amp; Tabs</property>
+            <child>
+              <object class="GtkShortcutsShortcut">
+                <property name="accelerator">&lt;Primary&gt;&lt;Shift&gt;M</property>
+                <property name="title">Running Agents</property>
+              </object>
+            </child>
             <child>
               <object class="GtkShortcutsShortcut">
                 <property name="accelerator">&lt;Primary&gt;Tab &lt;Primary&gt;Page_Down</property>
@@ -2541,6 +2550,10 @@ impl AgentTerminalWindow {
             debug!("Action: Preferences");
             imp.show_preferences();
         });
+        self.add_win_action("agents", |imp| {
+            debug!("Action: Running Agents");
+            super::agents::show(&imp.obj());
+        });
         self.add_win_action("spending", |imp| {
             debug!("Action: Spending");
             imp.show_spending();
@@ -3544,6 +3557,7 @@ impl AgentTerminalWindow {
         menu.append_section(None, &support);
         let app = gtk4::gio::Menu::new();
         app.append(Some(&update_menu_label()), Some("win.check-updates"));
+        app.append(Some("Running Agents"), Some("win.agents"));
         app.append(Some("Spending…"), Some("win.spending"));
         app.append(Some("Scheduled Prompts…"), Some("win.schedules"));
         app.append(Some("Settings"), Some("win.preferences"));
@@ -10100,6 +10114,7 @@ mod tests {
             app_actions,
             [
                 "win.check-updates",
+                "win.agents",
                 "win.spending",
                 "win.schedules",
                 "win.preferences",

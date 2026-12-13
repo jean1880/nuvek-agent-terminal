@@ -268,7 +268,9 @@ pub const CLAUDE_CHILD_CORE_WRITE: &[&str] = &[
 ];
 /// Claude child `--tools` for `ask` and `accept_edits`: the core, then extras that a CLI version
 /// may not have (it drops a name it does not know, and renames others), so the read-back
-/// accepts their absence. Claude's own sub-agent tools are not among them. The parent's
+/// accepts their absence. `Task` is Claude's own sub-agent tool (`Agent` is its alias and never
+/// shows in `init.tools`, so `Agent` stays unexpected and fails the read-back should a CLI ever
+/// list it). A sub-agent's own tool calls reach the same gate as the worker's. The parent's
 /// declared capabilities bound what a call may do.
 pub const CLAUDE_CHILD_TOOLS_WRITE: &[&str] = &[
     "Read",
@@ -284,6 +286,7 @@ pub const CLAUDE_CHILD_TOOLS_WRITE: &[&str] = &[
     "TaskGet",
     "TaskList",
     "TaskUpdate",
+    "Task",
     "WebFetch",
     "WebSearch",
 ];
@@ -725,10 +728,15 @@ mod tests {
         );
         for args in [plan, write] {
             assert!(!args.iter().any(|a| a.contains("atdc_")));
-            // No sub-agent tool: `Task` and `Agent` as whole names in the `--tools` list.
+            // `Agent` is never named; `Task` only in a writing worker's list.
             let list = args.iter().skip_while(|a| *a != "--tools").nth(1);
             if let Some(list) = list {
-                assert!(!list.split(',').any(|t| matches!(t, "Task" | "Agent")));
+                assert!(!list.split(',').any(|t| t == "Agent"));
+                assert_eq!(
+                    list.split(',').any(|t| t == "Task"),
+                    list.split(',').any(|t| t == "Bash"),
+                    "Task goes with the writing list only"
+                );
             }
             assert!(!args.iter().any(|a| a.contains("Agent")));
         }
@@ -779,7 +787,8 @@ mod tests {
 
     /// A writing worker is started with, and its init is checked against, the same list: the
     /// web, background-shell and task-list tools in addition to the file and shell ones,
-    /// and never a sub-agent tool. A plan worker's list is unchanged.
+    /// and `Task` (Claude's sub-agent tool, an optional extra), never `Agent`. A plan worker's
+    /// list is unchanged.
     #[test]
     fn a_writing_child_gets_the_full_tool_list_and_a_plan_child_does_not() {
         let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
@@ -807,7 +816,7 @@ mod tests {
             ] {
                 assert!(passed.contains(&tool), "{mode:?} {tool}");
             }
-            assert!(!passed.iter().any(|t| matches!(*t, "Task" | "Agent")));
+            assert!(passed.contains(&"Task") && !passed.contains(&"Agent"));
             assert!(CLAUDE_CHILD_CORE_WRITE
                 .iter()
                 .all(|t| CLAUDE_CHILD_TOOLS_WRITE.contains(t)));
@@ -825,7 +834,7 @@ mod tests {
                 );
             }
             // A built-in outside the list fails, however it is named.
-            for extra in ["Task", "Agent", "MultiEdit", "TodoWrite", "Skill"] {
+            for extra in ["Agent", "MultiEdit", "TodoWrite", "Skill"] {
                 let mut with = init.clone();
                 with.push(extra.to_owned());
                 assert!(

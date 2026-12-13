@@ -774,13 +774,42 @@ Architectural mandates, standards, and workflows for this codebase.
   denied by `ChildAuthority::judge`, so neither the user's rules nor dangerous permissive mode can
   approve it. With nothing declared the task mode decides, and the user's shell and edit rules
   reach a writing child within it (`rule_may_apply`); a plan child has no network unless declared.
-  A delegated Claude worker in `ask` or `accept_edits` is started with Claude's tool list less
-  its sub-agent tools (`CLAUDE_CHILD_TOOLS_WRITE`: the file tools and `Bash`, then `Monitor`,
-  `TaskStop`, `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`, `WebFetch`, `WebSearch`). Its
+  A delegated Claude worker in `ask` or `accept_edits` is started with Claude's tool list
+  (`CLAUDE_CHILD_TOOLS_WRITE`: the file tools and `Bash`, then `Monitor`,
+  `TaskStop`, `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`, `Task`, `WebFetch`, `WebSearch`). Its
   `system/init` must hold the whole core (`CLAUDE_CHILD_CORE_WRITE`: `Read`, `Glob`, `Grep`, `Edit`,
   `Write`, `NotebookEdit`, `Bash`) and nothing outside the list; an extra a CLI version lacks
   (it drops a name it does not know) is not a failure. A plan worker keeps `Read`, `Glob` and
-  `Grep`. For the declared limit above the web tools and `Monitor`'s `ws` form are `network`;
+  `Grep`. `Task` is Claude's own sub-agent tool, for a writing worker only (`init.tools` names
+  it `Task`, the model's call is named `Agent`; `Agent` is never in the list, so one listed
+  separately fails the read-back). Claude does not ask `can_use_tool` for the call itself in
+  `default` mode, but every sub-agent tool call that needs permission there (auto-allowed reads
+  do not) comes back as `can_use_tool` on the worker's own stream (tied to its sub-agent by
+  `agent_id`, observed live on Claude Code 2.1.346 under `--restricted`), so
+  `ChildAuthority::judge` judges it exactly as the worker's own, the worktree and the declared
+  limits included. The tool's input has no permission-mode field there, and `mode:
+  "bypassPermissions"` or `"acceptEdits"` passed anyway is ignored (the sub-agent's write still
+  asked), as is a project agent definition's `permissionMode` (`--restricted` loads none).
+  **Today the `Agent`/`Task` call itself is never judged** (Claude raises no `can_use_tool` for
+  it), so the safety of enabling it rests on two facts verified on 2.1.346: (a) Claude ignores a
+  `mode` passed to it, and (b) `isolation: "remote"` runs locally in headless or restricted mode
+  (`task_type: local_agent`, `spawn_depth: 1`, no remote session; in an untrusted folder
+  `--restricted` refuses both isolations outright), so its tool calls reach `can_use_tool` like any
+  other. `isolation: "worktree"` runs in `<folder>/.claude/worktrees/agent-<id>`, inside the
+  worker's folder and so its lease; its edits are judged there, possibly as sensitive (the
+  `.claude/` path), which only asks more. `decide` still refuses a call whose input has a top-level
+  `mode`, `permissionMode`, `permission_mode`, `permissions` or `isolation` that is not null
+  (matched by key, in any case or separator): defence in depth for a CLI
+  that may one day raise `can_use_tool` for the call or honour such a field. If a version breaks (a)
+  or (b), the tool must come out of the list.
+  `claude::tests::a_remote_isolation_call_is_read_as_a_local_sub_agent` pins (b) from a recorded
+  start. `decide` lets `Task`/`Agent`
+  through to that ordinary gate (Defer) only for a
+  writing Claude worker; a plan worker and every other driver's sub-agent tool stay denied, and so
+  does a shell command (`Bash`, `Monitor`) that launches an agent CLI, which would escape
+  supervision. If a CLI version stops asking for a sub-agent's calls, the tool must come out of the
+  list again. `authority::tests::a_claude_sub_agents_edit_is_judged_like_the_workers_own` proves it
+  from a recorded frame, and the activity panel shows the sub-agents through `Workers::nested`. For the declared limit above the web tools and `Monitor`'s `ws` form are `network`;
   `Monitor`, `TaskStop` (and the older `BashOutput`, `KillShell`) are `exec`; the todo tools are reads.
   `authority::tests::a_declared_limit_is_refused_and_no_rule_reaches_past_it` proves these.
   A Claude profile's optional `child_mcp_servers` (`agent_core::delegation::launch::ChildMcpServer`,
@@ -877,7 +906,8 @@ Architectural mandates, standards, and workflows for this codebase.
   (default 15, 0 never; Settings → General → Threads) unseen and unheard from, the window's minute sweep
   (`suspend_idle_threads`) asks `ChatSession::suspend_if_idle`, which stops the agent process
   only when nothing would be lost (`Inner::suspend_blocker`: no turn, queue, approval, permission
-  card, model change, handoff, rebind, background tasks, Codex session grants, unresumable Codex thread, no
+  card, model change, handoff, rebind, background tasks (a Claude backgrounded sub-agent counts
+  even when Claude's task list does not carry it: `ClaudeAdapter::shown_tasks`), Codex session grants, unresumable Codex thread, no
   conversation yet, Bypass, delegated worker, active provider workers; the window adds background
   work, delegated runs, a delegated sub-agent's open question and
   pending sends). A delegation root suspends only with its hooks' consent

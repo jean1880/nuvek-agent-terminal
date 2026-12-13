@@ -69,6 +69,25 @@ fn agy_mcp(input: &Value) -> Effect {
     }
 }
 
+/// Whether a sub-agent call's input names a permission mode under any spelling in use.
+fn names_permission_mode(input: &Value) -> bool {
+    input.as_object().is_some_and(|fields| {
+        fields.iter().any(|(key, value)| {
+            let key = key.to_ascii_lowercase().replace(['_', '-'], "");
+            !value.is_null() && matches!(key.as_str(), "mode" | "permissionmode" | "permissions")
+        })
+    })
+}
+
+/// Whether a sub-agent call's input names an isolation (`worktree`, `remote`, anything).
+fn names_isolation(input: &Value) -> bool {
+    input.as_object().is_some_and(|fields| {
+        fields
+            .iter()
+            .any(|(key, value)| key.eq_ignore_ascii_case("isolation") && !value.is_null())
+    })
+}
+
 /// What a provider tool call does. Anything not listed is `Unknown`.
 pub(crate) fn effect(driver: Driver, tool: &str, input: &Value) -> Effect {
     match driver {
@@ -356,6 +375,40 @@ impl ChildAuthority {
             };
         }
         match effect {
+            // Claude's own sub-agent tool is the one exception, for a writing worker only. The
+            // sub-agent's tool calls come back as `can_use_tool` requests on the worker's own
+            // stream (tied to it by `agent_id`), so each is judged below like the worker's own.
+            //
+            // Claude 2.1.346's tool takes no permission mode and ignores one that is passed (a
+            // sub-agent's writes still asked), but the call itself is never put to this gate, so a
+            // CLI that honoured one would let a sub-agent past it. A call that names one is
+            // refused.
+            Effect::Delegate
+                if self.params.driver == Driver::Claude
+                    && self.params.task_mode.writes()
+                    && names_permission_mode(input) =>
+            {
+                return GateVerdict::Deny {
+                    reason: "a sub-agent cannot be given a permission mode".to_owned(),
+                }
+            }
+            //
+            // `isolation` (`worktree`, `remote`) is refused too. Under `--restricted` in an
+            // untrusted folder Claude refuses both ("No worktree made: --restricted needs a
+            // trusted folder"), but that is the folder's trust, not the value's: a remote
+            // sub-agent would run where none of its calls reach this gate, and a worktree one
+            // would work outside the lease.
+            Effect::Delegate
+                if self.params.driver == Driver::Claude
+                    && self.params.task_mode.writes()
+                    && names_isolation(input) =>
+            {
+                return GateVerdict::Deny {
+                    reason: "a sub-agent cannot be given its own isolation".to_owned(),
+                }
+            }
+            Effect::Delegate
+                if self.params.driver == Driver::Claude && self.params.task_mode.writes() => {}
             Effect::Delegate => {
                 return GateVerdict::Deny {
                     reason: "delegated agents cannot start their own sub-agents".to_owned(),
@@ -1016,6 +1069,129 @@ mod tests {
         )));
     }
 
+    /// A recorded `can_use_tool` request for a tool call a Claude sub-agent (started by the
+    /// worker's `Task` tool) made: it arrives on the worker's own stream, tied to its sub-agent
+    /// only by `agent_id`. It is judged as the worker's own call would be: the gate neither
+    /// reads that field nor lets it widen anything.
+    #[test]
+    fn a_claude_sub_agents_edit_is_judged_like_the_workers_own() {
+        use agent_core::adapter::Adapter;
+        use agent_core::event::Event;
+
+        const FRAME: &str =
+            include_str!("../../tests/fixtures/real/claude/subagent-can-use-tool.json");
+        let frame: Value = serde_json::from_str(FRAME).expect("fixture");
+        assert!(frame["request"]["agent_id"].is_string());
+        let f = Fixture::new();
+        for mode in [TaskMode::Ask, TaskMode::AcceptEdits] {
+            let gate = f.gate(Driver::Claude, mode);
+            for (path, inside) in [(f.inside(), true), (f.outside(), false)] {
+                let mut with_path = frame.clone();
+                with_path["request"]["input"]["file_path"] = json!(path);
+                let mut adapter = agent_core::claude::ClaudeAdapter::new();
+                let out = adapter.feed(&with_path.to_string());
+                let Some(Event::ApprovalRequested { tool, input, .. }) =
+                    out.first().map(|e| &e.event)
+                else {
+                    panic!("{out:?}");
+                };
+                assert_eq!(tool, "Write");
+                let own = gate.judge("Write", input, None);
+                assert_eq!(gate.judge(tool, input, None), own);
+                if inside {
+                    assert_eq!(own, GateVerdict::Defer, "{mode:?}");
+                } else {
+                    assert!(is_ask_only(&own), "{mode:?} {own:?}");
+                }
+            }
+        }
+        // The recorded frame as the adapter reads it, judged under each narrowing.
+        let mut with_path = frame.clone();
+        with_path["request"]["input"]["file_path"] = json!(f.inside());
+        let mut adapter = agent_core::claude::ClaudeAdapter::new();
+        let out = adapter.feed(&with_path.to_string());
+        let Some(Event::ApprovalRequested { tool, input, .. }) = out.first().map(|e| &e.event)
+        else {
+            panic!("{out:?}");
+        };
+        // Declared capabilities without `edit`: refused, not asked.
+        let exec_only = f.gate_with(
+            Driver::Claude,
+            TaskMode::AcceptEdits,
+            Some(vec![Capability::Exec]),
+        );
+        assert!(is_deny(&exec_only.judge(tool, input, None)));
+        let gate = f.gate(Driver::Claude, TaskMode::AcceptEdits);
+        assert_eq!(gate.judge(tool, input, None), GateVerdict::Defer);
+        // The parent narrowed to Plan, or the authority revoked: nothing runs, edit or sub-agent.
+        for live in [
+            fixed_live(true, false, Mode::Plan),
+            fixed_live(false, false, Mode::AcceptEdits),
+        ] {
+            f.live.set(live);
+            assert!(is_deny(&gate.judge(tool, input, None)), "{live:?}");
+            for agent_tool in ["Task", "Agent"] {
+                assert!(is_deny(&gate.judge(agent_tool, &json!({}), None)));
+            }
+        }
+        f.live.set(fixed_live(true, false, Mode::AcceptEdits));
+
+        // The call that starts a sub-agent names no permission mode in 2.1.346's schema, and a
+        // field that does is ignored there (the sub-agent's write still asked, see the recorded
+        // frame above); the gate refuses it anyway, whatever it is called.
+        const CALL: &str =
+            include_str!("../../tests/fixtures/real/claude/subagent-agent-call-with-mode.json");
+        let call: Value = serde_json::from_str(CALL).expect("fixture");
+        let agent_input = call["message"]["content"][0]["input"].clone();
+        assert_eq!(call["message"]["content"][0]["name"], "Agent");
+        for agent_tool in ["Task", "Agent"] {
+            let reason = match gate.judge(agent_tool, &agent_input, None) {
+                GateVerdict::Deny { reason } => reason,
+                v => panic!("{v:?}"),
+            };
+            assert_eq!(reason, "a sub-agent cannot be given a permission mode");
+            let mut plain = agent_input.clone();
+            plain.as_object_mut().expect("object").remove("mode");
+            assert_eq!(gate.judge(agent_tool, &plain, None), GateVerdict::Defer);
+            for key in ["permissionMode", "permission_mode"] {
+                let mut other = plain.clone();
+                other[key] = json!("acceptEdits");
+                assert!(is_deny(&gate.judge(agent_tool, &other, None)), "{key}");
+            }
+        }
+
+        // `isolation` (the recorded call: Claude refused it under `--restricted` in an untrusted
+        // folder) is refused whatever its value, for `Task` and `Agent` alike.
+        const ISOLATION: &str = include_str!(
+            "../../tests/fixtures/real/claude/subagent-agent-call-with-isolation.json"
+        );
+        let isolation: Value = serde_json::from_str(ISOLATION).expect("fixture");
+        assert_eq!(isolation["call"]["name"], "Agent");
+        assert_eq!(isolation["result"]["is_error"], true);
+        let mut plain = isolation["call"]["input"].clone();
+        for agent_tool in ["Task", "Agent"] {
+            for value in ["remote", "worktree", "anything"] {
+                plain["isolation"] = json!(value);
+                let reason = match gate.judge(agent_tool, &plain, None) {
+                    GateVerdict::Deny { reason } => reason,
+                    v => panic!("{v:?}"),
+                };
+                assert_eq!(reason, "a sub-agent cannot be given its own isolation");
+            }
+            plain.as_object_mut().expect("object").remove("isolation");
+            assert_eq!(gate.judge(agent_tool, &plain, None), GateVerdict::Defer);
+        }
+
+        // A plan worker never gets as far: a sub-agent of its own is refused, and so is its edit.
+        let plan = f.gate(Driver::Claude, TaskMode::Plan);
+        assert!(is_deny(&plan.judge("Task", &json!({}), None)));
+        assert!(is_deny(&plan.judge(
+            "Write",
+            &json!({"file_path": f.inside()}),
+            None
+        )));
+    }
+
     fn is_deny(v: &GateVerdict) -> bool {
         matches!(v, GateVerdict::Deny { .. })
     }
@@ -1274,11 +1450,19 @@ mod tests {
     }
 
     #[test]
-    fn delegate_and_foreign_mcp_always_denied() {
+    fn delegate_is_for_a_writing_claude_worker_only_and_foreign_mcp_is_denied() {
         let f = Fixture::new();
         for mode in TaskMode::ALL {
             let claude = f.gate(Driver::Claude, mode);
-            assert!(is_deny(&claude.judge("Task", &json!({}), None)));
+            // Claude's own sub-agent tool is for a writing worker only.
+            for tool in ["Task", "Agent"] {
+                let v = claude.judge(tool, &json!({}), None);
+                if mode.writes() {
+                    assert_eq!(v, GateVerdict::Defer, "{mode:?} {tool}");
+                } else {
+                    assert!(is_deny(&v), "{mode:?} {tool}");
+                }
+            }
             assert!(is_deny(&claude.judge("mcp__github__x", &json!({}), None)));
             let agy = f.gate(Driver::Agy, mode);
             assert!(is_deny(&agy.judge("invoke_subagent", &json!({}), None)));

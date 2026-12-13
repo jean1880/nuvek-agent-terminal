@@ -124,6 +124,20 @@ fn turn_usage_of(tokens: Usage, cost_usd: Option<f64>) -> TurnUsage {
     }
 }
 
+/// What one stored turn-completed event used, as delegation reports it. `cost_from` is
+/// [`Store::spend_cost_from`].
+pub(super) fn turn_usage(
+    seq: i64,
+    usage: Option<&Usage>,
+    cost_usd: Option<f64>,
+    billing: Option<Billing>,
+    cost_from: i64,
+) -> TurnUsage {
+    let billing = billing.unwrap_or(Billing::Unknown);
+    let cost = trusted_cost(cost_usd, billing, seq, cost_from);
+    turn_usage_of(usage.cloned().unwrap_or_default(), cost)
+}
+
 /// A turn as read, before the day is known.
 struct Turn {
     seq: i64,
@@ -194,7 +208,7 @@ impl Store {
 
     /// The `seq` above which a turn's cost is trusted. With no key yet (the writer could not
     /// record it) or an unreadable one, none is: a running total is never summed.
-    fn spend_cost_from(&self) -> Result<i64> {
+    pub(super) fn spend_cost_from(&self) -> Result<i64> {
         Ok(match self.meta(SPEND_COST_FROM_KEY)? {
             None => {
                 tracing::debug!("no spending marker yet; stored costs are withheld");
@@ -205,19 +219,6 @@ impl Store {
                 i64::MAX
             }),
         })
-    }
-
-    /// What one stored turn-completed event used, as delegation reports it.
-    pub(super) fn turn_usage(
-        &self,
-        seq: i64,
-        usage: Option<&Usage>,
-        cost_usd: Option<f64>,
-        billing: Option<Billing>,
-    ) -> Result<TurnUsage> {
-        let billing = billing.unwrap_or(Billing::Unknown);
-        let cost = trusted_cost(cost_usd, billing, seq, self.spend_cost_from()?);
-        Ok(turn_usage_of(usage.cloned().unwrap_or_default(), cost))
     }
 
     /// What `worker`'s completed turns used: every turn of its hidden backing thread, whatever

@@ -226,6 +226,9 @@ Architectural mandates, standards, and workflows for this codebase.
     timeout).
   - `agent-kit`'s `store` is the SQLite thread store (threads, provider
     threads, scrubbed events, app meta such as the open-thread list).
+    A stored `turn_completed` leaves out a token count its agent gave none of, which an older
+    build, requiring `input_tokens` and `output_tokens`, fails to load: accepted, since like a
+    migration it means an older build cannot read every newer store.
     `store_writer` is the one thread that writes it: the app's main thread
     queues every write there through a `StoreHandle` (never writing in place on
     a file store), reads that need their own writes wait on its barrier (and

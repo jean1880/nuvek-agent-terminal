@@ -466,7 +466,7 @@ impl CodexAdapter {
             worker_turns: HashMap::new(),
             worker_waits: BTreeMap::new(),
             usage_total: None,
-            usage_base: Usage::default(),
+            usage_base: nothing_counted(),
             resumed: false,
             context: None,
             compact_pending: false,
@@ -1516,8 +1516,9 @@ impl CodexAdapter {
         };
         let usage = self.usage_total.clone().and_then(|total| {
             let base = &self.usage_base;
+            // An unknown base leaves its count unknown, never the thread's whole history.
             let less = |total: Option<u64>, base: Option<u64>| {
-                total.map(|t| t.saturating_sub(base.unwrap_or(0)))
+                total.zip(base).map(|(t, b)| t.saturating_sub(b))
             };
             let delta = Usage {
                 input_tokens: less(total.input_tokens, base.input_tokens),
@@ -1631,16 +1632,15 @@ impl CodexAdapter {
         };
         if let Some(total) = usage.get("total") {
             let total = usage_of(total);
-            if self.usage_total.is_none() {
+            if self.usage_total.is_none() && self.resumed {
                 // A resumed thread's total holds the turns of earlier processes, which were
                 // counted then. The first reading of a turn holds them plus its `last` call; one
                 // outside any turn is all of them.
                 let turn = params.get("turnId").and_then(Value::as_str);
                 if self.turn_id.is_some() && self.turn_id.as_deref() == turn {
-                    if let Some(last) = usage.get("last").map(usage_of) {
-                        self.usage_base = before_call(&total, &last);
-                    }
-                } else if self.resumed {
+                    let last = usage.get("last").map(usage_of).unwrap_or_default();
+                    self.usage_base = before_call(&total, &last);
+                } else {
                     self.usage_base = total.clone();
                 }
             }
@@ -2654,7 +2654,7 @@ impl Adapter for CodexAdapter {
         self.worker_waits.clear();
         self.worker_turns.clear();
         self.usage_total = None;
-        self.usage_base = Usage::default();
+        self.usage_base = nothing_counted();
         self.resumed = false;
         self.context = None;
         self.compact_pending = false;
@@ -3684,9 +3684,20 @@ fn usage_of(breakdown: &Value) -> Usage {
     }
 }
 
-/// What a thread's cumulative `total` was before the model call `last`.
+/// The base of a thread no earlier process ran a turn of.
+fn nothing_counted() -> Usage {
+    Usage {
+        input_tokens: Some(0),
+        output_tokens: Some(0),
+        cached_input_tokens: Some(0),
+        reasoning_tokens: Some(0),
+    }
+}
+
+/// What a thread's cumulative `total` was before the model call `last`; a count either of them
+/// lacks is unknown.
 fn before_call(total: &Usage, last: &Usage) -> Usage {
-    let less = |t: Option<u64>, l: Option<u64>| t.map(|t| t.saturating_sub(l.unwrap_or(t)));
+    let less = |t: Option<u64>, l: Option<u64>| t.zip(l).map(|(t, l)| t.saturating_sub(l));
     Usage {
         input_tokens: less(total.input_tokens, last.input_tokens),
         output_tokens: less(total.output_tokens, last.output_tokens),
@@ -7408,6 +7419,70 @@ mod tests {
         let mut a = resumed();
         a.feed(&usage("t1", 100, 40));
         assert_eq!(counted(&mut a), fifty);
+    }
+
+    /// Without the call's own count, what a resumed thread held before it cannot be told: the
+    /// turn's count is unknown, not the whole history, and the next turn counts again.
+    #[test]
+    fn a_resumed_thread_without_its_last_call_reports_no_count() {
+        let mut a = CodexAdapter::new().client_version("0.1.0");
+        a.argv(&session(Mode::Ask, Some("th-1")));
+        a.handshake();
+        a.feed(r#"{"id":2,"result":{"thread":{"id":"th-1"},"model":"m","cwd":"/work/repo"}}"#);
+        let mut turn = |id: &str, reading: &str| {
+            a.feed(&format!(
+                r#"{{"method":"turn/started","params":{{"threadId":"th-1","turn":{{"id":"{id}"}}}}}}"#
+            ));
+            a.feed(&format!(
+                r#"{{"method":"thread/tokenUsage/updated","params":{{"threadId":"th-1","turnId":"{id}","tokenUsage":{reading}}}}}"#
+            ));
+            a.feed(&format!(
+                r#"{{"method":"turn/completed","params":{{"threadId":"th-1","turn":{{"id":"{id}","status":"completed","error":null}}}}}}"#
+            ))
+            .into_iter()
+            .find_map(|e| match e.event {
+                Event::TurnCompleted { usage, .. } => Some(usage),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            turn("t1", r#"{"total":{"inputTokens":900,"outputTokens":90}}"#),
+            Some(None)
+        );
+        assert_eq!(
+            turn("t2", r#"{"total":{"inputTokens":930,"outputTokens":95}}"#),
+            Some(Some(Usage {
+                input_tokens: Some(30),
+                output_tokens: Some(5),
+                ..Usage::default()
+            }))
+        );
+    }
+
+    #[test]
+    fn a_resumed_threads_count_missing_from_its_last_call_is_unknown() {
+        let mut a = CodexAdapter::new().client_version("0.1.0");
+        a.argv(&session(Mode::Ask, Some("th-1")));
+        a.handshake();
+        a.feed(r#"{"id":2,"result":{"thread":{"id":"th-1"},"model":"m","cwd":"/work/repo"}}"#);
+        a.feed(r#"{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"t"}}}"#);
+        a.feed(
+            r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"th-1","turnId":"t","tokenUsage":{"total":{"inputTokens":900,"outputTokens":90},"last":{"inputTokens":20}}}}"#,
+        );
+        let done = a.feed(
+            r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t","status":"completed","error":null}}}"#,
+        );
+        let usage = done.into_iter().find_map(|e| match e.event {
+            Event::TurnCompleted { usage, .. } => usage,
+            _ => None,
+        });
+        assert_eq!(
+            usage,
+            Some(Usage {
+                input_tokens: Some(20),
+                ..Usage::default()
+            })
+        );
     }
 
     #[test]

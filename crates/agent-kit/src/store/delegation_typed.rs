@@ -61,6 +61,7 @@ use serde_json::{json, Value};
 use super::delegation::{
     EventLinkRow, MessageRow, NativeAliasRow, OperationRow, RootRow, RunRow, WorkerRow,
 };
+use super::spend::turn_usage;
 use super::{Result, Store, StoreError};
 
 /// A contract refusal: committed as far as it records anything, and returned to the caller.
@@ -2336,6 +2337,7 @@ impl Store {
         let scope: Vec<&str> = q.scope.iter().map(WorkerId::as_str).collect();
         let scope_set: HashSet<&str> = scope.iter().copied().collect();
         let caller = q.filter.caller.as_str();
+        let cost_from = self.spend_cost_from()?;
         let snapshot = q
             .snapshot
             .as_ref()
@@ -2358,7 +2360,9 @@ impl Store {
             for seq in seqs {
                 #[cfg(test)]
                 PAGE_ROWS.with(|c| c.set(c.get() + 1));
-                let Some(unit) = self.page_unit(seq, &scope_set, caller, q.filter.mailbox)? else {
+                let Some(unit) =
+                    self.page_unit(seq, &scope_set, caller, q.filter.mailbox, cost_from)?
+                else {
                     continue;
                 };
                 let res = Reservation::unit(&unit.value);
@@ -2459,6 +2463,7 @@ impl Store {
         scope: &HashSet<&str>,
         caller: &str,
         mailbox: bool,
+        cost_from: i64,
     ) -> Result<Option<PageUnit>> {
         let (at, json): (i64, String) = self
             .conn
@@ -2532,7 +2537,13 @@ impl Store {
                 cost_usd,
                 billing,
                 ..
-            } => Some(self.turn_usage(seq, usage.as_ref(), *cost_usd, *billing)?),
+            } => Some(turn_usage(
+                seq,
+                usage.as_ref(),
+                *cost_usd,
+                *billing,
+                cost_from,
+            )),
             _ => None,
         };
         let event = PageEvent {

@@ -2177,4 +2177,35 @@ mod tests {
             assert_eq!(codex_bridge_layers_ok(&unknown), None, "{unknown}");
         }
     }
+
+    /// The real `config/read` of codex-cli 0.161.0 over a user file and a project's: the
+    /// project adds `planted` and arguments to the user's `shared`.
+    #[test]
+    fn codex_inherits_from_a_recorded_layered_configuration() {
+        let result = include_str!(
+            "../../../../tests/fixtures/real/delegation/codex/d8-mcp-layers.app-server.jsonl"
+        )
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|line| {
+            line.pointer("/frame/result")
+                .filter(|r| r.get("layers").is_some())
+                .cloned()
+        })
+        .expect("the recorded config/read");
+        let shared = codex_child_mcp(&result, &ChildMcpGrants::default()).expect("layers");
+        let names: Vec<&str> = shared.grants.all_server_names().collect();
+        assert_eq!(names, ["fake"]);
+        assert_eq!(shared.tools["fake"], ["write_note"]);
+        assert_eq!(shared.cwd["fake"], None);
+        assert_eq!(
+            (
+                shared.skipped_project,
+                shared.skipped_changed,
+                shared.skipped_invalid_names
+            ),
+            (1, 0, 0)
+        );
+        assert_eq!(codex_bridge_layers_ok(&result), Some(true));
+    }
 }

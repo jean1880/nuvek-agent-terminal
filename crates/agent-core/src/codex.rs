@@ -4716,6 +4716,19 @@ mod tests {
         assert!(!shown.contains("super-secret-env"), "{shown}");
     }
 
+    /// What codex-cli 0.161.0 echoed for the plan policy is what the launch asks for.
+    #[test]
+    fn the_plan_approval_policy_is_the_one_codex_echoes() {
+        let echoed = include_str!(
+            "../../../tests/fixtures/real/delegation/codex/d9-plan-mcp-approval.app-server.jsonl"
+        )
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|line| line.pointer("/frame/result/approvalPolicy").cloned())
+        .expect("the recorded thread/start result");
+        assert_eq!(crate::delegation::launch::codex_plan_mcp_approval(), echoed);
+    }
+
     #[test]
     fn a_sharing_plan_child_asks_about_mcp_calls_and_nothing_else() {
         let asks = crate::delegation::launch::codex_plan_mcp_approval();

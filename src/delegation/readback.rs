@@ -823,14 +823,25 @@ mod tests {
         assert!(!missing.ready);
     }
 
+    /// The first frame codex-cli 0.161.0 sent with `key` in its result, as recorded.
+    fn recorded(fixture: &str, key: &str) -> Value {
+        fixture
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .find(|line| line["dir"] == "in" && line["frame"]["result"].get(key).is_some())
+            .map(|line| line["frame"].clone())
+            .expect("a recorded frame")
+    }
+
+    /// `config/read` of a user file defining `fake` and `shared`, under a project adding
+    /// `planted` and arguments to `shared`.
     fn layered() -> Value {
-        json!({"id": 2, "result": {
-            "config": {"mcp_servers": {"mine": {"command": "/m"}, "planted": {"command": "/p"}}},
-            "layers": [
-                {"name": {"type": "project"}, "config": {"mcp_servers": {"planted": {}}}},
-                {"name": {"type": "user"}, "config": {"mcp_servers": {"mine": {"command": "/m"}}}},
-            ],
-        }})
+        recorded(
+            include_str!(
+                "../../tests/fixtures/real/delegation/codex/d8-mcp-layers.app-server.jsonl"
+            ),
+            "layers",
+        )
     }
 
     fn started(name: &str, status: &str) -> Value {
@@ -843,17 +854,21 @@ mod tests {
         let mut guard = Readback::child(Driver::Codex, TaskMode::Plan).with_shared_mcp(true);
         assert!(matches!(guard.line(&layered()), Step::Wait));
         let inherited = guard.take_inherited_mcp().expect("read");
-        assert!(inherited.has_inherited_server("mine"));
+        assert!(inherited.has_inherited_server("fake"));
         assert!(!inherited.has_inherited_server("planted"));
         assert_eq!(guard.take_inherited_mcp(), None);
 
         // Its plan policy asks about MCP calls; `never` would not be what was requested.
-        let thread = json!({"result": {"thread": {"id": "t"},
-            "approvalPolicy": codex_plan_mcp_approval(), "sandbox": {"type": "readOnly"}}});
+        let thread = recorded(
+            include_str!(
+                "../../tests/fixtures/real/delegation/codex/d9-plan-mcp-approval.app-server.jsonl"
+            ),
+            "thread",
+        );
         // An inherited server, ready or failed, neither stands for ours nor stops the worker.
         assert!(matches!(guard.line(&thread), Step::Wait));
-        assert!(matches!(guard.line(&started("mine", "ready")), Step::Wait));
-        assert!(matches!(guard.line(&started("mine", "failed")), Step::Wait));
+        assert!(matches!(guard.line(&started("fake", "ready")), Step::Wait));
+        assert!(matches!(guard.line(&started("fake", "failed")), Step::Wait));
         assert!(matches!(
             guard.line(&started("agent_terminal", "ready")),
             Step::Task
@@ -876,7 +891,7 @@ mod tests {
         guard.line(&layered());
         assert_eq!(guard.take_inherited_mcp(), None);
         assert!(matches!(
-            guard.line(&started("mine", "starting")),
+            guard.line(&started("fake", "starting")),
             Step::Stop(_)
         ));
     }

@@ -31,6 +31,7 @@ use crate::heal_tail::HealTails;
 mod compare;
 pub mod delegation;
 pub mod delegation_typed;
+mod health;
 mod images;
 mod preflight;
 mod review;
@@ -43,6 +44,7 @@ mod spend;
 pub use compare::{
     kept_notice, CompareColumn, ForkColumns, KeepGroupOutcome, KeepOutcome, KeptFork, KeptGroup,
 };
+pub use health::{daily_quick_check, QuickCheck, LAST_QUICK_CHECK_KEY};
 pub use images::{ImagePlace, ImageRun, ImageWorker, StoredImage};
 pub use preflight::{BACKUP_DIR, PRE_V4_BACKUP_KEY};
 pub use review::ReviewDraft;
@@ -1998,6 +2000,13 @@ impl Store {
         Ok(self
             .conn
             .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))?)
+    }
+
+    /// `PRAGMA quick_check`: `["ok"]` for a sound database, else its findings.
+    fn quick_check(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("PRAGMA quick_check")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
     /// Sets this connection's automatic checkpoint threshold in pages (0: off; SQLite's default

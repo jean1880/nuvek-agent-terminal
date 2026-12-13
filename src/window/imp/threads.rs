@@ -1653,6 +1653,71 @@ pub(super) fn sweep_images() {
     });
 }
 
+/// How long after start-up the store check waits: the window is up by then.
+#[cfg_attr(test, allow(dead_code))]
+const QUICK_CHECK_DELAY_S: u32 = 15;
+
+/// Once a day, has SQLite check the file store, off the main thread.
+#[cfg_attr(test, allow(dead_code))]
+fn check_store_health() {
+    let Some(path) = STORE_PATH.with(|p| p.borrow().clone()) else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    glib::spawn_future_local(async move {
+        let checked = path.clone();
+        let outcome = off_main("the store check", move || {
+            agent_kit::store::daily_quick_check(&checked, now).map_err(|e| e.to_string())
+        })
+        .await;
+        match outcome {
+            Ok(result) => finish_store_check(&app_handle(), &path, now, result),
+            Err(e) => warn!("Could not check the thread store: {e}"),
+        }
+    });
+}
+
+/// Records that the check ran, and keeps a failed one for a window to say.
+fn finish_store_check(
+    store: &StoreHandle,
+    path: &std::path::Path,
+    now: u64,
+    result: agent_kit::store::QuickCheck,
+) {
+    use agent_kit::store::QuickCheck;
+    if result == QuickCheck::NotDue {
+        return;
+    }
+    if let Err(e) = store.write("record the store check", None, move |s| {
+        s.set_meta(agent_kit::store::LAST_QUICK_CHECK_KEY, &now.to_string())
+    }) {
+        warn!("Could not record the store check: {e}");
+    }
+    let QuickCheck::Damaged { found, backup } = result else {
+        return;
+    };
+    error!("The thread store failed its check: {found}");
+    let backup = backup.map_or_else(
+        || "There is no intact backup of it.".to_owned(),
+        |b| {
+            format!(
+                "The newest intact backup, taken before an upgrade and so without what came \
+                 after, is {}.",
+                b.display()
+            )
+        },
+    );
+    set_store_notice(StoreNotice {
+        heading: Some("The Thread Store Is Damaged"),
+        text: format!(
+            "SQLite's check of {} failed: {found}.\n\nNothing was moved or deleted. {backup}",
+            path.display()
+        ),
+    });
+}
+
 /// How long after start-up the search backfill waits, so it never competes with opening threads.
 #[cfg_attr(test, allow(dead_code))]
 const SEARCH_BACKFILL_DELAY_S: u32 = 10;
@@ -1748,6 +1813,7 @@ fn open_store() -> Result<Rc<Store>, String> {
                 // Only here, on the real store: a fallback or demo store knows no thread's
                 // images, and sweeping against it would remove them all.
                 glib::timeout_add_seconds_local_once(IMAGE_SWEEP_DELAY_S, sweep_images);
+                glib::timeout_add_seconds_local_once(QUICK_CHECK_DELAY_S, check_store_health);
                 return Ok(Rc::new(store));
             }
         }
@@ -10938,6 +11004,33 @@ fn is_interruption(event: &Event) -> bool {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_store_check_is_said_with_the_backup_and_recorded() {
+        use agent_kit::store::{QuickCheck, LAST_QUICK_CHECK_KEY};
+        let store = in_memory_store().expect("store");
+        let handle = StoreHandle::Inline(store.clone());
+        let path = std::path::Path::new("/state/threads.db");
+
+        finish_store_check(&handle, path, 5, QuickCheck::NotDue);
+        assert_eq!(store.meta(LAST_QUICK_CHECK_KEY).expect("meta"), None);
+        finish_store_check(&handle, path, 6, QuickCheck::Sound);
+        assert!(take_store_failure().is_none());
+        assert_eq!(
+            store.meta(LAST_QUICK_CHECK_KEY).expect("meta").as_deref(),
+            Some("6")
+        );
+
+        let damaged = QuickCheck::Damaged {
+            found: "page 9 is never used".to_owned(),
+            backup: Some("/state/backups/threads-v3-1-2-3.db".into()),
+        };
+        finish_store_check(&handle, path, 7, damaged);
+        let notice = take_store_failure().expect("the user is told");
+        assert!(notice.heading.is_some());
+        assert!(notice.text.contains("page 9 is never used"));
+        assert!(notice.text.contains("/state/backups/threads-v3-1-2-3.db"));
+    }
 
     #[test]
     fn a_store_that_cannot_open_is_left_in_place_and_said_once() {

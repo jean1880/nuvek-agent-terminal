@@ -689,6 +689,11 @@ fn is_intact(path: &Path) -> bool {
     .is_ok_and(|result| result == "ok")
 }
 
+/// The newest published backup of `db` that is intact.
+pub(super) fn newest_intact_backup(db: &Path) -> Option<PathBuf> {
+    published_backups(db).into_iter().find(|p| is_intact(p))
+}
+
 /// Removes the backups of `db` older than its newest [`BACKUPS_KEPT`] intact ones. `verified`,
 /// the backup just published, is known to be one. Best effort: a failure is logged.
 fn prune_backups(db: &Path, verified: &Path) {

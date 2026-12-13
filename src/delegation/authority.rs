@@ -318,17 +318,49 @@ impl ChildAuthority {
     /// `TaskStop` start nothing: they read or end a background command the worker already
     /// started, so they follow the same conditions. `Monitor` is not here: its `ws` form opens a
     /// socket itself, so the sandbox cannot be assumed to cover it. Anything else that runs
-    /// commands still asks.
+    /// commands still asks. A plan worker's `Bash` runs in a sandbox with the whole filesystem
+    /// read-only (no worktree or `exec` needed: it is a read), and nothing else of its runs.
     fn sandboxed_command(&self, tool: &str, input: &Value) -> bool {
+        let fits = if self.params.task_mode.writes() {
+            matches!(tool, "Bash" | "BashOutput" | "KillShell" | "TaskStop")
+                && self.worktree().is_some()
+                && self.allows(Capability::Exec)
+        } else {
+            tool == "Bash"
+        };
         self.params.driver == Driver::Claude
-            && matches!(tool, "Bash" | "BashOutput" | "KillShell" | "TaskStop")
+            && fits
             && self.params.sandboxed.is_some()
-            && self.worktree().is_some()
-            && self.params.task_mode.writes()
-            && self.allows(Capability::Exec)
             && agent_core::delegation::sandbox::claude_bash_stays_sandboxed(input)
             && (self.params.sandbox_live)()
             && !(self.params.claude_sandbox_broken)()
+    }
+
+    /// A plan worker's command: run unasked in its read-only sandbox when
+    /// [`Self::sandboxed_command`] holds, else refused, never asked (no card, no rule): one that
+    /// asks to leave the sandbox, a sandbox that cannot start here, the setting off, or any other
+    /// agent's command.
+    fn judge_plan_command(&self, tool: &str, input: &Value) -> GateVerdict {
+        if self.sandboxed_command(tool, input) {
+            return GateVerdict::Allow {
+                reason: "a command in this agent's read-only sandbox".to_owned(),
+            };
+        }
+        let claude_sandboxed = self.params.driver == Driver::Claude
+            && self.params.sandboxed.is_some()
+            && (self.params.sandbox_live)();
+        let reason = if claude_sandboxed
+            && !agent_core::delegation::sandbox::claude_bash_stays_sandboxed(input)
+        {
+            "a plan agent's commands cannot leave its read-only sandbox"
+        } else if claude_sandboxed && (self.params.claude_sandbox_broken)() {
+            "a plan agent's commands run only in a sandbox, and it cannot run on this system"
+        } else {
+            "a plan agent cannot change files or run commands"
+        };
+        GateVerdict::Deny {
+            reason: reason.to_owned(),
+        }
     }
 
     fn judge_edit(&self, tool: &str, input: &Value, cwd: Option<&str>) -> GateVerdict {
@@ -431,6 +463,11 @@ impl ChildAuthority {
                 };
             }
             _ => {}
+        }
+        // A plan worker can never be declared `exec`: its commands are reads in a read-only
+        // sandbox, or refused.
+        if self.params.task_mode == TaskMode::Plan && effect == Effect::Exec {
+            return self.judge_plan_command(tool, input);
         }
         // A limit the parent declared is its intent: refused, never asked, so no rule and no
         // dangerous permissive mode can approve past it.
@@ -2061,8 +2098,9 @@ mod tests {
             Some(vec![Capability::Edit]),
         );
         assert!(is_deny(&edit_only.judge("Bash", &ls, None)));
-        // Plan: refused.
-        assert!(is_deny(
+        // Plan: its own read-only sandbox
+        // (`a_plan_worker_runs_any_command_only_inside_its_read_only_sandbox`).
+        assert!(is_allow(
             &f.gate(Driver::Claude, TaskMode::Plan)
                 .judge("Bash", &ls, None)
         ));
@@ -2123,6 +2161,107 @@ mod tests {
             claude_sandbox_broken: Rc::new(|| false),
         });
         assert_eq!(shared.judge("Bash", &ls, None), GateVerdict::Defer);
+    }
+
+    /// A sandboxed plan worker's `Bash` runs unasked, any command, in its read-only sandbox (no
+    /// card, no rule), whatever its parent declared; asking to leave the sandbox, a sandbox that
+    /// cannot start here, the setting off (at spawn or since), any other command tool and any
+    /// other agent's command are refused, never asked. Network stays the declaration's.
+    #[test]
+    fn a_plan_worker_runs_any_command_only_inside_its_read_only_sandbox() {
+        use agent_core::delegation::sandbox::SandboxedCommands;
+        let is_allow = |v: &GateVerdict| matches!(v, GateVerdict::Allow { .. });
+        let f = Fixture::new();
+        f.sandboxed.set(Some(SandboxedCommands { network: false }));
+        let commands = [
+            json!({"command": "git log --oneline"}),
+            json!({"command": "git diff HEAD~1"}),
+            json!({"command": "rg TODO"}),
+            // Writes are the sandbox's to fail, not the gate's to judge.
+            json!({"command": "git commit -am x"}),
+            json!({"command": "touch x"}),
+            json!({"command": "cargo build"}),
+            json!({"command": "ls", "dangerouslyDisableSandbox": false}),
+        ];
+        let plan = f.gate(Driver::Claude, TaskMode::Plan);
+        for declared in [None, Some(vec![]), Some(vec![Capability::Network])] {
+            let gate = f.gate_with(Driver::Claude, TaskMode::Plan, declared.clone());
+            for input in &commands {
+                assert!(
+                    is_allow(&gate.judge("Bash", input, None)),
+                    "{declared:?} {input}"
+                );
+            }
+            // Never a rule.
+            assert!(!gate.rule_may_apply(
+                &Action::Shell {
+                    command: "git log".into()
+                },
+                None
+            ));
+        }
+        let ls = json!({"command": "ls"});
+        // Asking to leave the sandbox: refused, never asked.
+        for escape in [json!(true), json!("true"), json!(1), json!(null)] {
+            let out = json!({"command": "ls", "dangerouslyDisableSandbox": escape});
+            assert!(is_deny(&plan.judge("Bash", &out, None)), "{escape}");
+        }
+        // A nested agent launch: refused.
+        assert!(is_deny(&plan.judge(
+            "Bash",
+            &json!({"command": "codex exec x"}),
+            None
+        )));
+        // No other command tool, sandbox or not.
+        for tool in ["Monitor", "BashOutput", "KillShell", "TaskStop"] {
+            assert!(is_deny(&plan.judge(tool, &ls, None)), "{tool}");
+        }
+        // Editing tools stay refused.
+        assert!(is_deny(&plan.judge(
+            "Write",
+            &json!({"file_path": f.inside()}),
+            None
+        )));
+        // Network follows the declaration exactly as for other plan tools.
+        let fetch = json!({"url": "https://example.com"});
+        assert!(is_deny(&plan.judge("WebFetch", &fetch, None)));
+        let net = f.gate_with(
+            Driver::Claude,
+            TaskMode::Plan,
+            Some(vec![Capability::Network]),
+        );
+        assert!(is_ask_only(&net.judge("WebFetch", &fetch, None)));
+        // The sandbox found broken on this system: refused, never run unsandboxed or asked.
+        f.broken.set(true);
+        assert!(is_deny(&plan.judge("Bash", &ls, None)));
+        f.broken.set(false);
+        assert!(is_allow(&plan.judge("Bash", &ls, None)));
+        // The setting turned off since spawn: refused at once.
+        f.sandbox_live.set(false);
+        assert!(is_deny(&plan.judge("Bash", &ls, None)));
+        f.sandbox_live.set(true);
+        // Authority revoked: refused.
+        f.live.set(fixed_live(false, false, Mode::Plan));
+        assert!(is_deny(&plan.judge("Bash", &ls, None)));
+        f.live.set(fixed_live(true, false, Mode::Plan));
+        // Codex runs its read-only sandbox itself (`never`): nothing reaches the gate, and
+        // anything that did is refused.
+        assert!(is_deny(&f.gate(Driver::Codex, TaskMode::Plan).judge(
+            "command_execution",
+            &ls,
+            None
+        )));
+        // The setting off at spawn: refused, as before.
+        f.sandboxed.set(None);
+        for driver in [Driver::Claude, Driver::Codex] {
+            let gate = f.gate(driver, TaskMode::Plan);
+            let tool = if driver == Driver::Claude {
+                "Bash"
+            } else {
+                "command_execution"
+            };
+            assert!(is_deny(&gate.judge(tool, &ls, None)), "{driver:?}");
+        }
     }
 
     /// A writing Claude worker's web tools: refused when its parent declared capabilities

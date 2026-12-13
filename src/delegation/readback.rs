@@ -26,7 +26,8 @@ pub(super) struct Readback {
     /// Snapshot of explicit child MCP server grants for this Claude generation.
     child_mcp: ChildMcpGrants,
     /// The worker runs its commands in its agent's sandbox without asking: Codex must read
-    /// back `on-request`, Claude must report its sandbox on.
+    /// back `on-request` (a plan worker `never` with `readOnly`), Claude must report its sandbox
+    /// on (a plan worker's tools then hold `Bash`).
     sandboxed: bool,
     /// Its parent declared `network` (a Codex read-back reporting network otherwise fails).
     sandbox_network: bool,
@@ -69,7 +70,7 @@ impl Readback {
     ) -> Self {
         self.sandboxed = sandboxed.is_some()
             && matches!(self.driver, Some(Driver::Claude | Driver::Codex))
-            && self.mode.is_some_and(TaskMode::writes);
+            && self.mode.is_some();
         self.sandbox_network = self.sandboxed && sandboxed.is_some_and(|s| s.network);
         self
     }
@@ -136,6 +137,7 @@ impl Readback {
                         .is_some_and(|((m, t), s)| {
                             agent_core::delegation::launch::claude_child_init_ok_with_grants(
                                 m,
+                                self.sandboxed,
                                 &t,
                                 &s,
                                 &self.child_mcp,
@@ -197,12 +199,10 @@ impl Readback {
                     } else {
                         "workspaceWrite"
                     };
-                    let approval = if mode == TaskMode::Plan {
-                        "never"
-                    } else if self.sandboxed {
-                        "on-request"
-                    } else {
-                        "untrusted"
+                    let approval = match (mode, self.sandboxed) {
+                        (TaskMode::Plan, true) => "never",
+                        (_, true) => "on-request",
+                        (_, false) => "untrusted",
                     };
                     self.policy = codex_policy_read_back(
                         &CodexRequested {
@@ -215,8 +215,22 @@ impl Readback {
                     // sandbox read back must be exactly the one asked for: its network what the
                     // parent declared (a boolean, never missing), and no folder writable beside
                     // the worktree. Codex reports both on a `workspaceWrite` sandbox (recorded in
-                    // tests/fixtures/real/delegation/codex).
-                    if self.sandboxed {
+                    // tests/fixtures/real/delegation/codex). A plan worker's `readOnly` thread
+                    // reports its network, never on unless declared (its turns carry the
+                    // declared network: a thread has no setting for a read-only one), and no
+                    // writable folder at all.
+                    if self.sandboxed && mode == TaskMode::Plan {
+                        let sandbox = result.get("sandbox");
+                        let network = sandbox
+                            .and_then(|s| s.get("networkAccess"))
+                            .and_then(Value::as_bool);
+                        let roots = sandbox.and_then(|s| s.get("writableRoots"));
+                        if network.is_none_or(|on| on && !self.sandbox_network)
+                            || roots.is_some_and(|r| r.as_array().is_none_or(|r| !r.is_empty()))
+                        {
+                            self.policy = false;
+                        }
+                    } else if self.sandboxed {
                         let sandbox = result.get("sandbox");
                         let network = sandbox
                             .and_then(|s| s.get("networkAccess"))
@@ -520,17 +534,113 @@ mod tests {
             assert!(matches!(guard.line(&line), Step::Stop(_)), "{line}");
             assert!(!guard.ready);
         }
-        // A plan worker is never sandboxed this way: it still reads back `never`.
-        let mut plan = Readback::child(Driver::Codex, TaskMode::Plan)
-            .with_sandboxed(Some(SandboxedCommands { network: false }));
-        assert!(matches!(
-            plan.line(
-                &json!({"result":{"thread":{"id":"t"},"approvalPolicy":"never",
-                                        "sandbox":{"type":"readOnly"}}})
+    }
+
+    /// A sandboxed Codex plan worker reads back `never` with a `readOnly` sandbox whose network
+    /// is reported and never on unless declared (its turns carry the declared network); one that
+    /// is not sandboxed reads back `untrusted`, so its commands ask (and are refused).
+    #[test]
+    fn a_sandboxed_codex_plan_child_reads_back_never_and_read_only() {
+        use agent_core::delegation::sandbox::SandboxedCommands;
+        // The shape Codex reports (tests/fixtures/real/delegation/codex/d6-sandbox-policy).
+        let result = |policy: &str, sandbox: Value| json!({"result":{"thread":{"id":"t"},"approvalPolicy":policy,"sandbox":sandbox}});
+        let read_only = |network: bool| json!({"type":"readOnly","networkAccess":network});
+        let plan = |sandbox: Option<SandboxedCommands>| {
+            Readback::child(Driver::Codex, TaskMode::Plan).with_sandboxed(sandbox)
+        };
+        let sandboxed = |network| plan(Some(SandboxedCommands { network }));
+        for (mut guard, line) in [
+            (sandboxed(false), result("never", read_only(false))),
+            (sandboxed(true), result("never", read_only(false))),
+            (sandboxed(true), result("never", read_only(true))),
+            (plan(None), result("untrusted", json!({"type":"readOnly"}))),
+        ] {
+            assert!(matches!(guard.line(&line), Step::Wait), "{line}");
+            assert!(guard.policy, "{line}");
+        }
+        for (mut guard, line) in [
+            // Network it was not given, or not reported.
+            (sandboxed(false), result("never", read_only(true))),
+            (
+                sandboxed(false),
+                result("never", json!({"type":"readOnly"})),
             ),
+            (
+                sandboxed(false),
+                result("never", json!({"type":"readOnly","networkAccess":"false"})),
+            ),
+            // A writable folder, or a writable sandbox.
+            (
+                sandboxed(false),
+                result(
+                    "never",
+                    json!({"type":"readOnly","networkAccess":false,"writableRoots":["/x"]}),
+                ),
+            ),
+            (
+                sandboxed(false),
+                result(
+                    "never",
+                    json!({"type":"workspaceWrite","networkAccess":false}),
+                ),
+            ),
+            // The wrong approval either way.
+            (sandboxed(false), result("on-request", read_only(false))),
+            (sandboxed(false), result("untrusted", read_only(false))),
+            (plan(None), result("never", read_only(false))),
+        ] {
+            assert!(matches!(guard.line(&line), Step::Stop(_)), "{line}");
+            assert!(!guard.ready);
+        }
+    }
+
+    /// A sandboxed Claude plan worker takes its task only when its `init` lists `Bash` and
+    /// reports the sandbox on; one that is not sandboxed fails with `Bash` listed.
+    #[test]
+    fn a_sandboxed_claude_plan_child_needs_bash_and_its_sandbox_reported_on() {
+        use agent_core::delegation::launch::{
+            CLAUDE_CHILD_TOOLS_PLAN, CLAUDE_CHILD_TOOLS_PLAN_SANDBOXED,
+        };
+        use agent_core::delegation::sandbox::SandboxedCommands;
+        let init = |tools: &[&str], enabled: Option<bool>| {
+            let mut v = json!({"type":"system","subtype":"init","tools":tools,
+                               "mcp_servers":[{"name":"agent_terminal"}]});
+            if let Some(enabled) = enabled {
+                v["sandbox_enabled"] = json!(enabled);
+            }
+            v
+        };
+        let sandboxed = || {
+            Readback::child(Driver::Claude, TaskMode::Plan)
+                .with_sandboxed(Some(SandboxedCommands { network: false }))
+        };
+        let mut ok = sandboxed();
+        assert!(matches!(
+            ok.line(&init(CLAUDE_CHILD_TOOLS_PLAN_SANDBOXED, Some(true))),
             Step::Wait
         ));
-        assert!(plan.policy);
+        ok.line(&json!({"type":"assistant","message":{"model":"m"}}));
+        assert!(matches!(ok.ended(TurnState::Completed), Step::Task));
+        for line in [
+            init(CLAUDE_CHILD_TOOLS_PLAN_SANDBOXED, Some(false)),
+            init(CLAUDE_CHILD_TOOLS_PLAN_SANDBOXED, None),
+            init(CLAUDE_CHILD_TOOLS_PLAN, Some(true)),
+        ] {
+            let mut bad = sandboxed();
+            assert!(matches!(bad.line(&line), Step::Stop(_)), "{line}");
+        }
+        // Withdrawn before it started: read back as asking, so `Bash` fails.
+        let mut dropped = sandboxed();
+        dropped.drop_sandbox();
+        assert!(matches!(
+            dropped.line(&init(CLAUDE_CHILD_TOOLS_PLAN_SANDBOXED, Some(true))),
+            Step::Stop(_)
+        ));
+        let mut plain = Readback::child(Driver::Claude, TaskMode::Plan);
+        assert!(matches!(
+            plain.line(&init(CLAUDE_CHILD_TOOLS_PLAN, None)),
+            Step::Wait
+        ));
     }
 
     /// A sandboxed Claude worker takes its task only when its `init` reports the sandbox on.
@@ -651,7 +761,7 @@ mod tests {
             for hello in [false, true] {
                 let mut guard = Readback::child(Driver::Codex, TaskMode::Plan);
                 if policy {
-                    guard.line(&json!({"result":{"thread":{"id":"t"},"approvalPolicy":"never","sandbox":{"type":"readOnly"}}}));
+                    guard.line(&json!({"result":{"thread":{"id":"t"},"approvalPolicy":"untrusted","sandbox":{"type":"readOnly"}}}));
                 }
                 assert_eq!(
                     matches!(guard.hello_timeout(hello), Step::Task),

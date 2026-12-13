@@ -796,7 +796,8 @@ Architectural mandates, standards, and workflows for this codebase.
   `system/init` must hold the whole core (`CLAUDE_CHILD_CORE_WRITE`: `Read`, `Glob`, `Grep`, `Edit`,
   `Write`, `NotebookEdit`, `Bash`) and nothing outside the list; an extra a CLI version lacks
   (it drops a name it does not know) is not a failure. A plan worker keeps `Read`, `Glob` and
-  `Grep`. `Task` is Claude's own sub-agent tool, for a writing worker only (`init.tools` names
+  `Grep`, plus `Bash` (all its core, `CLAUDE_CHILD_TOOLS_PLAN_SANDBOXED`) only when its commands
+  run in its read-only sandbox (below). `Task` is Claude's own sub-agent tool, for a writing worker only (`init.tools` names
   it `Task`, the model's call is named `Agent`; `Agent` is never in the list, so one listed
   separately fails the read-back). Claude does not ask `can_use_tool` for the call itself in
   `default` mode, but every sub-agent tool call that needs permission there (auto-allowed reads
@@ -895,6 +896,31 @@ Architectural mandates, standards, and workflows for this codebase.
   settings still apply to a Claude worker, its `excludedCommands` included.
   `authority::tests::a_sandboxed_worker_runs_its_commands_unasked_only_inside_the_sandbox`
   proves the gate, `turning_the_setting_off_narrows_a_running_worker_for_good` the narrowing.
+  **A plan worker runs any command, but only with the whole filesystem read-only**: with the
+  setting on, a Claude or Codex plan worker is eligible whatever its workspace and declaration
+  (a plan worker is never declared `exec`; its commands are reads), its profile and environment
+  judged as above; there is no command allowlist, the sandbox alone keeps it read-only, so a
+  write (`git commit`, `touch`, `cargo build`, which writes `target/`) fails inside it: plan
+  workers do not build or test. Network only when its parent declared `network`. Codex runs
+  `never` with `readOnly` (`networkAccess` as declared on its turns; a thread has no setting for
+  it, so the read-back requires `never`, `readOnly`, a boolean `networkAccess` never on unless
+  declared, and no writable root), so it never asks to leave; not eligible, it runs `untrusted`
+  and every command it asks for is refused (Codex's own short list of known-safe commands still
+  runs unasked there, read-only). Claude gets `Bash` and
+  `sandbox::claude_read_only_sandbox_settings`: `failIfUnavailable` true (a sandbox that cannot
+  start fails the command rather than running it unconfined), `allowUnsandboxedCommands` false,
+  `filesystem.denyWrite` `["/"]` and `autoAllowBashIfSandboxed` false; its `init` must list
+  `Bash` and report `sandbox_enabled`, and a launch whose sandbox is withdrawn before its process
+  starts loses `Bash` with its `--settings`. The gate (`ChildAuthority::judge_plan_command`)
+  answers its `Bash` `GateVerdict::Allow` (no card, no rule) and refuses, never asks, one with
+  `dangerouslyDisableSandbox`, any other command tool, every command once the sandbox is found
+  broken here or the setting is off (at spawn or since), and any other agent's command. Claude
+  Code 2.1.346 accepts these keys and reports its sandbox on, but on the host they were tried on
+  every command failed closed (`apply-seccomp`) before running, so the read-only behaviour itself
+  is not yet observed live; `codex::tests::a_sandboxed_plan_child_requests_never_with_a_read_only_sandbox`,
+  `readback::tests::a_sandboxed_codex_plan_child_reads_back_never_and_read_only` and
+  `authority::tests::a_plan_worker_runs_any_command_only_inside_its_read_only_sandbox` prove the
+  rest.
 - **`show_image` shows the user an image file, and reads only what a read may without
   asking**: the bridge's ninth tool (`ToolName::ShowImage`, 1 to 5 paths, a caption each) needs
   no delegation (it is in `DEGRADED_TOOLS`) and is a read for `ChildAuthority::judge`, so a plan

@@ -4,9 +4,12 @@
 //! mode and allowed to run commands, has its commands run inside its agent's own sandbox: writes
 //! limited to the worktree, network only when its parent declared `network`. Codex then asks
 //! (an ordinary approval) only to leave the sandbox; Claude asks for every command and the app
-//! answers one that stays in the sandbox (no `dangerouslyDisableSandbox`) itself. Decided once,
-//! when the worker is spawned, and fixed for its process generations: the launch and the gate
-//! read the same [`SandboxedCommands`].
+//! answers one that stays in the sandbox (no `dangerouslyDisableSandbox`) itself. A plan worker
+//! runs any command too, but in a sandbox with the whole filesystem read-only and no way out:
+//! Codex `never` with `readOnly`, Claude with every path denied for writing, the sandbox
+//! required and unsandboxed commands refused. Decided once, when the worker is spawned, and
+//! fixed for its process generations: the launch and the gate read the same
+//! [`SandboxedCommands`].
 
 use serde_json::{json, Value};
 
@@ -21,14 +24,16 @@ pub struct SandboxedCommands {
 }
 
 /// Whether a worker runs its commands sandboxed without asking: the setting is on, the agent is
-/// Claude or Codex, it has a worktree of its own (`lease`), its task mode writes, it may run
-/// commands (nothing declared, or `exec` declared), and its profile's own arguments
-/// (`profile_args`: what the user set on the profile, never what the app adds itself, such as a
-/// model server's overlay; `None` when they cannot be known) pass [`profile_blocks_sandbox`]. A
-/// Codex worker must also be allowed to edit (nothing declared, or `edit` declared): its sandbox
-/// lets it write the worktree without asking, which an exec-only limit forbids; a Claude worker's
-/// edits still go through the gate. `None`: every command asks, as before. Network only when the
-/// parent declared it.
+/// Claude or Codex, and its profile's own arguments (`profile_args`: what the user set on the
+/// profile, never what the app adds itself, such as a model server's overlay; `None` when they
+/// cannot be known) pass [`profile_blocks_sandbox`]. A writing worker must also have a worktree
+/// of its own (`lease`) and may run commands (nothing declared, or `exec` declared); a Codex one
+/// must also be allowed to edit (nothing declared, or `edit` declared): its sandbox lets it write
+/// the worktree without asking, which an exec-only limit forbids; a Claude worker's edits still
+/// go through the gate. A plan worker needs neither: its sandbox makes the whole filesystem
+/// read-only, so a command there is a read (a plan worker can never be declared `exec`). `None`:
+/// every command asks (a plan worker's is refused), as before. Network only when the parent
+/// declared it.
 pub fn sandboxed_commands(
     setting: bool,
     driver: Driver,
@@ -40,12 +45,10 @@ pub fn sandboxed_commands(
     let declared = |cap| capabilities.is_none_or(|c: &[Capability]| c.contains(&cap));
     let edit = driver != Driver::Codex || declared(Capability::Edit);
     let args_keep = profile_args.is_some_and(|args| profile_blocks_sandbox(driver, args).is_none());
+    let writing = lease && declared(Capability::Exec) && edit;
     (setting
         && matches!(driver, Driver::Claude | Driver::Codex)
-        && lease
-        && mode.writes()
-        && declared(Capability::Exec)
-        && edit
+        && (!mode.writes() || writing)
         && args_keep)
         .then(|| SandboxedCommands {
             network: capabilities.is_some_and(|c| c.contains(&Capability::Network)),
@@ -203,12 +206,40 @@ pub fn env_blocks_sandbox(
 /// every sandboxed command still through the permission flow (`autoAllowBashIfSandboxed`
 /// false, so the app's gate sees each one), and a command that asks to leave the sandbox
 /// (`dangerouslyDisableSandbox`) put to the permission flow too rather than refused outright.
+/// A plan worker's ([`claude_read_only_sandbox_settings`]) is read-only and cannot be left.
 /// Network only when declared.
-pub fn claude_sandbox_settings(sandbox: SandboxedCommands) -> Value {
+pub fn claude_sandbox_settings(sandbox: SandboxedCommands, mode: TaskMode) -> Value {
+    if !mode.writes() {
+        return claude_read_only_sandbox_settings(sandbox);
+    }
     let mut block = json!({
         "enabled": true,
         "autoAllowBashIfSandboxed": false,
         "allowUnsandboxedCommands": true,
+    });
+    if sandbox.network {
+        block["network"] = json!({"allowedDomains": ["*"]});
+    }
+    json!({ "sandbox": block })
+}
+
+/// A plan worker's `--settings`: the sandbox on and required (`failIfUnavailable`: a sandbox
+/// that cannot start fails the command rather than running it unconfined), no command may leave
+/// it (`allowUnsandboxedCommands` false: `dangerouslyDisableSandbox` is refused by Claude
+/// itself, and by the gate), and every path denied for writing (`filesystem.denyWrite` `/`,
+/// which takes precedence over the working directory and any `allowWrite`). Each command still
+/// reaches the app's gate (`autoAllowBashIfSandboxed` false). Network only when declared.
+///
+/// The keys are accepted by Claude Code 2.1.346 (its `init` then reports `sandbox_enabled`), but
+/// the read-only behaviour itself is unverified live: on the host it was tried on, the sandbox
+/// failed closed (`apply-seccomp`) before running anything, as [`sandbox_failed`] recognises.
+pub fn claude_read_only_sandbox_settings(sandbox: SandboxedCommands) -> Value {
+    let mut block = json!({
+        "enabled": true,
+        "failIfUnavailable": true,
+        "autoAllowBashIfSandboxed": false,
+        "allowUnsandboxedCommands": false,
+        "filesystem": {"denyWrite": ["/"]},
     });
     if sandbox.network {
         block["network"] = json!({"allowedDomains": ["*"]});
@@ -294,10 +325,46 @@ mod tests {
                 );
                 assert_eq!(ok(true, driver, mode, true, Some(&[])), None);
             }
-            assert_eq!(ok(true, driver, TaskMode::Plan, true, None), None);
         }
         for driver in [Driver::Agy, Driver::Local] {
             assert_eq!(ok(true, driver, TaskMode::Ask, true, None), None);
+            assert_eq!(ok(true, driver, TaskMode::Plan, true, None), None);
+        }
+    }
+
+    /// A plan worker runs any command read-only: no lease or `exec` needed (it can never be
+    /// declared one), network only when declared, and never with the setting off or a profile
+    /// that could widen the sandbox.
+    #[test]
+    fn a_plan_worker_is_eligible_for_its_read_only_sandbox() {
+        let plan = |setting, driver, lease, caps: Option<&[Capability]>| {
+            sandboxed_commands(setting, driver, TaskMode::Plan, lease, caps, Some(&[]))
+        };
+        for driver in [Driver::Claude, Driver::Codex] {
+            for lease in [false, true] {
+                for caps in [None, Some(&[][..])] {
+                    assert_eq!(
+                        plan(true, driver, lease, caps),
+                        Some(SandboxedCommands { network: false })
+                    );
+                }
+                assert_eq!(
+                    plan(true, driver, lease, Some(&[Capability::Network])),
+                    Some(SandboxedCommands { network: true })
+                );
+                assert_eq!(plan(false, driver, lease, None), None);
+            }
+            assert_eq!(
+                sandboxed_commands(true, driver, TaskMode::Plan, false, None, None),
+                None
+            );
+        }
+        let widened = ["--add-dir".to_owned(), "/elsewhere".to_owned()];
+        for driver in [Driver::Claude, Driver::Codex] {
+            assert_eq!(
+                sandboxed_commands(true, driver, TaskMode::Plan, false, None, Some(&widened)),
+                None
+            );
         }
     }
 
@@ -466,15 +533,38 @@ mod tests {
 
     #[test]
     fn claude_settings_carry_network_only_when_declared() {
-        let plain = claude_sandbox_settings(SandboxedCommands { network: false });
+        let plain = claude_sandbox_settings(SandboxedCommands { network: false }, TaskMode::Ask);
         assert_eq!(
             plain,
             json!({"sandbox": {"enabled": true, "autoAllowBashIfSandboxed": false,
                                "allowUnsandboxedCommands": true}})
         );
-        let net = claude_sandbox_settings(SandboxedCommands { network: true });
+        let net =
+            claude_sandbox_settings(SandboxedCommands { network: true }, TaskMode::AcceptEdits);
         assert_eq!(net["sandbox"]["network"], json!({"allowedDomains": ["*"]}));
         assert_eq!(net["sandbox"]["autoAllowBashIfSandboxed"], false);
+    }
+
+    /// A plan worker's sandbox: required, never left, every path denied for writing; network
+    /// only when declared.
+    #[test]
+    fn a_plan_workers_claude_sandbox_is_read_only_and_cannot_be_left() {
+        let plain = claude_sandbox_settings(SandboxedCommands { network: false }, TaskMode::Plan);
+        assert_eq!(
+            plain,
+            json!({"sandbox": {"enabled": true, "failIfUnavailable": true,
+                               "autoAllowBashIfSandboxed": false,
+                               "allowUnsandboxedCommands": false,
+                               "filesystem": {"denyWrite": ["/"]}}})
+        );
+        assert_eq!(
+            plain,
+            claude_read_only_sandbox_settings(SandboxedCommands { network: false })
+        );
+        let net = claude_sandbox_settings(SandboxedCommands { network: true }, TaskMode::Plan);
+        assert_eq!(net["sandbox"]["network"], json!({"allowedDomains": ["*"]}));
+        assert_eq!(net["sandbox"]["allowUnsandboxedCommands"], false);
+        assert_eq!(net["sandbox"]["filesystem"]["denyWrite"], json!(["/"]));
     }
 
     #[test]

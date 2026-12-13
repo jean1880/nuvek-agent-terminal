@@ -2683,7 +2683,12 @@ impl Adapter for CodexAdapter {
                 params.insert("sandbox".into(), json!(name));
             }
             // The thread's own workspace-write sandbox gets the same network access as its turns.
-            if let Some(network) = sandbox.get("networkAccess").and_then(Value::as_bool) {
+            // A read-only one has no such setting: its turns carry it (`turn/start`).
+            if let Some(network) = sandbox
+                .get("networkAccess")
+                .and_then(Value::as_bool)
+                .filter(|_| sandbox["type"] == "workspaceWrite")
+            {
                 if let Some(Value::Object(config)) = params.get_mut("config") {
                     config.insert(
                         "sandbox_workspace_write.network_access".into(),
@@ -3286,8 +3291,11 @@ pub fn mode_policy(mode: Mode) -> (&'static str, Value) {
 /// worktree lease) while every write and command still asks (`untrusted`). A worker that runs
 /// its commands sandboxed (`sandbox`, [`crate::delegation::sandbox::sandboxed_commands`]) is
 /// `on-request` instead: Codex runs what stays in the sandbox itself and asks only to leave it,
-/// with network only when its parent declared it. Plan is read-only. A child never runs Bypass;
-/// asked anyway, it gets Plan's policy, never full access.
+/// with network only when its parent declared it. Plan is read-only: a plan worker that runs
+/// its commands sandboxed is `never`, so it runs any command inside the read-only sandbox and
+/// never asks to leave it (network as declared); otherwise `untrusted`, so its commands ask,
+/// and the gate refuses them. A child never runs Bypass; asked anyway, it gets Plan's policy,
+/// never full access.
 pub fn child_mode_policy(
     mode: Mode,
     sandbox: Option<crate::delegation::sandbox::SandboxedCommands>,
@@ -3298,7 +3306,11 @@ pub fn child_mode_policy(
             json!({"type": "workspaceWrite", "networkAccess": sandbox.network}),
         ),
         (Mode::Ask | Mode::AcceptEdits, None) => ("untrusted", json!({"type": "workspaceWrite"})),
-        (Mode::Plan | Mode::Bypass, _) => ("never", json!({"type": "readOnly"})),
+        (Mode::Plan | Mode::Bypass, Some(sandbox)) => (
+            "never",
+            json!({"type": "readOnly", "networkAccess": sandbox.network}),
+        ),
+        (Mode::Plan | Mode::Bypass, None) => ("untrusted", json!({"type": "readOnly"})),
     }
 }
 
@@ -4235,14 +4247,22 @@ mod tests {
                 );
             }
         }
-        for sandbox in [None, Some(SandboxedCommands { network: true })] {
+        // Plan (and Bypass, never granted to a child): read-only. Sandboxed, every command
+        // runs inside it unasked and none can ask to leave; network as declared. Otherwise
+        // every command asks (and the gate refuses it).
+        for mode in [Mode::Plan, Mode::Bypass] {
+            for network in [false, true] {
+                assert_eq!(
+                    child_mode_policy(mode, Some(SandboxedCommands { network })),
+                    (
+                        "never",
+                        json!({"type": "readOnly", "networkAccess": network})
+                    )
+                );
+            }
             assert_eq!(
-                child_mode_policy(Mode::Plan, sandbox),
-                ("never", json!({"type": "readOnly"}))
-            );
-            assert_eq!(
-                child_mode_policy(Mode::Bypass, sandbox),
-                ("never", json!({"type": "readOnly"}))
+                child_mode_policy(mode, None),
+                ("untrusted", json!({"type": "readOnly"}))
             );
         }
         assert_eq!(
@@ -4342,6 +4362,41 @@ mod tests {
         let lines = root.handshake();
         let start: Value = serde_json::from_str(&lines[2]).expect("thread/start");
         assert!(start["params"].get("approvalPolicy").is_none());
+    }
+
+    /// A plan worker that runs its commands sandboxed asks for `never` with a `readOnly`
+    /// sandbox at thread start and on every turn, its turns carrying the declared network; with
+    /// the sandbox withdrawn, its next turn asks for every command (`untrusted`), still
+    /// read-only.
+    #[test]
+    fn a_sandboxed_plan_child_requests_never_with_a_read_only_sandbox() {
+        use crate::delegation::sandbox::SandboxedCommands;
+        for network in [false, true] {
+            let mut child = CodexAdapter::new();
+            child.supervise_as_child();
+            child.sandbox_child_commands(SandboxedCommands { network });
+            child.argv(&session(Mode::Plan, None));
+            let lines = child.handshake();
+            let start: Value = serde_json::from_str(&lines[2]).expect("thread/start");
+            assert_eq!(start["params"]["approvalPolicy"], "never");
+            assert_eq!(start["params"]["sandbox"], "read-only");
+            assert!(start["params"]["config"]
+                .get("sandbox_workspace_write.network_access")
+                .is_none());
+            child.feed(r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#);
+            let turn = prompt(&mut child, "review");
+            assert_eq!(turn["params"]["approvalPolicy"], "never");
+            assert_eq!(
+                turn["params"]["sandboxPolicy"],
+                json!({"type": "readOnly", "networkAccess": network})
+            );
+            assert_eq!(child.workspace_writable(), Some(false));
+            child.withdraw_child_sandbox();
+            child.feed(r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t1","status":"completed"}}}"#);
+            let next = prompt(&mut child, "more");
+            assert_eq!(next["params"]["approvalPolicy"], "untrusted");
+            assert_eq!(next["params"]["sandboxPolicy"], json!({"type": "readOnly"}));
+        }
     }
 
     fn bound_session(resume: Option<&str>) -> OpenSession {

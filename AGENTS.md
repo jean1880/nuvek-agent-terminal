@@ -24,7 +24,11 @@ Architectural mandates, standards, and workflows for this codebase.
   (`at-sidebar-show-symbolic` / `at-sidebar-show-right-symbolic`) with a `panel-count-badge`
   while hidden, each laid over the page when there is no room (Threads at
   `SIDEBAR_COLLAPSE_SP`, Changes by `changes_overlaid`), and neither keeps an overlaid toggle as
-  a preference. A new pane needs a role, a label and an entry there. Display tests press
+  a preference. Each is sized by dragging its inner edge and keeps one width whatever the
+  window's (`window/imp/panel_resize.rs`, stored as `sidebar_width`/`changes_width`): a width
+  that followed the window re-wrapped every row in the panel on each resize. Each is pinned
+  (`keep_shown_through_collapse`): hidden when it collapses, and shown again on uncollapse only
+  if it was shown beside the page, so a panel the user hid stays hidden through a resize. A new pane needs a role, a label and an entry there. Display tests press
   real keys through `testutil::XKeyboard` (XTest, libXtst loaded with `dlopen`; a test without
   it says so and skips on a developer machine, and fails on CI, where `libxtst6` is installed). The text scale (`font_scale`) is the whole app's: one provider,
   `style::set_text_scale` (`window { font-size: N% }`), so app CSS font sizes are relative, never

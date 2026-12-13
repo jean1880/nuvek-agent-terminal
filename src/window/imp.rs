@@ -13,6 +13,8 @@ mod environment_review;
 mod fork_compare;
 mod merge;
 mod pack_animation;
+mod panel_resize;
+use panel_resize::PanelWidth;
 mod prompts_prefs;
 mod regions;
 mod remote;
@@ -73,30 +75,24 @@ const WORKTREE_ROOT_HELP: &str =
 /// At or below this width the header drops the drawer's toggle and "+"
 /// ([`AgentTerminalWindow::add_narrow_breakpoint`]).
 const NARROW_SP: f64 = 480.0;
-/// The Changes panel's width range beside a page, and its share of the page between them: the
-/// Threads sidebar's approach (an `adw::OverlaySplitView`), at the other end.
-const CHANGES_MIN_WIDTH: f64 = 360.0;
-const CHANGES_MAX_WIDTH: f64 = 640.0;
-const CHANGES_WIDTH_FRACTION: f64 = 0.4;
+/// The Changes panel's narrowest, default and widest-dragged widths: one width whatever the
+/// window's (`panel_resize`), as the Threads sidebar has at the other end.
+const CHANGES_WIDTH: PanelWidth = PanelWidth::new(360.0, 440.0, 1200.0);
 /// The narrowest a page is left beside the docked Changes panel. Narrower, the panel is laid
 /// over the page instead, as the Threads sidebar is below its own breakpoint.
 const PAGE_MIN_BESIDE_CHANGES: i32 = 400;
-/// The Threads sidebar's width range and share of the window (`threads::setup_shell`; the share
-/// is libadwaita's default), for working out what is left for a page.
-const THREADS_MIN_WIDTH: f64 = 240.0;
-const THREADS_MAX_WIDTH: f64 = 340.0;
-const THREADS_WIDTH_FRACTION: f64 = 0.25;
+/// The Threads sidebar's narrowest, default and widest-dragged widths.
+const THREADS_WIDTH: PanelWidth = PanelWidth::new(240.0, 300.0, 480.0);
+/// What a drag of the Threads sidebar leaves for the page beside it.
+const PAGE_MIN_BESIDE_THREADS: f64 = 360.0;
 
 /// Whether the Changes panel is laid over its page rather than beside it, in a window `width`
-/// pixels wide with the Threads sidebar beside the pages (`threads_beside`) or not: overlaid
+/// pixels wide with the Threads sidebar beside the pages (`threads`, its width) or not: overlaid
 /// once the page would be left narrower than [`PAGE_MIN_BESIDE_CHANGES`].
-fn changes_overlaid(width: i32, threads_beside: bool) -> bool {
-    let threads = if threads_beside {
-        (f64::from(width) * THREADS_WIDTH_FRACTION).clamp(THREADS_MIN_WIDTH, THREADS_MAX_WIDTH)
-    } else {
-        0.0
-    };
-    f64::from(width) - threads < CHANGES_MIN_WIDTH + f64::from(PAGE_MIN_BESIDE_CHANGES)
+fn changes_overlaid(width: i32, threads: Option<PanelWidth>, changes: PanelWidth) -> bool {
+    let total = f64::from(width);
+    let threads = threads.map_or(0.0, |t| t.width_in(total));
+    total - threads < changes.wanted() + f64::from(PAGE_MIN_BESIDE_CHANGES)
 }
 
 /// Whether `panel` is laid over its page (a collapsed split view) rather than docked beside it.
@@ -2910,7 +2906,10 @@ impl AgentTerminalWindow {
     fn loading_page(&self) -> (gtk4::Widget, &'static str) {
         let config = self.config.borrow();
         if config.skip_load_animation {
-            (loading::shell(!config.sidebar_collapsed), "skeleton")
+            (
+                loading::shell(!config.sidebar_collapsed, config.sidebar_width),
+                "skeleton",
+            )
         } else {
             (loading::splash("Looking for an AI CLI…"), "splash")
         }
@@ -2935,6 +2934,7 @@ impl AgentTerminalWindow {
         self.detecting.set(true);
         let started = std::time::Instant::now();
         let show_sidebar = !self.config.borrow().sidebar_collapsed;
+        let sidebar_width = self.config.borrow().sidebar_width;
         glib::timeout_add_local_once(
             std::time::Duration::from_millis(loading::SKELETON_AFTER_MS),
             glib::clone!(
@@ -2942,7 +2942,10 @@ impl AgentTerminalWindow {
                 boot,
                 move || {
                     if boot.visible_child_name().as_deref() == Some("splash") {
-                        boot.add_named(&loading::shell(show_sidebar), Some("skeleton"));
+                        boot.add_named(
+                            &loading::shell(show_sidebar, sidebar_width),
+                            Some("skeleton"),
+                        );
                         boot.set_visible_child_name("skeleton");
                     }
                 }
@@ -7012,15 +7015,34 @@ impl AgentTerminalWindow {
     ) -> adw::OverlaySplitView {
         let split = adw::OverlaySplitView::builder()
             .sidebar_position(gtk4::PackType::End)
-            .min_sidebar_width(CHANGES_MIN_WIDTH)
-            .max_sidebar_width(CHANGES_MAX_WIDTH)
-            .sidebar_width_fraction(CHANGES_WIDTH_FRACTION)
             .collapsed(self.changes_overlaid_now().unwrap_or(false))
             .content(content)
             .vexpand(true)
             .build();
+        self.changes_width().apply(&split);
+        // Dragging its inner edge sizes the panel, on every page: one width for them all.
+        let weak = split.downgrade();
+        panel_resize::make_resizable(
+            &split,
+            move || {
+                weak.upgrade()
+                    .and_then(|s| window_of(&s))
+                    .map_or(CHANGES_WIDTH, |obj| obj.imp().changes_width())
+            },
+            f64::from(PAGE_MIN_BESIDE_CHANGES),
+            glib::clone!(
+                #[weak]
+                split,
+                move |width| {
+                    if let Some(obj) = window_of(&split) {
+                        obj.imp().remember_changes_width(width);
+                    }
+                }
+            ),
+        );
         panel.attach(&split);
         split.set_show_sidebar(shown);
+        panel_resize::keep_shown_through_collapse(&split, shown);
         // However it was shown or hidden (the toggle, a click outside the overlay, a pop-out),
         // the header's toggle follows.
         split.connect_show_sidebar_notify(|split| {
@@ -7487,7 +7509,55 @@ impl AgentTerminalWindow {
                 .borrow()
                 .as_ref()
                 .is_some_and(adw::OverlaySplitView::shows_sidebar);
-        Some(changes_overlaid(width, threads_beside))
+        Some(self.changes_overlaid_at(width, threads_beside))
+    }
+
+    /// [`changes_overlaid`] with the panels' widths as the user left them.
+    fn changes_overlaid_at(&self, width: i32, threads_beside: bool) -> bool {
+        changes_overlaid(
+            width,
+            threads_beside.then(|| self.threads_width()),
+            self.changes_width(),
+        )
+    }
+
+    /// The Threads sidebar's width, with the one it was dragged to.
+    fn threads_width(&self) -> PanelWidth {
+        THREADS_WIDTH.with_dragged(self.config.borrow().sidebar_width)
+    }
+
+    /// The Changes panel's width, with the one it was dragged to.
+    fn changes_width(&self) -> PanelWidth {
+        CHANGES_WIDTH.with_dragged(self.config.borrow().changes_width)
+    }
+
+    /// Keeps the width the Threads sidebar was dragged to, and places the Changes panel again
+    /// for the room left.
+    fn remember_threads_width(&self, width: u32) {
+        if self.config.borrow().sidebar_width != Some(width) {
+            self.config.borrow_mut().sidebar_width = Some(width);
+            self.schedule_config_save();
+        }
+        self.sync_diff_toggle();
+    }
+
+    /// Keeps the width a Changes panel was dragged to and gives it to every page's panel.
+    fn remember_changes_width(&self, width: u32) {
+        if self.config.borrow().changes_width != Some(width) {
+            self.config.borrow_mut().changes_width = Some(width);
+            self.schedule_config_save();
+        }
+        let spec = self.changes_width();
+        let splits: Vec<_> = self
+            .tabs
+            .borrow()
+            .iter()
+            .filter_map(|t| t.diff_panel.split())
+            .collect();
+        for split in splits {
+            spec.apply(&split);
+        }
+        self.sync_diff_toggle();
     }
 
     /// Shows the selected page's session count in the Changes button's name, and over it while
@@ -9233,15 +9303,28 @@ mod tests {
 
     #[test]
     fn the_changes_panel_is_laid_over_a_page_left_too_narrow_beside_it() {
-        // Threads hidden: the page keeps 400 px beside the panel's 360.
-        assert!(!changes_overlaid(760, false));
-        assert!(changes_overlaid(759, false));
-        // Threads beside the pages take a quarter of the window first (240 to 340 px).
-        assert!(changes_overlaid(1013, true), "253 + 360 + 400 is more");
-        assert!(!changes_overlaid(1014, true));
-        assert!(changes_overlaid(900, true), "240 at least");
-        assert!(!changes_overlaid(1600, true), "340 at most");
-        assert!(changes_overlaid(360, false), "the narrowest window");
+        let threads = Some(THREADS_WIDTH);
+        let changes = CHANGES_WIDTH;
+        // Threads hidden: the page keeps 400 px beside the panel's 440.
+        assert!(!changes_overlaid(840, None, changes));
+        assert!(changes_overlaid(839, None, changes));
+        // Threads beside the pages take their 300 px first, whatever the window's width.
+        assert!(changes_overlaid(1139, threads, changes));
+        assert!(!changes_overlaid(1140, threads, changes));
+        assert!(!changes_overlaid(2560, threads, changes));
+        assert!(changes_overlaid(360, None, changes), "the narrowest window");
+    }
+
+    #[test]
+    fn dragged_panels_change_the_room_a_page_has() {
+        // A Changes panel dragged to 600 px needs 600 + 400 beside the page.
+        let wide = CHANGES_WIDTH.with_dragged(Some(600));
+        assert!(!changes_overlaid(1000, None, wide));
+        assert!(changes_overlaid(999, None, wide));
+        // A Threads sidebar dragged to 450 px takes that.
+        let threads = Some(THREADS_WIDTH.with_dragged(Some(450)));
+        assert!(changes_overlaid(1289, threads, CHANGES_WIDTH));
+        assert!(!changes_overlaid(1290, threads, CHANGES_WIDTH));
     }
 
     #[test]
@@ -10625,7 +10708,7 @@ mod tests {
                         let threads_beside = !split.is_collapsed() && split.shows_sidebar();
                         assert_eq!(
                             panel.split().map(|s| s.is_collapsed()),
-                            Some(changes_overlaid(width, threads_beside)),
+                            Some(imp.changes_overlaid_at(width, threads_beside)),
                             "Changes panel placement at {state}"
                         );
                     }

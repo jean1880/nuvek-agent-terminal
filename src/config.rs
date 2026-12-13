@@ -1030,6 +1030,12 @@ pub struct TerminalConfig {
     pub default_agent: Option<agent_core::adapter::Driver>,
     /// 3.0: whether the thread sidebar is collapsed. Follows its toggle.
     pub sidebar_collapsed: bool,
+    /// The Threads sidebar's width in pixels, as last dragged. `None` sizes it to the window.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sidebar_width: Option<u32>,
+    /// The Changes panel's width in pixels, as last dragged. `None` sizes it to the page.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changes_width: Option<u32>,
     /// Open the window as soon as it is ready, without the logo intro. Off by default: the
     /// splash then plays in full (at least `loading::SPLASH_MIN_MS`) even when everything
     /// loaded at once. On: a skeleton of the window shows only while it really is loading.
@@ -1481,6 +1487,8 @@ impl Default for TerminalConfig {
             clear_env: default_clear_env(),
             default_agent: None,
             sidebar_collapsed: false,
+            sidebar_width: None,
+            changes_width: None,
             skip_load_animation: false,
             reopen_last_thread: false,
             list_outside_sessions: true,

@@ -3959,9 +3959,27 @@ impl AgentTerminalWindow {
         self.start_delegation();
         let split = adw::OverlaySplitView::new();
         split.set_vexpand(true);
-        split.set_min_sidebar_width(240.0);
-        split.set_max_sidebar_width(340.0);
-        split.set_show_sidebar(!self.config.borrow().sidebar_collapsed);
+        self.threads_width().apply(&split);
+        // Dragging its inner edge sizes the sidebar.
+        panel_resize::make_resizable(
+            &split,
+            glib::clone!(
+                #[weak]
+                obj,
+                #[upgrade_or]
+                THREADS_WIDTH,
+                move || obj.imp().threads_width()
+            ),
+            PAGE_MIN_BESIDE_THREADS,
+            glib::clone!(
+                #[weak]
+                obj,
+                move |width| obj.imp().remember_threads_width(width)
+            ),
+        );
+        let shown = !self.config.borrow().sidebar_collapsed;
+        split.set_show_sidebar(shown);
+        panel_resize::keep_shown_through_collapse(&split, shown);
 
         self.setup_thread_menu_actions();
         let sidebar = self.build_sidebar();

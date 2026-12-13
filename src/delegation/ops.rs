@@ -558,26 +558,30 @@ impl Supervisor {
         bound: Vec<agent_core::delegation::RunId>,
         within: Duration,
     ) {
-        let deadline = Instant::now() + within;
-        loop {
-            let still_live = self
-                .state
+        let live = |sup: &Self| {
+            sup.state
                 .borrow()
                 .workers
                 .values()
-                .any(|w| w.run.as_ref().is_some_and(|r| bound.contains(r)));
-            if !still_live {
-                self.record_fact(op, DispatchFact::Confirmed);
-                return;
-            }
-            if self.state.borrow().shutting_down {
-                return;
-            }
-            if Instant::now() >= deadline {
-                self.record_fact(op, DispatchFact::Unknown);
-                return;
-            }
-            glib::timeout_future(Duration::from_millis(20)).await;
+                .any(|w| w.run.as_ref().is_some_and(|r| bound.contains(r)))
+        };
+        let tree = self
+            .state
+            .borrow()
+            .workers
+            .values()
+            .find(|w| w.run.as_ref().is_some_and(|r| bound.contains(r)))
+            .map(|w| w.root.clone());
+        if let Some(tree) = tree {
+            self.wait_until(&tree, within, |sup| {
+                !live(sup) || sup.state.borrow().shutting_down
+            })
+            .await;
+        }
+        if !live(self) {
+            self.record_fact(op, DispatchFact::Confirmed);
+        } else if !self.state.borrow().shutting_down {
+            self.record_fact(op, DispatchFact::Unknown);
         }
     }
     pub(super) fn cancel_bound_run(
@@ -721,12 +725,14 @@ impl Supervisor {
                 .unwrap_or_default();
             glib::spawn_future_local(async move {
                 let worktree = lease.worktree.clone();
+                for watch in watches {
+                    // A process not seen to exit may still be writing: keep its worktree.
+                    if !super::capacity::wait_exit(&watch).await {
+                        return;
+                    }
+                }
                 cleanup_after_exit(
-                    async {
-                        for watch in watches {
-                            super::capacity::wait_exit(&watch).await;
-                        }
-                    },
+                    std::future::ready(()),
                     || tab_open_in(&worktree),
                     |open| async move {
                         gio::spawn_blocking(move || {
@@ -1082,6 +1088,8 @@ impl Supervisor {
         let args = attestation_arguments(call.tool, &call.args, &self.limits)?;
         let until = Instant::now() + Duration::from_millis(self.limits.attestation_wait_ms);
         let attested = loop {
+            // Registered before the look, so a call recorded right after it is not missed.
+            let changed = self.changed(&worker);
             let matched = self
                 .state
                 .borrow_mut()
@@ -1095,10 +1103,11 @@ impl Supervisor {
             if matched {
                 break true;
             }
-            if call.invocation.is_none() || Instant::now() >= until {
+            let left = until.saturating_duration_since(Instant::now());
+            if call.invocation.is_none() || left.is_zero() {
                 break false;
             }
-            glib::timeout_future(Duration::from_millis(10)).await;
+            let _ = glib::future_with_timeout(left, changed).await;
             self.epoch(&worker)?;
         };
         // agy and the Local runner must show every call in their own stream first.
@@ -1948,10 +1957,8 @@ impl Supervisor {
         worker: &WorkerId,
         captured: AuthorityEpoch,
     ) -> Result<AuthorityEpoch, ToolError> {
-        let start = Instant::now();
-        while start.elapsed() < REVOCATION_SETTLE && self.revoking(worker) {
-            glib::timeout_future(Duration::from_millis(10)).await;
-        }
+        self.wait_until(worker, REVOCATION_SETTLE, |sup| !sup.revoking(worker))
+            .await;
         self.epoch_for(worker, captured)
     }
     /// The epoch a delivery from `from` to `target` that captured `captured` goes on under,

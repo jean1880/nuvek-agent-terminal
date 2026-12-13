@@ -425,27 +425,27 @@ impl Blocking {
         self.client.next_id()
     }
 
-    /// Runs `call`, looking at `stop` every 20 ms while it waits. A stop drops the call, which
-    /// cancels it at the supervisor (accepted mutations are unchanged).
+    /// Runs `call`: its answer ends the wait at once, and `stop` is looked at every 20 ms
+    /// until then. A stop drops the call, which cancels it at the supervisor (accepted
+    /// mutations are unchanged).
     pub fn call(&self, call: Call, stop: &mut dyn FnMut() -> bool) -> Waited {
-        let (tx, mut rx) = oneshot::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
         let client = self.client.clone();
         let task = self.handle.spawn(async move {
             let _ = tx.send(client.call(call).await);
         });
         loop {
-            match rx.try_recv() {
+            match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(result) => return Waited::Done(result),
-                Err(oneshot::error::TryRecvError::Closed) => {
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     return Waited::Done(Err(lost()));
                 }
-                Err(oneshot::error::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             }
             if stop() {
                 task.abort();
                 return Waited::Stopped;
             }
-            std::thread::sleep(Duration::from_millis(20));
         }
     }
 }

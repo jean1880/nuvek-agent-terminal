@@ -35,16 +35,37 @@ impl StoppingWait {
     }
 }
 
-pub(super) async fn wait_exit(watch: &ExitWatch) {
-    let started = Instant::now();
-    let mut killed = false;
-    while watch.phase() != StopPhase::Exited {
-        if !killed && started.elapsed() >= Duration::from_secs(5) {
-            watch.kill_now();
-            killed = true;
-        }
-        glib::timeout_future(Duration::from_millis(20)).await;
+/// How long a stopping process has to exit before it is killed, and then to be reaped.
+const EXIT_GRACE: Duration = Duration::from_secs(5);
+const REAP_WAIT: Duration = Duration::from_secs(10);
+
+/// Waits for `watch`'s process to be seen exiting, killing it after [`EXIT_GRACE`]. False when
+/// it still has not been [`REAP_WAIT`] later: nothing may then take it to be gone.
+#[must_use]
+pub(super) async fn wait_exit(watch: &ExitWatch) -> bool {
+    if watch.phase() == StopPhase::Exited {
+        return true;
     }
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let tx = std::cell::Cell::new(Some(tx));
+    watch.connect_phase(move |phase| {
+        if phase == StopPhase::Exited {
+            if let Some(tx) = tx.take() {
+                let _ = tx.send(());
+            }
+        }
+    });
+    let mut exited = std::pin::pin!(rx);
+    if glib::future_with_timeout(EXIT_GRACE, exited.as_mut())
+        .await
+        .is_err()
+    {
+        watch.kill_now();
+        if glib::future_with_timeout(REAP_WAIT, exited).await.is_err() {
+            tracing::warn!("a killed agent process has not been seen to exit");
+        }
+    }
+    watch.phase() == StopPhase::Exited
 }
 
 /// Runs `release` on the supervisor's state now, or, if that is borrowed (a guard dropped
@@ -370,7 +391,9 @@ impl Supervisor {
                 .get(&worker)
                 .map(|w| w.generation);
             if let Some(watch) = watch {
-                wait_exit(&watch).await;
+                if !wait_exit(&watch).await {
+                    continue;
+                }
             }
             // Its watch reports the exit too; whichever comes first frees the slot once.
             if let Some(generation) = generation {

@@ -32,6 +32,8 @@ pub(crate) trait RouteTable {
     fn admit(&self, q: &RouteQuery) -> RouteSpec;
 }
 
+/// How long preparing a root waits for a revocation of its tree to be committed.
+const PREPARE_REVOCATION_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// The most delegated events held in memory at once: the replay gate's buffer, an inspector
 /// replay, a worker's unpublished events. Each says what happens past it.
 pub(super) const HISTORY_EVENTS: usize = 4096;
@@ -523,7 +525,7 @@ mod tests {
     async fn stop(sup: &Rc<Supervisor>) {
         let stops = sup.shutdown();
         for stop in stops {
-            super::super::capacity::wait_exit(&stop.watch).await;
+            assert!(super::super::capacity::wait_exit(&stop.watch).await);
         }
         glib::timeout_future(Duration::from_millis(20)).await;
     }
@@ -1976,7 +1978,7 @@ mod tests {
                 );
                 context.block_on(async {
                     for stop in stops {
-                        super::super::capacity::wait_exit(&stop.watch).await;
+                        assert!(super::super::capacity::wait_exit(&stop.watch).await);
                     }
                 });
             })
@@ -2150,6 +2152,48 @@ mod tests {
                 assert!(state.wakes.is_empty());
             }
             assert_eq!(sup.root_generation_base(&thread), generation);
+            stop(&sup).await;
+        });
+    }
+    #[test]
+    fn a_state_change_wakes_only_its_trees_waiters_and_is_never_missed() {
+        in_context(async {
+            let (_dir, sup, root) = harness();
+            let brief = std::time::Duration::from_millis(30);
+            let mut waiting = std::pin::pin!(sup.changed(&root));
+            assert!(glib::future_with_timeout(brief, waiting.as_mut())
+                .await
+                .is_err());
+            sup.state_changed(&WorkerId::parse("w_00000000").unwrap());
+            assert!(glib::future_with_timeout(brief, waiting.as_mut())
+                .await
+                .is_err());
+            // Registered before the change, waited for after it.
+            let registered = sup.changed(&root);
+            sup.state_changed(&root);
+            assert!(glib::future_with_timeout(brief, registered).await.is_ok());
+
+            // `wait_until` looks again on each change, and gives up at its deadline.
+            let ready = Rc::new(std::cell::Cell::new(false));
+            let looks = Rc::new(std::cell::Cell::new(0));
+            let flip = {
+                let (sup, root, ready) = (sup.clone(), root.clone(), ready.clone());
+                glib::spawn_future_local(async move {
+                    glib::timeout_future(std::time::Duration::from_millis(100)).await;
+                    ready.set(true);
+                    sup.state_changed(&root);
+                })
+            };
+            let waited = sup
+                .wait_until(&root, std::time::Duration::from_secs(10), |_| {
+                    looks.set(looks.get() + 1);
+                    ready.get()
+                })
+                .await;
+            flip.await.unwrap();
+            assert!(waited);
+            assert_eq!(looks.get(), 2, "once on entry and once at the change");
+            assert!(!sup.wait_until(&root, brief, |_| false).await);
             stop(&sup).await;
         });
     }
@@ -2537,7 +2581,7 @@ mod tests {
             // App close: every thread's sub-agents end.
             let stops = sup.shutdown();
             for stop in stops {
-                super::super::capacity::wait_exit(&stop.watch).await;
+                assert!(super::super::capacity::wait_exit(&stop.watch).await);
             }
             pump_until(|| sup.state.borrow().workers[&child_b].generations.is_empty()).await;
         });
@@ -2955,6 +2999,8 @@ pub(super) struct Runtime {
     /// How many thread listings were built.
     #[cfg(test)]
     pub registry_builds: usize,
+    /// Per root, those waiting for its tree to change (`waits.rs`).
+    pub changes: HashMap<WorkerId, super::waits::Waiters>,
     /// Roots with a wake attempt already scheduled.
     pub wake_armed: HashSet<WorkerId>,
     /// Roots with a fallback offer set ([`super::wake::WAKE_FALLBACK`]).
@@ -3170,7 +3216,9 @@ impl Supervisor {
         // The stop ends a running turn as an exit would: said first, so the switch continues it.
         session.note_switch_interrupts_turn();
         if let Some(watch) = session.rebind_stop() {
-            super::capacity::wait_exit(&watch).await;
+            if !super::capacity::wait_exit(&watch).await {
+                return RootSwitch::Failed("the previous agent process has not exited".into());
+            }
         }
         let start = Instant::now();
         while self
@@ -3431,20 +3479,25 @@ impl Supervisor {
             *revision = revision.wrapping_add(1);
             *revision
         };
-        loop {
-            let revoking = {
-                let state = self.state.borrow();
-                state
-                    .threads
-                    .get(thread)
-                    .and_then(|id| state.roots.get(id))
-                    .is_some_and(|root| root.revoking)
-            };
-            if !revoking {
-                break;
-            }
-            glib::timeout_future(std::time::Duration::from_millis(10)).await;
-            if !self.preparation_current(thread, preparation) {
+        // An earlier preparation of this thread is now stale.
+        let earlier = self.state.borrow().threads.get(thread).cloned();
+        if let Some(root) = earlier {
+            self.state_changed(&root);
+        }
+        let known = self.state.borrow().threads.get(thread).cloned();
+        if let Some(root) = known {
+            let settled = self
+                .wait_until(&root, PREPARE_REVOCATION_WAIT, |sup| {
+                    !sup.preparation_current(thread, preparation)
+                        || !sup
+                            .state
+                            .borrow()
+                            .roots
+                            .get(&root)
+                            .is_some_and(|r| r.revoking)
+                })
+                .await;
+            if !settled || !self.preparation_current(thread, preparation) {
                 return None;
             }
         }
@@ -3506,7 +3559,9 @@ impl Supervisor {
             })
             .unwrap_or_default();
         for watch in old {
-            super::capacity::wait_exit(&watch).await;
+            if !super::capacity::wait_exit(&watch).await {
+                return None;
+            }
         }
         if !self.preparation_current(thread, preparation) {
             return None;
@@ -3809,7 +3864,9 @@ impl Supervisor {
             }
             sup.rotate_before_stop(&needed.0, session.process_generation());
             if let Some(watch) = session.rebind_stop() {
-                super::capacity::wait_exit(&watch).await;
+                if !super::capacity::wait_exit(&watch).await {
+                    return;
+                }
             }
             if sup.root_session_current(&needed.0, &session) && sup.epoch(&needed.0).is_ok() {
                 // A thread resuming from idle suspension had no cards or Codex grants to lose
@@ -4338,6 +4395,7 @@ impl Supervisor {
         if let Some(sup) = self.weak.upgrade() {
             sup.interrupt_open_runs(&stopped);
         }
+        self.state_changed(root);
     }
     pub(crate) async fn revoke(
         self: &Rc<Self>,
@@ -4482,6 +4540,7 @@ impl Supervisor {
         } else {
             self.notify_registry();
         }
+        self.state_changed(root);
         if let Some(sup) = self.weak.upgrade() {
             sup.schedule_wake(root, std::time::Duration::ZERO);
         }
@@ -4570,6 +4629,9 @@ impl Supervisor {
             let now = Instant::now();
             for w in state.workers.values_mut().filter(|w| w.at_work()) {
                 w.last_active = now;
+            }
+            for waiter in state.changes.drain().flat_map(|(_, waiters)| waiters) {
+                let _ = waiter.send(());
             }
             if std::mem::replace(&mut state.registry_dirty, true) {
                 return;

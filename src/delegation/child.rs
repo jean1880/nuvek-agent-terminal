@@ -223,7 +223,12 @@ impl Supervisor {
         let session = if let Some(session) = session {
             self.rotate_before_stop(worker, session.process_generation());
             if let Some(watch) = session.rebind_stop() {
-                super::capacity::wait_exit(&watch).await;
+                if !super::capacity::wait_exit(&watch).await {
+                    return Err(error(
+                        ErrorCode::RuntimeUnavailable,
+                        "the worker's previous process has not exited",
+                    ));
+                }
             }
             input.epoch = self
                 .settled_delivery_epoch(&input.from, worker, input.epoch)

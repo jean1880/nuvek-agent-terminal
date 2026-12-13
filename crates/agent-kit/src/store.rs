@@ -26,7 +26,7 @@ pub use agent_core::thread_tag::TagColour;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
-use crate::heal_tail::HealTails;
+use crate::heal_tail::{HealTails, LastRows};
 
 mod compare;
 pub mod delegation;
@@ -1485,6 +1485,8 @@ pub struct Store {
     tails: RefCell<HealTails>,
     /// The gate streamed deltas pass before they are stored (see [`DeltaStreams`]).
     streams: RefCell<DeltaStreams>,
+    /// Where each stream written by this connection last stored a row ([`LastRows`]).
+    last_rows: RefCell<LastRows>,
     /// The database's canonical path (`None`: in memory), under which the writer publishes
     /// what its streams hold ([`HELD`]).
     path: Option<PathBuf>,
@@ -1493,7 +1495,8 @@ pub struct Store {
     publishes_held: Cell<bool>,
     /// Inside [`Store::batch`]: methods that open a transaction take a savepoint instead.
     in_batch: Cell<bool>,
-    /// `PRAGMA data_version` when the tails were last known to match the database. It changes
+    /// `PRAGMA data_version` when the tails and `last_rows` were last known to match the
+    /// database. It changes
     /// only when ANOTHER connection commits (a second process, a worker): rows the tails never
     /// saw, so every tail is then dropped before a heal trusts one.
     seen_version: Cell<i64>,
@@ -1513,6 +1516,9 @@ pub struct Store {
     /// Test record of which heal ran: `[tail, sql]`.
     #[cfg(test)]
     heal_paths: Cell<[u32; 2]>,
+    /// Test count of the thread scans [`Store::last_stream_row`] ran.
+    #[cfg(test)]
+    stream_scans: Cell<u32>,
     /// Test hook: the `synchronous` switch this many switches from now fails.
     #[cfg(test)]
     fail_sync_switch_in: Cell<Option<u32>>,
@@ -1671,6 +1677,7 @@ impl Drop for Batch<'_> {
             let _ = store.conn.execute_batch("ROLLBACK");
         }
         store.streams.borrow_mut().rollback();
+        store.last_rows.borrow_mut().clear();
         let mut tails = store.tails.borrow_mut();
         tails.rollback();
         // Belt and braces: the batch's threads are not vouched for until they start afresh.
@@ -1806,6 +1813,9 @@ impl Store {
             panic_next_commit: Cell::new(false),
             #[cfg(test)]
             heal_paths: Cell::new([0, 0]),
+            last_rows: RefCell::default(),
+            #[cfg(test)]
+            stream_scans: Cell::new(0),
             #[cfg(test)]
             fail_sync_switch_in: Cell::new(None),
             #[cfg(test)]
@@ -2120,6 +2130,8 @@ impl Store {
     fn level_rollback(&self) {
         self.tails.borrow_mut().rollback();
         self.streams.borrow_mut().rollback();
+        // Not journalled: forgetting only costs a scan.
+        self.last_rows.borrow_mut().clear();
     }
 
     fn in_savepoint<T>(&self, name: &str, f: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
@@ -3252,6 +3264,7 @@ impl Store {
                         self.tails.borrow_mut().refuse(thread, item);
                     } else {
                         self.tails.borrow_mut().arm(thread, item);
+                        self.last_rows.borrow_mut().started(thread, item);
                     }
                 } else {
                     self.tails.borrow_mut().arm(thread, item);
@@ -3312,7 +3325,17 @@ impl Store {
                 params![thread, provider_thread, at, json],
             )
             .map_err(|e| fk_or(e, thread))?;
-        Ok(self.conn.last_insert_rowid())
+        let seq = self.conn.last_insert_rowid();
+        if let (
+            Some(item),
+            Event::ContentDelta { stream, .. } | Event::ContentSnapshot { stream, .. },
+        ) = (&scrubbed.item, &scrubbed.event)
+        {
+            self.last_rows
+                .borrow_mut()
+                .stored(thread, item, *stream, seq);
+        }
+        Ok(seq)
     }
 
     /// Stores what ended streams still held ([`DeltaStreams`]): appended to each stream's last
@@ -3482,8 +3505,9 @@ impl Store {
     }
 
     /// The `seq` of the last row of `item`'s `stream` (a delta or a snapshot): from the item's
-    /// trusted tail when it has one (it holds every row), else by a scan of the thread from its
-    /// newest row back, with no window: a row older than [`HEAL_WINDOW`] is still the context
+    /// trusted tail when it has one (it holds every row), else from what this connection last
+    /// wrote ([`LastRows`]), else by a scan of the thread from its newest row back, with no
+    /// window: a row older than [`HEAL_WINDOW`] is still the context
     /// this stream lost.
     fn last_stream_row(&self, thread: &str, item: &str, stream: StreamKind) -> Result<Option<i64>> {
         if let Some(streams) = self.tails.borrow().trusted(thread, item) {
@@ -3494,6 +3518,12 @@ impl Store {
                 .map(|(seq, _)| *seq)
                 .next());
         }
+        self.drop_if_written_elsewhere()?;
+        if let Some(known) = self.last_rows.borrow_mut().last(thread, item, stream) {
+            return Ok(known);
+        }
+        #[cfg(test)]
+        self.stream_scans.set(self.stream_scans.get() + 1);
         let needle = format!("\"item\":{}", serde_json::to_string(item)?);
         let mut stmt = self.conn.prepare(
             "SELECT seq, envelope_json FROM events
@@ -3518,6 +3548,23 @@ impl Store {
             }
         }
         Ok(None)
+    }
+
+    /// Drops what is remembered of the rows (the heal tails and the streams' last rows) when
+    /// another connection has committed since they were last known good: they may miss its
+    /// rows. Whether it had.
+    fn drop_if_written_elsewhere(&self) -> Result<bool> {
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        if version == self.seen_version.get() {
+            return Ok(false);
+        }
+        tracing::warn!("another connection wrote to the store; heal tails dropped");
+        self.tails.borrow_mut().reset_all();
+        self.last_rows.borrow_mut().clear();
+        self.seen_version.set(version);
+        Ok(true)
     }
 
     /// The store writer publishes what its streams hold, for the app's other connections to
@@ -3580,18 +3627,9 @@ impl Store {
     /// reaches the rows the scan cannot).
     fn heal(&self, thread: &str, item: &str) -> Result<()> {
         let mut tail = self.tails.borrow().trusted(thread, item);
-        if tail.is_some() {
-            // Another connection committed since the tails were last known good: they may
-            // miss its rows (a fragment of this very item). Drop them all and scan.
-            let version: i64 = self
-                .conn
-                .query_row("PRAGMA data_version", [], |r| r.get(0))?;
-            if version != self.seen_version.get() {
-                tracing::warn!("another connection wrote to the store; heal tails dropped");
-                self.tails.borrow_mut().reset_all();
-                self.seen_version.set(version);
-                tail = None;
-            }
+        // Another connection's rows (a fragment of this very item) are not in the tail: scan.
+        if tail.is_some() && self.drop_if_written_elsewhere()? {
+            tail = None;
         }
         #[cfg(test)]
         {
@@ -8756,6 +8794,69 @@ mod tests {
         assert_eq!(leaks(&tail), 0);
         assert!(leaks(&sql) > 0, "the scan's window really was exceeded");
         assert_eq!(tail.heal_paths.get(), [1, 0]);
+    }
+
+    #[test]
+    fn a_stream_of_a_fresh_or_ended_item_is_found_without_a_scan() {
+        let s = store();
+        let t = s.create_thread("/", None).expect("t");
+        let add = |env: &Envelope| s.append_event(&t, None, env).expect("append");
+        let thought = |text: &str| {
+            Envelope::new(Event::ContentDelta {
+                stream: StreamKind::Reasoning,
+                text: text.into(),
+            })
+            .item("a1")
+        };
+        add(&started("a1", ItemKind::AssistantMessage));
+        // A snapshot ends the tail's trust; the item's other stream still has no row.
+        add(&Envelope::new(Event::ContentSnapshot {
+            stream: StreamKind::Assistant,
+            text: "so far\n".into(),
+        })
+        .item("a1"));
+        add(&thought("hm\n"));
+        // A turn's end clears the tails; both streams go on afterwards.
+        add(&Envelope::new(Event::TurnCompleted {
+            state: TurnState::Completed,
+            usage: None,
+            cost_usd: None,
+            error: None,
+            model: None,
+            billing: None,
+        }));
+        add(&delta("a1", "more\n"));
+        add(&thought("again\n"));
+        assert_eq!(s.stream_scans.get(), 0);
+    }
+
+    #[test]
+    fn a_rollback_or_another_writer_sends_a_stream_back_to_the_scan() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("threads.db");
+        let s = Store::open(&path).expect("open");
+        let t = s.create_thread("/", None).expect("t");
+        let end = Envelope::new(Event::TurnCompleted {
+            state: TurnState::Completed,
+            usage: None,
+            cost_usd: None,
+            error: None,
+            model: None,
+            billing: None,
+        });
+        let add = |env: &Envelope| s.append_event(&t, None, env).expect("append");
+        add(&started("a1", ItemKind::AssistantMessage));
+        add(&delta("a1", "one\n"));
+        add(&end);
+        s.fail_next_append.set(true);
+        assert!(s.append_event(&t, None, &delta("a1", "lost\n")).is_err());
+        add(&delta("a1", "two\n"));
+        assert_eq!(s.stream_scans.get(), 1, "after a rollback");
+        add(&end);
+        let other = Store::open(&path).expect("another connection");
+        other.create_thread("/", None).expect("a commit elsewhere");
+        add(&delta("a1", "three\n"));
+        assert_eq!(s.stream_scans.get(), 2, "after another writer");
     }
 
     #[test]

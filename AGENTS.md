@@ -232,7 +232,9 @@ Architectural mandates, standards, and workflows for this codebase.
     is bounded, and failures (refused writes included) are counted and shown.
     Split-secret heals use the in-memory tails of `heal_tail` only when they can
     vouch for every row of the item, else the SQL scan; redaction must never be
-    weaker than the scan's.
+    weaker than the scan's. A stream that goes on after it ended takes its last row from
+    `heal_tail::LastRows` (rows this connection stored, cleared on a rollback or another
+    connection's commit) before it scans the thread.
     A store that cannot open is never moved or removed: the run keeps threads in memory and a
     dialog says why (`threads::open_file_store`). A panic of the writer itself fails what was
     queued and starts it again on a new connection. After an upgrade only the newest two intact

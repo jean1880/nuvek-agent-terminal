@@ -396,10 +396,17 @@ impl BlockWidget {
             }
             (
                 Self::Code { buffer, .. },
-                Block::Code { lang: a, .. },
+                Block::Code {
+                    lang: a,
+                    text: shown,
+                },
                 Block::Code { lang: b, text },
             ) if a == b => {
-                buffer.set_text(text);
+                // Code still streaming is added at the end, so only that is highlighted.
+                match text.strip_prefix(shown.as_str()) {
+                    Some(more) => buffer.insert(&mut buffer.end_iter(), more),
+                    None => buffer.set_text(text),
+                }
                 true
             }
             (Self::Rule(_), Block::Rule, Block::Rule) => true,
@@ -546,6 +553,7 @@ fn code_block(lang: Option<&str>, text: &str) -> BlockWidget {
 
     let buffer = sourceview5::Buffer::new(None);
     buffer.set_highlight_matching_brackets(false);
+    buffer.set_enable_undo(false);
     if let Some(lang) =
         lang.and_then(|l| sourceview5::LanguageManager::default().language(&normalise_lang(l)))
     {
@@ -610,6 +618,8 @@ pub struct MarkdownInner {
     root: gtk4::Box,
     blocks: RefCell<Vec<(Block, BlockWidget)>>,
     source: RefCell<String>,
+    /// Where a longer text may be parsed from: the blocks before it stand.
+    resume: std::cell::Cell<Option<markdown::Resume>>,
     /// The palette generation the blocks were last parsed under: Pango markup carries its
     /// colours, so a newer palette makes them stale.
     generation: std::cell::Cell<u64>,
@@ -633,6 +643,7 @@ impl MarkdownView {
             root,
             blocks: RefCell::new(Vec::new()),
             source: RefCell::new(String::new()),
+            resume: std::cell::Cell::new(None),
             generation: std::cell::Cell::new(crate::palette::generation()),
             links: Rc::default(),
         });
@@ -695,6 +706,10 @@ impl MarkdownInner {
         if *self.source.borrow() == text && self.generation.get() == generation {
             return;
         }
+        // Only text that goes on from the last, under the same colours, keeps its blocks.
+        if self.generation.get() != generation || !text.starts_with(&*self.source.borrow()) {
+            self.resume.set(None);
+        }
         text.clone_into(&mut self.source.borrow_mut());
         self.render(text, generation);
     }
@@ -713,40 +728,46 @@ impl MarkdownInner {
             return;
         }
         let text = self.source.borrow().clone();
+        self.resume.set(None);
         self.render(&text, generation);
     }
 
     fn render(&self, text: &str, generation: u64) {
         self.generation.set(generation);
-        let new = markdown::parse(text);
+        let (kept, tail, resume) = markdown::parse_from(text, self.resume.get());
+        self.resume.set(resume);
         let mut blocks = self.blocks.borrow_mut();
-        let common = blocks
-            .iter()
-            .zip(&new)
-            .take_while(|((old, _), new)| old == *new)
-            .count();
+        let kept = kept.min(blocks.len());
+        let common = kept
+            + blocks[kept..]
+                .iter()
+                .zip(&tail)
+                .take_while(|((old, _), new)| old == *new)
+                .count();
+        let total = kept + tail.len();
         // Update the remaining blocks in place where the kind still matches, else rebuild.
         let mut i = common;
-        while i < new.len() {
+        while i < total {
+            let new = &tail[i - kept];
             if let Some((old, widget)) = blocks.get(i) {
-                if widget.update(old, &new[i]) {
-                    blocks[i].0 = new[i].clone();
+                if widget.update(old, new) {
+                    blocks[i].0 = new.clone();
                     i += 1;
                     continue;
                 }
                 let (_, widget) = blocks.remove(i);
                 self.root.remove(&widget.widget());
             }
-            let widget = BlockWidget::build(&new[i], &self.links);
+            let widget = BlockWidget::build(new, &self.links);
             let w = widget.widget();
             match i.checked_sub(1).and_then(|p| blocks.get(p)) {
                 Some((_, prev)) => self.root.insert_child_after(&w, Some(&prev.widget())),
                 None => self.root.prepend(&w),
             }
-            blocks.insert(i, (new[i].clone(), widget));
+            blocks.insert(i, (new.clone(), widget));
             i += 1;
         }
-        while blocks.len() > new.len() {
+        while blocks.len() > total {
             if let Some((_, widget)) = blocks.pop() {
                 self.root.remove(&widget.widget());
             }
@@ -4308,6 +4329,47 @@ pub(crate) mod tests {
             output.trim_end(),
             "Copy gives all of it"
         );
+    }
+
+    #[test]
+    #[ignore = "native GTK; run alone in an isolated display"]
+    fn native_a_streamed_reply_keeps_its_settled_blocks() {
+        crate::testutil::native_init();
+        let text = "# Title\n\nSome prose.\n\n```rust\nfn a() {}\n\nfn b() {}\n```\n\n- one\n\n- two\n\nEnd.\n";
+        let shown = |view: &MarkdownView| {
+            view.blocks
+                .borrow()
+                .iter()
+                .map(|(_, widget)| match widget {
+                    BlockWidget::Text(label) => label.label().to_string(),
+                    BlockWidget::Code { buffer, .. } => {
+                        let (start, end) = buffer.bounds();
+                        buffer.text(&start, &end, false).to_string()
+                    }
+                    BlockWidget::Rule(_) => String::new(),
+                })
+                .collect::<Vec<_>>()
+        };
+        let streamed = MarkdownView::new();
+        let mut first = None;
+        for end in 1..=text.len() {
+            streamed.set_markdown(&text[..end]);
+            let whole = MarkdownView::new();
+            whole.set_markdown(&text[..end]);
+            assert_eq!(shown(&streamed), shown(&whole), "{:?}", &text[..end]);
+            if first.is_none() && streamed.root.observe_children().n_items() > 1 {
+                first = streamed.root.first_child();
+            }
+        }
+        assert_eq!(
+            streamed.root.first_child(),
+            first,
+            "settled blocks are kept"
+        );
+        assert!(streamed.resume.get().is_some_and(|r| r.blocks > 2));
+        // Text that does not go on from the last is parsed whole.
+        streamed.set_markdown("Other.");
+        assert_eq!(shown(&streamed), ["Other."]);
     }
 
     /// Every `.card-section` and `.code-block` has a Copy button, and output cut to the last

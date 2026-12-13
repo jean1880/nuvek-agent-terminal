@@ -1,7 +1,7 @@
 //! Scoped worker reducers and inspectors. Child envelopes never enter `Inner::model`.
 //! Native protocol request ids stay in a private lookup and only exact scoped actions leave it.
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::{Rc, Weak};
 
 /// What a worker's file link or Read button says when the worker's files are not reachable (a
@@ -25,7 +25,9 @@ use gtk4::subclass::prelude::*;
 
 use super::activity_panel::{News, PanelTask};
 use super::cards::{RowEvent, RowSink};
-use super::model::{Activity, PendingInterruption, SubagentSummary, ToolStatus, Transcript};
+use super::model::{
+    Activity, Change, PendingInterruption, SubagentSummary, ToolStatus, Transcript,
+};
 use super::subagents::SubagentPanel;
 use super::{ChatView, Inner};
 use crate::chat::{DiffAsk, WorkerAction};
@@ -71,6 +73,9 @@ struct History {
     native_requests: HashMap<String, String>,
     items: HashMap<String, String>,
     native_items: HashMap<String, String>,
+    /// The items changed since the inspector last drew this history; only their rows are
+    /// updated.
+    dirty: RefCell<HashSet<String>>,
 }
 
 impl History {
@@ -84,6 +89,25 @@ impl History {
             native_requests: HashMap::new(),
             items: HashMap::new(),
             native_items: HashMap::new(),
+            dirty: RefCell::default(),
+        }
+    }
+
+    /// Notes the items `changes` touched.
+    fn note(&mut self, changes: Vec<Change>) {
+        let dirty = self.dirty.get_mut();
+        dirty.extend(changes.into_iter().filter_map(|change| match change {
+            Change::Added(id) | Change::Updated(id) | Change::Removed(id) => Some(id),
+            _ => None,
+        }));
+    }
+
+    /// Settles what nothing alive will finish. Settling says only that something moved, so
+    /// every row is then drawn again.
+    fn settle(&mut self) {
+        let settled = self.model.settle_stale();
+        if self.model.mark_replayed() || settled {
+            self.dirty.get_mut().extend(self.model.all_item_ids());
         }
     }
 
@@ -141,7 +165,8 @@ impl History {
             }
             _ => {}
         }
-        self.model.apply(&local, driver);
+        let changes = self.model.apply(&local, driver);
+        self.note(changes);
     }
 }
 
@@ -189,8 +214,7 @@ impl Worker {
             .collect();
         for (history, keep) in self.histories.iter_mut().zip(keep) {
             if over || !keep {
-                history.model.settle_stale();
-                history.model.mark_replayed();
+                history.settle();
             }
         }
     }
@@ -473,8 +497,7 @@ impl Workers {
                 if keep {
                     history.identity = record.summary.identity.clone();
                 } else if moved {
-                    history.model.settle_stale();
-                    history.model.mark_replayed();
+                    history.settle();
                 }
             }
         }
@@ -1155,7 +1178,7 @@ impl Inner {
             .iter()
             .find(|history| Some(&history.scope) == selected.as_ref())
         {
-            let changed = history.model.all_item_ids();
+            let changed = history.dirty.take();
             let mut summary = worker.summary();
             if !current {
                 summary.lifecycle = Some(history.state);
@@ -1176,7 +1199,7 @@ impl Inner {
         } else {
             inspector
                 .panel
-                .refresh_scoped(&Transcript::new(), &worker.summary(), &[]);
+                .refresh_scoped(&Transcript::new(), &worker.summary(), &HashSet::new());
         }
     }
 
@@ -1201,6 +1224,7 @@ impl Inner {
                     .find(|history| history.scope == scope)
                 {
                     history.model.set_expanded(&id, expanded);
+                    history.dirty.get_mut().insert(id);
                 }
             }
             self.refresh_worker_inspector();
@@ -1272,6 +1296,7 @@ impl Inner {
             history.map(|h| {
                 let id = h.items[native].clone();
                 let owners = h.model.open_around(&id);
+                h.dirty.get_mut().extend(owners.iter().cloned());
                 (h.scope.clone(), id, owners)
             })
         };
@@ -1288,6 +1313,7 @@ impl Inner {
                 let item = id.strip_prefix(&nested_id(&h.scope, ""))?.to_owned();
                 h.model.get(&item)?;
                 let owners = h.model.open_around(&item);
+                h.dirty.get_mut().extend(owners.iter().cloned());
                 Some((h.scope.clone(), item, owners))
             })
         };
@@ -1418,13 +1444,14 @@ impl Inner {
                 .iter_mut()
                 .find(|history| &history.scope == scope)
             {
-                if let Some(decision) = mark {
-                    history.model.mark_approval_sent(&request, decision);
+                let changes = if let Some(decision) = mark {
+                    history.model.mark_approval_sent(&request, decision)
                 } else if is_form {
-                    history.model.mark_form_sent(&request);
+                    history.model.mark_form_sent(&request)
                 } else {
-                    history.model.mark_questions_sent(&request);
-                }
+                    history.model.mark_questions_sent(&request)
+                };
+                history.note(changes);
             }
         }
         self.refresh_worker_inspector();
@@ -2469,6 +2496,7 @@ pub(crate) mod tests {
         // A worker's edit is not the root's to review: its card in the inspector offers no
         // comment, though the root's own transcript cards do.
         assert_eq!(inspector.panel.takes_comments(&item), Some(false));
+        let edit_item = item.clone();
         inner.worker_row("w_workerAA", RowEvent::LoadDiff { id: item });
         assert_eq!(
             backend.diff_scopes.borrow().as_slice(),
@@ -2495,6 +2523,23 @@ pub(crate) mod tests {
                 .with(|last| last.borrow().clone())
                 .as_deref(),
             Some(NO_WORKER_FILES)
+        );
+        inner.refresh_worker_inspector();
+        inspector.panel.updated.take();
+        inner.refresh_worker_inspector();
+        assert!(
+            inspector.panel.updated.borrow().is_empty(),
+            "a flush with nothing new updates no row"
+        );
+        subscriber.scoped(&ScopedEnvelope {
+            scope: scope1.clone(),
+            envelope: Envelope::delta("native-edit", StreamKind::ToolOutput, "more"),
+        });
+        inner.refresh_worker_inspector();
+        assert_eq!(
+            inspector.panel.updated.take(),
+            std::slice::from_ref(&edit_item),
+            "only the row the delta is for"
         );
         inspector.entry.set_text("Continue the child task");
         inspector.send.emit_clicked();

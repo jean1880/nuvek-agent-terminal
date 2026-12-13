@@ -68,8 +68,12 @@ impl StoredContext {
             Some(name) => format!("{name} \u{b7} an earlier part of the history"),
             None => "An earlier part of this conversation".to_owned(),
         };
-        self.panel
-            .refresh_excerpt(&self.model.borrow(), "Around This Image", &what, changed);
+        self.panel.refresh_excerpt(
+            &self.model.borrow(),
+            "Around This Image",
+            &what,
+            &changed.iter().cloned().collect(),
+        );
     }
 }
 

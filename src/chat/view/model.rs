@@ -2052,7 +2052,9 @@ impl Transcript {
     /// Marks every finished reasoning block loaded from history as Replayed (it did not come
     /// from the live agent). A block the model did not share stays Unavailable, and one still
     /// streaming (a live session resumed mid-block) is left to its agent.
-    pub fn mark_replayed(&mut self) {
+    /// Whether any reasoning block's state moved.
+    pub fn mark_replayed(&mut self) -> bool {
+        let mut changed = false;
         for item in self.items.values_mut() {
             if let Body::Reasoning {
                 streaming: false,
@@ -2060,11 +2062,16 @@ impl Transcript {
                 ..
             } = &mut item.body
             {
-                if *state != Some(ReasoningState::Unavailable) {
+                if !matches!(
+                    *state,
+                    Some(ReasoningState::Unavailable | ReasoningState::Replayed)
+                ) {
                     *state = Some(ReasoningState::Replayed);
+                    changed = true;
                 }
             }
         }
+        changed
     }
 
     pub fn set_expanded(&mut self, id: &str, expanded: bool) {

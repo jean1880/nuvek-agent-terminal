@@ -153,6 +153,31 @@ mod tests {
     }
 
     #[test]
+    fn an_open_after_the_preflight_waits_for_an_upgrader() {
+        let (_dir, path) = fresh();
+        drop(Store::open(&path).expect("preflighted"));
+        assert_eq!(preflights(&path), 1);
+        let mut name = path.clone().into_os_string();
+        name.push(".upgrade-lock");
+        let lock = std::fs::File::create(name).expect("lock file");
+        lock.lock().expect("held by an upgrader");
+        let wait = std::time::Duration::from_millis(100);
+        let hooks = preflight::Hooks {
+            lock_wait: Some(wait),
+            ..preflight::Hooks::default()
+        };
+        let started = std::time::Instant::now();
+        let error = Store::open_with(&path, &hooks).err().expect("busy");
+        assert!(error.is_busy(), "{error}");
+        assert!(started.elapsed() >= wait, "it waited");
+        // Other readers do not exclude one another.
+        lock.unlock().expect("upgrader done");
+        lock.lock_shared().expect("another reader");
+        drop(Store::open_with(&path, &hooks).expect("opens beside a reader"));
+        assert_eq!(preflights(&path), 1);
+    }
+
+    #[test]
     fn an_upgrade_lock_held_past_the_deadline_reports_busy() {
         let (_dir, path) = fresh();
         let mut name = path.clone().into_os_string();

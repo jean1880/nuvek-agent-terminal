@@ -315,13 +315,32 @@ fn lock_path(db: &Path) -> PathBuf {
 /// How long an opener waits for the upgrade lock before it says the store is busy.
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 
-/// Takes the upgrade lock, waiting at most `wait`; past it the store is busy
-/// ([`StoreError::is_busy`]).
-fn lock_within(lock: &fs::File, wait: Duration) -> Result<()> {
+/// Opens `db`'s upgrade lock file and locks it, `shared` to wait out an upgrader without
+/// excluding other readers, waiting at most [`LOCK_WAIT`]; past it the store is busy
+/// ([`StoreError::is_busy`]). The lock is held until the file is dropped.
+fn upgrade_lock(db: &Path, shared: bool, hooks: &Hooks) -> Result<fs::File> {
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock_path(db))
+        .map_err(upgrade_err("open the upgrade lock"))?;
+    let wait = LOCK_WAIT;
+    #[cfg(test)]
+    let wait = hooks.lock_wait.unwrap_or(wait);
+    #[cfg(not(test))]
+    let _ = hooks;
     let deadline = Instant::now() + wait;
     loop {
-        match lock.try_lock() {
-            Ok(()) => return Ok(()),
+        let tried = if shared {
+            lock.try_lock_shared()
+        } else {
+            lock.try_lock()
+        };
+        match tried {
+            Ok(()) => return Ok(lock),
             Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(20));
             }
@@ -337,6 +356,8 @@ fn lock_within(lock: &fs::File, wait: Duration) -> Result<()> {
 }
 
 /// The databases whose preflight succeeded in this process, by resolved path and file identity.
+/// The file is not held open, so its (device, inode) may be reused: harmless, since for a file at
+/// this build's schema [`run`] does no more than the check that replaces it.
 static PREFLIGHTED: Mutex<Vec<(PathBuf, FileId)>> = Mutex::new(Vec::new());
 
 /// [`run`], once per database and process: later opens only read the schema version, and run it
@@ -346,6 +367,9 @@ pub(crate) fn run_once(db: &Path, hooks: &Hooks) -> Result<()> {
     let key = (db.to_owned(), id_of_path(db, "the database")?);
     let done = PREFLIGHTED.lock().is_ok_and(|done| done.contains(&key));
     if done {
+        // Shared: an upgrade under way is waited for, and its version then read, so the store is
+        // never opened in the middle of one.
+        let _lock = upgrade_lock(db, true, hooks)?;
         let conn = Connection::open_with_flags(
             db,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -617,18 +641,7 @@ pub(crate) fn run(db: &Path, hooks: &Hooks) -> Result<Outcome> {
     if let Ok(mut runs) = RUNS.lock() {
         runs.push(db.to_owned());
     }
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(lock_path(db))
-        .map_err(upgrade_err("open the upgrade lock"))?;
-    let wait = LOCK_WAIT;
-    #[cfg(test)]
-    let wait = hooks.lock_wait.unwrap_or(wait);
-    lock_within(&lock, wait)?;
+    let lock = upgrade_lock(db, false, hooks)?;
     // The lock is released when `lock` is dropped (closing the descriptor releases the flock).
     // The database's identity, bound by a held descriptor: every later open must reach this file.
     let db_id = id_of_path(db, "the database")?;

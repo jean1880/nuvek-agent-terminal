@@ -952,6 +952,14 @@ impl CommitBar {
     }
 }
 
+/// Where the reader is in the file list: the files open, the one with the keyboard's focus and
+/// how far down.
+struct ReadingPlace {
+    expanded: BTreeSet<String>,
+    focused: Option<String>,
+    scroll: f64,
+}
+
 /// The panel's widgets. Cheap to clone: every field is a reference.
 #[derive(Clone)]
 pub struct DiffPanel {
@@ -1021,6 +1029,10 @@ pub struct DiffPanel {
     session_total: gtk4::Label,
     /// The folder headers and file rows of the diff on show.
     files: gtk4::Box,
+    /// The scroller around them.
+    page: gtk4::ScrolledWindow,
+    /// Each file row's path, to carry the reader's place over a refresh.
+    rows: RefCell<Vec<(String, gtk4::Expander)>>,
     /// Under the files: why some diffs are not shown (too large, cut short).
     note: gtk4::Label,
     /// Each listed file's diff text, by `stats` index (empty: not shown).
@@ -1407,6 +1419,8 @@ impl DiffPanel {
             show_uncommitted,
             session_total,
             files,
+            page: diff_page,
+            rows: RefCell::default(),
             note,
             chunks: Rc::new(RefCell::new(Vec::new())),
             file_rows: Rc::new(Cell::new(0)),
@@ -2490,9 +2504,12 @@ impl DiffPanel {
         self.summary.set_text(&crate::diff::summary(&diff.stats));
         *self.shown_sides.borrow_mut() = Some((diff.from.clone(), diff.to_checkpoint.clone()));
 
+        // A refresh of the same files leaves the reader where they were.
+        let place = self.reading_place();
         while let Some(child) = self.files.first_child() {
             self.files.remove(&child);
         }
+        self.rows.borrow_mut().clear();
         self.views.borrow_mut().clear();
         // A file no longer listed is no longer in focus.
         {
@@ -2562,7 +2579,9 @@ impl DiffPanel {
                         }
                     }
                 }
-                self.files.append(&self.file_row(stat, text, why_hidden));
+                let row = self.file_row(stat, text, why_hidden);
+                self.files.append(&row);
+                self.rows.borrow_mut().push((stat.path.clone(), row));
                 rows += 1;
             }
         }
@@ -2574,6 +2593,47 @@ impl DiffPanel {
         self.note.set_visible(note.is_some());
         self.note.set_text(note.as_deref().unwrap_or_default());
         self.stack.set_visible_child_name("diff");
+        self.return_to(place);
+    }
+
+    /// What of the file list a refresh must give back.
+    fn reading_place(&self) -> ReadingPlace {
+        let rows = self.rows.borrow();
+        let focus = self.files.root().and_then(|root| root.focus());
+        let focused = focus.and_then(|focus| {
+            rows.iter().find(|(_, row)| {
+                focus == *row.upcast_ref::<gtk4::Widget>() || focus.is_ancestor(row)
+            })
+        });
+        ReadingPlace {
+            expanded: rows
+                .iter()
+                .filter(|(_, row)| row.is_expanded())
+                .map(|(path, _)| path.clone())
+                .collect(),
+            focused: focused.map(|(path, _)| path.clone()),
+            scroll: self.page.vadjustment().value(),
+        }
+    }
+
+    fn return_to(&self, place: ReadingPlace) {
+        let rows = self.rows.borrow();
+        for (path, row) in rows.iter() {
+            if place.expanded.contains(path) {
+                row.set_expanded(true);
+            }
+        }
+        if let Some((_, row)) = rows
+            .iter()
+            .find(|(path, _)| Some(path) == place.focused.as_ref())
+        {
+            row.grab_focus();
+        }
+        // Again once the new rows are laid out: until then the scroller has their old size, and
+        // bringing the focused row into view can move it.
+        let adjustment = self.page.vadjustment();
+        adjustment.set_value(place.scroll);
+        glib::idle_add_local_once(move || adjustment.set_value(place.scroll));
     }
 
     /// One changed file: a collapsed row (name, `+3 −1`, "Open in …") that expands to its own
@@ -2725,6 +2785,66 @@ pub(crate) mod tests {
 
     fn words(state: PrState) -> PrWords {
         pr_words(&Ok(PrOutcome::Ready(state)))
+    }
+
+    #[test]
+    #[ignore = "native GTK layout; run alone in an isolated display"]
+    fn native_a_refresh_keeps_the_open_files_the_focus_and_the_scroll() {
+        let ctx = crate::testutil::native_init();
+        let panel = DiffPanel::new(&crate::theme::Theme::diff_colours(Default::default()));
+        let window = adw::Window::builder()
+            .default_width(500)
+            .default_height(260)
+            .content(&panel.root)
+            .build();
+        panel.set_shown(true);
+        window.present();
+        assert!(crate::testutil::pump_until(&ctx, 5, || panel
+            .root
+            .is_mapped()));
+        let paths: Vec<String> = (0..20).map(|i| format!("f{i:02}.rs")).collect();
+        let diff = |added: &str| {
+            let mut numstat = String::new();
+            let mut text = String::new();
+            for path in &paths {
+                numstat.push_str(&format!("1\t0\t{path}\0"));
+                text.push_str(&format!(
+                    "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n\
+                     @@ -1,1 +1,2 @@\n keep\n+{added}\n"
+                ));
+            }
+            Ok(DiffOutcome::Ready(TabDiff {
+                stats: crate::diff::parse_numstat(numstat.as_bytes()),
+                text,
+                omitted_lines: 0,
+                too_large: false,
+                undo_to: None,
+                from: "HEAD".into(),
+                to_checkpoint: None,
+            }))
+        };
+        panel.show(panel.begin(), diff("one"));
+        let rows = panel.file_expanders();
+        rows[2].set_expanded(true);
+        rows[12].set_expanded(true);
+        crate::testutil::settle(&ctx);
+        assert!(rows[12].grab_focus());
+        crate::testutil::settle(&ctx);
+        let adjustment = panel.page.vadjustment();
+        adjustment.set_value(150.0);
+        crate::testutil::settle(&ctx);
+        let scrolled = adjustment.value();
+        assert!(scrolled > 0.0, "the list is taller than the window");
+
+        panel.show(panel.begin(), diff("two"));
+        crate::testutil::settle(&ctx);
+        let rows = panel.file_expanders();
+        let open: Vec<usize> = (0..rows.len()).filter(|&i| rows[i].is_expanded()).collect();
+        assert_eq!(open, [2, 12]);
+        let focus = gtk4::prelude::GtkWindowExt::focus(&window);
+        assert_eq!(focus.as_ref(), Some(rows[12].upcast_ref()));
+        assert_eq!(adjustment.value(), scrolled);
+        window.destroy();
     }
 
     #[test]

@@ -287,7 +287,7 @@ struct State {
     mode: Mode,
     running_turn: bool,
     alive: bool,
-    commands: Vec<AgentCommand>,
+    commands: Rc<[AgentCommand]>,
     native_id: Option<String>,
 }
 
@@ -457,6 +457,17 @@ struct Inner {
     /// Lines that arrive meanwhile wait in `agy_hold`, so the adapter still sees them in order.
     agy_reading: Cell<Option<u64>>,
     agy_hold: RefCell<std::collections::VecDeque<(String, bool)>>,
+    /// The bytes of the lines in `agy_hold`, bounded by [`AGY_HOLD_BYTES`].
+    agy_hold_bytes: Cell<usize>,
+    /// The step the read in flight is for, with the read's ticket: whichever of its answer, its
+    /// deadline or a full hold comes first takes it, and the others find nothing to do.
+    agy_job: RefCell<Option<(u64, AgyEnrichJob)>>,
+    agy_ticket: Cell<u64>,
+    /// Reads still running on a worker, answered in time or not. At [`AGY_MAX_READS`] no more
+    /// are started, so a wedged disk cannot fill the blocking pool or delay every step.
+    agy_reads: Cell<u32>,
+    agy_reader: RefCell<AgyReader>,
+    agy_deadline: Cell<Duration>,
     /// An exit that arrived during that read; handled once the held lines are in.
     agy_deferred_exit: Cell<Option<(u64, Option<i32>)>>,
     /// How long a Claude permission request may wait for the user before it is denied (agy's
@@ -959,6 +970,16 @@ fn hookless_text(_unbound: Option<&str>) -> String {
     format!("Antigravity cannot ask you before acting. {HOOKLESS_STILL}")
 }
 
+/// The most of a streaming reply kept to find the images its markdown names; an image named
+/// past it stays text.
+const REPLY_IMAGE_SCAN_BYTES: usize = 512 * 1024;
+
+/// Appends as much of `more` as keeps `head` within [`REPLY_IMAGE_SCAN_BYTES`].
+fn keep_reply_head(head: &mut String, more: &str) {
+    let room = REPLY_IMAGE_SCAN_BYTES.saturating_sub(head.len());
+    head.push_str(agent_core::text::truncate_bytes(more, room));
+}
+
 /// A transcript read for one agy `step_update` line: the parsed line and what to look up.
 struct AgyEnrichJob {
     val: serde_json::Value,
@@ -989,6 +1010,20 @@ fn agy_may_be_image_read(step: &serde_json::Map<String, serde_json::Value>) -> b
 /// result's `media` line before the step is shown without an image.
 const AGY_MEDIA_WAITS: u32 = 5;
 const AGY_MEDIA_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// How long output waits for a transcript read before it is shown without what the transcript
+/// adds. Well past a slow read plus the media waits; an exit held behind reads waits at most
+/// [`AGY_MAX_READS`] of these.
+const AGY_READ_DEADLINE: Duration = Duration::from_secs(3);
+/// The most lines, and bytes of them, held behind one read; past either the read is given up
+/// and everything held is shown. No line is dropped.
+const AGY_HOLD_LINES: usize = 1024;
+const AGY_HOLD_BYTES: usize = 8 * 1024 * 1024;
+const AGY_MAX_READS: u32 = 2;
+
+/// [`agy_transcript::read_step`], replaceable so a test can make a read late or never answer.
+type AgyReader =
+    std::sync::Arc<dyn Fn(&std::path::Path, &str, u64) -> agy_transcript::StepRecord + Send + Sync>;
 
 /// One thread's chat backend. See the module docs.
 pub struct ChatSession {
@@ -1290,7 +1325,7 @@ impl ChatSession {
             mode: open.mode,
             running_turn: false,
             alive: false,
-            commands: Vec::new(),
+            commands: Rc::default(),
             native_id: open.resume.clone(),
         };
         let inner = Rc::new(Inner {
@@ -1357,6 +1392,12 @@ impl ChatSession {
             agy_reading: Cell::new(None),
             agy_deferred_exit: Cell::new(None),
             agy_hold: RefCell::new(std::collections::VecDeque::new()),
+            agy_hold_bytes: Cell::new(0),
+            agy_job: RefCell::new(None),
+            agy_ticket: Cell::new(0),
+            agy_reads: Cell::new(0),
+            agy_reader: RefCell::new(std::sync::Arc::new(agy_transcript::read_step)),
+            agy_deadline: Cell::new(AGY_READ_DEADLINE),
             approval_deadline: Cell::new(crate::approval_server::DEFAULT_DEADLINE),
             thinking: ThinkingFlag::default(),
             pre_init_prompts: RefCell::new(Vec::new()),
@@ -2302,7 +2343,7 @@ impl Inner {
                 self.wake_mode_changed(*mode);
             }
             Event::CommandsChanged { commands } => {
-                self.state.borrow_mut().commands = commands.clone();
+                self.state.borrow_mut().commands = commands.as_slice().into();
             }
             Event::ApprovalRequested { tool, input, .. } => {
                 if let Some(req) = &env.request {
@@ -3422,19 +3463,30 @@ impl Inner {
         match self.agy_reading.get() {
             Some(reading) if reading == generation => {
                 // A transcript read is in flight: keep the order the adapter must see.
-                self.agy_hold
-                    .borrow_mut()
-                    .push_back((line.to_owned(), stderr));
+                let bytes = self.agy_hold_bytes.get().saturating_add(line.len());
+                self.agy_hold_bytes.set(bytes);
+                let held = {
+                    let mut hold = self.agy_hold.borrow_mut();
+                    hold.push_back((line.to_owned(), stderr));
+                    hold.len()
+                };
+                if held >= AGY_HOLD_LINES || bytes >= AGY_HOLD_BYTES {
+                    warn!(
+                        lines = held,
+                        bytes, "output outran the agy transcript read; showing it without it"
+                    );
+                    let ticket = self.agy_job.borrow().as_ref().map(|(ticket, _)| *ticket);
+                    if let Some(ticket) = ticket {
+                        self.finish_agy_read(ticket, agy_transcript::StepRecord::default());
+                    }
+                }
                 return;
             }
-            Some(_) => {
-                // Left over from a replaced process.
-                self.agy_reading.set(None);
-                self.agy_hold.borrow_mut().clear();
-            }
+            // Left over from a replaced process.
+            Some(_) => self.clear_agy_read(),
             None => {}
         }
-        if !stderr {
+        if !stderr && self.agy_reads.get() < AGY_MAX_READS {
             if let Some(job) = self.agy_enrich_job(line) {
                 // agy keeps its transcript under the HOME it runs with: the profile's, if set.
                 let home = {
@@ -3442,51 +3494,92 @@ impl Inner {
                     launch_home(&launch.env, &launch.unset, std::env::var_os("HOME"))
                 };
                 if let Some(home) = home {
-                    self.agy_reading.set(Some(generation));
-                    let me = Rc::clone(self);
-                    glib::spawn_future_local(async move {
-                        let (conv_id, step_index) = (job.conv_id.clone(), job.step_index);
-                        let waits = if job.media { AGY_MEDIA_WAITS } else { 0 };
-                        let record = gtk4::gio::spawn_blocking(move || {
-                            let mut record = agy_transcript::read_step(&home, &conv_id, step_index);
-                            for _ in 0..waits {
-                                if !record.media.is_empty() {
-                                    break;
-                                }
-                                std::thread::sleep(AGY_MEDIA_WAIT);
-                                record = agy_transcript::read_step(&home, &conv_id, step_index);
-                            }
-                            record
-                        })
-                        .await
-                        .unwrap_or_default();
-                        if me.agy_reading.get() != Some(generation) {
-                            return; // the process was replaced while the file was read
-                        }
-                        me.agy_reading.set(None);
-                        let enriched = me.apply_agy_record(job, record);
-                        me.dispatch_line(generation, &enriched, false);
-                        loop {
-                            if me.agy_reading.get().is_some() {
-                                break; // a later line started its own read; it drains the rest
-                            }
-                            let next = me.agy_hold.borrow_mut().pop_front();
-                            let Some((held, held_stderr)) = next else {
-                                break;
-                            };
-                            me.on_line_in_order(generation, &held, held_stderr);
-                        }
-                        if me.agy_reading.get().is_none() {
-                            if let Some((exit_gen, code)) = me.agy_deferred_exit.take() {
-                                me.on_exit(exit_gen, code);
-                            }
-                        }
-                    });
+                    self.start_agy_read(generation, home, job);
                     return;
                 }
             }
         }
         self.dispatch_line(generation, line, stderr);
+    }
+
+    /// Reads the transcript for `job` on a worker, holding the lines that follow until it
+    /// answers or [`AGY_READ_DEADLINE`] passes.
+    fn start_agy_read(
+        self: &Rc<Self>,
+        generation: u64,
+        home: std::path::PathBuf,
+        job: AgyEnrichJob,
+    ) {
+        let ticket = self.agy_ticket.get().wrapping_add(1);
+        self.agy_ticket.set(ticket);
+        let (conv_id, step_index) = (job.conv_id.clone(), job.step_index);
+        let waits = if job.media { AGY_MEDIA_WAITS } else { 0 };
+        self.agy_reading.set(Some(generation));
+        *self.agy_job.borrow_mut() = Some((ticket, job));
+        self.agy_reads.set(self.agy_reads.get() + 1);
+
+        let read = std::sync::Arc::clone(&self.agy_reader.borrow());
+        let read = gtk4::gio::spawn_blocking(move || {
+            let mut record = read(&home, &conv_id, step_index);
+            for _ in 0..waits {
+                if !record.media.is_empty() {
+                    break;
+                }
+                std::thread::sleep(AGY_MEDIA_WAIT);
+                record = read(&home, &conv_id, step_index);
+            }
+            record
+        });
+        let me = Rc::clone(self);
+        glib::spawn_future_local(async move {
+            let record = read.await.unwrap_or_default();
+            me.agy_reads.set(me.agy_reads.get().saturating_sub(1));
+            me.finish_agy_read(ticket, record);
+        });
+        let weak = Rc::downgrade(self);
+        let deadline = self.agy_deadline.get();
+        glib::spawn_future_local(async move {
+            glib::timeout_future(deadline).await;
+            let Some(me) = weak.upgrade() else { return };
+            if me.agy_job.borrow().as_ref().map(|(t, _)| *t) == Some(ticket) {
+                warn!("the agy transcript read is late; showing the step without it");
+                me.finish_agy_read(ticket, agy_transcript::StepRecord::default());
+            }
+        });
+    }
+
+    /// Ends read `ticket` with what it found (nothing when given up): the step goes to the
+    /// adapter, then the lines held behind it, then a deferred exit. A read already ended, or
+    /// whose process is gone, does nothing.
+    fn finish_agy_read(self: &Rc<Self>, ticket: u64, record: agy_transcript::StepRecord) {
+        let job = {
+            let mut pending = self.agy_job.borrow_mut();
+            match pending.as_ref() {
+                Some((current, _)) if *current == ticket => pending.take(),
+                _ => None,
+            }
+        };
+        let Some((_, job)) = job else { return };
+        let Some(generation) = self.agy_reading.take() else {
+            return;
+        };
+        let enriched = self.apply_agy_record(job, record);
+        self.dispatch_line(generation, &enriched, false);
+        loop {
+            if self.agy_reading.get().is_some() {
+                return; // a later line started its own read; it drains the rest
+            }
+            let next = self.agy_hold.borrow_mut().pop_front();
+            let Some((held, held_stderr)) = next else {
+                break;
+            };
+            self.agy_hold_bytes
+                .set(self.agy_hold_bytes.get().saturating_sub(held.len()));
+            self.on_line_in_order(generation, &held, held_stderr);
+        }
+        if let Some((exit_gen, code)) = self.agy_deferred_exit.take() {
+            self.on_exit(exit_gen, code);
+        }
     }
 
     /// Merges a transcript record into the step: its thinking, and its tool calls with args
@@ -4524,7 +4617,9 @@ impl Inner {
     /// to a process that is gone, and its read's continuation then finds nothing to do.
     fn clear_agy_read(&self) {
         self.agy_reading.set(None);
+        self.agy_job.borrow_mut().take();
         self.agy_hold.borrow_mut().clear();
+        self.agy_hold_bytes.set(0);
         self.agy_deferred_exit.set(None);
     }
 
@@ -6838,7 +6933,7 @@ impl Inner {
             state.model = installed.model;
             state.effort = installed.effort;
             state.native_id = installed.native_id;
-            state.commands.clear();
+            state.commands = Rc::default();
             state.running_turn = false;
             state.mode = new_mode;
         }
@@ -7924,7 +8019,7 @@ impl Inner {
                 Some(id),
             ) => {
                 if let Some(t) = self.reply_texts.borrow_mut().get_mut(id) {
-                    t.push_str(text);
+                    keep_reply_head(t, text);
                 }
             }
             (
@@ -7935,7 +8030,8 @@ impl Inner {
                 Some(id),
             ) => {
                 if let Some(t) = self.reply_texts.borrow_mut().get_mut(id) {
-                    t.clone_from(text);
+                    t.clear();
+                    keep_reply_head(t, text);
                 }
             }
             (Event::ItemCompleted { .. }, Some(id)) => {
@@ -8434,6 +8530,10 @@ impl ChatBackend for ChatSession {
 
     fn control(&self, control: Control) -> String {
         self.inner.control(control)
+    }
+
+    fn driver(&self) -> Driver {
+        self.inner.adapter.borrow().driver()
     }
 
     fn status(&self) -> SessionStatus {
@@ -15517,6 +15617,170 @@ pub(crate) mod tests {
             assert!(unknown < exit, "the held line comes before the exit");
             assert!(session.inner.agy_deferred_exit.get().is_none());
         });
+    }
+
+    /// Replaces the transcript read with one that answers only once the returned sender says
+    /// so (or is dropped), for reads that come late or never.
+    fn blocked_reads(inner: &Inner, deadline: Duration) -> std::sync::mpsc::Sender<()> {
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        *inner.agy_reader.borrow_mut() = std::sync::Arc::new(move |home, conv, step| {
+            let _ = gate.lock().unwrap_or_else(|e| e.into_inner()).recv();
+            agy_transcript::read_step(home, conv, step)
+        });
+        inner.agy_deadline.set(deadline);
+        release
+    }
+
+    fn agy_session() -> (Rc<ChatSession>, Seen) {
+        let store = Rc::new(Store::open_in_memory().expect("store"));
+        let thread = fresh(&store, "/w");
+        harness(
+            Box::new(agent_core::agy::AgyAdapter::new("agy")),
+            OpenSession {
+                mode: Mode::Plan,
+                ..open_session("unused", Vec::new(), "/")
+            },
+            &store,
+            &thread,
+        )
+    }
+
+    const AGY_STEP: &str = r#"{"event":"step_update","step_update":{"conversation_id":"cv","state":"ACTIVE","step_index":2,"step_type":"tool","tool_name":"view_file"}}"#;
+
+    fn tool_shown(seen: &Seen) -> bool {
+        has(seen, |e| matches!(e, Event::ItemStarted { .. }))
+    }
+
+    fn unknowns(seen: &Seen) -> usize {
+        seen.borrow()
+            .iter()
+            .filter(|e| matches!(e.event, Event::Unknown))
+            .count()
+    }
+
+    fn agy_transcript_with_thinking(home: &Path) {
+        let logs = home.join(".gemini/antigravity-cli/brain/cv/.system_generated/logs");
+        std::fs::create_dir_all(&logs).expect("mkdir");
+        std::fs::write(
+            logs.join("transcript.jsonl"),
+            "{\"step_index\":2,\"thinking\":\"pondering\"}\n",
+        )
+        .expect("write");
+    }
+
+    #[test]
+    fn a_late_transcript_read_releases_the_step_and_its_answer_is_ignored() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let _home = HomeGuard::set(tmp.path());
+        agy_transcript_with_thinking(tmp.path());
+        in_loop(|ctx| {
+            let (session, seen) = agy_session();
+            let inner = &session.inner;
+            let release = blocked_reads(inner, Duration::from_millis(20));
+            let generation = inner.generation.get();
+            inner.on_line(generation, AGY_STEP, false);
+            inner.on_line(generation, r#"{"event":"held_marker"}"#, false);
+            assert!(!tool_shown(&seen), "held behind the read");
+
+            assert!(pump_until(ctx, 5, || unknowns(&seen) == 1), "not released");
+            assert!(tool_shown(&seen), "the step is shown without the thinking");
+            assert!(!reasoning_started(&seen));
+            assert!(inner.agy_reading.get().is_none());
+            assert_eq!(inner.agy_hold_bytes.get(), 0);
+
+            let shown = seen.borrow().len();
+            release.send(()).expect("the read is waiting");
+            assert!(pump_until(ctx, 5, || inner.agy_reads.get() == 0));
+            assert_eq!(seen.borrow().len(), shown, "a late answer changes nothing");
+        });
+    }
+
+    #[test]
+    fn an_exit_settles_when_the_transcript_read_never_answers() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let _home = HomeGuard::set(tmp.path());
+        in_loop(|ctx| {
+            let (session, seen) = agy_session();
+            let inner = &session.inner;
+            let release = blocked_reads(inner, Duration::from_millis(20));
+            let generation = inner.generation.get();
+            // Three steps: the third finds both reads still out and is not held at all.
+            for step in [2, 4, 6] {
+                let frame = AGY_STEP.replace("\"step_index\":2", &format!("\"step_index\":{step}"));
+                inner.on_line(generation, &frame, false);
+            }
+            inner.on_exit(generation, Some(0));
+            assert_eq!(exited_count(&seen), 0);
+
+            assert!(pump_until(ctx, 5, || exited_count(&seen) == 1), "no exit");
+            assert_eq!(inner.agy_reads.get(), AGY_MAX_READS);
+            assert!(inner.agy_hold.borrow().is_empty());
+            assert!(inner.agy_deferred_exit.get().is_none());
+            drop(release);
+            assert!(pump_until(ctx, 5, || inner.agy_reads.get() == 0));
+            assert_eq!(exited_count(&seen), 1);
+        });
+    }
+
+    #[test]
+    fn a_full_hold_releases_every_line_without_the_transcript() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let _home = HomeGuard::set(tmp.path());
+        in_loop(|_| {
+            for (lines, bytes) in [(AGY_HOLD_LINES, 0), (2, AGY_HOLD_BYTES)] {
+                let (session, seen) = agy_session();
+                let inner = &session.inner;
+                let release = blocked_reads(inner, Duration::from_secs(600));
+                let generation = inner.generation.get();
+                inner.on_line(generation, AGY_STEP, false);
+                let marker = format!(
+                    r#"{{"event":"held_marker","pad":"{}"}}"#,
+                    "x".repeat(bytes / 2)
+                );
+                for _ in 0..lines - 1 {
+                    inner.on_line(generation, &marker, false);
+                }
+                assert!(!tool_shown(&seen), "still under the bound");
+                inner.on_line(generation, &marker, false);
+                assert!(tool_shown(&seen), "released at the bound");
+                assert_eq!(unknowns(&seen), lines, "no line is dropped");
+                assert!(inner.agy_reading.get().is_none());
+                assert!(inner.agy_hold.borrow().is_empty());
+                assert_eq!(inner.agy_hold_bytes.get(), 0);
+                drop(release);
+            }
+        });
+    }
+
+    #[test]
+    fn an_orphaned_transcript_read_leaves_the_next_process_alone() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let _home = HomeGuard::set(tmp.path());
+        agy_transcript_with_thinking(tmp.path());
+        in_loop(|ctx| {
+            let (session, seen) = agy_session();
+            let inner = &session.inner;
+            let release = blocked_reads(inner, Duration::from_secs(600));
+            inner.on_line(inner.generation.get(), AGY_STEP, false);
+            inner.stop_current();
+            let shown = seen.borrow().len();
+            release.send(()).expect("the read is waiting");
+            assert!(pump_until(ctx, 5, || inner.agy_reads.get() == 0));
+            assert_eq!(seen.borrow().len(), shown, "nobody is left to show it to");
+            assert!(inner.agy_job.borrow().is_none());
+        });
+    }
+
+    #[test]
+    fn the_reply_kept_for_its_images_stops_at_its_bound() {
+        let mut head = String::new();
+        keep_reply_head(&mut head, "![a](a.png)\n");
+        keep_reply_head(&mut head, &"é".repeat(REPLY_IMAGE_SCAN_BYTES));
+        keep_reply_head(&mut head, "![b](b.png)");
+        assert!(head.len() <= REPLY_IMAGE_SCAN_BYTES);
+        assert!(head.starts_with("![a](a.png)"));
+        assert!(!head.contains("b.png"));
     }
 
     /// agy writes its transcript under the HOME it was started with: the profile's own when its

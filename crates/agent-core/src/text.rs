@@ -88,6 +88,51 @@ pub fn quote_matching_lines<'a>(
         .join("\n")
 }
 
+/// The most of one streamed item an adapter keeps a second copy of, to send it again whole.
+/// Far past any real reply; an item longer than this keeps only what was streamed.
+pub const STREAM_COPY_BYTES: usize = 4 * 1024 * 1024;
+
+/// A copy of streamed text that is either whole or gone: past its bound it is dropped, so a
+/// part of a text is never taken for all of it.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct BoundedText {
+    text: String,
+    over: bool,
+}
+
+impl BoundedText {
+    pub fn push(&mut self, more: &str, max: usize) {
+        if self.over {
+            return;
+        }
+        if more.len() > max.saturating_sub(self.text.len()) {
+            self.over = true;
+            self.text = String::new();
+        } else {
+            self.text.push_str(more);
+        }
+    }
+
+    pub fn set(&mut self, text: &str, max: usize) {
+        *self = Self::default();
+        self.push(text, max);
+    }
+
+    /// The text, unless it passed its bound.
+    pub fn whole(&self) -> Option<&str> {
+        (!self.over).then_some(self.text.as_str())
+    }
+
+    pub fn into_whole(self) -> Option<String> {
+        (!self.over).then_some(self.text)
+    }
+
+    /// Whether nothing at all was written, kept or not.
+    pub fn is_empty(&self) -> bool {
+        !self.over && self.text.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,5 +206,21 @@ mod tests {
             quote_matching_lines("x1\ny\n".split('\n'), is_x),
             "> x1\ny\n"
         );
+    }
+
+    #[test]
+    fn a_bounded_copy_is_whole_or_gone() {
+        let mut copy = BoundedText::default();
+        assert!(copy.is_empty());
+        copy.push("abc", 6);
+        copy.push("def", 6);
+        assert_eq!(copy.whole(), Some("abcdef"));
+        copy.push("g", 6);
+        assert_eq!(copy.whole(), None);
+        assert!(!copy.is_empty());
+        copy.push("h", 6);
+        assert_eq!(copy.clone().into_whole(), None);
+        copy.set("ij", 6);
+        assert_eq!(copy.into_whole().as_deref(), Some("ij"));
     }
 }

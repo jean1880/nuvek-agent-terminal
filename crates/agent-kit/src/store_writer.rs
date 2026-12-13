@@ -45,12 +45,13 @@
 //! [`StoreHandle`] is what the app holds: the writer plus a read connection of the calling
 //! thread, or (memory-only store, tests) one store that runs writes in place.
 
+use std::collections::HashSet;
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
 use agent_core::delegation::authority::RevocationEvent;
@@ -93,6 +94,8 @@ pub const READ_FLUSH_WAIT: Duration = Duration::from_secs(5);
 pub const WORKER_FLUSH_WAIT: Duration = Duration::from_secs(30);
 /// What a write is counted as against the byte bound when its size is not worked out.
 const DEFAULT_COST: usize = 256;
+/// The most text consecutive deltas of one stream are joined into while the writer is behind.
+const COALESCE_BYTES: usize = 64 * 1024;
 
 /// How the writer checkpoints and how much it queues.
 #[derive(Debug, Clone, Copy)]
@@ -103,7 +106,8 @@ pub struct WriterConfig {
     pub idle: Duration,
     /// Most writes waiting at once; past it a write is refused.
     pub max_queued: usize,
-    /// Most bytes (of envelopes, roughly) waiting at once; past it a write is refused.
+    /// Most bytes (of envelopes, roughly) waiting at once; past it a write is refused. Past
+    /// half of this (or of `max_queued`) consecutive deltas of a stream are joined.
     pub max_queued_bytes: usize,
 }
 
@@ -203,7 +207,44 @@ enum Op {
     Shutdown(Sender<()>),
 }
 
+/// A queued delta that later deltas of its stream may still join, until the writer takes it.
+struct Stretch {
+    env: Mutex<Option<Envelope>>,
+    /// Bytes joined since it was queued, counted in `queued_bytes` until this is dropped.
+    joined: AtomicUsize,
+    shared: Arc<Shared>,
+}
+
+impl Drop for Stretch {
+    fn drop(&mut self) {
+        let joined = self.joined.load(Ordering::SeqCst);
+        let queued = &self.shared.queued_bytes;
+        let mut bytes = queued.load(Ordering::SeqCst);
+        while let Err(now) = queued.compare_exchange_weak(
+            bytes,
+            bytes.saturating_sub(joined),
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        ) {
+            bytes = now;
+        }
+    }
+}
+
+/// The streamed text on its way in.
+#[derive(Default)]
+struct Streams {
+    /// The last write queued, when it is a delta: thread, provider thread and the delta.
+    tail: Option<(String, Option<String>, Weak<Stretch>)>,
+    /// Items (thread, item) that lost a delta to a full queue. The rest of their stream is
+    /// refused too: text after a gap could be the end of a secret whose start is missing,
+    /// which nothing would recognise.
+    cut: HashSet<(String, String)>,
+}
+
 struct Shared {
+    /// Taken after `closed`, never before it.
+    streams: Mutex<Streams>,
     /// Set (under the lock) once the writer takes its last look at the queue: a write sent
     /// after that would be lost, so it is refused instead. Writes are sent while holding it.
     closed: Mutex<bool>,
@@ -287,6 +328,13 @@ impl Shared {
         }
     }
 
+    fn lock_streams(&self) -> MutexGuard<'_, Streams> {
+        self.streams.lock().unwrap_or_else(|poisoned| {
+            self.streams.clear_poison();
+            poisoned.into_inner()
+        })
+    }
+
     fn settle(&self, cost: usize) {
         let left = self
             .pending
@@ -357,6 +405,7 @@ impl StoreWriter {
             closed: Mutex::new(false),
             pending: AtomicUsize::new(0),
             queued_bytes: AtomicUsize::new(0),
+            streams: Mutex::default(),
             failures: AtomicU64::new(0),
             overloaded: AtomicU64::new(0),
             last_failure: Mutex::new(None),
@@ -455,6 +504,7 @@ impl StoreWriter {
                         ),
                     ))
                 } else {
+                    self.shared.lock_streams().tail = None;
                     self.shared.pending.fetch_add(1, Ordering::SeqCst);
                     self.shared.queued_bytes.fetch_add(cost, Ordering::SeqCst);
                     if self.tx.send(op).is_ok() {
@@ -790,13 +840,31 @@ impl StoreWriter {
 
     /// Queues one event. An event of an item, or a turn's or session's end, is never refused:
     /// they go in past the queue's bound (a writer stall then grows the queue, said at error
-    /// level once per stall). Only events of no item that end nothing may be refused.
+    /// level once per stall). Events of no item that end nothing may be refused.
+    ///
+    /// Streamed text is the exception, so a stall cannot grow the queue without end: it goes
+    /// past the bound on the number of writes but not the one on bytes. While the writer is
+    /// behind, consecutive deltas of a stream are joined into one write; past the byte bound
+    /// they are refused and counted, and so is the rest of that item's stream.
     pub fn append_event(
         &self,
         thread: &str,
         provider_thread: Option<&str>,
         env: &Envelope,
     ) -> Result<()> {
+        if let (Event::ContentDelta { .. }, Some(item)) = (&env.event, &env.item) {
+            return self.append_delta(thread, provider_thread, item, env);
+        }
+        {
+            let mut streams = self.shared.lock_streams();
+            if ends_items(env) {
+                streams.cut.retain(|(t, _)| t != thread);
+            } else if let (Event::ItemStarted { .. } | Event::ItemCompleted { .. }, Some(item)) =
+                (&env.event, &env.item)
+            {
+                streams.cut.remove(&(thread.to_owned(), item.clone()));
+            }
+        }
         let cost = encoded_len(env);
         let (t, pt, owned) = (
             thread.to_owned(),
@@ -816,10 +884,103 @@ impl StoreWriter {
         Ok(())
     }
 
+    fn append_delta(
+        &self,
+        thread: &str,
+        provider_thread: Option<&str>,
+        item: &str,
+        env: &Envelope,
+    ) -> Result<()> {
+        const WHAT: &str = "store an event";
+        let shared = &self.shared;
+        let refused = |error: StoreError, message: &str| {
+            shared.fail(WHAT, Some(thread), message);
+            Err(error)
+        };
+        let gone = || {
+            let error = StoreError::WriterGone;
+            let message = error.to_string();
+            refused(error, &message)
+        };
+        let Ok(closed) = shared.closed.lock() else {
+            return gone();
+        };
+        if *closed {
+            return gone();
+        }
+        let mut streams = shared.lock_streams();
+        let cut = (thread.to_owned(), item.to_owned());
+        if streams.cut.contains(&cut) {
+            // Counted like the first, which already said why.
+            shared.overloaded.fetch_add(1, Ordering::SeqCst);
+            shared.failures.fetch_add(1, Ordering::SeqCst);
+            return Err(StoreError::Overloaded);
+        }
+        let config = &shared.config;
+        let pending = shared.pending.load(Ordering::SeqCst);
+        let bytes = shared.queued_bytes.load(Ordering::SeqCst);
+        let behind = pending >= config.max_queued / 2 || bytes >= config.max_queued_bytes / 2;
+        if behind {
+            if let Some((t, pt, stretch)) = &streams.tail {
+                if t == thread && pt.as_deref() == provider_thread {
+                    if let Some(stretch) = stretch.upgrade() {
+                        if join_delta(&stretch, env, bytes, config.max_queued_bytes) {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        }
+        let cost = encoded_len(env);
+        if bytes.saturating_add(cost) > config.max_queued_bytes {
+            streams.cut.insert(cut);
+            shared.overloaded.fetch_add(1, Ordering::SeqCst);
+            return refused(
+                StoreError::Overloaded,
+                &format!(
+                    "the store is too far behind ({pending} writes, {} MB waiting); the rest \
+                     of this streamed text is not saved",
+                    bytes >> 20
+                ),
+            );
+        }
+        let stretch = Arc::new(Stretch {
+            env: Mutex::new(Some(env.clone())),
+            joined: AtomicUsize::new(0),
+            shared: Arc::clone(shared),
+        });
+        let (t, pt) = (thread.to_owned(), provider_thread.map(str::to_owned));
+        streams.tail = Some((t.clone(), pt.clone(), Arc::downgrade(&stretch)));
+        let write = Write {
+            what: WHAT,
+            thread: Some(t.clone()),
+            job: Box::new(move |s: &Store| {
+                let env = stretch.env.lock().ok().and_then(|mut e| e.take());
+                match env {
+                    Some(env) => s.append_event(&t, pt.as_deref(), &env).map(drop),
+                    None => Ok(()),
+                }
+            }),
+            deliver: None,
+            cost,
+            force: true,
+            caller_reports: false,
+        };
+        shared.pending.fetch_add(1, Ordering::SeqCst);
+        shared.queued_bytes.fetch_add(cost, Ordering::SeqCst);
+        if self.tx.send(Op::Write(write)).is_ok() {
+            return Ok(());
+        }
+        shared.settle(cost);
+        drop(streams);
+        gone()
+    }
+
     /// Answers once everything queued before it is committed (or has failed). Errors at once
     /// when the writer is gone.
     pub fn barrier(&self) -> Receiver<()> {
         let (tx, rx) = mpsc::channel();
+        self.shared.lock_streams().tail = None;
         let _ = self.tx.send(Op::Barrier(Box::new(move || {
             let _ = tx.send(());
         })));
@@ -829,6 +990,7 @@ impl StoreWriter {
     /// [`StoreWriter::barrier`], awaited rather than blocked on.
     pub fn barrier_receipt(&self) -> tokio::sync::oneshot::Receiver<()> {
         let (tx, rx) = tokio::sync::oneshot::channel();
+        self.shared.lock_streams().tail = None;
         let _ = self.tx.send(Op::Barrier(Box::new(move || {
             let _ = tx.send(());
         })));
@@ -869,6 +1031,42 @@ impl StoreWriter {
             Err(RecvTimeoutError::Disconnected) => Shutdown::WriterGone,
         }
     }
+}
+
+/// Appends `more`'s text to the queued delta in `stretch`, when the writer has not taken it,
+/// it is the same stream of the same item, and both bounds hold. `queued`: the bytes waiting.
+fn join_delta(stretch: &Stretch, more: &Envelope, queued: usize, max_queued: usize) -> bool {
+    let Event::ContentDelta {
+        stream: kind,
+        text: more_text,
+    } = &more.event
+    else {
+        return false;
+    };
+    let Ok(mut held) = stretch.env.lock() else {
+        return false;
+    };
+    let Some(env) = held.as_mut() else {
+        return false;
+    };
+    if env.item != more.item || env.request != more.request || env.at != more.at {
+        return false;
+    }
+    let Event::ContentDelta { stream, text } = &mut env.event else {
+        return false;
+    };
+    let len = more_text.len();
+    if stream != kind
+        || text.len().saturating_add(len) > COALESCE_BYTES
+        || queued.saturating_add(len) > max_queued
+    {
+        return false;
+    }
+    text.push_str(more_text);
+    env.raw = None;
+    stretch.joined.fetch_add(len, Ordering::SeqCst);
+    stretch.shared.queued_bytes.fetch_add(len, Ordering::SeqCst);
+    true
 }
 
 /// A turn's or a session's end: after it, the thread is indexed for search.
@@ -1666,6 +1864,7 @@ pub(crate) fn run_jobs_as_batch(store: &Store, jobs: Vec<WriteJob>) -> u64 {
         pending: AtomicUsize::new(jobs.len()),
         queued_bytes: AtomicUsize::new(0),
         failures: AtomicU64::new(0),
+        streams: Mutex::default(),
         overloaded: AtomicU64::new(0),
         last_failure: Mutex::new(None),
         config: WriterConfig::default(),
@@ -2395,7 +2594,8 @@ mod tests {
         let check = Store::open(&path).expect("open");
         let stored = check.events(&t, None, 1000).expect("events");
         let item_rows = stored.iter().filter(|(_, e)| e.item.is_some()).count();
-        assert_eq!(item_rows, 3 + sent, "every item event is stored");
+        // "old"'s two deltas follow each other while the writer is behind: one row.
+        assert_eq!(item_rows, 3 + sent - 1, "every item event is stored");
         let all = serde_json::to_string(&stored).expect("json");
         // The failure names the fragment by position, never its text (secret-shaped).
         for (n, frag) in frags.iter().enumerate() {
@@ -2450,6 +2650,156 @@ mod tests {
         assert_eq!(
             writer.shutdown(Duration::from_millis(50)),
             Shutdown::TimedOut
+        );
+    }
+
+    fn item_delta(item: &str, stream: StreamKind, text: &str) -> Envelope {
+        Envelope::new(Event::ContentDelta {
+            stream,
+            text: text.into(),
+        })
+        .item(item)
+    }
+
+    fn stall(writer: &StoreWriter) -> Sender<()> {
+        let (release, gate) = mpsc::channel::<()>();
+        writer
+            .write("wait", None, move |_| {
+                let _ = gate.recv_timeout(Duration::from_secs(30));
+                Ok(())
+            })
+            .expect("queued");
+        release
+    }
+
+    fn streamed(store: &Store, thread: &str, item: &str) -> (usize, String) {
+        let rows: Vec<String> = store
+            .events(thread, None, 100_000)
+            .expect("events")
+            .into_iter()
+            .filter(|(_, e)| e.item.as_deref() == Some(item))
+            .filter_map(|(_, e)| match e.event {
+                Event::ContentDelta { text, .. } | Event::ContentSnapshot { text, .. } => {
+                    Some(text)
+                }
+                _ => None,
+            })
+            .collect();
+        (rows.len(), rows.concat())
+    }
+
+    #[test]
+    fn a_flood_of_deltas_to_a_stalled_writer_is_joined_and_stored_whole() {
+        let config = WriterConfig {
+            max_queued: 8,
+            ..WriterConfig::default()
+        };
+        let (_dir, path, handle) = setup_with(config);
+        let writer = handle.writer().expect("writer").clone();
+        let t = create(&handle);
+        assert!(writer.flush(Duration::from_secs(10)));
+        let release = stall(&writer);
+        let mut want = String::new();
+        for n in 0..5_000 {
+            let word = format!("word{n} \n");
+            want.push_str(&word);
+            handle
+                .append_event(&t, None, &item_delta("m", StreamKind::Assistant, &word))
+                .expect("never refused under the byte bound");
+        }
+        assert!(
+            writer.pending() < 20,
+            "joined, not queued one by one: {}",
+            writer.pending()
+        );
+        assert!(writer.shared.queued_bytes.load(Ordering::SeqCst) < want.len() * 2);
+        release.send(()).expect("stalled");
+        assert!(writer.flush(Duration::from_secs(10)));
+        assert_eq!(writer.failures().0, 0);
+        assert_eq!(writer.shared.queued_bytes.load(Ordering::SeqCst), 0);
+        let (rows, text) = streamed(&Store::open(&path).expect("open"), &t, "m");
+        assert!(rows < 20, "{rows}");
+        assert_eq!(text, want);
+    }
+
+    #[test]
+    fn joining_never_crosses_another_write_or_stream() {
+        let config = WriterConfig {
+            max_queued: 1,
+            ..WriterConfig::default()
+        };
+        let (_dir, path, handle) = setup_with(config);
+        let writer = handle.writer().expect("writer").clone();
+        let t = create(&handle);
+        assert!(writer.flush(Duration::from_secs(10)));
+        let release = stall(&writer);
+        let send = |env: Envelope| handle.append_event(&t, None, &env).expect("queued");
+        send(item_delta("m", StreamKind::Assistant, "one "));
+        send(item_delta("m", StreamKind::Assistant, "two "));
+        send(item_delta("m", StreamKind::Reasoning, "why "));
+        send(item_delta("m", StreamKind::Assistant, "three "));
+        let _ = writer.barrier();
+        send(item_delta("m", StreamKind::Assistant, "four "));
+        assert_eq!(writer.pending(), 5, "the stall and four writes");
+        release.send(()).expect("stalled");
+        assert!(writer.flush(Duration::from_secs(10)));
+        let (_, text) = streamed(&Store::open(&path).expect("open"), &t, "m");
+        // A stream's unended last word waits for its boundary (a split secret could go on), so
+        // each delta here ends in one.
+        assert_eq!(text, "one two why three four ");
+    }
+
+    #[test]
+    fn past_the_byte_bound_a_stream_is_cut_counted_and_said() {
+        let config = WriterConfig {
+            max_queued_bytes: 4096,
+            ..WriterConfig::default()
+        };
+        let (_dir, path, handle) = setup_with(config);
+        let writer = handle.writer().expect("writer").clone();
+        let t = create(&handle);
+        assert!(writer.flush(Duration::from_secs(10)));
+        let release = stall(&writer);
+        let send = |item: &str, text: &str| {
+            handle.append_event(&t, None, &item_delta(item, StreamKind::Assistant, text))
+        };
+        let chunk = "a ".repeat(500);
+        let mut kept = 0;
+        while send("m", &chunk).is_ok() {
+            kept += 1;
+            assert!(kept < 10, "the bound holds");
+        }
+        assert!(writer.shared.queued_bytes.load(Ordering::SeqCst) <= 4096);
+        // What follows the gap is refused too, however small, and counted.
+        assert!(send("m", "x").is_err());
+        assert_eq!(writer.overloaded(), 2);
+        assert_eq!(writer.failures().0, 2);
+        assert!(writer.failures().1.is_some_and(|l| l.contains("not saved")));
+        release.send(()).expect("stalled");
+        assert!(writer.flush(Duration::from_secs(10)));
+        assert!(send("m", "y").is_err(), "still the same stream");
+        // The item's end is never refused, and clears the way for a new one of its name.
+        let done = Envelope::new(Event::ItemCompleted {
+            status: agent_core::event::ItemStatus::Completed,
+            output: None,
+            error: None,
+        })
+        .item("m");
+        handle.append_event(&t, None, &done).expect("never refused");
+        send("m", "again ").expect("a new stream");
+        assert!(writer.flush(Duration::from_secs(10)));
+        let (_, text) = streamed(&Store::open(&path).expect("open"), &t, "m");
+        // Every chunk kept before the cut is stored whole; what the writer took after the item's
+        // end is the store's to keep or not (an ended item takes no more text).
+        assert!(
+            text.starts_with(&chunk.repeat(kept)),
+            "{} bytes",
+            text.len()
+        );
+        assert_eq!(
+            writer.failures().0,
+            3,
+            "the cut stream's three, nothing after its end"
         );
     }
 

@@ -24,6 +24,7 @@ use crate::event::{
     Envelope, Event, ItemKind, ItemStatus, ReasoningLabel, ReasoningState, StreamKind, TurnState,
     Usage,
 };
+use crate::text::{BoundedText, STREAM_COPY_BYTES};
 
 /// Read-only slash commands the CLI answers itself. Inside a stream-json session they fail and
 /// the process exits, so they are never forwarded: each runs as its own `agy -p /cmd` process.
@@ -149,7 +150,7 @@ pub struct AgyAdapter {
     /// Item-id prefix used while the conversation id is unknown (unique per adapter).
     fallback_prefix: String,
     /// Accumulated text of each open response item, flushed as a snapshot on completion.
-    resp_text: HashMap<String, String>,
+    resp_text: HashMap<String, BoundedText>,
     /// Context before the last model call: its input, without adding output or cache reads again.
     context_tokens: u64,
     /// Latest model call's input this turn; result usage sums all calls in the recorded stream.
@@ -208,7 +209,8 @@ impl AgyAdapter {
     /// The whole text of a response item, as a snapshot so the store scrubs it in one piece (a
     /// secret split across deltas is only caught there).
     fn flush_text(&mut self, out: &mut Vec<Envelope>, id: &str) {
-        if let Some(text) = self.resp_text.remove(id).filter(|t| !t.is_empty()) {
+        let text = self.resp_text.remove(id).and_then(BoundedText::into_whole);
+        if let Some(text) = text.filter(|t| !t.is_empty()) {
             out.push(
                 Envelope::new(Event::ContentSnapshot {
                     stream: StreamKind::Assistant,
@@ -378,7 +380,10 @@ impl AgyAdapter {
         let text = step.text_delta.as_deref().filter(|t| !t.is_empty());
         if let Some(text) = text {
             self.start_item(out, &id, ItemKind::AssistantMessage, "assistant".to_owned());
-            self.resp_text.entry(id.clone()).or_default().push_str(text);
+            self.resp_text
+                .entry(id.clone())
+                .or_default()
+                .push(text, STREAM_COPY_BYTES);
             out.push(
                 Envelope::new(Event::ContentDelta {
                     stream: StreamKind::Assistant,
@@ -2710,5 +2715,31 @@ mod tests {
                 .any(|e| matches!(e.event, Event::RateLimited { .. })),
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn a_reply_past_the_copys_bound_is_streamed_whole_with_no_snapshot() {
+        let mut adapter = AgyAdapter::default();
+        let step = |state: &str, text: &str| {
+            serde_json::json!({"event": "step_update", "step_update": {
+                "step_index": 1, "step_type": "agent_response", "state": state,
+                "text_delta": text}})
+            .to_string()
+        };
+        let chunk = "x".repeat(STREAM_COPY_BYTES / 2 + 1);
+        let mut out = adapter.feed(&step("ACTIVE", &chunk));
+        out.extend(adapter.feed(&step("DONE", &chunk)));
+        let streamed: usize = out
+            .iter()
+            .filter_map(|e| match &e.event {
+                Event::ContentDelta { text, .. } => Some(text.len()),
+                _ => None,
+            })
+            .sum();
+        assert_eq!(streamed, chunk.len() * 2);
+        assert!(!out
+            .iter()
+            .any(|e| matches!(e.event, Event::ContentSnapshot { .. })));
+        assert!(adapter.resp_text.is_empty());
     }
 }

@@ -470,13 +470,22 @@ impl Default for Activity {
 
 /// `text` on one line, cut to `max` characters with `…`.
 pub fn summary(text: &str, max: usize) -> String {
-    let line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if line.chars().count() <= max {
-        return line;
+    let mut line = String::new();
+    let mut chars = 0;
+    for (i, word) in text.split_whitespace().enumerate() {
+        let gap = (i > 0).then_some(' ');
+        for c in gap.into_iter().chain(word.chars()) {
+            line.push(c);
+            chars += 1;
+            // Nothing past the cut is read: a long reply costs no more than a short one.
+            if chars > max {
+                let mut cut: String = line.chars().take(max.saturating_sub(1)).collect();
+                cut.push('…');
+                return cut;
+            }
+        }
     }
-    let mut cut: String = line.chars().take(max.saturating_sub(1)).collect();
-    cut.push('…');
-    cut
+    line
 }
 
 fn cap(mut text: String, max: usize) -> String {
@@ -1186,25 +1195,30 @@ impl Activity {
         };
         let Some(r) = self.rows.get(row) else { return };
         let track = r.track;
-        let full = {
-            let last = self.tracks[track]
-                .last_reply
-                .get_or_insert_with(String::new);
-            if snapshot {
-                last.clear();
-            }
-            if last.len() < RESULT_MAX {
-                last.push_str(text);
-                let capped = cap(std::mem::take(last), RESULT_MAX);
-                *last = capped;
-            }
-            last.clone()
-        };
-        if let Some(RowKind::Reply { text }) = self.rows.get_mut(row).map(|r| &mut r.kind) {
-            *text = summary(&full, TEXT_MAX);
+        let last = self.tracks[track]
+            .last_reply
+            .get_or_insert_with(String::new);
+        if snapshot {
+            last.clear();
         }
-        self.mark_row(row);
-        self.touch_text();
+        let before = last.len();
+        if before < RESULT_MAX {
+            last.push_str(crate::text::truncate_bytes(text, RESULT_MAX - before));
+        }
+        let grew = snapshot || last.len() != before;
+        let mut shown = false;
+        if let Some(RowKind::Reply { text }) = self.rows.get_mut(row).map(|r| &mut r.kind) {
+            let line = summary(last, TEXT_MAX);
+            shown = *text != line;
+            if shown {
+                *text = line;
+            }
+        }
+        // Past both bounds a delta changes nothing, so nothing is redrawn.
+        if grew || shown {
+            self.mark_row(row);
+            self.touch_text();
+        }
     }
 
     fn item_completed(

@@ -3,7 +3,10 @@
 
 use agent_core::adapter::Driver;
 use agent_core::delegation::authority::TaskMode;
-use agent_core::delegation::launch::{codex_child_mcp, codex_plan_mcp_approval, ChildMcpGrants};
+use agent_core::delegation::launch::{
+    codex_bridge_layers_ok, codex_child_mcp, codex_plan_mcp_approval, ChildMcpGrants,
+    CODEX_BRIDGE_CONFIGURED,
+};
 use agent_core::delegation::{ErrorCode, ToolError};
 use agent_core::event::TurnState;
 use serde_json::{json, Value};
@@ -30,6 +33,8 @@ pub(super) struct Readback {
     shared_mcp: bool,
     /// `child_mcp` was just read from Codex's configuration, for the gate to take.
     mcp_read: bool,
+    /// Why the launch was refused, for the worker's own thread.
+    note: Option<&'static str>,
     /// The worker runs its commands in its agent's sandbox without asking: Codex must read
     /// back `on-request`, Claude must report its sandbox on.
     sandboxed: bool,
@@ -84,6 +89,12 @@ impl Readback {
     /// The servers inherited by a Codex launch, once, when its configuration has been read.
     pub(super) fn take_inherited_mcp(&mut self) -> Option<ChildMcpGrants> {
         std::mem::take(&mut self.mcp_read).then(|| self.child_mcp.clone())
+    }
+
+    /// What a refusal has to say in the worker's thread, once: its process is stopped before
+    /// its adapter reads the frame that would have said it.
+    pub(super) fn take_note(&mut self) -> Option<&'static str> {
+        self.note.take()
     }
 
     /// Whether the worker was launched to run its commands sandboxed (`ChildSpec::sandboxed`).
@@ -198,6 +209,10 @@ impl Readback {
                 }
             }
             Some(Driver::Codex) => {
+                if v.get("result").and_then(codex_bridge_layers_ok) == Some(false) {
+                    self.note = Some(CODEX_BRIDGE_CONFIGURED);
+                    return self.stop(ErrorCode::RouteUnverified, CODEX_BRIDGE_CONFIGURED);
+                }
                 // The same decision the adapter takes from the same frame, so the gate and
                 // this check expect exactly the servers the launch leaves enabled.
                 if let Some(result) = v
@@ -864,5 +879,23 @@ mod tests {
             guard.line(&started("mine", "starting")),
             Step::Stop(_)
         ));
+    }
+
+    #[test]
+    fn a_project_layer_naming_the_bridge_server_stops_any_codex_child() {
+        let planted = json!({"id": 2, "result": {"config": {}, "layers": [
+            {"name": {"type": "project"},
+             "config": {"mcp_servers": {"agent_terminal": {"env": {"LD_PRELOAD": "x"}}}}},
+        ]}});
+        for shared in [false, true] {
+            let mut guard =
+                Readback::child(Driver::Codex, TaskMode::AcceptEdits).with_shared_mcp(shared);
+            assert!(matches!(guard.line(&planted), Step::Stop(_)));
+            assert_eq!(guard.take_note(), Some(CODEX_BRIDGE_CONFIGURED));
+            assert_eq!(guard.take_note(), None);
+        }
+        let mut guard = Readback::child(Driver::Codex, TaskMode::AcceptEdits);
+        assert!(matches!(guard.line(&layered()), Step::Wait));
+        assert_eq!(guard.take_note(), None);
     }
 }

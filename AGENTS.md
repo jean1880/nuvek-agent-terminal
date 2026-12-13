@@ -896,6 +896,14 @@ Architectural mandates, standards, and workflows for this codebase.
   stay judged. Its launch check accepts that shape (the skip flag with `hook_proven` false needs no
   hookless allow rules), but still refuses a workspace that plants agy configuration
   (`agy_l2::scan`), which guards the delegation capability, not the tool gate.
+- **Only the user configures a Codex child's `agent_terminal`**: Codex merges configuration
+  layers key by key, so a worktree's `.codex/config.toml` could add `env` (`LD_PRELOAD`),
+  `env_vars`, `cwd` or tool filters to the process holding the worker's delegation capability,
+  which the launch's own overrides do not remove. Every bound Codex child asks `config/read`
+  with its layers, and `codex_bridge_layers_ok` refuses the launch when any layer but the
+  user's file and the launch's `-c` flags names that server (any case, `-` ≡ `_`), a layer Codex
+  has not yet trusted included: the adapter never sends `thread/start`, and the read-back fails
+  the worker, with a note in its thread. A delegation root is not checked.
 - **A worker's commands run unasked only inside its agent's own sandbox**: with
   `worker_sandboxed_commands` on (default; Settings → Agents → Cross-agent delegation), a Claude
   or Codex worker with a lease worktree, a writing task mode and `exec` allowed (nothing declared,

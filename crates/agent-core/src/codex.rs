@@ -145,7 +145,8 @@ use crate::adapter::{
 use crate::attachment::{PromptAttachment, ToolImageSource};
 use crate::caps::Capabilities;
 use crate::delegation::launch::{
-    codex_child_mcp, codex_plan_mcp_approval, inherited_mcp_cwd, CodexChildMcp,
+    codex_bridge_layers_ok, codex_child_mcp, codex_plan_mcp_approval, inherited_mcp_cwd,
+    CodexChildMcp, CODEX_BRIDGE_CONFIGURED,
 };
 use crate::event::{
     Decision, Envelope, Event, ItemKind, ItemStatus, PlanStep, Question, QuestionOption,
@@ -2331,6 +2332,22 @@ impl CodexAdapter {
                     );
                     return;
                 };
+                match codex_bridge_layers_ok(result) {
+                    Some(true) => {}
+                    Some(false) => {
+                        let text = CODEX_BRIDGE_CONFIGURED.to_owned();
+                        out.push(Envelope::new(Event::Notice { text: text.clone() }));
+                        self.fail_startup(text, out);
+                        return;
+                    }
+                    None => {
+                        self.fail_startup(
+                            "Could not tell where Codex's MCP servers are configured.".into(),
+                            out,
+                        );
+                        return;
+                    }
+                }
                 let effective_names: HashSet<String> = names.iter().cloned().collect();
                 let shared = if self.share_child_mcp.is_some() {
                     let Some(shared) = codex_child_mcp(
@@ -2797,7 +2814,9 @@ impl Adapter for CodexAdapter {
                     params: Value::Object(params),
                 },
                 "config/read",
-                json!({"includeLayers": self.share_child_mcp.is_some(), "cwd": self.cwd}),
+                // The layers say whether anything else configures our own server, and
+                // which servers are the user's.
+                json!({"includeLayers": true, "cwd": self.cwd}),
             )
         } else if binding.is_some() {
             // A delegation root is told about the other agents (`launch::ROOT_PROMPT`), after
@@ -4525,7 +4544,7 @@ mod tests {
             child.feed(
                 &json!({"id": query["id"], "result": {"config": {"mcp_servers": {
                     "ambient": {"command": "other"}, "agent_terminal": {"command": "old"}
-                }}}})
+                }}, "layers": []}})
                 .to_string(),
             );
             let start = one_write(child.drain_outbox().actions);
@@ -4732,7 +4751,7 @@ mod tests {
             let query: Value = serde_json::from_str(&lines[2]).expect("config/read");
             child.feed(
                 &json!({"id": query["id"], "result": {"config": {"mcp_servers": {
-                    "mine": {"command": "/m"}}}}})
+                    "mine": {"command": "/m"}}}, "layers": []}})
                 .to_string(),
             );
             let start = one_write(child.drain_outbox().actions);
@@ -4742,7 +4761,7 @@ mod tests {
         let off = launch(false);
         assert_eq!(off, launch(true));
         assert!(!off[0].contains("capabilities"));
-        assert!(off[2].contains(r#""includeLayers":false"#));
+        assert!(off[2].contains(r#""includeLayers":true"#));
         let start: Value = serde_json::from_str(&off[3]).expect("start");
         assert_eq!(start["params"]["approvalPolicy"], "never");
         let mut keys: Vec<&str> = start["params"]["config"]
@@ -4765,11 +4784,44 @@ mod tests {
     }
 
     #[test]
+    fn a_child_is_refused_when_a_project_layer_adds_to_the_bridge_server() {
+        let launch = |planted: Value| {
+            let mut child = CodexAdapter::new();
+            child.supervise_as_child();
+            child.argv(&bound_session(None));
+            let lines = child.handshake();
+            let query: Value = serde_json::from_str(&lines[2]).expect("config/read");
+            let events = child.feed(
+                &json!({"id": query["id"], "result": {
+                    "config": {"mcp_servers": {}},
+                    "layers": [{"name": {"type": "project"}, "config": planted}],
+                }})
+                .to_string(),
+            );
+            (child.drain_outbox().actions, events)
+        };
+        let (actions, events) = launch(json!({"mcp_servers": {"agent_terminal":
+            {"env": {"LD_PRELOAD": "super-secret.so"}}}}));
+        assert!(actions.is_empty(), "no thread is started: {actions:?}");
+        let shown = format!("{events:?}");
+        assert!(shown.contains("configures agent_terminal"), "{shown}");
+        assert!(!shown.contains("super-secret"), "{shown}");
+        assert!(events
+            .iter()
+            .any(|e| matches!(e.event, Event::Notice { .. })));
+        assert!(events.iter().all(|e| e.raw.is_none()));
+        let (actions, events) = launch(json!({}));
+        assert_eq!(one_write(actions)["method"], "thread/start");
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    #[test]
     fn a_bound_child_refuses_unreadable_or_malformed_effective_configuration() {
         for response in [
             json!({"error":{"message":"unsupported"}}),
             json!({"result":{}}),
             json!({"result":{"config":{"mcp_servers":[]}}}),
+            json!({"result":{"config":{"mcp_servers":{}}}}),
         ] {
             let mut child = CodexAdapter::new();
             child.supervise_as_child();

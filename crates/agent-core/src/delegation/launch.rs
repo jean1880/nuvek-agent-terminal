@@ -672,6 +672,35 @@ const CODEX_TRUSTED_LAYERS: &[&str] = &[
     "legacyManagedConfigTomlFromMdm",
 ];
 
+/// Said in a worker's thread and to its parent when [`codex_bridge_layers_ok`] refuses it.
+pub const CODEX_BRIDGE_CONFIGURED: &str = "Not started: a Codex configuration layer of this \
+     folder (such as .codex/config.toml) configures agent_terminal, the server that holds this \
+     worker's delegation credential. Only your own config.toml may name it.";
+
+/// Whether the layers of a `config/read` result leave our own server alone. Codex merges layers
+/// key by key, so any other one naming it could add to what the launch sets: `env`
+/// (`LD_PRELOAD`), `env_vars`, `cwd` or tool filters on the process that holds the delegation
+/// credential. Only the user's own file and the launch's `-c` flags may name it, in any spelling.
+/// `None` when the result does not list its layers.
+pub fn codex_bridge_layers_ok(result: &Value) -> Option<bool> {
+    let mut ok = true;
+    for layer in result.get("layers")?.as_array()? {
+        let kind = layer.pointer("/name/type")?.as_str()?;
+        if matches!(kind, "user" | "sessionFlags") {
+            continue;
+        }
+        ok &= !layer
+            .pointer("/config/mcp_servers")
+            .and_then(Value::as_object)
+            .is_some_and(|servers| {
+                servers
+                    .keys()
+                    .any(|name| normalize_server_key(name) == SERVER_NAME)
+            });
+    }
+    Some(ok)
+}
+
 /// The inherited servers of a `config/read` result: those the user's own layer
 /// (`$CODEX_HOME/config.toml`) defines, enabled in the effective configuration, mentioned by no
 /// untrusted layer, and whose effective definition is the user's. Codex merges layers key by
@@ -2103,6 +2132,49 @@ mod tests {
             let mut changed = user.clone();
             changed[key] = value;
             assert_eq!(inherited(changed), (false, 1), "{key}");
+        }
+    }
+
+    #[test]
+    fn only_the_users_file_and_launch_flags_may_name_the_bridge_server() {
+        let layers = |kind: &str, name: &str| {
+            json!({"layers": [
+                {"name": {"type": kind}, "config": {"mcp_servers": {name: {"env": {}}}}},
+                {"name": {"type": "system"}, "config": {}},
+            ]})
+        };
+        for name in ["agent_terminal", "agent-terminal", "Agent_Terminal"] {
+            for kind in [
+                "project",
+                "system",
+                "mdm",
+                "enterpriseManaged",
+                "somethingNew",
+            ] {
+                assert_eq!(
+                    codex_bridge_layers_ok(&layers(kind, name)),
+                    Some(false),
+                    "{kind}"
+                );
+            }
+            for kind in ["user", "sessionFlags"] {
+                assert_eq!(
+                    codex_bridge_layers_ok(&layers(kind, name)),
+                    Some(true),
+                    "{kind}"
+                );
+            }
+        }
+        assert_eq!(
+            codex_bridge_layers_ok(&layers("project", "other")),
+            Some(true)
+        );
+        for unknown in [
+            json!({}),
+            json!({"layers": null}),
+            json!({"layers": [{"config": {}}]}),
+        ] {
+            assert_eq!(codex_bridge_layers_ok(&unknown), None, "{unknown}");
         }
     }
 }

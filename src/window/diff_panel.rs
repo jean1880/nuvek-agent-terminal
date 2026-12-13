@@ -1656,6 +1656,21 @@ impl DiffPanel {
         }
     }
 
+    /// Whether the panel holds something of its thread's that is not done with: review comments
+    /// not yet sent, or a window of its own.
+    pub fn holds_pending(&self) -> bool {
+        self.detached.borrow().is_some() || !self.review.drafts().is_empty()
+    }
+
+    /// Takes the thread's summary and images off their pages: its view is being let go.
+    pub fn clear_thread_pages(&self) {
+        for page in [&self.activity_page, &self.images_page] {
+            while let Some(child) = page.first_child() {
+                page.remove(&child);
+            }
+        }
+    }
+
     /// Shows the Images page, as the panel's switch does.
     pub fn show_images(&self) {
         self.show_images.set_active(true);

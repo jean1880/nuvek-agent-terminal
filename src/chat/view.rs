@@ -223,12 +223,12 @@ pub struct Replayed {
 
 impl Replayed {
     /// Reduces `envs`, each with the agent that produced it (`None`: `current`), for a view
-    /// that has no live agent behind it yet.
-    pub fn reduce(envs: &[(Option<Driver>, Envelope)], current: Driver) -> Self {
+    /// whose agent process is up (`alive`) or is not.
+    pub fn reduce(envs: &[(Option<Driver>, Envelope)], current: Driver, alive: bool) -> Self {
         let mut model = Transcript::new();
         let mut activity = agent_core::activity::Activity::default();
         let history = envs.iter().map(|(d, e)| (*d, e));
-        reduce_history(&mut model, &mut activity, history, current, false);
+        reduce_history(&mut model, &mut activity, history, current, alive);
         Self {
             model,
             activity,
@@ -1005,6 +1005,17 @@ impl ChatView {
     pub fn has_draft(&self) -> bool {
         self.inner()
             .is_some_and(|inner| !inner.composer.text().trim().is_empty())
+    }
+
+    /// Whether the view holds something a rebuild from the store would lose, or something on
+    /// its way: a draft, staged images, a request to answer, a jump waiting for its row.
+    pub fn holds_unsaved(&self) -> bool {
+        self.inner().is_some_and(|inner| {
+            !inner.composer.text().trim().is_empty()
+                || inner.composer.has_images()
+                || inner.transcript.jump_pending()
+                || inner.model.borrow().pending_interruption().is_some()
+        })
     }
 
     pub(crate) fn composer_schedule_draft(&self) -> (Option<String>, bool) {
@@ -5236,7 +5247,7 @@ pub(crate) mod tests {
         let synchronous = unstarted();
         synchronous.replay_by_agent(&history);
         let envs = history.clone();
-        let replayed = std::thread::spawn(move || Replayed::reduce(&envs, Driver::Codex))
+        let replayed = std::thread::spawn(move || Replayed::reduce(&envs, Driver::Codex, false))
             .join()
             .expect("reduced");
         let shown = unstarted();

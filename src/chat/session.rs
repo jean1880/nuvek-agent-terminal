@@ -8390,7 +8390,7 @@ fn as_deliberate_stop(env: &mut Envelope) {
 mod scripted_tests;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::testutil::{in_loop, open_session, pump_until};
     use agent_core::agy::AgyAdapter;
@@ -9073,7 +9073,7 @@ mod tests {
     /// A Claude "agent" that takes the handshake, reports session `s1` (Claude's init opens a
     /// turn) and ends that turn, then logs every line it is sent for as long as it runs,
     /// completing a turn for each prompt.
-    fn idle_claude(dir: &Path) -> OpenSession {
+    pub(crate) fn idle_claude(dir: &Path) -> OpenSession {
         scripted(
             dir,
             "IFS= read -r handshake\n\

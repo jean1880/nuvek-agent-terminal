@@ -866,6 +866,11 @@ Architectural mandates, standards, and workflows for this codebase.
   descendant), and its hooks consent with the same planned rotation, so nothing is revoked and
   the epoch is unchanged. Silent too: its next instruction resumes the same native session
   through `ensure_child`. `capacity_tests` (supervisor and session) prove these.
+  The same sweep then lets go of the view and model of a suspended thread that is out of sight
+  and has nothing pending (`release_suspended_views`: a draft, staged images, a jump, a request,
+  review comments, a popped-out panel, an open dialog, a limit wait, the thread terminal text
+  goes to, a remote one all keep it). The session stays, its sink reaching whichever view the
+  slot holds; showing the page builds the view again from the store.
 - **A thread stopped by its usage limit continues once it resets, unless told not to**: with
   `continue_after_limit` on (default; Settings → General → Threads), a root thread whose turn failed for
   quota (never a rate limit alone, which may be a tool's own 429, nor a usage reading, which may

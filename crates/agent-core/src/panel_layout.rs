@@ -343,6 +343,38 @@ fn corners(points: impl IntoIterator<Item = (f64, f64)>) -> Vec<Point> {
     points
 }
 
+/// How many pixels the arrow keys on the panel's resize handle move its height by.
+pub const RESIZE_STEP: i32 = 24;
+/// The room kept for the transcript above the open panel: a few lines of it.
+pub const TRANSCRIPT_LEAST: i32 = 96;
+
+/// The least and the most the open panel's scrolling cards may be tall, in pixels, in a thread view
+/// `view` tall. `others`: what else sits in the column under the transcript (the composer and
+/// whatever shows above it), `chrome`: the panel's own header, footer and handle, which is not
+/// cards, and `row`: one card row. From one row up to where [`TRANSCRIPT_LEAST`] of the
+/// transcript remains, the composer always whole. Never inverted, however small the view.
+pub fn height_limits(view: i32, others: i32, chrome: i32, row: i32) -> (i32, i32) {
+    let least = row.max(1);
+    let most = view - others - chrome - TRANSCRIPT_LEAST;
+    (least, most.max(least))
+}
+
+/// `want` held to `limits` ([`height_limits`]).
+pub fn clamp_height(want: i32, limits: (i32, i32)) -> i32 {
+    want.clamp(limits.0, limits.1.max(limits.0))
+}
+
+/// Which card takes the keyboard focus when the card at `at` goes, given which cards go (`gone`,
+/// in card order): the nearest one before it that stays (the one it hangs from comes first in
+/// the order), else the nearest after it. `None`: no card stays, so the panel takes it.
+pub fn focus_after_removal(gone: &[bool], at: usize) -> Option<usize> {
+    let stays = |i: &usize| !gone.get(*i).copied().unwrap_or(true);
+    (0..at.min(gone.len()))
+        .rev()
+        .find(stays)
+        .or_else(|| (at + 1..gone.len()).find(stays))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -500,5 +532,35 @@ mod tests {
         assert_eq!(tree.step(2, Step::Started), None);
         assert_eq!(tree.step(2, Step::After), None);
         assert_eq!(tree.step(7, Step::After), None);
+    }
+
+    #[test]
+    fn the_open_panel_keeps_a_row_and_leaves_room_for_the_transcript() {
+        // 900 tall, 300 of composer and the rest, 80 of the panel's own, rows of 70.
+        assert_eq!(
+            height_limits(900, 300, 80, 70),
+            (70, 900 - 300 - 80 - TRANSCRIPT_LEAST)
+        );
+        // A view too small for the least still gets one row, never an inverted range.
+        assert_eq!(height_limits(300, 280, 80, 70), (70, 70));
+        assert_eq!(height_limits(0, 0, 0, 0), (1, 1));
+        let limits = height_limits(900, 300, 80, 70);
+        assert_eq!(clamp_height(10, limits), 70);
+        assert_eq!(clamp_height(200, limits), 200);
+        assert_eq!(clamp_height(5000, limits), limits.1);
+        // A window made smaller pulls a chosen height back inside.
+        let smaller = height_limits(500, 300, 80, 70);
+        assert_eq!(clamp_height(400, smaller), smaller.1);
+    }
+
+    #[test]
+    fn focus_goes_to_a_neighbour_that_stays() {
+        // The one before it that stays, else the one after.
+        assert_eq!(focus_after_removal(&[false, true, false], 1), Some(0));
+        assert_eq!(focus_after_removal(&[true, true, false], 1), Some(2));
+        assert_eq!(focus_after_removal(&[true, false, true], 2), Some(1));
+        assert_eq!(focus_after_removal(&[true, true], 0), None);
+        assert_eq!(focus_after_removal(&[], 0), None);
+        assert_eq!(focus_after_removal(&[true], 5), None);
     }
 }

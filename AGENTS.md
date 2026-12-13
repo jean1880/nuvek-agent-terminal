@@ -323,6 +323,19 @@ Architectural mandates, standards, and workflows for this codebase.
     is warned of once a period across windows and restarts; it never stops a turn. A
     delegated worker's committed events reach the window through `AppServices::committed`
     (its sink reaches none), so its metered turn starts the check too.
+    A token count an agent gave no number for is `None` from the adapter on
+    (`event::Usage`), never zero. A Codex thread resumed by a new process reports a total that
+    holds earlier processes' turns, so the adapter starts that process's base from its first
+    reading (less the call in it, when read during a turn).
+    `cross_agent_list` and `cross_agent_read` report a supervised worker's `usage`
+    (`Store::delegation_worker_usage`: every turn of its backing thread, whatever process ran
+    it, through `events_turn_ends`) and each completed turn's event carries its own. A count is
+    null when no turn reported it and sums those that did; the cost follows the rules above
+    (nothing from before the marker, never a free turn's) and is null when the trusted costs
+    are billed in different ways. The list reads it in its `services.read`; the page adds it to
+    the snapshot inside its own transaction. Deleting a worker's thread removes the worker in
+    the same transaction that folds its turns into `spend_ledger`, so no worker is ever
+    reported with part of its turns.
     `store/review.rs` keeps a thread's unsent diff-review comments (`review_drafts`):
     `Store::replace_review_drafts` writes the whole list in one transaction (empty: sent or
     discarded), each quote redacted whole and each note redacted on write, queued on the writer

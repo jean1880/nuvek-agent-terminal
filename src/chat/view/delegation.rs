@@ -1753,6 +1753,7 @@ pub(crate) mod tests {
             delegation: DelegationStatus::new(DelegationStatusCode::Available),
             last_activity: None,
             waiting_on_user: false,
+            usage: None,
             updated_at: "2026-10-15T00:00:00Z".into(),
         }
     }

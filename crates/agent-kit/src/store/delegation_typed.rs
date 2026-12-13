@@ -44,10 +44,10 @@ use agent_core::delegation::page::{
     Reservation, UnitKind,
 };
 use agent_core::delegation::wire::{
-    AckOutcome, AckRejection, CancelReceipt, CancelState, CloseReceipt, CloseState,
+    fit_summary, AckOutcome, AckRejection, CancelReceipt, CancelState, CloseReceipt, CloseState,
     DelegationStatusCode, Delivery, EventCategory, MutationReceipt, PageEvent, PageMessage,
     SendReceipt, SpawnAuthority, SpawnReceipt, SpawnState, StateRef, Target, ToolRequest, Warning,
-    WorkspaceInfo, MAX_RECEIPT_BYTES, MAX_WARNINGS,
+    WorkerSummary, WorkspaceInfo, MAX_RECEIPT_BYTES, MAX_WARNINGS,
 };
 use agent_core::delegation::API_VERSION;
 use agent_core::event::{Envelope, Event, ItemStatus, TurnState, WorkerState};
@@ -2336,8 +2336,13 @@ impl Store {
         let scope: Vec<&str> = q.scope.iter().map(WorkerId::as_str).collect();
         let scope_set: HashSet<&str> = scope.iter().copied().collect();
         let caller = q.filter.caller.as_str();
+        let snapshot = q
+            .snapshot
+            .as_ref()
+            .map(|s| self.snapshot_with_usage(s))
+            .transpose()?;
         let mut units: Vec<PageUnit> = Vec::new();
-        let mut json_sum = q.snapshot.as_ref().map_or(0, json_len);
+        let mut json_sum = snapshot.as_ref().map_or(0, json_len);
         let mut transport_sum = 0usize;
         {
             // Membership is decided in SQL, so every seq returned is a unit: the scope's links,
@@ -2392,7 +2397,7 @@ impl Store {
         };
         let envelope = Reservation::max_envelope(&json!({
             "api_version": API_VERSION,
-            "snapshot": q.snapshot,
+            "snapshot": snapshot,
             "events": [],
             "messages": [],
             "next_cursor": "A".repeat(agent_core::delegation::ids::MAX_CURSOR_BYTES),
@@ -2402,7 +2407,7 @@ impl Store {
         }));
         let assembled = match assemble(
             envelope,
-            q.snapshot.as_ref(),
+            snapshot.as_ref(),
             &units,
             q.max_events,
             q.max_bytes,
@@ -2434,6 +2439,17 @@ impl Store {
             truncated: assembled.truncated,
             presented,
         }))
+    }
+
+    /// The page's worker summary with its usage, read in the page's own transaction so it
+    /// counts every turn the page can show.
+    fn snapshot_with_usage(&self, snapshot: &Value) -> Result<Value> {
+        let Ok(mut summary) = serde_json::from_value::<WorkerSummary>(snapshot.clone()) else {
+            return Ok(snapshot.clone());
+        };
+        summary.usage = self.delegation_worker_usage(summary.worker_id.as_str())?;
+        fit_summary(&mut summary);
+        Ok(serde_json::to_value(&summary)?)
     }
 
     /// The page unit of one seq for this filter, or `None` if it is not in it.
@@ -2510,6 +2526,15 @@ impl Store {
             return Ok(None);
         };
         let (summary, state) = event_summary(&env);
+        let usage = match &env.event {
+            Event::TurnCompleted {
+                usage,
+                cost_usd,
+                billing,
+                ..
+            } => Some(self.turn_usage(seq, usage.as_ref(), *cost_usd, *billing)?),
+            _ => None,
+        };
         let event = PageEvent {
             seq: u64_of(seq),
             worker_id: worker_id(&link.worker_id)?,
@@ -2518,6 +2543,7 @@ impl Store {
             category: parse_name("event category", &link.category)?,
             state,
             summary,
+            usage,
         };
         Ok(Some(PageUnit {
             seq: u64_of(seq),

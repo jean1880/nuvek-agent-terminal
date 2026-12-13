@@ -69,8 +69,8 @@ pub(super) fn fields(
         task_mode: row.task_mode.clone(),
         outcome: super::supervisor::enum_value(&outcome),
         duration_ms: elapsed.map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
-        input_tokens: usage.map(|u| u.input_tokens),
-        output_tokens: usage.map(|u| u.output_tokens),
+        input_tokens: usage.and_then(|u| u.input_tokens),
+        output_tokens: usage.and_then(|u| u.output_tokens),
         result_bytes: result.len(),
         result_empty: result.trim().is_empty(),
     }
@@ -138,8 +138,8 @@ mod tests {
     #[test]
     fn a_completed_run_carries_its_agent_model_mode_time_tokens_and_result_size() {
         let usage = Usage {
-            input_tokens: 1200,
-            output_tokens: 340,
+            input_tokens: Some(1200),
+            output_tokens: Some(340),
             ..Usage::default()
         };
         let f = fields(

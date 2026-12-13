@@ -2856,6 +2856,8 @@ mod tests {
     mod status_tests;
     /// A root's busy switch continues its task once, however the switch and its rebind interleave.
     mod switch_continuation_tests;
+    /// A worker's token usage in `list` and `read`.
+    mod usage_tests;
     /// A root is told its sub-agents' results without polling for them.
     mod wake_tests;
 }
@@ -4845,6 +4847,7 @@ impl Supervisor {
             },
             last_activity: w.row.last_activity.clone(),
             waiting_on_user: w.waiting_on_user(),
+            usage: None,
             updated_at: agent_core::quota::epoch_to_rfc3339(w.row.updated_at / 1000),
         };
         fit_summary(&mut summary);

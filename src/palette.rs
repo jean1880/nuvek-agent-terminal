@@ -876,9 +876,16 @@ impl Chrome {
         }
     }
 
-    /// Kind `kind`'s card fill: the strong surface, a little toward its glow.
+    /// Kind `kind`'s card fill: the strong surface, a little toward its glow, then moved toward
+    /// the plain surface only as far as the text a card holds must read on it (a scheme whose
+    /// strong surface is already too close to its text keeps that much less of the tint).
     pub fn card_fill(&self, kind: usize) -> Rgb {
-        self.surface_strong.mix(self.glow(kind), CARD_TINT)
+        let tinted = self.surface_strong.mix(self.glow(kind), CARD_TINT);
+        let texts = [self.fg, self.fg_strong, self.fg_soft];
+        (0..=20)
+            .map(|step| tinted.mix(self.surface, f64::from(step) / 20.0))
+            .find(|fill| texts.iter().all(|t| t.contrast(*fill) >= MIN_TEXT_CONTRAST))
+            .unwrap_or(self.surface)
     }
 
     /// The stylesheet that defines every name, and maps libadwaita's own colours onto them.

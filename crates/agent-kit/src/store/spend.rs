@@ -16,12 +16,13 @@
 
 use std::collections::HashMap;
 
+use agent_core::delegation::wire::{TurnUsage, WorkerUsage};
 use agent_core::event::Usage;
 use agent_core::spend::{
     real_money, warning_due, Billing, Budget, BudgetLevel, BudgetPeriod, BudgetWarning, DayKey,
     SpendRow,
 };
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 
 use super::{Result, Store};
 
@@ -95,6 +96,48 @@ fn deleted_turns_sql() -> String {
     )
 }
 
+/// The turns of one thread, `?1`: what a delegated worker's usage sums.
+const THREAD_USAGE_SQL: &str = "
+SELECT e.seq,
+       json_extract(e.envelope_json, '$.event.billing'),
+       json_extract(e.envelope_json, '$.event.cost_usd'),
+       json_extract(e.envelope_json, '$.event.usage.input_tokens'),
+       json_extract(e.envelope_json, '$.event.usage.cached_input_tokens'),
+       json_extract(e.envelope_json, '$.event.usage.output_tokens'),
+       json_extract(e.envelope_json, '$.event.usage.reasoning_tokens')
+FROM events e
+WHERE e.thread_id = ?1 AND json_extract(e.envelope_json, '$.event.type') = 'turn_completed'";
+
+/// A stored turn's cost, when it may be shown or summed: a real amount, stored above `cost_from`
+/// (below it, a running total), and not a free profile's (which prices nothing anyone pays).
+fn trusted_cost(cost: Option<f64>, billing: Billing, seq: i64, cost_from: i64) -> Option<f64> {
+    cost.filter(|c| c.is_finite() && *c >= 0.0 && seq > cost_from && billing != Billing::Free)
+}
+
+fn turn_usage_of(tokens: Usage, cost_usd: Option<f64>) -> TurnUsage {
+    TurnUsage {
+        input_tokens: tokens.input_tokens,
+        cached_input_tokens: tokens.cached_input_tokens,
+        output_tokens: tokens.output_tokens,
+        reasoning_tokens: tokens.reasoning_tokens,
+        cost_usd,
+    }
+}
+
+/// What one stored turn-completed event used, as delegation reports it. `cost_from` is
+/// [`Store::spend_cost_from`].
+pub(super) fn turn_usage(
+    seq: i64,
+    usage: Option<&Usage>,
+    cost_usd: Option<f64>,
+    billing: Option<Billing>,
+    cost_from: i64,
+) -> TurnUsage {
+    let billing = billing.unwrap_or(Billing::Unknown);
+    let cost = trusted_cost(cost_usd, billing, seq, cost_from);
+    turn_usage_of(usage.cloned().unwrap_or_default(), cost)
+}
+
 /// A turn as read, before the day is known.
 struct Turn {
     seq: i64,
@@ -130,6 +173,11 @@ fn turn(r: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
 /// own profile. Read before a delete removes those rows.
 type Delegated = HashMap<String, (String, String)>;
 
+/// A stored count; `None` when the turn gave none.
+fn reported(value: Option<i64>) -> Option<u64> {
+    value.and_then(|v| u64::try_from(v).ok())
+}
+
 fn count(value: Option<i64>) -> u64 {
     value.and_then(|v| u64::try_from(v).ok()).unwrap_or(0)
 }
@@ -160,7 +208,7 @@ impl Store {
 
     /// The `seq` above which a turn's cost is trusted. With no key yet (the writer could not
     /// record it) or an unreadable one, none is: a running total is never summed.
-    fn spend_cost_from(&self) -> Result<i64> {
+    pub(super) fn spend_cost_from(&self) -> Result<i64> {
         Ok(match self.meta(SPEND_COST_FROM_KEY)? {
             None => {
                 tracing::debug!("no spending marker yet; stored costs are withheld");
@@ -171,6 +219,60 @@ impl Store {
                 i64::MAX
             }),
         })
+    }
+
+    /// What `worker`'s completed turns used: every turn of its hidden backing thread, whatever
+    /// process ran it. `None` for a worker with no backing thread (or no such worker). Deleting
+    /// that thread removes the worker with it, in the transaction that folds these turns into
+    /// `spend_ledger`, so a worker that can be asked about still has all of them. A count sums
+    /// the turns that reported it. The cost sums the trusted ones and is `None` when there are
+    /// none, or when they are billed in different ways (kinds of spend are never added).
+    pub fn delegation_worker_usage(&self, worker: &str) -> Result<Option<WorkerUsage>> {
+        let thread: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT backing_thread_id FROM delegation_workers WHERE id = ?1",
+                params![worker],
+                |r| r.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(thread) = thread else {
+            return Ok(None);
+        };
+        let cost_from = self.spend_cost_from()?;
+        let mut tokens = Usage::default();
+        let mut turns = 0u64;
+        let mut costs: Option<(Billing, f64)> = None;
+        let mut mixed = false;
+        let mut stmt = self.conn.prepare_cached(THREAD_USAGE_SQL)?;
+        let mut rows = stmt.query(params![thread])?;
+        while let Some(r) = rows.next()? {
+            turns += 1;
+            tokens.add(&Usage {
+                input_tokens: reported(r.get(3)?),
+                cached_input_tokens: reported(r.get(4)?),
+                output_tokens: reported(r.get(5)?),
+                reasoning_tokens: reported(r.get(6)?),
+            });
+            let billing = r
+                .get::<_, Option<String>>(1)?
+                .as_deref()
+                .map_or(Billing::Unknown, Billing::parse);
+            let Some(cost) = trusted_cost(r.get(2)?, billing, r.get(0)?, cost_from) else {
+                continue;
+            };
+            match &mut costs {
+                None => costs = Some((billing, cost)),
+                Some((kind, sum)) if *kind == billing => *sum += cost,
+                Some(_) => mixed = true,
+            }
+        }
+        let cost = costs.filter(|_| !mixed).map(|(_, sum)| sum);
+        Ok(Some(WorkerUsage {
+            total: turn_usage_of(tokens, cost),
+            turns,
+        }))
     }
 
     fn turns(&self, sql: &str, param: &dyn rusqlite::ToSql) -> Result<Vec<Turn>> {
@@ -231,10 +333,10 @@ impl Store {
                     // The ledger keeps no count of them.
                     withheld_turns: 0,
                     tokens: Usage {
-                        input_tokens: count(r.get(10)?),
-                        cached_input_tokens: count(r.get(11)?),
-                        output_tokens: count(r.get(12)?),
-                        reasoning_tokens: count(r.get(13)?),
+                        input_tokens: reported(r.get(10)?),
+                        cached_input_tokens: reported(r.get(11)?),
+                        output_tokens: reported(r.get(12)?),
+                        reasoning_tokens: reported(r.get(13)?),
                     },
                 },
             ))
@@ -393,10 +495,10 @@ impl Store {
                 row.cost_usd,
                 n(row.cost_turns),
                 n(row.turns),
-                n(row.tokens.input_tokens),
-                n(row.tokens.cached_input_tokens),
-                n(row.tokens.output_tokens),
-                n(row.tokens.reasoning_tokens),
+                n(row.tokens.input_tokens.unwrap_or(0)),
+                n(row.tokens.cached_input_tokens.unwrap_or(0)),
+                n(row.tokens.output_tokens.unwrap_or(0)),
+                n(row.tokens.reasoning_tokens.unwrap_or(0)),
             ])?;
         }
         Ok(())
@@ -428,7 +530,7 @@ fn spend_row(
         Some((folder, profile)) => (folder.clone(), profile.clone(), true),
         None => (t.folder, t.profile_id.trim().to_owned(), t.delegated),
     };
-    let [input, cached, output, reasoning] = t.tokens.map(count);
+    let [input, cached, output, reasoning] = t.tokens.map(reported);
     Some(SpendRow {
         day: day_of(t.at),
         driver,
@@ -482,10 +584,10 @@ mod tests {
         let env = Envelope::new(Event::TurnCompleted {
             state: TurnState::Completed,
             usage: Some(Usage {
-                input_tokens: tokens,
-                output_tokens: tokens,
-                cached_input_tokens: 0,
-                reasoning_tokens: 0,
+                input_tokens: Some(tokens),
+                output_tokens: Some(tokens),
+                cached_input_tokens: Some(0),
+                reasoning_tokens: Some(0),
             }),
             cost_usd: cost,
             error: None,
@@ -613,7 +715,7 @@ mod tests {
                     format!("{}|{}", r.folder, r.profile_id),
                     r.cost_usd,
                     r.cost_turns,
-                    r.tokens.input_tokens + r.tokens.output_tokens,
+                    r.tokens.input_tokens.unwrap_or(0) + r.tokens.output_tokens.unwrap_or(0),
                 )
             })
             .collect();
@@ -852,7 +954,7 @@ mod tests {
         let tokens = |d: &SpendData| {
             d.rows
                 .iter()
-                .map(|r| r.tokens.input_tokens + r.tokens.output_tokens)
+                .map(|r| r.tokens.input_tokens.unwrap_or(0) + r.tokens.output_tokens.unwrap_or(0))
                 .sum::<u64>()
         };
         assert_eq!(tokens(&after), tokens(&before));
@@ -948,13 +1050,13 @@ mod tests {
                 "BEGIN;
                  INSERT INTO delegation_roots (id, root_thread_id, root_worker_id, task_state,
                      policy_json, continuation_budget, created_at, updated_at)
-                     VALUES ('r1', '{root}', 'w_root', 'active', '{{}}', 3, 1, 2);
+                     VALUES ('r1', '{root}', 'w_rootworker', 'active', '{{}}', 3, 1, 2);
                  INSERT INTO delegation_workers (id, root_id, parent_id, origin, depth, name,
                      driver, profile_id, launch_json, backing_thread_id, state, workspace_json,
                      delegation_status, created_at, updated_at)
-                     VALUES ('w_root', 'r1', NULL, 'root', 0, 'root', 'claude', 'p', '{{}}', NULL,
+                     VALUES ('w_rootworker', 'r1', NULL, 'root', 0, 'root', 'claude', 'p', '{{}}', NULL,
                              'running', '{{}}', 'available', 1, 2),
-                            ('w_kid', 'r1', 'w_root', 'supervised', 1, 'kid', 'codex', 'kidprof',
+                            ('w_kidworker', 'r1', 'w_rootworker', 'supervised', 1, 'kid', 'codex', 'kidprof',
                              '{{}}', '{backing}', 'closed', '{{}}', 'available', 1, 2);
                  COMMIT;"
             ))
@@ -1025,6 +1127,173 @@ mod tests {
         assert!(data.rows.is_empty(), "{:?}", data.rows);
         s.delete_thread(&t).expect("delete");
         assert_eq!(ledger_rows(&s), 1, "nothing was folded for it");
+    }
+
+    /// A tree whose worker `w_kidworker` has run no turn: (store, its backing thread and provider
+    /// thread, the root thread).
+    fn worker(driver: &str) -> (Store, String, String, String) {
+        let s = store();
+        s.ensure_outcome_index().expect("index");
+        let (root, _) = thread(&s, "/project", "claude", "opus");
+        let (backing, pt) = thread(&s, "/project", driver, "m");
+        delegation_tree(&s, &root, &backing);
+        (s, backing, pt, root)
+    }
+
+    fn used(s: &Store) -> WorkerUsage {
+        s.delegation_worker_usage("w_kidworker")
+            .expect("read")
+            .expect("a supervised worker")
+    }
+
+    fn append_completed(s: &Store, thread: &str, pt: &str, out: Vec<Envelope>) -> usize {
+        let done: Vec<Envelope> = out
+            .into_iter()
+            .filter(|e| matches!(e.event, Event::TurnCompleted { .. }))
+            .collect();
+        for env in &done {
+            s.append_event(thread, Some(pt), env).expect("append");
+        }
+        done.len()
+    }
+
+    #[test]
+    fn a_workers_usage_sums_the_turns_each_driver_reports() {
+        use agent_core::adapter::Adapter;
+        let claude = |a: &mut agent_core::claude::ClaudeAdapter| {
+            a.feed(
+                r#"{"type":"result","subtype":"success","is_error":false,"usage":{"input_tokens":10,"cache_read_input_tokens":4,"output_tokens":3}}"#,
+            )
+        };
+        let codex = |a: &mut agent_core::codex::CodexAdapter, turn: u64| {
+            a.feed(&format!(
+                r#"{{"method":"thread/tokenUsage/updated","params":{{"threadId":"th","turnId":"t{turn}","tokenUsage":{{"total":{{"inputTokens":{},"cachedInputTokens":{},"outputTokens":{},"reasoningOutputTokens":{}}}}}}}}}"#,
+                14 * turn,
+                4 * turn,
+                3 * turn,
+                turn
+            ));
+            a.feed(&format!(
+                r#"{{"method":"turn/completed","params":{{"threadId":"th","turn":{{"id":"t{turn}","status":"completed","error":null}}}}}}"#
+            ))
+        };
+        let agy = |a: &mut agent_core::agy::AgyAdapter| {
+            a.feed(
+                r#"{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":14,"output_tokens":3,"thinking_tokens":1}}}"#,
+            )
+        };
+        let expected = |cached: Option<u64>, reasoning: Option<u64>| WorkerUsage {
+            total: TurnUsage {
+                input_tokens: Some(28),
+                cached_input_tokens: cached,
+                output_tokens: Some(6),
+                reasoning_tokens: reasoning,
+                cost_usd: None,
+            },
+            turns: 2,
+        };
+
+        let (s, t, pt, _) = worker("claude");
+        for _ in 0..2 {
+            // A process each, as a resumed worker has.
+            let mut a = agent_core::claude::ClaudeAdapter::new();
+            assert_eq!(append_completed(&s, &t, &pt, claude(&mut a)), 1);
+        }
+        assert_eq!(used(&s), expected(Some(8), None));
+
+        let (s, t, pt, _) = worker("codex");
+        let mut a = agent_core::codex::CodexAdapter::new();
+        for turn in 1..=2 {
+            assert_eq!(append_completed(&s, &t, &pt, codex(&mut a, turn)), 1);
+        }
+        assert_eq!(used(&s), expected(Some(8), Some(2)));
+
+        let (s, t, pt, _) = worker("agy");
+        let mut a = agent_core::agy::AgyAdapter::default();
+        for _ in 0..2 {
+            assert_eq!(append_completed(&s, &t, &pt, agy(&mut a)), 1);
+        }
+        assert_eq!(used(&s), expected(None, Some(2)));
+    }
+
+    #[test]
+    fn a_workers_usage_is_unknown_where_no_turn_reported_it() {
+        let (s, t, pt, _) = worker("claude");
+        assert_eq!(used(&s), WorkerUsage::default());
+        append_completed(
+            &s,
+            &t,
+            &pt,
+            vec![Envelope::turn_completed(TurnState::Failed, None)],
+        );
+        assert_eq!(
+            used(&s),
+            WorkerUsage {
+                turns: 1,
+                ..WorkerUsage::default()
+            }
+        );
+        // The root has no backing thread, and an unknown worker nothing.
+        assert_eq!(
+            s.delegation_worker_usage("w_rootworker").expect("read"),
+            None
+        );
+        assert_eq!(s.delegation_worker_usage("w_gone").expect("read"), None);
+    }
+
+    #[test]
+    fn a_workers_cost_follows_the_spending_rules() {
+        let (s, t, pt, _) = worker("claude");
+        // Stored before the marker: a running total.
+        s.delete_meta(SPEND_COST_FROM_KEY).expect("unmark");
+        billed(&s, &t, &pt, 100.0, Billing::Metered, NOON);
+        assert_eq!(used(&s).total.cost_usd, None);
+        s.ensure_spend_cost_marker().expect("marker");
+        assert_eq!(used(&s).total.cost_usd, None);
+        billed(&s, &t, &pt, 0.25, Billing::Metered, NOON);
+        billed(&s, &t, &pt, 50.0, Billing::Free, NOON);
+        billed(&s, &t, &pt, 0.5, Billing::Metered, NOON);
+        let usage = used(&s);
+        assert_eq!((usage.total.cost_usd, usage.turns), (Some(0.75), 4));
+        // List price is never added to real money.
+        billed(&s, &t, &pt, 1.0, Billing::Plan, NOON);
+        assert_eq!(used(&s).total.cost_usd, None);
+    }
+
+    #[test]
+    fn a_deleted_workers_usage_is_in_the_ledger() {
+        let (s, t, pt, root) = worker("codex");
+        turn(&s, &t, &pt, None, 7, NOON);
+        assert_eq!(used(&s).total.input_tokens, Some(7));
+        s.delete_thread(&root).expect("delete");
+        // The worker went with its thread, so nothing reports a partial sum for it.
+        assert_eq!(
+            s.delegation_worker_usage("w_kidworker").expect("read"),
+            None
+        );
+        let rows = s.spend_rows(0, &local_day).expect("rows").rows;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].tokens.input_tokens, Some(7));
+        assert!(rows[0].delegated);
+    }
+
+    #[test]
+    fn a_workers_usage_reads_only_its_threads_turn_ends() {
+        let s = store();
+        s.ensure_outcome_index().expect("index");
+        let plan: Vec<String> = s
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {THREAD_USAGE_SQL}"))
+            .expect("prepare")
+            .query_map(["t"], |r| r.get(3))
+            .expect("query")
+            .collect::<rusqlite::Result<_>>()
+            .expect("rows");
+        assert!(
+            plan.iter()
+                .any(|step| step == "SEARCH e USING INDEX events_turn_ends (thread_id=?)"),
+            "{plan:#?}"
+        );
     }
 
     #[test]

@@ -47,7 +47,8 @@ pub(super) struct ChildSpec {
 
 /// Said once in a root's thread when Claude's command sandbox is found not to run here.
 pub(super) const CLAUDE_SANDBOX_BROKEN_NOTICE: &str =
-    "Claude's command sandbox cannot run on this system, so sub-agents' commands ask again.";
+    "Claude's command sandbox cannot run on this system, so Claude sub-agents' commands ask \
+     again, and Claude plan sub-agents' commands are refused.";
 
 /// [`ChildSpec::sandboxed`] for a worker, from the setting as it is now, the arguments its
 /// profile adds and the environment it starts with (`None` when that cannot be resolved: not
@@ -70,6 +71,14 @@ pub(super) fn sandboxed_for(
         profile_args,
     )
     .filter(|_| env.is_some_and(|env| env_keeps_sandbox(driver, env, inherited_var)))
+}
+
+/// Whether the last read of the machine's managed settings rules a Claude plan worker's
+/// sandboxed commands out (`managed`).
+pub(super) fn managed_rules_out(driver: Driver, mode: TaskMode) -> bool {
+    driver == Driver::Claude
+        && mode == TaskMode::Plan
+        && super::managed::claude_managed_blocked().is_some()
 }
 
 /// The app's own value of `name`, which a child inherits unless its environment unsets it.
@@ -116,7 +125,7 @@ impl Supervisor {
         input.epoch = self
             .settled_delivery_epoch(&input.from, worker, input.epoch)
             .await?;
-        self.dispatch_check(&input.from, worker, input.epoch, None)?;
+        self.dispatch_check(&input.from, worker, input.epoch, None, Some(&input.source))?;
         self.epoch(worker)?;
         let (session, ready, generation) = {
             let state = self.state.borrow();
@@ -177,6 +186,15 @@ impl Supervisor {
         } else {
             // A removed profile must not carry its old MCP grants into a new generation.
             spec.profile.child_mcp_servers.clear();
+            spec.profile.share_mcp_with_workers = false;
+        }
+        // A Claude plan worker's read-only sandbox is read against the machine's managed
+        // settings again before every process; `narrow_sandbox` takes the verdict.
+        if spec.sandboxed.is_some() && spec.driver == Driver::Claude && spec.mode == TaskMode::Plan
+        {
+            if let Some(why) = super::managed::refresh_claude_managed().await {
+                self.managed_notice(&spec.root, &why);
+            }
         }
         self.narrow_sandbox(&mut spec);
         let child_mcp = snapshot_child_mcp(spec.driver, &spec.profile)?;
@@ -200,7 +218,7 @@ impl Supervisor {
         input.epoch = self
             .settled_delivery_epoch(&input.from, worker, input.epoch)
             .await?;
-        self.dispatch_check(&input.from, worker, input.epoch, None)?;
+        self.dispatch_check(&input.from, worker, input.epoch, None, Some(&input.source))?;
         // The new generation's startup check, set only once the old generation is gone: what
         // the old one still says as it stops (an unfinished startup check of its own, say) is
         // never taken for the new one's.
@@ -210,9 +228,15 @@ impl Supervisor {
                 .workers
                 .get_mut(worker)
                 .ok_or_else(|| error(ErrorCode::NotFound, "worker closed"))?;
+            let staged_mcp = w
+                .staged
+                .as_ref()
+                .map(|p| p.child_mcp.clone())
+                .unwrap_or_else(|| child_mcp.clone());
             w.readback = super::readback::Readback::child(spec.driver, spec.mode)
                 .with_capabilities(spec.capabilities.clone())
-                .with_child_mcp(child_mcp.clone())
+                .with_child_mcp(staged_mcp)
+                .with_shared_mcp(self.codex_mcp_folder(&spec).is_some())
                 .with_sandboxed(spec.sandboxed);
             Ok(())
         };
@@ -229,9 +253,21 @@ impl Supervisor {
             input.epoch = self
                 .settled_delivery_epoch(&input.from, worker, input.epoch)
                 .await?;
-            self.dispatch_check(&input.from, worker, input.epoch, None)?;
+            self.dispatch_check(&input.from, worker, input.epoch, None, Some(&input.source))?;
             fresh_readback()?;
+            session.share_child_mcp(self.codex_mcp_folder(&spec));
+            session.set_project_instructions(self.project_instructions(worker));
             session.rebind_start();
+            let notices = self
+                .state
+                .borrow_mut()
+                .workers
+                .get_mut(worker)
+                .map(|w| std::mem::take(&mut w.pending_notices))
+                .unwrap_or_default();
+            for notice in notices {
+                session.note(notice);
+            }
             session
         } else {
             fresh_readback()?;
@@ -593,6 +629,9 @@ impl Supervisor {
             Some(profile.args.as_slice()),
             Some(&resolved.env),
         );
+        let sandboxed = self
+            .managed_keeps(&root, driver, r.task_mode, sandboxed)
+            .await;
         let spec = ChildSpec {
             worker: worker.clone(),
             root: root.clone(),
@@ -618,6 +657,7 @@ impl Supervisor {
         runtime.readback = super::readback::Readback::child(driver, r.task_mode)
             .with_capabilities(spec.capabilities.clone())
             .with_child_mcp(child_mcp.clone())
+            .with_shared_mcp(self.codex_mcp_folder(&spec).is_some())
             .with_sandboxed(spec.sandboxed);
         runtime.pending = Some(DelegatedInput {
             operation: accepted.operation.clone(),
@@ -645,7 +685,9 @@ impl Supervisor {
             .await;
         match prepared {
             Ok(approval) => {
-                if let Err(e) = self.dispatch_check(caller, &worker, epoch, accepted.run.as_ref()) {
+                if let Err(e) =
+                    self.dispatch_check(caller, &worker, epoch, accepted.run.as_ref(), None)
+                {
                     self.fail_worker(&worker, e);
                 } else {
                     if let Err(e) = self.build_child(&spec, approval) {
@@ -667,6 +709,94 @@ impl Supervisor {
         self.notify_registry();
         Ok(accepted.receipt)
     }
+    /// The root thread's folder, where an inherited MCP server that names none starts: never
+    /// the worker's worktree, which the worker writes. `None` when it is not known.
+    pub(super) fn root_folder(&self, root: &WorkerId) -> Option<String> {
+        let state = self.state.borrow();
+        let cwd = state.workers.get(root)?.cwd.to_str()?;
+        std::path::Path::new(cwd)
+            .is_absolute()
+            .then(|| cwd.to_owned())
+    }
+
+    /// The folder to share MCP servers into, for a Codex child that takes them.
+    fn codex_mcp_folder(&self, spec: &ChildSpec) -> Option<String> {
+        shares_codex_mcp(
+            spec.driver,
+            spec.mode,
+            &spec.profile,
+            spec.capabilities.as_deref(),
+        )
+        .then(|| self.root_folder(&spec.root))
+        .flatten()
+    }
+
+    /// What [`Supervisor::load_project_instructions`] read for this worker's next process.
+    fn project_instructions(&self, worker: &WorkerId) -> Option<String> {
+        self.state
+            .borrow()
+            .workers
+            .get(worker)
+            .and_then(|w| w.project_instructions.clone())
+    }
+
+    /// The supervisor's record of the worktree a worker runs in: its own lease, or that of the
+    /// worker whose tree it shares.
+    fn lease_holding(&self, spec: &ChildSpec) -> Option<super::workspace::WorktreeLease> {
+        spec.lease.clone().or_else(|| {
+            self.state
+                .borrow()
+                .child_specs
+                .values()
+                .filter_map(|other| other.lease.as_ref())
+                .find(|lease| spec.cwd.starts_with(&lease.worktree))
+                .cloned()
+        })
+    }
+
+    /// Reads a Codex worker's repository instruction files, which its Codex will not load from
+    /// the untrusted folder it runs in, for the process about to start: from the root thread's
+    /// checkout, never a worktree a worker writes.
+    pub(super) async fn load_project_instructions(&self, spec: &ChildSpec) {
+        if spec.driver != Driver::Codex {
+            return;
+        }
+        let (Some(resolved), Some(folder)) = (
+            (self.services.resolve)(&spec.profile),
+            self.root_folder(&spec.root),
+        ) else {
+            return;
+        };
+        let (env, cwd, lease) = (resolved.env, spec.cwd.clone(), self.lease_holding(spec));
+        let read = gtk4::gio::spawn_blocking(move || {
+            let child = crate::codex_home::child_env(&crate::codex_home::Inputs {
+                inherited: std::env::vars().collect(),
+                shell_path: None,
+                env_file: env.env,
+                clear: env.unset,
+            });
+            let home = crate::codex_home::resolve(&child).ok();
+            agent_kit::codex_docs::codex_project_instructions(
+                home.as_deref(),
+                std::path::Path::new(&folder),
+                &cwd,
+                lease.as_ref().map(|l| agent_kit::codex_docs::WorkerTree {
+                    worktree: &l.worktree,
+                    source_repo: &l.source_repo,
+                }),
+            )
+        })
+        .await;
+        let Ok(mut read) = read else {
+            tracing::warn!("reading a worker's repository instructions failed");
+            return;
+        };
+        if let Some(w) = self.state.borrow_mut().workers.get_mut(&spec.worker) {
+            w.project_instructions = read.text.take();
+            w.pending_notices.append(&mut read.notices);
+        }
+    }
+
     pub(super) async fn prepare_launch(
         self: &Rc<Self>,
         spec: &ChildSpec,
@@ -701,6 +831,8 @@ impl Supervisor {
         };
         self.stage_with_child_mcp(&spec.worker, generation, &spec.profile, child_mcp)
             .await?;
+        // After staging, which sets the launch's notices.
+        self.load_project_instructions(spec).await;
         Ok(approval)
     }
     pub(super) fn build_child(
@@ -867,16 +999,25 @@ impl Supervisor {
                     sandboxed: sandboxed.map(|commands| super::seam::ChildSandbox {
                         commands,
                         live: self.sandbox_live(&worker),
+                        withdrawn: self.sandbox_withdrawn(&worker),
                     }),
                 }),
             },
         );
         session.set_delegation_worker(worker.clone());
+        session.share_child_mcp(self.codex_mcp_folder(spec));
+        session.set_project_instructions(self.project_instructions(&spec.worker));
         // How its turns are paid for: its profile's server bills them, unless free to run.
         session.set_launched_server(resolved.source.clone().map(|source| source.provider));
         session.set_launched_free(resolved.free);
-        if let Some(w) = self.state.borrow_mut().workers.get_mut(&worker) {
+        let notices = if let Some(w) = self.state.borrow_mut().workers.get_mut(&worker) {
             w.session = Some(session.clone());
+            std::mem::take(&mut w.pending_notices)
+        } else {
+            Vec::new()
+        };
+        for notice in notices {
+            session.note(notice);
         }
         Ok(session)
     }
@@ -1024,10 +1165,40 @@ impl Supervisor {
             }
         });
     }
-    /// A command result of `worker` says Claude's command sandbox cannot run on this system.
-    /// For a sandboxed Claude worker, the sandbox is marked broken for the rest of the app's
-    /// process (every Claude worker's commands ask again), and the first time, its root's
-    /// thread is told once. Nothing ran: such a command fails closed.
+    /// Tells `worker`'s read-back that its session withdrew its sandbox. When the state is
+    /// borrowed elsewhere, it is told as soon as the main loop is free, before the next line.
+    pub(super) fn sandbox_withdrawn(&self, worker: &WorkerId) -> Rc<dyn Fn()> {
+        let weak = self.weak.clone();
+        let worker = worker.clone();
+        Rc::new(move || {
+            let tell = {
+                let weak = weak.clone();
+                let worker = worker.clone();
+                move || {
+                    let Some(s) = weak.upgrade() else {
+                        return true;
+                    };
+                    let Ok(mut state) = s.state.try_borrow_mut() else {
+                        return false;
+                    };
+                    if let Some(w) = state.workers.get_mut(&worker) {
+                        w.readback.sandbox_withdrawn();
+                    }
+                    true
+                }
+            };
+            if !tell() {
+                gtk4::glib::idle_add_local_full(gtk4::glib::Priority::HIGH, move || {
+                    if tell() {
+                        gtk4::glib::ControlFlow::Break
+                    } else {
+                        gtk4::glib::ControlFlow::Continue
+                    }
+                });
+            }
+        })
+    }
+
     /// Whether `worker`'s sandboxed commands still hold, read live by its gate and its session:
     /// the setting on and not turned off since the worker's were decided, and its spec still
     /// sandboxed (a relaunch may have narrowed it). The spec is not read while the supervisor's
@@ -1067,6 +1238,7 @@ impl Supervisor {
         let env = (self.services.resolve)(&spec.profile).map(|r| r.env);
         let holds = self.sandbox_setting_holds(spec.sandbox_since)
             && !(spec.driver == Driver::Claude && super::authority::claude_sandbox_broken())
+            && !managed_rules_out(spec.driver, spec.mode)
             && sandboxed_for(
                 true,
                 spec.driver,
@@ -1087,6 +1259,50 @@ impl Supervisor {
         }
     }
 
+    /// A Claude plan worker's sandboxed commands, kept only while the machine's managed
+    /// settings leave its read-only sandbox alone (read now, off the main thread); otherwise
+    /// `None`, and the root's thread is told once why.
+    pub(super) async fn managed_keeps(
+        &self,
+        root: &WorkerId,
+        driver: Driver,
+        mode: TaskMode,
+        sandboxed: Option<agent_core::delegation::sandbox::SandboxedCommands>,
+    ) -> Option<agent_core::delegation::sandbox::SandboxedCommands> {
+        if sandboxed.is_none() || driver != Driver::Claude || mode != TaskMode::Plan {
+            return sandboxed;
+        }
+        match super::managed::refresh_claude_managed().await {
+            None => sandboxed,
+            Some(why) => {
+                self.managed_notice(root, &why);
+                None
+            }
+        }
+    }
+
+    /// Tells `root`'s thread, once per reason, that managed settings refuse its Claude plan
+    /// workers' commands.
+    fn managed_notice(&self, root: &WorkerId, why: &str) {
+        let Some(text) = super::managed::notice(root.as_str(), why) else {
+            return;
+        };
+        let session = self
+            .state
+            .borrow()
+            .workers
+            .get(root)
+            .and_then(|w| w.session());
+        if let Some(session) = session {
+            session.note(text);
+        }
+    }
+
+    /// A command result of `worker` says Claude's command sandbox cannot run on this system.
+    /// For a sandboxed Claude worker, the sandbox is marked broken for the rest of the app's
+    /// process (every Claude worker's commands ask again, and a Claude plan worker's are
+    /// refused), and the first time, its root's thread is told once. Nothing ran: such a command
+    /// fails closed.
     pub(super) fn claude_sandbox_failed(self: &Rc<Self>, worker: &WorkerId) {
         let root_session = {
             let state = self.state.borrow();
@@ -1106,7 +1322,7 @@ impl Supervisor {
         if !super::authority::mark_claude_sandbox_broken() {
             return;
         }
-        tracing::warn!(%worker, "Claude's command sandbox cannot run on this system; worker commands ask again");
+        tracing::warn!(%worker, "Claude's command sandbox cannot run on this system; worker commands ask again, plan workers' are refused");
         if let Some(session) = root_session {
             session.note(CLAUDE_SANDBOX_BROKEN_NOTICE.to_owned());
         }
@@ -1189,6 +1405,20 @@ impl Supervisor {
     }
 }
 
+/// Whether a Codex child inherits the user's MCP servers: its profile shares them and its
+/// parent did not declare it without the network. A server, and the resources Codex reads from
+/// it unasked, is network the gate could not withhold once it runs.
+fn shares_codex_mcp(
+    driver: Driver,
+    mode: TaskMode,
+    profile: &Profile,
+    declared: Option<&[agent_core::delegation::authority::Capability]>,
+) -> bool {
+    driver == Driver::Codex
+        && profile.share_mcp_with_workers
+        && agent_core::delegation::authority::inherits_mcp(mode, declared)
+}
+
 /// Validates and freezes the explicit child MCP grants for one Claude child generation.
 /// Non-Claude drivers always receive an empty grant set.
 fn snapshot_child_mcp(
@@ -1202,6 +1432,24 @@ fn snapshot_child_mcp(
         profile.child_mcp_servers.clone(),
     )
     .map_err(|reason| error(ErrorCode::InvalidArgument, &reason))
+}
+
+/// Resolves the Claude configuration JSON path (`$CLAUDE_CONFIG_DIR/.claude.json` when
+/// `CLAUDE_CONFIG_DIR` is set in the child environment, otherwise `$HOME/.claude.json`).
+pub(super) fn claude_json_path(env: &crate::agent_proc::AgentEnv) -> Option<PathBuf> {
+    let child = crate::agent_home::child_env(env);
+    claude_json_path_in_child(&child)
+}
+
+fn claude_json_path_in_child(child: &[(String, String)]) -> Option<PathBuf> {
+    if let Some(dir) = crate::codex_home::get(child, "CLAUDE_CONFIG_DIR").filter(|s| !s.is_empty())
+    {
+        let path = PathBuf::from(agent_kit::paths::expand_tilde(dir));
+        if path.is_absolute() {
+            return Some(path.join(".claude.json"));
+        }
+    }
+    crate::agent_home::home_in_child(child).map(|home| home.join(".claude.json"))
 }
 
 /// The home whose dotfiles a child's authority keeps out of automatic grants: the one its
@@ -1329,5 +1577,57 @@ mod tests {
         env.env.push(("HOME".into(), "/first".into()));
         env.env.push(("HOME".into(), "/last".into()));
         assert_eq!(raw_home(&env, Some("/app".into())), Some("/last".into()));
+    }
+
+    #[test]
+    fn only_a_codex_child_that_may_use_the_network_takes_the_users_mcp_servers() {
+        use agent_core::delegation::authority::Capability::{Edit, Network};
+        let on = Profile::default();
+        let off = Profile {
+            share_mcp_with_workers: false,
+            ..Profile::default()
+        };
+        let shares = |mode, profile: &Profile, declared| {
+            shares_codex_mcp(Driver::Codex, mode, profile, declared)
+        };
+        for mode in [TaskMode::Ask, TaskMode::AcceptEdits] {
+            assert!(shares(mode, &on, None), "{mode:?}");
+        }
+        // A plan child has no network unless its parent declared it.
+        assert!(!shares(TaskMode::Plan, &on, None));
+        for mode in TaskMode::ALL {
+            assert!(shares(mode, &on, Some(&[Network])), "{mode:?}");
+            assert!(!shares(mode, &on, Some(&[Edit])), "{mode:?}");
+            assert!(!shares(mode, &on, Some(&[])), "{mode:?}");
+            assert!(!shares(mode, &off, None), "{mode:?}");
+        }
+        assert!(!shares_codex_mcp(Driver::Claude, TaskMode::Ask, &on, None));
+    }
+
+    #[test]
+    fn claude_json_path_prefers_claude_config_dir_over_home() {
+        let with_dir = vec![
+            ("HOME".into(), "/home/alice".into()),
+            ("CLAUDE_CONFIG_DIR".into(), "/custom/claude".into()),
+        ];
+        assert_eq!(
+            claude_json_path_in_child(&with_dir),
+            Some(PathBuf::from("/custom/claude/.claude.json"))
+        );
+
+        let empty_dir = vec![
+            ("HOME".into(), "/home/alice".into()),
+            ("CLAUDE_CONFIG_DIR".into(), "".into()),
+        ];
+        assert_eq!(
+            claude_json_path_in_child(&empty_dir),
+            Some(PathBuf::from("/home/alice/.claude.json"))
+        );
+
+        let home_only = vec![("HOME".into(), "/home/alice".into())];
+        assert_eq!(
+            claude_json_path_in_child(&home_only),
+            Some(PathBuf::from("/home/alice/.claude.json"))
+        );
     }
 }

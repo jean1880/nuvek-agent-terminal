@@ -388,7 +388,7 @@ pub struct WaitRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<Cursor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout_ms: Option<u32>,
+    pub timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_events: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -776,7 +776,7 @@ pub fn parse_request(
                 workers: a.opt_list("workers", WorkerId::parse)?,
                 mailbox: a.opt_bool("mailbox")?,
                 after: a.opt_parsed("after", Cursor::parse)?,
-                timeout_ms: a.opt_u32("timeout_ms")?,
+                timeout_ms: a.opt_u64("timeout_ms")?,
                 max_events: a.opt_u32("max_events")?,
                 max_bytes: a.opt_u32("max_bytes")?,
             })
@@ -858,12 +858,12 @@ fn check_base(base: &str, limits: &Limits) -> Result<(), ToolError> {
 }
 
 /// How long a bridge waits on the supervisor for any call but a wait.
-pub const CALL_TIMEOUT_MS: u32 = 30_000;
+pub const CALL_TIMEOUT_MS: u64 = 30_000;
 /// What a wait's own timeout is given on top, for the supervisor's answer to arrive.
-pub const CALL_SLACK_MS: u32 = 2_000;
+pub const CALL_SLACK_MS: u64 = 2_000;
 
 /// [`ToolRequest::call_timeout_ms`]: the one deadline every delegation client gives a call.
-pub fn call_timeout_ms(request: &ToolRequest) -> u32 {
+pub fn call_timeout_ms(request: &ToolRequest) -> u64 {
     request.call_timeout_ms()
 }
 
@@ -935,11 +935,9 @@ impl ToolRequest {
             }
             ToolRequest::Send(r) => {
                 check_bytes("text", &r.text, 1, limits.max_message_bytes)?;
-                let dir = match r.target {
-                    Target::Parent => Direction::ChildToParent,
-                    Target::Worker(_) => Direction::ParentToChild,
-                };
-                if !kind_allowed(dir, r.kind) {
+                if matches!(r.target, Target::Parent)
+                    && !kind_allowed(Direction::ChildToParent, r.kind)
+                {
                     return Err(ToolError::invalid("kind", "not_allowed_for_target"));
                 }
                 Ok(())
@@ -971,7 +969,6 @@ impl ToolRequest {
             }
             ToolRequest::Wait(r) => {
                 check_count("workers", r.workers.as_ref(), limits.wait_workers_max)?;
-                check_range("timeout_ms", r.timeout_ms, 0, limits.wait_timeout_max_ms)?;
                 check_range("max_events", r.max_events, 1, limits.page_events_max)?;
                 check_range(
                     "max_bytes",
@@ -1026,7 +1023,7 @@ impl ToolRequest {
 
     /// How long a bridge waits on the supervisor for this request: a wait's own timeout (its
     /// documented default when it names none) plus [`CALL_SLACK_MS`], else [`CALL_TIMEOUT_MS`].
-    pub fn call_timeout_ms(&self) -> u32 {
+    pub fn call_timeout_ms(&self) -> u64 {
         match self.normalised() {
             ToolRequest::Wait(WaitRequest {
                 timeout_ms: Some(timeout),
@@ -1284,7 +1281,6 @@ pub struct CapabilityLimits {
     pub max_message_bytes: u32,
     pub max_page_events: u32,
     pub max_page_bytes: u32,
-    pub max_wait_ms: u32,
     /// Agent processes delegated workers hold now, idle ones included. Never capped.
     #[serde(default)]
     pub live_processes: u32,
@@ -1298,7 +1294,6 @@ impl CapabilityLimits {
             max_message_bytes: l.max_message_bytes,
             max_page_events: l.page_events_max,
             max_page_bytes: l.page_bytes_max,
-            max_wait_ms: l.wait_timeout_max_ms,
             live_processes: 0,
         }
     }
@@ -1467,8 +1462,30 @@ impl EventCategory {
     ];
 }
 
+/// The tokens and cost of one finished turn. Each is null where the agent gave no number (and,
+/// for the cost, where it is not trusted), never zero in its place.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TurnUsage {
+    /// Cache reads and writes included.
+    pub input_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    /// Reasoning included.
+    pub output_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub cost_usd: Option<f64>,
+}
+
+/// A worker's usage summed over every turn it has completed, across process generations. A
+/// count sums the turns that reported it and is null when none did.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WorkerUsage {
+    #[serde(flatten)]
+    pub total: TurnUsage,
+    pub turns: u64,
+}
+
 /// One event unit of a page.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PageEvent {
     pub seq: u64,
     pub worker_id: WorkerId,
@@ -1479,6 +1496,9 @@ pub struct PageEvent {
     pub state: Option<StateRef>,
     /// Scrubbed, at most 2 KiB, never token streams.
     pub summary: String,
+    /// On a completed turn's event only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TurnUsage>,
 }
 
 /// One message unit of a page.
@@ -1500,7 +1520,7 @@ pub struct PageMessage {
 }
 
 /// A worker as `list`, `read` and `wait` report it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkerSummary {
     pub worker_id: WorkerId,
     pub parent_id: Option<WorkerId>,
@@ -1523,12 +1543,16 @@ pub struct WorkerSummary {
     /// stored summary from before this field reads as `false`.
     #[serde(default)]
     pub waiting_on_user: bool,
+    /// What the worker's turns used so far. `list` and `read` report it for a supervised
+    /// worker; absent elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<WorkerUsage>,
     /// RFC 3339.
     pub updated_at: String,
 }
 
 /// `cross_agent_read` output.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Page {
     pub api_version: u32,
     pub snapshot: Option<WorkerSummary>,
@@ -1541,7 +1565,7 @@ pub struct Page {
 }
 
 /// `cross_agent_wait` output: a page (with `ack: null`) and whether it timed out.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WaitPage {
     #[serde(flatten)]
     pub page: Page,
@@ -1549,7 +1573,7 @@ pub struct WaitPage {
 }
 
 /// `cross_agent_list` output.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ListPage {
     pub api_version: u32,
     pub workers: Vec<WorkerSummary>,
@@ -1805,6 +1829,16 @@ pub(crate) mod fixtures {
         }
     }
 
+    pub(crate) fn worst_turn_usage() -> TurnUsage {
+        TurnUsage {
+            input_tokens: Some(u64::MAX),
+            cached_input_tokens: Some(u64::MAX),
+            output_tokens: Some(u64::MAX),
+            reasoning_tokens: Some(u64::MAX),
+            cost_usd: Some(f64::MAX),
+        }
+    }
+
     pub(crate) fn worst_summary(c: char) -> WorkerSummary {
         WorkerSummary {
             worker_id: worker('W'),
@@ -1832,6 +1866,10 @@ pub(crate) mod fixtures {
             },
             last_activity: Some(text(c, MAX_LAST_ACTIVITY_BYTES)),
             waiting_on_user: true,
+            usage: Some(WorkerUsage {
+                total: worst_turn_usage(),
+                turns: u64::MAX,
+            }),
             updated_at: "2026-10-15T00:00:00.000000000+00:00".into(),
         }
     }
@@ -2442,11 +2480,13 @@ mod tests {
         );
         assert_invalid(r, json!({"after": at(257)}), "after");
         let w = ToolName::CrossAgentWait;
-        let workers: Vec<String> = (0..=32).map(|i| format!("w_{i:08}")).collect();
-        assert!(parse(w, json!({"workers": workers[..32].to_vec()})).is_ok());
+        let workers: Vec<String> = (0..=256).map(|i| format!("w_{i:08}")).collect();
+        assert!(parse(w, json!({"workers": workers[..256].to_vec()})).is_ok());
         assert_invalid(w, json!({ "workers": workers }), "workers");
-        assert!(parse(w, json!({"timeout_ms": 30_000})).is_ok());
-        assert_invalid(w, json!({"timeout_ms": 30_001}), "timeout_ms");
+        assert!(parse(w, json!({"timeout_ms": 0})).is_ok());
+        assert!(parse(w, json!({"timeout_ms": 3_600_000})).is_ok());
+        assert!(parse(w, json!({"timeout_ms": u64::MAX})).is_ok());
+        assert_invalid(w, json!({"timeout_ms": -1}), "timeout_ms");
         assert_invalid(w, json!({"max_events": 501}), "max_events");
         let li = ToolName::CrossAgentList;
         assert!(parse(li, json!({"limit": 100})).is_ok());
@@ -2546,12 +2586,14 @@ mod tests {
         .expect_err("writer on shared");
         assert_eq!(e.code, ErrorCode::UnsupportedWorkspace);
         assert_eq!(field_of(&e).as_deref(), Some("workspace"));
-        // Kinds by direction.
-        assert_invalid(
+        // Kinds by direction: `target: "parent"` is statically child→parent (never instruction);
+        // `target: "w_..."` may be a child or a peer, so direction-specific kinds are checked
+        // once the tree relationship is resolved.
+        assert!(parse(
             ToolName::CrossAgentSend,
             with(send_example(), "kind", json!("report")),
-            "kind",
-        );
+        )
+        .is_ok());
         assert_invalid(
             ToolName::CrossAgentSend,
             with(

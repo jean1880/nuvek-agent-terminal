@@ -80,6 +80,9 @@ mod imp {
         pub early: RefCell<Vec<Pulse>>,
         /// Runs only while a pulse moves.
         pub tick: RefCell<Option<gtk4::TickCallbackId>>,
+        /// The height the canvas asks for when it has room, if more than its cards need: the
+        /// panel's chosen height. Only ever the natural height, so it is never a minimum size.
+        pub natural_floor: std::cell::Cell<i32>,
     }
 
     #[glib::object_subclass]
@@ -175,7 +178,7 @@ mod imp {
             }
             let width = if for_size < 0 { narrowest } else { for_size };
             let height = self.lay_out(width).height.ceil() as i32;
-            (height, height, -1, -1)
+            (height, height.max(self.natural_floor.get()), -1, -1)
         }
 
         fn size_allocate(&self, width: i32, _height: i32, _baseline: i32) {
@@ -347,6 +350,14 @@ impl CardCanvas {
             before = Some(card.clone());
         }
         self.queue_resize();
+    }
+
+    /// Asks for `floor` pixels of height when there is room for it, without needing them: the
+    /// panel's chosen height must never keep a window from getting smaller.
+    pub fn set_natural_floor(&self, floor: i32) {
+        if self.imp().natural_floor.replace(floor) != floor {
+            self.queue_resize();
+        }
     }
 
     /// Shows a message going along `card`'s line. Nothing while the panel is closed or its page

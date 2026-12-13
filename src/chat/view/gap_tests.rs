@@ -154,7 +154,8 @@ fn native_background_tasks_are_listed_and_a_shell_task_shows_its_output() {
     ]);
     assert!(panel.state().0, "shown for background tasks alone");
     assert!(panel.widget().is_visible());
-    let running = |name: &str, opens| (name.to_owned(), "running".to_owned(), opens);
+    // A running card says it by its glow and its description, not a word on its face.
+    let running = |name: &str, opens| (name.to_owned(), String::new(), opens);
     assert_eq!(
         panel.listed(),
         [running("cargo test", true), running("Review", false)]
@@ -256,7 +257,15 @@ fn native_background_tasks_are_listed_and_a_shell_task_shows_its_output() {
 
     // The task ends: one last read, whose empty answer (the file is gone) keeps what was shown.
     tasks(Vec::new());
-    assert!(panel.listed().is_empty(), "the card goes with its task");
+    assert_eq!(
+        panel.listed(),
+        [("cargo test".to_owned(), "finished".to_owned(), true)],
+        "the card shows that its task finished, for a beat"
+    );
+    assert!(
+        pump_until(&ctx, || panel.listed().is_empty()),
+        "the card goes with its task, after its beat"
+    );
     assert!(pump_until(&ctx, || reads().len() == 3), "the last read");
     reply(&reads()[2], "");
     assert_eq!(

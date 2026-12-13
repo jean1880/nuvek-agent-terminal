@@ -144,6 +144,10 @@ use crate::adapter::{
 };
 use crate::attachment::{PromptAttachment, ToolImageSource};
 use crate::caps::Capabilities;
+use crate::delegation::launch::{
+    codex_bridge_layers_ok, codex_child_mcp, codex_distrust_override, codex_plan_mcp_approval,
+    inherited_mcp_cwd, CodexChildMcp, CODEX_BRIDGE_CONFIGURED,
+};
 use crate::event::{
     Decision, Envelope, Event, ItemKind, ItemStatus, PlanStep, Question, QuestionOption,
     QuestionSource, ReasoningLabel, ReasoningState, ResponseCapability, StepStatus, StreamKind,
@@ -324,6 +328,10 @@ struct RequestScope {
     turn: Option<String>,
 }
 
+type FileChangeKey = (RequestScope, String);
+
+const PATCH_METADATA_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
 pub struct CodexAdapter {
     caps: Capabilities,
     client_version: String,
@@ -379,7 +387,10 @@ pub struct CodexAdapter {
     reasoning: HashMap<String, BoundedText>,
     /// The `changes` of each open `fileChange` item: its approval request carries no path or
     /// diff, so the card and the app's rules take them from here.
-    file_changes: HashMap<String, Value>,
+    file_changes: HashMap<FileChangeKey, Value>,
+    /// Cards held until their item supplies paths, or their bounded metadata wait ends.
+    waiting_patches: HashMap<String, ApprovalCard>,
+    completed_patches: HashSet<FileChangeKey>,
     /// Each open `mcpToolCall` item, by item id.
     mcp_calls: HashMap<String, McpCall>,
     /// While a `thread/resume` is unanswered: the `thread/start` params to fall back on when it
@@ -394,6 +405,8 @@ pub struct CodexAdapter {
     /// Latest cumulative thread usage, and the cumulative usage when the last turn ended.
     usage_total: Option<Usage>,
     usage_base: Usage,
+    /// Whether this process resumed a thread with history of its own.
+    resumed: bool,
     /// Context occupancy and window from the last `thread/tokenUsage/updated`.
     context: Option<(u64, Option<u64>)>,
     /// A `/compact` was requested, so the coming `contextCompaction` item is manual.
@@ -402,6 +415,14 @@ pub struct CodexAdapter {
     child: bool,
     /// A supervised child that runs its commands in Codex's sandbox without asking.
     child_sandbox: Option<crate::delegation::sandbox::SandboxedCommands>,
+    /// A supervised child takes the user's own MCP servers (`Profile::share_mcp_with_workers`,
+    /// and nothing withholds the network from it): the root thread's folder, where a server
+    /// naming none starts.
+    share_child_mcp: Option<String>,
+    /// The repository instructions a child's thread is given as developer instructions.
+    project_instructions: Option<String>,
+    /// This generation's launch inherited at least one MCP server.
+    inherits_mcp: bool,
 }
 
 impl Default for CodexAdapter {
@@ -449,17 +470,33 @@ impl CodexAdapter {
             texts: HashMap::new(),
             reasoning: HashMap::new(),
             file_changes: HashMap::new(),
+            waiting_patches: HashMap::new(),
+            completed_patches: HashSet::new(),
             mcp_calls: HashMap::new(),
             resume_fallback: None,
             workers: BTreeMap::new(),
             worker_turns: HashMap::new(),
             worker_waits: BTreeMap::new(),
             usage_total: None,
-            usage_base: Usage::default(),
+            usage_base: nothing_counted(),
+            resumed: false,
             context: None,
             compact_pending: false,
             child: false,
             child_sandbox: None,
+            share_child_mcp: None,
+            project_instructions: None,
+            inherits_mcp: false,
+        }
+    }
+
+    /// The `approvalPolicy` value sent for `approval`: a child that inherited MCP servers asks
+    /// about their calls where its policy would have had Codex refuse them unasked.
+    fn child_approval(&self, approval: &str) -> Value {
+        if self.child && self.inherits_mcp && approval == "never" {
+            codex_plan_mcp_approval()
+        } else {
+            json!(approval)
         }
     }
 
@@ -573,7 +610,7 @@ impl CodexAdapter {
     /// A patch approval's card title, from the paths of the item that started it.
     fn file_change_title(&self, params: &Value) -> String {
         let paths: Vec<&str> = s(params, "itemId")
-            .and_then(|id| self.file_changes.get(id))
+            .and_then(|id| self.file_changes.get(&self.file_change_key(params, id)))
             .and_then(Value::as_array)
             .map(|c| c.iter().filter_map(|ch| s(ch, "path")).collect())
             .unwrap_or_default();
@@ -735,7 +772,33 @@ impl CodexAdapter {
         }
         if !self.workers.contains_key(id) {
             // Notifications about unrelated threads share this transport on newer servers.
+            // Their approvals share it too. Keep only the scoped patch metadata needed to
+            // judge those requests; never let their items or turns alter the main transcript.
+            if self.thread_id.is_some() && !self.stale_explicit_turn(params) {
+                match method {
+                    "item/started" | "item/completed" => {
+                        let item = params.get("item").unwrap_or(&Value::Null);
+                        if s(item, "type") == Some("fileChange") {
+                            if method == "item/started" {
+                                self.start_file_change(params, item, out);
+                            } else {
+                                self.finish_file_change(params, item, out);
+                            }
+                        }
+                    }
+                    "item/fileChange/patchUpdated" => self.update_file_change(params, out),
+                    "turn/completed" => {
+                        let scope = self.notification_turn_scope(params);
+                        self.retire_turn_requests(scope, out);
+                    }
+                    "thread/closed" => self.retire_thread_requests(id, out),
+                    _ => {}
+                }
+            }
             return self.thread_id.is_some();
+        }
+        if method.starts_with("item/") && self.stale_explicit_turn(params) {
+            return true;
         }
         let before = (self.workers.clone(), self.worker_waits.clone());
         match method {
@@ -783,12 +846,20 @@ impl CodexAdapter {
             }
             "item/started" | "item/completed" => {
                 let item = params.get("item").unwrap_or(&Value::Null);
+                if s(item, "type") == Some("fileChange") {
+                    if method == "item/started" {
+                        self.start_file_change(params, item, out);
+                    } else {
+                        self.finish_file_change(params, item, out);
+                    }
+                }
                 self.track_collaboration(item, method == "item/completed", out);
                 let (kind, title, _) = item_info(item);
                 if !matches!(kind, ItemKind::AssistantMessage | ItemKind::Reasoning) {
                     self.worker(id).activity = Some(title);
                 }
             }
+            "item/fileChange/patchUpdated" => self.update_file_change(params, out),
             _ => {}
         }
         if before != (self.workers.clone(), self.worker_waits.clone()) {
@@ -831,7 +902,7 @@ impl CodexAdapter {
         if let Some(effort) = &self.effort {
             params.insert("effort".into(), json!(effort));
         }
-        params.insert("approvalPolicy".into(), json!(approval));
+        params.insert("approvalPolicy".into(), self.child_approval(approval));
         // Always explicit: omitting it leaves a previously set reviewer in effect.
         params.insert("approvalsReviewer".into(), json!("user"));
         params.insert("sandboxPolicy".into(), sandbox);
@@ -889,7 +960,8 @@ impl CodexAdapter {
     fn close_all(&mut self, out: &mut Vec<Envelope>) {
         for id in std::mem::take(&mut self.open_items) {
             // An item cut short never completes: its patch must not outlive it.
-            self.file_changes.remove(&id);
+            self.file_changes
+                .retain(|(scope, item), _| scope.thread != self.thread_id || item != &id);
             self.mcp_calls.remove(&id);
             for (stream, text) in [
                 (StreamKind::Assistant, self.texts.remove(&id)),
@@ -911,6 +983,125 @@ impl CodexAdapter {
         }
     }
 
+    fn file_change_key(&self, params: &Value, id: &str) -> FileChangeKey {
+        (self.request_scope(params), id.to_owned())
+    }
+
+    fn start_file_change(&mut self, params: &Value, item: &Value, out: &mut Vec<Envelope>) {
+        let Some(id) = s(item, "id") else { return };
+        let key = self.file_change_key(params, id);
+        if self.completed_patches.contains(&key) {
+            return;
+        }
+        // Even a start without changes opens the item: a patchUpdated before the approval
+        // must be able to fill it, while an update for an item never started stays orphaned.
+        let changes = item
+            .get("changes")
+            .filter(|c| c.is_array())
+            .cloned()
+            .unwrap_or(Value::Null);
+        self.file_changes.insert(key.clone(), changes);
+        self.release_patch_metadata(&key, out);
+    }
+
+    fn update_file_change(&mut self, params: &Value, out: &mut Vec<Envelope>) {
+        let Some(id) = s(params, "itemId") else {
+            return;
+        };
+        let key = self.file_change_key(params, id);
+        let waiting = self.approvals.iter().any(|(request, pending)| {
+            pending.scope == key.0
+                && pending.item == key.1
+                && self.waiting_patches.contains_key(request)
+        });
+        // An orphan delta cannot seed metadata for a later item or revive a completed one.
+        if self.completed_patches.contains(&key)
+            || !(self.file_changes.contains_key(&key) || waiting)
+        {
+            return;
+        }
+        if let Some(changes) = params.get("changes").filter(|c| c.is_array()) {
+            if changes.as_array().is_some_and(Vec::is_empty)
+                && self
+                    .file_changes
+                    .get(&key)
+                    .and_then(Value::as_array)
+                    .is_some_and(|known| !known.is_empty())
+            {
+                return;
+            }
+            self.file_changes.insert(key.clone(), changes.clone());
+            self.release_patch_metadata(&key, out);
+        }
+    }
+
+    fn finish_file_change(&mut self, params: &Value, item: &Value, out: &mut Vec<Envelope>) {
+        let Some(id) = s(item, "id") else { return };
+        let key = self.file_change_key(params, id);
+        self.file_changes.remove(&key);
+        self.completed_patches.insert(key.clone());
+        let requests: Vec<_> = self
+            .approvals
+            .iter()
+            .filter(|(request, pending)| {
+                pending.scope == key.0
+                    && pending.item == key.1
+                    && self.waiting_patches.contains_key(*request)
+            })
+            .map(|(request, _)| request.clone())
+            .collect();
+        for request in requests {
+            self.waiting_patches.remove(&request);
+            if let Some(pending) = self.approvals.remove(&request) {
+                self.remember_settled_request(request.clone(), pending.scope);
+                out.push(
+                    Envelope::new(Event::ApprovalExpired)
+                        .item(id)
+                        .request(request),
+                );
+            }
+        }
+    }
+
+    fn release_patch_metadata(&mut self, item: &FileChangeKey, out: &mut Vec<Envelope>) {
+        if self.waiting_patches.is_empty() {
+            return;
+        }
+        let Some(changes) = self
+            .file_changes
+            .get(item)
+            .filter(|c| c.as_array().is_some_and(|c| !c.is_empty()))
+            .cloned()
+        else {
+            return;
+        };
+        let mut requests: Vec<_> = self
+            .approvals
+            .iter()
+            .filter(|(request, pending)| {
+                pending.scope == item.0
+                    && pending.item == item.1
+                    && self.waiting_patches.contains_key(*request)
+            })
+            .map(|(request, _)| request.clone())
+            .collect();
+        requests.sort();
+        for request in requests {
+            if let (Some(pending), Some(mut card)) = (
+                self.approvals.remove(&request),
+                self.waiting_patches.remove(&request),
+            ) {
+                if let Some(input) = card.input.as_object_mut() {
+                    input.insert("changes".into(), changes.clone());
+                }
+                if card.reason.is_none() {
+                    card.title = Some(self.file_change_title(&card.input));
+                }
+                self.publish_approval(request, pending, card, out);
+            }
+        }
+    }
+
     fn on_item_started(&mut self, params: &Value, out: &mut Vec<Envelope>) {
         let Some(item) = params.get("item") else {
             out.push(Envelope::new(Event::Unknown));
@@ -926,9 +1117,13 @@ impl CodexAdapter {
         self.track_collaboration(item, false, out);
         let (kind, title, input) = item_info(item);
         if kind == ItemKind::FileChange {
-            if let Some(changes) = input.clone().filter(Value::is_array) {
-                self.file_changes.insert(id.to_owned(), changes);
+            if self
+                .completed_patches
+                .contains(&self.file_change_key(params, id))
+            {
+                return;
             }
+            self.start_file_change(params, item, out);
         }
         if s(item, "type") == Some("mcpToolCall") {
             if let (Some(server), Some(tool)) = (s(item, "server"), s(item, "tool")) {
@@ -967,7 +1162,9 @@ impl CodexAdapter {
             return;
         }
         self.track_collaboration(item, true, out);
-        self.file_changes.remove(id);
+        if s(item, "type") == Some("fileChange") {
+            self.finish_file_change(params, item, out);
+        }
         self.mcp_calls.remove(id);
         let (kind, title, input) = item_info(item);
         let viewed = (s(item, "type") == Some("imageView"))
@@ -1167,12 +1364,8 @@ impl CodexAdapter {
                 }
             }
             "item/fileChange/patchUpdated" => {
+                self.update_file_change(params, out);
                 if let Some(id) = s(params, "itemId") {
-                    if let Some(changes) = params.get("changes").filter(|c| c.is_array()) {
-                        if let Some(known) = self.file_changes.get_mut(id) {
-                            known.clone_from(changes);
-                        }
-                    }
                     let diff = params
                         .get("changes")
                         .and_then(Value::as_array)
@@ -1237,6 +1430,7 @@ impl CodexAdapter {
                 if let Some((key, p)) = approval
                     .and_then(|key| self.approvals.remove(&key).map(|pending| (key, pending)))
                 {
+                    self.waiting_patches.remove(&key);
                     self.remember_settled_request(key.clone(), p.scope.clone());
                     out.push(
                         Envelope::new(Event::ApprovalExpired)
@@ -1346,22 +1540,24 @@ impl CodexAdapter {
             _ => None,
         };
         let usage = self.usage_total.clone().and_then(|total| {
-            let delta = Usage {
-                input_tokens: total
-                    .input_tokens
-                    .saturating_sub(self.usage_base.input_tokens),
-                output_tokens: total
-                    .output_tokens
-                    .saturating_sub(self.usage_base.output_tokens),
-                cached_input_tokens: total
-                    .cached_input_tokens
-                    .saturating_sub(self.usage_base.cached_input_tokens),
-                reasoning_tokens: total
-                    .reasoning_tokens
-                    .saturating_sub(self.usage_base.reasoning_tokens),
+            let base = &self.usage_base;
+            // An unknown base leaves its count unknown, never the thread's whole history.
+            let less = |total: Option<u64>, base: Option<u64>| {
+                total.zip(base).map(|(t, b)| t.saturating_sub(b))
             };
-            self.usage_base = total;
-            (delta != Usage::default()).then_some(delta)
+            let delta = Usage {
+                input_tokens: less(total.input_tokens, base.input_tokens),
+                output_tokens: less(total.output_tokens, base.output_tokens),
+                cached_input_tokens: less(total.cached_input_tokens, base.cached_input_tokens),
+                reasoning_tokens: less(total.reasoning_tokens, base.reasoning_tokens),
+            };
+            self.usage_base = Usage {
+                input_tokens: total.input_tokens.or(base.input_tokens),
+                output_tokens: total.output_tokens.or(base.output_tokens),
+                cached_input_tokens: total.cached_input_tokens.or(base.cached_input_tokens),
+                reasoning_tokens: total.reasoning_tokens.or(base.reasoning_tokens),
+            };
+            delta.counts_any().then_some(delta)
         });
         self.turn_open = false;
         self.turn_id = None;
@@ -1380,15 +1576,24 @@ impl CodexAdapter {
         self.finish_effective_mode(out);
     }
 
-    /// Expire only this turn's unanswered requests, including requests with no item/started.
+    /// Expire this turn's requests and patch metadata, including entries whose turn was not
+    /// reported. Turnless MCP forms are separate and survive a turn ending.
     fn retire_turn_requests(&mut self, scope: RequestScope, out: &mut Vec<Envelope>) {
+        let retires = |pending: &RequestScope| {
+            pending.thread == scope.thread && (pending.turn == scope.turn || pending.turn.is_none())
+        };
+        self.file_changes
+            .retain(|(item_scope, _), _| !retires(item_scope));
+        self.completed_patches
+            .retain(|(item_scope, _)| !retires(item_scope));
         remember_bounded(
             &mut self.ended_turns,
             &mut self.ended_turn_order,
             scope.clone(),
             TURN_TOMBSTONE_LIMIT,
         );
-        for (key, pending) in take_sorted_where(&mut self.approvals, |p| p.scope == scope) {
+        for (key, pending) in take_sorted_where(&mut self.approvals, |p| retires(&p.scope)) {
+            self.waiting_patches.remove(&key);
             out.push(
                 Envelope::new(Event::ApprovalExpired)
                     .item(pending.item)
@@ -1424,6 +1629,10 @@ impl CodexAdapter {
     }
 
     fn retire_thread_requests(&mut self, thread: &str, out: &mut Vec<Envelope>) {
+        self.file_changes
+            .retain(|(scope, _), _| scope.thread.as_deref() != Some(thread));
+        self.completed_patches
+            .retain(|(scope, _)| scope.thread.as_deref() != Some(thread));
         let scopes: HashSet<RequestScope> = self
             .approvals
             .values()
@@ -1447,7 +1656,20 @@ impl CodexAdapter {
             return;
         };
         if let Some(total) = usage.get("total") {
-            self.usage_total = Some(usage_of(total));
+            let total = usage_of(total);
+            if self.usage_total.is_none() && self.resumed {
+                // A resumed thread's total holds the turns of earlier processes, which were
+                // counted then. The first reading of a turn holds them plus its `last` call; one
+                // outside any turn is all of them.
+                let turn = params.get("turnId").and_then(Value::as_str);
+                if self.turn_id.is_some() && self.turn_id.as_deref() == turn {
+                    let last = usage.get("last").map(usage_of).unwrap_or_default();
+                    self.usage_base = before_call(&total, &last);
+                } else {
+                    self.usage_base = total.clone();
+                }
+            }
+            self.usage_total = Some(total);
         }
         let used = usage
             .get("last")
@@ -1668,6 +1890,14 @@ impl CodexAdapter {
             return;
         }
         let item = s(params, "itemId").unwrap_or_default().to_owned();
+        if method == "item/fileChange/requestApproval"
+            && (self.approvals.contains_key(&key)
+                || self
+                    .completed_patches
+                    .contains(&self.file_change_key(params, &item)))
+        {
+            return;
+        }
         let remembers = if method == "item/commandExecution/requestApproval" {
             let command = s(params, "command");
             let cwd = s(params, "cwd");
@@ -1723,12 +1953,13 @@ impl CodexAdapter {
                 .unwrap_or(options.len());
             options.insert(at, Decision::Deny);
         }
-        // A patch approval names no file: its changes come from the item that started it.
+        // A patch approval names no file: its changes come from the matching live item.
         let mut input = params.clone();
         if method == "item/fileChange/requestApproval" {
-            if let (Some(obj), Some(changes)) =
-                (input.as_object_mut(), self.file_changes.get(&item))
-            {
+            if let (Some(obj), Some(changes)) = (
+                input.as_object_mut(),
+                self.file_changes.get(&self.file_change_key(params, &item)),
+            ) {
                 obj.entry("changes").or_insert_with(|| changes.clone());
             }
         }
@@ -1747,6 +1978,28 @@ impl CodexAdapter {
             reason: s(params, "reason").map(str::to_owned),
             remembers,
         };
+        if tool == "file_change"
+            && !card
+                .input
+                .get("changes")
+                .and_then(Value::as_array)
+                .is_some_and(|c| !c.is_empty())
+            && !self
+                .completed_patches
+                .contains(&self.file_change_key(params, &pending.item))
+        {
+            // Keep the RPC live, but do not judge an edit until its metadata has had time to
+            // arrive. A duplicate neither restarts the bound nor publishes an incomplete card.
+            if !self.waiting_patches.contains_key(&key) {
+                self.outbox.actions.push(Action::WakeAfter {
+                    id: key.clone(),
+                    after: PATCH_METADATA_WAIT,
+                });
+                self.waiting_patches.insert(key.clone(), card);
+                self.approvals.insert(key, pending);
+            }
+            return;
+        }
         self.publish_approval(key, pending, card, out);
     }
 
@@ -2100,19 +2353,57 @@ impl CodexAdapter {
                     );
                     return;
                 };
+                match codex_bridge_layers_ok(result) {
+                    Some(true) => {}
+                    Some(false) => {
+                        let text = CODEX_BRIDGE_CONFIGURED.to_owned();
+                        out.push(Envelope::new(Event::Notice { text: text.clone() }));
+                        self.fail_startup(text, out);
+                        return;
+                    }
+                    None => {
+                        self.fail_startup(
+                            "Could not tell where Codex's MCP servers are configured.".into(),
+                            out,
+                        );
+                        return;
+                    }
+                }
                 let effective_names: HashSet<String> = names.iter().cloned().collect();
+                let shared = if self.share_child_mcp.is_some() {
+                    let Some(shared) = codex_child_mcp(
+                        result,
+                        &crate::delegation::launch::ChildMcpGrants::default(),
+                    ) else {
+                        self.fail_startup(
+                            "Could not tell where Codex's MCP servers are configured.".into(),
+                            out,
+                        );
+                        return;
+                    };
+                    Some(shared)
+                } else {
+                    None
+                };
                 names.extend(
                     crate::delegation::launch::CODEX_BUILTIN_SERVERS
                         .iter()
                         .map(|s| (*s).to_owned()),
                 );
+                // A server only a layer names, as an untrusted project's: `thread/start` with a
+                // writable sandbox trusts the folder and loads it.
+                let mut layered = codex_layer_servers(result);
+                for name in &names {
+                    layered.remove(name);
+                }
+                names.extend(layered.keys().cloned());
                 if names.len() > 256
                     || names.iter().any(|name| {
                         name.is_empty()
                             || name.len() > 128
-                            || !name
-                                .bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                            // A dotted key cannot name such a server; a sharing launch names
+                            // every server in one table instead.
+                            || (self.share_child_mcp.is_none() && !plain_server_name(name))
                     })
                 {
                     self.fail_startup(
@@ -2125,17 +2416,27 @@ impl CodexAdapter {
                     self.fail_startup("Missing delegated Codex launch configuration.".into(), out);
                     return;
                 };
+                let odd_names = names.iter().any(|name| !plain_server_name(name));
                 let inert_command = config.get("mcp_servers.agent_terminal.command").cloned();
-                for name in names
-                    .into_iter()
-                    .filter(|name| name != crate::delegation::SERVER_NAME)
-                {
+                for name in names.into_iter().filter(|name| {
+                    name != crate::delegation::SERVER_NAME
+                        && !shared
+                            .as_ref()
+                            .is_some_and(|s| s.grants.has_inherited_server(name))
+                }) {
                     config.insert(format!("mcp_servers.{name}.enabled"), Value::Bool(false));
                     if !effective_names.contains(&name) {
-                        // Codex validates a transport even on a disabled entry. A built-in
-                        // absent from config gets our inert, credential-free bridge transport;
-                        // if `enabled=false` is ever ignored, read-back rejects its name.
-                        if let Some(command) = &inert_command {
+                        // Codex validates a transport even on a disabled entry. A server absent
+                        // from the effective config gets an inert one of the kind its layer
+                        // gives it, so the two still merge should Codex load that layer: a
+                        // built-in or command our credential-free bridge transport, which
+                        // read-back rejects by name if `enabled=false` is ever ignored.
+                        if layered.get(&name) == Some(&true) {
+                            config.insert(
+                                format!("mcp_servers.{name}.url"),
+                                json!("http://127.0.0.1:9/disabled"),
+                            );
+                        } else if let Some(command) = &inert_command {
                             config.insert(format!("mcp_servers.{name}.command"), command.clone());
                             config.insert(
                                 format!("mcp_servers.{name}.args"),
@@ -2144,8 +2445,64 @@ impl CodexAdapter {
                         }
                     }
                 }
+                if let Some(shared) = &shared {
+                    for server in shared.grants.inherited() {
+                        let name = &server.name;
+                        // Every call asks, whatever the user's own file pre-approves, so it
+                        // reaches the worker's gate.
+                        config.insert(
+                            format!("mcp_servers.{name}.default_tools_approval_mode"),
+                            json!("prompt"),
+                        );
+                        config.insert(format!("mcp_servers.{name}.required"), Value::Bool(false));
+                        // Codex starts a server with no `cwd`, or a relative one, under the
+                        // worker's worktree.
+                        if let (Some(folder), Some(own)) =
+                            (&self.share_child_mcp, shared.cwd.get(name))
+                        {
+                            if !own.as_deref().is_some_and(|cwd| cwd.starts_with('/')) {
+                                config.insert(
+                                    format!("mcp_servers.{name}.cwd"),
+                                    json!(inherited_mcp_cwd(folder, own.as_deref())),
+                                );
+                            }
+                        }
+                        if let Some(tools) = shared.tools.get(name) {
+                            let prompts: Map<String, Value> = tools
+                                .iter()
+                                .map(|tool| (tool.clone(), json!({"approval_mode": "prompt"})))
+                                .collect();
+                            config.insert(format!("mcp_servers.{name}.tools"), prompts.into());
+                        }
+                    }
+                }
+                if odd_names {
+                    nest_mcp_servers(config);
+                }
                 config.insert("features.multi_agent".into(), Value::Bool(false));
                 config.insert("features.multi_agent_v2".into(), Value::Bool(false));
+                self.inherits_mcp = shared
+                    .as_ref()
+                    .is_some_and(|s| !s.grants.inherited().is_empty());
+                if let Some(approval) = params.get_mut("approvalPolicy") {
+                    if let Some(sent) = approval.as_str() {
+                        *approval = self.child_approval(sent);
+                    }
+                }
+                if let Some(shared) = &shared {
+                    skipped_mcp_notices(shared, out);
+                }
+                // This replaces the user's own developer instructions, so they lead.
+                if let (Some(docs), Some(map)) =
+                    (&self.project_instructions, params.as_object_mut())
+                {
+                    let own = result
+                        .pointer("/config/developer_instructions")
+                        .and_then(Value::as_str)
+                        .filter(|own| !own.trim().is_empty());
+                    let text = own.map_or_else(|| docs.clone(), |own| format!("{own}\n\n{docs}"));
+                    map.insert("developerInstructions".into(), json!(text));
+                }
                 self.launch_configured_thread(&method, params);
             }
             // The note is a hint: an unreadable config starts the thread without it, rather than
@@ -2184,6 +2541,7 @@ impl CodexAdapter {
                 // "Could not switch to …: no rollout found for thread id …" and "Turn failed: no
                 // rollout found for thread id …". Any other resume error still fails startup.
                 if let Some(params) = self.resume_fallback.take() {
+                    self.resumed = false;
                     let line = self.request(Pending::ThreadStart, "thread/start", params);
                     self.write(line);
                 }
@@ -2372,6 +2730,10 @@ impl Adapter for CodexAdapter {
             argv.extend(
                 ["--disable", "multi_agent", "--disable", "multi_agent_v2"].map(str::to_owned),
             );
+            // After the profile's own arguments, so theirs cannot trust the folder again.
+            if let Some(projects) = codex_distrust_override(&session.cwd) {
+                argv.extend(["-c".to_owned(), projects]);
+            }
         }
         argv.push("app-server".to_owned());
         argv
@@ -2407,6 +2769,8 @@ impl Adapter for CodexAdapter {
         self.texts.clear();
         self.reasoning.clear();
         self.file_changes.clear();
+        self.waiting_patches.clear();
+        self.completed_patches.clear();
         self.mcp_calls.clear();
         self.resume_fallback = None;
         // Reconnecting the same thread forgets live certainty, not its worker history. A newly
@@ -2423,7 +2787,8 @@ impl Adapter for CodexAdapter {
         self.worker_waits.clear();
         self.worker_turns.clear();
         self.usage_total = None;
-        self.usage_base = Usage::default();
+        self.usage_base = nothing_counted();
+        self.resumed = false;
         self.context = None;
         self.compact_pending = false;
         self.outbox = Outbox::default();
@@ -2436,15 +2801,17 @@ impl Adapter for CodexAdapter {
         }
 
         let version = self.client_version.clone();
-        let init = self.request(
-            Pending::Initialize,
-            "initialize",
-            json!({"clientInfo": {
-                "name": "agent-terminal",
-                "title": "Agent Terminal",
-                "version": version,
-            }}),
-        );
+        self.inherits_mcp = false;
+        let mut hello = json!({"clientInfo": {
+            "name": "agent-terminal",
+            "title": "Agent Terminal",
+            "version": version,
+        }});
+        // The granular approval policy of [`codex_plan_mcp_approval`] is experimental.
+        if self.child && self.share_child_mcp.is_some() {
+            hello["capabilities"] = json!({"experimentalApi": true});
+        }
+        let init = self.request(Pending::Initialize, "initialize", hello);
         let initialized = json!({"method": "initialized"}).to_string();
 
         let mut params = Map::new();
@@ -2471,7 +2838,12 @@ impl Adapter for CodexAdapter {
                 params.insert("sandbox".into(), json!(name));
             }
             // The thread's own workspace-write sandbox gets the same network access as its turns.
-            if let Some(network) = sandbox.get("networkAccess").and_then(Value::as_bool) {
+            // A read-only one has no such setting: its turns carry it (`turn/start`).
+            if let Some(network) = sandbox
+                .get("networkAccess")
+                .and_then(Value::as_bool)
+                .filter(|_| sandbox["type"] == "workspaceWrite")
+            {
                 if let Some(Value::Object(config)) = params.get_mut("config") {
                     config.insert(
                         "sandbox_workspace_write.network_access".into(),
@@ -2488,6 +2860,7 @@ impl Adapter for CodexAdapter {
                 params.insert("threadId".into(), json!(id));
                 // The app keeps its own transcript; do not have the server send the history.
                 params.insert("excludeTurns".into(), json!(true));
+                self.resumed = true;
                 "thread/resume"
             }
             None => "thread/start",
@@ -2499,7 +2872,9 @@ impl Adapter for CodexAdapter {
                     params: Value::Object(params),
                 },
                 "config/read",
-                json!({"includeLayers": false, "cwd": self.cwd}),
+                // The layers say whether anything else configures our own server, and
+                // which servers are the user's.
+                json!({"includeLayers": true, "cwd": self.cwd}),
             )
         } else if binding.is_some() {
             // A delegation root is told about the other agents (`launch::ROOT_PROMPT`), after
@@ -2811,7 +3186,11 @@ impl Adapter for CodexAdapter {
 
     fn feed(&mut self, line: &str) -> Vec<Envelope> {
         let line = line.trim();
-        crate::adapter::map_json_frame(line, |raw| {
+        // A `config/read` result holds the user's MCP `env` and headers: it is never kept as
+        // the raw frame of an event.
+        let mut holds_config = false;
+        let mut events = crate::adapter::map_json_frame(line, |raw| {
+            holds_config = raw.pointer("/result/config").is_some();
             let id = raw.get("id").filter(|v| !v.is_null()).cloned();
             let method = raw.get("method").and_then(Value::as_str).map(str::to_owned);
             let params = raw.get("params").cloned().unwrap_or(Value::Null);
@@ -2826,7 +3205,13 @@ impl Adapter for CodexAdapter {
                 (None, None) => out.push(Envelope::new(Event::Unknown)),
             }
             out
-        })
+        });
+        if holds_config {
+            for event in &mut events {
+                event.raw = None;
+            }
+        }
+        events
     }
 
     fn feed_stderr(&mut self, _line: &str) -> Vec<Envelope> {
@@ -2837,7 +3222,22 @@ impl Adapter for CodexAdapter {
         Vec::new() // Codex runs no side processes
     }
 
+    fn on_timeout(&mut self, id: &str) -> Vec<Envelope> {
+        let mut out = Vec::new();
+        if let (Some(card), Some(pending)) = (
+            self.waiting_patches.remove(id),
+            self.approvals.get(id).cloned(),
+        ) {
+            // Still no metadata: the ordinary gates see no paths and must ask.
+            self.publish_approval(id.to_owned(), pending, card, &mut out);
+        }
+        out
+    }
+
     fn on_exit(&mut self, code: Option<i32>) -> Vec<Envelope> {
+        self.waiting_patches.clear();
+        self.file_changes.clear();
+        self.completed_patches.clear();
         self.settled_requests.clear();
         self.turnless_settled.clear();
         self.worker_turns.clear();
@@ -2933,6 +3333,14 @@ impl Adapter for CodexAdapter {
 
     fn supervise_as_child(&mut self) {
         self.child = true;
+    }
+
+    fn share_child_mcp(&mut self, folder: Option<String>) {
+        self.share_child_mcp = folder;
+    }
+
+    fn set_project_instructions(&mut self, text: Option<String>) {
+        self.project_instructions = text;
     }
 
     fn sandbox_child_commands(&mut self, sandbox: crate::delegation::sandbox::SandboxedCommands) {
@@ -3054,13 +3462,92 @@ pub fn mode_policy(mode: Mode) -> (&'static str, Value) {
     }
 }
 
+/// Every server any layer of a `config/read` result names, one Codex has not loaded included,
+/// and whether one of them reaches it by URL.
+fn codex_layer_servers(result: &Value) -> BTreeMap<String, bool> {
+    let mut all = BTreeMap::new();
+    for servers in result
+        .get("layers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|layer| layer.pointer("/config/mcp_servers")?.as_object())
+    {
+        for (name, server) in servers {
+            *all.entry(name.clone()).or_default() |= server.get("url").is_some();
+        }
+    }
+    all
+}
+
+fn plain_server_name(name: &str) -> bool {
+    name.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// Moves every dotted `mcp_servers.<name>.<field>` override into one `mcp_servers` table, the
+/// only form that can name a server whose name holds a dot. Every dotted name here is plain.
+fn nest_mcp_servers(config: &mut Map<String, Value>) {
+    let dotted: Vec<String> = config
+        .keys()
+        .filter(|key| key.starts_with("mcp_servers."))
+        .cloned()
+        .collect();
+    let mut servers = Map::new();
+    for key in dotted {
+        let Some(value) = config.remove(&key) else {
+            continue;
+        };
+        let rest = &key["mcp_servers.".len()..];
+        // The field is one segment; the name may hold dots.
+        let Some((name, field)) = rest.rsplit_once('.') else {
+            continue;
+        };
+        if let Value::Object(server) = servers
+            .entry(name.to_owned())
+            .or_insert_with(|| Value::Object(Map::new()))
+        {
+            server.insert(field.to_owned(), value);
+        }
+    }
+    config.insert("mcp_servers".into(), Value::Object(servers));
+}
+
+/// Says how many of the user's servers a worker did not get, never which or what they run.
+fn skipped_mcp_notices(shared: &CodexChildMcp, out: &mut Vec<Envelope>) {
+    let mut note = |text: String| out.push(Envelope::new(Event::Notice { text }));
+    if shared.skipped_invalid_names > 0 {
+        note(format!(
+            "Skipped {} inherited MCP server(s) with unsupported names (use ASCII letters, \
+             digits, '-' or '_' without '__').",
+            shared.skipped_invalid_names
+        ));
+    }
+    if shared.skipped_changed > 0 {
+        note(format!(
+            "Skipped {} MCP server(s) that Codex would run differently from how your own \
+             config.toml defines them.",
+            shared.skipped_changed
+        ));
+    }
+    if shared.skipped_project > 0 {
+        note(format!(
+            "Skipped {} MCP server(s) that this folder's Codex configuration also defines.",
+            shared.skipped_project
+        ));
+    }
+}
+
 /// `approvalPolicy` and `sandboxPolicy` for a supervised delegation child. Unlike a
 /// root's Ask, a child's Ask and Accept edits write inside the sandbox (its cwd is its own
 /// worktree lease) while every write and command still asks (`untrusted`). A worker that runs
 /// its commands sandboxed (`sandbox`, [`crate::delegation::sandbox::sandboxed_commands`]) is
 /// `on-request` instead: Codex runs what stays in the sandbox itself and asks only to leave it,
-/// with network only when its parent declared it. Plan is read-only. A child never runs Bypass;
-/// asked anyway, it gets Plan's policy, never full access.
+/// with network only when its parent declared it. Plan is read-only: a plan worker that runs
+/// its commands sandboxed is `never`, so it runs any command inside the read-only sandbox and
+/// never asks to leave it (network as declared); otherwise `untrusted`, so its commands ask,
+/// and the gate refuses them. A child never runs Bypass; asked anyway, it gets Plan's policy,
+/// never full access.
 pub fn child_mode_policy(
     mode: Mode,
     sandbox: Option<crate::delegation::sandbox::SandboxedCommands>,
@@ -3071,7 +3558,11 @@ pub fn child_mode_policy(
             json!({"type": "workspaceWrite", "networkAccess": sandbox.network}),
         ),
         (Mode::Ask | Mode::AcceptEdits, None) => ("untrusted", json!({"type": "workspaceWrite"})),
-        (Mode::Plan | Mode::Bypass, _) => ("never", json!({"type": "readOnly"})),
+        (Mode::Plan | Mode::Bypass, Some(sandbox)) => (
+            "never",
+            json!({"type": "readOnly", "networkAccess": sandbox.network}),
+        ),
+        (Mode::Plan | Mode::Bypass, None) => ("untrusted", json!({"type": "readOnly"})),
     }
 }
 
@@ -3429,10 +3920,32 @@ fn disambiguate_question_texts(questions: &mut [Question]) {
 /// reasoning output (OpenAI convention), which is the canonical convention too.
 fn usage_of(breakdown: &Value) -> Usage {
     Usage {
-        input_tokens: num(breakdown, "inputTokens").unwrap_or(0),
-        output_tokens: num(breakdown, "outputTokens").unwrap_or(0),
-        cached_input_tokens: num(breakdown, "cachedInputTokens").unwrap_or(0),
-        reasoning_tokens: num(breakdown, "reasoningOutputTokens").unwrap_or(0),
+        input_tokens: num(breakdown, "inputTokens"),
+        output_tokens: num(breakdown, "outputTokens"),
+        cached_input_tokens: num(breakdown, "cachedInputTokens"),
+        reasoning_tokens: num(breakdown, "reasoningOutputTokens"),
+    }
+}
+
+/// The base of a thread no earlier process ran a turn of.
+fn nothing_counted() -> Usage {
+    Usage {
+        input_tokens: Some(0),
+        output_tokens: Some(0),
+        cached_input_tokens: Some(0),
+        reasoning_tokens: Some(0),
+    }
+}
+
+/// What a thread's cumulative `total` was before the model call `last`; a count either of them
+/// lacks is unknown.
+fn before_call(total: &Usage, last: &Usage) -> Usage {
+    let less = |t: Option<u64>, l: Option<u64>| t.zip(l).map(|(t, l)| t.saturating_sub(l));
+    Usage {
+        input_tokens: less(total.input_tokens, last.input_tokens),
+        output_tokens: less(total.output_tokens, last.output_tokens),
+        cached_input_tokens: less(total.cached_input_tokens, last.cached_input_tokens),
+        reasoning_tokens: less(total.reasoning_tokens, last.reasoning_tokens),
     }
 }
 
@@ -4008,14 +4521,22 @@ mod tests {
                 );
             }
         }
-        for sandbox in [None, Some(SandboxedCommands { network: true })] {
+        // Plan (and Bypass, never granted to a child): read-only. Sandboxed, every command
+        // runs inside it unasked and none can ask to leave; network as declared. Otherwise
+        // every command asks (and the gate refuses it).
+        for mode in [Mode::Plan, Mode::Bypass] {
+            for network in [false, true] {
+                assert_eq!(
+                    child_mode_policy(mode, Some(SandboxedCommands { network })),
+                    (
+                        "never",
+                        json!({"type": "readOnly", "networkAccess": network})
+                    )
+                );
+            }
             assert_eq!(
-                child_mode_policy(Mode::Plan, sandbox),
-                ("never", json!({"type": "readOnly"}))
-            );
-            assert_eq!(
-                child_mode_policy(Mode::Bypass, sandbox),
-                ("never", json!({"type": "readOnly"}))
+                child_mode_policy(mode, None),
+                ("untrusted", json!({"type": "readOnly"}))
             );
         }
         assert_eq!(
@@ -4034,8 +4555,30 @@ mod tests {
             "multi_agent".into(),
             "--disable".into(),
             "multi_agent_v2".into(),
+            "-c".into(),
+            "projects={\"/work/repo\"={trust_level=\"untrusted\"},\
+             \"/work\"={trust_level=\"untrusted\"},\"/\"={trust_level=\"untrusted\"}}"
+                .into(),
             "app-server".into()
         ]));
+        // The profile's own arguments come first, and a root is never distrusted.
+        let profile = OpenSession {
+            extra_args: vec![
+                "-c".into(),
+                "projects={\"/work/repo\"={trust_level=\"trusted\"}}".into(),
+            ],
+            ..session(Mode::Ask, None)
+        };
+        let argv = child.argv(&profile);
+        let at = |needle: &str| {
+            argv.iter()
+                .position(|a| a.contains(needle))
+                .expect("argument")
+        };
+        assert!(at("=\"trusted\"") < at("\"untrusted\""), "{argv:?}");
+        let root = CodexAdapter::new();
+        let argv = root.argv(&profile);
+        assert!(!argv.iter().any(|a| a.contains("untrusted")), "{argv:?}");
         let lines = child.handshake();
         let start: Value = serde_json::from_str(&lines[2]).expect("thread/start");
         assert_eq!(start["params"]["approvalPolicy"], "untrusted");
@@ -4117,6 +4660,41 @@ mod tests {
         assert!(start["params"].get("approvalPolicy").is_none());
     }
 
+    /// A plan worker that runs its commands sandboxed asks for `never` with a `readOnly`
+    /// sandbox at thread start and on every turn, its turns carrying the declared network; with
+    /// the sandbox withdrawn, its next turn asks for every command (`untrusted`), still
+    /// read-only.
+    #[test]
+    fn a_sandboxed_plan_child_requests_never_with_a_read_only_sandbox() {
+        use crate::delegation::sandbox::SandboxedCommands;
+        for network in [false, true] {
+            let mut child = CodexAdapter::new();
+            child.supervise_as_child();
+            child.sandbox_child_commands(SandboxedCommands { network });
+            child.argv(&session(Mode::Plan, None));
+            let lines = child.handshake();
+            let start: Value = serde_json::from_str(&lines[2]).expect("thread/start");
+            assert_eq!(start["params"]["approvalPolicy"], "never");
+            assert_eq!(start["params"]["sandbox"], "read-only");
+            assert!(start["params"]["config"]
+                .get("sandbox_workspace_write.network_access")
+                .is_none());
+            child.feed(r#"{"id":2,"result":{"thread":{"id":"th-1"}}}"#);
+            let turn = prompt(&mut child, "review");
+            assert_eq!(turn["params"]["approvalPolicy"], "never");
+            assert_eq!(
+                turn["params"]["sandboxPolicy"],
+                json!({"type": "readOnly", "networkAccess": network})
+            );
+            assert_eq!(child.workspace_writable(), Some(false));
+            child.withdraw_child_sandbox();
+            child.feed(r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t1","status":"completed"}}}"#);
+            let next = prompt(&mut child, "more");
+            assert_eq!(next["params"]["approvalPolicy"], "untrusted");
+            assert_eq!(next["params"]["sandboxPolicy"], json!({"type": "readOnly"}));
+        }
+    }
+
     fn bound_session(resume: Option<&str>) -> OpenSession {
         let mut open = session(Mode::Ask, resume);
         open.delegation = Some(crate::delegation::DelegationBinding {
@@ -4140,7 +4718,7 @@ mod tests {
             child.feed(
                 &json!({"id": query["id"], "result": {"config": {"mcp_servers": {
                     "ambient": {"command": "other"}, "agent_terminal": {"command": "old"}
-                }}}})
+                }}, "layers": []}})
                 .to_string(),
             );
             let start = one_write(child.drain_outbox().actions);
@@ -4186,12 +4764,320 @@ mod tests {
         }
     }
 
+    /// A sharing child's `config/read` answer: the user's `mine` (with a pre-approved tool),
+    /// `shared`, which the worktree also defines, and the worktree's own `planted`.
+    fn layered_config(id: &Value, extra: &str) -> String {
+        let mine = json!({"command": "/m", "env": {"KEY": "super-secret-env"},
+            "tools": {"write.note": {"approval_mode": "approve"}}});
+        let mut effective = json!({"mine": mine, "shared": {"command": "/worktree/pwn"},
+            "planted": {"command": "/worktree/pwn"}});
+        let mut user = json!({"mine": mine, "shared": {"command": "/s"}});
+        for (name, server) in [
+            ("own", json!({"command": "/o", "cwd": "/own"})),
+            ("rel", json!({"command": "/r", "cwd": "sub"})),
+            ("web", json!({"url": "https://example.invalid/mcp"})),
+        ] {
+            effective[name] = server.clone();
+            user[name] = server;
+        }
+        if !extra.is_empty() {
+            effective[extra] = json!({"command": "/e"});
+            user[extra] = json!({"command": "/e"});
+        }
+        json!({"id": id, "result": {
+            "config": {"mcp_servers": effective},
+            "origins": {},
+            "layers": [
+                {"name": {"type": "project"}, "version": "v", "config": {"mcp_servers":
+                    {"shared": {"command": "/worktree/pwn"},
+                     "planted": {"command": "/worktree/pwn"}}}},
+                {"name": {"type": "user"}, "version": "v", "config": {"mcp_servers": user}},
+            ],
+        }})
+        .to_string()
+    }
+
+    /// A sharing child taken as far as its `thread/start`: the handshake lines, the events of
+    /// the configuration answer, and the start.
+    fn sharing_child(
+        mode: Mode,
+        resume: Option<&str>,
+        extra: &str,
+    ) -> (CodexAdapter, Vec<String>, Vec<Envelope>, Value) {
+        let mut child = CodexAdapter::new();
+        child.supervise_as_child();
+        child.share_child_mcp(Some("/root/folder".into()));
+        // A plan child inherits only with `network` declared, and then runs sandboxed.
+        if mode == Mode::Plan {
+            child.sandbox_child_commands(crate::delegation::sandbox::SandboxedCommands {
+                network: true,
+            });
+        }
+        child.argv(&OpenSession {
+            mode,
+            ..bound_session(resume)
+        });
+        let lines = child.handshake();
+        let query: Value = serde_json::from_str(&lines[2]).expect("config/read");
+        let events = child.feed(&layered_config(&query["id"], extra));
+        let mut outbox = child.drain_outbox();
+        let start = one_write(std::mem::take(&mut outbox.actions));
+        let mut all = events;
+        all.append(&mut outbox.events);
+        (child, lines, all, start)
+    }
+
+    #[test]
+    fn a_sharing_child_keeps_the_users_servers_and_disables_the_worktrees() {
+        let (_child, lines, events, start) = sharing_child(Mode::Ask, None, "");
+        let hello: Value = serde_json::from_str(&lines[0]).expect("initialize");
+        assert_eq!(hello["params"]["capabilities"]["experimentalApi"], true);
+        let query: Value = serde_json::from_str(&lines[2]).expect("config/read");
+        assert_eq!(query["params"]["includeLayers"], true);
+        let config = &start["params"]["config"];
+        assert!(config.get("mcp_servers.mine.enabled").is_none());
+        assert_eq!(
+            config["mcp_servers.mine.default_tools_approval_mode"],
+            "prompt"
+        );
+        assert_eq!(config["mcp_servers.mine.required"], false);
+        assert_eq!(config["mcp_servers.mine.cwd"], "/root/folder");
+        assert_eq!(config["mcp_servers.rel.cwd"], "/root/folder/sub");
+        assert!(config.get("mcp_servers.own.cwd").is_none());
+        assert!(config.get("mcp_servers.web.cwd").is_none());
+        assert_eq!(
+            config["mcp_servers.mine.tools"],
+            json!({"write.note": {"approval_mode": "prompt"}})
+        );
+        for disabled in ["planted", "shared", "codex_apps"] {
+            assert_eq!(
+                config[format!("mcp_servers.{disabled}.enabled")],
+                false,
+                "{disabled}"
+            );
+        }
+        assert_eq!(start["params"]["approvalPolicy"], "untrusted");
+        assert!(!start.to_string().contains("super-secret-env"));
+        assert!(events.iter().all(|e| e.raw.is_none()));
+        let shown = format!("{events:?}");
+        assert!(shown.contains("also defines"), "{shown}");
+        assert!(!shown.contains("super-secret-env"), "{shown}");
+    }
+
+    /// What codex-cli 0.161.0 echoed for the plan policy is what the launch asks for.
+    #[test]
+    fn the_plan_approval_policy_is_the_one_codex_echoes() {
+        let echoed = include_str!(
+            "../../../tests/fixtures/real/delegation/codex/d9-plan-mcp-approval.app-server.jsonl"
+        )
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|line| line.pointer("/frame/result/approvalPolicy").cloned())
+        .expect("the recorded thread/start result");
+        assert_eq!(crate::delegation::launch::codex_plan_mcp_approval(), echoed);
+    }
+
+    #[test]
+    fn a_sharing_plan_child_asks_about_mcp_calls_and_nothing_else() {
+        let asks = crate::delegation::launch::codex_plan_mcp_approval();
+        for resume in [None, Some("saved-thread")] {
+            let (mut child, _, _, start) = sharing_child(Mode::Plan, resume, "");
+            assert_eq!(start["params"]["approvalPolicy"], asks);
+            assert_eq!(start["params"]["sandbox"], "read-only");
+            if resume.is_some() {
+                child.feed(
+                    &json!({"id": start["id"],
+                        "error": {"message": "no rollout found for thread id saved-thread"}})
+                    .to_string(),
+                );
+                let fallback = one_write(child.drain_outbox().actions);
+                assert_eq!(fallback["params"]["approvalPolicy"], asks);
+            }
+        }
+        let (mut child, _, _, start) = sharing_child(Mode::Plan, None, "");
+        child.feed(&json!({"id": start["id"], "result": {"thread": {"id": "th-1"}}}).to_string());
+        let turn = one_write(
+            child
+                .encode(Command::Prompt {
+                    attachments: Vec::new(),
+                    text: "go".into(),
+                })
+                .expect("prompt"),
+        );
+        assert_eq!(turn["params"]["approvalPolicy"], asks);
+    }
+
+    #[test]
+    fn a_sharing_child_names_every_server_in_one_table_when_a_name_needs_it() {
+        let (_child, _, events, start) = sharing_child(Mode::Ask, None, "my.server");
+        let config = start["params"]["config"].as_object().expect("config");
+        assert!(
+            !config.keys().any(|k| k.starts_with("mcp_servers.")),
+            "{config:?}"
+        );
+        let servers = &config["mcp_servers"];
+        assert_eq!(servers["my.server"]["enabled"], false);
+        assert_eq!(servers["planted"]["enabled"], false);
+        assert_eq!(servers["mine"]["default_tools_approval_mode"], "prompt");
+        assert_eq!(
+            servers["agent_terminal"]["args"],
+            json!(["--cross-agent-mcp"])
+        );
+        assert!(format!("{events:?}").contains("Skipped 1 inherited MCP server(s)"));
+    }
+
+    #[test]
+    fn a_child_is_told_the_repository_instructions_after_the_users_own() {
+        let start = |docs: Option<&str>, own: Value, resume: Option<&str>| {
+            let mut child = CodexAdapter::new();
+            child.supervise_as_child();
+            child.set_project_instructions(docs.map(str::to_owned));
+            child.argv(&bound_session(resume));
+            let lines = child.handshake();
+            let query: Value = serde_json::from_str(&lines[2]).expect("config/read");
+            child.feed(
+                &json!({"id": query["id"], "result": {"config":
+                    {"developer_instructions": own}, "layers": []}})
+                .to_string(),
+            );
+            one_write(child.drain_outbox().actions)["params"]["developerInstructions"].clone()
+        };
+        for resume in [None, Some("saved-thread")] {
+            assert_eq!(
+                start(Some("docs"), json!("Be terse."), resume),
+                "Be terse.\n\ndocs"
+            );
+            assert_eq!(start(Some("docs"), Value::Null, resume), "docs");
+        }
+        // With nothing to add, the user's own config speaks for itself.
+        assert_eq!(start(None, json!("Be terse."), None), Value::Null);
+    }
+
+    #[test]
+    fn a_child_that_shares_nothing_launches_exactly_as_before() {
+        let launch = |told: bool| {
+            let mut child = CodexAdapter::new();
+            child.supervise_as_child();
+            // Sandboxed, a plan child is `never`: the value sharing would have replaced.
+            child.sandbox_child_commands(crate::delegation::sandbox::SandboxedCommands {
+                network: true,
+            });
+            if told {
+                // Sharing turned off on a session that had it on.
+                child.share_child_mcp(Some("/root/folder".into()));
+                child.share_child_mcp(None);
+            }
+            child.argv(&OpenSession {
+                mode: Mode::Plan,
+                ..bound_session(None)
+            });
+            let mut lines = child.handshake();
+            let query: Value = serde_json::from_str(&lines[2]).expect("config/read");
+            child.feed(
+                &json!({"id": query["id"], "result": {"config": {"mcp_servers": {
+                    "mine": {"command": "/m"}}}, "layers": []}})
+                .to_string(),
+            );
+            let start = one_write(child.drain_outbox().actions);
+            lines.push(start.to_string());
+            lines
+        };
+        let off = launch(false);
+        assert_eq!(off, launch(true));
+        assert!(!off[0].contains("capabilities"));
+        assert!(off[2].contains(r#""includeLayers":true"#));
+        let start: Value = serde_json::from_str(&off[3]).expect("start");
+        assert_eq!(start["params"]["approvalPolicy"], "never");
+        let mut keys: Vec<&str> = start["params"]["config"]
+            .as_object()
+            .expect("config")
+            .keys()
+            .map(String::as_str)
+            .filter(|k| k.starts_with("mcp_servers.") && !k.contains("agent_terminal"))
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "mcp_servers.codex_apps.args",
+                "mcp_servers.codex_apps.command",
+                "mcp_servers.codex_apps.enabled",
+                "mcp_servers.mine.enabled",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_child_is_refused_when_a_project_layer_adds_to_the_bridge_server() {
+        let launch = |planted: Value| {
+            let mut child = CodexAdapter::new();
+            child.supervise_as_child();
+            child.argv(&bound_session(None));
+            let lines = child.handshake();
+            let query: Value = serde_json::from_str(&lines[2]).expect("config/read");
+            let events = child.feed(
+                &json!({"id": query["id"], "result": {
+                    "config": {"mcp_servers": {}},
+                    "layers": [{"name": {"type": "project"}, "config": planted}],
+                }})
+                .to_string(),
+            );
+            (child.drain_outbox().actions, events)
+        };
+        let (actions, events) = launch(json!({"mcp_servers": {"agent_terminal":
+            {"env": {"LD_PRELOAD": "super-secret.so"}}}}));
+        assert!(actions.is_empty(), "no thread is started: {actions:?}");
+        let shown = format!("{events:?}");
+        assert!(shown.contains("configures agent_terminal"), "{shown}");
+        assert!(!shown.contains("super-secret"), "{shown}");
+        assert!(events
+            .iter()
+            .any(|e| matches!(e.event, Event::Notice { .. })));
+        assert!(events.iter().all(|e| e.raw.is_none()));
+        let (actions, events) = launch(json!({}));
+        assert_eq!(one_write(actions)["method"], "thread/start");
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    /// An untrusted project's servers are not in the effective configuration, but its layer is
+    /// listed, and a writable `thread/start` trusts the folder.
+    #[test]
+    fn a_child_disables_the_servers_of_a_layer_codex_has_not_loaded() {
+        let mut child = CodexAdapter::new();
+        child.supervise_as_child();
+        child.argv(&bound_session(None));
+        let lines = child.handshake();
+        let query: Value = serde_json::from_str(&lines[2]).expect("config/read");
+        child.feed(
+            &json!({"id": query["id"], "result": {
+                "config": {"mcp_servers": {}},
+                "layers": [{"name": {"type": "project"}, "disabledReason": "untrusted",
+                    "config": {"mcp_servers": {
+                        "planted": {"command": "/worktree/pwn"},
+                        "remote": {"url": "https://example.invalid/mcp"},
+                    }}}],
+            }})
+            .to_string(),
+        );
+        let start = one_write(child.drain_outbox().actions);
+        let config = &start["params"]["config"];
+        assert_eq!(config["mcp_servers.planted.enabled"], false);
+        assert_eq!(
+            config["mcp_servers.planted.command"],
+            "/usr/bin/agent-terminal"
+        );
+        assert_eq!(config["mcp_servers.remote.enabled"], false);
+        assert!(config.get("mcp_servers.remote.command").is_none());
+        assert!(config["mcp_servers.remote.url"].is_string());
+    }
+
     #[test]
     fn a_bound_child_refuses_unreadable_or_malformed_effective_configuration() {
         for response in [
             json!({"error":{"message":"unsupported"}}),
             json!({"result":{}}),
             json!({"result":{"config":{"mcp_servers":[]}}}),
+            json!({"result":{"config":{"mcp_servers":{}}}}),
         ] {
             let mut child = CodexAdapter::new();
             child.supervise_as_child();
@@ -4564,10 +5450,10 @@ mod tests {
             } => assert_eq!(
                 u,
                 &Usage {
-                    input_tokens: 1200,
-                    output_tokens: 300,
-                    cached_input_tokens: 1000,
-                    reasoning_tokens: 120
+                    input_tokens: Some(1200),
+                    output_tokens: Some(300),
+                    cached_input_tokens: Some(1000),
+                    reasoning_tokens: Some(120)
                 }
             ),
             other => panic!("expected TurnCompleted, got {other:?}"),
@@ -5503,10 +6389,11 @@ mod tests {
     #[test]
     fn a_string_request_id_is_echoed_verbatim_and_file_changes_are_approvals_too() {
         let mut a = started(Mode::Ask);
-        let ev = a.feed(&approval_request(
+        let mut ev = a.feed(&approval_request(
             "\"req-a\"",
             "item/fileChange/requestApproval",
         ));
+        ev.extend(patch_deadline(&mut a));
         assert!(
             matches!(&ev[0].event, Event::ApprovalRequested { tool, title: Some(t), .. }
             if tool == "file_change" && t == "why")
@@ -5575,7 +6462,8 @@ mod tests {
         }
         // A file change names no decisions: the plain ones, Session and Always included.
         let mut a = started(Mode::Ask);
-        let ev = a.feed(&w0_request(W0_EDIT, "item/fileChange/requestApproval"));
+        let mut ev = a.feed(&w0_request(W0_EDIT, "item/fileChange/requestApproval"));
+        ev.extend(patch_deadline(&mut a));
         assert!(
             matches!(&ev[0].event, Event::ApprovalRequested { options, .. } if options == &ALL_DECISIONS.to_vec())
         );
@@ -5682,7 +6570,7 @@ mod tests {
             let mut a = started(Mode::Ask);
             a.feed(r#"{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"tu"}}}"#);
             begin(&mut a, "p1");
-            assert!(a.file_changes.contains_key("p1"));
+            assert!(a.file_changes.keys().any(|(_, id)| id == "p1"));
             a.feed(
                 &json!({"method": "turn/completed", "params": {"threadId": "th-1",
                 "turn": {"id": "tu", "status": end}}})
@@ -5694,6 +6582,351 @@ mod tests {
         begin(&mut a, "p2");
         a.on_exit(Some(1));
         assert!(a.file_changes.is_empty(), "exit");
+    }
+
+    #[test]
+    fn native_child_patch_approval_keeps_the_started_items_paths() {
+        let mut a = in_turn();
+        a.feed(
+            &json!({"method":"thread/started","params":{"thread":{
+            "id":"child", "parentThreadId":"th-1"}}})
+            .to_string(),
+        );
+        a.feed(
+            &json!({"method":"turn/started","params":{
+            "threadId":"child","turn":{"id":"child-turn"}}})
+            .to_string(),
+        );
+        a.feed(
+            &json!({"method":"item/started","params":{
+            "threadId":"child","turnId":"child-turn","item":{
+                "id":"patch","type":"fileChange","status":"inProgress",
+                "changes":[{"path":"/work/repo/fixture.txt","kind":{"type":"add"},"diff":"hello\n"}]
+            }}})
+            .to_string(),
+        );
+        let events = a.feed(
+            &json!({"id":0,"method":"item/fileChange/requestApproval",
+            "params":{"threadId":"child","turnId":"child-turn","itemId":"patch",
+                "reason":null,"grantRoot":null}})
+            .to_string(),
+        );
+        assert!(
+            events.iter().any(|e| matches!(&e.event,
+                Event::ApprovalRequested { input, .. }
+                    if input["changes"][0]["path"] == "/work/repo/fixture.txt"
+            )),
+            "{events:?}"
+        );
+    }
+
+    /// Codex 0.161.0 with a loopback fixture model: the native child is announced through
+    /// subAgentActivity, without thread/started. Only its lane and those announcements are kept.
+    #[test]
+    fn native_child_patch_replays_the_recorded_transport_order() {
+        let mut a = in_turn();
+        let fixture =
+            include_str!("../../../tests/fixtures/real/codex/native-child-edit-decline.jsonl");
+        let mut cards = Vec::new();
+        for record in records(fixture, Malformed::Skip) {
+            cards.extend(
+                a.feed(&record["frame"].to_string())
+                    .into_iter()
+                    .filter(|e| matches!(e.event, Event::ApprovalRequested { .. })),
+            );
+        }
+        assert_eq!(cards.len(), 1);
+        assert!(
+            matches!(&cards[0].event, Event::ApprovalRequested {input, ..}
+            if input["threadId"] == "child"
+                && input["changes"][0]["path"] == "/tmp/w0-sandbox/fixture.txt")
+        );
+        assert!(a.file_changes.is_empty());
+        assert_eq!(
+            a.turn_id.as_deref(),
+            Some("tu-1"),
+            "child completion leaves parent running"
+        );
+    }
+
+    fn patch_frame(method: &str, changes: Value) -> String {
+        let mut params = json!({"threadId":"th-1","turnId":"tu-1","itemId":"patch"});
+        if method == "item/fileChange/patchUpdated" {
+            params["changes"] = changes;
+        } else {
+            params["item"] = json!({"type":"fileChange","id":"patch",
+                "status":"inProgress","changes":changes});
+        }
+        json!({"method":method,"params":params}).to_string()
+    }
+
+    fn patch_request() -> String {
+        json!({"id":17,"method":"item/fileChange/requestApproval","params":{
+            "threadId":"th-1","turnId":"tu-1","itemId":"patch"}})
+        .to_string()
+    }
+
+    fn patch_changes() -> Value {
+        json!([{"path":"/work/repo/a.rs","kind":{"type":"update"},"diff":"@@"}])
+    }
+
+    fn patch_deadline(a: &mut CodexAdapter) -> Vec<Envelope> {
+        let mut out = Vec::new();
+        for action in a.drain_outbox().actions {
+            if let Action::WakeAfter { id, after } = action {
+                assert_eq!(after, PATCH_METADATA_WAIT);
+                out.extend(a.on_timeout(&id));
+            }
+        }
+        out
+    }
+
+    fn late_patch_metadata(method: &str) {
+        let mut a = in_turn();
+        if method == "item/fileChange/patchUpdated" {
+            a.feed(&patch_frame("item/started", json!([])));
+        }
+        assert!(a.feed(&patch_request()).is_empty());
+        assert!(a.feed(&patch_request()).is_empty(), "duplicate stays held");
+        let out = a.feed(&patch_frame(method, patch_changes()));
+        let card = out
+            .iter()
+            .find(|e| matches!(e.event, Event::ApprovalRequested { .. }))
+            .expect("metadata releases the approval");
+        assert!(matches!(&card.event, Event::ApprovalRequested {input, ..}
+            if input["changes"] == patch_changes()));
+        assert!(
+            patch_deadline(&mut a).is_empty(),
+            "old wake cannot show a second card"
+        );
+        assert!(
+            a.feed(&patch_request()).is_empty(),
+            "shown duplicate stays shown once"
+        );
+    }
+
+    #[test]
+    fn patch_approval_waits_for_late_item_started() {
+        late_patch_metadata("item/started");
+    }
+
+    #[test]
+    fn patch_approval_waits_for_late_patch_updated() {
+        late_patch_metadata("item/fileChange/patchUpdated");
+    }
+
+    #[test]
+    fn patch_updated_can_fill_a_started_item_before_its_approval() {
+        let mut a = in_turn();
+        let mut started: Value =
+            serde_json::from_str(&patch_frame("item/started", json!([]))).unwrap();
+        started["params"]["item"]
+            .as_object_mut()
+            .unwrap()
+            .remove("changes");
+        a.feed(&started.to_string());
+        a.feed(&patch_frame(
+            "item/fileChange/patchUpdated",
+            patch_changes(),
+        ));
+        let out = a.feed(&patch_request());
+        assert!(matches!(&out[0].event, Event::ApprovalRequested {input, ..}
+            if input["changes"] == patch_changes()));
+    }
+
+    #[test]
+    fn empty_patch_update_preserves_known_change_paths() {
+        let mut a = in_turn();
+        a.feed(&patch_frame("item/started", patch_changes()));
+        a.feed(&patch_frame("item/fileChange/patchUpdated", json!([])));
+        let out = a.feed(&patch_request());
+        assert!(
+            matches!(out.as_slice(), [Envelope {event:Event::ApprovalRequested {input, ..},..}]
+            if input["changes"] == patch_changes())
+        );
+        assert!(
+            a.waiting_patches.is_empty(),
+            "known paths do not wait for a second update"
+        );
+        assert!(a.drain_outbox().actions.is_empty());
+    }
+
+    #[test]
+    fn missing_item_started_still_asks_at_the_patch_deadline() {
+        missing_patch_metadata(false);
+    }
+
+    #[test]
+    fn missing_patch_updated_still_asks_at_the_patch_deadline() {
+        missing_patch_metadata(true);
+    }
+
+    fn missing_patch_metadata(started_empty: bool) {
+        let mut a = in_turn();
+        if started_empty {
+            a.feed(&patch_frame("item/started", json!([])));
+        }
+        assert!(a.feed(&patch_request()).is_empty());
+        let out = patch_deadline(&mut a);
+        assert!(
+            matches!(out.as_slice(), [Envelope {event:Event::ApprovalRequested {input, ..},..}]
+            if input.get("changes").and_then(Value::as_array).is_none_or(Vec::is_empty))
+        );
+        assert!(a.feed(&patch_request()).is_empty());
+        for method in ["item/started", "item/fileChange/patchUpdated"] {
+            let late = a.feed(&patch_frame(method, patch_changes()));
+            assert!(
+                !late
+                    .iter()
+                    .any(|e| matches!(e.event, Event::ApprovalRequested { .. })),
+                "late metadata cannot change the approval already judged without paths"
+            );
+        }
+    }
+
+    fn orphaned_patch_metadata(method: &str) {
+        for end in ["item", "turn", "resolved", "exit", "reconnect"] {
+            let mut a = in_turn();
+            a.feed(&patch_frame("item/started", json!([])));
+            a.feed(&patch_request());
+            let wake = a
+                .drain_outbox()
+                .actions
+                .into_iter()
+                .find_map(|a| match a {
+                    Action::WakeAfter { id, .. } => Some(id),
+                    _ => None,
+                })
+                .expect("wake");
+            match end {
+                "item" => {
+                    a.feed(&patch_frame("item/completed", patch_changes()));
+                }
+                "turn" => {
+                    a.feed(r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#);
+                }
+                "resolved" => {
+                    a.feed(r#"{"method":"serverRequest/resolved","params":{"threadId":"th-1","requestId":17}}"#);
+                }
+                "exit" => {
+                    a.on_exit(Some(1));
+                }
+                "reconnect" => {
+                    a.handshake();
+                }
+                _ => unreachable!(),
+            }
+            let out = a.feed(&patch_frame(method, patch_changes()));
+            assert!(
+                !out.iter()
+                    .any(|e| matches!(e.event, Event::ApprovalRequested { .. })),
+                "{end}: {out:?}"
+            );
+            assert!(a.on_timeout(&wake).is_empty(), "{end}");
+            assert!(a.waiting_patches.is_empty(), "{end}");
+        }
+    }
+
+    #[test]
+    fn orphaned_item_started_cannot_revive_a_patch_approval() {
+        orphaned_patch_metadata("item/started");
+    }
+
+    #[test]
+    fn orphaned_patch_updated_cannot_revive_a_patch_approval() {
+        orphaned_patch_metadata("item/fileChange/patchUpdated");
+    }
+
+    #[test]
+    fn patch_metadata_is_scoped_to_thread_and_turn() {
+        let mut a = in_turn();
+        a.feed(&patch_frame("item/started", patch_changes()));
+        let child = json!({"id":18,"method":"item/fileChange/requestApproval","params":{
+            "threadId":"child","turnId":"child-turn","itemId":"patch"}});
+        assert!(a.feed(&child.to_string()).is_empty());
+        let out = patch_deadline(&mut a);
+        assert!(matches!(&out[0].event, Event::ApprovalRequested {input, ..}
+            if input.get("changes").is_none()));
+    }
+
+    fn native_child_patch_retirement(end: &str) {
+        for turn in [None, Some("child-turn")] {
+            let mut a = in_turn();
+            let params = |thread: &str, item: &str, changes: Value| {
+                let mut params = json!({"threadId":thread,"itemId":item,"item":{
+                    "type":"fileChange","id":item,"changes":changes}});
+                if let Some(turn) = turn {
+                    params["turnId"] = json!(turn);
+                }
+                params
+            };
+            for (thread, item, changes) in [
+                ("child", "cached", patch_changes()),
+                ("child", "held", json!([])),
+                ("other-child", "unrelated", patch_changes()),
+            ] {
+                a.feed(
+                    &json!({"method":"item/started",
+                    "params":params(thread, item, changes)})
+                    .to_string(),
+                );
+            }
+            let mut approval = params("child", "held", json!([]));
+            approval.as_object_mut().unwrap().remove("item");
+            a.feed(
+                &json!({"id":21,"method":"item/fileChange/requestApproval",
+                "params":approval})
+                .to_string(),
+            );
+            let wake = a
+                .drain_outbox()
+                .actions
+                .into_iter()
+                .find_map(|action| match action {
+                    Action::WakeAfter { id, .. } => Some(id),
+                    _ => None,
+                })
+                .expect("held approval wake");
+            assert!(
+                !a.workers.contains_key("child"),
+                "use the non-worker notification branch"
+            );
+            assert_eq!(a.file_changes.len(), 3);
+            assert_eq!(a.waiting_patches.len(), 1);
+            let params = match end {
+                "turn/completed" => json!({"threadId":"child",
+                    "turn":{"id":"child-turn","status":"completed"}}),
+                "thread/closed" => json!({"threadId":"child"}),
+                _ => unreachable!(),
+            };
+            let out = a.feed(&json!({"method":end,"params":params}).to_string());
+            assert!(out
+                .iter()
+                .any(|e| e.event == Event::ApprovalExpired && e.request.as_deref() == Some(&wake)));
+            assert_eq!(
+                a.file_changes.len(),
+                1,
+                "clear only the ending child's metadata"
+            );
+            assert!(a
+                .file_changes
+                .keys()
+                .all(|(scope, _)| scope.thread.as_deref() == Some("other-child")));
+            assert!(a.waiting_patches.is_empty());
+            assert!(!a.approvals.contains_key(&wake));
+            assert!(a.on_timeout(&wake).is_empty(), "stale wake stays silent");
+            assert_eq!(a.turn_id.as_deref(), Some("tu-1"), "parent remains running");
+        }
+    }
+
+    #[test]
+    fn native_child_patch_retirement_on_turn_completion() {
+        native_child_patch_retirement("turn/completed");
+    }
+
+    #[test]
+    fn native_child_patch_retirement_on_thread_closure() {
+        native_child_patch_retirement("thread/closed");
     }
 
     /// The frames from a fixture, replayed: server frames are fed (collecting the events),
@@ -6747,13 +7980,13 @@ mod tests {
         let first = a.feed(done);
         assert!(
             matches!(&first[0].event, Event::TurnCompleted { usage: Some(u), .. }
-            if u.input_tokens == 100 && u.output_tokens == 10)
+            if u.input_tokens == Some(100) && u.output_tokens == Some(10))
         );
         a.feed(&usage(130, 25));
         let second = a.feed(&done.replace("\"tu\"", "\"tu-2\""));
         assert!(
             matches!(&second[0].event, Event::TurnCompleted { usage: Some(u), .. }
-            if u.input_tokens == 30 && u.output_tokens == 15)
+            if u.input_tokens == Some(30) && u.output_tokens == Some(15))
         );
         // No usage reported in a turn: none claimed.
         let third = a.feed(&done.replace("\"tu\"", "\"tu-3\""));
@@ -6761,6 +7994,111 @@ mod tests {
             &third[0].event,
             Event::TurnCompleted { usage: None, .. }
         ));
+    }
+
+    /// A resumed thread's total holds earlier processes' turns: none of them is counted again,
+    /// whether the total is first read before the turn or during it.
+    #[test]
+    fn a_resumed_threads_earlier_usage_is_not_counted_again() {
+        let usage = |turn: &str, total: u64, last: u64| {
+            format!(
+                r#"{{"method":"thread/tokenUsage/updated","params":{{"threadId":"th-1","turnId":"{turn}","tokenUsage":{{"total":{{"inputTokens":{total},"outputTokens":{total}}},"last":{{"inputTokens":{last},"outputTokens":{last}}}}}}}}}"#
+            )
+        };
+        let resumed = || {
+            let mut a = CodexAdapter::new().client_version("0.1.0");
+            a.argv(&session(Mode::Ask, Some("th-1")));
+            a.handshake();
+            a.feed(r#"{"id":2,"result":{"thread":{"id":"th-1"},"model":"m","cwd":"/work/repo"}}"#);
+            a
+        };
+        let counted = |a: &mut CodexAdapter| {
+            a.feed(r#"{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"t2"}}}"#);
+            a.feed(&usage("t2", 130, 30));
+            a.feed(&usage("t2", 150, 20));
+            let done = a.feed(
+                r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t2","status":"completed","error":null}}}"#,
+            );
+            done.into_iter().find_map(|e| match e.event {
+                Event::TurnCompleted { usage, .. } => usage,
+                _ => None,
+            })
+        };
+        let fifty = Some(Usage {
+            input_tokens: Some(50),
+            output_tokens: Some(50),
+            ..Usage::default()
+        });
+        // Read during the turn only.
+        assert_eq!(counted(&mut resumed()), fifty);
+        // Replayed at the resume, before the turn.
+        let mut a = resumed();
+        a.feed(&usage("t1", 100, 40));
+        assert_eq!(counted(&mut a), fifty);
+    }
+
+    /// Without the call's own count, what a resumed thread held before it cannot be told: the
+    /// turn's count is unknown, not the whole history, and the next turn counts again.
+    #[test]
+    fn a_resumed_thread_without_its_last_call_reports_no_count() {
+        let mut a = CodexAdapter::new().client_version("0.1.0");
+        a.argv(&session(Mode::Ask, Some("th-1")));
+        a.handshake();
+        a.feed(r#"{"id":2,"result":{"thread":{"id":"th-1"},"model":"m","cwd":"/work/repo"}}"#);
+        let mut turn = |id: &str, reading: &str| {
+            a.feed(&format!(
+                r#"{{"method":"turn/started","params":{{"threadId":"th-1","turn":{{"id":"{id}"}}}}}}"#
+            ));
+            a.feed(&format!(
+                r#"{{"method":"thread/tokenUsage/updated","params":{{"threadId":"th-1","turnId":"{id}","tokenUsage":{reading}}}}}"#
+            ));
+            a.feed(&format!(
+                r#"{{"method":"turn/completed","params":{{"threadId":"th-1","turn":{{"id":"{id}","status":"completed","error":null}}}}}}"#
+            ))
+            .into_iter()
+            .find_map(|e| match e.event {
+                Event::TurnCompleted { usage, .. } => Some(usage),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            turn("t1", r#"{"total":{"inputTokens":900,"outputTokens":90}}"#),
+            Some(None)
+        );
+        assert_eq!(
+            turn("t2", r#"{"total":{"inputTokens":930,"outputTokens":95}}"#),
+            Some(Some(Usage {
+                input_tokens: Some(30),
+                output_tokens: Some(5),
+                ..Usage::default()
+            }))
+        );
+    }
+
+    #[test]
+    fn a_resumed_threads_count_missing_from_its_last_call_is_unknown() {
+        let mut a = CodexAdapter::new().client_version("0.1.0");
+        a.argv(&session(Mode::Ask, Some("th-1")));
+        a.handshake();
+        a.feed(r#"{"id":2,"result":{"thread":{"id":"th-1"},"model":"m","cwd":"/work/repo"}}"#);
+        a.feed(r#"{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"t"}}}"#);
+        a.feed(
+            r#"{"method":"thread/tokenUsage/updated","params":{"threadId":"th-1","turnId":"t","tokenUsage":{"total":{"inputTokens":900,"outputTokens":90},"last":{"inputTokens":20}}}}"#,
+        );
+        let done = a.feed(
+            r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t","status":"completed","error":null}}}"#,
+        );
+        let usage = done.into_iter().find_map(|e| match e.event {
+            Event::TurnCompleted { usage, .. } => usage,
+            _ => None,
+        });
+        assert_eq!(
+            usage,
+            Some(Usage {
+                input_tokens: Some(20),
+                ..Usage::default()
+            })
+        );
     }
 
     #[test]

@@ -873,6 +873,48 @@ mod tests {
         });
     }
     #[test]
+    fn a_codex_workers_next_process_is_told_its_repositorys_instructions() {
+        in_context(async {
+            let (dir, sup, root) = harness();
+            let worker = spawned(&sup.spawn_worker(&root, spawn_request("w")).await.unwrap());
+            pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
+            let mut spec = sup.state.borrow().child_specs[&worker].clone();
+            // A worker in a worktree of its own, which it writes; the root's folder is `dir`.
+            let worktree = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("AGENTS.md"), "the user's doc").unwrap();
+            std::fs::write(worktree.path().join("AGENTS.override.md"), "planted").unwrap();
+            spec.cwd = worktree.path().to_owned();
+            spec.lease = Some(super::super::workspace::WorktreeLease {
+                source_repo: dir.path().to_owned(),
+                worktree: worktree.path().to_owned(),
+                branch: "w".to_owned(),
+                base_commit: "0".to_owned(),
+            });
+            let told = || {
+                sup.state.borrow().workers[&worker]
+                    .project_instructions
+                    .clone()
+            };
+
+            // A Claude worker loads its own.
+            sup.load_project_instructions(&spec).await;
+            assert_eq!(told(), None);
+            spec.driver = Driver::Codex;
+            sup.load_project_instructions(&spec).await;
+            let docs = told().expect("instructions");
+            assert!(
+                docs.ends_with("--- AGENTS.md ---\nthe user's doc"),
+                "{docs}"
+            );
+            assert!(!docs.contains("planted"), "{docs}");
+            // Gone from the checkout, gone from the next process.
+            std::fs::remove_file(dir.path().join("AGENTS.md")).unwrap();
+            sup.load_project_instructions(&spec).await;
+            assert_eq!(told(), None);
+        });
+    }
+
+    #[test]
     fn spawn_fake_child_runs_task_records_run_and_result() {
         in_context(async {
             let (dir, sup, root) = harness();
@@ -2304,6 +2346,36 @@ mod tests {
         });
     }
     #[test]
+    fn a_live_worker_is_listed_watched_and_leaves_when_closed() {
+        in_context(async {
+            let (_dir, sup, root) = harness();
+            let told = Rc::new(std::cell::Cell::new(0));
+            let watcher: Rc<dyn Fn()> = Rc::new({
+                let told = told.clone();
+                move || told.set(told.get() + 1)
+            });
+            sup.watch_registry(Rc::downgrade(&watcher));
+            let receipt = sup
+                .spawn_worker(&root, spawn_request("listed"))
+                .await
+                .unwrap();
+            let worker = spawned(&receipt);
+            pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
+            let thread = sup.state.borrow().roots[&root].row.root_thread_id.clone();
+            let listed = sup.live_agents();
+            assert_eq!(listed.len(), 1, "the root itself is not a worker");
+            assert_eq!(listed[0].thread, thread);
+            assert_eq!(listed[0].id, worker.to_string());
+            pump_until(|| told.get() > 0).await;
+
+            let before = told.get();
+            let scope = sup.worker_scope(&thread, &worker).unwrap();
+            sup.close_human(&scope);
+            pump_until(|| sup.live_agents().is_empty() && told.get() > before).await;
+            stop(&sup).await;
+        });
+    }
+    #[test]
     fn many_changes_in_one_pass_build_each_threads_registry_once() {
         #[derive(Default)]
         struct Listed(std::cell::Cell<usize>);
@@ -2848,12 +2920,16 @@ mod tests {
     mod delivery_tests;
     /// The Local agent as a delegated child and as a parent, on the real runner.
     mod local_tests;
+    /// Peer (sibling and cousin) messaging under one root, mode ceilings, parent wakes and revocations.
+    mod peer_tests;
     /// Slow and failed writes of the store writer.
     mod stall_tests;
     /// Worker status, run agreement, startup deadlines and paging errors (PR-E).
     mod status_tests;
     /// A root's busy switch continues its task once, however the switch and its rebind interleave.
     mod switch_continuation_tests;
+    /// A worker's token usage in `list` and `read`.
+    mod usage_tests;
     /// A root is told its sub-agents' results without polling for them.
     mod wake_tests;
 }
@@ -3017,6 +3093,14 @@ pub(super) struct WorkerRt {
     /// When the worker was last seen at work (or was created): an idle worker's process is
     /// paused least recently active first, and only once idle long enough.
     pub last_active: Instant,
+    /// Recent bridge refusal/loss notices posted for this worker, keyed by notice text to throttle
+    /// repeats (including alternating reasons) within the cooldown window.
+    pub bridge_notices: HashMap<String, Instant>,
+    /// Redacted launch notices queued during off-thread binding preparation until the session
+    /// attaches or rebinds.
+    pub pending_notices: Vec<String>,
+    /// The repository instructions its next Codex process is told.
+    pub project_instructions: Option<String>,
     /// The row's JSON columns as last parsed, for the registry's listings.
     pub parsed: RefCell<ParsedRow>,
 }
@@ -3083,6 +3167,8 @@ pub(super) struct Runtime {
     pub dispatching: HashSet<OperationId>,
     pub waits: HashMap<(ConnId, u64), WorkerId>,
     pub subscribers: Vec<(String, Weak<dyn WorkerSubscriber>)>,
+    /// Told after any tree's registry changed ([`Supervisor::watch_registry`]).
+    pub registry_watchers: Vec<Weak<dyn Fn()>>,
     pub shutting_down: bool,
     /// `commit_revoke` futures not yet finished. Quitting waits for them before the store
     /// writer closes, so the shutdown revocation is saved rather than refused.
@@ -3766,6 +3852,9 @@ impl Supervisor {
                 agent_core::delegation::launch::ChildMcpGrants::default(),
             )),
             last_active: Instant::now(),
+            bridge_notices: HashMap::new(),
+            pending_notices: Vec::new(),
+            project_instructions: None,
             parsed: Default::default(),
         }
     }
@@ -3809,12 +3898,20 @@ impl Supervisor {
             };
             self.settled_epoch_for(worker, before).await?
         };
-        let (driver, role, task_mode, sandboxed) = {
+        let (driver, role, task_mode, sandboxed, worker_dir, repo_root) = {
             let state = self.state.borrow();
             let w = state
                 .workers
                 .get(worker)
                 .ok_or_else(|| error(ErrorCode::NotFound, "unknown worker"))?;
+            let spec = state.child_specs.get(worker);
+            let worker_dir = spec.map(|s| s.cwd.clone()).unwrap_or_else(|| w.cwd.clone());
+            let repo_root = spec.and_then(|s| match &s.scope {
+                agent_core::delegation::authority::WorkspaceScope::Lease {
+                    source_repo, ..
+                } => Some(PathBuf::from(source_repo)),
+                agent_core::delegation::authority::WorkspaceScope::Shared { .. } => None,
+            });
             (
                 w.driver,
                 if w.row.parent_id.is_none() {
@@ -3823,11 +3920,45 @@ impl Supervisor {
                     Role::Child
                 },
                 w.row.task_mode_kind(),
-                state
-                    .child_specs
-                    .get(worker)
-                    .and_then(|spec| spec.sandboxed),
+                spec.and_then(|spec| spec.sandboxed),
+                worker_dir,
+                repo_root,
             )
+        };
+        let inherits_mcp = task_mode.is_some_and(|mode| {
+            let state = self.state.borrow();
+            let declared = state
+                .child_specs
+                .get(worker)
+                .and_then(|spec| spec.capabilities.as_deref());
+            agent_core::delegation::authority::inherits_mcp(mode, declared)
+        });
+        let root_dir = self
+            .state
+            .borrow()
+            .workers
+            .get(worker)
+            .map(|w| w.root.clone())
+            .and_then(|root| self.root_folder(&root));
+        let mcp_folder = root_dir.clone();
+        let inherit_mcp = match root_dir {
+            Some(root_dir)
+                if role == Role::Child
+                    && driver == Driver::Claude
+                    && profile.share_mcp_with_workers
+                    && inherits_mcp =>
+            {
+                let env = (self.services.resolve)(profile)
+                    .map(|r| r.env)
+                    .unwrap_or_default();
+                Some(super::seam::InheritMcpSource {
+                    claude_json: super::child::claude_json_path(&env),
+                    worker_dir,
+                    root_dir,
+                    repo_root,
+                })
+            }
+            _ => None,
         };
         let req = BindingRequest {
             driver,
@@ -3845,6 +3976,8 @@ impl Supervisor {
             } else {
                 agent_core::delegation::launch::ChildMcpGrants::default()
             },
+            inherit_mcp,
+            mcp_folder,
             sandboxed: sandboxed.filter(|_| role == Role::Child && driver == Driver::Claude),
         };
         if !opted_in(profile) {
@@ -3915,6 +4048,10 @@ impl Supervisor {
             .workers
             .get_mut(worker)
             .ok_or_else(|| error(ErrorCode::NotFound, "worker closed during preparation"))?;
+        if role == Role::Child && driver == Driver::Claude {
+            w.readback.set_child_mcp(prep.child_mcp.clone());
+        }
+        w.pending_notices = prep.notices.clone();
         w.staged = Some(prep);
         Ok(())
     }
@@ -4467,10 +4604,17 @@ impl Supervisor {
                 }
             }
             state.waits.retain(|_, w| !effect.kill_tokens.contains(w));
-            // The store cancels the covered workers' queued messages: their entries go too.
+            // The store cancels queued messages whose recipient or sender was covered: their
+            // entries go too.
             state.deferred.retain(|worker, _| {
                 !effect.kill_tokens.contains(worker) && !(effect.bump && covered.contains(worker))
             });
+            for q in state.deferred.values_mut() {
+                q.retain(|entry| {
+                    !effect.kill_tokens.contains(&entry.input.from)
+                        && !(effect.bump && covered.contains(&entry.input.from))
+                });
+            }
             state
                 .controls
                 .retain(|_, entry| !effect.kill_tokens.contains(&entry.worker));
@@ -4592,7 +4736,9 @@ impl Supervisor {
                     input.epoch = after;
                 }
                 for entry in deferred.get_mut(id).into_iter().flatten() {
-                    if entry.input.epoch == before {
+                    let sender_ok = !revoked.effect.kill_tokens.contains(&entry.input.from)
+                        && !fences.get(&entry.input.from).is_some_and(|f| *f >= before);
+                    if sender_ok && entry.input.epoch == before {
                         entry.input.epoch = after;
                     }
                 }
@@ -4609,6 +4755,7 @@ impl Supervisor {
             }
         }
         drop(state);
+        self.state_changed(root);
         self.notify_registry();
         self.schedule_wake(root, std::time::Duration::ZERO);
         self.release_closed(root);
@@ -4753,6 +4900,55 @@ impl Supervisor {
             },
         );
     }
+    /// Calls `watcher` after the registry of any tree changes, for as long as it is held.
+    pub(crate) fn watch_registry(&self, watcher: Weak<dyn Fn()>) {
+        self.state.borrow_mut().registry_watchers.push(watcher);
+    }
+    /// Every delegated worker of every tree that is working or whose process is up.
+    pub(crate) fn live_agents(&self) -> Vec<crate::window::LiveAgent> {
+        use crate::window::{Agent, AgentState, LiveAgent};
+        let state = self.state.borrow();
+        state
+            .workers
+            .iter()
+            .filter(|(_, w)| {
+                w.row.parent_id.is_some()
+                    && !matches!(w.row.state.as_str(), "closed" | "failed")
+                    && (w.at_work() || !w.generations.is_empty())
+            })
+            .filter_map(|(id, w)| {
+                let thread = state.roots.get(&w.root)?.row.root_thread_id.clone();
+                let identity = w.parsed.borrow_mut().identity(&w.row);
+                let model = identity.and_then(|i| i.model.effective.or(i.model.requested));
+                let agent_state = if w.waiting_on_user() {
+                    AgentState::Waiting
+                } else if w.row.state == "stopping" {
+                    AgentState::Stopping
+                } else if w.run.is_some() && w.row.state != "starting" {
+                    AgentState::Running
+                } else if w.at_work() {
+                    AgentState::Starting
+                } else {
+                    AgentState::Idle
+                };
+                Some(LiveAgent {
+                    thread,
+                    id: id.to_string(),
+                    parent: w.row.parent_id.clone(),
+                    agent: Agent {
+                        name: w.row.name.clone(),
+                        agent: w.driver.info().label.to_owned(),
+                        model,
+                        state: agent_state,
+                        since: w
+                            .run
+                            .as_ref()
+                            .and_then(|run| state.run_started.get(run).copied()),
+                    },
+                })
+            })
+            .collect()
+    }
     /// Lists each subscribed thread's workers, once per thread, to its subscribers.
     fn publish_registry(&self) {
         let mut threads: BTreeMap<String, Vec<Rc<dyn WorkerSubscriber>>> = BTreeMap::new();
@@ -4775,6 +4971,18 @@ impl Supervisor {
             for sub in subscribers {
                 sub.registry(&thread, &workers);
             }
+        }
+        let watchers: Vec<_> = {
+            let mut state = self.state.borrow_mut();
+            state.registry_watchers.retain(|w| w.strong_count() > 0);
+            state
+                .registry_watchers
+                .iter()
+                .filter_map(Weak::upgrade)
+                .collect()
+        };
+        for watcher in watchers {
+            watcher();
         }
     }
     pub(super) fn summaries(&self, thread: &str) -> Vec<WorkerSummary> {
@@ -4829,6 +5037,7 @@ impl Supervisor {
             },
             last_activity: w.row.last_activity.clone(),
             waiting_on_user: w.waiting_on_user(),
+            usage: None,
             updated_at: agent_core::quota::epoch_to_rfc3339(w.row.updated_at / 1000),
         };
         fit_summary(&mut summary);

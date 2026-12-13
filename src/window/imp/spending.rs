@@ -854,8 +854,8 @@ pub(super) mod tests {
             turns: 1,
             withheld_turns: 0,
             tokens: agent_core::event::Usage {
-                input_tokens: 600,
-                output_tokens: 600,
+                input_tokens: Some(600),
+                output_tokens: Some(600),
                 ..Default::default()
             },
         }
@@ -1239,8 +1239,8 @@ pub(super) mod tests {
             let env = Envelope::new(Event::TurnCompleted {
                 state: TurnState::Completed,
                 usage: Some(Usage {
-                    input_tokens: 500,
-                    output_tokens: 500,
+                    input_tokens: Some(500),
+                    output_tokens: Some(500),
                     ..Usage::default()
                 }),
                 cost_usd: cost,

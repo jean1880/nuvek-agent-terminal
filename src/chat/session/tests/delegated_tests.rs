@@ -251,6 +251,7 @@ fn instruction(plan: DeliveryPlan, text: &str) -> DelegatedInput {
         InputSource::Message {
             id: MessageId::from_suffix("message01").expect("message id"),
             kind: MessageKind::Instruction,
+            direction: agent_core::delegation::mailbox::Direction::ParentToChild,
         },
         plan,
         text,
@@ -518,11 +519,16 @@ fn a_workers_image_belongs_to_the_run_it_came_in() {
 fn a_codex_worker_whose_sandbox_is_withdrawn_asks_again_from_its_next_turn() {
     in_loop(|ctx| {
         let live = Rc::new(Cell::new(true));
+        let withdrawn = Rc::new(Cell::new(0u32));
         let sandbox = crate::delegation::seam::ChildSandbox {
             commands: agent_core::delegation::sandbox::SandboxedCommands { network: false },
             live: {
                 let live = live.clone();
                 Rc::new(move || live.get())
+            },
+            withdrawn: {
+                let withdrawn = withdrawn.clone();
+                Rc::new(move || withdrawn.set(withdrawn.get() + 1))
             },
         };
         let child = codex_child_with(
@@ -563,6 +569,8 @@ fn a_codex_worker_whose_sandbox_is_withdrawn_asks_again_from_its_next_turn() {
             DelegatedOutcome::TurnStarted
         );
         assert!(pump_until(ctx, 10, || completed(2)));
+        // Its read-back was told once, before that turn was sent.
+        assert_eq!(withdrawn.get(), 1);
         let starts = child.sent("turn/start");
         assert_eq!(starts.len(), 2, "{starts:?}");
         assert_eq!(starts[1]["params"]["approvalPolicy"], "untrusted");
@@ -583,6 +591,7 @@ fn a_codex_worker_whose_sandbox_is_withdrawn_asks_again_from_its_next_turn() {
             child.sent("turn/start")[2]["params"]["approvalPolicy"],
             "untrusted"
         );
+        assert_eq!(withdrawn.get(), 1, "told once, for good");
         child.session.shutdown(false);
     });
 }
@@ -2160,13 +2169,11 @@ fn a_rebind_around_a_roots_switch_lets_the_switch_start_the_new_agent() {
 }
 
 /// Sub-agent news offered to a root: it waits while a turn runs, resumes a suspended process,
-/// starts a turn shown as the app's notice (never a user message), is only a notice once the
-/// agent was woken too often without the user, and never wakes a root the user stopped. The
-/// user speaking ends both.
+/// starts a turn shown as the app's notice (never a user message), and never wakes a root
+/// the user stopped until the user speaks.
 #[test]
-fn a_root_is_woken_by_news_only_when_idle_within_the_cap_and_never_after_a_stop() {
+fn a_root_is_woken_by_news_only_when_idle_and_never_after_a_stop() {
     use crate::chat::session::WakeOutcome;
-    use agent_core::delegation::wake::MAX_CONSECUTIVE_WAKES;
     in_loop(|ctx| {
         let dir = tempfile::tempdir().expect("dir");
         let store = Rc::new(Store::open_in_memory().expect("store"));
@@ -2223,22 +2230,8 @@ fn a_root_is_woken_by_news_only_when_idle_within_the_cap_and_never_after_a_stop(
         )));
         assert!(pump_until(ctx, 10, || idle(&session)));
 
-        // Past the cap, a notice only.
-        session.inner.auto_wakes.set(MAX_CONSECUTIVE_WAKES);
-        assert_eq!(session.wake_with("news past the cap"), WakeOutcome::Noticed);
-        assert!(has(&seen, |e| matches!(
-            e,
-            Event::Notice { text } if text.starts_with("news past the cap")
-                && text.contains("Not sent to the agent")
-        )));
-        assert!(!session.status().running_turn);
-        assert!(!prompts().contains("news past the cap"));
-
-        // The user speaking resets the count.
-        session.send_prompt("go on");
-        assert!(pump_until(ctx, 10, || idle(&session)));
-        assert_eq!(session.wake_with("news in a new run"), WakeOutcome::Started);
-        assert_eq!(session.inner.auto_wakes.get(), 1);
+        // Further news continues to wake the root.
+        assert_eq!(session.wake_with("more news"), WakeOutcome::Started);
         assert!(pump_until(ctx, 10, || idle(&session)));
 
         // A stopped root takes none until the user speaks again.
@@ -2375,7 +2368,6 @@ fn a_refused_wake_posts_no_notice_and_its_retry_posts_one() {
         assert_eq!(notices(), 0, "a refused send leaves no notice");
         assert!(!session.status().running_turn);
         assert!(!session.inner.prompt_in_flight.get());
-        assert_eq!(session.inner.auto_wakes.get(), 0);
 
         hooks.hold_after_check.set(None);
         assert_eq!(session.wake_with("news"), WakeOutcome::Started);
@@ -2762,7 +2754,6 @@ fn held_news_is_never_taken_by_a_process_whose_stdin_failed() {
             e,
             Event::Notice { text } if text.contains("released news")
         )));
-        assert_eq!(session.inner.auto_wakes.get(), 0);
         session.shutdown(false);
     });
 }

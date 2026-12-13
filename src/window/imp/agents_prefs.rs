@@ -1666,6 +1666,32 @@ impl AgentTerminalWindow {
             }
         ));
         group.add(&delegation);
+        if matches!(driver, Driver::Claude | Driver::Codex) {
+            let share_mcp = adw::SwitchRow::builder()
+                .title("Share my MCP servers with delegated workers")
+                .subtitle(if driver == Driver::Claude {
+                    "Delegated Claude workers inherit the MCP servers from your Claude \
+                     configuration and this repository's .mcp.json, started in the \
+                     conversation's folder. Turn off to give them only agent_terminal."
+                } else {
+                    "Delegated Codex workers inherit the MCP servers from your own Codex \
+                     config.toml, never a project's, started in the conversation's folder. \
+                     Turn off to give them only agent_terminal."
+                })
+                .active(profile.share_mcp_with_workers)
+                .build();
+            let obj = self.obj();
+            share_mcp.connect_active_notify(glib::clone!(
+                #[weak]
+                obj,
+                move |row| {
+                    obj.imp().edit_agent_profile(driver, |p| {
+                        p.share_mcp_with_workers = row.is_active();
+                    });
+                }
+            ));
+            group.add(&share_mcp);
+        }
         self.add_agent_detail_rows_linked(&group, driver, &profile, dialog, Some(detected));
         group
     }
@@ -3568,6 +3594,23 @@ pub(super) mod tests {
         for d in [Driver::Claude, Driver::Codex] {
             assert!(!available(d), "{d:?} saved off");
             assert!(!own(d).is_active());
+        }
+
+        // Claude and Codex workers can take the user's MCP servers, so each has the switch.
+        for d in Driver::ALL {
+            let i = Driver::ALL.iter().position(|x| *x == d).unwrap();
+            let share = switch_rows(agent_groups[i].upcast_ref())
+                .into_iter()
+                .find(|r| r.title() == "Share my MCP servers with delegated workers");
+            assert_eq!(
+                share.is_some(),
+                matches!(d, Driver::Claude | Driver::Codex),
+                "{d:?}"
+            );
+            if let Some(share) = share {
+                share.set_active(false);
+                assert!(!imp.agent_profile_now(d).share_mcp_with_workers, "{d:?}");
+            }
         }
         imp.config.borrow_mut().profiles = original;
     }

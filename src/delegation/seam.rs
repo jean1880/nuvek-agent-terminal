@@ -10,7 +10,7 @@ use agent_core::adapter::{Driver, Mode};
 use agent_core::delegation::authority::{InheritedAuthority, TaskMode};
 use agent_core::delegation::ipc::{Call, CallOutcome, Hello, Welcome};
 use agent_core::delegation::launch::ChildMcpGrants;
-use agent_core::delegation::mailbox::{DeliveryPlan, MessageKind};
+use agent_core::delegation::mailbox::{DeliveryPlan, Direction, MessageKind};
 use agent_core::delegation::sandbox::SandboxedCommands;
 use agent_core::delegation::scope::{Scope, ScopedEnvelope};
 use agent_core::delegation::wire::WorkerSummary;
@@ -83,6 +83,21 @@ impl std::fmt::Debug for LaunchBinding {
     }
 }
 
+/// Where a Claude child's inherited MCP servers are read from (off the main thread, inside
+/// `prepare_binding`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InheritMcpSource {
+    /// `~/.claude.json` or `$CLAUDE_CONFIG_DIR/.claude.json`.
+    pub claude_json: Option<PathBuf>,
+    /// The worker's working directory.
+    pub worker_dir: PathBuf,
+    /// The root thread's folder, where an inherited server that names none starts.
+    pub root_dir: String,
+    /// The repository root (for a lease worktree, its `source_repo`; for a shared folder,
+    /// discovered by walking ancestors for `.git` if unset).
+    pub repo_root: Option<PathBuf>,
+}
+
 /// Input of `launch::prepare_binding` (blocking; run in `gio::spawn_blocking`).
 #[derive(Debug, Clone)]
 pub(crate) struct BindingRequest {
@@ -98,7 +113,12 @@ pub(crate) struct BindingRequest {
     pub instance: InstanceNonce,
     pub rundir: RuntimeDir,
     /// Snapshot of validated explicit child MCP grants for this generation (Claude children only).
+    /// The root thread's folder, where an explicit `child_mcp` server starts.
+    pub mcp_folder: Option<String>,
     pub child_mcp: ChildMcpGrants,
+    /// When `Some`, inherit the root's MCP servers from these locations (Claude children only,
+    /// read off the main thread during `prepare_binding`).
+    pub inherit_mcp: Option<InheritMcpSource>,
     /// A Claude child that runs its commands sandboxed gets its sandbox in its arguments.
     pub sandboxed: Option<SandboxedCommands>,
 }
@@ -112,8 +132,11 @@ pub(crate) struct PreparedBinding {
     pub launch: LaunchBinding,
     /// The Claude overlay file, unlinked only after this generation's observed exit.
     pub overlay: Option<PathBuf>,
-    /// The exact child MCP grants written into this generation's overlay (Claude children only).
+    /// The exact child MCP grants (explicit + inherited) written into this generation's overlay
+    /// (Claude children only).
     pub child_mcp: ChildMcpGrants,
+    /// Redacted notices produced while loading inherited MCP configuration (never fails launch).
+    pub notices: Vec<String>,
 }
 
 /// A child profile resolved for launch (from the window's cached detection). `env.unset` already
@@ -353,6 +376,9 @@ pub(crate) struct ChildSandbox {
     /// adapter's sandbox is withdrawn for good (Codex then requests the ordinary policy, which
     /// asks for every command, from its next turn).
     pub live: Rc<dyn Fn() -> bool>,
+    /// Called once, as the session withdraws the adapter's sandbox (before the start or command
+    /// that follows): the worker's read-back then expects its later turns to ask.
+    pub withdrawn: Rc<dyn Fn()>,
 }
 
 #[derive(Default)]
@@ -372,6 +398,7 @@ pub(crate) enum InputSource {
     Message {
         id: MessageId,
         kind: MessageKind,
+        direction: Direction,
     },
 }
 

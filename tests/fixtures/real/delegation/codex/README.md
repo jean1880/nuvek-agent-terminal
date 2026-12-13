@@ -28,5 +28,11 @@ Drivers: `target/delegation/codex/s1..s9*.py` (git-ignored), run as `python3 -I 
 | `d5-d7-steer-interrupt-death` | s6 | `turn/steer` during a `slow` tool call, stale ids, idle follow-up turn, `turn/interrupt`, `die` tool |
 | `d5-steer-turn-end-race` | s7 | `turn/steer` fired on `item/completed` of the final `agentMessage`, 5 trials |
 | `d6-sandbox-policy` | s8 | shell write under `readOnly` / `workspaceWrite`, forced to attempt (last run overwrote earlier s8 frames) |
+| `d8-mcp-layers` | | `config/read {includeLayers:true, cwd}` in a trusted repository: the user file defines `fake` and `shared`, the project's `.codex/config.toml` adds `planted` and arguments to `shared` |
+| `d9-plan-mcp-approval` | | `thread/start` with `approvalPolicy` `{granular: {mcp_elicitations: true, rest false}}` (`experimentalApi`), `default_tools_approval_mode` `prompt`; one tool call, its elicitation accepted |
+
+`d8` and `d9` were recorded 2026-12-13 with no credentials: a temporary `HOME` and `CODEX_HOME`, a local mock model
+provider and a stdio fake MCP server, temporary paths rewritten to `/home/user`. Only responses, server requests,
+`turn/*` and `mcpToolCall` items are kept.
 
 Model-dependent outputs (what the model said) are not contractual; the protocol frames are.

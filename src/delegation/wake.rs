@@ -12,7 +12,7 @@
 //! and the budget are `agent_core::delegation::wake`.
 use super::supervisor::{Supervisor, WorkerRt};
 use crate::chat::session::{ChatSession, HeldNews, TakenNews, WakeOutcome};
-use agent_core::delegation::wake::{self, Item, Outcome, Shown};
+use agent_core::delegation::wake::{self, Item, Outcome, PeerSender, Shown};
 use agent_core::delegation::{MessageId, RunId, WorkerId};
 use gtk4::glib;
 use std::rc::{Rc, Weak};
@@ -34,6 +34,26 @@ fn model_of(w: &WorkerRt) -> Option<String> {
     identity.model.effective.or(identity.model.requested)
 }
 
+/// Pushes `item` into `root`'s wake queue unless the app is shutting down, `root` closed, or
+/// the user stopped `root` (its session holds wakes). Returns whether `item` was queued.
+fn enqueue_wake_item(state: &mut super::supervisor::Runtime, root: &WorkerId, item: Item) -> bool {
+    if state.shutting_down || state.roots.get(root).is_none_or(|r| r.closed) {
+        return false;
+    }
+    // Stopped by the user: news that lands after the stop (a child's end the store had not yet
+    // confirmed when the user stopped, or a peer message) is not queued either, or the user's
+    // next message would let it through. It stays in the root's mailbox.
+    if state
+        .workers
+        .get(root)
+        .and_then(WorkerRt::session)
+        .is_some_and(|session| session.wakes_held())
+    {
+        return false;
+    }
+    state.wakes.entry(root.clone()).or_default().push(item)
+}
+
 impl Supervisor {
     /// Queues `child`'s news for its parent, when that parent is the tree's root (a nested
     /// parent is a worker in a run of its own, which its own parent hears the end of). `text`
@@ -47,7 +67,7 @@ impl Supervisor {
         text: &str,
         shown: Shown,
     ) {
-        let root = {
+        let queued = {
             let mut state = self.state.borrow_mut();
             let Some(w) = state.workers.get(child) else {
                 return;
@@ -63,30 +83,60 @@ impl Supervisor {
                 driver: w.driver,
                 model: model_of(w),
                 outcome,
+                peer_sender: None,
                 text: agent_core::redact::redact(text),
                 shown,
             };
-            if state.shutting_down || state.roots.get(&root).is_none_or(|r| r.closed) {
-                return;
-            }
-            // Stopped by the user: news that lands after the stop (a child's end the store had
-            // not yet confirmed when the user stopped) is not queued either, or the user's next
-            // message would let it through. It stays in the root's mailbox.
-            if state
-                .workers
-                .get(&root)
-                .and_then(WorkerRt::session)
-                .is_some_and(|session| session.wakes_held())
-            {
-                return;
-            }
-            if !state.wakes.entry(root.clone()).or_default().push(item) {
-                return;
-            }
-            root
+            enqueue_wake_item(&mut state, &root, item).then_some(root)
         };
-        info!(%child, %root, ?outcome, "sub-agent news queued for its root");
-        self.schedule_wake(&root, WAKE_COALESCE);
+        if let Some(root) = queued {
+            info!(%child, %root, ?outcome, "sub-agent news queued for its root");
+            self.schedule_wake(&root, WAKE_COALESCE);
+        }
+    }
+
+    /// Queues a peer message (`sender` -> `recipient`) for `recipient`'s parent, when that parent
+    /// is the tree's root. Follows the same redaction, budget, coalescing and stop rules as
+    /// [`Self::queue_wake`].
+    pub(super) fn queue_peer_wake(
+        self: &Rc<Self>,
+        sender: &WorkerId,
+        recipient: &WorkerId,
+        text: &str,
+        shown: Shown,
+    ) {
+        let queued = {
+            let mut state = self.state.borrow_mut();
+            let (Some(from), Some(to)) = (state.workers.get(sender), state.workers.get(recipient))
+            else {
+                return;
+            };
+            if to.row.parent_id.as_deref() != Some(to.root.as_str()) {
+                return;
+            }
+            let root = to.root.clone();
+            let item = Item {
+                worker: recipient.clone(),
+                run: None,
+                name: to.row.name.clone(),
+                driver: to.driver,
+                model: model_of(to),
+                outcome: Outcome::PeerMessage,
+                peer_sender: Some(PeerSender {
+                    worker: sender.clone(),
+                    name: from.row.name.clone(),
+                    driver: from.driver,
+                    model: model_of(from),
+                }),
+                text: agent_core::redact::redact(text),
+                shown,
+            };
+            enqueue_wake_item(&mut state, &root, item).then_some(root)
+        };
+        if let Some(root) = queued {
+            info!(%sender, %recipient, %root, "peer message news queued for recipient's root");
+            self.schedule_wake(&root, WAKE_COALESCE);
+        }
     }
 
     /// A page was shown to `caller`: it covered every event of `scope` up to `through`, and
@@ -214,7 +264,7 @@ impl Supervisor {
         let text = wake::frame(&items, dropped, wake::WAKE_BUDGET);
         // No borrow is held: the session's notice reaches the window synchronously.
         match session.wake_with(&text) {
-            WakeOutcome::Started | WakeOutcome::Noticed => {
+            WakeOutcome::Started => {
                 if let Some(queue) = self.state.borrow_mut().wakes.get_mut(root) {
                     queue.delivered();
                 }

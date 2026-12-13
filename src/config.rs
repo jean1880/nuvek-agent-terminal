@@ -157,10 +157,15 @@ pub struct Profile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headroom_probe: Option<agent_core::headroom_probe::HeadroomProbe>,
     /// Optional explicit stdio MCP server definitions and exact tool allowlists granted to
-    /// delegated Claude children launched from this profile. Empty by default: delegated
-    /// children see only `agent_terminal`.
+    /// delegated Claude children launched from this profile. Empty by default.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub child_mcp_servers: Vec<agent_core::delegation::launch::ChildMcpServer>,
+    /// Whether delegated Claude and Codex workers launched from this profile inherit the user's
+    /// MCP servers: Claude's from `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json`) and
+    /// `.mcp.json`, Codex's from `$CODEX_HOME/config.toml`. On by default; turn off to give
+    /// delegated workers only `agent_terminal` (plus any explicit `child_mcp_servers`).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub share_mcp_with_workers: bool,
 }
 
 /// A blank profile with a fresh id, so the invariant holds for `..Profile::default()` too.
@@ -193,6 +198,7 @@ impl Default for Profile {
             free_to_run: None,
             headroom_probe: None,
             child_mcp_servers: Vec::new(),
+            share_mcp_with_workers: true,
         }
     }
 }
@@ -1347,6 +1353,10 @@ pub fn mirror_approval_policy(config: &TerminalConfig) {
 
 const fn default_true() -> bool {
     true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
 }
 
 /// Variables stripped from a session's inherited environment by default.
@@ -3682,6 +3692,35 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
         let loaded = TerminalConfig::load_from(&path);
         assert_eq!(loaded.profiles[0].child_mcp_servers, expected);
+    }
+
+    #[test]
+    fn share_mcp_with_workers_defaults_on_round_trips_off_and_survives_duplicate() {
+        assert!(Profile::default().share_mcp_with_workers);
+        // An older profile without the field defaults to sharing MCP servers.
+        let old: Profile =
+            serde_json::from_str(r#"{"name": "Claude", "command": "claude"}"#).unwrap();
+        assert!(old.share_mcp_with_workers);
+        assert!(serde_json::to_value(&old)
+            .unwrap()
+            .get("share_mcp_with_workers")
+            .is_none());
+
+        let mut opted_out = old.clone();
+        opted_out.share_mcp_with_workers = false;
+        assert!(!opted_out.duplicate("Copy").share_mcp_with_workers);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let config = TerminalConfig {
+            profiles: vec![opted_out],
+            ..TerminalConfig::default()
+        };
+        config.save_to(&path);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("\"share_mcp_with_workers\": false"), "{text}");
+        let loaded = TerminalConfig::load_from(&path);
+        assert!(!loaded.profiles[0].share_mcp_with_workers);
     }
 
     #[test]

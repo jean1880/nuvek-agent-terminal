@@ -470,6 +470,11 @@ pub enum Action {
     /// Run a separate one-shot process (agy `-p /model --output-format json`); its stdout goes
     /// to [`Adapter::feed_side`] with the same request id.
     SideProcess { id: String, argv: Vec<String> },
+    /// Call [`Adapter::on_timeout`] after this delay, only on this process's adapter.
+    WakeAfter {
+        id: String,
+        after: std::time::Duration,
+    },
 }
 
 /// What an adapter has to say outside a call's return value (see [`Adapter::drain_outbox`]).
@@ -556,6 +561,10 @@ pub trait Adapter {
     fn feed_stderr(&mut self, line: &str) -> Vec<Envelope>;
     /// Whole stdout of a finished [`Action::SideProcess`].
     fn feed_side(&mut self, id: &str, stdout: &str, success: bool) -> Vec<Envelope>;
+    /// A requested wake-up. An answered or retired request must produce nothing.
+    fn on_timeout(&mut self, _id: &str) -> Vec<Envelope> {
+        Vec::new()
+    }
     /// The process exited: close open items as interrupted, expire live approvals.
     fn on_exit(&mut self, code: Option<i32>) -> Vec<Envelope>;
     /// Output the adapter produced on its own initiative: actions to carry out like
@@ -591,6 +600,15 @@ pub trait Adapter {
     /// [`Self::supervise_as_child`], before the first launch; the default ignores it (Claude's
     /// sandbox is in its launch arguments).
     fn sandbox_child_commands(&mut self, _sandbox: crate::delegation::sandbox::SandboxedCommands) {}
+    /// Whether a supervised child takes the user's own MCP servers from its next launch on
+    /// (Codex, which decides them at launch from its own `config/read`): `Some` the root
+    /// thread's folder, where a server naming none starts. The default ignores it: Claude's are
+    /// in its launch overlay.
+    fn share_child_mcp(&mut self, _folder: Option<String>) {}
+
+    /// The repository instructions a supervised child's next process is told, where its CLI
+    /// will not load them itself (a Codex child's folder is untrusted).
+    fn set_project_instructions(&mut self, _text: Option<String>) {}
     /// Takes back [`Self::sandbox_child_commands`] for good (the setting was turned off, or the
     /// worker was narrowed): the next start or turn requests the ordinary child policy, which
     /// asks for every command. The default ignores it.

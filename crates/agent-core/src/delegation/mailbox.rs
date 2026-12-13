@@ -38,9 +38,41 @@ impl MessageKind {
 pub enum Direction {
     ParentToChild,
     ChildToParent,
+    /// Between two workers under the same root where neither is the other's parent
+    /// (siblings, cousins, or other relatives in the tree).
+    Peer,
+}
+
+/// Resolves the message direction between `sender` and `recipient` within the same root's tree.
+///
+/// - Direct parent → child, or the root (`sender_parent.is_none()`) → any non-root descendant:
+///   `ParentToChild` (sender's mode ceiling, `instruction`/`reply` only, no peer wake).
+/// - Direct child → parent: `ChildToParent`.
+/// - Any other pair of non-root workers under the same root (excluding self): `Peer` (any kind,
+///   sender's mode ceiling, capability ceiling for `instruction`, wakes recipient's root parent).
+/// - Self, or a non-direct-child targeting the root: `None` (`not_found`).
+pub fn resolve_direction(
+    sender: &str,
+    sender_parent: Option<&str>,
+    recipient: &str,
+    recipient_parent: Option<&str>,
+) -> Option<Direction> {
+    if sender == recipient {
+        return None;
+    }
+    if recipient_parent == Some(sender) || (sender_parent.is_none() && recipient_parent.is_some()) {
+        Some(Direction::ParentToChild)
+    } else if sender_parent == Some(recipient) {
+        Some(Direction::ChildToParent)
+    } else if recipient_parent.is_some() {
+        Some(Direction::Peer)
+    } else {
+        None
+    }
 }
 
 /// Parent→child: `instruction`, `reply`. Child→parent: `report`, `question`, `reply`.
+/// Peer (sibling/cousin/relative under the same root): any kind.
 pub fn kind_allowed(dir: Direction, kind: MessageKind) -> bool {
     match (dir, kind) {
         (Direction::ParentToChild, MessageKind::Instruction | MessageKind::Reply) => true,
@@ -50,6 +82,13 @@ pub fn kind_allowed(dir: Direction, kind: MessageKind) -> bool {
             MessageKind::Report | MessageKind::Question | MessageKind::Reply,
         ) => true,
         (Direction::ChildToParent, MessageKind::Instruction) => false,
+        (
+            Direction::Peer,
+            MessageKind::Instruction
+            | MessageKind::Report
+            | MessageKind::Question
+            | MessageKind::Reply,
+        ) => true,
     }
 }
 
@@ -741,12 +780,15 @@ mod tests {
 
     #[test]
     fn kinds_follow_the_direction_rules() {
-        let allowed: Vec<(Direction, MessageKind)> =
-            [Direction::ParentToChild, Direction::ChildToParent]
-                .into_iter()
-                .flat_map(|d| MessageKind::ALL.into_iter().map(move |k| (d, k)))
-                .filter(|(d, k)| kind_allowed(*d, *k))
-                .collect();
+        let allowed: Vec<(Direction, MessageKind)> = [
+            Direction::ParentToChild,
+            Direction::ChildToParent,
+            Direction::Peer,
+        ]
+        .into_iter()
+        .flat_map(|d| MessageKind::ALL.into_iter().map(move |k| (d, k)))
+        .filter(|(d, k)| kind_allowed(*d, *k))
+        .collect();
         assert_eq!(
             allowed,
             vec![
@@ -755,7 +797,55 @@ mod tests {
                 (Direction::ChildToParent, MessageKind::Report),
                 (Direction::ChildToParent, MessageKind::Question),
                 (Direction::ChildToParent, MessageKind::Reply),
+                (Direction::Peer, MessageKind::Instruction),
+                (Direction::Peer, MessageKind::Report),
+                (Direction::Peer, MessageKind::Question),
+                (Direction::Peer, MessageKind::Reply),
             ]
+        );
+    }
+
+    #[test]
+    fn resolve_direction_classifies_tree_relationships() {
+        // Direct parent -> child and root -> grandchild are both ParentToChild.
+        assert_eq!(
+            resolve_direction("w_root", None, "w_child", Some("w_root")),
+            Some(Direction::ParentToChild)
+        );
+        assert_eq!(
+            resolve_direction("w_root", None, "w_grand", Some("w_child")),
+            Some(Direction::ParentToChild)
+        );
+        // Direct child -> parent (root or non-root).
+        assert_eq!(
+            resolve_direction("w_child", Some("w_root"), "w_root", None),
+            Some(Direction::ChildToParent)
+        );
+        assert_eq!(
+            resolve_direction("w_grand", Some("w_child"), "w_child", Some("w_root")),
+            Some(Direction::ChildToParent)
+        );
+        // Siblings, cousins, and grandchild -> non-root grandparent are Peer.
+        assert_eq!(
+            resolve_direction("w_a", Some("w_root"), "w_b", Some("w_root")),
+            Some(Direction::Peer)
+        );
+        assert_eq!(
+            resolve_direction("w_a1", Some("w_a"), "w_b1", Some("w_b")),
+            Some(Direction::Peer)
+        );
+        assert_eq!(
+            resolve_direction("w_g", Some("w_p"), "w_gp", Some("w_root")),
+            Some(Direction::Peer)
+        );
+        // Self and grandchild -> root are refused.
+        assert_eq!(
+            resolve_direction("w_a", Some("w_root"), "w_a", Some("w_root")),
+            None
+        );
+        assert_eq!(
+            resolve_direction("w_grand", Some("w_child"), "w_root", None),
+            None
         );
     }
 }

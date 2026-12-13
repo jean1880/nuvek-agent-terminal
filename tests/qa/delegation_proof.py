@@ -166,7 +166,9 @@ def export_proof_fixtures(source, destination):
         elif name == "claude":
             if frame.get("type") == "system" and frame.get("subtype") == "init":
                 safe = {"type": "system", "subtype": "init", "tools": [tool for tool in frame.get("tools", [])
-                        if tool in {"Read", "Glob", "Grep", "Edit", "Write", "NotebookEdit", "Bash"}]}
+                        if tool in {"Read", "Glob", "Grep", "Edit", "Write", "NotebookEdit", "Bash", "Monitor",
+                                    "TaskStop", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "WebFetch",
+                                    "WebSearch"}]}
             elif frame.get("type") == "control_request" and frame.get("request", {}).get("tool_name") == "Bash":
                 safe = {"type": "control_request", "request": {"subtype": "can_use_tool", "tool_name": "Bash",
                         "input": arguments(frame["request"].get("input"))}}
@@ -675,7 +677,7 @@ def claude_proof(base, output):
     overlay.write_text(json.dumps({"mcpServers": {"agent_terminal": {"command": sys.executable,
                        "args": [str(HERE), "--mcp-child"], "env": {"PROOF_LOG": str(log), "PROOF_CAP": canary}}}}))
     overlay.chmod(0o600)
-    tools = ["Read", "Glob", "Grep", "Edit", "Write", "NotebookEdit", "Bash"]
+    tools = ["Read", "Glob", "Grep", "Edit", "Write", "NotebookEdit", "Bash", "Monitor", "TaskStop", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "WebFetch", "WebSearch"]
     with ModelFixture() as model:
         env["ANTHROPIC_BASE_URL"] = model.url
         argv = [shutil.which("claude"), "--output-format", "stream-json", "--verbose", "--input-format", "stream-json",

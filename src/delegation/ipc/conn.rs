@@ -24,7 +24,7 @@ use agent_core::delegation::{ErrorCode, ToolError};
 use gtk4::gio;
 use gtk4::gio::prelude::*;
 use gtk4::glib;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use super::IpcServer;
 use crate::delegation::seam::{ConnId, PeerFacts};
@@ -144,7 +144,7 @@ pub(super) fn close_io(io: &gio::SocketConnection) {
 }
 
 /// The peer's pid from `SO_PEERCRED`, through `gio::Credentials`.
-fn peer_facts(io: &gio::SocketConnection) -> PeerFacts {
+pub(super) fn peer_facts(io: &gio::SocketConnection) -> PeerFacts {
     let pid = io
         .socket()
         .credentials()
@@ -184,6 +184,12 @@ pub(super) fn start(server: &Rc<IpcServer>, id: ConnId, io: gio::SocketConnectio
         glib::timeout_future(hello).await;
         if let Some(conn) = weak.upgrade() {
             if conn.phase.get() == Phase::PreAuth {
+                warn!(
+                    conn = conn.id.0,
+                    peer_pid = ?conn.peer.pid,
+                    reason = "hello deadline expired",
+                    "delegation connection closed"
+                );
                 close(&conn, "no hello before the deadline");
             }
         }
@@ -301,7 +307,15 @@ async fn pump(conn: Rc<Conn>, deadline: Duration) {
         match glib::future_with_timeout(deadline, out.write_all_future(bytes, PRIORITY)).await {
             Ok(Ok((bytes, written, None))) if written == bytes.len() => {}
             Ok(_) => return close(&conn, "write failed"),
-            Err(_) => return close(&conn, "write deadline missed"),
+            Err(_) => {
+                warn!(
+                    conn = conn.id.0,
+                    peer_pid = ?conn.peer.pid,
+                    reason = "write deadline expired",
+                    "delegation connection closed"
+                );
+                return close(&conn, "write deadline missed");
+            }
         }
         if let (Some(id), Some(server)) = (call, conn.server.upgrade()) {
             server.dispatcher.delivered(conn.id, id);
@@ -350,7 +364,15 @@ async fn read_loop(conn: Rc<Conn>) {
                 let left = at.saturating_duration_since(Instant::now());
                 match glib::future_with_timeout(left, read).await {
                     Ok(r) => r,
-                    Err(_) => return close(&conn, "frame body deadline missed"),
+                    Err(_) => {
+                        warn!(
+                            conn = conn.id.0,
+                            peer_pid = ?conn.peer.pid,
+                            reason = "frame body deadline expired",
+                            "delegation connection closed"
+                        );
+                        return close(&conn, "frame body deadline missed");
+                    }
                 }
             }
             None => read.await,
@@ -417,6 +439,13 @@ async fn on_frame(conn: &Rc<Conn>, frame: Frame) -> bool {
                     send(conn, Frame::Welcome(welcome))
                 }
                 Err(error) => {
+                    warn!(
+                        conn = conn.id.0,
+                        peer_pid = ?conn.peer.pid,
+                        code = ?error.code,
+                        reason = %error.message,
+                        "delegation connection refused"
+                    );
                     drain(conn, Frame::Refused { error });
                     false
                 }

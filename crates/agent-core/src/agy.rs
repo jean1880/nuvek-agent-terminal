@@ -336,8 +336,10 @@ impl AgyAdapter {
         if let Some(id) = &step.conversation_id {
             self.conversation = Some(id.clone());
         }
-        if let Some(usage) = step.usage.as_ref().filter(|u| u.input_tokens > 0) {
-            self.step_input_tokens = Some(usage.input_tokens);
+        if let Some(input) = step.usage.as_ref().and_then(|u| u.input_tokens) {
+            if input > 0 {
+                self.step_input_tokens = Some(input);
+            }
         }
         // A missing index collapses onto 0; agy always sets it in practice.
         let index = step.step_index.unwrap_or(0);
@@ -548,8 +550,8 @@ impl AgyAdapter {
             result
                 .usage
                 .as_ref()
-                .filter(|u| u.input_tokens > 0)
-                .map(|u| u.input_tokens)
+                .and_then(|u| u.input_tokens)
+                .filter(|input| *input > 0)
         }) {
             self.context_tokens = input;
         }
@@ -1125,14 +1127,14 @@ struct ResultFrame {
 
 #[derive(Debug, Default, Deserialize)]
 struct AgyUsage {
-    #[serde(default, deserialize_with = "null_default")]
-    input_tokens: u64,
-    #[serde(default, deserialize_with = "null_default")]
-    output_tokens: u64,
-    #[serde(default, deserialize_with = "null_default")]
-    thinking_tokens: u64,
-    #[serde(default, deserialize_with = "null_default")]
-    cache_read_tokens: u64,
+    #[serde(default)]
+    input_tokens: Option<u64>,
+    #[serde(default)]
+    output_tokens: Option<u64>,
+    #[serde(default)]
+    thinking_tokens: Option<u64>,
+    #[serde(default)]
+    cache_read_tokens: Option<u64>,
 }
 
 impl From<&AgyUsage> for Usage {
@@ -1197,14 +1199,21 @@ mod tests {
         let mut adapter = AgyAdapter::default();
         let result = r#"{"event":"result","result":{"status":"SUCCESS","denied_actions":null,"error":null,"usage":{"input_tokens":null,"output_tokens":3}}}"#;
         let evs = adapter.feed(result);
-        assert!(
-            evs.iter().any(|e| matches!(
-                e.event,
-                Event::TurnCompleted {
-                    state: TurnState::Completed,
-                    ..
-                }
-            )),
+        let usage = evs.iter().find_map(|e| match &e.event {
+            Event::TurnCompleted {
+                state: TurnState::Completed,
+                usage,
+                ..
+            } => Some(usage.clone()),
+            _ => None,
+        });
+        // A count agy gave no number for stays unknown, never zero.
+        assert_eq!(
+            usage,
+            Some(Some(Usage {
+                output_tokens: Some(3),
+                ..Usage::default()
+            })),
             "{evs:?}"
         );
     }
@@ -1271,9 +1280,9 @@ mod tests {
             Event::TurnCompleted { state, usage, .. } => {
                 assert_eq!(*state, TurnState::Completed);
                 let u = usage.as_ref().expect("usage");
-                assert_eq!(u.input_tokens, 52386);
-                assert_eq!(u.output_tokens, 1681);
-                assert_eq!(u.reasoning_tokens, 1048);
+                assert_eq!(u.input_tokens, Some(52386));
+                assert_eq!(u.output_tokens, Some(1681));
+                assert_eq!(u.reasoning_tokens, Some(1048));
             }
             other => panic!("expected TurnCompleted, got {other:?}"),
         }

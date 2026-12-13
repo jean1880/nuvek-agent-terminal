@@ -275,9 +275,11 @@ impl DelegationHooks for Hooks {
             spec.sandboxed.is_some()
                 && sup.sandbox_setting_holds(spec.sandbox_since)
                 && !(spec.driver == Driver::Claude && super::authority::claude_sandbox_broken())
+                && !super::child::managed_rules_out(spec.driver, spec.mode)
         });
         let lost = prepared_sandboxed && !holds;
         if lost {
+            let mode = state.child_specs.get(&self.worker).map(|spec| spec.mode);
             if let Some(spec) = state.child_specs.get_mut(&self.worker) {
                 spec.sandboxed = None;
             }
@@ -290,6 +292,15 @@ impl DelegationHooks for Hooks {
                     launch
                         .argv_tail
                         .drain(at..(at + 2).min(launch.argv_tail.len()));
+                }
+                // A plan worker's `Bash` came with its sandbox, and goes with it.
+                if let (Some(mode), Some(at)) =
+                    (mode, launch.argv_tail.iter().position(|a| a == "--tools"))
+                {
+                    if let Some(tools) = launch.argv_tail.get_mut(at + 1) {
+                        *tools =
+                            agent_core::delegation::launch::claude_child_tools_unsandboxed(mode);
+                    }
                 }
             }
             tracing::info!(worker = %self.worker, "a worker's commands ask again: its sandbox was withdrawn before it started");
@@ -421,7 +432,7 @@ impl DelegationHooks for Hooks {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             return;
         };
-        let step = {
+        let (step, note) = {
             let mut state = sup.state.borrow_mut();
             let Some(w) = state.workers.get_mut(&self.worker) else {
                 return;
@@ -436,8 +447,17 @@ impl DelegationHooks for Hooks {
                 &v,
                 &sup.limits,
             );
-            w.readback.line(&v)
+            let step = w.readback.line(&v);
+            if let Some(inherited) = w.readback.take_inherited_mcp() {
+                *w.child_mcp.borrow_mut() = inherited;
+            }
+            let note = w.readback.take_note().zip(w.session());
+            (step, note)
         };
+        // Before the step stops the process, and outside the borrow its publication takes.
+        if let Some((text, session)) = note {
+            session.note(text);
+        }
         // A call this line showed may be awaited by its attestation.
         sup.state_changed(&self.worker);
         sup.readback_step(&self.worker, step);
@@ -597,6 +617,11 @@ impl Supervisor {
                 &worker,
                 "rebind_required",
                 "agy bridge hello window expired",
+            );
+            sup.note_bridge_issue(
+                &worker,
+                "Delegation bridge did not connect within its hello window; rebind required."
+                    .to_owned(),
             );
             sup.begin_revoke(&data.0, RevocationEvent::GenerationExited(worker.clone()));
             if let Some(session) = data.1 {

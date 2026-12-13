@@ -535,9 +535,24 @@ fn messages_between_a_worker_and_its_parent_are_rows() {
         &msg(Direction::ParentToChild, "w_rootroot", "w_abcdefgh"),
         None,
     );
+    workers(
+        &mut a,
+        vec![
+            worker_snapshot("w_abcdefgh", WorkerState::Running),
+            worker_snapshot("w_ijklmnop", WorkerState::Running),
+        ],
+        vec![],
+    );
+    a.apply_root(&msg(Direction::Peer, "w_abcdefgh", "w_ijklmnop"), None);
     assert_eq!(
         kinds(&a),
-        vec!["Main:fork:S1", "msg:S1->Main", "msg:Main->S1"]
+        vec![
+            "Main:fork:S1",
+            "msg:S1->Main",
+            "msg:Main->S1",
+            "Main:fork:S2",
+            "msg:S1->S2",
+        ]
     );
 }
 

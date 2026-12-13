@@ -437,15 +437,23 @@ impl Workers {
     }
 
     /// What a message `from` one worker `to` another says of their cards: told by the one that
-    /// started it, or said back to that one.
-    fn heard(&self, from: &WorkerId, to: &WorkerId) -> News {
-        let starter = self.worker(from.as_str());
-        let up = starter.is_some_and(|w| w.summary.parent_id.as_ref() == Some(to));
+    /// started it, said back to that one, or (for peers) up from the sender and down to the
+    /// recipient along their tree lines.
+    fn heard(&self, from: &WorkerId, to: &WorkerId) -> Vec<News> {
+        let sender = self.worker(from.as_str());
+        let recipient = self.worker(to.as_str());
+        let up = sender.is_some_and(|w| w.summary.parent_id.as_ref() == Some(to));
         if up {
-            News::Said(from.as_str().to_owned())
-        } else {
-            News::Told(to.as_str().to_owned())
+            return vec![News::Said(from.as_str().to_owned())];
         }
+        let down = recipient.is_some_and(|w| w.summary.parent_id.as_ref() == Some(from));
+        if down || sender.is_none() {
+            return vec![News::Told(to.as_str().to_owned())];
+        }
+        vec![
+            News::Said(from.as_str().to_owned()),
+            News::Told(to.as_str().to_owned()),
+        ]
     }
 
     pub(super) fn summaries(&self) -> Vec<SubagentSummary> {
@@ -718,8 +726,9 @@ impl WorkerSubscriber for Subscriber {
         let Some(inner) = view.and_then(|view| view.imp().inner.borrow().clone()) else {
             return;
         };
-        let news = inner.delegation.borrow().heard(from, to);
-        inner.activity_panel.tell(news);
+        for news in inner.delegation.borrow().heard(from, to) {
+            inner.activity_panel.tell(news);
+        }
         inner.queue_worker_flush();
     }
     fn registry(&self, root_thread: &str, workers: &[WorkerSummary]) {
@@ -748,6 +757,7 @@ impl WorkerSubscriber for Subscriber {
         }
         drop(state);
         inner.queue_worker_flush();
+        inner.open_pending_inspect();
         let at = Some(super::activity_map::now_ms());
         let revision = inner.activity.borrow().revision;
         {
@@ -805,6 +815,15 @@ impl Subscriber {
 }
 
 impl ChatView {
+    /// Opens `worker` in the inspector, at once or when the registry first lists it.
+    pub(crate) fn inspect_worker(&self, worker: &str) {
+        let Some(inner) = self.imp().inner.borrow().clone() else {
+            return;
+        };
+        *inner.pending_inspect.borrow_mut() = Some(worker.to_owned());
+        inner.open_pending_inspect();
+    }
+
     pub(crate) fn delegation_subscriber(&self, root_thread: &str) -> Rc<dyn WorkerSubscriber> {
         Rc::new(Subscriber {
             root_thread: root_thread.to_owned(),
@@ -1106,6 +1125,25 @@ impl Inner {
         LAST_WORKER_NOTICE.with(|last| *last.borrow_mut() = Some(message.to_owned()));
         if let Some(overlay) = self.widget.upgrade().and_then(|view| view.toast_overlay()) {
             overlay.add_toast(adw::Toast::new(message));
+        }
+    }
+
+    fn open_pending_inspect(self: &Rc<Self>) {
+        let Some(id) = self.pending_inspect.borrow().clone() else {
+            return;
+        };
+        let open = self.worker_inspector.borrow().clone();
+        if let Some(open) = open {
+            if open.worker == id {
+                self.pending_inspect.borrow_mut().take();
+                return;
+            }
+            if self.delegation.borrow().worker(&id).is_some() {
+                open.panel.dialog().force_close();
+            }
+        }
+        if self.open_worker(&id) {
+            self.pending_inspect.borrow_mut().take();
         }
     }
 
@@ -1744,6 +1782,7 @@ pub(crate) mod tests {
             delegation: DelegationStatus::new(DelegationStatusCode::Available),
             last_activity: None,
             waiting_on_user: false,
+            usage: None,
             updated_at: "2026-10-15T00:00:00Z".into(),
         }
     }
@@ -1910,9 +1949,18 @@ pub(crate) mod tests {
         // Whichever of the two a message is between is the one whose line it runs along.
         let [root, one, two] = ["w_rootroot", "w_childone", "w_childtwo"]
             .map(|id| WorkerId::parse(id).expect("worker"));
-        assert_eq!(workers.heard(&one, &two), News::Told("w_childtwo".into()));
-        assert_eq!(workers.heard(&two, &one), News::Said("w_childtwo".into()));
-        assert_eq!(workers.heard(&root, &one), News::Told("w_childone".into()));
+        assert_eq!(
+            workers.heard(&one, &two),
+            vec![News::Told("w_childtwo".into())]
+        );
+        assert_eq!(
+            workers.heard(&two, &one),
+            vec![News::Said("w_childtwo".into())]
+        );
+        assert_eq!(
+            workers.heard(&root, &one),
+            vec![News::Told("w_childone".into())]
+        );
         let parents: Vec<_> = workers.summaries().into_iter().map(|a| a.parent).collect();
         assert_eq!(
             parents,
@@ -2675,6 +2723,7 @@ pub(crate) mod tests {
     /// Called by the existing construction smoke test on its private display.
     pub(crate) fn ui_checks() {
         worker_shelf_ui_checks();
+        inspect_before_listed_ui_checks();
         bypass_allows_worker_requests_ui_checks();
         requests_across_runs_ui_checks();
         let backend = Rc::new(Backend {
@@ -2858,6 +2907,29 @@ pub(crate) mod tests {
         subscriber.registry("root-thread", &[idle]);
         inner.refresh_status();
         assert_eq!(inner.thinking.shown(), None);
+    }
+
+    /// A worker asked for before the registry lists it is inspected once it does, once.
+    fn inspect_before_listed_ui_checks() {
+        let view = ChatView::new(Rc::new(Backend {
+            actions: RefCell::new(Vec::new()),
+            diff_scopes: RefCell::new(Vec::new()),
+            root_answers: Cell::new(0),
+            mode: Cell::new(Mode::Ask),
+            process: Cell::new(None),
+            reads: RefCell::default(),
+        }));
+        let subscriber = view.delegation_subscriber("root-thread");
+        let inner = view.inner().expect("inner");
+        view.inspect_worker("w_workerAA");
+        assert!(inner.worker_inspector.borrow().is_none());
+        subscriber.registry("root-thread", &[summary("w_workerAA", "r_firstRun")]);
+        let open = inner.worker_inspector.borrow().clone().expect("inspector");
+        assert_eq!(open.worker, "w_workerAA");
+        view.inspect_worker("w_workerAA");
+        let again = inner.worker_inspector.borrow().clone().expect("inspector");
+        assert!(Rc::ptr_eq(&open, &again));
+        open.panel.dialog().force_close();
     }
 
     fn worker_shelf_ui_checks() {
@@ -3274,6 +3346,26 @@ pub(crate) mod tests {
         assert_eq!(
             super::super::subagents::count_text(&agents),
             "2 active · 1 finished"
+        );
+    }
+
+    #[test]
+    fn heard_maps_parent_child_and_peer_messages_to_card_pulses() {
+        let root = WorkerId::parse("w_root0000").unwrap();
+        let a = WorkerId::parse("w_workerAA").unwrap();
+        let b = WorkerId::parse("w_workerBB").unwrap();
+        let mut wa = summary(a.as_str(), "r_firstRun");
+        wa.parent_id = Some(root.clone());
+        let mut wb = summary(b.as_str(), "r_secondRun");
+        wb.parent_id = Some(root.clone());
+        let mut workers = Workers::default();
+        workers.registry(&[wa, wb]);
+
+        assert_eq!(workers.heard(&root, &a), vec![News::Told(a.to_string())]);
+        assert_eq!(workers.heard(&a, &root), vec![News::Said(a.to_string())]);
+        assert_eq!(
+            workers.heard(&a, &b),
+            vec![News::Said(a.to_string()), News::Told(b.to_string())]
         );
     }
 }

@@ -45,6 +45,8 @@ pub(crate) struct IpcServer {
     /// `close_all` ran: no connection is accepted any more.
     shut: Cell<bool>,
     unlinked: Cell<bool>,
+    /// True once a pre-auth cap refusal has logged at `warn!`; cleared when a connection is admitted.
+    preauth_warned: Cell<bool>,
 }
 
 /// What [`leftover_verdict`] says about a file already at the socket path.
@@ -144,6 +146,7 @@ impl IpcServer {
             next_conn: Cell::new(1),
             shut: Cell::new(false),
             unlinked: Cell::new(false),
+            preauth_warned: Cell::new(false),
         });
         // From here `Drop` unlinks the file, including on the early return below.
         std::fs::set_permissions(&server.path, std::fs::Permissions::from_mode(0o600))
@@ -237,13 +240,33 @@ fn spawn_accept_loop(weak: Weak<IpcServer>, listener: gio::SocketListener) {
     });
 }
 
-/// Admits one accepted connection, or closes it at once past either connection cap.
+/// Admits one accepted connection, or closes it at once if shutting down or past the pre-auth cap.
 fn accept(server: &Rc<IpcServer>, io: gio::SocketConnection) {
-    if server.shut.get() || !admit_connection(&server.limits, &server.usage()) {
-        debug!("delegation connection refused: connection cap reached");
+    if server.shut.get() {
+        let peer = conn::peer_facts(&io);
+        warn!(peer_pid = ?peer.pid, reason = "server shutting down", "delegation connection refused");
         conn::close_io(&io);
         return;
     }
+    if !admit_connection(&server.limits, &server.usage()) {
+        let peer = conn::peer_facts(&io);
+        if !server.preauth_warned.replace(true) {
+            warn!(
+                peer_pid = ?peer.pid,
+                reason = "pre-auth connection cap reached",
+                "delegation connection refused"
+            );
+        } else {
+            debug!(
+                peer_pid = ?peer.pid,
+                reason = "pre-auth connection cap reached",
+                "delegation connection refused"
+            );
+        }
+        conn::close_io(&io);
+        return;
+    }
+    server.preauth_warned.set(false);
     let id = server.next_id();
     conn::start(server, id, io);
 }

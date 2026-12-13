@@ -40,6 +40,7 @@ const COMMON: &[Binding] = &[
     ("win.checkpoint-now", &["<Primary><Shift>S"]),
     ("win.resume-session", &["<Primary><Shift>E"]),
     ("win.schedule", &["<Primary><Shift>L"]),
+    ("win.agents", &["<Primary><Shift>M"]),
     ("win.toggle-pin", &["<Primary><Shift>P"]),
     ("win.toggle-drawer", &["<Ctrl>grave", "<Primary>J"]),
     ("win.preferences", &["<Primary>comma"]),
@@ -188,6 +189,7 @@ const HAND_BOUND: &[HandBound] = &[
         "sidebar thread row selected",
         "window/imp/thread_menu.rs",
     ),
+    hand("Escape", "the Running Agents window", "window/agents.rs"),
     hand(
         "F6",
         "focus not in a terminal (window capture phase)",

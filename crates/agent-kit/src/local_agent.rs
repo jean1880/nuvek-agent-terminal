@@ -1248,7 +1248,7 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
         // The bytes stay in their blobs: a later request reads them back.
         agent_core::local_agent::forget_image_data(&mut self.messages);
         self.image_cache.clear();
-        let usage = (usage.input_tokens + usage.output_tokens > 0).then_some(usage);
+        let usage = usage.counts_any().then_some(usage);
         let (state, error) = match (&result, failure) {
             (Err(Stop::InvalidInput(why)), _) => (TurnState::Failed, Some((*why).into())),
             (Err(_), _) => (TurnState::Interrupted, None),
@@ -1911,9 +1911,12 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
                 }
             }
             StreamEvent::Usage(prompt, completion) => {
-                usage.input_tokens += prompt;
-                usage.output_tokens += completion;
-                if prompt > 0 {
+                usage.add(&Usage {
+                    input_tokens: prompt,
+                    output_tokens: completion,
+                    ..Usage::default()
+                });
+                if let Some(prompt) = prompt.filter(|p| *p > 0) {
                     self.request_prompt_tokens = Some(prompt);
                 }
             }
@@ -5200,7 +5203,7 @@ mod tests {
         assert_eq!(deltas, ["Hel", "lo"]);
         assert_eq!(
             usage.map(|u| (u.input_tokens, u.output_tokens)),
-            Some((10, 2))
+            Some((Some(10), Some(2)))
         );
         let (_, code) = run.finish();
         assert_eq!(code, 0);

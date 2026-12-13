@@ -67,6 +67,7 @@ impl Supervisor {
                     w.readback = Default::default();
                     w.open_requests = Default::default();
                     w.child_mcp = Default::default();
+                    w.pending_notices.clear();
                     state.child_specs.remove(id);
                     state.deferred.remove(id);
                     state.delivery_holds.remove(id);

@@ -704,3 +704,451 @@ fn a_revocation_write_unanswered_for_long_drops_the_tree_and_still_settles() {
         stop(&sup).await;
     });
 }
+
+/// Drains existing events/messages for `worker` and returns the cursor past them.
+async fn drain_worker_cursor(sup: &Rc<Supervisor>, conn: ConnId, worker: &WorkerId) -> Cursor {
+    let mut cursor = None;
+    for id in 1.. {
+        let page = tool(
+            sup,
+            conn,
+            id,
+            ToolRequest::Wait(WaitRequest {
+                workers: Some(vec![worker.clone()]),
+                timeout_ms: Some(0),
+                after: cursor.clone(),
+                ..Default::default()
+            }),
+        )
+        .await;
+        cursor = Some(Cursor::parse(page["next_cursor"].as_str().unwrap()).unwrap());
+        if page["timed_out"] == json!(true) {
+            return cursor.unwrap();
+        }
+    }
+    unreachable!()
+}
+
+#[test]
+fn long_wait_returns_at_once_on_zero_and_on_change() {
+    in_context(async {
+        let (_dir, sup, root) = harness();
+        let conn = ConnId(80);
+        connect(&sup, &root, conn).await;
+        let receipt = sup
+            .spawn_worker(&root, spawn_request("long-wait-change"))
+            .await
+            .unwrap();
+        let worker = spawned(&receipt);
+        pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
+
+        let started = Instant::now();
+        let cursor = drain_worker_cursor(&sup, conn, &worker).await;
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "timeout_ms=0 returns at once"
+        );
+
+        let waiting = glib::spawn_future_local({
+            let sup = sup.clone();
+            let req = ToolRequest::Wait(WaitRequest {
+                workers: Some(vec![worker.clone()]),
+                timeout_ms: Some(86_400_000),
+                after: Some(cursor),
+                ..Default::default()
+            });
+            async move { sup.call(conn, call(200, req)).await }
+        });
+        pump_until(|| sup.state.borrow().waits.contains_key(&(conn, 200))).await;
+
+        connect(&sup, &worker, ConnId(81)).await;
+        let started = Instant::now();
+        tool(
+            &sup,
+            ConnId(81),
+            1,
+            ToolRequest::Send(report_to_parent("done", "long-wait-report")),
+        )
+        .await;
+        let answer = glib::future_with_timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("long wait wakes on change")
+            .expect("joined");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        match answer {
+            CallOutcome::Ok(page) => {
+                assert_eq!(page["timed_out"], json!(false), "{page}");
+                assert!(!page["messages"].as_array().unwrap().is_empty(), "{page}");
+            }
+            CallOutcome::Err(e) => panic!("{e:?}"),
+        }
+        stop(&sup).await;
+    });
+}
+
+#[test]
+fn long_wait_returns_at_once_on_cancel() {
+    in_context(async {
+        let (_dir, sup, root) = harness();
+        let conn = ConnId(82);
+        connect(&sup, &root, conn).await;
+        let receipt = sup
+            .spawn_worker(&root, spawn_request("long-wait-cancel"))
+            .await
+            .unwrap();
+        let worker = spawned(&receipt);
+        pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
+        let cursor = drain_worker_cursor(&sup, conn, &worker).await;
+
+        let waiting = glib::spawn_future_local({
+            let sup = sup.clone();
+            let req = ToolRequest::Wait(WaitRequest {
+                workers: Some(vec![worker.clone()]),
+                timeout_ms: Some(86_400_000),
+                after: Some(cursor),
+                ..Default::default()
+            });
+            async move { sup.call(conn, call(201, req)).await }
+        });
+        pump_until(|| sup.state.borrow().waits.contains_key(&(conn, 201))).await;
+
+        let started = Instant::now();
+        sup.cancel(conn, 201);
+        let answer = glib::future_with_timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("long wait ends on cancel")
+            .expect("joined");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(matches!(answer, CallOutcome::Ok(ref p) if p["timed_out"] == json!(false)));
+        stop(&sup).await;
+    });
+}
+
+#[test]
+fn long_wait_returns_at_once_on_caller_disconnect() {
+    in_context(async {
+        let (_dir, sup, root) = harness();
+        let conn = ConnId(83);
+        connect(&sup, &root, conn).await;
+        let receipt = sup
+            .spawn_worker(&root, spawn_request("long-wait-disconnect"))
+            .await
+            .unwrap();
+        let worker = spawned(&receipt);
+        pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
+        let cursor = drain_worker_cursor(&sup, conn, &worker).await;
+
+        let waiting = glib::spawn_future_local({
+            let sup = sup.clone();
+            let req = ToolRequest::Wait(WaitRequest {
+                workers: Some(vec![worker.clone()]),
+                timeout_ms: Some(86_400_000),
+                after: Some(cursor),
+                ..Default::default()
+            });
+            async move { sup.call(conn, call(202, req)).await }
+        });
+        pump_until(|| sup.state.borrow().waits.contains_key(&(conn, 202))).await;
+
+        let started = Instant::now();
+        sup.closed(conn);
+        let answer = glib::future_with_timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("long wait ends on caller disconnect")
+            .expect("joined");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(matches!(answer, CallOutcome::Ok(ref p) if p["timed_out"] == json!(false)));
+        stop(&sup).await;
+    });
+}
+
+#[test]
+fn long_wait_returns_at_once_when_workers_close_or_are_revoked() {
+    in_context(async {
+        let (_dir, sup, root) = harness();
+        let conn = ConnId(84);
+        connect(&sup, &root, conn).await;
+
+        // Part 1: watched worker is closed.
+        let r1 = sup
+            .spawn_worker(&root, spawn_request("long-wait-close"))
+            .await
+            .unwrap();
+        let w1 = spawned(&r1);
+        pump_until(|| sup.state.borrow().workers[&w1].run.is_none()).await;
+        let c1 = drain_worker_cursor(&sup, conn, &w1).await;
+
+        let waiting_close = glib::spawn_future_local({
+            let sup = sup.clone();
+            let req = ToolRequest::Wait(WaitRequest {
+                workers: Some(vec![w1.clone()]),
+                timeout_ms: Some(86_400_000),
+                after: Some(c1),
+                ..Default::default()
+            });
+            async move { sup.call(conn, call(203, req)).await }
+        });
+        pump_until(|| sup.state.borrow().waits.contains_key(&(conn, 203))).await;
+
+        let started = Instant::now();
+        tool(
+            &sup,
+            conn,
+            204,
+            ToolRequest::Close(CloseRequest {
+                worker_id: w1.clone(),
+                expected_authority_epoch: None,
+                idempotency_key: IdempotencyKey::parse("close-w1").unwrap(),
+            }),
+        )
+        .await;
+        let answer = glib::future_with_timeout(Duration::from_secs(5), waiting_close)
+            .await
+            .expect("long wait ends when watched worker closes")
+            .expect("joined");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(matches!(answer, CallOutcome::Ok(ref p) if p["timed_out"] == json!(false)));
+
+        // Part 2: sessionless watched worker is revoked without closing (RootStop).
+        let r2 = sup
+            .spawn_worker(&root, spawn_request("long-wait-revoke"))
+            .await
+            .unwrap();
+        let w2 = spawned(&r2);
+        pump_until(|| sup.state.borrow().workers[&w2].run.is_none()).await;
+        // Drop the worker's live session so revocation emits no SessionExited event.
+        sup.state
+            .borrow_mut()
+            .workers
+            .get_mut(&w2)
+            .unwrap()
+            .generations
+            .clear();
+        let c2 = drain_worker_cursor(&sup, conn, &w2).await;
+
+        let waiting_revoke = glib::spawn_future_local({
+            let sup = sup.clone();
+            let req = ToolRequest::Wait(WaitRequest {
+                workers: Some(vec![w2.clone()]),
+                timeout_ms: Some(86_400_000),
+                after: Some(c2),
+                ..Default::default()
+            });
+            async move { sup.call(conn, call(205, req)).await }
+        });
+        pump_until(|| sup.state.borrow().waits.contains_key(&(conn, 205))).await;
+
+        let started = Instant::now();
+        sup.revoke(&root, RevocationEvent::RootStop).await.unwrap();
+        let answer = glib::future_with_timeout(Duration::from_secs(5), waiting_revoke)
+            .await
+            .expect("long wait ends when sessionless watched worker is revoked")
+            .expect("joined");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(matches!(answer, CallOutcome::Ok(ref p) if p["timed_out"] == json!(false)));
+
+        stop(&sup).await;
+    });
+}
+
+#[test]
+fn long_wait_with_u64_max_timeout_ends_on_cancel() {
+    in_context(async {
+        let (_dir, sup, root) = harness();
+        let conn = ConnId(85);
+        connect(&sup, &root, conn).await;
+        let receipt = sup
+            .spawn_worker(&root, spawn_request("long-wait-u64-max"))
+            .await
+            .unwrap();
+        let worker = spawned(&receipt);
+        pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
+        let cursor = drain_worker_cursor(&sup, conn, &worker).await;
+
+        let waiting = glib::spawn_future_local({
+            let sup = sup.clone();
+            let req = ToolRequest::Wait(WaitRequest {
+                workers: Some(vec![worker.clone()]),
+                timeout_ms: Some(u64::MAX),
+                after: Some(cursor),
+                ..Default::default()
+            });
+            async move { sup.call(conn, call(206, req)).await }
+        });
+        pump_until(|| sup.state.borrow().waits.contains_key(&(conn, 206))).await;
+
+        let started = Instant::now();
+        sup.cancel(conn, 206);
+        let answer = glib::future_with_timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("u64::MAX wait ends on cancel")
+            .expect("joined");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(matches!(answer, CallOutcome::Ok(ref p) if p["timed_out"] == json!(false)));
+        stop(&sup).await;
+    });
+}
+
+#[test]
+fn pending_wait_is_released_by_ipc_close_all() {
+    use agent_core::delegation::ipc::{
+        encode_frame, ApiRange, BridgeInfo, Call, Frame, FrameDecoder, Hello,
+    };
+    use agent_core::delegation::ToolName;
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    in_context(async {
+        let (_dir, sup, root) = harness();
+        let server = crate::delegation::ipc::IpcServer::bind(
+            &sup.rundir,
+            sup.services.app_pid,
+            sup.limits,
+            sup.clone(),
+        )
+        .expect("bind delegation socket");
+        let path = server.socket_path().to_owned();
+        *sup.ipc.borrow_mut() = Some(server.clone());
+
+        let receipt = sup
+            .spawn_worker(&root, spawn_request("wait-close-all"))
+            .await
+            .unwrap();
+        let worker = spawned(&receipt);
+        pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
+
+        let cap = CapabilityToken::from_random([0x99; 32]);
+        let epoch = sup.epoch(&root).unwrap();
+        {
+            let mut state = sup.state.borrow_mut();
+            let w = state.workers.get_mut(&root).unwrap();
+            let generation = w.generation;
+            w.token = Some(TokenSlot::new(
+                epoch,
+                generation,
+                cap.clone(),
+                Some(std::process::id()),
+            ));
+        }
+        let mut stream = UnixStream::connect(&path).expect("connect root bridge");
+        stream.set_nonblocking(true).unwrap();
+        let hello = encode_frame(&Frame::Hello(Hello {
+            api: ApiRange { min: 1, max: 1 },
+            instance: sup.instance.clone(),
+            cap,
+            bridge: BridgeInfo {
+                version: "test".into(),
+                pid: std::process::id(),
+            },
+        }))
+        .unwrap();
+        stream.write_all(&hello).unwrap();
+        let mut dec = FrameDecoder::new();
+        let mut buf = [0u8; 4096];
+        let mut welcomed = false;
+        pump_until(|| {
+            match stream.read(&mut buf) {
+                Ok(n) if n > 0 => {
+                    dec.push(&buf[..n]).unwrap();
+                    if let Some(Ok(Frame::Welcome(_))) = dec.next_frame() {
+                        welcomed = true;
+                    }
+                }
+                Ok(_) => panic!("root bridge closed before welcome"),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("read root bridge: {e}"),
+            }
+            welcomed
+        })
+        .await;
+
+        // Drain existing events on the socket so the long wait parks in `state.waits`.
+        let mut cursor: Option<String> = None;
+        for id in 1u64.. {
+            let mut args = json!({"workers": [worker.as_str()], "timeout_ms": 0});
+            if let Some(c) = &cursor {
+                args["after"] = json!(c);
+            }
+            let frame = encode_frame(&Frame::Call(Call {
+                id,
+                tool: ToolName::CrossAgentWait,
+                args,
+                timeout_ms: 5_000,
+                invocation: None,
+            }))
+            .unwrap();
+            stream.write_all(&frame).unwrap();
+            let mut page = None;
+            pump_until(|| {
+                match stream.read(&mut buf) {
+                    Ok(n) if n > 0 => {
+                        dec.push(&buf[..n]).unwrap();
+                        if let Some(Ok(Frame::Result(res))) = dec.next_frame() {
+                            if let CallOutcome::Ok(v) = res.outcome {
+                                page = Some(v);
+                            }
+                        }
+                    }
+                    Ok(_) => panic!("root bridge closed while draining"),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => panic!("read drain page: {e}"),
+                }
+                page.is_some()
+            })
+            .await;
+            let page = page.unwrap();
+            cursor = page["next_cursor"].as_str().map(str::to_owned);
+            if page["timed_out"] == json!(true) {
+                break;
+            }
+        }
+
+        let wait_call = encode_frame(&Frame::Call(Call {
+            id: 99,
+            tool: ToolName::CrossAgentWait,
+            args: json!({
+                "workers": [worker.as_str()],
+                "timeout_ms": 86_400_000,
+                "after": cursor.unwrap(),
+            }),
+            timeout_ms: 86_402_000,
+            invocation: None,
+        }))
+        .unwrap();
+        stream.write_all(&wait_call).unwrap();
+        pump_until(|| sup.state.borrow().waits.len() == 1).await;
+
+        let started = Instant::now();
+        server.close_all(ToolError::new(
+            ErrorCode::RuntimeUnavailable,
+            "ipc server shutting down",
+        ));
+        pump_until(|| sup.state.borrow().waits.is_empty()).await;
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let mut revoked = false;
+        pump_until(|| {
+            match stream.read(&mut buf) {
+                Ok(n) if n > 0 => {
+                    dec.push(&buf[..n]).unwrap();
+                    while let Some(Ok(frame)) = dec.next_frame() {
+                        if matches!(frame, Frame::Revoked { .. }) {
+                            revoked = true;
+                        }
+                    }
+                }
+                Ok(_) => return true,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(e) => panic!("read revoked frame: {e}"),
+            }
+            revoked
+        })
+        .await;
+        assert!(
+            revoked,
+            "close_all sends Frame::Revoked to the waiting client"
+        );
+        drop(stream);
+        stop(&sup).await;
+    });
+}

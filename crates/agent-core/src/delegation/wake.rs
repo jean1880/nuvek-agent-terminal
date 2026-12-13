@@ -9,21 +9,13 @@
 //! What the parent already saw (a wait or read whose page covered the sub-agent's event, or a
 //! message presented to it) is never sent again. News that arrives close together is coalesced
 //! into one turn, within [`WAKE_BUDGET`]. Every text is redacted before it is cut, so a cut can
-//! never leave half a secret unmasked. A stopped or closed parent is never woken, and at most
-//! [`MAX_CONSECUTIVE_WAKES`] wakes run without the user speaking in between. A parent in
-//! dangerous permissive mode is woken like any other, under the same cap on wakes without the
-//! user.
+//! never leave half a secret unmasked. A stopped or closed parent is never woken.
 
 use std::collections::{HashMap, VecDeque};
 
 use crate::adapter::Driver;
 use crate::delegation::{MessageId, RunId, WorkerId};
 use crate::redact::redact;
-
-/// Consecutive auto-wakes a parent may take with no user input between them. Past it, the news
-/// is posted to the thread as a notice only and no turn starts, so two agents answering each
-/// other's results cannot run turns without end. The user's next message resets the count.
-pub const MAX_CONSECUTIVE_WAKES: u32 = 20;
 
 /// The most one wake turn's text may take, in handoff budget units (one per UTF-8 byte): the
 /// default handoff cap, since a wake is injected into the parent's context the same way.
@@ -45,6 +37,8 @@ pub enum Outcome {
     Failed,
     /// A message it sent its parent (`cross_agent_send` to `parent`): a report, a question.
     Message,
+    /// A message it sent to another worker in the same tree (wakes the recipient's parent).
+    PeerMessage,
     /// Its run has been going a long while. Only news: the run goes on, nothing is stopped.
     StillRunning,
 }
@@ -56,9 +50,23 @@ impl Outcome {
             Self::Interrupted => "finished: interrupted",
             Self::Failed => "finished: failed",
             Self::Message => "sent you a message",
+            Self::PeerMessage => "sent a peer a message",
             Self::StillRunning => "is still running",
         }
     }
+}
+
+/// The sender of a [`Outcome::PeerMessage`].
+///
+/// A peer wake's [`Item::worker`] is the recipient (whose stream carries the message event, so
+/// reading the recipient's page covers and deduplicates the wake), while `PeerSender` holds the
+/// sender's display identity at queue time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerSender {
+    pub worker: WorkerId,
+    pub name: String,
+    pub driver: Driver,
+    pub model: Option<String>,
 }
 
 /// How the parent could already have been shown an item: the sub-agent's event (by its sequence
@@ -79,6 +87,8 @@ pub struct Item {
     pub driver: Driver,
     pub model: Option<String>,
     pub outcome: Outcome,
+    /// The sender worker when `outcome` is [`Outcome::PeerMessage`] (`worker` is the recipient).
+    pub peer_sender: Option<PeerSender>,
     /// The result or report, as the sub-agent wrote it (redacted again when framed).
     pub text: String,
     pub shown: Shown,
@@ -234,7 +244,13 @@ impl Queue {
 
     fn was_shown(&self, item: &Item) -> bool {
         match &item.shown {
-            Shown::Event(seq) => self.covered.get(&item.worker).is_some_and(|c| c >= seq),
+            Shown::Event(seq) => {
+                self.covered.get(&item.worker).is_some_and(|c| c >= seq)
+                    || item
+                        .peer_sender
+                        .as_ref()
+                        .is_some_and(|s| self.covered.get(&s.worker).is_some_and(|c| c >= seq))
+            }
             Shown::Message(id) => self.presented.contains(id),
         }
     }
@@ -292,19 +308,15 @@ pub enum Decision {
     HoldForUser,
     /// Start a turn with it.
     Wake,
-    /// Post it as a notice only: [`MAX_CONSECUTIVE_WAKES`] ran without the user.
-    NoticeOnly,
 }
 
-/// What to do with `pending` items for a parent in `state` that took `consecutive` wakes since
-/// the user last spoke.
-pub fn decide(state: ParentState, pending: usize, consecutive: u32) -> Decision {
+/// What to do with `pending` items for a parent in `state`.
+pub fn decide(state: ParentState, pending: usize) -> Decision {
     match state {
         _ if pending == 0 => Decision::Nothing,
         ParentState::Closed | ParentState::Stopped => Decision::Drop,
         ParentState::Busy => Decision::Hold,
         ParentState::Unattended => Decision::HoldForUser,
-        ParentState::Idle if consecutive >= MAX_CONSECUTIVE_WAKES => Decision::NoticeOnly,
         ParentState::Idle => Decision::Wake,
     }
 }
@@ -342,6 +354,24 @@ fn quote_marker(text: &str) -> String {
 }
 
 fn header(item: &Item) -> String {
+    if item.outcome == Outcome::PeerMessage {
+        if let Some(from) = &item.peer_sender {
+            let model = from
+                .model
+                .as_deref()
+                .filter(|m| !m.is_empty())
+                .map(|m| format!(" · {}", header_text(m, 128)))
+                .unwrap_or_default();
+            return format!(
+                "{MARKER} Sub-agent {} ({}{model}, {}) sent {} ({}) a message.",
+                header_text(&from.name, 128),
+                from.driver.info().key,
+                from.worker,
+                header_text(&item.name, 128),
+                item.worker,
+            );
+        }
+    }
     let model = item
         .model
         .as_deref()
@@ -436,14 +466,6 @@ pub fn frame(items: &[Item], dropped: usize, budget: usize) -> String {
     out.join("\n\n")
 }
 
-/// The notice posted instead of a wake past [`MAX_CONSECUTIVE_WAKES`].
-pub fn capped_notice(framed: &str) -> String {
-    format!(
-        "{framed}\n\n{MARKER} Not sent to the agent: it was woken {MAX_CONSECUTIVE_WAKES} times \
-         in a row without you. Send a message to let it continue."
-    )
-}
-
 /// The notice posted when news waits for a parent in dangerous permissive mode
 /// ([`Decision::HoldForUser`]): `pending` items, none of them sent.
 pub fn held_for_user_notice(pending: usize) -> String {
@@ -476,6 +498,7 @@ mod tests {
             driver: Driver::Agy,
             model: Some("gemini-pro".into()),
             outcome,
+            peer_sender: None,
             text: text.into(),
             shown,
         }
@@ -501,31 +524,25 @@ mod tests {
     }
 
     #[test]
-    fn decisions_follow_the_parent_and_the_cap() {
+    fn decisions_follow_the_parent_without_a_wake_limit() {
         use ParentState::*;
-        assert_eq!(decide(Idle, 0, 0), Decision::Nothing);
-        assert_eq!(decide(Closed, 1, 0), Decision::Drop);
-        assert_eq!(decide(Stopped, 1, 0), Decision::Drop);
-        assert_eq!(decide(Busy, 2, 0), Decision::Hold);
-        assert_eq!(decide(Idle, 1, 0), Decision::Wake);
-        assert_eq!(decide(Idle, 1, MAX_CONSECUTIVE_WAKES - 1), Decision::Wake);
-        assert_eq!(decide(Idle, 1, MAX_CONSECUTIVE_WAKES), Decision::NoticeOnly);
-        // A busy parent past the cap still waits: the cap is judged when it can be woken.
-        assert_eq!(decide(Busy, 1, MAX_CONSECUTIVE_WAKES), Decision::Hold);
+        assert_eq!(decide(Idle, 0), Decision::Nothing);
+        assert_eq!(decide(Closed, 1), Decision::Drop);
+        assert_eq!(decide(Stopped, 1), Decision::Drop);
+        assert_eq!(decide(Busy, 2), Decision::Hold);
+        for _ in 0..50 {
+            assert_eq!(decide(Idle, 1), Decision::Wake);
+        }
     }
 
-    /// Dangerous permissive mode never starts a turn: the news is kept for the user, whatever
-    /// the cap, and nothing waiting is still nothing.
+    /// An unattended parent keeps news for the user.
     #[test]
     fn an_unattended_parent_holds_the_news_for_the_user() {
         use ParentState::*;
-        assert_eq!(decide(Unattended, 1, 0), Decision::HoldForUser);
-        assert_eq!(
-            decide(Unattended, 3, MAX_CONSECUTIVE_WAKES),
-            Decision::HoldForUser
-        );
-        assert_eq!(decide(Unattended, 0, 0), Decision::Nothing);
-        assert_eq!(decide(Busy, 1, 0), Decision::Hold);
+        assert_eq!(decide(Unattended, 1), Decision::HoldForUser);
+        assert_eq!(decide(Unattended, 3), Decision::HoldForUser);
+        assert_eq!(decide(Unattended, 0), Decision::Nothing);
+        assert_eq!(decide(Busy, 1), Decision::Hold);
         let notice = held_for_user_notice(2);
         assert!(notice.starts_with("[agent-terminal] 2 sub-agent update(s) waiting"));
         assert!(notice.contains("dangerous permissive mode"));
@@ -727,6 +744,7 @@ mod tests {
                 driver: Driver::Claude,
                 model: Some("模".repeat(300)),
                 outcome: Outcome::Message,
+                peer_sender: None,
                 text: text.clone(),
                 shown: Shown::Event(n as i64),
             })
@@ -750,9 +768,45 @@ mod tests {
     }
 
     #[test]
-    fn the_capped_notice_says_why_nothing_was_sent() {
-        let text = capped_notice("news");
-        assert!(text.starts_with("news\n\n[agent-terminal] Not sent to the agent"));
-        assert!(text.contains(&MAX_CONSECUTIVE_WAKES.to_string()));
+    fn peer_message_wake_names_both_workers_redacts_and_deduplicates_on_recipient_page() {
+        let secret = format!("ghp_{}", "P".repeat(36));
+        let item = Item {
+            worker: worker('b'),
+            run: None,
+            name: format!("worker-b {secret}"),
+            driver: Driver::Agy,
+            model: Some("gemini-pro".into()),
+            outcome: Outcome::PeerMessage,
+            peer_sender: Some(PeerSender {
+                worker: worker('a'),
+                name: "worker-a".into(),
+                driver: Driver::Claude,
+                model: Some("claude-sonnet".into()),
+            }),
+            text: format!("{secret} {}", "z".repeat(40_000)),
+            shown: Shown::Event(42),
+        };
+        let text = frame(std::slice::from_ref(&item), 0, WAKE_BUDGET);
+        assert!(text.len() <= WAKE_BUDGET, "{} bytes", text.len());
+        assert!(!text.contains(&secret));
+        assert!(!text.contains("ghp_PPPP"));
+        assert!(text.contains(&format!(
+            "Sub-agent worker-a (claude · claude-sonnet, {}) sent worker-b",
+            worker('a')
+        )));
+        assert!(text.contains(&format!("({}) a message.", worker('b'))));
+        assert!(text.contains(&format!(
+            "read the rest with cross_agent_read on {}",
+            worker('b')
+        )));
+
+        // Covering the recipient's page through seq 42 prunes the pending peer wake.
+        let mut q = Queue::default();
+        assert!(q.push(item.clone()));
+        assert_eq!(q.pending(), 1);
+        q.covered(&[worker('b')], 42);
+        assert_eq!(q.pending(), 0);
+        // Pushing again after the recipient's page already covered it is ignored.
+        assert!(!q.push(item));
     }
 }

@@ -834,7 +834,7 @@ pub enum StreamEvent {
     Text(String),
     Reasoning(String),
     /// Prompt and completion tokens.
-    Usage(u64, u64),
+    Usage(Option<u64>, Option<u64>),
     /// The server reported an error inside the stream.
     Error(String),
 }
@@ -935,7 +935,7 @@ impl StreamReader {
             }
         }
         if let Some(usage) = chunk.get("usage").filter(|u| u.is_object()) {
-            let count = |key: &str| usage[key].as_u64().unwrap_or(0);
+            let count = |key: &str| usage[key].as_u64();
             out.push(StreamEvent::Usage(
                 count("prompt_tokens"),
                 count("completion_tokens"),
@@ -1997,7 +1997,7 @@ data: [DONE]"#;
             [
                 StreamEvent::Reasoning("The".into()),
                 StreamEvent::Reasoning(" user".into()),
-                StreamEvent::Usage(277, 78),
+                StreamEvent::Usage(Some(277), Some(78)),
             ]
         );
         assert!(reader.is_done());

@@ -226,6 +226,9 @@ Architectural mandates, standards, and workflows for this codebase.
     timeout).
   - `agent-kit`'s `store` is the SQLite thread store (threads, provider
     threads, scrubbed events, app meta such as the open-thread list).
+    A stored `turn_completed` leaves out a token count its agent gave none of, which an older
+    build, requiring `input_tokens` and `output_tokens`, fails to load: accepted, since like a
+    migration it means an older build cannot read every newer store.
     `store_writer` is the one thread that writes it: the app's main thread
     queues every write there through a `StoreHandle` (never writing in place on
     a file store), reads that need their own writes wait on its barrier (and
@@ -323,6 +326,19 @@ Architectural mandates, standards, and workflows for this codebase.
     is warned of once a period across windows and restarts; it never stops a turn. A
     delegated worker's committed events reach the window through `AppServices::committed`
     (its sink reaches none), so its metered turn starts the check too.
+    A token count an agent gave no number for is `None` from the adapter on
+    (`event::Usage`), never zero. A Codex thread resumed by a new process reports a total that
+    holds earlier processes' turns, so the adapter starts that process's base from its first
+    reading (less the call in it, when read during a turn).
+    `cross_agent_list` and `cross_agent_read` report a supervised worker's `usage`
+    (`Store::delegation_worker_usage`: every turn of its backing thread, whatever process ran
+    it, through `events_turn_ends`) and each completed turn's event carries its own. A count is
+    null when no turn reported it and sums those that did; the cost follows the rules above
+    (nothing from before the marker, never a free turn's) and is null when the trusted costs
+    are billed in different ways. The list reads it in its `services.read`; the page adds it to
+    the snapshot inside its own transaction. Deleting a worker's thread removes the worker in
+    the same transaction that folds its turns into `spend_ledger`, so no worker is ever
+    reported with part of its turns.
     `store/review.rs` keeps a thread's unsent diff-review comments (`review_drafts`):
     `Store::replace_review_drafts` writes the whole list in one transaction (empty: sent or
     discarded), each quote redacted whole and each note redacted on write, queued on the writer
@@ -408,7 +424,11 @@ Architectural mandates, standards, and workflows for this codebase.
     generation of its own and draws each side's diff with the diff panel's read-only file list,
     `diff_panel::read_only_files`; a footer under the columns shows each one's `KeepState`, its
     Keep This One calling the caller back with the column, `connect_keep`; it knows nothing of
-    forks), `window/imp/fork_compare.rs`
+    forks), `window/agents.rs` / `window/agents_model.rs` (the Running Agents window, a window of
+    its own that only reads; the model is GTK-free. It is redrawn, only where rows differ, by
+    `Supervisor::watch_registry` and by a window's `refresh_sidebar`, never by polling, so a new
+    kind of thread state must reach one of them; its one-second tick runs only while it is shown
+    and a run is timed), `window/imp/fork_compare.rs`
     (Compare with… reads any two visible threads, including archived ones, from their first
     message; it offers neither fork changes nor Keep, and hidden delegated backing threads
     never enter its picker or columns. Compare with Fork…, `/compare` and the fork toast's
@@ -729,13 +749,28 @@ Architectural mandates, standards, and workflows for this codebase.
   queued once (by worker and run), never sent
   again once a `cross_agent_wait`/`read` page showed it (marked only after the result frame was
   written for a call neither cancelled nor cut off, and after the presented marks committed:
-  `CallDispatcher::delivered`), a notice only after
-  `MAX_CONSECUTIVE_WAKES` wakes without the user, and dropped once the user stops the root (until
+  `CallDispatcher::delivered`), and dropped once the user stops the root (until
   the user speaks) or its thread closes. A root in dangerous permissive mode is woken the same
-  way (the cap on wakes without the user still applies). A run is never stopped for its length:
+  way. A run is never stopped for its length:
   after 15 minutes, and every 30 while the same run goes on, a "still running" notice goes on the
   child's page, where its parent's wait and read see it, and wakes a root parent
   (`Supervisor::arm_check_in`); a timer for a run that ended or was replaced says nothing.
+  Root-to-descendant messages (direct child or deeper descendant, such as root → grandchild) are
+  classified as `Direction::ParentToChild` (`instruction`/`reply`, root's mode ceiling, no peer
+  wake). Peer messages (`Direction::Peer`) go between any two non-root workers under the same
+  root (siblings, cousins, or other relatives such as grandchild → non-root grandparent; self,
+  cross-root targets, and non-direct-child → root are refused `not_found` because the root is the
+  user's session, not a supervised worker listed by `cross_agent_list`): they accept any
+  `MessageKind`, enforce the sender's mode ceiling at acceptance and dispatch (`delivery_allowed`,
+  `dispatch_check`) plus the sender's effective capabilities for `instruction`
+  (`peer_capabilities_allowed`, so declared restrictions cannot be laundered through a sibling),
+  wake the recipient's parent when that parent is the root (`Outcome::PeerMessage`, keyed on the
+  recipient's event seq so reading the recipient's page deduplicates it, redacted before
+  `WAKE_BUDGET`, dropped after a stop, and still delivered cleanly if the sender closes after
+  queueing), remain visible to a non-root parent via `cross_agent_read`/`cross_agent_wait` on its
+  child, pulse both cards along their tree lines via `WorkerSubscriber::spoke`, and fail/cancel
+  when either sender or recipient is closed or revoked (`latch_revoke`, `revoke_delegation`,
+  `fail_undispatched`, `drain_deferred`).
 - **Closing or losing one worker never leaves its siblings stale**: a `Close` or
   `GenerationExited` bumps the tree's authority epoch to fence what was in flight and revokes
   only that subtree; `commit_revoke` moves every other worker's token from the replaced epoch to
@@ -746,11 +781,22 @@ Architectural mandates, standards, and workflows for this codebase.
   (`settled_epoch_for`), failing only when a revocation covered its own worker. Stop, a mode
   restriction and shutdown still cancel tree-wide. `closing_a_worker_leaves_its_siblings_current`
   proves it.
+- **Delegation socket and waits have no hidden worker ceiling**: authenticated connections on the
+  delegation socket are uncapped (only unauthenticated pre-auth connections are capped by
+  `Limits::ipc_preauth`); every refused connection and every expired hello, frame-body, or write
+  deadline logs at `warn!` with reason and peer pid (never the capability), and a refused or lost
+  worker bridge posts a throttled notice in that worker's thread (including when a Claude or
+  Local bridge disconnects and does not reconnect within `reconnect_deadline_ms`).
+  `cross_agent_wait` has no maximum `timeout_ms` (`u64`, default 10 s, 0 returns immediately;
+  `CapabilityLimits` advertises no wait timeout cap; `waits_principal` = 64, `waits_app` = 1024,
+  `wait_workers_max` = 256; `CODEX_TOOL_TIMEOUT_SEC` = 3600), sleeps in bounded chunks, and
+  returns at once on a change, cancel, caller disconnect, or when its watched workers close or
+  are revoked.
 - **A slow store write is waited for, never given up on**: the writer still commits it, so the
   supervisor awaits its write receipts (`durable_receipt`) with no timeout; only a refused,
   failed or dropped write is an error. A read is given up (`persistence_failed`) after
-  `READ_FLUSH_WAIT`, or what is left of a `cross_agent_wait`, and a state that could not be read
-  back is unknown: the tree's capabilities are dropped. A revocation's write unanswered after
+  `READ_FLUSH_WAIT` (or less, if less is left of a `cross_agent_wait`), and a state that could
+  not be read back is unknown: the tree's capabilities are dropped. A revocation's write unanswered after
   `REVOKE_WRITE_WAIT` is reported and drops them too, and is still waited for. A revocation whose write failed re-reads the
   stored epoch and always settles `revoking`; when that epoch cannot be read, or shows the write
   committed after all, every capability of the tree is dropped (`settle_failed_revoke`). A run's
@@ -764,9 +810,108 @@ Architectural mandates, standards, and workflows for this codebase.
   denied by `ChildAuthority::judge`, so neither the user's rules nor dangerous permissive mode can
   approve it. With nothing declared the task mode decides, and the user's shell and edit rules
   reach a writing child within it (`rule_may_apply`); a plan child has no network unless declared.
+  A delegated Claude worker in `ask` or `accept_edits` is started with Claude's tool list
+  (`CLAUDE_CHILD_TOOLS_WRITE`: the file tools and `Bash`, then `Monitor`,
+  `TaskStop`, `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`, `Task`, `WebFetch`, `WebSearch`). Its
+  `system/init` must hold the whole core (`CLAUDE_CHILD_CORE_WRITE`: `Read`, `Glob`, `Grep`, `Edit`,
+  `Write`, `NotebookEdit`, `Bash`) and nothing outside the list; an extra a CLI version lacks
+  (it drops a name it does not know) is not a failure. A plan worker keeps `Read`, `Glob` and
+  `Grep`, plus `Bash` (all its core, `CLAUDE_CHILD_TOOLS_PLAN_SANDBOXED`) only when its commands
+  run in its read-only sandbox (below). `Task` is Claude's own sub-agent tool, for a writing worker only (`init.tools` names
+  it `Task`, the model's call is named `Agent`; `Agent` is never in the list, so one listed
+  separately fails the read-back). Claude does not ask `can_use_tool` for the call itself in
+  `default` mode, but every sub-agent tool call that needs permission there (auto-allowed reads
+  do not) comes back as `can_use_tool` on the worker's own stream (tied to its sub-agent by
+  `agent_id`, observed live on Claude Code 2.1.346 under `--restricted`), so
+  `ChildAuthority::judge` judges it exactly as the worker's own, the worktree and the declared
+  limits included. The tool's input has no permission-mode field there, and `mode:
+  "bypassPermissions"` or `"acceptEdits"` passed anyway is ignored (the sub-agent's write still
+  asked), as is a project agent definition's `permissionMode` (`--restricted` loads none).
+  **Today the `Agent`/`Task` call itself is never judged** (Claude raises no `can_use_tool` for
+  it), so the safety of enabling it rests on two facts verified on 2.1.346: (a) Claude ignores a
+  `mode` passed to it, and (b) `isolation: "remote"` runs locally in headless or restricted mode
+  (`task_type: local_agent`, `spawn_depth: 1`, no remote session; in an untrusted folder
+  `--restricted` refuses both isolations outright), so its tool calls reach `can_use_tool` like any
+  other. `isolation: "worktree"` runs in `<folder>/.claude/worktrees/agent-<id>`, inside the
+  worker's folder and so its lease; its edits are judged there, possibly as sensitive (the
+  `.claude/` path), which only asks more. `decide` still refuses a call whose input has a top-level
+  `mode`, `permissionMode`, `permission_mode`, `permissions` or `isolation` that is not null
+  (matched by key, in any case or separator): defence in depth for a CLI
+  that may one day raise `can_use_tool` for the call or honour such a field. If a version breaks (a)
+  or (b), the tool must come out of the list.
+  `claude::tests::a_remote_isolation_call_is_read_as_a_local_sub_agent` pins (b) from a recorded
+  start. `decide` lets `Task`/`Agent`
+  through to that ordinary gate (Defer) only for a
+  writing Claude worker; a plan worker and every other driver's sub-agent tool stay denied, and so
+  does a shell command (`Bash`, `Monitor`) that launches an agent CLI, which would escape
+  supervision. If a CLI version stops asking for a sub-agent's calls, the tool must come out of the
+  list again. `authority::tests::a_claude_sub_agents_edit_is_judged_like_the_workers_own` proves it
+  from a recorded frame, and the activity panel shows the sub-agents through `Workers::nested`. For the declared limit above the web tools and `Monitor`'s `ws` form are `network`;
+  `Monitor`, `TaskStop` (and the older `BashOutput`, `KillShell`) are `exec`; the todo tools are reads.
   `authority::tests::a_declared_limit_is_refused_and_no_rule_reaches_past_it` proves these.
+  By default (`share_mcp_with_workers: true` on the Claude profile, toggleable in Settings →
+  Agents → Claude Code as "Share my MCP servers with delegated workers"), delegated Claude
+  children also inherit the root's stdio/http/sse MCP servers from `~/.claude.json` (or
+  `$CLAUDE_CONFIG_DIR/.claude.json` when `CLAUDE_CONFIG_DIR` is set) — both top-level
+  `mcpServers` and `projects["<abs folder>"].mcpServers` for the repository root and worker
+  folder — plus user-approved servers from `.mcp.json` at the repository root (never from the
+  worker's own worktree, and only when approved in `~/.claude.json`'s `enabledMcpjsonServers` or
+  `enableAllProjectMcpServers` and not in `disabledMcpjsonServers`). Files are read off the main
+  thread in `prepare_binding` under a 4 MiB bound via `agent_kit::fsutil::read_bounded`; missing
+  files are skipped quietly, while unreadable, oversized or invalid JSON files post a redacted
+  notice in the worker's thread without failing launch. Inherited server names must pass the same
+  ASCII allow-list as `ChildMcpServer::validate` (`[A-Za-z0-9_-]`, no `__`, never
+  `agent_terminal`/`agent-terminal` in any case); others are skipped with a redacted count
+  notice, and an inherited server colliding with an explicit `child_mcp_servers` name
+  (case-insensitive, `-` ≡ `_`) is skipped. Each accepted server is copied as-is into the `0600`
+  `--mcp-config` overlay (`Debug` never prints `env` or `headers`, and the delegation capability
+  token reaches only `agent_terminal`'s `env`), but for its folder: **no inherited server starts
+  in the worker's worktree**, where the worker writes and `npx`, `uv run` or `python -m` load
+  what they find, unsandboxed and with the network. Claude starts it in the worker's folder and
+  takes no `cwd`, so a stdio command is run as `/usr/bin/env --chdir=<folder> -- <command>`
+  (`InheritedMcpServer::start_in`; a command holding `=` is left out) and a `headersHelper`
+  changes folder first: the definition's own `cwd` when absolute, else from the root thread's
+  folder. An explicit `child_mcp_servers` grant is run the same way from the root thread's
+  folder (`ChildMcpGrants::start_explicit_in`), and not at all when that folder is unknown. `system/init` read-back requires the exact overlay
+  server set. In `ChildAuthority`, inherited servers require `Capability::Network` when
+  capabilities are declared; writing workers defer with `rule_may_apply` enabled (like explicit
+  `child_mcp_servers`), while plan workers defer with `rule_may_apply` disabled so the user is
+  always asked and calls are never auto-allowed. **A plan worker inherits none unless its parent
+  declared `network`** (`agent_core::delegation::authority::inherits_mcp`, the one rule for both
+  agents' launches and the gate). Turning `share_mcp_with_workers` off restores
+  the baseline `--mcp-config` overlay and launch arguments byte-for-byte.
+  Delegated Codex workers inherit too, under the same switch on the Codex profile and the same
+  name rules, decided by `agent_core::delegation::launch::codex_child_mcp` from the
+  `config/read` (`includeLayers: true`) the adapter already asks before `thread/start`; the
+  adapter and the child read-back take it from the same frame. Only names the `user` layer
+  (`$CODEX_HOME/config.toml`) defines are inherited, and none that a `project` (or unknown)
+  layer also mentions: Codex merges layers key by key, so a worktree's `.codex/config.toml`
+  could otherwise replace the command of the user's server. A server is inherited only when its
+  effective definition (command, args, url, cwd, env, env_vars, headers) is the user layer's
+  too; a count-only notice says how many were not. **Ceiling:** Codex reads its files again at
+  `thread/start`, after `config/read`, so a process still writing the worktree's configuration
+  in between (a sibling in the same folder, or one the previous generation left running) is not
+  seen: added keys would merge into an inherited server. Every other server, `codex_apps`
+  included, is set `enabled = false`; a stdio server with no `cwd`, or a relative one, is given
+  the root thread's folder (`mcp_servers.<name>.cwd`), as for Claude below; a name holding a dot moves all overrides into one nested
+  `mcp_servers` table. Inherited servers get `default_tools_approval_mode = "prompt"` and each
+  configured `tools.<name>.approval_mode = "prompt"`, so a pre-approval in the user's file never
+  skips the gate. A sandboxed plan worker with inherited servers is sent
+  `codex_plan_mcp_approval` (granular, only `mcp_elicitations`; `experimentalApi`) wherever it
+  would be sent `never`, thread and turns, and the read-back requires it there: under `never`
+  Codex refuses the call itself and asks nobody, and its commands behave the same under both
+  (observed live, 0.161: they run in the sandbox, escalation is rejected unasked). An
+  unsandboxed plan worker is `untrusted`, which asks already. The read-back accepts a start of
+  `agent_terminal` or an inherited server only. A `config/read` result holds the user's `env`
+  and headers: it is never kept as an event's `raw` frame. A worker `inherits_mcp` does not
+  allow (declared without `network`, or a plan worker declared nothing) inherits nothing, and with the switch off the handshake and launch are unchanged.
+  **Accepted ceiling:** Codex's `list_mcp_resources`, `list_mcp_resource_templates` and
+  `read_mcp_resource` raise no approval (0.161) and have no switch, so a writing worker, and a
+  plan worker whose parent declared `network`, list and read an inherited server's resources
+  unasked: the gate judges its tool calls only. A worker `inherits_mcp` does not allow has no
+  server to read.
   A Claude profile's optional `child_mcp_servers` (`agent_core::delegation::launch::ChildMcpServer`,
-  default empty) may grant delegated Claude children explicit stdio MCP servers and exact
+  default empty) may also grant delegated Claude children explicit stdio MCP servers and exact
   callable tool names, snapshotted per process generation across the `--mcp-config` overlay
   (never `--tools`, never receiving the bridge token), `system/init` server read-back, and
   `ChildAuthority::judge`/`rule_may_apply` (operator-trusted in plan mode too, requiring
@@ -778,6 +923,45 @@ Architectural mandates, standards, and workflows for this codebase.
   stay judged. Its launch check accepts that shape (the skip flag with `hook_proven` false needs no
   hookless allow rules), but still refuses a workspace that plants agy configuration
   (`agy_l2::scan`), which guards the delegation capability, not the tool gate.
+- **Only the user configures a Codex child's `agent_terminal`**: Codex merges configuration
+  layers key by key, so a worktree's `.codex/config.toml` could add `env` (`LD_PRELOAD`),
+  `env_vars`, `cwd` or tool filters to the process holding the worker's delegation capability,
+  which the launch's own overrides do not remove. Every bound Codex child asks `config/read`
+  with its layers, and `codex_bridge_layers_ok` refuses the launch when any layer but the
+  user's file and the launch's `-c` flags names that server (any case, `-` ≡ `_`), a layer Codex
+  has not yet trusted included: the adapter never sends `thread/start`, and the read-back fails
+  the worker, with a note in its thread. A delegation root is not checked.
+- **A Codex child loads no project configuration**: a worker writes its folder, and a
+  `.codex/` there could add MCP servers, hooks, exec `rules` that run a command unsandboxed, and
+  `writable_roots` or network in the sandbox. Every child's `app-server` gets
+  `-c projects={…={trust_level="untrusted"}}` for its folder and every folder above it, after the
+  profile's arguments (`codex_distrust_override`; verified on 0.161, a linked worktree and a
+  subfolder under a repository the user trusts included), which also keeps `thread/start` from
+  writing trust into the user's file. The user's own file, its servers and the launch's
+  `approvalPolicy` and `sandbox` still apply. A project's `.codex/config.toml` (its `model`,
+  effort and every other setting) no longer reaches delegated Codex workers, even in a trusted
+  repository. The `-c` form with a dotted `projects."<path>"` key does not work.
+- **The app supplies a Codex child's instruction files**: Codex loads no `AGENTS.md` for an
+  untrusted folder and has no setting for it (0.161), so before each process
+  `Supervisor::load_project_instructions` reads them off the main thread
+  (`agent_kit::codex_docs`) from the **root thread's checkout**, never the worker's worktree, as
+  Codex picks them: from the project root (`project_root_markers`) down to where the worker's
+  folder is in its worktree (a level the checkout lacks is skipped), the first of
+  `AGENTS.override.md`,
+  `AGENTS.md` and `project_doc_fallback_filenames` in each, within `project_doc_max_bytes`
+  together, redacted. Those settings come from the user's own `config.toml` alone, and a
+  project it marks untrusted gets none (the source repository comes from the worker's lease
+  record). A worker's own edits to `AGENTS.md` never become its instructions: a sandboxed
+  command writes its worktree unasked, and these outrank its task. A file leading outside the
+  repository is left out (judged on the opened descriptor), with a note in its thread. They go as `developerInstructions`,
+  after the user's own, so Codex's `instructionSources` does not list them, and a resumed
+  thread keeps the ones it started with (observed live); they rank above the
+  user-role message Codex would have made of them, and the preamble says they grant nothing.
+- **A Codex child disables every server any layer names, loaded or not**: in a folder Codex
+  has not trusted, `config/read` leaves the project's servers out of the effective
+  configuration, and `thread/start` with a writable sandbox then trusts the folder and loads
+  them, so a server a worker wrote would run, unsandboxed, before the read-back saw its name.
+  The launch takes the names from the layers too and sets each `enabled = false`.
 - **A worker's commands run unasked only inside its agent's own sandbox**: with
   `worker_sandboxed_commands` on (default; Settings → Agents → Cross-agent delegation), a Claude
   or Codex worker with a lease worktree, a writing task mode and `exec` allowed (nothing declared,
@@ -799,7 +983,8 @@ Architectural mandates, standards, and workflows for this codebase.
   and again before every later process; so is the environment the Claude process gets (the
   app's, less what is unset, plus the profile's), where a non-empty
   `sandbox::CLAUDE_ENV_BLOCKING_SANDBOX` variable (`CLAUDE_CODE_PLUGIN_DIRS`,
-  `CLAUDE_CONFIG_DIR`, a shell prefix, permission checks turned off) rules it out, judged again
+  `CLAUDE_CONFIG_DIR`, a shell prefix, permission checks turned off, a managed or remote settings
+  path the app does not read, a sandbox check turned off) rules it out, judged again
   in `build_child` where the session fixes it and honoured by the launch's final snapshot. Codex runs `on-request` with `workspaceWrite`
   (`codex::child_mode_policy`), so it runs sandboxed commands itself and asks only to leave the
   sandbox, an ordinary approval that reaches `judge` and a card; its read-back requires
@@ -808,7 +993,7 @@ Architectural mandates, standards, and workflows for this codebase.
   false (merged into one `--settings` with the profile's inline object,
   `provider::collapse_settings`, its `sandbox` block replacing the profile's whole), under
   `--restricted`, so no user or project `sandbox.excludedCommands` applies; its `init` must report
-  `sandbox_enabled`. Its `Bash` calls still reach `judge`, which answers one without
+  `sandbox_enabled`. Its `Bash` calls still reach `judge` (as do `BashOutput`, `KillShell` and `TaskStop`, which start nothing: they read or end a background command; `Monitor` always asks, since its `ws` form opens a socket outside the sandbox), which answers one without
   `dangerouslyDisableSandbox` `GateVerdict::Allow`: allowed once, no card, no rule offered or
   kept; one asking to leave the sandbox, every other command tool, and everything after the
   holds, agent-CLI, plan and undeclared checks keep today's verdicts. Turning the setting off
@@ -832,6 +1017,57 @@ Architectural mandates, standards, and workflows for this codebase.
   settings still apply to a Claude worker, its `excludedCommands` included.
   `authority::tests::a_sandboxed_worker_runs_its_commands_unasked_only_inside_the_sandbox`
   proves the gate, `turning_the_setting_off_narrows_a_running_worker_for_good` the narrowing.
+  **A plan worker runs any command, but only with the whole filesystem read-only**: with the
+  setting on, a Claude or Codex plan worker is eligible whatever its workspace and declaration
+  (a plan worker is never declared `exec`; its commands are reads), its profile and environment
+  judged as above; there is no command allowlist, the sandbox alone keeps it read-only, so a
+  write (`git commit`, `touch`, `cargo build`, which writes `target/`) fails inside it: plan
+  workers do not build or test. Network only when its parent declared `network`. Codex runs
+  `never` with `readOnly` (`networkAccess` as declared on its turns; a thread has no setting for
+  it, so the read-back requires `never`, `readOnly`, a boolean `networkAccess` never on unless
+  declared, and no writable root; then each turn must start (`turn/started`) with the policy it
+  was sent in effect: `never` with the declared network or, once the session withdrew its
+  sandbox (`ChildSandbox::withdrawn` tells the read-back, `Readback::sandbox_withdrawn`),
+  `untrusted` with none, `readOnly` and no writable root. Codex reports a turn's settings
+  (`thread/settings/updated`, always whole) only when the turn changes them, so a turn sent the
+  policy in effect needs none and one sent another must report it first; one withdrawn while no
+  turn runs may start its next turn under either. A mismatch or a missing report fails the
+  worker as on a read-back mismatch. Observed live: a read-only turn sent network reports it
+  before `turn/started`, and a thread resumed in a new process reports none until its next turn
+  reports it again),
+  so it never asks to leave; not eligible, it runs `untrusted` and every command it asks for is
+  refused (Codex's own short list of known-safe commands still runs unasked there, read-only).
+  Turning the setting off mid-turn works as for a writing worker: a Codex turn already running
+  keeps its read-only policy until it ends, and the next turn's commands are refused. Claude gets `Bash` and
+  `sandbox::claude_read_only_sandbox_settings`: `failIfUnavailable` true (a sandbox that cannot
+  start fails the command rather than running it unconfined), `allowUnsandboxedCommands` false,
+  `filesystem.denyWrite` `["/"]` and `autoAllowBashIfSandboxed` false. Managed settings still
+  apply under `--restricted`, so `delegation::managed` reads `/etc/claude-code/managed-settings.json`
+  and the `*.json` of `managed-settings.d` (bounded, `agent_kit::fsutil::read_bounded`, off the
+  main thread) at spawn and before every process, the launch's final snapshot taking the last
+  verdict; one that could loosen the sandbox (`sandbox::claude_managed_loosens_read_only`: any
+  `sandbox` key but `enabled` true, `failIfUnavailable` true, `allowUnsandboxedCommands` false,
+  `autoAllowBashIfSandboxed` false, an empty `excludedCommands` and `filesystem` `denyWrite`/
+  `denyRead`/`allowRead`; a permission folder, a writing or `Bash` allow rule, or a
+  `defaultMode` but `default`; `hooks`; a plugin enabled in `enabledPlugins` (its hooks are kept
+  even under `allowManagedHooksOnly`) or any `extraKnownMarketplaces`; a blocking `env`
+  variable; a policy helper: anything
+  that could widen the sandbox or answer a command without the gate), or that exists but cannot
+  be read whole or parsed, rules the worker out, and the
+  root's thread is told once why (key names only, redacted). A managed document added or changed
+  after a process started is seen only at that worker's next process. Server-delivered managed
+  settings cannot be read here and remain a residual risk. Its `init` must list
+  `Bash` and report `sandbox_enabled`, and a launch whose sandbox is withdrawn before its process
+  starts loses `Bash` with its `--settings`. The gate (`ChildAuthority::judge_plan_command`)
+  answers its `Bash` `GateVerdict::Allow` (no card, no rule) and refuses, never asks, one with
+  `dangerouslyDisableSandbox`, any other command tool, every command once the sandbox is found
+  broken here or the setting is off (at spawn or since), and any other agent's command. Claude
+  Code 2.1.346 accepts these keys and reports its sandbox on, but on the host they were tried on
+  every command failed closed (`apply-seccomp`) before running, so the read-only behaviour itself
+  is not yet observed live; `codex::tests::a_sandboxed_plan_child_requests_never_with_a_read_only_sandbox`,
+  `readback::tests::a_sandboxed_codex_plan_child_reads_back_never_and_read_only` and
+  `authority::tests::a_plan_worker_runs_any_command_only_inside_its_read_only_sandbox` prove the
+  rest.
 - **`show_image` shows the user an image file, and reads only what a read may without
   asking**: the bridge's ninth tool (`ToolName::ShowImage`, 1 to 5 paths, a caption each) needs
   no delegation (it is in `DEGRADED_TOOLS`) and is a read for `ChildAuthority::judge`, so a plan
@@ -859,7 +1095,8 @@ Architectural mandates, standards, and workflows for this codebase.
   (default 15, 0 never; Settings → General → Threads) unseen and unheard from, the window's minute sweep
   (`suspend_idle_threads`) asks `ChatSession::suspend_if_idle`, which stops the agent process
   only when nothing would be lost (`Inner::suspend_blocker`: no turn, queue, approval, permission
-  card, model change, handoff, rebind, Codex session grants, unresumable Codex thread, no
+  card, model change, handoff, rebind, background tasks (a Claude backgrounded sub-agent counts
+  even when Claude's task list does not carry it: `ClaudeAdapter::shown_tasks`), Codex session grants, unresumable Codex thread, no
   conversation yet, Bypass, delegated worker, active provider workers; the window adds background
   work, delegated runs, a delegated sub-agent's open question and
   pending sends). A delegation root suspends only with its hooks' consent
@@ -876,7 +1113,9 @@ Architectural mandates, standards, and workflows for this codebase.
   many workers run, how many runs are open, how many starts wait and how deep a tree goes are
   never limited (only what one message, page or connection holds is, `limits::Limits`). An
   admitted start counts as a process until its own exists or it fails (`LaunchSlot`), and a
-  worker an instruction is on its way to is never paused (`DeliveryHold`). The supervisor's own check comes first (no run, pending input, preparation, dispatch,
+  worker an instruction is on its way to is never paused (`DeliveryHold`). A send arriving while
+  the worker is dispatching waits in its durable next-turn queue, in order; closure or failure
+  fails queued work. The supervisor's own check comes first (no run, pending input, preparation, dispatch,
   queued delivery or open request, its process up and read back, and never with a live
   descendant), and its hooks consent with the same planned rotation, so nothing is revoked and
   the epoch is unchanged. Silent too: its next instruction resumes the same native session

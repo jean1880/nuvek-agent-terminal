@@ -180,9 +180,47 @@ environment file, default model, mode and effort, and whether it is enabled.
 `available_for_delegation` defaults to `false`; the corresponding Settings switch
 opts a profile in as a parent and child target. Route support remains a separate check.
 
+By default, delegated Claude workers inherit the root's stdio, HTTP and SSE MCP servers from
+`~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json` when the profile's environment file sets
+`CLAUDE_CONFIG_DIR`) — both top-level `mcpServers` and the per-project entry for the repository
+root or worker folder — and user-approved servers from `.mcp.json` at the repository root.
+Servers in `.mcp.json` are included only when approved for that project in `~/.claude.json`
+(`enabledMcpjsonServers` or `enableAllProjectMcpServers: true`) and not listed in
+`disabledMcpjsonServers`; a `.mcp.json` inside a worker's own worktree is never read. Server
+names must use ASCII letters, digits, `-` or `_` (no `__`), any server named `agent_terminal`
+is skipped, and the delegation bridge token goes only to `agent_terminal`.
+Writing workers treat inherited MCP servers like operator-trusted grants. A plan worker gets
+them only when its parent declared `network`, and always asks before running their tools; a
+parent that declares `capabilities` without `network` withholds them from any worker. Turn **Share my MCP servers with delegated workers** off in Settings →
+Agents → Claude Code (`"share_mcp_with_workers": false`) to give delegated Claude workers only
+`agent_terminal` (plus any explicit `child_mcp_servers`).
+
+An inherited server, Claude's or Codex's, never starts in the worker's own worktree: one that
+names no working folder (or a relative one) starts in the conversation's folder.
+
+Delegated Codex workers load no project `.codex/` configuration (no project model, effort, MCP
+servers, hooks, exec rules or sandbox settings), even in a repository you trust. They are still
+told the repository's `AGENTS.md` files (and your `project_doc_fallback_filenames`) as they are
+in the conversation's folder, not the worker's worktree, unless your own Codex configuration
+marks the project untrusted.
+
+Delegated Codex workers inherit too, by default, from your own Codex configuration: the
+`[mcp_servers]` of `$CODEX_HOME/config.toml` (`~/.codex/config.toml`). A project's
+`.codex/config.toml` adds nothing, and a server of yours that the worker's folder also
+configures there is left out, with a notice, because Codex would merge the two. The same name
+rules apply, and `codex_apps` stays off. Every inherited tool call reaches the worker's gate,
+even a tool your file pre-approves (`approval_mode = "approve"`): a writing worker's calls can
+be matched by your rules, and a plan worker's always ask you. A worker gets inherited servers
+only with network access: not when its parent declared `capabilities` without `network`, and a
+plan worker only when `network` was declared. One limit: Codex lists and
+reads an MCP server's *resources* without asking, so writing workers, and plan workers with
+`network` declared, can read them unasked. Turn the same switch off under Settings → Agents → Codex
+(`"share_mcp_with_workers": false` on the Codex profile) to give delegated Codex workers only
+`agent_terminal`.
+
 A Claude profile may also carry an optional `child_mcp_servers` list to grant delegated
 Claude children access to explicit stdio MCP servers and an exact allowlist of tool names
-(default empty, so delegated children see only `agent_terminal`):
+(default empty):
 
 ```jsonc
 "child_mcp_servers": [
@@ -203,7 +241,8 @@ authority enforces the exact tool allowlist on every call, regardless of what th
 advertises, and never grants shell, file edit, delegation or unrelated MCP access. This
 setting affects delegated Claude children only (never roots, Codex, Antigravity or Local).
 
-Use an absolute executable path. Arguments are trusted launch configuration: use absolute
+Use an absolute executable path. The server starts in the conversation's folder, never in the
+worker's worktree. Arguments are trusted launch configuration: use absolute
 paths for scripts and configuration files, outside any workspace the child can edit.
 Servers inherit the child's ordinary environment; there is no per-server `env` field,
 and the delegation bridge token is supplied only to `agent_terminal`. A server requiring

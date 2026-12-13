@@ -262,7 +262,7 @@ fn bubble_out_for(animations: bool) -> Option<Duration> {
 }
 
 /// The class a card glows with while it runs.
-fn glow_class(key: &Key) -> &'static str {
+pub(super) fn glow_class(key: &Key) -> &'static str {
     match key {
         Key::Agent(_) => "glow-agent",
         Key::Task(_) => "glow-task",
@@ -270,7 +270,7 @@ fn glow_class(key: &Key) -> &'static str {
 }
 
 /// Lights or puts out a running card's glow.
-fn set_glow(card: &impl IsA<gtk4::Widget>, class: &str, on: bool) {
+pub(super) fn set_glow(card: &impl IsA<gtk4::Widget>, class: &str, on: bool) {
     if on {
         card.add_css_class(class);
     } else {

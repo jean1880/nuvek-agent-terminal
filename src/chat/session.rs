@@ -3265,12 +3265,7 @@ impl Inner {
                 let w_long = Rc::downgrade(self);
                 proc.connect_long_line(move || {
                     if let Some(s) = w_long.upgrade() {
-                        if s.generation.get() == generation {
-                            s.notice(format!(
-                                "The agent sent a line over {} MiB; it was skipped.",
-                                MAX_AGENT_LINE_BYTES >> 20
-                            ));
-                        }
+                        s.on_frame_lost(generation);
                     }
                 });
                 let w_write = Rc::downgrade(self);
@@ -4241,21 +4236,46 @@ impl Inner {
         }
     }
 
-    /// Start `generation` is running but no longer takes what is written to it: its turn fails
-    /// with that said, and it is stopped, so the next message starts it again.
+    /// Start `generation` is running but no longer takes what is written to it.
     fn on_write_failed(self: &Rc<Self>, generation: u64, why: &str) {
+        self.give_up_on(generation, &format!("Could not send to the agent: {why}."));
+    }
+
+    /// A frame of start `generation` was too long to read. It may be the very reply a turn or
+    /// the start waits for, which would then never end.
+    fn on_frame_lost(self: &Rc<Self>, generation: u64) {
         if generation != self.generation.get() {
             return;
         }
-        let message = format!(
-            "Could not send to the agent: {why}. It was stopped; send a message to start it again."
+        let why = format!(
+            "The agent sent a line over {} MiB, which was skipped.",
+            MAX_AGENT_LINE_BYTES >> 20
         );
+        // Codex is not ready for a prompt until its thread's reply, which names the session.
+        let starting = !self.reported.get()
+            || (self.adapter.borrow().driver() == Driver::Codex
+                && self.provider_session_up.get() != Some(generation));
+        if starting || self.prompt_in_flight.get() || self.state.borrow().running_turn {
+            self.give_up_on(generation, &why);
+        } else {
+            self.notice(why);
+        }
+    }
+
+    /// Start `generation` can no longer be relied on: an open turn fails for `why`, and it is
+    /// stopped, so the next message starts it again.
+    fn give_up_on(self: &Rc<Self>, generation: u64, why: &str) {
+        if generation != self.generation.get() {
+            return;
+        }
+        let message = format!("{why} It was stopped; send a message to start it again.");
         self.end_pending_switch();
         {
             let _stopping = ScopedFlag::set(&self.stopping);
             self.queued_dispatch_pending.set(false);
             self.generation.set(generation + 1);
             self.clear_agy_read();
+            self.adapter.borrow_mut().discard_queued_prompts();
             self.finish_process(None, false, Some(&message));
         }
         if !self.roll_back_unstarted(&message) {
@@ -10978,6 +10998,72 @@ mod tests {
                     .collect();
                 assert_eq!(shown, stored, "split at {at}");
             }
+        });
+    }
+
+    /// A reply too long to read is a lost one: the turn it would have ended fails, and the next
+    /// message starts a fresh process on the same session.
+    #[test]
+    fn a_reply_over_the_line_cap_fails_the_turn_and_the_next_message_starts_afresh() {
+        in_loop(|ctx| {
+            let tmp = tempfile::tempdir().expect("tmp");
+            let store = Rc::new(Store::open_in_memory().expect("store"));
+            let thread = fresh(&store, &tmp.path().to_string_lossy());
+            let body = format!(
+                "IFS= read -r handshake\n\
+                 IFS= read -r prompt\n\
+                 [ \"$(wc -l < \"$D/args.log\")\" -gt 1 ] && exec sleep 30\n\
+                 echo '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\",\"model\":\"m\"}}'\n\
+                 head -c {} /dev/zero | tr '\\0' a; echo\n\
+                 exec sleep 30",
+                MAX_AGENT_LINE_BYTES + 1
+            );
+            let (session, seen) = harness(
+                Box::new(agent_core::claude::ClaudeAdapter::new()),
+                scripted(tmp.path(), &body),
+                &store,
+                &thread,
+            );
+            session.send_prompt("first");
+            assert!(pump_until(ctx, 60, || !session.status().alive));
+            assert!(!session.status().running_turn);
+            assert!(has(&seen, |e| matches!(
+                e,
+                Event::TurnCompleted { state: TurnState::Failed, error: Some(why), .. }
+                    if why.contains("MiB")
+            )));
+            session.send_prompt("second");
+            let log = tmp.path().join("args.log");
+            assert!(pump_until(ctx, 10, || lines(log.clone()).len() == 2));
+            assert!(lines(log.clone())[1].contains("s1"), "not resumed");
+            assert!(session.status().alive);
+            assert!(session.status().running_turn);
+        });
+    }
+
+    /// A lost line costs an idle agent that has started nothing but a notice; one still starting
+    /// may have lost the answer it waits for, so it is stopped.
+    #[test]
+    fn a_lost_line_stops_an_agent_only_while_something_waits_for_it() {
+        in_loop(|_| {
+            let store = Rc::new(Store::open_in_memory().expect("store"));
+            let thread = fresh(&store, "/w");
+            let log: Log = Rc::default();
+            let (session, seen) = harness(
+                FakeAdapter::boxed(Driver::Claude, &log),
+                open_on("sonnet"),
+                &store,
+                &thread,
+            );
+            session.inner.ensure_alive();
+            session.inner.mark_up();
+            session.inner.on_frame_lost(session.inner.generation.get());
+            assert!(session.status().alive);
+            assert!(has(&seen, |e| matches!(e, Event::Notice { .. })));
+            session.inner.reported.set(false);
+            session.inner.on_frame_lost(session.inner.generation.get());
+            assert!(!session.status().alive);
+            assert!(has(&seen, |e| matches!(e, Event::Error { .. })));
         });
     }
 

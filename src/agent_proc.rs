@@ -362,7 +362,8 @@ impl AgentProcess {
         *self.shared.on_write_failure.borrow_mut() = Some(Box::new(f));
     }
 
-    /// `f` is told of each line skipped for being over [`MAX_AGENT_LINE_BYTES`].
+    /// `f` is told of each line of stdout (the frames) skipped for being over
+    /// [`MAX_AGENT_LINE_BYTES`].
     pub fn connect_long_line(&self, f: impl Fn() + 'static) {
         *self.shared.on_long_line.borrow_mut() = Some(Rc::new(f));
     }
@@ -526,7 +527,11 @@ fn spawn_reader(
                     Line::Text(line) => deliver(&line),
                     Line::TooLong => {
                         warn!(program = %shared.name, pipe = label, "skipped an oversize line");
-                        let callback = shared.on_long_line.borrow().clone();
+                        let callback = shared
+                            .on_long_line
+                            .borrow()
+                            .clone()
+                            .filter(|_| label == "stdout");
                         if let Some(callback) = callback {
                             callback();
                         }

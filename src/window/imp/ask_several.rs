@@ -38,6 +38,9 @@ use crate::window::compare::{
 };
 use crate::window::sidebar_model::{display_title, RowKey};
 
+mod strip;
+pub(in crate::window) use strip::CompareStrip;
+
 /// Selectable `(driver, profile, model, effort)` target offered in the Ask Several dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TargetOption {
@@ -209,128 +212,6 @@ fn participant_column_view(
 }
 
 impl AgentTerminalWindow {
-    /// A source's live comparison shelf. Weak widgets stop the timer when the page closes;
-    /// at most one bounded store read is in flight for this page.
-    pub(super) fn attach_compare_strip(&self, thread: &str, view: &crate::chat::view::ChatView) {
-        let weak = view.downgrade();
-        let obj = self.obj().downgrade();
-        let source = thread.to_owned();
-        let reading = Rc::new(Cell::new(false));
-        let signature = Rc::new(RefCell::new(String::new()));
-        glib::timeout_add_local(std::time::Duration::from_millis(1000), move || {
-            let (Some(view), Some(obj)) = (weak.upgrade(), obj.upgrade()) else {
-                return glib::ControlFlow::Break;
-            };
-            if obj.imp().is_closing() {
-                return glib::ControlFlow::Break;
-            }
-            if !view.is_mapped() {
-                return glib::ControlFlow::Continue;
-            }
-            if reading.replace(true) {
-                return glib::ControlFlow::Continue;
-            }
-            let (weak, obj, source, reading, signature) = (
-                view.downgrade(),
-                obj.downgrade(),
-                source.clone(),
-                reading.clone(),
-                signature.clone(),
-            );
-            glib::MainContext::default().spawn_local(async move {
-                let groups = store_job(move |s| -> agent_kit::store::Result<_> {
-                    // The latest run fits above the composer; the picker retains older runs.
-                    let groups: Vec<_> = s.compare_groups_for_source(&source)?.into_iter().take(1).collect();
-                    let mut outcomes = HashMap::new();
-                    for p in groups.iter().flat_map(|g| &g.participants) {
-                        let max = s.max_seq(&p.thread_id)?;
-                        let events = s.events(&p.thread_id, Some(max.saturating_sub(512).max(p.after_seq)), 512)?;
-                        let state = events.iter().rev().find_map(|(_, e)| match e.event {
-                            Event::TurnCompleted { state, .. } => Some(state),
-                            _ => None,
-                        });
-                        outcomes.insert(p.thread_id.clone(), state);
-                    }
-                    Ok((groups, outcomes))
-                }).await;
-                reading.set(false);
-                let (Some(view), Some(obj), Some(Ok((groups, outcomes)))) = (weak.upgrade(), obj.upgrade(), groups) else { return };
-                let imp = obj.imp();
-                let states: Vec<_> = groups.iter().flat_map(|g| g.participants.iter()).map(|p| {
-                    let owner = super::threads::thread_owner(&p.thread_id);
-                    let rows = owner.as_ref().map(|w| w.imp().sidebar_rows()).unwrap_or_else(|| imp.sidebar_rows());
-                    let row = rows.iter().find(|r| r.key == RowKey::Thread(p.thread_id.clone()));
-                    use crate::window::sidebar_model::Badge;
-                    let badge = row.and_then(|r| r.badge);
-                    let status = if row.is_none() { "Unavailable" } else if row.is_some_and(|r| r.archived) { "Discarded" } else {
-                        agent_core::ask_several::participant_status(
-                            badge == Some(Badge::NeedsApproval), badge == Some(Badge::RateLimited),
-                            matches!(badge, Some(Badge::Running | Badge::Background))
-                                || row.is_some_and(|r| r.activity == Some(crate::window::sidebar_model::ThreadActivity::Starting)),
-                            outcomes.get(&p.thread_id).copied().flatten())
-                    };
-                    (p.thread_id.clone(), status)
-                }).collect();
-                let next = format!("{groups:?}{states:?}");
-                if *signature.borrow() == next { return; }
-                *signature.borrow_mut() = next;
-                let strip = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-                for group in groups {
-                    let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-                    let all_discarded = group.participants.iter().all(|p| states.iter().any(|(id, status)| id == &p.thread_id && *status == "Discarded"));
-                    let title = gtk4::Label::builder().label(if group.kept_thread.is_some() { "Agent comparison · answer kept" } else if all_discarded { "Agent comparison · all participants discarded" } else { "Agent comparison" }).hexpand(true).xalign(0.0).build();
-                    header.append(&title);
-                    let compare = gtk4::Button::with_label("Compare");
-                    let (weak, gid) = (obj.downgrade(), group.id.clone());
-                    compare.connect_clicked(move |_| { if let Some(obj) = weak.upgrade() { obj.imp().open_group_compare(&gid); } });
-                    header.append(&compare);
-                    strip.append(&header);
-                    for (index, p) in group.participants.iter().enumerate() {
-                        let row = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
-                        let state = states.iter().find(|(id, _)| id == &p.thread_id).map_or("Unavailable", |(_, s)| *s);
-                        let state = if group.kept_thread.as_deref() == Some(&p.thread_id) { "Kept" } else { state };
-                        let label = gtk4::Label::builder().label(format!("{} · {state}", p.label)).hexpand(true).xalign(0.0).wrap(true).build();
-                        row.append(&label);
-                        let actions = gtk4::FlowBox::builder().selection_mode(gtk4::SelectionMode::None).column_spacing(6).row_spacing(6).max_children_per_line(4).build();
-                        for action in ["Open", "Keep", "Discard", "Keep this thread instead"] {
-                            let button = gtk4::Button::with_label(action);
-                            button.update_property(&[gtk4::accessible::Property::Label(&format!("{action}: {}", p.label))]);
-                            button.set_sensitive(match action {
-                                "Keep" => group.kept_thread.is_none() && !matches!(state, "Discarded" | "Unavailable" | "Working" | "Needs approval" | "Waiting for limit"),
-                                "Discard" => state != "Discarded" && group.kept_thread.as_deref() != Some(&p.thread_id),
-                                _ => true,
-                            });
-                            let (weak, gid, id) = (obj.downgrade(), group.id.clone(), p.thread_id.clone());
-                            button.connect_clicked(move |_| {
-                                let Some(obj) = weak.upgrade() else { return };
-                                match action {
-                                    "Open" => { obj.imp().open_thread(&id, true); }
-                                    "Keep" => {
-                                        let over = obj.imp().open_group_compare(&gid);
-                                        let (weak, gid_r) = (over.downgrade(), gid.clone());
-                                        obj.imp().confirm_keep_group(&over, gid.clone(), index, Reread::new(move || {
-                                            if let Some(over) = weak.upgrade() { load_group_compare(&over, gid_r); }
-                                        }));
-                                    }
-                                    "Discard" => obj.imp().set_thread_archived(&id, true),
-                                    _ => {
-                                        let (gid, id) = (gid.clone(), id.clone());
-                                        obj.imp().write_store("detach comparison participant", move |s| s.detach_compare_participant(&gid, &id));
-                                    }
-                                }
-                            });
-                            actions.insert(&button, -1);
-                        }
-                        row.append(&actions);
-                        strip.append(&row);
-                    }
-                }
-                view.set_compare_strip(strip.first_child().is_some().then_some(&strip));
-            });
-            glib::ControlFlow::Continue
-        });
-    }
-
     /// Entry point for `/ask [prompt]` and the composer's "Ask Several Agents…" action.
     pub(super) fn ask_several_from(&self, thread: &str, initial_prompt: Option<String>) {
         if self.is_closing() {
@@ -2091,6 +1972,100 @@ pub(super) mod tests {
             },
         ];
         assert_eq!(default_option_indices(&opts), vec![0, 2]);
+    }
+
+    #[test]
+    fn compare_strip_polls_only_while_unfinished_and_keeps_focus() {
+        use crate::testutil::{pump_until, settle};
+        use agent_core::event::TurnState;
+        use agent_kit::store::ThreadRecord;
+
+        crate::testutil::gtk_init().expect("GTK");
+        let app = adw::Application::builder()
+            .application_id("org.test.CompareStrip")
+            .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gtk4::gio::Cancellable>).unwrap();
+        let window = crate::window::AgentTerminalWindow::new(&app);
+        let imp = window.imp();
+        let store = crate::window::imp::threads::app_store();
+        let ids: Vec<String> = (0..3).map(|_| store.new_id().unwrap()).collect();
+        let (source, one, two) = (&ids[0], &ids[1], &ids[2]);
+        for id in &ids {
+            store
+                .create_thread_record(&ThreadRecord::new(id, "/tmp"))
+                .unwrap();
+        }
+        let participant = |id: &String, label: &str| CompareParticipant {
+            thread_id: id.clone(),
+            label: label.into(),
+            driver: Driver::Claude,
+            profile_id: None,
+            model: None,
+            after_seq: 0,
+        };
+        store
+            .save_compare_group(&CompareGroup {
+                id: store.new_id().unwrap(),
+                source_thread: source.clone(),
+                prompt_preview: "Which approach?".into(),
+                created_at: 1_795_000_000,
+                participants: vec![participant(one, "One"), participant(two, "Two")],
+                kept_thread: None,
+            })
+            .unwrap();
+        imp.reload_summaries();
+
+        let view = crate::chat::view::ChatView::new(Rc::new(NoAgent));
+        let preview = gtk4::Window::builder()
+            .default_width(640)
+            .default_height(600)
+            .child(&view)
+            .build();
+        imp.attach_compare_strip(source, &view);
+        preview.present();
+        let ctx = glib::MainContext::default();
+        let button = |name: &str| {
+            crate::testutil::find_all::<gtk4::Button>(view.upcast_ref())
+                .into_iter()
+                .find(|b| b.label().as_deref() == Some(name))
+        };
+        let said = |text: &str| {
+            crate::testutil::find_all::<gtk4::Label>(view.upcast_ref())
+                .iter()
+                .any(|l| l.label() == text)
+        };
+        let strip = imp.compare_strips.borrow()[0].clone();
+        assert!(pump_until(&ctx, 5, || said("One \u{b7} Waiting")));
+        assert!(strip.is_polling(), "an unfinished comparison is polled");
+
+        let open = button("Open").expect("Open");
+        assert!(open.grab_focus());
+        let turn = Envelope::turn_completed(TurnState::Completed, None);
+        store.append_event(one, None, &turn).unwrap();
+        // No change here says so: the poll finds it.
+        assert!(pump_until(&ctx, 5, || said("One \u{b7} Done")));
+        assert!(open.is_focus(), "the focused button is the same one");
+        assert_eq!(button("Open"), Some(open.clone()));
+        assert!(
+            strip.is_polling(),
+            "the other participant is still to answer"
+        );
+
+        store.append_event(two, None, &turn).unwrap();
+        assert!(pump_until(&ctx, 5, || said("Two \u{b7} Done") && !strip.is_polling()));
+        let reads = strip.reads.get();
+        assert!(!pump_until(&ctx, 3, || strip.reads.get() != reads));
+
+        // A change in the list is read at once, and only by a thread on screen.
+        imp.refresh_sidebar();
+        assert!(pump_until(&ctx, 5, || strip.reads.get() == reads + 1));
+        preview.set_visible(false);
+        settle(&ctx);
+        imp.refresh_sidebar();
+        assert!(!pump_until(&ctx, 2, || strip.reads.get() > reads + 1));
+        preview.destroy();
+        window.destroy();
     }
 
     pub(in crate::window) fn gtk_checks(window: &crate::window::AgentTerminalWindow) {

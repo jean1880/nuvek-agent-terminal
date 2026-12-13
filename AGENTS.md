@@ -391,7 +391,9 @@ Architectural mandates, standards, and workflows for this codebase.
     Compare Group view, participant status/actions and persisted budgeted answer adoption;
     Keep reserves the source through its committed write, and unsent answer withdrawal only
     clears the same fence. Sidebar comparison parents are loaded with summaries, while
-    pinned and active rows keep their priority),
+    pinned and active rows keep their priority; `ask_several/strip.rs` is the source's shelf,
+    written over in place and read when the sidebar redraws or its thread comes into view, and
+    polled only while its comparison is unfinished and on screen),
     `window/schedule_model.rs` / `window/imp/schedules.rs` (Scheduled Prompts editor, manager
     dialog and 60-second background tick scheduler with safe-mode gating and unattended/budget
     pauses; cached header/sidebar status distinguishes unreadable from absent schedules,

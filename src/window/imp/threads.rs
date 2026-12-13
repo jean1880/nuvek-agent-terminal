@@ -4900,6 +4900,7 @@ impl AgentTerminalWindow {
     pub(super) fn refresh_sidebar(&self) {
         let started = std::time::Instant::now();
         self.redraw_sidebar();
+        self.refresh_compare_strips();
         let calls = SIDEBAR_REFRESHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let rows = self
             .sidebar

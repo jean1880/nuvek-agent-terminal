@@ -448,12 +448,28 @@ pub fn tool_input_text(kind: ItemKind, input: Option<&Value>, input_text: &str) 
 /// its last `max_chars` characters (a single line can be megabytes), with a note of how much was
 /// cut. Short text is returned unchanged.
 pub fn cap_lines(text: &str, max_lines: usize, max_chars: usize) -> Cow<'_, str> {
-    let total = text.lines().count();
+    // Counted and cut as bytes from the end: a long output is never split into all its lines.
+    let breaks = text.bytes().filter(|b| *b == b'\n').count();
+    let total = breaks + usize::from(!text.is_empty() && !text.ends_with('\n'));
     let lines = if total <= max_lines {
         Cow::Borrowed(text)
     } else {
-        let kept: Vec<&str> = text.lines().skip(total - max_lines).collect();
-        Cow::Owned(kept.join("\n"))
+        let body = text
+            .strip_suffix('\n')
+            .map_or(text, |body| body.strip_suffix('\r').unwrap_or(body));
+        let start = match max_lines.checked_sub(1) {
+            Some(before) => body
+                .rmatch_indices('\n')
+                .nth(before)
+                .map_or(0, |(at, _)| at + 1),
+            None => body.len(),
+        };
+        let tail = &body[start..];
+        if tail.contains('\r') {
+            Cow::Owned(tail.lines().collect::<Vec<_>>().join("\n"))
+        } else {
+            Cow::Borrowed(tail)
+        }
     };
     // The byte where the last `max_chars` characters start.
     let start = match max_chars.checked_sub(1) {
@@ -813,5 +829,20 @@ mod tests {
             answers(&qs, &[vec![1, 2], vec![0, 2]]),
             Some(json!({"One?": "B", "Many?": "A, C"}))
         );
+    }
+
+    #[test]
+    fn the_tail_taken_from_the_end_is_the_last_lines() {
+        for text in ["a\nb\nc", "a\nb\nc\n", "a\r\nb\r\nc\r\n", "a\n\n\n", ""] {
+            let all: Vec<&str> = text.lines().collect();
+            let kept = all[all.len().saturating_sub(2)..].join("\n");
+            let cut = cap_lines(text, 2, usize::MAX);
+            if all.len() > 2 {
+                let note = format!("… {} earlier lines not shown\n{kept}", all.len() - 2);
+                assert_eq!(cut, note, "{text:?}");
+            } else {
+                assert_eq!(cut, text, "{text:?}");
+            }
+        }
     }
 }

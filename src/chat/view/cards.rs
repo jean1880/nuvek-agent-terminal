@@ -1672,10 +1672,21 @@ pub struct ToolCard {
     error_box: Section,
     children: gtk4::Box,
     last_status: Cell<Option<ToolStatus>>,
+    /// What the header was last worked out from: reading a call's input again for every piece
+    /// of its output is waste.
+    headed: Box<RefCell<Option<Headed>>>,
     /// File-change cards only: "View diff" and "Open in ‹tool›", and the diff they reveal.
     diff: FileDiffUi,
     /// Read cards only: "Open in ‹editor›" for the file the read named, at its line.
     read: ReadOpenUi,
+}
+
+/// The parts of a call its card's header is read from.
+struct Headed {
+    kind: ItemKind,
+    title: String,
+    input: Option<serde_json::Value>,
+    input_text: String,
 }
 
 /// The "Open in ‹editor›" bar of a card for a read, shown when its input names a file.
@@ -1923,6 +1934,10 @@ impl Section {
 
     /// Shows `text` (all of it to Copy), cut to the last lines unless the person asked for it all.
     fn set_text(&self, text: &str) {
+        // Unchanged text is not laid out again: a request stays as its output streams.
+        if *self.full.borrow() == text {
+            return;
+        }
         text.clone_into(&mut self.full.borrow_mut());
         Self::show(&self.body, &self.more, text, self.expanded.get());
     }
@@ -2106,6 +2121,7 @@ impl ToolCard {
             revealer,
             input_box,
             output_box,
+            headed: Box::default(),
             error,
             error_box,
             children,
@@ -2392,51 +2408,9 @@ impl ToolCard {
         self.diff.toggle.set_active(true);
     }
 
-    fn update(&self, item: &Item) {
-        let Body::Tool(tool) = &item.body else {
-            return;
-        };
-        self.show_images(&tool.images);
+    /// The kind's icon, the title and the one-line summary, and the header's accessible name.
+    fn show_header(&self, tool: &super::model::Tool) {
         let is_edit = tool.kind == ItemKind::FileChange;
-        self.is_edit.set(is_edit);
-        self.diff.bar.set_visible(is_edit);
-        if !is_edit {
-            self.diff.revealer.set_reveal_child(false);
-        }
-        if self.last_status.get() != Some(tool.status) {
-            let prev = self.last_status.get();
-            if let Some(prev) = prev {
-                self.root.remove_css_class(status_class(prev));
-            }
-            self.root.add_css_class(status_class(tool.status));
-            self.last_status.set(Some(tool.status));
-            // Live edits only: a card replayed from history is built already completed, so
-            // reopening a thread never loads a diff for every old edit.
-            if is_edit
-                && prev == Some(ToolStatus::Running)
-                && tool.status == ToolStatus::Completed
-                && DiffTools::shared().expand_by_default()
-            {
-                self.diff.toggle.set_active(true);
-            }
-        }
-        let running = tool.status == ToolStatus::Running;
-        self.spinner.set_spinning(running);
-        self.status
-            .set_visible_child_name(if running { "spinner" } else { "icon" });
-        self.status_icon.set_icon_name(Some(match tool.status {
-            ToolStatus::Running | ToolStatus::Completed => "at-object-select-symbolic",
-            ToolStatus::Failed => "at-dialog-error-symbolic",
-            ToolStatus::Declined => "at-action-unavailable-symbolic",
-            ToolStatus::Interrupted => "at-media-playback-stop-symbolic",
-        }));
-        self.badge.set_text(match tool.status {
-            ToolStatus::Failed => "Failed",
-            ToolStatus::Declined => "Declined",
-            ToolStatus::Interrupted => "Interrupted",
-            ToolStatus::Running | ToolStatus::Completed => "",
-        });
-        self.badge.set_visible(!self.badge.text().is_empty());
         self.kind_icon.set_icon_name(Some(kind_icon(tool.kind)));
         let (action_title, target_summary) = payload::card_title_and_summary(
             tool.kind,
@@ -2491,23 +2465,89 @@ impl ToolCard {
             } else {
                 format!("{action_title} {target_summary}")
             })]);
-        let input = payload::tool_input_text(tool.kind, tool.input.as_ref(), &tool.input_text);
-        self.input_box.set_visible(!input.trim().is_empty());
-        self.input_box.set_text(input.trim_end());
-        self.output_box.set_visible(!tool.output.trim().is_empty());
-        self.output_box.set_text(tool.output.trim_end());
-        match &tool.error {
-            Some(e) if !e.trim().is_empty() => {
-                self.error_box.set_text(e.trim());
-                self.error_box.set_visible(true);
-            }
-            _ => self.error_box.set_visible(false),
+    }
+
+    fn update(&self, item: &Item) {
+        let Body::Tool(tool) = &item.body else {
+            return;
+        };
+        self.show_images(&tool.images);
+        let is_edit = tool.kind == ItemKind::FileChange;
+        self.is_edit.set(is_edit);
+        self.diff.bar.set_visible(is_edit);
+        if !is_edit {
+            self.diff.revealer.set_reveal_child(false);
         }
+        if self.last_status.get() != Some(tool.status) {
+            let prev = self.last_status.get();
+            if let Some(prev) = prev {
+                self.root.remove_css_class(status_class(prev));
+            }
+            self.root.add_css_class(status_class(tool.status));
+            self.last_status.set(Some(tool.status));
+            // Live edits only: a card replayed from history is built already completed, so
+            // reopening a thread never loads a diff for every old edit.
+            if is_edit
+                && prev == Some(ToolStatus::Running)
+                && tool.status == ToolStatus::Completed
+                && DiffTools::shared().expand_by_default()
+            {
+                self.diff.toggle.set_active(true);
+            }
+        }
+        let running = tool.status == ToolStatus::Running;
+        self.spinner.set_spinning(running);
+        self.status
+            .set_visible_child_name(if running { "spinner" } else { "icon" });
+        self.status_icon.set_icon_name(Some(match tool.status {
+            ToolStatus::Running | ToolStatus::Completed => "at-object-select-symbolic",
+            ToolStatus::Failed => "at-dialog-error-symbolic",
+            ToolStatus::Declined => "at-action-unavailable-symbolic",
+            ToolStatus::Interrupted => "at-media-playback-stop-symbolic",
+        }));
+        self.badge.set_text(match tool.status {
+            ToolStatus::Failed => "Failed",
+            ToolStatus::Declined => "Declined",
+            ToolStatus::Interrupted => "Interrupted",
+            ToolStatus::Running | ToolStatus::Completed => "",
+        });
+        self.badge.set_visible(!self.badge.text().is_empty());
+        let headed = self.headed.borrow().as_ref().is_some_and(|h| {
+            h.kind == tool.kind
+                && h.title == tool.title
+                && h.input == tool.input
+                && h.input_text == tool.input_text
+        });
+        if !headed {
+            self.show_header(tool);
+            *self.headed.borrow_mut() = Some(Headed {
+                kind: tool.kind,
+                title: tool.title.clone(),
+                input: tool.input.clone(),
+                input_text: tool.input_text.clone(),
+            });
+        }
+        // Asked without reading the input through: the body is worked out only while it is open.
+        let has_input = !tool.input_text.trim().is_empty()
+            || tool.input.as_ref().is_some_and(|input| {
+                !input.is_null() && input.as_object().is_none_or(|o| !o.is_empty())
+            });
+        let has_output = !tool.output.trim().is_empty();
+        let has_error = tool.error.as_ref().is_some_and(|e| !e.trim().is_empty());
+        if item.expanded {
+            let input = payload::tool_input_text(tool.kind, tool.input.as_ref(), &tool.input_text);
+            self.input_box.set_visible(!input.trim().is_empty());
+            self.input_box.set_text(input.trim_end());
+            self.output_box.set_visible(has_output);
+            self.output_box.set_text(tool.output.trim_end());
+            if let Some(e) = tool.error.as_ref().filter(|_| has_error) {
+                self.error_box.set_text(e.trim());
+            }
+            self.error_box.set_visible(has_error);
+        }
+        let files = self.summary.text();
         self.children.set_visible(!item.children.is_empty());
-        let useful_details = !input.trim().is_empty()
-            || !tool.output.trim().is_empty()
-            || tool.error.as_ref().is_some_and(|e| !e.trim().is_empty())
-            || !item.children.is_empty();
+        let useful_details = has_input || has_output || has_error || !item.children.is_empty();
         self.diff.details.set_visible(is_edit && useful_details);
         self.header.set_sensitive(is_edit || useful_details);
         self.chevron.set_visible(is_edit || useful_details);
@@ -4220,6 +4260,53 @@ pub(crate) mod tests {
         assert!(
             !approval.diff.text().contains(warning),
             "the trailer was cut from the display"
+        );
+    }
+
+    #[test]
+    #[ignore = "native GTK; run alone in an isolated display"]
+    fn native_a_collapsed_tool_card_leaves_its_body_until_opened() {
+        crate::testutil::native_init();
+        let sink: RowSink = Rc::new(|_| {});
+        let mut item = Item {
+            id: "run".into(),
+            body: Body::Tool(super::super::model::Tool {
+                images: Vec::new(),
+                kind: ItemKind::Command,
+                title: "Bash".into(),
+                input: None,
+                input_text: r#"{"command":"seq 100"}"#.into(),
+                output: "line 1\n".into(),
+                error: None,
+                status: ToolStatus::Running,
+                reported_model: None,
+            }),
+            expanded: false,
+            parent: None,
+            children: Vec::new(),
+        };
+        let card = ToolCard::new(&item.id, &sink);
+        card.update(&item);
+        let Body::Tool(tool) = &mut item.body else {
+            unreachable!()
+        };
+        tool.output = (1..=100).map(|n| format!("line {n}\n")).collect();
+        let output = tool.output.clone();
+        card.update(&item);
+        assert!(card.header.is_sensitive(), "there is something to open");
+        assert!(card.summary.text().contains("seq 100"));
+        for section in [&card.input_box, &card.output_box] {
+            assert_eq!(section.full.borrow().as_str(), "");
+            assert_eq!(section.body.text(), "");
+        }
+        item.expanded = true;
+        card.update(&item);
+        assert!(card.output_box.body.text().ends_with("line 100"));
+        assert!(card.input_box.body.text().contains("seq 100"));
+        assert_eq!(
+            card.output_box.full.borrow().as_str(),
+            output.trim_end(),
+            "Copy gives all of it"
         );
     }
 

@@ -76,10 +76,8 @@ fn a_closed_bridge_says_why_persists_it_and_tells_the_registry() {
                 })
         })
         .await;
-        assert!(
-            recorder.log.borrow().len() > heard,
-            "the registry was not told about the lost bridge"
-        );
+        // The listing follows on the main loop's next pass.
+        pump_until(|| recorder.log.borrow().len() > heard).await;
         let summary = sup
             .summaries(&thread)
             .into_iter()

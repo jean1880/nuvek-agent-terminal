@@ -264,8 +264,7 @@ impl Publisher {
         } else {
             None
         };
-        let bytes = serde_json::to_vec(&event.envelope)
-            .map_or(HISTORY_BYTES, |v| v.len())
+        let bytes = encoded_len(&event.envelope)
             .saturating_add(event.links.len() * 512)
             .saturating_add(
                 completion
@@ -540,6 +539,45 @@ fn is_steer(entry: &super::deferred::Delivery) -> bool {
         entry.input.plan,
         agent_core::delegation::mailbox::DeliveryPlan::SteerNow(_)
     )
+}
+
+/// Room for what surrounds a streamed event's text and item when it is encoded.
+const STREAM_OVERHEAD: usize = 256;
+
+/// The bytes `env` takes encoded, without building the encoding: what the backlog and history
+/// bounds count. A streamed text is measured from the text alone.
+pub(super) fn encoded_len(env: &Envelope) -> usize {
+    struct Counted(usize);
+    impl std::io::Write for Counted {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 += bytes.len();
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    /// `text` as a JSON string holds it.
+    fn escaped(text: &str) -> usize {
+        text.bytes()
+            .map(|b| match b {
+                b'"' | b'\\' | b'\n' | b'\r' | b'\t' | 0x08 | 0x0c => 2,
+                0..=0x1f => 6,
+                _ => 1,
+            })
+            .sum()
+    }
+    match &env.event {
+        Event::ContentDelta { text, .. } | Event::ContentSnapshot { text, .. }
+            if env.raw.is_none() =>
+        {
+            STREAM_OVERHEAD + escaped(text) + env.item.as_deref().map_or(0, escaped)
+        }
+        _ => {
+            let mut counted = Counted(0);
+            serde_json::to_writer(&mut counted, env).map_or(HISTORY_BYTES, |()| counted.0)
+        }
+    }
 }
 
 /// A run's end, as its parent's wake says it.

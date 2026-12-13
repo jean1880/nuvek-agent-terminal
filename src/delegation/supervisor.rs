@@ -68,7 +68,7 @@ impl WorkerSubscriber for ReplayGate {
 }
 impl ReplayGate {
     fn hold(&self, env: &agent_core::delegation::scope::ScopedEnvelope, seq: Option<i64>) {
-        let bytes = serde_json::to_vec(&env.envelope).map_or(HISTORY_BYTES, |v| v.len());
+        let bytes = super::publish::encoded_len(&env.envelope);
         if self.buffered.borrow().len() >= HISTORY_EVENTS
             || self.bytes.get().saturating_add(bytes) > HISTORY_BYTES
         {
@@ -2154,6 +2154,50 @@ mod tests {
         });
     }
     #[test]
+    fn many_changes_in_one_pass_build_each_threads_registry_once() {
+        #[derive(Default)]
+        struct Listed(std::cell::Cell<usize>);
+        impl WorkerSubscriber for Listed {
+            fn scoped(&self, _: &agent_core::delegation::scope::ScopedEnvelope) {}
+            fn registry(&self, _: &str, _: &[WorkerSummary]) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        in_context(async {
+            let (_dir, sup, root) = harness();
+            let receipt = sup
+                .spawn_worker(&root, spawn_request("registry"))
+                .await
+                .unwrap();
+            let worker = spawned(&receipt);
+            pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
+            let thread = sup.state.borrow().roots[&root].row.root_thread_id.clone();
+            let views = [Rc::new(Listed::default()), Rc::new(Listed::default())];
+            for view in &views {
+                let erased: Rc<dyn WorkerSubscriber> = view.clone();
+                sup.subscribe(&thread, Rc::downgrade(&erased));
+                assert_eq!(view.0.get(), 1, "listed as it subscribes");
+                std::mem::forget(erased);
+            }
+            glib::timeout_future(std::time::Duration::from_millis(100)).await;
+            let listed = [views[0].0.get(), views[1].0.get()];
+            let builds = sup.state.borrow().registry_builds;
+            let parses = sup.state.borrow().workers[&worker].parsed.borrow().parses;
+            for _ in 0..50 {
+                sup.notify_registry();
+            }
+            glib::timeout_future(std::time::Duration::from_millis(100)).await;
+            assert_eq!(sup.state.borrow().registry_builds, builds + 1);
+            assert_eq!([views[0].0.get(), views[1].0.get()], listed.map(|n| n + 1));
+            assert_eq!(
+                sup.state.borrow().workers[&worker].parsed.borrow().parses,
+                parses,
+                "unchanged columns are not parsed again"
+            );
+            stop(&sup).await;
+        });
+    }
+    #[test]
     fn a_new_generation_drops_the_dead_ones_stream_keys() {
         use crate::delegation::seam::ChildPublish;
         in_context(async {
@@ -2823,6 +2867,44 @@ pub(super) struct WorkerRt {
     /// When the worker was last seen at work (or was created): an idle worker's process is
     /// paused least recently active first, and only once idle long enough.
     pub last_active: Instant,
+    /// The row's JSON columns as last parsed, for the registry's listings.
+    pub parsed: RefCell<ParsedRow>,
+}
+/// A row's identity and workspace, parsed again only when their column changes.
+#[derive(Default)]
+pub(super) struct ParsedRow {
+    identity: Option<(String, Option<agent_core::delegation::identity::Identity>)>,
+    workspace: Option<(String, Option<agent_core::delegation::wire::WorkspaceInfo>)>,
+    /// How many times either column was parsed.
+    #[cfg(test)]
+    pub parses: usize,
+}
+impl ParsedRow {
+    fn identity(&mut self, row: &WorkerRow) -> Option<agent_core::delegation::identity::Identity> {
+        let json = row.identity_json.as_deref()?;
+        if self.identity.as_ref().is_none_or(|(of, _)| of != json) {
+            #[cfg(test)]
+            {
+                self.parses += 1;
+            }
+            self.identity = Some((json.to_owned(), serde_json::from_str(json).ok()));
+        }
+        self.identity.as_ref()?.1.clone()
+    }
+    fn workspace(
+        &mut self,
+        row: &WorkerRow,
+    ) -> Option<agent_core::delegation::wire::WorkspaceInfo> {
+        let json = row.workspace_json.as_str();
+        if self.workspace.as_ref().is_none_or(|(of, _)| of != json) {
+            #[cfg(test)]
+            {
+                self.parses += 1;
+            }
+            self.workspace = Some((json.to_owned(), serde_json::from_str(json).ok()));
+        }
+        self.workspace.as_ref()?.1.clone()
+    }
 }
 impl WorkerRt {
     /// Whether the worker's current process has a request open that only the user can answer.
@@ -2868,6 +2950,11 @@ pub(super) struct Runtime {
     /// The process generation each released tree's root had reached, by thread: a thread
     /// opened again goes on from it.
     pub root_generations: HashMap<String, ProcessGeneration>,
+    /// A registry listing is owed to subscribers and its build is scheduled.
+    pub registry_dirty: bool,
+    /// How many thread listings were built.
+    #[cfg(test)]
+    pub registry_builds: usize,
     /// Roots with a wake attempt already scheduled.
     pub wake_armed: HashSet<WorkerId>,
     /// Roots with a fallback offer set ([`super::wake::WAKE_FALLBACK`]).
@@ -3515,6 +3602,7 @@ impl Supervisor {
                 agent_core::delegation::launch::ChildMcpGrants::default(),
             )),
             last_active: Instant::now(),
+            parsed: Default::default(),
         }
     }
     pub(super) async fn stage(
@@ -3905,7 +3993,10 @@ impl Supervisor {
             .borrow_mut()
             .subscribers
             .push((thread.into(), gate_weak.clone()));
-        self.notify_registry();
+        // The new subscriber is listed to at once: its replay must find its workers.
+        if let Some(sub) = sub.upgrade() {
+            sub.registry(thread, &self.summaries(thread));
+        }
         let Some(sup) = self.weak.upgrade() else {
             return;
         };
@@ -4469,8 +4560,10 @@ impl Supervisor {
             sub.spoke(from, to);
         }
     }
+    /// Something a registry lists may have changed. The listing is built once for all that
+    /// changes in this pass of the main loop ([`Self::publish_registry`]).
     pub(super) fn notify_registry(&self) {
-        let work = {
+        {
             let mut state = self.state.borrow_mut();
             // Every change a worker's work makes reaches the registry: one still at work now is
             // active now.
@@ -4478,15 +4571,43 @@ impl Supervisor {
             for w in state.workers.values_mut().filter(|w| w.at_work()) {
                 w.last_active = now;
             }
+            if std::mem::replace(&mut state.registry_dirty, true) {
+                return;
+            }
+        }
+        let weak = self.weak.clone();
+        // Ahead of the next redraw, after what is already due on the loop.
+        glib::MainContext::ref_thread_default().spawn_local_with_priority(
+            glib::Priority::HIGH_IDLE,
+            async move {
+                if let Some(sup) = weak.upgrade() {
+                    sup.publish_registry();
+                }
+            },
+        );
+    }
+    /// Lists each subscribed thread's workers, once per thread, to its subscribers.
+    fn publish_registry(&self) {
+        let mut threads: BTreeMap<String, Vec<Rc<dyn WorkerSubscriber>>> = BTreeMap::new();
+        {
+            let mut state = self.state.borrow_mut();
+            state.registry_dirty = false;
             state.subscribers.retain(|(_, s)| s.strong_count() > 0);
-            state
-                .subscribers
-                .iter()
-                .filter_map(|(t, s)| Some((t.clone(), s.upgrade()?)))
-                .collect::<Vec<_>>()
-        };
-        for (thread, sub) in work {
-            sub.registry(&thread, &self.summaries(&thread));
+            for (thread, sub) in &state.subscribers {
+                if let Some(sub) = sub.upgrade() {
+                    threads.entry(thread.clone()).or_default().push(sub);
+                }
+            }
+        }
+        for (thread, subscribers) in threads {
+            #[cfg(test)]
+            {
+                self.state.borrow_mut().registry_builds += 1;
+            }
+            let workers = self.summaries(&thread);
+            for sub in subscribers {
+                sub.registry(&thread, &workers);
+            }
         }
     }
     pub(super) fn summaries(&self, thread: &str) -> Vec<WorkerSummary> {
@@ -4503,6 +4624,10 @@ impl Supervisor {
     }
     pub(super) fn summary(&self, id: &WorkerId, w: &WorkerRt) -> Option<WorkerSummary> {
         use agent_core::delegation::wire::*;
+        let (identity, workspace) = {
+            let mut parsed = w.parsed.borrow_mut();
+            (parsed.identity(&w.row), parsed.workspace(&w.row))
+        };
         let mut summary = WorkerSummary {
             worker_id: id.clone(),
             parent_id: w.row.parent(),
@@ -4514,11 +4639,7 @@ impl Supervisor {
                 .run
                 .as_ref()
                 .map(|_| agent_core::delegation::lifecycle::RunState::Running),
-            identity: w
-                .row
-                .identity_json
-                .as_deref()
-                .and_then(|v| serde_json::from_str(v).ok()),
+            identity,
             depth: w.row.depth as u8,
             can_spawn: w.row.depth < self.limits.max_depth as i64,
             controls: Controls {
@@ -4528,7 +4649,7 @@ impl Supervisor {
                 close: w.row.state != "closed",
             },
             task_mode: w.row.task_mode_kind(),
-            workspace: serde_json::from_str(&w.row.workspace_json).unwrap_or(WorkspaceInfo {
+            workspace: workspace.unwrap_or(WorkspaceInfo {
                 kind: WorkspaceKind::SharedReadOnly,
                 path: None,
                 base_commit: None,

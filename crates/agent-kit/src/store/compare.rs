@@ -84,6 +84,16 @@ pub struct ForkColumns {
     pub not_compared: [Vec<String>; 2],
 }
 
+/// Every stored compare group, by the key's prefix as a range so the primary key serves it
+/// (`';'` is the character after `':'`).
+const COMPARE_GROUPS_SQL: &str =
+    "SELECT value FROM meta WHERE key >= 'compare_group:' AND key < 'compare_group;'";
+
+/// [`COMPARE_GROUPS_SQL`], newest rows first, bounded.
+const COMPARE_SOURCES_SQL: &str = "SELECT value FROM meta
+     WHERE key >= 'compare_group:' AND key < 'compare_group;'
+     ORDER BY rowid DESC LIMIT 4096";
+
 impl Store {
     /// Where `thread` was forked from, if it is a fork. A malformed value is ignored (with a
     /// warning): the thread is then compared with nothing through it.
@@ -407,9 +417,7 @@ impl Store {
         &self,
         source: &str,
     ) -> Result<Vec<agent_core::ask_several::CompareGroup>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT value FROM meta WHERE key LIKE 'compare_group:%'")?;
+        let mut stmt = self.conn.prepare(COMPARE_GROUPS_SQL)?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut groups = Vec::new();
         for row in rows {
@@ -430,9 +438,7 @@ impl Store {
     /// Sidebar comparison parents in one bounded meta scan, with no query per thread.
     /// Ceiling: the newest 4096 stored group rows; malformed rows are ignored.
     pub fn compare_sources(&self) -> Result<std::collections::HashMap<String, String>> {
-        let mut statement = self.conn.prepare(
-            "SELECT value FROM meta WHERE key LIKE 'compare_group:%' ORDER BY rowid DESC LIMIT 4096"
-        )?;
+        let mut statement = self.conn.prepare(COMPARE_SOURCES_SQL)?;
         let mut groups = Vec::new();
         for row in statement.query_map([], |r| r.get::<_, String>(0))? {
             if let Some(group) = agent_core::ask_several::CompareGroup::from_json(&row?) {
@@ -768,6 +774,26 @@ mod tests {
 
     fn texts(column: &CompareColumn) -> Vec<&str> {
         column.entries.iter().map(|e| e.text.as_str()).collect()
+    }
+
+    #[test]
+    fn compare_group_scans_search_the_meta_primary_key() {
+        let s = Store::open_in_memory().unwrap();
+        for sql in [COMPARE_GROUPS_SQL, COMPARE_SOURCES_SQL] {
+            let plan: Vec<String> = s
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([], |r| r.get(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains("USING INDEX sqlite_autoindex_meta_1")),
+                "{plan:?}"
+            );
+        }
     }
 
     #[test]

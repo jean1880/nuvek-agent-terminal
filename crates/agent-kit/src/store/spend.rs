@@ -125,6 +125,11 @@ fn count(value: Option<i64>) -> u64 {
     value.and_then(|v| u64::try_from(v).ok()).unwrap_or(0)
 }
 
+/// Removes the warned levels of past days and months: the key's prefix as a range, so the
+/// primary key serves it (`';'` is the character after `':'`).
+const FORGET_WARNINGS_SQL: &str = "DELETE FROM meta
+     WHERE key >= 'spend_warned:' AND key < 'spend_warned;' AND key NOT IN (?1, ?2)";
+
 impl Store {
     /// Records where trusted turn costs begin ([`SPEND_COST_FROM_KEY`]), once: the store writer
     /// calls it first thing, and the Spending dialog's first write again in case that failed.
@@ -263,10 +268,8 @@ impl Store {
                 .iter()
                 .map(|p| p.meta_key(today))
                 .collect();
-            s.conn.execute(
-                "DELETE FROM meta WHERE key LIKE 'spend_warned:%' AND key NOT IN (?1, ?2)",
-                params![keys[0], keys[1]],
-            )?;
+            s.conn
+                .execute(FORGET_WARNINGS_SQL, params![keys[0], keys[1]])?;
             let mut due = Vec::new();
             for (period, key) in BudgetPeriod::ALL.into_iter().zip(&keys) {
                 let spent = real_money(&rows, period.first_day(today));
@@ -508,6 +511,24 @@ mod tests {
         s.conn
             .query_row("SELECT COUNT(*) FROM spend_ledger", [], |r| r.get(0))
             .expect("count")
+    }
+
+    #[test]
+    fn forgetting_past_warnings_searches_the_meta_primary_key() {
+        let s = store();
+        let plan: Vec<String> = s
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {FORGET_WARNINGS_SQL}"))
+            .expect("prepare")
+            .query_map(["a", "b"], |r| r.get(3))
+            .expect("query")
+            .collect::<rusqlite::Result<_>>()
+            .expect("rows");
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("sqlite_autoindex_meta_1")),
+            "{plan:?}"
+        );
     }
 
     #[test]

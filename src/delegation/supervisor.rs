@@ -2777,6 +2777,11 @@ pub(super) struct Runtime {
     pub wakes: HashMap<WorkerId, agent_core::delegation::wake::Queue>,
     /// Roots with a wake attempt already scheduled.
     pub wake_armed: HashSet<WorkerId>,
+    /// Roots with a fallback offer set ([`super::wake::WAKE_FALLBACK`]).
+    pub wake_fallback: HashSet<WorkerId>,
+    /// How many times news was taken to be framed.
+    #[cfg(test)]
+    pub wakes_framed: usize,
     /// Per worker, the newest epoch a revocation covering it was latched under: work that
     /// captured that epoch or an older one is void (`Supervisor::epoch_for`), while a sibling's
     /// revocation only moves its work on to the new epoch.
@@ -3527,6 +3532,9 @@ impl Supervisor {
         if let Some(w) = self.state.borrow_mut().workers.get_mut(worker) {
             w.preparing = false;
         }
+        if let Some(sup) = self.weak.upgrade() {
+            sup.schedule_wake(worker, std::time::Duration::ZERO);
+        }
         let prep = prepared
             .map_err(|_| error(ErrorCode::InternalError, "launch preparation worker failed"))?
             .map_err(|_| {
@@ -4240,6 +4248,7 @@ impl Supervisor {
         }
         drop(state);
         self.notify_registry();
+        self.schedule_wake(root, std::time::Duration::ZERO);
         Ok(())
     }
     /// Ends a revocation whose write failed. The stored epoch says whether it committed all the
@@ -4272,6 +4281,9 @@ impl Supervisor {
             self.drop_tree_tokens(root);
         } else {
             self.notify_registry();
+        }
+        if let Some(sup) = self.weak.upgrade() {
+            sup.schedule_wake(root, std::time::Duration::ZERO);
         }
     }
     /// Drops every capability of `root`'s tree and closes the connections that hold one: what

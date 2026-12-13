@@ -5,6 +5,7 @@
 //! session's own queue (`queued_prompts`). A delivery that cannot be written now is refused, and
 //! the supervisor, which owns every deferred delivery, decides what happens to it.
 
+use gtk4::glib;
 use std::rc::Rc;
 
 use agent_core::adapter::{Adapter, Command, Control, Driver, Mode, OpenSession};
@@ -162,6 +163,14 @@ impl ChatSession {
         self.inner.wake_blocker()
     }
 
+    /// Calls `then` once, from the main context, when nothing blocks a wake any more
+    /// ([`Self::wake_blocker`]). A later call replaces an earlier one. A transition that says
+    /// nothing is not seen, so a caller that must not be stranded keeps a fallback of its own.
+    pub(crate) fn when_unblocked(&self, then: Box<dyn FnOnce()>) {
+        *self.inner.unblocked.borrow_mut() = Some(then);
+        self.inner.look_for_unblock();
+    }
+
     /// After [`WakeOutcome::HeldForUser`]: where the user's next prompt in dangerous permissive
     /// mode takes the held news from, and what leaving the mode tells.
     pub(crate) fn hold_news_for_user(&self, news: Rc<dyn HeldNews>) {
@@ -294,6 +303,27 @@ impl ChatSession {
 }
 
 impl Inner {
+    /// Something that could have blocked a wake may have changed: look once the caller, which
+    /// may hold borrows and be part-way through the change, has returned.
+    pub(super) fn look_for_unblock(&self) {
+        if self.unblocked.borrow().is_none() || self.unblock_look_queued.replace(true) {
+            return;
+        }
+        let weak = self.weak_self.borrow().clone();
+        glib::spawn_future_local(async move {
+            let Some(inner) = weak.and_then(|w| w.upgrade()) else {
+                return;
+            };
+            inner.unblock_look_queued.set(false);
+            if inner.wake_blocker().is_none() {
+                let then = inner.unblocked.borrow_mut().take();
+                if let Some(then) = then {
+                    then();
+                }
+            }
+        });
+    }
+
     /// The user wrote to the agent: the run of automatic wakes ends, and a stop is over.
     pub(super) fn user_spoke(&self) {
         self.auto_wakes.set(0);

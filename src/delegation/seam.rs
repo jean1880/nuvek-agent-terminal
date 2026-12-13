@@ -91,6 +91,8 @@ pub(crate) struct InheritMcpSource {
     pub claude_json: Option<PathBuf>,
     /// The worker's working directory.
     pub worker_dir: PathBuf,
+    /// The root thread's folder, where an inherited server that names none starts.
+    pub root_dir: String,
     /// The repository root (for a lease worktree, its `source_repo`; for a shared folder,
     /// discovered by walking ancestors for `.git` if unset).
     pub repo_root: Option<PathBuf>,

@@ -1671,12 +1671,12 @@ impl AgentTerminalWindow {
                 .title("Share my MCP servers with delegated workers")
                 .subtitle(if driver == Driver::Claude {
                     "Delegated Claude workers inherit the MCP servers from your Claude \
-                     configuration and this repository's .mcp.json. Turn off to give them \
-                     only agent_terminal."
+                     configuration and this repository's .mcp.json, started in the \
+                     conversation's folder. Turn off to give them only agent_terminal."
                 } else {
                     "Delegated Codex workers inherit the MCP servers from your own Codex \
-                     config.toml, never a project's. Turn off to give them only \
-                     agent_terminal."
+                     config.toml, never a project's, started in the conversation's folder. \
+                     Turn off to give them only agent_terminal."
                 })
                 .active(profile.share_mcp_with_workers)
                 .build();

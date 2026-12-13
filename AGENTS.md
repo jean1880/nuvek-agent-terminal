@@ -844,7 +844,13 @@ Architectural mandates, standards, and workflows for this codebase.
   notice, and an inherited server colliding with an explicit `child_mcp_servers` name
   (case-insensitive, `-` ≡ `_`) is skipped. Each accepted server is copied as-is into the `0600`
   `--mcp-config` overlay (`Debug` never prints `env` or `headers`, and the delegation capability
-  token reaches only `agent_terminal`'s `env`). `system/init` read-back requires the exact overlay
+  token reaches only `agent_terminal`'s `env`), but for its folder: **no inherited server starts
+  in the worker's worktree**, where the worker writes and `npx`, `uv run` or `python -m` load
+  what they find, unsandboxed and with the network. Claude starts it in the worker's folder and
+  takes no `cwd`, so a stdio command is run as `/usr/bin/env --chdir=<folder> -- <command>`
+  (`InheritedMcpServer::start_in`; a command holding `=` is left out) and a `headersHelper`
+  changes folder first: the definition's own `cwd` when absolute, else from the root thread's
+  folder. `system/init` read-back requires the exact overlay
   server set. In `ChildAuthority`, inherited servers require `Capability::Network` when
   capabilities are declared; writing workers defer with `rule_may_apply` enabled (like explicit
   `child_mcp_servers`), while plan workers defer with `rule_may_apply` disabled so the user is
@@ -857,7 +863,8 @@ Architectural mandates, standards, and workflows for this codebase.
   (`$CODEX_HOME/config.toml`) defines are inherited, and none that a `project` (or unknown)
   layer also mentions: Codex merges layers key by key, so a worktree's `.codex/config.toml`
   could otherwise replace the command of the user's server. Every other server, `codex_apps`
-  included, is set `enabled = false`; a name holding a dot moves all overrides into one nested
+  included, is set `enabled = false`; a stdio server with no `cwd`, or a relative one, is given
+  the root thread's folder (`mcp_servers.<name>.cwd`), as for Claude below; a name holding a dot moves all overrides into one nested
   `mcp_servers` table. Inherited servers get `default_tools_approval_mode = "prompt"` and each
   configured `tools.<name>.approval_mode = "prompt"`, so a pre-approval in the user's file never
   skips the gate. A plan worker with inherited servers asks under

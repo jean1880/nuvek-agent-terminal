@@ -173,6 +173,61 @@ impl std::fmt::Debug for InheritedMcpServer {
     }
 }
 
+/// The folder an inherited server starts in: its own `cwd`, else `folder` (the root thread's).
+/// A relative `cwd` is taken from `folder` too: the agent would take it from the worker's
+/// worktree, which the worker writes.
+pub fn inherited_mcp_cwd(folder: &str, own: Option<&str>) -> String {
+    match own.filter(|cwd| !cwd.is_empty()) {
+        Some(cwd) if cwd.starts_with('/') => cwd.to_owned(),
+        Some(cwd) => format!("{}/{cwd}", folder.trim_end_matches('/')),
+        None => folder.to_owned(),
+    }
+}
+
+/// The program that sets a Claude server's folder: absolute, so nothing is looked up in the
+/// worker's worktree.
+const ENV_PROGRAM: &str = "/usr/bin/env";
+
+fn shell_quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+impl InheritedMcpServer {
+    /// Makes this Claude definition start in `folder` ([`inherited_mcp_cwd`]). Claude starts an
+    /// MCP process in the worker's folder, where `npx`, `uv run` or `python -m` would load what
+    /// the worker wrote, and its `--mcp-config` names no folder: a stdio command is run through
+    /// `env --chdir`, and a `headersHelper` shell command changes folder first. `false` when the
+    /// command cannot be run that way (`env` would read a name holding `=` as a variable).
+    pub fn start_in(&mut self, folder: &str) -> bool {
+        let own = self.config.remove("cwd");
+        let cwd = inherited_mcp_cwd(folder, own.as_ref().and_then(Value::as_str));
+        if self.transport != InheritedMcpTransport::Stdio {
+            if let Some(helper) = self.config.get("headersHelper").and_then(Value::as_str) {
+                let helper = format!("cd -- {} || exit 1\n{helper}", shell_quoted(&cwd));
+                self.config.insert("headersHelper".into(), helper.into());
+            }
+            return true;
+        }
+        let Some(command) = self.config.get("command").and_then(Value::as_str) else {
+            return false;
+        };
+        if command.contains('=') {
+            return false;
+        }
+        let mut args = vec![
+            Value::String(format!("--chdir={cwd}")),
+            "--".into(),
+            command.into(),
+        ];
+        if let Some(own) = self.config.get("args").and_then(Value::as_array) {
+            args.extend(own.iter().cloned());
+        }
+        self.config.insert("command".into(), ENV_PROGRAM.into());
+        self.config.insert("args".into(), args.into());
+        true
+    }
+}
+
 fn normalize_server_key(name: &str) -> String {
     name.to_ascii_lowercase().replace('-', "_")
 }
@@ -551,6 +606,8 @@ pub struct CodexChildMcp {
     /// Each inherited server's configured per-tool tables, whose approval mode the launch
     /// overrides.
     pub tools: BTreeMap<String, Vec<String>>,
+    /// Each inherited stdio server's configured `cwd`, `None` where it names none.
+    pub cwd: BTreeMap<String, Option<String>>,
     /// The user's servers left out because their names fall outside the allow-list.
     pub skipped_invalid_names: usize,
     /// The user's servers left out because another layer of the folder also defines them.
@@ -636,6 +693,13 @@ pub fn codex_child_mcp(result: &Value, explicit: &ChildMcpGrants) -> Option<Code
     }
     out.grants = explicit.clone().with_inherited(inherited);
     for server in out.grants.inherited() {
+        if server.transport == InheritedMcpTransport::Stdio {
+            let cwd = effective
+                .and_then(|all| all.get(&server.name))
+                .and_then(|s| s.get("cwd"))
+                .and_then(Value::as_str);
+            out.cwd.insert(server.name.clone(), cwd.map(str::to_owned));
+        }
         let tools = effective
             .and_then(|all| all.get(&server.name))
             .and_then(|s| s.get("tools"))
@@ -1819,6 +1883,45 @@ mod tests {
         assert!(!grants.has_inherited_server("foo-bar"));
         assert!(!grants.has_inherited_server("FOO-BAR"));
         assert!(grants.allows_tool("foo_bar", "safe_read"));
+    }
+
+    #[test]
+    fn an_inherited_server_starts_in_the_roots_folder_unless_it_names_its_own() {
+        assert_eq!(inherited_mcp_cwd("/root", None), "/root");
+        assert_eq!(inherited_mcp_cwd("/root", Some("")), "/root");
+        assert_eq!(inherited_mcp_cwd("/root", Some("/own")), "/own");
+        assert_eq!(inherited_mcp_cwd("/root/", Some("sub")), "/root/sub");
+        // Codex expands no `~`: it is one more relative folder.
+        assert_eq!(inherited_mcp_cwd("/root", Some("~/x")), "/root/~/x");
+
+        let started = |config: Value| {
+            let mut server = parse_inherited_mcp_server("s", &config).expect("server");
+            server.start_in("/the root's").then_some(server.config)
+        };
+        let plain = started(json!({"command": "npx", "args": ["-y", "x"], "env": {"A": "b"}}))
+            .expect("plain");
+        assert_eq!(plain["command"], "/usr/bin/env");
+        assert_eq!(
+            plain["args"],
+            json!(["--chdir=/the root's", "--", "npx", "-y", "x"])
+        );
+        assert_eq!(plain["env"], json!({"A": "b"}));
+        let own = started(json!({"type": "stdio", "command": "uv", "cwd": "/own"})).expect("own");
+        assert_eq!(own["args"], json!(["--chdir=/own", "--", "uv"]));
+        assert!(own.get("cwd").is_none());
+        assert_eq!(started(json!({"command": "A=b"})), None);
+        let helper =
+            started(json!({"type": "http", "url": "https://x", "headersHelper": "t a; b"}))
+                .expect("helper");
+        assert_eq!(
+            helper["headersHelper"],
+            "cd -- '/the root'\\''s' || exit 1\nt a; b"
+        );
+        let remote = started(json!({"type": "http", "url": "https://x"})).expect("remote");
+        assert_eq!(
+            Value::Object(remote),
+            json!({"type": "http", "url": "https://x"})
+        );
     }
 
     fn layer(kind: &str, names: &[&str]) -> Value {

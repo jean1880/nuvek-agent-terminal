@@ -219,11 +219,7 @@ impl Supervisor {
             w.readback = super::readback::Readback::child(spec.driver, spec.mode)
                 .with_capabilities(spec.capabilities.clone())
                 .with_child_mcp(staged_mcp)
-                .with_shared_mcp(shares_codex_mcp(
-                    spec.driver,
-                    &spec.profile,
-                    spec.capabilities.as_deref(),
-                ))
+                .with_shared_mcp(self.codex_mcp_folder(&spec).is_some())
                 .with_sandboxed(spec.sandboxed);
             Ok(())
         };
@@ -242,11 +238,7 @@ impl Supervisor {
                 .await?;
             self.dispatch_check(&input.from, worker, input.epoch, None, Some(&input.source))?;
             fresh_readback()?;
-            session.share_child_mcp(shares_codex_mcp(
-                spec.driver,
-                &spec.profile,
-                spec.capabilities.as_deref(),
-            ));
+            session.share_child_mcp(self.codex_mcp_folder(&spec));
             session.rebind_start();
             let notices = self
                 .state
@@ -644,11 +636,7 @@ impl Supervisor {
         runtime.readback = super::readback::Readback::child(driver, r.task_mode)
             .with_capabilities(spec.capabilities.clone())
             .with_child_mcp(child_mcp.clone())
-            .with_shared_mcp(shares_codex_mcp(
-                spec.driver,
-                &spec.profile,
-                spec.capabilities.as_deref(),
-            ))
+            .with_shared_mcp(self.codex_mcp_folder(&spec).is_some())
             .with_sandboxed(spec.sandboxed);
         runtime.pending = Some(DelegatedInput {
             operation: accepted.operation.clone(),
@@ -700,6 +688,23 @@ impl Supervisor {
         self.notify_registry();
         Ok(accepted.receipt)
     }
+    /// The root thread's folder, where an inherited MCP server that names none starts: never
+    /// the worker's worktree, which the worker writes. `None` when it is not known.
+    pub(super) fn root_folder(&self, root: &WorkerId) -> Option<String> {
+        let state = self.state.borrow();
+        let cwd = state.workers.get(root)?.cwd.to_str()?;
+        std::path::Path::new(cwd)
+            .is_absolute()
+            .then(|| cwd.to_owned())
+    }
+
+    /// The folder to share MCP servers into, for a Codex child that takes them.
+    fn codex_mcp_folder(&self, spec: &ChildSpec) -> Option<String> {
+        shares_codex_mcp(spec.driver, &spec.profile, spec.capabilities.as_deref())
+            .then(|| self.root_folder(&spec.root))
+            .flatten()
+    }
+
     pub(super) async fn prepare_launch(
         self: &Rc<Self>,
         spec: &ChildSpec,
@@ -905,11 +910,7 @@ impl Supervisor {
             },
         );
         session.set_delegation_worker(worker.clone());
-        session.share_child_mcp(shares_codex_mcp(
-            spec.driver,
-            &spec.profile,
-            spec.capabilities.as_deref(),
-        ));
+        session.share_child_mcp(self.codex_mcp_folder(spec));
         // How its turns are paid for: its profile's server bills them, unless free to run.
         session.set_launched_server(resolved.source.clone().map(|source| source.provider));
         session.set_launched_free(resolved.free);

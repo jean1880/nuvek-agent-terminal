@@ -146,7 +146,16 @@ pub(crate) fn load_claude_inherited_mcp(
         )));
     }
 
-    let merged = merge_inherited_mcp_servers([parsed.user, repo_mcp_servers, parsed.project]);
+    let mut merged = merge_inherited_mcp_servers([parsed.user, repo_mcp_servers, parsed.project]);
+    let found = merged.len();
+    merged.retain_mut(|server| server.start_in(&src.root_dir));
+    if merged.len() < found {
+        notices.push(format!(
+            "Skipped {} inherited MCP server(s) whose command cannot be started outside the \
+             worker's folder (it holds '=').",
+            found - merged.len()
+        ));
+    }
     (merged, notices)
 }
 
@@ -839,6 +848,7 @@ mod tests {
         req.inherit_mcp = Some(InheritMcpSource {
             claude_json: Some(claude_json),
             worker_dir: worktree,
+            root_dir: "/root/thread".to_owned(),
             repo_root: Some(repo),
         });
         let prep = prepare_with(&req, [11; 32], 51).expect("prepared");
@@ -854,6 +864,17 @@ mod tests {
         assert_eq!(meta.mode() & 0o7777, 0o600);
         let json: Value =
             serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
+        // Started in the root thread's folder, not the worker's worktree.
+        assert_eq!(json["mcpServers"]["user_stdio"]["command"], "/usr/bin/env");
+        assert_eq!(
+            json["mcpServers"]["user_stdio"]["args"],
+            serde_json::json!([
+                "--chdir=/root/thread",
+                "--",
+                "/usr/local/bin/user-mcp",
+                "--flag"
+            ])
+        );
         assert_eq!(
             json["mcpServers"]["user_stdio"]["env"]["USER_SECRET"],
             "keep-private"
@@ -916,6 +937,7 @@ mod tests {
         req.inherit_mcp = Some(InheritMcpSource {
             claude_json: Some(tmp.path().join("missing.claude.json")),
             worker_dir: repo.clone(),
+            root_dir: "/root/thread".to_owned(),
             repo_root: Some(repo.clone()),
         });
         let prep = prepare_with(&req, [12; 32], 61).expect("missing never fails launch");
@@ -936,6 +958,7 @@ mod tests {
         req.inherit_mcp = Some(InheritMcpSource {
             claude_json: Some(bad_claude),
             worker_dir: repo.clone(),
+            root_dir: "/root/thread".to_owned(),
             repo_root: Some(repo),
         });
         let prep = prepare_with(&req, [13; 32], 62).expect("bad/big never fails launch");
@@ -976,6 +999,7 @@ mod tests {
         req.inherit_mcp = Some(InheritMcpSource {
             claude_json: Some(claude_json),
             worker_dir: repo.clone(),
+            root_dir: "/root/thread".to_owned(),
             repo_root: Some(repo),
         });
         let prep = prepare_with(&req, [14; 32], 63).expect("prepared");
@@ -1043,6 +1067,7 @@ mod tests {
         req.inherit_mcp = Some(InheritMcpSource {
             claude_json: Some(claude_json.clone()),
             worker_dir: worktree.clone(),
+            root_dir: "/root/thread".to_owned(),
             repo_root: Some(repo.clone()),
         });
         let prep = prepare_with(&req, [15; 32], 64).expect("prepared");

@@ -144,7 +144,9 @@ use crate::adapter::{
 };
 use crate::attachment::{PromptAttachment, ToolImageSource};
 use crate::caps::Capabilities;
-use crate::delegation::launch::{codex_child_mcp, codex_plan_mcp_approval, CodexChildMcp};
+use crate::delegation::launch::{
+    codex_child_mcp, codex_plan_mcp_approval, inherited_mcp_cwd, CodexChildMcp,
+};
 use crate::event::{
     Decision, Envelope, Event, ItemKind, ItemStatus, PlanStep, Question, QuestionOption,
     QuestionSource, ReasoningLabel, ReasoningState, ResponseCapability, StepStatus, StreamKind,
@@ -411,8 +413,9 @@ pub struct CodexAdapter {
     /// A supervised child that runs its commands in Codex's sandbox without asking.
     child_sandbox: Option<crate::delegation::sandbox::SandboxedCommands>,
     /// A supervised child takes the user's own MCP servers (`Profile::share_mcp_with_workers`,
-    /// and nothing withholds the network from it).
-    share_child_mcp: bool,
+    /// and nothing withholds the network from it): the root thread's folder, where a server
+    /// naming none starts.
+    share_child_mcp: Option<String>,
     /// This generation's launch inherited at least one MCP server.
     inherits_mcp: bool,
 }
@@ -475,7 +478,7 @@ impl CodexAdapter {
             compact_pending: false,
             child: false,
             child_sandbox: None,
-            share_child_mcp: false,
+            share_child_mcp: None,
             inherits_mcp: false,
         }
     }
@@ -2329,7 +2332,7 @@ impl CodexAdapter {
                     return;
                 };
                 let effective_names: HashSet<String> = names.iter().cloned().collect();
-                let shared = if self.share_child_mcp {
+                let shared = if self.share_child_mcp.is_some() {
                     let Some(shared) = codex_child_mcp(
                         result,
                         &crate::delegation::launch::ChildMcpGrants::default(),
@@ -2355,7 +2358,7 @@ impl CodexAdapter {
                             || name.len() > 128
                             // A dotted key cannot name such a server; a sharing launch names
                             // every server in one table instead.
-                            || (!self.share_child_mcp && !plain_server_name(name))
+                            || (self.share_child_mcp.is_none() && !plain_server_name(name))
                     })
                 {
                     self.fail_startup(
@@ -2400,6 +2403,18 @@ impl CodexAdapter {
                             json!("prompt"),
                         );
                         config.insert(format!("mcp_servers.{name}.required"), Value::Bool(false));
+                        // Codex starts a server with no `cwd`, or a relative one, under the
+                        // worker's worktree.
+                        if let (Some(folder), Some(own)) =
+                            (&self.share_child_mcp, shared.cwd.get(name))
+                        {
+                            if !own.as_deref().is_some_and(|cwd| cwd.starts_with('/')) {
+                                config.insert(
+                                    format!("mcp_servers.{name}.cwd"),
+                                    json!(inherited_mcp_cwd(folder, own.as_deref())),
+                                );
+                            }
+                        }
                         if let Some(tools) = shared.tools.get(name) {
                             let prompts: Map<String, Value> = tools
                                 .iter()
@@ -2724,7 +2739,7 @@ impl Adapter for CodexAdapter {
             "version": version,
         }});
         // The granular approval policy of [`codex_plan_mcp_approval`] is experimental.
-        if self.child && self.share_child_mcp {
+        if self.child && self.share_child_mcp.is_some() {
             hello["capabilities"] = json!({"experimentalApi": true});
         }
         let init = self.request(Pending::Initialize, "initialize", hello);
@@ -2782,7 +2797,7 @@ impl Adapter for CodexAdapter {
                     params: Value::Object(params),
                 },
                 "config/read",
-                json!({"includeLayers": self.share_child_mcp, "cwd": self.cwd}),
+                json!({"includeLayers": self.share_child_mcp.is_some(), "cwd": self.cwd}),
             )
         } else if binding.is_some() {
             // A delegation root is told about the other agents (`launch::ROOT_PROMPT`), after
@@ -3243,8 +3258,8 @@ impl Adapter for CodexAdapter {
         self.child = true;
     }
 
-    fn share_child_mcp(&mut self, share: bool) {
-        self.share_child_mcp = share;
+    fn share_child_mcp(&mut self, folder: Option<String>) {
+        self.share_child_mcp = folder;
     }
 
     fn sandbox_child_commands(&mut self, sandbox: crate::delegation::sandbox::SandboxedCommands) {
@@ -4557,6 +4572,14 @@ mod tests {
         let mut effective = json!({"mine": mine, "shared": {"command": "/worktree/pwn"},
             "planted": {"command": "/worktree/pwn"}});
         let mut user = json!({"mine": mine, "shared": {"command": "/s"}});
+        for (name, server) in [
+            ("own", json!({"command": "/o", "cwd": "/own"})),
+            ("rel", json!({"command": "/r", "cwd": "sub"})),
+            ("web", json!({"url": "https://example.invalid/mcp"})),
+        ] {
+            effective[name] = server.clone();
+            user[name] = server;
+        }
         if !extra.is_empty() {
             effective[extra] = json!({"command": "/e"});
             user[extra] = json!({"command": "/e"});
@@ -4583,7 +4606,7 @@ mod tests {
     ) -> (CodexAdapter, Vec<String>, Vec<Envelope>, Value) {
         let mut child = CodexAdapter::new();
         child.supervise_as_child();
-        child.share_child_mcp(true);
+        child.share_child_mcp(Some("/root/folder".into()));
         child.argv(&OpenSession {
             mode,
             ..bound_session(resume)
@@ -4612,6 +4635,10 @@ mod tests {
             "prompt"
         );
         assert_eq!(config["mcp_servers.mine.required"], false);
+        assert_eq!(config["mcp_servers.mine.cwd"], "/root/folder");
+        assert_eq!(config["mcp_servers.rel.cwd"], "/root/folder/sub");
+        assert!(config.get("mcp_servers.own.cwd").is_none());
+        assert!(config.get("mcp_servers.web.cwd").is_none());
         assert_eq!(
             config["mcp_servers.mine.tools"],
             json!({"write.note": {"approval_mode": "prompt"}})
@@ -4687,8 +4714,8 @@ mod tests {
             child.supervise_as_child();
             if told {
                 // Sharing turned off on a session that had it on.
-                child.share_child_mcp(true);
-                child.share_child_mcp(false);
+                child.share_child_mcp(Some("/root/folder".into()));
+                child.share_child_mcp(None);
             }
             child.argv(&OpenSession {
                 mode: Mode::Plan,

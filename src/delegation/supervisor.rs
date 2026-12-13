@@ -3846,19 +3846,31 @@ impl Supervisor {
                 repo_root,
             )
         };
-        let inherit_mcp =
-            if role == Role::Child && driver == Driver::Claude && profile.share_mcp_with_workers {
+        let root_dir = self
+            .state
+            .borrow()
+            .workers
+            .get(worker)
+            .map(|w| w.root.clone())
+            .and_then(|root| self.root_folder(&root));
+        let inherit_mcp = match root_dir {
+            Some(root_dir)
+                if role == Role::Child
+                    && driver == Driver::Claude
+                    && profile.share_mcp_with_workers =>
+            {
                 let env = (self.services.resolve)(profile)
                     .map(|r| r.env)
                     .unwrap_or_default();
                 Some(super::seam::InheritMcpSource {
                     claude_json: super::child::claude_json_path(&env),
                     worker_dir,
+                    root_dir,
                     repo_root,
                 })
-            } else {
-                None
-            };
+            }
+            _ => None,
+        };
         let req = BindingRequest {
             driver,
             role,

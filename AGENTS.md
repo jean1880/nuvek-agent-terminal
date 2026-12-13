@@ -241,11 +241,12 @@ Architectural mandates, standards, and workflows for this codebase.
     Schema v11 adds `threads.pin_rank` and the `thread_tags`, `search_items`, `search_state`,
     `schedules`, `spend_ledger` and `review_drafts` tables (empty until their features fill them,
     redacting text on write); three objects are made after open, never in a migration:
-    `Store::ensure_search_fts` (the FTS5 index, by the writer before its first job; no FTS5 is
+    `Store::ensure_search_fts` (the FTS5 index, by the writer when first idle, or when a search
+    asks first through `StoreWriter::require_search_index`; no FTS5 is
     `SearchIndex::Unavailable`, never a failed open), `Store::ensure_spend_index`
     (`events_turns`, on first use) and `Store::ensure_outcome_index` (`events_outcomes`, by the
-    writer before its first job: the thread list reads each thread's `ThreadSummary::error`
-    through it, the `agent_core::thread_error` rule in SQL, its WHERE term repeated literally;
+    writer when first idle, never before serving its queue: the thread list reads each thread's
+    `ThreadSummary::error` through it, only slower without it, the `agent_core::thread_error` rule in SQL, its WHERE term repeated literally;
     `Store::dismiss_error` records the newest seq in `thread_error_dismissed:<thread>`, a
     per-thread meta key, and only later events count).
     `store/search.rs` fills the search tables: `Store::index_thread` is the only way in (queued

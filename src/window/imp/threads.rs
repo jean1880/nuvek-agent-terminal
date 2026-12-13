@@ -12124,6 +12124,22 @@ pub(super) mod tests {
         }
     }
 
+    #[test]
+    fn a_search_made_before_the_writer_built_its_index_still_searches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _installed = InstalledStore::at(dir.path().join("threads.db"));
+        // A fresh writer builds the index only once it has been idle for a while.
+        let found = glib::MainContext::new()
+            .block_on(message_search::find_messages("words".to_owned(), false));
+        assert!(
+            matches!(
+                found,
+                Some(Ok(agent_kit::store::SearchResults::Hits(ref hits))) if hits.is_empty()
+            ),
+            "{found:?}"
+        );
+    }
+
     /// Forgets every cached hook verdict, so the next test starts unproven.
     pub(super) fn reset_hook_verdicts() {
         HOOK_VERDICTS.with(|cache| *cache.borrow_mut() = crate::hook_config::HookCache::default());

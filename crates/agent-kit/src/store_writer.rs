@@ -222,7 +222,8 @@ impl Shared {
 
     /// After the writer unwound: fails everything admitted and not settled, both what was in
     /// hand (dropped by the unwinding) and what is still queued, and says so once. `reopen`
-    /// lets later writes queue again, for the next connection. Whether a shutdown was waiting.
+    /// lets later writes queue again, for the next connection, unless a shutdown was waiting:
+    /// then the writer is ending and stays closed. Whether one was.
     fn abandon(&self, rx: &Receiver<Op>, reopen: bool) -> bool {
         const WHY: &str = "the store writer stopped";
         // Held throughout: no write is admitted while the counts are settled.
@@ -265,7 +266,7 @@ impl Shared {
                 n => format!("The store writer stopped unexpectedly and {n} writes were lost"),
             });
         }
-        *closed = !reopen;
+        *closed = !reopen || shutting_down;
         shutting_down
     }
 
@@ -1680,6 +1681,27 @@ mod tests {
         assert!(texts(handle.reader(), &t).contains(&"n9999".to_owned()));
         assert_eq!(writer.failures().0, failures, "counted once");
         assert_eq!(writer.shutdown(wait), Shutdown::Drained);
+    }
+
+    #[test]
+    fn a_writer_that_panics_with_a_shutdown_waiting_ends_closed() {
+        let (_dir, _path, handle) = setup();
+        let writer = handle.writer().expect("writer").clone();
+        let release = held(&writer);
+        panicking_commit(&writer);
+        // Past the batch that panics, so the shutdown is still queued when it does.
+        for _ in 0..MAX_BATCH {
+            writer.write("more", None, |_| Ok(())).expect("queued");
+        }
+        let (tx, rx) = mpsc::channel();
+        writer.tx.send(Op::Shutdown(tx)).expect("queued");
+        release.send(()).expect("released");
+
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(10)),
+            Err(RecvTimeoutError::Disconnected)
+        );
+        assert!(writer.is_closed());
     }
 
     #[test]

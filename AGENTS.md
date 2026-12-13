@@ -912,7 +912,9 @@ Architectural mandates, standards, and workflows for this codebase.
   (`thread/settings/updated`, always whole) only when the turn changes them, so a turn sent the
   policy in effect needs none and one sent another must report it first; one withdrawn while no
   turn runs may start its next turn under either. A mismatch or a missing report fails the
-  worker as on a read-back mismatch),
+  worker as on a read-back mismatch. Observed live: a read-only turn sent network reports it
+  before `turn/started`, and a thread resumed in a new process reports none until its next turn
+  reports it again),
   so it never asks to leave; not eligible, it runs `untrusted` and every command it asks for is
   refused (Codex's own short list of known-safe commands still runs unasked there, read-only).
   Turning the setting off mid-turn works as for a writing worker: a Codex turn already running
@@ -927,7 +929,9 @@ Architectural mandates, standards, and workflows for this codebase.
   `sandbox` key but `enabled` true, `failIfUnavailable` true, `allowUnsandboxedCommands` false,
   `autoAllowBashIfSandboxed` false, an empty `excludedCommands` and `filesystem` `denyWrite`/
   `denyRead`/`allowRead`; a permission folder, a writing or `Bash` allow rule, or a
-  `defaultMode` but `default`; `hooks`; a blocking `env` variable; a policy helper: anything
+  `defaultMode` but `default`; `hooks`; a plugin enabled in `enabledPlugins` (its hooks are kept
+  even under `allowManagedHooksOnly`) or any `extraKnownMarketplaces`; a blocking `env`
+  variable; a policy helper: anything
   that could widen the sandbox or answer a command without the gate), or that exists but cannot
   be read whole or parsed, rules the worker out, and the
   root's thread is told once why (key names only, redacted). A managed document added or changed

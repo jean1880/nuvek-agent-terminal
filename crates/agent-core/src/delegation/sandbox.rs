@@ -288,7 +288,9 @@ const WRITE_RULE_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit
 /// a `sandbox` block may only tighten it ([`MANAGED_SANDBOX_KEYS`], [`MANAGED_FILESYSTEM_KEYS`]);
 /// permissions may add no folder and no writing allow rule, both of which Claude also takes as
 /// writable paths, no `Bash` allow rule (which would run a command without `can_use_tool`) and
-/// no `defaultMode` but `default`; no `hooks` (one could answer a call itself); its `env` may set
+/// no `defaultMode` but `default`; no `hooks` (one could answer a call itself), nor a plugin
+/// enabled (`enabledPlugins`: one force-enabled there brings hooks that even
+/// `allowManagedHooksOnly` keeps) or a marketplace added (`extraKnownMarketplaces`); its `env` may set
 /// none of [`CLAUDE_ENV_BLOCKING_SANDBOX`]; and a policy helper, whose settings cannot be read
 /// here, rules it out. The reason names keys only, never a value.
 pub fn claude_managed_loosens_read_only(name: &str, doc: &Value) -> Option<String> {
@@ -301,6 +303,20 @@ pub fn claude_managed_loosens_read_only(name: &str, doc: &Value) -> Option<Strin
     }
     if doc.contains_key("hooks") {
         return because("it sets hooks");
+    }
+    if let Some(plugins) = doc.get("enabledPlugins") {
+        let Some(plugins) = plugins.as_object() else {
+            return because("enabledPlugins is not an object");
+        };
+        if plugins.values().any(|on| on.as_bool() != Some(false)) {
+            return because("it enables a plugin in enabledPlugins");
+        }
+    }
+    if doc
+        .get("extraKnownMarketplaces")
+        .is_some_and(|m| m.as_object().is_none_or(|m| !m.is_empty()))
+    {
+        return because("it sets extraKnownMarketplaces");
     }
     if let Some(sandbox) = doc.get("sandbox") {
         let Some(sandbox) = sandbox.as_object() else {
@@ -738,6 +754,9 @@ mod tests {
                                               "allowRead": ["/opt"]}}}),
             json!({"permissions": {"additionalDirectories": []}}),
             json!({"env": {"OTEL_SERVICE_NAME": "x", "CLAUDE_CONFIG_DIR": ""}}),
+            // Plugins only turned off, and no marketplace added.
+            json!({"enabledPlugins": {}, "extraKnownMarketplaces": {}}),
+            json!({"enabledPlugins": {"p@m": false}}),
         ] {
             assert_eq!(judge(fine.clone()), None, "{fine}");
         }
@@ -756,6 +775,14 @@ mod tests {
             json!({"permissions": {"allow": ["Read", "Bash(git log *)"]}}),
             json!({"permissions": {"allow": [" Bash (ls)"]}}),
             json!({"hooks": {}}),
+            // A plugin's hooks answer calls without the gate, managed hook limits or not.
+            json!({"enabledPlugins": {"p@m": true}}),
+            json!({"enabledPlugins": {"off@m": false, "on@m": true}}),
+            json!({"enabledPlugins": {"p@m": "yes"}}),
+            json!({"enabledPlugins": {"p@m": null}}),
+            json!({"enabledPlugins": ["p@m"]}),
+            json!({"extraKnownMarketplaces": {"m": {"source": {"source": "github", "repo": "o/r"}}}}),
+            json!({"extraKnownMarketplaces": []}),
             json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": []}]}}),
             json!({"permissions": {"defaultMode": "acceptEdits"}}),
             json!({"permissions": {"defaultMode": "bypassPermissions"}}),

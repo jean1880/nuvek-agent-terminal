@@ -709,9 +709,10 @@ mod tests {
     /// A sandboxed Codex plan worker's turns: each must start with the policy it was sent in
     /// effect, `never` with the declared network or, once its sandbox is withdrawn, `untrusted`
     /// with none. Codex reports a turn's settings (`thread/settings/updated`, the shape recorded
-    /// in tests/fixtures/real/delegation/codex/d6-sandbox-policy) only when they change, so a turn
-    /// sent the policy already in effect needs none, and one sent another fails without it. A
-    /// mismatch either way fails the worker, even after it took its task.
+    /// in tests/fixtures/real/delegation/codex/d6-sandbox-policy, and observed live before
+    /// `turn/started` for a read-only turn sent network, after a resume too) only when they
+    /// change, so a turn sent the policy already in effect needs none, and one sent another fails
+    /// without it. A mismatch either way fails the worker, even after it took its task.
     #[test]
     fn a_sandboxed_codex_plan_childs_turns_start_with_the_policy_they_were_sent() {
         use agent_core::delegation::sandbox::SandboxedCommands;
@@ -810,6 +811,18 @@ mod tests {
         ok(&mut g, &turn_started);
         ok(&mut g, &turn_done);
         ok(&mut g, &turn_started);
+
+        // Resumed in a new process (observed live): the resumed thread reports no network, and
+        // the next turn, sent the declared network again, reports it before it starts.
+        let resumed = json!({"result":{"thread":{"id":"t"},"approvalPolicy":"never",
+                                       "sandbox":{"type":"readOnly","networkAccess":false}}});
+        let mut g = Readback::child(Driver::Codex, TaskMode::Plan)
+            .with_sandboxed(Some(SandboxedCommands { network: true }));
+        assert!(matches!(g.line(&resumed), Step::Wait));
+        assert!(matches!(g.line(&ready), Step::Task));
+        ok(&mut g, &settings("never", ro(true)));
+        ok(&mut g, &turn_started);
+        ok(&mut g, &turn_done);
 
         // Not sandboxed: not this check's to judge.
         let mut plain = Readback::child(Driver::Codex, TaskMode::Plan);

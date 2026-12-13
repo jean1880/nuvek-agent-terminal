@@ -1047,15 +1047,6 @@ impl Supervisor {
             }
         });
     }
-    /// A command result of `worker` says Claude's command sandbox cannot run on this system.
-    /// For a sandboxed Claude worker, the sandbox is marked broken for the rest of the app's
-    /// process (every Claude worker's commands ask again), and the first time, its root's
-    /// thread is told once. Nothing ran: such a command fails closed.
-    /// Whether `worker`'s sandboxed commands still hold, read live by its gate and its session:
-    /// the setting on and not turned off since the worker's were decided, and its spec still
-    /// sandboxed (a relaunch may have narrowed it). The spec is not read while the supervisor's
-    /// state is borrowed elsewhere; the setting and the count, which narrow every worker, still
-    /// are.
     /// Tells `worker`'s read-back that its session withdrew its sandbox. When the state is
     /// borrowed elsewhere, it is told as soon as the main loop is free, before the next line.
     pub(super) fn sandbox_withdrawn(&self, worker: &WorkerId) -> Rc<dyn Fn()> {
@@ -1090,6 +1081,11 @@ impl Supervisor {
         })
     }
 
+    /// Whether `worker`'s sandboxed commands still hold, read live by its gate and its session:
+    /// the setting on and not turned off since the worker's were decided, and its spec still
+    /// sandboxed (a relaunch may have narrowed it). The spec is not read while the supervisor's
+    /// state is borrowed elsewhere; the setting and the count, which narrow every worker, still
+    /// are.
     pub(super) fn sandbox_live(&self, worker: &WorkerId) -> Rc<dyn Fn() -> bool> {
         let weak = self.weak.clone();
         let worker = worker.clone();
@@ -1184,6 +1180,11 @@ impl Supervisor {
         }
     }
 
+    /// A command result of `worker` says Claude's command sandbox cannot run on this system.
+    /// For a sandboxed Claude worker, the sandbox is marked broken for the rest of the app's
+    /// process (every Claude worker's commands ask again, and a Claude plan worker's are
+    /// refused), and the first time, its root's thread is told once. Nothing ran: such a command
+    /// fails closed.
     pub(super) fn claude_sandbox_failed(self: &Rc<Self>, worker: &WorkerId) {
         let root_session = {
             let state = self.state.borrow();

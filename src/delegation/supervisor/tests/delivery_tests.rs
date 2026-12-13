@@ -771,6 +771,7 @@ fn an_answer_past_eight_parts_is_cut_and_its_wake_fits_with_other_news() {
         assert!(parts[MAX_RESULT_PARTS - 1].contains("were cut"));
         let item = |c: char, text: String| Item {
             worker: WorkerId::from_suffix(&c.to_string().repeat(24)).unwrap(),
+            run: None,
             name: format!("child {c}"),
             driver: Driver::Claude,
             model: None,

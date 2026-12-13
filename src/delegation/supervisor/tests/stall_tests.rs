@@ -1,7 +1,12 @@
 //! A store writer that is slow is waited for, however long it takes; one that fails leaves
 //! the tree in a state that matches what was stored.
+use super::super::super::publish::RunEnd;
+use super::wake_tests::{root_session, settle, Root};
 use super::*;
 use agent_core::delegation::authority::RevocationEvent;
+use agent_core::delegation::lifecycle::RunState;
+use agent_core::delegation::RunId;
+use agent_core::event::TurnState;
 use agent_kit::store_writer::WriterConfig;
 
 /// Longer than anything that once gave up on a write.
@@ -141,6 +146,172 @@ fn a_revocation_whose_outcome_is_unknown_drops_every_capability() {
                 "{worker}"
             );
         }
+        stop(&sup).await;
+    });
+}
+
+/// One worker holding its turn, its task delivered, and its run.
+async fn one_holding(sup: &Rc<Supervisor>, root: &WorkerId) -> (WorkerId, RunId) {
+    let mut request = spawn_request("holding");
+    request.task = "hold".into();
+    let worker = spawned(&sup.spawn_worker(root, request).await.unwrap());
+    pump_until(|| sup.state.borrow().workers[&worker].pending.is_none()).await;
+    let run = sup.state.borrow().workers[&worker].run.clone().unwrap();
+    (worker, run)
+}
+
+/// How many times `root` was told about `worker`.
+fn told(root: &Root, worker: &WorkerId) -> usize {
+    root.prompts().matches(&format!(", {worker})")).count()
+}
+
+/// Waits for `worker`'s run to end, then for anything still to be told, and checks its root
+/// heard of it once and the worker was not failed (its turn's own end may say `failed`).
+async fn ended_once(sup: &Rc<Supervisor>, root: &Root, worker: &WorkerId) {
+    pump_until(|| sup.state.borrow().workers[worker].run.is_none()).await;
+    pump_until(|| told(root, worker) >= 1).await;
+    settle().await;
+    assert_eq!(told(root, worker), 1, "{}", root.prompts());
+    let state = sup.state.borrow();
+    let w = &state.workers[worker];
+    assert_eq!(w.row.delegation_reason, None);
+}
+
+fn done() -> RunEnd {
+    RunEnd {
+        result: Some("done".into()),
+        ..RunEnd::default()
+    }
+}
+
+#[test]
+fn a_slow_write_at_a_runs_end_settles_it_and_wakes_the_root_once() {
+    in_context(async {
+        let (dir, sup, root) = queued_harness(WriterConfig::default());
+        let r = root_session(&sup, dir.path(), &root).await;
+        let (worker, run) = one_holding(&sup, &root).await;
+        stall(&sup, STALL);
+        sup.complete_run_with(&worker, TurnState::Completed, None, done());
+        glib::timeout_future(STALL).await;
+        ended_once(&sup, &r, &worker).await;
+        assert_eq!(
+            run_state(&sup, run.as_str()).as_deref(),
+            Some("completed"),
+            "the store"
+        );
+        stop(&sup).await;
+    });
+}
+
+#[test]
+fn a_slow_write_while_a_turn_is_published_wakes_the_root_once() {
+    in_context(async {
+        let (dir, sup, root) = queued_harness(WriterConfig::default());
+        let r = root_session(&sup, dir.path(), &root).await;
+        let hold = dir.path().join("hold-bootstrap");
+        std::fs::write(&hold, "").unwrap();
+        let worker = spawned(
+            &sup.spawn_worker(&root, spawn_request("slow-publish"))
+                .await
+                .unwrap(),
+        );
+        let frames = dir.path().join("frames.ndjson");
+        pump_until(|| std::fs::read_to_string(&frames).is_ok_and(|f| f.contains("startup check")))
+            .await;
+        stall(&sup, STALL);
+        std::fs::remove_file(&hold).unwrap();
+        glib::timeout_future(STALL).await;
+        ended_once(&sup, &r, &worker).await;
+        assert_eq!(sup.state.borrow().workers[&worker].row.state, "completed");
+        stop(&sup).await;
+    });
+}
+
+/// A turn ends while a cancel's completion of the same run is on its way, the writes landing
+/// in either order: the run ends once, and the root hears of it once.
+fn cancel_races_completion(turn_first: bool) {
+    in_context(async {
+        let (dir, sup, root) = queued_harness(WriterConfig::default());
+        let r = root_session(&sup, dir.path(), &root).await;
+        let (worker, _) = one_holding(&sup, &root).await;
+        let session = sup.child_session(&worker).unwrap();
+        let writer = sup.services.handle.writer().unwrap().clone();
+        assert!(writer.flush(STALL));
+        let pause = Duration::from_secs(2);
+        stall(&sup, pause);
+        if turn_first {
+            session.interrupt_run();
+            glib::timeout_future(pause / 4).await;
+            sup.complete_run_with(&worker, TurnState::Interrupted, None, done());
+        } else {
+            sup.complete_run_with(&worker, TurnState::Interrupted, None, done());
+            session.interrupt_run();
+        }
+        glib::timeout_future(pause).await;
+        ended_once(&sup, &r, &worker).await;
+        stop(&sup).await;
+    });
+}
+
+#[test]
+fn a_cancel_behind_the_turns_own_end_wakes_the_root_once() {
+    cancel_races_completion(true);
+}
+
+#[test]
+fn a_turns_own_end_behind_a_cancel_wakes_the_root_once() {
+    cancel_races_completion(false);
+}
+
+#[test]
+fn a_refused_completion_of_a_run_the_store_ended_does_not_fail_the_worker() {
+    in_context(async {
+        let config = WriterConfig {
+            max_queued: 500,
+            ..WriterConfig::default()
+        };
+        let (_dir, sup, root) = queued_harness(config);
+        let (worker, run) = one_holding(&sup, &root).await;
+        let writer = sup.services.handle.writer().unwrap().clone();
+        assert!(writer.flush(STALL));
+        let store = sup.services.handle.reader();
+        store
+            .advance_delegation_run(&run, RunState::Completed, None)
+            .unwrap();
+        stall(&sup, Duration::from_secs(1));
+        while writer.write("fill the queue", None, |_| Ok(())).is_ok() {}
+        sup.complete_run_with(&worker, TurnState::Interrupted, None, done());
+        pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
+        assert_eq!(
+            sup.state.borrow().workers[&worker].row.delegation_reason,
+            None,
+            "the stored end was taken up"
+        );
+        assert_eq!(
+            run_state(&sup, run.as_str()).as_deref(),
+            Some("completed"),
+            "left as stored"
+        );
+        stop(&sup).await;
+    });
+}
+
+#[test]
+fn a_cancel_whose_run_never_ends_stops_waiting_at_its_deadline() {
+    in_context(async {
+        let (_dir, sup, root) = harness();
+        let mut request = spawn_request("never-ends");
+        request.task = "hold".into();
+        let receipt = sup.spawn_worker(&root, request).await.unwrap();
+        let worker = spawned(&receipt);
+        pump_until(|| sup.state.borrow().workers[&worker].pending.is_none()).await;
+        let run = sup.state.borrow().workers[&worker].run.clone().unwrap();
+        let op = OperationId::parse(receipt["operation_id"].as_str().unwrap()).unwrap();
+        let waiting = sup.confirm_cancel(op, vec![run.clone()], Duration::from_millis(100));
+        glib::future_with_timeout(Duration::from_secs(5), waiting)
+            .await
+            .expect("the wait ends");
+        assert_eq!(sup.state.borrow().workers[&worker].run.as_ref(), Some(&run));
         stop(&sup).await;
     });
 }

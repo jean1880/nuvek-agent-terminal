@@ -10,7 +10,7 @@ type Seen = Rc<RefCell<Vec<Envelope>>>;
 /// The root's fake Claude, in its own directory (the child's writes the shared one): it takes
 /// the handshake, ends Claude's prompt-less init turn, then logs every line it is sent and
 /// completes a turn for each prompt, holding that turn while a `hold` file exists.
-struct Root {
+pub(super) struct Root {
     dir: PathBuf,
     session: Rc<ChatSession>,
     seen: Seen,
@@ -18,7 +18,7 @@ struct Root {
 }
 
 impl Root {
-    fn prompts(&self) -> String {
+    pub(super) fn prompts(&self) -> String {
         std::fs::read_to_string(self.dir.join("prompts.log")).unwrap_or_default()
     }
 
@@ -60,7 +60,11 @@ impl Root {
     }
 }
 
-async fn root_session(sup: &Rc<Supervisor>, dir: &std::path::Path, root: &WorkerId) -> Root {
+pub(super) async fn root_session(
+    sup: &Rc<Supervisor>,
+    dir: &std::path::Path,
+    root: &WorkerId,
+) -> Root {
     let rdir = dir.join("root");
     std::fs::create_dir(&rdir).unwrap();
     let script = rdir.join("agent.sh");
@@ -135,7 +139,7 @@ fn worker_of(receipt: &Value) -> WorkerId {
 
 /// Longer than a coalescing delay and a retry together: what has not happened by then is not
 /// merely late.
-async fn settle() {
+pub(super) async fn settle() {
     glib::timeout_future(
         crate::delegation::wake::WAKE_COALESCE + crate::delegation::wake::WAKE_RETRY * 2,
     )
@@ -497,6 +501,7 @@ fn news_landing_after_a_stop_never_wakes_the_root_once_the_user_speaks() {
         // The late completion lands now.
         sup.queue_wake(
             &worker,
+            None,
             Outcome::Completed,
             "stale pre-stop result",
             Shown::Event(i64::MAX),

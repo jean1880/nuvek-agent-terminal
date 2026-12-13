@@ -30,6 +30,10 @@ pub(super) const LOST_BRIDGE: &str =
 /// before it re-reads its epoch (a durable store write; it normally takes milliseconds).
 pub(super) const REVOCATION_SETTLE: Duration = Duration::from_secs(5);
 
+/// A cancel waits at most this long for its runs to end before its outcome is recorded as
+/// unknown: far past an interrupt and the stop that follows one that was ignored.
+const CANCEL_CONFIRM_WAIT: Duration = Duration::from_secs(120);
+
 /// `cross_agent_capabilities` with `refresh` waits at most this long for usage probes.
 const USAGE_REFRESH_WAIT: Duration = Duration::from_secs(20);
 
@@ -502,25 +506,39 @@ impl Supervisor {
         let sup = self.clone();
         let op = a.operation.clone();
         gtk4::glib::spawn_future_local(async move {
-            loop {
-                let still_live = {
-                    let state = sup.state.borrow();
-                    state
-                        .workers
-                        .values()
-                        .any(|w| w.run.as_ref().is_some_and(|r| bound.contains(r)))
-                };
-                if !still_live {
-                    sup.record_fact(op, DispatchFact::Confirmed);
-                    return;
-                }
-                if sup.state.borrow().shutting_down {
-                    return;
-                }
-                glib::timeout_future(Duration::from_millis(20)).await;
-            }
+            sup.confirm_cancel(op, bound, CANCEL_CONFIRM_WAIT).await;
         });
         Ok(a.receipt)
+    }
+    /// Records the cancel `op` confirmed once none of the `bound` runs is open, or unknown
+    /// when one still is after `within`.
+    pub(super) async fn confirm_cancel(
+        &self,
+        op: OperationId,
+        bound: Vec<agent_core::delegation::RunId>,
+        within: Duration,
+    ) {
+        let deadline = Instant::now() + within;
+        loop {
+            let still_live = self
+                .state
+                .borrow()
+                .workers
+                .values()
+                .any(|w| w.run.as_ref().is_some_and(|r| bound.contains(r)));
+            if !still_live {
+                self.record_fact(op, DispatchFact::Confirmed);
+                return;
+            }
+            if self.state.borrow().shutting_down {
+                return;
+            }
+            if Instant::now() >= deadline {
+                self.record_fact(op, DispatchFact::Unknown);
+                return;
+            }
+            glib::timeout_future(Duration::from_millis(20)).await;
+        }
     }
     pub(super) fn cancel_bound_run(
         self: &Rc<Self>,

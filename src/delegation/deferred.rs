@@ -197,6 +197,7 @@ impl Supervisor {
             if let Some(id) = a.message.clone() {
                 self.queue_wake(
                     caller,
+                    None,
                     agent_core::delegation::wake::Outcome::Message,
                     &r.text,
                     agent_core::delegation::wake::Shown::Message(id),

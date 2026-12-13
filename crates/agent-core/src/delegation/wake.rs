@@ -17,7 +17,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::adapter::Driver;
-use crate::delegation::{MessageId, WorkerId};
+use crate::delegation::{MessageId, RunId, WorkerId};
 use crate::redact::redact;
 
 /// Consecutive auto-wakes a parent may take with no user input between them. Past it, the news
@@ -70,6 +70,8 @@ pub enum Shown {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
     pub worker: WorkerId,
+    /// The run whose end this is; `None` for a report or any other news.
+    pub run: Option<RunId>,
     pub name: String,
     pub driver: Driver,
     pub model: Option<String>,
@@ -448,6 +450,7 @@ mod tests {
     fn item(c: char, outcome: Outcome, text: &str, shown: Shown) -> Item {
         Item {
             worker: worker(c),
+            run: None,
             name: format!("worker-{c}"),
             driver: Driver::Agy,
             model: Some("gemini-pro".into()),
@@ -679,6 +682,7 @@ mod tests {
         let many: Vec<Item> = (0..MAX_PENDING)
             .map(|n| Item {
                 worker: WorkerId::from_suffix(&format!("{n:032x}")).unwrap(),
+                run: None,
                 name: name.clone(),
                 driver: Driver::Claude,
                 model: Some("模".repeat(300)),

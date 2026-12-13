@@ -497,7 +497,7 @@ mod tests {
     #[ignore = "presents windows; run on a private display"]
     fn running_agents_window_follows_changes_and_opens_agents() {
         crate::testutil::gtk_init().unwrap();
-        adw::init().unwrap();
+        crate::testutil::adw_init().unwrap();
         let test = crate::window::imp::test_support::test_app("ca.nuvek.AgentsWindowTest", true);
         let ctx = glib::MainContext::default();
         // No agent is Ready, so no thread starts a process.

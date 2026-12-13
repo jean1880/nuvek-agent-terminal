@@ -5150,6 +5150,64 @@ pub(crate) mod tests {
         window.destroy();
     }
 
+    /// Loading older pages all the way to the first row keeps the rows built within the budget,
+    /// the far end waiting as a tail, and scrolling down again brings it back, still within it.
+    #[test]
+    fn loading_older_rows_stays_within_the_budget() {
+        use transcript::ROW_BUDGET;
+        crate::testutil::gtk_init().expect("GTK");
+        adw::init().expect("libadwaita");
+        let ctx = glib::MainContext::default();
+        let (view, window, inner) = live_window();
+        let t = &inner.transcript;
+        for i in 0..1500 {
+            live_step(&view, &format!("s{i}"), None);
+        }
+        let built = |id: &str| t.with_row(id, |_| ()).is_some();
+        let (_, adj) = t.scroll_parts();
+        let at_end = || adj.value() + adj.page_size() >= adj.upper() - 1.0;
+        let pause = |ms: u64| {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            let _ = crate::testutil::pump_until(&ctx, 5, || std::time::Instant::now() > until);
+        };
+        assert!(crate::testutil::pump_until(&ctx, 20, || {
+            adj.upper() > adj.page_size() + 1000.0 && at_end()
+        }));
+        // The user scrolls up to the top of what is built, again and again.
+        while !built("s0") {
+            adj.set_value(0.0);
+            pause(50);
+            let top = t.materialised();
+            t.load_older(&inner.model.borrow());
+            assert!(crate::testutil::pump_until(&ctx, 20, || {
+                t.row_count() <= ROW_BUDGET && adj.value() > 0.0
+            }));
+            assert!(top > 0);
+        }
+        assert!(t.row_count() <= ROW_BUDGET, "{} rows", t.row_count());
+        assert!(t.tail_len() > 0 && t.jump_shown(), "the far end waits");
+        assert!(!built("s1499"));
+        // And down again: each page comes back, and the oldest go.
+        assert!(
+            crate::testutil::pump_until(&ctx, 60, || {
+                if t.tail_len() > 0 || !at_end() {
+                    adj.set_value(adj.upper() - adj.page_size() - 200.0);
+                    pause(20);
+                    adj.set_value(adj.upper() - adj.page_size());
+                }
+                assert!(t.row_count() <= ROW_BUDGET + transcript::PAGE);
+                built("s1499") && t.tail_len() == 0
+            }),
+            "{} waiting: {}",
+            t.tail_len(),
+            t.scroll_debug()
+        );
+        pause(200);
+        assert!(t.row_count() <= ROW_BUDGET, "{} rows", t.row_count());
+        assert!(!built("s0"), "the oldest went");
+        window.destroy();
+    }
+
     /// Steps arriving in an expanded sub-agent while the user reads inside it, away from the
     /// end, wait once the window is at its budget: the rows stay within it and the view does
     /// not move; returning to the end builds the newest of them.

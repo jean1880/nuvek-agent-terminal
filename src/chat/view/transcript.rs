@@ -127,6 +127,9 @@ pub struct TranscriptView {
     tail: Cell<usize>,
     /// A load of the next [`PAGE`] of the tail is queued (the user scrolled down to it).
     newer_queued: Cell<bool>,
+    /// Older rows were loaded past the [`ROW_BUDGET`]: once the view is back in its place, rows
+    /// below it go into the tail.
+    evict_due: Cell<bool>,
     /// Per card building only its newest [`CHILD_CAP`] children: the index (into
     /// `Item::children`) of its first built child, and the button that builds the rest.
     earlier: RefCell<HashMap<ItemId, (usize, gtk4::Button)>>,
@@ -291,6 +294,7 @@ impl TranscriptView {
             first: Cell::new(0),
             tail: Cell::new(0),
             newer_queued: Cell::new(false),
+            evict_due: Cell::new(false),
             earlier: RefCell::new(HashMap::new()),
             later: RefCell::new(HashMap::new()),
             uncapped: RefCell::new(HashSet::new()),
@@ -572,11 +576,16 @@ impl TranscriptView {
         let end = adj.upper() - adj.page_size();
         if self.stick.get() {
             self.restore_to.set(None);
+            self.evict_due.set(false);
             if adj.value() < end - 0.5 {
                 self.move_to(end);
             }
         } else if let Some(target) = self.restore_to.take() {
             self.move_to(target);
+            // Only now: what is below the view is known once it is back in its place.
+            if self.evict_due.replace(false) {
+                self.queue_evict_newer();
+            }
         }
     }
 
@@ -900,6 +909,109 @@ impl TranscriptView {
             tail = order.len() - end,
             "chat transcript: loaded newer rows"
         );
+        self.evict_older(model);
+    }
+
+    /// The top and bottom of `row` in the scrolled content, as last laid out.
+    fn extent(&self, row: &gtk4::Widget) -> Option<(f64, f64)> {
+        let content = self.scroller.child()?.first_child()?;
+        let bounds = row.compute_bounds(&content)?;
+        (bounds.height() > 0.0).then(|| {
+            let top = f64::from(bounds.y());
+            (top, top + f64::from(bounds.height()))
+        })
+    }
+
+    /// While the user reads older rows past the [`ROW_BUDGET`]: takes the newest built ones,
+    /// below the visible area, down into the tail, from which scrolling down builds them again.
+    /// A focused row or a pending request stays, with everything above it.
+    fn evict_newer(&self, model: &Transcript) {
+        if self.stick.get() {
+            return;
+        }
+        let adj = self.scroller.vadjustment();
+        let edge = adj.value() + adj.page_size();
+        let order = model.order();
+        let first = self.first.get();
+        let mut end = order.len() - self.tail.get();
+        while self.rows.borrow().len() > ROW_BUDGET && end > first + FIRST_PAINT {
+            let id = &order[end - 1];
+            if self.protected(model, id) {
+                break;
+            }
+            let widget = self.rows.borrow().get(id).map(Row::widget);
+            if let Some(w) = widget {
+                if self.extent(&w).is_some_and(|(top, _)| top <= edge) {
+                    break;
+                }
+                self.list.remove(&w);
+            }
+            self.unregister_tree(model, id);
+            end -= 1;
+        }
+        self.tail.set(order.len() - end);
+        if end < order.len() {
+            self.jump.set_visible(true);
+        }
+    }
+
+    fn queue_evict_newer(&self) {
+        let weak = self.this.clone();
+        glib::idle_add_local_once(move || {
+            let Some(view) = weak.upgrade() else {
+                return;
+            };
+            let Some(model) = view.model.borrow().upgrade() else {
+                return;
+            };
+            // Being reduced into: the next older page asks again.
+            if let Ok(model) = model.try_borrow() {
+                view.evict_newer(&model);
+            };
+        });
+    }
+
+    /// The other end of [`Self::evict_newer`]: the user reads on downwards, so the oldest built
+    /// rows, above the visible area, go, and the view moves up by what they took.
+    fn evict_older(&self, model: &Transcript) {
+        if self.stick.get() {
+            return;
+        }
+        let adj = self.scroller.vadjustment();
+        let value = adj.value();
+        let order = model.order();
+        let end = order.len() - self.tail.get();
+        let first = self.first.get();
+        let top_of = |at: usize| {
+            let widget = self.rows.borrow().get(&order[at]).map(Row::widget)?;
+            self.extent(&widget)
+        };
+        let Some((before, _)) = (first < end).then(|| top_of(first)).flatten() else {
+            return;
+        };
+        let mut at = first;
+        let mut after = before;
+        while self.rows.borrow().len() > ROW_BUDGET && at + FIRST_PAINT < end {
+            let id = &order[at];
+            if self.protected(model, id) || top_of(at).is_none_or(|(_, bottom)| bottom > value) {
+                break;
+            }
+            let Some((next, _)) = top_of(at + 1) else {
+                break;
+            };
+            let widget = self.rows.borrow().get(id).map(Row::widget);
+            if let Some(w) = widget {
+                self.list.remove(&w);
+            }
+            self.unregister_tree(model, id);
+            after = next;
+            at += 1;
+        }
+        if at == first {
+            return;
+        }
+        self.first.set(at);
+        self.move_to((value - (after - before)).max(0.0));
     }
 
     /// Scrolls the transcript to the row for `id`, or to the end if not found.
@@ -1991,7 +2103,7 @@ impl TranscriptView {
     }
 
     /// Materialises up to [`PAGE`] older top-level rows above the current window, keeping the
-    /// viewport where it was.
+    /// viewport where it was; past the budget, rows far below it go ([`Self::evict_newer`]).
     pub fn load_older(&self, model: &Transcript) {
         let first = self.first.get();
         if first == 0 {
@@ -2005,6 +2117,9 @@ impl TranscriptView {
         }
         self.first.set(new_first);
         tracing::debug!(first = new_first, "chat transcript: loaded older rows");
+        if self.rows.borrow().len() > ROW_BUDGET {
+            self.evict_due.set(true);
+        }
     }
 
     /// Back at the bottom: drop the oldest rows beyond the window, and beyond the

@@ -79,6 +79,15 @@ fn names_permission_mode(input: &Value) -> bool {
     })
 }
 
+/// Whether a sub-agent call's input names an isolation (`worktree`, `remote`, anything).
+fn names_isolation(input: &Value) -> bool {
+    input.as_object().is_some_and(|fields| {
+        fields
+            .iter()
+            .any(|(key, value)| key.eq_ignore_ascii_case("isolation") && !value.is_null())
+    })
+}
+
 /// What a provider tool call does. Anything not listed is `Unknown`.
 pub(crate) fn effect(driver: Driver, tool: &str, input: &Value) -> Effect {
     match driver {
@@ -381,6 +390,21 @@ impl ChildAuthority {
             {
                 return GateVerdict::Deny {
                     reason: "a sub-agent cannot be given a permission mode".to_owned(),
+                }
+            }
+            //
+            // `isolation` (`worktree`, `remote`) is refused too. Under `--restricted` in an
+            // untrusted folder Claude refuses both ("No worktree made: --restricted needs a
+            // trusted folder"), but that is the folder's trust, not the value's: a remote
+            // sub-agent would run where none of its calls reach this gate, and a worktree one
+            // would work outside the lease.
+            Effect::Delegate
+                if self.params.driver == Driver::Claude
+                    && self.params.task_mode.writes()
+                    && names_isolation(input) =>
+            {
+                return GateVerdict::Deny {
+                    reason: "a sub-agent cannot be given its own isolation".to_owned(),
                 }
             }
             Effect::Delegate
@@ -1134,6 +1158,28 @@ mod tests {
                 other[key] = json!("acceptEdits");
                 assert!(is_deny(&gate.judge(agent_tool, &other, None)), "{key}");
             }
+        }
+
+        // `isolation` (the recorded call: Claude refused it under `--restricted` in an untrusted
+        // folder) is refused whatever its value, for `Task` and `Agent` alike.
+        const ISOLATION: &str = include_str!(
+            "../../tests/fixtures/real/claude/subagent-agent-call-with-isolation.json"
+        );
+        let isolation: Value = serde_json::from_str(ISOLATION).expect("fixture");
+        assert_eq!(isolation["call"]["name"], "Agent");
+        assert_eq!(isolation["result"]["is_error"], true);
+        let mut plain = isolation["call"]["input"].clone();
+        for agent_tool in ["Task", "Agent"] {
+            for value in ["remote", "worktree", "anything"] {
+                plain["isolation"] = json!(value);
+                let reason = match gate.judge(agent_tool, &plain, None) {
+                    GateVerdict::Deny { reason } => reason,
+                    v => panic!("{v:?}"),
+                };
+                assert_eq!(reason, "a sub-agent cannot be given its own isolation");
+            }
+            plain.as_object_mut().expect("object").remove("isolation");
+            assert_eq!(gate.judge(agent_tool, &plain, None), GateVerdict::Defer);
         }
 
         // A plan worker never gets as far: a sub-agent of its own is refused, and so is its edit.

@@ -780,7 +780,12 @@ Architectural mandates, standards, and workflows for this codebase.
   "bypassPermissions"` or `"acceptEdits"` passed anyway is ignored (the sub-agent's write still
   asked), as is a project agent definition's `permissionMode` (`--restricted` loads none). Since the
   call itself never reaches the gate, `decide` also refuses one whose input names `mode`,
-  `permissionMode` or `permission_mode`, for a CLI that might honour it. `decide` lets `Task`/`Agent`
+  `permissionMode` or `permission_mode`, for a CLI that might honour it, and one that names an
+  `isolation` of any value: probed live under `--restricted` in an untrusted folder, both
+  `"remote"` and `"worktree"` fail with "No worktree made: --restricted needs a trusted folder"
+  and start nothing (no `task_started`, no `can_use_tool`), but that is the folder's trust, not the
+  value's, so a remote sub-agent (outside this gate) or a worktree one (outside the lease, whose
+  edits would ask) is never allowed by relying on it. `decide` lets `Task`/`Agent`
   through to that ordinary gate (Defer) only for a
   writing Claude worker; a plan worker and every other driver's sub-agent tool stay denied, and so
   does a shell command (`Bash`, `Monitor`) that launches an agent CLI, which would escape

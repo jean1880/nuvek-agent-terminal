@@ -1526,6 +1526,8 @@ pub struct Store {
     /// Test hook: the next batch COMMIT fails.
     #[cfg(test)]
     fail_next_commit: Cell<bool>,
+    #[cfg(test)]
+    panic_next_commit: Cell<bool>,
     /// Test record of which heal ran: `[tail, sql]`.
     #[cfg(test)]
     heal_paths: Cell<[u32; 2]>,
@@ -1659,6 +1661,10 @@ impl Batch<'_> {
             return Err(StoreError::Io(std::io::Error::other(
                 "injected commit failure",
             )));
+        }
+        #[cfg(test)]
+        if self.store.panic_next_commit.replace(false) {
+            panic!("injected commit panic");
         }
         if !self.alive() {
             return Err(StoreError::TransactionLost);
@@ -1821,6 +1827,8 @@ impl Store {
             #[cfg(test)]
             fail_next_commit: Cell::new(false),
             #[cfg(test)]
+            panic_next_commit: Cell::new(false),
+            #[cfg(test)]
             heal_paths: Cell::new([0, 0]),
             #[cfg(test)]
             fail_sync_switch_in: Cell::new(None),
@@ -1884,6 +1892,12 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn fail_next_batch_commit(&self) {
         self.fail_next_commit.set(true);
+    }
+
+    /// Test hook: the next batch COMMIT panics, outside every write's own guard.
+    #[cfg(test)]
+    pub(crate) fn panic_next_batch_commit(&self) {
+        self.panic_next_commit.set(true);
     }
 
     /// Test hook: the next COMMIT of a transaction of its own (a durable write's) fails.

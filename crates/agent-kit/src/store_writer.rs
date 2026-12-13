@@ -236,13 +236,13 @@ impl Shared {
                     queued += 1;
                     self.fail(w.what, w.thread.as_deref(), WHY);
                     if let Some(deliver) = w.deliver {
-                        deliver(false);
+                        answering(w.what, || deliver(false));
                     }
                 }
                 Op::Durable(d) => {
                     queued += 1;
                     self.fail(d.what, None, WHY);
-                    (d.settle)(Err(StoreError::WriterGone));
+                    answering(d.what, || (d.settle)(Err(StoreError::WriterGone)));
                 }
                 // Dropped unanswered: its reader does not read.
                 Op::Barrier(_) => {}
@@ -288,11 +288,13 @@ impl Shared {
         self.queued_bytes.fetch_sub(cost, Ordering::SeqCst);
     }
 
+    /// Settled before it is answered: once its outcome is known a write is never counted
+    /// again, whatever happens next.
     fn finish_ok(&self, done: Done) {
-        if let Some(deliver) = done.deliver {
-            deliver(true);
-        }
         self.settle(done.cost);
+        if let Some(deliver) = done.deliver {
+            answering(done.what, || deliver(true));
+        }
     }
 
     fn finish_failed(&self, done: Done, failure: Failure<'_>) {
@@ -308,10 +310,18 @@ impl Shared {
                 self.fail(done.what, done.thread.as_deref(), error);
             }
         }
-        if let Some(deliver) = done.deliver {
-            deliver(false);
-        }
         self.settle(done.cost);
+        if let Some(deliver) = done.deliver {
+            answering(done.what, || deliver(false));
+        }
+    }
+}
+
+/// Hands a write's answer back. A panic in doing so is not the writer's: the write is already
+/// settled, and the rest of its batch still has to be.
+fn answering(what: &str, answer: impl FnOnce()) {
+    if std::panic::catch_unwind(AssertUnwindSafe(answer)).is_err() {
+        tracing::error!(what, "handing back a store write's answer panicked");
     }
 }
 
@@ -1097,8 +1107,8 @@ fn run_durable(store: &Store, shared: &Shared, d: DurableWrite) {
             Err(StoreError::Failed("the durable write panicked".to_owned()))
         }
     };
-    settle(outcome);
     shared.settle(cost);
+    answering(what, || settle(outcome));
 }
 
 fn do_checkpoint(store: &Store, wal_reported: &mut i64) {
@@ -1597,29 +1607,17 @@ mod tests {
         setup_with(WriterConfig::default())
     }
 
-    /// A write whose answer panics on the writer, outside the guard around its job.
-    fn panicking_write(writer: &StoreWriter) {
+    /// Makes the batch this write lands in panic at its COMMIT, outside every job's guard.
+    fn panicking_commit(writer: &StoreWriter) {
         // Refused once the writer is closed, which the caller checks for itself.
-        let _ = writer.enqueue(Write {
-            what: "panic",
-            thread: None,
-            job: Box::new(|_| Ok(())),
-            deliver: Some(Box::new(|_| panic!("injected writer panic"))),
-            cost: DEFAULT_COST,
-            force: false,
-            caller_reports: false,
+        let _ = writer.write("arm a panic", None, |s| {
+            s.panic_next_batch_commit();
+            Ok(())
         });
     }
 
-    #[test]
-    fn a_panic_of_the_writer_fails_what_was_queued_and_writes_go_on() {
-        let (_dir, _path, handle) = setup();
-        let writer = handle.writer().expect("writer").clone();
-        let t = create(&handle);
-        assert!(writer.flush(Duration::from_secs(10)));
-
-        // Hold the writer so that everything below is queued before it panics, with more
-        // behind the panic than one batch takes.
+    /// Holds the writer until the returned sender is used, so that what follows is all queued.
+    fn held(writer: &StoreWriter) -> Sender<()> {
         let (release, held) = mpsc::channel::<()>();
         writer
             .write("hold", None, move |_| {
@@ -1627,9 +1625,29 @@ mod tests {
                 Ok(())
             })
             .expect("queued");
-        panicking_write(&writer);
-        for n in 0..MAX_BATCH + 50 {
+        release
+    }
+
+    #[test]
+    fn a_panic_of_the_writer_fails_what_was_not_committed_and_writes_go_on() {
+        let (_dir, _path, handle) = setup();
+        let writer = handle.writer().expect("writer").clone();
+        let t = create(&handle);
+        assert!(writer.flush(Duration::from_secs(10)));
+
+        let release = held(&writer);
+        for n in 0..5 {
             handle.append_event(&t, None, &notice(n)).expect("queued");
+        }
+        // Commits those before the batch that panics.
+        let committed = writer.barrier();
+        panicking_commit(&writer);
+        // More behind the panic than one batch takes.
+        let behind = MAX_BATCH + 50;
+        for n in 0..behind {
+            handle
+                .append_event(&t, None, &notice(100 + n))
+                .expect("queued");
         }
         let call = writer.call("read", |_| 1);
         let durable = writer.durable_call("control", |_| Ok(1));
@@ -1637,6 +1655,7 @@ mod tests {
         release.send(()).expect("released");
 
         let wait = Duration::from_secs(10);
+        assert_eq!(committed.recv_timeout(wait), Ok(()));
         assert_eq!(call.recv_timeout(wait), Err(RecvTimeoutError::Disconnected));
         assert!(matches!(
             durable.recv_timeout(wait),
@@ -1648,8 +1667,11 @@ mod tests {
         );
         assert!(writer.flush(wait));
         let (failures, last) = writer.failures();
-        assert!(failures > MAX_BATCH as u64, "{failures}");
+        // The arming write, those behind it, the call and the durable one.
+        assert_eq!(failures, behind as u64 + 3);
         assert!(last.expect("said").contains("store writer stopped"));
+        let five: Vec<String> = (0..5).map(|n| format!("n{n}")).collect();
+        assert_eq!(texts(handle.reader(), &t), five);
 
         handle.append_event(&t, None, &notice(9999)).expect("taken");
         assert!(writer.flush(wait));
@@ -1661,12 +1683,43 @@ mod tests {
     }
 
     #[test]
+    fn a_panic_while_answering_a_write_loses_nothing() {
+        let (_dir, _path, handle) = setup();
+        let writer = handle.writer().expect("writer").clone();
+        let t = create(&handle);
+        assert!(writer.flush(Duration::from_secs(10)));
+
+        let release = held(&writer);
+        writer
+            .enqueue(Write {
+                what: "answer",
+                thread: None,
+                job: Box::new(|_| Ok(())),
+                deliver: Some(Box::new(|_| panic!("injected answer panic"))),
+                cost: DEFAULT_COST,
+                force: false,
+                caller_reports: false,
+            })
+            .expect("queued");
+        handle.append_event(&t, None, &notice(1)).expect("queued");
+        let call = writer.call("read", |_| 7);
+        release.send(()).expect("released");
+
+        let wait = Duration::from_secs(10);
+        assert_eq!(call.recv_timeout(wait), Ok(7));
+        assert!(writer.flush(wait));
+        assert_eq!(writer.failures().0, 0);
+        assert_eq!(writer.pending(), 0);
+        assert_eq!(texts(handle.reader(), &t), vec!["n1".to_owned()]);
+    }
+
+    #[test]
     fn a_writer_that_keeps_panicking_closes_and_refuses() {
         let (_dir, _path, handle) = setup();
         let writer = handle.writer().expect("writer").clone();
         let wait = Duration::from_secs(10);
         for _ in 0..=MAX_RESTARTS {
-            panicking_write(&writer);
+            panicking_commit(&writer);
             // Returns once the writer has dealt with the panic, whichever way it answers.
             writer.flush(wait);
             writer.flush(wait);

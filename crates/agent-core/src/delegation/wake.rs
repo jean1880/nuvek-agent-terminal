@@ -9,21 +9,13 @@
 //! What the parent already saw (a wait or read whose page covered the sub-agent's event, or a
 //! message presented to it) is never sent again. News that arrives close together is coalesced
 //! into one turn, within [`WAKE_BUDGET`]. Every text is redacted before it is cut, so a cut can
-//! never leave half a secret unmasked. A stopped or closed parent is never woken, and at most
-//! [`MAX_CONSECUTIVE_WAKES`] wakes run without the user speaking in between. A parent in
-//! dangerous permissive mode is woken like any other, under the same cap on wakes without the
-//! user.
+//! never leave half a secret unmasked. A stopped or closed parent is never woken.
 
 use std::collections::{HashMap, VecDeque};
 
 use crate::adapter::Driver;
 use crate::delegation::{MessageId, RunId, WorkerId};
 use crate::redact::redact;
-
-/// Consecutive auto-wakes a parent may take with no user input between them. Past it, the news
-/// is posted to the thread as a notice only and no turn starts, so two agents answering each
-/// other's results cannot run turns without end. The user's next message resets the count.
-pub const MAX_CONSECUTIVE_WAKES: u32 = 20;
 
 /// The most one wake turn's text may take, in handoff budget units (one per UTF-8 byte): the
 /// default handoff cap, since a wake is injected into the parent's context the same way.
@@ -292,19 +284,15 @@ pub enum Decision {
     HoldForUser,
     /// Start a turn with it.
     Wake,
-    /// Post it as a notice only: [`MAX_CONSECUTIVE_WAKES`] ran without the user.
-    NoticeOnly,
 }
 
-/// What to do with `pending` items for a parent in `state` that took `consecutive` wakes since
-/// the user last spoke.
-pub fn decide(state: ParentState, pending: usize, consecutive: u32) -> Decision {
+/// What to do with `pending` items for a parent in `state`.
+pub fn decide(state: ParentState, pending: usize) -> Decision {
     match state {
         _ if pending == 0 => Decision::Nothing,
         ParentState::Closed | ParentState::Stopped => Decision::Drop,
         ParentState::Busy => Decision::Hold,
         ParentState::Unattended => Decision::HoldForUser,
-        ParentState::Idle if consecutive >= MAX_CONSECUTIVE_WAKES => Decision::NoticeOnly,
         ParentState::Idle => Decision::Wake,
     }
 }
@@ -436,14 +424,6 @@ pub fn frame(items: &[Item], dropped: usize, budget: usize) -> String {
     out.join("\n\n")
 }
 
-/// The notice posted instead of a wake past [`MAX_CONSECUTIVE_WAKES`].
-pub fn capped_notice(framed: &str) -> String {
-    format!(
-        "{framed}\n\n{MARKER} Not sent to the agent: it was woken {MAX_CONSECUTIVE_WAKES} times \
-         in a row without you. Send a message to let it continue."
-    )
-}
-
 /// The notice posted when news waits for a parent in dangerous permissive mode
 /// ([`Decision::HoldForUser`]): `pending` items, none of them sent.
 pub fn held_for_user_notice(pending: usize) -> String {
@@ -501,31 +481,25 @@ mod tests {
     }
 
     #[test]
-    fn decisions_follow_the_parent_and_the_cap() {
+    fn decisions_follow_the_parent_without_a_wake_limit() {
         use ParentState::*;
-        assert_eq!(decide(Idle, 0, 0), Decision::Nothing);
-        assert_eq!(decide(Closed, 1, 0), Decision::Drop);
-        assert_eq!(decide(Stopped, 1, 0), Decision::Drop);
-        assert_eq!(decide(Busy, 2, 0), Decision::Hold);
-        assert_eq!(decide(Idle, 1, 0), Decision::Wake);
-        assert_eq!(decide(Idle, 1, MAX_CONSECUTIVE_WAKES - 1), Decision::Wake);
-        assert_eq!(decide(Idle, 1, MAX_CONSECUTIVE_WAKES), Decision::NoticeOnly);
-        // A busy parent past the cap still waits: the cap is judged when it can be woken.
-        assert_eq!(decide(Busy, 1, MAX_CONSECUTIVE_WAKES), Decision::Hold);
+        assert_eq!(decide(Idle, 0), Decision::Nothing);
+        assert_eq!(decide(Closed, 1), Decision::Drop);
+        assert_eq!(decide(Stopped, 1), Decision::Drop);
+        assert_eq!(decide(Busy, 2), Decision::Hold);
+        for _ in 0..50 {
+            assert_eq!(decide(Idle, 1), Decision::Wake);
+        }
     }
 
-    /// Dangerous permissive mode never starts a turn: the news is kept for the user, whatever
-    /// the cap, and nothing waiting is still nothing.
+    /// An unattended parent keeps news for the user.
     #[test]
     fn an_unattended_parent_holds_the_news_for_the_user() {
         use ParentState::*;
-        assert_eq!(decide(Unattended, 1, 0), Decision::HoldForUser);
-        assert_eq!(
-            decide(Unattended, 3, MAX_CONSECUTIVE_WAKES),
-            Decision::HoldForUser
-        );
-        assert_eq!(decide(Unattended, 0, 0), Decision::Nothing);
-        assert_eq!(decide(Busy, 1, 0), Decision::Hold);
+        assert_eq!(decide(Unattended, 1), Decision::HoldForUser);
+        assert_eq!(decide(Unattended, 3), Decision::HoldForUser);
+        assert_eq!(decide(Unattended, 0), Decision::Nothing);
+        assert_eq!(decide(Busy, 1), Decision::Hold);
         let notice = held_for_user_notice(2);
         assert!(notice.starts_with("[agent-terminal] 2 sub-agent update(s) waiting"));
         assert!(notice.contains("dangerous permissive mode"));
@@ -747,12 +721,5 @@ mod tests {
         let framed = frame(&many, 0, WAKE_BUDGET);
         assert!(framed.contains(many[MAX_PENDING - 1].worker.as_str()));
         assert!(framed.contains("earlier sub-agent notification(s) did not fit"));
-    }
-
-    #[test]
-    fn the_capped_notice_says_why_nothing_was_sent() {
-        let text = capped_notice("news");
-        assert!(text.starts_with("news\n\n[agent-terminal] Not sent to the agent"));
-        assert!(text.contains(&MAX_CONSECUTIVE_WAKES.to_string()));
     }
 }

@@ -729,10 +729,9 @@ Architectural mandates, standards, and workflows for this codebase.
   queued once (by worker and run), never sent
   again once a `cross_agent_wait`/`read` page showed it (marked only after the result frame was
   written for a call neither cancelled nor cut off, and after the presented marks committed:
-  `CallDispatcher::delivered`), a notice only after
-  `MAX_CONSECUTIVE_WAKES` wakes without the user, and dropped once the user stops the root (until
+  `CallDispatcher::delivered`), and dropped once the user stops the root (until
   the user speaks) or its thread closes. A root in dangerous permissive mode is woken the same
-  way (the cap on wakes without the user still applies). A run is never stopped for its length:
+  way. A run is never stopped for its length:
   after 15 minutes, and every 30 while the same run goes on, a "still running" notice goes on the
   child's page, where its parent's wait and read see it, and wakes a root parent
   (`Supervisor::arm_check_in`); a timer for a run that ended or was replaced says nothing.
@@ -859,7 +858,7 @@ Architectural mandates, standards, and workflows for this codebase.
   (default 15, 0 never; Settings → General → Threads) unseen and unheard from, the window's minute sweep
   (`suspend_idle_threads`) asks `ChatSession::suspend_if_idle`, which stops the agent process
   only when nothing would be lost (`Inner::suspend_blocker`: no turn, queue, approval, permission
-  card, model change, handoff, rebind, Codex session grants, unresumable Codex thread, no
+  card, model change, handoff, rebind, background tasks, Codex session grants, unresumable Codex thread, no
   conversation yet, Bypass, delegated worker, active provider workers; the window adds background
   work, delegated runs, a delegated sub-agent's open question and
   pending sends). A delegation root suspends only with its hooks' consent
@@ -876,7 +875,9 @@ Architectural mandates, standards, and workflows for this codebase.
   many workers run, how many runs are open, how many starts wait and how deep a tree goes are
   never limited (only what one message, page or connection holds is, `limits::Limits`). An
   admitted start counts as a process until its own exists or it fails (`LaunchSlot`), and a
-  worker an instruction is on its way to is never paused (`DeliveryHold`). The supervisor's own check comes first (no run, pending input, preparation, dispatch,
+  worker an instruction is on its way to is never paused (`DeliveryHold`). A send arriving while
+  the worker is dispatching waits in its durable next-turn queue, in order; closure or failure
+  fails queued work. The supervisor's own check comes first (no run, pending input, preparation, dispatch,
   queued delivery or open request, its process up and read back, and never with a live
   descendant), and its hooks consent with the same planned rotation, so nothing is revoked and
   the epoch is unchanged. Silent too: its next instruction resumes the same native session

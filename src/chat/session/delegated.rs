@@ -80,8 +80,6 @@ pub(super) enum TurnPurpose {
 pub(crate) enum WakeOutcome {
     /// Posted as a notice, and a turn started with it.
     Started,
-    /// Posted as a notice only: the agent was woken too many times in a row without the user.
-    Noticed,
     /// A prompt cannot be sent now; offer it again later.
     Busy,
     /// Never: the user stopped this root and has not spoken since, or it is not a root.
@@ -326,7 +324,6 @@ impl Inner {
 
     /// The user wrote to the agent: the run of automatic wakes ends, and a stop is over.
     pub(super) fn user_spoke(&self) {
-        self.auto_wakes.set(0);
         self.wakes_held.set(false);
         let _ = self
             .store
@@ -406,9 +403,7 @@ impl Inner {
     }
 
     fn wake_with(self: &Rc<Self>, text: &str) -> WakeOutcome {
-        use agent_core::delegation::wake::{capped_notice, decide, Decision, ParentState};
-        // Dangerous permissive mode is woken like any other: the user chose to let it run on its
-        // own, and the cap on wakes without the user still applies.
+        use agent_core::delegation::wake::{decide, Decision, ParentState};
         let state = if self.child.is_some() || self.wakes_held.get() {
             ParentState::Stopped
         } else if self.wake_busy() {
@@ -416,16 +411,10 @@ impl Inner {
         } else {
             ParentState::Idle
         };
-        match decide(state, 1, self.auto_wakes.get()) {
+        match decide(state, 1) {
             Decision::Nothing | Decision::Drop => WakeOutcome::Held,
             Decision::Hold => WakeOutcome::Busy,
             Decision::HoldForUser => WakeOutcome::HeldForUser,
-            Decision::NoticeOnly => {
-                self.emit(Envelope::new(Event::Notice {
-                    text: capped_notice(text),
-                }));
-                WakeOutcome::Noticed
-            }
             Decision::Wake => self.start_wake(text),
         }
     }
@@ -563,7 +552,6 @@ impl Inner {
             self.pre_init_prompts.borrow_mut().truncate(kept_before);
             return WakeOutcome::Busy;
         }
-        self.auto_wakes.set(self.auto_wakes.get().saturating_add(1));
         // Posted only once the turn is sent: a send refused is offered again, and must not leave
         // a notice behind each time. The agent's reply comes later, so the notice still leads it.
         self.emit(Envelope::new(Event::Notice {

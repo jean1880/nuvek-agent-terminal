@@ -184,6 +184,23 @@ fn a_worker_pauses_only_when_idle_with_its_supervisors_consent_and_resumes_its_s
             && !session.status().running_turn));
 
         assert_eq!(session.inner.suspend_blocker(true), None, "idle now");
+        session.inner.emit(Envelope::new(Event::BackgroundTasks {
+            tasks: vec![agent_core::event::BackgroundTask {
+                id: "background".into(),
+                kind: Default::default(),
+                description: None,
+                tool_use_id: None,
+            }],
+        }));
+        assert_eq!(
+            session.inner.suspend_blocker(true),
+            Some("background tasks")
+        );
+        assert!(!session.suspend_child_if_idle());
+        session
+            .inner
+            .emit(Envelope::new(Event::BackgroundTasks { tasks: vec![] }));
+        assert_eq!(session.inner.suspend_blocker(true), None);
         assert_eq!(
             session.inner.suspend_blocker(false),
             Some("a delegated worker"),

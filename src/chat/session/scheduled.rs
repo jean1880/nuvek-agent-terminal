@@ -137,8 +137,8 @@ impl Inner {
             pending.has_scheduled = true;
         }
 
-        // Scheduled runs are autonomous: never call `user_spoke()` or reset `unattended_runs` or
-        // `auto_wakes`. Cancel any deferred "Continue in" target now that this turn moved forward,
+        // Scheduled runs are autonomous: never call `user_spoke()` or reset `unattended_runs`.
+        // Cancel any deferred "Continue in" target now that this turn moved forward,
         // while preserving any unconsumed `stopped_schedules` records for the scheduler.
         self.continue_on_switch_to.set(None);
         self.work_epoch.set(self.work_epoch.get().wrapping_add(1));

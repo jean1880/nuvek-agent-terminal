@@ -34,7 +34,7 @@ use crate::chat::session::{
 };
 use crate::chat::view::model::{reset_clock, reset_epoch};
 use crate::chat::view::usage::UsageIndicator;
-use crate::chat::view::{ChatView, ViewAction};
+use crate::chat::view::{ChatView, Replayed, ViewAction};
 use crate::chat::{ChatBackend, EnvelopeSink, SessionStatus};
 use crate::config::{profile_driver, Profile};
 use crate::model_catalog::{retirement_banner, ModelCatalog};
@@ -2658,6 +2658,12 @@ fn remote_agent_launch(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Run once, as the next build's history is being reduced (tests).
+    static WHILE_REDUCING: RefCell<Option<std::boxed::Box<dyn FnOnce()>>> = RefCell::default();
+}
+
 /// What a thread page needs from the store to be built, read in one off-thread job.
 #[derive(Default)]
 pub(super) struct LoadedThread {
@@ -2936,6 +2942,8 @@ struct BuildJob {
     profile: Profile,
     resolved: ResolvedAgent,
     loaded: LoadedThread,
+    /// `loaded`'s history, reduced for the view.
+    replayed: Replayed,
     /// agy's hook verdict (always `Ok` for the others, which do not use the hook).
     hook: Result<(), String>,
 }
@@ -6929,6 +6937,23 @@ impl AgentTerminalWindow {
                         return;
                     }
                 };
+                // A long history takes a while to reduce too: off the main thread, so the window
+                // keeps painting the skeleton. A page closed meanwhile drops it unbuilt.
+                let reducing = gtk4::gio::spawn_blocking(move || {
+                    let replayed = Replayed::reduce(&loaded.history, driver);
+                    (loaded, replayed)
+                });
+                #[cfg(test)]
+                if let Some(hook) = WHILE_REDUCING.with(std::cell::RefCell::take) {
+                    hook();
+                }
+                let Ok((loaded, replayed)) = reducing.await else {
+                    obj.imp().thread_load_failed(&page);
+                    return;
+                };
+                if !obj.imp().session_start_allowed() {
+                    return;
+                }
                 // A thread on another machine needs nothing of this machine's agent, profile,
                 // hooks or model list: built at once, its agent probed there by its own start.
                 if remote {
@@ -6941,6 +6966,7 @@ impl AgentTerminalWindow {
                             profile: crate::config::new_agent_profile(driver),
                             resolved: ResolvedAgent::default(),
                             loaded,
+                            replayed,
                             hook: Ok(()),
                         },
                     );
@@ -6975,6 +7001,7 @@ impl AgentTerminalWindow {
                         profile,
                         resolved,
                         loaded,
+                        replayed,
                         hook,
                     },
                 );
@@ -7028,6 +7055,7 @@ impl AgentTerminalWindow {
             profile,
             resolved,
             loaded,
+            replayed,
             hook,
         } = job;
         let Some((slot, holder, diffs)) = self.with_page_chat(page, |c| {
@@ -7130,7 +7158,7 @@ impl AgentTerminalWindow {
                 thread: thread.clone(),
             }));
         }
-        view.replay_by_agent(&history);
+        view.show_replayed(replayed);
         // The loading skeleton (see `add_thread_page`) gives way to the view.
         if let Some(skeleton) = holder.first_child() {
             holder.remove(&skeleton);
@@ -11180,6 +11208,7 @@ pub(super) mod tests {
                 env_failed: false,
             },
             loaded: load_thread(&app_store(), source, None).unwrap(),
+            replayed: Replayed::reduce(&[], Driver::Claude),
             hook: Ok(()),
         };
         drop(lock);
@@ -11234,6 +11263,7 @@ pub(super) mod tests {
                 profile: profile.clone(),
                 resolved: resolved.clone(),
                 loaded: load_thread(&store, &source, None).unwrap(),
+                replayed: Replayed::reduce(&[], Driver::Claude),
                 hook: Ok(()),
             },
         );
@@ -13639,6 +13669,47 @@ pub(super) mod tests {
 
     /// A refresh with the same rows, an aged clock, or only the focus changed keeps the row
     /// widgets (and so focus, an open menu and a rename in them); only the age and the glow move.
+    /// A page closed while its history is being reduced drops the result, and the thread opens
+    /// whole the next time.
+    #[test]
+    fn a_thread_closed_while_its_history_is_reduced_is_not_built() {
+        use crate::testutil::{pump_until, settle};
+        crate::testutil::gtk_init().expect("GTK");
+        let app = adw::Application::builder()
+            .application_id("org.test.ClosedMidReplay")
+            .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gtk4::gio::Cancellable>).unwrap();
+        let window = crate::window::AgentTerminalWindow::new(&app);
+        let imp = window.imp();
+        let store = app_store();
+        let id = store.new_id().unwrap();
+        store
+            .create_thread_record(&agent_kit::store::ThreadRecord::new(&id, "/tmp"))
+            .unwrap();
+        store.append_user_message(&id, None, "Hello").unwrap();
+        imp.reload_summaries();
+
+        let closed = Rc::new(std::cell::Cell::new(false));
+        let (flag, weak, thread) = (closed.clone(), window.downgrade(), id.clone());
+        WHILE_REDUCING.with(|hook| {
+            *hook.borrow_mut() = Some(std::boxed::Box::new(move || {
+                let window = weak.upgrade().expect("window");
+                window.imp().close_row_now(&RowKey::Thread(thread));
+                flag.set(true);
+            }));
+        });
+        imp.open_thread(&id, true);
+        let ctx = glib::MainContext::default();
+        assert!(pump_until(&ctx, 5, || closed.get()));
+        settle(&ctx);
+        assert!(imp.page_of_thread(&id).is_none());
+        imp.open_thread(&id, true);
+        let built = || imp.with_chat(&id, |c| c.view.is_some()) == Some(true);
+        assert!(pump_until(&ctx, 10, built), "it opens whole the next time");
+        window.destroy();
+    }
+
     pub(crate) fn sidebar_updates_in_place(window: &crate::window::AgentTerminalWindow) {
         let imp = window.imp();
         let sidebar = imp.sidebar.borrow().clone().expect("sidebar");

@@ -78,7 +78,8 @@ Architectural mandates, standards, and workflows for this codebase.
   explicit `TabState` registry (`src/window/imp.rs`); a thread page has
   `chat: Some(ChatTab)` and its `terminal` is the drawer's shell. Never look a
   page up by walking the widget tree. A page's directory is fixed for its
-  lifetime. A thread is built (view replayed from the store, then its
+  lifetime. A thread is built (its history read and reduced off the main thread, `Replayed`; the view
+  draws it, then its
   `ChatSession` started with `view.sink()`) only when it is first shown.
 - **Module layout**: a Cargo workspace. The root package is the GTK app, so
   `cargo build --release` and `cargo deb` at the root still produce the one

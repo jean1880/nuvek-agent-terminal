@@ -42,7 +42,8 @@ pub const MAX_CAPTION_CHARS: usize = 500;
 /// Shown in Settings → Agents and as `capabilities.delegation_scope`'s
 /// explanation.
 pub const DELEGATION_SCOPE_TEXT: &str = "Mode limits apply to agents started through agent-terminal; how many run and how deep a tree goes are not limited. \
-    Claude and agy children cannot start their own built-in sub-agents; a Codex child's native workers run \
+    A writing Claude child may use Claude's own sub-agent tool, whose tool calls are judged like the child's own; \
+    a plan Claude child and agy children cannot start sub-agents, and no child may launch an agent CLI by shell command; a Codex child's native workers run \
     unsupervised, outside these limits (route_caveats says so). Your own sessions keep their built-in sub-agents, \
     which agent-terminal shows but does not limit.";
 
@@ -118,7 +119,7 @@ impl ToolName {
                  usage.headroom is ok, low, exhausted or unknown: when it is low or exhausted, \
                  prefer a profile of another agent family. refresh=true reads usage again before answering (at most once a minute per \
                  agent). Mode limits apply to agents started through agent-terminal; how many run and how deep a tree goes are not limited. \
-                 Claude and agy children cannot start built-in sub-agents; a Codex child's native \
+                 Only a writing Claude child may start built-in sub-agents (their tool calls are judged like its own); a Codex child's native \
                  workers run unsupervised, outside these limits (route_caveats says so)."
             }
             ToolName::CrossAgentSpawn => {

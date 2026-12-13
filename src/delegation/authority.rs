@@ -356,6 +356,11 @@ impl ChildAuthority {
             };
         }
         match effect {
+            // Claude's own sub-agent tool is the one exception, for a writing worker only. The
+            // sub-agent's tool calls come back as `can_use_tool` requests on the worker's own
+            // stream (tied to it by `agent_id`), so each is judged below like the worker's own.
+            Effect::Delegate
+                if self.params.driver == Driver::Claude && self.params.task_mode.writes() => {}
             Effect::Delegate => {
                 return GateVerdict::Deny {
                     reason: "delegated agents cannot start their own sub-agents".to_owned(),
@@ -1016,6 +1021,52 @@ mod tests {
         )));
     }
 
+    /// A recorded `can_use_tool` request for a tool call a Claude sub-agent (started by the
+    /// worker's `Task` tool) made: it arrives on the worker's own stream, tied to its sub-agent
+    /// only by `agent_id`. It is judged as the worker's own call would be: the gate neither
+    /// reads that field nor lets it widen anything.
+    #[test]
+    fn a_claude_sub_agents_edit_is_judged_like_the_workers_own() {
+        use agent_core::adapter::Adapter;
+        use agent_core::event::Event;
+
+        const FRAME: &str =
+            include_str!("../../tests/fixtures/real/claude/subagent-can-use-tool.json");
+        let frame: Value = serde_json::from_str(FRAME).expect("fixture");
+        assert!(frame["request"]["agent_id"].is_string());
+        let f = Fixture::new();
+        for mode in [TaskMode::Ask, TaskMode::AcceptEdits] {
+            let gate = f.gate(Driver::Claude, mode);
+            for (path, inside) in [(f.inside(), true), (f.outside(), false)] {
+                let mut with_path = frame.clone();
+                with_path["request"]["input"]["file_path"] = json!(path);
+                let mut adapter = agent_core::claude::ClaudeAdapter::new();
+                let out = adapter.feed(&with_path.to_string());
+                let Some(Event::ApprovalRequested { tool, input, .. }) =
+                    out.first().map(|e| &e.event)
+                else {
+                    panic!("{out:?}");
+                };
+                assert_eq!(tool, "Write");
+                let own = gate.judge("Write", input, None);
+                assert_eq!(gate.judge(tool, input, None), own);
+                if inside {
+                    assert_eq!(own, GateVerdict::Defer, "{mode:?}");
+                } else {
+                    assert!(is_ask_only(&own), "{mode:?} {own:?}");
+                }
+            }
+        }
+        // A plan worker never gets as far: a sub-agent of its own is refused, and so is its edit.
+        let plan = f.gate(Driver::Claude, TaskMode::Plan);
+        assert!(is_deny(&plan.judge("Task", &json!({}), None)));
+        assert!(is_deny(&plan.judge(
+            "Write",
+            &json!({"file_path": f.inside()}),
+            None
+        )));
+    }
+
     fn is_deny(v: &GateVerdict) -> bool {
         matches!(v, GateVerdict::Deny { .. })
     }
@@ -1274,11 +1325,19 @@ mod tests {
     }
 
     #[test]
-    fn delegate_and_foreign_mcp_always_denied() {
+    fn delegate_is_for_a_writing_claude_worker_only_and_foreign_mcp_is_denied() {
         let f = Fixture::new();
         for mode in TaskMode::ALL {
             let claude = f.gate(Driver::Claude, mode);
-            assert!(is_deny(&claude.judge("Task", &json!({}), None)));
+            // Claude's own sub-agent tool is for a writing worker only.
+            for tool in ["Task", "Agent"] {
+                let v = claude.judge(tool, &json!({}), None);
+                if mode.writes() {
+                    assert_eq!(v, GateVerdict::Defer, "{mode:?} {tool}");
+                } else {
+                    assert!(is_deny(&v), "{mode:?} {tool}");
+                }
+            }
             assert!(is_deny(&claude.judge("mcp__github__x", &json!({}), None)));
             let agy = f.gate(Driver::Agy, mode);
             assert!(is_deny(&agy.judge("invoke_subagent", &json!({}), None)));

@@ -763,13 +763,24 @@ Architectural mandates, standards, and workflows for this codebase.
   denied by `ChildAuthority::judge`, so neither the user's rules nor dangerous permissive mode can
   approve it. With nothing declared the task mode decides, and the user's shell and edit rules
   reach a writing child within it (`rule_may_apply`); a plan child has no network unless declared.
-  A delegated Claude worker in `ask` or `accept_edits` is started with Claude's tool list less
-  its sub-agent tools (`CLAUDE_CHILD_TOOLS_WRITE`: the file tools and `Bash`, then `Monitor`,
-  `TaskStop`, `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`, `WebFetch`, `WebSearch`). Its
+  A delegated Claude worker in `ask` or `accept_edits` is started with Claude's tool list
+  (`CLAUDE_CHILD_TOOLS_WRITE`: the file tools and `Bash`, then `Monitor`,
+  `TaskStop`, `TaskCreate`, `TaskGet`, `TaskList`, `TaskUpdate`, `Task`, `WebFetch`, `WebSearch`). Its
   `system/init` must hold the whole core (`CLAUDE_CHILD_CORE_WRITE`: `Read`, `Glob`, `Grep`, `Edit`,
   `Write`, `NotebookEdit`, `Bash`) and nothing outside the list; an extra a CLI version lacks
   (it drops a name it does not know) is not a failure. A plan worker keeps `Read`, `Glob` and
-  `Grep`. For the declared limit above the web tools and `Monitor`'s `ws` form are `network`;
+  `Grep`. `Task` is Claude's own sub-agent tool, for a writing worker only (`init.tools` names
+  it `Task`, the model's call is named `Agent`; `Agent` is never in the list, so one listed
+  separately fails the read-back). Claude does not ask `can_use_tool` for the call itself in
+  `default` mode, but every tool call a sub-agent makes comes back as `can_use_tool` on the
+  worker's own stream (tied to its sub-agent by `agent_id`, observed live on Claude Code 2.1.346), so
+  `ChildAuthority::judge` judges it exactly as the worker's own, the worktree and the declared
+  limits included. `decide` lets `Task`/`Agent` through to that ordinary gate (Defer) only for a
+  writing Claude worker; a plan worker and every other driver's sub-agent tool stay denied, and so
+  does a shell command (`Bash`, `Monitor`) that launches an agent CLI, which would escape
+  supervision. If a CLI version stops asking for a sub-agent's calls, the tool must come out of the
+  list again. `authority::tests::a_claude_sub_agents_edit_is_judged_like_the_workers_own` proves it
+  from a recorded frame, and the activity panel shows the sub-agents through `Workers::nested`. For the declared limit above the web tools and `Monitor`'s `ws` form are `network`;
   `Monitor`, `TaskStop` (and the older `BashOutput`, `KillShell`) are `exec`; the todo tools are reads.
   `authority::tests::a_declared_limit_is_refused_and_no_rule_reaches_past_it` proves these.
   A Claude profile's optional `child_mcp_servers` (`agent_core::delegation::launch::ChildMcpServer`,

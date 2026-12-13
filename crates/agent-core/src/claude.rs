@@ -2087,17 +2087,16 @@ fn notice(text: String) -> Vec<Envelope> {
 
 /// Input includes cache reads and writes; output already includes thinking tokens.
 fn usage_of(u: &Value) -> Usage {
-    let n = |k: &str| u64_of(u, k).unwrap_or(0);
+    let n = |k: &str| u64_of(u, k);
+    let cached = n("cache_read_input_tokens");
     Usage {
         input_tokens: n("input_tokens")
-            + n("cache_read_input_tokens")
-            + n("cache_creation_input_tokens"),
+            .map(|i| i + cached.unwrap_or(0) + n("cache_creation_input_tokens").unwrap_or(0)),
         output_tokens: n("output_tokens"),
-        cached_input_tokens: n("cache_read_input_tokens"),
+        cached_input_tokens: cached,
         reasoning_tokens: u
             .get("output_tokens_details")
-            .and_then(|d| u64_of(d, "thinking_tokens"))
-            .unwrap_or(0),
+            .and_then(|d| u64_of(d, "thinking_tokens")),
     }
 }
 
@@ -2459,9 +2458,28 @@ mod tests {
         else {
             panic!("no TurnCompleted with usage");
         };
-        assert_eq!(u.input_tokens, 26 + 57_925 + 10_633);
-        assert_eq!(u.cached_input_tokens, 57_925);
+        assert_eq!(u.input_tokens, Some(26 + 57_925 + 10_633));
+        assert_eq!(u.cached_input_tokens, Some(57_925));
         assert!(cost_usd.is_some());
+    }
+
+    #[test]
+    fn a_count_claude_gives_no_number_for_stays_unknown() {
+        let mut a = ClaudeAdapter::new();
+        let out = a.feed(
+            r#"{"type":"result","subtype":"success","is_error":false,"usage":{"output_tokens":7}}"#,
+        );
+        let usage = out.iter().find_map(|e| match &e.event {
+            Event::TurnCompleted { usage, .. } => usage.clone(),
+            _ => None,
+        });
+        assert_eq!(
+            usage,
+            Some(Usage {
+                output_tokens: Some(7),
+                ..Usage::default()
+            })
+        );
     }
 
     /// The `cost_usd` of every `TurnCompleted`, in order.

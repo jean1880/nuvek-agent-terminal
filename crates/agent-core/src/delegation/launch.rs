@@ -839,9 +839,9 @@ pub fn codex_child_mcp(result: &Value, explicit: &ChildMcpGrants) -> Option<Code
     Some(out)
 }
 
-/// The approval policy of a plan Codex worker that inherited MCP servers: `never` would have
-/// Codex refuse their calls itself, so only MCP questions reach the app and everything else is
-/// still refused. Needs the `experimentalApi` capability.
+/// The approval policy of a sandboxed plan Codex worker that inherited MCP servers, in place of
+/// its `never`, under which Codex would refuse their calls itself: only MCP questions reach the
+/// app and everything else is still refused. Needs the `experimentalApi` capability.
 pub fn codex_plan_mcp_approval() -> Value {
     json!({"granular": {
         "mcp_elicitations": true,
@@ -909,6 +909,10 @@ pub const CODEX_BUILTIN_SERVERS: &[&str] = &["codex_apps"];
 
 /// Claude child `--tools` for `plan`.
 pub const CLAUDE_CHILD_TOOLS_PLAN: &[&str] = &["Read", "Glob", "Grep"];
+/// Claude child `--tools` for a `plan` worker that runs its commands in its read-only sandbox
+/// ([`super::sandbox::claude_read_only_sandbox_settings`]): the plan list and `Bash`. All of it
+/// is its core.
+pub const CLAUDE_CHILD_TOOLS_PLAN_SANDBOXED: &[&str] = &["Read", "Glob", "Grep", "Bash"];
 /// The built-ins a writing Claude child must report in `system/init`: the read-back fails
 /// without any of them.
 pub const CLAUDE_CHILD_CORE_WRITE: &[&str] = &[
@@ -1044,16 +1048,20 @@ impl DelegationBinding {
     }
 }
 
-fn child_tools(mode: TaskMode) -> &'static [&'static str] {
+/// A Claude child's `--tools`: a plan worker gets `Bash` only when it runs its commands in its
+/// read-only sandbox (`sandboxed`); a writing worker's list does not depend on it.
+fn child_tools(mode: TaskMode, sandboxed: bool) -> &'static [&'static str] {
     match mode {
+        TaskMode::Plan if sandboxed => CLAUDE_CHILD_TOOLS_PLAN_SANDBOXED,
         TaskMode::Plan => CLAUDE_CHILD_TOOLS_PLAN,
         TaskMode::Ask | TaskMode::AcceptEdits => CLAUDE_CHILD_TOOLS_WRITE,
     }
 }
 
 /// What `system/init` must contain of [`child_tools`]; the rest of it may be missing.
-fn child_core(mode: TaskMode) -> &'static [&'static str] {
+fn child_core(mode: TaskMode, sandboxed: bool) -> &'static [&'static str] {
     match mode {
+        TaskMode::Plan if sandboxed => CLAUDE_CHILD_TOOLS_PLAN_SANDBOXED,
         TaskMode::Plan => CLAUDE_CHILD_TOOLS_PLAN,
         TaskMode::Ask | TaskMode::AcceptEdits => CLAUDE_CHILD_CORE_WRITE,
     }
@@ -1065,7 +1073,8 @@ fn child_core(mode: TaskMode) -> &'static [&'static str] {
 /// apply), so no `sandbox.excludedCommands` of theirs can run a command outside the sandbox. A
 /// worker that runs its commands sandboxed ([`super::sandbox::sandboxed_commands`]) gets its
 /// sandbox in `--settings` ([`super::sandbox::claude_sandbox_settings`]); the session merges
-/// it with any other `--settings` of the profile into one (`provider::collapse_settings`).
+/// it with any other `--settings` of the profile into one (`provider::collapse_settings`). A
+/// plan worker's sandbox is read-only and cannot be left, and only with it does it get `Bash`.
 pub fn claude_child_args(
     mode: TaskMode,
     overlay_path: &str,
@@ -1084,13 +1093,20 @@ pub fn claude_child_args(
     .iter()
     .map(|s| (*s).to_owned())
     .collect();
-    if let Some(sandbox) = sandbox.filter(|_| mode.writes()) {
+    if let Some(sandbox) = sandbox {
         args.push("--settings".to_owned());
-        args.push(super::sandbox::claude_sandbox_settings(sandbox).to_string());
+        args.push(super::sandbox::claude_sandbox_settings(sandbox, mode).to_string());
     }
     args.push("--tools".to_owned());
-    args.push(child_tools(mode).join(","));
+    args.push(child_tools(mode, sandbox.is_some()).join(","));
     args
+}
+
+/// The `--tools` value of a Claude child that asks for every command (no sandbox): what a launch
+/// whose sandbox was withdrawn before its process started is given instead (a plan worker then
+/// has no `Bash`).
+pub fn claude_child_tools_unsandboxed(mode: TaskMode) -> String {
+    child_tools(mode, false).join(",")
 }
 
 /// What a root agent is told about the other agents: appended to Claude's system prompt, added
@@ -1139,6 +1155,7 @@ pub fn claude_child_init_ok(
 ) -> bool {
     claude_child_init_ok_with_grants(
         mode,
+        false,
         init_tools,
         init_mcp_servers,
         &ChildMcpGrants::default(),
@@ -1151,15 +1168,17 @@ pub fn claude_child_init_ok(
 /// from `agent_terminal` or an explicitly granted server (an allowed server may advertise all of
 /// its tools; exact callable tool filtering is enforced by host authority on `can_use_tool`).
 /// `init_mcp_servers` must match `{agent_terminal} ∪ grants` exactly, with no missing, extra,
-/// or duplicate entries.
+/// or duplicate entries. `sandboxed`: the child was launched to run its commands sandboxed (a
+/// plan worker's list then holds `Bash`, and must).
 pub fn claude_child_init_ok_with_grants(
     mode: TaskMode,
+    sandboxed: bool,
     init_tools: &[String],
     init_mcp_servers: &[String],
     grants: &ChildMcpGrants,
 ) -> bool {
-    let expected = child_tools(mode);
-    let required = child_core(mode);
+    let expected = child_tools(mode, sandboxed);
+    let required = child_core(mode, sandboxed);
     let tool_allowed = |t: &str| {
         if expected.contains(&t) {
             return true;
@@ -1440,19 +1459,22 @@ mod tests {
         for mode in TaskMode::ALL {
             assert!(settings_of(&claude_child_args(mode, "/run/o.json", None)).is_empty());
         }
-        // A plan child never runs commands: no sandbox, even if asked.
+        // A plan child's sandbox is read-only and cannot be left.
         let plan = claude_child_args(
             TaskMode::Plan,
             "/run/o.json",
             Some(SandboxedCommands { network: false }),
         );
-        assert!(settings_of(&plan).is_empty());
+        let settings = settings_of(&plan);
+        assert_eq!(settings.len(), 1, "{plan:?}");
+        assert_eq!(settings[0]["sandbox"]["allowUnsandboxedCommands"], false);
+        assert_eq!(settings[0]["sandbox"]["autoAllowBashIfSandboxed"], false);
     }
 
     /// A writing worker is started with, and its init is checked against, the same list: the
     /// web, background-shell and task-list tools in addition to the file and shell ones,
     /// and `Task` (Claude's sub-agent tool, an optional extra), never `Agent`. A plan worker's
-    /// list is unchanged.
+    /// list holds no `Bash` without its sandbox.
     #[test]
     fn a_writing_child_gets_the_full_tool_list_and_a_plan_child_does_not() {
         let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
@@ -1510,6 +1532,54 @@ mod tests {
         let plan = claude_child_args(TaskMode::Plan, "/run/o.json", None);
         let at = plan.iter().position(|a| a == "--tools").expect("--tools");
         assert_eq!(plan[at + 1], "Read,Glob,Grep");
+        assert!(!plan.iter().any(|a| a == "--settings"));
+    }
+
+    /// A plan worker that runs its commands sandboxed is started with `Bash` and its read-only
+    /// sandbox, and its read-back requires both `Bash` and nothing beyond the plan list; without
+    /// the sandbox it has no `Bash`, and one reported fails.
+    #[test]
+    fn a_sandboxed_plan_worker_gets_bash_only_with_its_read_only_sandbox() {
+        use super::super::sandbox::{claude_read_only_sandbox_settings, SandboxedCommands};
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let servers = s(&["agent_terminal"]);
+        for network in [false, true] {
+            let sandbox = SandboxedCommands { network };
+            let args = claude_child_args(TaskMode::Plan, "/run/o.json", Some(sandbox));
+            let at = args.iter().position(|a| a == "--tools").expect("--tools");
+            assert_eq!(args[at + 1], "Read,Glob,Grep,Bash");
+            let at = args
+                .iter()
+                .position(|a| a == "--settings")
+                .expect("--settings");
+            let settings: Value = serde_json::from_str(&args[at + 1]).expect("json");
+            assert_eq!(settings, claude_read_only_sandbox_settings(sandbox));
+            assert_eq!(settings["sandbox"]["allowUnsandboxedCommands"], false);
+            assert_eq!(settings["sandbox"]["failIfUnavailable"], true);
+            assert_eq!(settings["sandbox"]["filesystem"]["denyWrite"], json!(["/"]));
+        }
+        let check = |sandboxed, tools: &[String]| {
+            claude_child_init_ok_with_grants(
+                TaskMode::Plan,
+                sandboxed,
+                tools,
+                &servers,
+                &ChildMcpGrants::default(),
+            )
+        };
+        let with_bash = s(CLAUDE_CHILD_TOOLS_PLAN_SANDBOXED);
+        assert!(check(true, &with_bash));
+        assert!(!check(true, &s(CLAUDE_CHILD_TOOLS_PLAN)), "Bash missing");
+        assert!(!check(false, &with_bash), "Bash without the sandbox");
+        for extra in ["Edit", "Write", "Monitor", "Task", "WebFetch"] {
+            let mut t = with_bash.clone();
+            t.push(extra.into());
+            assert!(!check(true, &t), "{extra}");
+        }
+        // A writing worker's list does not depend on it.
+        for mode in [TaskMode::Ask, TaskMode::AcceptEdits] {
+            assert_eq!(child_tools(mode, true), child_tools(mode, false));
+        }
     }
 
     #[test]
@@ -1535,7 +1605,7 @@ mod tests {
         // `--tools` names Claude's built-in tools only; every one of our own tools, `show_image`
         // among them, reaches a child of any mode through the overlay's server.
         for mode in TaskMode::ALL {
-            let mut own = s(child_tools(mode));
+            let mut own = s(child_tools(mode, false));
             own.push(format!(
                 "{CLAUDE_OWN_TOOL_PREFIX}{}",
                 super::super::ToolName::ShowImage.as_str()
@@ -1733,6 +1803,7 @@ mod tests {
         let servers = s(&["agent_terminal", "discussion"]);
         assert!(claude_child_init_ok_with_grants(
             TaskMode::Plan,
+            false,
             &tools,
             &servers,
             &grants
@@ -1740,6 +1811,7 @@ mod tests {
         // Order of mcp_servers does not matter.
         assert!(claude_child_init_ok_with_grants(
             TaskMode::Plan,
+            false,
             &tools,
             &s(&["discussion", "agent_terminal"]),
             &grants
@@ -1748,6 +1820,7 @@ mod tests {
         // Missing configured server is refused.
         assert!(!claude_child_init_ok_with_grants(
             TaskMode::Plan,
+            false,
             &tools,
             &s(&["agent_terminal"]),
             &grants
@@ -1755,6 +1828,7 @@ mod tests {
         // Unexpected extra server is refused.
         assert!(!claude_child_init_ok_with_grants(
             TaskMode::Plan,
+            false,
             &tools,
             &s(&["agent_terminal", "discussion", "rogue"]),
             &grants
@@ -1762,6 +1836,7 @@ mod tests {
         // Duplicate server entry is refused.
         assert!(!claude_child_init_ok_with_grants(
             TaskMode::Plan,
+            false,
             &tools,
             &s(&["agent_terminal", "discussion", "discussion"]),
             &grants
@@ -1771,6 +1846,7 @@ mod tests {
         rogue_tool.push("mcp__rogue__ping".into());
         assert!(!claude_child_init_ok_with_grants(
             TaskMode::Plan,
+            false,
             &rogue_tool,
             &servers,
             &grants
@@ -1780,7 +1856,13 @@ mod tests {
             let mut bad_tools = tools.clone();
             bad_tools.push(extra.into());
             assert!(
-                !claude_child_init_ok_with_grants(TaskMode::Plan, &bad_tools, &servers, &grants),
+                !claude_child_init_ok_with_grants(
+                    TaskMode::Plan,
+                    false,
+                    &bad_tools,
+                    &servers,
+                    &grants
+                ),
                 "{extra}"
             );
         }
@@ -1954,6 +2036,7 @@ mod tests {
         ]);
         assert!(claude_child_init_ok_with_grants(
             TaskMode::Plan,
+            false,
             &tools,
             &servers,
             &grants
@@ -1961,6 +2044,7 @@ mod tests {
         // Missing one inherited server is refused.
         assert!(!claude_child_init_ok_with_grants(
             TaskMode::Plan,
+            false,
             &tools,
             &s(&["agent_terminal", "repo_only", "shared", "user_only"]),
             &grants
@@ -1968,6 +2052,7 @@ mod tests {
         // Extra server not in overlay is refused.
         assert!(!claude_child_init_ok_with_grants(
             TaskMode::Plan,
+            false,
             &tools,
             &s(&[
                 "agent_terminal",

@@ -457,9 +457,9 @@ fn a_page_that_showed_only_the_completion_event_still_wakes_with_the_result() {
         completed(&sup, &worker).await;
         pump_until(|| pending(&sup, &root) == 1).await;
         // Paged one unit at a time, the read stops at the task run's "turn completed" (the
-        // bootstrap turn's is the first): the report after it is never shown.
+        // only one a page shows): the report after it is never shown.
         let mut after = None;
-        let mut completions = 0;
+        let mut completed = false;
         for id in 1..64 {
             let page = tool(
                 &sup,
@@ -482,13 +482,11 @@ fn a_page_that_showed_only_the_completion_event_still_wakes_with_the_result() {
                     .unwrap(),
             );
             if page.to_string().contains("turn completed") {
-                completions += 1;
-                if completions == 2 {
-                    break;
-                }
+                completed = true;
+                break;
             }
         }
-        assert_eq!(completions, 2, "the run's end was shown");
+        assert!(completed, "the run's end was shown");
         assert_eq!(pending(&sup, &root), 1, "the result itself was not shown");
         release(&sup, &r).await;
         pump_until(|| r.wakes() == 1).await;
@@ -498,6 +496,61 @@ fn a_page_that_showed_only_the_completion_event_still_wakes_with_the_result() {
         settle().await;
         assert_eq!(r.wakes(), 1);
         r.session.shutdown(false);
+        stop(&sup).await;
+    });
+}
+
+/// A Claude child's startup check runs a turn of its own before its task is sent. The parent's
+/// page never shows that turn: its "turn completed" would name the task's run as completed, with
+/// no result, before the task even began, and a parent reading it would stop waiting. The turn
+/// stays in the child's own transcript.
+#[test]
+fn a_page_never_shows_the_startup_check_as_the_tasks_run_ending() {
+    in_context(async {
+        let (_dir, sup, root) = harness();
+        connect(&sup, &root, ConnId(45)).await;
+        let worker = worker_of(
+            &sup.spawn_worker(&root, spawn_request("startup-check-hidden"))
+                .await
+                .unwrap(),
+        );
+        completed(&sup, &worker).await;
+        let page = tool(
+            &sup,
+            ConnId(45),
+            1,
+            ToolRequest::Read(ReadRequest {
+                target: Some(worker.clone()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        let summaries = page["events"]
+            .as_array()
+            .expect("events")
+            .iter()
+            .map(|e| e["summary"].as_str().unwrap_or_default().to_owned())
+            .collect::<Vec<_>>();
+        let count = |s: &str| summaries.iter().filter(|x| *x == s).count();
+        assert_eq!(count("turn started"), 1, "{page:#}");
+        assert_eq!(count("turn completed"), 1, "{page:#}");
+        // That one end is the task's, and its result is on the same page.
+        assert_eq!(page["messages"][0]["kind"], "report", "{page:#}");
+        let thread = sup.state.borrow().workers[&worker]
+            .row
+            .backing_thread_id
+            .clone()
+            .expect("thread");
+        let ended = sup
+            .services
+            .handle
+            .reader()
+            .events(&thread, None, 1024)
+            .expect("events")
+            .into_iter()
+            .filter(|(_, e)| matches!(e.event, Event::TurnCompleted { .. }))
+            .count();
+        assert_eq!(ended, 2, "the startup check's turn and the task's");
         stop(&sup).await;
     });
 }

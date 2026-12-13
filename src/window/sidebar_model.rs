@@ -3295,7 +3295,7 @@ mod tests {
         let completed = |output_tokens| Event::TurnCompleted {
             state: TurnState::Completed,
             usage: Some(Usage {
-                output_tokens,
+                output_tokens: Some(output_tokens),
                 ..Usage::default()
             }),
             cost_usd: None,

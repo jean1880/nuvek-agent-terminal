@@ -787,6 +787,14 @@ fn turn_notification_id(thread: &str) -> String {
     format!("turn-{thread}")
 }
 
+/// Every window's thread pages as the Running Agents window lists them.
+pub(in crate::window) fn all_agent_roots() -> Vec<super::super::agents_model::Root> {
+    delegation::every_window()
+        .iter()
+        .flat_map(|window| window.imp().agent_roots())
+        .collect()
+}
+
 /// Whether the idle sweep stops a thread's agent now: suspension on (`minutes` > 0), the
 /// thread out of sight, nothing holding it ([`ChatTab::holds_suspension`]), and unseen and
 /// unheard from for at least `minutes`. The session still has the last word
@@ -894,6 +902,8 @@ pub(super) struct ChatTab {
     /// Shown while the thread's agent is installed but no one is signed in to it.
     sign_in_banner: adw::Banner,
     running: bool,
+    /// When the running turn started (stale once `running` is false).
+    turn_since: Option<std::time::Instant>,
     /// Background work still going (sub-agents, background commands), as the agent last listed
     /// it. The thread is finished only when this is empty and no turn runs.
     background: Vec<BackgroundTask>,
@@ -928,6 +938,8 @@ pub(super) struct ChatTab {
     /// A message-search hit opened before the thread was built: the item its build brings into
     /// view once the history is replayed.
     pending_jump: Option<String>,
+    /// A sub-agent asked for before the thread was built, opened by its build.
+    pending_inspect: Option<String>,
     /// The thread was created carrying a handoff (fork, compact-by-handoff) its session has not
     /// started with yet. The handoff itself is stored with the thread and re-armed from history
     /// (`stored_handoff`); this only keeps an unstarted fork from looking blank.
@@ -5052,6 +5064,7 @@ impl AgentTerminalWindow {
         let started = std::time::Instant::now();
         self.redraw_sidebar();
         self.refresh_compare_strips();
+        super::super::agents::changed();
         let calls = SIDEBAR_REFRESHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let rows = self
             .sidebar
@@ -6549,6 +6562,78 @@ impl AgentTerminalWindow {
         }
     }
 
+    /// This window's thread pages as the Running Agents window lists them.
+    pub(in crate::window) fn agent_roots(&self) -> Vec<super::super::agents_model::Root> {
+        use super::super::agents_model::{Agent, AgentState, Root};
+        self.tabs
+            .borrow()
+            .iter()
+            .filter_map(|tab| {
+                let chat = tab.chat.as_ref()?;
+                let session = chat.slot.get();
+                let life = session.as_ref().map(|s| s.lifecycle()).unwrap_or_default();
+                let background = chat.background_work(false);
+                let state = if chat.approval {
+                    AgentState::Waiting
+                } else if chat.running {
+                    AgentState::Running
+                } else if chat.building || chat.starting || life.starting {
+                    AgentState::Starting
+                } else if background {
+                    AgentState::Background
+                } else {
+                    AgentState::Idle
+                };
+                let driver = session.as_ref().map_or(chat.driver, |_| chat.slot.driver());
+                Some(Root {
+                    thread: chat.thread.clone(),
+                    folder: thread_folder_label(&tab.dir).0,
+                    live: life.alive || state != AgentState::Idle,
+                    agent: Agent {
+                        name: if chat.title.is_empty() {
+                            "Untitled thread".to_owned()
+                        } else {
+                            chat.title.clone()
+                        },
+                        agent: driver.info().label.to_owned(),
+                        model: session.and_then(|s| s.status().model),
+                        state,
+                        since: chat.turn_since.filter(|_| chat.running),
+                    },
+                })
+            })
+            .collect()
+    }
+
+    /// Brings `thread`'s window and page forward, and with `worker` opens that sub-agent in the
+    /// thread's inspector.
+    pub(in crate::window) fn show_agent(&self, thread: &str, worker: Option<&str>) {
+        let Some(page) = self.open_thread(thread, true) else {
+            return;
+        };
+        let Some(owner) = thread_owner(thread) else {
+            return;
+        };
+        owner.present();
+        let Some(worker) = worker.map(str::to_owned) else {
+            return;
+        };
+        let weak = owner.downgrade();
+        // After what showing the page queued, which moves the focus to the composer.
+        glib::idle_add_local_once(move || {
+            let Some(owner) = weak.upgrade() else {
+                return;
+            };
+            let view = owner.imp().with_page_chat_mut(&page, |chat| {
+                chat.pending_inspect = chat.view.is_none().then(|| worker.clone());
+                chat.view.clone()
+            });
+            if let Some(view) = view.flatten() {
+                view.inspect_worker(&worker);
+            }
+        });
+    }
+
     /// Shows the thread's page, adding it if it is not open. `select` brings it into view (and
     /// so builds it).
     pub(super) fn open_thread(&self, thread: &str, select: bool) -> Option<adw::TabPage> {
@@ -6596,6 +6681,7 @@ impl AgentTerminalWindow {
     }
 
     pub(super) fn unregister_thread(&self, thread: &str) {
+        super::super::agents::changed();
         OPEN_THREADS.with(|registry| {
             let mut registry = registry.borrow_mut();
             if registry
@@ -6854,6 +6940,7 @@ impl AgentTerminalWindow {
                 model_banner,
                 sign_in_banner,
                 running: false,
+                turn_since: None,
                 background: Vec::new(),
                 finish_held: false,
                 approval: false,
@@ -6872,6 +6959,7 @@ impl AgentTerminalWindow {
                 pending_prompt: None,
                 pending_scheduled: Vec::new(),
                 pending_jump: None,
+                pending_inspect: None,
                 pending_handoff: false,
                 profile_id: None,
                 stored_handoff: None,
@@ -7256,6 +7344,12 @@ impl AgentTerminalWindow {
         holder.append(&view);
         *slot.view.borrow_mut() = Some(view.downgrade());
         self.attach_worker_view(&thread, &slot, &view);
+        if let Some(worker) = self
+            .with_page_chat_mut(page, |c| c.pending_inspect.take())
+            .flatten()
+        {
+            view.inspect_worker(&worker);
+        }
         // A message-search hit opened while the thread was being built.
         if let Some(item) = self
             .with_page_chat_mut(page, |c| c.pending_jump.take())
@@ -8263,6 +8357,7 @@ impl AgentTerminalWindow {
             let after = match &env.event {
                 Event::TurnStarted { .. } => {
                     chat.running = true;
+                    chat.turn_since = Some(std::time::Instant::now());
                     // This turn finishes the thread (or holds it again) when it ends.
                     chat.finish_held = false;
                     // The state of the files before the turn, for "View diff".
@@ -17241,5 +17336,49 @@ pub(super) mod tests {
         window.destroy();
         settle(&ctx);
         drop(installed);
+    }
+}
+
+/// Thread pages driven for the Running Agents window's test, with no agent process.
+#[cfg(test)]
+pub(in crate::window) mod agent_test_support {
+    use super::*;
+    use crate::window::AgentTerminalWindow;
+
+    /// Ends the window's loading screen, which enables its actions.
+    pub(in crate::window) fn shell_ready(window: &AgentTerminalWindow) {
+        window.imp().finish_shell(None);
+        window.imp().reveal_shell();
+    }
+
+    pub(in crate::window) fn new_thread(window: &AgentTerminalWindow) -> adw::TabPage {
+        window
+            .imp()
+            .create_chat_thread(NewThread::new(Driver::Claude))
+            .unwrap()
+    }
+
+    pub(in crate::window) fn thread_of(
+        window: &AgentTerminalWindow,
+        page: &adw::TabPage,
+    ) -> String {
+        window
+            .imp()
+            .with_page_chat(page, |c| c.thread.clone())
+            .unwrap()
+    }
+
+    /// What a turn's start or end does to the page, and the sidebar refresh that follows it.
+    pub(in crate::window) fn run_turn(window: &AgentTerminalWindow, thread: &str, running: bool) {
+        window.imp().with_chat_mut(thread, |c| {
+            c.running = running;
+            c.turn_since = running.then(std::time::Instant::now);
+        });
+        window.imp().refresh_sidebar();
+    }
+
+    pub(in crate::window) fn set_waiting(window: &AgentTerminalWindow, thread: &str, on: bool) {
+        window.imp().with_chat_mut(thread, |c| c.approval = on);
+        window.imp().refresh_sidebar();
     }
 }

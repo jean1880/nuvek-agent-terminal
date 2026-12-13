@@ -400,10 +400,7 @@ impl Total {
             self.cost_turns += row.cost_turns;
         }
         self.withheld_turns += row.withheld_turns;
-        self.tokens.input_tokens += row.tokens.input_tokens;
-        self.tokens.output_tokens += row.tokens.output_tokens;
-        self.tokens.cached_input_tokens += row.tokens.cached_input_tokens;
-        self.tokens.reasoning_tokens += row.tokens.reasoning_tokens;
+        self.tokens.add(&row.tokens);
     }
 
     pub fn amount(&self) -> Amount {
@@ -427,7 +424,7 @@ impl Total {
 
     /// Input (cache included) plus output tokens.
     pub fn token_count(&self) -> u64 {
-        self.tokens.input_tokens + self.tokens.output_tokens
+        self.tokens.input_tokens.unwrap_or(0) + self.tokens.output_tokens.unwrap_or(0)
     }
 }
 
@@ -941,8 +938,8 @@ mod report_tests {
             turns: 1,
             withheld_turns: 0,
             tokens: Usage {
-                input_tokens: tokens,
-                output_tokens: tokens,
+                input_tokens: Some(tokens),
+                output_tokens: Some(tokens),
                 ..Usage::default()
             },
         }
@@ -1177,7 +1174,7 @@ mod report_tests {
         let tokens_only = Total {
             turns: 1,
             tokens: Usage {
-                input_tokens: 1_000_000,
+                input_tokens: Some(1_000_000),
                 ..Usage::default()
             },
             ..Total::default()

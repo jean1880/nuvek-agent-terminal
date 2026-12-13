@@ -198,20 +198,25 @@ impl Publisher {
         let Some(scope) = origin.cloned().or_else(|| sup.scope(&self.worker)) else {
             return;
         };
-        let Some(mut event) = sup.publication(&self.worker, env.clone(), category(&env.event))
-        else {
+        // Its task not yet handed over, or a new process's startup check still running (that
+        // check ends only once its turn's end is published): any turn is the check, never a
+        // run's.
+        let bootstrap = sup
+            .state
+            .borrow()
+            .workers
+            .get(&self.worker)
+            .is_some_and(|w| w.pending.is_some() || w.readback.bootstrap);
+        // The startup check's turn stays in the worker's own transcript: a page showing its end
+        // would tell the parent a run completed, with no result, before its input was even sent.
+        let category = category(&env.event).filter(|_| !(bootstrap && in_turn(&env.event)));
+        let Some(mut event) = sup.publication(&self.worker, env.clone(), category) else {
             return;
         };
         if let Some(link) = event.links.iter_mut().find(|l| l.worker == self.worker) {
             link.run.clone_from(&scope.run);
             link.process_generation = scope.generation.0;
         }
-        let bootstrap = sup
-            .state
-            .borrow()
-            .workers
-            .get(&self.worker)
-            .is_some_and(|w| w.pending.is_some());
         // Each run's result starts with its turn: nothing of a run that ended another way (a
         // cancel) is carried into the next.
         if matches!(env.event, Event::TurnStarted { .. }) {
@@ -610,6 +615,18 @@ pub(super) fn category(event: &Event) -> Option<EventCategory> {
         Event::Error { .. } => EventCategory::Error,
         _ => return None,
     })
+}
+/// A turn's own events: its start and end and the work it did, as against its session's
+/// lifecycle, the requests it put and its errors.
+fn in_turn(event: &Event) -> bool {
+    matches!(
+        event,
+        Event::TurnStarted { .. }
+            | Event::TurnCompleted { .. }
+            | Event::ItemStarted { .. }
+            | Event::ItemCompleted { .. }
+            | Event::Attachments { .. }
+    )
 }
 impl Supervisor {
     pub(super) fn scope(&self, worker: &WorkerId) -> Option<Scope> {

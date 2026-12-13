@@ -33,6 +33,7 @@ mod header;
 mod image_gallery;
 mod images;
 mod interruption;
+mod map_cards;
 pub(crate) mod markdown;
 pub mod model;
 mod panels;
@@ -322,6 +323,8 @@ pub(crate) struct Inner {
     subagent_changes: RefCell<Vec<String>>,
     delegation: RefCell<delegation::Workers>,
     worker_inspector: RefCell<Option<Rc<delegation::Inspector>>>,
+    /// A sub-agent to open in the inspector once the registry lists it.
+    pending_inspect: RefCell<Option<String>>,
     worker_flush_queued: Cell<bool>,
     /// The background shell task whose output is shown, while its dialog is open.
     task_panel: RefCell<Option<Rc<background::TaskOutputPanel>>>,
@@ -560,6 +563,7 @@ impl ChatView {
                 subagent_changes: RefCell::new(Vec::new()),
                 delegation: RefCell::new(delegation::Workers::default()),
                 worker_inspector: RefCell::new(None),
+                pending_inspect: RefCell::new(None),
                 worker_flush_queued: Cell::new(false),
                 task_panel: RefCell::new(None),
                 workspace: RefCell::new(None),
@@ -1404,7 +1408,9 @@ impl Inner {
         }
         drop(model);
         // A background task moves under its sub-agent once that is known.
-        self.activity_panel.set_tasks(self.panel_tasks(&own));
+        let tasks = self.panel_tasks(&own);
+        self.map.set_tasks(tasks.clone());
+        self.activity_panel.set_tasks(tasks);
         self.draw_panel(&agents);
     }
 
@@ -1561,6 +1567,9 @@ impl Inner {
     /// workers.
     fn draw_panel(&self, agents: &[model::SubagentSummary]) {
         let nested = self.delegation.borrow().nested();
+        let waiting = agents.iter().chain(&nested).filter(|a| a.waiting_on_user);
+        self.map
+            .set_waiting(waiting.map(|a| a.id.clone()).collect());
         let model = self.model.borrow();
         if nested.is_empty() {
             self.activity_panel.set(&model, agents);
@@ -1577,7 +1586,8 @@ impl Inner {
                 // One that has just finished can still be read once more.
                 let task = self
                     .listed_task(key)
-                    .or_else(|| self.activity_panel.ended_task(key));
+                    .or_else(|| self.activity_panel.ended_task(key))
+                    .or_else(|| self.map.ended_task(key));
                 if let Some(task) = task {
                     self.open_task_output(&task);
                 }
@@ -1725,7 +1735,9 @@ impl Inner {
         );
         self.thinking.set(&activity, status.driver, &sub_agents);
         self.activity_panel.set_session(status.driver, &activity);
-        if self.activity_panel.set_tasks(self.panel_tasks(&own)) {
+        let tasks = self.panel_tasks(&own);
+        self.map.set_tasks(tasks.clone());
+        if self.activity_panel.set_tasks(tasks) {
             self.draw_panel(&agents);
         }
         self.composer.set_running(running, stop_note.as_deref());

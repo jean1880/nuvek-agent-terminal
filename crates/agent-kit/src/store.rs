@@ -7199,10 +7199,10 @@ mod tests {
     #[test]
     fn numeric_usage_and_boolean_flags_remain_typed_without_configured_credentials() {
         let usage = agent_core::event::Usage {
-            input_tokens: 1234567890,
-            output_tokens: 123456789,
-            cached_input_tokens: 12345678,
-            reasoning_tokens: 1234567,
+            input_tokens: Some(1234567890),
+            output_tokens: Some(123456789),
+            cached_input_tokens: Some(12345678),
+            reasoning_tokens: Some(1234567),
         };
         let event = scrub_envelope(
             Envelope::new(Event::TurnCompleted {

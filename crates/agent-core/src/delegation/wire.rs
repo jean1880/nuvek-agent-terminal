@@ -1462,8 +1462,30 @@ impl EventCategory {
     ];
 }
 
+/// The tokens and cost of one finished turn. Each is null where the agent gave no number (and,
+/// for the cost, where it is not trusted), never zero in its place.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct TurnUsage {
+    /// Cache reads and writes included.
+    pub input_tokens: Option<u64>,
+    pub cached_input_tokens: Option<u64>,
+    /// Reasoning included.
+    pub output_tokens: Option<u64>,
+    pub reasoning_tokens: Option<u64>,
+    pub cost_usd: Option<f64>,
+}
+
+/// A worker's usage summed over every turn it has completed, across process generations. A
+/// count sums the turns that reported it and is null when none did.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct WorkerUsage {
+    #[serde(flatten)]
+    pub total: TurnUsage,
+    pub turns: u64,
+}
+
 /// One event unit of a page.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PageEvent {
     pub seq: u64,
     pub worker_id: WorkerId,
@@ -1474,6 +1496,9 @@ pub struct PageEvent {
     pub state: Option<StateRef>,
     /// Scrubbed, at most 2 KiB, never token streams.
     pub summary: String,
+    /// On a completed turn's event only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<TurnUsage>,
 }
 
 /// One message unit of a page.
@@ -1495,7 +1520,7 @@ pub struct PageMessage {
 }
 
 /// A worker as `list`, `read` and `wait` report it.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkerSummary {
     pub worker_id: WorkerId,
     pub parent_id: Option<WorkerId>,
@@ -1518,12 +1543,16 @@ pub struct WorkerSummary {
     /// stored summary from before this field reads as `false`.
     #[serde(default)]
     pub waiting_on_user: bool,
+    /// What the worker's turns used so far. `list` and `read` report it for a supervised
+    /// worker; absent elsewhere.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<WorkerUsage>,
     /// RFC 3339.
     pub updated_at: String,
 }
 
 /// `cross_agent_read` output.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Page {
     pub api_version: u32,
     pub snapshot: Option<WorkerSummary>,
@@ -1536,7 +1565,7 @@ pub struct Page {
 }
 
 /// `cross_agent_wait` output: a page (with `ack: null`) and whether it timed out.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WaitPage {
     #[serde(flatten)]
     pub page: Page,
@@ -1544,7 +1573,7 @@ pub struct WaitPage {
 }
 
 /// `cross_agent_list` output.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ListPage {
     pub api_version: u32,
     pub workers: Vec<WorkerSummary>,
@@ -1800,6 +1829,16 @@ pub(crate) mod fixtures {
         }
     }
 
+    pub(crate) fn worst_turn_usage() -> TurnUsage {
+        TurnUsage {
+            input_tokens: Some(u64::MAX),
+            cached_input_tokens: Some(u64::MAX),
+            output_tokens: Some(u64::MAX),
+            reasoning_tokens: Some(u64::MAX),
+            cost_usd: Some(f64::MAX),
+        }
+    }
+
     pub(crate) fn worst_summary(c: char) -> WorkerSummary {
         WorkerSummary {
             worker_id: worker('W'),
@@ -1827,6 +1866,10 @@ pub(crate) mod fixtures {
             },
             last_activity: Some(text(c, MAX_LAST_ACTIVITY_BYTES)),
             waiting_on_user: true,
+            usage: Some(WorkerUsage {
+                total: worst_turn_usage(),
+                turns: u64::MAX,
+            }),
             updated_at: "2026-10-15T00:00:00.000000000+00:00".into(),
         }
     }

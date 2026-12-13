@@ -226,6 +226,9 @@ Architectural mandates, standards, and workflows for this codebase.
     timeout).
   - `agent-kit`'s `store` is the SQLite thread store (threads, provider
     threads, scrubbed events, app meta such as the open-thread list).
+    A stored `turn_completed` leaves out a token count its agent gave none of, which an older
+    build, requiring `input_tokens` and `output_tokens`, fails to load: accepted, since like a
+    migration it means an older build cannot read every newer store.
     `store_writer` is the one thread that writes it: the app's main thread
     queues every write there through a `StoreHandle` (never writing in place on
     a file store), reads that need their own writes wait on its barrier (and
@@ -323,6 +326,19 @@ Architectural mandates, standards, and workflows for this codebase.
     is warned of once a period across windows and restarts; it never stops a turn. A
     delegated worker's committed events reach the window through `AppServices::committed`
     (its sink reaches none), so its metered turn starts the check too.
+    A token count an agent gave no number for is `None` from the adapter on
+    (`event::Usage`), never zero. A Codex thread resumed by a new process reports a total that
+    holds earlier processes' turns, so the adapter starts that process's base from its first
+    reading (less the call in it, when read during a turn).
+    `cross_agent_list` and `cross_agent_read` report a supervised worker's `usage`
+    (`Store::delegation_worker_usage`: every turn of its backing thread, whatever process ran
+    it, through `events_turn_ends`) and each completed turn's event carries its own. A count is
+    null when no turn reported it and sums those that did; the cost follows the rules above
+    (nothing from before the marker, never a free turn's) and is null when the trusted costs
+    are billed in different ways. The list reads it in its `services.read`; the page adds it to
+    the snapshot inside its own transaction. Deleting a worker's thread removes the worker in
+    the same transaction that folds its turns into `spend_ledger`, so no worker is ever
+    reported with part of its turns.
     `store/review.rs` keeps a thread's unsent diff-review comments (`review_drafts`):
     `Store::replace_review_drafts` writes the whole list in one transaction (empty: sent or
     discarded), each quote redacted whole and each note redacted on write, queued on the writer
@@ -408,7 +424,11 @@ Architectural mandates, standards, and workflows for this codebase.
     generation of its own and draws each side's diff with the diff panel's read-only file list,
     `diff_panel::read_only_files`; a footer under the columns shows each one's `KeepState`, its
     Keep This One calling the caller back with the column, `connect_keep`; it knows nothing of
-    forks), `window/imp/fork_compare.rs`
+    forks), `window/agents.rs` / `window/agents_model.rs` (the Running Agents window, a window of
+    its own that only reads; the model is GTK-free. It is redrawn, only where rows differ, by
+    `Supervisor::watch_registry` and by a window's `refresh_sidebar`, never by polling, so a new
+    kind of thread state must reach one of them; its one-second tick runs only while it is shown
+    and a run is timed), `window/imp/fork_compare.rs`
     (Compare with… reads any two visible threads, including archived ones, from their first
     message; it offers neither fork changes nor Keep, and hidden delegated backing threads
     never enter its picker or columns. Compare with Fork…, `/compare` and the fork toast's
@@ -796,7 +816,8 @@ Architectural mandates, standards, and workflows for this codebase.
   `system/init` must hold the whole core (`CLAUDE_CHILD_CORE_WRITE`: `Read`, `Glob`, `Grep`, `Edit`,
   `Write`, `NotebookEdit`, `Bash`) and nothing outside the list; an extra a CLI version lacks
   (it drops a name it does not know) is not a failure. A plan worker keeps `Read`, `Glob` and
-  `Grep`. `Task` is Claude's own sub-agent tool, for a writing worker only (`init.tools` names
+  `Grep`, plus `Bash` (all its core, `CLAUDE_CHILD_TOOLS_PLAN_SANDBOXED`) only when its commands
+  run in its read-only sandbox (below). `Task` is Claude's own sub-agent tool, for a writing worker only (`init.tools` names
   it `Task`, the model's call is named `Agent`; `Agent` is never in the list, so one listed
   separately fails the read-back). Claude does not ask `can_use_tool` for the call itself in
   `default` mode, but every sub-agent tool call that needs permission there (auto-allowed reads
@@ -875,9 +896,12 @@ Architectural mandates, standards, and workflows for this codebase.
   the root thread's folder (`mcp_servers.<name>.cwd`), as for Claude below; a name holding a dot moves all overrides into one nested
   `mcp_servers` table. Inherited servers get `default_tools_approval_mode = "prompt"` and each
   configured `tools.<name>.approval_mode = "prompt"`, so a pre-approval in the user's file never
-  skips the gate. A plan worker with inherited servers asks under
-  `codex_plan_mcp_approval` (granular, only `mcp_elicitations`; `experimentalApi`), since under
-  `never` Codex refuses the call itself and asks nobody. The read-back accepts a start of
+  skips the gate. A sandboxed plan worker with inherited servers is sent
+  `codex_plan_mcp_approval` (granular, only `mcp_elicitations`; `experimentalApi`) wherever it
+  would be sent `never`, thread and turns, and the read-back requires it there: under `never`
+  Codex refuses the call itself and asks nobody, and its commands behave the same under both
+  (observed live, 0.161: they run in the sandbox, escalation is rejected unasked). An
+  unsandboxed plan worker is `untrusted`, which asks already. The read-back accepts a start of
   `agent_terminal` or an inherited server only. A `config/read` result holds the user's `env`
   and headers: it is never kept as an event's `raw` frame. A worker `inherits_mcp` does not
   allow (declared without `network`, or a plan worker declared nothing) inherits nothing, and with the switch off the handshake and launch are unchanged.
@@ -942,7 +966,8 @@ Architectural mandates, standards, and workflows for this codebase.
   and again before every later process; so is the environment the Claude process gets (the
   app's, less what is unset, plus the profile's), where a non-empty
   `sandbox::CLAUDE_ENV_BLOCKING_SANDBOX` variable (`CLAUDE_CODE_PLUGIN_DIRS`,
-  `CLAUDE_CONFIG_DIR`, a shell prefix, permission checks turned off) rules it out, judged again
+  `CLAUDE_CONFIG_DIR`, a shell prefix, permission checks turned off, a managed or remote settings
+  path the app does not read, a sandbox check turned off) rules it out, judged again
   in `build_child` where the session fixes it and honoured by the launch's final snapshot. Codex runs `on-request` with `workspaceWrite`
   (`codex::child_mode_policy`), so it runs sandboxed commands itself and asks only to leave the
   sandbox, an ordinary approval that reaches `judge` and a card; its read-back requires
@@ -975,6 +1000,57 @@ Architectural mandates, standards, and workflows for this codebase.
   settings still apply to a Claude worker, its `excludedCommands` included.
   `authority::tests::a_sandboxed_worker_runs_its_commands_unasked_only_inside_the_sandbox`
   proves the gate, `turning_the_setting_off_narrows_a_running_worker_for_good` the narrowing.
+  **A plan worker runs any command, but only with the whole filesystem read-only**: with the
+  setting on, a Claude or Codex plan worker is eligible whatever its workspace and declaration
+  (a plan worker is never declared `exec`; its commands are reads), its profile and environment
+  judged as above; there is no command allowlist, the sandbox alone keeps it read-only, so a
+  write (`git commit`, `touch`, `cargo build`, which writes `target/`) fails inside it: plan
+  workers do not build or test. Network only when its parent declared `network`. Codex runs
+  `never` with `readOnly` (`networkAccess` as declared on its turns; a thread has no setting for
+  it, so the read-back requires `never`, `readOnly`, a boolean `networkAccess` never on unless
+  declared, and no writable root; then each turn must start (`turn/started`) with the policy it
+  was sent in effect: `never` with the declared network or, once the session withdrew its
+  sandbox (`ChildSandbox::withdrawn` tells the read-back, `Readback::sandbox_withdrawn`),
+  `untrusted` with none, `readOnly` and no writable root. Codex reports a turn's settings
+  (`thread/settings/updated`, always whole) only when the turn changes them, so a turn sent the
+  policy in effect needs none and one sent another must report it first; one withdrawn while no
+  turn runs may start its next turn under either. A mismatch or a missing report fails the
+  worker as on a read-back mismatch. Observed live: a read-only turn sent network reports it
+  before `turn/started`, and a thread resumed in a new process reports none until its next turn
+  reports it again),
+  so it never asks to leave; not eligible, it runs `untrusted` and every command it asks for is
+  refused (Codex's own short list of known-safe commands still runs unasked there, read-only).
+  Turning the setting off mid-turn works as for a writing worker: a Codex turn already running
+  keeps its read-only policy until it ends, and the next turn's commands are refused. Claude gets `Bash` and
+  `sandbox::claude_read_only_sandbox_settings`: `failIfUnavailable` true (a sandbox that cannot
+  start fails the command rather than running it unconfined), `allowUnsandboxedCommands` false,
+  `filesystem.denyWrite` `["/"]` and `autoAllowBashIfSandboxed` false. Managed settings still
+  apply under `--restricted`, so `delegation::managed` reads `/etc/claude-code/managed-settings.json`
+  and the `*.json` of `managed-settings.d` (bounded, `agent_kit::fsutil::read_bounded`, off the
+  main thread) at spawn and before every process, the launch's final snapshot taking the last
+  verdict; one that could loosen the sandbox (`sandbox::claude_managed_loosens_read_only`: any
+  `sandbox` key but `enabled` true, `failIfUnavailable` true, `allowUnsandboxedCommands` false,
+  `autoAllowBashIfSandboxed` false, an empty `excludedCommands` and `filesystem` `denyWrite`/
+  `denyRead`/`allowRead`; a permission folder, a writing or `Bash` allow rule, or a
+  `defaultMode` but `default`; `hooks`; a plugin enabled in `enabledPlugins` (its hooks are kept
+  even under `allowManagedHooksOnly`) or any `extraKnownMarketplaces`; a blocking `env`
+  variable; a policy helper: anything
+  that could widen the sandbox or answer a command without the gate), or that exists but cannot
+  be read whole or parsed, rules the worker out, and the
+  root's thread is told once why (key names only, redacted). A managed document added or changed
+  after a process started is seen only at that worker's next process. Server-delivered managed
+  settings cannot be read here and remain a residual risk. Its `init` must list
+  `Bash` and report `sandbox_enabled`, and a launch whose sandbox is withdrawn before its process
+  starts loses `Bash` with its `--settings`. The gate (`ChildAuthority::judge_plan_command`)
+  answers its `Bash` `GateVerdict::Allow` (no card, no rule) and refuses, never asks, one with
+  `dangerouslyDisableSandbox`, any other command tool, every command once the sandbox is found
+  broken here or the setting is off (at spawn or since), and any other agent's command. Claude
+  Code 2.1.346 accepts these keys and reports its sandbox on, but on the host they were tried on
+  every command failed closed (`apply-seccomp`) before running, so the read-only behaviour itself
+  is not yet observed live; `codex::tests::a_sandboxed_plan_child_requests_never_with_a_read_only_sandbox`,
+  `readback::tests::a_sandboxed_codex_plan_child_reads_back_never_and_read_only` and
+  `authority::tests::a_plan_worker_runs_any_command_only_inside_its_read_only_sandbox` prove the
+  rest.
 - **`show_image` shows the user an image file, and reads only what a read may without
   asking**: the bridge's ninth tool (`ToolName::ShowImage`, 1 to 5 paths, a caption each) needs
   no delegation (it is in `DEGRADED_TOOLS`) and is a read for `ChildAuthority::judge`, so a plan

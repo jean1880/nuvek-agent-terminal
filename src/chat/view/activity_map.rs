@@ -18,6 +18,9 @@ use agent_core::activity::{
 };
 use gtk4::glib;
 
+use super::activity_panel::{PanelTask, TaskKey};
+use super::map_cards::LiveCards;
+
 /// Pixels between two lanes of the gutter.
 const LANE: f64 = 14.0;
 /// Rows the Map draws at most; older ones are summarised in one line at the top.
@@ -30,6 +33,8 @@ pub(super) enum MapEvent {
     ShowItem(String),
     /// Open a branch's own transcript (a worker's inspector or a sub-agent's panel), by its key.
     OpenTrack(String),
+    /// Open a background task's output.
+    OpenTask(TaskKey),
     /// Go to a request waiting for the user (`track` key, empty for the main thread; request).
     Review(String, String),
     /// Send a worker a message.
@@ -355,7 +360,8 @@ pub(super) struct ActivityMap {
     list: gtk4::ListBox,
     scroller: gtk4::ScrolledWindow,
     older: gtk4::Label,
-    now: gtk4::Box,
+    /// The branches and background tasks at work, under the rows.
+    pub(super) live: Rc<LiveCards>,
     side: gtk4::Box,
     built: RefCell<Vec<Built>>,
     /// The first fold row the list draws (older ones are summarised).
@@ -399,18 +405,19 @@ impl ActivityMap {
             .margin_start(12)
             .margin_top(6)
             .build();
-        let now = gtk4::Box::builder()
-            .orientation(gtk4::Orientation::Vertical)
-            .spacing(2)
-            .margin_start(12)
-            .margin_end(12)
-            .margin_top(6)
-            .margin_bottom(12)
-            .build();
+        let map_slot: Rc<std::cell::OnceCell<std::rc::Weak<ActivityMap>>> = Rc::default();
+        let live = LiveCards::new(events.clone(), {
+            let slot = map_slot.clone();
+            Box::new(move || {
+                if let Some(map) = slot.get().and_then(std::rc::Weak::upgrade) {
+                    map.focus_rows();
+                }
+            })
+        });
         let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         column.append(&older);
         column.append(&list);
-        column.append(&now);
+        column.append(&live.root);
         let scroller = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .vexpand(true)
@@ -447,7 +454,7 @@ impl ActivityMap {
             list,
             scroller,
             older,
-            now,
+            live,
             side,
             built: RefCell::new(Vec::new()),
             first: Cell::new(0),
@@ -460,6 +467,8 @@ impl ActivityMap {
             field: RefCell::new(None),
             stick: Rc::new(Cell::new(true)),
         });
+        // Set once: the Map is made only here.
+        let _ = map_slot.set(Rc::downgrade(&map));
         let weak = Rc::downgrade(&map);
         map.list.connect_row_selected(move |_, row| {
             if let Some(map) = weak.upgrade() {
@@ -542,6 +551,15 @@ impl ActivityMap {
             .or_else(|| built.last());
         if let Some(b) = row {
             b.row.grab_focus();
+        }
+    }
+
+    /// Focus on the rows: the selected or newest one, else the empty list.
+    fn focus_rows(&self) {
+        if self.built.borrow().is_empty() {
+            self.list.grab_focus();
+        } else {
+            self.focus_selected();
         }
     }
 
@@ -647,7 +665,7 @@ impl ActivityMap {
         if refocus {
             self.focus_selected();
         }
-        self.refresh_now(&a);
+        self.live.update(&a);
         drop(a);
         if let Some(i) = self.selected.get() {
             self.show_detail(i);
@@ -774,32 +792,27 @@ impl ActivityMap {
         }
     }
 
-    /// The live branches under the list: each one's latest activity, so what is running now is
-    /// always at the bottom.
-    fn refresh_now(self: &Rc<Self>, a: &Activity) {
-        while let Some(child) = self.now.first_child() {
-            self.now.remove(&child);
+    /// Draws the live cards under the list, whether the Map is shown or not.
+    pub(super) fn refresh_live(&self) {
+        self.live.update(&self.activity.borrow());
+    }
+
+    /// A finished background task whose card is still here.
+    pub(super) fn ended_task(&self, key: &TaskKey) -> Option<PanelTask> {
+        self.live.ended_task(key)
+    }
+
+    /// What runs in the background: a card each.
+    pub(super) fn set_tasks(&self, tasks: Vec<PanelTask>) {
+        if self.live.set_tasks(tasks) {
+            self.refresh_live();
         }
-        for (t, track) in a.tracks.iter().enumerate() {
-            if t == MAIN || !track.state.is_live() {
-                continue;
-            }
-            let doing = track
-                .activity
-                .clone()
-                .unwrap_or_else(|| "Starting…".to_owned());
-            let waited = if track.awaited {
-                " · the thread waits for it"
-            } else {
-                ""
-            };
-            let label = gtk4::Label::builder()
-                .label(format!("● {} now · {doing}{waited}", track_name(a, t)))
-                .xalign(0.0)
-                .wrap(true)
-                .css_classes(["dim-label", "caption"])
-                .build();
-            self.now.append(&label);
+    }
+
+    /// The sub-agents and workers that wait on the user.
+    pub(super) fn set_waiting(&self, waiting: std::collections::HashSet<String>) {
+        if self.live.set_waiting(waiting) {
+            self.refresh_live();
         }
     }
 
@@ -1314,8 +1327,11 @@ impl super::Inner {
             let Some(inner) = weak.upgrade() else { return };
             inner.activity_queued.set(false);
             inner.label_needs(inner.header.is_narrow());
+            // A shown Map draws its cards with its rows.
             if inner.map_shown() {
                 inner.map.refresh();
+            } else {
+                inner.map.refresh_live();
             }
             let listeners: Vec<_> = inner.activity_listeners.borrow().clone();
             for listener in listeners {
@@ -1338,6 +1354,7 @@ impl super::Inner {
                 }
             }
             MapEvent::OpenTrack(key) => self.open_subagent(&key),
+            MapEvent::OpenTask(key) => self.open_card(&super::activity_panel::Key::Task(key)),
             MapEvent::Review(key, request) => {
                 if key.is_empty() {
                     self.show_map(false);

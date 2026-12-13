@@ -56,7 +56,7 @@ pub fn limit_over(event: &Event) -> bool {
             state: TurnState::Completed,
             usage: Some(usage),
             ..
-        } => usage.output_tokens > 0,
+        } => usage.output_tokens.is_some_and(|n| n > 0),
         _ => false,
     }
 }

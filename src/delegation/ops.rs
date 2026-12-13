@@ -1617,7 +1617,12 @@ impl Supervisor {
             .read(move |s| {
                 lookup
                     .iter()
-                    .map(|id| s.active_delegation_run(id.as_str()))
+                    .map(|id| {
+                        Ok::<_, agent_kit::store::StoreError>((
+                            s.active_delegation_run(id.as_str())?,
+                            s.delegation_worker_usage(id.as_str())?,
+                        ))
+                    })
                     .collect::<Result<Vec<_>, _>>()
             })
             .await
@@ -1627,7 +1632,7 @@ impl Supervisor {
             let state = self.state.borrow();
             ids.iter()
                 .zip(runs)
-                .filter_map(|(id, run)| {
+                .filter_map(|(id, (run, usage))| {
                     let mut summary = self.summary(id, state.workers.get(id)?)?;
                     let run = run.and_then(|row| {
                         Some((
@@ -1638,6 +1643,8 @@ impl Supervisor {
                     summary.controls.cancel = run.is_some();
                     summary.run_state = run.as_ref().map(|(_, s)| *s);
                     summary.run_id = run.map(|(id, _)| id);
+                    summary.usage = usage;
+                    agent_core::delegation::wire::fit_summary(&mut summary);
                     Some(summary)
                 })
                 .filter_map(|s| serde_json::to_value(s).ok())

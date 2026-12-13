@@ -579,14 +579,45 @@ pub struct QuestionOption {
 }
 
 /// Normalised turn usage: input includes cache reads and writes, output includes reasoning.
+/// A count the agent gave no number for is `None`, never zero.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    #[serde(default)]
-    pub cached_input_tokens: u64,
-    #[serde(default)]
-    pub reasoning_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_tokens: Option<u64>,
+}
+
+impl Usage {
+    /// Adds what `other` reports. A count neither side reports stays `None`.
+    pub fn add(&mut self, other: &Usage) {
+        let sum = |a: &mut Option<u64>, b: Option<u64>| {
+            *a = match (*a, b) {
+                (Some(x), Some(y)) => Some(x.saturating_add(y)),
+                (x, y) => x.or(y),
+            };
+        };
+        sum(&mut self.input_tokens, other.input_tokens);
+        sum(&mut self.output_tokens, other.output_tokens);
+        sum(&mut self.cached_input_tokens, other.cached_input_tokens);
+        sum(&mut self.reasoning_tokens, other.reasoning_tokens);
+    }
+
+    /// Whether any count is above zero.
+    pub fn counts_any(&self) -> bool {
+        [
+            self.input_tokens,
+            self.output_tokens,
+            self.cached_input_tokens,
+            self.reasoning_tokens,
+        ]
+        .iter()
+        .any(|n| n.is_some_and(|n| n > 0))
+    }
 }
 
 /// Who an agent is signed in as. Shown in the UI only; never logged.

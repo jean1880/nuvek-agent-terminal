@@ -65,10 +65,10 @@ const CLOCK_SECS: u32 = 15;
 /// How long a card is outlined in the colour of how its sub-agent ended.
 const ENDED: Duration = Duration::from_millis(1500);
 /// How long a card that has finished shows how it ended before it leaves.
-const BEAT: Duration = Duration::from_secs(2);
+pub(super) const BEAT: Duration = Duration::from_secs(2);
 /// How long a card takes to bubble out (the stylesheet's `bubble-out`), and how long its
 /// `bubble-in` class stays.
-const BUBBLE_OUT: Duration = Duration::from_millis(220);
+pub(super) const BUBBLE_OUT: Duration = Duration::from_millis(220);
 const BUBBLE_IN: Duration = Duration::from_millis(400);
 /// How long news waits for the card it is about, which the registry may list a moment later.
 const NEWS_WAITS: Duration = Duration::from_secs(3);
@@ -261,8 +261,98 @@ fn bubble_out_for(animations: bool) -> Option<Duration> {
     animations.then_some(BUBBLE_OUT)
 }
 
+/// Where a card is in its beat. The panel's cards and the Map's (`map_cards.rs`) keep one each,
+/// so they leave by the same rules.
+#[derive(Default)]
+pub(super) struct Beat {
+    /// It was last drawn finished: it leaves after its beat.
+    ended: Cell<bool>,
+    /// It was last drawn waiting on the user.
+    pub waiting: Cell<bool>,
+    /// Counts its changes between finished and not, so a beat that was armed for one state
+    /// finds out if the card has been in another since.
+    epoch: Cell<u32>,
+}
+
+impl Beat {
+    /// Records whether `card`'s agent or task is finished. True when it just became so, and its
+    /// beat begins ([`schedule_leave`]). Running again takes back a bubble-out that had begun.
+    pub fn mark(&self, card: &gtk4::Widget, ended: bool) -> bool {
+        if self.ended.replace(ended) == ended {
+            return false;
+        }
+        self.epoch.set(self.epoch.get().wrapping_add(1));
+        if !ended {
+            card.remove_css_class("bubble-out");
+        }
+        ended
+    }
+
+    fn departure(&self, armed: u32) -> Departure {
+        departure(
+            armed,
+            self.epoch.get(),
+            self.ended.get(),
+            self.waiting.get(),
+        )
+    }
+}
+
+/// A card that leaves once its beat is over.
+pub(super) trait Leaves {
+    fn widget(&self) -> &gtk4::Widget;
+    fn beat(&self) -> &Beat;
+}
+
+/// A finished card's beat: after `after`, it bubbles out (at once with animations off) and
+/// `retire` takes it off `owner`, unless by then it has changed state (it ran again), waits on
+/// the user, or `owner` is gone.
+pub(super) fn schedule_leave<O: 'static, C: Leaves + 'static>(
+    owner: &Rc<O>,
+    card: &Rc<C>,
+    after: Duration,
+    retire: fn(&O, &C),
+) {
+    let armed = card.beat().epoch.get();
+    let (owner, card) = (Rc::downgrade(owner), Rc::downgrade(card));
+    glib::timeout_add_local_once(after, move || {
+        let (Some(owner), Some(card)) = (owner.upgrade(), card.upgrade()) else {
+            return;
+        };
+        if card.beat().departure(armed) == Departure::Stay {
+            return;
+        }
+        let Some(bubble) = bubble_out_for(crate::brand::animations_enabled()) else {
+            retire(&owner, &card);
+            return;
+        };
+        card.widget().add_css_class("bubble-out");
+        let (owner, card) = (Rc::downgrade(&owner), Rc::downgrade(&card));
+        glib::timeout_add_local_once(bubble, move || {
+            let (Some(owner), Some(card)) = (owner.upgrade(), card.upgrade()) else {
+                return;
+            };
+            if card.beat().departure(armed) == Departure::Leave {
+                retire(&owner, &card);
+            }
+        });
+    });
+}
+
+/// A new card bubbles up from small. The class goes again, so showing it later does not play
+/// it over.
+pub(super) fn bubble_in(card: &gtk4::Widget) {
+    card.add_css_class("bubble-in");
+    let weak = card.downgrade();
+    glib::timeout_add_local_once(BUBBLE_IN, move || {
+        if let Some(card) = weak.upgrade() {
+            card.remove_css_class("bubble-in");
+        }
+    });
+}
+
 /// The class a card glows with while it runs.
-fn glow_class(key: &Key) -> &'static str {
+pub(super) fn glow_class(key: &Key) -> &'static str {
     match key {
         Key::Agent(_) => "glow-agent",
         Key::Task(_) => "glow-task",
@@ -270,7 +360,7 @@ fn glow_class(key: &Key) -> &'static str {
 }
 
 /// Lights or puts out a running card's glow.
-fn set_glow(card: &impl IsA<gtk4::Widget>, class: &str, on: bool) {
+pub(super) fn set_glow(card: &impl IsA<gtk4::Widget>, class: &str, on: bool) {
     if on {
         card.add_css_class(class);
     } else {
@@ -376,13 +466,17 @@ struct Card {
     starter: RefCell<String>,
     /// It was last drawn at work.
     working: Cell<bool>,
-    /// It was last drawn waiting on the user.
-    waiting: Cell<bool>,
-    /// It was last drawn with its agent or task finished: it leaves after its beat.
-    ended: Cell<bool>,
-    /// Counts its changes between at work and ended, so a beat that was armed for one state
-    /// finds out if the card has been in another since.
-    epoch: Cell<u32>,
+    beat: Beat,
+}
+
+impl Leaves for Card {
+    fn widget(&self) -> &gtk4::Widget {
+        &self.widget
+    }
+
+    fn beat(&self) -> &Beat {
+        &self.beat
+    }
 }
 
 impl Card {
@@ -413,15 +507,7 @@ impl Card {
             Key::Task(_) => "card-task",
         };
         widget.add_css_class(kind);
-        // New: it bubbles up from small. The class goes again, so showing the panel later does
-        // not play it over.
-        widget.add_css_class("bubble-in");
-        let weak = widget.downgrade();
-        glib::timeout_add_local_once(BUBBLE_IN, move || {
-            if let Some(widget) = weak.upgrade() {
-                widget.remove_css_class("bubble-in");
-            }
-        });
+        bubble_in(&widget);
         Rc::new(Self {
             key,
             openable,
@@ -429,23 +515,8 @@ impl Card {
             face,
             starter: RefCell::default(),
             working: Cell::new(false),
-            waiting: Cell::new(false),
-            ended: Cell::new(false),
-            epoch: Cell::new(0),
+            beat: Beat::default(),
         })
-    }
-
-    /// Records whether the agent or task is finished. True when it just became so, and its beat
-    /// begins. Running again takes back a bubble-out that had begun.
-    fn mark(&self, ended: bool) -> bool {
-        if self.ended.replace(ended) == ended {
-            return false;
-        }
-        self.epoch.set(self.epoch.get().wrapping_add(1));
-        if !ended {
-            self.widget.remove_css_class("bubble-out");
-        }
-        ended
     }
 
     /// Outlines the card for a moment in the colour of how its sub-agent ended.
@@ -722,7 +793,7 @@ impl ActivityPanel {
             if let Some(this) = weak.upgrade() {
                 this.apply_height();
                 let cards = this.cards.borrow().clone();
-                if let Some(card) = cards.iter().find(|c| c.waiting.get()) {
+                if let Some(card) = cards.iter().find(|c| c.beat.waiting.get()) {
                     this.bring_into_view(card, true);
                 }
             }
@@ -951,7 +1022,7 @@ impl ActivityPanel {
             } else {
                 this.in_use()
             };
-            if this.scrolls.get() != asked || !card.waiting.get() || used {
+            if this.scrolls.get() != asked || !card.beat.waiting.get() || used {
                 return glib::ControlFlow::Break;
             }
             let open = this.shelf.fold.body.is_child_revealed();
@@ -1105,7 +1176,10 @@ impl ActivityPanel {
         for agent in &shown {
             let card = card(Key::Agent(agent.id.clone()), true, cards.len());
             card.fill_agent(agent, current_step(model, &agent.id).as_deref());
-            if card.mark(agent.finished() && !held.contains(&agent.id)) {
+            if card
+                .beat
+                .mark(&card.widget, agent.finished() && !held.contains(&agent.id))
+            {
                 beats.push(card.clone());
             }
             cards.push(card);
@@ -1113,13 +1187,13 @@ impl ActivityPanel {
         for listed in &tasks {
             let card = card(Key::Task(listed.key()), listed.openable, cards.len());
             card.fill_task(listed, self.seen_for(listed));
-            card.mark(false);
+            card.beat.mark(&card.widget, false);
             cards.push(card);
         }
         for listed in &finished {
             let card = card(Key::Task(listed.key()), listed.openable, cards.len());
             card.fill_ended_task(listed);
-            if card.mark(true) {
+            if card.beat.mark(&card.widget, true) {
                 beats.push(card.clone());
             }
             cards.push(card);
@@ -1138,7 +1212,7 @@ impl ActivityPanel {
             self.canvas.set_cards(widgets, tree);
         }
         for card in &beats {
-            self.begin_beat(card);
+            schedule_leave(self, card, self.beat.get(), Self::retire);
         }
         self.show_news(&shown, &old);
         self.show_waiting(&shown);
@@ -1183,47 +1257,6 @@ impl ActivityPanel {
         if let Some(focus) = self.focus_fallback.borrow().as_ref() {
             focus();
         }
-    }
-
-    /// A finished card's beat: after it, the card leaves, unless by then it has changed state
-    /// (it ran again), waits on the user, or its panel is gone.
-    fn begin_beat(self: &Rc<Self>, card: &Rc<Card>) {
-        let armed = card.epoch.get();
-        let (this, card) = (Rc::downgrade(self), Rc::downgrade(card));
-        glib::timeout_add_local_once(self.beat.get(), move || {
-            let (Some(this), Some(card)) = (this.upgrade(), card.upgrade()) else {
-                return;
-            };
-            let now = departure(
-                armed,
-                card.epoch.get(),
-                card.ended.get(),
-                card.waiting.get(),
-            );
-            if now == Departure::Stay {
-                return;
-            }
-            let Some(bubble) = bubble_out_for(crate::brand::animations_enabled()) else {
-                this.retire(&card);
-                return;
-            };
-            card.widget.add_css_class("bubble-out");
-            let (this, card) = (Rc::downgrade(&this), Rc::downgrade(&card));
-            glib::timeout_add_local_once(bubble, move || {
-                let (Some(this), Some(card)) = (this.upgrade(), card.upgrade()) else {
-                    return;
-                };
-                let still = departure(
-                    armed,
-                    card.epoch.get(),
-                    card.ended.get(),
-                    card.waiting.get(),
-                );
-                if still == Departure::Leave {
-                    this.retire(&card);
-                }
-            });
-        });
     }
 
     /// Takes a finished card off the panel and draws it again.
@@ -1302,10 +1335,10 @@ impl ActivityPanel {
         // The sub-agents' cards come first, in the same order.
         let mut began = None;
         for (agent, card) in shown.iter().zip(&cards) {
-            if agent.waiting_on_user && !card.waiting.replace(agent.waiting_on_user) {
+            if agent.waiting_on_user && !card.beat.waiting.replace(agent.waiting_on_user) {
                 began = began.or(Some(card));
             }
-            card.waiting.set(agent.waiting_on_user);
+            card.beat.waiting.set(agent.waiting_on_user);
         }
         if let Some(card) = began.filter(|_| self.canvas.is_mapped() && !self.in_use()) {
             self.bring_into_view(card, false);

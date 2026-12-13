@@ -89,8 +89,11 @@ A Claude or Codex sub-agent with a worktree of its own, allowed to change files 
 commands, runs its commands without asking: they run in the agent's own sandbox, which keeps
 writes to its worktree and allows network access only if its parent allowed it. A command that
 would leave the sandbox still shows a card. A Codex sub-agent also changes files inside its
-worktree without asking. If Claude's sandbox cannot run on your system, the parent thread says
-so once and Claude sub-agents' commands ask again. A Claude sub-agent runs commands unasked only
+worktree without asking. A plan sub-agent runs any command without asking too (such as
+`git log`, `git diff` or `rg`), in a sandbox where every file is read-only, so a command that
+writes (a commit, a build) fails there; one that would leave the sandbox is refused. If Claude's sandbox cannot run on your system, the parent thread says
+so once, Claude sub-agents' commands ask again and Claude plan sub-agents' commands are
+refused. A Claude sub-agent runs commands unasked only
 when its profile adds no settings or options beyond display and model choices (`--model`,
 `--fallback-model`, `--effort`, `--append-system-prompt`, `--verbose`, and inline `--settings`
 keys such as `model`, `theme` or `outputStyle`). A profile that adds anything else, such as
@@ -101,8 +104,8 @@ permission checks off (such as `CLAUDE_CODE_PLUGIN_DIRS` or `CLAUDE_CONFIG_DIR`)
 in the profile's environment file or inherited by the app. A
 model server set on the profile does not count. A Codex sub-agent whose profile adds writable
 folders asks for every command, as does one allowed to run commands but not to change files. Turn this off in Settings → Agents → Cross-agent delegation ("Run worker
-commands without asking inside their worktree"): running sub-agents ask for every command again
-from their next command or turn. Turning it back on applies to sub-agents started afterwards.
+commands without asking inside their sandbox"): running sub-agents ask for every command again
+from their next command or turn, and plan sub-agents' commands are refused. Turning it back on applies to sub-agents started afterwards.
 
 **Stop** cancels the current root work and its supervised descendants. Closing the
 root page stops its children. Moving a page to another window stops its descendants

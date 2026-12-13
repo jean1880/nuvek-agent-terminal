@@ -376,6 +376,9 @@ pub(crate) struct ChildSandbox {
     /// adapter's sandbox is withdrawn for good (Codex then requests the ordinary policy, which
     /// asks for every command, from its next turn).
     pub live: Rc<dyn Fn() -> bool>,
+    /// Called once, as the session withdraws the adapter's sandbox (before the start or command
+    /// that follows): the worker's read-back then expects its later turns to ask.
+    pub withdrawn: Rc<dyn Fn()>,
 }
 
 #[derive(Default)]

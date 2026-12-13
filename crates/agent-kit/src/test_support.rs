@@ -87,6 +87,15 @@ pub struct ScriptedModel {
 
 impl ScriptedModel {
     pub fn start(replies: Vec<String>) -> Self {
+        let mut replies = std::collections::VecDeque::from(replies);
+        Self::start_with(move |_| replies.pop_front().unwrap_or_else(Self::answer))
+    }
+
+    /// Answers each request with what `reply` makes of its body: a script that acts on what
+    /// it was told, as a model does.
+    pub fn start_with(
+        mut reply: impl FnMut(&serde_json::Value) -> String + Send + 'static,
+    ) -> Self {
         use std::io::{Read, Write};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind loopback");
         let address = listener.local_addr().expect("address");
@@ -96,7 +105,6 @@ impl ScriptedModel {
         let stop = Arc::new(AtomicBool::new(false));
         let stopping = stop.clone();
         let thread = std::thread::spawn(move || {
-            let mut replies = std::collections::VecDeque::from(replies);
             for stream in listener.incoming() {
                 if stopping.load(Ordering::SeqCst) {
                     break;
@@ -117,12 +125,13 @@ impl ScriptedModel {
                     .unwrap_or(0);
                 let mut body = vec![0; length];
                 let _ = stream.read_exact(&mut body);
-                if let Ok(value) = serde_json::from_slice(&body) {
+                let value = serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null);
+                if !value.is_null() {
                     if let Ok(mut bodies) = recorded.lock() {
-                        bodies.push(value);
+                        bodies.push(value.clone());
                     }
                 }
-                let reply = replies.pop_front().unwrap_or_else(Self::answer);
+                let reply = reply(&value);
                 let _ = stream.write_all(
                     format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{reply}",

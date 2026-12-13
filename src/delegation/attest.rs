@@ -275,9 +275,11 @@ impl DelegationHooks for Hooks {
             spec.sandboxed.is_some()
                 && sup.sandbox_setting_holds(spec.sandbox_since)
                 && !(spec.driver == Driver::Claude && super::authority::claude_sandbox_broken())
+                && !super::child::managed_rules_out(spec.driver, spec.mode)
         });
         let lost = prepared_sandboxed && !holds;
         if lost {
+            let mode = state.child_specs.get(&self.worker).map(|spec| spec.mode);
             if let Some(spec) = state.child_specs.get_mut(&self.worker) {
                 spec.sandboxed = None;
             }
@@ -290,6 +292,15 @@ impl DelegationHooks for Hooks {
                     launch
                         .argv_tail
                         .drain(at..(at + 2).min(launch.argv_tail.len()));
+                }
+                // A plan worker's `Bash` came with its sandbox, and goes with it.
+                if let (Some(mode), Some(at)) =
+                    (mode, launch.argv_tail.iter().position(|a| a == "--tools"))
+                {
+                    if let Some(tools) = launch.argv_tail.get_mut(at + 1) {
+                        *tools =
+                            agent_core::delegation::launch::claude_child_tools_unsandboxed(mode);
+                    }
                 }
             }
             tracing::info!(worker = %self.worker, "a worker's commands ask again: its sandbox was withdrawn before it started");

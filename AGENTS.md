@@ -786,8 +786,9 @@ Architectural mandates, standards, and workflows for this codebase.
   `--restricted` refuses both isolations outright), so its tool calls reach `can_use_tool` like any
   other. `isolation: "worktree"` runs in `<folder>/.claude/worktrees/agent-<id>`, inside the
   worker's folder and so its lease; its edits are judged there, possibly as sensitive (the
-  `.claude/` path), which only asks more. `decide` still refuses a call whose input names `mode`,
-  `permissionMode`, `permission_mode` or an `isolation` of any value: defence in depth for a CLI
+  `.claude/` path), which only asks more. `decide` still refuses a call whose input has a top-level
+  `mode`, `permissionMode`, `permission_mode`, `permissions` or `isolation` that is not null
+  (matched by key, in any case or separator): defence in depth for a CLI
   that may one day raise `can_use_tool` for the call or honour such a field. If a version breaks (a)
   or (b), the tool must come out of the list.
   `claude::tests::a_remote_isolation_call_is_read_as_a_local_sub_agent` pins (b) from a recorded

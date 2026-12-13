@@ -259,6 +259,55 @@ pub const KIND_NAMES: [&str; 8] = [
     "at_kind_other",
 ];
 
+/// The activity panel's card colours, by [`CARD_KINDS`] (agent cards, background-task cards): the
+/// fill of a card, then the colour of its glow and outline while it runs. Palette names like
+/// every other: a bundled scheme defines them from its state colours ([`Chrome::glow`],
+/// [`Chrome::card_fill`]), the system theme from the desktop's ([`system_card_value`]), and
+/// desktop high contrast without a hue.
+pub const CARD_NAMES: [&str; 4] = [
+    "at_card_agent",
+    "at_card_task",
+    "at_glow_agent",
+    "at_glow_task",
+];
+/// How many kinds of card there are: the first [`CARD_KINDS`] names are fills, the rest glows.
+pub const CARD_KINDS: usize = 2;
+
+/// Each kind of card's glow: tone `a` moved `t` of the way to tone `b`. Agents lean violet, a
+/// background task teal, apart from each other and from the waiting (yellow) and failed (red)
+/// outlines.
+const GLOW_RECIPES: [(Tone, Tone, f64); CARD_KINDS] = [
+    (Tone::Info, Tone::Danger, 0.3),
+    (Tone::Success, Tone::Info, 0.5),
+];
+/// How much of its glow colour a card's fill takes (the rest is the strong surface).
+const CARD_TINT: f64 = 0.08;
+
+/// A card name's value under the system theme: the glow from [`GLOW_RECIPES`] over the desktop's
+/// colours, the fill the strong surface tinted by it. Under high contrast the glow is the text
+/// colour and the fill the window's own, so no card leans on a hue.
+fn system_card_value(index: usize, high_contrast: bool) -> String {
+    let kind = index % CARD_KINDS;
+    let (a, b, t) = GLOW_RECIPES[kind];
+    let glow = if high_contrast {
+        "@window_fg_color".to_owned()
+    } else if a == b {
+        system_tone(a).to_owned()
+    } else {
+        format!("mix({}, {}, {t})", system_tone(a), system_tone(b))
+    };
+    let surface = "mix(@window_bg_color, @accent_bg_color, 0.14)";
+    if index < CARD_KINDS {
+        if high_contrast {
+            "@window_bg_color".to_owned()
+        } else {
+            format!("mix({surface}, {glow}, {CARD_TINT})")
+        }
+    } else {
+        glow
+    }
+}
+
 /// The style class that draws a widget's foreground (a symbolic icon) in its kind's colour.
 const KIND_CLASSES: [&str; 8] = [
     "kind-read",
@@ -428,6 +477,12 @@ fn system_css(high_contrast: bool) -> String {
         css.push_str(&format!(
             "@define-color {name} {};\n",
             system_kind_value(index, high_contrast)
+        ));
+    }
+    for (index, name) in CARD_NAMES.iter().enumerate() {
+        css.push_str(&format!(
+            "@define-color {name} {};\n",
+            system_card_value(index, high_contrast)
         ));
     }
     css.push_str(&format!("@define-color {SHADOW_NAME} {SYSTEM_SHADOW};\n"));
@@ -806,10 +861,38 @@ impl Chrome {
         }
     }
 
+    /// Kind `kind`'s glow ([`GLOW_RECIPES`]), lifted to [`MIN_NON_TEXT_CONTRAST`] on every
+    /// [`Self::control_grounds`] and on the card's own fill: it outlines a card and must be seen.
+    pub fn glow(&self, kind: usize) -> Rgb {
+        let (a, b, t) = GLOW_RECIPES[kind % CARD_KINDS];
+        let mixed = self.tone(a).mix(self.tone(b), t);
+        let mut grounds = self.control_grounds().to_vec();
+        grounds.push(self.surface_strong);
+        let toward_fg = mixed.readable_on_all(&grounds, self.fg, MIN_NON_TEXT_CONTRAST);
+        if toward_fg.reads_on_all(&grounds, MIN_NON_TEXT_CONTRAST) {
+            toward_fg
+        } else {
+            toward_fg.readable_on_all(&grounds, self.fg_strong, MIN_NON_TEXT_CONTRAST)
+        }
+    }
+
+    /// Kind `kind`'s card fill: the strong surface, a little toward its glow.
+    pub fn card_fill(&self, kind: usize) -> Rgb {
+        self.surface_strong.mix(self.glow(kind), CARD_TINT)
+    }
+
     /// The stylesheet that defines every name, and maps libadwaita's own colours onto them.
     pub fn css(&self) -> String {
         let mut css = String::new();
         for (name, colour) in self.named() {
+            css.push_str(&format!("@define-color {name} {};\n", colour.hex()));
+        }
+        for (index, name) in CARD_NAMES.iter().enumerate() {
+            let colour = if index < CARD_KINDS {
+                self.card_fill(index)
+            } else {
+                self.glow(index)
+            };
             css.push_str(&format!("@define-color {name} {};\n", colour.hex()));
         }
         for (index, name) in KIND_NAMES.iter().enumerate() {
@@ -1286,6 +1369,7 @@ mod tests {
             .map(|(name, _)| *name)
             .collect();
         defined.push(SHADOW_NAME);
+        defined.extend(CARD_NAMES);
         let sheets = [
             ("main.rs", include_str!("main.rs")),
             ("style.css", include_str!("chat/view/style.css")),
@@ -1749,6 +1833,136 @@ mod tests {
                 KIND_NAMES.len() - 1,
                 "{choice}: two kinds alike"
             );
+        }
+    }
+
+    /// Every scheme defines the activity panel's card colours: bundled ones as hex, the system
+    /// theme from the desktop's colours only, and under high contrast without a hue.
+    #[test]
+    fn every_scheme_defines_the_card_colours() {
+        for choice in ThemeChoice::ALL {
+            let Some(chrome) = Chrome::for_choice(choice) else {
+                continue;
+            };
+            let css = chrome.css();
+            for name in CARD_NAMES {
+                assert!(
+                    css.contains(&format!("@define-color {name} #")),
+                    "{choice}: {name}"
+                );
+            }
+        }
+        for high_contrast in [false, true] {
+            let css = system_css(high_contrast);
+            for (index, name) in CARD_NAMES.iter().enumerate() {
+                let value = system_card_value(index, high_contrast);
+                assert!(css.contains(&format!("@define-color {name} {value};")));
+                assert!(
+                    !value.contains('#') && value.contains('@'),
+                    "{name}: {value}"
+                );
+                if high_contrast && index >= CARD_KINDS {
+                    assert_eq!(
+                        value, "@window_fg_color",
+                        "{name}: a hue under high contrast"
+                    );
+                }
+            }
+        }
+    }
+
+    /// In every bundled scheme each glow is seen (3:1) on every surface and on both card fills,
+    /// the two glows are apart, and the text a card holds reads (AA) on its fill.
+    #[test]
+    fn every_bundled_schemes_cards_are_seen_and_read() {
+        for choice in ThemeChoice::ALL {
+            let Some(c) = Chrome::for_choice(choice) else {
+                continue;
+            };
+            assert_ne!(c.glow(0).hex(), c.glow(1).hex(), "{choice}: glows alike");
+            assert_ne!(
+                c.card_fill(0).hex(),
+                c.card_fill(1).hex(),
+                "{choice}: fills alike"
+            );
+            for kind in 0..CARD_KINDS {
+                let fill = c.card_fill(kind);
+                let mut grounds = c.control_grounds().to_vec();
+                grounds.extend([c.surface_strong, fill]);
+                for ground in grounds {
+                    let ratio = c.glow(kind).contrast(ground);
+                    assert!(
+                        ratio >= MIN_NON_TEXT_CONTRAST,
+                        "{choice}: glow {kind} on {} at {ratio:.2}:1",
+                        ground.hex()
+                    );
+                }
+                for (role, text) in [
+                    ("fg", c.fg),
+                    ("fg_strong", c.fg_strong),
+                    ("fg_soft", c.fg_soft),
+                ] {
+                    let ratio = text.contrast(fill);
+                    assert!(
+                        ratio >= MIN_TEXT_CONTRAST,
+                        "{choice}: {role} on card {kind} at {ratio:.2}:1"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The system theme's glows are seen on libadwaita's light and dark windows and on the
+    /// card fills made from them, the text reads on those fills, and the glows stay apart.
+    #[test]
+    fn a_system_themes_cards_are_seen_and_read_on_adwaita() {
+        let h = Rgb::from_hex;
+        // (accent, success, warning, error), the window and its accent background, and the text
+        // (Adwaita's own is 80 % opaque, its secondary 90 % of that).
+        for (mode, tones, window, accent_bg, text) in [
+            (
+                "light",
+                [h(0x1c71d8), h(0x1b8553), h(0x9c6e03), h(0xc01c28)],
+                h(0xfafafb),
+                h(0x3584e4),
+                Rgb(0.0, 0.0, 0.0),
+            ),
+            (
+                "dark",
+                [h(0x78aeed), h(0x8ff0a4), h(0xf8e45c), h(0xff7b63)],
+                h(0x222226),
+                h(0x3584e4),
+                Rgb::WHITE,
+            ),
+        ] {
+            let tone = |t: Tone| match t {
+                Tone::Info => tones[0],
+                Tone::Success => tones[1],
+                Tone::Warning => tones[2],
+                Tone::Danger => tones[3],
+                Tone::Dim => unreachable!("no card is dim"),
+            };
+            let surface = window.mix(accent_bg, 0.14);
+            let mut seen = std::collections::HashSet::new();
+            for (kind, (a, b, t)) in GLOW_RECIPES.iter().enumerate() {
+                let glow = tone(*a).mix(tone(*b), *t);
+                let fill = surface.mix(glow, CARD_TINT);
+                for ground in [window, surface, fill] {
+                    let ratio = glow.contrast(ground);
+                    assert!(
+                        ratio >= MIN_NON_TEXT_CONTRAST,
+                        "{mode}: glow {kind} on {} at {ratio:.2}:1",
+                        ground.hex()
+                    );
+                }
+                let soft = fill.mix(text, 0.9 * 0.8);
+                let ratio = soft.contrast(fill);
+                assert!(
+                    ratio >= MIN_TEXT_CONTRAST,
+                    "{mode}: soft text on card {kind} at {ratio:.2}:1"
+                );
+                assert!(seen.insert(glow.hex()), "{mode}: glow {kind} alike");
+            }
         }
     }
 

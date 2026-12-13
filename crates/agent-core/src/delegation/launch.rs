@@ -188,6 +188,18 @@ pub fn inherited_mcp_cwd(folder: &str, own: Option<&str>) -> String {
 /// worker's worktree.
 const ENV_PROGRAM: &str = "/usr/bin/env";
 
+/// The arguments of [`ENV_PROGRAM`] that run `command` in `cwd`; `None` when it cannot
+/// (`env` would read a name holding `=` as a variable).
+fn chdir_args(cwd: &str, command: &str) -> Option<[String; 3]> {
+    (!command.contains('=')).then(|| {
+        [
+            format!("--chdir={cwd}"),
+            "--".to_owned(),
+            command.to_owned(),
+        ]
+    })
+}
+
 fn shell_quoted(text: &str) -> String {
     format!("'{}'", text.replace('\'', r"'\''"))
 }
@@ -211,14 +223,10 @@ impl InheritedMcpServer {
         let Some(command) = self.config.get("command").and_then(Value::as_str) else {
             return false;
         };
-        if command.contains('=') {
+        let Some(args) = chdir_args(&cwd, command) else {
             return false;
-        }
-        let mut args = vec![
-            Value::String(format!("--chdir={cwd}")),
-            "--".into(),
-            command.into(),
-        ];
+        };
+        let mut args: Vec<Value> = args.map(Value::from).into();
         if let Some(own) = self.config.get("args").and_then(Value::as_array) {
             args.extend(own.iter().cloned());
         }
@@ -551,6 +559,22 @@ impl ChildMcpGrants {
         self
     }
 
+    /// Makes every explicit grant start in `folder`, the root thread's, as an inherited server
+    /// does ([`InheritedMcpServer::start_in`]): Claude starts it in the worker's folder. How
+    /// many were left out, their command holding `=`.
+    pub fn start_explicit_in(&mut self, folder: &str) -> usize {
+        let before = self.servers.len();
+        self.servers.retain_mut(|server| {
+            let Some(chdir) = chdir_args(folder, &server.command) else {
+                return false;
+            };
+            server.command = ENV_PROGRAM.to_owned();
+            server.args.splice(0..0, chdir);
+            true
+        });
+        before - self.servers.len()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.servers.is_empty() && self.inherited.is_empty()
     }
@@ -588,6 +612,10 @@ impl ChildMcpGrants {
             .iter()
             .find(|s| s.name == server)
             .is_some_and(|s| s.tools.iter().any(|t| t == tool))
+    }
+
+    pub fn clear_explicit(&mut self) {
+        self.servers.clear();
     }
 
     pub fn clear(&mut self) {
@@ -2241,5 +2269,28 @@ mod tests {
                 "{not_absolute}"
             );
         }
+    }
+
+    #[test]
+    fn an_explicit_grant_starts_in_the_roots_folder_and_keeps_its_tools() {
+        let mut plain = sample_server("docs", &["read"]);
+        plain.command = "/opt/docs".into();
+        plain.args = vec!["--stdio".into()];
+        let mut odd = sample_server("odd", &["read"]);
+        odd.command = "/opt/a=b".into();
+        let mut grants = ChildMcpGrants::try_from_servers(vec![plain, odd]).expect("grants");
+        assert_eq!(grants.start_explicit_in("/root/thread"), 1);
+        let [server] = grants.servers() else {
+            panic!("{grants:?}");
+        };
+        assert_eq!(server.command, "/usr/bin/env");
+        assert_eq!(
+            server.args,
+            ["--chdir=/root/thread", "--", "/opt/docs", "--stdio"]
+        );
+        assert!(grants.allows_tool("docs", "read"));
+        let overlay = binding().claude_child_overlay(7, &grants);
+        assert_eq!(overlay["mcpServers"]["docs"]["command"], "/usr/bin/env");
+        assert!(overlay["mcpServers"]["odd"].is_null());
     }
 }

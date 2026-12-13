@@ -850,7 +850,8 @@ Architectural mandates, standards, and workflows for this codebase.
   takes no `cwd`, so a stdio command is run as `/usr/bin/env --chdir=<folder> -- <command>`
   (`InheritedMcpServer::start_in`; a command holding `=` is left out) and a `headersHelper`
   changes folder first: the definition's own `cwd` when absolute, else from the root thread's
-  folder. `system/init` read-back requires the exact overlay
+  folder. An explicit `child_mcp_servers` grant is run the same way from the root thread's
+  folder (`ChildMcpGrants::start_explicit_in`), and not at all when that folder is unknown. `system/init` read-back requires the exact overlay
   server set. In `ChildAuthority`, inherited servers require `Capability::Network` when
   capabilities are declared; writing workers defer with `rule_may_apply` enabled (like explicit
   `child_mcp_servers`), while plan workers defer with `rule_may_apply` disabled so the user is

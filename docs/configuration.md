@@ -238,7 +238,8 @@ authority enforces the exact tool allowlist on every call, regardless of what th
 advertises, and never grants shell, file edit, delegation or unrelated MCP access. This
 setting affects delegated Claude children only (never roots, Codex, Antigravity or Local).
 
-Use an absolute executable path. Arguments are trusted launch configuration: use absolute
+Use an absolute executable path. The server starts in the conversation's folder, never in the
+worker's worktree. Arguments are trusted launch configuration: use absolute
 paths for scripts and configuration files, outside any workspace the child can edit.
 Servers inherit the child's ordinary environment; there is no per-server `env` field,
 and the delegation bridge token is supplied only to `agent_terminal`. A server requiring

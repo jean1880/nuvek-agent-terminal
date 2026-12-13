@@ -210,6 +210,27 @@ fn prepare_with(
             grants = grants.with_inherited(inherited);
             notices = load_notices;
         }
+        // An explicit grant starts outside the worktree too; with no folder known, not at all.
+        if !grants.servers().is_empty() {
+            match &req.mcp_folder {
+                Some(folder) => {
+                    let left = grants.start_explicit_in(folder);
+                    if left > 0 {
+                        notices.push(format!(
+                            "Skipped {left} child MCP server(s) whose command cannot be started \
+                             outside the worker's folder (it holds '=')."
+                        ));
+                    }
+                }
+                None => {
+                    grants.clear_explicit();
+                    notices.push(
+                        "Skipped the child MCP servers: this conversation's folder is unknown."
+                            .to_owned(),
+                    );
+                }
+            }
+        }
         grants
     } else {
         ChildMcpGrants::default()
@@ -354,6 +375,7 @@ mod tests {
             rundir,
             child_mcp: ChildMcpGrants::default(),
             inherit_mcp: None,
+            mcp_folder: Some("/root/thread".to_owned()),
             sandboxed: None,
         }
     }
@@ -756,7 +778,11 @@ mod tests {
         let mut child_req = request(Driver::Claude, Role::Child, dir.clone());
         child_req.child_mcp = grants.clone();
         let child = prepare_with(&child_req, [9; 32], 11).expect("child");
-        assert_eq!(child.child_mcp, grants);
+        // The same servers, each started in the root thread's folder.
+        let mut started = grants.clone();
+        assert_eq!(started.start_explicit_in("/root/thread"), 0);
+        assert_eq!(child.child_mcp, started);
+        assert_ne!(child.child_mcp, grants);
         assert!(!child.launch.argv_tail.iter().any(|a| a.contains("mcp__")));
         let path = child.overlay.clone().expect("overlay");
         let json: Value =

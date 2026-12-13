@@ -113,6 +113,8 @@ pub(crate) struct BindingRequest {
     pub instance: InstanceNonce,
     pub rundir: RuntimeDir,
     /// Snapshot of validated explicit child MCP grants for this generation (Claude children only).
+    /// The root thread's folder, where an explicit `child_mcp` server starts.
+    pub mcp_folder: Option<String>,
     pub child_mcp: ChildMcpGrants,
     /// When `Some`, inherit the root's MCP servers from these locations (Claude children only,
     /// read off the main thread during `prepare_binding`).

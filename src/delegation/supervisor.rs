@@ -3861,6 +3861,7 @@ impl Supervisor {
             .get(worker)
             .map(|w| w.root.clone())
             .and_then(|root| self.root_folder(&root));
+        let mcp_folder = root_dir.clone();
         let inherit_mcp = match root_dir {
             Some(root_dir)
                 if role == Role::Child
@@ -3897,6 +3898,7 @@ impl Supervisor {
                 agent_core::delegation::launch::ChildMcpGrants::default()
             },
             inherit_mcp,
+            mcp_folder,
             sandboxed: sandboxed.filter(|_| role == Role::Child && driver == Driver::Claude),
         };
         if !opted_in(profile) {

@@ -470,6 +470,11 @@ pub enum Action {
     /// Run a separate one-shot process (agy `-p /model --output-format json`); its stdout goes
     /// to [`Adapter::feed_side`] with the same request id.
     SideProcess { id: String, argv: Vec<String> },
+    /// Call [`Adapter::on_timeout`] after this delay, only on this process's adapter.
+    WakeAfter {
+        id: String,
+        after: std::time::Duration,
+    },
 }
 
 /// What an adapter has to say outside a call's return value (see [`Adapter::drain_outbox`]).
@@ -556,6 +561,10 @@ pub trait Adapter {
     fn feed_stderr(&mut self, line: &str) -> Vec<Envelope>;
     /// Whole stdout of a finished [`Action::SideProcess`].
     fn feed_side(&mut self, id: &str, stdout: &str, success: bool) -> Vec<Envelope>;
+    /// A requested wake-up. An answered or retired request must produce nothing.
+    fn on_timeout(&mut self, _id: &str) -> Vec<Envelope> {
+        Vec::new()
+    }
     /// The process exited: close open items as interrupted, expire live approvals.
     fn on_exit(&mut self, code: Option<i32>) -> Vec<Envelope>;
     /// Output the adapter produced on its own initiative: actions to carry out like

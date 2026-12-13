@@ -324,6 +324,10 @@ struct RequestScope {
     turn: Option<String>,
 }
 
+type FileChangeKey = (RequestScope, String);
+
+const PATCH_METADATA_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
 pub struct CodexAdapter {
     caps: Capabilities,
     client_version: String,
@@ -379,7 +383,10 @@ pub struct CodexAdapter {
     reasoning: HashMap<String, BoundedText>,
     /// The `changes` of each open `fileChange` item: its approval request carries no path or
     /// diff, so the card and the app's rules take them from here.
-    file_changes: HashMap<String, Value>,
+    file_changes: HashMap<FileChangeKey, Value>,
+    /// Cards held until their item supplies paths, or their bounded metadata wait ends.
+    waiting_patches: HashMap<String, ApprovalCard>,
+    completed_patches: HashSet<FileChangeKey>,
     /// Each open `mcpToolCall` item, by item id.
     mcp_calls: HashMap<String, McpCall>,
     /// While a `thread/resume` is unanswered: the `thread/start` params to fall back on when it
@@ -449,6 +456,8 @@ impl CodexAdapter {
             texts: HashMap::new(),
             reasoning: HashMap::new(),
             file_changes: HashMap::new(),
+            waiting_patches: HashMap::new(),
+            completed_patches: HashSet::new(),
             mcp_calls: HashMap::new(),
             resume_fallback: None,
             workers: BTreeMap::new(),
@@ -573,7 +582,7 @@ impl CodexAdapter {
     /// A patch approval's card title, from the paths of the item that started it.
     fn file_change_title(&self, params: &Value) -> String {
         let paths: Vec<&str> = s(params, "itemId")
-            .and_then(|id| self.file_changes.get(id))
+            .and_then(|id| self.file_changes.get(&self.file_change_key(params, id)))
             .and_then(Value::as_array)
             .map(|c| c.iter().filter_map(|ch| s(ch, "path")).collect())
             .unwrap_or_default();
@@ -735,7 +744,33 @@ impl CodexAdapter {
         }
         if !self.workers.contains_key(id) {
             // Notifications about unrelated threads share this transport on newer servers.
+            // Their approvals share it too. Keep only the scoped patch metadata needed to
+            // judge those requests; never let their items or turns alter the main transcript.
+            if self.thread_id.is_some() && !self.stale_explicit_turn(params) {
+                match method {
+                    "item/started" | "item/completed" => {
+                        let item = params.get("item").unwrap_or(&Value::Null);
+                        if s(item, "type") == Some("fileChange") {
+                            if method == "item/started" {
+                                self.start_file_change(params, item, out);
+                            } else {
+                                self.finish_file_change(params, item, out);
+                            }
+                        }
+                    }
+                    "item/fileChange/patchUpdated" => self.update_file_change(params, out),
+                    "turn/completed" => {
+                        let scope = self.notification_turn_scope(params);
+                        self.retire_turn_requests(scope, out);
+                    }
+                    "thread/closed" => self.retire_thread_requests(id, out),
+                    _ => {}
+                }
+            }
             return self.thread_id.is_some();
+        }
+        if method.starts_with("item/") && self.stale_explicit_turn(params) {
+            return true;
         }
         let before = (self.workers.clone(), self.worker_waits.clone());
         match method {
@@ -783,12 +818,20 @@ impl CodexAdapter {
             }
             "item/started" | "item/completed" => {
                 let item = params.get("item").unwrap_or(&Value::Null);
+                if s(item, "type") == Some("fileChange") {
+                    if method == "item/started" {
+                        self.start_file_change(params, item, out);
+                    } else {
+                        self.finish_file_change(params, item, out);
+                    }
+                }
                 self.track_collaboration(item, method == "item/completed", out);
                 let (kind, title, _) = item_info(item);
                 if !matches!(kind, ItemKind::AssistantMessage | ItemKind::Reasoning) {
                     self.worker(id).activity = Some(title);
                 }
             }
+            "item/fileChange/patchUpdated" => self.update_file_change(params, out),
             _ => {}
         }
         if before != (self.workers.clone(), self.worker_waits.clone()) {
@@ -889,7 +932,8 @@ impl CodexAdapter {
     fn close_all(&mut self, out: &mut Vec<Envelope>) {
         for id in std::mem::take(&mut self.open_items) {
             // An item cut short never completes: its patch must not outlive it.
-            self.file_changes.remove(&id);
+            self.file_changes
+                .retain(|(scope, item), _| scope.thread != self.thread_id || item != &id);
             self.mcp_calls.remove(&id);
             for (stream, text) in [
                 (StreamKind::Assistant, self.texts.remove(&id)),
@@ -911,6 +955,125 @@ impl CodexAdapter {
         }
     }
 
+    fn file_change_key(&self, params: &Value, id: &str) -> FileChangeKey {
+        (self.request_scope(params), id.to_owned())
+    }
+
+    fn start_file_change(&mut self, params: &Value, item: &Value, out: &mut Vec<Envelope>) {
+        let Some(id) = s(item, "id") else { return };
+        let key = self.file_change_key(params, id);
+        if self.completed_patches.contains(&key) {
+            return;
+        }
+        // Even a start without changes opens the item: a patchUpdated before the approval
+        // must be able to fill it, while an update for an item never started stays orphaned.
+        let changes = item
+            .get("changes")
+            .filter(|c| c.is_array())
+            .cloned()
+            .unwrap_or(Value::Null);
+        self.file_changes.insert(key.clone(), changes);
+        self.release_patch_metadata(&key, out);
+    }
+
+    fn update_file_change(&mut self, params: &Value, out: &mut Vec<Envelope>) {
+        let Some(id) = s(params, "itemId") else {
+            return;
+        };
+        let key = self.file_change_key(params, id);
+        let waiting = self.approvals.iter().any(|(request, pending)| {
+            pending.scope == key.0
+                && pending.item == key.1
+                && self.waiting_patches.contains_key(request)
+        });
+        // An orphan delta cannot seed metadata for a later item or revive a completed one.
+        if self.completed_patches.contains(&key)
+            || !(self.file_changes.contains_key(&key) || waiting)
+        {
+            return;
+        }
+        if let Some(changes) = params.get("changes").filter(|c| c.is_array()) {
+            if changes.as_array().is_some_and(Vec::is_empty)
+                && self
+                    .file_changes
+                    .get(&key)
+                    .and_then(Value::as_array)
+                    .is_some_and(|known| !known.is_empty())
+            {
+                return;
+            }
+            self.file_changes.insert(key.clone(), changes.clone());
+            self.release_patch_metadata(&key, out);
+        }
+    }
+
+    fn finish_file_change(&mut self, params: &Value, item: &Value, out: &mut Vec<Envelope>) {
+        let Some(id) = s(item, "id") else { return };
+        let key = self.file_change_key(params, id);
+        self.file_changes.remove(&key);
+        self.completed_patches.insert(key.clone());
+        let requests: Vec<_> = self
+            .approvals
+            .iter()
+            .filter(|(request, pending)| {
+                pending.scope == key.0
+                    && pending.item == key.1
+                    && self.waiting_patches.contains_key(*request)
+            })
+            .map(|(request, _)| request.clone())
+            .collect();
+        for request in requests {
+            self.waiting_patches.remove(&request);
+            if let Some(pending) = self.approvals.remove(&request) {
+                self.remember_settled_request(request.clone(), pending.scope);
+                out.push(
+                    Envelope::new(Event::ApprovalExpired)
+                        .item(id)
+                        .request(request),
+                );
+            }
+        }
+    }
+
+    fn release_patch_metadata(&mut self, item: &FileChangeKey, out: &mut Vec<Envelope>) {
+        if self.waiting_patches.is_empty() {
+            return;
+        }
+        let Some(changes) = self
+            .file_changes
+            .get(item)
+            .filter(|c| c.as_array().is_some_and(|c| !c.is_empty()))
+            .cloned()
+        else {
+            return;
+        };
+        let mut requests: Vec<_> = self
+            .approvals
+            .iter()
+            .filter(|(request, pending)| {
+                pending.scope == item.0
+                    && pending.item == item.1
+                    && self.waiting_patches.contains_key(*request)
+            })
+            .map(|(request, _)| request.clone())
+            .collect();
+        requests.sort();
+        for request in requests {
+            if let (Some(pending), Some(mut card)) = (
+                self.approvals.remove(&request),
+                self.waiting_patches.remove(&request),
+            ) {
+                if let Some(input) = card.input.as_object_mut() {
+                    input.insert("changes".into(), changes.clone());
+                }
+                if card.reason.is_none() {
+                    card.title = Some(self.file_change_title(&card.input));
+                }
+                self.publish_approval(request, pending, card, out);
+            }
+        }
+    }
+
     fn on_item_started(&mut self, params: &Value, out: &mut Vec<Envelope>) {
         let Some(item) = params.get("item") else {
             out.push(Envelope::new(Event::Unknown));
@@ -926,9 +1089,13 @@ impl CodexAdapter {
         self.track_collaboration(item, false, out);
         let (kind, title, input) = item_info(item);
         if kind == ItemKind::FileChange {
-            if let Some(changes) = input.clone().filter(Value::is_array) {
-                self.file_changes.insert(id.to_owned(), changes);
+            if self
+                .completed_patches
+                .contains(&self.file_change_key(params, id))
+            {
+                return;
             }
+            self.start_file_change(params, item, out);
         }
         if s(item, "type") == Some("mcpToolCall") {
             if let (Some(server), Some(tool)) = (s(item, "server"), s(item, "tool")) {
@@ -967,7 +1134,9 @@ impl CodexAdapter {
             return;
         }
         self.track_collaboration(item, true, out);
-        self.file_changes.remove(id);
+        if s(item, "type") == Some("fileChange") {
+            self.finish_file_change(params, item, out);
+        }
         self.mcp_calls.remove(id);
         let (kind, title, input) = item_info(item);
         let viewed = (s(item, "type") == Some("imageView"))
@@ -1167,12 +1336,8 @@ impl CodexAdapter {
                 }
             }
             "item/fileChange/patchUpdated" => {
+                self.update_file_change(params, out);
                 if let Some(id) = s(params, "itemId") {
-                    if let Some(changes) = params.get("changes").filter(|c| c.is_array()) {
-                        if let Some(known) = self.file_changes.get_mut(id) {
-                            known.clone_from(changes);
-                        }
-                    }
                     let diff = params
                         .get("changes")
                         .and_then(Value::as_array)
@@ -1237,6 +1402,7 @@ impl CodexAdapter {
                 if let Some((key, p)) = approval
                     .and_then(|key| self.approvals.remove(&key).map(|pending| (key, pending)))
                 {
+                    self.waiting_patches.remove(&key);
                     self.remember_settled_request(key.clone(), p.scope.clone());
                     out.push(
                         Envelope::new(Event::ApprovalExpired)
@@ -1380,15 +1546,24 @@ impl CodexAdapter {
         self.finish_effective_mode(out);
     }
 
-    /// Expire only this turn's unanswered requests, including requests with no item/started.
+    /// Expire this turn's requests and patch metadata, including entries whose turn was not
+    /// reported. Turnless MCP forms are separate and survive a turn ending.
     fn retire_turn_requests(&mut self, scope: RequestScope, out: &mut Vec<Envelope>) {
+        let retires = |pending: &RequestScope| {
+            pending.thread == scope.thread && (pending.turn == scope.turn || pending.turn.is_none())
+        };
+        self.file_changes
+            .retain(|(item_scope, _), _| !retires(item_scope));
+        self.completed_patches
+            .retain(|(item_scope, _)| !retires(item_scope));
         remember_bounded(
             &mut self.ended_turns,
             &mut self.ended_turn_order,
             scope.clone(),
             TURN_TOMBSTONE_LIMIT,
         );
-        for (key, pending) in take_sorted_where(&mut self.approvals, |p| p.scope == scope) {
+        for (key, pending) in take_sorted_where(&mut self.approvals, |p| retires(&p.scope)) {
+            self.waiting_patches.remove(&key);
             out.push(
                 Envelope::new(Event::ApprovalExpired)
                     .item(pending.item)
@@ -1424,6 +1599,10 @@ impl CodexAdapter {
     }
 
     fn retire_thread_requests(&mut self, thread: &str, out: &mut Vec<Envelope>) {
+        self.file_changes
+            .retain(|(scope, _), _| scope.thread.as_deref() != Some(thread));
+        self.completed_patches
+            .retain(|(scope, _)| scope.thread.as_deref() != Some(thread));
         let scopes: HashSet<RequestScope> = self
             .approvals
             .values()
@@ -1668,6 +1847,14 @@ impl CodexAdapter {
             return;
         }
         let item = s(params, "itemId").unwrap_or_default().to_owned();
+        if method == "item/fileChange/requestApproval"
+            && (self.approvals.contains_key(&key)
+                || self
+                    .completed_patches
+                    .contains(&self.file_change_key(params, &item)))
+        {
+            return;
+        }
         let remembers = if method == "item/commandExecution/requestApproval" {
             let command = s(params, "command");
             let cwd = s(params, "cwd");
@@ -1723,12 +1910,13 @@ impl CodexAdapter {
                 .unwrap_or(options.len());
             options.insert(at, Decision::Deny);
         }
-        // A patch approval names no file: its changes come from the item that started it.
+        // A patch approval names no file: its changes come from the matching live item.
         let mut input = params.clone();
         if method == "item/fileChange/requestApproval" {
-            if let (Some(obj), Some(changes)) =
-                (input.as_object_mut(), self.file_changes.get(&item))
-            {
+            if let (Some(obj), Some(changes)) = (
+                input.as_object_mut(),
+                self.file_changes.get(&self.file_change_key(params, &item)),
+            ) {
                 obj.entry("changes").or_insert_with(|| changes.clone());
             }
         }
@@ -1747,6 +1935,28 @@ impl CodexAdapter {
             reason: s(params, "reason").map(str::to_owned),
             remembers,
         };
+        if tool == "file_change"
+            && !card
+                .input
+                .get("changes")
+                .and_then(Value::as_array)
+                .is_some_and(|c| !c.is_empty())
+            && !self
+                .completed_patches
+                .contains(&self.file_change_key(params, &pending.item))
+        {
+            // Keep the RPC live, but do not judge an edit until its metadata has had time to
+            // arrive. A duplicate neither restarts the bound nor publishes an incomplete card.
+            if !self.waiting_patches.contains_key(&key) {
+                self.outbox.actions.push(Action::WakeAfter {
+                    id: key.clone(),
+                    after: PATCH_METADATA_WAIT,
+                });
+                self.waiting_patches.insert(key.clone(), card);
+                self.approvals.insert(key, pending);
+            }
+            return;
+        }
         self.publish_approval(key, pending, card, out);
     }
 
@@ -2407,6 +2617,8 @@ impl Adapter for CodexAdapter {
         self.texts.clear();
         self.reasoning.clear();
         self.file_changes.clear();
+        self.waiting_patches.clear();
+        self.completed_patches.clear();
         self.mcp_calls.clear();
         self.resume_fallback = None;
         // Reconnecting the same thread forgets live certainty, not its worker history. A newly
@@ -2837,7 +3049,22 @@ impl Adapter for CodexAdapter {
         Vec::new() // Codex runs no side processes
     }
 
+    fn on_timeout(&mut self, id: &str) -> Vec<Envelope> {
+        let mut out = Vec::new();
+        if let (Some(card), Some(pending)) = (
+            self.waiting_patches.remove(id),
+            self.approvals.get(id).cloned(),
+        ) {
+            // Still no metadata: the ordinary gates see no paths and must ask.
+            self.publish_approval(id.to_owned(), pending, card, &mut out);
+        }
+        out
+    }
+
     fn on_exit(&mut self, code: Option<i32>) -> Vec<Envelope> {
+        self.waiting_patches.clear();
+        self.file_changes.clear();
+        self.completed_patches.clear();
         self.settled_requests.clear();
         self.turnless_settled.clear();
         self.worker_turns.clear();
@@ -5503,10 +5730,11 @@ mod tests {
     #[test]
     fn a_string_request_id_is_echoed_verbatim_and_file_changes_are_approvals_too() {
         let mut a = started(Mode::Ask);
-        let ev = a.feed(&approval_request(
+        let mut ev = a.feed(&approval_request(
             "\"req-a\"",
             "item/fileChange/requestApproval",
         ));
+        ev.extend(patch_deadline(&mut a));
         assert!(
             matches!(&ev[0].event, Event::ApprovalRequested { tool, title: Some(t), .. }
             if tool == "file_change" && t == "why")
@@ -5575,7 +5803,8 @@ mod tests {
         }
         // A file change names no decisions: the plain ones, Session and Always included.
         let mut a = started(Mode::Ask);
-        let ev = a.feed(&w0_request(W0_EDIT, "item/fileChange/requestApproval"));
+        let mut ev = a.feed(&w0_request(W0_EDIT, "item/fileChange/requestApproval"));
+        ev.extend(patch_deadline(&mut a));
         assert!(
             matches!(&ev[0].event, Event::ApprovalRequested { options, .. } if options == &ALL_DECISIONS.to_vec())
         );
@@ -5682,7 +5911,7 @@ mod tests {
             let mut a = started(Mode::Ask);
             a.feed(r#"{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"tu"}}}"#);
             begin(&mut a, "p1");
-            assert!(a.file_changes.contains_key("p1"));
+            assert!(a.file_changes.keys().any(|(_, id)| id == "p1"));
             a.feed(
                 &json!({"method": "turn/completed", "params": {"threadId": "th-1",
                 "turn": {"id": "tu", "status": end}}})
@@ -5694,6 +5923,351 @@ mod tests {
         begin(&mut a, "p2");
         a.on_exit(Some(1));
         assert!(a.file_changes.is_empty(), "exit");
+    }
+
+    #[test]
+    fn native_child_patch_approval_keeps_the_started_items_paths() {
+        let mut a = in_turn();
+        a.feed(
+            &json!({"method":"thread/started","params":{"thread":{
+            "id":"child", "parentThreadId":"th-1"}}})
+            .to_string(),
+        );
+        a.feed(
+            &json!({"method":"turn/started","params":{
+            "threadId":"child","turn":{"id":"child-turn"}}})
+            .to_string(),
+        );
+        a.feed(
+            &json!({"method":"item/started","params":{
+            "threadId":"child","turnId":"child-turn","item":{
+                "id":"patch","type":"fileChange","status":"inProgress",
+                "changes":[{"path":"/work/repo/fixture.txt","kind":{"type":"add"},"diff":"hello\n"}]
+            }}})
+            .to_string(),
+        );
+        let events = a.feed(
+            &json!({"id":0,"method":"item/fileChange/requestApproval",
+            "params":{"threadId":"child","turnId":"child-turn","itemId":"patch",
+                "reason":null,"grantRoot":null}})
+            .to_string(),
+        );
+        assert!(
+            events.iter().any(|e| matches!(&e.event,
+                Event::ApprovalRequested { input, .. }
+                    if input["changes"][0]["path"] == "/work/repo/fixture.txt"
+            )),
+            "{events:?}"
+        );
+    }
+
+    /// Codex 0.161.0 with a loopback fixture model: the native child is announced through
+    /// subAgentActivity, without thread/started. Only its lane and those announcements are kept.
+    #[test]
+    fn native_child_patch_replays_the_recorded_transport_order() {
+        let mut a = in_turn();
+        let fixture =
+            include_str!("../../../tests/fixtures/real/codex/native-child-edit-decline.jsonl");
+        let mut cards = Vec::new();
+        for record in records(fixture, Malformed::Skip) {
+            cards.extend(
+                a.feed(&record["frame"].to_string())
+                    .into_iter()
+                    .filter(|e| matches!(e.event, Event::ApprovalRequested { .. })),
+            );
+        }
+        assert_eq!(cards.len(), 1);
+        assert!(
+            matches!(&cards[0].event, Event::ApprovalRequested {input, ..}
+            if input["threadId"] == "child"
+                && input["changes"][0]["path"] == "/tmp/w0-sandbox/fixture.txt")
+        );
+        assert!(a.file_changes.is_empty());
+        assert_eq!(
+            a.turn_id.as_deref(),
+            Some("tu-1"),
+            "child completion leaves parent running"
+        );
+    }
+
+    fn patch_frame(method: &str, changes: Value) -> String {
+        let mut params = json!({"threadId":"th-1","turnId":"tu-1","itemId":"patch"});
+        if method == "item/fileChange/patchUpdated" {
+            params["changes"] = changes;
+        } else {
+            params["item"] = json!({"type":"fileChange","id":"patch",
+                "status":"inProgress","changes":changes});
+        }
+        json!({"method":method,"params":params}).to_string()
+    }
+
+    fn patch_request() -> String {
+        json!({"id":17,"method":"item/fileChange/requestApproval","params":{
+            "threadId":"th-1","turnId":"tu-1","itemId":"patch"}})
+        .to_string()
+    }
+
+    fn patch_changes() -> Value {
+        json!([{"path":"/work/repo/a.rs","kind":{"type":"update"},"diff":"@@"}])
+    }
+
+    fn patch_deadline(a: &mut CodexAdapter) -> Vec<Envelope> {
+        let mut out = Vec::new();
+        for action in a.drain_outbox().actions {
+            if let Action::WakeAfter { id, after } = action {
+                assert_eq!(after, PATCH_METADATA_WAIT);
+                out.extend(a.on_timeout(&id));
+            }
+        }
+        out
+    }
+
+    fn late_patch_metadata(method: &str) {
+        let mut a = in_turn();
+        if method == "item/fileChange/patchUpdated" {
+            a.feed(&patch_frame("item/started", json!([])));
+        }
+        assert!(a.feed(&patch_request()).is_empty());
+        assert!(a.feed(&patch_request()).is_empty(), "duplicate stays held");
+        let out = a.feed(&patch_frame(method, patch_changes()));
+        let card = out
+            .iter()
+            .find(|e| matches!(e.event, Event::ApprovalRequested { .. }))
+            .expect("metadata releases the approval");
+        assert!(matches!(&card.event, Event::ApprovalRequested {input, ..}
+            if input["changes"] == patch_changes()));
+        assert!(
+            patch_deadline(&mut a).is_empty(),
+            "old wake cannot show a second card"
+        );
+        assert!(
+            a.feed(&patch_request()).is_empty(),
+            "shown duplicate stays shown once"
+        );
+    }
+
+    #[test]
+    fn patch_approval_waits_for_late_item_started() {
+        late_patch_metadata("item/started");
+    }
+
+    #[test]
+    fn patch_approval_waits_for_late_patch_updated() {
+        late_patch_metadata("item/fileChange/patchUpdated");
+    }
+
+    #[test]
+    fn patch_updated_can_fill_a_started_item_before_its_approval() {
+        let mut a = in_turn();
+        let mut started: Value =
+            serde_json::from_str(&patch_frame("item/started", json!([]))).unwrap();
+        started["params"]["item"]
+            .as_object_mut()
+            .unwrap()
+            .remove("changes");
+        a.feed(&started.to_string());
+        a.feed(&patch_frame(
+            "item/fileChange/patchUpdated",
+            patch_changes(),
+        ));
+        let out = a.feed(&patch_request());
+        assert!(matches!(&out[0].event, Event::ApprovalRequested {input, ..}
+            if input["changes"] == patch_changes()));
+    }
+
+    #[test]
+    fn empty_patch_update_preserves_known_change_paths() {
+        let mut a = in_turn();
+        a.feed(&patch_frame("item/started", patch_changes()));
+        a.feed(&patch_frame("item/fileChange/patchUpdated", json!([])));
+        let out = a.feed(&patch_request());
+        assert!(
+            matches!(out.as_slice(), [Envelope {event:Event::ApprovalRequested {input, ..},..}]
+            if input["changes"] == patch_changes())
+        );
+        assert!(
+            a.waiting_patches.is_empty(),
+            "known paths do not wait for a second update"
+        );
+        assert!(a.drain_outbox().actions.is_empty());
+    }
+
+    #[test]
+    fn missing_item_started_still_asks_at_the_patch_deadline() {
+        missing_patch_metadata(false);
+    }
+
+    #[test]
+    fn missing_patch_updated_still_asks_at_the_patch_deadline() {
+        missing_patch_metadata(true);
+    }
+
+    fn missing_patch_metadata(started_empty: bool) {
+        let mut a = in_turn();
+        if started_empty {
+            a.feed(&patch_frame("item/started", json!([])));
+        }
+        assert!(a.feed(&patch_request()).is_empty());
+        let out = patch_deadline(&mut a);
+        assert!(
+            matches!(out.as_slice(), [Envelope {event:Event::ApprovalRequested {input, ..},..}]
+            if input.get("changes").and_then(Value::as_array).is_none_or(Vec::is_empty))
+        );
+        assert!(a.feed(&patch_request()).is_empty());
+        for method in ["item/started", "item/fileChange/patchUpdated"] {
+            let late = a.feed(&patch_frame(method, patch_changes()));
+            assert!(
+                !late
+                    .iter()
+                    .any(|e| matches!(e.event, Event::ApprovalRequested { .. })),
+                "late metadata cannot change the approval already judged without paths"
+            );
+        }
+    }
+
+    fn orphaned_patch_metadata(method: &str) {
+        for end in ["item", "turn", "resolved", "exit", "reconnect"] {
+            let mut a = in_turn();
+            a.feed(&patch_frame("item/started", json!([])));
+            a.feed(&patch_request());
+            let wake = a
+                .drain_outbox()
+                .actions
+                .into_iter()
+                .find_map(|a| match a {
+                    Action::WakeAfter { id, .. } => Some(id),
+                    _ => None,
+                })
+                .expect("wake");
+            match end {
+                "item" => {
+                    a.feed(&patch_frame("item/completed", patch_changes()));
+                }
+                "turn" => {
+                    a.feed(r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#);
+                }
+                "resolved" => {
+                    a.feed(r#"{"method":"serverRequest/resolved","params":{"threadId":"th-1","requestId":17}}"#);
+                }
+                "exit" => {
+                    a.on_exit(Some(1));
+                }
+                "reconnect" => {
+                    a.handshake();
+                }
+                _ => unreachable!(),
+            }
+            let out = a.feed(&patch_frame(method, patch_changes()));
+            assert!(
+                !out.iter()
+                    .any(|e| matches!(e.event, Event::ApprovalRequested { .. })),
+                "{end}: {out:?}"
+            );
+            assert!(a.on_timeout(&wake).is_empty(), "{end}");
+            assert!(a.waiting_patches.is_empty(), "{end}");
+        }
+    }
+
+    #[test]
+    fn orphaned_item_started_cannot_revive_a_patch_approval() {
+        orphaned_patch_metadata("item/started");
+    }
+
+    #[test]
+    fn orphaned_patch_updated_cannot_revive_a_patch_approval() {
+        orphaned_patch_metadata("item/fileChange/patchUpdated");
+    }
+
+    #[test]
+    fn patch_metadata_is_scoped_to_thread_and_turn() {
+        let mut a = in_turn();
+        a.feed(&patch_frame("item/started", patch_changes()));
+        let child = json!({"id":18,"method":"item/fileChange/requestApproval","params":{
+            "threadId":"child","turnId":"child-turn","itemId":"patch"}});
+        assert!(a.feed(&child.to_string()).is_empty());
+        let out = patch_deadline(&mut a);
+        assert!(matches!(&out[0].event, Event::ApprovalRequested {input, ..}
+            if input.get("changes").is_none()));
+    }
+
+    fn native_child_patch_retirement(end: &str) {
+        for turn in [None, Some("child-turn")] {
+            let mut a = in_turn();
+            let params = |thread: &str, item: &str, changes: Value| {
+                let mut params = json!({"threadId":thread,"itemId":item,"item":{
+                    "type":"fileChange","id":item,"changes":changes}});
+                if let Some(turn) = turn {
+                    params["turnId"] = json!(turn);
+                }
+                params
+            };
+            for (thread, item, changes) in [
+                ("child", "cached", patch_changes()),
+                ("child", "held", json!([])),
+                ("other-child", "unrelated", patch_changes()),
+            ] {
+                a.feed(
+                    &json!({"method":"item/started",
+                    "params":params(thread, item, changes)})
+                    .to_string(),
+                );
+            }
+            let mut approval = params("child", "held", json!([]));
+            approval.as_object_mut().unwrap().remove("item");
+            a.feed(
+                &json!({"id":21,"method":"item/fileChange/requestApproval",
+                "params":approval})
+                .to_string(),
+            );
+            let wake = a
+                .drain_outbox()
+                .actions
+                .into_iter()
+                .find_map(|action| match action {
+                    Action::WakeAfter { id, .. } => Some(id),
+                    _ => None,
+                })
+                .expect("held approval wake");
+            assert!(
+                !a.workers.contains_key("child"),
+                "use the non-worker notification branch"
+            );
+            assert_eq!(a.file_changes.len(), 3);
+            assert_eq!(a.waiting_patches.len(), 1);
+            let params = match end {
+                "turn/completed" => json!({"threadId":"child",
+                    "turn":{"id":"child-turn","status":"completed"}}),
+                "thread/closed" => json!({"threadId":"child"}),
+                _ => unreachable!(),
+            };
+            let out = a.feed(&json!({"method":end,"params":params}).to_string());
+            assert!(out
+                .iter()
+                .any(|e| e.event == Event::ApprovalExpired && e.request.as_deref() == Some(&wake)));
+            assert_eq!(
+                a.file_changes.len(),
+                1,
+                "clear only the ending child's metadata"
+            );
+            assert!(a
+                .file_changes
+                .keys()
+                .all(|(scope, _)| scope.thread.as_deref() == Some("other-child")));
+            assert!(a.waiting_patches.is_empty());
+            assert!(!a.approvals.contains_key(&wake));
+            assert!(a.on_timeout(&wake).is_empty(), "stale wake stays silent");
+            assert_eq!(a.turn_id.as_deref(), Some("tu-1"), "parent remains running");
+        }
+    }
+
+    #[test]
+    fn native_child_patch_retirement_on_turn_completion() {
+        native_child_patch_retirement("turn/completed");
+    }
+
+    #[test]
+    fn native_child_patch_retirement_on_thread_closure() {
+        native_child_patch_retirement("thread/closed");
     }
 
     /// The frames from a fixture, replayed: server frames are fed (collecting the events),

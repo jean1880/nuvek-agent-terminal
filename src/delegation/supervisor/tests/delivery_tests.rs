@@ -312,9 +312,7 @@ fn plant_staged(sup: &Rc<Supervisor>, worker: &WorkerId) {
         .staged = Some(binding);
 }
 
-/// A busy sibling's queued next-turn instruction and a starting sibling (its task waiting, a
-/// launch staged) both survive another worker's close or failure exit, move to the new epoch,
-/// and are delivered.
+/// Sends accepted during dispatch are delivered in order.
 #[test]
 fn sends_during_dispatch_wait_in_order() {
     in_context(async {
@@ -356,6 +354,9 @@ fn sends_during_dispatch_wait_in_order() {
     });
 }
 
+/// A busy sibling's queued next-turn instruction and a starting sibling (its task waiting, a
+/// launch staged) both survive another worker's close or failure exit, move to the new epoch,
+/// and are delivered.
 #[test]
 fn queued_and_starting_work_of_siblings_survives_a_close_and_a_failure_exit() {
     for loss in [Loss::Close, Loss::FailureExit] {

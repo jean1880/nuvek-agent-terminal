@@ -32,6 +32,7 @@ pub const SENSITIVE_NAMES: &[&str] = &[
     // Agent instruction files: the next agent run follows what they say. Names are compared
     // lowercased.
     "agents.md",
+    "agents.override.md",
     "claude.md",
     "gemini.md",
 ];

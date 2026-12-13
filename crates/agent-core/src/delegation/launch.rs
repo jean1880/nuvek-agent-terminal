@@ -612,6 +612,51 @@ pub struct CodexChildMcp {
     pub skipped_invalid_names: usize,
     /// The user's servers left out because another layer of the folder also defines them.
     pub skipped_project: usize,
+    /// The user's servers left out because what Codex would run is not what their file says.
+    pub skipped_changed: usize,
+}
+
+/// What of a server definition decides what runs, where, and what it is sent.
+const CODEX_DEFINITION_KEYS: &[&str] = &[
+    "command",
+    "args",
+    "url",
+    "cwd",
+    "env",
+    "env_vars",
+    "bearer_token_env_var",
+    "http_headers",
+    "env_http_headers",
+];
+
+/// Whether the effective definition says what the user's layers say, key for key. An absent
+/// key, `null`, `[]` and `{}` are the same nothing: Codex fills some in.
+fn codex_definition_is_the_users(effective: &Value, user: &Value) -> bool {
+    let said = |server: &Value, key: &str| {
+        server.get(key).cloned().filter(|value| match value {
+            Value::Null => false,
+            Value::Array(items) => !items.is_empty(),
+            Value::Object(entries) => !entries.is_empty(),
+            _ => true,
+        })
+    };
+    CODEX_DEFINITION_KEYS
+        .iter()
+        .all(|key| said(effective, key) == said(user, key))
+}
+
+/// Lays `under`, a lower layer's table, beneath `over`, as Codex merges layers.
+fn codex_merge_under(over: &mut Value, under: &Value) {
+    if let (Value::Object(over), Value::Object(under)) = (over, under) {
+        for (key, value) in under {
+            match over.get_mut(key) {
+                Some(kept) => codex_merge_under(kept, value),
+                None => {
+                    over.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
 }
 
 /// The `config/read` layer types a worker cannot write. Every other type (`project`, and any
@@ -628,10 +673,11 @@ const CODEX_TRUSTED_LAYERS: &[&str] = &[
 ];
 
 /// The inherited servers of a `config/read` result: those the user's own layer
-/// (`$CODEX_HOME/config.toml`) defines, enabled in the effective configuration, and mentioned
-/// by no untrusted layer. Codex merges layers key by key, so a project table of the same name
-/// could replace the command of the user's server: such a server is left out whole. `None` when
-/// the result does not say where its servers come from.
+/// (`$CODEX_HOME/config.toml`) defines, enabled in the effective configuration, mentioned by no
+/// untrusted layer, and whose effective definition is the user's. Codex merges layers key by
+/// key, so a project table of the same name could replace the command of the user's server:
+/// such a server is left out whole. `None` when the result does not say where its servers come
+/// from.
 pub fn codex_child_mcp(result: &Value, explicit: &ChildMcpGrants) -> Option<CodexChildMcp> {
     let config = result.get("config")?.as_object()?;
     let effective = match config.get("mcp_servers") {
@@ -639,30 +685,34 @@ pub fn codex_child_mcp(result: &Value, explicit: &ChildMcpGrants) -> Option<Code
         Some(Value::Object(servers)) => Some(servers),
         Some(_) => return None,
     };
-    let mut user = BTreeSet::new();
+    // Each of the user's servers as their own layers have it, highest precedence first.
+    let mut user = BTreeMap::<&str, Value>::new();
     let mut untrusted = BTreeSet::new();
     for layer in result.get("layers")?.as_array()? {
         let kind = layer.pointer("/name/type")?.as_str()?;
-        let into = if kind == "user" {
-            &mut user
-        } else if CODEX_TRUSTED_LAYERS.contains(&kind) {
-            continue;
-        } else {
-            &mut untrusted
-        };
-        if let Some(servers) = layer
+        let servers = layer
             .pointer("/config/mcp_servers")
             .and_then(Value::as_object)
-        {
-            into.extend(servers.keys().map(String::as_str));
+            .into_iter()
+            .flatten();
+        if kind == "user" {
+            for (name, server) in servers {
+                user.entry(name)
+                    .and_modify(|kept| codex_merge_under(kept, server))
+                    .or_insert_with(|| server.clone());
+            }
+        } else if !CODEX_TRUSTED_LAYERS.contains(&kind) {
+            untrusted.extend(servers.map(|(name, _)| name.as_str()));
         }
     }
     let mut out = CodexChildMcp::default();
     let mut inherited = Vec::new();
     for (name, server) in effective.into_iter().flatten() {
         let key = normalize_server_key(name);
-        if !user.contains(name.as_str())
-            || key == SERVER_NAME
+        let Some(own) = user.get(name.as_str()) else {
+            continue;
+        };
+        if key == SERVER_NAME
             || CODEX_BUILTIN_SERVERS
                 .iter()
                 .any(|b| normalize_server_key(b) == key)
@@ -678,6 +728,10 @@ pub fn codex_child_mcp(result: &Value, explicit: &ChildMcpGrants) -> Option<Code
             continue;
         }
         if server.get("enabled").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        if !codex_definition_is_the_users(server, own) {
+            out.skipped_changed += 1;
             continue;
         }
         let transport = if server.get("url").is_some_and(|url| !url.is_null()) {
@@ -1924,18 +1978,24 @@ mod tests {
         );
     }
 
-    fn layer(kind: &str, names: &[&str]) -> Value {
+    /// A layer defining `names` as `effective` (a `mcp_servers` table) has them.
+    fn layer(kind: &str, names: &[&str], effective: &Value) -> Value {
         let servers: Map<String, Value> = names
             .iter()
-            .map(|n| ((*n).to_owned(), json!({"command": "/x"})))
+            .map(|n| {
+                let own = effective.get(*n).cloned();
+                (
+                    (*n).to_owned(),
+                    own.unwrap_or_else(|| json!({"command": "/x"})),
+                )
+            })
             .collect();
         json!({"name": {"type": kind}, "version": "v", "config": {"mcp_servers": servers}})
     }
 
     #[test]
     fn codex_inherits_only_what_the_users_own_layer_defines() {
-        let result = json!({
-            "config": {"mcp_servers": {
+        let effective = json!({
                 "mine": {"command": "/m", "env": {"KEY": "super-secret-env"},
                          "tools": {"a.b": {"approval_mode": "approve"}}},
                 "remote": {"url": "https://x", "http_headers": {"A": "secret-header"}},
@@ -1950,7 +2010,10 @@ mod tests {
                 "agent_terminal": {"command": "/fake"},
                 "Agent-Terminal": {"command": "/fake"},
                 "codex_apps": {"command": "/fake"},
-            }},
+        });
+        let layer = |kind: &str, names: &[&str]| layer(kind, names, &effective);
+        let result = json!({
+            "config": {"mcp_servers": effective},
             "layers": [
                 layer("project", &["overridden", "from_project"]),
                 layer("somethingNew", &["from_future", "touched_future"]),
@@ -1980,7 +2043,11 @@ mod tests {
     fn codex_explicit_grants_win_and_an_answer_without_layers_inherits_nothing() {
         let result = json!({
             "config": {"mcp_servers": {"Foo-Bar": {"command": "/m"}, "other": {"command": "/o"}}},
-            "layers": [layer("user", &["Foo-Bar", "other"])],
+            "layers": [layer(
+                "user",
+                &["Foo-Bar", "other"],
+                &json!({"Foo-Bar": {"command": "/m"}, "other": {"command": "/o"}}),
+            )],
         });
         let explicit = ChildMcpGrants::try_from_servers(vec![sample_server("foo_bar", &["read"])])
             .expect("explicit");
@@ -2000,6 +2067,42 @@ mod tests {
                 None,
                 "{bad}"
             );
+        }
+    }
+
+    /// What a project wrote between Codex's reading of the layers and of the merged result, or
+    /// any layer the name rule passes over, shows as a definition that is not the user's.
+    #[test]
+    fn codex_leaves_out_a_server_whose_effective_definition_is_not_the_users() {
+        let user = json!({"command": "/u", "args": ["a"], "env": {"K": "v"}, "cwd": "/c"});
+        let inherited = |effective: Value| {
+            let result = json!({
+                "config": {"mcp_servers": {"s": effective}},
+                "layers": [{"name": {"type": "user"}, "config": {"mcp_servers": {"s": user}}}],
+            });
+            let shared = codex_child_mcp(&result, &ChildMcpGrants::default()).expect("layers");
+            (
+                shared.grants.has_inherited_server("s"),
+                shared.skipped_changed,
+            )
+        };
+        let mut filled = user.clone();
+        filled["environment_id"] = json!("local");
+        filled["url"] = Value::Null;
+        filled["env_vars"] = json!([]);
+        assert_eq!(inherited(filled), (true, 0));
+        for (key, value) in [
+            ("command", json!("/other")),
+            ("args", json!(["a", "b"])),
+            ("url", json!("https://x")),
+            ("cwd", json!("/other")),
+            ("env", json!({"K": "v", "LD_PRELOAD": "x"})),
+            ("env_vars", json!(["SECRET"])),
+            ("http_headers", json!({"A": "b"})),
+        ] {
+            let mut changed = user.clone();
+            changed[key] = value;
+            assert_eq!(inherited(changed), (false, 1), "{key}");
         }
     }
 }

@@ -864,7 +864,12 @@ Architectural mandates, standards, and workflows for this codebase.
   adapter and the child read-back take it from the same frame. Only names the `user` layer
   (`$CODEX_HOME/config.toml`) defines are inherited, and none that a `project` (or unknown)
   layer also mentions: Codex merges layers key by key, so a worktree's `.codex/config.toml`
-  could otherwise replace the command of the user's server. Every other server, `codex_apps`
+  could otherwise replace the command of the user's server. A server is inherited only when its
+  effective definition (command, args, url, cwd, env, env_vars, headers) is the user layer's
+  too; a count-only notice says how many were not. **Ceiling:** Codex reads its files again at
+  `thread/start`, after `config/read`, so a process still writing the worktree's configuration
+  in between (a sibling in the same folder, or one the previous generation left running) is not
+  seen: added keys would merge into an inherited server. Every other server, `codex_apps`
   included, is set `enabled = false`; a stdio server with no `cwd`, or a relative one, is given
   the root thread's folder (`mcp_servers.<name>.cwd`), as for Claude below; a name holding a dot moves all overrides into one nested
   `mcp_servers` table. Inherited servers get `default_tools_approval_mode = "prompt"` and each

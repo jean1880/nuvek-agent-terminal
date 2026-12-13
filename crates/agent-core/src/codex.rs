@@ -3424,6 +3424,13 @@ fn skipped_mcp_notices(shared: &CodexChildMcp, out: &mut Vec<Envelope>) {
             shared.skipped_invalid_names
         ));
     }
+    if shared.skipped_changed > 0 {
+        note(format!(
+            "Skipped {} MCP server(s) that Codex would run differently from how your own \
+             config.toml defines them.",
+            shared.skipped_changed
+        ));
+    }
     if shared.skipped_project > 0 {
         note(format!(
             "Skipped {} MCP server(s) that this folder's Codex configuration also defines.",

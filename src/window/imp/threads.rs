@@ -1055,7 +1055,8 @@ pub(super) struct SessionSlot {
     switch_serial: Rc<std::cell::Cell<u64>>,
     start_attempt: std::cell::Cell<u64>,
     worker_subscriber: RefCell<Option<Rc<dyn crate::delegation::seam::WorkerSubscriber>>>,
-    worker_diffs: RefCell<HashMap<agent_core::delegation::scope::Scope, Rc<ThreadDiffs>>>,
+    /// The diffs of each worker's latest runs, oldest first ([`delegation::keep_diffs`]).
+    worker_diffs: RefCell<Vec<(agent_core::delegation::scope::Scope, Rc<ThreadDiffs>)>>,
     session: RefCell<Option<Rc<ChatSession>>>,
     /// The view, to tell the user when a prompt cannot go anywhere yet (the thread's agent is
     /// not Ready, so no session exists). Weak: the view owns this slot.
@@ -1210,14 +1211,28 @@ impl ChatBackend for SessionSlot {
             .filter(|(_, running)| *running == generation)
             .is_some_and(|(session, _)| session.read_task_output(task, reply))
     }
+    fn worker_history(
+        &self,
+        scope: &agent_core::delegation::scope::Scope,
+    ) -> Option<crate::chat::RunRead> {
+        let scope = scope.clone();
+        Some(std::boxed::Box::pin(async move {
+            let read = move |s: &Store| crate::delegation::supervisor::run_events(s, &scope);
+            match store_job(read).await {
+                Some(Ok(events)) => Ok(events),
+                Some(Err(e)) => {
+                    warn!("Cannot read a worker's run: {e}");
+                    Err("the thread store could not be read".to_owned())
+                }
+                None => Err("the thread store did not answer".to_owned()),
+            }
+        }))
+    }
     fn worker_diff_source(
         &self,
         scope: &agent_core::delegation::scope::Scope,
     ) -> Option<Rc<dyn crate::chat::DiffSource>> {
-        self.worker_diffs
-            .borrow()
-            .get(scope)
-            .cloned()
+        delegation::worker_diffs(self, scope)
             .map(|source| source as Rc<dyn crate::chat::DiffSource>)
     }
     fn send_prompt(&self, text: &str) {
@@ -6616,7 +6631,7 @@ impl AgentTerminalWindow {
             switch_serial: Rc::new(std::cell::Cell::new(0)),
             start_attempt: std::cell::Cell::new(0),
             worker_subscriber: RefCell::new(None),
-            worker_diffs: RefCell::new(HashMap::new()),
+            worker_diffs: RefCell::new(Vec::new()),
             session: RefCell::new(None),
             view: RefCell::new(None),
             driver: std::cell::Cell::new(driver),
@@ -13824,7 +13839,7 @@ pub(super) mod tests {
             switch_serial: Rc::new(std::cell::Cell::new(0)),
             start_attempt: std::cell::Cell::new(0),
             worker_subscriber: RefCell::new(None),
-            worker_diffs: RefCell::new(HashMap::new()),
+            worker_diffs: RefCell::new(Vec::new()),
             session: RefCell::new(None),
             view: RefCell::new(None),
             driver: std::cell::Cell::new(Driver::Agy),
@@ -13841,7 +13856,7 @@ pub(super) mod tests {
             switch_serial: Rc::new(std::cell::Cell::new(0)),
             start_attempt: std::cell::Cell::new(0),
             worker_subscriber: RefCell::new(None),
-            worker_diffs: RefCell::new(HashMap::new()),
+            worker_diffs: RefCell::new(Vec::new()),
             session: RefCell::new(None),
             view: RefCell::new(None),
             driver: std::cell::Cell::new(Driver::Codex),
@@ -13879,7 +13894,7 @@ pub(super) mod tests {
             switch_serial: Rc::new(std::cell::Cell::new(0)),
             start_attempt: std::cell::Cell::new(0),
             worker_subscriber: RefCell::new(None),
-            worker_diffs: RefCell::new(HashMap::new()),
+            worker_diffs: RefCell::new(Vec::new()),
             session: RefCell::new(None),
             view: RefCell::new(None),
             driver: std::cell::Cell::new(Driver::Claude),

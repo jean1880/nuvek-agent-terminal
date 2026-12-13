@@ -481,6 +481,11 @@ Architectural mandates, standards, and workflows for this codebase.
     coalescing, disconnectable listeners). Every probe and side process runs in
     the environment its agent's threads get (`AgentEnv`: profile env file,
     `clear_env`), so the indicator shows the account a thread would use.
+  - A delegated worker's runs keep their transcripts only while live, waiting on the user,
+    shown in the inspector or among its last four (`chat/view/delegation.rs`, `KEPT_RUNS`); an
+    older one is read back through `ChatBackend::worker_history` when chosen
+    (`supervisor::run_events`, in a `store_job`). Turn baselines are held for each worker's last
+    four runs too; an older card compares against the agent's own edit.
   - Anything that needs `config.rs`, GTK or the command cache stays in the
     app; a crate never depends on the app.
   - The activity panel above the composer (`chat/view/activity_panel.rs`): a card for the session

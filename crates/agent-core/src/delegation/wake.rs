@@ -88,6 +88,8 @@ pub struct Queue {
     /// Per sub-agent, the highest stream sequence a page shown to the parent covered.
     covered: HashMap<WorkerId, i64>,
     presented: VecDeque<MessageId>,
+    /// Run ends already queued: each is told once.
+    ended: VecDeque<(WorkerId, RunId)>,
     /// Items that gave way to [`MAX_PENDING`] since the last wake.
     dropped: usize,
     /// Items queued since the parent's thread was last told of what waits ([`Self::announced`]).
@@ -99,8 +101,19 @@ pub struct Queue {
 }
 
 impl Queue {
-    /// Queues `item` unless the parent was already shown it. False when it was.
+    /// Queues `item` unless the parent was already shown it, or its run's end was queued
+    /// before. False when it was.
     pub fn push(&mut self, item: Item) -> bool {
+        if let Some(run) = &item.run {
+            let end = (item.worker.clone(), run.clone());
+            if self.ended.contains(&end) {
+                return false;
+            }
+            if self.ended.len() >= PRESENTED_MEMORY {
+                self.ended.pop_front();
+            }
+            self.ended.push_back(end);
+        }
         let queued = self.insert(item);
         if queued {
             self.fresh += 1;
@@ -458,6 +471,25 @@ mod tests {
             text: text.into(),
             shown,
         }
+    }
+
+    #[test]
+    fn a_runs_end_is_queued_once() {
+        let run = |c: &str| RunId::from_suffix(&c.repeat(32)).unwrap();
+        let ended = |r: RunId, outcome| Item {
+            run: Some(r),
+            ..item('a', outcome, "done", Shown::Event(1))
+        };
+        let mut queue = Queue::default();
+        assert!(queue.push(ended(run("1"), Outcome::Completed)));
+        assert!(!queue.push(ended(run("1"), Outcome::Failed)));
+        let (taken, dropped) = queue.take();
+        assert_eq!(taken.len(), 1);
+        // Told already, so not again; what was taken and not delivered still comes back.
+        assert!(!queue.push(ended(run("1"), Outcome::Interrupted)));
+        queue.restore(taken, dropped);
+        assert_eq!(queue.pending(), 1);
+        assert!(queue.push(ended(run("2"), Outcome::Completed)));
     }
 
     #[test]

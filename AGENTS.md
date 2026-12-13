@@ -685,7 +685,8 @@ Architectural mandates, standards, and workflows for this codebase.
 - **A root hears its sub-agents without polling, and never after a stop**: a child's finished
   run, failure or message to its root is posted in the root's thread as the app's notice and
   starts a turn with it (`delegation/wake.rs`, decided in `agent_core::delegation::wake`):
-  redacted before it is cut to `WAKE_BUDGET`, coalesced, held while the root is busy, never sent
+  redacted before it is cut to `WAKE_BUDGET`, coalesced, held while the root is busy, a run's end
+  queued once (by worker and run), never sent
   again once a `cross_agent_wait`/`read` page showed it, a notice only after
   `MAX_CONSECUTIVE_WAKES` wakes without the user, and dropped once the user stops the root (until
   the user speaks) or its thread closes. A root in dangerous permissive mode is woken the same

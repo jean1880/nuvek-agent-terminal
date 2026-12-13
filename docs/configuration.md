@@ -207,8 +207,8 @@ even a tool your file pre-approves (`approval_mode = "approve"`): a writing work
 be matched by your rules, and a plan worker's always ask you. A worker gets inherited servers
 only with network access: not when its parent declared `capabilities` without `network`, and a
 plan worker only when `network` was declared. One limit: Codex lists and
-reads an MCP server's *resources* without asking, so plan and writing workers can read them
-unasked. Turn the same switch off under Settings → Agents → Codex
+reads an MCP server's *resources* without asking, so writing workers, and plan workers with
+`network` declared, can read them unasked. Turn the same switch off under Settings → Agents → Codex
 (`"share_mcp_with_workers": false` on the Codex profile) to give delegated Codex workers only
 `agent_terminal`.
 

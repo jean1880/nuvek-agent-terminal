@@ -880,9 +880,11 @@ Architectural mandates, standards, and workflows for this codebase.
   `agent_terminal` or an inherited server only. A `config/read` result holds the user's `env`
   and headers: it is never kept as an event's `raw` frame. A worker `inherits_mcp` does not
   allow (declared without `network`, or a plan worker declared nothing) inherits nothing, and with the switch off the handshake and launch are unchanged.
-  **Accepted limit:** Codex's `list_mcp_resources`, `list_mcp_resource_templates` and
-  `read_mcp_resource` raise no approval (0.161), so a plan or writing worker reads an inherited
-  server's resources unasked.
+  **Accepted ceiling:** Codex's `list_mcp_resources`, `list_mcp_resource_templates` and
+  `read_mcp_resource` raise no approval (0.161) and have no switch, so a writing worker, and a
+  plan worker whose parent declared `network`, list and read an inherited server's resources
+  unasked: the gate judges its tool calls only. A worker `inherits_mcp` does not allow has no
+  server to read.
   A Claude profile's optional `child_mcp_servers` (`agent_core::delegation::launch::ChildMcpServer`,
   default empty) may also grant delegated Claude children explicit stdio MCP servers and exact
   callable tool names, snapshotted per process generation across the `--mcp-config` overlay

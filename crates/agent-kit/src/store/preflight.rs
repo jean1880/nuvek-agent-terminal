@@ -26,7 +26,8 @@
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
@@ -77,6 +78,9 @@ pub(crate) struct Hooks {
     /// Records the durability-relevant steps in order (`sync parent`, `sync backups`, `migrate`).
     #[cfg(test)]
     pub trace: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
+    /// How long to wait for the upgrade lock, instead of [`LOCK_WAIT`].
+    #[cfg(test)]
+    pub lock_wait: Option<std::time::Duration>,
     /// Called with the database path under the reservation, before the backup source is opened.
     #[cfg(test)]
     pub before_backup: Option<fn(&Path)>,
@@ -307,6 +311,86 @@ fn lock_path(db: &Path) -> PathBuf {
     name.push(".upgrade-lock");
     PathBuf::from(name)
 }
+
+/// How long an opener waits for the upgrade lock before it says the store is busy.
+const LOCK_WAIT: Duration = Duration::from_secs(30);
+
+/// Opens `db`'s upgrade lock file and locks it, `shared` to wait out an upgrader without
+/// excluding other readers, waiting at most [`LOCK_WAIT`]; past it the store is busy
+/// ([`StoreError::is_busy`]). The lock is held until the file is dropped.
+fn upgrade_lock(db: &Path, shared: bool, hooks: &Hooks) -> Result<fs::File> {
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(lock_path(db))
+        .map_err(upgrade_err("open the upgrade lock"))?;
+    let wait = LOCK_WAIT;
+    #[cfg(test)]
+    let wait = hooks.lock_wait.unwrap_or(wait);
+    #[cfg(not(test))]
+    let _ = hooks;
+    let deadline = Instant::now() + wait;
+    loop {
+        let tried = if shared {
+            lock.try_lock_shared()
+        } else {
+            lock.try_lock()
+        };
+        match tried {
+            Ok(()) => return Ok(lock),
+            Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(fs::TryLockError::WouldBlock) => {
+                return Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                    Some("another process still holds the upgrade lock".into()),
+                )));
+            }
+            Err(fs::TryLockError::Error(e)) => return Err(upgrade_err("take the upgrade lock")(e)),
+        }
+    }
+}
+
+/// The databases whose preflight succeeded in this process, by resolved path and file identity.
+/// The file is not held open, so its (device, inode) may be reused: harmless, since for a file at
+/// this build's schema [`run`] does no more than the check that replaces it.
+static PREFLIGHTED: Mutex<Vec<(PathBuf, FileId)>> = Mutex::new(Vec::new());
+
+/// [`run`], once per database and process: later opens only read the schema version, and run it
+/// again when that is not this build's (a newer build wrote the store, or the file was changed
+/// under us), so such a store is still refused or backed up as at the first open.
+pub(crate) fn run_once(db: &Path, hooks: &Hooks) -> Result<()> {
+    let key = (db.to_owned(), id_of_path(db, "the database")?);
+    let done = PREFLIGHTED.lock().is_ok_and(|done| done.contains(&key));
+    if done {
+        // Shared: an upgrade under way is waited for, and its version then read, so the store is
+        // never opened in the middle of one.
+        let _lock = upgrade_lock(db, true, hooks)?;
+        let conn = Connection::open_with_flags(
+            db,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        if read_version(&conn)? == SCHEMA_VERSION {
+            return Ok(());
+        }
+    }
+    run(db, hooks)?;
+    if let Ok(mut all) = PREFLIGHTED.lock() {
+        if !all.contains(&key) {
+            all.push(key);
+        }
+    }
+    Ok(())
+}
+
+/// Test record of the preflights [`run`] started.
+#[cfg(test)]
+pub(crate) static RUNS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
 /// The schema version, read without writing: a missing `schema_version` table is version 0.
 pub(crate) fn read_version(conn: &Connection) -> Result<i64> {
@@ -553,15 +637,11 @@ fn holds_nothing(conn: &Connection) -> Result<bool> {
 /// Runs the preflight on an existing database file, `db` already [`resolve`]d (absolute, no
 /// symlink, in a trusted directory). See the module docs for the sequence.
 pub(crate) fn run(db: &Path, hooks: &Hooks) -> Result<Outcome> {
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .open(lock_path(db))
-        .map_err(upgrade_err("open the upgrade lock"))?;
-    lock.lock().map_err(upgrade_err("take the upgrade lock"))?;
+    #[cfg(test)]
+    if let Ok(mut runs) = RUNS.lock() {
+        runs.push(db.to_owned());
+    }
+    let lock = upgrade_lock(db, false, hooks)?;
     // The lock is released when `lock` is dropped (closing the descriptor releases the flock).
     // The database's identity, bound by a held descriptor: every later open must reach this file.
     let db_id = id_of_path(db, "the database")?;

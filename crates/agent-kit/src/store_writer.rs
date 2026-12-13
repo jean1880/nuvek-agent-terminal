@@ -34,9 +34,12 @@
 //!   readers are still open, so closing would not) and closes the connection. No TRUNCATE: it
 //!   would wait for readers. It says whether the queue really drained ([`Shutdown`]).
 //!
-//! - **After open.** Before its first write the writer makes sure the full-text search index
-//!   exists ([`Store::ensure_search_fts`]) and that the store records where per-turn costs begin
-//!   ([`Store::ensure_spend_cost_marker`]): one read each once they do.
+//! - **After open.** Before its first write the writer makes sure the store records where
+//!   per-turn costs begin ([`Store::ensure_spend_cost_marker`]). The full-text search index
+//!   ([`Store::ensure_search_fts`]) and the outcome index ([`Store::ensure_outcome_index`]) can
+//!   take long to build, so the writer serves its queue first and makes them the first time it
+//!   is idle; a search asks for its index sooner ([`StoreWriter::require_search_index`]). One
+//!   read each once they exist.
 //!
 //! [`StoreHandle`] is what the app holds: the writer plus a read connection of the calling
 //! thread, or (memory-only store, tests) one store that runs writes in place.
@@ -697,6 +700,16 @@ impl StoreWriter {
         });
     }
 
+    /// Queues making the full-text index, for a search that cannot wait for the writer's first
+    /// idle moment: a barrier taken after this answers once the index exists (or this SQLite
+    /// was found to have no FTS5). Once it exists this is one read.
+    pub fn require_search_index(&self) {
+        let _ = self.write("make the search index", None, |s| {
+            ensure_search_index(s);
+            Ok(())
+        });
+    }
+
     /// Whether the writer has stopped taking writes (it was shut down, or died).
     pub fn is_closed(&self) -> bool {
         self.shared.closed.lock().map_or(true, |closed| *closed)
@@ -782,9 +795,8 @@ fn ends_items(env: &Envelope) -> bool {
     )
 }
 
-/// Makes sure the store's full-text index exists ([`Store::ensure_search_fts`]), first thing on
-/// the writer's own connection: off the main thread, after the caller was told the writer is
-/// ready, and before any queued write runs. Once it exists this is one read. Neither a SQLite
+/// Makes sure the store's full-text index exists ([`Store::ensure_search_fts`]) on the writer's
+/// own connection, off the main thread. Once it exists this is one read. Neither a SQLite
 /// without FTS5 nor a failure stops the writer: the store works on without search, and says so.
 fn ensure_search_index(store: &Store) {
     match store.ensure_search_fts() {
@@ -810,7 +822,7 @@ fn mark_trusted_costs(store: &Store) {
 }
 
 /// Makes sure the index the thread list reads error marks through exists
-/// ([`Store::ensure_outcome_index`]), before any queued write. Once it exists this is one read. A
+/// ([`Store::ensure_outcome_index`]). Once it exists this is one read. A
 /// failure is logged and stops nothing: the list reads the marks without it, only slower.
 fn ensure_outcome_index(store: &Store) {
     if let Err(e) = store.ensure_outcome_index() {
@@ -831,13 +843,12 @@ fn open_writer(path: &Path) -> Result<Store> {
 fn serve(mut store: Store, path: &Path, rx: &Receiver<Op>, shared: &Shared) {
     let mut stop = Vec::new();
     let mut restarts = 0;
+    let mut build_due = true;
     loop {
         let ran = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            ensure_search_index(&store);
             mark_trusted_costs(&store);
-            ensure_outcome_index(&store);
             // After a restart, what the last connection committed still awaits a checkpoint.
-            run(&store, rx, shared, &mut stop, restarts > 0);
+            run(&store, rx, shared, &mut stop, &mut build_due, restarts > 0);
         }));
         if ran.is_ok() {
             break;
@@ -873,12 +884,15 @@ fn serve(mut store: Store, path: &Path, rx: &Receiver<Op>, shared: &Shared) {
 }
 
 /// Runs what is queued until a shutdown (its askers left in `stop`) or every handle is gone.
+/// `build_due`: the after-open indexes are still to be made, at the first idle moment (cleared
+/// before they are tried, so a build that panics is not repeated by each restart).
 /// `dirty`: there are commits not yet checkpointed.
 fn run(
     store: &Store,
     rx: &Receiver<Op>,
     shared: &Shared,
     stop: &mut Vec<Sender<()>>,
+    build_due: &mut bool,
     mut dirty: bool,
 ) {
     let config = shared.config;
@@ -893,6 +907,11 @@ fn run(
         let first = match rx.recv_timeout(config.idle) {
             Ok(op) => op,
             Err(RecvTimeoutError::Timeout) => {
+                if std::mem::take(build_due) {
+                    ensure_search_index(store);
+                    ensure_outcome_index(store);
+                    dirty = true;
+                }
                 if dirty {
                     checkpoint(&mut dirty, &mut last_checkpoint);
                 }
@@ -1877,40 +1896,69 @@ mod tests {
         t
     }
 
-    /// The writer makes the search index before its first job; the spending index is left to
-    /// its first use.
-    #[test]
-    fn the_writer_makes_the_search_index_before_its_first_job() {
-        let (_dir, path, handle) = setup();
-        let writer = handle.writer().expect("writer").clone();
-        writer
-            .barrier()
-            .recv()
-            .expect("the writer has run its first job");
-        let conn = rusqlite::Connection::open(&path).expect("open");
-        let present = |name: &str| -> bool {
-            conn.query_row(
+    fn has_object(path: &Path, name: &str) -> bool {
+        rusqlite::Connection::open(path)
+            .expect("open")
+            .query_row(
                 "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE name = ?1)",
                 [name],
                 |r| r.get(0),
             )
             .expect("sqlite_master")
+    }
+
+    /// A barrier sent at once is answered before the after-open indexes are built; a search
+    /// that asks for its index has it by the next barrier.
+    #[test]
+    fn the_writer_serves_its_queue_before_it_builds_the_indexes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("threads.db");
+        drop(Store::open(&path).expect("open"));
+        let config = WriterConfig {
+            idle: Duration::from_secs(3600),
+            ..WriterConfig::default()
         };
-        assert!(present("search_fts"));
-        assert!(!present("events_turns"), "made on first use only");
+        let writer = StoreWriter::spawn_with(&path, config).expect("writer");
+        writer
+            .barrier()
+            .recv_timeout(Duration::from_secs(30))
+            .expect("barrier");
+        assert!(!has_object(&path, "search_fts"));
+        assert!(!has_object(&path, "events_outcomes"));
+        // Where per-turn costs begin is recorded before any write: an empty store trusts all.
+        let reader = Store::open(&path).expect("reader");
         assert_eq!(
-            handle.reader().ensure_search_fts().expect("a read"),
-            SearchIndex::Ready
-        );
-        // Where per-turn costs begin is recorded too: an empty store trusts every cost.
-        assert_eq!(
-            handle
-                .reader()
+            reader
                 .meta(crate::store::SPEND_COST_FROM_KEY)
                 .expect("read")
                 .as_deref(),
             Some("0")
         );
+
+        writer.require_search_index();
+        assert!(writer.flush(Duration::from_secs(30)));
+        assert!(has_object(&path, "search_fts"));
+        assert_eq!(writer.shutdown(Duration::from_secs(30)), Shutdown::Drained);
+    }
+
+    /// The first idle moment builds both; the spending index is left to its first use.
+    #[test]
+    fn the_idle_writer_builds_the_search_and_outcome_indexes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("threads.db");
+        drop(Store::open(&path).expect("open"));
+        let config = WriterConfig {
+            idle: Duration::from_millis(10),
+            ..WriterConfig::default()
+        };
+        let writer = StoreWriter::spawn_with(&path, config).expect("writer");
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !(has_object(&path, "search_fts") && has_object(&path, "events_outcomes")) {
+            assert!(Instant::now() < deadline, "the indexes were never built");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!has_object(&path, "events_turns"), "made on first use only");
+        assert_eq!(writer.shutdown(Duration::from_secs(30)), Shutdown::Drained);
     }
 
     #[test]

@@ -200,6 +200,7 @@ mod tests {
                 .collect()
         };
         let writer = StoreWriter::spawn(&path).expect("writer");
+        writer.require_search_index();
         let reader = Store::open(&path).expect("reader");
         assert_eq!(reader.search_pending().expect("pending").len(), 3);
 
@@ -344,6 +345,7 @@ mod tests {
         // Four events a turn: more than one call's budget, by more than a batch.
         assert!(turns * 4 > INDEX_BUDGET + 1_000);
         let writer = StoreWriter::spawn(&path).expect("writer");
+        writer.require_search_index();
         let backfill = spawn(writer.clone()).expect("spawn");
         wait_for(&backfill);
         let reader = Store::open(&path).expect("reader");

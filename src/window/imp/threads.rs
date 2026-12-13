@@ -1944,8 +1944,8 @@ pub(super) async fn store_job<T: Send + 'static>(
                 return None;
             }
         }
-        match Store::open(&path) {
-            Ok(store) => Some(job(&store)),
+        match Store::with_pooled(&path, job) {
+            Ok(found) => Some(found),
             Err(e) => {
                 warn!("Cannot open the thread store on a worker: {e}");
                 None
@@ -12122,6 +12122,22 @@ pub(super) mod tests {
             STORE_PATH.with(|p| *p.borrow_mut() = None);
             STORE.with(|s| *s.borrow_mut() = None);
         }
+    }
+
+    #[test]
+    fn a_search_made_before_the_writer_built_its_index_still_searches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _installed = InstalledStore::at(dir.path().join("threads.db"));
+        // A fresh writer builds the index only once it has been idle for a while.
+        let found = glib::MainContext::new()
+            .block_on(message_search::find_messages("words".to_owned(), false));
+        assert!(
+            matches!(
+                found,
+                Some(Ok(agent_kit::store::SearchResults::Hits(ref hits))) if hits.is_empty()
+            ),
+            "{found:?}"
+        );
     }
 
     /// Forgets every cached hook verdict, so the next test starts unproven.

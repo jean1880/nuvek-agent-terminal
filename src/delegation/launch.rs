@@ -85,26 +85,30 @@ pub(crate) fn load_claude_inherited_mcp(
         .clone()
         .or_else(|| find_git_repo_root(&src.worker_dir));
 
-    let mut folder_keys: Vec<String> = Vec::new();
-    let mut push_folder = |p: &Path| {
+    fn push_folder(keys: &mut Vec<String>, p: &Path) {
         if let Some(s) = p.to_str() {
-            if !folder_keys.iter().any(|k| k == s) {
-                folder_keys.push(s.to_owned());
+            if !keys.iter().any(|k| k == s) {
+                keys.push(s.to_owned());
             }
         }
         if let Ok(canon) = std::fs::canonicalize(p) {
             if let Some(s) = canon.to_str() {
-                if !folder_keys.iter().any(|k| k == s) {
-                    folder_keys.push(s.to_owned());
+                if !keys.iter().any(|k| k == s) {
+                    keys.push(s.to_owned());
                 }
             }
         }
-    };
-    if let Some(root) = &repo_root {
-        push_folder(root);
     }
-    push_folder(&src.worker_dir);
+    let mut folder_keys: Vec<String> = Vec::new();
+    let mut root_keys: Vec<String> = Vec::new();
+    if let Some(root) = &repo_root {
+        push_folder(&mut folder_keys, root);
+        push_folder(&mut root_keys, root);
+    }
+    push_folder(&mut folder_keys, &src.worker_dir);
     let key_refs: Vec<&str> = folder_keys.iter().map(String::as_str).collect();
+    // Only the repository root's own entry approves its `.mcp.json`.
+    let root_refs: Vec<&str> = root_keys.iter().map(String::as_str).collect();
 
     let parsed = match &src.claude_json {
         Some(path) => {
@@ -112,7 +116,7 @@ pub(crate) fn load_claude_inherited_mcp(
             if let Some(n) = notice {
                 notices.push(n);
             }
-            doc.map(|v| parse_claude_json_mcp_servers(&v, &key_refs))
+            doc.map(|v| parse_claude_json_mcp_servers(&v, &key_refs, &root_refs))
                 .unwrap_or_default()
         }
         None => Default::default(),
@@ -1072,5 +1076,28 @@ mod tests {
         assert!(!prep2.child_mcp.has_inherited_server("disabled_one"));
         assert!(!prep2.child_mcp.has_inherited_server("worktree_planted"));
         unlink_overlay(&prep2.overlay.expect("overlay"));
+
+        // Case 3: only the worker's own folder carries an approval (enable-all, or an enabled
+        // list naming the server): the repository's `.mcp.json` stays unapproved.
+        for approval in [
+            serde_json::json!({ "enableAllProjectMcpServers": true }),
+            serde_json::json!({ "enabledMcpjsonServers": ["approved_one", "unapproved_one"] }),
+        ] {
+            std::fs::write(
+                &claude_json,
+                serde_json::json!({
+                    "projects": { worktree.to_string_lossy().to_string(): approval }
+                })
+                .to_string(),
+            )
+            .expect("write claude.json worktree approval");
+            let prep3 = prepare_with(&req, [17; 32], 66).expect("prepared worktree approval");
+            assert!(prep3.notices.is_empty(), "{:?}", prep3.notices);
+            assert!(!prep3.child_mcp.has_inherited_server("approved_one"));
+            assert!(!prep3.child_mcp.has_inherited_server("unapproved_one"));
+            if let Some(overlay) = prep3.overlay {
+                unlink_overlay(&overlay);
+            }
+        }
     }
 }

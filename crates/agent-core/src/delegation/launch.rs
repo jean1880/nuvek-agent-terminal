@@ -328,8 +328,14 @@ fn extend_string_set(entry: &Value, key: &str, out: &mut BTreeSet<String>) {
 /// `~/.claude.json` document.
 ///
 /// `project_folders` is checked in order (for example, `[repo_root, worker_dir]`); later entries
-/// override earlier ones on matching server names.
-pub fn parse_claude_json_mcp_servers(doc: &Value, project_folders: &[&str]) -> ParsedClaudeJsonMcp {
+/// override earlier ones on matching server names. The `.mcp.json` approval fields are taken only
+/// from entries matching `approval_folders` (the repository root, whose `.mcp.json` is the one
+/// read): a worker's own folder never vouches for the repository's file.
+pub fn parse_claude_json_mcp_servers(
+    doc: &Value,
+    project_folders: &[&str],
+    approval_folders: &[&str],
+) -> ParsedClaudeJsonMcp {
     let mut out = ParsedClaudeJsonMcp::default();
     if let Some(map) = doc.get("mcpServers").and_then(Value::as_object) {
         let (user, skipped) = parse_claude_mcp_servers_map(map);
@@ -350,6 +356,16 @@ pub fn parse_claude_json_mcp_servers(doc: &Value, project_folders: &[&str]) -> P
                         out.project.extend(servers);
                         out.skipped_invalid_names += skipped;
                     }
+                }
+            }
+        }
+        for folder in approval_folders {
+            let needle = normalize_project_key(folder);
+            if needle.is_empty() {
+                continue;
+            }
+            for (key, entry) in projects {
+                if normalize_project_key(key) == needle {
                     if entry
                         .get("enableAllProjectMcpServers")
                         .and_then(Value::as_bool)
@@ -1518,7 +1534,7 @@ mod tests {
                 }
             }
         });
-        let parsed = parse_claude_json_mcp_servers(&doc, &[]);
+        let parsed = parse_claude_json_mcp_servers(&doc, &[], &[]);
         assert!(parsed.project.is_empty());
         // 5 invalid names: agent.terminal, agent terminal, agent＿terminal, my.server, bad__double.
         // Reserved agent_terminal / agent-terminal are skipped quietly without counting.
@@ -1574,7 +1590,7 @@ mod tests {
                 "repo_only": { "command": "/usr/bin/repo-mcp", "env": { "TOKEN": "repo-secret" } }
             }
         });
-        let parsed = parse_claude_json_mcp_servers(&claude_json, &["/repo"]);
+        let parsed = parse_claude_json_mcp_servers(&claude_json, &["/repo"], &["/repo"]);
         let (repo, skipped) = parse_mcp_json_servers(&mcp_json, &parsed.approval);
         assert_eq!(skipped, 0);
         let merged = merge_inherited_mcp_servers([parsed.user, repo, parsed.project]);

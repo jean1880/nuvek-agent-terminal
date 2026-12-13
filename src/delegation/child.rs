@@ -256,6 +256,7 @@ impl Supervisor {
             self.dispatch_check(&input.from, worker, input.epoch, None, Some(&input.source))?;
             fresh_readback()?;
             session.share_child_mcp(self.codex_mcp_folder(&spec));
+            session.set_project_instructions(self.project_instructions(worker));
             session.rebind_start();
             let notices = self
                 .state
@@ -730,6 +731,46 @@ impl Supervisor {
         .flatten()
     }
 
+    /// What [`Supervisor::load_project_instructions`] read for this worker's next process.
+    fn project_instructions(&self, worker: &WorkerId) -> Option<String> {
+        self.state
+            .borrow()
+            .workers
+            .get(worker)
+            .and_then(|w| w.project_instructions.clone())
+    }
+
+    /// Reads a Codex worker's repository instruction files, which its Codex will not load from
+    /// the untrusted folder it runs in, for the process about to start.
+    pub(super) async fn load_project_instructions(&self, spec: &ChildSpec) {
+        if spec.driver != Driver::Codex {
+            return;
+        }
+        let Some(resolved) = (self.services.resolve)(&spec.profile) else {
+            return;
+        };
+        let (env, cwd) = (resolved.env, spec.cwd.clone());
+        let read = gtk4::gio::spawn_blocking(move || {
+            let child = crate::codex_home::child_env(&crate::codex_home::Inputs {
+                inherited: std::env::vars().collect(),
+                shell_path: None,
+                env_file: env.env,
+                clear: env.unset,
+            });
+            let home = crate::codex_home::resolve(&child).ok();
+            agent_kit::codex_docs::codex_project_instructions(home.as_deref(), &cwd)
+        })
+        .await;
+        let Ok(mut read) = read else {
+            tracing::warn!("reading a worker's repository instructions failed");
+            return;
+        };
+        if let Some(w) = self.state.borrow_mut().workers.get_mut(&spec.worker) {
+            w.project_instructions = read.text.take();
+            w.pending_notices.append(&mut read.notices);
+        }
+    }
+
     pub(super) async fn prepare_launch(
         self: &Rc<Self>,
         spec: &ChildSpec,
@@ -764,6 +805,8 @@ impl Supervisor {
         };
         self.stage_with_child_mcp(&spec.worker, generation, &spec.profile, child_mcp)
             .await?;
+        // After staging, which sets the launch's notices.
+        self.load_project_instructions(spec).await;
         Ok(approval)
     }
     pub(super) fn build_child(
@@ -937,6 +980,7 @@ impl Supervisor {
         );
         session.set_delegation_worker(worker.clone());
         session.share_child_mcp(self.codex_mcp_folder(spec));
+        session.set_project_instructions(self.project_instructions(&spec.worker));
         // How its turns are paid for: its profile's server bills them, unless free to run.
         session.set_launched_server(resolved.source.clone().map(|source| source.provider));
         session.set_launched_free(resolved.free);

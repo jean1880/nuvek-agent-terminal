@@ -419,6 +419,8 @@ pub struct CodexAdapter {
     /// and nothing withholds the network from it): the root thread's folder, where a server
     /// naming none starts.
     share_child_mcp: Option<String>,
+    /// The repository instructions a child's thread is given as developer instructions.
+    project_instructions: Option<String>,
     /// This generation's launch inherited at least one MCP server.
     inherits_mcp: bool,
 }
@@ -483,6 +485,7 @@ impl CodexAdapter {
             child: false,
             child_sandbox: None,
             share_child_mcp: None,
+            project_instructions: None,
             inherits_mcp: false,
         }
     }
@@ -2489,6 +2492,17 @@ impl CodexAdapter {
                 if let Some(shared) = &shared {
                     skipped_mcp_notices(shared, out);
                 }
+                // This replaces the user's own developer instructions, so they lead.
+                if let (Some(docs), Some(map)) =
+                    (&self.project_instructions, params.as_object_mut())
+                {
+                    let own = result
+                        .pointer("/config/developer_instructions")
+                        .and_then(Value::as_str)
+                        .filter(|own| !own.trim().is_empty());
+                    let text = own.map_or_else(|| docs.clone(), |own| format!("{own}\n\n{docs}"));
+                    map.insert("developerInstructions".into(), json!(text));
+                }
                 self.launch_configured_thread(&method, params);
             }
             // The note is a hint: an unreadable config starts the thread without it, rather than
@@ -3323,6 +3337,10 @@ impl Adapter for CodexAdapter {
 
     fn share_child_mcp(&mut self, folder: Option<String>) {
         self.share_child_mcp = folder;
+    }
+
+    fn set_project_instructions(&mut self, text: Option<String>) {
+        self.project_instructions = text;
     }
 
     fn sandbox_child_commands(&mut self, sandbox: crate::delegation::sandbox::SandboxedCommands) {
@@ -4906,6 +4924,33 @@ mod tests {
             json!(["--cross-agent-mcp"])
         );
         assert!(format!("{events:?}").contains("Skipped 1 inherited MCP server(s)"));
+    }
+
+    #[test]
+    fn a_child_is_told_the_repository_instructions_after_the_users_own() {
+        let start = |docs: Option<&str>, own: Value, resume: Option<&str>| {
+            let mut child = CodexAdapter::new();
+            child.supervise_as_child();
+            child.set_project_instructions(docs.map(str::to_owned));
+            child.argv(&bound_session(resume));
+            let lines = child.handshake();
+            let query: Value = serde_json::from_str(&lines[2]).expect("config/read");
+            child.feed(
+                &json!({"id": query["id"], "result": {"config":
+                    {"developer_instructions": own}, "layers": []}})
+                .to_string(),
+            );
+            one_write(child.drain_outbox().actions)["params"]["developerInstructions"].clone()
+        };
+        for resume in [None, Some("saved-thread")] {
+            assert_eq!(
+                start(Some("docs"), json!("Be terse."), resume),
+                "Be terse.\n\ndocs"
+            );
+            assert_eq!(start(Some("docs"), Value::Null, resume), "docs");
+        }
+        // With nothing to add, the user's own config speaks for itself.
+        assert_eq!(start(None, json!("Be terse."), None), Value::Null);
     }
 
     #[test]

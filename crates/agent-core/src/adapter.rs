@@ -605,6 +605,10 @@ pub trait Adapter {
     /// thread's folder, where a server naming none starts. The default ignores it: Claude's are
     /// in its launch overlay.
     fn share_child_mcp(&mut self, _folder: Option<String>) {}
+
+    /// The repository instructions a supervised child's next process is told, where its CLI
+    /// will not load them itself (a Codex child's folder is untrusted).
+    fn set_project_instructions(&mut self, _text: Option<String>) {}
     /// Takes back [`Self::sandbox_child_commands`] for good (the setting was turned off, or the
     /// worker was narrowed): the next start or turn requests the ordinary child policy, which
     /// asks for every command. The default ignores it.

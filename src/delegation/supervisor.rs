@@ -873,6 +873,37 @@ mod tests {
         });
     }
     #[test]
+    fn a_codex_workers_next_process_is_told_its_repositorys_instructions() {
+        in_context(async {
+            let (_dir, sup, root) = harness();
+            let worker = spawned(&sup.spawn_worker(&root, spawn_request("w")).await.unwrap());
+            pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
+            let mut spec = sup.state.borrow().child_specs[&worker].clone();
+            std::fs::write(spec.cwd.join("AGENTS.md"), "repository doc").unwrap();
+            let told = || {
+                sup.state.borrow().workers[&worker]
+                    .project_instructions
+                    .clone()
+            };
+
+            // A Claude worker loads its own.
+            sup.load_project_instructions(&spec).await;
+            assert_eq!(told(), None);
+            spec.driver = Driver::Codex;
+            sup.load_project_instructions(&spec).await;
+            let docs = told().expect("instructions");
+            assert!(
+                docs.ends_with("--- AGENTS.md ---\nrepository doc"),
+                "{docs}"
+            );
+            // Gone from the folder, gone from the next process.
+            std::fs::remove_file(spec.cwd.join("AGENTS.md")).unwrap();
+            sup.load_project_instructions(&spec).await;
+            assert_eq!(told(), None);
+        });
+    }
+
+    #[test]
     fn spawn_fake_child_runs_task_records_run_and_result() {
         in_context(async {
             let (dir, sup, root) = harness();
@@ -3057,6 +3088,8 @@ pub(super) struct WorkerRt {
     /// Redacted launch notices queued during off-thread binding preparation until the session
     /// attaches or rebinds.
     pub pending_notices: Vec<String>,
+    /// The repository instructions its next Codex process is told.
+    pub project_instructions: Option<String>,
     /// The row's JSON columns as last parsed, for the registry's listings.
     pub parsed: RefCell<ParsedRow>,
 }
@@ -3810,6 +3843,7 @@ impl Supervisor {
             last_active: Instant::now(),
             bridge_notices: HashMap::new(),
             pending_notices: Vec::new(),
+            project_instructions: None,
             parsed: Default::default(),
         }
     }

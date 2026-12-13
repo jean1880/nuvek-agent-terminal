@@ -554,13 +554,16 @@ Architectural mandates, standards, and workflows for this codebase.
   (`preflight`: both tips, ahead and behind, a `git merge-tree --write-tree` prediction that is
   "unknown" when git cannot make it, the hooks that run and their folder, the linked worktrees)
   and shows the exact command, its settings and its folder (`commands`, the one list the merge
-  runs), it runs `git merge --no-ff --no-edit -m "Merge branch '<branch>'" -- <commit>`: the
+  runs), it runs `git merge --no-ff --no-edit --no-overwrite-ignore -m "Merge branch '<branch>'"
+  -- <commit>`: the
   exact commit the preview read (so no tag of the name, nor a commit made since, is taken), with
   `branch.<base>.mergeOptions` unset and `merge.ff`, `merge.log` and `merge.autoStash` false for
   that command, passed through git's configuration environment (`GIT_CONFIG_COUNT`, keys taken
   whole, so a branch named with `=` is no escape; `GIT_CONFIG_PARAMETERS` set empty), never with
   `--force`, `--no-verify`, `-X` or `-s`. Names with control, direction or invisible characters
-  are refused (`precheck_name`). It refuses a worktree with uncommitted or untracked files, a base
+  are refused (`precheck_name`). git honours `--no-overwrite-ignore` only for a fast-forward, so
+  before any method writes anything it also refuses when the predicted tree would write where the
+  base checkout holds a file git does not track, ignored ones included. It refuses a worktree with uncommitted or untracked files, a base
   checkout with uncommitted changes, on another branch, detached or mid-operation, a predicted
   conflict, nothing to merge, this thread or anything in the base checkout working or about to
   (`window/imp/merge.rs`: open tabs in any window, paths resolved, other linked worktrees nested

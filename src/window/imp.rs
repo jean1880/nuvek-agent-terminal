@@ -1921,7 +1921,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Tells the user, once, that their settings file could not be used.
+    /// Tells the user, once, that their settings file could not be used or written.
     /// Deferred to idle so the dialog has a presented window to attach to.
     fn report_config_problem(&self) {
         let Some(problem) = crate::config::take_load_problem() else {
@@ -1931,7 +1931,7 @@ impl AgentTerminalWindow {
         glib::idle_add_local_once(glib::clone!(
             #[weak]
             obj,
-            move || present_message(&obj, "Settings Not Loaded", &problem)
+            move || present_message(&obj, "Settings Problem", &problem)
         ));
     }
 
@@ -4824,6 +4824,7 @@ impl AgentTerminalWindow {
                     // flush_pending_save cannot try to remove an already-dead source.
                     imp.pending_save.replace(None);
                     imp.config.borrow().save();
+                    imp.report_config_problem();
                 }
             ),
         );
@@ -4853,7 +4854,9 @@ impl AgentTerminalWindow {
         if let Some(pending) = self.pending_save.borrow_mut().take() {
             pending.remove();
         }
-        self.config.borrow().save_checked()
+        let saved = self.config.borrow().save_checked();
+        self.report_config_problem();
+        saved
     }
 
     /// A settings switch over one config flag: starts at `get`, writes a change as `save` says,
@@ -4969,6 +4972,7 @@ impl AgentTerminalWindow {
             pending.remove();
             debug!("Flushing pending config save");
             self.config.borrow().save();
+            self.report_config_problem();
         }
     }
 

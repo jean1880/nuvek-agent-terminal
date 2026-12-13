@@ -46,7 +46,18 @@ pub fn run_command_in_group_capped(
     timeout_secs: u64,
     cap: usize,
 ) -> Result<std::process::Output, String> {
-    run_capped(cmd, name, timeout_secs, true, cap, None)
+    run_capped(cmd, name, timeout_secs, true, cap, None).map(|(output, _)| output)
+}
+
+/// [`run_command`] keeping at most `cap` bytes of each of stdout and stderr, as
+/// [`run_command_in_group_capped`] does, also saying how many of stdout's newlines were dropped.
+pub fn run_command_capped(
+    cmd: std::process::Command,
+    name: &str,
+    timeout_secs: u64,
+    cap: usize,
+) -> Result<(std::process::Output, usize), String> {
+    run_capped(cmd, name, timeout_secs, false, cap, None)
 }
 
 fn run(
@@ -56,7 +67,7 @@ fn run(
     group: bool,
     input: Option<Vec<u8>>,
 ) -> Result<std::process::Output, String> {
-    run_capped(cmd, name, timeout_secs, group, usize::MAX, input)
+    run_capped(cmd, name, timeout_secs, group, usize::MAX, input).map(|(output, _)| output)
 }
 
 fn run_capped(
@@ -66,7 +77,7 @@ fn run_capped(
     group: bool,
     cap: usize,
     input: Option<Vec<u8>>,
-) -> Result<std::process::Output, String> {
+) -> Result<(std::process::Output, usize), String> {
     use std::io::{Read, Write};
     use std::os::fd::AsRawFd;
     use std::os::unix::process::CommandExt;
@@ -115,9 +126,10 @@ fn run_capped(
     }
     let stop = Arc::new(AtomicBool::new(false));
     let _stop_on_return = StopOnDrop(Arc::clone(&stop));
-    type Drained = (Arc<Mutex<Vec<u8>>>, mpsc::Receiver<()>);
+    // What was kept, and how many newlines there were in what was not.
+    type Drained = (Arc<Mutex<(Vec<u8>, usize)>>, mpsc::Receiver<()>);
     let drain = |pipe: Option<(Box<dyn Read + Send>, i32)>| -> Drained {
-        let buffer = Arc::new(Mutex::new(Vec::new()));
+        let buffer = Arc::new(Mutex::new((Vec::new(), 0)));
         let (done, finished) = mpsc::channel();
         let sink = Arc::clone(&buffer);
         let stop = Arc::clone(&stop);
@@ -156,9 +168,10 @@ fn run_capped(
                         Ok(0) | Err(_) => break,
                         Ok(_) if stop.load(Ordering::Relaxed) => break,
                         Ok(n) => {
-                            if let Ok(mut bytes) = sink.lock() {
-                                let room = cap.saturating_sub(bytes.len()).min(n);
-                                bytes.extend_from_slice(&chunk[..room]);
+                            if let Ok(mut kept) = sink.lock() {
+                                let room = cap.saturating_sub(kept.0.len()).min(n);
+                                kept.0.extend_from_slice(&chunk[..room]);
+                                kept.1 += chunk[room..n].iter().filter(|b| **b == b'\n').count();
                             }
                         }
                     }
@@ -210,18 +223,21 @@ fn run_capped(
     // would make a leaky rc cost the full timeout on every probe.
     const EXIT_GRACE: Duration = Duration::from_millis(500);
     let grace_end = Instant::now() + EXIT_GRACE;
-    let collect = |(buffer, finished): Drained| -> Vec<u8> {
+    let collect = |(buffer, finished): Drained| -> (Vec<u8>, usize) {
         let wait = grace_end.saturating_duration_since(Instant::now());
         if finished.recv_timeout(wait).is_err() {
             debug!("{command} exited but left its output open; taking what arrived");
         }
-        buffer.lock().map(|bytes| bytes.clone()).unwrap_or_default()
+        buffer.lock().map(|kept| kept.clone()).unwrap_or_default()
     };
-    Ok(std::process::Output {
+    let (stdout, dropped) = collect(stdout);
+    let (stderr, _) = collect(stderr);
+    let output = std::process::Output {
         status,
-        stdout: collect(stdout),
-        stderr: collect(stderr),
-    })
+        stdout,
+        stderr,
+    };
+    Ok((output, dropped))
 }
 
 #[cfg(test)]

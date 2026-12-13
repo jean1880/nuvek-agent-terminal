@@ -28,6 +28,7 @@ use crate::git::{
 };
 use crate::worktree::{is_registered, precheck_name, WorktreeInfo};
 use std::ffi::OsStr;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// Timeout for the merge and for undoing it: the user's hooks run.
@@ -315,6 +316,7 @@ pub fn merge_args(branch: &str, tip: &str) -> Vec<String> {
         "merge".to_owned(),
         "--no-ff".to_owned(),
         "--no-edit".to_owned(),
+        "--no-overwrite-ignore".to_owned(),
         "-m".to_owned(),
         format!("Merge branch '{branch}'"),
         "--".to_owned(),
@@ -379,6 +381,7 @@ pub fn squash_args(tip: &str) -> Vec<String> {
     vec![
         "merge".to_owned(),
         "--squash".to_owned(),
+        "--no-overwrite-ignore".to_owned(),
         "--".to_owned(),
         tip.to_owned(),
     ]
@@ -399,6 +402,7 @@ pub fn ff_only_args(tip: &str) -> Vec<String> {
     vec![
         "merge".to_owned(),
         "--ff-only".to_owned(),
+        "--no-overwrite-ignore".to_owned(),
         "--".to_owned(),
         tip.to_owned(),
     ]
@@ -895,11 +899,121 @@ fn merge_method_with(
             agent_core::redact::redact(&refusal.reason(&now))
         ));
     }
+    // Before anything is written, a rebase's rewrite of the branch included.
+    refuse_overwrite(plan, env)?;
     match method {
         MergeMethod::Merge => execute(plan, env, timeout_secs),
         MergeMethod::Squash => execute_squash(plan, trimmed_squash, env, timeout_secs),
         MergeMethod::Rebase => execute_rebase(plan, env, timeout_secs),
     }
+}
+
+/// Refuses a merge that would write over a file git does not track in the base checkout, an
+/// ignored one above all. `--no-overwrite-ignore` only holds for a fast-forward: a true merge,
+/// squash included, replaces an ignored file without a word.
+fn refuse_overwrite(plan: &MergePlan, env: &[(&str, &OsStr)]) -> Result<(), String> {
+    let failed = |why: String| {
+        format!(
+            "Could not check which files the merge would overwrite: {}\n\nNothing was merged.",
+            agent_core::redact::redact(&why)
+        )
+    };
+    // The tree the merge would make; with a git too old to say, the branch's own.
+    let predicted = git_output(
+        &plan.base_dir,
+        [
+            "merge-tree",
+            "--write-tree",
+            "--no-messages",
+            &plan.base_tip,
+            &plan.branch_tip,
+        ],
+        env,
+        QUERY_TIMEOUT_SECS,
+    )
+    .map_err(failed)?;
+    let tree = match predicted.status.code() {
+        Some(0 | 1) => String::from_utf8_lossy(&predicted.stdout)
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_owned(),
+        _ => plan.branch_tip.clone(),
+    };
+    let added = git_raw(
+        &plan.base_dir,
+        [
+            "diff-tree",
+            "-r",
+            "-z",
+            "--name-only",
+            "--no-renames",
+            "--diff-filter=A",
+            &plan.base_tip,
+            &tree,
+        ],
+        env,
+        QUERY_TIMEOUT_SECS,
+    )
+    .map_err(failed)?;
+    // What is on disk where the merge would write: the path itself, or a file standing where it
+    // needs a folder.
+    let mut there = std::collections::BTreeSet::new();
+    for path in added.split(|b| *b == 0).filter(|p| !p.is_empty()) {
+        let path = Path::new(OsStr::from_bytes(path));
+        let mut prefixes: Vec<&Path> = path
+            .ancestors()
+            .filter(|a| !a.as_os_str().is_empty())
+            .collect();
+        prefixes.reverse();
+        for prefix in prefixes {
+            let at = plan.base_dir.join(prefix);
+            let meta = match std::fs::symlink_metadata(&at) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(failed(format!("{}: {e}", at.display()))),
+            };
+            if !meta.is_dir() || prefix == path {
+                there.insert(prefix.as_os_str().to_owned());
+                break;
+            }
+        }
+    }
+    let there: Vec<_> = there.into_iter().collect();
+    let mut env = env.to_vec();
+    env.push(("GIT_LITERAL_PATHSPECS", OsStr::new("1")));
+    let mut untracked = Vec::new();
+    for chunk in there.chunks(500) {
+        let mut args: Vec<&OsStr> = ["ls-files", "-z", "--others", "--"]
+            .iter()
+            .map(OsStr::new)
+            .collect();
+        args.extend(chunk.iter().map(|p| p.as_os_str()));
+        let out = git_raw(&plan.base_dir, args, &env, QUERY_TIMEOUT_SECS).map_err(failed)?;
+        untracked.extend(
+            out.split(|b| *b == 0)
+                .filter(|p| !p.is_empty())
+                .map(|p| String::from_utf8_lossy(p).into_owned()),
+        );
+    }
+    if untracked.is_empty() {
+        return Ok(());
+    }
+    let more = untracked.len().saturating_sub(10);
+    let mut names = untracked
+        .iter()
+        .take(10)
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join("\n");
+    if more > 0 {
+        names.push_str(&format!("\nand {more} more"));
+    }
+    Err(agent_core::redact::redact(&format!(
+        "The merge would overwrite files that git does not track in {}:\n{names}\n\nMove or \
+         remove them, then merge again. Nothing was merged.",
+        plan.base_dir.display()
+    )))
 }
 
 fn run_step(step: &GitStep, env: &[(&str, &OsStr)], timeout_secs: u64) -> Result<(), String> {
@@ -1644,8 +1758,17 @@ mod tests {
             for arg in &options {
                 assert!(!FORBIDDEN.contains(arg), "{arg} in {args:?}");
             }
-            assert_eq!(options, ["merge", "--no-ff", "--no-edit", "-m"]);
-            assert_eq!(args[4], format!("Merge branch '{branch}'"));
+            assert_eq!(
+                options,
+                [
+                    "merge",
+                    "--no-ff",
+                    "--no-edit",
+                    "--no-overwrite-ignore",
+                    "-m"
+                ]
+            );
+            assert_eq!(args[5], format!("Merge branch '{branch}'"));
             // The exact commit the preview read, never a name.
             assert_eq!(&args[split + 1..], std::slice::from_ref(&tip));
         }
@@ -1689,8 +1812,8 @@ mod tests {
             steps[0].shown(),
             format!(
                 "In /r/main:\nwith branch.main.mergeOptions (unset), merge.ff=false, \
-                 merge.log=false, merge.autoStash=false:\ngit merge --no-ff --no-edit -m \
-                 'Merge branch '\\''feat/x'\\''' -- {}",
+                 merge.log=false, merge.autoStash=false:\ngit merge --no-ff --no-edit \
+                 --no-overwrite-ignore -m 'Merge branch '\\''feat/x'\\''' -- {}",
                 p.branch_tip
             )
         );
@@ -2404,6 +2527,78 @@ mod tests {
                 fs::read_to_string(f.main.join("mine.txt")).unwrap(),
                 "untracked\n"
             );
+        }
+
+        #[test]
+        fn no_method_overwrites_an_ignored_file_with_an_incoming_one() {
+            for method in [MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase] {
+                // A file in the incoming path's own place, and one where it needs a folder.
+                for (ignored, incoming) in [("secret", "secret"), ("dir", "dir/secret")] {
+                    let Some(f) = fixture() else { return };
+                    let exclude = f.main.join(".git/info/exclude");
+                    fs::create_dir_all(exclude.parent().unwrap()).unwrap();
+                    fs::write(exclude, format!("/{ignored}\n")).unwrap();
+                    fs::create_dir_all(f.wt.join(incoming).parent().unwrap()).unwrap();
+                    fs::write(f.wt.join(incoming), "theirs\n").unwrap();
+                    sh(&f.wt, &["add", "-f", incoming]);
+                    sh(&f.wt, &["commit", "-q", "-m", "track it"]);
+                    // The base has moved on, so a rebase would rewrite the branch.
+                    sh(
+                        &f.main,
+                        &["commit", "-q", "--allow-empty", "-m", "upstream"],
+                    );
+                    fs::write(f.main.join(ignored), "mine\n").unwrap();
+                    let p = plan_of(&f);
+                    assert!(p.ready(), "{:?}", p.refusals);
+                    let before = head(&f.main);
+                    let branch = head(&f.wt);
+
+                    let err = merge_method_with(
+                        &p,
+                        method,
+                        Some("feat: combined"),
+                        &env(),
+                        MERGE_TIMEOUT_SECS,
+                    )
+                    .unwrap_err();
+
+                    assert!(err.contains("overwrit"), "{method:?}: {err}");
+                    assert!(err.contains(ignored), "{method:?}: {err}");
+                    assert_eq!(head(&f.main), before, "{method:?}");
+                    assert_eq!(head(&f.wt), branch, "{method:?}");
+                    assert_eq!(
+                        fs::read_to_string(f.main.join(ignored)).unwrap(),
+                        "mine\n",
+                        "{method:?}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn a_path_that_cannot_be_checked_refuses_the_merge() {
+            let Some(f) = fixture() else { return };
+            fs::create_dir_all(f.wt.join("locked")).unwrap();
+            fs::write(f.wt.join("locked/new"), "theirs\n").unwrap();
+            sh(&f.wt, &["add", "locked/new"]);
+            sh(&f.wt, &["commit", "-q", "-m", "into the folder"]);
+            let locked = f.main.join("locked");
+            fs::create_dir(&locked).unwrap();
+            let p = plan_of(&f);
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::symlink_metadata(locked.join("new"))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return; // root looks inside anyway, so the check cannot be made to fail
+            }
+            let before = head(&f.main);
+
+            let ran = run(&p);
+
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            let err = ran.unwrap_err();
+            assert!(err.contains("Could not check"), "{err}");
+            assert_eq!(head(&f.main), before);
         }
 
         #[test]

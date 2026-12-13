@@ -1094,6 +1094,9 @@ pub struct TerminalConfig {
     /// file. Not persisted.
     #[serde(skip)]
     save_blocked: std::cell::Cell<bool>,
+    /// The outside version a save was last refused over, so it is reported once. Not persisted.
+    #[serde(skip)]
+    refused_stamp: std::cell::Cell<Option<DiskStamp>>,
     /// Set when [`Self::normalize`] gave a profile an id (a migration, or a repair), so the
     /// loader persists the result once. Not persisted.
     #[serde(skip)]
@@ -1199,7 +1202,7 @@ pub enum DiskChange {
     Invalid(String),
 }
 
-/// Why the last load fell back to defaults, for the UI to report once.
+/// Why the last load fell back to defaults, or a save was refused, for the UI to report once.
 #[cfg(not(test))]
 static LOAD_PROBLEM: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
@@ -1209,7 +1212,7 @@ thread_local! {
     static LOAD_PROBLEM: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
-/// Takes the reason the settings could not be loaded, if they could not.
+/// Takes the reason the settings could not be loaded or saved, if they could not.
 pub fn take_load_problem() -> Option<String> {
     #[cfg(not(test))]
     {
@@ -1483,6 +1486,7 @@ impl Default for TerminalConfig {
             first_run: std::cell::Cell::default(),
             disk_stamp: std::cell::Cell::default(),
             save_blocked: std::cell::Cell::default(),
+            refused_stamp: std::cell::Cell::default(),
             ids_assigned: std::cell::Cell::default(),
         }
     }
@@ -1604,8 +1608,8 @@ impl TerminalConfig {
     /// process-global state, the same way CLI detection takes its environment as
     /// parameters.
     fn config_home_from(xdg_config_home: Option<String>, home: Option<String>) -> PathBuf {
-        // An empty value counts as unset, per the specification.
-        if let Some(dir) = xdg_config_home.filter(|d| !d.trim().is_empty()) {
+        // An empty or relative value counts as unset, per the specification.
+        if let Some(dir) = xdg_config_home.filter(|d| Path::new(d).is_absolute()) {
             return PathBuf::from(dir);
         }
         PathBuf::from(home.unwrap_or_else(|| "/".to_string())).join(".config")
@@ -2331,16 +2335,26 @@ impl TerminalConfig {
 
         // The app reloads hand edits as they happen (check_disk), so reaching
         // here with a changed file means one landed in the moment before this
-        // save. Replacing it would discard it; keep it beside the new one.
+        // save. Replacing it would discard it; keep it beside the new one, and
+        // leave it alone when it cannot be kept.
         let on_disk = disk_stamp(path);
         if on_disk.is_some() && on_disk != self.disk_stamp.get() {
-            if let Some(copy) = keep_copy(path, "external") {
-                warn!(
-                    "{} was changed outside Agent Terminal; that version was kept as {}",
-                    path.display(),
-                    copy.display()
-                );
-            }
+            let Some(copy) = keep_copy(path, "external") else {
+                // Said once for each outside version: every later save is refused too.
+                if self.refused_stamp.replace(on_disk) != on_disk {
+                    report_load_problem(format!(
+                        "Settings file {} was changed outside Agent Terminal and a copy of that \
+                         version could not be kept, so your change was not saved over it.",
+                        path.display()
+                    ));
+                }
+                return false;
+            };
+            warn!(
+                "{} was changed outside Agent Terminal; that version was kept as {}",
+                path.display(),
+                copy.display()
+            );
         }
 
         if let Err(e) = Self::replace_atomically(path, content.as_bytes()) {
@@ -2400,6 +2414,40 @@ mod tests {
     }
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn an_external_change_that_cannot_be_copied_is_not_saved_over() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let cfg = TerminalConfig::default();
+        assert!(cfg.save_to(&path));
+        std::fs::write(&path, "edited by hand").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_ok() {
+            return; // root reads it anyway, so the copy cannot be made to fail this way
+        }
+        let _ = take_load_problem();
+
+        let saved = cfg.save_to(&path);
+
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!saved);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited by hand");
+        assert!(take_load_problem().is_some_and(|p| p.contains("not saved")));
+
+        // The same outside version is refused again, without a second report; a new one is
+        // reported.
+        let locked = std::fs::Permissions::from_mode(0o000);
+        std::fs::set_permissions(&path, locked.clone()).unwrap();
+        assert!(!cfg.save_to(&path));
+        assert_eq!(take_load_problem(), None);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&path, "edited by hand again").unwrap();
+        std::fs::set_permissions(&path, locked).unwrap();
+        assert!(!cfg.save_to(&path));
+        assert!(take_load_problem().is_some());
+    }
 
     #[test]
     fn round_trips_through_disk() {
@@ -3112,6 +3160,20 @@ mod tests {
             ),
             expected
         );
+    }
+
+    #[test]
+    fn config_home_ignores_a_relative_xdg_value() {
+        for relative in ["config", "./config", "../config", "~/.config"] {
+            assert_eq!(
+                TerminalConfig::config_home_from(
+                    Some(relative.to_string()),
+                    Some("/home/someone".to_string())
+                ),
+                PathBuf::from("/home/someone/.config"),
+                "{relative}"
+            );
+        }
     }
 
     #[test]

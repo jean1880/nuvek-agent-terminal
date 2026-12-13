@@ -179,7 +179,7 @@ pub fn partly_applied(err: &str, pinned: &str) -> String {
 /// Deletes an undo point that turned out not to be needed: nothing to undo,
 /// or the undo was cancelled.
 pub fn discard(repo: &RepoInfo, pinned: &Pinned) {
-    if let Err(err) = crate::git::delete_ref(repo, &pinned.refname) {
+    if let Err(err) = crate::git::delete_ref(repo, &pinned.refname, None) {
         tracing::warn!("Could not delete {}: {err}", pinned.refname);
     }
 }

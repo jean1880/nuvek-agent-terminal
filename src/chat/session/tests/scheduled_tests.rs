@@ -55,7 +55,6 @@ fn scheduled_prompt_dispatches_records_marker_and_does_not_call_user_spoke() {
                 paused_reason: None,
             })
             .expect("record prior run");
-        session.inner.auto_wakes.set(3);
         let turns_before = seen
             .borrow()
             .iter()
@@ -98,8 +97,7 @@ fn scheduled_prompt_dispatches_records_marker_and_does_not_call_user_spoke() {
         });
         assert!(marked_in_store, "scheduled marker missing from store");
 
-        // Scheduled prompt never resets `auto_wakes` or `unattended_runs`.
-        assert_eq!(session.inner.auto_wakes.get(), 3);
+        // Scheduled prompts do not reset unattended runs.
         assert_eq!(
             store
                 .get_schedule(&sid)
@@ -109,9 +107,8 @@ fn scheduled_prompt_dispatches_records_marker_and_does_not_call_user_spoke() {
             1
         );
 
-        // A real user prompt DOES reset both `auto_wakes` and `unattended_runs`.
+        // A real user prompt resets unattended runs.
         session.send_prompt("Hello human");
-        assert_eq!(session.inner.auto_wakes.get(), 0);
         assert_eq!(
             store
                 .get_schedule(&sid)

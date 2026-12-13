@@ -609,9 +609,6 @@ struct Inner {
     has_conversation: Cell<bool>,
     /// The running process has taken a prompt (reset by every start).
     prompted: Cell<bool>,
-    /// Turns started by sub-agent news since the user last spoke (see
-    /// [`agent_core::delegation::wake::MAX_CONSECUTIVE_WAKES`]).
-    auto_wakes: Cell<u32>,
     /// Whom to tell, once, that nothing blocks a wake any more
     /// ([`ChatSession::when_unblocked`]), and whether a look is queued.
     unblocked: RefCell<Option<Box<dyn FnOnce()>>>,
@@ -1454,7 +1451,6 @@ impl ChatSession {
             lifecycle_listener: RefCell::new(None),
             has_conversation: Cell::new(false),
             prompted: Cell::new(false),
-            auto_wakes: Cell::new(0),
             unblocked: RefCell::new(None),
             unblock_look_queued: Cell::new(false),
             wakes_held: Cell::new(false),

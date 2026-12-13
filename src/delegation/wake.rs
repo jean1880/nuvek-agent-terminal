@@ -214,7 +214,7 @@ impl Supervisor {
         let text = wake::frame(&items, dropped, wake::WAKE_BUDGET);
         // No borrow is held: the session's notice reaches the window synchronously.
         match session.wake_with(&text) {
-            WakeOutcome::Started | WakeOutcome::Noticed => {
+            WakeOutcome::Started => {
                 if let Some(queue) = self.state.borrow_mut().wakes.get_mut(root) {
                     queue.delivered();
                 }

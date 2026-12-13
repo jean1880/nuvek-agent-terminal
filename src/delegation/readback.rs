@@ -31,6 +31,26 @@ pub(super) struct Readback {
     sandboxed: bool,
     /// Its parent declared `network` (a Codex read-back reporting network otherwise fails).
     sandbox_network: bool,
+    /// A sandboxed Codex plan worker's turns, each checked against the policy it was sent.
+    plan_turns: PlanTurns,
+}
+
+/// What a sandboxed Codex plan worker's next `turn/started` must have been sent, and what Codex
+/// last reported in effect. Codex reports a turn's settings (`thread/settings/updated`, always
+/// whole: `approvalPolicy` and `sandboxPolicy` are required) only when a turn changes them, so a
+/// turn sent the policy already in effect has none; one sent another must report it before it
+/// starts.
+#[derive(Default)]
+struct PlanTurns {
+    /// The session withdrew its sandbox: turns sent from then on are `untrusted`, no network.
+    withdrawn: bool,
+    /// It was withdrawn while no turn was running, so the next turn may have been sent just
+    /// before (`never`) or just after (`untrusted`): either holds for that one turn.
+    transition: bool,
+    /// A turn has started and not yet completed.
+    running: bool,
+    /// The policy Codex last reported in effect: `(approvalPolicy, networkAccess)`.
+    effective: Option<(String, bool)>,
 }
 pub(super) enum Step {
     Wait,
@@ -80,6 +100,32 @@ impl Readback {
     pub(super) fn drop_sandbox(&mut self) {
         self.sandboxed = false;
         self.sandbox_network = false;
+    }
+
+    /// The session withdrew the worker's sandbox (the setting turned off, or its worker
+    /// narrowed): a Codex plan worker's turns sent from now on ask for every command, with no
+    /// network, and must be reported so.
+    pub(super) fn sandbox_withdrawn(&mut self) {
+        if self.plan_turns.withdrawn {
+            return;
+        }
+        self.plan_turns.withdrawn = true;
+        self.plan_turns.transition = !self.plan_turns.running;
+    }
+
+    /// Whether the turn settings a sandboxed Codex plan worker reported may be in effect for its
+    /// next turn: the policy it is sent now, `never` with the declared network or, once
+    /// withdrawn, `untrusted` with none (either just after a withdrawal while idle).
+    fn plan_turn_allowed(&self, effective: &(String, bool)) -> bool {
+        let sandboxed = ("never", self.sandbox_network);
+        let asking = ("untrusted", false);
+        let is =
+            |(approval, network): (&str, bool)| effective.0 == approval && effective.1 == network;
+        match (self.plan_turns.withdrawn, self.plan_turns.transition) {
+            (false, _) => is(sandboxed),
+            (true, true) => is(sandboxed) || is(asking),
+            (true, false) => is(asking),
+        }
     }
 
     /// The launch being read back was prepared to run its commands sandboxed.
@@ -177,19 +223,48 @@ impl Readback {
             }
             Some(Driver::Codex) => {
                 // A sandboxed plan worker's turns carry its network, which its thread cannot:
-                // the effective policy Codex reports for a turn must be the one it was sent.
-                if self.sandboxed
-                    && self.mode == Some(TaskMode::Plan)
-                    && v.get("method").and_then(Value::as_str) == Some("thread/settings/updated")
-                    && !codex_plan_turn_policy_ok(
-                        v.pointer("/params/threadSettings"),
-                        self.sandbox_network,
-                    )
-                {
-                    return self.stop(
-                        ErrorCode::RouteUnverified,
-                        "Codex reported a turn sandbox other than the read-only one requested",
-                    );
+                // the policy in effect when each turn starts must be the one it was sent.
+                if self.sandboxed && self.mode == Some(TaskMode::Plan) {
+                    match v.get("method").and_then(Value::as_str) {
+                        Some("thread/settings/updated") => {
+                            let reported = v.pointer("/params/threadSettings").and_then(|s| {
+                                codex_plan_effective(
+                                    s.get("approvalPolicy"),
+                                    s.get("sandboxPolicy"),
+                                )
+                            });
+                            match reported {
+                                Some(effective) if self.plan_turn_allowed(&effective) => {
+                                    self.plan_turns.effective = Some(effective);
+                                }
+                                _ => {
+                                    return self.stop(
+                                        ErrorCode::RouteUnverified,
+                                        "Codex reported a turn sandbox other than the read-only \
+                                         one requested",
+                                    )
+                                }
+                            }
+                        }
+                        Some("turn/started") => {
+                            let held = self
+                                .plan_turns
+                                .effective
+                                .as_ref()
+                                .is_some_and(|e| self.plan_turn_allowed(e));
+                            if !held {
+                                return self.stop(
+                                    ErrorCode::RouteUnverified,
+                                    "Codex started a turn without reporting the read-only \
+                                     sandbox it was sent",
+                                );
+                            }
+                            self.plan_turns.transition = false;
+                            self.plan_turns.running = true;
+                        }
+                        Some("turn/completed") => self.plan_turns.running = false,
+                        _ => {}
+                    }
                 }
                 if v.get("method").and_then(Value::as_str)
                     == Some("mcpServer/startupStatus/updated")
@@ -235,16 +310,17 @@ impl Readback {
                     // declared network: a thread has no setting for a read-only one), and no
                     // writable folder at all.
                     if self.sandboxed && mode == TaskMode::Plan {
-                        let sandbox = result.get("sandbox");
-                        let network = sandbox
-                            .and_then(|s| s.get("networkAccess"))
-                            .and_then(Value::as_bool);
-                        let roots = sandbox.and_then(|s| s.get("writableRoots"));
-                        if network.is_none_or(|on| on && !self.sandbox_network)
-                            || roots.is_some_and(|r| r.as_array().is_none_or(|r| !r.is_empty()))
+                        let effective = codex_plan_effective(
+                            result.get("approvalPolicy"),
+                            result.get("sandbox"),
+                        );
+                        if effective
+                            .as_ref()
+                            .is_none_or(|(_, on)| *on && !self.sandbox_network)
                         {
                             self.policy = false;
                         }
+                        self.plan_turns.effective = effective;
                     } else if self.sandboxed {
                         let sandbox = result.get("sandbox");
                         let network = sandbox
@@ -400,33 +476,29 @@ pub(crate) fn codex_requested(policy: &(&'static str, Value)) -> Option<CodexReq
     })
 }
 
-/// Whether a `thread/start` or `thread/resume` `result` reads back exactly what was requested:
-/// `approvalPolicy` equal, and `sandbox.type` equal. A missing field fails.
-/// Whether the effective turn settings Codex reports (`thread/settings/updated`'s
-/// `threadSettings`) for a plan worker launched sandboxed are one of the two policies it can
-/// have been sent ([`agent_core::codex::child_mode_policy`]): `never` with the declared network
-/// (`network`), or, once its sandbox was withdrawn, `untrusted` with none. Either way a
-/// `readOnly` sandbox with no writable folder and a boolean `networkAccess`.
-fn codex_plan_turn_policy_ok(settings: Option<&Value>, network: bool) -> bool {
-    let Some(settings) = settings else {
-        return false;
-    };
-    let policy = settings.get("sandboxPolicy");
-    let read_only = policy.and_then(|p| p.get("type")).and_then(Value::as_str) == Some("readOnly");
-    let no_roots = policy
-        .and_then(|p| p.get("writableRoots"))
-        .is_none_or(|r| r.as_array().is_some_and(Vec::is_empty));
-    let sent_network = match settings.get("approvalPolicy").and_then(Value::as_str) {
-        Some("never") => network,
-        Some("untrusted") => false,
-        _ => return false,
-    };
-    let reported = policy
-        .and_then(|p| p.get("networkAccess"))
-        .and_then(Value::as_bool);
-    read_only && no_roots && reported == Some(sent_network)
+/// The policy a sandboxed Codex plan worker's thread or turn reports in effect, as
+/// `(approvalPolicy, networkAccess)`, or `None` when it is not one it can have been sent
+/// ([`agent_core::codex::child_mode_policy`]): a `readOnly` sandbox with no writable folder and
+/// a boolean `networkAccess`.
+fn codex_plan_effective(
+    approval: Option<&Value>,
+    sandbox: Option<&Value>,
+) -> Option<(String, bool)> {
+    let approval = approval?.as_str()?;
+    let sandbox = sandbox?;
+    if sandbox.get("type").and_then(Value::as_str) != Some("readOnly")
+        || sandbox
+            .get("writableRoots")
+            .is_some_and(|r| r.as_array().is_none_or(|r| !r.is_empty()))
+    {
+        return None;
+    }
+    let network = sandbox.get("networkAccess")?.as_bool()?;
+    Some((approval.to_owned(), network))
 }
 
+/// Whether a `thread/start` or `thread/resume` `result` reads back exactly what was requested:
+/// `approvalPolicy` equal, and `sandbox.type` equal. A missing field fails.
 pub(crate) fn codex_policy_read_back(requested: &CodexRequested, result: &Value) -> bool {
     let policy = result.get("approvalPolicy").and_then(Value::as_str);
     let sandbox = result
@@ -634,16 +706,17 @@ mod tests {
         }
     }
 
-    /// A sandboxed Codex plan worker's effective turn policy (`thread/settings/updated`, the
-    /// shape recorded in tests/fixtures/real/delegation/codex/d6-sandbox-policy) must be the one
-    /// its turn was sent: `never` with the declared network, or `untrusted` with none once
-    /// withdrawn; read-only, no writable folder. A mismatch either way fails the worker, even
-    /// after it took its task.
+    /// A sandboxed Codex plan worker's turns: each must start with the policy it was sent in
+    /// effect, `never` with the declared network or, once its sandbox is withdrawn, `untrusted`
+    /// with none. Codex reports a turn's settings (`thread/settings/updated`, the shape recorded
+    /// in tests/fixtures/real/delegation/codex/d6-sandbox-policy) only when they change, so a turn
+    /// sent the policy already in effect needs none, and one sent another fails without it. A
+    /// mismatch either way fails the worker, even after it took its task.
     #[test]
-    fn a_sandboxed_codex_plan_childs_turn_policy_is_checked() {
+    fn a_sandboxed_codex_plan_childs_turns_start_with_the_policy_they_were_sent() {
         use agent_core::delegation::sandbox::SandboxedCommands;
-        let started = json!({"result":{"thread":{"id":"t"},"approvalPolicy":"never",
-                                       "sandbox":{"type":"readOnly","networkAccess":false}}});
+        let started_thread = json!({"result":{"thread":{"id":"t"},"approvalPolicy":"never",
+                                              "sandbox":{"type":"readOnly","networkAccess":false}}});
         let ready = json!({"method":"mcpServer/startupStatus/updated",
                            "params":{"name":"agent_terminal","status":"ready"}});
         let settings = |approval: &str, policy: Value| {
@@ -652,70 +725,99 @@ mod tests {
                 "sandboxPolicy":policy,"model":"m"}}})
         };
         let ro = |network: bool| json!({"type":"readOnly","networkAccess":network});
+        let turn_started =
+            json!({"method":"turn/started","params":{"threadId":"t","turn":{"id":"u"}}});
+        let turn_done = json!({"method":"turn/completed",
+                               "params":{"threadId":"t","turn":{"id":"u","status":"completed"}}});
         let running = |network| {
             let mut guard = Readback::child(Driver::Codex, TaskMode::Plan)
                 .with_sandboxed(Some(SandboxedCommands { network }));
-            assert!(matches!(guard.line(&started), Step::Wait));
+            assert!(matches!(guard.line(&started_thread), Step::Wait));
             assert!(matches!(guard.line(&ready), Step::Task));
             guard
         };
-        for (network, line) in [
-            (false, settings("never", ro(false))),
-            (true, settings("never", ro(true))),
-            (false, settings("untrusted", ro(false))),
-            (true, settings("untrusted", ro(false))),
-            (
-                false,
-                settings(
-                    "never",
-                    json!({"type":"readOnly","networkAccess":false,"writableRoots":[]}),
-                ),
-            ),
-        ] {
-            let mut guard = running(network);
-            assert!(matches!(guard.line(&line), Step::Wait), "{network} {line}");
-            assert!(guard.ready);
-        }
-        for (network, line) in [
-            // Network it was not sent, or not given what it was sent.
-            (false, settings("never", ro(true))),
-            (true, settings("never", ro(false))),
-            (true, settings("untrusted", ro(true))),
-            // Not read-only, a writable folder, a policy it was never sent, or nothing.
-            (
-                false,
-                settings(
-                    "never",
-                    json!({"type":"workspaceWrite","writableRoots":[],"networkAccess":false}),
-                ),
-            ),
-            (
-                false,
-                settings(
-                    "never",
-                    json!({"type":"readOnly","networkAccess":false,"writableRoots":["/x"]}),
-                ),
-            ),
-            (false, settings("never", json!({"type":"readOnly"}))),
-            (false, settings("on-request", ro(false))),
-            (
-                false,
-                json!({"method":"thread/settings/updated","params":{"threadId":"t"}}),
-            ),
-        ] {
-            let mut guard = running(network);
-            assert!(
-                matches!(guard.line(&line), Step::Stop(_)),
-                "{network} {line}"
-            );
+        let ok = |guard: &mut Readback, line: &Value| {
+            assert!(matches!(guard.line(line), Step::Wait), "{line}");
+            assert!(guard.ready, "{line}");
+        };
+        let fails = |guard: &mut Readback, line: &Value| {
+            assert!(matches!(guard.line(line), Step::Stop(_)), "{line}");
             assert!(!guard.ready);
+        };
+
+        // No network: the thread's policy is the turn's, so no report is needed, and a report
+        // of it is fine too.
+        let mut g = running(false);
+        ok(&mut g, &turn_started);
+        ok(&mut g, &turn_done);
+        ok(&mut g, &settings("never", ro(false)));
+        ok(&mut g, &turn_started);
+        // Declared network: the first turn must report it before it starts.
+        let mut g = running(true);
+        ok(&mut g, &settings("never", ro(true)));
+        ok(&mut g, &turn_started);
+        let mut g = running(true);
+        fails(&mut g, &turn_started);
+        // Network it was not sent, or not given what it was.
+        fails(&mut running(false), &settings("never", ro(true)));
+        fails(&mut running(true), &settings("never", ro(false)));
+        // Not read-only, a writable folder, no network reported, another approval, nothing.
+        for policy in [
+            json!({"type":"workspaceWrite","writableRoots":[],"networkAccess":false}),
+            json!({"type":"readOnly","networkAccess":false,"writableRoots":["/x"]}),
+            json!({"type":"readOnly"}),
+        ] {
+            fails(&mut running(false), &settings("never", policy));
         }
-        // Not sandboxed, or not a plan worker: not this check's to judge.
+        fails(&mut running(false), &settings("on-request", ro(false)));
+        fails(&mut running(false), &settings("untrusted", ro(false)));
+        fails(
+            &mut running(false),
+            &json!({"method":"thread/settings/updated","params":{"threadId":"t"}}),
+        );
+
+        // Withdrawn while a turn runs: that turn keeps its policy; the next one was sent
+        // `untrusted`, and must report it.
+        let mut g = running(true);
+        ok(&mut g, &settings("never", ro(true)));
+        ok(&mut g, &turn_started);
+        g.sandbox_withdrawn();
+        ok(&mut g, &turn_done);
+        ok(&mut g, &settings("untrusted", ro(false)));
+        ok(&mut g, &turn_started);
+        // …reporting `never` instead fails, as does no report at all.
+        let mut g = running(false);
+        ok(&mut g, &turn_started);
+        g.sandbox_withdrawn();
+        ok(&mut g, &turn_done);
+        fails(&mut g, &settings("never", ro(false)));
+        let mut g = running(true);
+        ok(&mut g, &settings("never", ro(true)));
+        ok(&mut g, &turn_started);
+        g.sandbox_withdrawn();
+        ok(&mut g, &turn_done);
+        fails(&mut g, &turn_started);
+        // Withdrawn while idle: the turn already on its way may carry either; the one after
+        // must be `untrusted`.
+        let mut g = running(false);
+        g.sandbox_withdrawn();
+        ok(&mut g, &turn_started);
+        ok(&mut g, &turn_done);
+        fails(&mut g, &settings("never", ro(false)));
+        let mut g = running(false);
+        g.sandbox_withdrawn();
+        ok(&mut g, &settings("untrusted", ro(false)));
+        ok(&mut g, &turn_started);
+        ok(&mut g, &turn_done);
+        ok(&mut g, &turn_started);
+
+        // Not sandboxed: not this check's to judge.
         let mut plain = Readback::child(Driver::Codex, TaskMode::Plan);
         assert!(matches!(
             plain.line(&settings("on-request", ro(true))),
             Step::Wait
         ));
+        assert!(matches!(plain.line(&turn_started), Step::Wait));
     }
 
     /// A sandboxed Claude plan worker takes its task only when its `init` lists `Bash` and

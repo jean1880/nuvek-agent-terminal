@@ -905,9 +905,14 @@ Architectural mandates, standards, and workflows for this codebase.
   workers do not build or test. Network only when its parent declared `network`. Codex runs
   `never` with `readOnly` (`networkAccess` as declared on its turns; a thread has no setting for
   it, so the read-back requires `never`, `readOnly`, a boolean `networkAccess` never on unless
-  declared, and no writable root; every later `thread/settings/updated` must then report the
-  turn policy it was sent, `never` with the declared network or, once withdrawn, `untrusted`
-  with none, `readOnly` and no writable root, or the worker fails as on a read-back mismatch),
+  declared, and no writable root; then each turn must start (`turn/started`) with the policy it
+  was sent in effect: `never` with the declared network or, once the session withdrew its
+  sandbox (`ChildSandbox::withdrawn` tells the read-back, `Readback::sandbox_withdrawn`),
+  `untrusted` with none, `readOnly` and no writable root. Codex reports a turn's settings
+  (`thread/settings/updated`, always whole) only when the turn changes them, so a turn sent the
+  policy in effect needs none and one sent another must report it first; one withdrawn while no
+  turn runs may start its next turn under either. A mismatch or a missing report fails the
+  worker as on a read-back mismatch),
   so it never asks to leave; not eligible, it runs `untrusted` and every command it asks for is
   refused (Codex's own short list of known-safe commands still runs unasked there, read-only).
   Turning the setting off mid-turn works as for a writing worker: a Codex turn already running
@@ -925,8 +930,9 @@ Architectural mandates, standards, and workflows for this codebase.
   `defaultMode` but `default`; `hooks`; a blocking `env` variable; a policy helper: anything
   that could widen the sandbox or answer a command without the gate), or that exists but cannot
   be read whole or parsed, rules the worker out, and the
-  root's thread is told once why (key names only, redacted). Server-delivered managed settings
-  cannot be read here and remain a residual risk. Its `init` must list
+  root's thread is told once why (key names only, redacted). A managed document added or changed
+  after a process started is seen only at that worker's next process. Server-delivered managed
+  settings cannot be read here and remain a residual risk. Its `init` must list
   `Bash` and report `sandbox_enabled`, and a launch whose sandbox is withdrawn before its process
   starts loses `Bash` with its `--settings`. The gate (`ChildAuthority::judge_plan_command`)
   answers its `Bash` `GateVerdict::Allow` (no card, no rule) and refuses, never asks, one with

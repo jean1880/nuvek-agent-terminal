@@ -4877,6 +4877,7 @@ impl Inner {
         }
         self.sandbox_withdrawn.set(true);
         self.adapter.borrow_mut().withdraw_child_sandbox();
+        (sandbox.withdrawn)();
         info!("a worker's commands ask again: its sandbox was withdrawn");
     }
 

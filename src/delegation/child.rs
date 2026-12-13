@@ -889,6 +889,7 @@ impl Supervisor {
                     sandboxed: sandboxed.map(|commands| super::seam::ChildSandbox {
                         commands,
                         live: self.sandbox_live(&worker),
+                        withdrawn: self.sandbox_withdrawn(&worker),
                     }),
                 }),
             },
@@ -1055,6 +1056,40 @@ impl Supervisor {
     /// sandboxed (a relaunch may have narrowed it). The spec is not read while the supervisor's
     /// state is borrowed elsewhere; the setting and the count, which narrow every worker, still
     /// are.
+    /// Tells `worker`'s read-back that its session withdrew its sandbox. When the state is
+    /// borrowed elsewhere, it is told as soon as the main loop is free, before the next line.
+    pub(super) fn sandbox_withdrawn(&self, worker: &WorkerId) -> Rc<dyn Fn()> {
+        let weak = self.weak.clone();
+        let worker = worker.clone();
+        Rc::new(move || {
+            let tell = {
+                let weak = weak.clone();
+                let worker = worker.clone();
+                move || {
+                    let Some(s) = weak.upgrade() else {
+                        return true;
+                    };
+                    let Ok(mut state) = s.state.try_borrow_mut() else {
+                        return false;
+                    };
+                    if let Some(w) = state.workers.get_mut(&worker) {
+                        w.readback.sandbox_withdrawn();
+                    }
+                    true
+                }
+            };
+            if !tell() {
+                gtk4::glib::idle_add_local_full(gtk4::glib::Priority::HIGH, move || {
+                    if tell() {
+                        gtk4::glib::ControlFlow::Break
+                    } else {
+                        gtk4::glib::ControlFlow::Continue
+                    }
+                });
+            }
+        })
+    }
+
     pub(super) fn sandbox_live(&self, worker: &WorkerId) -> Rc<dyn Fn() -> bool> {
         let weak = self.weak.clone();
         let worker = worker.clone();

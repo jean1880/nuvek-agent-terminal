@@ -216,20 +216,32 @@ pub enum Tone {
 const LIVE_HEAD_CHARS: usize = 5_000;
 const LIVE_TAIL_CHARS: usize = agent_core::import::MAX_TOOL_OUTPUT_CHARS - LIVE_HEAD_CHARS;
 
-/// Where a tool's kept output was cut: the note's place and length in bytes, and how many
-/// characters it stands for.
+/// Where a tool's kept output was cut: the note's place in bytes, and how many characters it
+/// stands for.
 #[derive(Debug, Clone, Copy)]
 struct Cut {
     at: usize,
-    note: usize,
     chars: usize,
 }
 
+fn cut_note(chars: usize) -> String {
+    format!("\n[… {chars} characters of output cut here …]\n")
+}
+
 /// Keeps `output` to its start and its newest end, with a note between them saying how much was
-/// cut. `cut` is where an earlier call left that note.
+/// cut. `cut` is where an earlier call left that note; it counts only while the note is still
+/// there, so an output rewritten since is cut from the start.
 fn cut_output(output: &mut String, cut: &mut Option<Cut>) {
-    let (at, tail, before) = match *cut {
-        Some(c) => (c.at, c.at + c.note, c.chars),
+    let found = cut.take().and_then(|c| {
+        let note = cut_note(c.chars);
+        let tail = c.at.checked_add(note.len())?;
+        (output.get(c.at..tail) == Some(note.as_str())).then_some((c, tail))
+    });
+    let (at, tail, before) = match found {
+        Some((c, tail)) => {
+            *cut = Some(c);
+            (c.at, tail, c.chars)
+        }
         None => {
             let cap = LIVE_HEAD_CHARS + LIVE_TAIL_CHARS;
             if output.len() <= cap || output.chars().nth(cap).is_none() {
@@ -248,13 +260,8 @@ fn cut_output(output: &mut String, cut: &mut Option<Cut>) {
     }
     let dropped = kept.char_indices().nth(over).map_or(kept.len(), |(i, _)| i);
     let chars = before + over;
-    let note = format!("\n[… {chars} characters of output cut here …]\n");
-    output.replace_range(at..tail + dropped, &note);
-    *cut = Some(Cut {
-        at,
-        note: note.len(),
-        chars,
-    });
+    output.replace_range(at..tail + dropped, &cut_note(chars));
+    *cut = Some(Cut { at, chars });
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1100,6 +1107,7 @@ impl Transcript {
 
     /// Removes an item from the transcript (e.g. popping a queued user message).
     pub fn remove_item(&mut self, id: &str) -> Vec<Change> {
+        self.cuts.remove(id);
         if let Some(item) = self.items.remove(id) {
             if matches!(&item.body, Body::User { queued: true, .. }) {
                 self.queued_count = self.queued_count.saturating_sub(1);
@@ -1630,6 +1638,7 @@ impl Transcript {
                 status,
                 reported_model: None,
             };
+            self.cuts.remove(&id);
             if let Some(item) = self.items.get_mut(&id) {
                 item.body = Body::Tool(tool);
             } else {
@@ -1768,6 +1777,7 @@ impl Transcript {
                 }
             }
         }
+        self.cuts.remove(&id);
         self.items.insert(
             id.clone(),
             Item {
@@ -6801,5 +6811,69 @@ mod tests {
         assert_eq!(output(&t), "short");
         delta(&mut t, " more");
         assert_eq!(output(&t), "short more");
+    }
+
+    #[test]
+    fn a_delta_after_a_cut_output_was_replaced_starts_over() {
+        let cap = agent_core::import::MAX_TOOL_OUTPUT_CHARS;
+        let mut t = Transcript::new();
+        let workers = |t: &mut Transcript| {
+            t.apply(
+                &Envelope::new(Event::WorkersUpdated {
+                    workers: vec![WorkerSnapshot {
+                        id: "w".into(),
+                        name: Some("Builder".into()),
+                        task: None,
+                        state: WorkerState::Running,
+                        activity: None,
+                        delegation: None,
+                    }],
+                    waiting_for: Vec::new(),
+                }),
+                Driver::Claude,
+            );
+        };
+        let id = Transcript::worker_item_id(Driver::Claude, "w");
+        let delta = |t: &mut Transcript, text: &str| {
+            t.apply(
+                &Envelope::delta(&id, StreamKind::ToolOutput, text),
+                Driver::Claude,
+            );
+        };
+        let output = |t: &Transcript| match &t.get(&id).expect("item").body {
+            Body::Tool(tool) => tool.output.clone(),
+            _ => panic!("a tool item"),
+        };
+        workers(&mut t);
+        delta(&mut t, &"x".repeat(cap + 10));
+        assert!(output(&t).contains("cut here"));
+        // The worker's card is built afresh, its output with it.
+        workers(&mut t);
+        assert_eq!(output(&t), "");
+        delta(&mut t, "fresh");
+        assert_eq!(output(&t), "fresh");
+    }
+
+    #[test]
+    fn a_cut_whose_note_is_gone_is_worked_out_again() {
+        let cap = agent_core::import::MAX_TOOL_OUTPUT_CHARS;
+        let mut long = "x".repeat(cap + 10);
+        let mut cut = None;
+        cut_output(&mut long, &mut cut);
+        let stale = cut.expect("cut");
+        // Shorter than the note's place, a character across it, and other text there.
+        for text in [
+            "short".to_owned(),
+            "é".repeat(LIVE_HEAD_CHARS),
+            "y".repeat(cap),
+        ] {
+            let (mut output, mut cut) = (text.clone(), Some(stale));
+            cut_output(&mut output, &mut cut);
+            assert_eq!(output, text);
+            assert!(cut.is_none());
+        }
+        let (mut output, mut cut) = ("é".repeat(cap + 3), Some(stale));
+        cut_output(&mut output, &mut cut);
+        assert!(output.contains("[… 3 characters of output cut here …]"));
     }
 }

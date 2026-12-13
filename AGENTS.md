@@ -750,11 +750,13 @@ Architectural mandates, standards, and workflows for this codebase.
   delegation socket are uncapped (only unauthenticated pre-auth connections are capped by
   `Limits::ipc_preauth`); every refused connection and every expired hello, frame-body, or write
   deadline logs at `warn!` with reason and peer pid (never the capability), and a refused or lost
-  worker bridge posts a notice in that worker's thread. `cross_agent_wait` has no maximum
-  `timeout_ms` (`u64`, default 10 s, 0 returns immediately; `CapabilityLimits` omits
-  `max_wait_ms`; `waits_principal` = 64, `waits_app` = 1024, `wait_workers_max` = 256;
-  `CODEX_TOOL_TIMEOUT_SEC` = 3600), sleeps in bounded chunks, and returns at once on a change,
-  cancel, caller disconnect, or when its watched workers close or are revoked.
+  worker bridge posts a throttled notice in that worker's thread (including when a Claude or
+  Local bridge disconnects and does not reconnect within `reconnect_deadline_ms`).
+  `cross_agent_wait` has no maximum `timeout_ms` (`u64`, default 10 s, 0 returns immediately;
+  `CapabilityLimits` advertises no wait timeout cap; `waits_principal` = 64, `waits_app` = 1024,
+  `wait_workers_max` = 256; `CODEX_TOOL_TIMEOUT_SEC` = 3600), sleeps in bounded chunks, and
+  returns at once on a change, cancel, caller disconnect, or when its watched workers close or
+  are revoked.
 - **A slow store write is waited for, never given up on**: the writer still commits it, so the
   supervisor awaits its write receipts (`durable_receipt`) with no timeout; only a refused,
   failed or dropped write is an error. A read is given up (`persistence_failed`) after

@@ -443,7 +443,21 @@ fn preauth_cap_remains_while_authenticated_connections_are_uncapped() {
         let mut u3 = Client::connect(&path);
         assert!(u3.closed_within(ctx, 5), "third unauthenticated");
         assert_eq!(server.counts(), (44, 2));
-        drop((u1, u2, clients));
+
+        // Refusing an authenticating connection frees its pre-auth slot while authenticated
+        // connections remain open and the pre-auth cap still holds.
+        drop(u1);
+        assert!(pump_until(ctx, 5, || server.counts() == (43, 1)));
+        s.fake.refuse.set(true);
+        let mut refused = Client::connect(&path);
+        assert!(pump_until(ctx, 5, || server.counts() == (44, 2)));
+        let mut u4 = Client::connect(&path);
+        assert!(u4.closed_within(ctx, 5), "past pre-auth cap during refusal");
+        refused.hello();
+        assert!(matches!(refused.recv(ctx), Some(Frame::Refused { .. })));
+        assert!(refused.closed_within(ctx, 5));
+        assert!(pump_until(ctx, 5, || server.counts() == (43, 1)));
+        drop((u2, clients));
     });
 }
 

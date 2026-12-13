@@ -710,3 +710,127 @@ fn refused_bridge_and_lost_bridge_post_a_notice_to_the_worker_thread() {
         stop(&sup).await;
     });
 }
+
+#[test]
+fn repeated_bridge_refusals_are_throttled_to_one_notice() {
+    use agent_core::delegation::ipc::{ApiRange, BridgeInfo, Hello};
+    use agent_core::event::Event;
+
+    in_context(async {
+        let (_dir, sup, root) = harness();
+        let receipt = sup
+            .spawn_worker(&root, spawn_request("bridge-throttle"))
+            .await
+            .unwrap();
+        let worker = spawned(&receipt);
+        pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
+        let backing = sup.state.borrow().workers[&worker]
+            .row
+            .backing_thread_id
+            .clone()
+            .expect("child backing thread");
+
+        connect(&sup, &worker, ConnId(60)).await;
+        let cap = sup.state.borrow().workers[&worker]
+            .token
+            .as_ref()
+            .unwrap()
+            .token
+            .clone();
+
+        for id in 61..66 {
+            let refused = sup
+                .authenticate(
+                    ConnId(id),
+                    Hello {
+                        api: ApiRange { min: 1, max: 1 },
+                        instance: sup.instance.clone(),
+                        cap: cap.clone(),
+                        bridge: BridgeInfo {
+                            version: "test".into(),
+                            pid: 1,
+                        },
+                    },
+                    crate::delegation::seam::PeerFacts { pid: Some(1) },
+                )
+                .await;
+            assert!(refused.is_err());
+        }
+
+        let count_refused = || {
+            sup.services
+                .handle
+                .reader()
+                .events(&backing, None, 200)
+                .unwrap()
+                .into_iter()
+                .filter(|(_, env)| {
+                    matches!(&env.event, Event::Notice { text } if text.contains("Delegation bridge refused:"))
+                })
+                .count()
+        };
+        pump_until(|| count_refused() == 1).await;
+        // Let any queued durable writes flush, then confirm only one notice was persisted.
+        glib::timeout_future(Duration::from_millis(200)).await;
+        assert_eq!(count_refused(), 1, "repeated refusals must be throttled");
+        stop(&sup).await;
+    });
+}
+
+#[test]
+fn lost_claude_bridge_posts_notice_only_when_reconnect_never_arrives() {
+    use agent_core::event::Event;
+
+    in_context(async {
+        let (_dir, sup, root) = harness();
+
+        // Worker A: Claude bridge disconnects and reconnects before the deadline -> no notice.
+        let r_a = sup
+            .spawn_worker(&root, spawn_request("claude-reconnected"))
+            .await
+            .unwrap();
+        let w_a = spawned(&r_a);
+        pump_until(|| sup.state.borrow().workers[&w_a].run.is_none()).await;
+        let backing_a = sup.state.borrow().workers[&w_a]
+            .row
+            .backing_thread_id
+            .clone()
+            .unwrap();
+        connect(&sup, &w_a, ConnId(70)).await;
+        sup.closed(ConnId(70));
+        connect(&sup, &w_a, ConnId(71)).await;
+
+        // Worker B: Claude bridge disconnects and never reconnects -> notice after deadline.
+        let r_b = sup
+            .spawn_worker(&root, spawn_request("claude-lost"))
+            .await
+            .unwrap();
+        let w_b = spawned(&r_b);
+        pump_until(|| sup.state.borrow().workers[&w_b].run.is_none()).await;
+        let backing_b = sup.state.borrow().workers[&w_b]
+            .row
+            .backing_thread_id
+            .clone()
+            .unwrap();
+        connect(&sup, &w_b, ConnId(72)).await;
+        sup.closed(ConnId(72));
+
+        let has_reconnect_notice = |backing: &str| {
+            sup.services
+                .handle
+                .reader()
+                .events(backing, None, 200)
+                .unwrap()
+                .into_iter()
+                .any(|(_, env)| {
+                    matches!(&env.event, Event::Notice { text } if text.contains("did not reconnect"))
+                })
+        };
+        pump_until(|| has_reconnect_notice(&backing_b)).await;
+        assert!(
+            !has_reconnect_notice(&backing_a),
+            "a worker that reconnected in time must not get a lost-bridge notice"
+        );
+        stop(&sup).await;
+    });
+}

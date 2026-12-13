@@ -57,6 +57,9 @@ const WAIT_READ_FLOOR: Duration = Duration::from_secs(1);
 /// `cross_agent_capabilities` with `refresh` waits at most this long for usage probes.
 const USAGE_REFRESH_WAIT: Duration = Duration::from_secs(20);
 
+/// Identical bridge refusal/loss notices for the same worker are dropped within this window.
+const BRIDGE_NOTICE_COOLDOWN: Duration = Duration::from_secs(60);
+
 /// A Local runner's hello is accepted only from the process its token was issued to: the
 /// kernel's peer pid (`SO_PEERCRED`) and the pid the hello names are both that generation's.
 fn local_peer_ok(token_pid: Option<u32>, peer_pid: Option<u32>, hello_pid: u32) -> bool {
@@ -383,21 +386,49 @@ impl CallDispatcher for Supervisor {
                 let w = state.workers.get_mut(&worker)?;
                 let t = w.token.as_mut().filter(|t| t.live_conn == Some(conn))?;
                 t.live_conn = None;
-                Some((worker, w.driver))
+                Some((worker, w.driver, w.generation, t.issued))
             })
         };
         for waiter in &ended {
             self.state_changed(waiter);
         }
-        let Some((worker, driver)) = lost else {
+        let Some((worker, driver, generation, issued)) = lost else {
             return;
         };
         // Claude's bridge, and the Local runner's own client, may connect again with the same
         // token. This side does not count reconnects: the clients try once
         // (`agent_kit::delegation_client`), one live connection per token is allowed, and a
-        // Local one is accepted only from its runner's own process (`local_peer_ok`).
+        // Local one is accepted only from its runner's own process (`local_peer_ok`). If no
+        // reconnect arrives within `reconnect_deadline_ms` (and the worker was not rotated or
+        // closed), post a throttled notice in the worker's thread.
         if matches!(driver, Driver::Claude | Driver::Local) {
             info!(%worker, ?driver, "delegation bridge disconnected; it may reconnect");
+            let weak = self.weak.clone();
+            let deadline = Duration::from_millis(self.limits.reconnect_deadline_ms);
+            glib::spawn_future_local(async move {
+                glib::timeout_future(deadline).await;
+                let Some(sup) = weak.upgrade() else {
+                    return;
+                };
+                let still_disconnected = {
+                    let state = sup.state.borrow();
+                    state.workers.get(&worker).is_some_and(|w| {
+                        w.generation == generation
+                            && w.rotating_generation != Some(generation)
+                            && w.row.state != "closed"
+                            && w.token
+                                .as_ref()
+                                .is_some_and(|t| t.issued == issued && t.live_conn.is_none())
+                    })
+                };
+                if still_disconnected {
+                    warn!(%worker, ?driver, "delegation bridge did not reconnect in time");
+                    sup.note_bridge_issue(
+                        &worker,
+                        format!("Delegation bridge lost ({LOST_BRIDGE}) and did not reconnect."),
+                    );
+                }
+            });
             return;
         }
         warn!(%worker, ?driver, "delegation bridge connection lost; rebind required");
@@ -903,26 +934,33 @@ impl Supervisor {
             }
         });
     }
-    /// Posts a notice to `worker`'s thread (the root's session or the child's backing thread)
-    /// when its delegation bridge is refused or lost.
+    /// Posts a throttled notice to `worker`'s thread (the root's session or the child's backing
+    /// thread) when its delegation bridge is refused or lost. Repeats of the same notice within
+    /// [`BRIDGE_NOTICE_COOLDOWN`] are dropped so a flapping bridge cannot flood the thread or store.
     pub(super) fn note_bridge_issue(self: &Rc<Self>, worker: &WorkerId, text: String) {
         let text = agent_core::redact::redact(&text);
         let target = {
-            let state = self.state.borrow();
-            state.workers.get(worker).map(|w| {
-                let root_session = (w.row.parent_id.is_none()).then(|| w.session()).flatten();
-                let scope = agent_core::delegation::scope::Scope {
-                    root: w.root.clone(),
-                    worker: worker.clone(),
-                    generation: w.generation,
-                    run: w.run.clone().or_else(|| w.last_run.clone()),
-                };
-                (root_session, scope)
-            })
+            let mut state = self.state.borrow_mut();
+            let Some(w) = state.workers.get_mut(worker) else {
+                return;
+            };
+            if w.last_bridge_notice
+                .as_ref()
+                .is_some_and(|(prev, at)| *prev == text && at.elapsed() < BRIDGE_NOTICE_COOLDOWN)
+            {
+                return;
+            }
+            w.last_bridge_notice = Some((text.clone(), Instant::now()));
+            let root_session = (w.row.parent_id.is_none()).then(|| w.session()).flatten();
+            let scope = agent_core::delegation::scope::Scope {
+                root: w.root.clone(),
+                worker: worker.clone(),
+                generation: w.generation,
+                run: w.run.clone().or_else(|| w.last_run.clone()),
+            };
+            (root_session, scope)
         };
-        let Some((root_session, scope)) = target else {
-            return;
-        };
+        let (root_session, scope) = target;
         if let Some(session) = root_session {
             session.note(text);
             return;

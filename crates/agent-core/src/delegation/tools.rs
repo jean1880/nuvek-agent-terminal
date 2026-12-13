@@ -151,7 +151,8 @@ impl ToolName {
                  messages from your workers or mailbox, then return the same page as \
                  cross_agent_read. timeout_ms has no maximum (omitted defaults to 10000 ms; 0 \
                  returns immediately), though a very long wait may still be bounded by the \
-                 calling client's own MCP tool timeout. A timeout never stops a worker. A root \
+                 calling client's own MCP tool timeout. A wait whose explicit workers are all \
+                 closed or unknown returns immediately. A timeout never stops a worker. A root \
                  is woken with its children's results when idle, so it need not wait; a \
                  sub-agent that spawns workers is not woken and should wait. A worker in state \
                  waiting with waiting_on_user true needs the user, not you."

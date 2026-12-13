@@ -1,7 +1,7 @@
 //! Transport for one agent process, on the GTK main loop (gio, no threads, no tokio).
 //!
 //! [`AgentProcess`] spawns the agent with `gio::SubprocessLauncher`, reads its stdout and stderr
-//! line by line with `DataInputStream::read_line_future` inside `glib::spawn_future_local`, queues
+//! in chunks split into lines of a capped length inside `glib::spawn_future_local`, queues
 //! stdin writes in order, and reports the exit once both pipes have drained (so the last frames
 //! always reach the adapter before `SessionExited`). Nothing here blocks the main thread and
 //! nothing panics on an I/O error: a failure is logged and surfaces as an exit.
@@ -16,11 +16,14 @@ use std::path::Path;
 use std::rc::Rc;
 use std::time::Duration;
 
+use agent_core::line_split::{Line, LineSplitter, MAX_AGENT_LINE_BYTES};
 use gtk4::gio::{self, prelude::*};
 use gtk4::glib;
 use tracing::{debug, info, warn};
 
 const IO_PRIORITY: glib::Priority = glib::Priority::DEFAULT;
+/// The most one read of an agent's pipe takes.
+const READ_CHUNK: usize = 64 * 1024;
 const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
 const SIGKILL: i32 = 9;
@@ -63,6 +66,7 @@ pub struct SpawnSpec {
 type ExitCallback = Box<dyn FnOnce(Option<i32>)>;
 type PhaseCallback = Rc<dyn Fn(StopPhase)>;
 type WriteFailureCallback = Box<dyn FnOnce(String)>;
+type LongLineCallback = Rc<dyn Fn()>;
 
 /// How far an agent process is through being stopped, for a caller watching it leave
 /// ([`ExitWatch`]).
@@ -94,6 +98,7 @@ struct Shared {
     exit_code: Cell<Option<Option<i32>>>,
     on_exit: RefCell<Option<ExitCallback>>,
     on_write_failure: RefCell<Option<WriteFailureCallback>>,
+    on_long_line: RefCell<Option<LongLineCallback>>,
     name: String,
     /// SIGTERM was sent ([`terminate`]).
     stopping: Cell<bool>,
@@ -221,7 +226,8 @@ pub struct AgentProcess {
 }
 
 impl AgentProcess {
-    /// Starts the process. `on_stdout` / `on_stderr` get each line without its newline;
+    /// Starts the process. `on_stdout` / `on_stderr` get each line without its newline (one over
+    /// [`MAX_AGENT_LINE_BYTES`] is skipped: [`Self::connect_long_line`]);
     /// `on_exit` is called exactly once with the exit code (`None` when killed by a signal),
     /// after both pipes reached EOF or the drain window after the exit is over; no line is
     /// delivered after it. All callbacks run on the main thread.
@@ -307,6 +313,7 @@ impl AgentProcess {
             exit_code: Cell::new(None),
             on_exit: RefCell::new(Some(Box::new(on_exit))),
             on_write_failure: RefCell::new(None),
+            on_long_line: RefCell::new(None),
             name,
             stopping: Cell::new(false),
             killed: Cell::new(false),
@@ -353,6 +360,11 @@ impl AgentProcess {
     /// the exit report.
     pub fn connect_write_failure(&self, f: impl FnOnce(String) + 'static) {
         *self.shared.on_write_failure.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// `f` is told of each line skipped for being over [`MAX_AGENT_LINE_BYTES`].
+    pub fn connect_long_line(&self, f: impl Fn() + 'static) {
+        *self.shared.on_long_line.borrow_mut() = Some(Rc::new(f));
     }
 
     /// SIGINT (what agy treats as "stop this turn"; it then exits).
@@ -495,19 +507,39 @@ fn spawn_reader(
 ) {
     let readers = shared.clone();
     let reader = glib::spawn_future_local(async move {
-        let data = gio::DataInputStream::new(&stream);
+        let mut splitter = LineSplitter::new(MAX_AGENT_LINE_BYTES);
+        let deliver = |line: &[u8]| {
+            on_line(String::from_utf8_lossy(line).trim_end_matches('\r'));
+        };
         loop {
-            match data.read_line_future(IO_PRIORITY).await {
-                Ok(Some(bytes)) => {
-                    let line = String::from_utf8_lossy(&bytes);
-                    on_line(line.trim_end_matches('\r'));
-                }
-                Ok(None) => break,
+            let bytes = match stream.read_bytes_future(READ_CHUNK, IO_PRIORITY).await {
+                Ok(bytes) if !bytes.is_empty() => bytes,
+                Ok(_) => break,
                 Err(e) => {
                     warn!(program = %shared.name, pipe = label, error = %e.message(), "read failed");
                     break;
                 }
+            };
+            let mut chunk: &[u8] = &bytes;
+            while let Some(line) = splitter.next_line(&mut chunk) {
+                match line {
+                    Line::Text(line) => deliver(&line),
+                    Line::TooLong => {
+                        warn!(program = %shared.name, pipe = label, "skipped an oversize line");
+                        let callback = shared.on_long_line.borrow().clone();
+                        if let Some(callback) = callback {
+                            callback();
+                        }
+                    }
+                }
+                // One line per turn of the main loop, so a burst never holds it.
+                if !chunk.is_empty() {
+                    glib::timeout_future_with_priority(IO_PRIORITY, Duration::ZERO).await;
+                }
             }
+        }
+        if let Some(line) = splitter.finish() {
+            deliver(&line);
         }
         shared.reader_done();
     });
@@ -1086,6 +1118,24 @@ mod tests {
             assert_eq!(*out.borrow(), ["early"]);
             assert!(!pump_until(ctx, 3, || out.borrow().len() > 1
                 || !err.borrow().is_empty()));
+        });
+    }
+
+    #[test]
+    fn an_oversize_line_is_skipped_once_and_the_next_one_arrives() {
+        in_loop(|ctx| {
+            let script = format!(
+                "read go; head -c {} /dev/zero | tr '\\0' a; echo; echo after; printf tail",
+                MAX_AGENT_LINE_BYTES + 1
+            );
+            let (proc, out, _, exit) = start(&sh(&script));
+            let skipped = Rc::new(Cell::new(0));
+            let count = skipped.clone();
+            proc.connect_long_line(move || count.set(count.get() + 1));
+            proc.write_line("go");
+            assert!(pump_until(ctx, 30, || exit.get().is_some()), "no exit");
+            assert_eq!(*out.borrow(), ["after", "tail"]);
+            assert_eq!(skipped.get(), 1);
         });
     }
 

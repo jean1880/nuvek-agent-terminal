@@ -27,6 +27,7 @@ use agent_core::handoff_budget::{
     handoff_budget, handoff_coverage, provider_message_with_handoff, render_history,
     select_history, HistoricalMessage, Role, DEFAULT_HANDOFF_TOKEN_CAP,
 };
+use agent_core::line_split::MAX_AGENT_LINE_BYTES;
 use agent_core::transition::{
     decide_transition, plan_selection, ModelSelection, SessionState, Transition,
 };
@@ -3253,6 +3254,17 @@ impl Inner {
                 self.unspawned_binding.set(None);
                 *self.launch_facts.borrow_mut() = facts;
                 let (pid, watch) = (proc.pid(), proc.exit_watch());
+                let w_long = Rc::downgrade(self);
+                proc.connect_long_line(move || {
+                    if let Some(s) = w_long.upgrade() {
+                        if s.generation.get() == generation {
+                            s.notice(format!(
+                                "The agent sent a line over {} MiB; it was skipped.",
+                                MAX_AGENT_LINE_BYTES >> 20
+                            ));
+                        }
+                    }
+                });
                 let w_write = Rc::downgrade(self);
                 proc.connect_write_failure(move |why| {
                     if let Some(s) = w_write.upgrade() {

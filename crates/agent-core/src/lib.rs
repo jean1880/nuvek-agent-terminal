@@ -34,6 +34,7 @@ pub mod handoff_budget;
 pub mod headroom_probe;
 pub mod import;
 pub mod limit_wait;
+pub mod line_split;
 pub mod local_agent;
 pub mod local_context;
 pub mod local_mcp;

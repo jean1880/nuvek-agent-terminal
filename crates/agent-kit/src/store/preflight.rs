@@ -15,7 +15,7 @@
 //! 6. The migration runs in the same reserved transaction, which also records
 //!    `meta('pre_v4_backup')`, so a concurrent opener (waiting on the lock) sees v4 and the record.
 //! 7. A failure before the commit leaves the schema untouched. A backup already published then is
-//!    an orphan: valid, and retained.
+//!    an orphan: valid, and kept until a later upgrade commits.
 //! 8. Once an upgrade has committed, only the newest [`BACKUPS_KEPT`] intact backups of this
 //!    database stay. A failed attempt removes none.
 //!
@@ -767,7 +767,8 @@ fn reserved(conn: &Connection, db: &Path, db_id: FileId, hooks: &Hooks) -> Resul
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    // From here a failure leaves a valid, published orphan backup: retained, never deleted.
+    // From here a failure leaves a valid, published orphan backup: kept until a later upgrade
+    // commits, after which only the newest [`BACKUPS_KEPT`] intact ones stay.
     // Never migrate unless the backup's directory is still the checked one and the database is
     // still the reserved file.
     expect_same(&dir, dir_id, "the backup directory")?;

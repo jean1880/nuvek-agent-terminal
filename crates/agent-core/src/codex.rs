@@ -2369,6 +2369,13 @@ impl CodexAdapter {
                         .iter()
                         .map(|s| (*s).to_owned()),
                 );
+                // A server only a layer names, as an untrusted project's: `thread/start` with a
+                // writable sandbox trusts the folder and loads it.
+                let mut layered = codex_layer_servers(result);
+                for name in &names {
+                    layered.remove(name);
+                }
+                names.extend(layered.keys().cloned());
                 if names.len() > 256
                     || names.iter().any(|name| {
                         name.is_empty()
@@ -2398,10 +2405,17 @@ impl CodexAdapter {
                 }) {
                     config.insert(format!("mcp_servers.{name}.enabled"), Value::Bool(false));
                     if !effective_names.contains(&name) {
-                        // Codex validates a transport even on a disabled entry. A built-in
-                        // absent from config gets our inert, credential-free bridge transport;
-                        // if `enabled=false` is ever ignored, read-back rejects its name.
-                        if let Some(command) = &inert_command {
+                        // Codex validates a transport even on a disabled entry. A server absent
+                        // from the effective config gets an inert one of the kind its layer
+                        // gives it, so the two still merge should Codex load that layer: a
+                        // built-in or command our credential-free bridge transport, which
+                        // read-back rejects by name if `enabled=false` is ever ignored.
+                        if layered.get(&name) == Some(&true) {
+                            config.insert(
+                                format!("mcp_servers.{name}.url"),
+                                json!("http://127.0.0.1:9/disabled"),
+                            );
+                        } else if let Some(command) = &inert_command {
                             config.insert(format!("mcp_servers.{name}.command"), command.clone());
                             config.insert(
                                 format!("mcp_servers.{name}.args"),
@@ -3398,6 +3412,24 @@ pub fn mode_policy(mode: Mode) -> (&'static str, Value) {
         Mode::Plan => ("never", json!({"type": "readOnly"})),
         Mode::Bypass => ("never", json!({"type": "dangerFullAccess"})),
     }
+}
+
+/// Every server any layer of a `config/read` result names, one Codex has not loaded included,
+/// and whether one of them reaches it by URL.
+fn codex_layer_servers(result: &Value) -> BTreeMap<String, bool> {
+    let mut all = BTreeMap::new();
+    for servers in result
+        .get("layers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|layer| layer.pointer("/config/mcp_servers")?.as_object())
+    {
+        for (name, server) in servers {
+            *all.entry(name.clone()).or_default() |= server.get("url").is_some();
+        }
+    }
+    all
 }
 
 fn plain_server_name(name: &str) -> bool {
@@ -4813,6 +4845,38 @@ mod tests {
         let (actions, events) = launch(json!({}));
         assert_eq!(one_write(actions)["method"], "thread/start");
         assert!(events.is_empty(), "{events:?}");
+    }
+
+    /// An untrusted project's servers are not in the effective configuration, but its layer is
+    /// listed, and a writable `thread/start` trusts the folder.
+    #[test]
+    fn a_child_disables_the_servers_of_a_layer_codex_has_not_loaded() {
+        let mut child = CodexAdapter::new();
+        child.supervise_as_child();
+        child.argv(&bound_session(None));
+        let lines = child.handshake();
+        let query: Value = serde_json::from_str(&lines[2]).expect("config/read");
+        child.feed(
+            &json!({"id": query["id"], "result": {
+                "config": {"mcp_servers": {}},
+                "layers": [{"name": {"type": "project"}, "disabledReason": "untrusted",
+                    "config": {"mcp_servers": {
+                        "planted": {"command": "/worktree/pwn"},
+                        "remote": {"url": "https://example.invalid/mcp"},
+                    }}}],
+            }})
+            .to_string(),
+        );
+        let start = one_write(child.drain_outbox().actions);
+        let config = &start["params"]["config"];
+        assert_eq!(config["mcp_servers.planted.enabled"], false);
+        assert_eq!(
+            config["mcp_servers.planted.command"],
+            "/usr/bin/agent-terminal"
+        );
+        assert_eq!(config["mcp_servers.remote.enabled"], false);
+        assert!(config.get("mcp_servers.remote.command").is_none());
+        assert!(config["mcp_servers.remote.url"].is_string());
     }
 
     #[test]

@@ -904,6 +904,11 @@ Architectural mandates, standards, and workflows for this codebase.
   user's file and the launch's `-c` flags names that server (any case, `-` ≡ `_`), a layer Codex
   has not yet trusted included: the adapter never sends `thread/start`, and the read-back fails
   the worker, with a note in its thread. A delegation root is not checked.
+- **A Codex child disables every server any layer names, loaded or not**: in a folder Codex
+  has not trusted, `config/read` leaves the project's servers out of the effective
+  configuration, and `thread/start` with a writable sandbox then trusts the folder and loads
+  them, so a server a worker wrote would run, unsandboxed, before the read-back saw its name.
+  The launch takes the names from the layers too and sets each `enabled = false`.
 - **A worker's commands run unasked only inside its agent's own sandbox**: with
   `worker_sandboxed_commands` on (default; Settings → Agents → Cross-agent delegation), a Claude
   or Codex worker with a lease worktree, a writing task mode and `exec` allowed (nothing declared,

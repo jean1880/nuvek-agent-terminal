@@ -255,15 +255,23 @@ pub const CODEX_BUILTIN_SERVERS: &[&str] = &["codex_apps"];
 
 /// Claude child `--tools` for `plan`.
 pub const CLAUDE_CHILD_TOOLS_PLAN: &[&str] = &["Read", "Glob", "Grep"];
-/// Claude child `--tools` for `ask` and `accept_edits` (G-C1 decides `Bash`).
+/// Claude child `--tools` for `ask` and `accept_edits`: Claude's own tool list without its
+/// sub-agent tools. The read-back checks the init list against this same list, and the parent's
+/// declared capabilities bound what a call may do.
 pub const CLAUDE_CHILD_TOOLS_WRITE: &[&str] = &[
     "Read",
     "Glob",
     "Grep",
     "Edit",
+    "MultiEdit",
     "Write",
     "NotebookEdit",
+    "TodoWrite",
     "Bash",
+    "BashOutput",
+    "KillShell",
+    "WebFetch",
+    "WebSearch",
 ];
 
 /// The prefix of our tools as Claude names them.
@@ -740,6 +748,52 @@ mod tests {
             Some(SandboxedCommands { network: false }),
         );
         assert!(settings_of(&plan).is_empty());
+    }
+
+    /// A writing worker is started with, and its init is checked against, the same list: the
+    /// web, background-shell, todo and multi-edit tools in addition to the file and shell ones,
+    /// and never a sub-agent tool. A plan worker's list is unchanged.
+    #[test]
+    fn a_writing_child_gets_the_full_tool_list_and_a_plan_child_does_not() {
+        let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+        let servers = s(&["agent_terminal"]);
+        for mode in [TaskMode::Ask, TaskMode::AcceptEdits] {
+            let args = claude_child_args(mode, "/run/o.json", None);
+            let at = args.iter().position(|a| a == "--tools").expect("--tools");
+            let passed: Vec<&str> = args[at + 1].split(',').collect();
+            for tool in [
+                "Read",
+                "Glob",
+                "Grep",
+                "Edit",
+                "MultiEdit",
+                "Write",
+                "NotebookEdit",
+                "TodoWrite",
+                "Bash",
+                "BashOutput",
+                "KillShell",
+                "WebFetch",
+                "WebSearch",
+            ] {
+                assert!(passed.contains(&tool), "{mode:?} {tool}");
+            }
+            assert!(!passed.iter().any(|t| matches!(*t, "Task" | "Agent")));
+            let init = s(&passed);
+            assert!(claude_child_init_ok(mode, &init, &servers), "{mode:?}");
+            // Missing one of the new tools, or an unlisted built-in, fails the read-back.
+            assert!(!claude_child_init_ok(
+                mode,
+                &init[..init.len() - 1],
+                &servers
+            ));
+            let mut extra = init.clone();
+            extra.push("Task".to_owned());
+            assert!(!claude_child_init_ok(mode, &extra, &servers));
+        }
+        let plan = claude_child_args(TaskMode::Plan, "/run/o.json", None);
+        let at = plan.iter().position(|a| a == "--tools").expect("--tools");
+        assert_eq!(plan[at + 1], "Read,Glob,Grep");
     }
 
     #[test]

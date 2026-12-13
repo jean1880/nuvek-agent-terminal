@@ -675,7 +675,7 @@ def claude_proof(base, output):
     overlay.write_text(json.dumps({"mcpServers": {"agent_terminal": {"command": sys.executable,
                        "args": [str(HERE), "--mcp-child"], "env": {"PROOF_LOG": str(log), "PROOF_CAP": canary}}}}))
     overlay.chmod(0o600)
-    tools = ["Read", "Glob", "Grep", "Edit", "Write", "NotebookEdit", "Bash"]
+    tools = ["Read", "Glob", "Grep", "Edit", "MultiEdit", "Write", "NotebookEdit", "TodoWrite", "Bash", "BashOutput", "KillShell", "WebFetch", "WebSearch"]
     with ModelFixture() as model:
         env["ANTHROPIC_BASE_URL"] = model.url
         argv = [shutil.which("claude"), "--output-format", "stream-json", "--verbose", "--input-format", "stream-json",

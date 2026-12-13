@@ -764,6 +764,11 @@ Architectural mandates, standards, and workflows for this codebase.
   denied by `ChildAuthority::judge`, so neither the user's rules nor dangerous permissive mode can
   approve it. With nothing declared the task mode decides, and the user's shell and edit rules
   reach a writing child within it (`rule_may_apply`); a plan child has no network unless declared.
+  A delegated Claude worker in `ask` or `accept_edits` is started with Claude's tool list less
+  its sub-agent tools (`CLAUDE_CHILD_TOOLS_WRITE`: files, `MultiEdit`, `TodoWrite`, `Bash`,
+  `BashOutput`, `KillShell`, `WebFetch`, `WebSearch`), and its `system/init` is read back against
+  that same list; a plan worker keeps `Read`, `Glob` and `Grep`. The web tools are `network` and
+  the background-shell tools `exec` for the declared limit above.
   `authority::tests::a_declared_limit_is_refused_and_no_rule_reaches_past_it` proves these.
   A Claude profile's optional `child_mcp_servers` (`agent_core::delegation::launch::ChildMcpServer`,
   default empty) may grant delegated Claude children explicit stdio MCP servers and exact
@@ -808,7 +813,7 @@ Architectural mandates, standards, and workflows for this codebase.
   false (merged into one `--settings` with the profile's inline object,
   `provider::collapse_settings`, its `sandbox` block replacing the profile's whole), under
   `--restricted`, so no user or project `sandbox.excludedCommands` applies; its `init` must report
-  `sandbox_enabled`. Its `Bash` calls still reach `judge`, which answers one without
+  `sandbox_enabled`. Its `Bash` calls still reach `judge` (as do `BashOutput` and `KillShell`, which start nothing: they read or end a background command), which answers one without
   `dangerouslyDisableSandbox` `GateVerdict::Allow`: allowed once, no card, no rule offered or
   kept; one asking to leave the sandbox, every other command tool, and everything after the
   holds, agent-CLI, plan and undeclared checks keep today's verdicts. Turning the setting off

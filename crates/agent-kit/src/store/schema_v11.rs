@@ -169,6 +169,13 @@ pub(crate) const OUTCOME_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS events_ou
      ON events(thread_id, seq)
      WHERE json_extract(envelope_json, '$.event.type') IN ('turn_completed', 'session_started', 'session_exited')";
 
+/// The partial index over the rows that may name an attachment
+/// ([`super::Store::ensure_attachment_index`]), so neither the blob sweep nor a thread's images
+/// read every event. A query repeats the WHERE term literally.
+pub(crate) const ATTACHMENT_INDEX: &str = "events_attachments";
+pub(crate) const ATTACHMENT_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS events_attachments
+     ON events(thread_id, seq) WHERE instr(envelope_json, '\"attachments\"') > 0";
+
 #[cfg(test)]
 mod tests {
     use super::*;

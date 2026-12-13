@@ -2988,6 +2988,18 @@ impl Store {
         tx.commit()
     }
 
+    /// Makes sure `events_attachments` exists: the partial index the attachment sweep and
+    /// [`Store::thread_images`] read through. As [`Store::ensure_outcome_index`]: one read once
+    /// it exists, made by the store writer after open, never in a migration.
+    pub fn ensure_attachment_index(&self) -> Result<()> {
+        if self.has_objects(&[schema_v11::ATTACHMENT_INDEX])? {
+            return Ok(());
+        }
+        let tx = self.write_txn()?;
+        self.conn.execute_batch(schema_v11::ATTACHMENT_INDEX_SQL)?;
+        tx.commit()
+    }
+
     /// Clears a thread's error mark (Dismiss Error): records its newest event's seq, so only what
     /// happens after this can mark it again. Its rows and `updated_at` are left alone.
     pub fn dismiss_error(&self, thread: &str) -> Result<()> {
@@ -4037,15 +4049,13 @@ impl Store {
     /// Every attachment id any stored event refers to, in every thread: what the blob store's
     /// sweep must keep. Refs are read from a user message's `ItemStarted.input.attachments` and
     /// from `Event::Attachments`; only content addresses count ([`AttachmentRef::valid_id`]). The
-    /// `LIKE` only skips rows cheaply; each candidate is read as plain JSON, not as an
+    /// substring test only picks the rows (through `events_attachments`); each candidate is read as plain JSON, not as an
     /// [`Envelope`], so a row this build cannot decode still keeps its images, and only the `id`
     /// of a ref is needed.
     ///
     /// [`AttachmentRef::valid_id`]: agent_core::attachment::AttachmentRef::valid_id
     pub fn attachment_ids(&self) -> Result<HashSet<String>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT envelope_json FROM events WHERE envelope_json LIKE '%\"attachments\"%'",
-        )?;
+        let mut stmt = self.conn.prepare(ATTACHMENT_ROWS_SQL)?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = HashSet::new();
         for row in rows {
@@ -4584,6 +4594,10 @@ fn status_name(status: ItemStatus) -> &'static str {
         ItemStatus::Interrupted => "interrupted",
     }
 }
+
+/// The rows [`Store::attachment_ids`] reads, by `events_attachments`' own term.
+const ATTACHMENT_ROWS_SQL: &str =
+    "SELECT envelope_json FROM events WHERE instr(envelope_json, '\"attachments\"') > 0";
 
 /// The columns of a [`ThreadSummary`], before its `WHERE` / `ORDER BY`.
 const SUMMARY_SQL: &str = "SELECT t.id, t.title, t.cwd, t.updated_at,

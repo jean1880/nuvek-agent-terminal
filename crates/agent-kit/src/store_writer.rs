@@ -818,6 +818,13 @@ fn ensure_outcome_index(store: &Store) {
     }
 }
 
+/// As [`ensure_outcome_index`], for the attachment rows ([`Store::ensure_attachment_index`]).
+fn ensure_attachment_index(store: &Store) {
+    if let Err(e) = store.ensure_attachment_index() {
+        tracing::error!(error = %e, "could not create the attachment index");
+    }
+}
+
 /// The writer's own connection: SQLite's automatic checkpoint off, the WAL file's size capped.
 fn open_writer(path: &Path) -> Result<Store> {
     let store = Store::open(path)?;
@@ -836,6 +843,7 @@ fn serve(mut store: Store, path: &Path, rx: &Receiver<Op>, shared: &Shared) {
             ensure_search_index(&store);
             mark_trusted_costs(&store);
             ensure_outcome_index(&store);
+            ensure_attachment_index(&store);
             // After a restart, what the last connection committed still awaits a checkpoint.
             run(&store, rx, shared, &mut stop, restarts > 0);
         }));
@@ -1897,6 +1905,7 @@ mod tests {
             .expect("sqlite_master")
         };
         assert!(present("search_fts"));
+        assert!(present("events_attachments"));
         assert!(!present("events_turns"), "made on first use only");
         assert_eq!(
             handle.reader().ensure_search_fts().expect("a read"),

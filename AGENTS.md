@@ -240,7 +240,8 @@ Architectural mandates, standards, and workflows for this codebase.
     thread, reporting damage and changing nothing.
     Schema v11 adds `threads.pin_rank` and the `thread_tags`, `search_items`, `search_state`,
     `schedules`, `spend_ledger` and `review_drafts` tables (empty until their features fill them,
-    redacting text on write); three objects are made after open, never in a migration:
+    redacting text on write); four objects are made after open, never in a migration:
+    `Store::ensure_attachment_index` (`events_attachments`, by the writer),
     `Store::ensure_search_fts` (the FTS5 index, by the writer before its first job; no FTS5 is
     `SearchIndex::Unavailable`, never a failed open), `Store::ensure_spend_index`
     (`events_turns`, on first use) and `Store::ensure_outcome_index` (`events_outcomes`, by the

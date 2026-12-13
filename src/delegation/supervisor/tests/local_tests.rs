@@ -393,23 +393,46 @@ fn a_local_child_runs_on_the_real_runner_and_reports_to_its_parent() {
 /// gets its result, through its own pinned and attested client.
 #[test]
 fn a_local_root_spawns_a_sub_agent_and_hears_its_result() {
-    let model = ScriptedModel::start(vec![
-        ScriptedModel::calls(&[(
-            "cross_agent_spawn",
-            json!({"profile_id": "fixture", "name": "helper", "task": "answer the question",
-                   "task_mode": "plan", "workspace": {"kind": "shared_read_only"},
-                   "idempotency_key": "local-root-spawn-1"}),
-        )]),
-        // A wait returns on any new event, so the first page may hold only the child's progress:
-        // wait again, as a model would, before answering.
-        ScriptedModel::calls(&[("cross_agent_wait", json!({"timeout_ms": 8000}))]),
-        ScriptedModel::calls(&[("cross_agent_wait", json!({"timeout_ms": 3000}))]),
-        ScriptedModel::text("The helper said its piece."),
-    ]);
+    const ANSWER: &str = "The helper's own answer.";
+    // As a model following the tool docs: a wait returns on any new event, so a page may hold
+    // only the child's progress; it waits again after that page until the child's result is
+    // shown, then answers.
+    let mut waits = 0;
+    let model = ScriptedModel::start_with(move |body| {
+        let last = body["messages"]
+            .as_array()
+            .and_then(|m| m.last())
+            .cloned()
+            .unwrap_or_default();
+        if last["role"] != "tool" {
+            return ScriptedModel::calls(&[(
+                "cross_agent_spawn",
+                json!({"profile_id": "fixture", "name": "helper", "task": "answer the question",
+                       "task_mode": "plan", "workspace": {"kind": "shared_read_only"},
+                       "idempotency_key": "local-root-spawn-1"}),
+            )]);
+        }
+        let told = last["content"].as_str().unwrap_or_default();
+        if told.contains(ANSWER) {
+            return ScriptedModel::text("The helper said its piece.");
+        }
+        waits += 1;
+        if waits > 20 {
+            return ScriptedModel::text("The helper never answered.");
+        }
+        let mut wait = json!({"timeout_ms": 8000});
+        if let Some(after) = serde_json::from_str::<serde_json::Value>(told)
+            .ok()
+            .and_then(|page| page["next_cursor"].as_str().map(str::to_owned))
+        {
+            wait["after"] = after.into();
+        }
+        ScriptedModel::calls(&[("cross_agent_wait", wait)])
+    });
     in_context(async {
         let (dir, sup, _claude_root) = local_harness(&model);
         // The scripted Claude child's answer.
-        std::fs::write(dir.path().join("task-result"), "The helper's own answer.").unwrap();
+        std::fs::write(dir.path().join("task-result"), ANSWER).unwrap();
         let work = dir.path().join("local-root");
         std::fs::create_dir(&work).unwrap();
         let store = sup.services.handle.reader();
@@ -460,21 +483,24 @@ fn a_local_root_spawns_a_sub_agent_and_hears_its_result() {
         );
         sup.attach_root_session(&thread, Rc::downgrade(&session));
         session.send_prompt("ask a helper");
-        pump_until(|| model.bodies().len() >= 4 && !session.status().running_turn).await;
-        let bodies = model.bodies();
-        let told = |n: usize| {
-            bodies[n]["messages"].as_array().unwrap().last().unwrap()["content"]
+        let told = |body: &serde_json::Value| {
+            body["messages"].as_array().unwrap().last().unwrap()["content"]
                 .as_str()
                 .unwrap_or_default()
                 .to_owned()
         };
-        assert!(told(1).contains("worker_id"), "spawned: {}", told(1));
+        // Spawned, waited at least once, and answered: its turn is over.
+        pump_until(|| model.bodies().len() >= 3 && !session.status().running_turn).await;
+        let bodies = model.bodies();
         assert!(
-            told(2).contains("The helper's own answer.")
-                || told(3).contains("The helper's own answer."),
-            "the child's result: {} / {}",
-            told(2),
-            told(3)
+            told(&bodies[1]).contains("worker_id"),
+            "spawned: {}",
+            told(&bodies[1])
+        );
+        assert!(
+            told(bodies.last().unwrap()).contains(ANSWER),
+            "the child's result: {}",
+            told(bodies.last().unwrap())
         );
         // The root's runner offered the delegation tools and was told it may use them.
         let system = bodies[0]["messages"][0]["content"].as_str().unwrap();

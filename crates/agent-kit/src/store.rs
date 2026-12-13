@@ -1985,6 +1985,21 @@ impl Store {
         }
     }
 
+    /// Caps the WAL file this connection leaves behind: once a checkpoint lets it restart, a
+    /// longer file is cut back to `bytes`.
+    pub(crate) fn set_journal_size_limit(&self, bytes: i64) -> Result<()> {
+        self.conn.pragma_update(None, "journal_size_limit", bytes)?;
+        Ok(())
+    }
+
+    /// This connection's `PRAGMA journal_size_limit` (-1: none).
+    #[cfg(test)]
+    pub(crate) fn journal_size_limit(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))?)
+    }
+
     /// Sets this connection's automatic checkpoint threshold in pages (0: off; SQLite's default
     /// is 1000). The store writer turns it off and checkpoints on its own thread instead.
     pub fn set_autocheckpoint(&self, pages: i64) -> Result<()> {

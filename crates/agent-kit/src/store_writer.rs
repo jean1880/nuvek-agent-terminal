@@ -65,6 +65,9 @@ use crate::store::{
 /// Past this many bytes of WAL the writer reports an error and turns SQLite's own checkpoints
 /// back on.
 pub const WAL_WARN_BYTES: i64 = 64 << 20;
+/// The size the WAL file is cut back to after a checkpoint, so one burst does not keep its
+/// disk space for good.
+const WAL_SIZE_LIMIT_BYTES: i64 = 64 << 20;
 /// SQLite's default automatic checkpoint threshold, restored by the WAL guard.
 const AUTOCHECKPOINT_PAGES: i64 = 1000;
 /// How many times a writer that panicked starts again.
@@ -804,10 +807,11 @@ fn ensure_outcome_index(store: &Store) {
     }
 }
 
-/// The writer's own connection: SQLite's automatic checkpoint off.
+/// The writer's own connection: SQLite's automatic checkpoint off, the WAL file's size capped.
 fn open_writer(path: &Path) -> Result<Store> {
     let store = Store::open(path)?;
     store.set_autocheckpoint(0)?;
+    store.set_journal_size_limit(WAL_SIZE_LIMIT_BYTES)?;
     Ok(store)
 }
 
@@ -1677,6 +1681,14 @@ mod tests {
             Err(StoreError::WriterGone)
         ));
         assert_eq!(writer.pending(), 0);
+    }
+
+    #[test]
+    fn the_writer_connection_caps_the_wal_file() {
+        let (_dir, _path, handle) = setup();
+        let writer = handle.writer().expect("writer").clone();
+        let limit = writer.call("read a pragma", |s| s.journal_size_limit().expect("pragma"));
+        assert_eq!(limit.recv().expect("answer"), 67_108_864);
     }
 
     #[test]

@@ -420,7 +420,9 @@ impl BlobStore {
     }
 
     /// Stores `n` as `<id>.<ext>`: written to a new private temp file, synced, then renamed into
-    /// place. A blob already there with the same size is kept (the name is its content's hash).
+    /// place, over any blob already there: the new copy is the one known to match the id, and its
+    /// time starts the sweep's grace over (it judges a blob by when it was last written, and a
+    /// message holding it may not be stored yet).
     pub fn put(&self, n: &Normalised) -> io::Result<PathBuf> {
         let target = self.path_of(&n.meta).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "not a stored image type")
@@ -451,22 +453,8 @@ impl BlobStore {
             file.write_all(&n.bytes)?;
             file.sync_all()?;
             drop(file);
-            match std::fs::symlink_metadata(&target) {
-                Ok(m) if m.file_type().is_file() && m.len() == n.bytes.len() as u64 => {
-                    // Already stored: used again now, so the sweep's grace starts over (it
-                    // judges a blob by when it was last written, and a message holding it may
-                    // not be stored yet).
-                    std::fs::OpenOptions::new()
-                        .write(true)
-                        .custom_flags(libc::O_NOFOLLOW)
-                        .open(&target)?
-                        .set_modified(SystemTime::now())?;
-                    std::fs::remove_file(&tmp)
-                }
-                // Missing, damaged or not a file: the rename replaces the entry itself, never
-                // what a link there points at.
-                _ => std::fs::rename(&tmp, &target),
-            }
+            // The rename replaces the entry itself, never what a link there points at.
+            std::fs::rename(&tmp, &target)
         })();
         if result.is_err() {
             let _ = std::fs::remove_file(&tmp);
@@ -1056,6 +1044,25 @@ mod tests {
         std::fs::write(&elsewhere, &n.bytes).expect("write");
         symlink(&elsewhere, &path).expect("link");
         assert!(store.read(&n.meta).is_err(), "a link is never followed");
+    }
+
+    #[test]
+    fn storing_again_repairs_a_blob_damaged_at_the_same_size() {
+        let (_tmp, store) = store();
+        let png = png_of(8, 8);
+        let n = store
+            .ingest_bytes(&png, None, Origin::User)
+            .expect("ingest");
+        let path = store.path_of(&n.meta).expect("path");
+        let mut damaged = n.bytes.clone();
+        damaged[n.bytes.len() / 2] ^= 1;
+        std::fs::write(&path, &damaged).expect("damage");
+        assert!(store.read(&n.meta).is_err());
+
+        store.ingest_bytes(&png, None, Origin::User).expect("again");
+
+        assert_eq!(store.read(&n.meta).expect("read"), n.bytes);
+        assert_eq!(names(store.dir()), [format!("{}.png", n.meta.id)]);
     }
 
     #[test]

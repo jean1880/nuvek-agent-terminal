@@ -269,13 +269,15 @@ fn clamped(child: &impl IsA<gtk4::Widget>, vexpand: bool) -> adw::Clamp {
 }
 
 /// The whole shell while startup is still finding the agents: the sidebar (if the user keeps it
-/// shown) beside a thread page, in a split view with the real one's bounds.
-pub(super) fn shell(show_sidebar: bool) -> gtk4::Widget {
+/// shown) beside a thread page, in a split view with the real one's bounds (`sidebar_width`, the
+/// width it was dragged to, if it was).
+pub(super) fn shell(show_sidebar: bool, sidebar_width: Option<u32>) -> gtk4::Widget {
     load_style();
     let split = adw::OverlaySplitView::builder()
         .vexpand(true)
         .min_sidebar_width(240.0)
-        .max_sidebar_width(340.0)
+        .max_sidebar_width(sidebar_width.map_or(300.0, |w| f64::from(w).max(240.0)))
+        .sidebar_width_fraction(1.0)
         .show_sidebar(show_sidebar)
         .build();
 
@@ -371,7 +373,7 @@ pub(crate) fn demo() -> glib::ExitCode {
                     #[weak]
                     stack,
                     move || {
-                        stack.add_named(&shell(true), Some("skeleton"));
+                        stack.add_named(&shell(true, None), Some("skeleton"));
                         stack.set_visible_child_name("skeleton");
                     }
                 ),

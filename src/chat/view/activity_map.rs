@@ -361,6 +361,9 @@ pub(super) struct ActivityMap {
     /// The first fold row the list draws (older ones are summarised).
     first: Cell<usize>,
     shown_rev: Cell<u64>,
+    /// The fold rows whose words were worked out again (tests).
+    #[cfg(test)]
+    redrawn: RefCell<Vec<usize>>,
     selected: Cell<Option<usize>>,
     gutters: Rc<RefCell<Gutters>>,
     events: Rc<dyn Fn(MapEvent)>,
@@ -449,6 +452,8 @@ impl ActivityMap {
             built: RefCell::new(Vec::new()),
             first: Cell::new(0),
             shown_rev: Cell::new(u64::MAX),
+            #[cfg(test)]
+            redrawn: RefCell::default(),
             selected: Cell::new(None),
             gutters: Rc::new(RefCell::new(Gutters::default())),
             events,
@@ -560,50 +565,53 @@ impl ActivityMap {
         true
     }
 
-    /// Redraws from the fold when it moved since the last time.
+    /// Redraws from the fold when it moved since the last time: only the rows that changed, with
+    /// the drawn window slid along by taking rows off its head.
     pub(super) fn refresh(self: &Rc<Self>) {
-        let rev = self.activity.borrow().revision;
-        if rev == self.shown_rev.replace(rev) {
+        let since = self.shown_rev.get();
+        let a = self.activity.borrow();
+        if a.revision == since {
             return;
         }
-        let a = self.activity.borrow();
-        let layout = a.layout();
+        self.shown_rev.set(a.revision);
         let first = a.rows.len().saturating_sub(SHOWN_MAX);
-        if first != self.first.get() {
-            // The window of drawn rows moved: build it again (only past SHOWN_MAX rows).
-            while let Some(child) = self.list.first_child() {
-                self.list.remove(&child);
-            }
-            self.built.borrow_mut().clear();
-            self.first.set(first);
-        }
+        let refocus = self.drop_head(first);
         self.older.set_visible(first > 0);
         if first > 0 {
             self.older.set_label(&format!(
                 "{first} earlier rows are summarised in the Activity tab."
             ));
         }
-        {
+        let renamed = a.renamed > since;
+        let (dirty, width, moved, widened) = {
             let mut g = self.gutters.borrow_mut();
-            g.rows = (0..a.rows.len())
-                .map(|i| {
-                    let r = &a.rows[i];
-                    let need = matches!(r.kind, RowKind::Need(n) if a.needs.get(n).is_some_and(|n| n.open));
-                    (r.track, row_sort(&a, i), need)
-                })
+            let drawn = g.rows.len();
+            let dirty: Vec<usize> = (first..a.rows.len())
+                .filter(|&i| i >= drawn || renamed || a.rows[i].changed > since)
                 .collect();
+            // Lanes follow from the rows alone, so only a new row moves them.
+            let moved = drawn != a.rows.len();
+            let before = g.layout.width;
+            if moved {
+                g.layout = a.layout();
+                g.rows.resize(a.rows.len(), (MAIN, None, false));
+            }
+            for &i in &dirty {
+                g.rows[i] = (a.rows[i].track, row_sort(&a, i), open_need(&a, i));
+            }
             g.follow_lane = g
                 .follow
-                .and_then(|t| layout.track_lanes.get(t).copied().flatten());
-            g.layout = layout;
-        }
-        let width = self.gutters.borrow().layout.width;
+                .and_then(|t| g.layout.track_lanes.get(t).copied().flatten());
+            let width = g.layout.width;
+            (dirty, width, moved, width != before)
+        };
         let mut built = self.built.borrow_mut();
-        for index in first..a.rows.len() {
+        for &index in &dirty {
+            #[cfg(test)]
+            self.redrawn.borrow_mut().push(index);
             let text = row_text(&a, index);
             let look = Look::of(&a, index);
-            let local = index - first;
-            if let Some(b) = built.get_mut(local) {
+            if let Some(b) = built.get_mut(index - first) {
                 if b.text != text {
                     b.label.set_label(&text);
                     b.row
@@ -615,7 +623,6 @@ impl ActivityMap {
                     b.look = look;
                 }
                 b.review.set_visible(open_need(&a, index));
-                b.gutter.set_content_width(gutter_width(width));
                 b.gutter.queue_draw();
                 continue;
             }
@@ -626,7 +633,20 @@ impl ActivityMap {
             self.list.append(&b.row);
             built.push(b);
         }
+        if widened {
+            for b in built.iter() {
+                b.gutter.set_content_width(gutter_width(width));
+            }
+        }
+        if moved {
+            for b in built.iter() {
+                b.gutter.queue_draw();
+            }
+        }
         drop(built);
+        if refocus {
+            self.focus_selected();
+        }
         self.refresh_now(&a);
         drop(a);
         if let Some(i) = self.selected.get() {
@@ -636,6 +656,24 @@ impl ActivityMap {
             let adj = self.scroller.vadjustment();
             glib::idle_add_local_once(move || adj.set_value(adj.upper()));
         }
+    }
+
+    /// Takes off the rows now older than `first`, the oldest the list draws. Whether one of
+    /// them held the focus.
+    fn drop_head(&self, first: usize) -> bool {
+        let gone = first.saturating_sub(self.first.replace(first));
+        // Taken out before they leave the list: a removed row that was selected calls back.
+        let dropped: Vec<Built> = {
+            let mut built = self.built.borrow_mut();
+            let gone = gone.min(built.len());
+            built.drain(..gone).collect()
+        };
+        let mut focused = false;
+        for b in dropped {
+            focused |= b.row.is_focus() || b.row.focus_child().is_some();
+            self.list.remove(&b.row);
+        }
+        focused
     }
 
     fn build_row(self: &Rc<Self>, index: usize, text: &str, width: usize) -> Built {
@@ -1559,6 +1597,67 @@ mod tests {
             parent: None,
         })
         .item(id)
+    }
+
+    #[test]
+    #[ignore = "native GTK; run alone in an isolated display"]
+    fn native_the_map_redraws_only_changed_rows_and_slides_its_window() {
+        let ctx = crate::testutil::native_init();
+        let activity = Rc::new(RefCell::new(Activity::new()));
+        let prompt = |id: usize| {
+            activity.borrow_mut().apply_root(
+                &started(&format!("u{id}"), ItemKind::UserMessage, "", json!(null)),
+                None,
+            );
+        };
+        for id in 0..SHOWN_MAX - 1 {
+            prompt(id);
+        }
+        let map = ActivityMap::new(activity.clone(), Rc::new(|_| {}));
+        let window = gtk4::Window::builder()
+            .default_width(900)
+            .default_height(600)
+            .child(&map.root)
+            .build();
+        window.present();
+        map.refresh();
+        map.redrawn.take();
+        let row = |i: i32| map.list.row_at_index(i).expect("row");
+        let kept = row(2);
+        kept.grab_focus();
+
+        activity.borrow_mut().apply_root(
+            &started("reply", ItemKind::AssistantMessage, "", json!({})),
+            None,
+        );
+        map.refresh();
+        assert_eq!(map.redrawn.take(), [SHOWN_MAX - 1], "only the new row");
+        activity.borrow_mut().apply_root(
+            &Envelope::delta("reply", agent_core::event::StreamKind::Assistant, "Done"),
+            None,
+        );
+        map.refresh();
+        assert_eq!(map.redrawn.take(), [SHOWN_MAX - 1], "only the reply");
+
+        // Past what the list draws: the head row goes, the new one is added, the rest stay.
+        prompt(SHOWN_MAX);
+        map.refresh();
+        assert_eq!(map.redrawn.take(), [SHOWN_MAX]);
+        assert_eq!(map.built.borrow().len(), SHOWN_MAX);
+        assert_eq!(row(1), kept, "a surviving row is the same widget");
+        assert!(kept.is_focus(), "and keeps the focus");
+        assert!(map.older.is_visible());
+        assert!(map.older.text().starts_with("1 earlier rows"));
+        assert_eq!(map.built.borrow()[1].text, row_text(&activity.borrow(), 2));
+
+        // The focused row leaving the window hands the focus on.
+        row(0).grab_focus();
+        prompt(SHOWN_MAX + 1);
+        map.refresh();
+        while ctx.iteration(false) {}
+        let focused = gtk4::prelude::RootExt::focus(&window).expect("focus");
+        assert!(focused.is_ancestor(&map.list), "{focused:?}");
+        window.destroy();
     }
 
     #[test]

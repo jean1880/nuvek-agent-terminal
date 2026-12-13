@@ -1,0 +1,3 @@
+{"call": {"type": "assistant", "parent_tool_use_id": null, "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_REMOTE_CALL", "name": "Agent", "input": {"description": "Reply with ok", "prompt": "Reply with the word ok. Use no tools.", "subagent_type": "general-purpose", "isolation": "remote", "run_in_background": false}}]}},
+ "task_started": {"type": "system", "subtype": "task_started", "task_id": "a0000000000000002", "run_id": "r1", "tool_use_id": "toolu_REMOTE_CALL", "description": "Reply with ok", "subagent_type": "general-purpose", "is_backgrounded": true, "spawn_depth": 1, "task_type": "local_agent"},
+ "subagent_stats": {"spawned": 1, "completed": 1}}

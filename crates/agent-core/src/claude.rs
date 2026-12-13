@@ -3693,6 +3693,48 @@ mod tests {
         assert_eq!(ids(&a.on_exit(Some(1))), Some(0));
     }
 
+    /// Claude Code 2.1.346 in a trusted folder, headless: an `Agent` call with `isolation:
+    /// "remote"` is accepted and runs as a local sub-agent (`task_type: local_agent`, spawned
+    /// and completed once in the stats), so its tool calls reach `can_use_tool`. The adapter reads
+    /// that start as an ordinary local sub-agent. The delegated-worker gate's safety rests on this
+    /// (and on the input check in `authority::decide` for a CLI that behaves otherwise).
+    #[test]
+    fn a_remote_isolation_call_is_read_as_a_local_sub_agent() {
+        let rec: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/real/claude/subagent-isolation-remote-runs-locally.json"
+        ))
+        .expect("fixture");
+        assert_eq!(
+            rec["call"]["message"]["content"][0]["input"]["isolation"],
+            "remote"
+        );
+        assert_eq!(
+            rec["subagent_stats"]["spawned"],
+            rec["subagent_stats"]["completed"]
+        );
+        let mut a = ClaudeAdapter::new();
+        let started = a.feed(&rec["call"].to_string());
+        assert!(
+            started.iter().any(|e| matches!(
+                &e.event,
+                Event::ItemStarted {
+                    kind: ItemKind::Subagent,
+                    ..
+                }
+            )),
+            "{started:?}"
+        );
+        let out = a.feed(&rec["task_started"].to_string());
+        assert!(
+            matches!(
+                task_lists(&out).last().map(Vec::as_slice),
+                Some([t]) if t.kind == BackgroundTaskKind::Agent
+                    && t.tool_use_id.as_deref() == Some("toolu_REMOTE_CALL")
+            ),
+            "{out:?}"
+        );
+    }
+
     /// The command list a frame announced, as (name, kind), if it announced one.
     fn announced(out: &[Envelope]) -> Option<Vec<(String, AgentCommandKind)>> {
         out.iter().find_map(|e| match &e.event {

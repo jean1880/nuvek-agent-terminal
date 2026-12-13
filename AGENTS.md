@@ -778,14 +778,20 @@ Architectural mandates, standards, and workflows for this codebase.
   `ChildAuthority::judge` judges it exactly as the worker's own, the worktree and the declared
   limits included. The tool's input has no permission-mode field there, and `mode:
   "bypassPermissions"` or `"acceptEdits"` passed anyway is ignored (the sub-agent's write still
-  asked), as is a project agent definition's `permissionMode` (`--restricted` loads none). Since the
-  call itself never reaches the gate, `decide` also refuses one whose input names `mode`,
-  `permissionMode` or `permission_mode`, for a CLI that might honour it, and one that names an
-  `isolation` of any value: probed live under `--restricted` in an untrusted folder, both
-  `"remote"` and `"worktree"` fail with "No worktree made: --restricted needs a trusted folder"
-  and start nothing (no `task_started`, no `can_use_tool`), but that is the folder's trust, not the
-  value's, so a remote sub-agent (outside this gate) or a worktree one (outside the lease, whose
-  edits would ask) is never allowed by relying on it. `decide` lets `Task`/`Agent`
+  asked), as is a project agent definition's `permissionMode` (`--restricted` loads none).
+  **Today the `Agent`/`Task` call itself is never judged** (Claude raises no `can_use_tool` for
+  it), so the safety of enabling it rests on two facts verified on 2.1.346: (a) Claude ignores a
+  `mode` passed to it, and (b) `isolation: "remote"` runs locally in headless or restricted mode
+  (`task_type: local_agent`, `spawn_depth: 1`, no remote session; in an untrusted folder
+  `--restricted` refuses both isolations outright), so its tool calls reach `can_use_tool` like any
+  other. `isolation: "worktree"` runs in `<folder>/.claude/worktrees/agent-<id>`, inside the
+  worker's folder and so its lease; its edits are judged there, possibly as sensitive (the
+  `.claude/` path), which only asks more. `decide` still refuses a call whose input names `mode`,
+  `permissionMode`, `permission_mode` or an `isolation` of any value: defence in depth for a CLI
+  that may one day raise `can_use_tool` for the call or honour such a field. If a version breaks (a)
+  or (b), the tool must come out of the list.
+  `claude::tests::a_remote_isolation_call_is_read_as_a_local_sub_agent` pins (b) from a recorded
+  start. `decide` lets `Task`/`Agent`
   through to that ordinary gate (Defer) only for a
   writing Claude worker; a plan worker and every other driver's sub-agent tool stay denied, and so
   does a shell command (`Bash`, `Monitor`) that launches an agent CLI, which would escape

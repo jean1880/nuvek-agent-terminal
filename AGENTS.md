@@ -863,7 +863,8 @@ Architectural mandates, standards, and workflows for this codebase.
   and again before every later process; so is the environment the Claude process gets (the
   app's, less what is unset, plus the profile's), where a non-empty
   `sandbox::CLAUDE_ENV_BLOCKING_SANDBOX` variable (`CLAUDE_CODE_PLUGIN_DIRS`,
-  `CLAUDE_CONFIG_DIR`, a shell prefix, permission checks turned off) rules it out, judged again
+  `CLAUDE_CONFIG_DIR`, a shell prefix, permission checks turned off, a managed or remote settings
+  path the app does not read, a sandbox check turned off) rules it out, judged again
   in `build_child` where the session fixes it and honoured by the launch's final snapshot. Codex runs `on-request` with `workspaceWrite`
   (`codex::child_mode_policy`), so it runs sandboxed commands itself and asks only to leave the
   sandbox, an ordinary approval that reaches `judge` and a card; its read-back requires
@@ -919,9 +920,11 @@ Architectural mandates, standards, and workflows for this codebase.
   main thread) at spawn and before every process, the launch's final snapshot taking the last
   verdict; one that could loosen the sandbox (`sandbox::claude_managed_loosens_read_only`: any
   `sandbox` key but `enabled` true, `failIfUnavailable` true, `allowUnsandboxedCommands` false,
-  `autoAllowBashIfSandboxed`, an empty `excludedCommands` and `filesystem` `denyWrite`/`denyRead`/
-  `allowRead`; a permission folder or writing allow rule; a blocking `env` variable; a policy
-  helper), or that exists but cannot be read whole or parsed, rules the worker out, and the
+  `autoAllowBashIfSandboxed` false, an empty `excludedCommands` and `filesystem` `denyWrite`/
+  `denyRead`/`allowRead`; a permission folder, a writing or `Bash` allow rule, or a
+  `defaultMode` but `default`; `hooks`; a blocking `env` variable; a policy helper: anything
+  that could widen the sandbox or answer a command without the gate), or that exists but cannot
+  be read whole or parsed, rules the worker out, and the
   root's thread is told once why (key names only, redacted). Server-delivered managed settings
   cannot be read here and remain a residual risk. Its `init` must list
   `Bash` and report `sandbox_enabled`, and a launch whose sandbox is withdrawn before its process

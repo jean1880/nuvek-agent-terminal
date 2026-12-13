@@ -170,9 +170,16 @@ fn claude_profile_blocks_sandbox(args: &[String]) -> Option<&'static str> {
 ///   `CLAUDE_CODE_DISABLE_INLINE_SHELL_RM_PROMPT`, `CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT`
 ///   and `CLAUDE_CODE_DISABLE_MOUNTED_DRIVE_RM_PROMPT`: permission checks and prompts turned off.
 ///
-/// The reference names no variable that points Claude at a hooks file, a settings file or
-/// managed settings, nor one that turns its sandbox off.
-pub const CLAUDE_ENV_BLOCKING_SANDBOX: [&str; 10] = [
+/// And from Claude Code 2.1.346's own text, which the reference does not list:
+/// - `CLAUDE_CODE_MANAGED_SETTINGS_PATH`: the policy folder read instead of `/etc/claude-code`,
+///   so managed settings the app never checked ([`CLAUDE_MANAGED_SETTINGS`]) would apply;
+/// - `CLAUDE_CODE_REMOTE_SETTINGS_PATH` and `CLAUDE_CODE_MOCK_REMOTE_SETTINGS`: remote (server
+///   delivered) managed settings taken from elsewhere;
+/// - `CLAUDE_CODE_SANDBOX_LEAVE_DENIES_TO_SRT_WIN`: turns off a check that Claude Code's own
+///   files are still protected before a sandboxed command runs;
+/// - `CLAUDE_RUNNER_DENY_WRITE_FOLDERS`: a runner host's own write-deny folders for the sandbox,
+///   undocumented, so not left to change it.
+pub const CLAUDE_ENV_BLOCKING_SANDBOX: [&str; 15] = [
     "CLAUDE_CODE_PLUGIN_DIRS",
     "CLAUDE_CODE_PLUGIN_SEED_DIR",
     "CLAUDE_CODE_PLUGIN_CACHE_DIR",
@@ -183,6 +190,11 @@ pub const CLAUDE_ENV_BLOCKING_SANDBOX: [&str; 10] = [
     "CLAUDE_CODE_DISABLE_INLINE_SHELL_RM_PROMPT",
     "CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT",
     "CLAUDE_CODE_DISABLE_MOUNTED_DRIVE_RM_PROMPT",
+    "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
+    "CLAUDE_CODE_REMOTE_SETTINGS_PATH",
+    "CLAUDE_CODE_MOCK_REMOTE_SETTINGS",
+    "CLAUDE_CODE_SANDBOX_LEAVE_DENIES_TO_SRT_WIN",
+    "CLAUDE_RUNNER_DENY_WRITE_FOLDERS",
 ];
 
 /// Which variable of the environment a worker starts with rules its commands out of running
@@ -255,15 +267,16 @@ pub const CLAUDE_MANAGED_SETTINGS: &str = "/etc/claude-code/managed-settings.jso
 pub const CLAUDE_MANAGED_SETTINGS_DIR: &str = "/etc/claude-code/managed-settings.d";
 
 /// What a managed settings document may set in its `sandbox` block and still leave a plan
-/// worker's sandbox read-only and closed, each with the one value it may have (`None`: any
-/// boolean). Anything else there (`filesystem.allowWrite` or `disabled`, `excludedCommands`,
-/// `network`, `allowUnsandboxedCommands` true, `enabled` or `failIfUnavailable` false, weaker
-/// nesting, …) could let a command write, leave the sandbox, or reach the network.
-const MANAGED_SANDBOX_KEYS: [(&str, Option<bool>); 4] = [
-    ("enabled", Some(true)),
-    ("failIfUnavailable", Some(true)),
-    ("allowUnsandboxedCommands", Some(false)),
-    ("autoAllowBashIfSandboxed", None),
+/// worker's sandbox read-only and closed, each with the one value it may have. Anything else
+/// there (`filesystem.allowWrite` or `disabled`, `excludedCommands`, `network`,
+/// `allowUnsandboxedCommands` true, `enabled` or `failIfUnavailable` false,
+/// `autoAllowBashIfSandboxed` true, which would run commands without the app's gate, weaker
+/// nesting, …) could let a command write, leave the sandbox, reach the network or skip the gate.
+const MANAGED_SANDBOX_KEYS: [(&str, bool); 4] = [
+    ("enabled", true),
+    ("failIfUnavailable", true),
+    ("allowUnsandboxedCommands", false),
+    ("autoAllowBashIfSandboxed", false),
 ];
 /// What its `sandbox.filesystem` may hold: more denied, or more read.
 const MANAGED_FILESYSTEM_KEYS: [&str; 3] = ["denyWrite", "denyRead", "allowRead"];
@@ -271,11 +284,13 @@ const MANAGED_FILESYSTEM_KEYS: [&str; 3] = ["denyWrite", "denyRead", "allowRead"
 const WRITE_RULE_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
 
 /// Why one managed settings document (`name`, its file name, never its content) could loosen a
-/// plan worker's read-only sandbox, or `None`. Strict: a `sandbox` block may only tighten it
-/// ([`MANAGED_SANDBOX_KEYS`], [`MANAGED_FILESYSTEM_KEYS`]); permissions may add no folder and no
-/// writing allow rule, both of which Claude also takes as writable paths; its `env` may set none
-/// of [`CLAUDE_ENV_BLOCKING_SANDBOX`]; and a policy helper, whose settings cannot be read here,
-/// rules it out. The reason names keys only, never a value.
+/// plan worker's read-only sandbox, or let its commands skip the app's gate, or `None`. Strict:
+/// a `sandbox` block may only tighten it ([`MANAGED_SANDBOX_KEYS`], [`MANAGED_FILESYSTEM_KEYS`]);
+/// permissions may add no folder and no writing allow rule, both of which Claude also takes as
+/// writable paths, no `Bash` allow rule (which would run a command without `can_use_tool`) and
+/// no `defaultMode` but `default`; no `hooks` (one could answer a call itself); its `env` may set
+/// none of [`CLAUDE_ENV_BLOCKING_SANDBOX`]; and a policy helper, whose settings cannot be read
+/// here, rules it out. The reason names keys only, never a value.
 pub fn claude_managed_loosens_read_only(name: &str, doc: &Value) -> Option<String> {
     let because = |what: &str| Some(format!("{name}: {what}"));
     let Some(doc) = doc.as_object() else {
@@ -283,6 +298,9 @@ pub fn claude_managed_loosens_read_only(name: &str, doc: &Value) -> Option<Strin
     };
     if doc.contains_key("policyHelper") || doc.contains_key("policyHelpers") {
         return because("it names a policy helper, whose settings cannot be checked");
+    }
+    if doc.contains_key("hooks") {
+        return because("it sets hooks");
     }
     if let Some(sandbox) = doc.get("sandbox") {
         let Some(sandbox) = sandbox.as_object() else {
@@ -307,10 +325,7 @@ pub fn claude_managed_loosens_read_only(name: &str, doc: &Value) -> Option<Strin
             let fits = MANAGED_SANDBOX_KEYS
                 .iter()
                 .find(|(k, _)| k == key)
-                .is_some_and(|(_, wanted)| match wanted {
-                    Some(wanted) => value.as_bool() == Some(*wanted),
-                    None => value.is_boolean(),
-                });
+                .is_some_and(|(_, wanted)| value.as_bool() == Some(*wanted));
             if !fits {
                 return because(&format!("it sets sandbox.{key}"));
             }
@@ -326,18 +341,31 @@ pub fn claude_managed_loosens_read_only(name: &str, doc: &Value) -> Option<Strin
         {
             return because("it sets permissions.additionalDirectories");
         }
+        if permissions
+            .get("defaultMode")
+            .is_some_and(|m| m.as_str() != Some("default"))
+        {
+            return because("it sets permissions.defaultMode");
+        }
         if let Some(allow) = permissions.get("allow") {
             let Some(allow) = allow.as_array() else {
                 return because("permissions.allow is not a list");
             };
-            let writes = |rule: &Value| {
-                rule.as_str().is_none_or(|rule| {
-                    let tool = rule.split('(').next().unwrap_or(rule).trim();
-                    WRITE_RULE_TOOLS.contains(&tool)
-                })
+            let tool = |rule: &Value| {
+                rule.as_str()
+                    .map(|rule| rule.split('(').next().unwrap_or(rule).trim().to_owned())
             };
-            if allow.iter().any(writes) {
+            if allow
+                .iter()
+                .any(|rule| tool(rule).is_none_or(|t| WRITE_RULE_TOOLS.contains(&t.as_str())))
+            {
                 return because("it allows a writing tool in permissions.allow");
+            }
+            if allow
+                .iter()
+                .any(|rule| tool(rule).is_some_and(|t| t == "Bash"))
+            {
+                return because("it allows Bash in permissions.allow");
             }
         }
     }
@@ -677,15 +705,35 @@ mod tests {
 
     /// A managed settings document that could loosen a plan worker's read-only sandbox rules it
     /// out; one that leaves it alone or only tightens it does not.
+    /// A worker environment that points Claude at managed settings the app never read, or turns
+    /// off a sandbox check, rules a Claude worker out.
+    #[test]
+    fn an_environment_that_redirects_managed_settings_rules_a_claude_worker_out() {
+        for name in [
+            "CLAUDE_CODE_MANAGED_SETTINGS_PATH",
+            "CLAUDE_CODE_REMOTE_SETTINGS_PATH",
+            "CLAUDE_CODE_MOCK_REMOTE_SETTINGS",
+            "CLAUDE_CODE_SANDBOX_LEAVE_DENIES_TO_SRT_WIN",
+            "CLAUDE_RUNNER_DENY_WRITE_FOLDERS",
+        ] {
+            assert!(CLAUDE_ENV_BLOCKING_SANDBOX.contains(&name), "{name}");
+            let value = |n: &str| (n == name).then(|| "/elsewhere".to_owned());
+            assert_eq!(env_blocks_sandbox(Driver::Claude, value), Some(name));
+            let empty = |n: &str| (n == name).then(String::new);
+            assert_eq!(env_blocks_sandbox(Driver::Claude, empty), None);
+        }
+    }
+
     #[test]
     fn managed_settings_that_could_loosen_the_read_only_sandbox_rule_it_out() {
         let judge = |doc: Value| claude_managed_loosens_read_only("managed-settings.json", &doc);
         for fine in [
             json!({}),
-            json!({"model": "m", "permissions": {"deny": ["Bash(curl *)"], "allow": ["Read", "Bash(git log *)"]}}),
+            json!({"model": "m", "permissions": {"deny": ["Bash(curl *)"], "allow": ["Read", "WebFetch"],
+                                                 "defaultMode": "default"}}),
             json!({"sandbox": {"enabled": true, "failIfUnavailable": true,
                                "allowUnsandboxedCommands": false,
-                               "autoAllowBashIfSandboxed": true, "excludedCommands": [],
+                               "autoAllowBashIfSandboxed": false, "excludedCommands": [],
                                "filesystem": {"denyWrite": ["/etc"], "denyRead": ["~/.ssh"],
                                               "allowRead": ["/opt"]}}}),
             json!({"permissions": {"additionalDirectories": []}}),
@@ -702,6 +750,17 @@ mod tests {
             json!({"sandbox": {"failIfUnavailable": false}}),
             json!({"sandbox": {"allowUnsandboxedCommands": true}}),
             json!({"sandbox": {"autoAllowBashIfSandboxed": "yes"}}),
+            // Commands run without the app's gate.
+            json!({"sandbox": {"autoAllowBashIfSandboxed": true}}),
+            json!({"permissions": {"allow": ["Bash"]}}),
+            json!({"permissions": {"allow": ["Read", "Bash(git log *)"]}}),
+            json!({"permissions": {"allow": [" Bash (ls)"]}}),
+            json!({"hooks": {}}),
+            json!({"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": []}]}}),
+            json!({"permissions": {"defaultMode": "acceptEdits"}}),
+            json!({"permissions": {"defaultMode": "bypassPermissions"}}),
+            json!({"permissions": {"defaultMode": "dontAsk"}}),
+            json!({"permissions": {"defaultMode": null}}),
             json!({"sandbox": {"excludedCommands": ["make *"]}}),
             json!({"sandbox": {"network": {"allowedDomains": ["*"]}}}),
             json!({"sandbox": {"enableWeakerNestedSandbox": true}}),
@@ -718,6 +777,7 @@ mod tests {
             json!({"permissions": {"allow": "Edit"}}),
             json!({"permissions": []}),
             json!({"env": {"CLAUDE_CODE_SHELL_PREFIX": "/bin/wrap"}}),
+            json!({"env": {"CLAUDE_CODE_MANAGED_SETTINGS_PATH": "/tmp/policy"}}),
             json!({"env": []}),
         ] {
             let why = judge(loose.clone());

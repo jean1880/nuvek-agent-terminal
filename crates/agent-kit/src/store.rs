@@ -2463,6 +2463,10 @@ impl Store {
             for key in thread_meta_keys(t) {
                 self.delete_meta(&key)?;
             }
+            // The events first: left to the cascade, deleting the thread's provider threads
+            // rewrites every event that named one, only for it to be removed.
+            self.conn
+                .execute("DELETE FROM events WHERE thread_id = ?1", params![t])?;
             let n = self
                 .conn
                 .execute("DELETE FROM threads WHERE id = ?1", params![t])?;
@@ -5175,6 +5179,53 @@ mod tests {
         assert!(asked.swap(0, Ordering::Relaxed) > 0);
         run();
         assert_eq!(asked.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn deleting_a_thread_does_not_rewrite_its_events_first() {
+        // The WAL frames `delete` writes for a thread of 2,000 events, past what the page cache
+        // holds, so rows written and then removed reach the WAL twice.
+        let frames = |delete: fn(&Store, &str)| {
+            let dir = tempfile::tempdir().expect("tmp");
+            let path = dir.path().join("threads.db");
+            let s = Store::open(&path).expect("open");
+            s.set_autocheckpoint(0).expect("no autocheckpoint");
+            let t = s.create_thread("/w", None).expect("thread");
+            let p = s
+                .add_provider_thread(&t, "claude", "opus")
+                .expect("provider");
+            let env = Envelope::new(Event::Error {
+                message: "x".repeat(1000),
+            });
+            s.atomically(|s| {
+                for _ in 0..2000 {
+                    s.insert_event(&t, Some(&p), 1, &env)?;
+                }
+                Ok(())
+            })
+            .expect("events");
+            // As the app meets it: a store read back from disk, not the one that made it.
+            drop(s);
+            let s = Store::open(&path).expect("reopen");
+            s.set_autocheckpoint(0).expect("no autocheckpoint");
+            s.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                .expect("an empty WAL");
+            delete(&s, &t);
+            let left: i64 = s
+                .conn
+                .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+                .expect("count");
+            assert_eq!(left, 0);
+            s.checkpoint().expect("checkpoint").wal_frames
+        };
+        let cascade = frames(|s, t| {
+            s.conn
+                .execute("DELETE FROM threads WHERE id = ?1", params![t])
+                .expect("cascade");
+        });
+        let deleted = frames(|s, t| s.delete_thread(t).expect("delete"));
+        assert!(deleted < cascade, "{deleted} >= {cascade}");
     }
 
     #[test]

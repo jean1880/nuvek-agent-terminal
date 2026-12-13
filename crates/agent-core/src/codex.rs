@@ -993,6 +993,15 @@ impl CodexAdapter {
             return;
         }
         if let Some(changes) = params.get("changes").filter(|c| c.is_array()) {
+            if changes.as_array().is_some_and(Vec::is_empty)
+                && self
+                    .file_changes
+                    .get(&key)
+                    .and_then(Value::as_array)
+                    .is_some_and(|known| !known.is_empty())
+            {
+                return;
+            }
             self.file_changes.insert(key.clone(), changes.clone());
             self.release_patch_metadata(&key, out);
         }
@@ -6064,6 +6073,23 @@ mod tests {
         let out = a.feed(&patch_request());
         assert!(matches!(&out[0].event, Event::ApprovalRequested {input, ..}
             if input["changes"] == patch_changes()));
+    }
+
+    #[test]
+    fn empty_patch_update_preserves_known_change_paths() {
+        let mut a = in_turn();
+        a.feed(&patch_frame("item/started", patch_changes()));
+        a.feed(&patch_frame("item/fileChange/patchUpdated", json!([])));
+        let out = a.feed(&patch_request());
+        assert!(
+            matches!(out.as_slice(), [Envelope {event:Event::ApprovalRequested {input, ..},..}]
+            if input["changes"] == patch_changes())
+        );
+        assert!(
+            a.waiting_patches.is_empty(),
+            "known paths do not wait for a second update"
+        );
+        assert!(a.drain_outbox().actions.is_empty());
     }
 
     #[test]

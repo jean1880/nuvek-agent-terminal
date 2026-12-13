@@ -86,6 +86,14 @@ pub(crate) fn live_turns_sql() -> String {
     TURNS_SQL.replace("{filter}", "e.at >= ?1")
 }
 
+/// The turns of the threads named in `?1` (a JSON array), read through `events_turn_ends`.
+fn deleted_turns_sql() -> String {
+    TURNS_SQL.replace(
+        "{filter}",
+        "e.thread_id IN (SELECT value FROM json_each(?1))",
+    )
+}
+
 /// A turn as read, before the day is known.
 struct Turn {
     seq: i64,
@@ -341,10 +349,7 @@ impl Store {
     ) -> Result<()> {
         let cost_from = self.spend_cost_from()?;
         let ids = serde_json::to_string(threads)?;
-        let sql = TURNS_SQL.replace(
-            "{filter}",
-            "e.thread_id IN (SELECT value FROM json_each(?1))",
-        );
+        let sql = deleted_turns_sql();
         let mut stmt = self.conn.prepare(
             "INSERT INTO spend_ledger (day, driver, profile_id, model, folder, billing, delegated,
                  cost_usd, cost_turns, turns, input_tokens, cached_input_tokens, output_tokens,
@@ -511,6 +516,25 @@ mod tests {
         s.conn
             .query_row("SELECT COUNT(*) FROM spend_ledger", [], |r| r.get(0))
             .expect("count")
+    }
+
+    #[test]
+    fn a_deletes_fold_reads_only_its_threads_turn_ends() {
+        let s = store();
+        s.ensure_outcome_index().expect("index");
+        let plan: Vec<String> = s
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", deleted_turns_sql()))
+            .expect("prepare")
+            .query_map(["[]"], |r| r.get(3))
+            .expect("query")
+            .collect::<rusqlite::Result<_>>()
+            .expect("rows");
+        assert!(
+            plan.iter()
+                .any(|step| step == "SEARCH e USING INDEX events_turn_ends (thread_id=?)"),
+            "{plan:#?}"
+        );
     }
 
     #[test]
@@ -925,6 +949,8 @@ mod tests {
     #[test]
     fn the_turn_query_reads_through_the_spend_index() {
         let s = store();
+        // Still the one by time, with the index over turn ends by thread beside it.
+        s.ensure_outcome_index().expect("index");
         let plan: Vec<String> = s
             .conn
             .prepare(&format!("EXPLAIN QUERY PLAN {}", live_turns_sql()))

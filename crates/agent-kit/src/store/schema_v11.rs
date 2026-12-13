@@ -161,13 +161,21 @@ pub(crate) const SPEND_INDEX: &str = "events_turns";
 pub(crate) const SPEND_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS events_turns ON events(at)
      WHERE json_extract(envelope_json, '$.event.type') = 'turn_completed'";
 
-/// The partial index the thread list reads each thread's last turn outcome and process start or
-/// exit through ([`super::Store::ensure_outcome_index`]), for its error mark. The summary query
-/// repeats the WHERE term literally, so its plan uses the index.
-pub(crate) const OUTCOME_INDEX: &str = "events_outcomes";
-pub(crate) const OUTCOME_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS events_outcomes
+/// The partial indexes the thread list reads each thread's last turn outcome and process start
+/// or exit through ([`super::Store::ensure_outcome_index`]), for its error mark: one each, so
+/// neither search walks the other's rows. The turn one also serves the spending fold of a delete.
+/// A query repeats the WHERE term literally, so its plan uses the index.
+pub(crate) const TURN_END_INDEX: &str = "events_turn_ends";
+pub(crate) const SESSION_INDEX: &str = "events_sessions";
+/// The one index over both, which the two above replace.
+pub(crate) const OLD_OUTCOME_INDEX: &str = "events_outcomes";
+pub(crate) const OUTCOME_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS events_turn_ends
      ON events(thread_id, seq)
-     WHERE json_extract(envelope_json, '$.event.type') IN ('turn_completed', 'session_started', 'session_exited')";
+     WHERE json_extract(envelope_json, '$.event.type') = 'turn_completed';
+CREATE INDEX IF NOT EXISTS events_sessions
+     ON events(thread_id, seq)
+     WHERE json_extract(envelope_json, '$.event.type') IN ('session_started', 'session_exited');
+DROP INDEX IF EXISTS events_outcomes;";
 
 /// The partial index over the rows that may name an attachment
 /// ([`super::Store::ensure_attachment_index`]), so neither the blob sweep nor a thread's images
@@ -620,7 +628,7 @@ mod tests {
     }
 
     #[test]
-    fn the_thread_list_reads_error_marks_through_events_outcomes() {
+    fn the_thread_list_reads_error_marks_through_its_outcome_indexes() {
         let s = store();
         s.ensure_outcome_index().expect("index");
         let plan: Vec<String> = s
@@ -634,11 +642,28 @@ mod tests {
             .expect("query")
             .collect::<rusqlite::Result<_>>()
             .expect("plan");
-        let uses = plan
-            .iter()
-            .filter(|step| step.contains("USING INDEX events_outcomes"))
-            .count();
-        assert_eq!(uses, 2, "{plan:#?}");
+        for index in ["events_turn_ends", "events_sessions"] {
+            let uses = plan
+                .iter()
+                .filter(|step| step.contains(&format!("USING INDEX {index} ")))
+                .count();
+            assert_eq!(uses, 1, "{index}: {plan:#?}");
+        }
+    }
+
+    #[test]
+    fn the_outcome_indexes_replace_the_one_over_both() {
+        let s = store();
+        s.conn
+            .execute_batch("CREATE INDEX events_outcomes ON events(thread_id, seq)")
+            .expect("the old index");
+        s.ensure_outcome_index().expect("index");
+        let names = count(
+            &s,
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE name IN ('events_turn_ends', 'events_sessions', 'events_outcomes')",
+        );
+        assert_eq!(names, 2);
     }
 
     /// The control for the test above: making a missing object asks for the lock, so there the

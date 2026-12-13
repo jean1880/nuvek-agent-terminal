@@ -2974,13 +2974,16 @@ impl Store {
         tx.commit()
     }
 
-    /// Makes sure `events_outcomes` exists: the partial index over turn ends and process starts
-    /// and exits that the thread list reads each thread's error mark through. Idempotent: when it
-    /// exists, this is one read of `sqlite_master` and takes no write lock. Building it parses
-    /// every stored event once, so the store writer makes it after open, off the main thread;
-    /// never in a migration (an older build ignores it). Without it the list is only slower.
+    /// Makes sure `events_turn_ends` and `events_sessions` exist: the partial indexes over turn
+    /// ends, and process starts and exits, that the thread list reads each thread's error mark
+    /// through. Idempotent: when they exist, this is a read of `sqlite_master` and takes no write
+    /// lock. Building them parses every stored event, so the store writer makes them after open,
+    /// off the main thread; never in a migration (an older build ignores them). Without them the
+    /// list is only slower. The one index they replace is dropped.
     pub fn ensure_outcome_index(&self) -> Result<()> {
-        if self.has_objects(&[schema_v11::OUTCOME_INDEX])? {
+        if self.has_objects(&[schema_v11::TURN_END_INDEX, schema_v11::SESSION_INDEX])?
+            && !self.has_objects(&[schema_v11::OLD_OUTCOME_INDEX])?
+        {
             return Ok(());
         }
         let tx = self.write_txn()?;
@@ -4607,26 +4610,23 @@ const SUMMARY_SQL: &str = "SELECT t.id, t.title, t.cwd, t.updated_at,
             (SELECT group_concat(g.tag, char(31)) FROM thread_tags g WHERE g.thread_id = t.id),
             (SELECT json_array(e.seq, json_extract(e.envelope_json, '$.event')) FROM events e
              WHERE e.thread_id = t.id
-               AND json_extract(e.envelope_json, '$.event.type') IN ('turn_completed', 'session_started', 'session_exited')
                AND json_extract(e.envelope_json, '$.event.type') = 'turn_completed'
                AND json_extract(e.envelope_json, '$.event.state') IN ('failed', 'completed')
-               AND e.seq > COALESCE((SELECT CAST(m.value AS INTEGER) FROM meta m
-                                     WHERE m.key = 'thread_error_dismissed:' || t.id), 0)
+               AND e.seq > COALESCE(CAST(d.value AS INTEGER), 0)
              ORDER BY e.seq DESC LIMIT 1),
             (SELECT json_array(e.seq, json_extract(e.envelope_json, '$.event')) FROM events e
              WHERE e.thread_id = t.id
-               AND json_extract(e.envelope_json, '$.event.type') IN ('turn_completed', 'session_started', 'session_exited')
+               AND json_extract(e.envelope_json, '$.event.type') IN ('session_started', 'session_exited')
                AND (json_extract(e.envelope_json, '$.event.type') = 'session_started'
-                    OR (json_extract(e.envelope_json, '$.event.type') = 'session_exited'
-                        AND json_extract(e.envelope_json, '$.event.expected') = 0))
-               AND e.seq > COALESCE((SELECT CAST(m.value AS INTEGER) FROM meta m
-                                     WHERE m.key = 'thread_error_dismissed:' || t.id), 0)
+                    OR json_extract(e.envelope_json, '$.event.expected') = 0)
+               AND e.seq > COALESCE(CAST(d.value AS INTEGER), 0)
              ORDER BY e.seq DESC LIMIT 1)
      FROM threads t
      LEFT JOIN provider_threads p ON p.id = COALESCE(
          t.active_provider_thread,
          (SELECT id FROM provider_threads q WHERE q.thread_id = t.id
-          ORDER BY q.created_at DESC, q.rowid DESC LIMIT 1))";
+          ORDER BY q.created_at DESC, q.rowid DESC LIMIT 1))
+     LEFT JOIN meta d ON d.key = 'thread_error_dismissed:' || t.id";
 
 /// Excludes the hidden backing thread of a supervised child (by join, not by a new
 /// column on `threads`). Root threads stay visible: a root worker never has a backing thread.

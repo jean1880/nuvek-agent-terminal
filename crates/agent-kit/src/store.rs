@@ -2423,8 +2423,9 @@ impl Store {
         Ok(stmt.query_row(params![thread], summary_row).optional()?)
     }
 
-    /// Deletes a thread and, by foreign-key cascade, its events and provider threads. Only this
-    /// store's rows go: the agents' own session files (`native_id` references) are never touched.
+    /// Deletes a thread: its events first, then its row, whose foreign-key cascade takes its
+    /// provider threads and other rows. Only this store's rows go: the agents' own session files
+    /// (`native_id` references) are never touched.
     ///
     /// The native sessions it held are remembered as dismissed ([`Store::native_dismissed`]), so
     /// listing the agents' recent sessions does not bring a deleted thread straight back.

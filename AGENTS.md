@@ -238,18 +238,26 @@ Architectural mandates, standards, and workflows for this codebase.
     queued and starts it again on a new connection. After an upgrade only the newest two intact
     backups stay, and `store/health.rs` runs `quick_check` at most once a day, off the main
     thread, reporting damage and changing nothing.
-    Schema v12 changes indexes only (`store/schema_v12.rs`).
+    Schema v12 (`store/schema_v12.rs`) changes indexes only, and like every migration an older
+    build refuses the upgraded store (the after-open indexes below, an older build ignores):
+    `delegation_event_links_worker` is rebuilt as `(worker_id, event_seq, root_id)` so it covers
+    the event page's walk; `delegation_workers_driver` and `delegation_workers_state` are dropped
+    (nothing searches by worker driver, and only the start-up recovery by state: add an index
+    before another query does); and `threads_pinned` indexes pinned threads, its WHERE term
+    repeated in `RENUMBER_PINS_SQL`.
     Schema v11 adds `threads.pin_rank` and the `thread_tags`, `search_items`, `search_state`,
     `schedules`, `spend_ledger` and `review_drafts` tables (empty until their features fill them,
-    redacting text on write); these are made after open, never in a migration:
-    `Store::ensure_attachment_index` (`events_attachments`, by the writer),
-    `Store::ensure_search_fts` (the FTS5 index, by the writer before its first job; no FTS5 is
-    `SearchIndex::Unavailable`, never a failed open), `Store::ensure_spend_index`
-    (`events_turns`, on first use) and `Store::ensure_outcome_index` (`events_turn_ends` and
-    `events_sessions`, by the writer before its first job: the thread list reads each thread's `ThreadSummary::error`
-    through them, the `agent_core::thread_error` rule in SQL, their WHERE terms repeated literally;
+    redacting text on write).
+    These are made after open, never in a migration: `Store::ensure_search_fts` (the FTS5 index,
+    by the writer before its first job; no FTS5 is `SearchIndex::Unavailable`, never a failed
+    open), `Store::ensure_spend_index` (`events_turns`, on first use) and
+    `Store::ensure_outcome_index` (`events_turn_ends` and `events_sessions`, by the writer before
+    its first job: the thread list reads each thread's `ThreadSummary::error` through them, the
+    `agent_core::thread_error` rule in SQL, their WHERE terms repeated literally;
     `Store::dismiss_error` records the newest seq in `thread_error_dismissed:<thread>`, a
     per-thread meta key, and only later events count).
+    `Store::ensure_attachment_index` makes another, `events_attachments`, by the writer: the
+    attachment sweep and `Store::thread_images` read through it, repeating its WHERE term.
     `store/search.rs` fills the search tables: `Store::index_thread` is the only way in (queued
     on the writer after a turn's or session's end, a user message and an import; in place on an
     inline store), folding the stored, scrubbed rows after the thread's watermark with the
@@ -278,7 +286,10 @@ Architectural mandates, standards, and workflows for this codebase.
     thread's folder; it is a read, run only through `store_job`, after `ensure_spend_index`
     through the writer. `delete_thread` folds the deleted threads' turns (hidden worker threads
     included, read before their delegation rows go) into `spend_ledger` by each turn's own local
-    day (`local_day`), inside the delete, so totals never drop and no turn is counted twice. The
+    day (`local_day`), inside the delete, so totals never drop and no turn is counted twice. It
+    then deletes each thread's events outright, before the thread row (left to the cascade, the
+    provider threads' would first rewrite every event naming one), and takes the thread out of its
+    compare groups: detached where it is a side, and the groups it is the source of removed. The
     writer records `spend_cost_from_seq` once at its start (`ensure_spend_cost_marker`): a cost
     stored at or below it was Claude's running total, so it is withheld (tokens only), never
     summed; until the marker exists no cost is trusted (an in-memory store records it when made,

@@ -275,6 +275,7 @@ impl DelegationHooks for Hooks {
             spec.sandboxed.is_some()
                 && sup.sandbox_setting_holds(spec.sandbox_since)
                 && !(spec.driver == Driver::Claude && super::authority::claude_sandbox_broken())
+                && !super::child::managed_rules_out(spec.driver, spec.mode)
         });
         let lost = prepared_sandboxed && !holds;
         if lost {

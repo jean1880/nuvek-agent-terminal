@@ -904,12 +904,26 @@ Architectural mandates, standards, and workflows for this codebase.
   workers do not build or test. Network only when its parent declared `network`. Codex runs
   `never` with `readOnly` (`networkAccess` as declared on its turns; a thread has no setting for
   it, so the read-back requires `never`, `readOnly`, a boolean `networkAccess` never on unless
-  declared, and no writable root), so it never asks to leave; not eligible, it runs `untrusted`
-  and every command it asks for is refused (Codex's own short list of known-safe commands still
-  runs unasked there, read-only). Claude gets `Bash` and
+  declared, and no writable root; every later `thread/settings/updated` must then report the
+  turn policy it was sent, `never` with the declared network or, once withdrawn, `untrusted`
+  with none, `readOnly` and no writable root, or the worker fails as on a read-back mismatch),
+  so it never asks to leave; not eligible, it runs `untrusted` and every command it asks for is
+  refused (Codex's own short list of known-safe commands still runs unasked there, read-only).
+  Turning the setting off mid-turn works as for a writing worker: a Codex turn already running
+  keeps its read-only policy until it ends, and the next turn's commands are refused. Claude gets `Bash` and
   `sandbox::claude_read_only_sandbox_settings`: `failIfUnavailable` true (a sandbox that cannot
   start fails the command rather than running it unconfined), `allowUnsandboxedCommands` false,
-  `filesystem.denyWrite` `["/"]` and `autoAllowBashIfSandboxed` false; its `init` must list
+  `filesystem.denyWrite` `["/"]` and `autoAllowBashIfSandboxed` false. Managed settings still
+  apply under `--restricted`, so `delegation::managed` reads `/etc/claude-code/managed-settings.json`
+  and the `*.json` of `managed-settings.d` (bounded, `agent_kit::fsutil::read_bounded`, off the
+  main thread) at spawn and before every process, the launch's final snapshot taking the last
+  verdict; one that could loosen the sandbox (`sandbox::claude_managed_loosens_read_only`: any
+  `sandbox` key but `enabled` true, `failIfUnavailable` true, `allowUnsandboxedCommands` false,
+  `autoAllowBashIfSandboxed`, an empty `excludedCommands` and `filesystem` `denyWrite`/`denyRead`/
+  `allowRead`; a permission folder or writing allow rule; a blocking `env` variable; a policy
+  helper), or that exists but cannot be read whole or parsed, rules the worker out, and the
+  root's thread is told once why (key names only, redacted). Server-delivered managed settings
+  cannot be read here and remain a residual risk. Its `init` must list
   `Bash` and report `sandbox_enabled`, and a launch whose sandbox is withdrawn before its process
   starts loses `Bash` with its `--settings`. The gate (`ChildAuthority::judge_plan_command`)
   answers its `Bash` `GateVerdict::Allow` (no card, no rule) and refuses, never asks, one with

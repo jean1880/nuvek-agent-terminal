@@ -73,6 +73,14 @@ pub(super) fn sandboxed_for(
     .filter(|_| env.is_some_and(|env| env_keeps_sandbox(driver, env, inherited_var)))
 }
 
+/// Whether the last read of the machine's managed settings rules a Claude plan worker's
+/// sandboxed commands out (`managed`).
+pub(super) fn managed_rules_out(driver: Driver, mode: TaskMode) -> bool {
+    driver == Driver::Claude
+        && mode == TaskMode::Plan
+        && super::managed::claude_managed_blocked().is_some()
+}
+
 /// The app's own value of `name`, which a child inherits unless its environment unsets it.
 fn inherited_var(name: &str) -> Option<String> {
     std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
@@ -178,6 +186,14 @@ impl Supervisor {
         } else {
             // A removed profile must not carry its old MCP grants into a new generation.
             spec.profile.child_mcp_servers.clear();
+        }
+        // A Claude plan worker's read-only sandbox is read against the machine's managed
+        // settings again before every process; `narrow_sandbox` takes the verdict.
+        if spec.sandboxed.is_some() && spec.driver == Driver::Claude && spec.mode == TaskMode::Plan
+        {
+            if let Some(why) = super::managed::refresh_claude_managed().await {
+                self.managed_notice(&spec.root, &why);
+            }
         }
         self.narrow_sandbox(&mut spec);
         let child_mcp = snapshot_child_mcp(spec.driver, &spec.profile)?;
@@ -594,6 +610,9 @@ impl Supervisor {
             Some(profile.args.as_slice()),
             Some(&resolved.env),
         );
+        let sandboxed = self
+            .managed_keeps(&root, driver, r.task_mode, sandboxed)
+            .await;
         let spec = ChildSpec {
             worker: worker.clone(),
             root: root.clone(),
@@ -1070,6 +1089,7 @@ impl Supervisor {
         let env = (self.services.resolve)(&spec.profile).map(|r| r.env);
         let holds = self.sandbox_setting_holds(spec.sandbox_since)
             && !(spec.driver == Driver::Claude && super::authority::claude_sandbox_broken())
+            && !managed_rules_out(spec.driver, spec.mode)
             && sandboxed_for(
                 true,
                 spec.driver,
@@ -1087,6 +1107,45 @@ impl Supervisor {
                 .borrow_mut()
                 .child_specs
                 .insert(spec.worker.clone(), spec.clone());
+        }
+    }
+
+    /// A Claude plan worker's sandboxed commands, kept only while the machine's managed
+    /// settings leave its read-only sandbox alone (read now, off the main thread); otherwise
+    /// `None`, and the root's thread is told once why.
+    pub(super) async fn managed_keeps(
+        &self,
+        root: &WorkerId,
+        driver: Driver,
+        mode: TaskMode,
+        sandboxed: Option<agent_core::delegation::sandbox::SandboxedCommands>,
+    ) -> Option<agent_core::delegation::sandbox::SandboxedCommands> {
+        if sandboxed.is_none() || driver != Driver::Claude || mode != TaskMode::Plan {
+            return sandboxed;
+        }
+        match super::managed::refresh_claude_managed().await {
+            None => sandboxed,
+            Some(why) => {
+                self.managed_notice(root, &why);
+                None
+            }
+        }
+    }
+
+    /// Tells `root`'s thread, once per reason, that managed settings refuse its Claude plan
+    /// workers' commands.
+    fn managed_notice(&self, root: &WorkerId, why: &str) {
+        let Some(text) = super::managed::notice(root.as_str(), why) else {
+            return;
+        };
+        let session = self
+            .state
+            .borrow()
+            .workers
+            .get(root)
+            .and_then(|w| w.session());
+        if let Some(session) = session {
+            session.note(text);
         }
     }
 

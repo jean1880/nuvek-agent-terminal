@@ -247,6 +247,114 @@ pub fn claude_read_only_sandbox_settings(sandbox: SandboxedCommands) -> Value {
     json!({ "sandbox": block })
 }
 
+/// The file in which Claude Code reads an administrator's managed settings on Linux. `--restricted`
+/// keeps the user's and project's settings out, but managed settings still apply, over the
+/// app's own `--settings`.
+pub const CLAUDE_MANAGED_SETTINGS: &str = "/etc/claude-code/managed-settings.json";
+/// The drop-in folder beside it, whose `*.json` documents Claude Code merges with it.
+pub const CLAUDE_MANAGED_SETTINGS_DIR: &str = "/etc/claude-code/managed-settings.d";
+
+/// What a managed settings document may set in its `sandbox` block and still leave a plan
+/// worker's sandbox read-only and closed, each with the one value it may have (`None`: any
+/// boolean). Anything else there (`filesystem.allowWrite` or `disabled`, `excludedCommands`,
+/// `network`, `allowUnsandboxedCommands` true, `enabled` or `failIfUnavailable` false, weaker
+/// nesting, …) could let a command write, leave the sandbox, or reach the network.
+const MANAGED_SANDBOX_KEYS: [(&str, Option<bool>); 4] = [
+    ("enabled", Some(true)),
+    ("failIfUnavailable", Some(true)),
+    ("allowUnsandboxedCommands", Some(false)),
+    ("autoAllowBashIfSandboxed", None),
+];
+/// What its `sandbox.filesystem` may hold: more denied, or more read.
+const MANAGED_FILESYSTEM_KEYS: [&str; 3] = ["denyWrite", "denyRead", "allowRead"];
+/// Permission rules that Claude also takes as paths its sandbox may write.
+const WRITE_RULE_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
+
+/// Why one managed settings document (`name`, its file name, never its content) could loosen a
+/// plan worker's read-only sandbox, or `None`. Strict: a `sandbox` block may only tighten it
+/// ([`MANAGED_SANDBOX_KEYS`], [`MANAGED_FILESYSTEM_KEYS`]); permissions may add no folder and no
+/// writing allow rule, both of which Claude also takes as writable paths; its `env` may set none
+/// of [`CLAUDE_ENV_BLOCKING_SANDBOX`]; and a policy helper, whose settings cannot be read here,
+/// rules it out. The reason names keys only, never a value.
+pub fn claude_managed_loosens_read_only(name: &str, doc: &Value) -> Option<String> {
+    let because = |what: &str| Some(format!("{name}: {what}"));
+    let Some(doc) = doc.as_object() else {
+        return because("not a JSON object");
+    };
+    if doc.contains_key("policyHelper") || doc.contains_key("policyHelpers") {
+        return because("it names a policy helper, whose settings cannot be checked");
+    }
+    if let Some(sandbox) = doc.get("sandbox") {
+        let Some(sandbox) = sandbox.as_object() else {
+            return because("sandbox is not an object");
+        };
+        for (key, value) in sandbox {
+            if key == "filesystem" {
+                let Some(fs) = value.as_object() else {
+                    return because("sandbox.filesystem is not an object");
+                };
+                if let Some(key) = fs
+                    .keys()
+                    .find(|k| !MANAGED_FILESYSTEM_KEYS.contains(&k.as_str()))
+                {
+                    return because(&format!("it sets sandbox.filesystem.{key}"));
+                }
+                continue;
+            }
+            if key == "excludedCommands" && value.as_array().is_some_and(Vec::is_empty) {
+                continue;
+            }
+            let fits = MANAGED_SANDBOX_KEYS
+                .iter()
+                .find(|(k, _)| k == key)
+                .is_some_and(|(_, wanted)| match wanted {
+                    Some(wanted) => value.as_bool() == Some(*wanted),
+                    None => value.is_boolean(),
+                });
+            if !fits {
+                return because(&format!("it sets sandbox.{key}"));
+            }
+        }
+    }
+    if let Some(permissions) = doc.get("permissions") {
+        let Some(permissions) = permissions.as_object() else {
+            return because("permissions is not an object");
+        };
+        if permissions
+            .get("additionalDirectories")
+            .is_some_and(|d| d.as_array().is_none_or(|d| !d.is_empty()))
+        {
+            return because("it sets permissions.additionalDirectories");
+        }
+        if let Some(allow) = permissions.get("allow") {
+            let Some(allow) = allow.as_array() else {
+                return because("permissions.allow is not a list");
+            };
+            let writes = |rule: &Value| {
+                rule.as_str().is_none_or(|rule| {
+                    let tool = rule.split('(').next().unwrap_or(rule).trim();
+                    WRITE_RULE_TOOLS.contains(&tool)
+                })
+            };
+            if allow.iter().any(writes) {
+                return because("it allows a writing tool in permissions.allow");
+            }
+        }
+    }
+    if let Some(env) = doc.get("env") {
+        let Some(env) = env.as_object() else {
+            return because("env is not an object");
+        };
+        if let Some(name) = CLAUDE_ENV_BLOCKING_SANDBOX
+            .iter()
+            .find(|n| env.get(**n).is_some_and(|v| v.as_str() != Some("")))
+        {
+            return because(&format!("it sets {name} in env"));
+        }
+    }
+    None
+}
+
 /// The name of the Bash input field with which Claude asks to run a command outside its
 /// sandbox.
 pub const CLAUDE_UNSANDBOXED_FIELD: &str = "dangerouslyDisableSandbox";
@@ -565,6 +673,60 @@ mod tests {
         assert_eq!(net["sandbox"]["network"], json!({"allowedDomains": ["*"]}));
         assert_eq!(net["sandbox"]["allowUnsandboxedCommands"], false);
         assert_eq!(net["sandbox"]["filesystem"]["denyWrite"], json!(["/"]));
+    }
+
+    /// A managed settings document that could loosen a plan worker's read-only sandbox rules it
+    /// out; one that leaves it alone or only tightens it does not.
+    #[test]
+    fn managed_settings_that_could_loosen_the_read_only_sandbox_rule_it_out() {
+        let judge = |doc: Value| claude_managed_loosens_read_only("managed-settings.json", &doc);
+        for fine in [
+            json!({}),
+            json!({"model": "m", "permissions": {"deny": ["Bash(curl *)"], "allow": ["Read", "Bash(git log *)"]}}),
+            json!({"sandbox": {"enabled": true, "failIfUnavailable": true,
+                               "allowUnsandboxedCommands": false,
+                               "autoAllowBashIfSandboxed": true, "excludedCommands": [],
+                               "filesystem": {"denyWrite": ["/etc"], "denyRead": ["~/.ssh"],
+                                              "allowRead": ["/opt"]}}}),
+            json!({"permissions": {"additionalDirectories": []}}),
+            json!({"env": {"OTEL_SERVICE_NAME": "x", "CLAUDE_CONFIG_DIR": ""}}),
+        ] {
+            assert_eq!(judge(fine.clone()), None, "{fine}");
+        }
+        for loose in [
+            json!([]),
+            json!({"policyHelper": "/usr/local/bin/policy"}),
+            json!({"policyHelpers": {}}),
+            json!({"sandbox": true}),
+            json!({"sandbox": {"enabled": false}}),
+            json!({"sandbox": {"failIfUnavailable": false}}),
+            json!({"sandbox": {"allowUnsandboxedCommands": true}}),
+            json!({"sandbox": {"autoAllowBashIfSandboxed": "yes"}}),
+            json!({"sandbox": {"excludedCommands": ["make *"]}}),
+            json!({"sandbox": {"network": {"allowedDomains": ["*"]}}}),
+            json!({"sandbox": {"enableWeakerNestedSandbox": true}}),
+            json!({"sandbox": {"allowNestedUserNamespaces": true}}),
+            json!({"sandbox": {"filesystem": {"disabled": true}}}),
+            json!({"sandbox": {"filesystem": {"allowWrite": ["/"]}}}),
+            json!({"sandbox": {"filesystem": []}}),
+            json!({"sandbox": {"somethingNew": 1}}),
+            json!({"permissions": {"additionalDirectories": ["/srv"]}}),
+            json!({"permissions": {"allow": ["Edit(//srv/**)"]}}),
+            json!({"permissions": {"allow": ["Write"]}}),
+            json!({"permissions": {"allow": ["NotebookEdit", "Read"]}}),
+            json!({"permissions": {"allow": [{"tool": "Edit"}]}}),
+            json!({"permissions": {"allow": "Edit"}}),
+            json!({"permissions": []}),
+            json!({"env": {"CLAUDE_CODE_SHELL_PREFIX": "/bin/wrap"}}),
+            json!({"env": []}),
+        ] {
+            let why = judge(loose.clone());
+            assert!(why.is_some(), "{loose}");
+            assert!(why.unwrap().starts_with("managed-settings.json: "));
+        }
+        // The reason names keys, never a value.
+        let why = judge(json!({"env": {"CLAUDE_CODE_SHELL_PREFIX": "secret-wrapper"}})).unwrap();
+        assert!(!why.contains("secret-wrapper"), "{why}");
     }
 
     #[test]

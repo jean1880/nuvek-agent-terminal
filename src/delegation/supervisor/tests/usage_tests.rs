@@ -101,6 +101,9 @@ fn a_resumed_workers_turns_are_summed_in_list_and_read() {
 
         let (listed, snapshot, events) = reported(&sup, ConnId(51), 2, &worker).await;
         assert_eq!(listed, snapshot);
+        // A page shows each run's turn, never a process's startup check; the usage counts every
+        // turn the worker spent on, the checks included.
+        assert_eq!(events.len(), 2, "{events:#?}");
         let counted: Vec<&Value> = events
             .iter()
             .filter(|u| !u["input_tokens"].is_null())
@@ -117,7 +120,8 @@ fn a_resumed_workers_turns_are_summed_in_list_and_read() {
         assert_eq!(
             listed,
             json!({"input_tokens": 30, "cached_input_tokens": 10, "output_tokens": 6,
-                   "reasoning_tokens": null, "cost_usd": 0.5, "turns": events.len()})
+                   "reasoning_tokens": null, "cost_usd": 0.5,
+                   "turns": turns(&sup, &worker)})
         );
         stop(&sup).await;
     });
@@ -137,10 +141,10 @@ fn a_driver_that_reports_no_usage_gives_nulls_not_zeros() {
         let (listed, snapshot, events) = reported(&sup, ConnId(52), 1, &worker).await;
         let none = json!({"input_tokens": null, "cached_input_tokens": null,
                           "output_tokens": null, "reasoning_tokens": null, "cost_usd": null});
-        assert!(!events.is_empty());
+        assert_eq!(events.len(), 1, "the task's turn: {events:#?}");
         assert!(events.iter().all(|u| *u == none), "{events:#?}");
         let mut total = none;
-        total["turns"] = json!(events.len());
+        total["turns"] = json!(turns(&sup, &worker));
         assert_eq!(listed, total);
         assert_eq!(snapshot, total);
         stop(&sup).await;

@@ -265,7 +265,7 @@ impl CallDispatcher for Supervisor {
                 root_id: w.root.clone(),
                 driver,
                 depth: w.row.depth as u8,
-                can_spawn: w.row.depth < (sup.limits.max_depth as i64),
+                can_spawn: w.row.depth < i64::from(u8::MAX),
                 task_mode_ceiling: ceiling(w.mode).to_vec(),
             };
             state.connections.insert(conn, worker);
@@ -492,20 +492,16 @@ impl Supervisor {
                 "a worker can cancel only its descendants",
             ));
         }
-        let (root, bound) = {
-            let state = self.state.borrow();
-            let root = state.workers[caller].root.clone();
-            let bound = state
-                .workers
-                .iter()
-                .filter(|(id, _)| self.visible(&r.worker_id, id, true))
-                .filter_map(|(_, w)| w.run.clone())
-                .collect::<Vec<_>>();
-            (root, bound)
-        };
+        let bound = self
+            .state
+            .borrow()
+            .workers
+            .iter()
+            .filter(|(id, _)| self.visible(&r.worker_id, id, true))
+            .filter_map(|(_, w)| w.run.clone())
+            .collect::<Vec<_>>();
         let a = self.accept_request(
             caller,
-            &root,
             ToolRequest::Cancel(r.clone()),
             Resolution {
                 target: Some(r.worker_id.clone()),
@@ -702,7 +698,6 @@ impl Supervisor {
         let root = self.state.borrow().workers[caller].root.clone();
         let a = self.accept_request(
             caller,
-            &root,
             ToolRequest::Close(r.clone()),
             Resolution {
                 target: Some(r.worker_id.clone()),
@@ -1255,7 +1250,7 @@ impl Supervisor {
                 root_id: w.root.clone(),
                 driver: w.driver,
                 depth: w.row.depth as u8,
-                can_spawn: w.row.depth < self.limits.max_depth as i64,
+                can_spawn: w.row.depth < i64::from(u8::MAX),
                 task_mode_ceiling: ceiling(self.principal_mode(worker)).to_vec(),
             }
         };
@@ -1771,8 +1766,7 @@ impl Supervisor {
         caller: &WorkerId,
         r: WaitRequest,
     ) -> Result<Value, ToolError> {
-        let root = self.state.borrow().workers[caller].root.clone();
-        let mut usage = self.usage(&root);
+        let mut usage = self.usage();
         usage.waits_principal = self
             .state
             .borrow()
@@ -1835,12 +1829,11 @@ impl Supervisor {
             let _ = glib::future_with_timeout(left, changed).await;
         }
     }
-    /// `request` from `caller`, ready for [`Self::accept`]: the limits, the live processes of
-    /// `root` and the operations being dispatched are read now.
+    /// `request` from `caller`, ready for [`Self::accept`]: the limits and the operations
+    /// being dispatched are read now.
     pub(super) fn accept_request(
         &self,
         caller: &WorkerId,
-        root: &WorkerId,
         request: ToolRequest,
         resolution: Resolution,
         plan: AcceptPlan,
@@ -1853,7 +1846,6 @@ impl Supervisor {
             plan,
             warnings,
             limits: self.limits,
-            live_processes: self.usage(root).live_processes,
             dispatching: self.state.borrow().dispatching.clone(),
         }
     }

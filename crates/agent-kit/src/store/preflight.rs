@@ -1161,6 +1161,21 @@ mod tests {
                 assert!(sql.contains("pin_rank"), "{sql}");
                 continue;
             }
+            if object.1 == "delegation_workers" {
+                // v13 loosens its depth check, and changes nothing else of it.
+                let loosened = object.2.as_deref().map(|sql| {
+                    sql.replace(
+                        "CHECK (depth BETWEEN 0 AND 2)",
+                        "CHECK (depth BETWEEN 0 AND 255)",
+                    )
+                });
+                let sql = after
+                    .iter()
+                    .find(|o| o.1 == "delegation_workers")
+                    .and_then(|o| o.2.clone());
+                assert_eq!(sql, loosened);
+                continue;
+            }
             assert!(after.contains(object), "{object:?} is kept as it was");
         }
         let s = Store::open(&db).expect("open");

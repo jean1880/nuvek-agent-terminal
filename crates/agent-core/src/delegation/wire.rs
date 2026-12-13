@@ -1285,12 +1285,7 @@ pub struct CapabilityLimits {
     pub max_page_events: u32,
     pub max_page_bytes: u32,
     pub max_wait_ms: u32,
-    pub max_depth: u8,
-    pub active_runs_per_root: u32,
-    /// Agent processes the app runs for delegated workers at once, idle ones included.
-    #[serde(default)]
-    pub live_processes_app: u32,
-    /// How many of them run now.
+    /// Agent processes delegated workers hold now, idle ones included. Never capped.
     #[serde(default)]
     pub live_processes: u32,
 }
@@ -1304,9 +1299,6 @@ impl CapabilityLimits {
             max_page_events: l.page_events_max,
             max_page_bytes: l.page_bytes_max,
             max_wait_ms: l.wait_timeout_max_ms,
-            max_depth: l.max_depth,
-            active_runs_per_root: l.active_runs_per_root,
-            live_processes_app: l.live_processes_app,
             live_processes: 0,
         }
     }

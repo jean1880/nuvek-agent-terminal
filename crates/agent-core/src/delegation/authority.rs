@@ -139,12 +139,10 @@ pub fn permits(principal_mode: Mode, requested: TaskMode) -> bool {
     ceiling(principal_mode).contains(&requested)
 }
 
-/// The root is depth 0; the deepest worker is depth 2.
-pub const MAX_DEPTH: u8 = 2;
-
-/// A worker at `depth` may spawn only below [`MAX_DEPTH`].
+/// The root is depth 0. A tree goes as deep as its agents take it: a worker at any depth may
+/// spawn, as far as its depth can be counted.
 pub fn can_spawn(depth: u8) -> bool {
-    depth < MAX_DEPTH
+    depth < u8::MAX
 }
 
 /// Writers (`ask`, `accept_edits`) need an isolated worktree; a shared read-only tree needs
@@ -218,7 +216,7 @@ fn rank(mode: Mode) -> u8 {
 
 impl InheritedAuthority {
     /// The child's root = `self.root`, parent = `Some(self.worker)`, depth = `self.depth + 1`
-    /// (`AuthorityDenied` past [`MAX_DEPTH`]), mode within `ceiling(self.mode_ceiling)`
+    /// (`AuthorityDenied` only past what a depth can count), mode within `ceiling(self.mode_ceiling)`
     /// (`AuthorityDenied` otherwise), epoch = `self.epoch`.
     pub fn child(
         &self,
@@ -573,7 +571,8 @@ mod tests {
     fn depth_and_workspace_rules() {
         assert!(can_spawn(0));
         assert!(can_spawn(1));
-        assert!(!can_spawn(2));
+        assert!(can_spawn(2));
+        assert!(can_spawn(u8::MAX - 1));
         let shared = WorkspaceRequest::SharedReadOnly;
         let wt = WorkspaceRequest::IsolatedWorktree { base: None };
         assert_eq!(
@@ -670,7 +669,7 @@ mod tests {
     }
 
     #[test]
-    fn lineage_follows_the_tree_and_stops_at_depth_two() {
+    fn lineage_follows_the_tree_at_any_depth() {
         let root = root_authority(Mode::AcceptEdits);
         let a = root
             .child(w("aaaaaaaa"), TaskMode::Ask, lease())
@@ -683,10 +682,9 @@ mod tests {
         assert_eq!(b.parent, Some(a.worker));
         assert_eq!(b.root, root.worker);
         assert_eq!(b.depth, 2);
-        assert_eq!(
-            b.child(w("cccccccc"), TaskMode::Plan, lease()),
-            Err(ErrorCode::AuthorityDenied)
-        );
+        let c = b.child(w("cccccccc"), TaskMode::Plan, lease()).expect("c");
+        assert_eq!(c.parent, Some(b.worker));
+        assert_eq!(c.depth, 3);
     }
 
     fn tree() -> Vec<(WorkerId, Option<WorkerId>, Option<TaskMode>)> {

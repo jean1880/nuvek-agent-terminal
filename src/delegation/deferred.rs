@@ -79,19 +79,6 @@ impl Supervisor {
             return Ok(v);
         }
         let epoch = self.epoch(caller)?;
-        let queued = self
-            .state
-            .borrow()
-            .deferred
-            .values()
-            .map(|q| q.len())
-            .sum::<usize>();
-        if queued >= self.limits.pending_starts_app as usize {
-            return Err(error(
-                ErrorCode::CapacityReached,
-                "deferred delivery queue is full",
-            ));
-        }
         let (target, direction) = {
             let state = self.state.borrow();
             let from = &state.workers[caller];
@@ -165,10 +152,8 @@ impl Supervisor {
             DeliveryPlan::WriteLive { target } => target.clone(),
             _ => None,
         };
-        let root = self.state.borrow().workers[caller].root.clone();
         let a = self.accept_request(
             caller,
-            &root,
             ToolRequest::Send(r.clone()),
             agent_core::delegation::operation::Resolution {
                 target: Some(target.clone()),
@@ -269,18 +254,18 @@ impl Supervisor {
         if !matches!(entry.input.plan, DeliveryPlan::StartTurn) {
             return Ok(None);
         }
-        let root = self
+        let Some(run) = self
             .state
             .borrow()
             .workers
             .get(&entry.worker)
-            .map(|w| w.root.clone())
-            .ok_or_else(|| error(ErrorCode::NotFound, "unknown worker"))?;
-        if self.state.borrow().workers[&entry.worker].run.is_some() {
-            return Ok(self.state.borrow().workers[&entry.worker].run.clone());
+            .map(|w| w.run.clone())
+        else {
+            return Err(error(ErrorCode::NotFound, "unknown worker"));
+        };
+        if run.is_some() {
+            return Ok(run);
         }
-        let usage = self.usage(&root);
-        agent_core::delegation::limits::admit_spawn(&self.limits, &usage, false)?;
         let worker = entry.worker.clone();
         let epoch = entry.input.epoch;
         let generation = self.state.borrow().workers[&worker].generation.0;

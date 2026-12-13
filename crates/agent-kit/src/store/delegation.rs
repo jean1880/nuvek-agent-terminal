@@ -1653,8 +1653,14 @@ mod tests {
         );
         deep.depth = 2;
         s.insert_delegation_worker(&deep).expect("depth 2");
-        let too_deep = worker("w_3", "ro", Some("w_deep"), "supervised", 3);
-        assert!(s.insert_delegation_worker(&too_deep).is_err());
+        // A tree goes deeper than any earlier cap, one level at a time.
+        let deeper = worker("w_3", "ro", Some("w_deep"), "supervised", 3);
+        s.insert_delegation_worker(&deeper).expect("depth 3");
+        let skipped = worker("w_5", "ro", Some("w_3"), "supervised", 5);
+        assert!(
+            s.insert_delegation_worker(&skipped).is_err(),
+            "depth 5 under 3"
+        );
         // Only supervised workers have a backing thread.
         let mut native = worker("w_native", "ro", Some("w_roroot"), "native", 1);
         native.backing_thread_id = Some("t".into());
@@ -1677,7 +1683,7 @@ mod tests {
         assert!(s
             .set_delegation_worker_status("w_deep", "bogus", None, "[]", 7)
             .is_err());
-        assert_eq!(s.delegation_workers_of_root("ro").expect("q").len(), 3);
+        assert_eq!(s.delegation_workers_of_root("ro").expect("q").len(), 4);
     }
 
     #[test]

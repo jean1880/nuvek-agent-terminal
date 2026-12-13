@@ -250,7 +250,8 @@ Architectural mandates, standards, and workflows for this codebase.
     (nothing searches by worker driver, and only the start-up recovery by state: add an index
     before another query does); and `threads_pinned` indexes pinned threads, its WHERE term
     repeated in `RENUMBER_PINS_SQL`.
-    Schema v11 adds `threads.pin_rank` and the `thread_tags`, `search_items`, `search_state`,
+    Schema v13 loosens `delegation_workers.depth` to 0–255 in place (`store/schema_v13.rs`:
+    the stored table text edited under `writable_schema`, no rebuild). Schema v11 adds `threads.pin_rank` and the `thread_tags`, `search_items`, `search_state`,
     `schedules`, `spend_ledger` and `review_drafts` tables (empty until their features fill them,
     redacting text on write).
     These are made after open, never in a migration: `Store::ensure_search_fts` (the FTS5 index,
@@ -863,13 +864,11 @@ Architectural mandates, standards, and workflows for this codebase.
   session (`ensure_alive`). A delegated worker is never stopped by that sweep; only its
   supervisor pauses it (`ChatSession::suspend_child_if_idle`, the same `suspend_blocker` checks
   with only the delegated-worker exclusion relaxed), when it has been idle for
-  `idle_suspend_minutes` (`Supervisor::stop_idle_children`, 0 never) or when a start would pass
-  `live_processes_app` (the least recently active idle worker goes first, its exit awaited; with
-  none, the start is refused saying how many are idle and that `cross_agent_close` frees a
-  slot, retryable while a run or a stop is in progress; a stop already under way is waited for,
-  bounded). Admission reserves: an admitted start counts as a process until its own exists or it
-  fails (`LaunchSlot`), and a worker an instruction is on its way to is never paused
-  (`DeliveryHold`). The supervisor's own check comes first (no run, pending input, preparation, dispatch,
+  `idle_suspend_minutes` (`Supervisor::stop_idle_children`, 0 never), never to make room: how
+  many workers run, how many runs are open, how many starts wait and how deep a tree goes are
+  never limited (only what one message, page or connection holds is, `limits::Limits`). An
+  admitted start counts as a process until its own exists or it fails (`LaunchSlot`), and a
+  worker an instruction is on its way to is never paused (`DeliveryHold`). The supervisor's own check comes first (no run, pending input, preparation, dispatch,
   queued delivery or open request, its process up and read back, and never with a live
   descendant), and its hooks consent with the same planned rotation, so nothing is revoked and
   the epoch is unchanged. Silent too: its next instruction resumes the same native session

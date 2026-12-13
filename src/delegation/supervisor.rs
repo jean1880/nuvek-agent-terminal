@@ -1728,11 +1728,11 @@ mod tests {
             let thread = sup.state.borrow().roots[&root].row.root_thread_id.clone();
             sup.root_stop(&thread);
             assert!(
-                sup.usage(&root).live_processes >= 1,
+                sup.usage().live_processes >= 1,
                 "synthetic stop released a process slot"
             );
             assert!(sup.state.borrow().workers[&worker].token.is_none());
-            pump_until(|| sup.usage(&root).live_processes == 0).await;
+            pump_until(|| sup.usage().live_processes == 0).await;
             let text = std::fs::read_to_string(dir.path().join("frames.ndjson")).unwrap();
             assert!(!text.contains("MUST_NOT_RUN"));
             let message = sup
@@ -4702,7 +4702,7 @@ impl Supervisor {
                 .map(|_| agent_core::delegation::lifecycle::RunState::Running),
             identity,
             depth: w.row.depth as u8,
-            can_spawn: w.row.depth < self.limits.max_depth as i64,
+            can_spawn: w.row.depth < i64::from(u8::MAX),
             controls: Controls {
                 send: w.row.state != "closed",
                 this_run: agent_core::delegation::route::DelegationCaps::of(w.driver).this_run,

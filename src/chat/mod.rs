@@ -111,6 +111,11 @@ pub trait ChatBackend {
     ) -> bool {
         false
     }
+    /// The stored events of one run of a delegated worker, read off the main thread, for a view
+    /// that no longer holds that run. `None`: there is no store to read.
+    fn worker_history(&self, _scope: &agent_core::delegation::scope::Scope) -> Option<RunRead> {
+        None
+    }
     /// The child's own workspace and turn baseline. Never fall back to the root's diff source.
     fn worker_diff_source(
         &self,
@@ -374,6 +379,12 @@ pub type ImagesRead = std::pin::Pin<
 /// read.
 pub type AroundRead = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<Vec<agent_kit::store::StoredEvent>, String>>>,
+>;
+
+/// What [`ChatBackend::worker_history`] answers with: one run's events, oldest first, or why they
+/// could not be read.
+pub type RunRead = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Vec<agent_core::event::Envelope>, String>>>,
 >;
 
 /// Where a thread's view reads every image of the thread and of the workers it started,

@@ -1699,6 +1699,8 @@ pub struct AgentTerminalWindow {
     tag_colours: RefCell<std::collections::BTreeMap<String, agent_core::thread_tag::TagColour>>,
     /// Ask Several participant → source, loaded with the thread summaries.
     compare_sources: RefCell<std::collections::HashMap<String, String>>,
+    /// The comparison shelves of this window's built threads.
+    compare_strips: RefCell<Vec<std::rc::Rc<ask_several::CompareStrip>>>,
     summaries_loading: std::cell::Cell<bool>,
     /// The "stop running threads and close?" question is on screen.
     close_prompt_open: std::cell::Cell<bool>,
@@ -11090,6 +11092,7 @@ mod tests {
 
         threads::tests::sidebar_focus_survives_refresh(window);
         threads::tests::sidebar_updates_in_place(window);
+        threads::tests::a_changed_row_is_redrawn_in_its_widget(window);
         threads::tests::sidebar_refresh_cost(window);
 
         // Archive and delete go through the store; the sidebar follows the loaded list.

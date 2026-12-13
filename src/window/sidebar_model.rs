@@ -697,6 +697,17 @@ pub struct SidebarRow {
     pub error: Option<String>,
 }
 
+impl SidebarRow {
+    /// Whether both draw the same widget, apart from the age label, which follows the clock.
+    pub fn looks_like(&self, other: &Self) -> bool {
+        self == other
+            || Self {
+                updated_ms: other.updated_ms,
+                ..self.clone()
+            } == *other
+    }
+}
+
 /// An open thread's "changed this session" marker: its text and what it says to a screen
 /// reader. `None` while nothing is known to have changed.
 pub fn changes_marker(files: usize) -> Option<(String, String)> {
@@ -976,7 +987,11 @@ pub enum Redraw {
     /// The rows are the same but the shown row or the window focus changed: keep the widgets,
     /// restyle the glow and the selection.
     Restyle,
-    /// The rows (or the search) changed, or nothing is drawn yet: rebuild the list.
+    /// The same rows in the same places, some showing something else: redraw those inside their
+    /// widgets.
+    Update,
+    /// The rows' order or grouping (or the search) changed, or nothing is drawn yet: rebuild
+    /// the list.
     Rebuild,
 }
 
@@ -985,17 +1000,34 @@ pub fn redraw_for(drawn: Option<&SidebarModel>, next: &SidebarModel) -> Redraw {
     let Some(drawn) = drawn else {
         return Redraw::Rebuild;
     };
-    if drawn.pinned != next.pinned
-        || drawn.active != next.active
-        || drawn.groups != next.groups
-        || drawn.query != next.query
+    if drawn.query != next.query
+        || drawn.pinned_active != next.pinned_active
+        || !same_places(drawn, next)
     {
         Redraw::Rebuild
+    } else if drawn.rows().zip(next.rows()).any(|(a, b)| !a.looks_like(b)) {
+        Redraw::Update
     } else if drawn.selected != next.selected || drawn.focused != next.focused {
         Redraw::Restyle
     } else {
         Redraw::InPlace
     }
+}
+
+/// Whether both models draw the same rows in the same sections and folders.
+fn same_places(a: &SidebarModel, b: &SidebarModel) -> bool {
+    let same = |a: &[SidebarRow], b: &[SidebarRow]| {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a.key == b.key)
+    };
+    same(&a.pinned, &b.pinned)
+        && same(&a.active, &b.active)
+        && a.groups.len() == b.groups.len()
+        && a.groups.iter().zip(&b.groups).all(|(a, b)| {
+            a.folder == b.folder
+                && a.expanded == b.expanded
+                && a.hidden == b.hidden
+                && same(&a.rows, &b.rows)
+        })
 }
 
 /// A compact age: `now`, `5m`, `3h`, `2d`, `6w`.
@@ -1700,11 +1732,11 @@ mod tests {
         let mut scheduled_row = model_row("t", Some(Badge::NeedsApproval));
         scheduled_row.schedule = Some(ScheduleBadge::Unknown);
         let unknown = model_of(vec![scheduled_row.clone()], None, false);
-        assert_eq!(redraw_for(Some(&plain), &unknown), Redraw::Rebuild);
+        assert_eq!(redraw_for(Some(&plain), &unknown), Redraw::Update);
         scheduled_row.schedule = Some(ScheduleBadge::Next(1000));
         assert_eq!(scheduled_row.badge, Some(Badge::NeedsApproval));
         let active = model_of(vec![scheduled_row], None, false);
-        assert_eq!(redraw_for(Some(&unknown), &active), Redraw::Rebuild);
+        assert_eq!(redraw_for(Some(&unknown), &active), Redraw::Update);
     }
 
     #[test]
@@ -1784,7 +1816,7 @@ mod tests {
         paused[0].activity = Some(ThreadActivity::Paused);
         assert_eq!(
             redraw_for(Some(&drawn), &model_of(paused, Some("a"), true)),
-            Redraw::Rebuild
+            Redraw::Update
         );
     }
 
@@ -1838,24 +1870,29 @@ mod tests {
     }
 
     #[test]
-    fn a_changed_row_or_search_rebuilds() {
+    fn a_changed_row_is_updated_and_a_moved_one_or_a_search_rebuilds() {
         let rows = vec![model_row("a", None), model_row("b", None)];
         let drawn = model_of(rows.clone(), Some("a"), true);
-        // A new badge, a new title, a row less, a newer activity time (which also re-orders).
         let mut badged = rows.clone();
         badged[0].badge = Some(Badge::Unread);
         let mut renamed = rows.clone();
         renamed[1].title = "other".into();
+        for next in [badged, renamed] {
+            let next = model_of(next, Some("a"), true);
+            assert_eq!(redraw_for(Some(&drawn), &next), Redraw::Update);
+        }
+        // A row less, or a newer activity time that puts it first.
         let mut newer = rows.clone();
         newer[1].updated_ms += 60_000;
-        for next in [
-            model_of(badged, Some("a"), true),
-            model_of(renamed, Some("a"), true),
-            model_of(rows[..1].to_vec(), Some("a"), true),
-            model_of(newer, Some("a"), true),
-        ] {
+        for next in [rows[..1].to_vec(), newer] {
+            let next = model_of(next, Some("a"), true);
             assert_eq!(redraw_for(Some(&drawn), &next), Redraw::Rebuild);
         }
+        // Activity that moves nothing is only the age label's.
+        let mut touched = rows.clone();
+        touched[0].updated_ms += 1;
+        let next = model_of(touched, Some("a"), true);
+        assert_eq!(redraw_for(Some(&drawn), &next), Redraw::InPlace);
         let mut searched = model_of(rows, Some("a"), true);
         searched.query = "a".into();
         assert_eq!(redraw_for(Some(&drawn), &searched), Redraw::Rebuild);

@@ -213,6 +213,52 @@ glib::wrapper! {
         @implements gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget, gtk4::Orientable;
 }
 
+/// A thread's stored history reduced to what its view holds. It touches no widget, so a long
+/// history is reduced off the main thread and only shown on it ([`ChatView::show_replayed`]).
+pub struct Replayed {
+    model: Transcript,
+    activity: agent_core::activity::Activity,
+    count: usize,
+}
+
+impl Replayed {
+    /// Reduces `envs`, each with the agent that produced it (`None`: `current`), for a view
+    /// whose agent process is up (`alive`) or is not.
+    pub fn reduce(envs: &[(Option<Driver>, Envelope)], current: Driver, alive: bool) -> Self {
+        let mut model = Transcript::new();
+        let mut activity = agent_core::activity::Activity::default();
+        let history = envs.iter().map(|(d, e)| (*d, e));
+        reduce_history(&mut model, &mut activity, history, current, alive);
+        Self {
+            model,
+            activity,
+            count: envs.len(),
+        }
+    }
+}
+
+fn reduce_history<'a>(
+    model: &mut Transcript,
+    activity: &mut agent_core::activity::Activity,
+    envs: impl Iterator<Item = (Option<Driver>, &'a Envelope)>,
+    current: Driver,
+    alive: bool,
+) {
+    for (driver, env) in envs {
+        model.apply(env, driver.unwrap_or(current));
+        // Stored history has no times the view saw: its steps are placed by order.
+        activity.apply_root(env, None);
+    }
+    // With no live agent behind the view (it is built before its session starts), what the
+    // history left open can never finish: settle it now, before any row is built. A session
+    // that starts (and resumes) afterwards emits fresh events of its own.
+    if !alive && model.settle_stale() {
+        tracing::info!("chat view: settled a stored turn left open");
+    }
+    // Reasoning loaded from the store says so.
+    model.mark_replayed();
+}
+
 /// The view's state. Held strongly only by the widget; every handler holds a `Weak`.
 pub(crate) struct Inner {
     backend: Rc<dyn ChatBackend>,
@@ -724,8 +770,7 @@ impl ChatView {
     /// Bulk-loads stored history (thread open, restore): reduces every envelope into the model
     /// and then materialises only the newest window of rows, instead of building a widget per
     /// item. Control replies in history are dropped (nobody is waiting for them). Every envelope
-    /// is credited to the thread's current agent; [`ChatView::replay_by_agent`] credits each to
-    /// its own.
+    /// is credited to the thread's current agent; [`Replayed::reduce`] credits each to its own.
     pub fn replay(&self, envs: &[Envelope]) {
         self.replay_with(envs.iter().map(|e| (None, e)), envs.len());
     }
@@ -733,6 +778,7 @@ impl ChatView {
     /// [`ChatView::replay`] of stored history that names, per envelope, the agent that produced
     /// it (`None`: unknown, credited to the current agent). A thread that switched agents then
     /// shows each reply under its own agent and its "Continued in" dividers, as it did live.
+    #[cfg(test)]
     pub fn replay_by_agent(&self, envs: &[(Option<Driver>, Envelope)]) {
         self.replay_with(envs.iter().map(|(d, e)| (*d, e)), envs.len());
     }
@@ -747,26 +793,30 @@ impl ChatView {
         };
         let started = std::time::Instant::now();
         let status = inner.backend.status();
-        let current = status.driver;
-        {
-            let mut model = inner.model.borrow_mut();
-            let mut activity = inner.activity.borrow_mut();
-            for (driver, env) in envs {
-                model.apply(env, driver.unwrap_or(current));
-                // Stored history has no times the view saw: its steps are placed by order.
-                activity.apply_root(env, None);
-            }
-            drop(activity);
-            inner.queue_activity();
-            // With no live agent behind the view (it is built before its session starts), what
-            // the history left open can never finish: settle it now, before any row is built. A
-            // session that starts (and resumes) afterwards emits fresh events of its own.
-            if !status.alive && model.settle_stale() {
-                tracing::info!("chat view: settled a stored turn left open");
-            }
-            // Reasoning loaded from the store says so.
-            model.mark_replayed();
-        }
+        reduce_history(
+            &mut inner.model.borrow_mut(),
+            &mut inner.activity.borrow_mut(),
+            envs,
+            status.driver,
+            status.alive,
+        );
+        Self::show_model(&inner, count, started);
+    }
+
+    /// Shows history reduced by [`Replayed::reduce`], in place of anything the view holds.
+    pub fn show_replayed(&self, replayed: Replayed) {
+        let Some(inner) = self.inner() else {
+            return;
+        };
+        let started = std::time::Instant::now();
+        *inner.model.borrow_mut() = replayed.model;
+        *inner.activity.borrow_mut() = replayed.activity;
+        Self::show_model(&inner, replayed.count, started);
+    }
+
+    /// Draws the model a replay filled: the newest window of rows, and everything read off it.
+    fn show_model(inner: &Rc<Inner>, count: usize, started: std::time::Instant) {
+        inner.queue_activity();
         inner.dirty.borrow_mut().clear();
         inner.transcript.reset(&inner.model.borrow());
         let model = inner.model.borrow();
@@ -955,6 +1005,17 @@ impl ChatView {
     pub fn has_draft(&self) -> bool {
         self.inner()
             .is_some_and(|inner| !inner.composer.text().trim().is_empty())
+    }
+
+    /// Whether the view holds something a rebuild from the store would lose, or something on
+    /// its way: a draft, staged images, a request to answer, a jump waiting for its row.
+    pub fn holds_unsaved(&self) -> bool {
+        self.inner().is_some_and(|inner| {
+            !inner.composer.text().trim().is_empty()
+                || inner.composer.has_images()
+                || inner.transcript.jump_pending()
+                || inner.model.borrow().pending_interruption().is_some()
+        })
     }
 
     pub(crate) fn composer_schedule_draft(&self) -> (Option<String>, bool) {
@@ -5147,6 +5208,120 @@ pub(crate) mod tests {
         assert!(built("early-0"));
         assert_eq!(t.with_row("form:f", |r| r.widget()).as_ref(), Some(&card));
         assert_eq!(field.text(), "half-typed");
+        window.destroy();
+    }
+
+    /// Loading older pages all the way to the first row keeps the rows built within the budget,
+    /// the far end waiting as a tail, and scrolling down again brings it back, still within it.
+    /// History reduced on another thread and shown is what the replay on the main thread made:
+    /// each reply under its own agent, and what it left open settled.
+    #[test]
+    fn history_reduced_off_the_main_thread_replays_the_same() {
+        use agent_core::event::{ItemKind, ItemStatus, StreamKind, TurnState};
+        crate::testutil::gtk_init().expect("GTK");
+        adw::init().expect("libadwaita");
+        let say = |id: &str, text: &str| {
+            [
+                Envelope::item_started(id, ItemKind::AssistantMessage, "", None, None),
+                Envelope::delta(id, StreamKind::Assistant, text),
+                Envelope::item_completed(id, ItemStatus::Completed, None, None),
+            ]
+        };
+        let claude = Some(Driver::Claude);
+        let mut history: Vec<(Option<Driver>, Envelope)> = Vec::new();
+        history.push((claude, Envelope::new(Event::TurnStarted { model: None })));
+        history.extend(say("a", "from the first").map(|e| (claude, e)));
+        history.push((claude, Envelope::turn_completed(TurnState::Completed, None)));
+        history.push((None, Envelope::new(Event::TurnStarted { model: None })));
+        history.extend(say("b", "from the current").map(|e| (None, e)));
+        // Left open: a command that never finished, in a turn that never ended.
+        let open = Envelope::item_started("c", ItemKind::Command, "sleep 1", None, None);
+        history.push((None, open));
+
+        // As a view is at its first build: no agent behind it.
+        let unstarted = || {
+            let backend = StubBackend::new(Driver::Codex);
+            backend.status.borrow_mut().alive = false;
+            ChatView::new(backend)
+        };
+        let synchronous = unstarted();
+        synchronous.replay_by_agent(&history);
+        let envs = history.clone();
+        let replayed = std::thread::spawn(move || Replayed::reduce(&envs, Driver::Codex, false))
+            .join()
+            .expect("reduced");
+        let shown = unstarted();
+        shown.show_replayed(replayed);
+        let of = |inner: Rc<Inner>| {
+            let model = inner.model.borrow();
+            let mut items: Vec<_> = model
+                .all_item_ids()
+                .iter()
+                .map(|id| format!("{:?}", model.get(id)))
+                .collect();
+            items.sort();
+            let revision = inner.activity.borrow().revision;
+            let rows = inner.transcript.row_count();
+            (model.order().to_vec(), items, model.running, revision, rows)
+        };
+        let expected = of(synchronous.inner().expect("view"));
+        assert!(expected.4 > 0 && !expected.2, "{expected:?}");
+        assert_eq!(of(shown.inner().expect("view")), expected);
+    }
+
+    #[test]
+    fn loading_older_rows_stays_within_the_budget() {
+        use transcript::ROW_BUDGET;
+        crate::testutil::gtk_init().expect("GTK");
+        adw::init().expect("libadwaita");
+        let ctx = glib::MainContext::default();
+        let (view, window, inner) = live_window();
+        let t = &inner.transcript;
+        for i in 0..1500 {
+            live_step(&view, &format!("s{i}"), None);
+        }
+        let built = |id: &str| t.with_row(id, |_| ()).is_some();
+        let (_, adj) = t.scroll_parts();
+        let at_end = || adj.value() + adj.page_size() >= adj.upper() - 1.0;
+        let pause = |ms: u64| {
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+            let _ = crate::testutil::pump_until(&ctx, 5, || std::time::Instant::now() > until);
+        };
+        assert!(crate::testutil::pump_until(&ctx, 20, || {
+            adj.upper() > adj.page_size() + 1000.0 && at_end()
+        }));
+        // The user scrolls up to the top of what is built, again and again.
+        while !built("s0") {
+            adj.set_value(0.0);
+            pause(50);
+            let top = t.materialised();
+            t.load_older(&inner.model.borrow());
+            assert!(crate::testutil::pump_until(&ctx, 20, || {
+                t.row_count() <= ROW_BUDGET && adj.value() > 0.0
+            }));
+            assert!(top > 0);
+        }
+        assert!(t.row_count() <= ROW_BUDGET, "{} rows", t.row_count());
+        assert!(t.tail_len() > 0 && t.jump_shown(), "the far end waits");
+        assert!(!built("s1499"));
+        // And down again: each page comes back, and the oldest go.
+        assert!(
+            crate::testutil::pump_until(&ctx, 60, || {
+                if t.tail_len() > 0 || !at_end() {
+                    adj.set_value(adj.upper() - adj.page_size() - 200.0);
+                    pause(20);
+                    adj.set_value(adj.upper() - adj.page_size());
+                }
+                assert!(t.row_count() <= ROW_BUDGET + transcript::PAGE);
+                built("s1499") && t.tail_len() == 0
+            }),
+            "{} waiting: {}",
+            t.tail_len(),
+            t.scroll_debug()
+        );
+        pause(200);
+        assert!(t.row_count() <= ROW_BUDGET, "{} rows", t.row_count());
+        assert!(!built("s0"), "the oldest went");
         window.destroy();
     }
 

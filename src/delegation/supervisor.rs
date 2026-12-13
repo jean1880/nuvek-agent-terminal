@@ -39,6 +39,66 @@ pub(super) const HISTORY_EVENTS: usize = 4096;
 /// counts as all of it.
 pub(super) const HISTORY_BYTES: usize = 4 * 1024 * 1024;
 
+/// The stored events of one run of a worker (`scope`'s generation and run), oldest first: what
+/// a view that dropped that run reads it back from. Attributed to runs as the replay is, and
+/// bounded as it is. A blocking read.
+pub(crate) fn run_events(
+    s: &agent_kit::store::Store,
+    scope: &agent_core::delegation::scope::Scope,
+) -> agent_kit::store::Result<Vec<agent_core::event::Envelope>> {
+    let Some(worker) = s.delegation_worker(scope.worker.as_str())? else {
+        return Ok(Vec::new());
+    };
+    let Some(thread) = worker.backing_thread_id.as_deref() else {
+        return Ok(Vec::new());
+    };
+    let mut out = Vec::new();
+    let mut bytes = 0usize;
+    let mut after = None;
+    let mut run: Option<RunId> = None;
+    let mut generation = ProcessGeneration(0);
+    loop {
+        let page = s.events(thread, after, 256)?;
+        if page.is_empty() {
+            return Ok(out);
+        }
+        for (seq, envelope) in page {
+            after = Some(seq);
+            let own = s
+                .delegation_event_links(seq)?
+                .into_iter()
+                .rfind(|l| l.worker_id == worker.id)
+                .map(|l| {
+                    (
+                        ProcessGeneration::from_stored(l.process_generation),
+                        l.run_id.and_then(|r| RunId::parse(&r).ok()),
+                    )
+                });
+            let (at_generation, at_run) = own.unwrap_or_else(|| (generation, run.clone()));
+            // An image may be stored once a later run began: its run is its own.
+            if !matches!(envelope.event, agent_core::event::Event::Attachments { .. }) {
+                generation = at_generation;
+                run.clone_from(&at_run);
+            }
+            if at_generation != scope.generation || at_run != scope.run {
+                continue;
+            }
+            bytes += serde_json::to_vec(&envelope)?.len();
+            if bytes > HISTORY_BYTES || out.len() >= HISTORY_EVENTS {
+                out.push(agent_core::event::Envelope::new(
+                    agent_core::event::Event::Notice {
+                        text: "This run is cut short here; the rest is available through \
+                               paginated worker read."
+                            .to_owned(),
+                    },
+                ));
+                return Ok(out);
+            }
+            out.push(envelope);
+        }
+    }
+}
+
 /// Buffers committed live delivery while a history snapshot is read, retaining sequence
 /// numbers so events included in that snapshot are never delivered twice.
 struct ReplayGate {
@@ -1818,6 +1878,52 @@ mod tests {
                 .borrow_mut()
                 .push(Some(workers.iter().map(|w| w.worker_id.clone()).collect()));
         }
+    }
+    /// What one run is read back as is what the replay gave for it.
+    #[test]
+    fn a_runs_events_read_back_as_the_replay_gave_them() {
+        type Replayed = Vec<agent_core::delegation::scope::ScopedEnvelope>;
+        #[derive(Default)]
+        struct Kept(RefCell<Replayed>, std::cell::Cell<bool>);
+        impl WorkerSubscriber for Kept {
+            fn scoped(&self, _: &agent_core::delegation::scope::ScopedEnvelope) {}
+            fn replayed(&self, env: &agent_core::delegation::scope::ScopedEnvelope) {
+                self.0.borrow_mut().push(env.clone());
+            }
+            fn replay_finished(&self) {
+                self.1.set(true);
+            }
+            fn registry(&self, _: &str, _: &[WorkerSummary]) {}
+        }
+        in_context(async {
+            let (_dir, sup, root) = harness();
+            let thread = sup.state.borrow().roots[&root].row.root_thread_id.clone();
+            let receipt = sup
+                .spawn_worker(&root, spawn_request("read-back"))
+                .await
+                .unwrap();
+            let worker = spawned(&receipt);
+            pump_until(|| sup.state.borrow().workers[&worker].row.state == "completed").await;
+            let kept = Rc::new(Kept::default());
+            let erased: Rc<dyn WorkerSubscriber> = kept.clone();
+            sup.subscribe(&thread, Rc::downgrade(&erased));
+            pump_until(|| kept.1.get()).await;
+            let replayed = kept.0.take();
+            let scope = replayed
+                .iter()
+                .find(|e| e.scope.run.is_some())
+                .expect("a run")
+                .scope
+                .clone();
+            let expected: Vec<_> = replayed
+                .iter()
+                .filter(|e| e.scope == scope)
+                .map(|e| e.envelope.clone())
+                .collect();
+            let read = run_events(sup.services.handle.reader(), &scope).unwrap();
+            assert_eq!(read, expected);
+            stop(&sup).await;
+        });
     }
     /// Who spoke to whom, as a subscriber hears it.
     #[derive(Default)]

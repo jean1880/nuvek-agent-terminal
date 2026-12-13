@@ -78,7 +78,8 @@ Architectural mandates, standards, and workflows for this codebase.
   explicit `TabState` registry (`src/window/imp.rs`); a thread page has
   `chat: Some(ChatTab)` and its `terminal` is the drawer's shell. Never look a
   page up by walking the widget tree. A page's directory is fixed for its
-  lifetime. A thread is built (view replayed from the store, then its
+  lifetime. A thread is built (its history read and reduced off the main thread, `Replayed`; the view
+  draws it, then its
   `ChatSession` started with `view.sink()`) only when it is first shown.
 - **Module layout**: a Cargo workspace. The root package is the GTK app, so
   `cargo build --release` and `cargo deb` at the root still produce the one
@@ -391,7 +392,9 @@ Architectural mandates, standards, and workflows for this codebase.
     Compare Group view, participant status/actions and persisted budgeted answer adoption;
     Keep reserves the source through its committed write, and unsent answer withdrawal only
     clears the same fence. Sidebar comparison parents are loaded with summaries, while
-    pinned and active rows keep their priority),
+    pinned and active rows keep their priority; `ask_several/strip.rs` is the source's shelf,
+    written over in place and read when the sidebar redraws or its thread comes into view, and
+    polled only while its comparison is unfinished and on screen),
     `window/schedule_model.rs` / `window/imp/schedules.rs` (Scheduled Prompts editor, manager
     dialog and 60-second background tick scheduler with safe-mode gating and unattended/budget
     pauses; cached header/sidebar status distinguishes unreadable from absent schedules,
@@ -479,6 +482,11 @@ Architectural mandates, standards, and workflows for this codebase.
     coalescing, disconnectable listeners). Every probe and side process runs in
     the environment its agent's threads get (`AgentEnv`: profile env file,
     `clear_env`), so the indicator shows the account a thread would use.
+  - A delegated worker's runs keep their transcripts only while live, waiting on the user,
+    shown in the inspector or among its last four (`chat/view/delegation.rs`, `KEPT_RUNS`); an
+    older one is read back through `ChatBackend::worker_history` when chosen
+    (`supervisor::run_events`, in a `store_job`). Turn baselines are held for each worker's last
+    four runs too; an older card compares against the agent's own edit.
   - Anything that needs `config.rs`, GTK or the command cache stays in the
     app; a crate never depends on the app.
   - The activity panel above the composer (`chat/view/activity_panel.rs`): a card for the session
@@ -871,6 +879,11 @@ Architectural mandates, standards, and workflows for this codebase.
   descendant), and its hooks consent with the same planned rotation, so nothing is revoked and
   the epoch is unchanged. Silent too: its next instruction resumes the same native session
   through `ensure_child`. `capacity_tests` (supervisor and session) prove these.
+  The same sweep then lets go of the view and model of a suspended thread that is out of sight
+  and has nothing pending (`release_suspended_views`: a draft, staged images, a jump, a request,
+  review comments, a popped-out panel, an open dialog, a limit wait, the thread terminal text
+  goes to, a remote one all keep it). The session stays, its sink reaching whichever view the
+  slot holds; showing the page builds the view again from the store.
 - **A thread stopped by its usage limit continues once it resets, unless told not to**: with
   `continue_after_limit` on (default; Settings → General → Threads), a root thread whose turn failed for
   quota (never a rate limit alone, which may be a tool's own 429, nor a usage reading, which may

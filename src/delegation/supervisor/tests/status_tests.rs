@@ -834,3 +834,54 @@ fn lost_claude_bridge_posts_notice_only_when_reconnect_never_arrives() {
         stop(&sup).await;
     });
 }
+
+#[test]
+fn alternating_bridge_notices_are_throttled_per_reason() {
+    use agent_core::event::Event;
+
+    in_context(async {
+        let (_dir, sup, root) = harness();
+        let receipt = sup
+            .spawn_worker(&root, spawn_request("bridge-alt-throttle"))
+            .await
+            .unwrap();
+        let worker = spawned(&receipt);
+        pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
+        let backing = sup.state.borrow().workers[&worker]
+            .row
+            .backing_thread_id
+            .clone()
+            .expect("child backing thread");
+
+        let reason_a = "Delegation bridge refused: capability already has a live connection";
+        let reason_b = "Delegation bridge lost (bridge connection was lost) and did not reconnect.";
+        for _ in 0..4 {
+            sup.note_bridge_issue(&worker, reason_a.to_owned());
+            sup.note_bridge_issue(&worker, reason_b.to_owned());
+        }
+
+        let count_notices = || {
+            sup.services
+                .handle
+                .reader()
+                .events(&backing, None, 200)
+                .unwrap()
+                .into_iter()
+                .filter(|(_, env)| {
+                    matches!(
+                        &env.event,
+                        Event::Notice { text } if text == reason_a || text == reason_b
+                    )
+                })
+                .count()
+        };
+        pump_until(|| count_notices() == 2).await;
+        glib::timeout_future(Duration::from_millis(200)).await;
+        assert_eq!(
+            count_notices(),
+            2,
+            "alternating two reasons across 4 cycles must post at most one notice per reason"
+        );
+        stop(&sup).await;
+    });
+}

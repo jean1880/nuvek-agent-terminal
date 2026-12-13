@@ -60,6 +60,13 @@ const USAGE_REFRESH_WAIT: Duration = Duration::from_secs(20);
 /// Identical bridge refusal/loss notices for the same worker are dropped within this window.
 const BRIDGE_NOTICE_COOLDOWN: Duration = Duration::from_secs(60);
 
+/// Maximum distinct bridge-notice keys retained per worker while within [`BRIDGE_NOTICE_COOLDOWN`].
+const MAX_BRIDGE_NOTICE_KEYS: usize = 32;
+
+/// Extra slack past `Limits::reconnect_deadline_ms` before posting a "did not reconnect" notice,
+/// so a client reconnecting at the end of its own window never races the supervisor timer.
+const RECONNECT_NOTICE_SLACK: Duration = Duration::from_secs(2);
+
 /// A Local runner's hello is accepted only from the process its token was issued to: the
 /// kernel's peer pid (`SO_PEERCRED`) and the pid the hello names are both that generation's.
 fn local_peer_ok(token_pid: Option<u32>, peer_pid: Option<u32>, hello_pid: u32) -> bool {
@@ -404,7 +411,8 @@ impl CallDispatcher for Supervisor {
         if matches!(driver, Driver::Claude | Driver::Local) {
             info!(%worker, ?driver, "delegation bridge disconnected; it may reconnect");
             let weak = self.weak.clone();
-            let deadline = Duration::from_millis(self.limits.reconnect_deadline_ms);
+            let deadline =
+                Duration::from_millis(self.limits.reconnect_deadline_ms) + RECONNECT_NOTICE_SLACK;
             glib::spawn_future_local(async move {
                 glib::timeout_future(deadline).await;
                 let Some(sup) = weak.upgrade() else {
@@ -944,13 +952,23 @@ impl Supervisor {
             let Some(w) = state.workers.get_mut(worker) else {
                 return;
             };
-            if w.last_bridge_notice
-                .as_ref()
-                .is_some_and(|(prev, at)| *prev == text && at.elapsed() < BRIDGE_NOTICE_COOLDOWN)
-            {
+            let now = Instant::now();
+            w.bridge_notices
+                .retain(|_, at| now.saturating_duration_since(*at) < BRIDGE_NOTICE_COOLDOWN);
+            if w.bridge_notices.contains_key(&text) {
                 return;
             }
-            w.last_bridge_notice = Some((text.clone(), Instant::now()));
+            if w.bridge_notices.len() >= MAX_BRIDGE_NOTICE_KEYS {
+                if let Some(oldest) = w
+                    .bridge_notices
+                    .iter()
+                    .min_by_key(|(_, at)| **at)
+                    .map(|(k, _)| k.clone())
+                {
+                    w.bridge_notices.remove(&oldest);
+                }
+            }
+            w.bridge_notices.insert(text.clone(), now);
             let root_session = (w.row.parent_id.is_none()).then(|| w.session()).flatten();
             let scope = agent_core::delegation::scope::Scope {
                 root: w.root.clone(),

@@ -3801,6 +3801,72 @@ mod toggle_name_tests {
     }
 }
 
+/// The row's own state: its error class, accessible name and description.
+fn describe_row(widget: &gtk4::ListBoxRow, row: &SidebarRow, now: i64) {
+    if row.badge == Some(Badge::Failed) {
+        widget.add_css_class("thread-failed");
+    } else {
+        widget.remove_css_class("thread-failed");
+    }
+    let mut state = badge_text(row).unwrap_or_else(|| row.open.description().to_owned());
+    if let Some(activity) = row
+        .activity
+        .filter(|a| matches!(a, ThreadActivity::Starting | ThreadActivity::Paused))
+    {
+        state = format!("{state}, {}", activity.tooltip());
+    }
+    if !row.tags.is_empty() {
+        state = format!("{state}, tagged {}", tags_text(&row.tags));
+    }
+    if row.compare_source.is_some() {
+        state.push_str(", comparison participant");
+    }
+    if let Some(schedule) = row.schedule {
+        state = format!(
+            "{state}, {}",
+            crate::window::schedule_model::schedule_badge_description(schedule, now / 1000)
+        );
+    }
+    widget.update_property(&[
+        gtk4::accessible::Property::Label(&row.title),
+        gtk4::accessible::Property::Description(&format!("{}, {state}", row.folder)),
+    ]);
+}
+
+/// Moves what `fresh` draws into `row` and puts the focus back on the button that had it.
+fn replace_row_contents(row: &gtk4::ListBoxRow, fresh: &gtk4::ListBoxRow) {
+    let focused = row
+        .root()
+        .and_then(|root| root.focus())
+        .filter(|focus| focus != row && focus.is_ancestor(row))
+        .map(|focus| (focus.css_classes(), button_label(&focus)));
+    let line = fresh.child();
+    fresh.set_child(None::<&gtk4::Widget>);
+    row.set_child(line.as_ref());
+    if let Some((classes, label)) = focused {
+        let same = |w: &gtk4::Widget| {
+            button_label(w) == label
+                && ["thread-close", "thread-delete", "tag-chip"]
+                    .iter()
+                    .any(|c| w.has_css_class(c) && classes.iter().any(|had| had == c))
+        };
+        let mut child = line
+            .and_then(|line| line.first_child())
+            .map(|w| w.upcast::<gtk4::Widget>());
+        while let Some(widget) = child {
+            if same(&widget) && widget.grab_focus() {
+                return;
+            }
+            child = widget.next_sibling();
+        }
+        row.grab_focus();
+    }
+}
+
+fn button_label(widget: &gtk4::Widget) -> Option<glib::GString> {
+    widget.downcast_ref::<Button>().and_then(Button::label)
+}
+
 fn sidebar_focus_target(
     sidebar: &Sidebar,
     focus: &gtk4::Widget,
@@ -5055,28 +5121,7 @@ impl AgentTerminalWindow {
             sidebar.list.append(&header);
             keys.push(None);
             for row in rows {
-                let widget = self.sidebar_row_widget(&row, now);
-                if let Some(line) = widget.child().and_then(|c| c.downcast::<Box>().ok()) {
-                    let folder = Label::builder()
-                        .label(crate::utils::tildify(&row.folder, &home))
-                        .ellipsize(gtk4::pango::EllipsizeMode::Start)
-                        .max_width_chars(16)
-                        .css_classes(["thread-folder", "dim-label", "caption"])
-                        .tooltip_text(&row.folder)
-                        .build();
-                    // After the title (and the pin), before the badge and age.
-                    let mut anchor = line.first_child().and_then(|dot| dot.next_sibling());
-                    if let Some(next) = anchor
-                        .as_ref()
-                        .and_then(|title| title.next_sibling())
-                        .filter(|n| n.has_css_class("thread-pin"))
-                    {
-                        anchor = Some(next);
-                    }
-                    if let Some(anchor) = anchor {
-                        line.insert_child_after(&folder, Some(&anchor));
-                    }
-                }
+                let widget = self.section_row_widget(&row, now, &home);
                 if needs_attention(&row, selected.as_ref(), focused) {
                     widget.add_css_class("needs-attention");
                 }
@@ -5306,8 +5351,11 @@ impl AgentTerminalWindow {
         redraw: Redraw,
         now: i64,
     ) {
+        if redraw == Redraw::Update {
+            self.update_changed_rows(sidebar, model, now);
+        }
         let widgets = sidebar.drawn_rows.borrow();
-        if redraw == Redraw::Restyle {
+        if redraw != Redraw::InPlace {
             for (row, drawn) in model.rows().zip(widgets.iter()) {
                 if needs_attention(row, model.selected.as_ref(), model.focused) {
                     drawn.row.add_css_class("needs-attention");
@@ -5334,11 +5382,72 @@ impl AgentTerminalWindow {
             }
         }
         drop(widgets);
-        if let Some(drawn) = sidebar.drawn.borrow_mut().as_mut() {
-            drawn.selected = model.selected.clone();
-            drawn.focused = model.focused;
-        }
+        *sidebar.drawn.borrow_mut() = Some(model.clone());
         self.update_sidebar_toggle_attention();
+    }
+
+    /// A row of the Pinned or Active section, which has no folder header: it names its folder.
+    fn section_row_widget(&self, row: &SidebarRow, now: i64, home: &str) -> gtk4::ListBoxRow {
+        let widget = self.sidebar_row_widget(row, now);
+        if let Some(line) = widget.child().and_then(|c| c.downcast::<Box>().ok()) {
+            let folder = Label::builder()
+                .label(crate::utils::tildify(&row.folder, home))
+                .ellipsize(gtk4::pango::EllipsizeMode::Start)
+                .max_width_chars(16)
+                .css_classes(["thread-folder", "dim-label", "caption"])
+                .tooltip_text(&row.folder)
+                .build();
+            // After the title (and the pin), before the badge and age.
+            let mut anchor = line.first_child().and_then(|dot| dot.next_sibling());
+            if let Some(next) = anchor
+                .as_ref()
+                .and_then(|title| title.next_sibling())
+                .filter(|n| n.has_css_class("thread-pin"))
+            {
+                anchor = Some(next);
+            }
+            if let Some(anchor) = anchor {
+                line.insert_child_after(&folder, Some(&anchor));
+            }
+        }
+        widget
+    }
+
+    /// Redraws, inside their widgets, the rows that no longer show what the drawn model did: the
+    /// `ListBoxRow` stays, so the focus, the selection and the scroll position do.
+    fn update_changed_rows(&self, sidebar: &Sidebar, model: &SidebarModel, now: i64) {
+        let drawn = sidebar.drawn.borrow();
+        let Some(old) = drawn.as_ref() else { return };
+        // A comparison participant's tooltip names its source.
+        let renamed: std::collections::HashSet<&str> = old
+            .rows()
+            .zip(model.rows())
+            .filter_map(|(a, b)| match &b.key {
+                RowKey::Thread(id) if a.title != b.title => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let home = env::var("HOME").unwrap_or_default();
+        let sectioned = model.pinned.len() + model.active.len();
+        let mut widgets = sidebar.drawn_rows.borrow_mut();
+        let rows = old.rows().zip(model.rows()).zip(widgets.iter_mut());
+        for (index, ((before, row), widget)) in rows.enumerate() {
+            let source_renamed = row
+                .compare_source
+                .as_deref()
+                .is_some_and(|source| renamed.contains(source));
+            if before.looks_like(row) && !source_renamed {
+                continue;
+            }
+            let fresh = if index < sectioned {
+                self.section_row_widget(row, now, &home)
+            } else {
+                self.sidebar_row_widget(row, now)
+            };
+            replace_row_contents(&widget.row, &fresh);
+            describe_row(&widget.row, row, now);
+            *widget = DrawnRow::new(&widget.row);
+        }
     }
 
     fn sidebar_row_widget(&self, row: &SidebarRow, now: i64) -> gtk4::ListBoxRow {
@@ -5551,32 +5660,7 @@ impl AgentTerminalWindow {
             line.append(&close);
         }
         let widget = gtk4::ListBoxRow::builder().child(&line).build();
-        if row.badge == Some(Badge::Failed) {
-            widget.add_css_class("thread-failed");
-        }
-        let mut state = badge_text(row).unwrap_or_else(|| row.open.description().to_owned());
-        if let Some(activity) = row
-            .activity
-            .filter(|a| matches!(a, ThreadActivity::Starting | ThreadActivity::Paused))
-        {
-            state = format!("{state}, {}", activity.tooltip());
-        }
-        if !row.tags.is_empty() {
-            state = format!("{state}, tagged {}", tags_text(&row.tags));
-        }
-        if row.compare_source.is_some() {
-            state.push_str(", comparison participant");
-        }
-        if let Some(schedule) = row.schedule {
-            state = format!(
-                "{state}, {}",
-                crate::window::schedule_model::schedule_badge_description(schedule, now / 1000)
-            );
-        }
-        widget.update_property(&[
-            gtk4::accessible::Property::Label(&row.title),
-            gtk4::accessible::Property::Description(&format!("{}, {state}", row.folder)),
-        ]);
+        describe_row(&widget, row, now);
         widget
     }
 
@@ -13498,6 +13582,59 @@ pub(super) mod tests {
                 profile.default_model = old_model.clone();
             }
         }
+    }
+
+    /// A row that changes what it shows is redrawn inside its widget: it keeps the keyboard
+    /// focus and takes its new accessible name, and no other row is touched.
+    pub(crate) fn a_changed_row_is_redrawn_in_its_widget(
+        window: &crate::window::AgentTerminalWindow,
+    ) {
+        let imp = window.imp();
+        let sidebar = imp.sidebar.borrow().clone().expect("sidebar");
+        imp.refresh_sidebar();
+        let model = sidebar.drawn.borrow().clone().expect("drawn model");
+        let rows = || {
+            sidebar
+                .drawn_rows
+                .borrow()
+                .iter()
+                .map(|drawn| (drawn.row.clone(), drawn.row.child()))
+                .collect::<Vec<_>>()
+        };
+        let before = rows();
+        let mut next = model.clone();
+        let row = next
+            .pinned
+            .iter_mut()
+            .chain(next.active.iter_mut())
+            .chain(next.groups.iter_mut().flat_map(|g| g.rows.iter_mut()))
+            .next()
+            .expect("a row");
+        row.title = "Renamed in place".into();
+        row.badge = Some(Badge::Failed);
+        assert_eq!(redraw_for(Some(&model), &next), Redraw::Update);
+        assert!(before[0].0.grab_focus());
+        imp.update_sidebar_in_place(&sidebar, &next, Redraw::Update, sidebar_now());
+        let after = rows();
+        assert_eq!(after[0].0, before[0].0, "the row widget stays");
+        assert_ne!(after[0].1, before[0].1, "and shows the new contents");
+        assert_eq!(after[1..], before[1..], "the others are untouched");
+        assert!(before[0].0.is_focus(), "the focus stays on it");
+        assert!(before[0].0.has_css_class("thread-failed"));
+        let title = |w: &gtk4::Widget| {
+            crate::testutil::find_all::<Label>(w)
+                .iter()
+                .any(|l| l.label() == "Renamed in place")
+        };
+        assert!(title(before[0].0.upcast_ref()));
+        assert!(crate::testutil::has_accessible_label(
+            before[0].0.upcast_ref(),
+            "Renamed in place"
+        ));
+        // The next refresh puts the real row back, in the same widget.
+        imp.refresh_sidebar();
+        assert_eq!(rows()[0].0, before[0].0);
+        assert!(!title(before[0].0.upcast_ref()));
     }
 
     /// A refresh with the same rows, an aged clock, or only the focus changed keeps the row

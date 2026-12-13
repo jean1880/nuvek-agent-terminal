@@ -11092,6 +11092,7 @@ mod tests {
 
         threads::tests::sidebar_focus_survives_refresh(window);
         threads::tests::sidebar_updates_in_place(window);
+        threads::tests::a_changed_row_is_redrawn_in_its_widget(window);
         threads::tests::sidebar_refresh_cost(window);
 
         // Archive and delete go through the store; the sidebar follows the loaded list.

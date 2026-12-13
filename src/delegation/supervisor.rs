@@ -548,7 +548,11 @@ mod tests {
     }
     async fn tool(sup: &Rc<Supervisor>, conn: ConnId, id: u64, request: ToolRequest) -> Value {
         match sup.call(conn, call(id, request)).await {
-            agent_core::delegation::ipc::CallOutcome::Ok(v) => v,
+            agent_core::delegation::ipc::CallOutcome::Ok(v) => {
+                // As the server says once the result is written to the connection.
+                sup.delivered(conn, id);
+                v
+            }
             agent_core::delegation::ipc::CallOutcome::Err(e) => panic!("tool failed: {e:?}"),
         }
     }
@@ -2686,6 +2690,9 @@ impl WorkerRt {
 }
 #[derive(Default)]
 pub(super) struct Runtime {
+    /// Calls in flight or with their result not yet written, and what a read's or wait's page
+    /// marks as shown once it is. A cancelled call or a closed connection has no entry.
+    pub pages: HashMap<(ConnId, u64), Option<super::ops::PageMarks>>,
     pub roots: HashMap<WorkerId, RootRt>,
     pub threads: HashMap<String, WorkerId>,
     pub workers: HashMap<WorkerId, WorkerRt>,

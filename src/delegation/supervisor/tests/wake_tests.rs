@@ -12,7 +12,7 @@ type Seen = Rc<RefCell<Vec<Envelope>>>;
 /// completes a turn for each prompt, holding that turn while a `hold` file exists.
 pub(super) struct Root {
     dir: PathBuf,
-    session: Rc<ChatSession>,
+    pub(super) session: Rc<ChatSession>,
     seen: Seen,
     thread: String,
 }
@@ -50,7 +50,7 @@ impl Root {
             .count()
     }
 
-    fn hold(&self, on: bool) {
+    pub(super) fn hold(&self, on: bool) {
         let path = self.dir.join("hold");
         if on {
             std::fs::write(path, "").unwrap();
@@ -157,7 +157,7 @@ async fn completed(sup: &Rc<Supervisor>, worker: &WorkerId) {
 }
 
 /// The root's held turn ends, as the window reports it.
-async fn release(sup: &Rc<Supervisor>, root: &Root) {
+pub(super) async fn release(sup: &Rc<Supervisor>, root: &Root) {
     let ended = root.turns_ended();
     root.hold(false);
     pump_until(|| root.turns_ended() > ended && !root.session.status().running_turn).await;

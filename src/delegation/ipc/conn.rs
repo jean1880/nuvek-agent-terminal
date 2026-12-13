@@ -53,7 +53,8 @@ pub(super) struct Overflow;
 /// The outbound queue: at most `max_frames` frames and `max_bytes` bytes.
 #[derive(Debug)]
 pub(super) struct Outbox {
-    frames: VecDeque<Vec<u8>>,
+    /// Each frame, with the call it answers when its dispatcher is to hear it was written.
+    frames: VecDeque<(Vec<u8>, Option<u64>)>,
     bytes: usize,
     max_frames: usize,
     max_bytes: usize,
@@ -69,20 +70,20 @@ impl Outbox {
         }
     }
 
-    pub(super) fn push(&mut self, frame: Vec<u8>) -> Result<(), Overflow> {
+    pub(super) fn push(&mut self, frame: Vec<u8>, call: Option<u64>) -> Result<(), Overflow> {
         if self.frames.len() >= self.max_frames
             || self.bytes.saturating_add(frame.len()) > self.max_bytes
         {
             return Err(Overflow);
         }
         self.bytes += frame.len();
-        self.frames.push_back(frame);
+        self.frames.push_back((frame, call));
         Ok(())
     }
 
-    pub(super) fn pop(&mut self) -> Option<Vec<u8>> {
+    pub(super) fn pop(&mut self) -> Option<(Vec<u8>, Option<u64>)> {
         let f = self.frames.pop_front()?;
-        self.bytes -= f.len();
+        self.bytes -= f.0.len();
         Some(f)
     }
 
@@ -227,7 +228,7 @@ fn drain(conn: &Rc<Conn>, last: Frame) {
     let Some(bytes) = encode(last) else {
         return close(conn, "final frame could not be encoded");
     };
-    if conn.outbox.borrow_mut().push(bytes).is_err() {
+    if conn.outbox.borrow_mut().push(bytes, None).is_err() {
         return close(conn, "outbound queue overflow");
     }
     ensure_pump(conn);
@@ -236,6 +237,10 @@ fn drain(conn: &Rc<Conn>, last: Frame) {
 /// Queues a frame on an authenticated connection; an overflow closes it. False when the
 /// connection is (now) closed or draining.
 fn send(conn: &Rc<Conn>, frame: Frame) -> bool {
+    let call = match &frame {
+        Frame::Result(result) => Some(result.id),
+        _ => None,
+    };
     if conn.phase.get() != Phase::Authenticated {
         return false;
     }
@@ -243,7 +248,7 @@ fn send(conn: &Rc<Conn>, frame: Frame) -> bool {
         close(conn, "frame could not be encoded");
         return false;
     };
-    if conn.outbox.borrow_mut().push(bytes).is_err() {
+    if conn.outbox.borrow_mut().push(bytes, call).is_err() {
         close(conn, "outbound queue overflow");
         return false;
     }
@@ -292,11 +297,14 @@ async fn pump(conn: Rc<Conn>, deadline: Duration) {
     let out = conn.io.output_stream();
     loop {
         let next = conn.outbox.borrow_mut().pop();
-        let Some(bytes) = next else { break };
+        let Some((bytes, call)) = next else { break };
         match glib::future_with_timeout(deadline, out.write_all_future(bytes, PRIORITY)).await {
             Ok(Ok((bytes, written, None))) if written == bytes.len() => {}
             Ok(_) => return close(&conn, "write failed"),
             Err(_) => return close(&conn, "write deadline missed"),
+        }
+        if let (Some(id), Some(server)) = (call, conn.server.upgrade()) {
+            server.dispatcher.delivered(conn.id, id);
         }
     }
     // Detach this task's own handle; a later frame starts a new pump.
@@ -467,14 +475,18 @@ mod tests {
     #[test]
     fn outbox_bounds_frames_and_bytes() {
         let mut o = Outbox::new(2, 10);
-        assert_eq!(o.push(vec![0; 4]), Ok(()));
-        assert_eq!(o.push(vec![0; 6]), Ok(()));
-        assert_eq!(o.push(vec![0; 1]), Err(Overflow), "frame cap");
-        assert_eq!(o.pop().map(|f| f.len()), Some(4));
-        assert_eq!(o.push(vec![0; 5]), Err(Overflow), "byte cap: 6 + 5 > 10");
-        assert_eq!(o.push(vec![0; 4]), Ok(()));
-        assert_eq!(o.pop().map(|f| f.len()), Some(6));
-        assert_eq!(o.pop().map(|f| f.len()), Some(4));
+        assert_eq!(o.push(vec![0; 4], None), Ok(()));
+        assert_eq!(o.push(vec![0; 6], None), Ok(()));
+        assert_eq!(o.push(vec![0; 1], None), Err(Overflow), "frame cap");
+        assert_eq!(o.pop().map(|f| f.0.len()), Some(4));
+        assert_eq!(
+            o.push(vec![0; 5], None),
+            Err(Overflow),
+            "byte cap: 6 + 5 > 10"
+        );
+        assert_eq!(o.push(vec![0; 4], None), Ok(()));
+        assert_eq!(o.pop().map(|f| f.0.len()), Some(6));
+        assert_eq!(o.pop().map(|f| f.0.len()), Some(4));
         assert_eq!(o.pop(), None);
         assert_eq!(o.bytes, 0);
     }

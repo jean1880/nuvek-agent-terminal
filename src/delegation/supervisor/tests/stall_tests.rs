@@ -1,9 +1,11 @@
 //! A store writer that is slow is waited for, however long it takes; one that fails leaves
 //! the tree in a state that matches what was stored.
 use super::super::super::publish::RunEnd;
-use super::wake_tests::{root_session, settle, Root};
+use super::wake_tests::{release, root_session, settle, Root};
 use super::*;
+use crate::chat::ChatBackend;
 use agent_core::delegation::authority::RevocationEvent;
+use agent_core::delegation::ipc::CallOutcome;
 use agent_core::delegation::lifecycle::RunState;
 use agent_core::delegation::RunId;
 use agent_core::event::TurnState;
@@ -312,6 +314,119 @@ fn a_cancel_whose_run_never_ends_stops_waiting_at_its_deadline() {
             .await
             .expect("the wait ends");
         assert_eq!(sup.state.borrow().workers[&worker].run.as_ref(), Some(&run));
+        stop(&sup).await;
+    });
+}
+
+/// A root busy with a turn of its own while its child finishes, so the news waits for it, and
+/// bound to `conn` to read it itself.
+async fn news_waiting(
+    sup: &Rc<Supervisor>,
+    dir: &std::path::Path,
+    root: &WorkerId,
+    conn: ConnId,
+) -> (Root, WorkerId) {
+    let r = root_session(sup, dir, root).await;
+    connect(sup, root, conn).await;
+    r.hold(true);
+    r.session.send_prompt("busy with my own work");
+    pump_until(|| r.prompts().contains("busy with my own work")).await;
+    let worker = spawned(&sup.spawn_worker(root, spawn_request("news")).await.unwrap());
+    pump_until(|| {
+        sup.state
+            .borrow()
+            .wakes
+            .get(root)
+            .is_some_and(|q| q.pending() == 1)
+    })
+    .await;
+    assert!(sup.services.handle.writer().unwrap().flush(STALL));
+    (r, worker)
+}
+
+fn wait_for(worker: &WorkerId) -> ToolRequest {
+    ToolRequest::Wait(WaitRequest {
+        workers: Some(vec![worker.clone()]),
+        timeout_ms: Some(1000),
+        ..Default::default()
+    })
+}
+
+/// The root's turn ends: it is then told what it was never shown.
+async fn told_after_its_turn(sup: &Rc<Supervisor>, root: &Root, worker: &WorkerId) {
+    release(sup, root).await;
+    pump_until(|| told(root, worker) >= 1).await;
+    settle().await;
+    assert_eq!(told(root, worker), 1, "{}", root.prompts());
+}
+
+/// A wait is under way, its page not read yet, when `gone` happens.
+fn wait_lost_while_reading(gone: fn(&Supervisor, ConnId, u64)) {
+    in_context(async move {
+        let (dir, sup, root) = queued_harness(WriterConfig::default());
+        let conn = ConnId(61);
+        let (r, worker) = news_waiting(&sup, dir.path(), &root, conn).await;
+        let pause = Duration::from_secs(2);
+        stall(&sup, pause);
+        let waiting = glib::spawn_future_local({
+            let (sup, request) = (sup.clone(), wait_for(&worker));
+            async move { sup.call(conn, call(1, request)).await }
+        });
+        glib::timeout_future(pause / 4).await;
+        gone(&sup, conn, 1);
+        waiting.await.unwrap();
+        // As a server that still wrote the answer would say.
+        sup.delivered(conn, 1);
+        told_after_its_turn(&sup, &r, &worker).await;
+        r.session.shutdown(false);
+        stop(&sup).await;
+    });
+}
+
+#[test]
+fn a_wait_cancelled_while_its_page_is_read_leaves_the_news_queued() {
+    wait_lost_while_reading(|sup, conn, id| sup.cancel(conn, id));
+}
+
+#[test]
+fn a_bridge_gone_while_its_page_is_read_leaves_the_news_queued() {
+    wait_lost_while_reading(|sup, conn, _| sup.closed(conn));
+}
+
+#[test]
+fn a_page_whose_result_was_never_written_leaves_the_news_queued() {
+    in_context(async {
+        let (dir, sup, root) = queued_harness(WriterConfig::default());
+        let conn = ConnId(62);
+        let (r, worker) = news_waiting(&sup, dir.path(), &root, conn).await;
+        let answer = sup.call(conn, call(1, wait_for(&worker))).await;
+        assert!(matches!(answer, CallOutcome::Ok(_)), "{answer:?}");
+        sup.closed(conn);
+        told_after_its_turn(&sup, &r, &worker).await;
+        r.session.shutdown(false);
+        stop(&sup).await;
+    });
+}
+
+#[test]
+fn a_page_whose_presented_mark_fails_leaves_the_news_queued() {
+    in_context(async {
+        let config = WriterConfig {
+            max_queued: 500,
+            ..WriterConfig::default()
+        };
+        let (dir, sup, root) = queued_harness(config);
+        let conn = ConnId(63);
+        let (r, worker) = news_waiting(&sup, dir.path(), &root, conn).await;
+        let answer = sup.call(conn, call(1, wait_for(&worker))).await;
+        assert!(matches!(answer, CallOutcome::Ok(_)), "{answer:?}");
+        let writer = sup.services.handle.writer().unwrap().clone();
+        stall(&sup, Duration::from_secs(1));
+        while writer.write("fill the queue", None, |_| Ok(())).is_ok() {}
+        sup.delivered(conn, 1);
+        assert!(writer.flush(STALL));
+        told_after_its_turn(&sup, &r, &worker).await;
+        r.session.shutdown(false);
         stop(&sup).await;
     });
 }

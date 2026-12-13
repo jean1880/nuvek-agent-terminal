@@ -152,6 +152,8 @@ pub(crate) trait CallDispatcher {
         peer: PeerFacts,
     ) -> LocalFuture<Result<Welcome, ToolError>>;
     fn call(&self, conn: ConnId, call: Call) -> LocalFuture<CallOutcome>;
+    /// The result of call `id` was written to the connection.
+    fn delivered(&self, conn: ConnId, id: u64);
     fn cancel(&self, conn: ConnId, id: u64);
     /// The connection is gone: release its waits. Accepted mutations carry on.
     fn closed(&self, conn: ConnId);

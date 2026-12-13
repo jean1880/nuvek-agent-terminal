@@ -687,7 +687,9 @@ Architectural mandates, standards, and workflows for this codebase.
   starts a turn with it (`delegation/wake.rs`, decided in `agent_core::delegation::wake`):
   redacted before it is cut to `WAKE_BUDGET`, coalesced, held while the root is busy, a run's end
   queued once (by worker and run), never sent
-  again once a `cross_agent_wait`/`read` page showed it, a notice only after
+  again once a `cross_agent_wait`/`read` page showed it (marked only after the result frame was
+  written for a call neither cancelled nor cut off, and after the presented marks committed:
+  `CallDispatcher::delivered`), a notice only after
   `MAX_CONSECUTIVE_WAKES` wakes without the user, and dropped once the user stops the root (until
   the user speaks) or its thread closes. A root in dangerous permissive mode is woken the same
   way (the cap on wakes without the user still applies).

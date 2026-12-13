@@ -149,6 +149,7 @@ use crate::event::{
     QuestionSource, ReasoningLabel, ReasoningState, ResponseCapability, StepStatus, StreamKind,
     TurnState, Usage, WorkerSnapshot, WorkerState,
 };
+use crate::text::{BoundedText, STREAM_COPY_BYTES};
 
 /// A Codex reasoning item's state: Codex shares a summary of its reasoning (label "summary").
 fn reasoning_state(state: ReasoningState) -> Envelope {
@@ -373,9 +374,9 @@ pub struct CodexAdapter {
     /// Ids of items started and not yet completed, in start order.
     open_items: Vec<String>,
     /// Accumulated streamed text per open message item (snapshot fallback).
-    texts: HashMap<String, String>,
+    texts: HashMap<String, BoundedText>,
     /// Accumulated reasoning summary per open reasoning item.
-    reasoning: HashMap<String, String>,
+    reasoning: HashMap<String, BoundedText>,
     /// The `changes` of each open `fileChange` item: its approval request carries no path or
     /// diff, so the card and the app's rules take them from here.
     file_changes: HashMap<String, Value>,
@@ -894,6 +895,7 @@ impl CodexAdapter {
                 (StreamKind::Assistant, self.texts.remove(&id)),
                 (StreamKind::Reasoning, self.reasoning.remove(&id)),
             ] {
+                let text = text.and_then(BoundedText::into_whole);
                 if let Some(text) = text.filter(|t| !t.is_empty()) {
                     out.push(Envelope::new(Event::ContentSnapshot { stream, text }).item(&id));
                 }
@@ -1000,8 +1002,11 @@ impl CodexAdapter {
             );
         }
         // The completed item is authoritative: its text replaces whatever streamed.
-        let streamed_text = self.texts.get(id).cloned();
-        let streamed_reasoning = self.reasoning.get(id).cloned();
+        // An item past its copy's bound has no snapshot here: what was streamed stands.
+        let streamed_text = self.texts.remove(id).and_then(BoundedText::into_whole);
+        let reasoning = self.reasoning.remove(id);
+        let reasoning_streamed = reasoning.as_ref().is_some_and(|t| !t.is_empty());
+        let streamed_reasoning = reasoning.and_then(BoundedText::into_whole);
         let snapshot = match s(item, "type") {
             Some("agentMessage" | "plan") => s(item, "text")
                 .map(str::to_owned)
@@ -1010,7 +1015,7 @@ impl CodexAdapter {
             Some("reasoning") => {
                 let summary = strings(item, "summary");
                 let content = strings(item, "content");
-                let text = if !summary.is_empty() {
+                let text: String = if !summary.is_empty() {
                     summary.join("\n\n")
                 } else if !content.is_empty() {
                     content.join("\n\n")
@@ -1021,7 +1026,11 @@ impl CodexAdapter {
             }
             _ => None,
         };
-        let shared = snapshot.as_ref().is_some_and(|(_, t)| !t.trim().is_empty());
+        let shared = match &snapshot {
+            Some((StreamKind::Reasoning, text)) if text.is_empty() => reasoning_streamed,
+            Some((_, text)) => !text.trim().is_empty(),
+            None => false,
+        };
         if let Some((stream, text)) = snapshot.filter(|(_, t)| !t.is_empty()) {
             out.push(Envelope::new(Event::ContentSnapshot { stream, text }).item(id));
         }
@@ -1065,7 +1074,9 @@ impl CodexAdapter {
             StreamKind::Reasoning => &mut self.reasoning,
             _ => &mut self.texts,
         };
-        acc.entry(id.to_owned()).or_default().push_str(delta);
+        acc.entry(id.to_owned())
+            .or_default()
+            .push(delta, STREAM_COPY_BYTES);
         out.push(
             Envelope::new(Event::ContentDelta {
                 stream,
@@ -1129,7 +1140,7 @@ impl CodexAdapter {
                         self.reasoning
                             .entry(id.to_owned())
                             .or_default()
-                            .push_str("\n\n");
+                            .push("\n\n", STREAM_COPY_BYTES);
                         out.push(
                             Envelope::new(Event::ContentDelta {
                                 stream: StreamKind::Reasoning,
@@ -7572,5 +7583,27 @@ mod tests {
         assert!(out
             .iter()
             .any(|e| e.event == Event::ApprovalExpired && e.request.as_deref() == Some(&request)));
+    }
+
+    #[test]
+    fn a_reply_past_the_copys_bound_gets_no_partial_snapshot() {
+        let mut a = started(Mode::Ask);
+        let chunk = "x".repeat(STREAM_COPY_BYTES / 2 + 1);
+        let delta = json!({"method": "item/agentMessage/delta", "params": {
+            "threadId": "th-1", "turnId": "tu", "itemId": "m", "delta": chunk}})
+        .to_string();
+        a.feed(&delta);
+        a.feed(&delta);
+        // Completed with no text of its own: only the streamed copy could have been sent.
+        let out = a.feed(
+            r#"{"method":"item/completed","params":{"threadId":"th-1","turnId":"tu","item":{"type":"agentMessage","id":"m"}}}"#,
+        );
+        assert!(out
+            .iter()
+            .any(|e| matches!(e.event, Event::ItemCompleted { .. })));
+        assert!(!out
+            .iter()
+            .any(|e| matches!(e.event, Event::ContentSnapshot { .. })));
+        assert!(a.texts.is_empty());
     }
 }

@@ -967,6 +967,16 @@ fn hookless_text(_unbound: Option<&str>) -> String {
     format!("Antigravity cannot ask you before acting. {HOOKLESS_STILL}")
 }
 
+/// The most of a streaming reply kept to find the images its markdown names; an image named
+/// past it stays text.
+const REPLY_IMAGE_SCAN_BYTES: usize = 512 * 1024;
+
+/// Appends as much of `more` as keeps `head` within [`REPLY_IMAGE_SCAN_BYTES`].
+fn keep_reply_head(head: &mut String, more: &str) {
+    let room = REPLY_IMAGE_SCAN_BYTES.saturating_sub(head.len());
+    head.push_str(agent_core::text::truncate_bytes(more, room));
+}
+
 /// A transcript read for one agy `step_update` line: the parsed line and what to look up.
 struct AgyEnrichJob {
     val: serde_json::Value,
@@ -7937,7 +7947,7 @@ impl Inner {
                 Some(id),
             ) => {
                 if let Some(t) = self.reply_texts.borrow_mut().get_mut(id) {
-                    t.push_str(text);
+                    keep_reply_head(t, text);
                 }
             }
             (
@@ -7948,7 +7958,8 @@ impl Inner {
                 Some(id),
             ) => {
                 if let Some(t) = self.reply_texts.borrow_mut().get_mut(id) {
-                    t.clone_from(text);
+                    t.clear();
+                    keep_reply_head(t, text);
                 }
             }
             (Event::ItemCompleted { .. }, Some(id)) => {
@@ -15490,6 +15501,17 @@ mod tests {
             assert_eq!(seen.borrow().len(), shown, "nobody is left to show it to");
             assert!(inner.agy_job.borrow().is_none());
         });
+    }
+
+    #[test]
+    fn the_reply_kept_for_its_images_stops_at_its_bound() {
+        let mut head = String::new();
+        keep_reply_head(&mut head, "![a](a.png)\n");
+        keep_reply_head(&mut head, &"é".repeat(REPLY_IMAGE_SCAN_BYTES));
+        keep_reply_head(&mut head, "![b](b.png)");
+        assert!(head.len() <= REPLY_IMAGE_SCAN_BYTES);
+        assert!(head.starts_with("![a](a.png)"));
+        assert!(!head.contains("b.png"));
     }
 
     /// agy writes its transcript under the HOME it was started with: the profile's own when its

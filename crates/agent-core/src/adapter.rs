@@ -600,6 +600,10 @@ pub trait Adapter {
     /// [`Self::supervise_as_child`], before the first launch; the default ignores it (Claude's
     /// sandbox is in its launch arguments).
     fn sandbox_child_commands(&mut self, _sandbox: crate::delegation::sandbox::SandboxedCommands) {}
+    /// Whether a supervised child takes the user's own MCP servers from its next launch on
+    /// (Codex, which decides them at launch from its own `config/read`). The default ignores it:
+    /// Claude's are in its launch overlay.
+    fn share_child_mcp(&mut self, _share: bool) {}
     /// Takes back [`Self::sandbox_child_commands`] for good (the setting was turned off, or the
     /// worker was narrowed): the next start or turn requests the ordinary child policy, which
     /// asks for every command. The default ignores it.

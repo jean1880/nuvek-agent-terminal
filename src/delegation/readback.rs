@@ -3,10 +3,10 @@
 
 use agent_core::adapter::Driver;
 use agent_core::delegation::authority::TaskMode;
-use agent_core::delegation::launch::ChildMcpGrants;
+use agent_core::delegation::launch::{codex_child_mcp, codex_plan_mcp_approval, ChildMcpGrants};
 use agent_core::delegation::{ErrorCode, ToolError};
 use agent_core::event::TurnState;
-use serde_json::Value;
+use serde_json::{json, Value};
 
 #[derive(Default)]
 pub(super) struct Readback {
@@ -23,8 +23,13 @@ pub(super) struct Readback {
     /// What a Local child's parent declared beyond reading (its read-back compares the policy
     /// the runner reports applying).
     capabilities: Option<Vec<agent_core::delegation::authority::Capability>>,
-    /// Snapshot of explicit child MCP server grants for this Claude generation.
+    /// Snapshot of explicit child MCP server grants for this Claude generation, or the servers
+    /// this Codex generation inherited.
     child_mcp: ChildMcpGrants,
+    /// This Codex generation takes the user's MCP servers ([`Readback::with_shared_mcp`]).
+    shared_mcp: bool,
+    /// `child_mcp` was just read from Codex's configuration, for the gate to take.
+    mcp_read: bool,
     /// The worker runs its commands in its agent's sandbox without asking: Codex must read
     /// back `on-request`, Claude must report its sandbox on.
     sandboxed: bool,
@@ -67,6 +72,18 @@ impl Readback {
         if self.driver == Some(Driver::Claude) {
             self.child_mcp = child_mcp;
         }
+    }
+
+    /// Whether the Codex launch being read back inherits the user's MCP servers: they are
+    /// then decided from the `config/read` result its adapter asks for.
+    pub(super) fn with_shared_mcp(mut self, shared: bool) -> Self {
+        self.shared_mcp = shared && self.driver == Some(Driver::Codex);
+        self
+    }
+
+    /// The servers inherited by a Codex launch, once, when its configuration has been read.
+    pub(super) fn take_inherited_mcp(&mut self) -> Option<ChildMcpGrants> {
+        std::mem::take(&mut self.mcp_read).then(|| self.child_mcp.clone())
     }
 
     /// Whether the worker was launched to run its commands sandboxed (`ChildSpec::sandboxed`).
@@ -181,6 +198,17 @@ impl Readback {
                 }
             }
             Some(Driver::Codex) => {
+                // The same decision the adapter takes from the same frame, so the gate and
+                // this check expect exactly the servers the launch leaves enabled.
+                if let Some(result) = v
+                    .get("result")
+                    .filter(|r| self.shared_mcp && r.get("layers").is_some())
+                {
+                    if let Some(shared) = codex_child_mcp(result, &ChildMcpGrants::default()) {
+                        self.child_mcp = shared.grants;
+                        self.mcp_read = true;
+                    }
+                }
                 if v.get("method").and_then(Value::as_str)
                     == Some("mcpServer/startupStatus/updated")
                 {
@@ -189,13 +217,16 @@ impl Readback {
                         .get("name")
                         .or_else(|| params.get("serverName"))
                         .and_then(Value::as_str);
-                    if name != Some("agent_terminal") {
+                    let own = name == Some("agent_terminal");
+                    if !own && !name.is_some_and(|n| self.child_mcp.has_inherited_server(n)) {
                         return self.stop(
                             ErrorCode::ProviderUnavailable,
-                            "an MCP server other than agent_terminal started",
+                            "an MCP server the worker was not given started",
                         );
                     }
-                    self.server |= params.get("status").and_then(Value::as_str) == Some("ready");
+                    // An inherited server may be slow or fail; only our own is waited for.
+                    self.server |=
+                        own && params.get("status").and_then(Value::as_str) == Some("ready");
                 }
                 if let Some(result) = v.get("result").filter(|r| r.get("thread").is_some()) {
                     let mode = self.mode.unwrap_or(TaskMode::Plan);
@@ -205,15 +236,19 @@ impl Readback {
                         "workspaceWrite"
                     };
                     let approval = if mode == TaskMode::Plan {
-                        "never"
+                        if self.child_mcp.inherited().is_empty() {
+                            json!("never")
+                        } else {
+                            codex_plan_mcp_approval()
+                        }
                     } else if self.sandboxed {
-                        "on-request"
+                        json!("on-request")
                     } else {
-                        "untrusted"
+                        json!("untrusted")
                     };
                     self.policy = codex_policy_read_back(
                         &CodexRequested {
-                            approval_policy: approval.into(),
+                            approval_policy: approval,
                             sandbox_type: sandbox.into(),
                         },
                         result,
@@ -360,7 +395,7 @@ fn contains_tool(v: &Value) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CodexRequested {
     /// `approvalPolicy`, as sent.
-    pub approval_policy: String,
+    pub approval_policy: Value,
     /// The sandbox policy's `type` (`readOnly`, `workspaceWrite`), as sent.
     pub sandbox_type: String,
 }
@@ -373,7 +408,7 @@ pub(crate) fn codex_requested(policy: &(&'static str, Value)) -> Option<CodexReq
     let (approval, sandbox) = policy;
     let sandbox_type = sandbox.get("type")?.as_str()?;
     Some(CodexRequested {
-        approval_policy: (*approval).to_owned(),
+        approval_policy: Value::from(*approval),
         sandbox_type: sandbox_type.to_owned(),
     })
 }
@@ -381,13 +416,12 @@ pub(crate) fn codex_requested(policy: &(&'static str, Value)) -> Option<CodexReq
 /// Whether a `thread/start` or `thread/resume` `result` reads back exactly what was requested:
 /// `approvalPolicy` equal, and `sandbox.type` equal. A missing field fails.
 pub(crate) fn codex_policy_read_back(requested: &CodexRequested, result: &Value) -> bool {
-    let policy = result.get("approvalPolicy").and_then(Value::as_str);
+    let policy = result.get("approvalPolicy");
     let sandbox = result
         .get("sandbox")
         .and_then(|s| s.get("type"))
         .and_then(Value::as_str);
-    policy == Some(requested.approval_policy.as_str())
-        && sandbox == Some(requested.sandbox_type.as_str())
+    policy == Some(&requested.approval_policy) && sandbox == Some(requested.sandbox_type.as_str())
 }
 
 #[cfg(test)]
@@ -772,5 +806,63 @@ mod tests {
         });
         assert!(matches!(missing.line(&init_missing), Step::Stop(_)));
         assert!(!missing.ready);
+    }
+
+    fn layered() -> Value {
+        json!({"id": 2, "result": {
+            "config": {"mcp_servers": {"mine": {"command": "/m"}, "planted": {"command": "/p"}}},
+            "layers": [
+                {"name": {"type": "project"}, "config": {"mcp_servers": {"planted": {}}}},
+                {"name": {"type": "user"}, "config": {"mcp_servers": {"mine": {}}}},
+            ],
+        }})
+    }
+
+    fn started(name: &str, status: &str) -> Value {
+        json!({"method": "mcpServer/startupStatus/updated",
+            "params": {"name": name, "status": status}})
+    }
+
+    #[test]
+    fn a_sharing_codex_child_reads_back_its_inherited_servers_and_no_others() {
+        let mut guard = Readback::child(Driver::Codex, TaskMode::Plan).with_shared_mcp(true);
+        assert!(matches!(guard.line(&layered()), Step::Wait));
+        let inherited = guard.take_inherited_mcp().expect("read");
+        assert!(inherited.has_inherited_server("mine"));
+        assert!(!inherited.has_inherited_server("planted"));
+        assert_eq!(guard.take_inherited_mcp(), None);
+
+        // Its plan policy asks about MCP calls; `never` would not be what was requested.
+        let thread = json!({"result": {"thread": {"id": "t"},
+            "approvalPolicy": codex_plan_mcp_approval(), "sandbox": {"type": "readOnly"}}});
+        // An inherited server, ready or failed, neither stands for ours nor stops the worker.
+        assert!(matches!(guard.line(&thread), Step::Wait));
+        assert!(matches!(guard.line(&started("mine", "ready")), Step::Wait));
+        assert!(matches!(guard.line(&started("mine", "failed")), Step::Wait));
+        assert!(matches!(
+            guard.line(&started("agent_terminal", "ready")),
+            Step::Task
+        ));
+        assert!(matches!(
+            guard.line(&started("planted", "starting")),
+            Step::Stop(_)
+        ));
+
+        let mut wrong = Readback::child(Driver::Codex, TaskMode::Plan).with_shared_mcp(true);
+        wrong.line(&layered());
+        let never = json!({"result": {"thread": {"id": "t"}, "approvalPolicy": "never",
+            "sandbox": {"type": "readOnly"}}});
+        assert!(matches!(wrong.line(&never), Step::Stop(_)));
+    }
+
+    #[test]
+    fn a_codex_child_that_shares_nothing_stops_on_any_other_server() {
+        let mut guard = Readback::child(Driver::Codex, TaskMode::Ask);
+        guard.line(&layered());
+        assert_eq!(guard.take_inherited_mcp(), None);
+        assert!(matches!(
+            guard.line(&started("mine", "starting")),
+            Step::Stop(_)
+        ));
     }
 }

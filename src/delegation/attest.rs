@@ -436,7 +436,11 @@ impl DelegationHooks for Hooks {
                 &v,
                 &sup.limits,
             );
-            w.readback.line(&v)
+            let step = w.readback.line(&v);
+            if let Some(inherited) = w.readback.take_inherited_mcp() {
+                *w.child_mcp.borrow_mut() = inherited;
+            }
+            step
         };
         // A call this line showed may be awaited by its attestation.
         sup.state_changed(&self.worker);

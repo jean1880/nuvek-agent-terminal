@@ -195,6 +195,19 @@ ask before running inherited MCP tools; and a parent that declares `capabilities
 Agents → Claude Code (`"share_mcp_with_workers": false`) to give delegated Claude workers only
 `agent_terminal` (plus any explicit `child_mcp_servers`).
 
+Delegated Codex workers inherit too, by default, from your own Codex configuration: the
+`[mcp_servers]` of `$CODEX_HOME/config.toml` (`~/.codex/config.toml`). A project's
+`.codex/config.toml` adds nothing, and a server of yours that the worker's folder also
+configures there is left out, with a notice, because Codex would merge the two. The same name
+rules apply, and `codex_apps` stays off. Every inherited tool call reaches the worker's gate,
+even a tool your file pre-approves (`approval_mode = "approve"`): a writing worker's calls can
+be matched by your rules, and a plan worker's always ask you. A worker whose parent declared
+`capabilities` without `network` gets no inherited server at all. One limit: Codex lists and
+reads an MCP server's *resources* without asking, so plan and writing workers can read them
+unasked. Turn the same switch off under Settings → Agents → Codex
+(`"share_mcp_with_workers": false` on the Codex profile) to give delegated Codex workers only
+`agent_terminal`.
+
 A Claude profile may also carry an optional `child_mcp_servers` list to grant delegated
 Claude children access to explicit stdio MCP servers and an exact allowlist of tool names
 (default empty):

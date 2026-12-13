@@ -850,6 +850,25 @@ Architectural mandates, standards, and workflows for this codebase.
   `child_mcp_servers`), while plan workers defer with `rule_may_apply` disabled so the user is
   always asked and calls are never auto-allowed. Turning `share_mcp_with_workers` off restores
   the baseline `--mcp-config` overlay and launch arguments byte-for-byte.
+  Delegated Codex workers inherit too, under the same switch on the Codex profile and the same
+  name rules, decided by `agent_core::delegation::launch::codex_child_mcp` from the
+  `config/read` (`includeLayers: true`) the adapter already asks before `thread/start`; the
+  adapter and the child read-back take it from the same frame. Only names the `user` layer
+  (`$CODEX_HOME/config.toml`) defines are inherited, and none that a `project` (or unknown)
+  layer also mentions: Codex merges layers key by key, so a worktree's `.codex/config.toml`
+  could otherwise replace the command of the user's server. Every other server, `codex_apps`
+  included, is set `enabled = false`; a name holding a dot moves all overrides into one nested
+  `mcp_servers` table. Inherited servers get `default_tools_approval_mode = "prompt"` and each
+  configured `tools.<name>.approval_mode = "prompt"`, so a pre-approval in the user's file never
+  skips the gate. A plan worker with inherited servers asks under
+  `codex_plan_mcp_approval` (granular, only `mcp_elicitations`; `experimentalApi`), since under
+  `never` Codex refuses the call itself and asks nobody. The read-back accepts a start of
+  `agent_terminal` or an inherited server only. A `config/read` result holds the user's `env`
+  and headers: it is never kept as an event's `raw` frame. A worker declared without `network`
+  inherits nothing, and with the switch off the handshake and launch are unchanged.
+  **Accepted limit:** Codex's `list_mcp_resources`, `list_mcp_resource_templates` and
+  `read_mcp_resource` raise no approval (0.161), so a plan or writing worker reads an inherited
+  server's resources unasked.
   A Claude profile's optional `child_mcp_servers` (`agent_core::delegation::launch::ChildMcpServer`,
   default empty) may also grant delegated Claude children explicit stdio MCP servers and exact
   callable tool names, snapshotted per process generation across the `--mcp-config` overlay

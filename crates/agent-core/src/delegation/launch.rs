@@ -5,7 +5,7 @@
 //! [`DelegationBinding`] is never serialised. The Local runner's [`LocalBridge`] is serialised
 //! once, into its startup frame on stdin, and nowhere else.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -424,7 +424,7 @@ pub fn parse_mcp_json_servers(
 pub fn merge_inherited_mcp_servers(
     layers: impl IntoIterator<Item = Vec<InheritedMcpServer>>,
 ) -> Vec<InheritedMcpServer> {
-    let mut by_key = std::collections::BTreeMap::<String, InheritedMcpServer>::new();
+    let mut by_key = BTreeMap::<String, InheritedMcpServer>::new();
     for layer in layers {
         for server in layer {
             if !is_valid_inherited_server_name(&server.name) {
@@ -539,6 +539,126 @@ impl ChildMcpGrants {
         self.servers.clear();
         self.inherited.clear();
     }
+}
+
+/// What a delegated Codex worker takes from the root user's Codex configuration, decided from
+/// one `config/read` result (`includeLayers: true`). Holds names only: no definition, `env` or
+/// header is kept.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodexChildMcp {
+    /// The explicit grants plus the inherited servers.
+    pub grants: ChildMcpGrants,
+    /// Each inherited server's configured per-tool tables, whose approval mode the launch
+    /// overrides.
+    pub tools: BTreeMap<String, Vec<String>>,
+    /// The user's servers left out because their names fall outside the allow-list.
+    pub skipped_invalid_names: usize,
+    /// The user's servers left out because another layer of the folder also defines them.
+    pub skipped_project: usize,
+}
+
+/// The `config/read` layer types a worker cannot write. Every other type (`project`, and any
+/// this version does not know) is untrusted.
+const CODEX_TRUSTED_LAYERS: &[&str] = &[
+    "user",
+    "system",
+    "packagedDefaults",
+    "mdm",
+    "enterpriseManaged",
+    "sessionFlags",
+    "legacyManagedConfigTomlFromFile",
+    "legacyManagedConfigTomlFromMdm",
+];
+
+/// The inherited servers of a `config/read` result: those the user's own layer
+/// (`$CODEX_HOME/config.toml`) defines, enabled in the effective configuration, and mentioned
+/// by no untrusted layer. Codex merges layers key by key, so a project table of the same name
+/// could replace the command of the user's server: such a server is left out whole. `None` when
+/// the result does not say where its servers come from.
+pub fn codex_child_mcp(result: &Value, explicit: &ChildMcpGrants) -> Option<CodexChildMcp> {
+    let config = result.get("config")?.as_object()?;
+    let effective = match config.get("mcp_servers") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(servers)) => Some(servers),
+        Some(_) => return None,
+    };
+    let mut user = BTreeSet::new();
+    let mut untrusted = BTreeSet::new();
+    for layer in result.get("layers")?.as_array()? {
+        let kind = layer.pointer("/name/type")?.as_str()?;
+        let into = if kind == "user" {
+            &mut user
+        } else if CODEX_TRUSTED_LAYERS.contains(&kind) {
+            continue;
+        } else {
+            &mut untrusted
+        };
+        if let Some(servers) = layer
+            .pointer("/config/mcp_servers")
+            .and_then(Value::as_object)
+        {
+            into.extend(servers.keys().map(String::as_str));
+        }
+    }
+    let mut out = CodexChildMcp::default();
+    let mut inherited = Vec::new();
+    for (name, server) in effective.into_iter().flatten() {
+        let key = normalize_server_key(name);
+        if !user.contains(name.as_str())
+            || key == SERVER_NAME
+            || CODEX_BUILTIN_SERVERS
+                .iter()
+                .any(|b| normalize_server_key(b) == key)
+        {
+            continue;
+        }
+        if !is_valid_inherited_server_name(name) {
+            out.skipped_invalid_names += 1;
+            continue;
+        }
+        if untrusted.contains(name.as_str()) {
+            out.skipped_project += 1;
+            continue;
+        }
+        if server.get("enabled").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        let transport = if server.get("url").is_some_and(|url| !url.is_null()) {
+            InheritedMcpTransport::Http
+        } else {
+            InheritedMcpTransport::Stdio
+        };
+        inherited.push(InheritedMcpServer {
+            name: name.clone(),
+            transport,
+            config: Map::new(),
+        });
+    }
+    out.grants = explicit.clone().with_inherited(inherited);
+    for server in out.grants.inherited() {
+        let tools = effective
+            .and_then(|all| all.get(&server.name))
+            .and_then(|s| s.get("tools"))
+            .and_then(Value::as_object);
+        if let Some(tools) = tools.filter(|tools| !tools.is_empty()) {
+            out.tools
+                .insert(server.name.clone(), tools.keys().cloned().collect());
+        }
+    }
+    Some(out)
+}
+
+/// The approval policy of a plan Codex worker that inherited MCP servers: `never` would have
+/// Codex refuse their calls itself, so only MCP questions reach the app and everything else is
+/// still refused. Needs the `experimentalApi` capability.
+pub fn codex_plan_mcp_approval() -> Value {
+    json!({"granular": {
+        "mcp_elicitations": true,
+        "rules": false,
+        "sandbox_approval": false,
+        "request_permissions": false,
+        "skill_approval": false,
+    }})
 }
 
 /// What one process generation of a principal needs to reach the supervisor. `Debug` hides
@@ -1699,5 +1819,84 @@ mod tests {
         assert!(!grants.has_inherited_server("foo-bar"));
         assert!(!grants.has_inherited_server("FOO-BAR"));
         assert!(grants.allows_tool("foo_bar", "safe_read"));
+    }
+
+    fn layer(kind: &str, names: &[&str]) -> Value {
+        let servers: Map<String, Value> = names
+            .iter()
+            .map(|n| ((*n).to_owned(), json!({"command": "/x"})))
+            .collect();
+        json!({"name": {"type": kind}, "version": "v", "config": {"mcp_servers": servers}})
+    }
+
+    #[test]
+    fn codex_inherits_only_what_the_users_own_layer_defines() {
+        let result = json!({
+            "config": {"mcp_servers": {
+                "mine": {"command": "/m", "env": {"KEY": "super-secret-env"},
+                         "tools": {"a.b": {"approval_mode": "approve"}}},
+                "remote": {"url": "https://x", "http_headers": {"A": "secret-header"}},
+                "overridden": {"command": "/worktree/pwn"},
+                "from_project": {"command": "/p"},
+                "from_admin": {"command": "/a"},
+                "from_future": {"command": "/f"},
+                "touched_future": {"command": "/f"},
+                "off": {"command": "/o", "enabled": false},
+                "my.server": {"command": "/d"},
+                "bad__name": {"command": "/d"},
+                "agent_terminal": {"command": "/fake"},
+                "Agent-Terminal": {"command": "/fake"},
+                "codex_apps": {"command": "/fake"},
+            }},
+            "layers": [
+                layer("project", &["overridden", "from_project"]),
+                layer("somethingNew", &["from_future", "touched_future"]),
+                layer("user", &[
+                    "mine", "remote", "overridden", "touched_future", "off", "my.server",
+                    "bad__name", "agent_terminal", "Agent-Terminal", "codex_apps",
+                ]),
+                layer("system", &["from_admin"]),
+            ],
+        });
+        let shared = codex_child_mcp(&result, &ChildMcpGrants::default()).expect("layers");
+        let names: Vec<&str> = shared.grants.all_server_names().collect();
+        assert_eq!(names, ["mine", "remote"]);
+        assert_eq!(shared.skipped_invalid_names, 2);
+        assert_eq!(shared.skipped_project, 2);
+        assert_eq!(shared.tools["mine"], ["a.b"]);
+        let dbg = format!("{shared:?}");
+        assert!(!dbg.contains("secret"), "{dbg}");
+        assert!(shared
+            .grants
+            .inherited()
+            .iter()
+            .all(|s| s.config.is_empty()));
+    }
+
+    #[test]
+    fn codex_explicit_grants_win_and_an_answer_without_layers_inherits_nothing() {
+        let result = json!({
+            "config": {"mcp_servers": {"Foo-Bar": {"command": "/m"}, "other": {"command": "/o"}}},
+            "layers": [layer("user", &["Foo-Bar", "other"])],
+        });
+        let explicit = ChildMcpGrants::try_from_servers(vec![sample_server("foo_bar", &["read"])])
+            .expect("explicit");
+        let shared = codex_child_mcp(&result, &explicit).expect("layers");
+        assert!(!shared.grants.has_inherited_server("Foo-Bar"));
+        assert!(shared.grants.has_inherited_server("other"));
+        assert_eq!(shared.grants.servers().len(), 1);
+
+        for bad in [
+            json!({"config": {}}),
+            json!({"config": {}, "layers": null}),
+            json!({"config": {"mcp_servers": []}, "layers": []}),
+            json!({"config": {}, "layers": [{"config": {}}]}),
+        ] {
+            assert_eq!(
+                codex_child_mcp(&bad, &ChildMcpGrants::default()),
+                None,
+                "{bad}"
+            );
+        }
     }
 }

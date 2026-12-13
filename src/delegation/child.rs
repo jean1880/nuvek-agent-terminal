@@ -219,6 +219,11 @@ impl Supervisor {
             w.readback = super::readback::Readback::child(spec.driver, spec.mode)
                 .with_capabilities(spec.capabilities.clone())
                 .with_child_mcp(staged_mcp)
+                .with_shared_mcp(shares_codex_mcp(
+                    spec.driver,
+                    &spec.profile,
+                    spec.capabilities.as_deref(),
+                ))
                 .with_sandboxed(spec.sandboxed);
             Ok(())
         };
@@ -237,6 +242,11 @@ impl Supervisor {
                 .await?;
             self.dispatch_check(&input.from, worker, input.epoch, None, Some(&input.source))?;
             fresh_readback()?;
+            session.share_child_mcp(shares_codex_mcp(
+                spec.driver,
+                &spec.profile,
+                spec.capabilities.as_deref(),
+            ));
             session.rebind_start();
             let notices = self
                 .state
@@ -634,6 +644,11 @@ impl Supervisor {
         runtime.readback = super::readback::Readback::child(driver, r.task_mode)
             .with_capabilities(spec.capabilities.clone())
             .with_child_mcp(child_mcp.clone())
+            .with_shared_mcp(shares_codex_mcp(
+                spec.driver,
+                &spec.profile,
+                spec.capabilities.as_deref(),
+            ))
             .with_sandboxed(spec.sandboxed);
         runtime.pending = Some(DelegatedInput {
             operation: accepted.operation.clone(),
@@ -890,6 +905,11 @@ impl Supervisor {
             },
         );
         session.set_delegation_worker(worker.clone());
+        session.share_child_mcp(shares_codex_mcp(
+            spec.driver,
+            &spec.profile,
+            spec.capabilities.as_deref(),
+        ));
         // How its turns are paid for: its profile's server bills them, unless free to run.
         session.set_launched_server(resolved.source.clone().map(|source| source.provider));
         session.set_launched_free(resolved.free);
@@ -1213,6 +1233,21 @@ impl Supervisor {
     }
 }
 
+/// Whether a Codex child inherits the user's MCP servers: its profile shares them and its
+/// parent did not declare it without the network. A server, and the resources Codex reads from
+/// it unasked, is network the gate could not withhold once it runs.
+fn shares_codex_mcp(
+    driver: Driver,
+    profile: &Profile,
+    declared: Option<&[agent_core::delegation::authority::Capability]>,
+) -> bool {
+    driver == Driver::Codex
+        && profile.share_mcp_with_workers
+        && declared.is_none_or(|declared| {
+            declared.contains(&agent_core::delegation::authority::Capability::Network)
+        })
+}
+
 /// Validates and freezes the explicit child MCP grants for one Claude child generation.
 /// Non-Claude drivers always receive an empty grant set.
 fn snapshot_child_mcp(
@@ -1371,6 +1406,22 @@ mod tests {
         env.env.push(("HOME".into(), "/first".into()));
         env.env.push(("HOME".into(), "/last".into()));
         assert_eq!(raw_home(&env, Some("/app".into())), Some("/last".into()));
+    }
+
+    #[test]
+    fn only_a_codex_child_that_may_use_the_network_takes_the_users_mcp_servers() {
+        use agent_core::delegation::authority::Capability::{Edit, Network};
+        let on = Profile::default();
+        let off = Profile {
+            share_mcp_with_workers: false,
+            ..Profile::default()
+        };
+        assert!(shares_codex_mcp(Driver::Codex, &on, None));
+        assert!(shares_codex_mcp(Driver::Codex, &on, Some(&[Network])));
+        assert!(!shares_codex_mcp(Driver::Codex, &on, Some(&[Edit])));
+        assert!(!shares_codex_mcp(Driver::Codex, &on, Some(&[])));
+        assert!(!shares_codex_mcp(Driver::Codex, &off, None));
+        assert!(!shares_codex_mcp(Driver::Claude, &on, None));
     }
 
     #[test]

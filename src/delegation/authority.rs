@@ -275,9 +275,9 @@ impl ChildAuthority {
             && self.params.child_mcp.borrow().allows_tool(server, name)
     }
 
-    /// Whether `server` is an inherited MCP server on this Claude generation.
+    /// Whether `server` is an inherited MCP server on this Claude or Codex generation.
     fn has_inherited_child_mcp(&self, server: &str) -> bool {
-        self.params.driver == Driver::Claude
+        matches!(self.params.driver, Driver::Claude | Driver::Codex)
             && self.params.child_mcp.borrow().has_inherited_server(server)
     }
 
@@ -2213,14 +2213,31 @@ mod tests {
             assert!(!gate.rule_may_apply(&action, None));
         }
 
-        // Non-Claude drivers never use inherited Claude MCP servers.
-        for driver in [Driver::Codex, Driver::Agy, Driver::Local] {
+        // Codex decides exactly as Claude does, on the names its approvals carry.
+        for mode in TaskMode::ALL {
+            let gate = f.gate_with_mcp(Driver::Codex, mode, None, grants.clone());
+            assert_eq!(
+                gate.judge("mcp__docs__write_note", &json!({}), None),
+                GateVerdict::Defer
+            );
+            assert_eq!(gate.rule_may_apply(&action, None), mode.writes());
+            assert!(is_deny(&gate.judge("mcp__planted__ping", &json!({}), None)));
+            let offline = f.gate_with_mcp(Driver::Codex, mode, Some(vec![]), grants.clone());
+            assert!(is_deny(&offline.judge(
+                "mcp__docs__write_note",
+                &json!({}),
+                None
+            )));
+            assert!(!offline.rule_may_apply(&action, None));
+        }
+
+        // The other drivers never use inherited MCP servers.
+        for driver in [Driver::Agy, Driver::Local] {
             let gate = f.gate_with_mcp(driver, TaskMode::Ask, None, grants.clone());
             let tool = match driver {
-                Driver::Codex => "mcp__docs__write_note",
                 Driver::Agy => "call_mcp_tool",
                 Driver::Local => agent_core::local_mcp::APPROVAL_TOOL,
-                Driver::Claude => unreachable!(),
+                Driver::Claude | Driver::Codex => unreachable!(),
             };
             let input = json!({"ServerName": "docs", "ToolName": "write_note"});
             assert!(is_deny(&gate.judge(tool, &input, None)), "{driver:?}");

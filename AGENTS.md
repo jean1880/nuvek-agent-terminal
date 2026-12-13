@@ -938,8 +938,9 @@ Architectural mandates, standards, and workflows for this codebase.
   profile's arguments (`codex_distrust_override`; verified on 0.161, a linked worktree and a
   subfolder under a repository the user trusts included), which also keeps `thread/start` from
   writing trust into the user's file. The user's own file, its servers and the launch's
-  `approvalPolicy` and `sandbox` still apply. A trusted repository's `.codex/` settings no longer
-  reach its workers. The `-c` form with a dotted `projects."<path>"` key does not work.
+  `approvalPolicy` and `sandbox` still apply. A project's `.codex/config.toml` (its `model`,
+  effort and every other setting) no longer reaches delegated Codex workers, even in a trusted
+  repository. The `-c` form with a dotted `projects."<path>"` key does not work.
 - **The app supplies a Codex child's instruction files**: Codex loads no `AGENTS.md` for an
   untrusted folder and has no setting for it (0.161), so before each process
   `Supervisor::load_project_instructions` reads them off the main thread

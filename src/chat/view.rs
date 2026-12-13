@@ -650,9 +650,18 @@ impl ChatView {
         // The conversation takes what the rest leaves, so its height changes with the view's.
         let panel = Rc::downgrade(&inner.activity_panel);
         let of = view.downgrade();
+        let conversation = inner.transcript.widget().downgrade();
         inner.transcript.connect_height(move || {
-            if let (Some(panel), Some(view)) = (panel.upgrade(), of.upgrade()) {
-                panel.set_room(view.height());
+            if let (Some(panel), Some(view), Some(conversation)) =
+                (panel.upgrade(), of.upgrade(), conversation.upgrade())
+            {
+                panel.set_room(view.height(), conversation.height());
+            }
+        });
+        let at = Rc::downgrade(&inner);
+        inner.activity_panel.set_focus_fallback(move || {
+            if let Some(inner) = at.upgrade() {
+                inner.composer.grab_focus();
             }
         });
         view.add_controller(image_drop_target(&inner.composer));
@@ -1565,7 +1574,11 @@ impl Inner {
         match key {
             activity_panel::Key::Agent(id) => self.open_subagent(id),
             activity_panel::Key::Task(key) => {
-                if let Some(task) = self.listed_task(key) {
+                // One that has just finished can still be read once more.
+                let task = self
+                    .listed_task(key)
+                    .or_else(|| self.activity_panel.ended_task(key));
+                if let Some(task) = task {
                     self.open_task_output(&task);
                 }
             }

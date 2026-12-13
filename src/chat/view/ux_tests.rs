@@ -1256,20 +1256,24 @@ fn native_agent_cards_fit_and_take_the_keyboard() {
         let states: Vec<String> = cards
             .iter()
             .map(|c| {
-                find_with_class::<gtk4::Label>(c, "agent-card-state")
+                // Hidden, so not mapped, while the card works: its glow says it.
+                crate::testutil::find_by_class::<gtk4::Label>(c.upcast_ref(), "agent-card-state")
+                    .expect("the state label")
                     .text()
                     .into()
             })
             .collect();
+        assert!(
+            cards[0].has_css_class("glow-agent"),
+            "the running card glows, which its empty state word leaves to"
+        );
+        assert!(
+            cards[1..].iter().all(|c| !c.has_css_class("glow-agent")),
+            "no other card glows"
+        );
         assert_eq!(
             states,
-            [
-                "running",
-                "waiting on you",
-                "completed",
-                "failed",
-                "unknown"
-            ]
+            ["", "waiting on you", "completed", "failed", "unknown"]
         );
         let bounds: Vec<_> = std::iter::once(session.upcast_ref::<gtk4::Widget>())
             .chain(cards.iter().map(|c| c.upcast_ref()))
@@ -1384,6 +1388,8 @@ fn native_a_message_runs_along_its_line_once_and_stops() {
     let (window, view) = shown_view(700, &[], &ctx);
     let inner = view.inner().expect("inner");
     let panel = inner.activity_panel.clone();
+    // Its finished card would leave after its beat, which this test is not about.
+    panel.set_beat(std::time::Duration::from_secs(3600));
     let key = Key::Agent("a".to_owned());
     panel.set_expanded(true);
     view.apply(&Envelope::new(Event::TurnStarted { model: None }));

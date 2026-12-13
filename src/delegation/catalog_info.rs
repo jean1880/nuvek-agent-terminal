@@ -355,17 +355,17 @@ mod tests {
         assert_eq!(launch(None, Some("high")), None);
     }
 
-    /// The process cap is listed with how much of it is in use.
+    /// The limits list the processes in use and no cap on workers or depth.
     #[test]
-    fn the_limits_list_the_process_cap_and_its_use() {
+    fn the_limits_list_the_processes_in_use_and_no_cap() {
         let limits = Limits::default();
         let listed = capability_limits(&limits, 3);
-        assert_eq!(listed.live_processes_app, limits.live_processes_app);
         assert_eq!(listed.live_processes, 3);
-        assert_eq!(listed.active_runs_per_root, limits.active_runs_per_root);
         let v = serde_json::to_value(listed).expect("ser");
-        assert_eq!(v["live_processes_app"], 8);
         assert_eq!(v["live_processes"], 3);
+        for gone in ["live_processes_app", "active_runs_per_root", "max_depth"] {
+            assert!(v.get(gone).is_none(), "{gone} is listed: {v}");
+        }
     }
 
     #[test]

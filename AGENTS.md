@@ -78,7 +78,8 @@ Architectural mandates, standards, and workflows for this codebase.
   explicit `TabState` registry (`src/window/imp.rs`); a thread page has
   `chat: Some(ChatTab)` and its `terminal` is the drawer's shell. Never look a
   page up by walking the widget tree. A page's directory is fixed for its
-  lifetime. A thread is built (view replayed from the store, then its
+  lifetime. A thread is built (its history read and reduced off the main thread, `Replayed`; the view
+  draws it, then its
   `ChatSession` started with `view.sink()`) only when it is first shown.
 - **Module layout**: a Cargo workspace. The root package is the GTK app, so
   `cargo build --release` and `cargo deb` at the root still produce the one
@@ -232,17 +233,41 @@ Architectural mandates, standards, and workflows for this codebase.
     is bounded, and failures (refused writes included) are counted and shown.
     Split-secret heals use the in-memory tails of `heal_tail` only when they can
     vouch for every row of the item, else the SQL scan; redaction must never be
-    weaker than the scan's.
-    Schema v11 adds `threads.pin_rank` and the `thread_tags`, `search_items`, `search_state`,
+    weaker than the scan's. A stream that goes on after it ended takes its last row from
+    `heal_tail::LastRows` (rows this connection stored, cleared on a rollback or another
+    connection's commit) before it scans the thread.
+    Worker-thread reads (`store_job`, delegation's `read`) go through `Store::with_pooled`,
+    which keeps their connections; the upgrade preflight runs once per process and file (again
+    if the schema version is not this build's), and waits for its lock only so long (then busy).
+    A store that cannot open is never moved or removed: the run keeps threads in memory and a
+    dialog says why (`threads::open_file_store`). A panic of the writer itself fails what was
+    queued and starts it again on a new connection. After an upgrade only the newest two intact
+    backups stay, and `store/health.rs` runs `quick_check` at most once a day, off the main
+    thread, reporting damage and changing nothing.
+    Schema v12 (`store/schema_v12.rs`) changes indexes only, and like every migration an older
+    build refuses the upgraded store (the after-open indexes below, an older build ignores):
+    `delegation_event_links_worker` is rebuilt as `(worker_id, event_seq, root_id)` so it covers
+    the event page's walk; `delegation_workers_driver` and `delegation_workers_state` are dropped
+    (nothing searches by worker driver, and only the start-up recovery by state: add an index
+    before another query does); and `threads_pinned` indexes pinned threads, its WHERE term
+    repeated in `RENUMBER_PINS_SQL`.
+    Schema v13 loosens `delegation_workers.depth` to 0–255 in place (`store/schema_v13.rs`:
+    the stored table text edited under `writable_schema`, no rebuild). Schema v11 adds `threads.pin_rank` and the `thread_tags`, `search_items`, `search_state`,
     `schedules`, `spend_ledger` and `review_drafts` tables (empty until their features fill them,
-    redacting text on write); three objects are made after open, never in a migration:
-    `Store::ensure_search_fts` (the FTS5 index, by the writer before its first job; no FTS5 is
-    `SearchIndex::Unavailable`, never a failed open), `Store::ensure_spend_index`
-    (`events_turns`, on first use) and `Store::ensure_outcome_index` (`events_outcomes`, by the
-    writer before its first job: the thread list reads each thread's `ThreadSummary::error`
-    through it, the `agent_core::thread_error` rule in SQL, its WHERE term repeated literally;
+    redacting text on write).
+    These are made after open, never in a migration: `Store::ensure_search_fts` (the FTS5 index,
+    by the writer when first idle, or when a search asks first through
+    `StoreWriter::require_search_index`; no FTS5 is `SearchIndex::Unavailable`, never a failed
+    open), `Store::ensure_spend_index` (`events_turns`, on first use) and
+    `Store::ensure_outcome_index` (`events_turn_ends` and `events_sessions`, by the writer when
+    first idle, never before serving its queue: the thread list reads each thread's
+    `ThreadSummary::error` through them, only slower without them, the
+    `agent_core::thread_error` rule in SQL, their WHERE terms repeated literally;
     `Store::dismiss_error` records the newest seq in `thread_error_dismissed:<thread>`, a
     per-thread meta key, and only later events count).
+    `Store::ensure_attachment_index` makes another, `events_attachments`, by the writer when
+    first idle: the attachment sweep and `Store::thread_images` read through it (only slower
+    without it), repeating its WHERE term.
     `store/search.rs` fills the search tables: `Store::index_thread` is the only way in (queued
     on the writer after a turn's or session's end, a user message and an import; in place on an
     inline store), folding the stored, scrubbed rows after the thread's watermark with the
@@ -263,13 +288,18 @@ Architectural mandates, standards, and workflows for this codebase.
     over the `@at_*` names (`palette::tag_chip_css`), so `ThemeChoice::System` brings the
     desktop's; chip text is `@at_fg_strong` on the label itself, and `TAG_CHIP_TINT` is what
     `tag_chip_text_reads_on_every_tint` lets every scheme read at AA on every row state.
+    An imported history's rows take the source's own times (`Envelope::at`); an imported turn the
+    source gave no time is dated 0, which the spending history leaves out.
     `store/spend.rs` is the spending history: `Store::spend_rows` reads live threads' completed
     turns through `events_turns` (the query repeats its WHERE term with the literal
     `'turn_completed'`) plus `spend_ledger`, attributing a delegated worker's turns to its root
     thread's folder; it is a read, run only through `store_job`, after `ensure_spend_index`
     through the writer. `delete_thread` folds the deleted threads' turns (hidden worker threads
     included, read before their delegation rows go) into `spend_ledger` by each turn's own local
-    day (`local_day`), inside the delete, so totals never drop and no turn is counted twice. The
+    day (`local_day`), inside the delete, so totals never drop and no turn is counted twice. It
+    then deletes each thread's events outright, before the thread row (left to the cascade, the
+    provider threads' would first rewrite every event naming one), and takes the thread out of its
+    compare groups: detached where it is a side, and the groups it is the source of removed. The
     writer records `spend_cost_from_seq` once at its start (`ensure_spend_cost_marker`): a cost
     stored at or below it was Claude's running total, so it is withheld (tokens only), never
     summed; until the marker exists no cost is trusted (an in-memory store records it when made,
@@ -363,7 +393,9 @@ Architectural mandates, standards, and workflows for this codebase.
     Compare Group view, participant status/actions and persisted budgeted answer adoption;
     Keep reserves the source through its committed write, and unsent answer withdrawal only
     clears the same fence. Sidebar comparison parents are loaded with summaries, while
-    pinned and active rows keep their priority),
+    pinned and active rows keep their priority; `ask_several/strip.rs` is the source's shelf,
+    written over in place and read when the sidebar redraws or its thread comes into view, and
+    polled only while its comparison is unfinished and on screen),
     `window/schedule_model.rs` / `window/imp/schedules.rs` (Scheduled Prompts editor, manager
     dialog and 60-second background tick scheduler with safe-mode gating and unattended/budget
     pauses; cached header/sidebar status distinguishes unreadable from absent schedules,
@@ -440,7 +472,7 @@ Architectural mandates, standards, and workflows for this codebase.
     opens the worker's inspector on exactly that run at that step, and when the loaded history
     does not reach it, opens the stored events around it (`Store::events_around`, bounded, that
     run's only) in a read-only dialog with a reducer of its own: nothing there is answered and no
-    file is opened. Gallery tiles draw small copies (`attachments::thumbnail`), never the full image.
+    file is opened. Every tile (bubble, card, strip, grid, tray, gallery) draws a copy no larger than it shows (`attachments::thumbnail`); only the viewer, Copy Image and a drag read the full image, and loads of one image asked for together share one decode.
     `view/tray.rs` is the composer's staged images), `attachments.rs` (taking images in and
     loading them as textures, off the main thread), `agent_proc.rs` (gio process transport),
     `approval_server.rs` / `approval_hook.rs` (agy's approval socket and the
@@ -451,6 +483,11 @@ Architectural mandates, standards, and workflows for this codebase.
     coalescing, disconnectable listeners). Every probe and side process runs in
     the environment its agent's threads get (`AgentEnv`: profile env file,
     `clear_env`), so the indicator shows the account a thread would use.
+  - A delegated worker's runs keep their transcripts only while live, waiting on the user,
+    shown in the inspector or among its last four (`chat/view/delegation.rs`, `KEPT_RUNS`); an
+    older one is read back through `ChatBackend::worker_history` when chosen
+    (`supervisor::run_events`, in a `store_job`). Turn baselines are held for each worker's last
+    four runs too; an older card compares against the agent's own edit.
   - Anything that needs `config.rs`, GTK or the command cache stays in the
     app; a crate never depends on the app.
   - The activity panel above the composer (`chat/view/activity_panel.rs`): a card for the session
@@ -549,13 +586,16 @@ Architectural mandates, standards, and workflows for this codebase.
   (`preflight`: both tips, ahead and behind, a `git merge-tree --write-tree` prediction that is
   "unknown" when git cannot make it, the hooks that run and their folder, the linked worktrees)
   and shows the exact command, its settings and its folder (`commands`, the one list the merge
-  runs), it runs `git merge --no-ff --no-edit -m "Merge branch '<branch>'" -- <commit>`: the
+  runs), it runs `git merge --no-ff --no-edit --no-overwrite-ignore -m "Merge branch '<branch>'"
+  -- <commit>`: the
   exact commit the preview read (so no tag of the name, nor a commit made since, is taken), with
   `branch.<base>.mergeOptions` unset and `merge.ff`, `merge.log` and `merge.autoStash` false for
   that command, passed through git's configuration environment (`GIT_CONFIG_COUNT`, keys taken
   whole, so a branch named with `=` is no escape; `GIT_CONFIG_PARAMETERS` set empty), never with
   `--force`, `--no-verify`, `-X` or `-s`. Names with control, direction or invisible characters
-  are refused (`precheck_name`). It refuses a worktree with uncommitted or untracked files, a base
+  are refused (`precheck_name`). git honours `--no-overwrite-ignore` only for a fast-forward, so
+  before any method writes anything it also refuses when the predicted tree would write where the
+  base checkout holds a file git does not track, ignored ones included. It refuses a worktree with uncommitted or untracked files, a base
   checkout with uncommitted changes, on another branch, detached or mid-operation, a predicted
   conflict, nothing to merge, this thread or anything in the base checkout working or about to
   (`window/imp/merge.rs`: open tabs in any window, paths resolved, other linked worktrees nested
@@ -685,11 +725,17 @@ Architectural mandates, standards, and workflows for this codebase.
 - **A root hears its sub-agents without polling, and never after a stop**: a child's finished
   run, failure or message to its root is posted in the root's thread as the app's notice and
   starts a turn with it (`delegation/wake.rs`, decided in `agent_core::delegation::wake`):
-  redacted before it is cut to `WAKE_BUDGET`, coalesced, held while the root is busy, never sent
-  again once a `cross_agent_wait`/`read` page showed it, a notice only after
+  redacted before it is cut to `WAKE_BUDGET`, coalesced, held while the root is busy, a run's end
+  queued once (by worker and run), never sent
+  again once a `cross_agent_wait`/`read` page showed it (marked only after the result frame was
+  written for a call neither cancelled nor cut off, and after the presented marks committed:
+  `CallDispatcher::delivered`), a notice only after
   `MAX_CONSECUTIVE_WAKES` wakes without the user, and dropped once the user stops the root (until
   the user speaks) or its thread closes. A root in dangerous permissive mode is woken the same
-  way (the cap on wakes without the user still applies).
+  way (the cap on wakes without the user still applies). A run is never stopped for its length:
+  after 15 minutes, and every 30 while the same run goes on, a "still running" notice goes on the
+  child's page, where its parent's wait and read see it, and wakes a root parent
+  (`Supervisor::arm_check_in`); a timer for a run that ended or was replaced says nothing.
 - **Closing or losing one worker never leaves its siblings stale**: a `Close` or
   `GenerationExited` bumps the tree's authority epoch to fence what was in flight and revokes
   only that subtree; `commit_revoke` moves every other worker's token from the replaced epoch to
@@ -700,6 +746,16 @@ Architectural mandates, standards, and workflows for this codebase.
   (`settled_epoch_for`), failing only when a revocation covered its own worker. Stop, a mode
   restriction and shutdown still cancel tree-wide. `closing_a_worker_leaves_its_siblings_current`
   proves it.
+- **A slow store write is waited for, never given up on**: the writer still commits it, so the
+  supervisor awaits its write receipts (`durable_receipt`) with no timeout; only a refused,
+  failed or dropped write is an error. A read is given up (`persistence_failed`) after
+  `READ_FLUSH_WAIT`, or what is left of a `cross_agent_wait`, and a state that could not be read
+  back is unknown: the tree's capabilities are dropped. A revocation's write unanswered after
+  `REVOKE_WRITE_WAIT` is reported and drops them too, and is still waited for. A revocation whose write failed re-reads the
+  stored epoch and always settles `revoking`; when that epoch cannot be read, or shows the write
+  committed after all, every capability of the tree is dropped (`settle_failed_revoke`). A run's
+  end is told to the parent only by the write that ended it, and after a failed one the stored
+  run is read back before the worker is failed (`adopt_stored_end`).
 - **A parent's declared limit on a child is refused, never asked**: `cross_agent_spawn`'s optional
   `capabilities` (`edit`, `exec`, `network`) is all a child may do beyond reading. It only narrows
   the task mode (a plan child can hold `network` only, refused otherwise), a child of a restricted
@@ -816,17 +872,20 @@ Architectural mandates, standards, and workflows for this codebase.
   session (`ensure_alive`). A delegated worker is never stopped by that sweep; only its
   supervisor pauses it (`ChatSession::suspend_child_if_idle`, the same `suspend_blocker` checks
   with only the delegated-worker exclusion relaxed), when it has been idle for
-  `idle_suspend_minutes` (`Supervisor::stop_idle_children`, 0 never) or when a start would pass
-  `live_processes_app` (the least recently active idle worker goes first, its exit awaited; with
-  none, the start is refused saying how many are idle and that `cross_agent_close` frees a
-  slot, retryable while a run or a stop is in progress; a stop already under way is waited for,
-  bounded). Admission reserves: an admitted start counts as a process until its own exists or it
-  fails (`LaunchSlot`), and a worker an instruction is on its way to is never paused
-  (`DeliveryHold`). The supervisor's own check comes first (no run, pending input, preparation, dispatch,
+  `idle_suspend_minutes` (`Supervisor::stop_idle_children`, 0 never), never to make room: how
+  many workers run, how many runs are open, how many starts wait and how deep a tree goes are
+  never limited (only what one message, page or connection holds is, `limits::Limits`). An
+  admitted start counts as a process until its own exists or it fails (`LaunchSlot`), and a
+  worker an instruction is on its way to is never paused (`DeliveryHold`). The supervisor's own check comes first (no run, pending input, preparation, dispatch,
   queued delivery or open request, its process up and read back, and never with a live
   descendant), and its hooks consent with the same planned rotation, so nothing is revoked and
   the epoch is unchanged. Silent too: its next instruction resumes the same native session
   through `ensure_child`. `capacity_tests` (supervisor and session) prove these.
+  The same sweep then lets go of the view and model of a suspended thread that is out of sight
+  and has nothing pending (`release_suspended_views`: a draft, staged images, a jump, a request,
+  review comments, a popped-out panel, an open dialog, a limit wait, the thread terminal text
+  goes to, a remote one all keep it). The session stays, its sink reaching whichever view the
+  slot holds; showing the page builds the view again from the store.
 - **A thread stopped by its usage limit continues once it resets, unless told not to**: with
   `continue_after_limit` on (default; Settings → General → Threads), a root thread whose turn failed for
   quota (never a rate limit alone, which may be a tool's own 429, nor a usage reading, which may

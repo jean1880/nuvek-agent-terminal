@@ -84,7 +84,7 @@ fn transcript_path(home: &Path, conv_id: &str) -> Option<std::path::PathBuf> {
                 .join(conv_id)
                 .join(".system_generated/logs/transcript.jsonl")
         })
-        .find(|p| p.exists())
+        .find(|p| p.is_file())
 }
 
 /// Reads what the transcript tail records for `target_index` (or the step before it, where the

@@ -35,7 +35,11 @@ impl Supervisor {
                 .workers
                 .iter()
                 .filter(|(_, w)| {
-                    &w.root == root && w.row.parent_id.is_some() && w.session.is_none()
+                    &w.root == root
+                        && w.row.parent_id.is_some()
+                        && w.session.is_none()
+                        // A closed worker never starts again.
+                        && w.row.state != "closed"
                 })
                 .map(|(id, w)| (id.clone(), w.row.clone()))
                 .collect::<Vec<_>>()
@@ -62,32 +66,7 @@ impl Supervisor {
                         .thread_summary(&query_thread)?
                         .map(|t| PathBuf::from(t.cwd));
                     let providers = s.provider_threads(&query_thread)?;
-                    let mut after = None;
-                    let mut last = None;
-                    loop {
-                        let events = s.events(&query_thread, after, 256)?;
-                        if events.is_empty() {
-                            break;
-                        }
-                        for (seq, env) in events {
-                            after = Some(seq);
-                            // An image may be stored once a later run began.
-                            if matches!(env.event, agent_core::event::Event::Attachments { .. }) {
-                                continue;
-                            }
-                            for link in s
-                                .delegation_event_links(seq)?
-                                .into_iter()
-                                .filter(|l| l.worker_id == query_worker.as_str())
-                            {
-                                if let Some(run) = link.run_id {
-                                    if let Some(row) = s.delegation_run(&run)? {
-                                        last = Some(row);
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    let last = s.last_delegation_run_in(query_worker.as_str(), &query_thread)?;
                     Ok::<_, agent_kit::store::StoreError>((cwd, providers, last))
                 })
                 .await;

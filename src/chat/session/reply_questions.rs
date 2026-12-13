@@ -16,6 +16,7 @@ use agent_core::event::{
     Envelope, Event, ItemKind, Question, QuestionSource, StreamKind, TurnState,
 };
 use agent_core::question_extract;
+use agent_core::text::BoundedText;
 use tracing::debug;
 
 use super::Inner;
@@ -25,7 +26,8 @@ use super::Inner;
 pub(super) struct ReplyTurn {
     /// The last assistant message of the turn, and its text so far.
     item: Option<String>,
-    text: String,
+    /// Kept only up to what is ever parsed ([`question_extract::MAX_REPLY_BYTES`]).
+    text: BoundedText,
     /// Nothing but reasoning followed that message: it is the end of the reply, not a remark
     /// before a tool call.
     last_is_reply: bool,
@@ -82,7 +84,7 @@ impl ReplyTurn {
                 text,
             } => {
                 if self.open(env.item.as_deref(), true) {
-                    self.text.push_str(text);
+                    self.text.push(text, question_extract::MAX_REPLY_BYTES);
                 }
             }
             Event::ContentSnapshot {
@@ -90,7 +92,7 @@ impl ReplyTurn {
                 text,
             } => {
                 if self.open(env.item.as_deref(), true) {
-                    self.text.clone_from(text);
+                    self.text.set(text, question_extract::MAX_REPLY_BYTES);
                 }
             }
             Event::QuestionRequested {
@@ -112,7 +114,7 @@ impl ReplyTurn {
         }
         if self.item.as_deref() != Some(item) {
             self.item = Some(item.to_owned());
-            self.text.clear();
+            self.text = BoundedText::default();
         }
         self.last_is_reply = true;
         true
@@ -145,7 +147,10 @@ impl ReplyTurn {
         let Some(item) = self.item.as_ref().filter(|_| self.last_is_reply) else {
             return skip("the turn did not end with a reply");
         };
-        match question_extract::extract_or_why(&self.text) {
+        let Some(text) = self.text.whole() else {
+            return Verdict::Skip(Why::Reply(question_extract::Skip::TooLong));
+        };
+        match question_extract::extract_or_why(text) {
             Ok(question) => Verdict::Offer {
                 item: item.clone(),
                 question,
@@ -156,7 +161,7 @@ impl ReplyTurn {
 
     /// The length of the reply read, for the log.
     fn chars(&self) -> usize {
-        self.text.chars().count()
+        self.text.whole().map_or(0, |t| t.chars().count())
     }
 }
 
@@ -357,6 +362,21 @@ mod tests {
             true,
             false
         )));
+    }
+
+    #[test]
+    fn a_reply_too_long_to_read_keeps_no_copy() {
+        let long = "word ".repeat(question_extract::MAX_REPLY_BYTES / 4);
+        let t = turn(&[
+            started(ItemKind::AssistantMessage, "a1"),
+            text("a1", &long),
+            text("a1", ASKS),
+        ]);
+        assert_eq!(t.text.whole(), None);
+        assert!(matches!(
+            t.decide(Driver::Codex, TurnState::Completed, true, false),
+            Verdict::Skip(Why::Reply(question_extract::Skip::TooLong))
+        ));
     }
 }
 

@@ -2022,6 +2022,19 @@ mod tests {
     }
 
     #[test]
+    fn creating_or_changing_an_override_instruction_file_asks() {
+        let root = dir();
+        let pinned = Workspace::open_with_home(root.path(), None).unwrap();
+        for path in ["AGENTS.override.md", "sub/AGENTS.override.md"] {
+            assert!(write_asks(&pinned, path), "creating {path}");
+            let file = root.path().join(path);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(&file, "old").unwrap();
+            assert!(write_asks(&pinned, path), "changing {path}");
+        }
+    }
+
+    #[test]
     fn a_write_of_a_hard_linked_file_asks_and_an_unapproved_one_is_refused() {
         let d = dir();
         let other = dir();

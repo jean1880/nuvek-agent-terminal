@@ -79,11 +79,20 @@ LEFT JOIN delegation_roots r ON r.id = w.root_id
 LEFT JOIN threads rt ON rt.id = r.root_thread_id
 LEFT JOIN meta m ON m.key = 'thread_profile:' || e.thread_id
 WHERE json_extract(e.envelope_json, '$.event.type') = 'turn_completed' AND {filter}
+    AND +e.at > 0 -- 0: an imported turn of unknown time; `+` keeps it out of index choice
 ORDER BY e.at, e.seq";
 
 /// The live threads' turns from `?1` (epoch milliseconds) on.
 pub(crate) fn live_turns_sql() -> String {
     TURNS_SQL.replace("{filter}", "e.at >= ?1")
+}
+
+/// The turns of the threads named in `?1` (a JSON array), read through `events_turn_ends`.
+fn deleted_turns_sql() -> String {
+    TURNS_SQL.replace(
+        "{filter}",
+        "e.thread_id IN (SELECT value FROM json_each(?1))",
+    )
 }
 
 /// A turn as read, before the day is known.
@@ -124,6 +133,11 @@ type Delegated = HashMap<String, (String, String)>;
 fn count(value: Option<i64>) -> u64 {
     value.and_then(|v| u64::try_from(v).ok()).unwrap_or(0)
 }
+
+/// Removes the warned levels of past days and months: the key's prefix as a range, so the
+/// primary key serves it (`';'` is the character after `':'`).
+const FORGET_WARNINGS_SQL: &str = "DELETE FROM meta
+     WHERE key >= 'spend_warned:' AND key < 'spend_warned;' AND key NOT IN (?1, ?2)";
 
 impl Store {
     /// Records where trusted turn costs begin ([`SPEND_COST_FROM_KEY`]), once: the store writer
@@ -263,10 +277,8 @@ impl Store {
                 .iter()
                 .map(|p| p.meta_key(today))
                 .collect();
-            s.conn.execute(
-                "DELETE FROM meta WHERE key LIKE 'spend_warned:%' AND key NOT IN (?1, ?2)",
-                params![keys[0], keys[1]],
-            )?;
+            s.conn
+                .execute(FORGET_WARNINGS_SQL, params![keys[0], keys[1]])?;
             let mut due = Vec::new();
             for (period, key) in BudgetPeriod::ALL.into_iter().zip(&keys) {
                 let spent = real_money(&rows, period.first_day(today));
@@ -338,10 +350,7 @@ impl Store {
     ) -> Result<()> {
         let cost_from = self.spend_cost_from()?;
         let ids = serde_json::to_string(threads)?;
-        let sql = TURNS_SQL.replace(
-            "{filter}",
-            "e.thread_id IN (SELECT value FROM json_each(?1))",
-        );
+        let sql = deleted_turns_sql();
         let mut stmt = self.conn.prepare(
             "INSERT INTO spend_ledger (day, driver, profile_id, model, folder, billing, delegated,
                  cost_usd, cost_turns, turns, input_tokens, cached_input_tokens, output_tokens,
@@ -508,6 +517,77 @@ mod tests {
         s.conn
             .query_row("SELECT COUNT(*) FROM spend_ledger", [], |r| r.get(0))
             .expect("count")
+    }
+
+    #[test]
+    fn importing_old_turns_leaves_todays_count_unchanged() {
+        let s = store();
+        let (t, p) = thread(&s, "/project", "claude", "opus");
+        turn(&s, &t, &p, None, 1, NOON);
+        let today = |s: &Store| {
+            s.spend_rows(NOON - DAY_MS / 2, &utc)
+                .expect("rows")
+                .rows
+                .len()
+        };
+        let all = |s: &Store| s.spend_rows(0, &utc).expect("rows").rows.len();
+        assert_eq!(today(&s), 1);
+        let (old, pt) = thread(&s, "/project", "claude", "opus");
+        let mut envs = Vec::new();
+        for at in [
+            Some(NOON - 40 * DAY_MS),
+            Some(NOON - 3 * DAY_MS),
+            None,
+            None,
+        ] {
+            let mut end = Envelope::turn_completed(TurnState::Completed, None);
+            end.at = at;
+            envs.push(end);
+        }
+        s.import_events(&old, Some(&pt), &envs).expect("import");
+        assert_eq!(today(&s), 1);
+        // Those the source dated are counted on their own days; the others nowhere.
+        assert_eq!(all(&s), 3);
+        s.delete_thread(&old).expect("delete");
+        assert_eq!(today(&s), 1);
+        assert_eq!(all(&s), 3);
+    }
+
+    #[test]
+    fn a_deletes_fold_reads_only_its_threads_turn_ends() {
+        let s = store();
+        s.ensure_outcome_index().expect("index");
+        let plan: Vec<String> = s
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {}", deleted_turns_sql()))
+            .expect("prepare")
+            .query_map(["[]"], |r| r.get(3))
+            .expect("query")
+            .collect::<rusqlite::Result<_>>()
+            .expect("rows");
+        assert!(
+            plan.iter()
+                .any(|step| step == "SEARCH e USING INDEX events_turn_ends (thread_id=?)"),
+            "{plan:#?}"
+        );
+    }
+
+    #[test]
+    fn forgetting_past_warnings_searches_the_meta_primary_key() {
+        let s = store();
+        let plan: Vec<String> = s
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {FORGET_WARNINGS_SQL}"))
+            .expect("prepare")
+            .query_map(["a", "b"], |r| r.get(3))
+            .expect("query")
+            .collect::<rusqlite::Result<_>>()
+            .expect("rows");
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("sqlite_autoindex_meta_1")),
+            "{plan:?}"
+        );
     }
 
     #[test]
@@ -904,6 +984,8 @@ mod tests {
     #[test]
     fn the_turn_query_reads_through_the_spend_index() {
         let s = store();
+        // Still the one by time, with the index over turn ends by thread beside it.
+        s.ensure_outcome_index().expect("index");
         let plan: Vec<String> = s
             .conn
             .prepare(&format!("EXPLAIN QUERY PLAN {}", live_turns_sql()))

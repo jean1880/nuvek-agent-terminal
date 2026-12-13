@@ -69,3 +69,10 @@ path = "fuzz_targets/activity.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "line_split"
+path = "fuzz_targets/line_split.rs"
+test = false
+doc = false
+bench = false

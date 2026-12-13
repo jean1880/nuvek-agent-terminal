@@ -121,6 +121,64 @@ fn every_window() -> Vec<crate::window::AgentTerminalWindow> {
     });
     windows
 }
+/// Runs of one worker whose turn baselines stay in memory. An older run's cards compare against
+/// the agent's own edit, as a reopened thread's do.
+const KEPT_DIFF_RUNS: usize = 4;
+
+/// Holds `diffs` for `scope`, letting go of that worker's oldest beyond [`KEPT_DIFF_RUNS`].
+pub(super) fn keep_diffs<T>(kept: &mut Vec<(Scope, T)>, scope: Scope, diffs: T) {
+    let worker = scope.worker.clone();
+    kept.push((scope, diffs));
+    let mut over = kept
+        .iter()
+        .filter(|(s, _)| s.worker == worker)
+        .count()
+        .saturating_sub(KEPT_DIFF_RUNS);
+    kept.retain(|(s, _)| {
+        let drop = over > 0 && s.worker == worker;
+        over -= usize::from(drop);
+        !drop
+    });
+}
+
+/// The diffs of one run of a worker, made in its own workspace when not held.
+pub(super) fn worker_diffs(slot: &SessionSlot, scope: &Scope) -> Option<Rc<ThreadDiffs>> {
+    let held = slot
+        .worker_diffs
+        .borrow()
+        .iter()
+        .find(|(s, _)| s == scope)
+        .map(|(_, diffs)| diffs.clone());
+    if held.is_some() {
+        return held;
+    }
+    let supervisor = crate::delegation::supervisor()?;
+    let directory = supervisor.child_workspace(&scope.worker)?;
+    let directory = directory.to_str()?;
+    let view = slot.view.borrow().clone();
+    let source = ThreadDiffs::new(
+        directory,
+        next_tab_key(),
+        "delegated agent",
+        Rc::new(move |text| {
+            if let Some(window) = view
+                .as_ref()
+                .and_then(|v| v.upgrade())
+                .as_ref()
+                .and_then(window_of)
+            {
+                window.imp().show_toast(text);
+            }
+        }),
+    );
+    keep_diffs(
+        &mut slot.worker_diffs.borrow_mut(),
+        scope.clone(),
+        source.clone(),
+    );
+    Some(source)
+}
+
 /// One weak UI subscriber also records diffs in each child's actual working directory.
 struct ThreadWorkerSubscriber {
     slot: std::rc::Weak<SessionSlot>,
@@ -130,32 +188,7 @@ struct ThreadWorkerSubscriber {
 impl WorkerSubscriber for ThreadWorkerSubscriber {
     fn scoped(&self, event: &ScopedEnvelope) {
         if let Some(slot) = self.slot.upgrade() {
-            let existing = slot.worker_diffs.borrow().get(&event.scope).cloned();
-            let diffs = existing.or_else(|| {
-                let supervisor = crate::delegation::supervisor()?;
-                let directory = supervisor.child_workspace(&event.scope.worker)?;
-                let directory = directory.to_str()?;
-                let view = slot.view.borrow().clone();
-                let source = ThreadDiffs::new(
-                    directory,
-                    next_tab_key(),
-                    "delegated agent",
-                    Rc::new(move |text| {
-                        if let Some(window) = view
-                            .as_ref()
-                            .and_then(|v| v.upgrade())
-                            .as_ref()
-                            .and_then(window_of)
-                        {
-                            window.imp().show_toast(text);
-                        }
-                    }),
-                );
-                slot.worker_diffs
-                    .borrow_mut()
-                    .insert(event.scope.clone(), source.clone());
-                Some(source)
-            });
+            let diffs = worker_diffs(&slot, &event.scope);
             // A sub-agent's approval or question is the root thread's to show: its sidebar row,
             // notification and busy state, as for its own.
             if let Some(thread) = slot.thread.clone() {
@@ -193,6 +226,9 @@ impl WorkerSubscriber for ThreadWorkerSubscriber {
 
     fn replayed(&self, event: &ScopedEnvelope) {
         self.view.replayed(event);
+    }
+    fn replay_finished(&self) {
+        self.view.replay_finished();
     }
     fn spoke(
         &self,

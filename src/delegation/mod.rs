@@ -21,6 +21,7 @@ mod ops;
 mod publish;
 mod readback;
 mod reconcile;
+mod release;
 mod run_log;
 mod rundir;
 pub(crate) mod services;
@@ -63,6 +64,9 @@ pub(crate) fn start(services: AppServices) {
                 Err(e) => tracing::error!("Cannot start delegation runtime: {e}"),
             }
             FINISHED.with(|s| s.set(true));
+            for waiter in AWAITING_START.with(|w| w.take()) {
+                let _ = waiter.send(());
+            }
         });
     });
 }
@@ -70,12 +74,20 @@ pub(crate) fn start(services: AppServices) {
 thread_local! {
     static STARTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FINISHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Those in [`ready`] while the startup runs.
+    static AWAITING_START: RefCell<Vec<tokio::sync::oneshot::Sender<()>>> =
+        const { RefCell::new(Vec::new()) };
 }
+
+/// How long [`ready`] waits for the startup to finish.
+const START_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Waits for startup reconciliation and socket binding. A failed startup stays unavailable.
 pub(crate) async fn ready() -> Option<Rc<Supervisor>> {
-    while STARTING.with(|s| s.get()) && !FINISHED.with(|s| s.get()) {
-        gtk4::glib::timeout_future(std::time::Duration::from_millis(10)).await;
+    if STARTING.with(|s| s.get()) && !FINISHED.with(|s| s.get()) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        AWAITING_START.with(|w| w.borrow_mut().push(tx));
+        let _ = gtk4::glib::future_with_timeout(START_WAIT, rx).await;
     }
     supervisor()
 }

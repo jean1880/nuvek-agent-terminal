@@ -17,7 +17,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use crate::adapter::Driver;
-use crate::delegation::{MessageId, WorkerId};
+use crate::delegation::{MessageId, RunId, WorkerId};
 use crate::redact::redact;
 
 /// Consecutive auto-wakes a parent may take with no user input between them. Past it, the news
@@ -45,6 +45,8 @@ pub enum Outcome {
     Failed,
     /// A message it sent its parent (`cross_agent_send` to `parent`): a report, a question.
     Message,
+    /// Its run has been going a long while. Only news: the run goes on, nothing is stopped.
+    StillRunning,
 }
 
 impl Outcome {
@@ -54,6 +56,7 @@ impl Outcome {
             Self::Interrupted => "finished: interrupted",
             Self::Failed => "finished: failed",
             Self::Message => "sent you a message",
+            Self::StillRunning => "is still running",
         }
     }
 }
@@ -70,6 +73,8 @@ pub enum Shown {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Item {
     pub worker: WorkerId,
+    /// The run whose end this is; `None` for a report or any other news.
+    pub run: Option<RunId>,
     pub name: String,
     pub driver: Driver,
     pub model: Option<String>,
@@ -86,6 +91,8 @@ pub struct Queue {
     /// Per sub-agent, the highest stream sequence a page shown to the parent covered.
     covered: HashMap<WorkerId, i64>,
     presented: VecDeque<MessageId>,
+    /// Run ends already queued: each is told once.
+    ended: VecDeque<(WorkerId, RunId)>,
     /// Items that gave way to [`MAX_PENDING`] since the last wake.
     dropped: usize,
     /// Items queued since the parent's thread was last told of what waits ([`Self::announced`]).
@@ -97,8 +104,19 @@ pub struct Queue {
 }
 
 impl Queue {
-    /// Queues `item` unless the parent was already shown it. False when it was.
+    /// Queues `item` unless the parent was already shown it, or its run's end was queued
+    /// before. False when it was.
     pub fn push(&mut self, item: Item) -> bool {
+        if let Some(run) = &item.run {
+            let end = (item.worker.clone(), run.clone());
+            if self.ended.contains(&end) {
+                return false;
+            }
+            if self.ended.len() >= PRESENTED_MEMORY {
+                self.ended.pop_front();
+            }
+            self.ended.push_back(end);
+        }
         let queued = self.insert(item);
         if queued {
             self.fresh += 1;
@@ -125,6 +143,11 @@ impl Queue {
             *seen = (*seen).max(through);
         }
         self.prune();
+    }
+
+    /// `worker` closed: it has no further news to compare against what was shown.
+    pub fn forget_worker(&mut self, worker: &WorkerId) {
+        self.covered.remove(worker);
     }
 
     /// These messages were presented to the parent.
@@ -448,6 +471,7 @@ mod tests {
     fn item(c: char, outcome: Outcome, text: &str, shown: Shown) -> Item {
         Item {
             worker: worker(c),
+            run: None,
             name: format!("worker-{c}"),
             driver: Driver::Agy,
             model: Some("gemini-pro".into()),
@@ -455,6 +479,25 @@ mod tests {
             text: text.into(),
             shown,
         }
+    }
+
+    #[test]
+    fn a_runs_end_is_queued_once() {
+        let run = |c: &str| RunId::from_suffix(&c.repeat(32)).unwrap();
+        let ended = |r: RunId, outcome| Item {
+            run: Some(r),
+            ..item('a', outcome, "done", Shown::Event(1))
+        };
+        let mut queue = Queue::default();
+        assert!(queue.push(ended(run("1"), Outcome::Completed)));
+        assert!(!queue.push(ended(run("1"), Outcome::Failed)));
+        let (taken, dropped) = queue.take();
+        assert_eq!(taken.len(), 1);
+        // Told already, so not again; what was taken and not delivered still comes back.
+        assert!(!queue.push(ended(run("1"), Outcome::Interrupted)));
+        queue.restore(taken, dropped);
+        assert_eq!(queue.pending(), 1);
+        assert!(queue.push(ended(run("2"), Outcome::Completed)));
     }
 
     #[test]
@@ -679,6 +722,7 @@ mod tests {
         let many: Vec<Item> = (0..MAX_PENDING)
             .map(|n| Item {
                 worker: WorkerId::from_suffix(&format!("{n:032x}")).unwrap(),
+                run: None,
                 name: name.clone(),
                 driver: Driver::Claude,
                 model: Some("模".repeat(300)),

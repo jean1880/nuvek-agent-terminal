@@ -84,6 +84,16 @@ pub struct ForkColumns {
     pub not_compared: [Vec<String>; 2],
 }
 
+/// Every stored compare group, by the key's prefix as a range so the primary key serves it
+/// (`';'` is the character after `':'`).
+const COMPARE_GROUPS_SQL: &str =
+    "SELECT value FROM meta WHERE key >= 'compare_group:' AND key < 'compare_group;'";
+
+/// [`COMPARE_GROUPS_SQL`], newest rows first, bounded.
+const COMPARE_SOURCES_SQL: &str = "SELECT value FROM meta
+     WHERE key >= 'compare_group:' AND key < 'compare_group;'
+     ORDER BY rowid DESC LIMIT 4096";
+
 impl Store {
     /// Where `thread` was forked from, if it is a fork. A malformed value is ignored (with a
     /// warning): the thread is then compared with nothing through it.
@@ -402,14 +412,33 @@ impl Store {
         })
     }
 
+    /// Takes a thread about to be deleted out of the comparisons, inside the delete's
+    /// transaction: detached from the group it is a side of
+    /// ([`Store::detach_compare_participant`], which drops a group left with no sides), and
+    /// every group it is the source of dropped, with its sides' links.
+    pub(super) fn forget_compare_thread(&self, thread: &str) -> Result<()> {
+        use agent_core::ask_several::{group_meta_key, participant_meta_key};
+        if let Some(group_id) = self.meta(&participant_meta_key(thread))? {
+            self.detach_compare_participant(&group_id, thread)?;
+        }
+        for group in self.compare_groups_for_source(thread)? {
+            for participant in &group.participants {
+                let key = participant_meta_key(&participant.thread_id);
+                if self.meta(&key)?.as_deref() == Some(group.id.as_str()) {
+                    self.delete_meta(&key)?;
+                }
+            }
+            self.delete_meta(&group_meta_key(&group.id))?;
+        }
+        Ok(())
+    }
+
     /// Returns all compare groups whose `source_thread` matches `source`, newest first.
     pub fn compare_groups_for_source(
         &self,
         source: &str,
     ) -> Result<Vec<agent_core::ask_several::CompareGroup>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT value FROM meta WHERE key LIKE 'compare_group:%'")?;
+        let mut stmt = self.conn.prepare(COMPARE_GROUPS_SQL)?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut groups = Vec::new();
         for row in rows {
@@ -430,9 +459,7 @@ impl Store {
     /// Sidebar comparison parents in one bounded meta scan, with no query per thread.
     /// Ceiling: the newest 4096 stored group rows; malformed rows are ignored.
     pub fn compare_sources(&self) -> Result<std::collections::HashMap<String, String>> {
-        let mut statement = self.conn.prepare(
-            "SELECT value FROM meta WHERE key LIKE 'compare_group:%' ORDER BY rowid DESC LIMIT 4096"
-        )?;
+        let mut statement = self.conn.prepare(COMPARE_SOURCES_SQL)?;
         let mut groups = Vec::new();
         for row in statement.query_map([], |r| r.get::<_, String>(0))? {
             if let Some(group) = agent_core::ask_several::CompareGroup::from_json(&row?) {
@@ -768,6 +795,70 @@ mod tests {
 
     fn texts(column: &CompareColumn) -> Vec<&str> {
         column.entries.iter().map(|e| e.text.as_str()).collect()
+    }
+
+    #[test]
+    fn deleting_a_thread_takes_it_out_of_its_comparisons() {
+        use agent_core::ask_several::{participant_meta_key, CompareGroup, CompareParticipant};
+        let s = Store::open_in_memory().unwrap();
+        let thread = || s.create_thread("/w", None).unwrap();
+        let (source, a, b) = (thread(), thread(), thread());
+        let side = |thread: &str| CompareParticipant {
+            thread_id: thread.to_owned(),
+            label: "Codex".into(),
+            driver: agent_core::adapter::Driver::Codex,
+            profile_id: None,
+            model: None,
+            after_seq: 0,
+        };
+        let group = CompareGroup {
+            id: "g1".into(),
+            source_thread: source.clone(),
+            prompt_preview: "ask".into(),
+            created_at: 1,
+            participants: vec![side(&a), side(&b)],
+            kept_thread: Some(a.clone()),
+        };
+        s.save_compare_group(&group).unwrap();
+
+        s.delete_thread(&a).unwrap();
+        let left = s.compare_group("g1").unwrap().expect("one side left");
+        assert_eq!(left.participants, vec![side(&b)]);
+        assert_eq!(left.kept_thread, None);
+
+        s.delete_thread(&b).unwrap();
+        assert_eq!(s.meta("compare_group:g1").unwrap(), None);
+
+        let c = thread();
+        s.save_compare_group(&CompareGroup {
+            participants: vec![side(&c)],
+            kept_thread: None,
+            ..group
+        })
+        .unwrap();
+        s.delete_thread(&source).unwrap();
+        assert_eq!(s.meta("compare_group:g1").unwrap(), None);
+        assert_eq!(s.meta(&participant_meta_key(&c)).unwrap(), None);
+    }
+
+    #[test]
+    fn compare_group_scans_search_the_meta_primary_key() {
+        let s = Store::open_in_memory().unwrap();
+        for sql in [COMPARE_GROUPS_SQL, COMPARE_SOURCES_SQL] {
+            let plan: Vec<String> = s
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .unwrap()
+                .query_map([], |r| r.get(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap();
+            assert!(
+                plan.iter()
+                    .any(|step| step.contains("USING INDEX sqlite_autoindex_meta_1")),
+                "{plan:?}"
+            );
+        }
     }
 
     #[test]

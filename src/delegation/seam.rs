@@ -152,6 +152,8 @@ pub(crate) trait CallDispatcher {
         peer: PeerFacts,
     ) -> LocalFuture<Result<Welcome, ToolError>>;
     fn call(&self, conn: ConnId, call: Call) -> LocalFuture<CallOutcome>;
+    /// The result of call `id` was written to the connection.
+    fn delivered(&self, conn: ConnId, id: u64);
     fn cancel(&self, conn: ConnId, id: u64);
     /// The connection is gone: release its waits. Accepted mutations carry on.
     fn closed(&self, conn: ConnId);
@@ -414,6 +416,9 @@ pub(crate) trait WorkerSubscriber {
     fn replayed(&self, env: &ScopedEnvelope) {
         self.scoped(env);
     }
+    /// All of the history has been replayed: what it left open and nothing alive will finish
+    /// can now be settled.
+    fn replay_finished(&self) {}
     fn registry(&self, root_thread: &str, workers: &[WorkerSummary]);
     /// `from` just sent `to` a task or a message: one of them started the other. Said once, as it
     /// is accepted, and never for history.

@@ -31,3 +31,5 @@ test-support = []
 
 [dev-dependencies]
 tempfile = "3"
+# The statement-cache test counts preparations through the authorizer.
+rusqlite = { version = "0.43", features = ["hooks"] }

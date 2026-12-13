@@ -1699,6 +1699,8 @@ pub struct AgentTerminalWindow {
     tag_colours: RefCell<std::collections::BTreeMap<String, agent_core::thread_tag::TagColour>>,
     /// Ask Several participant → source, loaded with the thread summaries.
     compare_sources: RefCell<std::collections::HashMap<String, String>>,
+    /// The comparison shelves of this window's built threads.
+    compare_strips: RefCell<Vec<std::rc::Rc<ask_several::CompareStrip>>>,
     summaries_loading: std::cell::Cell<bool>,
     /// The "stop running threads and close?" question is on screen.
     close_prompt_open: std::cell::Cell<bool>,
@@ -1800,6 +1802,7 @@ impl ObjectImpl for AgentTerminalWindow {
         self.start_checkpoint_watch();
         self.watch_focus();
         self.report_config_problem();
+        self.report_store_failure();
         self.flush_pending_spending_warnings();
         // Every dialog shown here closes on a press outside it, as Escape does.
         crate::dialogs::close_dialogs_on_outside_click(&*self.obj());
@@ -1920,7 +1923,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Tells the user, once, that their settings file could not be used.
+    /// Tells the user, once, that their settings file could not be used or written.
     /// Deferred to idle so the dialog has a presented window to attach to.
     fn report_config_problem(&self) {
         let Some(problem) = crate::config::take_load_problem() else {
@@ -1930,7 +1933,7 @@ impl AgentTerminalWindow {
         glib::idle_add_local_once(glib::clone!(
             #[weak]
             obj,
-            move || present_message(&obj, "Settings Not Loaded", &problem)
+            move || present_message(&obj, "Settings Problem", &problem)
         ));
     }
 
@@ -4823,6 +4826,7 @@ impl AgentTerminalWindow {
                     // flush_pending_save cannot try to remove an already-dead source.
                     imp.pending_save.replace(None);
                     imp.config.borrow().save();
+                    imp.report_config_problem();
                 }
             ),
         );
@@ -4852,7 +4856,9 @@ impl AgentTerminalWindow {
         if let Some(pending) = self.pending_save.borrow_mut().take() {
             pending.remove();
         }
-        self.config.borrow().save_checked()
+        let saved = self.config.borrow().save_checked();
+        self.report_config_problem();
+        saved
     }
 
     /// A settings switch over one config flag: starts at `get`, writes a change as `save` says,
@@ -4968,6 +4974,7 @@ impl AgentTerminalWindow {
             pending.remove();
             debug!("Flushing pending config save");
             self.config.borrow().save();
+            self.report_config_problem();
         }
     }
 
@@ -6757,12 +6764,25 @@ impl AgentTerminalWindow {
         );
     }
 
-    /// Says, once, that the store could not save something since the last time it said so
-    /// (the store writer logs each failure in full; this is what the user sees of it).
+    /// Says, once, that the store cannot be used, or could not save something since the last
+    /// time it said so (the log has each failure in full; this is what the user sees of it).
     fn report_store_failure(&self) {
-        if let Some(what) = threads::take_store_failure() {
-            self.show_toast(&format!("{what}. Some of a thread may not be saved."));
-        }
+        let Some(notice) = threads::take_store_failure() else {
+            return;
+        };
+        let Some(heading) = notice.heading else {
+            self.show_toast(&format!(
+                "{}. Some of a thread may not be saved.",
+                notice.text
+            ));
+            return;
+        };
+        let obj = self.obj();
+        glib::idle_add_local_once(glib::clone!(
+            #[weak]
+            obj,
+            move || present_message(&obj, heading, &notice.text)
+        ));
     }
 
     /// Checks every couple of seconds for tabs whose output has gone quiet.
@@ -11072,6 +11092,7 @@ mod tests {
 
         threads::tests::sidebar_focus_survives_refresh(window);
         threads::tests::sidebar_updates_in_place(window);
+        threads::tests::a_changed_row_is_redrawn_in_its_widget(window);
         threads::tests::sidebar_refresh_cost(window);
 
         // Archive and delete go through the store; the sidebar follows the loaded list.

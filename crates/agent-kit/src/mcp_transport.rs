@@ -53,6 +53,9 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     }
 }
 
+/// Writes `value` as one line. A write that fails, times out or is dropped may have left part
+/// of the line behind, so the writer is then dropped: `writer` is left `None`, nothing follows a
+/// partial line and the peer sees its end. A value over the frame budget writes nothing.
 pub async fn write_value<W: AsyncWrite + Unpin>(
     writer: &Arc<Mutex<Option<W>>>,
     value: Value,
@@ -70,11 +73,14 @@ pub async fn write_value<W: AsyncWrite + Unpin>(
     bytes.push(b'\n');
     tokio::time::timeout(timeout, async {
         let mut guard = writer.lock().await;
-        let writer = guard
-            .as_mut()
+        // Out of the slot until the whole line is out: only success puts it back.
+        let mut writer = guard
+            .take()
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
         writer.write_all(&bytes).await?;
-        writer.flush().await
+        writer.flush().await?;
+        *guard = Some(writer);
+        Ok::<_, io::Error>(())
     })
     .await
     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
@@ -249,6 +255,35 @@ mod tests {
                     .kind(),
                     io::ErrorKind::TimedOut
                 );
+            });
+    }
+    #[test]
+    fn a_write_cut_mid_line_leaves_no_writer_to_append_to_it() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let timeout = Duration::from_millis(10);
+                let value = serde_json::json!({"a":"0123456789"});
+                let (writer, mut peer) = tokio::io::duplex(4);
+                let writer = Arc::new(Mutex::new(Some(writer)));
+                let cut = write_value(&writer, value.clone(), 64, timeout).await;
+                assert_eq!(cut.unwrap_err().kind(), io::ErrorKind::TimedOut);
+                assert!(writer.lock().await.is_none());
+                let next = write_value(&writer, value.clone(), 64, timeout).await;
+                assert_eq!(next.unwrap_err().kind(), io::ErrorKind::NotConnected);
+                let mut received = Vec::new();
+                tokio::io::AsyncReadExt::read_to_end(&mut peer, &mut received)
+                    .await
+                    .unwrap();
+                assert_eq!(received, b"{\"a\"");
+
+                // An oversized value writes nothing, so the writer stays.
+                let (writer, _peer) = tokio::io::duplex(64);
+                let writer = Arc::new(Mutex::new(Some(writer)));
+                assert!(write_value(&writer, value, 4, timeout).await.is_err());
+                assert!(writer.lock().await.is_some());
             });
     }
     #[test]

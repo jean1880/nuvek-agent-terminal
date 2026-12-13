@@ -26,16 +26,20 @@ pub use agent_core::thread_tag::TagColour;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
 
-use crate::heal_tail::HealTails;
+use crate::heal_tail::{HealTails, LastRows};
 
 mod compare;
 pub mod delegation;
 pub mod delegation_typed;
+mod health;
 mod images;
+mod pool;
 mod preflight;
 mod review;
 mod schedules;
 mod schema_v11;
+mod schema_v12;
+mod schema_v13;
 mod schema_v8;
 mod search;
 mod spend;
@@ -43,6 +47,7 @@ mod spend;
 pub use compare::{
     kept_notice, CompareColumn, ForkColumns, KeepGroupOutcome, KeepOutcome, KeptFork, KeptGroup,
 };
+pub use health::{daily_quick_check, QuickCheck, LAST_QUICK_CHECK_KEY};
 pub use images::{ImagePlace, ImageRun, ImageWorker, StoredImage};
 pub use preflight::{BACKUP_DIR, PRE_V4_BACKUP_KEY};
 pub use review::ReviewDraft;
@@ -66,7 +71,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Schema version this build writes. Bump it and add a step to [`migrate`]. An existing store is
 /// only ever upgraded by the preflight (`preflight::run`), after a verified backup.
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 13;
 /// `PRAGMA synchronous = FULL`: a durable control write's level.
 const SYNC_FULL: i64 = 2;
 /// [`Store::meta`] key of the native sessions whose threads the user deleted (JSON list of
@@ -280,6 +285,31 @@ impl From<serde_json::Error> for StoreError {
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
+
+impl StoreError {
+    /// Another connection held the database past the busy timeout.
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self.sqlite_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        )
+    }
+
+    /// The file is damaged, or is not a database at all.
+    pub fn is_corrupt(&self) -> bool {
+        matches!(
+            self.sqlite_code(),
+            Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+        )
+    }
+
+    fn sqlite_code(&self) -> Option<rusqlite::ErrorCode> {
+        match self {
+            Self::Sqlite(rusqlite::Error::SqliteFailure(e, _)) => Some(e.code),
+            _ => None,
+        }
+    }
+}
 
 /// One row of the thread list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1331,6 +1361,176 @@ fn resume_mask(text: &mut String) -> Option<Mask> {
     Some(Mask::LineEnd(LineMask::default()))
 }
 
+/// The most ended streams a [`LiveGate`] remembers the mask of.
+const LIVE_RESUMES: usize = 4096;
+
+/// The delta gate ([`DeltaStreams`]) for one session's events as they are shown, so a view gets
+/// the text the store keeps: what a stream's redaction could still change is withheld until
+/// enough has followed, or its item or turn ends.
+#[derive(Default)]
+pub struct LiveGate {
+    streams: DeltaStreams,
+    /// How a stream that goes on after it ended is masked, from what was last shown of it.
+    resume: HashMap<GateKey, Mask>,
+    /// What each unfinished item's streams show, since their last snapshot: the store redacts
+    /// that whole again ([`Store::heal`]), so the view must too.
+    shown: HashMap<GateKey, (StreamKind, String)>,
+}
+
+impl LiveGate {
+    /// What may be shown for `env`: first what the streams it ends were still holding, then
+    /// `env` itself with only its safe text (nothing for a delta that has none yet).
+    pub fn pass(&mut self, mut env: Envelope) -> Vec<Envelope> {
+        let item = env.item.as_deref().map(scrub_item);
+        let ends = match (&env.event, item.as_deref()) {
+            (Event::ItemCompleted { .. }, Some(item)) => self.streams.finish_item("", item),
+            (Event::TurnCompleted { .. } | Event::SessionExited { .. }, _) => {
+                self.streams.finish_thread("")
+            }
+            _ => Vec::new(),
+        };
+        let turn_ended = matches!(
+            env.event,
+            Event::TurnCompleted { .. } | Event::SessionExited { .. }
+        );
+        let mut out = Vec::new();
+        let ended = self.end(ends, &mut out);
+        if turn_ended {
+            for item in ended {
+                self.heal(&item, &mut out);
+            }
+            self.shown.clear();
+        }
+        // A native frame may carry the very text withheld from a sibling delta.
+        if !matches!(env.event, Event::Unknown) {
+            env.raw = None;
+        }
+        let mut shown = true;
+        if let Some(item) = item.as_deref() {
+            match &mut env.event {
+                Event::ContentDelta { stream, text } => {
+                    let key = GateKey::new("", item, *stream);
+                    if !self.streams.is_open(&key) {
+                        let mask = self.resume.remove(&key);
+                        let ends = self.streams.open(&key, *stream, mask);
+                        self.end_and_heal(ends, &mut out);
+                    }
+                    *text = self.streams.push(&key, text);
+                    if !text.is_empty() {
+                        let (_, shown) = self
+                            .shown
+                            .entry(key.clone())
+                            .or_insert_with(|| (*stream, String::new()));
+                        shown.push_str(text);
+                    }
+                    self.note(key, text);
+                    shown = !text.is_empty();
+                }
+                Event::ContentSnapshot { stream, text } => {
+                    // The stream's whole text so far: it replaces what the deltas held.
+                    let key = GateKey::new("", item, *stream);
+                    self.streams.cancel(&key);
+                    let ends = self.streams.open(&key, *stream, None);
+                    self.end_and_heal(ends, &mut out);
+                    *text = self.streams.push(&key, text);
+                    self.shown.insert(key.clone(), (*stream, text.clone()));
+                    self.note(key, text);
+                }
+                _ => {}
+            }
+        }
+        // Where the store re-redacts an item: its completion (ahead of which the view takes the
+        // result) and each snapshot (after it).
+        let item = item.as_deref();
+        match (&env.event, item) {
+            (Event::ItemCompleted { .. }, Some(item)) => {
+                self.heal(item, &mut out);
+                self.shown.retain(|k, _| k.item != bounded(item));
+                out.push(env);
+            }
+            (Event::ContentSnapshot { .. }, Some(item)) => {
+                out.push(env);
+                self.heal(item, &mut out);
+            }
+            _ if shown => out.push(env),
+            _ => {}
+        }
+        out
+    }
+
+    /// Replaces what `item`'s streams show wherever redacting it whole changes it.
+    fn heal(&mut self, item: &str, out: &mut Vec<Envelope>) {
+        let item = bounded(item);
+        for (key, (stream, shown)) in self.shown.iter_mut().filter(|(k, _)| k.item == item) {
+            let whole = redact(shown);
+            if whole == *shown {
+                continue;
+            }
+            shown.clone_from(&whole);
+            out.push(
+                Envelope::new(Event::ContentSnapshot {
+                    stream: *stream,
+                    text: whole,
+                })
+                .item(key.item.as_str()),
+            );
+        }
+    }
+
+    /// [`Self::end`] for streams ended to make room, whose items the store heals at once.
+    fn end_and_heal(&mut self, ends: Vec<StreamEnd>, out: &mut Vec<Envelope>) {
+        for item in self.end(ends, out) {
+            self.heal(&item, out);
+        }
+    }
+
+    /// Records how `key`'s stream is masked if it ends after showing `text` last.
+    fn note(&mut self, key: GateKey, text: &str) {
+        match resume_mask(&mut text.to_owned()) {
+            Some(mask) => {
+                if self.resume.len() >= LIVE_RESUMES && !self.resume.contains_key(&key) {
+                    if let Some(any) = self.resume.keys().next().cloned() {
+                        self.resume.remove(&any);
+                    }
+                }
+                self.resume.insert(key, mask);
+            }
+            None => {
+                self.resume.remove(&key);
+            }
+        }
+    }
+
+    /// Shows what ended streams held; returns their items.
+    fn end(&mut self, ends: Vec<StreamEnd>, out: &mut Vec<Envelope>) -> Vec<String> {
+        let mut items = Vec::new();
+        for end in ends {
+            if end.text.is_empty() {
+                continue;
+            }
+            let text = redact(&end.text);
+            let key = GateKey::new("", &end.item, end.kind);
+            let (_, shown) = self
+                .shown
+                .entry(key.clone())
+                .or_insert_with(|| (end.kind, String::new()));
+            shown.push_str(&text);
+            self.note(key, &text);
+            if !items.contains(&end.item) {
+                items.push(end.item.clone());
+            }
+            out.push(
+                Envelope::new(Event::ContentDelta {
+                    stream: end.kind,
+                    text,
+                })
+                .item(end.item),
+            );
+        }
+        items
+    }
+}
+
 /// An imported history through a delta gate of its own: what [`Store::import_events`] stores,
 /// before it is scrubbed. Each stream's end is appended to its last row (by position), and a
 /// stream that goes on after it ended (a reused item, an eviction) is masked as a live one is.
@@ -1458,6 +1658,8 @@ pub struct Store {
     tails: RefCell<HealTails>,
     /// The gate streamed deltas pass before they are stored (see [`DeltaStreams`]).
     streams: RefCell<DeltaStreams>,
+    /// Where each stream written by this connection last stored a row ([`LastRows`]).
+    last_rows: RefCell<LastRows>,
     /// The database's canonical path (`None`: in memory), under which the writer publishes
     /// what its streams hold ([`HELD`]).
     path: Option<PathBuf>,
@@ -1466,7 +1668,8 @@ pub struct Store {
     publishes_held: Cell<bool>,
     /// Inside [`Store::batch`]: methods that open a transaction take a savepoint instead.
     in_batch: Cell<bool>,
-    /// `PRAGMA data_version` when the tails were last known to match the database. It changes
+    /// `PRAGMA data_version` when the tails and `last_rows` were last known to match the
+    /// database. It changes
     /// only when ANOTHER connection commits (a second process, a worker): rows the tails never
     /// saw, so every tail is then dropped before a heal trusts one.
     seen_version: Cell<i64>,
@@ -1481,9 +1684,14 @@ pub struct Store {
     /// Test hook: the next batch COMMIT fails.
     #[cfg(test)]
     fail_next_commit: Cell<bool>,
+    #[cfg(test)]
+    panic_next_commit: Cell<bool>,
     /// Test record of which heal ran: `[tail, sql]`.
     #[cfg(test)]
     heal_paths: Cell<[u32; 2]>,
+    /// Test count of the thread scans [`Store::last_stream_row`] ran.
+    #[cfg(test)]
+    stream_scans: Cell<u32>,
     /// Test hook: the `synchronous` switch this many switches from now fails.
     #[cfg(test)]
     fail_sync_switch_in: Cell<Option<u32>>,
@@ -1615,6 +1823,10 @@ impl Batch<'_> {
                 "injected commit failure",
             )));
         }
+        #[cfg(test)]
+        if self.store.panic_next_commit.replace(false) {
+            panic!("injected commit panic");
+        }
         if !self.alive() {
             return Err(StoreError::TransactionLost);
         }
@@ -1638,6 +1850,7 @@ impl Drop for Batch<'_> {
             let _ = store.conn.execute_batch("ROLLBACK");
         }
         store.streams.borrow_mut().rollback();
+        store.last_rows.borrow_mut().clear();
         let mut tails = store.tails.borrow_mut();
         tails.rollback();
         // Belt and braces: the batch's threads are not vouched for until they start afresh.
@@ -1674,26 +1887,7 @@ impl Drop for Store {
                 held.retain(|(p, _)| p != path);
             }
         }
-        let ends = self.streams.get_mut().finish_all();
-        if ends.iter().all(|end| end.text.is_empty()) {
-            return;
-        }
-        if !self.conn.is_autocommit() {
-            tracing::warn!(
-                streams = ends.len(),
-                "the store closed inside a transaction; what its open streams held is lost"
-            );
-            return;
-        }
-        let result = self
-            .scope(rusqlite::TransactionBehavior::Immediate)
-            .and_then(|tx| {
-                self.store_stream_ends(None, ends, true)?;
-                tx.commit()
-            });
-        if let Err(e) = result {
-            tracing::warn!(error = %e, "could not store the end of open streams at close");
-        }
+        self.end_streams();
     }
 }
 
@@ -1714,9 +1908,10 @@ impl Store {
     /// Opens (creating if needed) the database at `path`: parent directory
     /// `0700`, file `0600`, WAL mode, schema migrated.
     ///
-    /// An existing file goes through the upgrade preflight first (`preflight::run`): an older
-    /// schema is backed up, verified and migrated under the upgrade lock before anything else
-    /// writes to it. Only a missing file (a fresh install) is created and migrated directly.
+    /// An existing file goes through the upgrade preflight first (`preflight::run`, once per
+    /// process while the file stays at this build's schema): an older schema is backed up,
+    /// verified and migrated under the upgrade lock before anything else writes to it. Only a
+    /// missing file (a fresh install) is created and migrated directly.
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with(path, &preflight::Hooks::default())
     }
@@ -1733,7 +1928,7 @@ impl Store {
         let resolved;
         let path = if path.exists() {
             resolved = preflight::resolve(path)?;
-            preflight::run(&resolved, hooks)?;
+            preflight::run_once(&resolved, hooks)?;
             resolved.as_path()
         } else {
             let real_parent = std::fs::canonicalize(parent)?;
@@ -1789,7 +1984,12 @@ impl Store {
             #[cfg(test)]
             fail_next_commit: Cell::new(false),
             #[cfg(test)]
+            panic_next_commit: Cell::new(false),
+            #[cfg(test)]
             heal_paths: Cell::new([0, 0]),
+            last_rows: RefCell::default(),
+            #[cfg(test)]
+            stream_scans: Cell::new(0),
             #[cfg(test)]
             fail_sync_switch_in: Cell::new(None),
             #[cfg(test)]
@@ -1852,6 +2052,12 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn fail_next_batch_commit(&self) {
         self.fail_next_commit.set(true);
+    }
+
+    /// Test hook: the next batch COMMIT panics, outside every write's own guard.
+    #[cfg(test)]
+    pub(crate) fn panic_next_batch_commit(&self) {
+        self.panic_next_commit.set(true);
     }
 
     /// Test hook: the next COMMIT of a transaction of its own (a durable write's) fails.
@@ -1928,6 +2134,46 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn set_delta_gate(&self, enabled: bool) {
         self.streams.borrow_mut().enabled = enabled;
+    }
+
+    /// Ends every delta stream still open, storing what each held, redacted. A store does this
+    /// as it drops; the writer does it first, so its last checkpoint takes those rows too.
+    pub(crate) fn end_streams(&self) {
+        let ends = self.streams.borrow_mut().finish_all();
+        if ends.iter().all(|end| end.text.is_empty()) {
+            return;
+        }
+        if !self.conn.is_autocommit() {
+            tracing::warn!(
+                streams = ends.len(),
+                "the store closed inside a transaction; what its open streams held is lost"
+            );
+            return;
+        }
+        let result = self
+            .scope(rusqlite::TransactionBehavior::Immediate)
+            .and_then(|tx| {
+                self.store_stream_ends(None, ends, true)?;
+                tx.commit()
+            });
+        if let Err(e) = result {
+            tracing::warn!(error = %e, "could not store the end of open streams at close");
+        }
+    }
+
+    /// Caps the WAL file this connection leaves behind: once a checkpoint lets it restart, a
+    /// longer file is cut back to `bytes`.
+    pub(crate) fn set_journal_size_limit(&self, bytes: i64) -> Result<()> {
+        self.conn.pragma_update(None, "journal_size_limit", bytes)?;
+        Ok(())
+    }
+
+    /// This connection's `PRAGMA journal_size_limit` (-1: none).
+    #[cfg(test)]
+    pub(crate) fn journal_size_limit(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))?)
     }
 
     /// Sets this connection's automatic checkpoint threshold in pages (0: off; SQLite's default
@@ -2058,6 +2304,8 @@ impl Store {
     fn level_rollback(&self) {
         self.tails.borrow_mut().rollback();
         self.streams.borrow_mut().rollback();
+        // Not journalled: forgetting only costs a scan.
+        self.last_rows.borrow_mut().clear();
     }
 
     fn in_savepoint<T>(&self, name: &str, f: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
@@ -2147,10 +2395,10 @@ impl Store {
     }
 
     fn touch(&self, thread: &str, at: i64) -> Result<()> {
-        let n = self.conn.execute(
-            "UPDATE threads SET updated_at = ?2 WHERE id = ?1",
-            params![thread, at],
-        )?;
+        let n = self
+            .conn
+            .prepare_cached("UPDATE threads SET updated_at = ?2 WHERE id = ?1")?
+            .execute(params![thread, at])?;
         require_row(n, thread)
     }
 
@@ -2360,8 +2608,9 @@ impl Store {
         Ok(stmt.query_row(params![thread], summary_row).optional()?)
     }
 
-    /// Deletes a thread and, by foreign-key cascade, its events and provider threads. Only this
-    /// store's rows go: the agents' own session files (`native_id` references) are never touched.
+    /// Deletes a thread: its events first, then its row, whose foreign-key cascade takes its
+    /// provider threads and other rows. Only this store's rows go: the agents' own session files
+    /// (`native_id` references) are never touched.
     ///
     /// The native sessions it held are remembered as dismissed ([`Store::native_dismissed`]), so
     /// listing the agents' recent sessions does not bring a deleted thread straight back.
@@ -2398,9 +2647,15 @@ impl Store {
                 .filter_map(|pt| pt.native_id.map(|n| (pt.driver, n)))
                 .collect();
             self.add_dismissed(&natives)?;
+            // Before the thread's own link to its group goes.
+            self.forget_compare_thread(t)?;
             for key in thread_meta_keys(t) {
                 self.delete_meta(&key)?;
             }
+            // The events first: left to the cascade, deleting the thread's provider threads
+            // rewrites every event that named one, only for it to be removed.
+            self.conn
+                .execute("DELETE FROM events WHERE thread_id = ?1", params![t])?;
             let n = self
                 .conn
                 .execute("DELETE FROM threads WHERE id = ?1", params![t])?;
@@ -2569,9 +2824,8 @@ impl Store {
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
         Ok(self
             .conn
-            .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
-                r.get(0)
-            })
+            .prepare_cached("SELECT value FROM meta WHERE key = ?1")?
+            .query_row(params![key], |r| r.get(0))
             .optional()?)
     }
 
@@ -2579,18 +2833,20 @@ impl Store {
     /// user-chosen names; never agent or user text (that goes through a redacting writer, such
     /// as [`Store::set_pending_prompt`]).
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO meta (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, value],
-        )?;
+        self.conn
+            .prepare_cached(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )?
+            .execute(params![key, value])?;
         Ok(())
     }
 
     /// Removes an app value entirely; removing a missing key is harmless.
     pub fn delete_meta(&self, key: &str) -> Result<()> {
         self.conn
-            .execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+            .prepare_cached("DELETE FROM meta WHERE key = ?1")?
+            .execute(params![key])?;
         Ok(())
     }
 
@@ -2804,15 +3060,7 @@ impl Store {
 
     /// Renumbers the pinned threads 0..n, keeping their order.
     fn renumber_pins(&self) -> Result<()> {
-        self.conn.execute(
-            "UPDATE threads SET pin_rank = (
-                 SELECT COUNT(*) FROM threads o
-                 WHERE o.pin_rank IS NOT NULL
-                   AND (o.pin_rank < threads.pin_rank
-                        OR (o.pin_rank = threads.pin_rank AND o.rowid < threads.rowid)))
-             WHERE pin_rank IS NOT NULL",
-            [],
-        )?;
+        self.conn.execute(RENUMBER_PINS_SQL, [])?;
         Ok(())
     }
 
@@ -2911,17 +3159,32 @@ impl Store {
         tx.commit()
     }
 
-    /// Makes sure `events_outcomes` exists: the partial index over turn ends and process starts
-    /// and exits that the thread list reads each thread's error mark through. Idempotent: when it
-    /// exists, this is one read of `sqlite_master` and takes no write lock. Building it parses
-    /// every stored event once, so the store writer makes it after open, off the main thread;
-    /// never in a migration (an older build ignores it). Without it the list is only slower.
+    /// Makes sure `events_turn_ends` and `events_sessions` exist: the partial indexes over turn
+    /// ends, and process starts and exits, that the thread list reads each thread's error mark
+    /// through. Idempotent: when they exist, this is a read of `sqlite_master` and takes no write
+    /// lock. Building them parses every stored event, so the store writer makes them after open,
+    /// off the main thread; never in a migration (an older build ignores them). Without them the
+    /// list is only slower. The one index they replace is dropped.
     pub fn ensure_outcome_index(&self) -> Result<()> {
-        if self.has_objects(&[schema_v11::OUTCOME_INDEX])? {
+        if self.has_objects(&[schema_v11::TURN_END_INDEX, schema_v11::SESSION_INDEX])?
+            && !self.has_objects(&[schema_v11::OLD_OUTCOME_INDEX])?
+        {
             return Ok(());
         }
         let tx = self.write_txn()?;
         self.conn.execute_batch(schema_v11::OUTCOME_INDEX_SQL)?;
+        tx.commit()
+    }
+
+    /// Makes sure `events_attachments` exists: the partial index the attachment sweep and
+    /// [`Store::thread_images`] read through. As [`Store::ensure_outcome_index`]: one read once
+    /// it exists, made by the store writer after open, never in a migration.
+    pub fn ensure_attachment_index(&self) -> Result<()> {
+        if self.has_objects(&[schema_v11::ATTACHMENT_INDEX])? {
+            return Ok(());
+        }
+        let tx = self.write_txn()?;
+        self.conn.execute_batch(schema_v11::ATTACHMENT_INDEX_SQL)?;
         tx.commit()
     }
 
@@ -3190,6 +3453,7 @@ impl Store {
                         self.tails.borrow_mut().refuse(thread, item);
                     } else {
                         self.tails.borrow_mut().arm(thread, item);
+                        self.last_rows.borrow_mut().started(thread, item);
                     }
                 } else {
                     self.tails.borrow_mut().arm(thread, item);
@@ -3244,13 +3508,23 @@ impl Store {
     ) -> Result<i64> {
         let json = serde_json::to_string(scrubbed)?;
         self.conn
-            .execute(
+            .prepare_cached(
                 "INSERT INTO events (thread_id, provider_thread_id, at, envelope_json)
                  VALUES (?1, ?2, ?3, ?4)",
-                params![thread, provider_thread, at, json],
-            )
+            )?
+            .execute(params![thread, provider_thread, at, json])
             .map_err(|e| fk_or(e, thread))?;
-        Ok(self.conn.last_insert_rowid())
+        let seq = self.conn.last_insert_rowid();
+        if let (
+            Some(item),
+            Event::ContentDelta { stream, .. } | Event::ContentSnapshot { stream, .. },
+        ) = (&scrubbed.item, &scrubbed.event)
+        {
+            self.last_rows
+                .borrow_mut()
+                .stored(thread, item, *stream, seq);
+        }
+        Ok(seq)
     }
 
     /// Stores what ended streams still held ([`DeltaStreams`]): appended to each stream's last
@@ -3420,8 +3694,9 @@ impl Store {
     }
 
     /// The `seq` of the last row of `item`'s `stream` (a delta or a snapshot): from the item's
-    /// trusted tail when it has one (it holds every row), else by a scan of the thread from its
-    /// newest row back, with no window: a row older than [`HEAL_WINDOW`] is still the context
+    /// trusted tail when it has one (it holds every row), else from what this connection last
+    /// wrote ([`LastRows`]), else by a scan of the thread from its newest row back, with no
+    /// window: a row older than [`HEAL_WINDOW`] is still the context
     /// this stream lost.
     fn last_stream_row(&self, thread: &str, item: &str, stream: StreamKind) -> Result<Option<i64>> {
         if let Some(streams) = self.tails.borrow().trusted(thread, item) {
@@ -3432,6 +3707,12 @@ impl Store {
                 .map(|(seq, _)| *seq)
                 .next());
         }
+        self.drop_if_written_elsewhere()?;
+        if let Some(known) = self.last_rows.borrow_mut().last(thread, item, stream) {
+            return Ok(known);
+        }
+        #[cfg(test)]
+        self.stream_scans.set(self.stream_scans.get() + 1);
         let needle = format!("\"item\":{}", serde_json::to_string(item)?);
         let mut stmt = self.conn.prepare(
             "SELECT seq, envelope_json FROM events
@@ -3456,6 +3737,23 @@ impl Store {
             }
         }
         Ok(None)
+    }
+
+    /// Drops what is remembered of the rows (the heal tails and the streams' last rows) when
+    /// another connection has committed since they were last known good: they may miss its
+    /// rows. Whether it had.
+    fn drop_if_written_elsewhere(&self) -> Result<bool> {
+        let version: i64 = self
+            .conn
+            .query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        if version == self.seen_version.get() {
+            return Ok(false);
+        }
+        tracing::warn!("another connection wrote to the store; heal tails dropped");
+        self.tails.borrow_mut().reset_all();
+        self.last_rows.borrow_mut().clear();
+        self.seen_version.set(version);
+        Ok(true)
     }
 
     /// The store writer publishes what its streams hold, for the app's other connections to
@@ -3518,18 +3816,9 @@ impl Store {
     /// reaches the rows the scan cannot).
     fn heal(&self, thread: &str, item: &str) -> Result<()> {
         let mut tail = self.tails.borrow().trusted(thread, item);
-        if tail.is_some() {
-            // Another connection committed since the tails were last known good: they may
-            // miss its rows (a fragment of this very item). Drop them all and scan.
-            let version: i64 = self
-                .conn
-                .query_row("PRAGMA data_version", [], |r| r.get(0))?;
-            if version != self.seen_version.get() {
-                tracing::warn!("another connection wrote to the store; heal tails dropped");
-                self.tails.borrow_mut().reset_all();
-                self.seen_version.set(version);
-                tail = None;
-            }
+        // Another connection's rows (a fragment of this very item) are not in the tail: scan.
+        if tail.is_some() && self.drop_if_written_elsewhere()? {
+            tail = None;
         }
         #[cfg(test)]
         {
@@ -3719,10 +4008,17 @@ impl Store {
     ) -> Result<usize> {
         // Gated and scrubbed before the write lock is taken, so the main connection (live
         // events) waits only for the inserts.
-        let rows: Vec<String> = gate_import(thread, envs, self.streams.borrow().enabled)
-            .into_iter()
-            .map(|env| Ok(serde_json::to_string(&scrub_envelope(env)?)?))
-            .collect::<Result<_>>()?;
+        let rows: Vec<(Option<i64>, String)> =
+            gate_import(thread, envs, self.streams.borrow().enabled)
+                .into_iter()
+                .map(|env| {
+                    // A turn whose source gave no time is dated 0, which the spending history
+                    // leaves out: dated now, old turns would count as today's.
+                    let untimed_turn = matches!(env.event, Event::TurnCompleted { .. });
+                    let at = env.at.or(untimed_turn.then_some(0));
+                    Ok((at, serde_json::to_string(&scrub_envelope(env)?)?))
+                })
+                .collect::<Result<_>>()?;
         let tx = self.write_txn()?;
         let existing: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM events WHERE thread_id = ?1",
@@ -3732,13 +4028,13 @@ impl Store {
         if existing > 0 {
             return Ok(0);
         }
-        let at = self.now();
-        for json in &rows {
+        let now = self.now();
+        for (at, json) in &rows {
             self.conn
                 .execute(
                     "INSERT INTO events (thread_id, provider_thread_id, at, envelope_json)
                      VALUES (?1, ?2, ?3, ?4)",
-                    params![thread, provider_thread, at, json],
+                    params![thread, provider_thread, at.unwrap_or(now), json],
                 )
                 .map_err(|e| fk_or(e, thread))?;
         }
@@ -3974,15 +4270,13 @@ impl Store {
     /// Every attachment id any stored event refers to, in every thread: what the blob store's
     /// sweep must keep. Refs are read from a user message's `ItemStarted.input.attachments` and
     /// from `Event::Attachments`; only content addresses count ([`AttachmentRef::valid_id`]). The
-    /// `LIKE` only skips rows cheaply; each candidate is read as plain JSON, not as an
+    /// substring test only picks the rows (through `events_attachments`); each candidate is read as plain JSON, not as an
     /// [`Envelope`], so a row this build cannot decode still keeps its images, and only the `id`
     /// of a ref is needed.
     ///
     /// [`AttachmentRef::valid_id`]: agent_core::attachment::AttachmentRef::valid_id
     pub fn attachment_ids(&self) -> Result<HashSet<String>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT envelope_json FROM events WHERE envelope_json LIKE '%\"attachments\"%'",
-        )?;
+        let mut stmt = self.conn.prepare(ATTACHMENT_ROWS_SQL)?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = HashSet::new();
         for row in rows {
@@ -4522,6 +4816,18 @@ fn status_name(status: ItemStatus) -> &'static str {
     }
 }
 
+/// [`Store::renumber_pins`]' update, over `threads_pinned`'s rows.
+const RENUMBER_PINS_SQL: &str = "UPDATE threads SET pin_rank = (
+         SELECT COUNT(*) FROM threads o
+         WHERE o.pin_rank IS NOT NULL
+           AND (o.pin_rank < threads.pin_rank
+                OR (o.pin_rank = threads.pin_rank AND o.rowid < threads.rowid)))
+     WHERE pin_rank IS NOT NULL";
+
+/// The rows [`Store::attachment_ids`] reads, by `events_attachments`' own term.
+const ATTACHMENT_ROWS_SQL: &str =
+    "SELECT envelope_json FROM events WHERE instr(envelope_json, '\"attachments\"') > 0";
+
 /// The columns of a [`ThreadSummary`], before its `WHERE` / `ORDER BY`.
 const SUMMARY_SQL: &str = "SELECT t.id, t.title, t.cwd, t.updated_at,
             p.driver, p.model,
@@ -4530,26 +4836,23 @@ const SUMMARY_SQL: &str = "SELECT t.id, t.title, t.cwd, t.updated_at,
             (SELECT group_concat(g.tag, char(31)) FROM thread_tags g WHERE g.thread_id = t.id),
             (SELECT json_array(e.seq, json_extract(e.envelope_json, '$.event')) FROM events e
              WHERE e.thread_id = t.id
-               AND json_extract(e.envelope_json, '$.event.type') IN ('turn_completed', 'session_started', 'session_exited')
                AND json_extract(e.envelope_json, '$.event.type') = 'turn_completed'
                AND json_extract(e.envelope_json, '$.event.state') IN ('failed', 'completed')
-               AND e.seq > COALESCE((SELECT CAST(m.value AS INTEGER) FROM meta m
-                                     WHERE m.key = 'thread_error_dismissed:' || t.id), 0)
+               AND e.seq > COALESCE(CAST(d.value AS INTEGER), 0)
              ORDER BY e.seq DESC LIMIT 1),
             (SELECT json_array(e.seq, json_extract(e.envelope_json, '$.event')) FROM events e
              WHERE e.thread_id = t.id
-               AND json_extract(e.envelope_json, '$.event.type') IN ('turn_completed', 'session_started', 'session_exited')
+               AND json_extract(e.envelope_json, '$.event.type') IN ('session_started', 'session_exited')
                AND (json_extract(e.envelope_json, '$.event.type') = 'session_started'
-                    OR (json_extract(e.envelope_json, '$.event.type') = 'session_exited'
-                        AND json_extract(e.envelope_json, '$.event.expected') = 0))
-               AND e.seq > COALESCE((SELECT CAST(m.value AS INTEGER) FROM meta m
-                                     WHERE m.key = 'thread_error_dismissed:' || t.id), 0)
+                    OR json_extract(e.envelope_json, '$.event.expected') = 0)
+               AND e.seq > COALESCE(CAST(d.value AS INTEGER), 0)
              ORDER BY e.seq DESC LIMIT 1)
      FROM threads t
      LEFT JOIN provider_threads p ON p.id = COALESCE(
          t.active_provider_thread,
          (SELECT id FROM provider_threads q WHERE q.thread_id = t.id
-          ORDER BY q.created_at DESC, q.rowid DESC LIMIT 1))";
+          ORDER BY q.created_at DESC, q.rowid DESC LIMIT 1))
+     LEFT JOIN meta d ON d.key = 'thread_error_dismissed:' || t.id";
 
 /// Excludes the hidden backing thread of a supervised child (by join, not by a new
 /// column on `threads`). Root threads stay visible: a root worker never has a backing thread.
@@ -4869,6 +5172,15 @@ fn migrate_locked_to(conn: &Connection, current: i64, target: i64) -> Result<()>
         // Strictly additive: a column and new, empty tables; no rebuild, no event read.
         conn.execute_batch(schema_v11::SCHEMA_V11)?;
     }
+    if current < 12 && target >= 12 {
+        // Indexes only: no table rebuild.
+        conn.execute_batch(schema_v12::SCHEMA_V12)?;
+    }
+    if current < 13 && target >= 13 {
+        // A tree goes as deep as its agents take it: the workers' depth check is loosened in
+        // place, no rebuild.
+        schema_v13::migrate(conn)?;
+    }
     let broken: Option<String> = conn
         .query_row(
             "SELECT \"table\" FROM pragma_foreign_key_check LIMIT 1",
@@ -4918,6 +5230,32 @@ const SCHEMA_V1: &str = "CREATE TABLE threads (
      );
      CREATE INDEX events_thread_seq ON events(thread_id, seq);
      INSERT INTO schema_version (version) VALUES (1);";
+
+#[cfg(test)]
+mod open_failure_tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_failure_is_told_apart_from_damage() {
+        let busy: StoreError = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        )
+        .into();
+        assert!(busy.is_busy() && !busy.is_corrupt());
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_database_is_said_to_be_corrupt_and_left_alone() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("threads.db");
+        let junk = b"not a database, but longer than a header".repeat(200);
+        std::fs::write(&path, &junk).expect("write");
+        let error = Store::open(&path).map(drop).expect_err("refused");
+        assert!(error.is_corrupt(), "{error}");
+        assert_eq!(std::fs::read(&path).expect("read"), junk);
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -5040,6 +5378,85 @@ mod tests {
             Some("recover me")
         );
         assert!(!s.has_messages(&t).unwrap());
+    }
+
+    #[test]
+    fn the_writers_hot_statements_stay_prepared() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let mut s = Store::open_in_memory().expect("open");
+        let t = s.create_thread("/p", None).expect("thread");
+        let env = Envelope::new(Event::Error {
+            message: "x".into(),
+        });
+        // SQLite asks the authorizer only while it prepares a statement.
+        let asked = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&asked);
+        s.conn
+            .authorizer(Some(move |_: rusqlite::hooks::AuthContext<'_>| {
+                seen.fetch_add(1, Ordering::Relaxed);
+                rusqlite::hooks::Authorization::Allow
+            }))
+            .expect("authorizer");
+        let run = || {
+            s.insert_event(&t, None, 1, &env).expect("event");
+            s.touch(&t, 1).expect("touch");
+            s.set_meta("k", "v").expect("set");
+            s.meta("k").expect("get");
+            s.delete_meta("k").expect("delete");
+        };
+        run();
+        assert!(asked.swap(0, Ordering::Relaxed) > 0);
+        run();
+        assert_eq!(asked.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn deleting_a_thread_does_not_rewrite_its_events_first() {
+        // The WAL frames `delete` writes for a thread of 2,000 events, past what the page cache
+        // holds, so rows written and then removed reach the WAL twice.
+        let frames = |delete: fn(&Store, &str)| {
+            let dir = tempfile::tempdir().expect("tmp");
+            let path = dir.path().join("threads.db");
+            let s = Store::open(&path).expect("open");
+            s.set_autocheckpoint(0).expect("no autocheckpoint");
+            let t = s.create_thread("/w", None).expect("thread");
+            let p = s
+                .add_provider_thread(&t, "claude", "opus")
+                .expect("provider");
+            let env = Envelope::new(Event::Error {
+                message: "x".repeat(1000),
+            });
+            s.atomically(|s| {
+                for _ in 0..2000 {
+                    s.insert_event(&t, Some(&p), 1, &env)?;
+                }
+                Ok(())
+            })
+            .expect("events");
+            // As the app meets it: a store read back from disk, not the one that made it.
+            drop(s);
+            let s = Store::open(&path).expect("reopen");
+            s.set_autocheckpoint(0).expect("no autocheckpoint");
+            s.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                .expect("an empty WAL");
+            delete(&s, &t);
+            let left: i64 = s
+                .conn
+                .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+                .expect("count");
+            assert_eq!(left, 0);
+            s.checkpoint().expect("checkpoint").wal_frames
+        };
+        let cascade = frames(|s, t| {
+            s.conn
+                .execute("DELETE FROM threads WHERE id = ?1", params![t])
+                .expect("cascade");
+        });
+        let deleted = frames(|s, t| s.delete_thread(t).expect("delete"));
+        assert!(deleted < cascade, "{deleted} >= {cascade}");
     }
 
     #[test]
@@ -7663,8 +8080,7 @@ mod tests {
     }
 
     /// A v9 store (as a 1.1 beta wrote it) is brought to v10 keeping every operation, its rowid
-    /// and its carried epoch; the rebuilt table keeps its checks, and workers gain their driver
-    /// index.
+    /// and its carried epoch; the rebuilt table keeps its checks.
     #[test]
     fn a_v9_database_migrates_to_v10_keeping_every_operation() {
         let conn = v8_fixture();
@@ -7709,7 +8125,7 @@ mod tests {
                 |r| r.get(0),
             )
             .expect("index");
-        assert_eq!(indexed, 1);
+        assert_eq!(indexed, 0, "dropped by a later step");
         // The checks came back with the table: frozen fields, carried epochs, the target's root.
         let refused = |sql: &str| assert!(conn.execute_batch(sql).is_err(), "accepted: {sql}");
         refused("UPDATE delegation_operations SET target_worker_id = 'w_root' WHERE id = 'op1'");
@@ -8668,6 +9084,69 @@ mod tests {
         assert_eq!(leaks(&tail), 0);
         assert!(leaks(&sql) > 0, "the scan's window really was exceeded");
         assert_eq!(tail.heal_paths.get(), [1, 0]);
+    }
+
+    #[test]
+    fn a_stream_of_a_fresh_or_ended_item_is_found_without_a_scan() {
+        let s = store();
+        let t = s.create_thread("/", None).expect("t");
+        let add = |env: &Envelope| s.append_event(&t, None, env).expect("append");
+        let thought = |text: &str| {
+            Envelope::new(Event::ContentDelta {
+                stream: StreamKind::Reasoning,
+                text: text.into(),
+            })
+            .item("a1")
+        };
+        add(&started("a1", ItemKind::AssistantMessage));
+        // A snapshot ends the tail's trust; the item's other stream still has no row.
+        add(&Envelope::new(Event::ContentSnapshot {
+            stream: StreamKind::Assistant,
+            text: "so far\n".into(),
+        })
+        .item("a1"));
+        add(&thought("hm\n"));
+        // A turn's end clears the tails; both streams go on afterwards.
+        add(&Envelope::new(Event::TurnCompleted {
+            state: TurnState::Completed,
+            usage: None,
+            cost_usd: None,
+            error: None,
+            model: None,
+            billing: None,
+        }));
+        add(&delta("a1", "more\n"));
+        add(&thought("again\n"));
+        assert_eq!(s.stream_scans.get(), 0);
+    }
+
+    #[test]
+    fn a_rollback_or_another_writer_sends_a_stream_back_to_the_scan() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("threads.db");
+        let s = Store::open(&path).expect("open");
+        let t = s.create_thread("/", None).expect("t");
+        let end = Envelope::new(Event::TurnCompleted {
+            state: TurnState::Completed,
+            usage: None,
+            cost_usd: None,
+            error: None,
+            model: None,
+            billing: None,
+        });
+        let add = |env: &Envelope| s.append_event(&t, None, env).expect("append");
+        add(&started("a1", ItemKind::AssistantMessage));
+        add(&delta("a1", "one\n"));
+        add(&end);
+        s.fail_next_append.set(true);
+        assert!(s.append_event(&t, None, &delta("a1", "lost\n")).is_err());
+        add(&delta("a1", "two\n"));
+        assert_eq!(s.stream_scans.get(), 1, "after a rollback");
+        add(&end);
+        let other = Store::open(&path).expect("another connection");
+        other.create_thread("/", None).expect("a commit elsewhere");
+        add(&delta("a1", "three\n"));
+        assert_eq!(s.stream_scans.get(), 2, "after another writer");
     }
 
     #[test]
@@ -9789,5 +10268,97 @@ mod tests {
             queued[queued.len() * 99 / 100].as_secs_f64() * 1e6,
         );
         assert_eq!(writer.failures().0, 0);
+    }
+
+    /// What a view shows of `item`: deltas appended, a snapshot replacing them.
+    fn shown_text<'a>(envs: impl Iterator<Item = &'a Envelope>, item: &str) -> String {
+        let mut text = String::new();
+        for env in envs.filter(|e| e.item.as_deref() == Some(item)) {
+            match &env.event {
+                Event::ContentDelta { text: t, .. } => text.push_str(t),
+                Event::ContentSnapshot { text: t, .. } => text.clone_from(t),
+                _ => {}
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn a_live_gate_shows_what_the_store_keeps_for_split_secrets() {
+        const TOKEN: &str = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+        let store = store();
+        let thread = store.create_thread("/w", None).expect("thread");
+        let mut live = LiveGate::default();
+        let shapes = [
+            format!("use {TOKEN} now"),
+            format!("password=hunter2hunter2 and {TOKEN}\nnext line"),
+            format!("Authorization: Bearer {TOKEN}"),
+            format!("curl -u user:{TOKEN} https://x.test"),
+            "-----BEGIN KEY-----\nc2VjcmV0c2VjcmV0\n-----END KEY----- done".to_owned(),
+        ];
+        let completed = |item: &str| {
+            Envelope::new(Event::ItemCompleted {
+                status: ItemStatus::Completed,
+                output: None,
+                error: None,
+            })
+            .item(item)
+        };
+        let mut n = 0;
+        for whole in &shapes {
+            for at in (0..=whole.len()).step_by(3) {
+                // Completed, or left open for the turn's end.
+                for completes in [true, false] {
+                    n += 1;
+                    let item = format!("item-{n}");
+                    let mut envs: Vec<Envelope> = [&whole[..at], &whole[at..]]
+                        .iter()
+                        .map(|c| Envelope::delta(item.clone(), StreamKind::Assistant, *c))
+                        .collect();
+                    if completes {
+                        envs.push(completed(&item));
+                    }
+                    envs.push(Envelope::turn_completed(TurnState::Completed, None));
+                    let mut view = Vec::new();
+                    for env in envs {
+                        store.append_event(&thread, None, &env).expect("append");
+                        view.extend(live.pass(env));
+                    }
+                    let stored = store.events(&thread, None, usize::MAX).expect("events");
+                    assert_eq!(
+                        shown_text(view.iter(), &item),
+                        shown_text(stored.iter().map(|(_, e)| e), &item),
+                        "{whole:?} split at {at}, completes {completes}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Whatever fragments got through, completing the item replaces what is shown with its
+    /// whole text redacted, as the store does with its rows.
+    #[test]
+    fn a_live_gate_redacts_an_items_whole_text_again_when_it_completes() {
+        let mut live = LiveGate::default();
+        let fragments = "key ghp_0123456789abcdefghij".to_owned() + "ABCDEFGHIJ012345 end";
+        live.shown.insert(
+            GateKey::new("", "i", StreamKind::Assistant),
+            (StreamKind::Assistant, fragments.clone()),
+        );
+        let out = live.pass(
+            Envelope::new(Event::ItemCompleted {
+                status: ItemStatus::Completed,
+                output: None,
+                error: None,
+            })
+            .item("i"),
+        );
+        assert!(
+            matches!(&out[0].event, Event::ContentSnapshot { text, .. }
+                if *text == redact(&fragments) && *text != fragments),
+            "{out:?}"
+        );
+        assert!(matches!(out[1].event, Event::ItemCompleted { .. }));
+        assert!(live.shown.is_empty());
     }
 }

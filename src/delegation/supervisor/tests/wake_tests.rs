@@ -10,15 +10,15 @@ type Seen = Rc<RefCell<Vec<Envelope>>>;
 /// The root's fake Claude, in its own directory (the child's writes the shared one): it takes
 /// the handshake, ends Claude's prompt-less init turn, then logs every line it is sent and
 /// completes a turn for each prompt, holding that turn while a `hold` file exists.
-struct Root {
+pub(super) struct Root {
     dir: PathBuf,
-    session: Rc<ChatSession>,
+    pub(super) session: Rc<ChatSession>,
     seen: Seen,
     thread: String,
 }
 
 impl Root {
-    fn prompts(&self) -> String {
+    pub(super) fn prompts(&self) -> String {
         std::fs::read_to_string(self.dir.join("prompts.log")).unwrap_or_default()
     }
 
@@ -50,7 +50,7 @@ impl Root {
             .count()
     }
 
-    fn hold(&self, on: bool) {
+    pub(super) fn hold(&self, on: bool) {
         let path = self.dir.join("hold");
         if on {
             std::fs::write(path, "").unwrap();
@@ -60,7 +60,11 @@ impl Root {
     }
 }
 
-async fn root_session(sup: &Rc<Supervisor>, dir: &std::path::Path, root: &WorkerId) -> Root {
+pub(super) async fn root_session(
+    sup: &Rc<Supervisor>,
+    dir: &std::path::Path,
+    root: &WorkerId,
+) -> Root {
     let rdir = dir.join("root");
     std::fs::create_dir(&rdir).unwrap();
     let script = rdir.join("agent.sh");
@@ -133,13 +137,9 @@ fn worker_of(receipt: &Value) -> WorkerId {
     WorkerId::parse(receipt["worker_id"].as_str().unwrap()).unwrap()
 }
 
-/// Longer than a coalescing delay and a retry together: what has not happened by then is not
-/// merely late.
-async fn settle() {
-    glib::timeout_future(
-        crate::delegation::wake::WAKE_COALESCE + crate::delegation::wake::WAKE_RETRY * 2,
-    )
-    .await;
+/// Far longer than a coalescing delay: what has not happened by then is not merely late.
+pub(super) async fn settle() {
+    glib::timeout_future(crate::delegation::wake::WAKE_COALESCE * 6).await;
 }
 
 async fn completed(sup: &Rc<Supervisor>, worker: &WorkerId) {
@@ -153,7 +153,7 @@ async fn completed(sup: &Rc<Supervisor>, worker: &WorkerId) {
 }
 
 /// The root's held turn ends, as the window reports it.
-async fn release(sup: &Rc<Supervisor>, root: &Root) {
+pub(super) async fn release(sup: &Rc<Supervisor>, root: &Root) {
     let ended = root.turns_ended();
     root.hold(false);
     pump_until(|| root.turns_ended() > ended && !root.session.status().running_turn).await;
@@ -244,6 +244,34 @@ fn a_busy_root_that_did_not_wait_is_told_after_its_turn() {
             .prompts()
             .contains(&format!("{worker}) finished: completed.")));
         assert_eq!(r.notices().len(), 1);
+        r.session.shutdown(false);
+        stop(&sup).await;
+    });
+}
+
+#[test]
+fn a_busy_root_has_nothing_framed_and_is_offered_its_news_once_when_idle() {
+    in_context(async {
+        let (dir, sup, root) = harness();
+        let r = root_session(&sup, dir.path(), &root).await;
+        r.hold(true);
+        r.session.send_prompt("busy with my own work");
+        pump_until(|| r.prompts().contains("busy with my own work")).await;
+        let worker = worker_of(
+            &sup.spawn_worker(&root, spawn_request("wake-framing"))
+                .await
+                .unwrap(),
+        );
+        completed(&sup, &worker).await;
+        settle().await;
+        assert_eq!(sup.state.borrow().wakes_framed, 0);
+        assert_eq!(pending(&sup, &root), 1);
+        // Only the session's own turn end says so: no window reports it here.
+        r.hold(false);
+        pump_until(|| r.wakes() == 1).await;
+        settle().await;
+        assert_eq!(sup.state.borrow().wakes_framed, 1);
+        assert_eq!(r.wakes(), 1);
         r.session.shutdown(false);
         stop(&sup).await;
     });
@@ -497,6 +525,7 @@ fn news_landing_after_a_stop_never_wakes_the_root_once_the_user_speaks() {
         // The late completion lands now.
         sup.queue_wake(
             &worker,
+            None,
             Outcome::Completed,
             "stale pre-stop result",
             Shown::Event(i64::MAX),

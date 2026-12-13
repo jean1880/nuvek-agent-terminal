@@ -34,7 +34,7 @@ use crate::chat::session::{
 };
 use crate::chat::view::model::{reset_clock, reset_epoch};
 use crate::chat::view::usage::UsageIndicator;
-use crate::chat::view::{ChatView, ViewAction};
+use crate::chat::view::{ChatView, Replayed, ViewAction};
 use crate::chat::{ChatBackend, EnvelopeSink, SessionStatus};
 use crate::config::{profile_driver, Profile};
 use crate::model_catalog::{retirement_banner, ModelCatalog};
@@ -770,7 +770,7 @@ pub(super) fn unstarted_status(
         running_turn: false,
         alive: false,
         capabilities,
-        commands: Vec::new(),
+        commands: Default::default(),
         images_refused,
         remote,
     }
@@ -1055,11 +1055,15 @@ pub(super) struct SessionSlot {
     switch_serial: Rc<std::cell::Cell<u64>>,
     start_attempt: std::cell::Cell<u64>,
     worker_subscriber: RefCell<Option<Rc<dyn crate::delegation::seam::WorkerSubscriber>>>,
-    worker_diffs: RefCell<HashMap<agent_core::delegation::scope::Scope, Rc<ThreadDiffs>>>,
+    /// The diffs of each worker's latest runs, oldest first ([`delegation::keep_diffs`]).
+    worker_diffs: RefCell<Vec<(agent_core::delegation::scope::Scope, Rc<ThreadDiffs>)>>,
     session: RefCell<Option<Rc<ChatSession>>>,
     /// The view, to tell the user when a prompt cannot go anywhere yet (the thread's agent is
     /// not Ready, so no session exists). Weak: the view owns this slot.
     view: RefCell<Option<glib::WeakRef<ChatView>>>,
+    /// Counts what the session has said, so a view rebuilt from the store knows whether it said
+    /// more while the store was being read.
+    heard: std::cell::Cell<u64>,
     /// The thread's agent while no session runs it: moved by an in-place switch made before
     /// any session started ([`AgentTerminalWindow::rebind_unstarted`]).
     driver: std::cell::Cell<Driver>,
@@ -1093,6 +1097,16 @@ impl SessionSlot {
     }
     pub(super) fn get(&self) -> Option<Rc<ChatSession>> {
         self.session.borrow().clone()
+    }
+
+    /// The session's sink to whichever view the thread has: none while the view is let go
+    /// ([`AgentTerminalWindow::release_suspended_views`]), which the store makes good.
+    fn show(&self, envelope: &Envelope) {
+        self.heard.set(self.heard.get().wrapping_add(1));
+        let view = self.view.borrow().as_ref().and_then(|v| v.upgrade());
+        if let Some(view) = view {
+            view.apply(envelope);
+        }
     }
 
     /// Says `why` in the thread's view (shown, not stored): a choice it refused.
@@ -1210,14 +1224,28 @@ impl ChatBackend for SessionSlot {
             .filter(|(_, running)| *running == generation)
             .is_some_and(|(session, _)| session.read_task_output(task, reply))
     }
+    fn worker_history(
+        &self,
+        scope: &agent_core::delegation::scope::Scope,
+    ) -> Option<crate::chat::RunRead> {
+        let scope = scope.clone();
+        Some(std::boxed::Box::pin(async move {
+            let read = move |s: &Store| crate::delegation::supervisor::run_events(s, &scope);
+            match store_job(read).await {
+                Some(Ok(events)) => Ok(events),
+                Some(Err(e)) => {
+                    warn!("Cannot read a worker's run: {e}");
+                    Err("the thread store could not be read".to_owned())
+                }
+                None => Err("the thread store did not answer".to_owned()),
+            }
+        }))
+    }
     fn worker_diff_source(
         &self,
         scope: &agent_core::delegation::scope::Scope,
     ) -> Option<Rc<dyn crate::chat::DiffSource>> {
-        self.worker_diffs
-            .borrow()
-            .get(scope)
-            .cloned()
+        delegation::worker_diffs(self, scope)
             .map(|source| source as Rc<dyn crate::chat::DiffSource>)
     }
     fn send_prompt(&self, text: &str) {
@@ -1508,8 +1536,9 @@ thread_local! {
         const { RefCell::new(None) };
     /// Store write failures already shown to the user (the writer's count).
     static FAILURES_SHOWN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// Why the store writer could not start, until a window has said so.
-    static WRITER_START_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// What went wrong with the store itself (it could not be opened, or its writer could not
+    /// start), until a window has said so.
+    static WRITER_START_ERROR: RefCell<Option<StoreNotice>> = const { RefCell::new(None) };
     /// Keyed by (command, env file): a profile edit is a new key, so nothing goes stale.
     static RESOLVED: RefCell<HashMap<(String, Option<String>), ResolvedAgent>> =
         RefCell::new(HashMap::new());
@@ -1652,6 +1681,73 @@ pub(super) fn sweep_images() {
     });
 }
 
+/// How long after start-up the store check waits: the window is up by then.
+#[cfg_attr(test, allow(dead_code))]
+const QUICK_CHECK_DELAY_S: u32 = 15;
+
+/// Once a day, has SQLite check the file store, off the main thread.
+#[cfg_attr(test, allow(dead_code))]
+fn check_store_health() {
+    let Some(path) = STORE_PATH.with(|p| p.borrow().clone()) else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    // A late, missing or orphaned reply is harmless: it touches no view, only a global notice
+    // and, through the handle, one meta row.
+    glib::spawn_future_local(async move {
+        let checked = path.clone();
+        let outcome = off_main("the store check", move || {
+            agent_kit::store::daily_quick_check(&checked, now).map_err(|e| e.to_string())
+        })
+        .await;
+        match outcome {
+            Ok(result) => finish_store_check(&app_handle(), &path, now, result),
+            Err(e) => warn!("Could not check the thread store: {e}"),
+        }
+    });
+}
+
+/// Records that the check ran, and keeps a failed one for a window to say.
+fn finish_store_check(
+    store: &StoreHandle,
+    path: &std::path::Path,
+    now: u64,
+    result: agent_kit::store::QuickCheck,
+) {
+    use agent_kit::store::QuickCheck;
+    if result == QuickCheck::NotDue {
+        return;
+    }
+    if let Err(e) = store.write("record the store check", None, move |s| {
+        s.set_meta(agent_kit::store::LAST_QUICK_CHECK_KEY, &now.to_string())
+    }) {
+        warn!("Could not record the store check: {e}");
+    }
+    let QuickCheck::Damaged { found, backup } = result else {
+        return;
+    };
+    error!("The thread store failed its check: {found}");
+    let backup = backup.map_or_else(
+        || "There is no intact backup of it.".to_owned(),
+        |b| {
+            format!(
+                "The newest intact backup, taken before an upgrade and so without what came \
+                 after, is {}.",
+                b.display()
+            )
+        },
+    );
+    set_store_notice(StoreNotice {
+        heading: Some("The Thread Store Is Damaged"),
+        text: format!(
+            "SQLite's check of {} failed: {found}.\n\nNothing was moved or deleted. {backup}",
+            path.display()
+        ),
+    });
+}
+
 /// How long after start-up the search backfill waits, so it never competes with opening threads.
 #[cfg_attr(test, allow(dead_code))]
 const SEARCH_BACKFILL_DELAY_S: u32 = 10;
@@ -1715,9 +1811,9 @@ fn open_store() -> Result<Rc<Store>, String> {
         env::var("XDG_STATE_HOME").ok().as_deref(),
         env::var("HOME").ok().as_deref(),
     );
-    if let Some(path) = path {
-        match Store::open(&path) {
-            Ok(store) => {
+    match path {
+        Some(path) => {
+            if let Some(store) = open_file_store(&path) {
                 // The writer opens its own connection (the schema is already migrated, so this
                 // is one quick open). If it cannot start, the app keeps saving the way it always
                 // did, on this connection: losing every write would be worse. That is an error,
@@ -1734,11 +1830,12 @@ fn open_store() -> Result<Rc<Store>, String> {
                     }
                     Err(e) => {
                         error!("Cannot start the store writer; saving on the main thread: {e}");
-                        WRITER_START_ERROR.with(|s| {
-                            *s.borrow_mut() = Some(format!(
-                                "Threads are saved more slowly: the store writer could not start \
-                                 ({e})"
-                            ))
+                        set_store_notice(StoreNotice {
+                            heading: None,
+                            text: format!(
+                                "Threads are saved more slowly: the store writer could not \
+                                 start ({e})"
+                            ),
                         });
                     }
                 }
@@ -1746,13 +1843,70 @@ fn open_store() -> Result<Rc<Store>, String> {
                 // Only here, on the real store: a fallback or demo store knows no thread's
                 // images, and sweeping against it would remove them all.
                 glib::timeout_add_seconds_local_once(IMAGE_SWEEP_DELAY_S, sweep_images);
+                glib::timeout_add_seconds_local_once(QUICK_CHECK_DELAY_S, check_store_health);
                 return Ok(Rc::new(store));
             }
-            Err(e) => error!("Cannot open the thread store at {}: {e}", path.display()),
         }
+        None => set_store_notice(StoreNotice {
+            heading: Some(NOT_SAVED_HEADING),
+            text: "There is nowhere to store threads: neither XDG_STATE_HOME nor HOME is set. \
+                   Threads are kept in memory and will be lost when Agent Terminal quits."
+                .to_owned(),
+        }),
     }
     warn!("Threads are kept in memory for this run only");
     in_memory_store()
+}
+
+/// The heading of the dialog saying this run's threads are kept in memory only.
+const NOT_SAVED_HEADING: &str = "Threads Are Not Being Saved";
+
+/// Something about the store the user must be told.
+pub(super) struct StoreNotice {
+    /// A lasting problem, said in a dialog under this heading; `None` is a toast.
+    pub(super) heading: Option<&'static str>,
+    pub(super) text: String,
+}
+
+fn set_store_notice(notice: StoreNotice) {
+    WRITER_START_ERROR.with(|s| *s.borrow_mut() = Some(notice));
+}
+
+/// Opens the file store at `path`. When it cannot, the file is left exactly as it is and why is
+/// kept for the first window to say (`take_store_failure`).
+fn open_file_store(path: &std::path::Path) -> Option<Store> {
+    match Store::open(path) {
+        Ok(store) => Some(store),
+        Err(e) => {
+            error!("Cannot open the thread store at {}: {e}", path.display());
+            set_store_notice(StoreNotice {
+                heading: Some(NOT_SAVED_HEADING),
+                text: store_open_failure(path, &e),
+            });
+            None
+        }
+    }
+}
+
+/// What the user is told when the store at `path` could not be opened.
+fn store_open_failure(path: &std::path::Path, error: &agent_kit::store::StoreError) -> String {
+    let path = path.display();
+    let why = if let agent_kit::store::StoreError::SchemaTooNew { found, supported } = error {
+        format!(
+            "A newer version of Agent Terminal made the thread store at {path} (schema \
+             v{found}; this version reads up to v{supported}). Update the app to see your threads."
+        )
+    } else if error.is_corrupt() {
+        format!("The thread store at {path} is damaged or is not a database: {error}.")
+    } else if error.is_busy() {
+        format!("The thread store at {path} is in use by another program: {error}.")
+    } else {
+        format!("The thread store at {path} could not be opened: {error}.")
+    };
+    format!(
+        "{why}\n\nThe file was left in place. Threads are kept in memory and will be lost when \
+         Agent Terminal quits."
+    )
 }
 
 /// Whether [`store_job`] really leaves the main thread (a file store); false for the in-memory
@@ -1818,8 +1972,8 @@ pub(super) async fn store_job<T: Send + 'static>(
                 return None;
             }
         }
-        match Store::open(&path) {
-            Ok(store) => Some(job(&store)),
+        match Store::with_pooled(&path, job) {
+            Ok(found) => Some(found),
             Err(e) => {
                 warn!("Cannot open the thread store on a worker: {e}");
                 None
@@ -1893,7 +2047,7 @@ pub(super) async fn write_job_or_late<T: Send + 'static>(
 /// Shows (once per failure) that the store writer could not save something: a toast naming the
 /// last failure, which the journal has in full. Polled by every window; the first to see a new
 /// failure shows it.
-pub(super) fn take_store_failure() -> Option<String> {
+pub(super) fn take_store_failure() -> Option<StoreNotice> {
     if let Some(start) = WRITER_START_ERROR.with(|s| s.borrow_mut().take()) {
         return Some(start);
     }
@@ -1903,7 +2057,10 @@ pub(super) fn take_store_failure() -> Option<String> {
         return None;
     }
     FAILURES_SHOWN.with(|s| s.set(count));
-    Some(last.unwrap_or_else(|| "Could not save part of a thread".to_owned()))
+    Some(StoreNotice {
+        heading: None,
+        text: last.unwrap_or_else(|| "Could not save part of a thread".to_owned()),
+    })
 }
 
 /// Writes still queued for the store (0 with no writer).
@@ -2514,6 +2671,12 @@ fn remote_agent_launch(
     })
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Run once, as the next build's history is being reduced (tests).
+    static WHILE_REDUCING: RefCell<Option<std::boxed::Box<dyn FnOnce()>>> = RefCell::default();
+}
+
 /// What a thread page needs from the store to be built, read in one off-thread job.
 #[derive(Default)]
 pub(super) struct LoadedThread {
@@ -2792,6 +2955,8 @@ struct BuildJob {
     profile: Profile,
     resolved: ResolvedAgent,
     loaded: LoadedThread,
+    /// `loaded`'s history, reduced for the view.
+    replayed: Replayed,
     /// agy's hook verdict (always `Ok` for the others, which do not use the hook).
     hook: Result<(), String>,
 }
@@ -3657,6 +3822,72 @@ mod toggle_name_tests {
     }
 }
 
+/// The row's own state: its error class, accessible name and description.
+fn describe_row(widget: &gtk4::ListBoxRow, row: &SidebarRow, now: i64) {
+    if row.badge == Some(Badge::Failed) {
+        widget.add_css_class("thread-failed");
+    } else {
+        widget.remove_css_class("thread-failed");
+    }
+    let mut state = badge_text(row).unwrap_or_else(|| row.open.description().to_owned());
+    if let Some(activity) = row
+        .activity
+        .filter(|a| matches!(a, ThreadActivity::Starting | ThreadActivity::Paused))
+    {
+        state = format!("{state}, {}", activity.tooltip());
+    }
+    if !row.tags.is_empty() {
+        state = format!("{state}, tagged {}", tags_text(&row.tags));
+    }
+    if row.compare_source.is_some() {
+        state.push_str(", comparison participant");
+    }
+    if let Some(schedule) = row.schedule {
+        state = format!(
+            "{state}, {}",
+            crate::window::schedule_model::schedule_badge_description(schedule, now / 1000)
+        );
+    }
+    widget.update_property(&[
+        gtk4::accessible::Property::Label(&row.title),
+        gtk4::accessible::Property::Description(&format!("{}, {state}", row.folder)),
+    ]);
+}
+
+/// Moves what `fresh` draws into `row` and puts the focus back on the button that had it.
+fn replace_row_contents(row: &gtk4::ListBoxRow, fresh: &gtk4::ListBoxRow) {
+    let focused = row
+        .root()
+        .and_then(|root| root.focus())
+        .filter(|focus| focus != row && focus.is_ancestor(row))
+        .map(|focus| (focus.css_classes(), button_label(&focus)));
+    let line = fresh.child();
+    fresh.set_child(None::<&gtk4::Widget>);
+    row.set_child(line.as_ref());
+    if let Some((classes, label)) = focused {
+        let same = |w: &gtk4::Widget| {
+            button_label(w) == label
+                && ["thread-close", "thread-delete", "tag-chip"]
+                    .iter()
+                    .any(|c| w.has_css_class(c) && classes.iter().any(|had| had == c))
+        };
+        let mut child = line
+            .and_then(|line| line.first_child())
+            .map(|w| w.upcast::<gtk4::Widget>());
+        while let Some(widget) = child {
+            if same(&widget) && widget.grab_focus() {
+                return;
+            }
+            child = widget.next_sibling();
+        }
+        row.grab_focus();
+    }
+}
+
+fn button_label(widget: &gtk4::Widget) -> Option<glib::GString> {
+    widget.downcast_ref::<Button>().and_then(Button::label)
+}
+
 fn sidebar_focus_target(
     sidebar: &Sidebar,
     focus: &gtk4::Widget,
@@ -3915,6 +4146,55 @@ impl AgentTerminalWindow {
         }
         if paused {
             self.refresh_sidebar();
+        }
+        self.release_suspended_views();
+    }
+
+    /// Lets go of the view, and with it the model, of each thread whose agent is suspended, that
+    /// is out of sight and has nothing pending. The session stays; showing the page builds the
+    /// view again from the store ([`Self::ensure_built`]).
+    pub(super) fn release_suspended_views(&self) {
+        if self.is_closing() || self.obj().visible_dialog().is_some() {
+            return;
+        }
+        let shown = self.shown_thread.borrow().clone();
+        // The thread terminal text is sent to.
+        let target = self.last_chat_key.get();
+        let due: Vec<adw::TabPage> = self
+            .tabs
+            .borrow()
+            .iter()
+            .filter(|t| target != Some(t.key) && t.remote.is_none())
+            .filter(|t| !t.diff_panel.holds_pending())
+            .filter(|t| {
+                t.chat.as_ref().is_some_and(|c| {
+                    c.view.as_ref().is_some_and(|v| !v.holds_unsaved())
+                        && shown.as_deref() != Some(c.thread.as_str())
+                        && !c.holds_suspension()
+                        && c.limit_wait.is_none()
+                        && c.pending_scheduled.is_empty()
+                        && c.pending_jump.is_none()
+                        && c.slot.get().is_some_and(|s| s.lifecycle().suspended)
+                })
+            })
+            .map(|t| t.page.clone())
+            .collect();
+        for page in due {
+            let Some(panel) = self.with_page_tab(&page, |t| t.diff_panel.clone()) else {
+                continue;
+            };
+            let released = self.with_page_chat_mut(&page, |chat| {
+                *chat.slot.view.borrow_mut() = None;
+                (chat.view.take(), chat.holder.clone())
+            });
+            let Some((Some(view), holder)) = released else {
+                continue;
+            };
+            panel.clear_thread_pages();
+            holder.remove(&view);
+            let skeleton = loading::chat();
+            loading::settle(&skeleton);
+            holder.append(&skeleton);
         }
     }
 
@@ -4771,6 +5051,7 @@ impl AgentTerminalWindow {
     pub(super) fn refresh_sidebar(&self) {
         let started = std::time::Instant::now();
         self.redraw_sidebar();
+        self.refresh_compare_strips();
         let calls = SIDEBAR_REFRESHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
         let rows = self
             .sidebar
@@ -4910,28 +5191,7 @@ impl AgentTerminalWindow {
             sidebar.list.append(&header);
             keys.push(None);
             for row in rows {
-                let widget = self.sidebar_row_widget(&row, now);
-                if let Some(line) = widget.child().and_then(|c| c.downcast::<Box>().ok()) {
-                    let folder = Label::builder()
-                        .label(crate::utils::tildify(&row.folder, &home))
-                        .ellipsize(gtk4::pango::EllipsizeMode::Start)
-                        .max_width_chars(16)
-                        .css_classes(["thread-folder", "dim-label", "caption"])
-                        .tooltip_text(&row.folder)
-                        .build();
-                    // After the title (and the pin), before the badge and age.
-                    let mut anchor = line.first_child().and_then(|dot| dot.next_sibling());
-                    if let Some(next) = anchor
-                        .as_ref()
-                        .and_then(|title| title.next_sibling())
-                        .filter(|n| n.has_css_class("thread-pin"))
-                    {
-                        anchor = Some(next);
-                    }
-                    if let Some(anchor) = anchor {
-                        line.insert_child_after(&folder, Some(&anchor));
-                    }
-                }
+                let widget = self.section_row_widget(&row, now, &home);
                 if needs_attention(&row, selected.as_ref(), focused) {
                     widget.add_css_class("needs-attention");
                 }
@@ -5161,8 +5421,11 @@ impl AgentTerminalWindow {
         redraw: Redraw,
         now: i64,
     ) {
+        if redraw == Redraw::Update {
+            self.update_changed_rows(sidebar, model, now);
+        }
         let widgets = sidebar.drawn_rows.borrow();
-        if redraw == Redraw::Restyle {
+        if redraw != Redraw::InPlace {
             for (row, drawn) in model.rows().zip(widgets.iter()) {
                 if needs_attention(row, model.selected.as_ref(), model.focused) {
                     drawn.row.add_css_class("needs-attention");
@@ -5189,11 +5452,72 @@ impl AgentTerminalWindow {
             }
         }
         drop(widgets);
-        if let Some(drawn) = sidebar.drawn.borrow_mut().as_mut() {
-            drawn.selected = model.selected.clone();
-            drawn.focused = model.focused;
-        }
+        *sidebar.drawn.borrow_mut() = Some(model.clone());
         self.update_sidebar_toggle_attention();
+    }
+
+    /// A row of the Pinned or Active section, which has no folder header: it names its folder.
+    fn section_row_widget(&self, row: &SidebarRow, now: i64, home: &str) -> gtk4::ListBoxRow {
+        let widget = self.sidebar_row_widget(row, now);
+        if let Some(line) = widget.child().and_then(|c| c.downcast::<Box>().ok()) {
+            let folder = Label::builder()
+                .label(crate::utils::tildify(&row.folder, home))
+                .ellipsize(gtk4::pango::EllipsizeMode::Start)
+                .max_width_chars(16)
+                .css_classes(["thread-folder", "dim-label", "caption"])
+                .tooltip_text(&row.folder)
+                .build();
+            // After the title (and the pin), before the badge and age.
+            let mut anchor = line.first_child().and_then(|dot| dot.next_sibling());
+            if let Some(next) = anchor
+                .as_ref()
+                .and_then(|title| title.next_sibling())
+                .filter(|n| n.has_css_class("thread-pin"))
+            {
+                anchor = Some(next);
+            }
+            if let Some(anchor) = anchor {
+                line.insert_child_after(&folder, Some(&anchor));
+            }
+        }
+        widget
+    }
+
+    /// Redraws, inside their widgets, the rows that no longer show what the drawn model did: the
+    /// `ListBoxRow` stays, so the focus, the selection and the scroll position do.
+    fn update_changed_rows(&self, sidebar: &Sidebar, model: &SidebarModel, now: i64) {
+        let drawn = sidebar.drawn.borrow();
+        let Some(old) = drawn.as_ref() else { return };
+        // A comparison participant's tooltip names its source.
+        let renamed: std::collections::HashSet<&str> = old
+            .rows()
+            .zip(model.rows())
+            .filter_map(|(a, b)| match &b.key {
+                RowKey::Thread(id) if a.title != b.title => Some(id.as_str()),
+                _ => None,
+            })
+            .collect();
+        let home = env::var("HOME").unwrap_or_default();
+        let sectioned = model.pinned.len() + model.active.len();
+        let mut widgets = sidebar.drawn_rows.borrow_mut();
+        let rows = old.rows().zip(model.rows()).zip(widgets.iter_mut());
+        for (index, ((before, row), widget)) in rows.enumerate() {
+            let source_renamed = row
+                .compare_source
+                .as_deref()
+                .is_some_and(|source| renamed.contains(source));
+            if before.looks_like(row) && !source_renamed {
+                continue;
+            }
+            let fresh = if index < sectioned {
+                self.section_row_widget(row, now, &home)
+            } else {
+                self.sidebar_row_widget(row, now)
+            };
+            replace_row_contents(&widget.row, &fresh);
+            describe_row(&widget.row, row, now);
+            *widget = DrawnRow::new(&widget.row);
+        }
     }
 
     fn sidebar_row_widget(&self, row: &SidebarRow, now: i64) -> gtk4::ListBoxRow {
@@ -5406,32 +5730,7 @@ impl AgentTerminalWindow {
             line.append(&close);
         }
         let widget = gtk4::ListBoxRow::builder().child(&line).build();
-        if row.badge == Some(Badge::Failed) {
-            widget.add_css_class("thread-failed");
-        }
-        let mut state = badge_text(row).unwrap_or_else(|| row.open.description().to_owned());
-        if let Some(activity) = row
-            .activity
-            .filter(|a| matches!(a, ThreadActivity::Starting | ThreadActivity::Paused))
-        {
-            state = format!("{state}, {}", activity.tooltip());
-        }
-        if !row.tags.is_empty() {
-            state = format!("{state}, tagged {}", tags_text(&row.tags));
-        }
-        if row.compare_source.is_some() {
-            state.push_str(", comparison participant");
-        }
-        if let Some(schedule) = row.schedule {
-            state = format!(
-                "{state}, {}",
-                crate::window::schedule_model::schedule_badge_description(schedule, now / 1000)
-            );
-        }
-        widget.update_property(&[
-            gtk4::accessible::Property::Label(&row.title),
-            gtk4::accessible::Property::Description(&format!("{}, {state}", row.folder)),
-        ]);
+        describe_row(&widget, row, now);
         widget
     }
 
@@ -6486,9 +6785,10 @@ impl AgentTerminalWindow {
             switch_serial: Rc::new(std::cell::Cell::new(0)),
             start_attempt: std::cell::Cell::new(0),
             worker_subscriber: RefCell::new(None),
-            worker_diffs: RefCell::new(HashMap::new()),
+            worker_diffs: RefCell::new(Vec::new()),
             session: RefCell::new(None),
             view: RefCell::new(None),
+            heard: Default::default(),
             driver: std::cell::Cell::new(driver),
             model: None,
             mode,
@@ -6658,9 +6958,15 @@ impl AgentTerminalWindow {
             if let Some(skeleton) = chat.holder.first_child() {
                 loading::unsettle(&skeleton);
             }
-            (chat.thread.clone(), chat.driver, dir, remote)
+            (
+                chat.thread.clone(),
+                chat.driver,
+                dir,
+                remote,
+                chat.slot.clone(),
+            )
         };
-        let (thread, driver, dir, remote) = job;
+        let (thread, driver, dir, remote, slot) = job;
         // Its agent is on its way: the row spins.
         self.refresh_sidebar();
         let obj = self.obj();
@@ -6670,39 +6976,74 @@ impl AgentTerminalWindow {
             #[weak]
             obj,
             async move {
-                // A long thread's history is read (and decoded) off the main thread; only the
-                // replay into the view happens here. Its profile and worktree come in the same
-                // read, behind the writer's barrier, so the profile is chosen after it.
-                let loaded = store_job({
-                    let thread = thread.clone();
-                    // Importing reads the agent's transcript; only where store jobs really run
-                    // off the main thread (never with the memory-only fallback, or under test).
-                    // A remote thread's transcript is on the other machine: nothing is imported.
-                    let home = (store_is_async() && !cfg!(test) && !remote)
-                        .then(|| env::var_os("HOME").map(std::path::PathBuf::from))
-                        .flatten();
-                    let writer = store_writer();
-                    move |store| load_thread_with(store, &thread, home.as_deref(), writer.as_ref())
-                })
-                .await;
+                // A view let go while its agent was suspended: the session is still there.
+                let retained = slot.get().is_some();
+                let driver = if retained { slot.driver() } else { driver };
+                let mut reads = 0;
+                let (loaded, replayed) = loop {
+                    reads += 1;
+                    let heard = slot.heard.get();
+                    // A long thread's history is read (and decoded) off the main thread. Its
+                    // profile and worktree come in the same read, behind the writer's barrier,
+                    // so the profile is chosen after it.
+                    let loaded = store_job({
+                        let thread = thread.clone();
+                        // Importing reads the agent's transcript; only where store jobs really
+                        // run off the main thread (never with the memory-only fallback, or under
+                        // test). A remote thread's transcript is on the other machine: nothing
+                        // is imported.
+                        let home = (store_is_async() && !cfg!(test) && !remote)
+                            .then(|| env::var_os("HOME").map(std::path::PathBuf::from))
+                            .flatten();
+                        let writer = store_writer();
+                        move |store| {
+                            load_thread_with(store, &thread, home.as_deref(), writer.as_ref())
+                        }
+                    })
+                    .await;
+                    if !obj.imp().session_start_allowed() {
+                        return;
+                    }
+                    // A thread that cannot be read is not built (an empty one would start a
+                    // fresh session and re-point the thread at it); selecting it again retries.
+                    let loaded = match loaded {
+                        Some(Ok(loaded)) => loaded,
+                        failed => {
+                            if let Some(Err(e)) = failed {
+                                warn!("Cannot read thread {thread}: {e}");
+                            }
+                            obj.imp().thread_load_failed(&page);
+                            return;
+                        }
+                    };
+                    // A long history takes a while to reduce too: off the main thread, so the
+                    // window keeps painting the skeleton. A page closed meanwhile drops it.
+                    let alive = slot.get().is_some_and(|s| s.status().alive);
+                    let reducing = gtk4::gio::spawn_blocking(move || {
+                        let replayed = Replayed::reduce(&loaded.history, driver, alive);
+                        (loaded, replayed)
+                    });
+                    #[cfg(test)]
+                    if let Some(hook) = WHILE_REDUCING.with(std::cell::RefCell::take) {
+                        hook();
+                    }
+                    let Ok(reduced) = reducing.await else {
+                        obj.imp().thread_load_failed(&page);
+                        return;
+                    };
+                    // A kept session that spoke meanwhile may have said what the read missed.
+                    // Bounded, for an agent that does not stop talking.
+                    if !retained || slot.heard.get() == heard || reads == 3 {
+                        break reduced;
+                    }
+                };
                 if !obj.imp().session_start_allowed() {
                     return;
                 }
-                // A thread that cannot be read is not built (an empty one would start a fresh
-                // session and re-point the thread at it); selecting it again retries.
-                let loaded = match loaded {
-                    Some(Ok(loaded)) => loaded,
-                    failed => {
-                        if let Some(Err(e)) = failed {
-                            warn!("Cannot read thread {thread}: {e}");
-                        }
-                        obj.imp().thread_load_failed(&page);
-                        return;
-                    }
-                };
                 // A thread on another machine needs nothing of this machine's agent, profile,
                 // hooks or model list: built at once, its agent probed there by its own start.
-                if remote {
+                // Nor does one whose session is still there.
+                if remote || retained {
                     obj.imp().build_thread(
                         &page,
                         BuildJob {
@@ -6712,6 +7053,7 @@ impl AgentTerminalWindow {
                             profile: crate::config::new_agent_profile(driver),
                             resolved: ResolvedAgent::default(),
                             loaded,
+                            replayed,
                             hook: Ok(()),
                         },
                     );
@@ -6746,6 +7088,7 @@ impl AgentTerminalWindow {
                         profile,
                         resolved,
                         loaded,
+                        replayed,
                         hook,
                     },
                 );
@@ -6799,6 +7142,7 @@ impl AgentTerminalWindow {
             profile,
             resolved,
             loaded,
+            replayed,
             hook,
         } = job;
         let Some((slot, holder, diffs)) = self.with_page_chat(page, |c| {
@@ -6807,6 +7151,8 @@ impl AgentTerminalWindow {
             return; // closed while resolving
         };
         let history = loaded.history;
+        // A view let go and built again: its session, and what it was built with, are kept.
+        let retained = slot.get().is_some();
 
         // The demo window (`AGENT_TERMINAL_DEMO_THREADS`): the view runs on the scripted backend.
         #[cfg(not(test))]
@@ -6901,7 +7247,7 @@ impl AgentTerminalWindow {
                 thread: thread.clone(),
             }));
         }
-        view.replay_by_agent(&history);
+        view.show_replayed(replayed);
         // The loading skeleton (see `add_thread_page`) gives way to the view.
         if let Some(skeleton) = holder.first_child() {
             holder.remove(&skeleton);
@@ -6945,11 +7291,14 @@ impl AgentTerminalWindow {
         }
         self.with_page_chat_mut(page, |chat| {
             chat.view = Some(view.clone());
+            chat.building = false;
+            if retained {
+                return;
+            }
             chat.profile_id = loaded.attributes.profile_id.clone();
             if chat.pending_prompt.is_none() {
                 chat.pending_prompt = loaded.pending_prompt;
             }
-            chat.building = false;
             // A switch whose handoff never reached the new agent (a restart, or it died on its
             // first turn): the session re-arms it once it starts. Ceiling: only the replayed
             // window is scanned, so a handoff more than the replay limit of events back, with no
@@ -6960,6 +7309,14 @@ impl AgentTerminalWindow {
                 crate::chat::session::chosen_mode(history.iter().map(|(_, env)| env));
         });
         self.refresh_schedule_status();
+        if retained {
+            view.refresh_status();
+            self.refresh_sidebar();
+            if self.is_selected(page) {
+                view.focus_composer();
+            }
+            return;
+        }
 
         // The demo window starts no agent session (see `start_session`): the script plays.
         if let Some(demo) = demo {
@@ -7059,7 +7416,14 @@ impl AgentTerminalWindow {
         building: bool,
     ) {
         self.with_page_chat_mut(page, |chat| {
-            if chat.thread == thread && chat.slot.driver() == driver && chat.slot.get().is_none() {
+            let unstarted = chat.slot.get().is_none();
+            // A rebuild of a released view has its session already.
+            let waiting = if building {
+                chat.view.is_none()
+            } else {
+                unstarted
+            };
+            if chat.thread == thread && chat.slot.driver() == driver && waiting {
                 if building {
                     chat.building = false;
                 } else {
@@ -7211,11 +7575,13 @@ impl AgentTerminalWindow {
         };
 
         let thread_id = thread.to_owned();
-        let view_sink = view.sink();
         let weak_slot = Rc::downgrade(&slot);
         let sink: EnvelopeSink = Rc::new(move |env: &Envelope| {
-            view_sink(env);
-            let driver = weak_slot.upgrade().map_or(driver, |s| s.driver());
+            let slot = weak_slot.upgrade();
+            if let Some(slot) = &slot {
+                slot.show(env);
+            }
+            let driver = slot.map_or(driver, |s| s.driver());
             if let Some(obj) = thread_owner(&thread_id) {
                 obj.imp().on_thread_envelope(&thread_id, driver, env);
             }
@@ -7610,11 +7976,13 @@ impl AgentTerminalWindow {
             provider: Some(provider.as_ref().map(|p| p.id.clone())),
         };
         let thread_id = thread.clone();
-        let view_sink = view.sink();
         let weak_slot = Rc::downgrade(&slot);
         let sink: EnvelopeSink = Rc::new(move |env: &Envelope| {
-            view_sink(env);
-            let driver = weak_slot.upgrade().map_or(driver, |s| s.driver());
+            let slot = weak_slot.upgrade();
+            if let Some(slot) = &slot {
+                slot.show(env);
+            }
+            let driver = slot.map_or(driver, |s| s.driver());
             if let Some(obj) = thread_owner(&thread_id) {
                 obj.imp().on_thread_envelope(&thread_id, driver, env);
             }
@@ -10878,6 +11246,59 @@ fn is_interruption(event: &Event) -> bool {
 pub(super) mod tests {
     use super::*;
 
+    #[test]
+    fn a_failed_store_check_is_said_with_the_backup_and_recorded() {
+        use agent_kit::store::{QuickCheck, LAST_QUICK_CHECK_KEY};
+        let store = in_memory_store().expect("store");
+        let handle = StoreHandle::Inline(store.clone());
+        let path = std::path::Path::new("/state/threads.db");
+
+        finish_store_check(&handle, path, 5, QuickCheck::NotDue);
+        assert_eq!(store.meta(LAST_QUICK_CHECK_KEY).expect("meta"), None);
+        finish_store_check(&handle, path, 6, QuickCheck::Sound);
+        assert!(take_store_failure().is_none());
+        assert_eq!(
+            store.meta(LAST_QUICK_CHECK_KEY).expect("meta").as_deref(),
+            Some("6")
+        );
+
+        let damaged = QuickCheck::Damaged {
+            found: "page 9 is never used".to_owned(),
+            backup: Some("/state/backups/threads-v3-1-2-3.db".into()),
+        };
+        finish_store_check(&handle, path, 7, damaged);
+        let notice = take_store_failure().expect("the user is told");
+        assert!(notice.heading.is_some());
+        assert!(notice.text.contains("page 9 is never used"));
+        assert!(notice.text.contains("/state/backups/threads-v3-1-2-3.db"));
+    }
+
+    #[test]
+    fn a_store_that_cannot_open_is_left_in_place_and_said_once() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("threads.db");
+        let junk = b"not a database, but longer than a header".repeat(200);
+        std::fs::write(&path, &junk).expect("write");
+
+        assert!(open_file_store(&path).is_none());
+        let notice = take_store_failure().expect("the user is told");
+        assert_eq!(notice.heading, Some(NOT_SAVED_HEADING));
+        assert!(notice.text.contains("damaged or is not a database"));
+        assert!(notice.text.contains(&path.display().to_string()));
+        assert!(take_store_failure().is_none(), "said once");
+        assert_eq!(std::fs::read(&path).expect("read"), junk);
+
+        let newer = store_open_failure(
+            &path,
+            &agent_kit::store::StoreError::SchemaTooNew {
+                found: 99,
+                supported: 11,
+            },
+        );
+        assert!(newer.contains("A newer version of Agent Terminal made the thread store"));
+        assert!(newer.contains("v99"));
+    }
+
     /// Hold a real build snapshot across an Undo, then finish it after the lock is gone.
     pub(in crate::window) fn pause_answer_build(
         window: &crate::window::AgentTerminalWindow,
@@ -10898,6 +11319,7 @@ pub(super) mod tests {
                 env_failed: false,
             },
             loaded: load_thread(&app_store(), source, None).unwrap(),
+            replayed: Replayed::reduce(&[], Driver::Claude, false),
             hook: Ok(()),
         };
         drop(lock);
@@ -10952,6 +11374,7 @@ pub(super) mod tests {
                 profile: profile.clone(),
                 resolved: resolved.clone(),
                 loaded: load_thread(&store, &source, None).unwrap(),
+                replayed: Replayed::reduce(&[], Driver::Claude, false),
                 hook: Ok(()),
             },
         );
@@ -11940,6 +12363,22 @@ pub(super) mod tests {
             STORE_PATH.with(|p| *p.borrow_mut() = None);
             STORE.with(|s| *s.borrow_mut() = None);
         }
+    }
+
+    #[test]
+    fn a_search_made_before_the_writer_built_its_index_still_searches() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let _installed = InstalledStore::at(dir.path().join("threads.db"));
+        // A fresh writer builds the index only once it has been idle for a while.
+        let found = glib::MainContext::new()
+            .block_on(message_search::find_messages("words".to_owned(), false));
+        assert!(
+            matches!(
+                found,
+                Some(Ok(agent_kit::store::SearchResults::Hits(ref hits))) if hits.is_empty()
+            ),
+            "{found:?}"
+        );
     }
 
     /// Forgets every cached hook verdict, so the next test starts unproven.
@@ -13286,8 +13725,203 @@ pub(super) mod tests {
         }
     }
 
+    /// A row that changes what it shows is redrawn inside its widget: it keeps the keyboard
+    /// focus and takes its new accessible name, and no other row is touched.
+    pub(crate) fn a_changed_row_is_redrawn_in_its_widget(
+        window: &crate::window::AgentTerminalWindow,
+    ) {
+        let imp = window.imp();
+        let sidebar = imp.sidebar.borrow().clone().expect("sidebar");
+        imp.refresh_sidebar();
+        let model = sidebar.drawn.borrow().clone().expect("drawn model");
+        let rows = || {
+            sidebar
+                .drawn_rows
+                .borrow()
+                .iter()
+                .map(|drawn| (drawn.row.clone(), drawn.row.child()))
+                .collect::<Vec<_>>()
+        };
+        let before = rows();
+        let mut next = model.clone();
+        let row = next
+            .pinned
+            .iter_mut()
+            .chain(next.active.iter_mut())
+            .chain(next.groups.iter_mut().flat_map(|g| g.rows.iter_mut()))
+            .next()
+            .expect("a row");
+        row.title = "Renamed in place".into();
+        row.badge = Some(Badge::Failed);
+        assert_eq!(redraw_for(Some(&model), &next), Redraw::Update);
+        assert!(before[0].0.grab_focus());
+        imp.update_sidebar_in_place(&sidebar, &next, Redraw::Update, sidebar_now());
+        let after = rows();
+        assert_eq!(after[0].0, before[0].0, "the row widget stays");
+        assert_ne!(after[0].1, before[0].1, "and shows the new contents");
+        assert_eq!(after[1..], before[1..], "the others are untouched");
+        assert!(before[0].0.is_focus(), "the focus stays on it");
+        assert!(before[0].0.has_css_class("thread-failed"));
+        let title = |w: &gtk4::Widget| {
+            crate::testutil::find_all::<Label>(w)
+                .iter()
+                .any(|l| l.label() == "Renamed in place")
+        };
+        assert!(title(before[0].0.upcast_ref()));
+        assert!(crate::testutil::has_accessible_label(
+            before[0].0.upcast_ref(),
+            "Renamed in place"
+        ));
+        // The next refresh puts the real row back, in the same widget.
+        imp.refresh_sidebar();
+        assert_eq!(rows()[0].0, before[0].0);
+        assert!(!title(before[0].0.upcast_ref()));
+    }
+
     /// A refresh with the same rows, an aged clock, or only the focus changed keeps the row
     /// widgets (and so focus, an open menu and a rename in them); only the age and the glow move.
+    /// A page closed while its history is being reduced drops the result, and the thread opens
+    /// whole the next time.
+    #[test]
+    fn a_thread_closed_while_its_history_is_reduced_is_not_built() {
+        use crate::testutil::{pump_until, settle};
+        crate::testutil::gtk_init().expect("GTK");
+        let app = adw::Application::builder()
+            .application_id("org.test.ClosedMidReplay")
+            .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gtk4::gio::Cancellable>).unwrap();
+        let window = crate::window::AgentTerminalWindow::new(&app);
+        let imp = window.imp();
+        let store = app_store();
+        let id = store.new_id().unwrap();
+        store
+            .create_thread_record(&agent_kit::store::ThreadRecord::new(&id, "/tmp"))
+            .unwrap();
+        store.append_user_message(&id, None, "Hello").unwrap();
+        imp.reload_summaries();
+
+        let closed = Rc::new(std::cell::Cell::new(false));
+        let (flag, weak, thread) = (closed.clone(), window.downgrade(), id.clone());
+        WHILE_REDUCING.with(|hook| {
+            *hook.borrow_mut() = Some(std::boxed::Box::new(move || {
+                let window = weak.upgrade().expect("window");
+                window.imp().close_row_now(&RowKey::Thread(thread));
+                flag.set(true);
+            }));
+        });
+        imp.open_thread(&id, true);
+        let ctx = glib::MainContext::default();
+        assert!(pump_until(&ctx, 5, || closed.get()));
+        settle(&ctx);
+        assert!(imp.page_of_thread(&id).is_none());
+        imp.open_thread(&id, true);
+        let built = || imp.with_chat(&id, |c| c.view.is_some()) == Some(true);
+        assert!(pump_until(&ctx, 10, built), "it opens whole the next time");
+        window.destroy();
+    }
+
+    /// A suspended thread out of sight lets go of its view, unless the view holds something; its
+    /// session stays, and showing it builds the view again from the store.
+    #[test]
+    fn a_suspended_hidden_thread_gives_up_its_view_until_shown() {
+        use crate::chat::session::tests::idle_claude;
+        use crate::testutil::{pump_until, settle};
+        crate::testutil::gtk_init().expect("GTK");
+        let app = adw::Application::builder()
+            .application_id("org.test.ReleasedView")
+            .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gtk4::gio::Cancellable>).unwrap();
+        // No installed agent is started: the session is the test's own.
+        AgentAvailability::shared().set(Driver::Claude, Availability::Disabled);
+        let window = crate::window::AgentTerminalWindow::new(&app);
+        window.present();
+        let imp = window.imp();
+        let ctx = glib::MainContext::default();
+        let store = app_store();
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        let ids: Vec<String> = (0..2).map(|_| store.new_id().unwrap()).collect();
+        for id in &ids {
+            store
+                .create_thread_record(&agent_kit::store::ThreadRecord::new(id, &cwd))
+                .unwrap();
+        }
+        imp.reload_summaries();
+        let (hidden, other) = (&ids[0], &ids[1]);
+        let view_of = |id: &str| imp.with_chat(id, |c| c.view.clone()).flatten();
+        imp.open_thread(hidden, true);
+        assert!(pump_until(&ctx, 10, || view_of(hidden).is_some()));
+        let slot = imp.slot_of(hidden).expect("slot");
+        let weak_slot = Rc::downgrade(&slot);
+        let sink: EnvelopeSink = Rc::new(move |env: &Envelope| {
+            if let Some(slot) = weak_slot.upgrade() {
+                slot.show(env);
+            }
+        });
+        let session = ChatSession::new(
+            std::boxed::Box::new(agent_core::claude::ClaudeAdapter::new()),
+            idle_claude(dir.path()),
+            crate::chat::session::SessionStore {
+                handle: app_handle(),
+                provider: None,
+            },
+            hidden.clone(),
+            sink,
+            None,
+        );
+        *slot.session.borrow_mut() = Some(session.clone());
+        session.send_prompt("remember me");
+        let turns = || {
+            let events = store.events(hidden, None, 100).unwrap();
+            events
+                .iter()
+                .filter(|(_, e)| matches!(e.event, Event::TurnCompleted { .. }))
+                .count()
+        };
+        assert!(pump_until(&ctx, 10, || turns() >= 2), "the turn ended");
+        assert!(pump_until(&ctx, 10, || session.suspend_if_idle()));
+
+        imp.release_suspended_views();
+        assert!(view_of(hidden).is_some(), "the shown thread keeps its view");
+        imp.open_thread(other, true);
+        assert!(pump_until(&ctx, 10, || view_of(other).is_some()));
+        view_of(hidden).unwrap().set_draft("half a thought");
+        imp.release_suspended_views();
+        assert!(view_of(hidden).is_some(), "a draft keeps the view");
+        view_of(hidden).unwrap().set_draft("");
+
+        let weak = view_of(hidden).unwrap().downgrade();
+        imp.release_suspended_views();
+        assert!(view_of(hidden).is_none(), "the view is let go");
+        assert!(view_of(other).is_some());
+        assert!(
+            pump_until(&ctx, 10, || weak.upgrade().is_none()),
+            "and freed"
+        );
+        assert!(session.lifecycle().suspended);
+
+        imp.open_thread(hidden, true);
+        assert!(pump_until(&ctx, 10, || view_of(hidden).is_some()));
+        settle(&ctx);
+        assert!(Rc::ptr_eq(&slot.get().expect("session"), &session));
+        assert!(session.lifecycle().suspended, "showing it starts nothing");
+        let inner_has = |text: &str| {
+            let view = view_of(hidden).expect("view");
+            crate::testutil::find_all::<Label>(view.upcast_ref())
+                .iter()
+                .any(|label| label.text().contains(text))
+        };
+        assert!(inner_has("remember me"), "rebuilt from the store");
+        slot.show(&Envelope::new(Event::Notice {
+            text: "said after the rebuild".into(),
+        }));
+        assert!(pump_until(&ctx, 5, || inner_has("said after the rebuild")));
+        session.shutdown(true);
+        window.destroy();
+    }
+
     pub(crate) fn sidebar_updates_in_place(window: &crate::window::AgentTerminalWindow) {
         let imp = window.imp();
         let sidebar = imp.sidebar.borrow().clone().expect("sidebar");
@@ -13625,9 +14259,10 @@ pub(super) mod tests {
             switch_serial: Rc::new(std::cell::Cell::new(0)),
             start_attempt: std::cell::Cell::new(0),
             worker_subscriber: RefCell::new(None),
-            worker_diffs: RefCell::new(HashMap::new()),
+            worker_diffs: RefCell::new(Vec::new()),
             session: RefCell::new(None),
             view: RefCell::new(None),
+            heard: Default::default(),
             driver: std::cell::Cell::new(Driver::Agy),
             model: Some("gemini".into()),
             mode: Mode::Plan,
@@ -13642,9 +14277,10 @@ pub(super) mod tests {
             switch_serial: Rc::new(std::cell::Cell::new(0)),
             start_attempt: std::cell::Cell::new(0),
             worker_subscriber: RefCell::new(None),
-            worker_diffs: RefCell::new(HashMap::new()),
+            worker_diffs: RefCell::new(Vec::new()),
             session: RefCell::new(None),
             view: RefCell::new(None),
+            heard: Default::default(),
             driver: std::cell::Cell::new(Driver::Codex),
             model: None,
             mode: Mode::Ask,
@@ -13680,9 +14316,10 @@ pub(super) mod tests {
             switch_serial: Rc::new(std::cell::Cell::new(0)),
             start_attempt: std::cell::Cell::new(0),
             worker_subscriber: RefCell::new(None),
-            worker_diffs: RefCell::new(HashMap::new()),
+            worker_diffs: RefCell::new(Vec::new()),
             session: RefCell::new(None),
             view: RefCell::new(None),
+            heard: Default::default(),
             driver: std::cell::Cell::new(Driver::Claude),
             model: None,
             mode: Mode::Ask,

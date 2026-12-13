@@ -30,7 +30,7 @@ use agent_core::delegation::ids::{
     Cursor, IdempotencyKey, MessageId, OperationId, ProfileId, RunId, WorkerId,
 };
 use agent_core::delegation::lifecycle::RunState;
-use agent_core::delegation::limits::{admit_spawn, Limits, Usage};
+use agent_core::delegation::limits::Limits;
 use agent_core::delegation::mailbox::{
     ack_eligible, delivery_step, kind_allowed, requeue_refused_steer, ContinuationBudget,
     DeliveryState, Direction, MessageKind, MAX_RESULT_PARTS,
@@ -273,8 +273,6 @@ pub struct Accept {
     pub plan: AcceptPlan,
     pub warnings: Vec<Warning>,
     pub limits: Limits,
-    /// Live supervised processes app-wide (in memory: only an observed exit frees one).
-    pub live_processes: u32,
     /// Operations this app instance is dispatching right now (a replay of one waits).
     pub dispatching: HashSet<OperationId>,
 }
@@ -480,6 +478,14 @@ enum Front {
     Done(Verdict<ReplayOutcome>),
 }
 
+/// One of an event's links as a page unit reads it: with its worker's depth.
+struct UnitLink {
+    worker_id: String,
+    run_id: Option<String>,
+    category: String,
+    depth: i64,
+}
+
 // ---------------------------------------------------------------------------------------------
 // The store API
 // ---------------------------------------------------------------------------------------------
@@ -624,33 +630,6 @@ impl Store {
     }
 
     // ---- capacity ----
-
-    /// The persisted run counters: active (`reserved`..`stopping`) and pending (`reserved`,
-    /// `starting`), per root and app-wide.
-    fn run_usage(&self, root: &str, live_processes: u32) -> Result<Usage> {
-        let count = |sql: &str, p: &[&dyn rusqlite::ToSql]| -> Result<u32> {
-            let n: i64 = self.conn.query_row(sql, p, |r| r.get(0))?;
-            Ok(u32::try_from(n).unwrap_or(u32::MAX))
-        };
-        const ACTIVE: &str = "('reserved', 'starting', 'running', 'stopping')";
-        const PENDING: &str = "('reserved', 'starting')";
-        let in_root = |states: &str| {
-            format!(
-                "SELECT COUNT(*) FROM delegation_runs r JOIN delegation_workers w
-                 ON w.id = r.worker_id WHERE w.root_id = ?1 AND r.state IN {states}"
-            )
-        };
-        let app =
-            |states: &str| format!("SELECT COUNT(*) FROM delegation_runs WHERE state IN {states}");
-        Ok(Usage {
-            active_runs_root: count(&in_root(ACTIVE), &[&root])?,
-            active_runs_app: count(&app(ACTIVE), &[])?,
-            live_processes,
-            pending_root: count(&in_root(PENDING), &[&root])?,
-            pending_app: count(&app(PENDING), &[])?,
-            ..Usage::default()
-        })
-    }
 
     // ---- the idempotency front ----
 
@@ -837,7 +816,7 @@ impl Store {
     #[allow(clippy::too_many_arguments)]
     fn accept_spawn(
         &self,
-        a: &Accept,
+        _a: &Accept,
         principal: &WorkerRow,
         root: &RootRow,
         req: &agent_core::delegation::wire::SpawnRequest,
@@ -845,17 +824,14 @@ impl Store {
         receipt: MutationReceipt,
         now: i64,
     ) -> Result<Verdict<Effect>> {
+        // A tree goes as deep as its agents take it, as far as a depth can be counted.
         let depth = principal.depth + 1;
-        if depth > i64::from(a.limits.max_depth) {
+        if depth > i64::from(u8::MAX) {
             return Ok(Err(ToolError::new(
                 ErrorCode::AuthorityDenied,
-                "the caller is at the maximum depth",
+                "the caller is as deep as a tree can be counted",
             )
             .with_detail("reason", "depth")));
-        }
-        let usage = self.run_usage(&root.id, a.live_processes)?;
-        if let Err(e) = admit_spawn(&a.limits, &usage, true) {
-            return Ok(Err(e));
         }
         let worker = self.new_worker_id()?;
         let run = self.new_run_id()?;
@@ -2466,13 +2442,29 @@ impl Store {
         caller: &str,
         mailbox: bool,
     ) -> Result<Option<PageUnit>> {
-        let (at, json): (i64, String) = self.conn.query_row(
-            "SELECT at, envelope_json FROM events WHERE seq = ?1",
-            params![seq],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let (at, json): (i64, String) = self
+            .conn
+            .prepare_cached("SELECT at, envelope_json FROM events WHERE seq = ?1")?
+            .query_row(params![seq], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let env: Envelope = serde_json::from_str(&json)?;
-        let links = self.delegation_event_links(seq)?;
+        // The event's links with each worker's depth, in one query.
+        let links = self
+            .conn
+            .prepare_cached(
+                "SELECT l.worker_id, l.run_id, l.category, COALESCE(w.depth, 0)
+                 FROM delegation_event_links l
+                 LEFT JOIN delegation_workers w ON w.id = l.worker_id
+                 WHERE l.event_seq = ?1 ORDER BY l.worker_id",
+            )?
+            .query_map(params![seq], |r| {
+                Ok(UnitLink {
+                    worker_id: r.get(0)?,
+                    run_id: r.get(1)?,
+                    category: r.get(2)?,
+                    depth: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         // An event is linked to its worker and every ancestor; the page names the deepest
         // in scope (the worker it came from), never whichever ancestor id sorts first.
         let mut in_scope = None;
@@ -2481,9 +2473,8 @@ impl Store {
             .iter()
             .filter(|l| scope.contains(l.worker_id.as_str()))
         {
-            let depth = self.delegation_worker(&l.worker_id)?.map_or(0, |w| w.depth);
-            if depth > deepest {
-                deepest = depth;
+            if l.depth > deepest {
+                deepest = l.depth;
                 in_scope = Some(l);
             }
         }
@@ -3069,7 +3060,7 @@ struct Effect {
 /// One scope worker's next link seqs: `?1` worker, `?2` last seq, `?3` root, `?4` the row limit.
 /// Walks `(worker_id, event_seq)` in order and stops at the limit, so its work never grows with
 /// the worker's older history.
-const PAGE_SCOPE_SQL: &str = "SELECT event_seq FROM delegation_event_links
+pub(super) const PAGE_SCOPE_SQL: &str = "SELECT event_seq FROM delegation_event_links
      INDEXED BY delegation_event_links_worker
      WHERE worker_id = ?1 AND event_seq > ?2 AND root_id = ?3
      ORDER BY event_seq
@@ -3360,7 +3351,6 @@ mod tests {
             plan,
             warnings: Vec::new(),
             limits: Limits::default(),
-            live_processes: 0,
             dispatching: HashSet::new(),
         })
         .expect("store")
@@ -5088,12 +5078,8 @@ mod tests {
     }
 
     #[test]
-    fn capacity_and_depth_are_checked_from_persisted_counters() {
+    fn spawns_are_never_refused_for_their_number_or_depth() {
         let f = fx();
-        let limits = Limits {
-            active_runs_per_root: 2,
-            ..Limits::default()
-        };
         let try_spawn = |key: &str, principal: &WorkerId| {
             f.s.accept_delegation(&Accept {
                 principal: principal.clone(),
@@ -5101,20 +5087,29 @@ mod tests {
                 resolution: Resolution::default(),
                 plan: AcceptPlan::Spawn(spawn_plan()),
                 warnings: Vec::new(),
-                limits,
-                live_processes: 0,
+                limits: Limits::default(),
                 dispatching: HashSet::new(),
             })
             .expect("store")
         };
-        let a = new_op(try_spawn("k1", &f.root.worker)).worker.expect("w");
-        let b = new_op(try_spawn("k2", &a)).worker.expect("w");
-        let full = try_spawn("k3", &f.root.worker);
-        let e = full.expect_err("capacity");
-        assert_eq!(e.code, ErrorCode::CapacityReached);
-        assert!(e.retryable);
-        let deep = try_spawn("k4", &b);
-        assert!(deep.is_err());
+        // Many open runs under one root, every one still reserved.
+        for i in 0..40 {
+            new_op(try_spawn(&format!("wide{i}"), &f.root.worker))
+                .worker
+                .expect("spawned");
+        }
+        // A chain deeper than any earlier cap.
+        let mut parent = f.root.worker.clone();
+        for depth in 1..=6 {
+            parent = new_op(try_spawn(&format!("deep{depth}"), &parent))
+                .worker
+                .expect("spawned");
+            let row =
+                f.s.delegation_worker(parent.as_str())
+                    .expect("q")
+                    .expect("row");
+            assert_eq!(row.depth, depth);
+        }
     }
 
     #[test]
@@ -5141,7 +5136,6 @@ mod tests {
                 plan: AcceptPlan::Spawn(spawn_plan()),
                 warnings: Vec::new(),
                 limits: Limits::default(),
-                live_processes: 0,
                 dispatching: HashSet::new(),
             })
             .recv();
@@ -5167,7 +5161,6 @@ mod tests {
                 plan: AcceptPlan::Spawn(spawn_plan()),
                 warnings: Vec::new(),
                 limits: Limits::default(),
-                live_processes: 0,
                 dispatching: HashSet::new(),
             })
             .recv();
@@ -5188,7 +5181,6 @@ mod tests {
                 plan: AcceptPlan::Spawn(spawn_plan()),
                 warnings: Vec::new(),
                 limits: Limits::default(),
-                live_processes: 0,
                 dispatching: HashSet::new(),
             })
             .recv();

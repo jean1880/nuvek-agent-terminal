@@ -70,15 +70,10 @@ pub struct StoredImage {
     pub place: ImagePlace,
 }
 
-impl Store {
-    /// The images of `thread` and of every worker under it (a worker's own workers included, and
-    /// closed ones), oldest first. An item's image is listed once, however often its event was
-    /// stored (a queued message is started again when it is sent). One statement, so one
-    /// snapshot. Run it through a store job, never on the main thread: it reads every event that
-    /// could hold an image.
-    pub fn thread_images(&self, thread: &str) -> Result<Vec<StoredImage>> {
-        let mut stmt = self.conn.prepare(&format!(
-            "SELECT e.thread_id, w.id, w.name, COALESCE(p.driver, w.driver), e.envelope_json,
+/// The rows [`Store::thread_images`] reads, by `events_attachments`' own term.
+fn thread_images_sql() -> String {
+    format!(
+        "SELECT e.thread_id, w.id, w.name, COALESCE(p.driver, w.driver), e.envelope_json,
                     e.seq, l.process_generation, l.run_id
              FROM events e
              LEFT JOIN provider_threads p ON p.id = e.provider_thread_id
@@ -90,9 +85,19 @@ impl Store {
                  UNION SELECT c.backing_thread_id FROM delegation_workers c
                      JOIN delegation_roots r ON r.id = c.root_id
                      WHERE r.root_thread_id = ?1 AND c.backing_thread_id IS NOT NULL)
-               AND e.envelope_json LIKE '%\"attachments\"%'
+               AND instr(e.envelope_json, '\"attachments\"') > 0
              ORDER BY e.seq",
-        ))?;
+    )
+}
+
+impl Store {
+    /// The images of `thread` and of every worker under it (a worker's own workers included, and
+    /// closed ones), oldest first. An item's image is listed once, however often its event was
+    /// stored (a queued message is started again when it is sent). One statement, so one
+    /// snapshot. Run it through a store job, never on the main thread: it reads every event that
+    /// could hold an image.
+    pub fn thread_images(&self, thread: &str) -> Result<Vec<StoredImage>> {
+        let mut stmt = self.conn.prepare(&thread_images_sql())?;
         let mut rows = stmt.query(params![thread])?;
         let mut seen: HashMap<(String, Option<ImageRun>, Option<String>, String), usize> =
             HashMap::new();
@@ -342,6 +347,31 @@ mod tests {
                 params![generation],
             )
             .expect("link");
+    }
+
+    #[test]
+    fn attachment_reads_go_through_the_partial_index() {
+        let s = Store::open_in_memory().expect("open");
+        s.ensure_attachment_index().expect("index");
+        for sql in [
+            thread_images_sql(),
+            crate::store::ATTACHMENT_ROWS_SQL.into(),
+        ] {
+            let mut stmt = s
+                .conn
+                .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+                .expect("prepare");
+            let values = vec!["x"; stmt.parameter_count()];
+            let plan: Vec<String> = stmt
+                .query_map(rusqlite::params_from_iter(values), |r| r.get(3))
+                .expect("query")
+                .collect::<rusqlite::Result<_>>()
+                .expect("plan");
+            assert!(
+                plan.iter().any(|step| step.contains("events_attachments")),
+                "{plan:#?}"
+            );
+        }
     }
 
     #[test]

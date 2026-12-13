@@ -9,7 +9,7 @@
 //! Everything here shells out to `git` and blocks: call it off the main thread.
 //! The parsers and filters are pure and unit-tested on their own.
 
-use crate::exec::run_command;
+use crate::exec::{run_command, run_command_capped};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -824,15 +824,13 @@ pub fn create_ref(repo: &RepoInfo, refname: &str, commit: &str) -> Result<(), St
     .map(|_| ())
 }
 
-/// Deletes `refname`.
-pub fn delete_ref(repo: &RepoInfo, refname: &str) -> Result<(), String> {
-    git_raw(
-        &repo.toplevel,
-        ["update-ref", "-d", refname],
-        &[],
-        QUERY_TIMEOUT_SECS,
-    )
-    .map(|_| ())
+/// Deletes `refname` itself: a symbolic ref here must never take the branch it points at with
+/// it. With `expected`, only while the ref still holds that object id, checked by git as it
+/// deletes.
+pub fn delete_ref(repo: &RepoInfo, refname: &str, expected: Option<&str>) -> Result<(), String> {
+    let mut args = vec!["update-ref", "--no-deref", "-d", refname];
+    args.extend(expected);
+    git_raw(&repo.toplevel, args, &[], QUERY_TIMEOUT_SECS).map(|_| ())
 }
 
 /// A checkpoint that was written.
@@ -927,7 +925,7 @@ fn take_checkpoint_capped(
     });
     let cutoff = now_unix().saturating_sub(RETENTION.as_secs());
     for doomed in refs_to_prune(&entries, key, max_per_tab, cutoff) {
-        if let Err(err) = delete_ref(repo, &doomed) {
+        if let Err(err) = delete_ref(repo, &doomed, None) {
             warn!("Could not prune {doomed}: {err}");
         }
     }
@@ -950,11 +948,8 @@ fn take_checkpoint_capped(
 const DIFF: &[&str] = &["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M"];
 
 /// Above this many changed lines the diff text is not fetched at all, only
-/// its file list: the whole of `git diff` is read into memory before it is
-/// cut to [`crate::diff::MAX_DIFF_BYTES`], so this bounds that read.
-///
-/// Ceiling: a single enormous line (a minified file) can still be large.
-/// Upgrade path: stream the output and stop reading at the cap.
+/// its file list: a diff that size is not one to read in the panel. Memory is
+/// bounded apart from this, by [`capped_diff`].
 const MAX_FETCHED_DIFF_LINES: u64 = 200_000;
 
 /// The empty tree's id in this repository's hash (SHA-1 or SHA-256), the
@@ -1267,18 +1262,17 @@ pub fn diff_trees(repo: &RepoInfo, from: &str, to: &str) -> Result<TabDiff, Stri
             to_checkpoint: None,
         });
     }
-    let raw = git_raw(
-        &repo.toplevel,
-        DIFF.iter().copied().chain([from, to]),
-        &[],
-        SNAPSHOT_TIMEOUT_SECS,
-    )?;
+    let (raw, dropped) = capped_diff(repo, from, to)?;
     let full = String::from_utf8_lossy(&raw);
-    let (kept, omitted_lines) = crate::diff::truncate(
+    let (kept, mut omitted_lines) = crate::diff::truncate(
         &full,
         crate::diff::MAX_DIFF_BYTES,
         crate::diff::MAX_DIFF_LINES,
     );
+    if dropped > 0 {
+        // A capture cut inside a line has counted that line already.
+        omitted_lines += dropped - usize::from(!raw.ends_with(b"\n"));
+    }
     Ok(TabDiff {
         stats,
         text: kept.to_string(),
@@ -1288,6 +1282,24 @@ pub fn diff_trees(repo: &RepoInfo, from: &str, to: &str) -> Result<TabDiff, Stri
         from: from.to_owned(),
         to_checkpoint: None,
     })
+}
+
+/// The diff's text from `from` to `to`, no more of it held than the panel could show: one byte
+/// past [`crate::diff::MAX_DIFF_BYTES`], so a cut capture never passes for a whole one. The rest
+/// is read and dropped, and the second value counts its newlines. A line count alone does not
+/// bound this: one line can be any length.
+fn capped_diff(repo: &RepoInfo, from: &str, to: &str) -> Result<(Vec<u8>, usize), String> {
+    let (output, dropped) = run_command_capped(
+        command(&repo.toplevel, DIFF.iter().copied().chain([from, to]), &[]),
+        "git",
+        SNAPSHOT_TIMEOUT_SECS,
+        crate::diff::MAX_DIFF_BYTES + 1,
+    )?;
+    if output.status.success() {
+        Ok((output.stdout, dropped))
+    } else {
+        Err(failure_message(&output.stderr))
+    }
 }
 
 #[cfg(test)]
@@ -1764,6 +1776,50 @@ mod tests {
             let Some(tmp) = new_repo() else { return };
             let repo = discover(tmp.path()).unwrap().unwrap();
             check_snapshot(tmp.path(), &repo);
+        }
+
+        /// The trees of `a.txt` holding `old`, then `new`.
+        fn two_trees(dir: &Path, old: &[u8], new: &[u8]) -> (String, String) {
+            let tree = |content: &[u8]| {
+                fs::write(dir.join("a.txt"), content).unwrap();
+                sh(dir, &["add", "a.txt"]);
+                sh(dir, &["write-tree"])
+            };
+            (tree(old), tree(new))
+        }
+
+        #[test]
+        fn a_huge_one_line_diff_is_captured_under_the_cap() {
+            let Some(tmp) = new_repo() else { return };
+            let repo = discover(tmp.path()).unwrap().unwrap();
+            let (from, to) = two_trees(tmp.path(), b"small\n", &vec![b'x'; 50 << 20]);
+            let (raw, _) = capped_diff(&repo, &from, &to).unwrap();
+            assert!(
+                raw.len() <= crate::diff::MAX_DIFF_BYTES + 1,
+                "{}",
+                raw.len()
+            );
+            let diff = diff_trees(&repo, &from, &to).unwrap();
+            assert!(diff.text.len() <= crate::diff::MAX_DIFF_BYTES);
+            assert!(diff.omitted_lines > 0);
+        }
+
+        #[test]
+        fn lines_dropped_from_the_capture_are_still_counted_as_omitted() {
+            let Some(tmp) = new_repo() else { return };
+            let repo = discover(tmp.path()).unwrap().unwrap();
+            let long: String = (0..40_000).map(|i| format!("{i:0>99}\n")).collect();
+            let (from, to) = two_trees(tmp.path(), b"small\n", long.as_bytes());
+            let whole = git_raw(
+                &repo.toplevel,
+                DIFF.iter().copied().chain([from.as_str(), to.as_str()]),
+                &[],
+                SNAPSHOT_TIMEOUT_SECS,
+            )
+            .unwrap();
+            let diff = diff_trees(&repo, &from, &to).unwrap();
+            let total = String::from_utf8_lossy(&whole).lines().count();
+            assert_eq!(diff.text.lines().count() + diff.omitted_lines, total);
         }
 
         #[test]

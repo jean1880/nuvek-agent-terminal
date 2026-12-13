@@ -1229,8 +1229,8 @@ impl ServerInner {
 /// it persists (`scrub_envelope`: every string, `raw` included). The answer path keeps the
 /// unmasked call; only what is shown is scrubbed. Masking is idempotent.
 ///
-/// Ceiling: it works on one envelope, so a secret split across two `ContentDelta` chunks is
-/// shown as typed here and is only caught when the store heals the item at completion.
+/// It works on one envelope: streamed text passes [`agent_kit::store::LiveGate`] first, which
+/// catches a secret split across chunks.
 pub(crate) fn masked_for_view(env: Envelope) -> Envelope {
     agent_kit::store::scrub_envelope(env.clone()).unwrap_or_else(|e| {
         tracing::warn!(error = %e, "could not mask an event");

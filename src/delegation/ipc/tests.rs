@@ -46,6 +46,7 @@ struct Fake {
     peers: RefCell<Vec<(ConnId, PeerFacts)>>,
     calls: RefCell<Vec<(ConnId, u64)>>,
     cancels: RefCell<Vec<(ConnId, u64)>>,
+    delivered: RefCell<Vec<(ConnId, u64)>>,
     closed: RefCell<Vec<ConnId>>,
     held: RefCell<HashMap<u64, Slot>>,
 }
@@ -58,6 +59,7 @@ impl Fake {
             peers: RefCell::default(),
             calls: RefCell::default(),
             cancels: RefCell::default(),
+            delivered: RefCell::default(),
             closed: RefCell::default(),
             held: RefCell::default(),
         })
@@ -135,6 +137,10 @@ impl CallDispatcher for Fake {
                 })
             }
         }
+    }
+
+    fn delivered(&self, conn: ConnId, id: u64) {
+        self.delivered.borrow_mut().push((conn, id));
     }
 
     fn cancel(&self, conn: ConnId, id: u64) {
@@ -315,6 +321,9 @@ fn binds_a_private_socket_and_round_trips_a_call_with_the_peer_pid() {
         let r = result(&mut c, ctx);
         assert_eq!(r.id, 7);
         assert_eq!(r.outcome, CallOutcome::Ok(json!({"echo": 7})));
+        // The dispatcher hears the result was written.
+        assert!(pump_until(ctx, 5, || s.fake.delivered.borrow().len() == 1));
+        assert_eq!(s.fake.delivered.borrow()[0], (s.fake.conn(), 7));
         // The id is free again once answered.
         c.call(7);
         assert_eq!(result(&mut c, ctx).id, 7);
@@ -545,6 +554,10 @@ fn a_reader_that_never_reads_misses_the_write_deadline_and_is_closed() {
         // The client reads nothing more: the blocked write times out.
         assert!(pump_until(ctx, 10, || s.fake.closed.borrow().len() == 1));
         assert_eq!(server.counts(), (0, 0));
+        assert!(
+            s.fake.delivered.borrow().is_empty(),
+            "a result not written is not delivered"
+        );
     });
 }
 

@@ -1,7 +1,7 @@
 //! Scoped worker reducers and inspectors. Child envelopes never enter `Inner::model`.
 //! Native protocol request ids stay in a private lookup and only exact scoped actions leave it.
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::{Rc, Weak};
 
 /// What a worker's file link or Read button says when the worker's files are not reachable (a
@@ -25,7 +25,9 @@ use gtk4::subclass::prelude::*;
 
 use super::activity_panel::{News, PanelTask};
 use super::cards::{RowEvent, RowSink};
-use super::model::{Activity, PendingInterruption, SubagentSummary, ToolStatus, Transcript};
+use super::model::{
+    Activity, Change, PendingInterruption, SubagentSummary, ToolStatus, Transcript,
+};
 use super::subagents::SubagentPanel;
 use super::{ChatView, Inner};
 use crate::chat::{DiffAsk, WorkerAction};
@@ -50,7 +52,13 @@ pub(super) struct Workers {
     overflow_noticed: bool,
     /// The sub-agents workers' own providers were just seen to start, by their card's id.
     begun: Vec<String>,
+    /// The run an open inspector shows, never dropped from under it.
+    viewed: Option<Scope>,
 }
+
+/// Runs of each worker whose transcripts stay in memory besides the live ones. An older run's is
+/// dropped, and read back from the store when the inspector shows it.
+const KEPT_RUNS: usize = 4;
 
 struct Worker {
     summary: WorkerSummary,
@@ -71,6 +79,19 @@ struct History {
     native_requests: HashMap<String, String>,
     items: HashMap<String, String>,
     native_items: HashMap<String, String>,
+    /// The items changed since the inspector last drew this history; only their rows are
+    /// updated.
+    dirty: RefCell<HashSet<String>>,
+    /// The transcript was let go: what is still said of the run without it.
+    dropped: Option<Dropped>,
+}
+
+#[derive(Default)]
+struct Dropped {
+    steps: usize,
+    first_prompt: Option<String>,
+    loading: bool,
+    failed: bool,
 }
 
 impl History {
@@ -84,7 +105,73 @@ impl History {
             native_requests: HashMap::new(),
             items: HashMap::new(),
             native_items: HashMap::new(),
+            dirty: RefCell::default(),
+            dropped: None,
         }
+    }
+
+    /// Notes the items `changes` touched.
+    fn note(&mut self, changes: Vec<Change>) {
+        let dirty = self.dirty.get_mut();
+        dirty.extend(changes.into_iter().filter_map(|change| match change {
+            Change::Added(id) | Change::Updated(id) | Change::Removed(id) => Some(id),
+            _ => None,
+        }));
+    }
+
+    /// Settles what nothing alive will finish. Settling says only that something moved, so
+    /// every row is then drawn again.
+    fn settle(&mut self) {
+        let settled = self.model.settle_stale();
+        if self.model.mark_replayed() || settled {
+            self.dirty.get_mut().extend(self.model.all_item_ids());
+        }
+    }
+
+    fn steps(&self) -> usize {
+        self.dropped
+            .as_ref()
+            .map_or_else(|| self.model.order().len(), |d| d.steps)
+    }
+
+    fn first_prompt(&self) -> Option<String> {
+        match &self.dropped {
+            Some(dropped) => dropped.first_prompt.clone(),
+            None => self
+                .model
+                .user_messages()
+                .into_iter()
+                .next()
+                .map(|text| text.lines().next().unwrap_or_default().to_owned()),
+        }
+    }
+
+    /// Lets the transcript go; the store has it.
+    fn release(&mut self) {
+        let dropped = Dropped {
+            steps: self.steps(),
+            first_prompt: self.first_prompt(),
+            ..Dropped::default()
+        };
+        *self = Self {
+            identity: self.identity.take(),
+            state: self.state,
+            dropped: Some(dropped),
+            ..Self::new(self.scope.clone())
+        };
+    }
+
+    /// The history a dropped run's stored events make again.
+    fn restored(&self, events: &[Envelope], driver: Driver) -> Self {
+        let mut history = Self::new(self.scope.clone());
+        for envelope in events {
+            history.apply(envelope, driver);
+        }
+        history.identity.clone_from(&self.identity);
+        history.state = self.state;
+        history.model.settle_stale();
+        history.model.mark_replayed();
+        history
     }
 
     fn item_id(&mut self, native: &str) -> String {
@@ -126,6 +213,10 @@ impl History {
             }
             _ => {}
         }
+        // Read back whole when it is next shown.
+        if self.dropped.is_some() {
+            return;
+        }
         let mut local = envelope.clone();
         local.raw = None;
         local.item = envelope.item.as_deref().map(|id| self.item_id(id));
@@ -141,7 +232,8 @@ impl History {
             }
             _ => {}
         }
-        self.model.apply(&local, driver);
+        let changes = self.model.apply(&local, driver);
+        self.note(changes);
     }
 }
 
@@ -172,6 +264,45 @@ impl Worker {
         })
     }
 
+    /// Drops the transcripts of all but the live runs, the `viewed` one, those with a request
+    /// still open and the last [`KEPT_RUNS`].
+    fn release_old(&mut self, viewed: Option<&Scope>) {
+        let old = self.histories.len().saturating_sub(KEPT_RUNS);
+        let live = self.live_scope();
+        for at in 0..old {
+            let history = &self.histories[at];
+            if history.dropped.is_none()
+                && Some(&history.scope) != viewed
+                && !self.keeps(history, live.as_ref())
+                && history.model.pending_interruption().is_none()
+            {
+                self.histories[at].release();
+            }
+        }
+    }
+
+    /// Settles the histories nothing alive will finish: those of a run that is not live, and
+    /// all of them once the worker's process is over.
+    fn settle_dead(&mut self) {
+        let live = self.live_scope();
+        let state = self.summary.state;
+        // A failed turn leaves a background worker's request answerable.
+        let over = matches!(
+            state,
+            WorkerState::Closed | WorkerState::Stopped | WorkerState::Unknown
+        ) || (state == WorkerState::Failed && !self.summary.waiting_on_user);
+        let keep: Vec<bool> = self
+            .histories
+            .iter()
+            .map(|history| self.keeps(history, live.as_ref()))
+            .collect();
+        for (history, keep) in self.histories.iter_mut().zip(keep) {
+            if over || !keep {
+                history.settle();
+            }
+        }
+    }
+
     fn summary(&self) -> SubagentSummary {
         let identity = self.summary.identity.as_ref();
         let delegation = identity.map(|identity| WorkerDelegation {
@@ -198,9 +329,7 @@ impl Worker {
             task: self
                 .histories
                 .iter()
-                .flat_map(|history| history.model.user_messages())
-                .next()
-                .and_then(|text| text.lines().next().map(str::to_owned))
+                .find_map(History::first_prompt)
                 .unwrap_or_default(),
             status: match self.summary.state {
                 WorkerState::Starting
@@ -211,11 +340,7 @@ impl Worker {
                 WorkerState::Stopped | WorkerState::Unknown => ToolStatus::Interrupted,
                 WorkerState::Completed | WorkerState::Closed => ToolStatus::Completed,
             },
-            steps: self
-                .histories
-                .iter()
-                .map(|history| history.model.order().len())
-                .sum(),
+            steps: self.histories.iter().map(History::steps).sum(),
             lifecycle: Some(self.summary.state),
             activity: self.summary.last_activity.clone(),
             driver: identity.map(|identity| identity.driver),
@@ -388,25 +513,7 @@ impl Workers {
                 .find(|worker| worker.summary.worker_id == summary.worker_id)
             {
                 worker.summary = summary.clone();
-                let live = worker.live_scope();
-                let keep: Vec<bool> = worker
-                    .histories
-                    .iter()
-                    .map(|history| worker.keeps(history, live.as_ref()))
-                    .collect();
-                for (history, keep) in worker.histories.iter_mut().zip(keep) {
-                    if !keep
-                        || matches!(
-                            summary.state,
-                            WorkerState::Closed | WorkerState::Stopped | WorkerState::Unknown
-                        )
-                        // A failed turn leaves a background worker's request answerable.
-                        || (summary.state == WorkerState::Failed && !summary.waiting_on_user)
-                    {
-                        history.model.settle_stale();
-                        history.model.mark_replayed();
-                    }
-                }
+                worker.settle_dead();
             } else {
                 self.records.push(Worker {
                     summary: summary.clone(),
@@ -418,8 +525,14 @@ impl Workers {
         }
         let pending = std::mem::take(&mut self.pending);
         self.pending_bytes = 0;
+        let mut history = false;
         for (envelope, replayed) in pending {
+            history |= replayed;
             self.apply(&envelope, replayed);
+        }
+        // History that waited for its worker to be listed missed the end of the replay.
+        if history {
+            self.finish_replay();
         }
         if self.pending.is_empty() {
             self.overflow_noticed = false;
@@ -447,19 +560,22 @@ impl Workers {
             .iter_mut()
             .find(|record| record.summary.worker_id == *worker)
         {
+            let before = record.live_scope();
             record.canonical_scope = scope;
             let live = record.live_scope();
+            // Asked before every event, replayed ones included: history is settled only when
+            // the live run moves, never between two events of the same run.
+            let moved = live != before;
             let keep: Vec<bool> = record
                 .histories
                 .iter()
                 .map(|history| record.keeps(history, live.as_ref()))
                 .collect();
             for (history, keep) in record.histories.iter_mut().zip(keep) {
-                if !keep {
-                    history.model.settle_stale();
-                    history.model.mark_replayed();
-                } else {
+                if keep {
                     history.identity = record.summary.identity.clone();
+                } else if moved {
+                    history.settle();
                 }
             }
         }
@@ -517,6 +633,10 @@ impl Workers {
             }),
             _ => None,
         };
+        let new_run = !worker
+            .histories
+            .iter()
+            .any(|history| history.scope == scoped.scope);
         let at = holder
             .or_else(|| {
                 worker
@@ -559,15 +679,16 @@ impl Workers {
             }
             _ => {}
         }
-        if replayed
-            && (matches!(
-                worker.summary.state,
-                WorkerState::Unknown | WorkerState::Stopped | WorkerState::Closed
-            ) || (worker.summary.state == WorkerState::Failed
-                && !worker.summary.waiting_on_user))
-        {
-            worker.histories[at].model.settle_stale();
-            worker.histories[at].model.mark_replayed();
+        if new_run {
+            worker.release_old(self.viewed.as_ref());
+        }
+    }
+
+    /// Settles what every worker's replayed history left open and nothing alive will finish.
+    fn finish_replay(&mut self) {
+        for worker in &mut self.records {
+            worker.settle_dead();
+            worker.release_old(self.viewed.as_ref());
         }
     }
 }
@@ -583,6 +704,14 @@ impl WorkerSubscriber for Subscriber {
     }
     fn replayed(&self, envelope: &ScopedEnvelope) {
         self.apply(envelope, true);
+    }
+    fn replay_finished(&self) {
+        let view = self.view.upgrade();
+        let Some(inner) = view.and_then(|view| view.imp().inner.borrow().clone()) else {
+            return;
+        };
+        inner.delegation.borrow_mut().finish_replay();
+        inner.queue_worker_flush();
     }
     fn spoke(&self, from: &WorkerId, to: &WorkerId) {
         let view = self.view.upgrade();
@@ -998,6 +1127,7 @@ impl Inner {
                     .is_some_and(|open| Rc::ptr_eq(open, &closed))
                 {
                     inner.worker_inspector.borrow_mut().take();
+                    inner.delegation.borrow_mut().viewed = None;
                 }
             }
         });
@@ -1005,7 +1135,7 @@ impl Inner {
         true
     }
 
-    pub(super) fn refresh_worker_inspector(&self) {
+    pub(super) fn refresh_worker_inspector(self: &Rc<Self>) {
         let Some(inspector) = self.worker_inspector.borrow().clone() else {
             return;
         };
@@ -1047,6 +1177,13 @@ impl Inner {
         if selected != previous {
             inspector.panel.reset_steps();
         }
+        let again = selected != previous;
+        drop(workers);
+        self.read_dropped_run(&inspector.worker, selected.as_ref(), again);
+        let workers = self.delegation.borrow();
+        let Some(worker) = workers.worker(&inspector.worker) else {
+            return;
+        };
         if *inspector.scopes.borrow() != scopes {
             let labels: Vec<_> = scopes
                 .iter()
@@ -1118,8 +1255,13 @@ impl Inner {
         inspector
             .entry
             .set_sensitive(current && worker.summary.controls.send);
+        let reading = worker
+            .histories
+            .iter()
+            .find(|history| Some(&history.scope) == selected.as_ref())
+            .and_then(|history| history.dropped.as_ref());
         inspector.state.set_text(&format!(
-            "{}{}",
+            "{}{}{}",
             worker
                 .summary
                 .delegation
@@ -1130,6 +1272,11 @@ impl Inner {
                 ""
             } else {
                 " · historical run; controls unavailable"
+            },
+            match reading {
+                Some(d) if d.failed => " · its history could not be read; choose it again to retry",
+                Some(_) => " · reading its history…",
+                None => "",
             }
         ));
         if let Some(history) = worker
@@ -1137,7 +1284,7 @@ impl Inner {
             .iter()
             .find(|history| Some(&history.scope) == selected.as_ref())
         {
-            let changed = history.model.all_item_ids();
+            let changed = history.dirty.take();
             let mut summary = worker.summary();
             if !current {
                 summary.lifecycle = Some(history.state);
@@ -1158,8 +1305,69 @@ impl Inner {
         } else {
             inspector
                 .panel
-                .refresh_scoped(&Transcript::new(), &worker.summary(), &[]);
+                .refresh_scoped(&Transcript::new(), &worker.summary(), &HashSet::new());
         }
+    }
+
+    /// Notes the run the inspector shows, and reads it from the store if its transcript was
+    /// dropped. A failed read is tried again only when the run is chosen `again`.
+    fn read_dropped_run(self: &Rc<Self>, worker: &str, scope: Option<&Scope>, again: bool) {
+        let mut workers = self.delegation.borrow_mut();
+        workers.viewed = scope.cloned();
+        let Some(history) = workers
+            .records
+            .iter_mut()
+            .find(|w| w.summary.worker_id.as_str() == worker)
+            .and_then(|w| w.histories.iter_mut().find(|h| Some(&h.scope) == scope))
+        else {
+            return;
+        };
+        let scope = history.scope.clone();
+        let Some(dropped) = history.dropped.as_mut() else {
+            return;
+        };
+        if dropped.loading || (dropped.failed && !again) {
+            return;
+        }
+        let read = self.backend.worker_history(&scope);
+        dropped.failed = read.is_none();
+        dropped.loading = read.is_some();
+        drop(workers);
+        let Some(read) = read else { return };
+        let weak = Rc::downgrade(self);
+        gtk4::glib::MainContext::default().spawn_local(async move {
+            let events = read.await;
+            let Some(inner) = weak.upgrade() else { return };
+            inner.restore_run(&scope, events);
+        });
+    }
+
+    fn restore_run(self: &Rc<Self>, scope: &Scope, events: Result<Vec<Envelope>, String>) {
+        {
+            let mut workers = self.delegation.borrow_mut();
+            let Some(worker) = workers
+                .records
+                .iter_mut()
+                .find(|w| w.summary.worker_id == scope.worker)
+            else {
+                return;
+            };
+            let driver = worker.summary.identity.as_ref().map(|i| i.driver);
+            let Some(history) = worker.histories.iter_mut().find(|h| h.scope == *scope) else {
+                return;
+            };
+            let driver = history.identity.as_ref().map(|i| i.driver).or(driver);
+            match (events, driver) {
+                (Ok(events), Some(driver)) => *history = history.restored(&events, driver),
+                _ => {
+                    if let Some(dropped) = history.dropped.as_mut() {
+                        dropped.loading = false;
+                        dropped.failed = true;
+                    }
+                }
+            }
+        }
+        self.refresh_worker_inspector();
     }
 
     fn worker_row(self: &Rc<Self>, worker_id: &str, event: RowEvent) {
@@ -1183,6 +1391,7 @@ impl Inner {
                     .find(|history| history.scope == scope)
                 {
                     history.model.set_expanded(&id, expanded);
+                    history.dirty.get_mut().insert(id);
                 }
             }
             self.refresh_worker_inspector();
@@ -1254,6 +1463,7 @@ impl Inner {
             history.map(|h| {
                 let id = h.items[native].clone();
                 let owners = h.model.open_around(&id);
+                h.dirty.get_mut().extend(owners.iter().cloned());
                 (h.scope.clone(), id, owners)
             })
         };
@@ -1270,6 +1480,7 @@ impl Inner {
                 let item = id.strip_prefix(&nested_id(&h.scope, ""))?.to_owned();
                 h.model.get(&item)?;
                 let owners = h.model.open_around(&item);
+                h.dirty.get_mut().extend(owners.iter().cloned());
                 Some((h.scope.clone(), item, owners))
             })
         };
@@ -1400,13 +1611,14 @@ impl Inner {
                 .iter_mut()
                 .find(|history| &history.scope == scope)
             {
-                if let Some(decision) = mark {
-                    history.model.mark_approval_sent(&request, decision);
+                let changes = if let Some(decision) = mark {
+                    history.model.mark_approval_sent(&request, decision)
                 } else if is_form {
-                    history.model.mark_form_sent(&request);
+                    history.model.mark_form_sent(&request)
                 } else {
-                    history.model.mark_questions_sent(&request);
-                }
+                    history.model.mark_questions_sent(&request)
+                };
+                history.note(changes);
             }
         }
         self.refresh_worker_inspector();
@@ -1544,6 +1756,49 @@ pub(crate) mod tests {
             },
             false,
         );
+    }
+
+    fn a_run(run: &str) -> Vec<Envelope> {
+        vec![
+            Envelope::new(Event::TurnStarted { model: None }),
+            Envelope::item_started("reply", ItemKind::AssistantMessage, "", None, None),
+            Envelope::delta("reply", StreamKind::Assistant, format!("answer of {run}")),
+            Envelope::turn_completed(TurnState::Completed, None),
+        ]
+    }
+
+    #[test]
+    fn only_a_workers_last_runs_keep_their_transcripts() {
+        let mut workers = Workers::default();
+        workers.registry(&[summary("w_workerAA", "r_runNumber7")]);
+        let scopes: Vec<_> = (1..=7)
+            .map(|n| scope("w_workerAA", n, &format!("r_runNumber{n}")))
+            .collect();
+        for (n, scope) in scopes.iter().enumerate() {
+            for envelope in a_run(&n.to_string()) {
+                feed(&mut workers, scope, envelope);
+            }
+        }
+        workers.finish_replay();
+        let histories = |workers: &Workers| {
+            let worker = workers.worker("w_workerAA").expect("worker");
+            worker
+                .histories
+                .iter()
+                .map(|h| (h.dropped.is_none(), h.model.order().len()))
+                .collect::<Vec<_>>()
+        };
+        let mut expected = vec![(false, 0); 3];
+        expected.extend(vec![(true, 1); 4]);
+        assert_eq!(histories(&workers), expected);
+        let worker = workers.worker("w_workerAA").expect("worker");
+        assert_eq!(worker.summary().steps, 7, "dropped steps still count");
+        // Read back, it is the run it was; a later event for a dropped one waits in the store.
+        let restored = worker.histories[0].restored(&a_run("0"), Driver::Codex);
+        assert_eq!(restored.model.order().len(), 1);
+        assert_eq!(restored.state, WorkerState::Completed);
+        feed(&mut workers, &scopes[0], a_run("late").remove(2));
+        assert_eq!(histories(&workers), expected);
     }
 
     #[test]
@@ -1960,6 +2215,60 @@ pub(crate) mod tests {
         );
     }
 
+    /// A closed worker's history is replayed with its scope asked before every event, as the
+    /// view does: what a later event adds is not lost to an early settling.
+    #[test]
+    fn a_closed_workers_replayed_history_is_settled_only_at_its_end() {
+        let steps = vec![agent_core::event::PlanStep {
+            text: "Read the code".into(),
+            status: agent_core::event::StepStatus::InProgress,
+        }];
+        let started = Envelope::new(Event::TurnStarted { model: None });
+        let planned = Envelope::new(Event::PlanUpdated {
+            steps: steps.clone(),
+        });
+        let completed = Envelope::turn_completed(TurnState::Completed, None);
+        // The second history lost its end: it is settled all the same. The third arrives before
+        // its worker is listed.
+        for (events, listed_first) in [
+            (
+                vec![started.clone(), planned.clone(), completed.clone()],
+                true,
+            ),
+            (vec![started.clone(), planned.clone()], true),
+            (vec![started, planned, completed], false),
+        ] {
+            let mut closed = summary("w_workerAA", "r_firstRun");
+            closed.state = WorkerState::Closed;
+            closed.run_id = None;
+            let mut workers = Workers::default();
+            if listed_first {
+                workers.registry(std::slice::from_ref(&closed));
+            }
+            let run = scope("w_workerAA", 1, "r_firstRun");
+            for envelope in events {
+                workers.set_scope(&run.worker, None);
+                workers.apply(
+                    &ScopedEnvelope {
+                        scope: run.clone(),
+                        envelope,
+                    },
+                    true,
+                );
+            }
+            if !listed_first {
+                workers.registry(std::slice::from_ref(&closed));
+            }
+            workers.finish_replay();
+            let model = &workers.worker("w_workerAA").expect("worker").histories[0].model;
+            assert!(!model.running);
+            assert!(model.order().iter().any(|id| matches!(
+                &model.get(id).expect("item").body,
+                super::super::model::Body::Plan { steps: shown, .. } if *shown == steps
+            )));
+        }
+    }
+
     #[test]
     fn queued_worker_scope_comes_only_from_the_backend() {
         let mut workers = Workers::default();
@@ -2044,6 +2353,64 @@ pub(crate) mod tests {
             status.mode = self.mode.get();
             status
         }
+    }
+
+    /// Choosing a run whose transcript was dropped reads it back from the backend.
+    #[test]
+    #[ignore = "native GTK layout; run alone in an isolated display"]
+    fn native_a_dropped_run_is_read_back_when_chosen() {
+        struct Stored(RefCell<Vec<Scope>>);
+        impl crate::chat::ChatBackend for Stored {
+            fn worker_history(&self, scope: &Scope) -> Option<crate::chat::RunRead> {
+                self.0.borrow_mut().push(scope.clone());
+                Some(std::boxed::Box::pin(async { Ok(a_run("1")) }))
+            }
+            fn send_prompt(&self, _: &str) {}
+            fn interrupt(&self) {}
+            fn respond_approval(&self, _: &str, _: Decision) {}
+            fn answer_questions(&self, _: &str, _: serde_json::Value) {}
+            fn switch(&self, _: Driver, _: Option<String>, _: Option<String>) {}
+            fn reload_session(&self) {}
+            fn set_mode(&self, _: agent_core::adapter::Mode) {}
+            fn control(&self, _: agent_core::adapter::Control) -> String {
+                String::new()
+            }
+            fn status(&self) -> crate::chat::SessionStatus {
+                super::super::tests::status_of(Driver::Claude)
+            }
+        }
+        let ctx = crate::testutil::native_init();
+        let backend = Rc::new(Stored(RefCell::default()));
+        let view = ChatView::new(backend.clone());
+        let window = adw::Window::new();
+        window.set_default_size(700, 700);
+        adw::prelude::AdwWindowExt::set_content(&window, Some(&view));
+        window.present();
+        let inner = view.inner().expect("inner");
+        let first = scope("w_workerAA", 1, "r_runNumber1");
+        {
+            let mut workers = inner.delegation.borrow_mut();
+            workers.registry(&[summary("w_workerAA", "r_runNumber7")]);
+            for n in 1..=7 {
+                let scope = scope("w_workerAA", n, &format!("r_runNumber{n}"));
+                for envelope in a_run(&n.to_string()) {
+                    feed(&mut workers, &scope, envelope);
+                }
+            }
+        }
+        assert!(inner.open_worker("w_workerAA"));
+        assert!(backend.0.borrow().is_empty(), "the live run is held");
+        let inspector = inner.worker_inspector.borrow().clone().expect("inspector");
+        inspector.history.set_selected(0);
+        let items = || {
+            let workers = inner.delegation.borrow();
+            let worker = workers.worker("w_workerAA").expect("worker");
+            worker.histories[0].model.order().len()
+        };
+        assert!(crate::testutil::pump_until(&ctx, 10, || items() == 1));
+        assert_eq!(*backend.0.borrow(), [first]);
+        assert!(!inspector.state.text().contains("reading"));
+        window.destroy();
     }
 
     /// Every image of the thread and its workers is listed from the store's answer, and its link
@@ -2397,6 +2764,7 @@ pub(crate) mod tests {
         // A worker's edit is not the root's to review: its card in the inspector offers no
         // comment, though the root's own transcript cards do.
         assert_eq!(inspector.panel.takes_comments(&item), Some(false));
+        let edit_item = item.clone();
         inner.worker_row("w_workerAA", RowEvent::LoadDiff { id: item });
         assert_eq!(
             backend.diff_scopes.borrow().as_slice(),
@@ -2423,6 +2791,23 @@ pub(crate) mod tests {
                 .with(|last| last.borrow().clone())
                 .as_deref(),
             Some(NO_WORKER_FILES)
+        );
+        inner.refresh_worker_inspector();
+        inspector.panel.updated.take();
+        inner.refresh_worker_inspector();
+        assert!(
+            inspector.panel.updated.borrow().is_empty(),
+            "a flush with nothing new updates no row"
+        );
+        subscriber.scoped(&ScopedEnvelope {
+            scope: scope1.clone(),
+            envelope: Envelope::delta("native-edit", StreamKind::ToolOutput, "more"),
+        });
+        inner.refresh_worker_inspector();
+        assert_eq!(
+            inspector.panel.updated.take(),
+            std::slice::from_ref(&edit_item),
+            "only the row the delta is for"
         );
         inspector.entry.set_text("Continue the child task");
         inspector.send.emit_clicked();

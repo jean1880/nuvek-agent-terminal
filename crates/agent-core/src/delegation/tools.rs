@@ -41,7 +41,7 @@ pub const MAX_CAPTION_CHARS: usize = 500;
 
 /// Shown in Settings → Agents and as `capabilities.delegation_scope`'s
 /// explanation.
-pub const DELEGATION_SCOPE_TEXT: &str = "Depth and mode limits apply to agents started through agent-terminal. \
+pub const DELEGATION_SCOPE_TEXT: &str = "Mode limits apply to agents started through agent-terminal; how many run and how deep a tree goes are not limited. \
     Claude and agy children cannot start their own built-in sub-agents; a Codex child's native workers run \
     unsupervised, outside these limits (route_caveats says so). Your own sessions keep their built-in sub-agents, \
     which agent-terminal shows but does not limit.";
@@ -117,7 +117,7 @@ impl ToolName {
                  for work that needs them — effort multiplies quota burn. \
                  usage.headroom is ok, low, exhausted or unknown: when it is low or exhausted, \
                  prefer a profile of another agent family. refresh=true reads usage again before answering (at most once a minute per \
-                 agent). Depth and mode limits apply to agents started through agent-terminal. \
+                 agent). Mode limits apply to agents started through agent-terminal; how many run and how deep a tree goes are not limited. \
                  Claude and agy children cannot start built-in sub-agents; a Codex child's native \
                  workers run unsupervised, outside these limits (route_caveats says so)."
             }
@@ -201,7 +201,7 @@ impl ToolName {
                             "task_mode": task_mode(),
                             "workspace": workspace_info(),
                             "can_spawn": {"type": "boolean"},
-                            "depth": {"type": "integer", "minimum": 0, "maximum": 2}
+                            "depth": {"type": "integer", "minimum": 0, "maximum": 255}
                         },
                         "required": ["task_mode", "workspace", "can_spawn", "depth"]
                     }
@@ -582,7 +582,7 @@ fn worker_summary() -> Value {
             "run_id": nullable(handle("r_")),
             "run_state": nullable_enum_of(&RunState::ALL),
             "identity": {"oneOf": [identity_schema(), {"type": "null"}]},
-            "depth": {"type": "integer", "minimum": 0, "maximum": 2},
+            "depth": {"type": "integer", "minimum": 0, "maximum": 255},
             "can_spawn": {"type": "boolean"},
             "controls": controls(),
             "task_mode": nullable_enum_of(&TaskMode::ALL),
@@ -750,7 +750,7 @@ fn capabilities_output() -> Value {
             "caller": {"type": "object", "properties": {
                 "worker_id": handle("w_"), "root_id": handle("w_"),
                 "driver": driver(),
-                "depth": {"type": "integer", "minimum": 0, "maximum": 2}, "can_spawn": {"type": "boolean"},
+                "depth": {"type": "integer", "minimum": 0, "maximum": 255}, "can_spawn": {"type": "boolean"},
                 "task_mode_ceiling": {"type": "array", "items": task_mode()}},
                 "required": ["worker_id", "root_id", "driver", "depth", "can_spawn", "task_mode_ceiling"]},
             "authority_epoch": {"type": "integer", "minimum": 0},
@@ -785,14 +785,10 @@ fn capabilities_output() -> Value {
             "limits": {"type": "object", "properties": {
                 "max_task_bytes": {"type": "integer"}, "max_message_bytes": {"type": "integer"},
                 "max_page_events": {"type": "integer"}, "max_page_bytes": {"type": "integer"},
-                "max_wait_ms": {"type": "integer"}, "max_depth": {"type": "integer"},
-                "active_runs_per_root": {"type": "integer"},
-                "live_processes_app": {"type": "integer",
-                    "description": "Agent processes delegated workers may hold at once, idle ones included. A start past it pauses the least recently active idle worker (it resumes on its next instruction); cross_agent_close frees a slot for good."},
-                "live_processes": {"type": "integer", "description": "How many of them are in use now."}},
+                "max_wait_ms": {"type": "integer"},
+                "live_processes": {"type": "integer", "description": "Agent processes delegated workers hold now, idle ones included. How many workers run, and how deep a tree goes, is never limited; an idle worker's process is paused after the user's idle time and resumes on its next instruction."}},
                 "required": ["max_task_bytes", "max_message_bytes", "max_page_events", "max_page_bytes",
-                             "max_wait_ms", "max_depth", "active_runs_per_root", "live_processes_app",
-                             "live_processes"]},
+                             "max_wait_ms", "live_processes"]},
             "truncated": {"type": "boolean"},
             "omitted": {"type": "object", "properties": {"profiles": {"type": "integer"},
                         "models": {"type": "integer"}}, "required": ["profiles", "models"]},

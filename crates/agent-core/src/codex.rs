@@ -149,6 +149,7 @@ use crate::event::{
     QuestionSource, ReasoningLabel, ReasoningState, ResponseCapability, StepStatus, StreamKind,
     TurnState, Usage, WorkerSnapshot, WorkerState,
 };
+use crate::text::{BoundedText, STREAM_COPY_BYTES};
 
 /// A Codex reasoning item's state: Codex shares a summary of its reasoning (label "summary").
 fn reasoning_state(state: ReasoningState) -> Envelope {
@@ -373,9 +374,9 @@ pub struct CodexAdapter {
     /// Ids of items started and not yet completed, in start order.
     open_items: Vec<String>,
     /// Accumulated streamed text per open message item (snapshot fallback).
-    texts: HashMap<String, String>,
+    texts: HashMap<String, BoundedText>,
     /// Accumulated reasoning summary per open reasoning item.
-    reasoning: HashMap<String, String>,
+    reasoning: HashMap<String, BoundedText>,
     /// The `changes` of each open `fileChange` item: its approval request carries no path or
     /// diff, so the card and the app's rules take them from here.
     file_changes: HashMap<String, Value>,
@@ -894,6 +895,7 @@ impl CodexAdapter {
                 (StreamKind::Assistant, self.texts.remove(&id)),
                 (StreamKind::Reasoning, self.reasoning.remove(&id)),
             ] {
+                let text = text.and_then(BoundedText::into_whole);
                 if let Some(text) = text.filter(|t| !t.is_empty()) {
                     out.push(Envelope::new(Event::ContentSnapshot { stream, text }).item(&id));
                 }
@@ -1000,8 +1002,11 @@ impl CodexAdapter {
             );
         }
         // The completed item is authoritative: its text replaces whatever streamed.
-        let streamed_text = self.texts.get(id).cloned();
-        let streamed_reasoning = self.reasoning.get(id).cloned();
+        // An item past its copy's bound has no snapshot here: what was streamed stands.
+        let streamed_text = self.texts.remove(id).and_then(BoundedText::into_whole);
+        let reasoning = self.reasoning.remove(id);
+        let reasoning_streamed = reasoning.as_ref().is_some_and(|t| !t.is_empty());
+        let streamed_reasoning = reasoning.and_then(BoundedText::into_whole);
         let snapshot = match s(item, "type") {
             Some("agentMessage" | "plan") => s(item, "text")
                 .map(str::to_owned)
@@ -1010,7 +1015,7 @@ impl CodexAdapter {
             Some("reasoning") => {
                 let summary = strings(item, "summary");
                 let content = strings(item, "content");
-                let text = if !summary.is_empty() {
+                let text: String = if !summary.is_empty() {
                     summary.join("\n\n")
                 } else if !content.is_empty() {
                     content.join("\n\n")
@@ -1021,7 +1026,11 @@ impl CodexAdapter {
             }
             _ => None,
         };
-        let shared = snapshot.as_ref().is_some_and(|(_, t)| !t.trim().is_empty());
+        let shared = match &snapshot {
+            Some((StreamKind::Reasoning, text)) if text.is_empty() => reasoning_streamed,
+            Some((_, text)) => !text.trim().is_empty(),
+            None => false,
+        };
         if let Some((stream, text)) = snapshot.filter(|(_, t)| !t.is_empty()) {
             out.push(Envelope::new(Event::ContentSnapshot { stream, text }).item(id));
         }
@@ -1065,7 +1074,9 @@ impl CodexAdapter {
             StreamKind::Reasoning => &mut self.reasoning,
             _ => &mut self.texts,
         };
-        acc.entry(id.to_owned()).or_default().push_str(delta);
+        acc.entry(id.to_owned())
+            .or_default()
+            .push(delta, STREAM_COPY_BYTES);
         out.push(
             Envelope::new(Event::ContentDelta {
                 stream,
@@ -1109,6 +1120,9 @@ impl CodexAdapter {
                 }));
             }
             "turn/completed" => self.on_turn_completed(params, out),
+            // What names a turn that has ended, or one other than the active turn, belongs under
+            // no later one: the ended turn closed its items.
+            m if m.starts_with("item/") && self.stale_explicit_turn(params) => {}
             "item/started" => self.on_item_started(params, out),
             "item/completed" => self.on_item_completed(params, out),
             "item/agentMessage/delta" | "item/plan/delta" => {
@@ -1129,7 +1143,7 @@ impl CodexAdapter {
                         self.reasoning
                             .entry(id.to_owned())
                             .or_default()
-                            .push_str("\n\n");
+                            .push("\n\n", STREAM_COPY_BYTES);
                         out.push(
                             Envelope::new(Event::ContentDelta {
                                 stream: StreamKind::Reasoning,
@@ -3509,6 +3523,33 @@ mod tests {
 
     /// Frames follow the installed app-server JSON schema; no provider prompt is needed.
     #[test]
+    fn deltas_and_items_of_a_finished_turn_are_not_shown_under_the_next() {
+        let mut a = started(Mode::Ask);
+        a.feed(r#"{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"tu-1"}}}"#);
+        a.feed(r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"interrupted"}}}"#);
+        let late = [
+            json!({"method":"item/agentMessage/delta","params":{"threadId":"th-1","turnId":"tu-1","itemId":"m","delta":"old"}}),
+            json!({"method":"item/reasoning/summaryTextDelta","params":{"threadId":"th-1","turnId":"tu-1","itemId":"r","delta":"old"}}),
+            json!({"method":"item/commandExecution/outputDelta","params":{"threadId":"th-1","turnId":"tu-1","itemId":"c","delta":"old"}}),
+            json!({"method":"item/started","params":{"threadId":"th-1","turnId":"tu-1","item":{"type":"commandExecution","id":"c","command":"ls"}}}),
+            json!({"method":"item/completed","params":{"threadId":"th-1","turnId":"tu-1","item":{"type":"agentMessage","id":"m","text":"old"}}}),
+        ];
+        // Between the turns, and once the next one runs.
+        for frame in &late {
+            assert!(a.feed(&frame.to_string()).is_empty(), "{frame}");
+        }
+        a.feed(r#"{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"tu-2"}}}"#);
+        for frame in &late {
+            assert!(a.feed(&frame.to_string()).is_empty(), "{frame}");
+        }
+        let current = json!({"method":"item/agentMessage/delta","params":{"threadId":"th-1","turnId":"tu-2","itemId":"n","delta":"new"}});
+        assert!(a
+            .feed(&current.to_string())
+            .iter()
+            .any(|e| matches!(&e.event, Event::ContentDelta { text, .. } if text == "new")));
+    }
+
+    #[test]
     fn collaboration_frames_publish_workers_and_explicit_waits() {
         let mut a = started(Mode::Ask);
         let out = a.feed(&json!({"method":"item/started", "params":{
@@ -3557,9 +3598,7 @@ mod tests {
     #[test]
     fn schema_workers_keep_identity_across_operations_and_close_only_explicitly() {
         let mut a = started(Mode::Ask);
-        a.feed(
-            r#"{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"parent-turn"}}}"#,
-        );
+        a.feed(r#"{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"tu-1"}}}"#);
         let mut snapshots = Vec::new();
         for (i, line) in WORKERS.lines().enumerate() {
             let out = a.feed(line);
@@ -3596,7 +3635,7 @@ mod tests {
                 5 => assert_eq!(worker.state, WorkerState::Waiting),
                 6 => {
                     assert_eq!(worker.state, WorkerState::Completed);
-                    assert_eq!(a.turn_id.as_deref(), Some("parent-turn"));
+                    assert_eq!(a.turn_id.as_deref(), Some("tu-1"));
                     assert!(a.turn_open, "worker turn must not end the parent turn");
                 }
                 7 => {
@@ -3616,7 +3655,7 @@ mod tests {
                     "operation completion is not closure"
                 ),
                 12 | 13 => assert_eq!(worker.state, WorkerState::Closed),
-                14 => assert_eq!(a.turn_id.as_deref(), Some("parent-turn")),
+                14 => assert_eq!(a.turn_id.as_deref(), Some("tu-1")),
                 _ => {}
             }
         }
@@ -7572,5 +7611,27 @@ mod tests {
         assert!(out
             .iter()
             .any(|e| e.event == Event::ApprovalExpired && e.request.as_deref() == Some(&request)));
+    }
+
+    #[test]
+    fn a_reply_past_the_copys_bound_gets_no_partial_snapshot() {
+        let mut a = started(Mode::Ask);
+        let chunk = "x".repeat(STREAM_COPY_BYTES / 2 + 1);
+        let delta = json!({"method": "item/agentMessage/delta", "params": {
+            "threadId": "th-1", "turnId": "tu", "itemId": "m", "delta": chunk}})
+        .to_string();
+        a.feed(&delta);
+        a.feed(&delta);
+        // Completed with no text of its own: only the streamed copy could have been sent.
+        let out = a.feed(
+            r#"{"method":"item/completed","params":{"threadId":"th-1","turnId":"tu","item":{"type":"agentMessage","id":"m"}}}"#,
+        );
+        assert!(out
+            .iter()
+            .any(|e| matches!(e.event, Event::ItemCompleted { .. })));
+        assert!(!out
+            .iter()
+            .any(|e| matches!(e.event, Event::ContentSnapshot { .. })));
+        assert!(a.texts.is_empty());
     }
 }

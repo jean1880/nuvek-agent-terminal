@@ -2,8 +2,8 @@
 //!
 //! Assistant text is parsed with `pulldown-cmark` into [`Block`]s: runs of Pango markup for
 //! prose (rendered as wrapping, selectable labels) and verbatim code (rendered in a monospace
-//! source view). Re-parsing the whole message on every streamed delta is cheap at chat sizes,
-//! and because earlier blocks compare equal the widget layer only rebuilds the tail.
+//! source view). A message still streaming is parsed again only from its last settled block
+//! ([`parse_from`]), and the widget layer touches only the blocks that changed.
 
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
@@ -154,12 +154,72 @@ pub fn passage_markup(markdown: &str) -> String {
         .join("\n")
 }
 
+/// Where a parse of text that has grown may start again: the first `blocks` blocks are what the
+/// first `bytes` bytes make, however the text goes on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Resume {
+    pub bytes: usize,
+    pub blocks: usize,
+}
+
+struct Parsed {
+    blocks: Vec<Block>,
+    resume: Option<Resume>,
+    /// The text defines link references, which change text before them.
+    defines: bool,
+}
+
 /// Parses markdown into blocks.
 pub fn parse(markdown: &str) -> Vec<Block> {
+    parse_resumable(markdown).blocks
+}
+
+/// Parses `text`, which goes on from the text `resume` came from, only from there: the number of
+/// earlier blocks that stand, the blocks after them, and where to resume next time.
+pub fn parse_from(text: &str, resume: Option<Resume>) -> (usize, Vec<Block>, Option<Resume>) {
+    if let Some((from, tail)) = resume.and_then(|r| Some((r, text.get(r.bytes..)?))) {
+        let parsed = parse_resumable(tail);
+        if !parsed.defines {
+            let next = parsed.resume.map_or(from, |r| Resume {
+                bytes: from.bytes + r.bytes,
+                blocks: from.blocks + r.blocks,
+            });
+            return (from.blocks, parsed.blocks, Some(next));
+        }
+    }
+    let parsed = parse_resumable(text);
+    (0, parsed.blocks, parsed.resume)
+}
+
+/// Whether the top-level block starting at byte `start` closes everything before it for good:
+/// it begins a line after a blank one, and its own first line is all there (a line half
+/// written may yet continue a list).
+fn settles(text: &str, start: usize) -> bool {
+    let (before, after) = text.split_at(start);
+    let blank_line = before
+        .strip_suffix('\n')
+        .and_then(|b| b.rfind('\n').map(|at| &b[at + 1..]))
+        .is_some_and(|line| line.trim().is_empty());
+    blank_line && after.contains('\n')
+}
+
+fn parse_resumable(markdown: &str) -> Parsed {
     let options =
         Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
     let mut b = Builder::default();
-    for event in Parser::new_ext(markdown, options) {
+    let parser = Parser::new_ext(markdown, options);
+    let defines = parser.reference_definitions().iter().next().is_some();
+    let mut resume = None;
+    let mut depth = 0usize;
+    for (event, range) in parser.into_offset_iter() {
+        // An HTML block's text joins the next one's, so no parse may start at one.
+        let opens =
+            depth == 0 && matches!(&event, Event::Start(tag) if !matches!(tag, Tag::HtmlBlock));
+        match &event {
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
         match event {
             Event::Start(tag) => start(&mut b, tag),
             Event::End(tag) => end(&mut b, tag),
@@ -213,6 +273,13 @@ pub fn parse(markdown: &str) -> Vec<Block> {
             Event::FootnoteReference(r) => b.push_inline(&escape(&format!("[{r}]"))),
             Event::InlineMath(m) | Event::DisplayMath(m) => b.push_inline(&escape(&m)),
         }
+        // The block's start has flushed what came before it.
+        if opens && !defines && settles(markdown, range.start) {
+            resume = Some(Resume {
+                bytes: range.start,
+                blocks: b.blocks.len(),
+            });
+        }
     }
     // Streaming text may stop mid-block: whatever is open is flushed as it stands.
     if let Some((lang, text)) = b.code.take() {
@@ -222,7 +289,11 @@ pub fn parse(markdown: &str) -> Vec<Block> {
         });
     }
     b.flush_text();
-    b.blocks
+    Parsed {
+        blocks: b.blocks,
+        resume,
+        defines,
+    }
 }
 
 fn start(b: &mut Builder, tag: Tag) {
@@ -656,5 +727,100 @@ mod tests {
             escape("<a href='x'>&\""),
             "&lt;a href=&#39;x&#39;&gt;&amp;&quot;"
         );
+    }
+
+    /// Streams `text` in the pieces ending at `cuts` and checks each step against a full parse.
+    /// Returns how many of them resumed part-way.
+    fn streams_as_parsed_whole(text: &str, cuts: impl Iterator<Item = usize>) -> usize {
+        let (mut blocks, mut resume, mut resumed) = (Vec::new(), None, 0);
+        for end in cuts {
+            let so_far = &text[..end];
+            let (kept, tail, next) = parse_from(so_far, resume);
+            resumed += usize::from(kept > 0);
+            blocks.truncate(kept);
+            blocks.extend(tail);
+            resume = next;
+            assert_eq!(blocks, parse(so_far), "{so_far:?}");
+        }
+        resumed
+    }
+
+    const PIECES: &[&str] = &[
+        "Some *prose* with `code` and `src/a.rs:3`.\n",
+        "```rust\nfn a() {}\n\nfn b() {}\n```\n",
+        "~~~\nx\n\ny\n~~~\n",
+        "- one\n",
+        "- two\n\n  more of two\n",
+        "  ```\nin an item\n",
+        "1. first\n\n2. second\n",
+        "> quoted\n> ```\n> code\n",
+        "> more\n",
+        "| a | b |\n|---|---|\n| 1 | 2 |\n",
+        "# Heading\n",
+        "Title\n===\n",
+        "    indented\n\n    code\n",
+        "<!-- a\n\nb -->\n",
+        "<div>\n",
+        "<pre>\n\nraw\n",
+        "</pre>\n",
+        "***\n",
+        "[ref] and [other][ref]\n",
+        "[ref]: https://example.com\n",
+        "2\n",
+        ". not a list\n",
+        "é ü 界\n",
+        "```\n",
+        "\n",
+    ];
+
+    #[test]
+    fn a_streamed_reply_parses_as_the_whole_one_does() {
+        let mut seed = 0x9e37_79b9_u64;
+        let mut roll = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % n as u64) as usize
+        };
+        let mut resumed = 0;
+        for _ in 0..1500 {
+            let mut text = String::new();
+            for _ in 0..2 + roll(8) {
+                text.push_str(PIECES[roll(PIECES.len())]);
+                if roll(2) == 0 {
+                    text.push('\n');
+                }
+            }
+            let ends: Vec<usize> = text
+                .char_indices()
+                .map(|(at, c)| at + c.len_utf8())
+                .collect();
+            // Every character in turn, then pieces of random size.
+            resumed += streams_as_parsed_whole(&text, ends.iter().copied());
+            let mut at = 0;
+            let mut chunks = Vec::new();
+            while at < ends.len() {
+                at = (at + 1 + roll(24)).min(ends.len());
+                chunks.push(ends[at - 1]);
+            }
+            streams_as_parsed_whole(&text, chunks.into_iter());
+        }
+        assert!(resumed > 1000, "{resumed}");
+    }
+
+    #[test]
+    fn a_growing_code_block_is_parsed_from_its_fence() {
+        let text = "Intro\n\n```rust\nfn a() {}\n\nfn b() {}\n\nfn c() {}\n";
+        let (_, blocks, resume) = parse_from(text, None);
+        assert_eq!(
+            resume,
+            Some(Resume {
+                bytes: 7,
+                blocks: 1
+            })
+        );
+        let grown = format!("{text}fn d() {{}}\n");
+        let (kept, tail, _) = parse_from(&grown, resume);
+        assert_eq!((kept, tail.len(), blocks.len()), (1, 1, 2));
     }
 }

@@ -952,6 +952,16 @@ impl CommitBar {
     }
 }
 
+/// Where the reader is in the file list: the files open, the one with the keyboard's focus and
+/// how far down.
+struct ReadingPlace {
+    expanded: BTreeSet<String>,
+    focused: Option<String>,
+    /// The panel's file in focus ([`DiffPanel::focused_file`]).
+    in_focus: Option<String>,
+    scroll: f64,
+}
+
 /// The panel's widgets. Cheap to clone: every field is a reference.
 #[derive(Clone)]
 pub struct DiffPanel {
@@ -1021,6 +1031,12 @@ pub struct DiffPanel {
     session_total: gtk4::Label,
     /// The folder headers and file rows of the diff on show.
     files: gtk4::Box,
+    /// The scroller around them.
+    page: gtk4::ScrolledWindow,
+    /// Each file row's path, to carry the reader's place over a refresh.
+    rows: Rc<RefCell<Vec<(String, gtk4::Expander)>>>,
+    /// The base of the diff those rows are of.
+    shown_base: Rc<Cell<Option<DiffBase>>>,
     /// Under the files: why some diffs are not shown (too large, cut short).
     note: gtk4::Label,
     /// Each listed file's diff text, by `stats` index (empty: not shown).
@@ -1407,6 +1423,9 @@ impl DiffPanel {
             show_uncommitted,
             session_total,
             files,
+            page: diff_page,
+            rows: Rc::default(),
+            shown_base: Rc::default(),
             note,
             chunks: Rc::new(RefCell::new(Vec::new())),
             file_rows: Rc::new(Cell::new(0)),
@@ -1634,6 +1653,21 @@ impl DiffPanel {
     pub fn set_images(&self, widget: &impl IsA<gtk4::Widget>) {
         if self.images_page.first_child().is_none() {
             self.images_page.append(widget);
+        }
+    }
+
+    /// Whether the panel holds something of its thread's that is not done with: review comments
+    /// not yet sent, or a window of its own.
+    pub fn holds_pending(&self) -> bool {
+        self.detached.borrow().is_some() || !self.review.drafts().is_empty()
+    }
+
+    /// Takes the thread's summary and images off their pages: its view is being let go.
+    pub fn clear_thread_pages(&self) {
+        for page in [&self.activity_page, &self.images_page] {
+            while let Some(child) = page.first_child() {
+                page.remove(&child);
+            }
         }
     }
 
@@ -2488,11 +2522,18 @@ impl DiffPanel {
     fn show_diff(&self, diff: &TabDiff) {
         self.set_undo(diff.undo_to.clone());
         self.summary.set_text(&crate::diff::summary(&diff.stats));
-        *self.shown_sides.borrow_mut() = Some((diff.from.clone(), diff.to_checkpoint.clone()));
-
+        // A refresh of the same diff leaves the reader where they were; another one (a new base,
+        // turn or commit) is a new list, read from its top.
+        let base = self.begun_base.get();
+        let sides = Some((diff.from.clone(), diff.to_checkpoint.clone()));
+        let same = self.shown_base.replace(Some(base)) == Some(base)
+            && *self.shown_sides.borrow() == sides;
+        *self.shown_sides.borrow_mut() = sides;
+        let place = same.then(|| self.reading_place());
         while let Some(child) = self.files.first_child() {
             self.files.remove(&child);
         }
+        self.rows.borrow_mut().clear();
         self.views.borrow_mut().clear();
         // A file no longer listed is no longer in focus.
         {
@@ -2562,7 +2603,9 @@ impl DiffPanel {
                         }
                     }
                 }
-                self.files.append(&self.file_row(stat, text, why_hidden));
+                let row = self.file_row(stat, text, why_hidden);
+                self.files.append(&row);
+                self.rows.borrow_mut().push((stat.path.clone(), row));
                 rows += 1;
             }
         }
@@ -2574,6 +2617,55 @@ impl DiffPanel {
         self.note.set_visible(note.is_some());
         self.note.set_text(note.as_deref().unwrap_or_default());
         self.stack.set_visible_child_name("diff");
+        match place {
+            Some(place) => self.return_to(place),
+            None => self.page.vadjustment().set_value(0.0),
+        }
+    }
+
+    /// What of the file list a refresh must give back.
+    fn reading_place(&self) -> ReadingPlace {
+        let rows = self.rows.borrow();
+        let focus = self.files.root().and_then(|root| root.focus());
+        let focused = focus.and_then(|focus| {
+            rows.iter().find(|(_, row)| {
+                focus == *row.upcast_ref::<gtk4::Widget>() || focus.is_ancestor(row)
+            })
+        });
+        ReadingPlace {
+            expanded: rows
+                .iter()
+                .filter(|(_, row)| row.is_expanded())
+                .map(|(path, _)| path.clone())
+                .collect(),
+            focused: focused.map(|(path, _)| path.clone()),
+            in_focus: self.focused.borrow().clone(),
+            scroll: self.page.vadjustment().value(),
+        }
+    }
+
+    fn return_to(&self, place: ReadingPlace) {
+        let rows = self.rows.borrow();
+        for (path, row) in rows.iter() {
+            if place.expanded.contains(path) {
+                row.set_expanded(true);
+            }
+        }
+        if let Some((_, row)) = rows
+            .iter()
+            .find(|(path, _)| Some(path) == place.focused.as_ref())
+        {
+            row.grab_focus();
+        }
+        // Opening the rows again named each in turn as the file in focus: it is the one it was.
+        *self.focused.borrow_mut() = place
+            .in_focus
+            .filter(|file| rows.iter().any(|(path, _)| path == file));
+        // Again once the new rows are laid out: until then the scroller has their old size, and
+        // bringing the focused row into view can move it.
+        let adjustment = self.page.vadjustment();
+        adjustment.set_value(place.scroll);
+        glib::idle_add_local_once(move || adjustment.set_value(place.scroll));
     }
 
     /// One changed file: a collapsed row (name, `+3 −1`, "Open in …") that expands to its own
@@ -2725,6 +2817,130 @@ pub(crate) mod tests {
 
     fn words(state: PrState) -> PrWords {
         pr_words(&Ok(PrOutcome::Ready(state)))
+    }
+
+    /// A shown panel over twenty one-line files, taller than its window.
+    fn many_files() -> (glib::MainContext, DiffPanel, adw::Window) {
+        let ctx = crate::testutil::native_init();
+        let panel = DiffPanel::new(&crate::theme::Theme::diff_colours(Default::default()));
+        let window = adw::Window::builder()
+            .default_width(500)
+            .default_height(260)
+            .content(&panel.root)
+            .build();
+        panel.set_shown(true);
+        window.present();
+        assert!(crate::testutil::pump_until(&ctx, 5, || panel
+            .root
+            .is_mapped()));
+        (ctx, panel, window)
+    }
+
+    /// Refreshes as the window does, through a clone of the panel.
+    fn refresh(panel: &DiffPanel, from: &str, added: &str) {
+        let panel = panel.clone();
+        let mut numstat = String::new();
+        let mut text = String::new();
+        for i in 0..20 {
+            let path = format!("f{i:02}.rs");
+            numstat.push_str(&format!("1\t0\t{path}\0"));
+            text.push_str(&format!(
+                "diff --git a/{path} b/{path}\n--- a/{path}\n+++ b/{path}\n\
+                 @@ -1,1 +1,2 @@\n keep\n+{added}\n"
+            ));
+        }
+        let diff = TabDiff {
+            stats: crate::diff::parse_numstat(numstat.as_bytes()),
+            text,
+            omitted_lines: 0,
+            too_large: false,
+            undo_to: None,
+            from: from.into(),
+            to_checkpoint: None,
+        };
+        panel.show(panel.begin(), Ok(DiffOutcome::Ready(diff)));
+    }
+
+    fn open_rows(panel: &DiffPanel) -> Vec<usize> {
+        let rows = panel.file_expanders();
+        (0..rows.len()).filter(|&i| rows[i].is_expanded()).collect()
+    }
+
+    #[test]
+    #[ignore = "native GTK layout; run alone in an isolated display"]
+    fn native_a_refresh_keeps_the_open_files_the_focus_and_the_scroll() {
+        let (ctx, panel, window) = many_files();
+        refresh(&panel, "HEAD", "one");
+        let rows = panel.file_expanders();
+        rows[2].set_expanded(true);
+        rows[12].set_expanded(true);
+        crate::testutil::settle(&ctx);
+        assert!(rows[12].grab_focus());
+        crate::testutil::settle(&ctx);
+        let adjustment = panel.page.vadjustment();
+        adjustment.set_value(150.0);
+        crate::testutil::settle(&ctx);
+        let scrolled = adjustment.value();
+        assert!(scrolled > 0.0, "the list is taller than the window");
+
+        refresh(&panel, "HEAD", "two");
+        crate::testutil::settle(&ctx);
+        assert_eq!(open_rows(&panel), [2, 12]);
+        let focus = gtk4::prelude::GtkWindowExt::focus(&window);
+        assert_eq!(
+            focus.as_ref(),
+            Some(panel.file_expanders()[12].upcast_ref())
+        );
+        assert_eq!(adjustment.value(), scrolled);
+        window.destroy();
+    }
+
+    #[test]
+    #[ignore = "native GTK layout; run alone in an isolated display"]
+    fn native_a_refresh_keeps_the_file_in_focus() {
+        let (ctx, panel, window) = many_files();
+        refresh(&panel, "HEAD", "one");
+        // Opened last, though listed first.
+        panel.file_expanders()[5].set_expanded(true);
+        panel.file_expanders()[2].set_expanded(true);
+        crate::testutil::settle(&ctx);
+        assert_eq!(panel.focused_file().as_deref(), Some("f02.rs"));
+
+        refresh(&panel, "HEAD", "two");
+        crate::testutil::settle(&ctx);
+        assert_eq!(open_rows(&panel), [2, 5]);
+        assert_eq!(panel.focused_file().as_deref(), Some("f02.rs"));
+        window.destroy();
+    }
+
+    #[test]
+    #[ignore = "native GTK layout; run alone in an isolated display"]
+    fn native_another_diff_is_read_from_its_top() {
+        let (ctx, panel, window) = many_files();
+        refresh(&panel, "HEAD", "one");
+        let adjustment = panel.page.vadjustment();
+        let read_on = |panel: &DiffPanel| {
+            panel.file_expanders()[2].set_expanded(true);
+            crate::testutil::settle(&ctx);
+            adjustment.set_value(150.0);
+            crate::testutil::settle(&ctx);
+            assert!(adjustment.value() > 0.0);
+        };
+        read_on(&panel);
+        // Other sides, as a new turn or commit gives.
+        refresh(&panel, "abc123", "two");
+        crate::testutil::settle(&ctx);
+        assert_eq!(open_rows(&panel), [0usize; 0]);
+        assert_eq!(adjustment.value(), 0.0);
+
+        // Another base, with sides that happen to be the same.
+        read_on(&panel);
+        panel.base.set_selected(1);
+        refresh(&panel, "abc123", "two");
+        crate::testutil::settle(&ctx);
+        assert_eq!(open_rows(&panel), [0usize; 0]);
+        assert_eq!(adjustment.value(), 0.0);
+        window.destroy();
     }
 
     #[test]

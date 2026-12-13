@@ -79,6 +79,10 @@ pub type ControlReply = std::boxed::Box<dyn FnOnce(Result<serde_json::Value, Str
 /// What the view can ask of a thread. Results come back as envelopes through the sink given
 /// to the backend at construction (including `ControlResult` for `control`).
 pub trait ChatBackend {
+    /// The agent's driver alone, for what runs on every streamed delta.
+    fn driver(&self) -> Driver {
+        self.status().driver
+    }
     /// Current canonical scope, including a queued worker before its first process event.
     /// The view must not guess a process generation from a registry row.
     fn worker_scope(
@@ -110,6 +114,11 @@ pub trait ChatBackend {
         _reply: ControlReply,
     ) -> bool {
         false
+    }
+    /// The stored events of one run of a delegated worker, read off the main thread, for a view
+    /// that no longer holds that run. `None`: there is no store to read.
+    fn worker_history(&self, _scope: &agent_core::delegation::scope::Scope) -> Option<RunRead> {
+        None
     }
     /// The child's own workspace and turn baseline. Never fall back to the root's diff source.
     fn worker_diff_source(
@@ -376,6 +385,12 @@ pub type AroundRead = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<Vec<agent_kit::store::StoredEvent>, String>>>,
 >;
 
+/// What [`ChatBackend::worker_history`] answers with: one run's events, oldest first, or why they
+/// could not be read.
+pub type RunRead = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<Vec<agent_core::event::Envelope>, String>>>,
+>;
+
 /// Where a thread's view reads every image of the thread and of the workers it started,
 /// whatever part of their histories it replays. Implemented by the window (it holds the store).
 pub trait ImageSource {
@@ -402,7 +417,9 @@ pub struct SessionStatus {
     pub running_turn: bool,
     pub alive: bool,
     pub capabilities: agent_core::caps::Capabilities,
-    pub commands: Vec<agent_core::event::AgentCommand>,
+    /// The agent's command catalogue, shared rather than copied: a status is read for every
+    /// streamed delta.
+    pub commands: std::rc::Rc<[agent_core::event::AgentCommand]>,
     /// Why this session takes no images although its agent can, when it cannot: Codex on
     /// another machine, which reads an image from a path ([`agent_core::remote::takes_images`]).
     /// `capabilities.image_input` is then false too.

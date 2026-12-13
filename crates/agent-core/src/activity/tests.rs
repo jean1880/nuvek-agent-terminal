@@ -175,6 +175,54 @@ fn consecutive_steps_of_one_kind_fold_into_one_phase_and_a_reply_splits_them() {
 }
 
 #[test]
+fn a_long_replys_deltas_redraw_nothing_once_both_bounds_are_reached() {
+    let mut a = Activity::new();
+    prompt(&mut a, "u1", "Talk");
+    a.apply_root(
+        &started("m1", ItemKind::AssistantMessage, "", Value::Null),
+        None,
+    );
+    let delta = |a: &mut Activity, text: &str| {
+        a.apply_root(
+            &Envelope::new(Event::ContentDelta {
+                stream: StreamKind::Assistant,
+                text: text.to_owned(),
+            })
+            .item("m1"),
+            None,
+        );
+    };
+    let mut whole = String::new();
+    while whole.len() < RESULT_MAX {
+        delta(&mut a, "naïve  words\n");
+        whole.push_str("naïve  words\n");
+    }
+    // The same text as summarizing everything received in one go.
+    let row = a.rows.iter().find_map(|r| match &r.kind {
+        RowKind::Reply { text } => Some(text.clone()),
+        _ => None,
+    });
+    assert_eq!(row, Some(summary(&whole, TEXT_MAX)));
+    let kept = a.tracks[MAIN].last_reply.clone().expect("kept");
+    assert!(kept.len() <= RESULT_MAX && whole.starts_with(&kept));
+
+    // Fill the last bytes a multi-byte character left, then nothing changes any more.
+    delta(&mut a, "xxxx");
+    let revision = a.revision;
+    delta(&mut a, "more");
+    assert_eq!(a.revision, revision);
+}
+
+#[test]
+fn a_summary_reads_the_same_however_long_the_text() {
+    assert_eq!(summary("  a \n b  ", 10), "a b");
+    assert_eq!(summary("abc def", 7), "abc def");
+    assert_eq!(summary("abc def", 6), "abc d…");
+    assert_eq!(summary("abc def", 4), "abc…");
+    assert_eq!(summary("", 4), "");
+}
+
+#[test]
 fn shell_commands_and_mcp_calls_are_phases_of_their_own() {
     let mut a = Activity::new();
     prompt(&mut a, "u1", "Look around");
@@ -880,4 +928,45 @@ fn a_replys_streamed_text_moves_the_revision_but_not_the_shape() {
     );
     assert_ne!(a.revision, rev);
     assert_eq!(a.shape, shape);
+}
+
+#[test]
+fn a_change_marks_only_the_rows_it_touches() {
+    let mut a = Activity::new();
+    let feed = |a: &mut Activity, envelope: Envelope| a.apply_root(&envelope, None);
+    feed(
+        &mut a,
+        started(
+            "r1",
+            ItemKind::FileRead,
+            "Read",
+            json!({"file_path": "a.rs"}),
+        ),
+    );
+    feed(
+        &mut a,
+        started("reply", ItemKind::AssistantMessage, "", json!({})),
+    );
+    let touched = |a: &Activity, since: u64| {
+        (0..a.rows.len())
+            .filter(|&i| a.rows[i].changed > since)
+            .collect::<Vec<_>>()
+    };
+    let since = a.revision;
+    feed(
+        &mut a,
+        Envelope::delta("reply", StreamKind::Assistant, "Done"),
+    );
+    assert_eq!(touched(&a, since), [1], "the reply's own row");
+    let since = a.revision;
+    feed(
+        &mut a,
+        Envelope::new(Event::ItemCompleted {
+            status: ItemStatus::Failed,
+            output: None,
+            error: None,
+        })
+        .item("r1"),
+    );
+    assert_eq!(touched(&a, since), [0], "the step's phase");
 }

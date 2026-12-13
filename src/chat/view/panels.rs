@@ -1574,7 +1574,7 @@ pub(crate) mod tests {
             running_turn: false,
             alive: true,
             capabilities: agent_core::caps::Capabilities::claude(),
-            commands: Vec::new(),
+            commands: Default::default(),
             images_refused: None,
             remote: false,
         }

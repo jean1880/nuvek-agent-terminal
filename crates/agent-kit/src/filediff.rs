@@ -11,9 +11,9 @@
 //! file itself is never a symlink ([`resolve`]).
 //!
 //! Ceilings: a file git's snapshot skips (a secret-looking name, an untracked file over 5 MiB)
-//! has no old side and reads as new. The working file is read after a symlink check, not opened
-//! with `O_NOFOLLOW`, so a swap between the two is possible for a process that already owns the
-//! working tree.
+//! has no old side and reads as new. The working file itself is opened without following a link,
+//! but its folders are checked before that, so one swapped for a link meanwhile is followed by a
+//! process that already owns the working tree.
 
 use std::ffi::OsStr;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -233,18 +233,45 @@ pub fn is_binary(bytes: &[u8]) -> bool {
     bytes[..bytes.len().min(8000)].contains(&0)
 }
 
-/// The working file's content.
+/// The working file's content. Opened without following a link or waiting on a FIFO, judged on
+/// the open handle, and read no further than the cap.
 pub fn read_working(file: &RepoFile) -> Result<Side, String> {
-    match std::fs::symlink_metadata(&file.abs) {
-        Ok(meta) if meta.file_type().is_symlink() => Err("The file is a symlink".to_owned()),
-        Ok(meta) if !meta.is_file() => Err("The path is not a file".to_owned()),
-        Ok(meta) if meta.len() > MAX_FILE_BYTES => Ok(Side::TooLarge),
-        Ok(_) => std::fs::read(&file.abs)
-            .map(Side::Bytes)
-            .map_err(|e| format!("Could not read the file: {e}")),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Side::Missing),
-        Err(e) => Err(format!("Could not read the file: {e}")),
+    use std::io::Read;
+    let failed = |e: std::io::Error| format!("Could not read the file: {e}");
+    #[cfg(test)]
+    tests::BEFORE_OPEN.with(|hook| {
+        if let Some(hook) = hook.borrow().as_ref() {
+            hook();
+        }
+    });
+    let opened = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(&file.abs);
+    let handle = match opened {
+        Ok(handle) => handle,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Side::Missing),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err("The file is a symlink".to_owned())
+        }
+        Err(e) => return Err(failed(e)),
+    };
+    let meta = handle.metadata().map_err(failed)?;
+    if !meta.is_file() {
+        return Err("The path is not a file".to_owned());
     }
+    if meta.len() > MAX_FILE_BYTES {
+        return Ok(Side::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    handle
+        .take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(failed)?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Ok(Side::TooLarge);
+    }
+    Ok(Side::Bytes(bytes))
 }
 
 /// `path`'s bytes when it is a file of at most `max` bytes, else `None`. The size is checked
@@ -902,7 +929,7 @@ mod tests {
     }
 
     thread_local! {
-        /// Runs between `read_capped`'s file check and its open, to swap the path.
+        /// Runs just before `read_capped` or `read_working` opens, to swap the path.
         pub(super) static BEFORE_OPEN: std::cell::RefCell<Option<Box<dyn Fn()>>> =
             const { std::cell::RefCell::new(None) };
     }
@@ -959,6 +986,42 @@ mod tests {
             read_capped(&path, editdiff::MAX_SIDE_BYTES)
         });
         assert_eq!(got, None);
+    }
+
+    #[test]
+    fn a_working_file_that_is_a_fifo_or_a_link_at_the_open_is_refused_without_blocking() {
+        let dir = tempfile::tempdir().expect("tmp");
+        if !mkfifo(&dir.path().join("probe")) {
+            return;
+        }
+        for (swap_for, why) in [("fifo", "not a file"), ("link", "symlink")] {
+            let path = dir.path().join(swap_for);
+            std::fs::write(&path, "x\n").expect("file");
+            let file = RepoFile {
+                abs: path.clone(),
+                rel: PathBuf::from(swap_for),
+            };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let target = dir.path().join("probe");
+            std::thread::spawn(move || {
+                BEFORE_OPEN.with(|hook| {
+                    *hook.borrow_mut() = Some(Box::new(move || {
+                        std::fs::remove_file(&path).expect("rm");
+                        if swap_for == "fifo" {
+                            assert!(mkfifo(&path));
+                        } else {
+                            std::os::unix::fs::symlink(&target, &path).expect("link");
+                        }
+                    }));
+                });
+                let _ = tx.send(read_working(&file));
+            });
+            let err = rx
+                .recv_timeout(Duration::from_secs(5))
+                .expect("read_working blocked")
+                .expect_err(swap_for);
+            assert!(err.contains(why), "{swap_for}: {err}");
+        }
     }
 
     #[test]

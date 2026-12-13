@@ -189,6 +189,18 @@ fn backfill_activity() -> (bool, usize) {
     })
 }
 
+/// Searches the stored messages off the main thread. The writer may not have built the search
+/// index yet, so it is asked for first: the read's barrier then waits for it.
+pub(super) async fn find_messages(
+    query: String,
+    archived: bool,
+) -> Option<agent_kit::store::Result<SearchResults>> {
+    if let Some(writer) = store_writer() {
+        writer.require_search_index();
+    }
+    store_job(move |s| s.search(&query, MESSAGE_HITS, archived)).await
+}
+
 /// One hit's row: its thread's title, "Archived" when it is, its age, and who said what, the
 /// matched words emphasised. The thread's folder is its tooltip.
 fn hit_row(hit: &MessageHitRow, now: i64, home: &str) -> gtk4::ListBoxRow {
@@ -370,7 +382,7 @@ impl AgentTerminalWindow {
         let archived = self.show_archived.get();
         let obj = self.obj().downgrade();
         glib::MainContext::default().spawn_local(async move {
-            let found = store_job(move |s| s.search(&query, MESSAGE_HITS, archived)).await;
+            let found = find_messages(query, archived).await;
             if let Some(obj) = obj.upgrade() {
                 obj.imp().message_search_landed(generation, found);
             }

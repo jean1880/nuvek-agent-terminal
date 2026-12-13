@@ -32,7 +32,7 @@ pub const MAX_OPTION_CHARS: usize = 120;
 /// Longest question paragraph, in characters.
 const MAX_QUESTION_CHARS: usize = 300;
 /// Replies longer than this are not read at all (parse cost, and no real question is that long).
-const MAX_REPLY_BYTES: usize = 200_000;
+pub const MAX_REPLY_BYTES: usize = 200_000;
 
 /// Why a reply was not read as a question with choices. Carries no text from the reply.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

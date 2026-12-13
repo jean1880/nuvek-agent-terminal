@@ -1,7 +1,8 @@
 //! Read-only "Activity" summary widget for a chat thread, drawn from [`Activity`].
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
+use std::hash::Hash;
 use std::rc::Rc;
 
 use agent_core::activity::{
@@ -40,7 +41,13 @@ pub(super) struct ActivitySummary {
     table_empty: gtk4::Label,
     files_box: gtk4::Box,
     mcp_box: gtk4::Box,
-    drawing_areas: RefCell<Vec<gtk4::DrawingArea>>,
+    // What each section shows, so a refresh touches only what changed and keeps the widgets (and
+    // with them the focus and what is expanded).
+    strip_shown: Shown<usize, TurnStripEntry>,
+    branches_shown: Shown<usize, Branch>,
+    table_shown: Shown<(bool, usize), TableRow>,
+    files_shown: Shown<FileKey, FileData>,
+    mcp_shown: Shown<usize, Option<McpServerGroup>>,
     timeline_cached: RefCell<TimelineLayout>,
     style_handler: RefCell<Option<glib::SignalHandlerId>>,
 }
@@ -212,7 +219,11 @@ impl ActivitySummary {
             table_empty,
             files_box,
             mcp_box,
-            drawing_areas: RefCell::new(Vec::new()),
+            strip_shown: Shown::default(),
+            branches_shown: Shown::default(),
+            table_shown: Shown::default(),
+            files_shown: Shown::default(),
+            mcp_shown: Shown::default(),
             timeline_cached: RefCell::new(TimelineLayout {
                 lanes: Vec::new(),
                 ticks: Vec::new(),
@@ -260,8 +271,14 @@ impl ActivitySummary {
                 this,
                 move |_| {
                     this.timeline_area.queue_draw();
-                    for area in this.drawing_areas.borrow().iter() {
-                        area.queue_draw();
+                    let mut turn = this.strip_box.first_child();
+                    while let Some(row) = turn {
+                        let mut part = row.first_child();
+                        while let Some(child) = part {
+                            child.queue_draw();
+                            part = child.next_sibling();
+                        }
+                        turn = row.next_sibling();
                     }
                 }
             ));
@@ -324,127 +341,60 @@ impl ActivitySummary {
     }
 
     fn rebuild_strip(&self) {
-        clear_box(&self.strip_box);
-        self.drawing_areas.borrow_mut().clear();
-
-        let entries = {
-            let act = self.activity.borrow();
-            turn_strip_entries(&act.turn_counts())
-        };
-
-        for entry in entries {
-            let row = gtk4::Box::builder()
-                .orientation(gtk4::Orientation::Vertical)
-                .spacing(2)
-                .tooltip_text(&entry.tooltip)
-                .build();
-
-            let label = gtk4::Label::builder()
-                .label(&entry.label)
-                .halign(gtk4::Align::Start)
-                .css_classes(["caption"])
-                .build();
-            row.append(&label);
-
-            let area = gtk4::DrawingArea::builder()
-                .hexpand(true)
-                .content_height(STRIP_BAR_HEIGHT)
-                .build();
-            area.update_property(&[gtk4::accessible::Property::Label(&format!(
-                "{}: {}",
-                entry.label, entry.tooltip
-            ))]);
-
-            let counts = entry.counts;
-            let total = entry.total;
-            area.set_draw_func(move |area, cr, w, h| {
-                draw_strip_bar(area, cr, f64::from(w), f64::from(h), &counts, total);
-            });
-
-            self.drawing_areas.borrow_mut().push(area.clone());
-            row.append(&area);
-            let chips = gtk4::Box::builder()
-                .orientation(gtk4::Orientation::Horizontal)
-                .spacing(8)
-                .accessible_role(gtk4::AccessibleRole::Presentation)
-                .build();
-            for sort in StepSort::ALL {
-                let n = entry.counts[sort.index()];
-                if n > 0 {
-                    chips.append(&sort_chip(sort, n));
+        let entries = turn_strip_entries(&self.activity.borrow().turn_counts());
+        self.strip_shown.sync(
+            &self.strip_box,
+            entries.into_iter().map(|e| (e.turn, e)).collect(),
+            |entry| {
+                let row = gtk4::Box::builder()
+                    .orientation(gtk4::Orientation::Vertical)
+                    .spacing(2)
+                    .build();
+                fill_turn(&row, entry);
+                row.upcast()
+            },
+            |row, entry| {
+                if let Some(row) = row.downcast_ref::<gtk4::Box>() {
+                    fill_turn(row, entry);
                 }
-            }
-            row.append(&chips);
-            self.strip_box.append(&row);
-        }
+            },
+        );
     }
 
     fn rebuild_branches(&self) {
-        clear_listbox(&self.branches_list);
-
-        let act = self.activity.borrow();
-        for track in &act.tracks {
-            let row_box = gtk4::Box::builder()
-                .orientation(gtk4::Orientation::Vertical)
-                .spacing(2)
-                .margin_top(6)
-                .margin_bottom(6)
-                .margin_start(8)
-                .margin_end(8)
-                .build();
-
-            let top = gtk4::Box::builder()
-                .orientation(gtk4::Orientation::Horizontal)
-                .spacing(8)
-                .build();
-
-            let title_text = match &track.agent {
-                Some(agent) => format!("{} ({agent})", track.label),
-                None => track.label.clone(),
-            };
-            let title = gtk4::Label::builder()
-                .label(&title_text)
-                .halign(gtk4::Align::Start)
-                .hexpand(true)
-                .css_classes(["heading"])
-                .build();
-            top.append(&title);
-
-            let outcome = track_outcome(track.state);
-            let outcome_label = gtk4::Label::builder()
-                .label(&outcome)
-                .halign(gtk4::Align::End)
-                .css_classes(["dim-label", "caption"])
-                .build();
-            top.append(&outcome_label);
-            row_box.append(&top);
-
-            if let Some(name) = &track.name {
-                let name_label = gtk4::Label::builder()
-                    .label(name)
-                    .halign(gtk4::Align::Start)
-                    .wrap(true)
-                    .wrap_mode(gtk4::pango::WrapMode::WordChar)
-                    .css_classes(["dim-label"])
+        let branches: Vec<(usize, Branch)> = self
+            .activity
+            .borrow()
+            .tracks
+            .iter()
+            .map(|track| Branch {
+                title: match &track.agent {
+                    Some(agent) => format!("{} ({agent})", track.label),
+                    None => track.label.clone(),
+                },
+                outcome: track_outcome(track.state),
+                name: track.name.clone(),
+                stats: format_track_stats(track.steps, track.failures),
+            })
+            .enumerate()
+            .collect();
+        self.branches_shown.sync(
+            &self.branches_list,
+            branches,
+            |branch| {
+                let row = gtk4::ListBoxRow::builder()
+                    .activatable(false)
+                    .selectable(false)
+                    .child(&branch_content(branch))
                     .build();
-                row_box.append(&name_label);
-            }
-
-            let stats_text = format_track_stats(track.steps, track.failures);
-            let stats_label = gtk4::Label::builder()
-                .label(&stats_text)
-                .halign(gtk4::Align::Start)
-                .css_classes(["dim-label", "caption"])
-                .build();
-            row_box.append(&stats_label);
-
-            let row = gtk4::ListBoxRow::builder()
-                .activatable(false)
-                .selectable(false)
-                .child(&row_box)
-                .build();
-            self.branches_list.append(&row);
-        }
+                row.upcast()
+            },
+            |row, branch| {
+                if let Some(row) = row.downcast_ref::<gtk4::ListBoxRow>() {
+                    row.set_child(Some(&branch_content(branch)));
+                }
+            },
+        );
     }
 
     fn rebuild_timeline(&self) {
@@ -547,7 +497,6 @@ impl ActivitySummary {
 
     fn rebuild_table(&self) {
         self.table_dirty.set(false);
-        clear_listbox(&self.table_list);
 
         let query = self.search_entry.text();
         let failures_only = self.failures_only.is_active();
@@ -560,59 +509,23 @@ impl ActivitySummary {
         self.table_list.set_visible(!is_empty);
         self.table_empty.set_visible(is_empty);
 
-        for item in &rows {
-            let row_box = gtk4::Box::builder()
-                .orientation(gtk4::Orientation::Horizontal)
-                .spacing(8)
-                .margin_top(6)
-                .margin_bottom(6)
-                .margin_start(8)
-                .margin_end(8)
-                .build();
-
-            let track_label = gtk4::Label::builder()
-                .label(&item.track_label)
-                .halign(gtk4::Align::Start)
-                .css_classes(["dim-label", "caption"])
-                .build();
-            let title_label = gtk4::Label::builder()
-                .label(&item.title)
-                .halign(gtk4::Align::Start)
-                .hexpand(true)
-                .wrap(true)
-                .wrap_mode(gtk4::pango::WrapMode::WordChar)
-                .build();
-            let status_classes: &[&str] = if item.failed {
-                &["error", "caption"]
-            } else {
-                &["dim-label", "caption"]
-            };
-            let status_label = gtk4::Label::builder()
-                .label(&item.status)
-                .halign(gtk4::Align::End)
-                .css_classes(status_classes)
-                .build();
-
-            let glyph = match item.sort {
-                Some(sort) => sort_glyph(sort),
-                None => gtk4::Image::builder()
-                    .icon_name("at-dialog-question-symbolic")
-                    .tooltip_text("Request for you")
-                    .accessible_role(gtk4::AccessibleRole::Presentation)
-                    .build(),
-            };
-            row_box.append(&glyph);
-            row_box.append(&track_label);
-            row_box.append(&title_label);
-            row_box.append(&status_label);
-
-            let row = gtk4::ListBoxRow::builder()
-                .activatable(false)
-                .selectable(false)
-                .child(&row_box)
-                .build();
-            self.table_list.append(&row);
-        }
+        self.table_shown.sync(
+            &self.table_list,
+            rows.into_iter().map(|row| (row.key, row)).collect(),
+            |item| {
+                let row = gtk4::ListBoxRow::builder()
+                    .activatable(false)
+                    .selectable(false)
+                    .child(&table_row_content(item))
+                    .build();
+                row.upcast()
+            },
+            |row, item| {
+                if let Some(row) = row.downcast_ref::<gtk4::ListBoxRow>() {
+                    row.set_child(Some(&table_row_content(item)));
+                }
+            },
+        );
 
         if total > TABLE_ROW_CAP {
             self.table_cap_label.set_label(&format!(
@@ -625,131 +538,458 @@ impl ActivitySummary {
     }
 
     fn rebuild_files(self: &Rc<Self>) {
-        clear_box(&self.files_box);
-
         let footprint = self.activity.borrow().footprint();
+        let mut data = Vec::new();
         if footprint.folders.is_empty() && footprint.unreported == 0 {
-            let empty = gtk4::Label::builder()
-                .label("No files read or changed yet.")
-                .halign(gtk4::Align::Start)
-                .css_classes(["dim-label"])
-                .build();
-            self.files_box.append(&empty);
-            return;
-        }
-
-        let show_all = self.show_all_folders.get();
-        let limit = if show_all {
-            footprint.folders.len()
+            data.push((FileKey::Empty, FileData::Empty));
         } else {
-            FILES_FOLDER_CAP.min(footprint.folders.len())
-        };
-
-        for folder in &footprint.folders[..limit] {
-            let expander = gtk4::Expander::builder()
-                .label(format!("{} · {}", folder.folder, folder.total()))
-                .build();
-            let list = gtk4::Box::builder()
-                .orientation(gtk4::Orientation::Vertical)
-                .spacing(4)
-                .margin_top(4)
-                .margin_bottom(4)
-                .margin_start(16)
-                .build();
-            for (name, file_use) in &folder.files {
-                let lbl = gtk4::Label::builder()
-                    .halign(gtk4::Align::Start)
-                    .wrap(true)
-                    .wrap_mode(gtk4::pango::WrapMode::WordChar)
-                    .build();
-                let markup = format_file_row_markup(name, *file_use);
-                lbl.set_markup(&markup);
-                list.append(&lbl);
-            }
-            expander.set_child(Some(&list));
-            self.files_box.append(&expander);
-        }
-
-        if !show_all && footprint.folders.len() > FILES_FOLDER_CAP {
-            let remaining = footprint.folders.len() - FILES_FOLDER_CAP;
-            let btn = gtk4::Button::builder()
-                .label(format!("Show {remaining} more"))
-                .halign(gtk4::Align::Start)
-                .build();
-            let this = self;
-            btn.connect_clicked(glib::clone!(
-                #[weak]
-                this,
-                move |_| {
-                    this.show_all_folders.set(true);
-                    this.rebuild_files();
-                }
-            ));
-            self.files_box.append(&btn);
-        }
-
-        if footprint.unreported > 0 {
-            let noun = if footprint.unreported == 1 {
-                "read or edit"
+            let show_all = self.show_all_folders.get();
+            let limit = if show_all {
+                footprint.folders.len()
             } else {
-                "reads or edits"
+                FILES_FOLDER_CAP.min(footprint.folders.len())
             };
-            let caption = gtk4::Label::builder()
-                .label(format!(
-                    "{} {noun} named no file (not reported by the agent).",
-                    footprint.unreported
-                ))
-                .halign(gtk4::Align::Start)
-                .wrap(true)
-                .css_classes(["dim-label", "caption"])
-                .build();
-            self.files_box.append(&caption);
+            for folder in &footprint.folders[..limit] {
+                data.push((
+                    FileKey::Folder(folder.folder.clone()),
+                    FileData::Folder {
+                        title: format!("{} · {}", folder.folder, folder.total()),
+                        files: folder
+                            .files
+                            .iter()
+                            .map(|(name, file_use)| format_file_row_markup(name, *file_use))
+                            .collect(),
+                    },
+                ));
+            }
+            if !show_all && footprint.folders.len() > FILES_FOLDER_CAP {
+                let more = footprint.folders.len() - FILES_FOLDER_CAP;
+                data.push((FileKey::More, FileData::More(more)));
+            }
+            if footprint.unreported > 0 {
+                data.push((
+                    FileKey::Unreported,
+                    FileData::Unreported(footprint.unreported),
+                ));
+            }
         }
+        let this = Rc::downgrade(self);
+        self.files_shown.sync(
+            &self.files_box,
+            data,
+            |datum| {
+                let widget: gtk4::Widget = match datum {
+                    FileData::Folder { .. } => {
+                        let list = gtk4::Box::builder()
+                            .orientation(gtk4::Orientation::Vertical)
+                            .spacing(4)
+                            .margin_top(4)
+                            .margin_bottom(4)
+                            .margin_start(16)
+                            .build();
+                        gtk4::Expander::builder().child(&list).build().upcast()
+                    }
+                    FileData::More(_) => {
+                        let button = gtk4::Button::builder().halign(gtk4::Align::Start).build();
+                        let this = this.clone();
+                        button.connect_clicked(move |_| {
+                            if let Some(this) = this.upgrade() {
+                                this.show_all_folders.set(true);
+                                this.rebuild_files();
+                            }
+                        });
+                        button.upcast()
+                    }
+                    FileData::Empty | FileData::Unreported(_) => gtk4::Label::builder()
+                        .halign(gtk4::Align::Start)
+                        .wrap(true)
+                        .build()
+                        .upcast(),
+                };
+                fill_files(&widget, datum);
+                widget
+            },
+            fill_files,
+        );
     }
 
     fn rebuild_mcp(&self) {
-        clear_box(&self.mcp_box);
-
         let servers = self.activity.borrow().mcp_usage();
-        let groups = group_mcp_usage(&servers, MCP_NAMED_TOOLS_CAP);
+        let mut groups: Vec<Option<McpServerGroup>> =
+            group_mcp_usage(&servers, MCP_NAMED_TOOLS_CAP)
+                .into_iter()
+                .map(Some)
+                .collect();
+        // With none, one line saying so.
         if groups.is_empty() {
-            let empty = gtk4::Label::builder()
-                .label("No MCP tools used yet.")
-                .halign(gtk4::Align::Start)
-                .css_classes(["dim-label"])
-                .build();
-            self.mcp_box.append(&empty);
-            return;
+            groups.push(None);
         }
-
-        for group in groups {
-            let box_ = gtk4::Box::builder()
-                .orientation(gtk4::Orientation::Vertical)
-                .spacing(4)
-                .build();
-            let heading = gtk4::Label::builder()
-                .label(&group.heading)
-                .halign(gtk4::Align::Start)
-                .css_classes(["heading"])
-                .build();
-            let heading_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
-            heading_row.append(&sort_glyph(StepSort::Mcp));
-            heading_row.append(&heading);
-            box_.append(&heading_row);
-
-            for line in &group.lines {
-                let lbl = gtk4::Label::builder()
-                    .label(line)
-                    .halign(gtk4::Align::Start)
-                    .margin_start(12)
-                    .wrap(true)
-                    .wrap_mode(gtk4::pango::WrapMode::WordChar)
-                    .css_classes(["dim-label"])
+        self.mcp_shown.sync(
+            &self.mcp_box,
+            groups.into_iter().enumerate().collect(),
+            |group| {
+                let widget = gtk4::Box::builder()
+                    .orientation(gtk4::Orientation::Vertical)
+                    .spacing(4)
                     .build();
-                box_.append(&lbl);
-            }
-            self.mcp_box.append(&box_);
+                fill_mcp(&widget, group.as_ref());
+                widget.upcast()
+            },
+            |widget, group| {
+                if let Some(widget) = widget.downcast_ref::<gtk4::Box>() {
+                    fill_mcp(widget, group.as_ref());
+                }
+            },
+        );
+    }
+}
+
+/// A section's children, each by the key and datum it was drawn from.
+struct Shown<K, D>(RefCell<Vec<(K, D, gtk4::Widget)>>);
+
+impl<K, D> Default for Shown<K, D> {
+    fn default() -> Self {
+        Self(RefCell::new(Vec::new()))
+    }
+}
+
+impl<K: Eq + Hash, D: PartialEq> Shown<K, D> {
+    /// Brings `parent` to `data`: a child whose datum is unchanged is left alone, a changed one
+    /// is filled again in place, and only new and gone keys add and take widgets.
+    fn sync(
+        &self,
+        parent: &impl Children,
+        data: Vec<(K, D)>,
+        build: impl Fn(&D) -> gtk4::Widget,
+        update: impl Fn(&gtk4::Widget, &D),
+    ) {
+        let mut old: VecDeque<_> = self.0.take().into();
+        {
+            let keys: HashSet<&K> = data.iter().map(|(key, _)| key).collect();
+            old.retain(|(key, _, widget)| {
+                let kept = keys.contains(key);
+                if !kept {
+                    parent.take(widget);
+                }
+                kept
+            });
         }
+        let mut shown: Vec<(K, D, gtk4::Widget)> = Vec::with_capacity(data.len());
+        for (at, (key, datum)) in data.into_iter().enumerate() {
+            let after = shown.last().map(|(_, _, widget)| widget);
+            let found = if old.front().is_some_and(|o| o.0 == key) {
+                old.pop_front()
+            } else {
+                let moved = old.iter().position(|o| o.0 == key);
+                let moved = moved.and_then(|from| old.remove(from));
+                if let Some((_, _, widget)) = &moved {
+                    parent.place(widget, after, at);
+                }
+                moved
+            };
+            let widget = match found {
+                Some((_, was, widget)) => {
+                    if was != datum {
+                        update(&widget, &datum);
+                    }
+                    widget
+                }
+                None => {
+                    let widget = build(&datum);
+                    parent.place(&widget, after, at);
+                    widget
+                }
+            };
+            shown.push((key, datum, widget));
+        }
+        *self.0.borrow_mut() = shown;
+    }
+}
+
+/// A container [`Shown`] can fill.
+trait Children {
+    /// Puts `child`, new or already in, at index `at`, which is after `after`.
+    fn place(&self, child: &gtk4::Widget, after: Option<&gtk4::Widget>, at: usize);
+    fn take(&self, child: &gtk4::Widget);
+}
+
+impl Children for gtk4::Box {
+    fn place(&self, child: &gtk4::Widget, after: Option<&gtk4::Widget>, _at: usize) {
+        if child.parent().is_some() {
+            self.reorder_child_after(child, after);
+        } else {
+            self.insert_child_after(child, after);
+        }
+    }
+
+    fn take(&self, child: &gtk4::Widget) {
+        self.remove(child);
+    }
+}
+
+impl Children for gtk4::ListBox {
+    fn place(&self, child: &gtk4::Widget, _after: Option<&gtk4::Widget>, at: usize) {
+        if child.parent().is_some() {
+            self.remove(child);
+        }
+        self.insert(child, i32::try_from(at).unwrap_or(-1));
+    }
+
+    fn take(&self, child: &gtk4::Widget) {
+        self.remove(child);
+    }
+}
+
+/// One turn's bar and its chips, `row` filled with `entry`.
+fn fill_turn(row: &gtk4::Box, entry: &TurnStripEntry) {
+    clear_box(row);
+    row.set_tooltip_text(Some(&entry.tooltip));
+    let label = gtk4::Label::builder()
+        .label(&entry.label)
+        .halign(gtk4::Align::Start)
+        .css_classes(["caption"])
+        .build();
+    row.append(&label);
+    let area = gtk4::DrawingArea::builder()
+        .hexpand(true)
+        .content_height(STRIP_BAR_HEIGHT)
+        .build();
+    area.update_property(&[gtk4::accessible::Property::Label(&format!(
+        "{}: {}",
+        entry.label, entry.tooltip
+    ))]);
+    let (counts, total) = (entry.counts, entry.total);
+    area.set_draw_func(move |area, cr, w, h| {
+        draw_strip_bar(area, cr, f64::from(w), f64::from(h), &counts, total);
+    });
+    row.append(&area);
+    let chips = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .accessible_role(gtk4::AccessibleRole::Presentation)
+        .build();
+    for sort in StepSort::ALL {
+        let n = entry.counts[sort.index()];
+        if n > 0 {
+            chips.append(&sort_chip(sort, n));
+        }
+    }
+    row.append(&chips);
+}
+
+#[derive(PartialEq)]
+struct Branch {
+    title: String,
+    outcome: String,
+    name: Option<String>,
+    stats: String,
+}
+
+fn branch_content(branch: &Branch) -> gtk4::Box {
+    let row_box = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Vertical)
+        .spacing(2)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(8)
+        .margin_end(8)
+        .build();
+    let top = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .build();
+    let title = gtk4::Label::builder()
+        .label(&branch.title)
+        .halign(gtk4::Align::Start)
+        .hexpand(true)
+        .css_classes(["heading"])
+        .build();
+    top.append(&title);
+    let outcome = gtk4::Label::builder()
+        .label(&branch.outcome)
+        .halign(gtk4::Align::End)
+        .css_classes(["dim-label", "caption"])
+        .build();
+    top.append(&outcome);
+    row_box.append(&top);
+    if let Some(name) = &branch.name {
+        let name = gtk4::Label::builder()
+            .label(name)
+            .halign(gtk4::Align::Start)
+            .wrap(true)
+            .wrap_mode(gtk4::pango::WrapMode::WordChar)
+            .css_classes(["dim-label"])
+            .build();
+        row_box.append(&name);
+    }
+    let stats = gtk4::Label::builder()
+        .label(&branch.stats)
+        .halign(gtk4::Align::Start)
+        .css_classes(["dim-label", "caption"])
+        .build();
+    row_box.append(&stats);
+    row_box
+}
+
+fn table_row_content(item: &TableRow) -> gtk4::Box {
+    let row_box = gtk4::Box::builder()
+        .orientation(gtk4::Orientation::Horizontal)
+        .spacing(8)
+        .margin_top(6)
+        .margin_bottom(6)
+        .margin_start(8)
+        .margin_end(8)
+        .build();
+    let track_label = gtk4::Label::builder()
+        .label(&item.track_label)
+        .halign(gtk4::Align::Start)
+        .css_classes(["dim-label", "caption"])
+        .build();
+    let title_label = gtk4::Label::builder()
+        .label(&item.title)
+        .halign(gtk4::Align::Start)
+        .hexpand(true)
+        .wrap(true)
+        .wrap_mode(gtk4::pango::WrapMode::WordChar)
+        .build();
+    let status_classes: &[&str] = if item.failed {
+        &["error", "caption"]
+    } else {
+        &["dim-label", "caption"]
+    };
+    let status_label = gtk4::Label::builder()
+        .label(&item.status)
+        .halign(gtk4::Align::End)
+        .css_classes(status_classes)
+        .build();
+    let glyph = match item.sort {
+        Some(sort) => sort_glyph(sort),
+        None => gtk4::Image::builder()
+            .icon_name("at-dialog-question-symbolic")
+            .tooltip_text("Request for you")
+            .accessible_role(gtk4::AccessibleRole::Presentation)
+            .build(),
+    };
+    row_box.append(&glyph);
+    row_box.append(&track_label);
+    row_box.append(&title_label);
+    row_box.append(&status_label);
+    row_box
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum FileKey {
+    Empty,
+    Folder(String),
+    More,
+    Unreported,
+}
+
+#[derive(PartialEq)]
+enum FileData {
+    Empty,
+    /// The folder's heading and each file's line, as markup.
+    Folder {
+        title: String,
+        files: Vec<String>,
+    },
+    More(usize),
+    Unreported(usize),
+}
+
+fn fill_files(widget: &gtk4::Widget, datum: &FileData) {
+    match datum {
+        FileData::Empty => {
+            if let Some(label) = widget.downcast_ref::<gtk4::Label>() {
+                label.set_label("No files read or changed yet.");
+                label.add_css_class("dim-label");
+            }
+        }
+        FileData::Unreported(count) => {
+            if let Some(label) = widget.downcast_ref::<gtk4::Label>() {
+                let noun = if *count == 1 {
+                    "read or edit"
+                } else {
+                    "reads or edits"
+                };
+                label.set_label(&format!(
+                    "{count} {noun} named no file (not reported by the agent)."
+                ));
+                label.add_css_class("dim-label");
+                label.add_css_class("caption");
+            }
+        }
+        FileData::More(count) => {
+            if let Some(button) = widget.downcast_ref::<gtk4::Button>() {
+                button.set_label(&format!("Show {count} more"));
+            }
+        }
+        FileData::Folder { title, files } => {
+            let Some(expander) = widget.downcast_ref::<gtk4::Expander>() else {
+                return;
+            };
+            expander.set_label(Some(title));
+            let Some(list) = expander.child().and_downcast::<gtk4::Box>() else {
+                return;
+            };
+            let mut line = list.first_child();
+            for markup in files {
+                let label = match line.take().and_downcast::<gtk4::Label>() {
+                    Some(label) => {
+                        line = label.next_sibling();
+                        label
+                    }
+                    None => {
+                        let label = gtk4::Label::builder()
+                            .halign(gtk4::Align::Start)
+                            .wrap(true)
+                            .wrap_mode(gtk4::pango::WrapMode::WordChar)
+                            .build();
+                        list.append(&label);
+                        label
+                    }
+                };
+                label.set_markup(markup);
+            }
+            while let Some(extra) = line {
+                line = extra.next_sibling();
+                list.remove(&extra);
+            }
+        }
+    }
+}
+
+/// One MCP server's heading and calls, or that none were made.
+fn fill_mcp(widget: &gtk4::Box, group: Option<&McpServerGroup>) {
+    clear_box(widget);
+    let Some(group) = group else {
+        let empty = gtk4::Label::builder()
+            .label("No MCP tools used yet.")
+            .halign(gtk4::Align::Start)
+            .css_classes(["dim-label"])
+            .build();
+        widget.append(&empty);
+        return;
+    };
+    let heading = gtk4::Label::builder()
+        .label(&group.heading)
+        .halign(gtk4::Align::Start)
+        .css_classes(["heading"])
+        .build();
+    let heading_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+    heading_row.append(&sort_glyph(StepSort::Mcp));
+    heading_row.append(&heading);
+    widget.append(&heading_row);
+    for line in &group.lines {
+        let label = gtk4::Label::builder()
+            .label(line)
+            .halign(gtk4::Align::Start)
+            .margin_start(12)
+            .wrap(true)
+            .wrap_mode(gtk4::pango::WrapMode::WordChar)
+            .css_classes(["dim-label"])
+            .build();
+        widget.append(&label);
     }
 }
 
@@ -765,12 +1005,6 @@ fn timeline_font_px(area: &gtk4::DrawingArea) -> f64 {
 fn clear_box(b: &gtk4::Box) {
     while let Some(child) = b.first_child() {
         b.remove(&child);
-    }
-}
-
-fn clear_listbox(list: &gtk4::ListBox) {
-    while let Some(row) = list.first_child() {
-        list.remove(&row);
     }
 }
 
@@ -979,6 +1213,8 @@ fn timeline_accessible_label(lanes: &[(StepSort, usize)]) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TableRow {
+    /// A request's row, and its index among the steps or the requests.
+    key: (bool, usize),
     /// The step's sort; `None` for a request waiting on the user.
     sort: Option<StepSort>,
     track_label: String,
@@ -1010,7 +1246,7 @@ fn table_rows(activity: &Activity, query: &str, failures_only: bool) -> (Vec<Tab
     let mut total = 0usize;
     let track_of = |id: usize| activity.tracks.get(id).map_or("Main", |t| t.label.as_str());
 
-    for step in &activity.steps {
+    for (index, step) in activity.steps.iter().enumerate() {
         let is_fail = step.status.failed() || step.status == StepStatus::Interrupted;
         if failures_only && !is_fail {
             continue;
@@ -1022,6 +1258,7 @@ fn table_rows(activity: &Activity, query: &str, failures_only: bool) -> (Vec<Tab
         total += 1;
         if rows.len() < TABLE_ROW_CAP {
             rows.push(TableRow {
+                key: (false, index),
                 sort: Some(step.sort),
                 track_label: track_label.to_owned(),
                 title: step.title.clone(),
@@ -1031,7 +1268,7 @@ fn table_rows(activity: &Activity, query: &str, failures_only: bool) -> (Vec<Tab
         }
     }
 
-    for need in &activity.needs {
+    for (index, need) in activity.needs.iter().enumerate() {
         if failures_only && !need.open {
             continue;
         }
@@ -1042,6 +1279,7 @@ fn table_rows(activity: &Activity, query: &str, failures_only: bool) -> (Vec<Tab
         total += 1;
         if rows.len() < TABLE_ROW_CAP {
             rows.push(TableRow {
+                key: (true, index),
                 sort: None,
                 track_label: track_label.to_owned(),
                 title: need.title.clone(),
@@ -1284,6 +1522,60 @@ mod tests {
         );
         crate::testutil::settle(&ctx);
         crate::testutil::capture_window(&window, "activity-tab-sorts-light");
+        window.destroy();
+    }
+
+    #[test]
+    #[ignore = "native GTK; run alone in an isolated display"]
+    fn native_the_activity_tab_updates_its_sections_in_place() {
+        let ctx = crate::testutil::native_init();
+        let activity = Rc::new(RefCell::new(Activity::new()));
+        let step = |id: &str, title: &str, input: serde_json::Value| {
+            activity.borrow_mut().apply_root(
+                &Envelope::new(Event::ItemStarted {
+                    kind: ItemKind::FileRead,
+                    title: title.to_owned(),
+                    input: Some(input),
+                    parent: None,
+                })
+                .item(id),
+                None,
+            );
+        };
+        step("r1", "Read", json!({"file_path": "src/a.rs"}));
+        let summary = ActivitySummary::new(activity.clone());
+        summary.stack.set_visible_child_name("table");
+        let window = gtk4::Window::new();
+        window.set_default_size(420, 900);
+        window.set_child(Some(&summary.root));
+        window.present();
+        summary.refresh();
+        crate::testutil::settle(&ctx);
+        let row = summary.table_list.row_at_index(0).expect("a step");
+        let branch = summary.branches_list.row_at_index(0).expect("main");
+        let folder = summary
+            .files_box
+            .first_child()
+            .and_downcast::<gtk4::Expander>()
+            .expect("a folder");
+        folder.set_expanded(true);
+        row.grab_focus();
+
+        step("r2", "Read", json!({"file_path": "src/b.rs"}));
+        summary.refresh();
+        assert_eq!(summary.table_list.row_at_index(0).as_ref(), Some(&row));
+        assert!(row.is_focus(), "the focused row is kept");
+        assert!(summary.table_list.row_at_index(1).is_some(), "appended");
+        assert_eq!(summary.branches_list.row_at_index(0), Some(branch.clone()));
+        assert!(crate::testutil::find_all::<gtk4::Label>(&branch.upcast())
+            .iter()
+            .any(|l| l.text() == "2 steps"));
+        assert_eq!(
+            summary.files_box.first_child().as_ref(),
+            Some(folder.upcast_ref::<gtk4::Widget>())
+        );
+        assert!(folder.is_expanded(), "what was open stays open");
+        assert_eq!(folder.label().as_deref(), Some("src · 2"));
         window.destroy();
     }
 

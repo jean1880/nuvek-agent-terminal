@@ -72,7 +72,7 @@ pub fn demo_backend() -> Rc<DemoBackend> {
             running_turn: false,
             alive: true,
             capabilities: Capabilities::claude(),
-            commands: demo_commands(),
+            commands: demo_commands().into(),
             images_refused: None,
             remote: false,
         }),

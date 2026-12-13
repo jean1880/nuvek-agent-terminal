@@ -1109,6 +1109,9 @@ impl CodexAdapter {
                 }));
             }
             "turn/completed" => self.on_turn_completed(params, out),
+            // What names a turn that has ended, or one other than the active turn, belongs under
+            // no later one: the ended turn closed its items.
+            m if m.starts_with("item/") && self.stale_explicit_turn(params) => {}
             "item/started" => self.on_item_started(params, out),
             "item/completed" => self.on_item_completed(params, out),
             "item/agentMessage/delta" | "item/plan/delta" => {
@@ -3509,6 +3512,33 @@ mod tests {
 
     /// Frames follow the installed app-server JSON schema; no provider prompt is needed.
     #[test]
+    fn deltas_and_items_of_a_finished_turn_are_not_shown_under_the_next() {
+        let mut a = started(Mode::Ask);
+        a.feed(r#"{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"tu-1"}}}"#);
+        a.feed(r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"interrupted"}}}"#);
+        let late = [
+            json!({"method":"item/agentMessage/delta","params":{"threadId":"th-1","turnId":"tu-1","itemId":"m","delta":"old"}}),
+            json!({"method":"item/reasoning/summaryTextDelta","params":{"threadId":"th-1","turnId":"tu-1","itemId":"r","delta":"old"}}),
+            json!({"method":"item/commandExecution/outputDelta","params":{"threadId":"th-1","turnId":"tu-1","itemId":"c","delta":"old"}}),
+            json!({"method":"item/started","params":{"threadId":"th-1","turnId":"tu-1","item":{"type":"commandExecution","id":"c","command":"ls"}}}),
+            json!({"method":"item/completed","params":{"threadId":"th-1","turnId":"tu-1","item":{"type":"agentMessage","id":"m","text":"old"}}}),
+        ];
+        // Between the turns, and once the next one runs.
+        for frame in &late {
+            assert!(a.feed(&frame.to_string()).is_empty(), "{frame}");
+        }
+        a.feed(r#"{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"tu-2"}}}"#);
+        for frame in &late {
+            assert!(a.feed(&frame.to_string()).is_empty(), "{frame}");
+        }
+        let current = json!({"method":"item/agentMessage/delta","params":{"threadId":"th-1","turnId":"tu-2","itemId":"n","delta":"new"}});
+        assert!(a
+            .feed(&current.to_string())
+            .iter()
+            .any(|e| matches!(&e.event, Event::ContentDelta { text, .. } if text == "new")));
+    }
+
+    #[test]
     fn collaboration_frames_publish_workers_and_explicit_waits() {
         let mut a = started(Mode::Ask);
         let out = a.feed(&json!({"method":"item/started", "params":{
@@ -3557,9 +3587,7 @@ mod tests {
     #[test]
     fn schema_workers_keep_identity_across_operations_and_close_only_explicitly() {
         let mut a = started(Mode::Ask);
-        a.feed(
-            r#"{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"parent-turn"}}}"#,
-        );
+        a.feed(r#"{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"tu-1"}}}"#);
         let mut snapshots = Vec::new();
         for (i, line) in WORKERS.lines().enumerate() {
             let out = a.feed(line);
@@ -3596,7 +3624,7 @@ mod tests {
                 5 => assert_eq!(worker.state, WorkerState::Waiting),
                 6 => {
                     assert_eq!(worker.state, WorkerState::Completed);
-                    assert_eq!(a.turn_id.as_deref(), Some("parent-turn"));
+                    assert_eq!(a.turn_id.as_deref(), Some("tu-1"));
                     assert!(a.turn_open, "worker turn must not end the parent turn");
                 }
                 7 => {
@@ -3616,7 +3644,7 @@ mod tests {
                     "operation completion is not closure"
                 ),
                 12 | 13 => assert_eq!(worker.state, WorkerState::Closed),
-                14 => assert_eq!(a.turn_id.as_deref(), Some("parent-turn")),
+                14 => assert_eq!(a.turn_id.as_deref(), Some("tu-1")),
                 _ => {}
             }
         }

@@ -1360,6 +1360,176 @@ fn resume_mask(text: &mut String) -> Option<Mask> {
     Some(Mask::LineEnd(LineMask::default()))
 }
 
+/// The most ended streams a [`LiveGate`] remembers the mask of.
+const LIVE_RESUMES: usize = 4096;
+
+/// The delta gate ([`DeltaStreams`]) for one session's events as they are shown, so a view gets
+/// the text the store keeps: what a stream's redaction could still change is withheld until
+/// enough has followed, or its item or turn ends.
+#[derive(Default)]
+pub struct LiveGate {
+    streams: DeltaStreams,
+    /// How a stream that goes on after it ended is masked, from what was last shown of it.
+    resume: HashMap<GateKey, Mask>,
+    /// What each unfinished item's streams show, since their last snapshot: the store redacts
+    /// that whole again ([`Store::heal`]), so the view must too.
+    shown: HashMap<GateKey, (StreamKind, String)>,
+}
+
+impl LiveGate {
+    /// What may be shown for `env`: first what the streams it ends were still holding, then
+    /// `env` itself with only its safe text (nothing for a delta that has none yet).
+    pub fn pass(&mut self, mut env: Envelope) -> Vec<Envelope> {
+        let item = env.item.as_deref().map(scrub_item);
+        let ends = match (&env.event, item.as_deref()) {
+            (Event::ItemCompleted { .. }, Some(item)) => self.streams.finish_item("", item),
+            (Event::TurnCompleted { .. } | Event::SessionExited { .. }, _) => {
+                self.streams.finish_thread("")
+            }
+            _ => Vec::new(),
+        };
+        let turn_ended = matches!(
+            env.event,
+            Event::TurnCompleted { .. } | Event::SessionExited { .. }
+        );
+        let mut out = Vec::new();
+        let ended = self.end(ends, &mut out);
+        if turn_ended {
+            for item in ended {
+                self.heal(&item, &mut out);
+            }
+            self.shown.clear();
+        }
+        // A native frame may carry the very text withheld from a sibling delta.
+        if !matches!(env.event, Event::Unknown) {
+            env.raw = None;
+        }
+        let mut shown = true;
+        if let Some(item) = item.as_deref() {
+            match &mut env.event {
+                Event::ContentDelta { stream, text } => {
+                    let key = GateKey::new("", item, *stream);
+                    if !self.streams.is_open(&key) {
+                        let mask = self.resume.remove(&key);
+                        let ends = self.streams.open(&key, *stream, mask);
+                        self.end_and_heal(ends, &mut out);
+                    }
+                    *text = self.streams.push(&key, text);
+                    if !text.is_empty() {
+                        let (_, shown) = self
+                            .shown
+                            .entry(key.clone())
+                            .or_insert_with(|| (*stream, String::new()));
+                        shown.push_str(text);
+                    }
+                    self.note(key, text);
+                    shown = !text.is_empty();
+                }
+                Event::ContentSnapshot { stream, text } => {
+                    // The stream's whole text so far: it replaces what the deltas held.
+                    let key = GateKey::new("", item, *stream);
+                    self.streams.cancel(&key);
+                    let ends = self.streams.open(&key, *stream, None);
+                    self.end_and_heal(ends, &mut out);
+                    *text = self.streams.push(&key, text);
+                    self.shown.insert(key.clone(), (*stream, text.clone()));
+                    self.note(key, text);
+                }
+                _ => {}
+            }
+        }
+        // Where the store re-redacts an item: its completion (ahead of which the view takes the
+        // result) and each snapshot (after it).
+        let item = item.as_deref();
+        match (&env.event, item) {
+            (Event::ItemCompleted { .. }, Some(item)) => {
+                self.heal(item, &mut out);
+                self.shown.retain(|k, _| k.item != bounded(item));
+                out.push(env);
+            }
+            (Event::ContentSnapshot { .. }, Some(item)) => {
+                out.push(env);
+                self.heal(item, &mut out);
+            }
+            _ if shown => out.push(env),
+            _ => {}
+        }
+        out
+    }
+
+    /// Replaces what `item`'s streams show wherever redacting it whole changes it.
+    fn heal(&mut self, item: &str, out: &mut Vec<Envelope>) {
+        let item = bounded(item);
+        for (key, (stream, shown)) in self.shown.iter_mut().filter(|(k, _)| k.item == item) {
+            let whole = redact(shown);
+            if whole == *shown {
+                continue;
+            }
+            shown.clone_from(&whole);
+            out.push(
+                Envelope::new(Event::ContentSnapshot {
+                    stream: *stream,
+                    text: whole,
+                })
+                .item(key.item.as_str()),
+            );
+        }
+    }
+
+    /// [`Self::end`] for streams ended to make room, whose items the store heals at once.
+    fn end_and_heal(&mut self, ends: Vec<StreamEnd>, out: &mut Vec<Envelope>) {
+        for item in self.end(ends, out) {
+            self.heal(&item, out);
+        }
+    }
+
+    /// Records how `key`'s stream is masked if it ends after showing `text` last.
+    fn note(&mut self, key: GateKey, text: &str) {
+        match resume_mask(&mut text.to_owned()) {
+            Some(mask) => {
+                if self.resume.len() >= LIVE_RESUMES && !self.resume.contains_key(&key) {
+                    if let Some(any) = self.resume.keys().next().cloned() {
+                        self.resume.remove(&any);
+                    }
+                }
+                self.resume.insert(key, mask);
+            }
+            None => {
+                self.resume.remove(&key);
+            }
+        }
+    }
+
+    /// Shows what ended streams held; returns their items.
+    fn end(&mut self, ends: Vec<StreamEnd>, out: &mut Vec<Envelope>) -> Vec<String> {
+        let mut items = Vec::new();
+        for end in ends {
+            if end.text.is_empty() {
+                continue;
+            }
+            let text = redact(&end.text);
+            let key = GateKey::new("", &end.item, end.kind);
+            let (_, shown) = self
+                .shown
+                .entry(key.clone())
+                .or_insert_with(|| (end.kind, String::new()));
+            shown.push_str(&text);
+            self.note(key, &text);
+            if !items.contains(&end.item) {
+                items.push(end.item.clone());
+            }
+            out.push(
+                Envelope::new(Event::ContentDelta {
+                    stream: end.kind,
+                    text,
+                })
+                .item(end.item),
+            );
+        }
+        items
+    }
+}
+
 /// An imported history through a delta gate of its own: what [`Store::import_events`] stores,
 /// before it is scrubbed. Each stream's end is appended to its last row (by position), and a
 /// stream that goes on after it ended (a reused item, an eviction) is masked as a live one is.
@@ -10092,5 +10262,97 @@ mod tests {
             queued[queued.len() * 99 / 100].as_secs_f64() * 1e6,
         );
         assert_eq!(writer.failures().0, 0);
+    }
+
+    /// What a view shows of `item`: deltas appended, a snapshot replacing them.
+    fn shown_text<'a>(envs: impl Iterator<Item = &'a Envelope>, item: &str) -> String {
+        let mut text = String::new();
+        for env in envs.filter(|e| e.item.as_deref() == Some(item)) {
+            match &env.event {
+                Event::ContentDelta { text: t, .. } => text.push_str(t),
+                Event::ContentSnapshot { text: t, .. } => text.clone_from(t),
+                _ => {}
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn a_live_gate_shows_what_the_store_keeps_for_split_secrets() {
+        const TOKEN: &str = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+        let store = store();
+        let thread = store.create_thread("/w", None).expect("thread");
+        let mut live = LiveGate::default();
+        let shapes = [
+            format!("use {TOKEN} now"),
+            format!("password=hunter2hunter2 and {TOKEN}\nnext line"),
+            format!("Authorization: Bearer {TOKEN}"),
+            format!("curl -u user:{TOKEN} https://x.test"),
+            "-----BEGIN KEY-----\nc2VjcmV0c2VjcmV0\n-----END KEY----- done".to_owned(),
+        ];
+        let completed = |item: &str| {
+            Envelope::new(Event::ItemCompleted {
+                status: ItemStatus::Completed,
+                output: None,
+                error: None,
+            })
+            .item(item)
+        };
+        let mut n = 0;
+        for whole in &shapes {
+            for at in (0..=whole.len()).step_by(3) {
+                // Completed, or left open for the turn's end.
+                for completes in [true, false] {
+                    n += 1;
+                    let item = format!("item-{n}");
+                    let mut envs: Vec<Envelope> = [&whole[..at], &whole[at..]]
+                        .iter()
+                        .map(|c| Envelope::delta(item.clone(), StreamKind::Assistant, *c))
+                        .collect();
+                    if completes {
+                        envs.push(completed(&item));
+                    }
+                    envs.push(Envelope::turn_completed(TurnState::Completed, None));
+                    let mut view = Vec::new();
+                    for env in envs {
+                        store.append_event(&thread, None, &env).expect("append");
+                        view.extend(live.pass(env));
+                    }
+                    let stored = store.events(&thread, None, usize::MAX).expect("events");
+                    assert_eq!(
+                        shown_text(view.iter(), &item),
+                        shown_text(stored.iter().map(|(_, e)| e), &item),
+                        "{whole:?} split at {at}, completes {completes}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Whatever fragments got through, completing the item replaces what is shown with its
+    /// whole text redacted, as the store does with its rows.
+    #[test]
+    fn a_live_gate_redacts_an_items_whole_text_again_when_it_completes() {
+        let mut live = LiveGate::default();
+        let fragments = "key ghp_0123456789abcdefghij".to_owned() + "ABCDEFGHIJ012345 end";
+        live.shown.insert(
+            GateKey::new("", "i", StreamKind::Assistant),
+            (StreamKind::Assistant, fragments.clone()),
+        );
+        let out = live.pass(
+            Envelope::new(Event::ItemCompleted {
+                status: ItemStatus::Completed,
+                output: None,
+                error: None,
+            })
+            .item("i"),
+        );
+        assert!(
+            matches!(&out[0].event, Event::ContentSnapshot { text, .. }
+                if *text == redact(&fragments) && *text != fragments),
+            "{out:?}"
+        );
+        assert!(matches!(out[1].event, Event::ItemCompleted { .. }));
+        assert!(live.shown.is_empty());
     }
 }

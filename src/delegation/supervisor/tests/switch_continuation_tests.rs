@@ -370,17 +370,27 @@ fn a_superseded_root_switch_never_continues() {
         let (dir, sup, root) = harness();
         let r = Rc::new(busy_root(&sup, dir.path(), &root, Storage::Direct).await);
         r.hold(false);
-        let first = {
+        // A revocation still settling holds each switch after the root's exit, so the second
+        // pick comes while the first still prepares, however quickly the process exits.
+        let revoking = |on: bool| {
+            if let Some(root) = sup.state.borrow_mut().roots.get_mut(&root) {
+                root.revoking = on;
+            }
+        };
+        revoking(true);
+        let switch = |model: &'static str| {
             let (r, sup) = (r.clone(), sup.clone());
             glib::spawn_future_local(async move {
-                r.switch_as_the_window_does(&sup, Driver::Claude, "first-choice")
+                r.switch_as_the_window_does(&sup, Driver::Claude, model)
                     .await;
             })
         };
-        // The first pick has stopped the root and waits for its exit when the second comes.
+        let first = switch("first-choice");
         pump_until(|| r.serial.get() == 1 && !r.session.status().alive).await;
-        r.switch_as_the_window_does(&sup, Driver::Claude, "second-choice")
-            .await;
+        let second = switch("second-choice");
+        pump_until(|| r.serial.get() == 2).await;
+        revoking(false);
+        second.await.unwrap();
         first.await.unwrap();
         pump_until(|| r.continuations() == 1).await;
         settle().await;

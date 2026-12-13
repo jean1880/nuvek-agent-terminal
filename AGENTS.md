@@ -233,6 +233,11 @@ Architectural mandates, standards, and workflows for this codebase.
     Split-secret heals use the in-memory tails of `heal_tail` only when they can
     vouch for every row of the item, else the SQL scan; redaction must never be
     weaker than the scan's.
+    A store that cannot open is never moved or removed: the run keeps threads in memory and a
+    dialog says why (`threads::open_file_store`). A panic of the writer itself fails what was
+    queued and starts it again on a new connection. After an upgrade only the newest two intact
+    backups stay, and `store/health.rs` runs `quick_check` at most once a day, off the main
+    thread, reporting damage and changing nothing.
     Schema v11 adds `threads.pin_rank` and the `thread_tags`, `search_items`, `search_state`,
     `schedules`, `spend_ledger` and `review_drafts` tables (empty until their features fill them,
     redacting text on write); three objects are made after open, never in a migration:

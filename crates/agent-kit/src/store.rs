@@ -31,6 +31,7 @@ use crate::heal_tail::HealTails;
 mod compare;
 pub mod delegation;
 pub mod delegation_typed;
+mod health;
 mod images;
 mod preflight;
 mod review;
@@ -43,6 +44,7 @@ mod spend;
 pub use compare::{
     kept_notice, CompareColumn, ForkColumns, KeepGroupOutcome, KeepOutcome, KeptFork, KeptGroup,
 };
+pub use health::{daily_quick_check, QuickCheck, LAST_QUICK_CHECK_KEY};
 pub use images::{ImagePlace, ImageRun, ImageWorker, StoredImage};
 pub use preflight::{BACKUP_DIR, PRE_V4_BACKUP_KEY};
 pub use review::ReviewDraft;
@@ -280,6 +282,31 @@ impl From<serde_json::Error> for StoreError {
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
+
+impl StoreError {
+    /// Another connection held the database past the busy timeout.
+    pub fn is_busy(&self) -> bool {
+        matches!(
+            self.sqlite_code(),
+            Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        )
+    }
+
+    /// The file is damaged, or is not a database at all.
+    pub fn is_corrupt(&self) -> bool {
+        matches!(
+            self.sqlite_code(),
+            Some(rusqlite::ErrorCode::DatabaseCorrupt | rusqlite::ErrorCode::NotADatabase)
+        )
+    }
+
+    fn sqlite_code(&self) -> Option<rusqlite::ErrorCode> {
+        match self {
+            Self::Sqlite(rusqlite::Error::SqliteFailure(e, _)) => Some(e.code),
+            _ => None,
+        }
+    }
+}
 
 /// One row of the thread list.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1481,6 +1508,8 @@ pub struct Store {
     /// Test hook: the next batch COMMIT fails.
     #[cfg(test)]
     fail_next_commit: Cell<bool>,
+    #[cfg(test)]
+    panic_next_commit: Cell<bool>,
     /// Test record of which heal ran: `[tail, sql]`.
     #[cfg(test)]
     heal_paths: Cell<[u32; 2]>,
@@ -1615,6 +1644,10 @@ impl Batch<'_> {
                 "injected commit failure",
             )));
         }
+        #[cfg(test)]
+        if self.store.panic_next_commit.replace(false) {
+            panic!("injected commit panic");
+        }
         if !self.alive() {
             return Err(StoreError::TransactionLost);
         }
@@ -1674,26 +1707,7 @@ impl Drop for Store {
                 held.retain(|(p, _)| p != path);
             }
         }
-        let ends = self.streams.get_mut().finish_all();
-        if ends.iter().all(|end| end.text.is_empty()) {
-            return;
-        }
-        if !self.conn.is_autocommit() {
-            tracing::warn!(
-                streams = ends.len(),
-                "the store closed inside a transaction; what its open streams held is lost"
-            );
-            return;
-        }
-        let result = self
-            .scope(rusqlite::TransactionBehavior::Immediate)
-            .and_then(|tx| {
-                self.store_stream_ends(None, ends, true)?;
-                tx.commit()
-            });
-        if let Err(e) = result {
-            tracing::warn!(error = %e, "could not store the end of open streams at close");
-        }
+        self.end_streams();
     }
 }
 
@@ -1789,6 +1803,8 @@ impl Store {
             #[cfg(test)]
             fail_next_commit: Cell::new(false),
             #[cfg(test)]
+            panic_next_commit: Cell::new(false),
+            #[cfg(test)]
             heal_paths: Cell::new([0, 0]),
             #[cfg(test)]
             fail_sync_switch_in: Cell::new(None),
@@ -1852,6 +1868,12 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn fail_next_batch_commit(&self) {
         self.fail_next_commit.set(true);
+    }
+
+    /// Test hook: the next batch COMMIT panics, outside every write's own guard.
+    #[cfg(test)]
+    pub(crate) fn panic_next_batch_commit(&self) {
+        self.panic_next_commit.set(true);
     }
 
     /// Test hook: the next COMMIT of a transaction of its own (a durable write's) fails.
@@ -1928,6 +1950,46 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn set_delta_gate(&self, enabled: bool) {
         self.streams.borrow_mut().enabled = enabled;
+    }
+
+    /// Ends every delta stream still open, storing what each held, redacted. A store does this
+    /// as it drops; the writer does it first, so its last checkpoint takes those rows too.
+    pub(crate) fn end_streams(&self) {
+        let ends = self.streams.borrow_mut().finish_all();
+        if ends.iter().all(|end| end.text.is_empty()) {
+            return;
+        }
+        if !self.conn.is_autocommit() {
+            tracing::warn!(
+                streams = ends.len(),
+                "the store closed inside a transaction; what its open streams held is lost"
+            );
+            return;
+        }
+        let result = self
+            .scope(rusqlite::TransactionBehavior::Immediate)
+            .and_then(|tx| {
+                self.store_stream_ends(None, ends, true)?;
+                tx.commit()
+            });
+        if let Err(e) = result {
+            tracing::warn!(error = %e, "could not store the end of open streams at close");
+        }
+    }
+
+    /// Caps the WAL file this connection leaves behind: once a checkpoint lets it restart, a
+    /// longer file is cut back to `bytes`.
+    pub(crate) fn set_journal_size_limit(&self, bytes: i64) -> Result<()> {
+        self.conn.pragma_update(None, "journal_size_limit", bytes)?;
+        Ok(())
+    }
+
+    /// This connection's `PRAGMA journal_size_limit` (-1: none).
+    #[cfg(test)]
+    pub(crate) fn journal_size_limit(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))?)
     }
 
     /// Sets this connection's automatic checkpoint threshold in pages (0: off; SQLite's default
@@ -4918,6 +4980,32 @@ const SCHEMA_V1: &str = "CREATE TABLE threads (
      );
      CREATE INDEX events_thread_seq ON events(thread_id, seq);
      INSERT INTO schema_version (version) VALUES (1);";
+
+#[cfg(test)]
+mod open_failure_tests {
+    use super::*;
+
+    #[test]
+    fn a_busy_failure_is_told_apart_from_damage() {
+        let busy: StoreError = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        )
+        .into();
+        assert!(busy.is_busy() && !busy.is_corrupt());
+    }
+
+    #[test]
+    fn a_file_that_is_not_a_database_is_said_to_be_corrupt_and_left_alone() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("threads.db");
+        let junk = b"not a database, but longer than a header".repeat(200);
+        std::fs::write(&path, &junk).expect("write");
+        let error = Store::open(&path).map(drop).expect_err("refused");
+        assert!(error.is_corrupt(), "{error}");
+        assert_eq!(std::fs::read(&path).expect("read"), junk);
+    }
+}
 
 #[cfg(test)]
 mod tests {

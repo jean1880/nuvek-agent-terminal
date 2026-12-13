@@ -1508,8 +1508,9 @@ thread_local! {
         const { RefCell::new(None) };
     /// Store write failures already shown to the user (the writer's count).
     static FAILURES_SHOWN: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-    /// Why the store writer could not start, until a window has said so.
-    static WRITER_START_ERROR: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// What went wrong with the store itself (it could not be opened, or its writer could not
+    /// start), until a window has said so.
+    static WRITER_START_ERROR: RefCell<Option<StoreNotice>> = const { RefCell::new(None) };
     /// Keyed by (command, env file): a profile edit is a new key, so nothing goes stale.
     static RESOLVED: RefCell<HashMap<(String, Option<String>), ResolvedAgent>> =
         RefCell::new(HashMap::new());
@@ -1652,6 +1653,73 @@ pub(super) fn sweep_images() {
     });
 }
 
+/// How long after start-up the store check waits: the window is up by then.
+#[cfg_attr(test, allow(dead_code))]
+const QUICK_CHECK_DELAY_S: u32 = 15;
+
+/// Once a day, has SQLite check the file store, off the main thread.
+#[cfg_attr(test, allow(dead_code))]
+fn check_store_health() {
+    let Some(path) = STORE_PATH.with(|p| p.borrow().clone()) else {
+        return;
+    };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    // A late, missing or orphaned reply is harmless: it touches no view, only a global notice
+    // and, through the handle, one meta row.
+    glib::spawn_future_local(async move {
+        let checked = path.clone();
+        let outcome = off_main("the store check", move || {
+            agent_kit::store::daily_quick_check(&checked, now).map_err(|e| e.to_string())
+        })
+        .await;
+        match outcome {
+            Ok(result) => finish_store_check(&app_handle(), &path, now, result),
+            Err(e) => warn!("Could not check the thread store: {e}"),
+        }
+    });
+}
+
+/// Records that the check ran, and keeps a failed one for a window to say.
+fn finish_store_check(
+    store: &StoreHandle,
+    path: &std::path::Path,
+    now: u64,
+    result: agent_kit::store::QuickCheck,
+) {
+    use agent_kit::store::QuickCheck;
+    if result == QuickCheck::NotDue {
+        return;
+    }
+    if let Err(e) = store.write("record the store check", None, move |s| {
+        s.set_meta(agent_kit::store::LAST_QUICK_CHECK_KEY, &now.to_string())
+    }) {
+        warn!("Could not record the store check: {e}");
+    }
+    let QuickCheck::Damaged { found, backup } = result else {
+        return;
+    };
+    error!("The thread store failed its check: {found}");
+    let backup = backup.map_or_else(
+        || "There is no intact backup of it.".to_owned(),
+        |b| {
+            format!(
+                "The newest intact backup, taken before an upgrade and so without what came \
+                 after, is {}.",
+                b.display()
+            )
+        },
+    );
+    set_store_notice(StoreNotice {
+        heading: Some("The Thread Store Is Damaged"),
+        text: format!(
+            "SQLite's check of {} failed: {found}.\n\nNothing was moved or deleted. {backup}",
+            path.display()
+        ),
+    });
+}
+
 /// How long after start-up the search backfill waits, so it never competes with opening threads.
 #[cfg_attr(test, allow(dead_code))]
 const SEARCH_BACKFILL_DELAY_S: u32 = 10;
@@ -1715,9 +1783,9 @@ fn open_store() -> Result<Rc<Store>, String> {
         env::var("XDG_STATE_HOME").ok().as_deref(),
         env::var("HOME").ok().as_deref(),
     );
-    if let Some(path) = path {
-        match Store::open(&path) {
-            Ok(store) => {
+    match path {
+        Some(path) => {
+            if let Some(store) = open_file_store(&path) {
                 // The writer opens its own connection (the schema is already migrated, so this
                 // is one quick open). If it cannot start, the app keeps saving the way it always
                 // did, on this connection: losing every write would be worse. That is an error,
@@ -1734,11 +1802,12 @@ fn open_store() -> Result<Rc<Store>, String> {
                     }
                     Err(e) => {
                         error!("Cannot start the store writer; saving on the main thread: {e}");
-                        WRITER_START_ERROR.with(|s| {
-                            *s.borrow_mut() = Some(format!(
-                                "Threads are saved more slowly: the store writer could not start \
-                                 ({e})"
-                            ))
+                        set_store_notice(StoreNotice {
+                            heading: None,
+                            text: format!(
+                                "Threads are saved more slowly: the store writer could not \
+                                 start ({e})"
+                            ),
                         });
                     }
                 }
@@ -1746,13 +1815,70 @@ fn open_store() -> Result<Rc<Store>, String> {
                 // Only here, on the real store: a fallback or demo store knows no thread's
                 // images, and sweeping against it would remove them all.
                 glib::timeout_add_seconds_local_once(IMAGE_SWEEP_DELAY_S, sweep_images);
+                glib::timeout_add_seconds_local_once(QUICK_CHECK_DELAY_S, check_store_health);
                 return Ok(Rc::new(store));
             }
-            Err(e) => error!("Cannot open the thread store at {}: {e}", path.display()),
         }
+        None => set_store_notice(StoreNotice {
+            heading: Some(NOT_SAVED_HEADING),
+            text: "There is nowhere to store threads: neither XDG_STATE_HOME nor HOME is set. \
+                   Threads are kept in memory and will be lost when Agent Terminal quits."
+                .to_owned(),
+        }),
     }
     warn!("Threads are kept in memory for this run only");
     in_memory_store()
+}
+
+/// The heading of the dialog saying this run's threads are kept in memory only.
+const NOT_SAVED_HEADING: &str = "Threads Are Not Being Saved";
+
+/// Something about the store the user must be told.
+pub(super) struct StoreNotice {
+    /// A lasting problem, said in a dialog under this heading; `None` is a toast.
+    pub(super) heading: Option<&'static str>,
+    pub(super) text: String,
+}
+
+fn set_store_notice(notice: StoreNotice) {
+    WRITER_START_ERROR.with(|s| *s.borrow_mut() = Some(notice));
+}
+
+/// Opens the file store at `path`. When it cannot, the file is left exactly as it is and why is
+/// kept for the first window to say (`take_store_failure`).
+fn open_file_store(path: &std::path::Path) -> Option<Store> {
+    match Store::open(path) {
+        Ok(store) => Some(store),
+        Err(e) => {
+            error!("Cannot open the thread store at {}: {e}", path.display());
+            set_store_notice(StoreNotice {
+                heading: Some(NOT_SAVED_HEADING),
+                text: store_open_failure(path, &e),
+            });
+            None
+        }
+    }
+}
+
+/// What the user is told when the store at `path` could not be opened.
+fn store_open_failure(path: &std::path::Path, error: &agent_kit::store::StoreError) -> String {
+    let path = path.display();
+    let why = if let agent_kit::store::StoreError::SchemaTooNew { found, supported } = error {
+        format!(
+            "A newer version of Agent Terminal made the thread store at {path} (schema \
+             v{found}; this version reads up to v{supported}). Update the app to see your threads."
+        )
+    } else if error.is_corrupt() {
+        format!("The thread store at {path} is damaged or is not a database: {error}.")
+    } else if error.is_busy() {
+        format!("The thread store at {path} is in use by another program: {error}.")
+    } else {
+        format!("The thread store at {path} could not be opened: {error}.")
+    };
+    format!(
+        "{why}\n\nThe file was left in place. Threads are kept in memory and will be lost when \
+         Agent Terminal quits."
+    )
 }
 
 /// Whether [`store_job`] really leaves the main thread (a file store); false for the in-memory
@@ -1893,7 +2019,7 @@ pub(super) async fn write_job_or_late<T: Send + 'static>(
 /// Shows (once per failure) that the store writer could not save something: a toast naming the
 /// last failure, which the journal has in full. Polled by every window; the first to see a new
 /// failure shows it.
-pub(super) fn take_store_failure() -> Option<String> {
+pub(super) fn take_store_failure() -> Option<StoreNotice> {
     if let Some(start) = WRITER_START_ERROR.with(|s| s.borrow_mut().take()) {
         return Some(start);
     }
@@ -1903,7 +2029,10 @@ pub(super) fn take_store_failure() -> Option<String> {
         return None;
     }
     FAILURES_SHOWN.with(|s| s.set(count));
-    Some(last.unwrap_or_else(|| "Could not save part of a thread".to_owned()))
+    Some(StoreNotice {
+        heading: None,
+        text: last.unwrap_or_else(|| "Could not save part of a thread".to_owned()),
+    })
 }
 
 /// Writes still queued for the store (0 with no writer).
@@ -10877,6 +11006,59 @@ fn is_interruption(event: &Event) -> bool {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_store_check_is_said_with_the_backup_and_recorded() {
+        use agent_kit::store::{QuickCheck, LAST_QUICK_CHECK_KEY};
+        let store = in_memory_store().expect("store");
+        let handle = StoreHandle::Inline(store.clone());
+        let path = std::path::Path::new("/state/threads.db");
+
+        finish_store_check(&handle, path, 5, QuickCheck::NotDue);
+        assert_eq!(store.meta(LAST_QUICK_CHECK_KEY).expect("meta"), None);
+        finish_store_check(&handle, path, 6, QuickCheck::Sound);
+        assert!(take_store_failure().is_none());
+        assert_eq!(
+            store.meta(LAST_QUICK_CHECK_KEY).expect("meta").as_deref(),
+            Some("6")
+        );
+
+        let damaged = QuickCheck::Damaged {
+            found: "page 9 is never used".to_owned(),
+            backup: Some("/state/backups/threads-v3-1-2-3.db".into()),
+        };
+        finish_store_check(&handle, path, 7, damaged);
+        let notice = take_store_failure().expect("the user is told");
+        assert!(notice.heading.is_some());
+        assert!(notice.text.contains("page 9 is never used"));
+        assert!(notice.text.contains("/state/backups/threads-v3-1-2-3.db"));
+    }
+
+    #[test]
+    fn a_store_that_cannot_open_is_left_in_place_and_said_once() {
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("threads.db");
+        let junk = b"not a database, but longer than a header".repeat(200);
+        std::fs::write(&path, &junk).expect("write");
+
+        assert!(open_file_store(&path).is_none());
+        let notice = take_store_failure().expect("the user is told");
+        assert_eq!(notice.heading, Some(NOT_SAVED_HEADING));
+        assert!(notice.text.contains("damaged or is not a database"));
+        assert!(notice.text.contains(&path.display().to_string()));
+        assert!(take_store_failure().is_none(), "said once");
+        assert_eq!(std::fs::read(&path).expect("read"), junk);
+
+        let newer = store_open_failure(
+            &path,
+            &agent_kit::store::StoreError::SchemaTooNew {
+                found: 99,
+                supported: 11,
+            },
+        );
+        assert!(newer.contains("A newer version of Agent Terminal made the thread store"));
+        assert!(newer.contains("v99"));
+    }
 
     /// Hold a real build snapshot across an Undo, then finish it after the lock is gone.
     pub(in crate::window) fn pause_answer_build(

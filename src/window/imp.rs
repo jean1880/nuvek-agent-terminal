@@ -1800,6 +1800,7 @@ impl ObjectImpl for AgentTerminalWindow {
         self.start_checkpoint_watch();
         self.watch_focus();
         self.report_config_problem();
+        self.report_store_failure();
         self.flush_pending_spending_warnings();
         // Every dialog shown here closes on a press outside it, as Escape does.
         crate::dialogs::close_dialogs_on_outside_click(&*self.obj());
@@ -6757,12 +6758,25 @@ impl AgentTerminalWindow {
         );
     }
 
-    /// Says, once, that the store could not save something since the last time it said so
-    /// (the store writer logs each failure in full; this is what the user sees of it).
+    /// Says, once, that the store cannot be used, or could not save something since the last
+    /// time it said so (the log has each failure in full; this is what the user sees of it).
     fn report_store_failure(&self) {
-        if let Some(what) = threads::take_store_failure() {
-            self.show_toast(&format!("{what}. Some of a thread may not be saved."));
-        }
+        let Some(notice) = threads::take_store_failure() else {
+            return;
+        };
+        let Some(heading) = notice.heading else {
+            self.show_toast(&format!(
+                "{}. Some of a thread may not be saved.",
+                notice.text
+            ));
+            return;
+        };
+        let obj = self.obj();
+        glib::idle_add_local_once(glib::clone!(
+            #[weak]
+            obj,
+            move || present_message(&obj, heading, &notice.text)
+        ));
     }
 
     /// Checks every couple of seconds for tabs whose output has gone quiet.

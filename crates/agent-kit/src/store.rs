@@ -308,24 +308,6 @@ impl StoreError {
     }
 }
 
-/// Further tries of [`Store::open_retrying_busy`] while the database is busy.
-const OPEN_BUSY_RETRIES: u32 = 2;
-
-/// Runs `open` again, at most `retries` times, while it says the database is busy.
-fn retry_busy<T>(retries: u32, mut open: impl FnMut() -> Result<T>) -> Result<T> {
-    let mut left = retries;
-    loop {
-        match open() {
-            Err(e) if e.is_busy() && left > 0 => {
-                left -= 1;
-                tracing::warn!(error = %e, "the store is busy; trying to open it again");
-                std::thread::sleep(Duration::from_millis(200));
-            }
-            other => return other,
-        }
-    }
-}
-
 /// One row of the thread list.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ThreadSummary {
@@ -1751,12 +1733,6 @@ impl Store {
     /// writes to it. Only a missing file (a fresh install) is created and migrated directly.
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with(path, &preflight::Hooks::default())
-    }
-
-    /// [`Store::open`], trying again while another connection holds the database: for the
-    /// app's first open, where giving up means keeping threads in memory only.
-    pub fn open_retrying_busy(path: &Path) -> Result<Self> {
-        retry_busy(OPEN_BUSY_RETRIES, || Self::open(path))
     }
 
     fn open_with(path: &Path, hooks: &preflight::Hooks) -> Result<Self> {
@@ -5013,42 +4989,17 @@ const SCHEMA_V1: &str = "CREATE TABLE threads (
      INSERT INTO schema_version (version) VALUES (1);";
 
 #[cfg(test)]
-mod open_retry_tests {
+mod open_failure_tests {
     use super::*;
 
-    fn busy() -> StoreError {
-        rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), None)
-            .into()
-    }
-
     #[test]
-    fn a_busy_open_is_tried_again_and_no_other_failure_is() {
-        let mut calls = 0;
-        let opened = retry_busy(2, || {
-            calls += 1;
-            if calls < 3 {
-                Err(busy())
-            } else {
-                Ok(calls)
-            }
-        });
-        assert_eq!(opened.expect("opened"), 3);
-
-        let mut calls = 0;
-        let gave_up: Result<()> = retry_busy(2, || {
-            calls += 1;
-            Err(busy())
-        });
-        assert!(gave_up.expect_err("still busy").is_busy());
-        assert_eq!(calls, 3);
-
-        let mut calls = 0;
-        let refused: Result<()> = retry_busy(2, || {
-            calls += 1;
-            Err(StoreError::WriterGone)
-        });
-        assert!(refused.is_err());
-        assert_eq!(calls, 1);
+    fn a_busy_failure_is_told_apart_from_damage() {
+        let busy: StoreError = rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            None,
+        )
+        .into();
+        assert!(busy.is_busy() && !busy.is_corrupt());
     }
 
     #[test]
@@ -5057,9 +5008,7 @@ mod open_retry_tests {
         let path = dir.path().join("threads.db");
         let junk = b"not a database, but longer than a header".repeat(200);
         std::fs::write(&path, &junk).expect("write");
-        let error = Store::open_retrying_busy(&path)
-            .map(drop)
-            .expect_err("refused");
+        let error = Store::open(&path).map(drop).expect_err("refused");
         assert!(error.is_corrupt(), "{error}");
         assert_eq!(std::fs::read(&path).expect("read"), junk);
     }

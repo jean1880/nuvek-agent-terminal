@@ -1845,7 +1845,7 @@ fn set_store_notice(notice: StoreNotice) {
 /// Opens the file store at `path`. When it cannot, the file is left exactly as it is and why is
 /// kept for the first window to say (`take_store_failure`).
 fn open_file_store(path: &std::path::Path) -> Option<Store> {
-    match Store::open_retrying_busy(path) {
+    match Store::open(path) {
         Ok(store) => Some(store),
         Err(e) => {
             error!("Cannot open the thread store at {}: {e}", path.display());

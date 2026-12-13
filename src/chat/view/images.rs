@@ -233,7 +233,6 @@ pub fn tile(
     let tall = clamp(gtk4::Orientation::Vertical, size.1, picture.upcast_ref());
     let wide = clamp(gtk4::Orientation::Horizontal, size.0, tall.upcast_ref());
     frame.set_child(Some(&wide));
-    let edge = tile_edge(&r, size, frame.scale_factor());
     let wanted = r.clone();
 
     glib::spawn_future_local(glib::clone!(
@@ -242,6 +241,9 @@ pub fn tile(
         #[weak]
         picture,
         async move {
+            // Read here, not as the tile is made: the caller has attached it by now, and until
+            // then GTK answers with the first monitor's scale, not its window's.
+            let edge = tile_edge(&wanted, size, frame.scale_factor());
             let loaded = crate::attachments::thumbnail(&wanted, edge).await;
             match loaded {
                 Ok(t) => picture.set_paintable(Some(&t)),

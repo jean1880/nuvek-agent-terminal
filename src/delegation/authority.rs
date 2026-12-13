@@ -294,12 +294,12 @@ impl ChildAuthority {
         path_auto_matchable(abs, worktree, self.home()) && canonically_inside(abs, worktree)
     }
 
+    /// A sandboxed Claude worker's `Bash` call that does not ask to leave the sandbox runs unasked
     /// (the sandbox, not a card, keeps it to the worktree). `BashOutput`, `KillShell` and
     /// `TaskStop` start nothing: they read or end a background command the worker already
     /// started, so they follow the same conditions. `Monitor` is not here: its `ws` form opens a
     /// socket itself, so the sandbox cannot be assumed to cover it. Anything else that runs
     /// commands still asks.
-    /// Anything else that runs commands still asks.
     fn sandboxed_command(&self, tool: &str, input: &Value) -> bool {
         self.params.driver == Driver::Claude
             && matches!(tool, "Bash" | "BashOutput" | "KillShell" | "TaskStop")

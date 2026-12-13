@@ -778,7 +778,7 @@ mod tests {
     }
 
     /// A writing worker is started with, and its init is checked against, the same list: the
-    /// web, background-shell, todo and multi-edit tools in addition to the file and shell ones,
+    /// web, background-shell and task-list tools in addition to the file and shell ones,
     /// and never a sub-agent tool. A plan worker's list is unchanged.
     #[test]
     fn a_writing_child_gets_the_full_tool_list_and_a_plan_child_does_not() {

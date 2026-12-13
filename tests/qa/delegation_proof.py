@@ -166,7 +166,9 @@ def export_proof_fixtures(source, destination):
         elif name == "claude":
             if frame.get("type") == "system" and frame.get("subtype") == "init":
                 safe = {"type": "system", "subtype": "init", "tools": [tool for tool in frame.get("tools", [])
-                        if tool in {"Read", "Glob", "Grep", "Edit", "Write", "NotebookEdit", "Bash"}]}
+                        if tool in {"Read", "Glob", "Grep", "Edit", "Write", "NotebookEdit", "Bash", "Monitor",
+                                    "TaskStop", "TaskCreate", "TaskGet", "TaskList", "TaskUpdate", "WebFetch",
+                                    "WebSearch"}]}
             elif frame.get("type") == "control_request" and frame.get("request", {}).get("tool_name") == "Bash":
                 safe = {"type": "control_request", "request": {"subtype": "can_use_tool", "tool_name": "Bash",
                         "input": arguments(frame["request"].get("input"))}}

@@ -672,6 +672,22 @@ const CODEX_TRUSTED_LAYERS: &[&str] = &[
     "legacyManagedConfigTomlFromMdm",
 ];
 
+/// The `-c` value that has a Codex child load no project configuration: its folder `cwd` and
+/// every folder above it marked untrusted, so no `.codex/` there adds MCP servers, hooks, exec
+/// rules or sandbox settings, and `thread/start` records no trust in the user's file. Codex asks
+/// about each configuration folder by its own path first, so this also outweighs the trust the
+/// user's file gives the repository. Keys are JSON strings, which TOML reads as basic strings.
+/// `None` for a folder that is not absolute.
+pub fn codex_distrust_override(cwd: &str) -> Option<String> {
+    let entries: Vec<String> = std::path::Path::new(cwd)
+        .is_absolute()
+        .then(|| std::path::Path::new(cwd).ancestors())?
+        .filter_map(std::path::Path::to_str)
+        .map(|folder| format!("{}={{trust_level=\"untrusted\"}}", Value::from(folder)))
+        .collect();
+    Some(format!("projects={{{}}}", entries.join(",")))
+}
+
 /// Said in a worker's thread and to its parent when [`codex_bridge_layers_ok`] refuses it.
 pub const CODEX_BRIDGE_CONFIGURED: &str = "Not started: a Codex configuration layer of this \
      folder (such as .codex/config.toml) configures agent_terminal, the server that holds this \
@@ -2207,5 +2223,23 @@ mod tests {
             (1, 0, 0)
         );
         assert_eq!(codex_bridge_layers_ok(&result), Some(true));
+    }
+
+    #[test]
+    fn a_codex_child_distrusts_its_folder_and_every_folder_above_it() {
+        assert_eq!(
+            codex_distrust_override("/a/b \"q\"").as_deref(),
+            Some(
+                "projects={\"/a/b \\\"q\\\"\"={trust_level=\"untrusted\"},\
+                 \"/a\"={trust_level=\"untrusted\"},\"/\"={trust_level=\"untrusted\"}}"
+            )
+        );
+        for not_absolute in ["", "relative/folder"] {
+            assert_eq!(
+                codex_distrust_override(not_absolute),
+                None,
+                "{not_absolute}"
+            );
+        }
     }
 }

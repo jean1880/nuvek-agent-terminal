@@ -906,6 +906,15 @@ Architectural mandates, standards, and workflows for this codebase.
   user's file and the launch's `-c` flags names that server (any case, `-` ≡ `_`), a layer Codex
   has not yet trusted included: the adapter never sends `thread/start`, and the read-back fails
   the worker, with a note in its thread. A delegation root is not checked.
+- **A Codex child loads no project configuration**: a worker writes its folder, and a
+  `.codex/` there could add MCP servers, hooks, exec `rules` that run a command unsandboxed, and
+  `writable_roots` or network in the sandbox. Every child's `app-server` gets
+  `-c projects={…={trust_level="untrusted"}}` for its folder and every folder above it, after the
+  profile's arguments (`codex_distrust_override`; verified on 0.161, a linked worktree and a
+  subfolder under a repository the user trusts included), which also keeps `thread/start` from
+  writing trust into the user's file. The user's own file, its servers and the launch's
+  `approvalPolicy` and `sandbox` still apply. A trusted repository's `.codex/` settings no longer
+  reach its workers. The `-c` form with a dotted `projects."<path>"` key does not work.
 - **A Codex child disables every server any layer names, loaded or not**: in a folder Codex
   has not trusted, `config/read` leaves the project's servers out of the effective
   configuration, and `thread/start` with a writable sandbox then trusts the folder and loads

@@ -198,6 +198,9 @@ Agents → Claude Code (`"share_mcp_with_workers": false`) to give delegated Cla
 An inherited server, Claude's or Codex's, never starts in the worker's own worktree: one that
 names no working folder (or a relative one) starts in the conversation's folder.
 
+Delegated Codex workers load no project `.codex/` configuration (no project MCP servers, hooks,
+exec rules or sandbox settings), even in a repository you trust.
+
 Delegated Codex workers inherit too, by default, from your own Codex configuration: the
 `[mcp_servers]` of `$CODEX_HOME/config.toml` (`~/.codex/config.toml`). A project's
 `.codex/config.toml` adds nothing, and a server of yours that the worker's folder also

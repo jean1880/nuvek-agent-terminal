@@ -145,8 +145,8 @@ use crate::adapter::{
 use crate::attachment::{PromptAttachment, ToolImageSource};
 use crate::caps::Capabilities;
 use crate::delegation::launch::{
-    codex_bridge_layers_ok, codex_child_mcp, codex_plan_mcp_approval, inherited_mcp_cwd,
-    CodexChildMcp, CODEX_BRIDGE_CONFIGURED,
+    codex_bridge_layers_ok, codex_child_mcp, codex_distrust_override, codex_plan_mcp_approval,
+    inherited_mcp_cwd, CodexChildMcp, CODEX_BRIDGE_CONFIGURED,
 };
 use crate::event::{
     Decision, Envelope, Event, ItemKind, ItemStatus, PlanStep, Question, QuestionOption,
@@ -2697,6 +2697,10 @@ impl Adapter for CodexAdapter {
             argv.extend(
                 ["--disable", "multi_agent", "--disable", "multi_agent_v2"].map(str::to_owned),
             );
+            // After the profile's own arguments, so theirs cannot trust the folder again.
+            if let Some(projects) = codex_distrust_override(&session.cwd) {
+                argv.extend(["-c".to_owned(), projects]);
+            }
         }
         argv.push("app-server".to_owned());
         argv
@@ -4470,8 +4474,30 @@ mod tests {
             "multi_agent".into(),
             "--disable".into(),
             "multi_agent_v2".into(),
+            "-c".into(),
+            "projects={\"/work/repo\"={trust_level=\"untrusted\"},\
+             \"/work\"={trust_level=\"untrusted\"},\"/\"={trust_level=\"untrusted\"}}"
+                .into(),
             "app-server".into()
         ]));
+        // The profile's own arguments come first, and a root is never distrusted.
+        let profile = OpenSession {
+            extra_args: vec![
+                "-c".into(),
+                "projects={\"/work/repo\"={trust_level=\"trusted\"}}".into(),
+            ],
+            ..session(Mode::Ask, None)
+        };
+        let argv = child.argv(&profile);
+        let at = |needle: &str| {
+            argv.iter()
+                .position(|a| a.contains(needle))
+                .expect("argument")
+        };
+        assert!(at("=\"trusted\"") < at("\"untrusted\""), "{argv:?}");
+        let root = CodexAdapter::new();
+        let argv = root.argv(&profile);
+        assert!(!argv.iter().any(|a| a.contains("untrusted")), "{argv:?}");
         let lines = child.handshake();
         let start: Value = serde_json::from_str(&lines[2]).expect("thread/start");
         assert_eq!(start["params"]["approvalPolicy"], "untrusted");

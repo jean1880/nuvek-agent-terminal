@@ -65,11 +65,11 @@ const CLOCK_SECS: u32 = 15;
 /// How long a card is outlined in the colour of how its sub-agent ended.
 const ENDED: Duration = Duration::from_millis(1500);
 /// How long a card that has finished shows how it ended before it leaves.
-const BEAT: Duration = Duration::from_secs(2);
+pub(super) const BEAT: Duration = Duration::from_secs(2);
 /// How long a card takes to bubble out (the stylesheet's `bubble-out`), and how long its
 /// `bubble-in` class stays.
-const BUBBLE_OUT: Duration = Duration::from_millis(220);
-const BUBBLE_IN: Duration = Duration::from_millis(400);
+pub(super) const BUBBLE_OUT: Duration = Duration::from_millis(220);
+pub(super) const BUBBLE_IN: Duration = Duration::from_millis(400);
 /// How long news waits for the card it is about, which the registry may list a moment later.
 const NEWS_WAITS: Duration = Duration::from_secs(3);
 
@@ -239,7 +239,7 @@ fn with_ended_tasks(title: String, ended: usize) -> String {
 
 /// What a card does when its beat is over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Departure {
+pub(super) enum Departure {
     Stay,
     Leave,
 }
@@ -247,7 +247,7 @@ enum Departure {
 /// Whether a card whose beat was armed at `armed` leaves now: only one still in the very state it
 /// was in then (`epoch` counts its changes between at work and ended), ended, and not waiting on
 /// the user. One that ran again meanwhile stays, as does one that is being asked about.
-fn departure(armed: u32, epoch: u32, ended: bool, waiting: bool) -> Departure {
+pub(super) fn departure(armed: u32, epoch: u32, ended: bool, waiting: bool) -> Departure {
     if armed == epoch && ended && !waiting {
         Departure::Leave
     } else {
@@ -257,7 +257,7 @@ fn departure(armed: u32, epoch: u32, ended: bool, waiting: bool) -> Departure {
 
 /// How long a leaving card bubbles out before it is taken off; `None` with the desktop's
 /// animations off: it goes at once, nothing moves.
-fn bubble_out_for(animations: bool) -> Option<Duration> {
+pub(super) fn bubble_out_for(animations: bool) -> Option<Duration> {
     animations.then_some(BUBBLE_OUT)
 }
 

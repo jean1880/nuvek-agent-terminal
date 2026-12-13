@@ -405,7 +405,15 @@ impl ActivityMap {
             .margin_start(12)
             .margin_top(6)
             .build();
-        let live = LiveCards::new(events.clone());
+        let map_slot: Rc<std::cell::OnceCell<std::rc::Weak<ActivityMap>>> = Rc::default();
+        let live = LiveCards::new(events.clone(), {
+            let slot = map_slot.clone();
+            Box::new(move || {
+                if let Some(map) = slot.get().and_then(std::rc::Weak::upgrade) {
+                    map.focus_rows();
+                }
+            })
+        });
         let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         column.append(&older);
         column.append(&list);
@@ -459,6 +467,8 @@ impl ActivityMap {
             field: RefCell::new(None),
             stick: Rc::new(Cell::new(true)),
         });
+        // Set once: the Map is made only here.
+        let _ = map_slot.set(Rc::downgrade(&map));
         let weak = Rc::downgrade(&map);
         map.list.connect_row_selected(move |_, row| {
             if let Some(map) = weak.upgrade() {
@@ -541,6 +551,15 @@ impl ActivityMap {
             .or_else(|| built.last());
         if let Some(b) = row {
             b.row.grab_focus();
+        }
+    }
+
+    /// Focus on the rows: the selected or newest one, else the empty list.
+    fn focus_rows(&self) {
+        if self.built.borrow().is_empty() {
+            self.list.grab_focus();
+        } else {
+            self.focus_selected();
         }
     }
 

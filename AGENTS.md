@@ -705,7 +705,9 @@ Architectural mandates, standards, and workflows for this codebase.
   supervisor awaits its receipts (`durable_receipt`, `barrier_receipt`) with no timeout; only a
   refused, failed or dropped write is an error. A revocation whose write failed re-reads the
   stored epoch and always settles `revoking`; when that epoch cannot be read, or shows the write
-  committed after all, every capability of the tree is dropped (`settle_failed_revoke`).
+  committed after all, every capability of the tree is dropped (`settle_failed_revoke`). A run's
+  end is told to the parent only by the write that ended it, and after a failed one the stored
+  run is read back before the worker is failed (`adopt_stored_end`).
 - **A parent's declared limit on a child is refused, never asked**: `cross_agent_spawn`'s optional
   `capabilities` (`edit`, `exec`, `network`) is all a child may do beyond reading. It only narrows
   the task mode (a plan child can hold `network` only, refused otherwise), a child of a restricted

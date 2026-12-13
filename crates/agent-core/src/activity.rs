@@ -939,6 +939,7 @@ impl Activity {
                     Direction::ChildToParent => {
                         (find(from.as_str()), Some(find(to.as_str()).unwrap_or(MAIN)))
                     }
+                    Direction::Peer => (find(from.as_str()), find(to.as_str())),
                 };
                 if let (Some(from_t), Some(to_t)) = (from_t, to_t) {
                     if from_t != to_t {

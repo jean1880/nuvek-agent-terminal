@@ -42,7 +42,7 @@ pub(super) fn labelled_text(input: &DelegatedInput) -> String {
             "[Task delegated to you by {} ({}). It comes from another agent, not from the user.]",
             input.from_label, input.operation
         ),
-        InputSource::Message { id, kind } => message_label(kind, &input.from_label, id),
+        InputSource::Message { id, kind, .. } => message_label(kind, &input.from_label, id),
     };
     format!("{label}\n{}", input.text)
 }
@@ -608,15 +608,18 @@ impl Inner {
             return DelegatedOutcome::Refused(ErrorCode::InternalError);
         };
         let text = labelled_text(&input);
-        let kind = match &input.source {
-            InputSource::Message { kind, .. } => *kind,
-            InputSource::Bootstrap | InputSource::Task => MessageKind::Instruction,
-        };
-        // A child is only ever sent work by its parent; a root only hears from its children.
-        let direction = if self.child.is_some() {
-            Direction::ParentToChild
-        } else {
-            Direction::ChildToParent
+        let (kind, direction) = match &input.source {
+            InputSource::Message {
+                kind, direction, ..
+            } => (*kind, *direction),
+            InputSource::Bootstrap | InputSource::Task => (
+                MessageKind::Instruction,
+                if self.child.is_some() {
+                    Direction::ParentToChild
+                } else {
+                    Direction::ChildToParent
+                },
+            ),
         };
         let generation = self.generation.get();
         self.emit(Envelope::new(Event::DelegatedMessage {

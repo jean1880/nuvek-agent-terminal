@@ -10,7 +10,7 @@ use agent_core::adapter::{Driver, Mode};
 use agent_core::delegation::authority::{InheritedAuthority, TaskMode};
 use agent_core::delegation::ipc::{Call, CallOutcome, Hello, Welcome};
 use agent_core::delegation::launch::ChildMcpGrants;
-use agent_core::delegation::mailbox::{DeliveryPlan, MessageKind};
+use agent_core::delegation::mailbox::{DeliveryPlan, Direction, MessageKind};
 use agent_core::delegation::sandbox::SandboxedCommands;
 use agent_core::delegation::scope::{Scope, ScopedEnvelope};
 use agent_core::delegation::wire::WorkerSummary;
@@ -372,6 +372,7 @@ pub(crate) enum InputSource {
     Message {
         id: MessageId,
         kind: MessageKind,
+        direction: Direction,
     },
 }
 

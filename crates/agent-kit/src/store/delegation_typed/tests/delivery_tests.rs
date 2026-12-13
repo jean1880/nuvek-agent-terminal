@@ -1005,3 +1005,89 @@ fn an_unreadable_run_refuses_the_delete() {
     assert!(f.s.delete_thread(&f.root_thread).is_err());
     assert!(f.s.delegation_worker(worker.as_str()).expect("q").is_some());
 }
+
+/// A peer send between siblings is accepted as a dispatched delivery (never complete_now),
+/// requeues on steer refusal, and is cancelled when either the recipient or the sender is
+/// closed or revoked.
+#[test]
+fn peer_send_store_lifecycle_and_revocation_on_either_side() {
+    let f = fx();
+    let a = spawn(&f.s, &f.root.worker, "k-a").worker.expect("a");
+    let b = spawn(&f.s, &f.root.worker, "k-b").worker.expect("b");
+    let c = spawn(&f.s, &f.root.worker, "k-c").worker.expect("c");
+
+    // Self-send is refused NotFound.
+    let self_err = accept(
+        &f.s,
+        &a,
+        req(
+            ToolName::CrossAgentSend,
+            json!({"target": a.as_str(), "text": "self", "kind": "question",
+                   "delivery": "next_turn", "idempotency_key": "peer-self"}),
+        ),
+        Resolution::default(),
+        AcceptPlan::Send(SendPlan {
+            initial: DeliveryState::QueuedNextTurn,
+            target_run: None,
+        }),
+    )
+    .expect_err("self-send refused");
+    assert_eq!(self_err.code, ErrorCode::NotFound);
+
+    // Sibling A -> B: accepted, dispatch_state = accepted, requeue works on steer refusal.
+    let ab = send_with(&f.s, &a, &b, "auto", None, "peer-ab");
+    let ab_msg = ab.message.clone().expect("m");
+    assert_eq!(op_state(&f.s, &ab.operation), "accepted");
+    f.s.reserve_delegation_dispatch(&ab.operation)
+        .expect("s")
+        .expect("reserved");
+    f.s.record_delegation_dispatch(&ab.operation, &DispatchFact::Submitted)
+        .expect("submitted");
+    f.s.requeue_refused_delegation_steer(&ab_msg)
+        .expect("requeued peer steer");
+    assert_eq!(op_state(&f.s, &ab.operation), "accepted");
+    assert_eq!(delivery(&f.s, &ab_msg).0, "queued_next_turn");
+
+    // Closing the sender (A) cancels A -> B and fails its operation.
+    f.s.revoke_delegation(&f.root.worker, &RevocationEvent::Close(a.clone()))
+        .expect("close sender");
+    assert_eq!(op_state(&f.s, &ab.operation), "failed");
+    assert_eq!(delivery(&f.s, &ab_msg).0, "cancelled");
+
+    // Sibling C -> B: closing the recipient (B) cancels C -> B and fails its operation.
+    let cb = send_with(&f.s, &c, &b, "next_turn", None, "peer-cb");
+    let cb_msg = cb.message.clone().expect("m");
+    f.s.revoke_delegation(&f.root.worker, &RevocationEvent::Close(b.clone()))
+        .expect("close recipient");
+    assert_eq!(op_state(&f.s, &cb.operation), "failed");
+    assert_eq!(delivery(&f.s, &cb_msg).0, "cancelled");
+}
+
+/// A grandchild sending to its non-root grandparent is a `Peer` dispatched delivery (not
+/// `ChildToParent` mailbox data): `is_dispatched_delivery` matches it for steer requeue and
+/// revocation cancellation.
+#[test]
+fn grandchild_to_non_root_grandparent_is_a_dispatched_delivery() {
+    let f = fx();
+    let gp = spawn(&f.s, &f.root.worker, "gp").worker.expect("gp");
+    let p = spawn(&f.s, &gp, "p").worker.expect("p");
+    let g = spawn(&f.s, &p, "g").worker.expect("g");
+
+    let send = send_with(&f.s, &g, &gp, "auto", None, "g-to-gp");
+    let msg = send.message.clone().expect("m");
+    assert_eq!(op_state(&f.s, &send.operation), "accepted");
+    f.s.reserve_delegation_dispatch(&send.operation)
+        .expect("s")
+        .expect("reserved");
+    f.s.record_delegation_dispatch(&send.operation, &DispatchFact::Submitted)
+        .expect("submitted");
+    // Exercises `is_dispatched_delivery` SQL directly on a grandchild -> grandparent row.
+    f.s.requeue_refused_delegation_steer(&msg)
+        .expect("grandchild -> grandparent steer requeued");
+    assert_eq!(delivery(&f.s, &msg).0, "queued_next_turn");
+
+    f.s.revoke_delegation(&f.root.worker, &RevocationEvent::Close(gp))
+        .expect("close gp");
+    assert_eq!(op_state(&f.s, &send.operation), "failed");
+    assert_eq!(delivery(&f.s, &msg).0, "cancelled");
+}

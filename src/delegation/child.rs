@@ -116,7 +116,7 @@ impl Supervisor {
         input.epoch = self
             .settled_delivery_epoch(&input.from, worker, input.epoch)
             .await?;
-        self.dispatch_check(&input.from, worker, input.epoch, None)?;
+        self.dispatch_check(&input.from, worker, input.epoch, None, Some(&input.source))?;
         self.epoch(worker)?;
         let (session, ready, generation) = {
             let state = self.state.borrow();
@@ -200,7 +200,7 @@ impl Supervisor {
         input.epoch = self
             .settled_delivery_epoch(&input.from, worker, input.epoch)
             .await?;
-        self.dispatch_check(&input.from, worker, input.epoch, None)?;
+        self.dispatch_check(&input.from, worker, input.epoch, None, Some(&input.source))?;
         // The new generation's startup check, set only once the old generation is gone: what
         // the old one still says as it stops (an unfinished startup check of its own, say) is
         // never taken for the new one's.
@@ -229,7 +229,7 @@ impl Supervisor {
             input.epoch = self
                 .settled_delivery_epoch(&input.from, worker, input.epoch)
                 .await?;
-            self.dispatch_check(&input.from, worker, input.epoch, None)?;
+            self.dispatch_check(&input.from, worker, input.epoch, None, Some(&input.source))?;
             fresh_readback()?;
             session.rebind_start();
             session
@@ -645,7 +645,9 @@ impl Supervisor {
             .await;
         match prepared {
             Ok(approval) => {
-                if let Err(e) = self.dispatch_check(caller, &worker, epoch, accepted.run.as_ref()) {
+                if let Err(e) =
+                    self.dispatch_check(caller, &worker, epoch, accepted.run.as_ref(), None)
+                {
                     self.fail_worker(&worker, e);
                 } else {
                     if let Err(e) = self.build_child(&spec, approval) {

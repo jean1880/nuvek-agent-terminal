@@ -65,6 +65,8 @@ pub(super) struct ClientTransport<R, W> {
     dropped: usize,
     rate: RateWindow,
     ended: bool,
+    /// Told when a request could not be written, which ends a wait for its response.
+    broken: Arc<tokio::sync::Notify>,
 }
 
 impl<R: AsyncRead, W: AsyncWrite> ClientTransport<R, W> {
@@ -88,6 +90,7 @@ impl<R: AsyncRead, W: AsyncWrite> ClientTransport<R, W> {
             received_bytes: Default::default(),
             dropped: 0,
             ended: false,
+            broken: Default::default(),
         }
     }
     fn fail(&mut self, why: &'static str) {
@@ -112,6 +115,7 @@ where
     ) -> impl Future<Output = io::Result<()>> + Send + 'static {
         let writer = self.writer.clone();
         let pending = self.pending.clone();
+        let broken = self.broken.clone();
         async move {
             let value = serde_json::to_value(message)
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
@@ -124,7 +128,11 @@ where
                     return Err(io::ErrorKind::InvalidData.into());
                 }
             }
-            write_value(&writer, value, MAX_FRAME, Duration::from_secs(5)).await
+            let written = write_value(&writer, value, MAX_FRAME, Duration::from_secs(5)).await;
+            if written.is_err() && writer.lock().await.is_none() {
+                broken.notify_one();
+            }
+            written
         }
     }
     async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleClient>> {
@@ -134,7 +142,14 @@ where
         let mut requests = 0usize;
         let mut notifications = 0usize;
         loop {
-            let line = match self.reader.next_frame().await {
+            let next = tokio::select! {
+                next = self.reader.next_frame() => next,
+                () = self.broken.notified() => {
+                    self.fail("MCP request could not be written.");
+                    return None;
+                }
+            };
+            let line = match next {
                 Ok(Some(line)) => line,
                 Ok(None) => {
                     self.fail("MCP server closed its output.");

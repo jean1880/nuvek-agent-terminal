@@ -1708,6 +1708,8 @@ struct Headed {
     title: String,
     input: Option<serde_json::Value>,
     input_text: String,
+    /// Whether the call's input, as the body words it, has anything to show.
+    has_input: bool,
 }
 
 /// The "Open in ‹editor›" bar of a card for a read, shown when its input names a file.
@@ -2533,26 +2535,32 @@ impl ToolCard {
             ToolStatus::Running | ToolStatus::Completed => "",
         });
         self.badge.set_visible(!self.badge.text().is_empty());
-        let headed = self.headed.borrow().as_ref().is_some_and(|h| {
-            h.kind == tool.kind
-                && h.title == tool.title
-                && h.input == tool.input
-                && h.input_text == tool.input_text
-        });
-        if !headed {
+        let headed = self
+            .headed
+            .borrow()
+            .as_ref()
+            .filter(|h| {
+                h.kind == tool.kind
+                    && h.title == tool.title
+                    && h.input == tool.input
+                    && h.input_text == tool.input_text
+            })
+            .map(|h| h.has_input);
+        let has_input = headed.unwrap_or_else(|| {
             self.show_header(tool);
+            let has_input =
+                !payload::tool_input_text(tool.kind, tool.input.as_ref(), &tool.input_text)
+                    .trim()
+                    .is_empty();
             *self.headed.borrow_mut() = Some(Headed {
                 kind: tool.kind,
                 title: tool.title.clone(),
                 input: tool.input.clone(),
                 input_text: tool.input_text.clone(),
+                has_input,
             });
-        }
-        // Asked without reading the input through: the body is worked out only while it is open.
-        let has_input = !tool.input_text.trim().is_empty()
-            || tool.input.as_ref().is_some_and(|input| {
-                !input.is_null() && input.as_object().is_none_or(|o| !o.is_empty())
-            });
+            has_input
+        });
         let has_output = !tool.output.trim().is_empty();
         let has_error = tool.error.as_ref().is_some_and(|e| !e.trim().is_empty());
         if item.expanded {
@@ -4329,6 +4337,17 @@ pub(crate) mod tests {
             output.trim_end(),
             "Copy gives all of it"
         );
+
+        // Input the body words as nothing offers no body to open.
+        item.expanded = false;
+        let Body::Tool(tool) = &mut item.body else {
+            unreachable!()
+        };
+        tool.input_text = "null".into();
+        tool.output.clear();
+        card.update(&item);
+        assert!(!card.header.is_sensitive());
+        assert!(!card.chevron.is_visible());
     }
 
     #[test]

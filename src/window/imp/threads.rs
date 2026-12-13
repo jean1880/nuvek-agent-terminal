@@ -1666,6 +1666,8 @@ fn check_store_health() {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
+    // A late, missing or orphaned reply is harmless: it touches no view, only a global notice
+    // and, through the handle, one meta row.
     glib::spawn_future_local(async move {
         let checked = path.clone();
         let outcome = off_main("the store check", move || {

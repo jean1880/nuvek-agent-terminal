@@ -566,3 +566,147 @@ fn a_cancel_between_taking_the_task_and_delivering_it_stays_a_cancel() {
         stop(&sup).await;
     });
 }
+
+#[test]
+fn forty_workers_bind_over_the_delegation_socket() {
+    use agent_core::delegation::ipc::{
+        encode_frame, ApiRange, BridgeInfo, Frame, FrameDecoder, Hello,
+    };
+    use std::io::{Read, Write};
+    use std::os::unix::net::UnixStream;
+
+    in_context(async {
+        let (_dir, sup, root) = harness();
+        let server = crate::delegation::ipc::IpcServer::bind(
+            &sup.rundir,
+            sup.services.app_pid,
+            sup.limits,
+            sup.clone(),
+        )
+        .expect("bind the delegation socket");
+        let path = server.socket_path().to_owned();
+        *sup.ipc.borrow_mut() = Some(server.clone());
+
+        let mut streams = Vec::new();
+        for i in 0..40 {
+            let receipt = sup
+                .spawn_worker(&root, spawn_request(&format!("worker-{i}")))
+                .await
+                .unwrap();
+            let worker = spawned(&receipt);
+            pump_until(|| sup.state.borrow().workers[&worker].token.is_some()).await;
+            let cap = sup.state.borrow().workers[&worker]
+                .token
+                .as_ref()
+                .unwrap()
+                .token
+                .clone();
+            let mut stream = UnixStream::connect(&path).expect("connect worker bridge");
+            stream.set_nonblocking(true).unwrap();
+            let hello = encode_frame(&Frame::Hello(Hello {
+                api: ApiRange { min: 1, max: 1 },
+                instance: sup.instance.clone(),
+                cap,
+                bridge: BridgeInfo {
+                    version: "test".into(),
+                    pid: std::process::id(),
+                },
+            }))
+            .unwrap();
+            stream.write_all(&hello).unwrap();
+            let mut dec = FrameDecoder::new();
+            let mut buf = [0u8; 4096];
+            let mut welcomed = false;
+            pump_until(|| {
+                match stream.read(&mut buf) {
+                    Ok(n) if n > 0 => {
+                        dec.push(&buf[..n]).unwrap();
+                        if let Some(Ok(Frame::Welcome(_))) = dec.next_frame() {
+                            welcomed = true;
+                        }
+                    }
+                    Ok(_) => panic!("worker {i} bridge closed before welcome"),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => panic!("read worker {i} bridge: {e}"),
+                }
+                welcomed
+            })
+            .await;
+            streams.push(stream);
+        }
+        assert_eq!(server.counts(), (40, 0));
+        drop(streams);
+        stop(&sup).await;
+    });
+}
+
+#[test]
+fn refused_bridge_and_lost_bridge_post_a_notice_to_the_worker_thread() {
+    use agent_core::delegation::ipc::{ApiRange, BridgeInfo, Hello};
+    use agent_core::event::Event;
+
+    in_context(async {
+        let (_dir, sup, root) = harness();
+        let receipt = sup
+            .spawn_worker(&root, spawn_request("bridge-notice"))
+            .await
+            .unwrap();
+        let worker = spawned(&receipt);
+        pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
+        let backing = sup.state.borrow().workers[&worker]
+            .row
+            .backing_thread_id
+            .clone()
+            .expect("child backing thread");
+
+        // Connect once, then attempt a second hello with the same capability so it is refused.
+        connect(&sup, &worker, ConnId(50)).await;
+        let cap = sup.state.borrow().workers[&worker]
+            .token
+            .as_ref()
+            .unwrap()
+            .token
+            .clone();
+        let refused = sup
+            .authenticate(
+                ConnId(51),
+                Hello {
+                    api: ApiRange { min: 1, max: 1 },
+                    instance: sup.instance.clone(),
+                    cap,
+                    bridge: BridgeInfo {
+                        version: "test".into(),
+                        pid: 1,
+                    },
+                },
+                crate::delegation::seam::PeerFacts { pid: Some(1) },
+            )
+            .await;
+        assert!(refused.is_err());
+
+        let has_notice = |needle: &str| {
+            sup.services
+                .handle
+                .reader()
+                .events(&backing, None, 200)
+                .unwrap()
+                .into_iter()
+                .any(
+                    |(_, env)| matches!(env.event, Event::Notice { text } if text.contains(needle)),
+                )
+        };
+        pump_until(|| has_notice("Delegation bridge refused:")).await;
+
+        // Losing a non-Claude bridge marks `rebind_required` and posts a notice in the thread.
+        sup.state
+            .borrow_mut()
+            .workers
+            .get_mut(&worker)
+            .unwrap()
+            .driver = Driver::Codex;
+        sup.closed(ConnId(50));
+        pump_until(|| has_notice("rebind required")).await;
+
+        stop(&sup).await;
+    });
+}

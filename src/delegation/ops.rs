@@ -115,170 +115,193 @@ impl CallDispatcher for Supervisor {
                     "invalid or expired capability",
                 )
             })?;
-            sup.epoch(&worker)?;
-            let (driver, pid, consumed, live, issued) = {
-                let state = sup.state.borrow();
-                let w = &state.workers[&worker];
+            let result: Result<Welcome, ToolError> = async {
+                sup.epoch(&worker)?;
+                let (driver, pid, consumed, live, issued) = {
+                    let state = sup.state.borrow();
+                    let w = &state.workers[&worker];
+                    let t = w.token.as_ref().ok_or_else(|| {
+                        error(ErrorCode::AuthenticationFailed, "expired capability")
+                    })?;
+                    (w.driver, t.pid, t.consumed_by, t.live_conn, t.issued)
+                };
+                if pid.is_none() {
+                    return Err(error(
+                        ErrorCode::AuthenticationFailed,
+                        "principal process has not started",
+                    ));
+                }
+                {
+                    let state = sup.state.borrow();
+                    let w = &state.workers[&worker];
+                    if w.row.parent_id.is_some() && !state.token_current(w) {
+                        return Err(error(
+                            ErrorCode::StaleEpoch,
+                            "child credential belongs to an older authority epoch",
+                        ));
+                    }
+                }
+                if driver == Driver::Agy {
+                    use agent_core::delegation::agy_guard::{
+                        census_ok, hello_verdict, is_bridge_cmdline, stat_ppid, HelloVerdict,
+                    };
+                    let bridge = sup.services.bridge_command.clone();
+                    let peer_pid =
+                        peer.pid.filter(|p| *p == hello.bridge.pid).ok_or_else(|| {
+                            error(ErrorCode::AuthenticationFailed, "missing bridge peer pid")
+                        })?;
+                    let facts = gio::spawn_blocking(move || {
+                        use std::os::unix::fs::MetadataExt;
+                        let p = super::ipc::peer::RealProc;
+                        let exe = std::fs::metadata(bridge).ok().map(|m| (m.dev(), m.ino()));
+                        let direct = p.stat(peer_pid).as_deref().and_then(stat_ppid) == pid;
+                        let matches = exe.is_some() && p.exe_id(peer_pid) == exe;
+                        let argv = p.cmdline(peer_pid).is_some_and(|v| is_bridge_cmdline(&v));
+                        let census = pid
+                            .zip(exe)
+                            .map(|(pid, exe)| super::ipc::peer::census(&p, pid, exe))
+                            .unwrap_or_default();
+                        (direct, matches, argv, census)
+                    })
+                    .await
+                    .map_err(|_| {
+                        error(ErrorCode::AuthenticationFailed, "cannot verify bridge peer")
+                    })?;
+                    match hello_verdict(
+                        facts.0,
+                        facts.1,
+                        facts.2,
+                        consumed,
+                        peer_pid,
+                        live.is_some(),
+                    ) {
+                        HelloVerdict::Accept
+                            if issued.elapsed()
+                                <= Duration::from_millis(sup.limits.agy_hello_window_ms)
+                                && census_ok(&facts.3, peer_pid) => {}
+                        HelloVerdict::Compromise => {
+                            let root = sup.state.borrow().workers[&worker].root.clone();
+                            sup.begin_revoke(
+                                &root,
+                                RevocationEvent::GenerationExited(worker.clone()),
+                            );
+                            return Err(error(
+                                ErrorCode::WorkspaceUntrusted,
+                                "multiple direct-child bridges",
+                            ));
+                        }
+                        HelloVerdict::RefuseLostIpc => {
+                            sup.set_status(
+                                &worker,
+                                "rebind_required",
+                                "bridge connection was lost",
+                            );
+                            return Err(error(
+                                ErrorCode::AuthenticationFailed,
+                                "bridge must rebind",
+                            ));
+                        }
+                        _ => {
+                            return Err(error(
+                                ErrorCode::AuthenticationFailed,
+                                "bridge peer or launch window rejected",
+                            ))
+                        }
+                    }
+                    sup.recheck_agy(&worker).await?;
+                } else if driver == Driver::Local && !local_peer_ok(pid, peer.pid, hello.bridge.pid)
+                {
+                    // The Local runner's own client connects from the runner itself: the kernel's
+                    // peer pid and the hello's must both be that generation's process.
+                    return Err(error(
+                        ErrorCode::AuthenticationFailed,
+                        "the Local runner's connection is not from its own process",
+                    ));
+                } else if live.is_some() {
+                    return Err(error(
+                        ErrorCode::AuthenticationFailed,
+                        "capability already has a live connection",
+                    ));
+                }
+                let epoch = sup.epoch(&worker)?;
+                let mut state = sup.state.borrow_mut();
+                let w = state
+                    .workers
+                    .get_mut(&worker)
+                    .ok_or_else(|| error(ErrorCode::AuthenticationFailed, "expired worker"))?;
                 let t = w
                     .token
-                    .as_ref()
-                    .ok_or_else(|| error(ErrorCode::AuthenticationFailed, "expired capability"))?;
-                (w.driver, t.pid, t.consumed_by, t.live_conn, t.issued)
-            };
-            if pid.is_none() {
-                return Err(error(
-                    ErrorCode::AuthenticationFailed,
-                    "principal process has not started",
-                ));
-            }
-            {
-                let state = sup.state.borrow();
-                let w = &state.workers[&worker];
-                if w.row.parent_id.is_some() && !state.token_current(w) {
-                    return Err(error(
-                        ErrorCode::StaleEpoch,
-                        "child credential belongs to an older authority epoch",
-                    ));
-                }
-            }
-            if driver == Driver::Agy {
-                use agent_core::delegation::agy_guard::{
-                    census_ok, hello_verdict, is_bridge_cmdline, stat_ppid, HelloVerdict,
-                };
-                let bridge = sup.services.bridge_command.clone();
-                let peer_pid = peer.pid.filter(|p| *p == hello.bridge.pid).ok_or_else(|| {
-                    error(ErrorCode::AuthenticationFailed, "missing bridge peer pid")
-                })?;
-                let facts = gio::spawn_blocking(move || {
-                    use std::os::unix::fs::MetadataExt;
-                    let p = super::ipc::peer::RealProc;
-                    let exe = std::fs::metadata(bridge).ok().map(|m| (m.dev(), m.ino()));
-                    let direct = p.stat(peer_pid).as_deref().and_then(stat_ppid) == pid;
-                    let matches = exe.is_some() && p.exe_id(peer_pid) == exe;
-                    let argv = p.cmdline(peer_pid).is_some_and(|v| is_bridge_cmdline(&v));
-                    let census = pid
-                        .zip(exe)
-                        .map(|(pid, exe)| super::ipc::peer::census(&p, pid, exe))
-                        .unwrap_or_default();
-                    (direct, matches, argv, census)
-                })
-                .await
-                .map_err(|_| error(ErrorCode::AuthenticationFailed, "cannot verify bridge peer"))?;
-                match hello_verdict(
-                    facts.0,
-                    facts.1,
-                    facts.2,
-                    consumed,
-                    peer_pid,
-                    live.is_some(),
-                ) {
-                    HelloVerdict::Accept
-                        if issued.elapsed()
-                            <= Duration::from_millis(sup.limits.agy_hello_window_ms)
-                            && census_ok(&facts.3, peer_pid) => {}
-                    HelloVerdict::Compromise => {
-                        let root = sup.state.borrow().workers[&worker].root.clone();
-                        sup.begin_revoke(&root, RevocationEvent::GenerationExited(worker.clone()));
-                        return Err(error(
-                            ErrorCode::WorkspaceUntrusted,
-                            "multiple direct-child bridges",
-                        ));
-                    }
-                    HelloVerdict::RefuseLostIpc => {
+                    .as_mut()
+                    .filter(|t| t.token.ct_eq(hello.cap.expose_secret()))
+                    .ok_or_else(|| {
+                        error(
+                            ErrorCode::AuthenticationFailed,
+                            "capability revoked during hello",
+                        )
+                    })?;
+                if driver == Driver::Agy {
+                    if let Some(consumed) = t.consumed_by {
+                        let compromise = Some(consumed) != peer.pid;
+                        let root = w.root.clone();
+                        drop(state);
+                        if compromise {
+                            sup.begin_revoke(
+                                &root,
+                                RevocationEvent::GenerationExited(worker.clone()),
+                            );
+                            return Err(error(
+                                ErrorCode::WorkspaceUntrusted,
+                                "another direct-child bridge consumed this capability",
+                            ));
+                        }
                         sup.set_status(&worker, "rebind_required", "bridge connection was lost");
-                        return Err(error(ErrorCode::AuthenticationFailed, "bridge must rebind"));
-                    }
-                    _ => {
                         return Err(error(
                             ErrorCode::AuthenticationFailed,
-                            "bridge peer or launch window rejected",
-                        ))
-                    }
-                }
-                sup.recheck_agy(&worker).await?;
-            } else if driver == Driver::Local && !local_peer_ok(pid, peer.pid, hello.bridge.pid) {
-                // The Local runner's own client connects from the runner itself: the kernel's
-                // peer pid and the hello's must both be that generation's process.
-                return Err(error(
-                    ErrorCode::AuthenticationFailed,
-                    "the Local runner's connection is not from its own process",
-                ));
-            } else if live.is_some() {
-                return Err(error(
-                    ErrorCode::AuthenticationFailed,
-                    "capability already has a live connection",
-                ));
-            }
-            let epoch = sup.epoch(&worker)?;
-            let mut state = sup.state.borrow_mut();
-            let w = state
-                .workers
-                .get_mut(&worker)
-                .ok_or_else(|| error(ErrorCode::AuthenticationFailed, "expired worker"))?;
-            let t = w
-                .token
-                .as_mut()
-                .filter(|t| t.token.ct_eq(hello.cap.expose_secret()))
-                .ok_or_else(|| {
-                    error(
-                        ErrorCode::AuthenticationFailed,
-                        "capability revoked during hello",
-                    )
-                })?;
-            if driver == Driver::Agy {
-                if let Some(consumed) = t.consumed_by {
-                    let compromise = Some(consumed) != peer.pid;
-                    let root = w.root.clone();
-                    drop(state);
-                    if compromise {
-                        sup.begin_revoke(&root, RevocationEvent::GenerationExited(worker.clone()));
-                        return Err(error(
-                            ErrorCode::WorkspaceUntrusted,
-                            "another direct-child bridge consumed this capability",
+                            "single-use capability was consumed during hello",
                         ));
                     }
-                    sup.set_status(&worker, "rebind_required", "bridge connection was lost");
+                    if t.issued.elapsed() > Duration::from_millis(sup.limits.agy_hello_window_ms) {
+                        return Err(error(
+                            ErrorCode::AuthenticationFailed,
+                            "bridge hello window expired during verification",
+                        ));
+                    }
+                }
+                if t.live_conn.is_some() {
                     return Err(error(
                         ErrorCode::AuthenticationFailed,
-                        "single-use capability was consumed during hello",
+                        "capability already connected",
                     ));
                 }
-                if t.issued.elapsed() > Duration::from_millis(sup.limits.agy_hello_window_ms) {
-                    return Err(error(
-                        ErrorCode::AuthenticationFailed,
-                        "bridge hello window expired during verification",
-                    ));
+                t.live_conn = Some(conn);
+                if driver == Driver::Agy {
+                    t.consumed_by = peer.pid;
                 }
+                let principal = Principal {
+                    worker_id: worker.clone(),
+                    root_id: w.root.clone(),
+                    driver,
+                    depth: w.row.depth as u8,
+                    can_spawn: w.row.depth < i64::from(u8::MAX),
+                    task_mode_ceiling: ceiling(w.mode).to_vec(),
+                };
+                state.connections.insert(conn, worker.clone());
+                Ok(Welcome {
+                    api,
+                    connection: format!("c_{}", conn.0),
+                    principal,
+                    authority_epoch: epoch.0,
+                    limits: IpcLimits {
+                        max_frame: sup.limits.max_frame,
+                        max_inflight: sup.limits.max_inflight,
+                    },
+                })
             }
-            if t.live_conn.is_some() {
-                return Err(error(
-                    ErrorCode::AuthenticationFailed,
-                    "capability already connected",
-                ));
+            .await;
+            if let Err(e) = &result {
+                sup.note_bridge_issue(&worker, format!("Delegation bridge refused: {}", e.message));
             }
-            t.live_conn = Some(conn);
-            if driver == Driver::Agy {
-                t.consumed_by = peer.pid;
-            }
-            let principal = Principal {
-                worker_id: worker.clone(),
-                root_id: w.root.clone(),
-                driver,
-                depth: w.row.depth as u8,
-                can_spawn: w.row.depth < i64::from(u8::MAX),
-                task_mode_ceiling: ceiling(w.mode).to_vec(),
-            };
-            state.connections.insert(conn, worker);
-            Ok(Welcome {
-                api,
-                connection: format!("c_{}", conn.0),
-                principal,
-                authority_epoch: epoch.0,
-                limits: IpcLimits {
-                    max_frame: sup.limits.max_frame,
-                    max_inflight: sup.limits.max_inflight,
-                },
-            })
+            result
         })
     }
     fn call(&self, conn: ConnId, call: Call) -> LocalFuture<CallOutcome> {
@@ -364,6 +387,12 @@ impl CallDispatcher for Supervisor {
         }
         warn!(%worker, ?driver, "delegation bridge connection lost; rebind required");
         self.set_status(&worker, "rebind_required", LOST_BRIDGE);
+        if let Some(sup) = self.weak.upgrade() {
+            sup.note_bridge_issue(
+                &worker,
+                format!("Delegation bridge lost ({LOST_BRIDGE}); rebind required."),
+            );
+        }
         self.notify_registry();
     }
 }
@@ -856,6 +885,72 @@ impl Supervisor {
             };
             if let Err(e) = act(sup.clone(), caller, worker, key).await {
                 (sup.services.report)(&e.to_string());
+            }
+        });
+    }
+    /// Posts a notice to `worker`'s thread (the root's session or the child's backing thread)
+    /// when its delegation bridge is refused or lost.
+    pub(super) fn note_bridge_issue(self: &Rc<Self>, worker: &WorkerId, text: String) {
+        let target = {
+            let state = self.state.borrow();
+            state.workers.get(worker).map(|w| {
+                let root_session = (w.row.parent_id.is_none()).then(|| w.session()).flatten();
+                let scope = agent_core::delegation::scope::Scope {
+                    root: w.root.clone(),
+                    worker: worker.clone(),
+                    generation: w.generation,
+                    run: w.run.clone().or_else(|| w.last_run.clone()),
+                };
+                (root_session, scope)
+            })
+        };
+        let Some((root_session, scope)) = target else {
+            return;
+        };
+        if let Some(session) = root_session {
+            session.note(text);
+            return;
+        }
+        let env = agent_core::event::Envelope::new(agent_core::event::Event::Notice { text });
+        let Some(notice) = self.publication(worker, env.clone(), Some(EventCategory::Lifecycle))
+        else {
+            return;
+        };
+        let weak = self.weak.clone();
+        let worker = worker.clone();
+        glib::spawn_future_local(async move {
+            let Some(sup) = weak.upgrade() else {
+                return;
+            };
+            let published = sup
+                .services
+                .durable("note delegation bridge issue", move |s| {
+                    Ok(s.publish_delegation_event(&notice)?.seq)
+                })
+                .await;
+            if let Ok(seq) = published {
+                let scoped = agent_core::delegation::scope::ScopedEnvelope {
+                    scope,
+                    envelope: env,
+                };
+                let subscribers = {
+                    let mut state = sup.state.borrow_mut();
+                    state.subscribers.retain(|(_, s)| s.strong_count() > 0);
+                    let thread = state
+                        .roots
+                        .get(&scoped.scope.root)
+                        .map(|r| r.row.root_thread_id.clone());
+                    state
+                        .subscribers
+                        .iter()
+                        .filter(|(t, _)| Some(t) == thread.as_ref())
+                        .filter_map(|(_, s)| s.upgrade())
+                        .collect::<Vec<_>>()
+                };
+                for sub in subscribers {
+                    sub.committed(&scoped, seq);
+                }
+                sup.state_changed(&worker);
             }
         });
     }

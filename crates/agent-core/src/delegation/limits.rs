@@ -14,8 +14,7 @@ pub struct Limits {
     // How many workers run, how deep a tree goes and how many starts wait are never limited:
     // only what one message, page or connection may hold is.
     // IPC.
-    pub ipc_connections: u32,
-    /// Unauthenticated connections, inside `ipc_connections`.
+    /// Unauthenticated connections; authenticated connections are not capped.
     pub ipc_preauth: u32,
     pub max_frame: u32,
     pub max_inflight: u32,
@@ -83,7 +82,6 @@ pub struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            ipc_connections: 32,
             ipc_preauth: 8,
             max_frame: super::ipc::MAX_FRAME as u32,
             max_inflight: 4,
@@ -169,7 +167,7 @@ pub fn admit_wait(l: &Limits, u: &Usage) -> Result<(), ToolError> {
 
 /// One more (unauthenticated) connection; `false` closes it at once.
 pub fn admit_connection(l: &Limits, u: &Usage) -> bool {
-    u.connections < l.ipc_connections && u.preauth_connections < l.ipc_preauth
+    u.preauth_connections < l.ipc_preauth
 }
 
 /// A read or wait page's `(max_events, max_bytes)`: defaults when omitted, `invalid_argument`

@@ -237,10 +237,18 @@ fn spawn_accept_loop(weak: Weak<IpcServer>, listener: gio::SocketListener) {
     });
 }
 
-/// Admits one accepted connection, or closes it at once past either connection cap.
+/// Admits one accepted connection, or closes it at once if shutting down or past the pre-auth cap.
 fn accept(server: &Rc<IpcServer>, io: gio::SocketConnection) {
-    if server.shut.get() || !admit_connection(&server.limits, &server.usage()) {
-        debug!("delegation connection refused: connection cap reached");
+    let reason = if server.shut.get() {
+        Some("server shutting down")
+    } else if !admit_connection(&server.limits, &server.usage()) {
+        Some("pre-auth connection cap reached")
+    } else {
+        None
+    };
+    if let Some(reason) = reason {
+        let peer = conn::peer_facts(&io);
+        warn!(peer_pid = ?peer.pid, reason, "delegation connection refused");
         conn::close_io(&io);
         return;
     }

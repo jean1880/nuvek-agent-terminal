@@ -967,6 +967,7 @@ impl Supervisor {
             // Its parent hears why, as from the failure event on its page.
             Ok(Some(seq)) => self.queue_wake(
                 &failed_worker,
+                None,
                 agent_core::delegation::wake::Outcome::Failed,
                 &reason,
                 agent_core::delegation::wake::Shown::Event(seq),

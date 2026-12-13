@@ -11,7 +11,7 @@
 use super::supervisor::{Supervisor, WorkerRt};
 use crate::chat::session::{HeldNews, TakenNews, WakeOutcome};
 use agent_core::delegation::wake::{self, Item, Outcome, Shown};
-use agent_core::delegation::{MessageId, WorkerId};
+use agent_core::delegation::{MessageId, RunId, WorkerId};
 use gtk4::glib;
 use std::rc::{Rc, Weak};
 use std::time::Duration;
@@ -35,10 +35,12 @@ fn model_of(w: &WorkerRt) -> Option<String> {
 impl Supervisor {
     /// Queues `child`'s news for its parent, when that parent is the tree's root (a nested
     /// parent is a worker in a run of its own, which its own parent hears the end of). `text`
-    /// is redacted here; `shown` is how a page could already have shown it to the root.
+    /// is redacted here; `shown` is how a page could already have shown it to the root. `run`
+    /// names the run whose end this is, which is told once.
     pub(super) fn queue_wake(
         self: &Rc<Self>,
         child: &WorkerId,
+        run: Option<&RunId>,
         outcome: Outcome,
         text: &str,
         shown: Shown,
@@ -54,6 +56,7 @@ impl Supervisor {
             let root = w.root.clone();
             let item = Item {
                 worker: child.clone(),
+                run: run.cloned(),
                 name: w.row.name.clone(),
                 driver: w.driver,
                 model: model_of(w),

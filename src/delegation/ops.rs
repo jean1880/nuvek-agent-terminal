@@ -22,6 +22,22 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
+/// What a page shows its caller, marked once the result carrying it has been written.
+pub(super) struct PageMarks {
+    caller: WorkerId,
+    scope: Vec<WorkerId>,
+    through: Option<u64>,
+    presented: Vec<agent_core::delegation::MessageId>,
+}
+
+/// What one page read is held to.
+struct PageBounds {
+    max_events: Option<u32>,
+    max_bytes: Option<u32>,
+    /// How long the read may take before it is given up.
+    within: Duration,
+}
+
 /// Why a worker whose bridge connection closed needs a rebind.
 pub(super) const LOST_BRIDGE: &str =
     "the delegation bridge connection was lost; it rebinds before the next turn";
@@ -29,6 +45,14 @@ pub(super) const LOST_BRIDGE: &str =
 /// Work resumed after an `await` waits at most this long for a revocation being committed
 /// before it re-reads its epoch (a durable store write; it normally takes milliseconds).
 pub(super) const REVOCATION_SETTLE: Duration = Duration::from_secs(5);
+
+/// A cancel waits at most this long for its runs to end before its outcome is recorded as
+/// unknown: far past an interrupt and the stop that follows one that was ignored.
+const CANCEL_CONFIRM_WAIT: Duration = Duration::from_secs(120);
+
+/// The least a `cross_agent_wait` gives a page read, however little of its timeout is left: a
+/// healthy store answers well within it, so a very short wait still gets its page.
+const WAIT_READ_FLOOR: Duration = Duration::from_secs(1);
 
 /// `cross_agent_capabilities` with `refresh` waits at most this long for usage probes.
 const USAGE_REFRESH_WAIT: Duration = Duration::from_secs(20);
@@ -259,19 +283,38 @@ impl CallDispatcher for Supervisor {
     }
     fn call(&self, conn: ConnId, call: Call) -> LocalFuture<CallOutcome> {
         let weak = self.weak.clone();
+        let key = (conn, call.id);
+        // Now, so that a cancel or a close arriving before the page is read still counts.
+        self.state.borrow_mut().pages.insert(key, None);
         Box::pin(async move {
             let result = match weak.upgrade() {
                 Some(s) => s.handle_call(conn, call).await,
                 None => Err(error(ErrorCode::RuntimeUnavailable, "runtime stopped")),
             };
-            match result.and_then(|v| guard_output(v, None)) {
+            let outcome = match result.and_then(|v| guard_output(v, None)) {
                 Ok(v) => CallOutcome::Ok(v),
                 Err(e) => CallOutcome::Err(e),
+            };
+            if let Some(s) = weak.upgrade() {
+                let mut state = s.state.borrow_mut();
+                let nothing_to_mark = state.pages.get(&key).is_some_and(Option::is_none);
+                if nothing_to_mark || matches!(outcome, CallOutcome::Err(_)) {
+                    state.pages.remove(&key);
+                }
             }
+            outcome
         })
     }
+    fn delivered(&self, conn: ConnId, id: u64) {
+        let marks = self.state.borrow_mut().pages.remove(&(conn, id)).flatten();
+        if let (Some(marks), Some(sup)) = (marks, self.weak.upgrade()) {
+            sup.mark_page(marks);
+        }
+    }
     fn cancel(&self, conn: ConnId, id: u64) {
-        self.state.borrow_mut().waits.remove(&(conn, id));
+        let mut state = self.state.borrow_mut();
+        state.waits.remove(&(conn, id));
+        state.pages.remove(&(conn, id));
     }
     fn closed(&self, conn: ConnId) {
         // A connection its own credential still held: the bridge went away (a rotation or a
@@ -282,6 +325,7 @@ impl CallDispatcher for Supervisor {
         let lost = {
             let mut state = self.state.borrow_mut();
             state.waits.retain(|(c, _), _| *c != conn);
+            state.pages.retain(|(c, _), _| *c != conn);
             let worker = state.connections.remove(&conn);
             worker.and_then(|worker| {
                 let w = state.workers.get_mut(&worker)?;
@@ -502,25 +546,39 @@ impl Supervisor {
         let sup = self.clone();
         let op = a.operation.clone();
         gtk4::glib::spawn_future_local(async move {
-            loop {
-                let still_live = {
-                    let state = sup.state.borrow();
-                    state
-                        .workers
-                        .values()
-                        .any(|w| w.run.as_ref().is_some_and(|r| bound.contains(r)))
-                };
-                if !still_live {
-                    sup.record_fact(op, DispatchFact::Confirmed);
-                    return;
-                }
-                if sup.state.borrow().shutting_down {
-                    return;
-                }
-                glib::timeout_future(Duration::from_millis(20)).await;
-            }
+            sup.confirm_cancel(op, bound, CANCEL_CONFIRM_WAIT).await;
         });
         Ok(a.receipt)
+    }
+    /// Records the cancel `op` confirmed once none of the `bound` runs is open, or unknown
+    /// when one still is after `within`.
+    pub(super) async fn confirm_cancel(
+        &self,
+        op: OperationId,
+        bound: Vec<agent_core::delegation::RunId>,
+        within: Duration,
+    ) {
+        let deadline = Instant::now() + within;
+        loop {
+            let still_live = self
+                .state
+                .borrow()
+                .workers
+                .values()
+                .any(|w| w.run.as_ref().is_some_and(|r| bound.contains(r)));
+            if !still_live {
+                self.record_fact(op, DispatchFact::Confirmed);
+                return;
+            }
+            if self.state.borrow().shutting_down {
+                return;
+            }
+            if Instant::now() >= deadline {
+                self.record_fact(op, DispatchFact::Unknown);
+                return;
+            }
+            glib::timeout_future(Duration::from_millis(20)).await;
+        }
     }
     pub(super) fn cancel_bound_run(
         self: &Rc<Self>,
@@ -1061,7 +1119,7 @@ impl Supervisor {
         match req {
             ToolRequest::Capabilities(r) => self.capabilities(conn, &worker, r).await,
             ToolRequest::List(r) => self.list_workers(&worker, r).await,
-            ToolRequest::Read(r) => self.read_page(&worker, r).await,
+            ToolRequest::Read(r) => self.read_page(conn, call.id, &worker, r).await,
             ToolRequest::Wait(r) => self.wait_page(conn, call.id, &worker, r).await,
             ToolRequest::Spawn(r) => self.spawn_worker(&worker, r).await,
             ToolRequest::Send(r) => self.send_worker(&worker, r).await,
@@ -1415,10 +1473,9 @@ impl Supervisor {
         caller: &WorkerId,
         filter: PageFilter,
         after: Option<agent_core::delegation::Cursor>,
-        events: Option<u32>,
-        bytes: Option<u32>,
+        bounds: PageBounds,
         ack: Option<Value>,
-    ) -> Result<Value, ToolError> {
+    ) -> Result<(Value, PageMarks), ToolError> {
         self.check_page(caller, &filter, after.as_ref())?;
         let target = filter.target.as_ref().unwrap_or(caller);
         let (root, scope, snapshot) = {
@@ -1449,28 +1506,64 @@ impl Supervisor {
             filter,
             scope,
             after,
-            max_events: events.unwrap_or(100),
-            max_bytes: bytes.unwrap_or(65536),
+            max_events: bounds.max_events.unwrap_or(100),
+            max_bytes: bounds.max_bytes.unwrap_or(65536),
             snapshot,
             ack,
             budget: self.limits.output_budget as usize,
         };
         let out = self
             .services
-            .read(move |s| s.read_delegation_page(&query))
+            .read_within(bounds.within, move |s| s.read_delegation_page(&query))
             .await
             .ok_or_else(|| error(ErrorCode::PersistenceFailed, "cannot read delegation page"))?
             .map_err(|_| error(ErrorCode::PersistenceFailed, "cannot read delegation page"))??;
-        // What this page shows its caller is never woken for again.
-        self.wake_shown(caller, &shown_scope, out.last_seq, &out.presented);
-        let ids = out.presented;
-        let principal = caller.clone();
-        self.services
-            .durable("present delegation messages", move |s| {
-                s.mark_delegation_presented(&principal, &ids)
-            })
-            .await?;
-        Ok(out.page)
+        let marks = PageMarks {
+            caller: caller.clone(),
+            scope: shown_scope,
+            through: out.last_seq,
+            presented: out.presented,
+        };
+        Ok((out.page, marks))
+    }
+    /// Keeps `marks` for the call to deliver, unless it was cancelled or its connection closed.
+    fn hold_marks(&self, conn: ConnId, id: u64, marks: PageMarks) {
+        if let Some(slot) = self.state.borrow_mut().pages.get_mut(&(conn, id)) {
+            *slot = Some(marks);
+        }
+    }
+    /// The caller has its page: its messages are marked presented and, once that committed,
+    /// what it showed is never woken for again. A failed write leaves the news queued.
+    fn mark_page(self: &Rc<Self>, marks: PageMarks) {
+        let PageMarks {
+            caller,
+            scope,
+            through,
+            presented,
+        } = marks;
+        let (principal, ids) = (caller.clone(), presented.clone());
+        let job = move |s: &agent_kit::store::Store| s.mark_delegation_presented(&principal, &ids);
+        let report = self.services.report.clone();
+        let failed = move |e| report(&format!("Cannot mark delegation messages presented: {e}"));
+        let Some(writer) = self.services.handle.writer() else {
+            match self.services.handle.reader().atomically(job) {
+                Ok(_) => self.wake_shown(&caller, &scope, through, &presented),
+                Err(e) => failed(e),
+            }
+            return;
+        };
+        // Queued now, ahead of whatever the caller asks next (an acknowledgement of these).
+        let receipt = writer.durable_receipt("present delegation messages", job);
+        let sup = self.clone();
+        glib::spawn_future_local(async move {
+            match receipt
+                .await
+                .unwrap_or(Err(agent_kit::store::StoreError::WriterGone))
+            {
+                Ok(_) => sup.wake_shown(&caller, &scope, through, &presented),
+                Err(e) => failed(e),
+            }
+        });
     }
     /// What a page request can be refused for before anything is read or written: a target or
     /// waited worker the caller cannot see, or a cursor issued for another filter or root.
@@ -1602,7 +1695,13 @@ impl Supervisor {
         }
         out
     }
-    async fn read_page(&self, caller: &WorkerId, r: ReadRequest) -> Result<Value, ToolError> {
+    async fn read_page(
+        &self,
+        conn: ConnId,
+        id: u64,
+        caller: &WorkerId,
+        r: ReadRequest,
+    ) -> Result<Value, ToolError> {
         let filter = PageFilter {
             caller: caller.clone(),
             target: r.target.clone(),
@@ -1630,8 +1729,14 @@ impl Supervisor {
         } else {
             None
         };
-        self.page(caller, filter, r.after, r.max_events, r.max_bytes, ack)
-            .await
+        let bounds = PageBounds {
+            max_events: r.max_events,
+            max_bytes: r.max_bytes,
+            within: agent_kit::store_writer::READ_FLUSH_WAIT,
+        };
+        let (page, marks) = self.page(caller, filter, r.after, bounds, ack).await?;
+        self.hold_marks(conn, id, marks);
+        Ok(page)
     }
     async fn wait_page(
         &self,
@@ -1656,23 +1761,28 @@ impl Supervisor {
             .insert((conn, id), caller.clone());
         let until = Instant::now() + Duration::from_millis(r.timeout_ms.unwrap_or(10000) as u64);
         loop {
+            // A cancelled wait reads nothing more; its answer is dropped by the bridge.
+            if !self.state.borrow().waits.contains_key(&(conn, id)) {
+                return Ok(json!({"api_version":1,"events":[],"messages":[],"timed_out":false}));
+            }
             let filter = PageFilter {
                 caller: caller.clone(),
                 target: None,
                 workers: r.workers.clone().unwrap_or_default(),
                 mailbox: r.mailbox.unwrap_or(true),
             };
+            let bounds = PageBounds {
+                max_events: r.max_events,
+                max_bytes: r.max_bytes,
+                // The wait's own timeout holds even while its page is being read.
+                within: until
+                    .saturating_duration_since(Instant::now())
+                    .max(WAIT_READ_FLOOR),
+            };
             let result = self
-                .page(
-                    caller,
-                    filter,
-                    r.after.clone(),
-                    r.max_events,
-                    r.max_bytes,
-                    None,
-                )
+                .page(caller, filter, r.after.clone(), bounds, None)
                 .await;
-            let mut page = match result {
+            let (mut page, marks) = match result {
                 Ok(p) => p,
                 Err(e) => {
                     self.state.borrow_mut().waits.remove(&(conn, id));
@@ -1686,6 +1796,9 @@ impl Supervisor {
             if available || expired || cancelled {
                 self.state.borrow_mut().waits.remove(&(conn, id));
                 page["timed_out"] = json!(expired && !available);
+                if !cancelled {
+                    self.hold_marks(conn, id, marks);
+                }
                 return Ok(page);
             }
             glib::timeout_future(Duration::from_millis(25)).await;

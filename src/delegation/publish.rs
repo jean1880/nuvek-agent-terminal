@@ -6,7 +6,7 @@ use agent_core::delegation::wire::EventCategory;
 use agent_core::delegation::{ProcessGeneration, WorkerId};
 use agent_core::event::{Envelope, Event, StreamKind, TurnState};
 use agent_core::redact::stream::{StreamKey, StreamSanitiser};
-use agent_kit::store::delegation_typed::{Completion, LinkSpec, PublishEvent};
+use agent_kit::store::delegation_typed::{Completion, DispatchFact, LinkSpec, PublishEvent};
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
@@ -24,11 +24,12 @@ fn shown_by(
     report.map_or(Shown::Event(seq), Shown::Message)
 }
 
-/// A publication's commit: its event's seq and, for a run's completion, the first part of the
-/// result (the message a wake names; the rest follow it in the mailbox).
-type Receipt = std::sync::mpsc::Receiver<
-    agent_kit::store::Result<(i64, Option<agent_core::delegation::MessageId>)>,
->;
+/// A publication's commit: its event's seq; for a run's completion, the first part of the
+/// result (the message a wake names; the rest follow it in the mailbox); and whether it is
+/// this publication that ends the run for its parent, which a run another completion already
+/// ended is not.
+type Receipt =
+    agent_kit::store_writer::Receipt<(i64, Option<agent_core::delegation::MessageId>, bool)>;
 
 /// The most result bytes one message carries: the send cap, never above the store's bound.
 fn result_cap(sup: &Supervisor) -> usize {
@@ -282,11 +283,12 @@ impl Publisher {
         let terminal = completion.is_some();
         let result = wake_text;
         let job = move |s: &agent_kit::store::Store| {
+            let mut unreported = false;
             if let Some(mut completion) = completion {
-                let terminal = s
-                    .delegation_run(completion.run.as_str())?
-                    .is_some_and(|r| r.settled());
-                if !terminal {
+                let stored = s.delegation_run(completion.run.as_str())?;
+                // A run whose dispatch could not be known ended with nothing told of it.
+                unreported = stored.as_ref().is_some_and(|r| r.state == "unknown");
+                if !stored.is_some_and(|r| r.settled()) {
                     if let Some(link) = completion.event.links.first() {
                         if s.delegation_worker(link.worker.as_str())?
                             .is_some_and(|w| w.state == "closed")
@@ -296,7 +298,7 @@ impl Publisher {
                     }
                     return s
                         .complete_delegation_run(&completion)
-                        .map(|c| (c.event.seq, c.notification.map(|(id, _)| id)));
+                        .map(|c| (c.event.seq, c.notification.map(|(id, _)| id), true));
                 }
             }
             if event.links.is_empty() {
@@ -305,19 +307,20 @@ impl Publisher {
                     event.provider_thread.as_deref(),
                     &event.envelope,
                 )
-                .map(|seq| (seq, None))
+                .map(|seq| (seq, None, unreported))
             } else {
-                s.publish_delegation_event(&event).map(|p| (p.seq, None))
+                s.publish_delegation_event(&event)
+                    .map(|p| (p.seq, None, unreported))
             }
         };
         let receipt = if let Some(writer) = sup.services.handle.writer() {
             if terminal {
-                writer.durable_call_sized("complete delegated event", bytes, job)
+                writer.durable_receipt_sized("complete delegated event", bytes, job)
             } else {
-                writer.call_result_sized("publish delegated event", bytes, job)
+                writer.call_result_receipt("publish delegated event", bytes, job)
             }
         } else {
-            let (tx, rx) = std::sync::mpsc::channel();
+            let (tx, rx) = tokio::sync::oneshot::channel();
             let _ = tx.send(sup.services.handle.reader().atomically(job));
             rx
         };
@@ -346,29 +349,31 @@ impl Publisher {
                     publishing.set(false);
                     return;
                 };
-                let receipt = next.receipt;
-                let result = gtk4::gio::spawn_blocking(move || {
-                    receipt
-                        .recv_timeout(std::time::Duration::from_secs(5))
-                        .map_err(|_| agent_kit::store::StoreError::WriterGone)?
-                })
-                .await
-                .unwrap_or(Err(agent_kit::store::StoreError::WriterGone));
+                let result = next
+                    .receipt
+                    .await
+                    .unwrap_or(Err(agent_kit::store::StoreError::WriterGone));
                 pending_bytes.set(pending_bytes.get().saturating_sub(next.bytes));
                 let Some(sup) = weak.upgrade() else {
                     publishing.set(false);
                     return;
                 };
                 match result {
-                    Ok(stored) => sup.on_child_envelope(
+                    Ok((seq, report, ends_run)) => sup.on_child_envelope(
                         &worker,
                         next.scope,
                         next.envelope,
-                        stored,
+                        (seq, report),
                         next.bootstrap,
-                        next.result.as_deref(),
+                        next.result.as_deref().filter(|_| ends_run),
                     ),
                     Err(_) => {
+                        // A run's end the store holds all the same is no failure of it.
+                        if let (Some(run), Some(report)) = (&next.scope.run, &next.result) {
+                            if sup.adopt_stored_end(&worker, run, report).await {
+                                continue;
+                            }
+                        }
                         failed.set(true);
                         queue.borrow_mut().clear();
                         pending_bytes.set(0);
@@ -602,17 +607,27 @@ impl Supervisor {
         // The event's sequence number, and a completion's report message (see `Receipt`).
         (seq, report): (i64, Option<agent_core::delegation::MessageId>),
         bootstrap: bool,
+        // For the publication that ended its run, what the parent is woken with.
         result: Option<&str>,
     ) {
         // Committed: the window may act on it (a metered turn's cost) as it does for a thread's.
         (self.services.committed)(&env.event);
-        let mut ended = None;
+        let mut ended = false;
+        let report_end;
         {
             let mut state = self.state.borrow_mut();
             let Some(w) = state.workers.get_mut(worker) else {
                 return;
             };
             let before = w.row.state.clone();
+            // The run this publication ended is told to the parent however late its commit
+            // is, even once the worker moved on.
+            report_end = result.filter(|_| {
+                matches!(env.event, Event::TurnCompleted { .. })
+                    && !bootstrap
+                    && !w.readback.failed
+                    && w.row.state != "closed"
+            });
             let current = w.row.state != "closed" && w.generation == scope.generation;
             // Requests belong to a process generation, not to a run: a resolution captured
             // under an earlier run still settles its request once a later run is current.
@@ -680,7 +695,7 @@ impl Supervisor {
                                 move |s| s.set_delegation_worker_identity(&id, &identity),
                             );
                         }
-                        ended = Some((*state, usage.clone()));
+                        ended = true;
                         if w.run.as_ref() == scope.run.as_ref() {
                             w.last_run = w.run.take();
                         }
@@ -731,8 +746,18 @@ impl Supervisor {
                 );
             }
         }
-        if let Some((state, usage)) = ended {
-            let _ = usage;
+        if let (Some(text), Event::TurnCompleted { state, .. }, Some(run)) =
+            (report_end, &env.event, &scope.run)
+        {
+            self.queue_wake(
+                worker,
+                Some(run),
+                wake_outcome(*state),
+                text,
+                shown_by(seq, report),
+            );
+        }
+        if ended {
             // A steer's answer may still come after its turn ended: its correlation stays
             // until that answer or its settle deadline (`arm_steer_settle`).
             self.state
@@ -740,12 +765,6 @@ impl Supervisor {
                 .controls
                 .retain(|_, entry| &entry.worker != worker || is_steer(entry));
             self.drain_deferred(worker);
-            self.queue_wake(
-                worker,
-                wake_outcome(state),
-                result.unwrap_or_default(),
-                shown_by(seq, report),
-            );
         }
         let scoped = ScopedEnvelope {
             scope,
@@ -840,86 +859,174 @@ impl Supervisor {
         let completed_run = completion.run.clone();
         let stop_after = end.stop_after;
         let job = move |s: &agent_kit::store::Store| {
-            if s.delegation_worker(stored_worker.as_str())?
-                .is_some_and(|w| w.state == "closed")
+            let stored = s.delegation_worker(stored_worker.as_str())?;
+            // A turn that ended in flight got there first: its end stands, and only the
+            // dispatch that failed is still recorded.
+            if s.delegation_run(completion.run.as_str())?
+                .is_some_and(|r| r.settled())
             {
+                if let Some((op, e)) = completion.dispatch_failure {
+                    // Refused for a dispatch that already settled another way.
+                    let _ = s.record_delegation_dispatch_once(&op, &DispatchFact::Failed(e));
+                }
+                return Ok(Ended::Already(stored.map(|w| w.state)));
+            }
+            if stored.is_some_and(|w| w.state == "closed") {
                 completion.worker_state = agent_core::event::WorkerState::Closed;
             }
-            s.complete_delegation_run(&completion)
+            s.complete_delegation_run(&completion).map(Ended::Here)
         };
         // Queued on the store writer now, not when a future first runs: anything the session
         // publishes from here on (a turn ending in flight) is written after this end, and finds
         // the run already settled rather than ending it first.
         let receipt = if let Some(writer) = self.services.handle.writer() {
-            writer.durable_call("complete delegated run", job)
+            writer.durable_receipt("complete delegated run", job)
         } else {
-            let (tx, rx) = std::sync::mpsc::channel();
+            let (tx, rx) = tokio::sync::oneshot::channel();
             let _ = tx.send(self.services.handle.reader().atomically(job));
             rx
         };
         gtk4::glib::spawn_future_local(async move {
-            let committed = gtk4::gio::spawn_blocking(move || {
-                receipt
-                    .recv_timeout(std::time::Duration::from_secs(5))
-                    .map_err(|_| agent_kit::store::StoreError::WriterGone)?
-            })
-            .await
-            .unwrap_or(Err(agent_kit::store::StoreError::WriterGone));
-            if let Err(e) = &committed {
-                (sup.services.report)(&format!("Cannot save delegation control state: {e}"));
-            }
-            if let Ok(completed) = committed {
-                sup.queue_wake(
+            let committed = receipt
+                .await
+                .unwrap_or(Err(agent_kit::store::StoreError::WriterGone));
+            let worker_state = super::supervisor::enum_value(
+                &agent_core::delegation::lifecycle::worker_state_after(state),
+            );
+            match committed {
+                Ok(Ended::Here(completed)) => {
+                    sup.queue_wake(
+                        &worker,
+                        Some(&completed_run),
+                        wake_outcome(state),
+                        &reported,
+                        shown_by(
+                            completed.event.seq,
+                            completed.notification.map(|(id, _)| id),
+                        ),
+                    );
+                    sup.run_ended(&worker, &completed_run, worker_state, stop_after);
+                }
+                Ok(Ended::Already(stored)) => sup.run_ended(
                     &worker,
-                    wake_outcome(state),
-                    &reported,
-                    shown_by(
-                        completed.event.seq,
-                        completed.notification.map(|(id, _)| id),
-                    ),
-                );
-                if let Some(w) = sup
-                    .state
-                    .borrow_mut()
-                    .workers
-                    .get_mut(&worker)
-                    .filter(|w| w.run.as_ref() == Some(&completed_run))
-                {
-                    w.last_run = w.run.take();
-                    w.last_active = std::time::Instant::now();
-                    if w.row.state != "closed" {
-                        w.row.state = super::supervisor::enum_value(
-                            &agent_core::delegation::lifecycle::worker_state_after(state),
+                    &completed_run,
+                    stored.unwrap_or(worker_state),
+                    stop_after,
+                ),
+                Err(e) => {
+                    (sup.services.report)(&format!("Cannot save delegation control state: {e}"));
+                    if !sup
+                        .adopt_stored_end(&worker, &completed_run, &reported)
+                        .await
+                    {
+                        sup.fail_worker(
+                            &worker,
+                            super::supervisor::error(
+                                agent_core::delegation::ErrorCode::PersistenceFailed,
+                                "delegated completion did not commit",
+                            ),
                         );
                     }
                 }
-                // Only the generation the ended run was on is stopped, and only while it has
-                // moved on to nothing else: no newer run, and no queued work, which its next
-                // delivery starts on a fresh generation of its own instead.
-                let stop = stop_after.and_then(|generation| {
-                    let state = sup.state.borrow();
-                    let w = state.workers.get(&worker)?;
-                    let idle = w.generation == generation
-                        && w.run.is_none()
-                        && state.deferred.get(&worker).is_none_or(|q| q.is_empty());
-                    idle.then(|| w.session()).flatten()
-                });
-                if let Some(session) = stop {
-                    session.shutdown(true);
-                }
-                sup.drain_deferred(&worker);
-                sup.notify_registry();
-            } else {
-                sup.fail_worker(
-                    &worker,
-                    super::supervisor::error(
-                        agent_core::delegation::ErrorCode::PersistenceFailed,
-                        "delegated completion did not commit",
-                    ),
-                );
             }
         });
     }
+    /// After the write ending `run` failed: whether the store holds its end all the same (read
+    /// back, never assumed). If so the worker's memory follows it and its parent hears of it.
+    /// When it cannot be read, every capability of the tree is dropped.
+    async fn adopt_stored_end(
+        self: &std::rc::Rc<Self>,
+        worker: &WorkerId,
+        run: &agent_core::delegation::RunId,
+        report: &str,
+    ) -> bool {
+        use agent_core::delegation::wake::{Outcome, Shown};
+        let (run_id, worker_id) = (run.to_string(), worker.to_string());
+        let stored = self
+            .services
+            .read(move |s| {
+                Ok::<_, agent_kit::store::StoreError>((
+                    s.delegation_run(&run_id)?,
+                    s.delegation_worker(&worker_id)?,
+                ))
+            })
+            .await;
+        let Some(Ok(stored)) = stored else {
+            // Not read, so not known: fail closed.
+            let root = self
+                .state
+                .borrow()
+                .workers
+                .get(worker)
+                .map(|w| w.root.clone());
+            if let Some(root) = root {
+                self.drop_tree_tokens(&root);
+            }
+            return false;
+        };
+        let (Some(stored_run), Some(stored_worker)) = stored else {
+            return false;
+        };
+        if !stored_run.settled() {
+            return false;
+        }
+        let outcome = match stored_run.state.as_str() {
+            "completed" => Outcome::Completed,
+            "interrupted" => Outcome::Interrupted,
+            _ => Outcome::Failed,
+        };
+        // Which event showed it is unknown: no page counts as having shown it.
+        self.queue_wake(worker, Some(run), outcome, report, Shown::Event(i64::MAX));
+        self.run_ended(worker, run, stored_worker.state, None);
+        true
+    }
+    /// `run`'s end is stored: the worker's memory moves on (unless it already did), its
+    /// session is stopped when `stop_after` asks, and its queued work drains.
+    fn run_ended(
+        self: &std::rc::Rc<Self>,
+        worker: &WorkerId,
+        run: &agent_core::delegation::RunId,
+        worker_state: String,
+        stop_after: Option<agent_core::delegation::ProcessGeneration>,
+    ) {
+        if let Some(w) = self
+            .state
+            .borrow_mut()
+            .workers
+            .get_mut(worker)
+            .filter(|w| w.run.as_ref() == Some(run))
+        {
+            w.last_run = w.run.take();
+            w.last_active = std::time::Instant::now();
+            if w.row.state != "closed" {
+                w.row.state = worker_state;
+            }
+        }
+        // Only the generation the ended run was on is stopped, and only while it has moved on
+        // to nothing else: no newer run, and no queued work, which its next delivery starts on
+        // a fresh generation of its own instead.
+        let stop = stop_after.and_then(|generation| {
+            let state = self.state.borrow();
+            let w = state.workers.get(worker)?;
+            let idle = w.generation == generation
+                && w.run.is_none()
+                && state.deferred.get(worker).is_none_or(|q| q.is_empty());
+            idle.then(|| w.session()).flatten()
+        });
+        if let Some(session) = stop {
+            session.shutdown(true);
+        }
+        self.drain_deferred(worker);
+        self.notify_registry();
+    }
+}
+
+/// What [`Supervisor::complete_run_with`]'s write did.
+enum Ended {
+    /// This write ended the run.
+    Here(agent_kit::store::delegation_typed::Completed),
+    /// The run had ended already; the worker's stored state.
+    Already(Option<String>),
 }
 
 /// How [`Supervisor::complete_run_with`] ends a run beyond its state.

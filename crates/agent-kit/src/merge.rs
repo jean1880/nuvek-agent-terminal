@@ -899,10 +899,8 @@ fn merge_method_with(
             agent_core::redact::redact(&refusal.reason(&now))
         ));
     }
-    // A rebase ends in a fast-forward, where git honours `--no-overwrite-ignore` itself.
-    if method != MergeMethod::Rebase {
-        refuse_overwrite(plan, env)?;
-    }
+    // Before anything is written, a rebase's rewrite of the branch included.
+    refuse_overwrite(plan, env)?;
     match method {
         MergeMethod::Merge => execute(plan, env, timeout_secs),
         MergeMethod::Squash => execute_squash(plan, trimmed_squash, env, timeout_secs),
@@ -969,8 +967,11 @@ fn refuse_overwrite(plan: &MergePlan, env: &[(&str, &OsStr)]) -> Result<(), Stri
             .collect();
         prefixes.reverse();
         for prefix in prefixes {
-            let Ok(meta) = std::fs::symlink_metadata(plan.base_dir.join(prefix)) else {
-                break;
+            let at = plan.base_dir.join(prefix);
+            let meta = match std::fs::symlink_metadata(&at) {
+                Ok(meta) => meta,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => break,
+                Err(e) => return Err(failed(format!("{}: {e}", at.display()))),
             };
             if !meta.is_dir() || prefix == path {
                 there.insert(prefix.as_os_str().to_owned());
@@ -2541,10 +2542,16 @@ mod tests {
                     fs::write(f.wt.join(incoming), "theirs\n").unwrap();
                     sh(&f.wt, &["add", "-f", incoming]);
                     sh(&f.wt, &["commit", "-q", "-m", "track it"]);
+                    // The base has moved on, so a rebase would rewrite the branch.
+                    sh(
+                        &f.main,
+                        &["commit", "-q", "--allow-empty", "-m", "upstream"],
+                    );
                     fs::write(f.main.join(ignored), "mine\n").unwrap();
                     let p = plan_of(&f);
                     assert!(p.ready(), "{:?}", p.refusals);
                     let before = head(&f.main);
+                    let branch = head(&f.wt);
 
                     let err = merge_method_with(
                         &p,
@@ -2558,6 +2565,7 @@ mod tests {
                     assert!(err.contains("overwrit"), "{method:?}: {err}");
                     assert!(err.contains(ignored), "{method:?}: {err}");
                     assert_eq!(head(&f.main), before, "{method:?}");
+                    assert_eq!(head(&f.wt), branch, "{method:?}");
                     assert_eq!(
                         fs::read_to_string(f.main.join(ignored)).unwrap(),
                         "mine\n",
@@ -2565,6 +2573,32 @@ mod tests {
                     );
                 }
             }
+        }
+
+        #[test]
+        fn a_path_that_cannot_be_checked_refuses_the_merge() {
+            let Some(f) = fixture() else { return };
+            fs::create_dir_all(f.wt.join("locked")).unwrap();
+            fs::write(f.wt.join("locked/new"), "theirs\n").unwrap();
+            sh(&f.wt, &["add", "locked/new"]);
+            sh(&f.wt, &["commit", "-q", "-m", "into the folder"]);
+            let locked = f.main.join("locked");
+            fs::create_dir(&locked).unwrap();
+            let p = plan_of(&f);
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+            if fs::symlink_metadata(locked.join("new"))
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            {
+                return; // root looks inside anyway, so the check cannot be made to fail
+            }
+            let before = head(&f.main);
+
+            let ran = run(&p);
+
+            fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+            let err = ran.unwrap_err();
+            assert!(err.contains("Could not check"), "{err}");
+            assert_eq!(head(&f.main), before);
         }
 
         #[test]

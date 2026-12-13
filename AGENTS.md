@@ -557,7 +557,7 @@ Architectural mandates, standards, and workflows for this codebase.
   whole, so a branch named with `=` is no escape; `GIT_CONFIG_PARAMETERS` set empty), never with
   `--force`, `--no-verify`, `-X` or `-s`. Names with control, direction or invisible characters
   are refused (`precheck_name`). git honours `--no-overwrite-ignore` only for a fast-forward, so
-  before a merge commit or a squash it also refuses when the predicted tree would write where the
+  before any method writes anything it also refuses when the predicted tree would write where the
   base checkout holds a file git does not track, ignored ones included. It refuses a worktree with uncommitted or untracked files, a base
   checkout with uncommitted changes, on another branch, detached or mid-operation, a predicted
   conflict, nothing to merge, this thread or anything in the base checkout working or about to

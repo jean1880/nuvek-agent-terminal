@@ -88,6 +88,8 @@ struct Shared {
     stdin_dead: Cell<bool>,
     exited: Cell<bool>,
     readers_open: Cell<u8>,
+    /// The pipe readers, to cancel the ones still waiting when the exit drain is over.
+    readers: RefCell<Vec<glib::JoinHandle<()>>>,
     /// `Some` once the process has been reaped; the inner option is the exit code.
     exit_code: Cell<Option<Option<i32>>>,
     on_exit: RefCell<Option<ExitCallback>>,
@@ -221,7 +223,8 @@ pub struct AgentProcess {
 impl AgentProcess {
     /// Starts the process. `on_stdout` / `on_stderr` get each line without its newline;
     /// `on_exit` is called exactly once with the exit code (`None` when killed by a signal),
-    /// after both pipes reached EOF. All callbacks run on the main thread.
+    /// after both pipes reached EOF or the drain window after the exit is over; no line is
+    /// delivered after it. All callbacks run on the main thread.
     pub fn spawn(
         spec: &SpawnSpec,
         on_stdout: impl Fn(&str) + 'static,
@@ -300,6 +303,7 @@ impl AgentProcess {
             stdin_dead: Cell::new(false),
             exited: Cell::new(false),
             readers_open: Cell::new(2),
+            readers: RefCell::new(Vec::new()),
             exit_code: Cell::new(None),
             on_exit: RefCell::new(Some(Box::new(on_exit))),
             on_write_failure: RefCell::new(None),
@@ -489,7 +493,8 @@ fn spawn_reader(
     on_line: Box<dyn Fn(&str)>,
     label: &'static str,
 ) {
-    glib::spawn_future_local(async move {
+    let readers = shared.clone();
+    let reader = glib::spawn_future_local(async move {
         let data = gio::DataInputStream::new(&stream);
         loop {
             match data.read_line_future(IO_PRIORITY).await {
@@ -506,6 +511,7 @@ fn spawn_reader(
         }
         shared.reader_done();
     });
+    readers.readers.borrow_mut().push(reader);
 }
 
 fn spawn_waiter(shared: Rc<Shared>) {
@@ -533,6 +539,11 @@ fn spawn_waiter(shared: Rc<Shared>) {
         } else {
             // A grandchild may still hold a pipe open; do not wait for it forever.
             glib::timeout_future(EXIT_DRAIN).await;
+            // What it writes from here on belongs to no one: stop reading it, before the exit
+            // is reported.
+            for reader in shared.readers.take() {
+                reader.abort();
+            }
             shared.finish();
         }
     });
@@ -1061,6 +1072,20 @@ mod tests {
             proc.write_line("also lost");
             assert_eq!(failures.borrow().len(), 1);
             assert!(exit.get().is_none(), "the process is still running");
+        });
+    }
+
+    #[test]
+    fn nothing_is_read_after_the_exit_is_reported() {
+        in_loop(|ctx| {
+            // The grandchild keeps the pipes open and writes once the drain window is over.
+            let (_proc, out, err, exit) = start(&sh(
+                "(sleep 3; echo late; echo late >&2) & echo early; exit 0",
+            ));
+            assert!(pump_until(ctx, 10, || exit.get().is_some()), "no exit");
+            assert_eq!(*out.borrow(), ["early"]);
+            assert!(!pump_until(ctx, 3, || out.borrow().len() > 1
+                || !err.borrow().is_empty()));
         });
     }
 

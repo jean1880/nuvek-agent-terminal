@@ -87,5 +87,10 @@ for line in sys.stdin:
         while bootstrap and (root / "hold-bootstrap").exists():
             time.sleep(0.01)
         if "hold" not in text or bootstrap:
-            emit({"type": "result", "subtype": "success", "is_error": False,
-                  "session_id": "synthetic-session", "result": "OK" if bootstrap else result_text()})
+            done = {"type": "result", "subtype": "success", "is_error": False,
+                    "session_id": "synthetic-session",
+                    "result": "OK" if bootstrap else result_text()}
+            # A test's own `usage` (and cost) for each of the task's turns.
+            if not bootstrap and (root / "turn-usage").exists():
+                done.update(json.loads((root / "turn-usage").read_text()))
+            emit(done)

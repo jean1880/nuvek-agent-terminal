@@ -43,7 +43,8 @@ pub(super) const HISTORY_BYTES: usize = 4 * 1024 * 1024;
 /// numbers so events included in that snapshot are never delivered twice.
 struct ReplayGate {
     subscriber: Weak<dyn WorkerSubscriber>,
-    buffered: RefCell<Vec<(i64, agent_core::delegation::scope::ScopedEnvelope)>>,
+    /// Each with the sequence its commit gave it; `None` when it was told without one.
+    buffered: RefCell<Vec<(Option<i64>, agent_core::delegation::scope::ScopedEnvelope)>>,
     bytes: std::cell::Cell<usize>,
     overflow: std::cell::Cell<bool>,
 }
@@ -59,9 +60,14 @@ impl WorkerSubscriber for ReplayGate {
         }
     }
     fn scoped(&self, env: &agent_core::delegation::scope::ScopedEnvelope) {
-        self.committed(env, i64::MAX);
+        self.hold(env, None);
     }
     fn committed(&self, env: &agent_core::delegation::scope::ScopedEnvelope, seq: i64) {
+        self.hold(env, Some(seq));
+    }
+}
+impl ReplayGate {
+    fn hold(&self, env: &agent_core::delegation::scope::ScopedEnvelope, seq: Option<i64>) {
         let bytes = serde_json::to_vec(&env.envelope).map_or(HISTORY_BYTES, |v| v.len());
         if self.buffered.borrow().len() >= HISTORY_EVENTS
             || self.bytes.get().saturating_add(bytes) > HISTORY_BYTES
@@ -1774,6 +1780,37 @@ mod tests {
                 let _ = sup.child_workspace(&worker.worker_id);
             }
         }
+    }
+    #[test]
+    fn the_replay_gate_holds_an_event_under_its_own_sequence_or_none() {
+        struct Silent;
+        impl WorkerSubscriber for Silent {
+            fn scoped(&self, _: &agent_core::delegation::scope::ScopedEnvelope) {}
+            fn registry(&self, _: &str, _: &[WorkerSummary]) {}
+        }
+        let silent: Rc<dyn WorkerSubscriber> = Rc::new(Silent);
+        let gate = ReplayGate {
+            subscriber: Rc::downgrade(&silent),
+            buffered: RefCell::new(Vec::new()),
+            bytes: std::cell::Cell::new(0),
+            overflow: std::cell::Cell::new(false),
+        };
+        let id = WorkerId::parse("w_00000000").unwrap();
+        let env = agent_core::delegation::scope::ScopedEnvelope {
+            scope: agent_core::delegation::scope::Scope {
+                root: id.clone(),
+                worker: id,
+                generation: ProcessGeneration(1),
+                run: None,
+            },
+            envelope: agent_core::event::Envelope::new(agent_core::event::Event::Notice {
+                text: "n".into(),
+            }),
+        };
+        gate.scoped(&env);
+        gate.committed(&env, 7);
+        let held: Vec<_> = gate.buffered.borrow().iter().map(|(s, _)| *s).collect();
+        assert_eq!(held, [None, Some(7)]);
     }
     #[test]
     fn subscribers_can_reenter_runtime_during_registry_and_scoped_publication() {
@@ -3881,8 +3918,10 @@ impl Supervisor {
                         break;
                     }
                     for (seq, env) in buffered {
-                        if seq > high_water {
-                            sub.committed(&env, seq);
+                        match seq {
+                            Some(seq) if seq > high_water => sub.committed(&env, seq),
+                            Some(_) => {}
+                            None => sub.scoped(&env),
                         }
                     }
                 }

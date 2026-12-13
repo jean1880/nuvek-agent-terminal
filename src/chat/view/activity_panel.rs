@@ -52,6 +52,11 @@ thread_local! {
     /// closes (never stored). `None`: [`cards_height`].
     static CHOSEN_HEIGHT: Cell<Option<i32>> = const { Cell::new(None) };
 }
+thread_local! {
+    /// Every panel alive, so a height chosen on one reaches the rest (another thread's, another
+    /// window's) at once.
+    static PANELS: RefCell<Vec<std::rc::Weak<ActivityPanel>>> = const { RefCell::new(Vec::new()) };
+}
 /// The grip's room above the panel's header, and how far it is from the edge, in pixels.
 const GRIP_HEIGHT: i32 = 12;
 /// How often the cards of background tasks say anew how long those have run, in seconds.
@@ -205,6 +210,31 @@ fn at_work(agents: &[SubagentSummary], tasks: &[PanelTask]) -> HashSet<String> {
         }
     }
     found
+}
+
+/// How far a key on the resize handle moves the panel's height, up being taller.
+fn key_step(key: gtk4::gdk::Key) -> Option<i32> {
+    match key {
+        gtk4::gdk::Key::Up => Some(RESIZE_STEP),
+        gtk4::gdk::Key::Down => Some(-RESIZE_STEP),
+        gtk4::gdk::Key::Page_Up => Some(RESIZE_STEP * 4),
+        gtk4::gdk::Key::Page_Down => Some(-RESIZE_STEP * 4),
+        _ => None,
+    }
+}
+
+/// The header with the finished background tasks that are still shown added to it.
+fn with_ended_tasks(title: String, ended: usize) -> String {
+    let tasks = match ended {
+        0 => return title,
+        1 => "1 task finished".to_owned(),
+        n => format!("{n} tasks finished"),
+    };
+    if title.is_empty() {
+        tasks
+    } else {
+        format!("{title} · {tasks}")
+    }
 }
 
 /// What a card does when its beat is over.
@@ -566,8 +596,11 @@ pub struct ActivityPanel {
     beat: Cell<Duration>,
     /// The handle on the open panel's top edge that its height is dragged by.
     grip: gtk4::Box,
-    /// The thread view's height, as last given to [`Self::set_room`].
+    /// The thread view's height and its transcript's, as last given to [`Self::set_room`].
     room: Cell<i32>,
+    transcript: Cell<i32>,
+    /// Takes the keyboard focus when the panel goes with the focus in it.
+    focus_fallback: RefCell<Option<Box<dyn Fn()>>>,
 }
 
 impl ActivityPanel {
@@ -612,6 +645,10 @@ impl ActivityPanel {
             .visible(false)
             .build();
         grip.set_cursor_from_name(Some("ns-resize"));
+        grip.update_property(&[
+            gtk4::accessible::Property::Label("Resize the activity panel"),
+            gtk4::accessible::Property::Orientation(gtk4::Orientation::Vertical),
+        ]);
         grip.append(
             &gtk4::Box::builder()
                 .css_classes(["panel-grip-bar"])
@@ -642,6 +679,13 @@ impl ActivityPanel {
             beat: Cell::new(BEAT),
             grip,
             room: Cell::new(0),
+            transcript: Cell::new(0),
+            focus_fallback: RefCell::new(None),
+        });
+        PANELS.with(|all| {
+            let mut all = all.borrow_mut();
+            all.retain(|p| p.strong_count() > 0);
+            all.push(Rc::downgrade(&this));
         });
         let weak = Rc::downgrade(&this);
         this.clear.connect_clicked(move |_| {
@@ -676,6 +720,7 @@ impl ActivityPanel {
         let weak = Rc::downgrade(&this);
         this.canvas.connect_map(move |_| {
             if let Some(this) = weak.upgrade() {
+                this.apply_height();
                 let cards = this.cards.borrow().clone();
                 if let Some(card) = cards.iter().find(|c| c.waiting.get()) {
                     this.bring_into_view(card, true);
@@ -699,47 +744,65 @@ impl ActivityPanel {
         true
     }
 
-    /// Fits the open panel to a thread `height` tall: the height the user chose, held to what the
-    /// thread has room for, else [`cards_height`].
-    pub fn set_room(&self, height: i32) {
+    /// Fits the open panel to a thread view `height` tall, whose transcript is `transcript`
+    /// tall: the height the user chose, held to what the thread has room for, else
+    /// [`cards_height`].
+    pub fn set_room(&self, height: i32, transcript: i32) {
         self.room.set(height);
+        self.transcript.set(transcript);
         self.apply_height();
     }
 
-    /// The least and the most the cards may be tall now ([`height_limits`]), from what the
-    /// column holds as drawn.
+    /// Hands the keyboard focus to `focus` when the panel goes away with it in the panel.
+    pub fn set_focus_fallback(&self, focus: impl Fn() + 'static) {
+        self.focus_fallback.replace(Some(Box::new(focus)));
+    }
+
+    /// The least and the most the cards may be tall now ([`height_limits`]). What else the view
+    /// holds is what is not the transcript and not this panel, as drawn.
     fn limits(&self) -> (i32, i32) {
-        let frame = &self.shelf.frame;
-        let own = frame.height();
-        let others = frame.parent().map_or(0, |p| (p.height() - own).max(0));
+        let own = self.shelf.frame.height();
+        let others = if self.transcript.get() > 0 {
+            (self.room.get() - self.transcript.get() - own).max(0)
+        } else {
+            0
+        };
         let chrome = (own - self.shelf.scroller.height()).max(0);
         // One card row: the session's card, and the canvas's margins around it.
-        let row = self.session.measure(gtk4::Orientation::Vertical, -1).1 + 24;
+        let row = self.session.measure(gtk4::Orientation::Vertical, -1).1 + self.canvas_margins();
         height_limits(self.room.get(), others, chrome, row)
     }
 
-    /// Gives the cards' scroller the chosen height, or its default.
+    fn canvas_margins(&self) -> i32 {
+        self.canvas.margin_top() + self.canvas.margin_bottom()
+    }
+
+    /// Gives the cards' scroller the chosen height, or its default. A chosen height is a ceiling
+    /// and what the canvas asks for when there is room, never a minimum: the window can still
+    /// get smaller, and the panel then shrinks (it scrolls).
     fn apply_height(&self) {
         let scroller = &self.shelf.scroller;
-        let (min, max, now) = match CHOSEN_HEIGHT.with(Cell::get) {
+        let (max, floor, now) = match CHOSEN_HEIGHT.with(Cell::get) {
             Some(want) => {
                 let h = clamp_height(want, self.limits());
-                (h, h, Some(h))
+                (h, h - self.canvas_margins(), Some(h))
             }
-            None => (-1, cards_height(self.room.get()), None),
+            None => (cards_height(self.room.get()), 0, None),
         };
-        // The minimum never passes the maximum, whichever way it moves.
-        if min > scroller.max_content_height() {
-            scroller.set_max_content_height(max);
-            scroller.set_min_content_height(min);
-        } else {
-            scroller.set_min_content_height(min);
+        if scroller.min_content_height() != -1 {
+            scroller.set_min_content_height(-1);
+        }
+        if scroller.max_content_height() != max {
             scroller.set_max_content_height(max);
         }
+        self.canvas.set_natural_floor(floor.max(0));
+        // Nothing is said of a size before it has one.
+        if self.shelf.frame.height() <= 0 {
+            return;
+        }
         let (lo, hi) = self.limits();
-        let value = f64::from(now.unwrap_or_else(|| scroller.height()));
+        let value = f64::from(now.unwrap_or_else(|| scroller.height()).clamp(lo, hi));
         self.grip.update_property(&[
-            gtk4::accessible::Property::Label("Resize the activity panel"),
             gtk4::accessible::Property::ValueMin(f64::from(lo)),
             gtk4::accessible::Property::ValueMax(f64::from(hi)),
             gtk4::accessible::Property::ValueNow(value),
@@ -765,6 +828,17 @@ impl ActivityPanel {
         let h = clamp_height(want, self.limits());
         CHOSEN_HEIGHT.with(|c| c.set(Some(h)));
         self.apply_height();
+        // Every other panel alive takes it too.
+        let others: Vec<Rc<Self>> = PANELS.with(|all| {
+            all.borrow()
+                .iter()
+                .filter_map(std::rc::Weak::upgrade)
+                .filter(|p| !std::ptr::eq(Rc::as_ptr(p), self))
+                .collect()
+        });
+        for panel in others {
+            panel.apply_height();
+        }
     }
 
     /// The handle's top edge in the window's coordinates: it moves as the panel does.
@@ -809,12 +883,8 @@ impl ActivityPanel {
         let keys = gtk4::EventControllerKey::new();
         let weak = Rc::downgrade(self);
         keys.connect_key_pressed(move |_, key, _, held| {
-            let by = match key {
-                gtk4::gdk::Key::Up => RESIZE_STEP,
-                gtk4::gdk::Key::Down => -RESIZE_STEP,
-                gtk4::gdk::Key::Page_Up => RESIZE_STEP * 4,
-                gtk4::gdk::Key::Page_Down => -RESIZE_STEP * 4,
-                _ => return glib::Propagation::Proceed,
+            let Some(by) = key_step(key) else {
+                return glib::Propagation::Proceed;
             };
             let plain = !held.intersects(
                 gtk4::gdk::ModifierType::CONTROL_MASK
@@ -999,14 +1069,17 @@ impl ActivityPanel {
         self.shelf.show(any);
         if !any {
             // The panel is on its way out: nothing of it is kept for a card that comes back.
-            self.keep_focus(&old, &vec![true; old.len()]);
+            self.keep_focus(&old, &vec![true; old.len()], false);
             self.cards.take();
             return;
         }
         let (running, finished_count, unknown) = counts(shown.iter().copied());
         set_if_changed(
             &self.shelf.title,
-            &title_text(running, finished_count, unknown, tasks.len()),
+            &with_ended_tasks(
+                title_text(running, finished_count, unknown, tasks.len()),
+                finished.len(),
+            ),
         );
         let clearable = |a: &&SubagentSummary| (a.finished() || a.idle()) && !held.contains(&a.id);
         self.clear.set_visible(shown.iter().any(clearable));
@@ -1058,7 +1131,7 @@ impl ActivityPanel {
                 .iter()
                 .map(|o| !cards.iter().any(|c| Rc::ptr_eq(o, c)))
                 .collect();
-            self.keep_focus(&old, &gone);
+            self.keep_focus(&old, &gone, true);
             let widgets = cards.iter().map(|c| c.widget.clone()).collect();
             self.cards.replace(cards);
             self.tree.replace(tree.clone());
@@ -1075,7 +1148,11 @@ impl ActivityPanel {
     /// If the card among `old` that has the keyboard focus is one of those `gone` says go (one
     /// entry per card), moves the focus to a neighbour that stays, else to the panel's header: it
     /// is never left on a widget that is taken away.
-    fn keep_focus(&self, old: &[Rc<Card>], gone: &[bool]) {
+    fn keep_focus(&self, old: &[Rc<Card>], gone: &[bool], panel_stays: bool) {
+        if !panel_stays && self.grip.has_focus() {
+            self.hand_focus_on();
+            return;
+        }
         let Some(at) = old.iter().position(|c| c.widget.has_focus()) else {
             return;
         };
@@ -1086,9 +1163,18 @@ impl ActivityPanel {
             Some(to) => {
                 old[to].widget.grab_focus();
             }
-            None => {
+            None if panel_stays => {
                 self.shelf.fold.toggle.grab_focus();
             }
+            None => self.hand_focus_on(),
+        }
+    }
+
+    /// The panel is going: its focus goes to where the caller says, else nowhere is worse than
+    /// nothing, so it is left to GTK.
+    fn hand_focus_on(&self) {
+        if let Some(focus) = self.focus_fallback.borrow().as_ref() {
+            focus();
         }
     }
 
@@ -1142,6 +1228,16 @@ impl ActivityPanel {
             Key::Task(key) => self.ended.borrow_mut().retain(|t| t.key() != *key),
         }
         (self.redraw)();
+    }
+
+    /// A background task that finished and whose card is still shown, so choosing the card can
+    /// still read what it last wrote.
+    pub fn ended_task(&self, key: &TaskKey) -> Option<PanelTask> {
+        self.ended
+            .borrow()
+            .iter()
+            .find(|t| t.key() == *key)
+            .cloned()
     }
 
     /// Keeps `news` for the next [`Self::set`], which the caller sees to.
@@ -1315,6 +1411,9 @@ impl ActivityPanel {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// The least height of the stand-in for a thread's transcript in the layout tests.
+    const TRANSCRIPT_STANDIN: i32 = 96;
     use agent_core::event::{Envelope, ItemKind};
 
     #[test]
@@ -1346,6 +1445,24 @@ pub(crate) mod tests {
         assert_eq!(departure(3, 3, true, true), Stay);
         // The counter wraps without matching an old beat by luck of order.
         assert_eq!(departure(u32::MAX, 0, true, false), Stay);
+    }
+
+    #[test]
+    fn a_title_counts_finished_tasks_while_they_are_shown() {
+        assert_eq!(with_ended_tasks(String::new(), 0), "");
+        assert_eq!(with_ended_tasks(String::new(), 1), "1 task finished");
+        assert_eq!(
+            with_ended_tasks("1 worker active".into(), 2),
+            "1 worker active · 2 tasks finished"
+        );
+        assert_eq!(
+            with_ended_tasks("1 background task".into(), 0),
+            "1 background task"
+        );
+        // Up and Down on the handle are opposite steps; others are not its keys.
+        assert_eq!(key_step(gtk4::gdk::Key::Up), Some(RESIZE_STEP));
+        assert_eq!(key_step(gtk4::gdk::Key::Down), Some(-RESIZE_STEP));
+        assert_eq!(key_step(gtk4::gdk::Key::Left), None);
     }
 
     #[test]
@@ -1423,18 +1540,34 @@ pub(crate) mod tests {
         drop(panel);
         pump_for(&ctx, Duration::from_millis(400));
 
-        // The chosen height: one for every panel, held to the limits, kept over closing.
+        CHOSEN_HEIGHT.with(|c| c.set(None));
+    }
+
+    /// The chosen height is one for every panel alive (none has to be asked again), held to
+    /// the limits, and kept over closing and opening the panel; it is a ceiling and what the panel
+    /// asks for when there is room, never a minimum size.
+    #[test]
+    #[ignore = "native GTK; run alone in an isolated display"]
+    fn native_chosen_height_reaches_every_panel_and_is_never_a_minimum() {
+        crate::testutil::gtk_init().expect("GTK init");
         CHOSEN_HEIGHT.with(|c| c.set(None));
         let one = ActivityPanel::new(|_| {}, || {});
         let two = ActivityPanel::new(|_| {}, || {});
-        one.set_room(1000);
-        two.set_room(1000);
+        one.set_room(1000, 0);
+        two.set_room(1000, 0);
         assert_eq!(one.shelf.scroller.max_content_height(), 333);
         one.resize_to(500);
         assert_eq!(one.shelf.scroller.max_content_height(), 500);
-        assert_eq!(one.shelf.scroller.min_content_height(), 500);
-        two.set_room(1000);
-        assert_eq!(two.shelf.scroller.max_content_height(), 500, "every thread");
+        assert_eq!(
+            one.shelf.scroller.min_content_height(),
+            -1,
+            "never a minimum size"
+        );
+        assert_eq!(
+            two.shelf.scroller.max_content_height(),
+            500,
+            "another panel, with no call of its own"
+        );
         one.resize_to(1);
         let least = one.shelf.scroller.max_content_height();
         assert!(least > 1 && least < 200, "held to one card row: {least}");
@@ -1450,11 +1583,259 @@ pub(crate) mod tests {
             400,
             "kept on reopening"
         );
-        one.set_room(300);
+        one.set_room(300, 0);
         assert!(
             one.shelf.scroller.max_content_height() <= 300,
             "a smaller window pulls it back"
         );
+        CHOSEN_HEIGHT.with(|c| c.set(None));
+    }
+
+    /// Dragged tall in a tall window, the panel does not stop the window from getting smaller:
+    /// the column's least height stays small, and once the room is smaller the panel is held to
+    /// what leaves the transcript its few lines and the composer whole.
+    #[test]
+    #[ignore = "native GTK; run alone in an isolated display"]
+    fn native_a_tall_panel_lets_the_window_shrink() {
+        let ctx = crate::testutil::native_init();
+        CHOSEN_HEIGHT.with(|c| c.set(None));
+        let t = transcript(&[subagent("s1", "Explore")]);
+        let panel = ActivityPanel::new(|_| {}, || {});
+        let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        let conversation = gtk4::Box::builder()
+            .vexpand(true)
+            .height_request(TRANSCRIPT_STANDIN)
+            .build();
+        let composer = gtk4::Box::builder().height_request(60).build();
+        column.append(&conversation);
+        column.append(panel.widget());
+        column.append(&composer);
+        let window = gtk4::Window::builder()
+            .default_width(600)
+            .default_height(900)
+            .child(&column)
+            .build();
+        window.present();
+        panel.set(&t, &t.subagents());
+        panel.set_expanded(true);
+        let room = |panel: &ActivityPanel| {
+            panel.set_room(column.height(), conversation.height());
+        };
+        assert!(crate::testutil::pump_until(&ctx, 5, || column.height() >= 800));
+        room(&panel);
+        crate::testutil::settle(&ctx);
+        panel.resize_to(100_000);
+        crate::testutil::settle(&ctx);
+        room(&panel);
+        crate::testutil::settle(&ctx);
+        assert!(
+            conversation.height() >= TRANSCRIPT_STANDIN,
+            "the transcript kept its lines: {}",
+            conversation.height()
+        );
+        let least = crate::testutil::min_size(column.upcast_ref(), gtk4::Orientation::Vertical);
+        assert!(
+            least < 400,
+            "a tall panel is not a minimum size: the column needs {least}"
+        );
+        // Smaller: the window follows, the panel is held, the composer stays whole.
+        window.set_default_size(600, 420);
+        assert!(
+            crate::testutil::pump_until(&ctx, 5, || column.height() <= 430),
+            "the window shrank"
+        );
+        room(&panel);
+        crate::testutil::settle(&ctx);
+        let (_, most) = panel.limits();
+        assert!(panel.shelf.scroller.max_content_height() <= most.max(1));
+        let bounds = composer.compute_bounds(&column).expect("composer bounds");
+        assert!(
+            bounds.y() + bounds.height() <= column.height() as f32 + 0.5,
+            "the composer is whole: {bounds:?} in {}",
+            column.height()
+        );
+        window.destroy();
+        CHOSEN_HEIGHT.with(|c| c.set(None));
+    }
+
+    /// A card waiting on the user stays through a beat, also one that finished and then started
+    /// waiting within it; the card that finished beside it leaves.
+    #[test]
+    #[ignore = "native GTK; run alone in an isolated display"]
+    fn native_a_card_waiting_on_the_user_never_leaves() {
+        crate::testutil::gtk_init().expect("GTK init");
+        let ctx = glib::MainContext::default();
+        let t = Rc::new(transcript(&[
+            subagent("s1", "Explore"),
+            subagent("s2", "Plan"),
+            subagent("s3", "Review"),
+        ]));
+        let agents: Rc<RefCell<Vec<SubagentSummary>>> = Rc::new(RefCell::new(t.subagents()));
+        let slot: Rc<RefCell<Option<Rc<ActivityPanel>>>> = Rc::default();
+        let panel = ActivityPanel::new(|_| {}, {
+            let (t, agents, slot) = (t.clone(), agents.clone(), slot.clone());
+            move || {
+                if let Some(panel) = slot.borrow().as_ref() {
+                    panel.set(&t, &agents.borrow());
+                }
+            }
+        });
+        panel.beat.set(Duration::from_millis(40));
+        *slot.borrow_mut() = Some(panel.clone());
+        panel.set(&t, &agents.borrow());
+        // s2 asks from the start; s1 finishes, then s3 finishes and starts asking within its beat.
+        agents.borrow_mut()[1].waiting_on_user = true;
+        agents.borrow_mut()[0].status = ToolStatus::Completed;
+        agents.borrow_mut()[2].status = ToolStatus::Completed;
+        panel.set(&t, &agents.borrow());
+        agents.borrow_mut()[2].status = ToolStatus::Running;
+        agents.borrow_mut()[2].waiting_on_user = true;
+        panel.set(&t, &agents.borrow());
+        assert!(
+            crate::testutil::pump_until(&ctx, 5, || panel.cards.borrow().len() == 2),
+            "the finished card left"
+        );
+        pump_for(&ctx, Duration::from_millis(400));
+        let keys: Vec<Key> = panel.cards.borrow().iter().map(|c| c.key.clone()).collect();
+        assert_eq!(keys, [Key::Agent("s2".into()), Key::Agent("s3".into())]);
+        assert!(panel
+            .cards
+            .borrow()
+            .iter()
+            .all(|c| !c.widget.has_css_class("bubble-out")));
+        slot.borrow_mut().take();
+    }
+
+    /// The focus on a card that leaves moves to the card before it, else the one after; with
+    /// no card left it goes to the fallback, the composer in the app.
+    #[test]
+    #[ignore = "native GTK; run alone in an isolated display"]
+    fn native_focus_moves_off_a_card_that_leaves() {
+        let ctx = crate::testutil::native_init();
+        CHOSEN_HEIGHT.with(|c| c.set(None));
+        let t = Rc::new(transcript(&[
+            subagent("s1", "Explore"),
+            subagent("s2", "Plan"),
+        ]));
+        let agents: Rc<RefCell<Vec<SubagentSummary>>> = Rc::new(RefCell::new(t.subagents()));
+        let slot: Rc<RefCell<Option<Rc<ActivityPanel>>>> = Rc::default();
+        let panel = ActivityPanel::new(|_| {}, {
+            let (t, agents, slot) = (t.clone(), agents.clone(), slot.clone());
+            move || {
+                if let Some(panel) = slot.borrow().as_ref() {
+                    panel.set(&t, &agents.borrow());
+                }
+            }
+        });
+        panel.beat.set(Duration::from_millis(40));
+        *slot.borrow_mut() = Some(panel.clone());
+        let handed = Rc::new(Cell::new(0));
+        panel.set_focus_fallback({
+            let handed = handed.clone();
+            move || handed.set(handed.get() + 1)
+        });
+        let window = gtk4::Window::builder()
+            .default_width(600)
+            .default_height(500)
+            .child(panel.widget())
+            .build();
+        window.present();
+        panel.set(&t, &agents.borrow());
+        panel.set_expanded(true);
+        assert!(crate::testutil::pump_until(&ctx, 5, || panel
+            .revealer()
+            .is_child_revealed()));
+        crate::testutil::settle(&ctx);
+        let second = panel.cards.borrow()[1].widget.clone();
+        second.grab_focus();
+        assert!(second.has_focus());
+        agents.borrow_mut()[1].status = ToolStatus::Completed;
+        panel.set(&t, &agents.borrow());
+        assert!(
+            crate::testutil::pump_until(&ctx, 5, || panel.cards.borrow().len() == 1),
+            "the card left"
+        );
+        let first = panel.cards.borrow()[0].widget.clone();
+        assert!(first.has_focus(), "the focus went to its neighbour");
+        assert_eq!(handed.get(), 0);
+        agents.borrow_mut()[0].status = ToolStatus::Completed;
+        panel.set(&t, &agents.borrow());
+        assert!(
+            crate::testutil::pump_until(&ctx, 5, || panel.cards.borrow().is_empty()),
+            "the last card left"
+        );
+        assert_eq!(handed.get(), 1, "with no card left the fallback has it");
+        slot.borrow_mut().take();
+        window.destroy();
+    }
+
+    /// The handle is a vertical slider with a name and a value; its keys are the steps.
+    #[test]
+    #[ignore = "native GTK; run alone in an isolated display"]
+    fn native_the_grip_is_a_named_vertical_slider_moved_by_keys() {
+        let ctx = crate::testutil::native_init();
+        CHOSEN_HEIGHT.with(|c| c.set(None));
+        let t = transcript(&[subagent("s1", "Explore")]);
+        let panel = ActivityPanel::new(|_| {}, || {});
+        let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        column.append(
+            &gtk4::Box::builder()
+                .vexpand(true)
+                .height_request(TRANSCRIPT_STANDIN)
+                .build(),
+        );
+        column.append(panel.widget());
+        let window = gtk4::Window::builder()
+            .default_width(600)
+            .default_height(800)
+            .child(&column)
+            .build();
+        window.present();
+        panel.set(&t, &t.subagents());
+        assert!(!panel.grip.is_visible(), "no handle on a closed panel");
+        panel.set_expanded(true);
+        assert!(crate::testutil::pump_until(&ctx, 5, || panel
+            .revealer()
+            .is_child_revealed()));
+        crate::testutil::settle(&ctx);
+        panel.set_room(column.height(), column.height() - panel.widget().height());
+        crate::testutil::settle(&ctx);
+        assert!(panel.grip.is_visible() && panel.grip.is_focusable());
+        assert_eq!(panel.grip.accessible_role(), gtk4::AccessibleRole::Slider);
+        let widget: &gtk4::Widget = panel.grip.upcast_ref();
+        assert!(crate::testutil::has_accessible_label(
+            widget,
+            "Resize the activity panel"
+        ));
+        assert!(crate::testutil::has_accessible_orientation(
+            widget,
+            gtk4::Orientation::Vertical
+        ));
+        let (lo, hi) = panel.limits();
+        assert!(lo > 0 && hi >= lo, "limits {lo}..{hi}");
+        // Steps from where it is, held to the limits.
+        let start = panel.current_height();
+        for (key, by) in [
+            (gtk4::gdk::Key::Up, RESIZE_STEP),
+            (gtk4::gdk::Key::Page_Up, RESIZE_STEP * 4),
+            (gtk4::gdk::Key::Down, -RESIZE_STEP),
+        ] {
+            let before = CHOSEN_HEIGHT
+                .with(Cell::get)
+                .unwrap_or_else(|| panel.current_height());
+            assert_eq!(key_step(key), Some(by));
+            panel.resize_to(before + by);
+            let after = CHOSEN_HEIGHT.with(Cell::get).expect("chosen");
+            assert_eq!(after, clamp_height(before + by, panel.limits()), "{key:?}");
+        }
+        assert!(CHOSEN_HEIGHT.with(Cell::get).is_some_and(|h| h != start));
+        crate::testutil::settle(&ctx);
+        let now = CHOSEN_HEIGHT.with(Cell::get).expect("chosen");
+        assert!(crate::testutil::has_accessible_value_now(
+            widget,
+            f64::from(now)
+        ));
+        window.destroy();
         CHOSEN_HEIGHT.with(|c| c.set(None));
     }
 

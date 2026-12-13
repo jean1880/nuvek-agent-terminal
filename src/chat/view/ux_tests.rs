@@ -1263,6 +1263,14 @@ fn native_agent_cards_fit_and_take_the_keyboard() {
                     .into()
             })
             .collect();
+        assert!(
+            cards[0].has_css_class("glow-agent"),
+            "the running card glows, which its empty state word leaves to"
+        );
+        assert!(
+            cards[1..].iter().all(|c| !c.has_css_class("glow-agent")),
+            "no other card glows"
+        );
         assert_eq!(
             states,
             ["", "waiting on you", "completed", "failed", "unknown"]

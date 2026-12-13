@@ -424,6 +424,50 @@ pub fn has_accessible_label(widget: &gtk4::Widget, label: &str) -> bool {
     }
 }
 
+/// Whether `widget`'s accessible orientation is `orientation`, as GTK's own test check reads it.
+pub fn has_accessible_orientation(widget: &gtk4::Widget, orientation: gtk4::Orientation) -> bool {
+    use gtk4::glib::translate::{IntoGlib, ToGlibPtr};
+    use gtk4::prelude::*;
+    let accessible = widget.upcast_ref::<gtk4::Accessible>();
+    // SAFETY: `accessible` is a live GtkAccessible for the call, the property takes one
+    // GtkOrientation, and a non-NULL result is a newly allocated message we free.
+    unsafe {
+        let message = gtk4::ffi::gtk_test_accessible_check_property(
+            accessible.to_glib_none().0,
+            gtk4::ffi::GTK_ACCESSIBLE_PROPERTY_ORIENTATION,
+            orientation.into_glib(),
+        );
+        if message.is_null() {
+            true
+        } else {
+            gtk4::glib::ffi::g_free(message.cast());
+            false
+        }
+    }
+}
+
+/// Whether `widget`'s accessible current value is `value`, as GTK's own test check reads it.
+pub fn has_accessible_value_now(widget: &gtk4::Widget, value: f64) -> bool {
+    use gtk4::glib::translate::ToGlibPtr;
+    use gtk4::prelude::*;
+    let accessible = widget.upcast_ref::<gtk4::Accessible>();
+    // SAFETY: `accessible` is a live GtkAccessible for the call, the property takes one double,
+    // and a non-NULL result is a newly allocated message we free.
+    unsafe {
+        let message = gtk4::ffi::gtk_test_accessible_check_property(
+            accessible.to_glib_none().0,
+            gtk4::ffi::GTK_ACCESSIBLE_PROPERTY_VALUE_NOW,
+            value,
+        );
+        if message.is_null() {
+            true
+        } else {
+            gtk4::glib::ffi::g_free(message.cast());
+            false
+        }
+    }
+}
+
 /// Whether `widget`'s accessible busy state is `busy`, as GTK's own test check reads it.
 pub fn has_accessible_busy(widget: &gtk4::Widget, busy: bool) -> bool {
     use gtk4::glib::translate::ToGlibPtr;

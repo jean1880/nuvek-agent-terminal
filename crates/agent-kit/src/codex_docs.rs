@@ -1,6 +1,8 @@
 //! The repository instruction files of a delegated Codex worker. Codex loads none for a folder
 //! it is told not to trust, which a worker's is (`codex_distrust_override`), so the app reads
-//! them as Codex would and sends them itself. Call off the UI thread.
+//! them as Codex would and sends them itself. They are read from the root thread's checkout,
+//! never the worker's worktree: they reach the worker as developer instructions, which outrank
+//! its task, so a file it wrote must not become one. Call off the UI thread.
 
 use std::io::Read;
 use std::os::fd::AsRawFd;
@@ -28,12 +30,26 @@ pub struct ProjectInstructions {
     pub notices: Vec<String>,
 }
 
-/// The instruction files Codex would load for `cwd`: in each folder from the project root down,
-/// the first of `AGENTS.override.md`, `AGENTS.md` and the user's
+/// Where a worker runs, when that is a worktree the supervisor made: from its lease record,
+/// never from the worktree's own `.git` file, which the worker writes.
+#[derive(Debug, Clone, Copy)]
+pub struct WorkerTree<'a> {
+    pub worktree: &'a Path,
+    pub source_repo: &'a Path,
+}
+
+/// The instruction files of a worker running in `cwd`, read from the checkout holding `folder`,
+/// the root thread's: in each folder from that project root down to where `cwd` is in `tree`
+/// (or, with none, in that checkout), the first of `AGENTS.override.md`, `AGENTS.md` and the user's
 /// `project_doc_fallback_filenames`, within their `project_doc_max_bytes` together. Settings
 /// come from the user's `config.toml` in `codex_home` alone. Nothing for a project that file
 /// marks untrusted (Codex loads none there either), and nothing that leads outside the project.
-pub fn codex_project_instructions(codex_home: Option<&Path>, cwd: &Path) -> ProjectInstructions {
+pub fn codex_project_instructions(
+    codex_home: Option<&Path>,
+    folder: &Path,
+    cwd: &Path,
+    tree: Option<WorkerTree<'_>>,
+) -> ProjectInstructions {
     let mut out = ProjectInstructions::default();
     let config = codex_home
         .and_then(|home| read_start(&home.join("config.toml"), READ_CAP))
@@ -47,23 +63,28 @@ pub fn codex_project_instructions(codex_home: Option<&Path>, cwd: &Path) -> Proj
         None => DEFAULT_MAX_BYTES,
     };
     let markers = strings(&config, "project_root_markers").unwrap_or_else(|| vec![".git".into()]);
-    let root = cwd
+    let root = folder
         .ancestors()
         .find(|dir| {
             markers
                 .iter()
                 .any(|marker| dir.join(marker).symlink_metadata().is_ok())
         })
-        .unwrap_or(cwd);
-    let mut folders: Vec<&Path> = Vec::new();
-    for dir in cwd.ancestors() {
-        folders.push(dir);
-        if dir == root {
-            break;
-        }
+        .unwrap_or(folder);
+    let below = cwd
+        .strip_prefix(tree.map_or(root, |tree| tree.worktree))
+        .unwrap_or(Path::new(""));
+    let mut folders = vec![root.to_path_buf()];
+    for part in below.components() {
+        let next = folders[folders.len() - 1].join(part);
+        folders.push(next);
     }
-    folders.reverse();
-    if marked_untrusted(&config, &folders, main_repository(root).as_deref()) {
+    // The checkout may itself be a linked worktree of the user's; its `.git` is theirs.
+    let mains = [
+        tree.map(|tree| tree.source_repo.to_path_buf()),
+        main_repository(root),
+    ];
+    if marked_untrusted(&config, folders.iter().chain(mains.iter().flatten())) {
         return out;
     }
     let mut names = vec!["AGENTS.override.md".to_owned(), "AGENTS.md".to_owned()];
@@ -92,7 +113,7 @@ pub fn codex_project_instructions(codex_home: Option<&Path>, cwd: &Path) -> Proj
             continue;
         };
         let shown = path.strip_prefix(root).unwrap_or(&path).display();
-        // The worker writes its worktree: a link there must not read a file elsewhere.
+        // A link in the repository must not read a file elsewhere.
         let Some(text) = read_inside(&path, &real_root) else {
             out.notices.push(format!(
                 "Left {shown} out of the worker's instructions: it is not a readable file inside \
@@ -172,12 +193,12 @@ fn main_repository(root: &Path) -> Option<PathBuf> {
     common.parent().map(Path::to_path_buf)
 }
 
-fn marked_untrusted(config: &Table, folders: &[&Path], main: Option<&Path>) -> bool {
+fn marked_untrusted<'a>(config: &Table, mut folders: impl Iterator<Item = &'a PathBuf>) -> bool {
     let Some(projects) = config.get("projects").and_then(Value::as_table) else {
         return false;
     };
-    folders.iter().copied().chain(main).any(|folder| {
-        [Some(folder.to_path_buf()), folder.canonicalize().ok()]
+    folders.any(|folder| {
+        [Some(folder.clone()), folder.canonicalize().ok()]
             .into_iter()
             .flatten()
             .filter_map(|folder| projects.get(folder.to_str()?))
@@ -188,6 +209,15 @@ fn marked_untrusted(config: &Table, folders: &[&Path], main: Option<&Path>) -> b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// [`codex_project_instructions`] for a root thread in `checkout` itself, no worktree.
+    fn read(home: &Path, cwd: &Path) -> ProjectInstructions {
+        let checkout = cwd
+            .ancestors()
+            .find(|dir| dir.join(".git").exists())
+            .expect("a checkout");
+        codex_project_instructions(Some(home), checkout, cwd, None)
+    }
 
     /// A repository with a linked worktree: `(dir, codex home, main checkout, worktree)`.
     fn tree() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
@@ -217,7 +247,7 @@ mod tests {
         write(&wt.join("AGENTS.md"), "root doc");
         write(&wt.join("sub/AGENTS.md"), "shadowed");
         write(&wt.join("sub/AGENTS.override.md"), "sub override");
-        let got = codex_project_instructions(Some(&home), &wt.join("sub"));
+        let got = read(&home, &wt.join("sub"));
         assert_eq!(
             got.text.as_deref(),
             Some(
@@ -234,11 +264,11 @@ mod tests {
         std::fs::remove_file(wt.join("AGENTS.md")).expect("remove");
         write(&wt.join("CLAUDE.md"), "fallback doc");
         let named = "project_doc_fallback_filenames = [\"../AGENTS.md\", \"CLAUDE.md\"]\n";
-        assert!(!codex_project_instructions(Some(&home), &wt)
+        assert!(!read(&home, &wt)
             .text
             .is_some_and(|t| t.contains("fallback doc")));
         write(&home.join("config.toml"), named);
-        let text = codex_project_instructions(Some(&home), &wt).text;
+        let text = read(&home, &wt).text;
         assert!(text.is_some_and(|t| t.ends_with("--- CLAUDE.md ---\nfallback doc")));
     }
 
@@ -248,9 +278,7 @@ mod tests {
         let key = format!("sk-ant-api03-{}", "a1B2".repeat(20));
         write(&wt.join("AGENTS.md"), &format!("key {key} é"));
         write(&wt.join("sub/AGENTS.md"), "never reached");
-        let whole = codex_project_instructions(Some(&home), &wt)
-            .text
-            .expect("text");
+        let whole = read(&home, &wt).text.expect("text");
         assert!(!whole.contains(&key), "{whole}");
         let redacted = redact(&format!("key {key} é"));
         // One byte short of the file: the two-byte last letter goes, not half of it.
@@ -259,14 +287,14 @@ mod tests {
             &home.join("config.toml"),
             &format!("project_doc_max_bytes = {limit}\n"),
         );
-        let got = codex_project_instructions(Some(&home), &wt.join("sub"));
+        let got = read(&home, &wt.join("sub"));
         let text = got.text.expect("text");
         assert!(text.contains(&redacted[..limit - 1]), "{text}");
         assert!(!text.contains('é'), "{text}");
         assert!(got.notices.iter().any(|n| n.starts_with("Cut AGENTS.md")));
 
         write(&home.join("config.toml"), "project_doc_max_bytes = 0\n");
-        assert_eq!(codex_project_instructions(Some(&home), &wt).text, None);
+        assert_eq!(read(&home, &wt).text, None);
     }
 
     #[test]
@@ -281,13 +309,50 @@ mod tests {
                 )
             };
             write(&home.join("config.toml"), &entry("untrusted"));
-            assert_eq!(
-                codex_project_instructions(Some(&home), &wt.join("sub")),
-                ProjectInstructions::default()
-            );
+            assert_eq!(read(&home, &wt.join("sub")), ProjectInstructions::default());
             write(&home.join("config.toml"), &entry("trusted"));
-            assert!(codex_project_instructions(Some(&home), &wt).text.is_some());
+            assert!(read(&home, &wt).text.is_some());
         }
+    }
+
+    /// The files are the root checkout's, at the levels the worker's folder has in its own
+    /// worktree: what the worker writes there is never read, and its `.git` file says nothing.
+    #[test]
+    fn a_worktrees_files_come_from_the_root_checkout() {
+        let (_dir, home, repo, wt) = tree();
+        std::fs::create_dir_all(repo.join("sub/deeper")).expect("folder");
+        std::fs::create_dir_all(wt.join("only-here")).expect("folder");
+        write(&repo.join("AGENTS.md"), "user's root doc");
+        write(&repo.join("sub/AGENTS.md"), "user's sub doc");
+        write(&wt.join("AGENTS.override.md"), "worker wrote this");
+        write(&wt.join("sub/AGENTS.override.md"), "and this");
+        write(&wt.join("only-here/AGENTS.md"), "and this too");
+        write(&wt.join(".git"), "gitdir: /nowhere\n");
+        let tree = WorkerTree {
+            worktree: &wt,
+            source_repo: &repo,
+        };
+        // The root thread may sit anywhere in its checkout.
+        let read = |cwd: &Path| {
+            codex_project_instructions(Some(&home), &repo.join("sub/deeper"), cwd, Some(tree))
+        };
+        let top = format!("{PREAMBLE}\n\n--- AGENTS.md ---\nuser's root doc");
+        assert_eq!(read(&wt).text.as_deref(), Some(top.as_str()));
+        assert_eq!(
+            read(&wt.join("sub")).text,
+            Some(format!("{top}\n\n--- sub/AGENTS.md ---\nuser's sub doc"))
+        );
+        // A level the checkout does not have is skipped.
+        assert_eq!(read(&wt.join("only-here")).text, Some(top));
+        // The source repository comes from the lease record.
+        write(
+            &home.join("config.toml"),
+            &format!(
+                "[projects.\"{}\"]\ntrust_level = \"untrusted\"\n",
+                repo.display()
+            ),
+        );
+        assert_eq!(read(&wt), ProjectInstructions::default());
     }
 
     #[test]
@@ -298,7 +363,7 @@ mod tests {
         std::os::unix::fs::symlink(wt.join(".."), wt.join("up")).expect("link");
         assert_eq!(read_inside(&wt.join("up/AGENTS.md"), &wt), None);
         std::fs::create_dir(wt.join("sub/AGENTS.md")).expect("folder");
-        let got = codex_project_instructions(Some(&home), &wt.join("sub"));
+        let got = read(&home, &wt.join("sub"));
         assert_eq!(got.text, None);
         assert_eq!(got.notices.len(), 2, "{:?}", got.notices);
     }

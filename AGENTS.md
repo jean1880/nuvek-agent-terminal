@@ -944,12 +944,16 @@ Architectural mandates, standards, and workflows for this codebase.
 - **The app supplies a Codex child's instruction files**: Codex loads no `AGENTS.md` for an
   untrusted folder and has no setting for it (0.161), so before each process
   `Supervisor::load_project_instructions` reads them off the main thread
-  (`agent_kit::codex_docs`), as Codex picks them: from the project root
-  (`project_root_markers`) down to the worker's folder, the first of `AGENTS.override.md`,
+  (`agent_kit::codex_docs`) from the **root thread's checkout**, never the worker's worktree, as
+  Codex picks them: from the project root (`project_root_markers`) down to where the worker's
+  folder is in its worktree (a level the checkout lacks is skipped), the first of
+  `AGENTS.override.md`,
   `AGENTS.md` and `project_doc_fallback_filenames` in each, within `project_doc_max_bytes`
   together, redacted. Those settings come from the user's own `config.toml` alone, and a
-  project it marks untrusted gets none. A file leading outside the repository is left out (the
-  worker writes its worktree), with a note in its thread. They go as `developerInstructions`,
+  project it marks untrusted gets none (the source repository comes from the worker's lease
+  record). A worker's own edits to `AGENTS.md` never become its instructions: a sandboxed
+  command writes its worktree unasked, and these outrank its task. A file leading outside the
+  repository is left out (judged on the opened descriptor), with a note in its thread. They go as `developerInstructions`,
   after the user's own, so Codex's `instructionSources` does not list them, and a resumed
   thread keeps the ones it started with (observed live); they rank above the
   user-role message Codex would have made of them, and the preamble says they grant nothing.

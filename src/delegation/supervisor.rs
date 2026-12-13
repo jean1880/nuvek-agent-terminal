@@ -875,11 +875,21 @@ mod tests {
     #[test]
     fn a_codex_workers_next_process_is_told_its_repositorys_instructions() {
         in_context(async {
-            let (_dir, sup, root) = harness();
+            let (dir, sup, root) = harness();
             let worker = spawned(&sup.spawn_worker(&root, spawn_request("w")).await.unwrap());
             pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
             let mut spec = sup.state.borrow().child_specs[&worker].clone();
-            std::fs::write(spec.cwd.join("AGENTS.md"), "repository doc").unwrap();
+            // A worker in a worktree of its own, which it writes; the root's folder is `dir`.
+            let worktree = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("AGENTS.md"), "the user's doc").unwrap();
+            std::fs::write(worktree.path().join("AGENTS.override.md"), "planted").unwrap();
+            spec.cwd = worktree.path().to_owned();
+            spec.lease = Some(super::super::workspace::WorktreeLease {
+                source_repo: dir.path().to_owned(),
+                worktree: worktree.path().to_owned(),
+                branch: "w".to_owned(),
+                base_commit: "0".to_owned(),
+            });
             let told = || {
                 sup.state.borrow().workers[&worker]
                     .project_instructions
@@ -893,11 +903,12 @@ mod tests {
             sup.load_project_instructions(&spec).await;
             let docs = told().expect("instructions");
             assert!(
-                docs.ends_with("--- AGENTS.md ---\nrepository doc"),
+                docs.ends_with("--- AGENTS.md ---\nthe user's doc"),
                 "{docs}"
             );
-            // Gone from the folder, gone from the next process.
-            std::fs::remove_file(spec.cwd.join("AGENTS.md")).unwrap();
+            assert!(!docs.contains("planted"), "{docs}");
+            // Gone from the checkout, gone from the next process.
+            std::fs::remove_file(dir.path().join("AGENTS.md")).unwrap();
             sup.load_project_instructions(&spec).await;
             assert_eq!(told(), None);
         });

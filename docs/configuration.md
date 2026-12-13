@@ -200,8 +200,9 @@ names no working folder (or a relative one) starts in the conversation's folder.
 
 Delegated Codex workers load no project `.codex/` configuration (no project model, effort, MCP
 servers, hooks, exec rules or sandbox settings), even in a repository you trust. They are still
-told the repository's `AGENTS.md` files (and your `project_doc_fallback_filenames`), unless your
-own Codex configuration marks the project untrusted.
+told the repository's `AGENTS.md` files (and your `project_doc_fallback_filenames`) as they are
+in the conversation's folder, not the worker's worktree, unless your own Codex configuration
+marks the project untrusted.
 
 Delegated Codex workers inherit too, by default, from your own Codex configuration: the
 `[mcp_servers]` of `$CODEX_HOME/config.toml` (`~/.codex/config.toml`). A project's

@@ -740,16 +740,34 @@ impl Supervisor {
             .and_then(|w| w.project_instructions.clone())
     }
 
+    /// The supervisor's record of the worktree a worker runs in: its own lease, or that of the
+    /// worker whose tree it shares.
+    fn lease_holding(&self, spec: &ChildSpec) -> Option<super::workspace::WorktreeLease> {
+        spec.lease.clone().or_else(|| {
+            self.state
+                .borrow()
+                .child_specs
+                .values()
+                .filter_map(|other| other.lease.as_ref())
+                .find(|lease| spec.cwd.starts_with(&lease.worktree))
+                .cloned()
+        })
+    }
+
     /// Reads a Codex worker's repository instruction files, which its Codex will not load from
-    /// the untrusted folder it runs in, for the process about to start.
+    /// the untrusted folder it runs in, for the process about to start: from the root thread's
+    /// checkout, never a worktree a worker writes.
     pub(super) async fn load_project_instructions(&self, spec: &ChildSpec) {
         if spec.driver != Driver::Codex {
             return;
         }
-        let Some(resolved) = (self.services.resolve)(&spec.profile) else {
+        let (Some(resolved), Some(folder)) = (
+            (self.services.resolve)(&spec.profile),
+            self.root_folder(&spec.root),
+        ) else {
             return;
         };
-        let (env, cwd) = (resolved.env, spec.cwd.clone());
+        let (env, cwd, lease) = (resolved.env, spec.cwd.clone(), self.lease_holding(spec));
         let read = gtk4::gio::spawn_blocking(move || {
             let child = crate::codex_home::child_env(&crate::codex_home::Inputs {
                 inherited: std::env::vars().collect(),
@@ -758,7 +776,15 @@ impl Supervisor {
                 clear: env.unset,
             });
             let home = crate::codex_home::resolve(&child).ok();
-            agent_kit::codex_docs::codex_project_instructions(home.as_deref(), &cwd)
+            agent_kit::codex_docs::codex_project_instructions(
+                home.as_deref(),
+                std::path::Path::new(&folder),
+                &cwd,
+                lease.as_ref().map(|l| agent_kit::codex_docs::WorkerTree {
+                    worktree: &l.worktree,
+                    source_repo: &l.source_repo,
+                }),
+            )
         })
         .await;
         let Ok(mut read) = read else {

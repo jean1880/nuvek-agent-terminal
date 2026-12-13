@@ -254,7 +254,6 @@ impl ImageGallery {
             gtk4::ContentFit::Cover,
             &Rc::new(t.agent.clone()),
             Some(&open),
-            images::Detail::Thumbnail,
         );
         tile.add_css_class("gallery-tile");
         tile.set_halign(gtk4::Align::Center);

@@ -1289,6 +1289,10 @@ The graph is a snapshot: confirm what it says in the source before editing. Refr
   such array needs the same treatment.
 - **Update tests alongside** any change to detection, startup-command,
   path-resolution, config-serialization or migration logic.
+- **A reply can be late, missing or orphaned**: a new request answered later (by an agent
+  process, the store or a worker thread) gets a test for each: the reply comes after the run,
+  item or view it was for has changed; it never comes, and the waiting ends; the process or view
+  it belongs to goes first. Leave one out only where it cannot happen, and say why in the PR.
 
 ## 🛠️ Development Workflow
 

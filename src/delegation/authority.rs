@@ -73,9 +73,13 @@ fn agy_mcp(input: &Value) -> Effect {
 pub(crate) fn effect(driver: Driver, tool: &str, input: &Value) -> Effect {
     match driver {
         Driver::Claude => match tool {
-            "Read" | "Glob" | "Grep" | "LS" | "TodoWrite" | "AskUserQuestion" => Effect::Read,
+            "Read" | "Glob" | "Grep" | "LS" | "AskUserQuestion" => Effect::Read,
+            // Todo bookkeeping: `TodoWrite` is the older name of the `Task*` list tools.
+            "TodoWrite" | "TaskCreate" | "TaskGet" | "TaskList" | "TaskUpdate" => Effect::Read,
             "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => Effect::Edit,
-            "Bash" | "BashOutput" | "KillShell" => Effect::Exec,
+            // `Monitor` runs a shell command; `BashOutput`, `KillShell` and `TaskStop` read or
+            // end a background one.
+            "Bash" | "BashOutput" | "KillShell" | "Monitor" | "TaskStop" => Effect::Exec,
             "WebFetch" | "WebSearch" => Effect::Network,
             "Task" | "Agent" => Effect::Delegate,
             t => mcp_prefixed(t).unwrap_or(Effect::Unknown),
@@ -290,12 +294,15 @@ impl ChildAuthority {
         path_auto_matchable(abs, worktree, self.home()) && canonically_inside(abs, worktree)
     }
 
-    /// A sandboxed Claude worker's `Bash` call that stays in the sandbox: allowed without a card
-    /// (the sandbox, not a card, keeps it to the worktree). Anything else that runs commands
-    /// still asks.
+    /// A sandboxed Claude worker's `Bash` call that does not ask to leave the sandbox runs unasked
+    /// (the sandbox, not a card, keeps it to the worktree). `BashOutput`, `KillShell` and
+    /// `TaskStop` start nothing: they read or end a background command the worker already
+    /// started, so they follow the same conditions. `Monitor` is not here: its `ws` form opens a
+    /// socket itself, so the sandbox cannot be assumed to cover it. Anything else that runs
+    /// commands still asks.
     fn sandboxed_command(&self, tool: &str, input: &Value) -> bool {
         self.params.driver == Driver::Claude
-            && tool == "Bash"
+            && matches!(tool, "Bash" | "BashOutput" | "KillShell" | "TaskStop")
             && self.params.sandboxed.is_some()
             && self.worktree().is_some()
             && self.params.task_mode.writes()
@@ -385,6 +392,17 @@ impl ChildAuthority {
                         None => "to use tools it cannot recognise",
                     }
                 ),
+            };
+        }
+        // `Monitor`'s `ws` form opens a WebSocket itself (no shell, no sandbox): network too.
+        if self.params.driver == Driver::Claude
+            && tool == "Monitor"
+            && input.get("ws").is_some_and(|ws| !ws.is_null())
+            && self.params.capabilities.is_some()
+            && !self.allows(Capability::Network)
+        {
+            return GateVerdict::Deny {
+                reason: "this agent's parent did not allow it network access".to_owned(),
             };
         }
         if self.params.task_mode == TaskMode::Plan {
@@ -519,6 +537,12 @@ mod tests {
             ("Bash", Effect::Exec),
             ("BashOutput", Effect::Exec),
             ("KillShell", Effect::Exec),
+            ("Monitor", Effect::Exec),
+            ("TaskStop", Effect::Exec),
+            ("TaskCreate", Effect::Read),
+            ("TaskGet", Effect::Read),
+            ("TaskList", Effect::Read),
+            ("TaskUpdate", Effect::Read),
             ("WebFetch", Effect::Network),
             ("WebSearch", Effect::Network),
             ("Task", Effect::Delegate),
@@ -1804,10 +1828,37 @@ mod tests {
             }
             let stays = json!({"command": "ls", "dangerouslyDisableSandbox": false});
             assert!(is_allow(&gate.judge("Bash", &stays, None)));
-            // Only `Bash` itself; the background-shell tools still ask.
-            for tool in ["BashOutput", "KillShell"] {
-                assert_eq!(gate.judge(tool, &ls, None), GateVerdict::Defer, "{tool}");
+            // The background-shell tools start nothing: allowed under the same conditions.
+            let shell = json!({"bash_id": "bash_1"});
+            let declared_edit = f.gate_with(Driver::Claude, mode, Some(vec![Capability::Edit]));
+            for tool in ["BashOutput", "KillShell", "TaskStop"] {
+                assert!(is_allow(&gate.judge(tool, &shell, None)), "{tool}");
+                assert!(is_deny(&declared_edit.judge(tool, &shell, None)), "{tool}");
             }
+            // `Monitor` is not covered by the sandbox (its `ws` form opens a socket itself): it
+            // always asks, and a nested agent launch through it is refused.
+            assert_eq!(
+                gate.judge("Monitor", &ls, None),
+                GateVerdict::Defer,
+                "{mode:?}"
+            );
+            // The `ws` form needs `network` when capabilities are declared.
+            let ws = json!({"ws": {"url": "wss://example.com/s"}, "description": "d", "timeout_ms": 1000});
+            assert_eq!(gate.judge("Monitor", &ws, None), GateVerdict::Defer);
+            let exec_only = f.gate_with(Driver::Claude, mode, Some(vec![Capability::Exec]));
+            assert!(is_deny(&exec_only.judge("Monitor", &ws, None)));
+            let net = f.gate_with(
+                Driver::Claude,
+                mode,
+                Some(vec![Capability::Exec, Capability::Network]),
+            );
+            assert_eq!(net.judge("Monitor", &ws, None), GateVerdict::Defer);
+            assert!(is_deny(&gate.judge(
+                "Monitor",
+                &json!({"command": "claude -p x"}),
+                None
+            )));
+            assert!(is_deny(&declared_edit.judge("Monitor", &ls, None)));
             // A command that launches an agent CLI is refused, sandbox or not.
             let nested = json!({"command": "claude -p 'do it'"});
             assert!(is_deny(&gate.judge("Bash", &nested, None)));
@@ -1888,5 +1939,27 @@ mod tests {
             claude_sandbox_broken: Rc::new(|| false),
         });
         assert_eq!(shared.judge("Bash", &ls, None), GateVerdict::Defer);
+    }
+
+    /// A writing Claude worker's web tools: refused when its parent declared capabilities
+    /// without `network`, allowed on to the normal gate when it declared `network` or nothing.
+    #[test]
+    fn a_writing_claude_workers_web_tools_follow_the_declared_network_capability() {
+        let f = Fixture::new();
+        for mode in [TaskMode::Ask, TaskMode::AcceptEdits] {
+            for tool in ["WebFetch", "WebSearch"] {
+                let input = json!({"url": "https://example.com", "query": "x"});
+                let none = f.gate(Driver::Claude, mode);
+                assert_eq!(none.judge(tool, &input, None), GateVerdict::Defer, "{tool}");
+                let no_net = f.gate_with(
+                    Driver::Claude,
+                    mode,
+                    Some(vec![Capability::Edit, Capability::Exec]),
+                );
+                assert!(is_deny(&no_net.judge(tool, &input, None)), "{tool}");
+                let net = f.gate_with(Driver::Claude, mode, Some(vec![Capability::Network]));
+                assert_eq!(net.judge(tool, &input, None), GateVerdict::Defer, "{tool}");
+            }
+        }
     }
 }

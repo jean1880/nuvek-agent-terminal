@@ -2988,6 +2988,9 @@ pub(super) struct Runtime {
     /// How long a task handed to a child may wait for its turn to open before the worker is
     /// failed as stalled; `None` is [`super::deferred::TASK_START_DEADLINE`] (tests shorten it).
     pub task_start_deadline: Option<std::time::Duration>,
+    /// When a run's parent is first told it is still running, then how often again; `None`
+    /// is the limits' `run_check_in_after_ms` and `run_check_in_every_ms` (tests shorten it).
+    pub run_check_in: Option<(std::time::Duration, std::time::Duration)>,
     /// Per root, its children's news not yet given to it, and what it was already shown
     /// (see `wake.rs`).
     pub wakes: HashMap<WorkerId, agent_core::delegation::wake::Queue>,

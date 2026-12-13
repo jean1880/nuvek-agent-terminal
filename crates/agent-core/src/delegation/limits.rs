@@ -63,8 +63,11 @@ pub struct Limits {
     pub list_page_default: u32,
     pub list_page_max: u32,
     // Runs and continuations.
-    pub run_deadline_default_ms: u64,
-    pub run_deadline_max_ms: u64,
+    /// How long a run works before its parent is told it is still running. Nothing is
+    /// cancelled: the parent decides whether to look at it.
+    pub run_check_in_after_ms: u64,
+    /// How often the parent is told again while the same run goes on.
+    pub run_check_in_every_ms: u64,
     pub continuations_per_task: u8,
     // L2 scan.
     pub l2_scan_depth: u32,
@@ -127,8 +130,8 @@ impl Default for Limits {
             ack_batch_max: 100,
             list_page_default: DEFAULT_LIST_LIMIT,
             list_page_max: 100,
-            run_deadline_default_ms: 15 * 60 * 1000,
-            run_deadline_max_ms: 120 * 60 * 1000,
+            run_check_in_after_ms: 15 * 60 * 1000,
+            run_check_in_every_ms: 30 * 60 * 1000,
             continuations_per_task: super::mailbox::ContinuationBudget::MAX,
             l2_scan_depth: 8,
             l2_scan_entries: 4096,

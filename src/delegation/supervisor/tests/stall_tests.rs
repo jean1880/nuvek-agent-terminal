@@ -493,6 +493,40 @@ fn a_wait_on_a_wedged_store_returns_within_its_timeout() {
     });
 }
 
+/// A long run is never stopped for its length: its parent is told it is still running, and
+/// told again while it goes on; once the run ends, nothing more is said of it.
+#[test]
+fn a_long_run_is_only_reported_to_its_parent_never_stopped() {
+    in_context(async {
+        let (dir, sup, root) = queued_harness(WriterConfig::default());
+        let r = root_session(&sup, dir.path(), &root).await;
+        sup.state.borrow_mut().run_check_in =
+            Some((Duration::from_millis(300), Duration::from_millis(400)));
+        let (worker, run) = one_holding(&sup, &root).await;
+        let still = || r.prompts().matches("still running after").count();
+        pump_until(|| still() >= 2).await;
+        assert_eq!(
+            sup.state.borrow().workers[&worker].run.as_ref(),
+            Some(&run),
+            "the run goes on"
+        );
+        let stored = run_state(&sup, run.as_str());
+        assert!(
+            matches!(stored.as_deref(), Some("reserved" | "running")),
+            "the stored run is still open: {stored:?}"
+        );
+
+        sup.complete_run_with(&worker, TurnState::Completed, None, done());
+        pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
+        settle().await;
+        let told = still();
+        glib::timeout_future(Duration::from_millis(1200)).await;
+        settle().await;
+        assert_eq!(still(), told, "a late timer for an ended run says nothing");
+        stop(&sup).await;
+    });
+}
+
 /// An idle wait sleeps until something changes: its cancel ends it at once, and a message
 /// committed in its tree ends the next one at once, though its timeout is far off.
 #[test]

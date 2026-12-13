@@ -479,26 +479,82 @@ impl Supervisor {
             self.arm_task_start(&entry.worker, run);
         }
         if let Some(run) = run {
-            let sup = self.weak.clone();
-            let worker = entry.worker.clone();
-            let timeout = self.limits.run_deadline_default_ms;
-            gtk4::glib::spawn_future_local(async move {
-                gtk4::glib::timeout_future(std::time::Duration::from_millis(timeout)).await;
-                if let Some(s) = sup.upgrade() {
-                    let session = {
-                        let state = s.state.borrow();
-                        state
-                            .workers
-                            .get(&worker)
-                            .filter(|w| w.run.as_ref() == Some(&run))
-                            .and_then(|w| w.session())
-                    };
-                    if let Some(session) = session {
-                        s.cancel_bound_run(&worker, &run, "Delegated run deadline elapsed");
-                        session.note("Delegated run deadline elapsed.");
-                    }
+            self.arm_check_in(&entry.worker, run);
+        }
+    }
+    /// Tells `worker`'s parent that its run is still going, once it has gone on for
+    /// `run_check_in_after_ms` and again every `run_check_in_every_ms` while that same run
+    /// goes on. Nothing is stopped: a run may rightly work for hours, and only its parent can
+    /// tell whether it should. A timer for a run that ended or was replaced does nothing.
+    fn arm_check_in(self: &Rc<Self>, worker: &WorkerId, run: RunId) {
+        let (first, every) = self.state.borrow().run_check_in.unwrap_or((
+            std::time::Duration::from_millis(self.limits.run_check_in_after_ms),
+            std::time::Duration::from_millis(self.limits.run_check_in_every_ms),
+        ));
+        let sup = self.weak.clone();
+        let worker = worker.clone();
+        gtk4::glib::spawn_future_local(async move {
+            let started = std::time::Instant::now();
+            let mut delay = first;
+            loop {
+                gtk4::glib::timeout_future(delay).await;
+                let Some(s) = sup.upgrade() else {
+                    return;
+                };
+                if !s.runs(&worker, &run) {
+                    return;
                 }
-            });
+                s.check_in(&worker, &run, started.elapsed()).await;
+                delay = every;
+            }
+        });
+    }
+    /// Whether `run` is still `worker`'s current run.
+    fn runs(&self, worker: &WorkerId, run: &RunId) -> bool {
+        self.state.borrow().workers.get(worker).is_some_and(|w| {
+            w.run.as_ref() == Some(run) && !matches!(w.row.state.as_str(), "stopping" | "closed")
+        })
+    }
+    /// Puts "still running" on `worker`'s page, where its parent's wait and read see it, and
+    /// wakes a root parent with it.
+    async fn check_in(
+        self: &Rc<Self>,
+        worker: &WorkerId,
+        run: &RunId,
+        running: std::time::Duration,
+    ) {
+        let minutes = running.as_secs() / 60;
+        let text = format!(
+            "still running after {minutes} minutes; nothing was stopped. Look at its work with \
+             cross_agent_read or cross_agent_wait if you want to know how it is going; \
+             cross_agent_cancel stops it."
+        );
+        let Some(notice) = self.publication(
+            worker,
+            Envelope::new(Event::Notice { text: text.clone() }),
+            Some(EventCategory::Lifecycle),
+        ) else {
+            return;
+        };
+        let published = self
+            .services
+            .durable("note a long delegated run", move |s| {
+                Ok(s.publish_delegation_event(&notice)?.seq)
+            })
+            .await;
+        match published {
+            Ok(seq) => {
+                info!(%worker, %run, minutes, "delegated run still running; parent told");
+                self.state_changed(worker);
+                self.queue_wake(
+                    worker,
+                    None,
+                    agent_core::delegation::wake::Outcome::StillRunning,
+                    &text,
+                    agent_core::delegation::wake::Shown::Event(seq),
+                );
+            }
+            Err(e) => warn!(%worker, %run, ?e, "could not note a long delegated run"),
         }
     }
     pub(super) fn drain_deferred(self: &Rc<Self>, worker: &WorkerId) {

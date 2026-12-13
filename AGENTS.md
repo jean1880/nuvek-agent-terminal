@@ -723,7 +723,10 @@ Architectural mandates, standards, and workflows for this codebase.
   `CallDispatcher::delivered`), a notice only after
   `MAX_CONSECUTIVE_WAKES` wakes without the user, and dropped once the user stops the root (until
   the user speaks) or its thread closes. A root in dangerous permissive mode is woken the same
-  way (the cap on wakes without the user still applies).
+  way (the cap on wakes without the user still applies). A run is never stopped for its length:
+  after 15 minutes, and every 30 while the same run goes on, a "still running" notice goes on the
+  child's page, where its parent's wait and read see it, and wakes a root parent
+  (`Supervisor::arm_check_in`); a timer for a run that ended or was replaced says nothing.
 - **Closing or losing one worker never leaves its siblings stale**: a `Close` or
   `GenerationExited` bumps the tree's authority epoch to fence what was in flight and revokes
   only that subtree; `commit_revoke` moves every other worker's token from the replaced epoch to

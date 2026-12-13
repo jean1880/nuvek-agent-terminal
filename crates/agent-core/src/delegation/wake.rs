@@ -45,6 +45,8 @@ pub enum Outcome {
     Failed,
     /// A message it sent its parent (`cross_agent_send` to `parent`): a report, a question.
     Message,
+    /// Its run has been going a long while. Only news: the run goes on, nothing is stopped.
+    StillRunning,
 }
 
 impl Outcome {
@@ -54,6 +56,7 @@ impl Outcome {
             Self::Interrupted => "finished: interrupted",
             Self::Failed => "finished: failed",
             Self::Message => "sent you a message",
+            Self::StillRunning => "is still running",
         }
     }
 }

@@ -797,6 +797,11 @@ impl ActivityMap {
         self.live.update(&self.activity.borrow());
     }
 
+    /// A finished background task whose card is still here.
+    pub(super) fn ended_task(&self, key: &TaskKey) -> Option<PanelTask> {
+        self.live.ended_task(key)
+    }
+
     /// What runs in the background: a card each.
     pub(super) fn set_tasks(&self, tasks: Vec<PanelTask>) {
         if self.live.set_tasks(tasks) {
@@ -1322,9 +1327,11 @@ impl super::Inner {
             let Some(inner) = weak.upgrade() else { return };
             inner.activity_queued.set(false);
             inner.label_needs(inner.header.is_narrow());
-            inner.map.refresh_live();
+            // A shown Map draws its cards with its rows.
             if inner.map_shown() {
                 inner.map.refresh();
+            } else {
+                inner.map.refresh_live();
             }
             let listeners: Vec<_> = inner.activity_listeners.borrow().clone();
             for listener in listeners {

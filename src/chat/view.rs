@@ -1583,7 +1583,8 @@ impl Inner {
                 // One that has just finished can still be read once more.
                 let task = self
                     .listed_task(key)
-                    .or_else(|| self.activity_panel.ended_task(key));
+                    .or_else(|| self.activity_panel.ended_task(key))
+                    .or_else(|| self.map.ended_task(key));
                 if let Some(task) = task {
                     self.open_task_output(&task);
                 }

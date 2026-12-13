@@ -16,12 +16,11 @@ use std::time::Duration;
 
 use agent_core::activity::{Activity, EndKind, TrackId, TrackState, MAIN};
 use agent_core::panel_layout::focus_after_removal;
-use gtk4::glib;
 use gtk4::prelude::*;
 
 use super::activity_map::{state_text, track_name, MapEvent};
 use super::activity_panel::{
-    bubble_out_for, departure, glow_class, set_glow, Departure, Key, PanelTask, BEAT, BUBBLE_IN,
+    bubble_in, glow_class, schedule_leave, set_glow, Beat, Key, Leaves, PanelTask, TaskKey, BEAT,
 };
 use super::background::kind_text;
 use super::model::task_name;
@@ -95,6 +94,7 @@ fn track_spec(a: &Activity, t: TrackId, waiting: &HashSet<String>) -> Spec {
     let end = match track.state {
         _ if waiting => None,
         TrackState::Running => None,
+        // Uncollected is a worker that completed; only its result is still to be taken.
         TrackState::Joined(_) | TrackState::Uncollected => Some(End::Well),
         TrackState::Ended(EndKind::Failed) => Some(End::Badly),
         TrackState::Ended(EndKind::Stopped | EndKind::Closed) => Some(End::Other),
@@ -171,13 +171,17 @@ pub(super) struct LiveCard {
     openable: bool,
     pub widget: gtk4::Widget,
     pub label: gtk4::Label,
-    /// It was last drawn finished: it leaves after its beat.
-    ended: Cell<bool>,
-    /// It was last drawn waiting on the user.
-    waiting: Cell<bool>,
-    /// Counts its changes between finished and not, so a beat that was armed for one state finds
-    /// out if the card has been in another since.
-    epoch: Cell<u32>,
+    beat: Beat,
+}
+
+impl Leaves for LiveCard {
+    fn widget(&self) -> &gtk4::Widget {
+        &self.widget
+    }
+
+    fn beat(&self) -> &Beat {
+        &self.beat
+    }
 }
 
 impl LiveCard {
@@ -211,23 +215,13 @@ impl LiveCard {
             Key::Agent(_) => "card-agent",
             Key::Task(_) => "card-task",
         });
-        // New: it bubbles in. The class goes again, so showing the Map later does not play it
-        // over.
-        widget.add_css_class("bubble-in");
-        let weak = widget.downgrade();
-        glib::timeout_add_local_once(BUBBLE_IN, move || {
-            if let Some(widget) = weak.upgrade() {
-                widget.remove_css_class("bubble-in");
-            }
-        });
+        bubble_in(&widget);
         Rc::new(Self {
             key: spec.key.clone(),
             openable: spec.openable,
             widget,
             label,
-            ended: Cell::new(false),
-            waiting: Cell::new(false),
-            epoch: Cell::new(0),
+            beat: Beat::default(),
         })
     }
 
@@ -254,26 +248,8 @@ impl LiveCard {
                 self.widget.remove_css_class(class);
             }
         }
-        self.waiting.set(spec.waiting);
-        let ended = spec.end.is_some();
-        if self.ended.replace(ended) == ended {
-            return false;
-        }
-        self.epoch.set(self.epoch.get().wrapping_add(1));
-        if !ended {
-            self.widget.remove_css_class("bubble-out");
-        }
-        ended
-    }
-
-    /// Whether the card leaves now, its beat having been armed at `armed`.
-    fn departure(&self, armed: u32) -> Departure {
-        departure(
-            armed,
-            self.epoch.get(),
-            self.ended.get(),
-            self.waiting.get(),
-        )
+        self.beat.waiting.set(spec.waiting);
+        self.beat.mark(&self.widget, spec.end.is_some())
     }
 }
 
@@ -329,6 +305,11 @@ impl LiveCards {
         gone.retain(|t| !relisted(t));
         gone.extend(old.into_iter().filter(|t| !relisted(t)));
         true
+    }
+
+    /// A background task that is no longer listed and still has its card.
+    pub fn ended_task(&self, key: &TaskKey) -> Option<PanelTask> {
+        self.gone.borrow().iter().find(|t| t.key() == *key).cloned()
     }
 
     /// Keeps who waits on the user for the next [`Self::update`]. True when that changed.
@@ -400,7 +381,7 @@ impl LiveCards {
             }
         }
         for card in &beats {
-            self.begin_beat(card);
+            schedule_leave(self, card, self.beat.get(), Self::retire);
         }
     }
 
@@ -416,39 +397,10 @@ impl LiveCards {
         }
     }
 
-    /// A finished card's beat: after it, the card leaves, unless by then it has changed state
-    /// (it ran again), waits on the user, or the Map is gone.
-    fn begin_beat(self: &Rc<Self>, card: &Rc<LiveCard>) {
-        let armed = card.epoch.get();
-        let (this, card) = (Rc::downgrade(self), Rc::downgrade(card));
-        glib::timeout_add_local_once(self.beat.get(), move || {
-            let (Some(this), Some(card)) = (this.upgrade(), card.upgrade()) else {
-                return;
-            };
-            if card.departure(armed) == Departure::Stay {
-                return;
-            }
-            let Some(bubble) = bubble_out_for(crate::brand::animations_enabled()) else {
-                this.retire(&card);
-                return;
-            };
-            card.widget.add_css_class("bubble-out");
-            let (this, card) = (Rc::downgrade(&this), Rc::downgrade(&card));
-            glib::timeout_add_local_once(bubble, move || {
-                let (Some(this), Some(card)) = (this.upgrade(), card.upgrade()) else {
-                    return;
-                };
-                if card.departure(armed) == Departure::Leave {
-                    this.retire(&card);
-                }
-            });
-        });
-    }
-
     /// Takes a finished card off; the ones under it close up.
-    fn retire(&self, card: &Rc<LiveCard>) {
+    fn retire(&self, card: &LiveCard) {
         let cards = self.cards.borrow().clone();
-        let Some(at) = cards.iter().position(|c| Rc::ptr_eq(c, card)) else {
+        let Some(at) = cards.iter().position(|c| std::ptr::eq(c.as_ref(), card)) else {
             return;
         };
         if card.widget.has_focus() {
@@ -465,7 +417,6 @@ impl LiveCards {
 #[cfg(test)]
 mod tests {
     use super::super::activity_map::ActivityMap;
-    use super::super::activity_panel::TaskKey;
     use super::*;
     use agent_core::event::{
         BackgroundTask, BackgroundTaskKind, Envelope, Event, ItemKind, ItemStatus,
@@ -664,7 +615,41 @@ mod tests {
         assert!(crate::testutil::pump_until(&ctx, 5, || {
             inner.map.live.cards.borrow().is_empty()
         }));
+
+        // A finished task's card still opens it once the panel has dropped its own copy.
+        view.apply(&Envelope::new(Event::BackgroundTasks {
+            tasks: vec![task("u").task],
+        }));
+        assert!(crate::testutil::pump_until(&ctx, 5, || {
+            inner.map.live.cards.borrow().len() == 1
+        }));
+        inner.map.live.beat.set(Duration::from_secs(3600));
+        view.apply(&Envelope::new(Event::BackgroundTasks { tasks: Vec::new() }));
+        crate::testutil::settle(&ctx);
+        let key = task("u").key();
+        inner.activity_panel.clear_finished();
+        assert!(inner.activity_panel.ended_task(&key).is_none());
+        inner.open_card(&Key::Task(key));
+        assert!(inner.task_panel.borrow().is_some(), "its output opens");
         window.destroy();
+    }
+
+    /// The desktop's animations off until dropped, a failed test included.
+    struct AnimationsOff(gtk4::Settings, bool);
+
+    impl AnimationsOff {
+        fn new() -> Self {
+            let settings = gtk4::Settings::default().expect("settings");
+            let was = settings.is_gtk_enable_animations();
+            settings.set_gtk_enable_animations(false);
+            Self(settings, was)
+        }
+    }
+
+    impl Drop for AnimationsOff {
+        fn drop(&mut self) {
+            self.0.set_gtk_enable_animations(self.1);
+        }
     }
 
     /// The focus on a card that leaves moves to the one before it, else the one after, else to
@@ -673,8 +658,7 @@ mod tests {
     #[ignore = "native GTK; run alone in an isolated display"]
     fn native_a_leaving_map_card_hands_its_focus_on_and_a_waiting_one_stays() {
         let ctx = crate::testutil::native_init();
-        let settings = gtk4::Settings::default().expect("settings");
-        settings.set_gtk_enable_animations(false);
+        let _still = AnimationsOff::new();
         let activity = Rc::new(std::cell::RefCell::new(Activity::new()));
         for (id, name) in [("s1", "Survey"), ("s2", "Port"), ("s3", "Check")] {
             activity.borrow_mut().apply_root(&subagent(id, name), None);
@@ -725,7 +709,6 @@ mod tests {
             "{focused:?}"
         );
         assert!(map.live.cards.borrow().is_empty());
-        settings.set_gtk_enable_animations(true);
         window.destroy();
     }
 }

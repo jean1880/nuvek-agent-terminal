@@ -286,7 +286,7 @@ struct State {
     mode: Mode,
     running_turn: bool,
     alive: bool,
-    commands: Vec<AgentCommand>,
+    commands: Rc<[AgentCommand]>,
     native_id: Option<String>,
 }
 
@@ -1312,7 +1312,7 @@ impl ChatSession {
             mode: open.mode,
             running_turn: false,
             alive: false,
-            commands: Vec::new(),
+            commands: Rc::default(),
             native_id: open.resume.clone(),
         };
         let inner = Rc::new(Inner {
@@ -2324,7 +2324,7 @@ impl Inner {
                 self.wake_mode_changed(*mode);
             }
             Event::CommandsChanged { commands } => {
-                self.state.borrow_mut().commands = commands.clone();
+                self.state.borrow_mut().commands = commands.as_slice().into();
             }
             Event::ApprovalRequested { tool, input, .. } => {
                 if let Some(req) = &env.request {
@@ -6851,7 +6851,7 @@ impl Inner {
             state.model = installed.model;
             state.effort = installed.effort;
             state.native_id = installed.native_id;
-            state.commands.clear();
+            state.commands = Rc::default();
             state.running_turn = false;
             state.mode = new_mode;
         }
@@ -8447,6 +8447,10 @@ impl ChatBackend for ChatSession {
 
     fn control(&self, control: Control) -> String {
         self.inner.control(control)
+    }
+
+    fn driver(&self) -> Driver {
+        self.inner.adapter.borrow().driver()
     }
 
     fn status(&self) -> SessionStatus {

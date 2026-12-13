@@ -770,7 +770,7 @@ pub(super) fn unstarted_status(
         running_turn: false,
         alive: false,
         capabilities,
-        commands: Vec::new(),
+        commands: Default::default(),
         images_refused,
         remote,
     }

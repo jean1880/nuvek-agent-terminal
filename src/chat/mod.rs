@@ -79,6 +79,10 @@ pub type ControlReply = std::boxed::Box<dyn FnOnce(Result<serde_json::Value, Str
 /// What the view can ask of a thread. Results come back as envelopes through the sink given
 /// to the backend at construction (including `ControlResult` for `control`).
 pub trait ChatBackend {
+    /// The agent's driver alone, for what runs on every streamed delta.
+    fn driver(&self) -> Driver {
+        self.status().driver
+    }
     /// Current canonical scope, including a queued worker before its first process event.
     /// The view must not guess a process generation from a registry row.
     fn worker_scope(
@@ -402,7 +406,9 @@ pub struct SessionStatus {
     pub running_turn: bool,
     pub alive: bool,
     pub capabilities: agent_core::caps::Capabilities,
-    pub commands: Vec<agent_core::event::AgentCommand>,
+    /// The agent's command catalogue, shared rather than copied: a status is read for every
+    /// streamed delta.
+    pub commands: std::rc::Rc<[agent_core::event::AgentCommand]>,
     /// Why this session takes no images although its agent can, when it cannot: Codex on
     /// another machine, which reads an image from a path ([`agent_core::remote::takes_images`]).
     /// `capabilities.image_input` is then false too.

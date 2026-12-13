@@ -243,6 +243,8 @@ pub(crate) struct Inner {
     /// Where the agent process ran when it last started ([`ChatBackend::launch_source`]);
     /// `None` before the first live start.
     shown_source: RefCell<Option<Option<String>>>,
+    /// What the header's agent chip was last drawn from: redrawn only on a change.
+    shown_chip: RefCell<Option<AgentChip>>,
     requests: Rc<Requests>,
     /// Both agents' model lists for the picker (`None`: the backend's `ListModels`).
     models: RefCell<Option<Rc<dyn ModelSource>>>,
@@ -492,6 +494,7 @@ impl ChatView {
                 context_warning: Cell::new(ContextWarning::default()),
                 warn_latch: Cell::new(WarnLatch::default()),
                 shown_source: RefCell::new(None),
+                shown_chip: RefCell::new(None),
                 requests: Rc::new(Requests::default()),
                 models: RefCell::new(None),
                 model_conn: Cell::new(None),
@@ -874,6 +877,7 @@ impl ChatView {
         inner.disconnect_models();
         inner.model_conn.set(Some(id));
         *inner.models.borrow_mut() = Some(source);
+        inner.shown_chip.take();
     }
 
     /// Shows the usage indicator in the header, filtered to the thread's current agent, and
@@ -890,6 +894,7 @@ impl ChatView {
         inner.header.set_usage(indicator.widget());
         *inner.account.borrow_mut() = Some(status);
         *inner.usage.borrow_mut() = Some(indicator);
+        inner.shown_chip.take();
     }
 
     /// Opens the model picker (what the header's agent chip does).
@@ -1135,7 +1140,7 @@ impl Inner {
 
     fn apply(self: &Rc<Self>, env: &Envelope) {
         self.note_image(env);
-        let driver = self.backend.status().driver;
+        let driver = self.backend.driver();
         for id in model::begun(env, driver) {
             self.activity_panel.tell(activity_panel::News::Began(id));
         }
@@ -1692,13 +1697,25 @@ impl Inner {
             .borrow()
             .as_ref()
             .and_then(|source| source.current_server());
+        let chip = AgentChip {
+            driver: status.driver,
+            server,
+            model,
+            pending_model: status.pending_model,
+            effort: status.effort,
+            commands: status.commands,
+        };
+        if self.shown_chip.borrow().as_ref() == Some(&chip) {
+            return;
+        }
         self.header.set_agent(
-            status.driver,
-            server.as_deref(),
-            model.as_deref(),
-            status.pending_model.as_deref(),
-            status.effort.as_deref(),
+            chip.driver,
+            chip.server.as_deref(),
+            chip.model.as_deref(),
+            chip.pending_model.as_deref(),
+            chip.effort.as_deref(),
         );
+        *self.shown_chip.borrow_mut() = Some(chip);
         // A new thread's empty transcript lights its agent's dot; a switch moves the light.
         self.transcript.set_agent(status.driver);
         // The composer's hint names the agent too: it must follow a switch, which arrives as
@@ -2511,6 +2528,17 @@ impl ComposerHost for Inner {
     }
 }
 
+/// What the header's agent chip, the empty transcript and the composer's hint follow.
+#[derive(PartialEq)]
+struct AgentChip {
+    driver: Driver,
+    server: Option<String>,
+    model: Option<String>,
+    pending_model: Option<String>,
+    effort: Option<String>,
+    commands: Rc<[agent_core::event::AgentCommand]>,
+}
+
 /// The composer's hint for the thread's CURRENT agent: its name and the triggers it backs.
 fn placeholder_text(status: &SessionStatus) -> String {
     // `@` works for every agent: the agent's own list (Claude) or the app's index of the folder.
@@ -3169,10 +3197,58 @@ pub(crate) mod tests {
             running_turn: false,
             alive: true,
             capabilities: agent_core::caps::Capabilities::of(driver),
-            commands: Vec::new(),
+            commands: Default::default(),
             images_refused: None,
             remote: false,
         }
+    }
+
+    #[test]
+    #[ignore = "constructs GTK widgets; run on a private display"]
+    fn a_delta_redraws_no_chip_and_a_status_change_still_reaches_it() {
+        crate::testutil::gtk_init().expect("GTK init");
+        crate::testutil::adw_init().expect("adw init");
+        let mut status = status_of(Driver::Claude);
+        status.commands = vec![agent_core::event::AgentCommand {
+            name: "commit".into(),
+            description: None,
+            argument_hint: None,
+            kind: agent_core::event::AgentCommandKind::Skill,
+        }]
+        .into();
+        let backend = StubBackend::with_status(status);
+        let view = ChatView::new(backend.clone());
+        let inner = view.imp().inner.borrow().clone().expect("inner");
+        let delta = Envelope::new(Event::ContentDelta {
+            stream: agent_core::event::StreamKind::Assistant,
+            text: "word ".into(),
+        })
+        .item("reply");
+        inner.apply(&delta);
+        let drawn = |inner: &Inner| {
+            let chip = inner.shown_chip.borrow();
+            let chip = chip.as_ref().expect("drawn");
+            (chip.model.clone(), Rc::clone(&chip.commands))
+        };
+        let (model, commands) = drawn(&inner);
+        assert_eq!(model, None);
+        assert!(
+            Rc::ptr_eq(&commands, &backend.status.borrow().commands),
+            "the catalogue is shared, not copied"
+        );
+        let holders = Rc::strong_count(&commands);
+        for _ in 0..20 {
+            inner.apply(&delta);
+        }
+        assert_eq!(
+            Rc::strong_count(&commands),
+            holders,
+            "no delta keeps a copy"
+        );
+
+        backend.status.borrow_mut().model = Some("sonnet".into());
+        inner.apply(&delta);
+        assert_eq!(drawn(&inner).0.as_deref(), Some("sonnet"));
     }
 
     #[test]
@@ -7224,7 +7300,7 @@ pub(crate) mod tests {
                 running_turn: false,
                 alive: true,
                 capabilities: caps.clone(),
-                commands: Vec::new(),
+                commands: Default::default(),
                 images_refused: None,
                 remote: false,
             };
@@ -7332,7 +7408,7 @@ pub(crate) mod tests {
             running_turn: false,
             alive: true,
             capabilities: agent_core::caps::Capabilities::codex(),
-            commands: Vec::new(),
+            commands: Default::default(),
             images_refused: None,
             remote: false,
         };

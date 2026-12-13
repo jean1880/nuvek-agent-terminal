@@ -1926,7 +1926,7 @@ pub(super) mod tests {
                 capabilities: agent_core::claude::ClaudeAdapter::new()
                     .capabilities()
                     .clone(),
-                commands: Vec::new(),
+                commands: Default::default(),
                 images_refused: None,
                 remote: false,
             }

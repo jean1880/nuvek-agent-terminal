@@ -7,6 +7,7 @@ use tokio::sync::oneshot;
 impl Supervisor {
     pub(super) fn release_waits(&self, worker: &WorkerId) {
         self.state.borrow_mut().waits.retain(|_, w| w != worker);
+        self.state_changed(worker);
     }
 }
 

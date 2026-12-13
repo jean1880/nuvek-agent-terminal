@@ -312,9 +312,15 @@ impl CallDispatcher for Supervisor {
         }
     }
     fn cancel(&self, conn: ConnId, id: u64) {
-        let mut state = self.state.borrow_mut();
-        state.waits.remove(&(conn, id));
-        state.pages.remove(&(conn, id));
+        let waiting = {
+            let mut state = self.state.borrow_mut();
+            state.pages.remove(&(conn, id));
+            state.waits.remove(&(conn, id))
+        };
+        // A cancelled wait ends now, not at its next change or its timeout.
+        if let Some(worker) = waiting {
+            self.state_changed(&worker);
+        }
     }
     fn closed(&self, conn: ConnId) {
         // A connection its own credential still held: the bridge went away (a rotation or a
@@ -322,6 +328,14 @@ impl CallDispatcher for Supervisor {
         // Local runner's client may connect again with the same token; the others cannot, so
         // the worker needs a rebind, and says why, durably, where `list` and the activity panel can
         // see it.
+        let ended: Vec<WorkerId> = self
+            .state
+            .borrow()
+            .waits
+            .iter()
+            .filter(|((c, _), _)| *c == conn)
+            .map(|(_, w)| w.clone())
+            .collect();
         let lost = {
             let mut state = self.state.borrow_mut();
             state.waits.retain(|(c, _), _| *c != conn);
@@ -334,6 +348,9 @@ impl CallDispatcher for Supervisor {
                 Some((worker, w.driver))
             })
         };
+        for waiter in &ended {
+            self.state_changed(waiter);
+        }
         let Some((worker, driver)) = lost else {
             return;
         };
@@ -1770,6 +1787,10 @@ impl Supervisor {
             .insert((conn, id), caller.clone());
         let until = Instant::now() + Duration::from_millis(r.timeout_ms.unwrap_or(10000) as u64);
         loop {
+            // Registered before the read, so a commit between the read and the wait still ends
+            // the wait: it is woken by commits in its tree, a cancel or its close, never by a
+            // timer.
+            let changed = self.changed(caller);
             // A cancelled wait reads nothing more; its answer is dropped by the bridge.
             if !self.state.borrow().waits.contains_key(&(conn, id)) {
                 return Ok(json!({"api_version":1,"events":[],"messages":[],"timed_out":false}));
@@ -1810,7 +1831,8 @@ impl Supervisor {
                 }
                 return Ok(page);
             }
-            glib::timeout_future(Duration::from_millis(25)).await;
+            let left = until.saturating_duration_since(Instant::now());
+            let _ = glib::future_with_timeout(left, changed).await;
         }
     }
     /// `request` from `caller`, ready for [`Self::accept`]: the limits, the live processes of

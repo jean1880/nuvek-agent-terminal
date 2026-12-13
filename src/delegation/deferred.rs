@@ -192,6 +192,8 @@ impl Supervisor {
             Accepted::New(a) => a,
         };
         self.notify_spoke(caller, &target);
+        // A wait in this tree may be for this message.
+        self.state_changed(caller);
         if direction == Direction::ChildToParent {
             // Queued for the parent's mailbox; a root also hears it without asking.
             if let Some(id) = a.message.clone() {

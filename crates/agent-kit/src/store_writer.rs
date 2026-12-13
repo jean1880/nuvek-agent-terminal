@@ -902,6 +902,7 @@ fn run(store: &Store, rx: &Receiver<Op>, shared: &Shared, stop: &mut Vec<Sender<
             // The app's other connections are still open, so closing this one does not
             // checkpoint: do it now (PASSIVE, never waiting on a reader), so the last commits
             // do not sit in the WAL until the next run.
+            store.end_streams();
             do_checkpoint(store, &mut wal_reported);
             return;
         }
@@ -1676,6 +1677,46 @@ mod tests {
             Err(StoreError::WriterGone)
         ));
         assert_eq!(writer.pending(), 0);
+    }
+
+    #[test]
+    fn what_open_streams_held_is_checkpointed_at_shutdown() {
+        let (_dir, path, handle) = setup();
+        let writer = handle.writer().expect("writer").clone();
+        let t = create(&handle);
+        for event in [
+            Event::ItemStarted {
+                kind: ItemKind::AssistantMessage,
+                title: String::new(),
+                input: None,
+                parent: None,
+            },
+            Event::ContentDelta {
+                stream: StreamKind::Assistant,
+                text: "the last words".to_owned(),
+            },
+        ] {
+            handle
+                .append_event(&t, None, &Envelope::new(event).item("x"))
+                .expect("queued");
+        }
+        // The reader stays open, so closing the writer's connection checkpoints nothing.
+        assert_eq!(writer.shutdown(Duration::from_secs(10)), Shutdown::Drained);
+        // `immutable` reads the database file alone, as if the WAL were lost.
+        let main = rusqlite::Connection::open_with_flags(
+            format!("file:{}?immutable=1", path.display()),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+        )
+        .expect("open");
+        let stored: String = main
+            .query_row(
+                "SELECT group_concat(envelope_json, '') FROM events",
+                [],
+                |r| r.get(0),
+            )
+            .expect("events");
+        // The held word, masked as any cut word is.
+        assert!(stored.contains("the last ****"), "{stored}");
     }
 
     #[test]

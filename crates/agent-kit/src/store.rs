@@ -1717,26 +1717,7 @@ impl Drop for Store {
                 held.retain(|(p, _)| p != path);
             }
         }
-        let ends = self.streams.get_mut().finish_all();
-        if ends.iter().all(|end| end.text.is_empty()) {
-            return;
-        }
-        if !self.conn.is_autocommit() {
-            tracing::warn!(
-                streams = ends.len(),
-                "the store closed inside a transaction; what its open streams held is lost"
-            );
-            return;
-        }
-        let result = self
-            .scope(rusqlite::TransactionBehavior::Immediate)
-            .and_then(|tx| {
-                self.store_stream_ends(None, ends, true)?;
-                tx.commit()
-            });
-        if let Err(e) = result {
-            tracing::warn!(error = %e, "could not store the end of open streams at close");
-        }
+        self.end_streams();
     }
 }
 
@@ -1977,6 +1958,31 @@ impl Store {
     #[cfg(test)]
     pub(crate) fn set_delta_gate(&self, enabled: bool) {
         self.streams.borrow_mut().enabled = enabled;
+    }
+
+    /// Ends every delta stream still open, storing what each held, redacted. A store does this
+    /// as it drops; the writer does it first, so its last checkpoint takes those rows too.
+    pub(crate) fn end_streams(&self) {
+        let ends = self.streams.borrow_mut().finish_all();
+        if ends.iter().all(|end| end.text.is_empty()) {
+            return;
+        }
+        if !self.conn.is_autocommit() {
+            tracing::warn!(
+                streams = ends.len(),
+                "the store closed inside a transaction; what its open streams held is lost"
+            );
+            return;
+        }
+        let result = self
+            .scope(rusqlite::TransactionBehavior::Immediate)
+            .and_then(|tx| {
+                self.store_stream_ends(None, ends, true)?;
+                tx.commit()
+            });
+        if let Err(e) = result {
+            tracing::warn!(error = %e, "could not store the end of open streams at close");
+        }
     }
 
     /// Sets this connection's automatic checkpoint threshold in pages (0: off; SQLite's default

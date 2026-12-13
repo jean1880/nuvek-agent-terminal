@@ -134,22 +134,41 @@ impl Client {
     }
 
     pub async fn call(&self, call: Call) -> Result<CallOutcome, ToolError> {
-        let timeout = Duration::from_millis(u64::from(call.timeout_ms));
-        tokio::time::timeout(timeout, async {
+        // Tokio timers cannot schedule arbitrarily far into the future; waits longer than a year
+        // rely on the supervisor's own timer and cancel-on-drop rather than a local timer.
+        const MAX_CLIENT_TIMEOUT_MS: u64 = 365 * 24 * 3600 * 1000;
+        let timeout_ms = call.timeout_ms;
+        let run = async {
             self.ready().await?;
             let id = call.id;
             let (reply, result) = oneshot::channel();
-            self.commands.try_send(Command::Call(call, reply)).map_err(|_| {
-                ToolError::new(ErrorCode::CapacityReached, "the delegation bridge is busy")
-            })?;
-            let mut cancel = CancelOnDrop { id, commands: self.commands.clone(), armed: true };
+            self.commands
+                .try_send(Command::Call(call, reply))
+                .map_err(|_| {
+                    ToolError::new(ErrorCode::CapacityReached, "the delegation bridge is busy")
+                })?;
+            let mut cancel = CancelOnDrop {
+                id,
+                commands: self.commands.clone(),
+                armed: true,
+            };
             let outcome = result.await.map_err(|_| lost());
             // Answered: there is nothing left to cancel.
             cancel.armed = false;
             outcome?
-        }).await.map_err(|_| {
-            ToolError::new(ErrorCode::DeadlineExceeded, "the delegation call deadline expired; retry mutations with the same idempotency key")
-        })?
+        };
+        if timeout_ms > MAX_CLIENT_TIMEOUT_MS {
+            run.await
+        } else {
+            tokio::time::timeout(Duration::from_millis(timeout_ms), run)
+                .await
+                .map_err(|_| {
+                    ToolError::new(
+                        ErrorCode::DeadlineExceeded,
+                        "the delegation call deadline expired; retry mutations with the same idempotency key",
+                    )
+                })?
+        }
     }
 }
 

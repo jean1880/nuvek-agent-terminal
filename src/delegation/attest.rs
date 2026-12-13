@@ -598,6 +598,11 @@ impl Supervisor {
                 "rebind_required",
                 "agy bridge hello window expired",
             );
+            sup.note_bridge_issue(
+                &worker,
+                "Delegation bridge did not connect within its hello window; rebind required."
+                    .to_owned(),
+            );
             sup.begin_revoke(&data.0, RevocationEvent::GenerationExited(worker.clone()));
             if let Some(session) = data.1 {
                 session.expire_approvals("agy bridge hello window expired");

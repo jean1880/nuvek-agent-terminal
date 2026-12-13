@@ -3017,6 +3017,9 @@ pub(super) struct WorkerRt {
     /// When the worker was last seen at work (or was created): an idle worker's process is
     /// paused least recently active first, and only once idle long enough.
     pub last_active: Instant,
+    /// Recent bridge refusal/loss notices posted for this worker, keyed by notice text to throttle
+    /// repeats (including alternating reasons) within the cooldown window.
+    pub bridge_notices: HashMap<String, Instant>,
     /// The row's JSON columns as last parsed, for the registry's listings.
     pub parsed: RefCell<ParsedRow>,
 }
@@ -3766,6 +3769,7 @@ impl Supervisor {
                 agent_core::delegation::launch::ChildMcpGrants::default(),
             )),
             last_active: Instant::now(),
+            bridge_notices: HashMap::new(),
             parsed: Default::default(),
         }
     }
@@ -4609,6 +4613,7 @@ impl Supervisor {
             }
         }
         drop(state);
+        self.state_changed(root);
         self.notify_registry();
         self.schedule_wake(root, std::time::Duration::ZERO);
         self.release_closed(root);

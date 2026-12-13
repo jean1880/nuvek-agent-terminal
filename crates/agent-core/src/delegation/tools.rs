@@ -149,10 +149,13 @@ impl ToolName {
             ToolName::CrossAgentWait => {
                 "agent-terminal cross-agent delegation: wait up to timeout_ms for new events or \
                  messages from your workers or mailbox, then return the same page as \
-                 cross_agent_read. A timeout never stops a worker. A root is woken with its \
-                 children's results when idle, so it need not wait; a sub-agent that spawns \
-                 workers is not woken and should wait. A worker in state waiting with \
-                 waiting_on_user true needs the user, not you."
+                 cross_agent_read. timeout_ms has no maximum (omitted defaults to 10000 ms; 0 \
+                 returns immediately), though a very long wait may still be bounded by the \
+                 calling client's own MCP tool timeout. A wait whose explicit workers are all \
+                 closed or unknown returns immediately. A timeout never stops a worker. A root \
+                 is woken with its children's results when idle, so it need not wait; a \
+                 sub-agent that spawns workers is not woken and should wait. A worker in state \
+                 waiting with waiting_on_user true needs the user, not you."
             }
             ToolName::CrossAgentList => {
                 "agent-terminal cross-agent delegation: list the workers you started (your \
@@ -391,7 +394,7 @@ fn input_schema_with(tool: ToolName, l: &Limits) -> Value {
                 "workers": {"type": "array", "items": handle("w_"), "maxItems": l.wait_workers_max},
                 "mailbox": {"type": "boolean", "default": true},
                 "after": cursor(),
-                "timeout_ms": {"type": "integer", "minimum": 0, "maximum": l.wait_timeout_max_ms,
+                "timeout_ms": {"type": "integer", "minimum": 0,
                                "default": l.wait_timeout_default_ms},
                 "max_events": page_events,
                 "max_bytes": page_bytes
@@ -785,10 +788,9 @@ fn capabilities_output() -> Value {
             "limits": {"type": "object", "properties": {
                 "max_task_bytes": {"type": "integer"}, "max_message_bytes": {"type": "integer"},
                 "max_page_events": {"type": "integer"}, "max_page_bytes": {"type": "integer"},
-                "max_wait_ms": {"type": "integer"},
                 "live_processes": {"type": "integer", "description": "Agent processes delegated workers hold now, idle ones included. How many workers run, and how deep a tree goes, is never limited; an idle worker's process is paused after the user's idle time and resumes on its next instruction."}},
                 "required": ["max_task_bytes", "max_message_bytes", "max_page_events", "max_page_bytes",
-                             "max_wait_ms", "live_processes"]},
+                             "live_processes"]},
             "truncated": {"type": "boolean"},
             "omitted": {"type": "object", "properties": {"profiles": {"type": "integer"},
                         "models": {"type": "integer"}}, "required": ["profiles", "models"]},

@@ -409,11 +409,10 @@ fn a_frame_before_hello_or_an_unknown_tag_closes() {
 }
 
 #[test]
-fn connections_past_the_preauth_or_total_cap_close_at_once() {
+fn preauth_cap_remains_while_authenticated_connections_are_uncapped() {
     in_loop(|ctx| {
         let s = setup();
         let server = s.bind(Limits {
-            ipc_connections: 3,
             ipc_preauth: 2,
             ..fast()
         });
@@ -425,16 +424,40 @@ fn connections_past_the_preauth_or_total_cap_close_at_once() {
         assert!(third.closed_within(ctx, 5), "third unauthenticated");
         assert_eq!(server.counts(), (2, 2));
 
-        // Authenticated connections leave the pre-auth count but stay in the total.
+        // Authenticated connections leave the pre-auth count and have no total cap.
         welcomed(&mut a, ctx);
         welcomed(&mut b, ctx);
         assert_eq!(server.counts(), (2, 0));
-        let mut c = Client::connect(&path);
-        welcomed(&mut c, ctx);
-        assert_eq!(server.counts(), (3, 0));
-        let mut fourth = Client::connect(&path);
-        assert!(fourth.closed_within(ctx, 5), "fourth past the total cap");
-        assert_eq!(server.counts(), (3, 0));
+
+        let mut clients = vec![a, b];
+        for _ in 0..40 {
+            let mut c = Client::connect(&path);
+            welcomed(&mut c, ctx);
+            clients.push(c);
+        }
+        assert_eq!(server.counts(), (42, 0));
+        // Still capping unauthenticated connections even with 42 authenticated ones open.
+        let u1 = Client::connect(&path);
+        let u2 = Client::connect(&path);
+        assert!(pump_until(ctx, 5, || server.counts() == (44, 2)));
+        let mut u3 = Client::connect(&path);
+        assert!(u3.closed_within(ctx, 5), "third unauthenticated");
+        assert_eq!(server.counts(), (44, 2));
+
+        // Refusing an authenticating connection frees its pre-auth slot while authenticated
+        // connections remain open and the pre-auth cap still holds.
+        drop(u1);
+        assert!(pump_until(ctx, 5, || server.counts() == (43, 1)));
+        s.fake.refuse.set(true);
+        let mut refused = Client::connect(&path);
+        assert!(pump_until(ctx, 5, || server.counts() == (44, 2)));
+        let mut u4 = Client::connect(&path);
+        assert!(u4.closed_within(ctx, 5), "past pre-auth cap during refusal");
+        refused.hello();
+        assert!(matches!(refused.recv(ctx), Some(Frame::Refused { .. })));
+        assert!(refused.closed_within(ctx, 5));
+        assert!(pump_until(ctx, 5, || server.counts() == (43, 1)));
+        drop((u2, clients));
     });
 }
 

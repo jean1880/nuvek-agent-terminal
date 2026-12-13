@@ -745,11 +745,22 @@ Architectural mandates, standards, and workflows for this codebase.
   (`settled_epoch_for`), failing only when a revocation covered its own worker. Stop, a mode
   restriction and shutdown still cancel tree-wide. `closing_a_worker_leaves_its_siblings_current`
   proves it.
+- **Delegation socket and waits have no hidden worker ceiling**: authenticated connections on the
+  delegation socket are uncapped (only unauthenticated pre-auth connections are capped by
+  `Limits::ipc_preauth`); every refused connection and every expired hello, frame-body, or write
+  deadline logs at `warn!` with reason and peer pid (never the capability), and a refused or lost
+  worker bridge posts a throttled notice in that worker's thread (including when a Claude or
+  Local bridge disconnects and does not reconnect within `reconnect_deadline_ms`).
+  `cross_agent_wait` has no maximum `timeout_ms` (`u64`, default 10 s, 0 returns immediately;
+  `CapabilityLimits` advertises no wait timeout cap; `waits_principal` = 64, `waits_app` = 1024,
+  `wait_workers_max` = 256; `CODEX_TOOL_TIMEOUT_SEC` = 3600), sleeps in bounded chunks, and
+  returns at once on a change, cancel, caller disconnect, or when its watched workers close or
+  are revoked.
 - **A slow store write is waited for, never given up on**: the writer still commits it, so the
   supervisor awaits its write receipts (`durable_receipt`) with no timeout; only a refused,
   failed or dropped write is an error. A read is given up (`persistence_failed`) after
-  `READ_FLUSH_WAIT`, or what is left of a `cross_agent_wait`, and a state that could not be read
-  back is unknown: the tree's capabilities are dropped. A revocation's write unanswered after
+  `READ_FLUSH_WAIT` (or less, if less is left of a `cross_agent_wait`), and a state that could
+  not be read back is unknown: the tree's capabilities are dropped. A revocation's write unanswered after
   `REVOKE_WRITE_WAIT` is reported and drops them too, and is still waited for. A revocation whose write failed re-reads the
   stored epoch and always settles `revoking`; when that epoch cannot be read, or shows the write
   committed after all, every capability of the tree is dropped (`settle_failed_revoke`). A run's

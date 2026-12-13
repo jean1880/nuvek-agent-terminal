@@ -7,7 +7,7 @@ use agent_core::adapter::{Adapter, Driver};
 use agent_core::catalog::CatalogModel;
 use agent_core::delegation::{ErrorCode, ToolError};
 use agent_kit::store::Store;
-use agent_kit::store_writer::StoreHandle;
+use agent_kit::store_writer::{StoreHandle, READ_FLUSH_WAIT};
 
 use super::seam::{LocalFuture, ResolvedChild};
 use crate::account_status::Snapshot;
@@ -91,19 +91,35 @@ pub(crate) type ResolveChild = dyn Fn(&Profile) -> Option<ResolvedChild>;
 pub(crate) type MakeAdapter = dyn Fn(Driver, &str) -> Box<dyn Adapter>;
 
 impl AppServices {
-    /// A read on its own connection, after the writer's barrier (`threads::store_job`), however
-    /// long the writer takes to reach it; `None` when it is gone.
+    /// A read on its own connection, after the writer's barrier (`threads::store_job`); `None`
+    /// when it cannot be made within [`READ_FLUSH_WAIT`].
     pub(crate) async fn read<T: Send + 'static>(
         &self,
+        job: impl FnOnce(&Store) -> T + Send + 'static,
+    ) -> Option<T> {
+        self.read_within(READ_FLUSH_WAIT, job).await
+    }
+
+    /// [`Self::read`] given up after `limit`. Unlike a write, a read leaves nothing behind when
+    /// given up, so a writer that never answers its barrier holds nobody for longer.
+    pub(crate) async fn read_within<T: Send + 'static>(
+        &self,
+        limit: std::time::Duration,
         job: impl FnOnce(&Store) -> T + Send + 'static,
     ) -> Option<T> {
         let Some(path) = self.store_path.clone() else {
             return Some(job(self.handle.reader()));
         };
-        if let Some(writer) = self.handle.writer() {
-            writer.barrier_receipt().await.ok()?;
-        }
-        gtk4::gio::spawn_blocking(move || Store::open(&path).ok().map(|s| job(&s)))
+        let read = async {
+            if let Some(writer) = self.handle.writer() {
+                writer.barrier_receipt().await.ok()?;
+            }
+            gtk4::gio::spawn_blocking(move || Store::open(&path).ok().map(|s| job(&s)))
+                .await
+                .ok()
+                .flatten()
+        };
+        gtk4::glib::future_with_timeout(limit, read)
             .await
             .ok()
             .flatten()

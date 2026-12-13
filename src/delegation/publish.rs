@@ -933,6 +933,7 @@ impl Supervisor {
     }
     /// After the write ending `run` failed: whether the store holds its end all the same (read
     /// back, never assumed). If so the worker's memory follows it and its parent hears of it.
+    /// When it cannot be read, every capability of the tree is dropped.
     async fn adopt_stored_end(
         self: &std::rc::Rc<Self>,
         worker: &WorkerId,
@@ -950,7 +951,20 @@ impl Supervisor {
                 ))
             })
             .await;
-        let Some(Ok((Some(stored_run), Some(stored_worker)))) = stored else {
+        let Some(Ok(stored)) = stored else {
+            // Not read, so not known: fail closed.
+            let root = self
+                .state
+                .borrow()
+                .workers
+                .get(worker)
+                .map(|w| w.root.clone());
+            if let Some(root) = root {
+                self.drop_tree_tokens(&root);
+            }
+            return false;
+        };
+        let (Some(stored_run), Some(stored_worker)) = stored else {
             return false;
         };
         if !stored_run.settled() {

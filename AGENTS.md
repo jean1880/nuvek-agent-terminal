@@ -704,8 +704,11 @@ Architectural mandates, standards, and workflows for this codebase.
   restriction and shutdown still cancel tree-wide. `closing_a_worker_leaves_its_siblings_current`
   proves it.
 - **A slow store write is waited for, never given up on**: the writer still commits it, so the
-  supervisor awaits its receipts (`durable_receipt`, `barrier_receipt`) with no timeout; only a
-  refused, failed or dropped write is an error. A revocation whose write failed re-reads the
+  supervisor awaits its write receipts (`durable_receipt`) with no timeout; only a refused,
+  failed or dropped write is an error. A read is given up (`persistence_failed`) after
+  `READ_FLUSH_WAIT`, or what is left of a `cross_agent_wait`, and a state that could not be read
+  back is unknown: the tree's capabilities are dropped. A revocation's write unanswered after
+  `REVOKE_WRITE_WAIT` is reported and drops them too, and is still waited for. A revocation whose write failed re-reads the
   stored epoch and always settles `revoking`; when that epoch cannot be read, or shows the write
   committed after all, every capability of the tree is dropped (`settle_failed_revoke`). A run's
   end is told to the parent only by the write that ended it, and after a failed one the stored

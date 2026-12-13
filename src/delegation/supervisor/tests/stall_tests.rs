@@ -33,6 +33,14 @@ fn stall(sup: &Rc<Supervisor>, time: Duration) {
         .expect("queued");
 }
 
+/// Waits out what a worker says on taking its task: a publication still on its way would be
+/// refused by a queue a test then fills. A held turn then says nothing more.
+async fn answered(sup: &Rc<Supervisor>, worker: &WorkerId) {
+    pump_until(|| sup.state.borrow().workers[worker].pending.is_none()).await;
+    glib::timeout_future(Duration::from_secs(1)).await;
+    assert!(sup.services.handle.writer().unwrap().flush(STALL));
+}
+
 /// Two workers holding their turns, their tasks delivered.
 async fn two_holding(sup: &Rc<Supervisor>, root: &WorkerId) -> (WorkerId, WorkerId) {
     let hold = |key: &str| {
@@ -43,7 +51,7 @@ async fn two_holding(sup: &Rc<Supervisor>, root: &WorkerId) -> (WorkerId, Worker
     let one = spawned(&sup.spawn_worker(root, hold("one")).await.unwrap());
     let other = spawned(&sup.spawn_worker(root, hold("other")).await.unwrap());
     for w in [&one, &other] {
-        pump_until(|| sup.state.borrow().workers[w].pending.is_none()).await;
+        answered(sup, w).await;
     }
     (one, other)
 }
@@ -157,7 +165,7 @@ async fn one_holding(sup: &Rc<Supervisor>, root: &WorkerId) -> (WorkerId, RunId)
     let mut request = spawn_request("holding");
     request.task = "hold".into();
     let worker = spawned(&sup.spawn_worker(root, request).await.unwrap());
-    pump_until(|| sup.state.borrow().workers[&worker].pending.is_none()).await;
+    answered(sup, &worker).await;
     let run = sup.state.borrow().workers[&worker].run.clone().unwrap();
     (worker, run)
 }
@@ -427,6 +435,157 @@ fn a_page_whose_presented_mark_fails_leaves_the_news_queued() {
         assert!(writer.flush(STALL));
         told_after_its_turn(&sup, &r, &worker).await;
         r.session.shutdown(false);
+        stop(&sup).await;
+    });
+}
+
+/// Holds the writer until the returned sender is used or dropped: its barrier never answers.
+fn wedge(sup: &Rc<Supervisor>) -> std::sync::mpsc::Sender<()> {
+    let (release, held) = std::sync::mpsc::channel();
+    sup.services
+        .handle
+        .writer()
+        .expect("writer")
+        .write("wedge", None, move |_| {
+            let _ = held.recv();
+            Ok(())
+        })
+        .expect("queued");
+    release
+}
+
+fn holds_token(sup: &Rc<Supervisor>, worker: &WorkerId) -> bool {
+    sup.state.borrow().workers[worker].token.is_some()
+}
+
+#[test]
+fn a_wait_on_a_wedged_store_returns_within_its_timeout() {
+    in_context(async {
+        let (_dir, sup, root) = queued_harness(WriterConfig::default());
+        let conn = ConnId(71);
+        connect(&sup, &root, conn).await;
+        let (worker, _) = one_holding(&sup, &root).await;
+        assert!(sup.services.handle.writer().unwrap().flush(STALL));
+        let release = wedge(&sup);
+        let request = ToolRequest::Wait(WaitRequest {
+            workers: Some(vec![worker]),
+            timeout_ms: Some(2000),
+            ..Default::default()
+        });
+        let started = Instant::now();
+        let answer = glib::future_with_timeout(STALL, sup.call(conn, call(1, request)))
+            .await
+            .expect("the wait ends");
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(4), "{took:?}");
+        match answer {
+            CallOutcome::Err(e) => assert_eq!(e.code, ErrorCode::PersistenceFailed, "{e:?}"),
+            CallOutcome::Ok(v) => panic!("answered from a store it could not read: {v}"),
+        }
+        {
+            let state = sup.state.borrow();
+            assert!(state.waits.is_empty(), "the wait's slot is free");
+            assert!(state.pages.is_empty());
+        }
+        release.send(()).unwrap();
+        stop(&sup).await;
+    });
+}
+
+/// A queue so small a test can fill it, so that the next write is refused.
+fn small_queue() -> WriterConfig {
+    WriterConfig {
+        max_queued: 500,
+        ..WriterConfig::default()
+    }
+}
+
+/// Wedges the writer behind a full queue: writes are refused and nothing can be read back.
+fn wedge_full(sup: &Rc<Supervisor>) -> std::sync::mpsc::Sender<()> {
+    let writer = sup.services.handle.writer().unwrap().clone();
+    assert!(writer.flush(STALL));
+    let release = wedge(sup);
+    while writer.write("fill the queue", None, |_| Ok(())).is_ok() {}
+    release
+}
+
+#[test]
+fn a_failed_revocation_that_cannot_be_read_back_settles_and_drops_the_tree() {
+    in_context(async {
+        let (_dir, sup, root) = queued_harness(small_queue());
+        connect(&sup, &root, ConnId(72)).await;
+        let (closed, survivor) = two_holding(&sup, &root).await;
+        let release = wedge_full(&sup);
+        glib::future_with_timeout(
+            STALL,
+            sup.revoke(&root, RevocationEvent::Close(closed.clone())),
+        )
+        .await
+        .expect("the revocation ends")
+        .expect_err("the queue is full");
+        settled(&sup, &root).await;
+        for worker in [&root, &closed, &survivor] {
+            assert!(!holds_token(&sup, worker), "{worker}");
+        }
+        release.send(()).unwrap();
+        stop(&sup).await;
+    });
+}
+
+#[test]
+fn a_failed_completion_that_cannot_be_read_back_drops_the_tree() {
+    in_context(async {
+        let (_dir, sup, root) = queued_harness(small_queue());
+        connect(&sup, &root, ConnId(73)).await;
+        let (worker, _) = one_holding(&sup, &root).await;
+        let release = wedge_full(&sup);
+        sup.complete_run_with(&worker, TurnState::Completed, None, done());
+        pump_until(|| !holds_token(&sup, &root)).await;
+        assert_eq!(sup.state.borrow().workers[&worker].row.state, "failed");
+        release.send(()).unwrap();
+        stop(&sup).await;
+    });
+}
+
+#[test]
+fn a_revocation_write_unanswered_for_long_drops_the_tree_and_still_settles() {
+    in_context(async {
+        let (_dir, sup, root) = queued_harness(WriterConfig::default());
+        connect(&sup, &root, ConnId(74)).await;
+        let (closed, survivor) = two_holding(&sup, &root).await;
+        sup.state.borrow_mut().revoke_wait = Some(Duration::from_millis(500));
+        let before = sup.epoch(&root).unwrap();
+        assert!(sup.services.handle.writer().unwrap().flush(STALL));
+        TEST_REPORTS.with(|r| r.borrow_mut().clear());
+        let release = wedge(&sup);
+        let revoking = glib::spawn_future_local({
+            let (sup, root) = (sup.clone(), root.clone());
+            let event = RevocationEvent::Close(closed.clone());
+            async move { sup.revoke(&root, event).await }
+        });
+        pump_until(|| !holds_token(&sup, &root)).await;
+        assert!(!holds_token(&sup, &survivor));
+        assert!(sup.state.borrow().roots[&root].revoking, "still waited for");
+        // The stopped worker's own exit starts a revocation too, which may say so as well.
+        let unsaved = || {
+            TEST_REPORTS.with(|r| {
+                r.borrow()
+                    .iter()
+                    .filter(|e| e.contains("still not saved"))
+                    .count()
+            })
+        };
+        glib::timeout_future(Duration::from_secs(1)).await;
+        let said = unsaved();
+        assert!((1..=2).contains(&said), "{said}");
+        glib::timeout_future(Duration::from_secs(1)).await;
+        assert_eq!(unsaved(), said, "once each, not repeated");
+        release.send(()).unwrap();
+        revoking.await.unwrap().expect("committed late");
+        settled(&sup, &root).await;
+        let after = sup.epoch(&root).expect("no revocation left pending");
+        assert!(after > before);
+        assert_eq!(after.0, stored_epoch(&sup, &root));
         stop(&sup).await;
     });
 }

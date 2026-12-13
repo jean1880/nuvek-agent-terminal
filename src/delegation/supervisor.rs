@@ -108,6 +108,8 @@ mod tests {
         /// can delay or refuse its writes (default: one in memory, written in place).
         static TEST_WRITER: std::cell::Cell<Option<agent_kit::store_writer::WriterConfig>> =
             const { std::cell::Cell::new(None) };
+        /// What every harness on this thread reported, oldest first.
+        static TEST_REPORTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         /// For the next harness on this thread: what hears each committed worker event.
         static TEST_COMMITTED: RefCell<Option<CommittedHook>> = const { RefCell::new(None) };
         /// The "Run worker commands without asking" setting every harness on this thread reads
@@ -402,7 +404,10 @@ mod tests {
                 }
             }),
             tab_open_in: Rc::new(|_| false),
-            report: Rc::new(|e| eprintln!("delegation test: {e}")),
+            report: Rc::new(|e| {
+                eprintln!("delegation test: {e}");
+                TEST_REPORTS.with(|r| r.borrow_mut().push(e.to_owned()));
+            }),
             committed: TEST_COMMITTED
                 .with(|c| c.borrow_mut().take())
                 .unwrap_or_else(|| Rc::new(|_| {})),
@@ -2521,6 +2526,9 @@ mod tests {
     /// A root is told its sub-agents' results without polling for them.
     mod wake_tests;
 }
+/// How long a revocation's write goes unanswered before the tree's capabilities are dropped
+/// while it is still waited for.
+const REVOKE_WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 pub(crate) struct P1Routes;
 impl RouteTable for P1Routes {
     fn admit(&self, q: &RouteQuery) -> RouteSpec {
@@ -2690,6 +2698,9 @@ impl WorkerRt {
 }
 #[derive(Default)]
 pub(super) struct Runtime {
+    /// A test's own [`REVOKE_WRITE_WAIT`].
+    #[cfg(test)]
+    pub revoke_wait: Option<std::time::Duration>,
     /// Calls in flight or with their result not yet written, and what a read's or wait's page
     /// marks as shown once it is. A cancelled call or a closed connection has no entry.
     pub pages: HashMap<(ConnId, u64), Option<super::ops::PageMarks>>,
@@ -4092,12 +4103,27 @@ impl Supervisor {
         revision: u64,
     ) -> Result<(), ToolError> {
         let root_id = root.clone();
-        let revoked = self
-            .services
-            .durable("revoke delegation", move |s| {
-                s.revoke_delegation(&root_id, &event)
-            })
-            .await;
+        let write = self.services.durable("revoke delegation", move |s| {
+            s.revoke_delegation(&root_id, &event)
+        });
+        let mut write = std::pin::pin!(write);
+        #[cfg(not(test))]
+        let patience = REVOKE_WRITE_WAIT;
+        #[cfg(test)]
+        let patience = self.state.borrow().revoke_wait.unwrap_or(REVOKE_WRITE_WAIT);
+        let revoked = match glib::future_with_timeout(patience, write.as_mut()).await {
+            Ok(answer) => answer,
+            // Still waited for, since the writer would commit it all the same; meanwhile
+            // nothing may act on authority that is being taken away.
+            Err(_) => {
+                (self.services.report)(
+                    "A delegation revocation is still not saved. Sub-agent access in this tree \
+                     is withdrawn while it is waited for.",
+                );
+                self.drop_tree_tokens(root);
+                write.await
+            }
+        };
         let revoked = match revoked {
             Ok(revoked) => revoked,
             Err(e) => {
@@ -4178,11 +4204,9 @@ impl Supervisor {
             .and_then(Result::ok)
             .flatten()
             .map(|row| row.authority_epoch);
-        let mut conns = Vec::new();
-        {
+        let unknown = {
             let mut state = self.state.borrow_mut();
-            let Runtime { roots, workers, .. } = &mut *state;
-            let Some(r) = roots.get_mut(root) else {
+            let Some(r) = state.roots.get_mut(root) else {
                 return;
             };
             let unknown = stored.is_none_or(|epoch| epoch > r.row.authority_epoch);
@@ -4192,12 +4216,25 @@ impl Supervisor {
             if r.revision == revision {
                 r.revoking = false;
             }
-            if unknown {
-                for w in workers.values_mut().filter(|w| &w.root == root) {
-                    conns.extend(w.token.take().and_then(|t| t.live_conn));
-                }
-            }
+            unknown
+        };
+        if unknown {
+            self.drop_tree_tokens(root);
+        } else {
+            self.notify_registry();
         }
+    }
+    /// Drops every capability of `root`'s tree and closes the connections that hold one: what
+    /// each may still do is unknown.
+    pub(super) fn drop_tree_tokens(&self, root: &WorkerId) {
+        let conns: Vec<_> = self
+            .state
+            .borrow_mut()
+            .workers
+            .values_mut()
+            .filter(|w| &w.root == root)
+            .filter_map(|w| w.token.take().and_then(|t| t.live_conn))
+            .collect();
         if let Some(ipc) = self.ipc.borrow().as_ref() {
             for c in conns {
                 ipc.revoke(

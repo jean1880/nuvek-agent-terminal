@@ -30,6 +30,14 @@ pub(super) struct PageMarks {
     presented: Vec<agent_core::delegation::MessageId>,
 }
 
+/// What one page read is held to.
+struct PageBounds {
+    max_events: Option<u32>,
+    max_bytes: Option<u32>,
+    /// How long the read may take before it is given up.
+    within: Duration,
+}
+
 /// Why a worker whose bridge connection closed needs a rebind.
 pub(super) const LOST_BRIDGE: &str =
     "the delegation bridge connection was lost; it rebinds before the next turn";
@@ -41,6 +49,10 @@ pub(super) const REVOCATION_SETTLE: Duration = Duration::from_secs(5);
 /// A cancel waits at most this long for its runs to end before its outcome is recorded as
 /// unknown: far past an interrupt and the stop that follows one that was ignored.
 const CANCEL_CONFIRM_WAIT: Duration = Duration::from_secs(120);
+
+/// The least a `cross_agent_wait` gives a page read, however little of its timeout is left: a
+/// healthy store answers well within it, so a very short wait still gets its page.
+const WAIT_READ_FLOOR: Duration = Duration::from_secs(1);
 
 /// `cross_agent_capabilities` with `refresh` waits at most this long for usage probes.
 const USAGE_REFRESH_WAIT: Duration = Duration::from_secs(20);
@@ -1461,8 +1473,7 @@ impl Supervisor {
         caller: &WorkerId,
         filter: PageFilter,
         after: Option<agent_core::delegation::Cursor>,
-        events: Option<u32>,
-        bytes: Option<u32>,
+        bounds: PageBounds,
         ack: Option<Value>,
     ) -> Result<(Value, PageMarks), ToolError> {
         self.check_page(caller, &filter, after.as_ref())?;
@@ -1495,15 +1506,15 @@ impl Supervisor {
             filter,
             scope,
             after,
-            max_events: events.unwrap_or(100),
-            max_bytes: bytes.unwrap_or(65536),
+            max_events: bounds.max_events.unwrap_or(100),
+            max_bytes: bounds.max_bytes.unwrap_or(65536),
             snapshot,
             ack,
             budget: self.limits.output_budget as usize,
         };
         let out = self
             .services
-            .read(move |s| s.read_delegation_page(&query))
+            .read_within(bounds.within, move |s| s.read_delegation_page(&query))
             .await
             .ok_or_else(|| error(ErrorCode::PersistenceFailed, "cannot read delegation page"))?
             .map_err(|_| error(ErrorCode::PersistenceFailed, "cannot read delegation page"))??;
@@ -1718,9 +1729,12 @@ impl Supervisor {
         } else {
             None
         };
-        let (page, marks) = self
-            .page(caller, filter, r.after, r.max_events, r.max_bytes, ack)
-            .await?;
+        let bounds = PageBounds {
+            max_events: r.max_events,
+            max_bytes: r.max_bytes,
+            within: agent_kit::store_writer::READ_FLUSH_WAIT,
+        };
+        let (page, marks) = self.page(caller, filter, r.after, bounds, ack).await?;
         self.hold_marks(conn, id, marks);
         Ok(page)
     }
@@ -1757,15 +1771,16 @@ impl Supervisor {
                 workers: r.workers.clone().unwrap_or_default(),
                 mailbox: r.mailbox.unwrap_or(true),
             };
+            let bounds = PageBounds {
+                max_events: r.max_events,
+                max_bytes: r.max_bytes,
+                // The wait's own timeout holds even while its page is being read.
+                within: until
+                    .saturating_duration_since(Instant::now())
+                    .max(WAIT_READ_FLOOR),
+            };
             let result = self
-                .page(
-                    caller,
-                    filter,
-                    r.after.clone(),
-                    r.max_events,
-                    r.max_bytes,
-                    None,
-                )
+                .page(caller, filter, r.after.clone(), bounds, None)
                 .await;
             let (mut page, marks) = match result {
                 Ok(p) => p,

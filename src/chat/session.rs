@@ -3057,7 +3057,7 @@ impl Inner {
                 }
                 inner.error(message);
                 if inner.generation.get() == generation {
-                    inner.finish_process(Some(1), false);
+                    inner.finish_process(Some(1), false, None);
                     inner.keep_unsent_prompts(pending.prompts);
                 }
                 return;
@@ -3124,7 +3124,7 @@ impl Inner {
                     }
                     // Any other start ends as a refused one always has.
                     inner.error(message);
-                    inner.finish_process(Some(1), false);
+                    inner.finish_process(Some(1), false, None);
                     inner.keep_unsent_prompts(pending.prompts);
                 }
             }
@@ -3253,6 +3253,12 @@ impl Inner {
                 self.unspawned_binding.set(None);
                 *self.launch_facts.borrow_mut() = facts;
                 let (pid, watch) = (proc.pid(), proc.exit_watch());
+                let w_write = Rc::downgrade(self);
+                proc.connect_write_failure(move |why| {
+                    if let Some(s) = w_write.upgrade() {
+                        s.on_write_failed(generation, &why);
+                    }
+                });
                 {
                     let mut watches = self.watches.borrow_mut();
                     watches.retain(|(_, w)| w.phase() != StopPhase::Exited);
@@ -4202,7 +4208,7 @@ impl Inner {
         if self.retry_without_thinking(code) {
             return;
         }
-        self.finish_process(code, false);
+        self.finish_process(code, false, None);
         // A switch's new agent that died before it ever started: back to the old one.
         let reason = match code {
             Some(code) => format!("it exited (code {code}) before starting"),
@@ -4212,6 +4218,28 @@ impl Inner {
         self.roll_back_unstarted(&reason);
         if self.rollbacks.get() == rollbacks {
             self.restart_after_crash(code);
+        }
+    }
+
+    /// Start `generation` is running but no longer takes what is written to it: its turn fails
+    /// with that said, and it is stopped, so the next message starts it again.
+    fn on_write_failed(self: &Rc<Self>, generation: u64, why: &str) {
+        if generation != self.generation.get() {
+            return;
+        }
+        let message = format!(
+            "Could not send to the agent: {why}. It was stopped; send a message to start it again."
+        );
+        self.end_pending_switch();
+        {
+            let _stopping = ScopedFlag::set(&self.stopping);
+            self.queued_dispatch_pending.set(false);
+            self.generation.set(generation + 1);
+            self.clear_agy_read();
+            self.finish_process(None, false, Some(&message));
+        }
+        if !self.roll_back_unstarted(&message) {
+            self.error(message);
         }
     }
 
@@ -4327,7 +4355,7 @@ impl Inner {
         let program = self.open.borrow().program.clone();
         crate::claude_probe::note_thinking_refused(&program);
         // The app restarts it, so the exit is not reported as a failure.
-        self.finish_process(code, true);
+        self.finish_process(code, true, None);
         let id = format!("thinking-unavailable-{}", self.generation.get());
         for env in [
             Envelope::new(Event::ItemStarted {
@@ -4360,7 +4388,8 @@ impl Inner {
     /// Closes out the current process: adapter exit envelopes, status, pending approvals.
     /// `deliberate`: the app stopped it (a switch or a close), so its exit is expected and an
     /// open turn was interrupted, never failed.
-    fn finish_process(&self, code: Option<i32>, deliberate: bool) {
+    /// `failed_turn`: the app gave up on the process, and an open turn failed for this reason.
+    fn finish_process(&self, code: Option<i32>, deliberate: bool, failed_turn: Option<&str>) {
         self.deferred_mode.set(None);
         // Whatever the gone process reported is not the next one's.
         self.provider_session_up.set(None);
@@ -4393,6 +4422,9 @@ impl Inner {
         let mut envelopes = self.adapter.borrow_mut().on_exit(code);
         if deliberate {
             envelopes.iter_mut().for_each(as_deliberate_stop);
+        }
+        if let Some(why) = failed_turn {
+            fail_open_turn(&mut envelopes, self.state.borrow().running_turn, why);
         }
         {
             let mut state = self.state.borrow_mut();
@@ -4465,7 +4497,7 @@ impl Inner {
         self.generation.set(self.generation.get() + 1);
         self.clear_agy_read();
         self.adapter.borrow_mut().discard_queued_prompts();
-        self.finish_process(None, true);
+        self.finish_process(None, true, None);
     }
 
     /// The session's own machinery at work (a start, a stop, a rebind, an event or the queue
@@ -8373,6 +8405,22 @@ impl ChatBackend for ChatSession {
     }
 }
 
+/// Makes the exit envelopes end the open turn as failed for `why`: the adapter's own turn end
+/// when it reported one, else one added ahead of the exit for a turn only the session had open.
+fn fail_open_turn(envelopes: &mut Vec<Envelope>, running: bool, why: &str) {
+    let mut ended = false;
+    for env in envelopes.iter_mut() {
+        if let Event::TurnCompleted { state, error, .. } = &mut env.event {
+            *state = TurnState::Failed;
+            *error = Some(why.to_owned());
+            ended = true;
+        }
+    }
+    if running && !ended {
+        envelopes.insert(0, Envelope::turn_completed(TurnState::Failed, Some(why)));
+    }
+}
+
 /// Rewrites an exit event for a stop the app asked for: the adapter cannot tell that from a
 /// crash, but the session can.
 fn as_deliberate_stop(env: &mut Envelope) {
@@ -10818,6 +10866,44 @@ mod tests {
         }
     }
 
+    /// An agent that stops reading its stdin but stays up never answers: the turn ends as failed,
+    /// and a late report from a start that is gone changes nothing.
+    #[test]
+    fn a_failed_write_ends_the_turn_and_a_late_one_changes_nothing() {
+        in_loop(|ctx| {
+            let tmp = tempfile::tempdir().expect("tmp");
+            let store = Rc::new(Store::open_in_memory().expect("store"));
+            let thread = fresh(&store, &tmp.path().to_string_lossy());
+            let (session, seen) = harness(
+                Box::new(agent_core::claude::ClaudeAdapter::new()),
+                scripted(tmp.path(), "exec 0<&-; : > \"$D/closed\"; exec sleep 30"),
+                &store,
+                &thread,
+            );
+            session.inner.ensure_alive();
+            assert!(pump_until(ctx, 10, || tmp.path().join("closed").exists()));
+            let old = session.inner.generation.get();
+            session.send_prompt("never read");
+            assert!(session.status().running_turn);
+            assert!(pump_until(ctx, 10, || !session.status().alive));
+            assert!(!session.status().running_turn);
+            assert!(has(&seen, |e| matches!(
+                e,
+                Event::TurnCompleted { state: TurnState::Failed, error: Some(why), .. }
+                    if why.contains("Could not send")
+            )));
+            assert!(has(&seen, |e| matches!(e, Event::Error { .. })));
+
+            session.inner.ensure_alive();
+            session.inner.state.borrow_mut().running_turn = true;
+            let count = seen.borrow().len();
+            session.inner.on_write_failed(old, "late");
+            assert!(session.status().alive);
+            assert!(session.status().running_turn);
+            assert_eq!(seen.borrow().len(), count);
+        });
+    }
+
     #[test]
     fn shutdown_persists_an_interrupted_turn_and_the_exit() {
         in_loop(|_| {
@@ -11345,7 +11431,7 @@ mod tests {
 
             // The process dies before that turn even opened (no TurnCompleted at all): the
             // handoff is not stuck "in flight", it goes out again with the next prompt.
-            session.inner.finish_process(Some(1), false);
+            session.inner.finish_process(Some(1), false, None);
             session.send_prompt("after the crash");
             let sent = prompts(&log_claude);
             assert!(

@@ -220,7 +220,7 @@ fn async_hook_check_failure_cancels_pending_scheduled_prompt() {
         }));
 
         // Exit process cleanly, then fail hook check on the restart triggered by send_scheduled.
-        session.inner.finish_process(Some(0), true);
+        session.inner.finish_process(Some(0), true, None);
         let starts_before = seen
             .borrow()
             .iter()
@@ -321,7 +321,7 @@ fn reentrant_permissions_forced_sink_does_not_have_new_prompt_cleared_by_old_can
             session.status().alive && session.inner.starting.borrow().is_none()
         }));
 
-        session.inner.finish_process(Some(0), true);
+        session.inner.finish_process(Some(0), true, None);
         hook_ok.store(false, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(
             session.send_scheduled("sched-reenter", 100, "DO NOT RUN", true),

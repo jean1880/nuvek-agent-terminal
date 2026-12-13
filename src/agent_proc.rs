@@ -28,6 +28,9 @@ const SIGKILL: i32 = 9;
 const TERM_GRACE: Duration = Duration::from_secs(3);
 /// After the process exits, how long a pipe held open by a grandchild may delay the exit report.
 const EXIT_DRAIN: Duration = Duration::from_secs(2);
+/// After a failed write to stdin, how long the process has to be seen exiting (which the exit
+/// report then says) before the failure is reported for a process that is still running.
+const WRITE_FAILURE_GRACE: Duration = Duration::from_secs(1);
 /// How long quitting the app waits for its agents to leave after SIGTERM.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 /// The longest a stopped agent can take to be reported gone, by design: it ignores SIGTERM for
@@ -59,6 +62,7 @@ pub struct SpawnSpec {
 
 type ExitCallback = Box<dyn FnOnce(Option<i32>)>;
 type PhaseCallback = Rc<dyn Fn(StopPhase)>;
+type WriteFailureCallback = Box<dyn FnOnce(String)>;
 
 /// How far an agent process is through being stopped, for a caller watching it leave
 /// ([`ExitWatch`]).
@@ -87,6 +91,7 @@ struct Shared {
     /// `Some` once the process has been reaped; the inner option is the exit code.
     exit_code: Cell<Option<Option<i32>>>,
     on_exit: RefCell<Option<ExitCallback>>,
+    on_write_failure: RefCell<Option<WriteFailureCallback>>,
     name: String,
     /// SIGTERM was sent ([`terminate`]).
     stopping: Cell<bool>,
@@ -297,6 +302,7 @@ impl AgentProcess {
             readers_open: Cell::new(2),
             exit_code: Cell::new(None),
             on_exit: RefCell::new(Some(Box::new(on_exit))),
+            on_write_failure: RefCell::new(None),
             name,
             stopping: Cell::new(false),
             killed: Cell::new(false),
@@ -336,6 +342,13 @@ impl AgentProcess {
         buf.push('\n');
         shared.queue.borrow_mut().push_back(buf);
         pump(shared);
+    }
+
+    /// `f` is told, once, why a write to stdin failed while the process carried on running: what
+    /// was written never reached it. A process that is exiting, or was asked to stop, is left to
+    /// the exit report.
+    pub fn connect_write_failure(&self, f: impl FnOnce(String) + 'static) {
+        *self.shared.on_write_failure.borrow_mut() = Some(Box::new(f));
     }
 
     /// SIGINT (what agy treats as "stop this turn"; it then exits).
@@ -544,10 +557,26 @@ fn pump(shared: &Rc<Shared>) {
                 warn!(program = %shared.name, error = %e.message(), "write to the agent failed");
                 shared.stdin_dead.set(true);
                 shared.queue.borrow_mut().clear();
+                report_write_failure(shared.clone(), e.message().to_owned());
                 break;
             }
         }
         shared.pumping.set(false);
+    });
+}
+
+/// Tells [`AgentProcess::connect_write_failure`] once the process has had time to be seen
+/// exiting, which a broken pipe usually means.
+fn report_write_failure(shared: Rc<Shared>, why: String) {
+    glib::spawn_future_local(async move {
+        glib::timeout_future(WRITE_FAILURE_GRACE).await;
+        if shared.phase() != StopPhase::Running {
+            return;
+        }
+        let callback = shared.on_write_failure.borrow_mut().take();
+        if let Some(callback) = callback {
+            callback(why);
+        }
     });
 }
 
@@ -1015,6 +1044,23 @@ mod tests {
             assert!(!proc.is_alive());
             // A write after the exit is dropped quietly.
             proc.write_line("late");
+        });
+    }
+
+    #[test]
+    fn a_failed_write_to_a_running_process_is_reported_once() {
+        in_loop(|ctx| {
+            let (proc, out, _, exit) = start(&sh("exec 0<&-; echo ready; exec sleep 30"));
+            let failures: Rc<RefCell<Vec<String>>> = Rc::default();
+            let f = failures.clone();
+            proc.connect_write_failure(move |why| f.borrow_mut().push(why));
+            assert!(pump_until(ctx, 10, || !out.borrow().is_empty()));
+            proc.write_line("lost");
+            assert!(pump_until(ctx, 10, || !failures.borrow().is_empty()));
+            assert!(!proc.can_write());
+            proc.write_line("also lost");
+            assert_eq!(failures.borrow().len(), 1);
+            assert!(exit.get().is_none(), "the process is still running");
         });
     }
 

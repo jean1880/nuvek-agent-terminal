@@ -38,6 +38,7 @@ mod preflight;
 mod review;
 mod schedules;
 mod schema_v11;
+mod schema_v12;
 mod schema_v8;
 mod search;
 mod spend;
@@ -69,7 +70,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Schema version this build writes. Bump it and add a step to [`migrate`]. An existing store is
 /// only ever upgraded by the preflight (`preflight::run`), after a verified backup.
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 12;
 /// `PRAGMA synchronous = FULL`: a durable control write's level.
 const SYNC_FULL: i64 = 2;
 /// [`Store::meta`] key of the native sessions whose threads the user deleted (JSON list of
@@ -2223,10 +2224,10 @@ impl Store {
     }
 
     fn touch(&self, thread: &str, at: i64) -> Result<()> {
-        let n = self.conn.execute(
-            "UPDATE threads SET updated_at = ?2 WHERE id = ?1",
-            params![thread, at],
-        )?;
+        let n = self
+            .conn
+            .prepare_cached("UPDATE threads SET updated_at = ?2 WHERE id = ?1")?
+            .execute(params![thread, at])?;
         require_row(n, thread)
     }
 
@@ -2436,8 +2437,9 @@ impl Store {
         Ok(stmt.query_row(params![thread], summary_row).optional()?)
     }
 
-    /// Deletes a thread and, by foreign-key cascade, its events and provider threads. Only this
-    /// store's rows go: the agents' own session files (`native_id` references) are never touched.
+    /// Deletes a thread: its events first, then its row, whose foreign-key cascade takes its
+    /// provider threads and other rows. Only this store's rows go: the agents' own session files
+    /// (`native_id` references) are never touched.
     ///
     /// The native sessions it held are remembered as dismissed ([`Store::native_dismissed`]), so
     /// listing the agents' recent sessions does not bring a deleted thread straight back.
@@ -2474,9 +2476,15 @@ impl Store {
                 .filter_map(|pt| pt.native_id.map(|n| (pt.driver, n)))
                 .collect();
             self.add_dismissed(&natives)?;
+            // Before the thread's own link to its group goes.
+            self.forget_compare_thread(t)?;
             for key in thread_meta_keys(t) {
                 self.delete_meta(&key)?;
             }
+            // The events first: left to the cascade, deleting the thread's provider threads
+            // rewrites every event that named one, only for it to be removed.
+            self.conn
+                .execute("DELETE FROM events WHERE thread_id = ?1", params![t])?;
             let n = self
                 .conn
                 .execute("DELETE FROM threads WHERE id = ?1", params![t])?;
@@ -2645,9 +2653,8 @@ impl Store {
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
         Ok(self
             .conn
-            .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
-                r.get(0)
-            })
+            .prepare_cached("SELECT value FROM meta WHERE key = ?1")?
+            .query_row(params![key], |r| r.get(0))
             .optional()?)
     }
 
@@ -2655,18 +2662,20 @@ impl Store {
     /// user-chosen names; never agent or user text (that goes through a redacting writer, such
     /// as [`Store::set_pending_prompt`]).
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO meta (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, value],
-        )?;
+        self.conn
+            .prepare_cached(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )?
+            .execute(params![key, value])?;
         Ok(())
     }
 
     /// Removes an app value entirely; removing a missing key is harmless.
     pub fn delete_meta(&self, key: &str) -> Result<()> {
         self.conn
-            .execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+            .prepare_cached("DELETE FROM meta WHERE key = ?1")?
+            .execute(params![key])?;
         Ok(())
     }
 
@@ -2880,15 +2889,7 @@ impl Store {
 
     /// Renumbers the pinned threads 0..n, keeping their order.
     fn renumber_pins(&self) -> Result<()> {
-        self.conn.execute(
-            "UPDATE threads SET pin_rank = (
-                 SELECT COUNT(*) FROM threads o
-                 WHERE o.pin_rank IS NOT NULL
-                   AND (o.pin_rank < threads.pin_rank
-                        OR (o.pin_rank = threads.pin_rank AND o.rowid < threads.rowid)))
-             WHERE pin_rank IS NOT NULL",
-            [],
-        )?;
+        self.conn.execute(RENUMBER_PINS_SQL, [])?;
         Ok(())
     }
 
@@ -2987,17 +2988,32 @@ impl Store {
         tx.commit()
     }
 
-    /// Makes sure `events_outcomes` exists: the partial index over turn ends and process starts
-    /// and exits that the thread list reads each thread's error mark through. Idempotent: when it
-    /// exists, this is one read of `sqlite_master` and takes no write lock. Building it parses
-    /// every stored event once, so the store writer makes it after open, off the main thread;
-    /// never in a migration (an older build ignores it). Without it the list is only slower.
+    /// Makes sure `events_turn_ends` and `events_sessions` exist: the partial indexes over turn
+    /// ends, and process starts and exits, that the thread list reads each thread's error mark
+    /// through. Idempotent: when they exist, this is a read of `sqlite_master` and takes no write
+    /// lock. Building them parses every stored event, so the store writer makes them after open,
+    /// off the main thread; never in a migration (an older build ignores them). Without them the
+    /// list is only slower. The one index they replace is dropped.
     pub fn ensure_outcome_index(&self) -> Result<()> {
-        if self.has_objects(&[schema_v11::OUTCOME_INDEX])? {
+        if self.has_objects(&[schema_v11::TURN_END_INDEX, schema_v11::SESSION_INDEX])?
+            && !self.has_objects(&[schema_v11::OLD_OUTCOME_INDEX])?
+        {
             return Ok(());
         }
         let tx = self.write_txn()?;
         self.conn.execute_batch(schema_v11::OUTCOME_INDEX_SQL)?;
+        tx.commit()
+    }
+
+    /// Makes sure `events_attachments` exists: the partial index the attachment sweep and
+    /// [`Store::thread_images`] read through. As [`Store::ensure_outcome_index`]: one read once
+    /// it exists, made by the store writer after open, never in a migration.
+    pub fn ensure_attachment_index(&self) -> Result<()> {
+        if self.has_objects(&[schema_v11::ATTACHMENT_INDEX])? {
+            return Ok(());
+        }
+        let tx = self.write_txn()?;
+        self.conn.execute_batch(schema_v11::ATTACHMENT_INDEX_SQL)?;
         tx.commit()
     }
 
@@ -3321,11 +3337,11 @@ impl Store {
     ) -> Result<i64> {
         let json = serde_json::to_string(scrubbed)?;
         self.conn
-            .execute(
+            .prepare_cached(
                 "INSERT INTO events (thread_id, provider_thread_id, at, envelope_json)
                  VALUES (?1, ?2, ?3, ?4)",
-                params![thread, provider_thread, at, json],
-            )
+            )?
+            .execute(params![thread, provider_thread, at, json])
             .map_err(|e| fk_or(e, thread))?;
         let seq = self.conn.last_insert_rowid();
         if let (
@@ -3821,10 +3837,17 @@ impl Store {
     ) -> Result<usize> {
         // Gated and scrubbed before the write lock is taken, so the main connection (live
         // events) waits only for the inserts.
-        let rows: Vec<String> = gate_import(thread, envs, self.streams.borrow().enabled)
-            .into_iter()
-            .map(|env| Ok(serde_json::to_string(&scrub_envelope(env)?)?))
-            .collect::<Result<_>>()?;
+        let rows: Vec<(Option<i64>, String)> =
+            gate_import(thread, envs, self.streams.borrow().enabled)
+                .into_iter()
+                .map(|env| {
+                    // A turn whose source gave no time is dated 0, which the spending history
+                    // leaves out: dated now, old turns would count as today's.
+                    let untimed_turn = matches!(env.event, Event::TurnCompleted { .. });
+                    let at = env.at.or(untimed_turn.then_some(0));
+                    Ok((at, serde_json::to_string(&scrub_envelope(env)?)?))
+                })
+                .collect::<Result<_>>()?;
         let tx = self.write_txn()?;
         let existing: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM events WHERE thread_id = ?1",
@@ -3834,13 +3857,13 @@ impl Store {
         if existing > 0 {
             return Ok(0);
         }
-        let at = self.now();
-        for json in &rows {
+        let now = self.now();
+        for (at, json) in &rows {
             self.conn
                 .execute(
                     "INSERT INTO events (thread_id, provider_thread_id, at, envelope_json)
                      VALUES (?1, ?2, ?3, ?4)",
-                    params![thread, provider_thread, at, json],
+                    params![thread, provider_thread, at.unwrap_or(now), json],
                 )
                 .map_err(|e| fk_or(e, thread))?;
         }
@@ -4076,15 +4099,13 @@ impl Store {
     /// Every attachment id any stored event refers to, in every thread: what the blob store's
     /// sweep must keep. Refs are read from a user message's `ItemStarted.input.attachments` and
     /// from `Event::Attachments`; only content addresses count ([`AttachmentRef::valid_id`]). The
-    /// `LIKE` only skips rows cheaply; each candidate is read as plain JSON, not as an
+    /// substring test only picks the rows (through `events_attachments`); each candidate is read as plain JSON, not as an
     /// [`Envelope`], so a row this build cannot decode still keeps its images, and only the `id`
     /// of a ref is needed.
     ///
     /// [`AttachmentRef::valid_id`]: agent_core::attachment::AttachmentRef::valid_id
     pub fn attachment_ids(&self) -> Result<HashSet<String>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT envelope_json FROM events WHERE envelope_json LIKE '%\"attachments\"%'",
-        )?;
+        let mut stmt = self.conn.prepare(ATTACHMENT_ROWS_SQL)?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = HashSet::new();
         for row in rows {
@@ -4624,6 +4645,18 @@ fn status_name(status: ItemStatus) -> &'static str {
     }
 }
 
+/// [`Store::renumber_pins`]' update, over `threads_pinned`'s rows.
+const RENUMBER_PINS_SQL: &str = "UPDATE threads SET pin_rank = (
+         SELECT COUNT(*) FROM threads o
+         WHERE o.pin_rank IS NOT NULL
+           AND (o.pin_rank < threads.pin_rank
+                OR (o.pin_rank = threads.pin_rank AND o.rowid < threads.rowid)))
+     WHERE pin_rank IS NOT NULL";
+
+/// The rows [`Store::attachment_ids`] reads, by `events_attachments`' own term.
+const ATTACHMENT_ROWS_SQL: &str =
+    "SELECT envelope_json FROM events WHERE instr(envelope_json, '\"attachments\"') > 0";
+
 /// The columns of a [`ThreadSummary`], before its `WHERE` / `ORDER BY`.
 const SUMMARY_SQL: &str = "SELECT t.id, t.title, t.cwd, t.updated_at,
             p.driver, p.model,
@@ -4632,26 +4665,23 @@ const SUMMARY_SQL: &str = "SELECT t.id, t.title, t.cwd, t.updated_at,
             (SELECT group_concat(g.tag, char(31)) FROM thread_tags g WHERE g.thread_id = t.id),
             (SELECT json_array(e.seq, json_extract(e.envelope_json, '$.event')) FROM events e
              WHERE e.thread_id = t.id
-               AND json_extract(e.envelope_json, '$.event.type') IN ('turn_completed', 'session_started', 'session_exited')
                AND json_extract(e.envelope_json, '$.event.type') = 'turn_completed'
                AND json_extract(e.envelope_json, '$.event.state') IN ('failed', 'completed')
-               AND e.seq > COALESCE((SELECT CAST(m.value AS INTEGER) FROM meta m
-                                     WHERE m.key = 'thread_error_dismissed:' || t.id), 0)
+               AND e.seq > COALESCE(CAST(d.value AS INTEGER), 0)
              ORDER BY e.seq DESC LIMIT 1),
             (SELECT json_array(e.seq, json_extract(e.envelope_json, '$.event')) FROM events e
              WHERE e.thread_id = t.id
-               AND json_extract(e.envelope_json, '$.event.type') IN ('turn_completed', 'session_started', 'session_exited')
+               AND json_extract(e.envelope_json, '$.event.type') IN ('session_started', 'session_exited')
                AND (json_extract(e.envelope_json, '$.event.type') = 'session_started'
-                    OR (json_extract(e.envelope_json, '$.event.type') = 'session_exited'
-                        AND json_extract(e.envelope_json, '$.event.expected') = 0))
-               AND e.seq > COALESCE((SELECT CAST(m.value AS INTEGER) FROM meta m
-                                     WHERE m.key = 'thread_error_dismissed:' || t.id), 0)
+                    OR json_extract(e.envelope_json, '$.event.expected') = 0)
+               AND e.seq > COALESCE(CAST(d.value AS INTEGER), 0)
              ORDER BY e.seq DESC LIMIT 1)
      FROM threads t
      LEFT JOIN provider_threads p ON p.id = COALESCE(
          t.active_provider_thread,
          (SELECT id FROM provider_threads q WHERE q.thread_id = t.id
-          ORDER BY q.created_at DESC, q.rowid DESC LIMIT 1))";
+          ORDER BY q.created_at DESC, q.rowid DESC LIMIT 1))
+     LEFT JOIN meta d ON d.key = 'thread_error_dismissed:' || t.id";
 
 /// Excludes the hidden backing thread of a supervised child (by join, not by a new
 /// column on `threads`). Root threads stay visible: a root worker never has a backing thread.
@@ -4971,6 +5001,10 @@ fn migrate_locked_to(conn: &Connection, current: i64, target: i64) -> Result<()>
         // Strictly additive: a column and new, empty tables; no rebuild, no event read.
         conn.execute_batch(schema_v11::SCHEMA_V11)?;
     }
+    if current < 12 && target >= 12 {
+        // Indexes only: no table rebuild.
+        conn.execute_batch(schema_v12::SCHEMA_V12)?;
+    }
     let broken: Option<String> = conn
         .query_row(
             "SELECT \"table\" FROM pragma_foreign_key_check LIMIT 1",
@@ -5168,6 +5202,85 @@ mod tests {
             Some("recover me")
         );
         assert!(!s.has_messages(&t).unwrap());
+    }
+
+    #[test]
+    fn the_writers_hot_statements_stay_prepared() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let mut s = Store::open_in_memory().expect("open");
+        let t = s.create_thread("/p", None).expect("thread");
+        let env = Envelope::new(Event::Error {
+            message: "x".into(),
+        });
+        // SQLite asks the authorizer only while it prepares a statement.
+        let asked = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&asked);
+        s.conn
+            .authorizer(Some(move |_: rusqlite::hooks::AuthContext<'_>| {
+                seen.fetch_add(1, Ordering::Relaxed);
+                rusqlite::hooks::Authorization::Allow
+            }))
+            .expect("authorizer");
+        let run = || {
+            s.insert_event(&t, None, 1, &env).expect("event");
+            s.touch(&t, 1).expect("touch");
+            s.set_meta("k", "v").expect("set");
+            s.meta("k").expect("get");
+            s.delete_meta("k").expect("delete");
+        };
+        run();
+        assert!(asked.swap(0, Ordering::Relaxed) > 0);
+        run();
+        assert_eq!(asked.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn deleting_a_thread_does_not_rewrite_its_events_first() {
+        // The WAL frames `delete` writes for a thread of 2,000 events, past what the page cache
+        // holds, so rows written and then removed reach the WAL twice.
+        let frames = |delete: fn(&Store, &str)| {
+            let dir = tempfile::tempdir().expect("tmp");
+            let path = dir.path().join("threads.db");
+            let s = Store::open(&path).expect("open");
+            s.set_autocheckpoint(0).expect("no autocheckpoint");
+            let t = s.create_thread("/w", None).expect("thread");
+            let p = s
+                .add_provider_thread(&t, "claude", "opus")
+                .expect("provider");
+            let env = Envelope::new(Event::Error {
+                message: "x".repeat(1000),
+            });
+            s.atomically(|s| {
+                for _ in 0..2000 {
+                    s.insert_event(&t, Some(&p), 1, &env)?;
+                }
+                Ok(())
+            })
+            .expect("events");
+            // As the app meets it: a store read back from disk, not the one that made it.
+            drop(s);
+            let s = Store::open(&path).expect("reopen");
+            s.set_autocheckpoint(0).expect("no autocheckpoint");
+            s.conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))
+                .expect("an empty WAL");
+            delete(&s, &t);
+            let left: i64 = s
+                .conn
+                .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+                .expect("count");
+            assert_eq!(left, 0);
+            s.checkpoint().expect("checkpoint").wal_frames
+        };
+        let cascade = frames(|s, t| {
+            s.conn
+                .execute("DELETE FROM threads WHERE id = ?1", params![t])
+                .expect("cascade");
+        });
+        let deleted = frames(|s, t| s.delete_thread(t).expect("delete"));
+        assert!(deleted < cascade, "{deleted} >= {cascade}");
     }
 
     #[test]
@@ -7791,8 +7904,7 @@ mod tests {
     }
 
     /// A v9 store (as a 1.1 beta wrote it) is brought to v10 keeping every operation, its rowid
-    /// and its carried epoch; the rebuilt table keeps its checks, and workers gain their driver
-    /// index.
+    /// and its carried epoch; the rebuilt table keeps its checks.
     #[test]
     fn a_v9_database_migrates_to_v10_keeping_every_operation() {
         let conn = v8_fixture();
@@ -7837,7 +7949,7 @@ mod tests {
                 |r| r.get(0),
             )
             .expect("index");
-        assert_eq!(indexed, 1);
+        assert_eq!(indexed, 0, "dropped by a later step");
         // The checks came back with the table: frozen fields, carried epochs, the target's root.
         let refused = |sql: &str| assert!(conn.execute_batch(sql).is_err(), "accepted: {sql}");
         refused("UPDATE delegation_operations SET target_worker_id = 'w_root' WHERE id = 'op1'");

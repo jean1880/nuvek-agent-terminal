@@ -53,6 +53,7 @@ use crate::adapter::Adapter;
 use crate::claude::{is_async_launch, task_status, ClaudeAdapter};
 use crate::codex::CodexAdapter;
 use crate::event::{Envelope, Event, ItemKind, ItemStatus, StreamKind, TurnState};
+use crate::quota::parse_rfc3339;
 
 /// The newest this many items are kept from one imported conversation.
 pub const MAX_IMPORTED_ITEMS: usize = 1500;
@@ -77,14 +78,19 @@ pub fn claude_transcript<'a>(lines: impl IntoIterator<Item = &'a str>) -> Vec<En
 /// replies are not shown. Empty rows are skipped; no prompts at all gives no envelopes.
 pub fn agy_prompts(rows: &[(String, Option<i64>)]) -> Vec<Envelope> {
     let mut out = Vec::new();
-    for (i, (text, _at)) in rows.iter().enumerate() {
+    for (i, (text, at)) in rows.iter().enumerate() {
         let text = text.trim();
         if text.is_empty() {
             continue;
         }
+        let first = out.len();
         out.push(Envelope::new(Event::TurnStarted { model: None }));
         push_user_message(&mut out, format!("agy-user:{i}"), text);
         out.push(turn_completed(TurnState::Completed));
+        stamp(
+            &mut out[first..],
+            at.and_then(|secs| secs.checked_mul(1000)),
+        );
     }
     if out.is_empty() {
         return out;
@@ -144,11 +150,14 @@ impl CodexImporter {
         let Ok(raw) = serde_json::from_str::<Value>(line) else {
             return;
         };
+        let at = record_time(&raw);
         let record = if let Some(frame) = raw.get("frame").filter(|f| f.is_object()) {
             frame.clone()
         } else {
             raw
         };
+        let at = record_time(&record).or(at);
+        let first = self.sink.out.len();
 
         if let Some(tid) = record
             .get("threadId")
@@ -190,6 +199,7 @@ impl CodexImporter {
         } else if record.get("items").and_then(Value::as_array).is_some() {
             self.direct_turn(&record);
         }
+        self.sink.stamp_from(first, at);
         self.sink.cap_if_needed();
     }
 
@@ -340,7 +350,7 @@ impl CodexImporter {
     fn close_turn(&mut self) {
         self.sink.settle_tools();
         if !self.sink.last_is_turn_end() {
-            self.sink.out.push(turn_completed(TurnState::Completed));
+            self.sink.end_turn(TurnState::Completed);
         }
         self.turn_open = false;
     }
@@ -391,9 +401,27 @@ struct ImportSink {
     known: HashSet<String>,
     /// Tool items waiting for a result, in start order.
     open_tools: Vec<String>,
+    /// The time of the last record that gave an envelope: when a turn that another record (or
+    /// the end of the history) closes had ended.
+    last_at: Option<i64>,
 }
 
 impl ImportSink {
+    /// Dates the envelopes a record added, from `first` on, by that record's time.
+    fn stamp_from(&mut self, first: usize, at: Option<i64>) {
+        if let Some(added) = self.out.get_mut(first..).filter(|a| !a.is_empty()) {
+            stamp(added, at);
+            self.last_at = at;
+        }
+    }
+
+    /// The end of a turn no record closed itself.
+    fn end_turn(&mut self, state: TurnState) {
+        let mut end = turn_completed(state);
+        end.at = self.last_at;
+        self.out.push(end);
+    }
+
     fn last_is_turn_start(&self) -> bool {
         self.out
             .last()
@@ -535,6 +563,7 @@ impl ClaudeImporter {
         if flag(&record, "isSidechain") {
             return;
         }
+        let first = self.sink.out.len();
         match record.get("type").and_then(Value::as_str) {
             Some("assistant") => {
                 if flag(&record, "isMeta") {
@@ -547,6 +576,7 @@ impl ClaudeImporter {
             Some("user") => self.user(&record, line),
             _ => {}
         }
+        self.sink.stamp_from(first, record_time(&record));
         self.sink.cap_if_needed();
     }
 
@@ -672,7 +702,7 @@ impl ClaudeImporter {
         } else {
             TurnState::Completed
         };
-        self.sink.out.push(turn_completed(state));
+        self.sink.end_turn(state);
         self.turn_open = false;
         self.turn_interrupted = false;
     }
@@ -744,6 +774,18 @@ impl ClaudeImporter {
                 self.sink.out.push(env);
             }
         }
+    }
+}
+
+/// A transcript record's own `timestamp` (RFC 3339), as epoch milliseconds.
+fn record_time(record: &Value) -> Option<i64> {
+    parse_rfc3339(record.get("timestamp")?.as_str()?)?.checked_mul(1000)
+}
+
+/// Dates each envelope that has no time yet.
+fn stamp(envs: &mut [Envelope], at: Option<i64>) {
+    for env in envs {
+        env.at = env.at.or(at);
     }
 }
 
@@ -1371,5 +1413,27 @@ mod tests {
             )
         });
         assert!(assistant);
+    }
+
+    #[test]
+    fn imported_turns_keep_the_times_the_transcript_gives() {
+        let lines = [
+            r#"{"type":"user","uuid":"a","timestamp":"2026-01-02T03:04:05.000Z","message":{"content":"one"}}"#,
+            r#"{"type":"assistant","timestamp":"2026-01-02T03:04:09.000Z","message":{"id":"m1","content":[{"type":"text","text":"ok"}]}}"#,
+            r#"{"type":"user","uuid":"b","timestamp":"2026-03-04T05:06:07Z","message":{"content":"two"}}"#,
+        ];
+        let ends: Vec<Option<i64>> = claude_transcript(lines)
+            .iter()
+            .filter(|e| matches!(e.event, Event::TurnCompleted { .. }))
+            .map(|e| e.at)
+            .collect();
+        let ms = |t| parse_rfc3339(t).map(|s| s * 1000);
+        // A turn ends at its own last record, not at the prompt that came after it.
+        assert_eq!(
+            ends,
+            [ms("2026-01-02T03:04:09Z"), ms("2026-03-04T05:06:07Z")]
+        );
+        let agy = agy_prompts(&[("hello".to_owned(), Some(7))]);
+        assert_eq!(agy[0].at, Some(7000));
     }
 }

@@ -335,17 +335,25 @@ impl Store {
         if tags.len() > agent_core::thread_tag::MAX_TAGS {
             return Ok(SearchResults::Hits(Vec::new())); // no thread holds that many
         }
+        // Ranked and cut first: a snippet reads an item's whole text, so it is made only for
+        // the rows returned (`CROSS JOIN` keeps those as the outer loop). `?7 = 0` spares a
+        // query without tags the count per match.
         let sql = format!(
             "SELECT i.thread_id, i.item_id, i.first_seq, i.role, i.at,
-                    snippet(search_fts, 0, ?2, ?3, '…', 16), search_fts.rank, t.archived
-             FROM search_fts
-             JOIN search_items i ON i.id = search_fts.rowid
-             JOIN threads t ON t.id = i.thread_id
-             WHERE search_fts MATCH ?1 AND (?4 OR t.archived = 0) AND {NOT_HIDDEN_CHILD}
-               AND (SELECT COUNT(*) FROM thread_tags g
-                    WHERE g.thread_id = i.thread_id
-                      AND g.tag IN (SELECT value FROM json_each(?6))) = ?7
-             ORDER BY search_fts.rank, i.id LIMIT ?5"
+                    snippet(search_fts, 0, ?2, ?3, '…', 16), best.rank, best.archived
+             FROM (SELECT i.id AS id, search_fts.rank AS rank, t.archived AS archived
+                   FROM search_fts
+                   JOIN search_items i ON i.id = search_fts.rowid
+                   JOIN threads t ON t.id = i.thread_id
+                   WHERE search_fts MATCH ?1 AND (?4 OR t.archived = 0) AND {NOT_HIDDEN_CHILD}
+                     AND (?7 = 0 OR (SELECT COUNT(*) FROM thread_tags g
+                          WHERE g.thread_id = i.thread_id
+                            AND g.tag IN (SELECT value FROM json_each(?6))) = ?7)
+                   ORDER BY search_fts.rank, i.id LIMIT ?5) AS best
+             CROSS JOIN search_fts ON search_fts.rowid = best.id
+             CROSS JOIN search_items i ON i.id = best.id
+             WHERE search_fts MATCH ?1
+             ORDER BY best.rank, best.id"
         );
         let mut stmt = self.conn.prepare_cached(&sql)?;
         let rows = stmt.query_map(
@@ -954,6 +962,33 @@ mod tests {
         assert!(hits(&s, "workerword").is_empty());
         assert_eq!(hits(&s, "rootword").len(), 1);
         assert!(s.search_pending().expect("pending").is_empty());
+    }
+
+    #[test]
+    fn a_limited_search_returns_the_first_of_the_whole_ranking() {
+        let s = store();
+        let t = s.create_thread("/w", None).expect("thread");
+        // 5,000 matches of differing rank, with ties.
+        s.conn
+            .execute(
+                "WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 5000)
+                 INSERT INTO search_items (thread_id, item_id, first_seq, role, at, text)
+                 SELECT ?1, 'i' || v, v, 'assistant', v,
+                        'needle ' || replace(hex(zeroblob(v % 37)), '00', 'hay ')
+                        || replace(hex(zeroblob(v % 5)), '00', 'needle ')
+                 FROM n",
+                params![t],
+            )
+            .expect("items");
+        let found = |limit| match s.search("needle", limit, false).expect("search") {
+            SearchResults::Hits(hits) => hits,
+            SearchResults::Unavailable => panic!("ready"),
+        };
+        assert_eq!(found(5000).len(), 5000);
+        let first = found(50);
+        assert_eq!(first, found(5000)[..50]);
+        assert!(first.windows(2).all(|w| w[0].rank <= w[1].rank));
+        assert!(first.iter().all(|h| h.snippet.contains(SNIPPET_OPEN)));
     }
 
     #[test]

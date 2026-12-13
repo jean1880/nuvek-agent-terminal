@@ -1119,11 +1119,11 @@ mod tests {
         }
     }
 
-    /// A v10 store goes to v11 through the preflight: a verified v10 backup first, then a step
-    /// that only adds (every v10 object kept as it was), with the rows intact and the foreign
+    /// A v10 store is upgraded through the preflight: a verified v10 backup first, then steps
+    /// that keep every v10 table (v12 changes three indexes), with the rows intact and the foreign
     /// keys clean.
     #[test]
-    fn a_v10_store_is_backed_up_and_upgraded_to_v11_adding_only() {
+    fn a_v10_store_is_backed_up_and_upgraded_keeping_its_tables() {
         let dir = tempfile::tempdir().expect("tmp");
         let db = db_in(&dir);
         fixture(&db, 10);
@@ -1144,7 +1144,13 @@ mod tests {
         assert_preserved(&db);
 
         let after = objects(&read_only(&db));
-        for object in &before {
+        // The indexes v12 drops or rebuilds.
+        let changed = [
+            "delegation_event_links_worker",
+            "delegation_workers_driver",
+            "delegation_workers_state",
+        ];
+        for object in before.iter().filter(|o| !changed.contains(&o.1.as_str())) {
             if object.1 == "threads" {
                 // The one change to a v10 object: the added column.
                 let sql = after

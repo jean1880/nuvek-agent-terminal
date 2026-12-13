@@ -36,7 +36,8 @@
 //!
 //! - **After open.** Before its first write the writer makes sure the store records where
 //!   per-turn costs begin ([`Store::ensure_spend_cost_marker`]). The full-text search index
-//!   ([`Store::ensure_search_fts`]) and the outcome index ([`Store::ensure_outcome_index`]) can
+//!   ([`Store::ensure_search_fts`]), the outcome indexes ([`Store::ensure_outcome_index`]) and
+//!   the attachment index ([`Store::ensure_attachment_index`]) can
 //!   take long to build, so the writer serves its queue first and makes them the first time it
 //!   is idle; a search asks for its index sooner ([`StoreWriter::require_search_index`]). One
 //!   read each once they exist.
@@ -821,12 +822,19 @@ fn mark_trusted_costs(store: &Store) {
     }
 }
 
-/// Makes sure the index the thread list reads error marks through exists
+/// Makes sure the indexes the thread list reads error marks through exist
 /// ([`Store::ensure_outcome_index`]). Once it exists this is one read. A
 /// failure is logged and stops nothing: the list reads the marks without it, only slower.
 fn ensure_outcome_index(store: &Store) {
     if let Err(e) = store.ensure_outcome_index() {
         tracing::error!(error = %e, "could not create the thread outcome index");
+    }
+}
+
+/// As [`ensure_outcome_index`], for the attachment rows ([`Store::ensure_attachment_index`]).
+fn ensure_attachment_index(store: &Store) {
+    if let Err(e) = store.ensure_attachment_index() {
+        tracing::error!(error = %e, "could not create the attachment index");
     }
 }
 
@@ -910,6 +918,7 @@ fn run(
                 if std::mem::take(build_due) {
                     ensure_search_index(store);
                     ensure_outcome_index(store);
+                    ensure_attachment_index(store);
                     dirty = true;
                 }
                 if dirty {
@@ -1924,7 +1933,9 @@ mod tests {
             .recv_timeout(Duration::from_secs(30))
             .expect("barrier");
         assert!(!has_object(&path, "search_fts"));
-        assert!(!has_object(&path, "events_outcomes"));
+        assert!(!has_object(&path, "events_turn_ends"));
+        assert!(!has_object(&path, "events_sessions"));
+        assert!(!has_object(&path, "events_attachments"));
         // Where per-turn costs begin is recorded before any write: an empty store trusts all.
         let reader = Store::open(&path).expect("reader");
         assert_eq!(
@@ -1941,9 +1952,9 @@ mod tests {
         assert_eq!(writer.shutdown(Duration::from_secs(30)), Shutdown::Drained);
     }
 
-    /// The first idle moment builds both; the spending index is left to its first use.
+    /// The first idle moment builds them all; the spending index is left to its first use.
     #[test]
-    fn the_idle_writer_builds_the_search_and_outcome_indexes() {
+    fn the_idle_writer_builds_the_after_open_indexes() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("threads.db");
         drop(Store::open(&path).expect("open"));
@@ -1953,7 +1964,13 @@ mod tests {
         };
         let writer = StoreWriter::spawn_with(&path, config).expect("writer");
         let deadline = Instant::now() + Duration::from_secs(30);
-        while !(has_object(&path, "search_fts") && has_object(&path, "events_outcomes")) {
+        let built = [
+            "search_fts",
+            "events_turn_ends",
+            "events_sessions",
+            "events_attachments",
+        ];
+        while !built.iter().all(|name| has_object(&path, name)) {
             assert!(Instant::now() < deadline, "the indexes were never built");
             std::thread::sleep(Duration::from_millis(10));
         }

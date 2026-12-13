@@ -3069,7 +3069,7 @@ struct Effect {
 /// One scope worker's next link seqs: `?1` worker, `?2` last seq, `?3` root, `?4` the row limit.
 /// Walks `(worker_id, event_seq)` in order and stops at the limit, so its work never grows with
 /// the worker's older history.
-const PAGE_SCOPE_SQL: &str = "SELECT event_seq FROM delegation_event_links
+pub(super) const PAGE_SCOPE_SQL: &str = "SELECT event_seq FROM delegation_event_links
      INDEXED BY delegation_event_links_worker
      WHERE worker_id = ?1 AND event_seq > ?2 AND root_id = ?3
      ORDER BY event_seq

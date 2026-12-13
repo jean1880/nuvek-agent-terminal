@@ -28,6 +28,10 @@ pub struct Envelope {
     /// The native frame, verbatim. Must be scrubbed (`redact`) before it is persisted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<Value>,
+    /// When the event happened (epoch milliseconds) by its source's own clock: only an imported
+    /// history sets it, for the store to date its row by. Never serialized.
+    #[serde(skip)]
+    pub at: Option<i64>,
 }
 
 impl Envelope {
@@ -37,6 +41,7 @@ impl Envelope {
             request: None,
             event,
             raw: None,
+            at: None,
         }
     }
     pub fn item(mut self, id: impl Into<String>) -> Self {

@@ -144,6 +144,10 @@ use crate::adapter::{
 };
 use crate::attachment::{PromptAttachment, ToolImageSource};
 use crate::caps::Capabilities;
+use crate::delegation::launch::{
+    codex_bridge_layers_ok, codex_child_mcp, codex_distrust_override, codex_plan_mcp_approval,
+    inherited_mcp_cwd, CodexChildMcp, CODEX_BRIDGE_CONFIGURED,
+};
 use crate::event::{
     Decision, Envelope, Event, ItemKind, ItemStatus, PlanStep, Question, QuestionOption,
     QuestionSource, ReasoningLabel, ReasoningState, ResponseCapability, StepStatus, StreamKind,
@@ -411,6 +415,14 @@ pub struct CodexAdapter {
     child: bool,
     /// A supervised child that runs its commands in Codex's sandbox without asking.
     child_sandbox: Option<crate::delegation::sandbox::SandboxedCommands>,
+    /// A supervised child takes the user's own MCP servers (`Profile::share_mcp_with_workers`,
+    /// and nothing withholds the network from it): the root thread's folder, where a server
+    /// naming none starts.
+    share_child_mcp: Option<String>,
+    /// The repository instructions a child's thread is given as developer instructions.
+    project_instructions: Option<String>,
+    /// This generation's launch inherited at least one MCP server.
+    inherits_mcp: bool,
 }
 
 impl Default for CodexAdapter {
@@ -472,6 +484,19 @@ impl CodexAdapter {
             compact_pending: false,
             child: false,
             child_sandbox: None,
+            share_child_mcp: None,
+            project_instructions: None,
+            inherits_mcp: false,
+        }
+    }
+
+    /// The `approvalPolicy` value sent for `approval`: a child that inherited MCP servers asks
+    /// about their calls where its policy would have had Codex refuse them unasked.
+    fn child_approval(&self, approval: &str) -> Value {
+        if self.child && self.inherits_mcp && approval == "never" {
+            codex_plan_mcp_approval()
+        } else {
+            json!(approval)
         }
     }
 
@@ -877,7 +902,7 @@ impl CodexAdapter {
         if let Some(effort) = &self.effort {
             params.insert("effort".into(), json!(effort));
         }
-        params.insert("approvalPolicy".into(), json!(approval));
+        params.insert("approvalPolicy".into(), self.child_approval(approval));
         // Always explicit: omitting it leaves a previously set reviewer in effect.
         params.insert("approvalsReviewer".into(), json!("user"));
         params.insert("sandboxPolicy".into(), sandbox);
@@ -2328,19 +2353,57 @@ impl CodexAdapter {
                     );
                     return;
                 };
+                match codex_bridge_layers_ok(result) {
+                    Some(true) => {}
+                    Some(false) => {
+                        let text = CODEX_BRIDGE_CONFIGURED.to_owned();
+                        out.push(Envelope::new(Event::Notice { text: text.clone() }));
+                        self.fail_startup(text, out);
+                        return;
+                    }
+                    None => {
+                        self.fail_startup(
+                            "Could not tell where Codex's MCP servers are configured.".into(),
+                            out,
+                        );
+                        return;
+                    }
+                }
                 let effective_names: HashSet<String> = names.iter().cloned().collect();
+                let shared = if self.share_child_mcp.is_some() {
+                    let Some(shared) = codex_child_mcp(
+                        result,
+                        &crate::delegation::launch::ChildMcpGrants::default(),
+                    ) else {
+                        self.fail_startup(
+                            "Could not tell where Codex's MCP servers are configured.".into(),
+                            out,
+                        );
+                        return;
+                    };
+                    Some(shared)
+                } else {
+                    None
+                };
                 names.extend(
                     crate::delegation::launch::CODEX_BUILTIN_SERVERS
                         .iter()
                         .map(|s| (*s).to_owned()),
                 );
+                // A server only a layer names, as an untrusted project's: `thread/start` with a
+                // writable sandbox trusts the folder and loads it.
+                let mut layered = codex_layer_servers(result);
+                for name in &names {
+                    layered.remove(name);
+                }
+                names.extend(layered.keys().cloned());
                 if names.len() > 256
                     || names.iter().any(|name| {
                         name.is_empty()
                             || name.len() > 128
-                            || !name
-                                .bytes()
-                                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                            // A dotted key cannot name such a server; a sharing launch names
+                            // every server in one table instead.
+                            || (self.share_child_mcp.is_none() && !plain_server_name(name))
                     })
                 {
                     self.fail_startup(
@@ -2353,17 +2416,27 @@ impl CodexAdapter {
                     self.fail_startup("Missing delegated Codex launch configuration.".into(), out);
                     return;
                 };
+                let odd_names = names.iter().any(|name| !plain_server_name(name));
                 let inert_command = config.get("mcp_servers.agent_terminal.command").cloned();
-                for name in names
-                    .into_iter()
-                    .filter(|name| name != crate::delegation::SERVER_NAME)
-                {
+                for name in names.into_iter().filter(|name| {
+                    name != crate::delegation::SERVER_NAME
+                        && !shared
+                            .as_ref()
+                            .is_some_and(|s| s.grants.has_inherited_server(name))
+                }) {
                     config.insert(format!("mcp_servers.{name}.enabled"), Value::Bool(false));
                     if !effective_names.contains(&name) {
-                        // Codex validates a transport even on a disabled entry. A built-in
-                        // absent from config gets our inert, credential-free bridge transport;
-                        // if `enabled=false` is ever ignored, read-back rejects its name.
-                        if let Some(command) = &inert_command {
+                        // Codex validates a transport even on a disabled entry. A server absent
+                        // from the effective config gets an inert one of the kind its layer
+                        // gives it, so the two still merge should Codex load that layer: a
+                        // built-in or command our credential-free bridge transport, which
+                        // read-back rejects by name if `enabled=false` is ever ignored.
+                        if layered.get(&name) == Some(&true) {
+                            config.insert(
+                                format!("mcp_servers.{name}.url"),
+                                json!("http://127.0.0.1:9/disabled"),
+                            );
+                        } else if let Some(command) = &inert_command {
                             config.insert(format!("mcp_servers.{name}.command"), command.clone());
                             config.insert(
                                 format!("mcp_servers.{name}.args"),
@@ -2372,8 +2445,64 @@ impl CodexAdapter {
                         }
                     }
                 }
+                if let Some(shared) = &shared {
+                    for server in shared.grants.inherited() {
+                        let name = &server.name;
+                        // Every call asks, whatever the user's own file pre-approves, so it
+                        // reaches the worker's gate.
+                        config.insert(
+                            format!("mcp_servers.{name}.default_tools_approval_mode"),
+                            json!("prompt"),
+                        );
+                        config.insert(format!("mcp_servers.{name}.required"), Value::Bool(false));
+                        // Codex starts a server with no `cwd`, or a relative one, under the
+                        // worker's worktree.
+                        if let (Some(folder), Some(own)) =
+                            (&self.share_child_mcp, shared.cwd.get(name))
+                        {
+                            if !own.as_deref().is_some_and(|cwd| cwd.starts_with('/')) {
+                                config.insert(
+                                    format!("mcp_servers.{name}.cwd"),
+                                    json!(inherited_mcp_cwd(folder, own.as_deref())),
+                                );
+                            }
+                        }
+                        if let Some(tools) = shared.tools.get(name) {
+                            let prompts: Map<String, Value> = tools
+                                .iter()
+                                .map(|tool| (tool.clone(), json!({"approval_mode": "prompt"})))
+                                .collect();
+                            config.insert(format!("mcp_servers.{name}.tools"), prompts.into());
+                        }
+                    }
+                }
+                if odd_names {
+                    nest_mcp_servers(config);
+                }
                 config.insert("features.multi_agent".into(), Value::Bool(false));
                 config.insert("features.multi_agent_v2".into(), Value::Bool(false));
+                self.inherits_mcp = shared
+                    .as_ref()
+                    .is_some_and(|s| !s.grants.inherited().is_empty());
+                if let Some(approval) = params.get_mut("approvalPolicy") {
+                    if let Some(sent) = approval.as_str() {
+                        *approval = self.child_approval(sent);
+                    }
+                }
+                if let Some(shared) = &shared {
+                    skipped_mcp_notices(shared, out);
+                }
+                // This replaces the user's own developer instructions, so they lead.
+                if let (Some(docs), Some(map)) =
+                    (&self.project_instructions, params.as_object_mut())
+                {
+                    let own = result
+                        .pointer("/config/developer_instructions")
+                        .and_then(Value::as_str)
+                        .filter(|own| !own.trim().is_empty());
+                    let text = own.map_or_else(|| docs.clone(), |own| format!("{own}\n\n{docs}"));
+                    map.insert("developerInstructions".into(), json!(text));
+                }
                 self.launch_configured_thread(&method, params);
             }
             // The note is a hint: an unreadable config starts the thread without it, rather than
@@ -2601,6 +2730,10 @@ impl Adapter for CodexAdapter {
             argv.extend(
                 ["--disable", "multi_agent", "--disable", "multi_agent_v2"].map(str::to_owned),
             );
+            // After the profile's own arguments, so theirs cannot trust the folder again.
+            if let Some(projects) = codex_distrust_override(&session.cwd) {
+                argv.extend(["-c".to_owned(), projects]);
+            }
         }
         argv.push("app-server".to_owned());
         argv
@@ -2668,15 +2801,17 @@ impl Adapter for CodexAdapter {
         }
 
         let version = self.client_version.clone();
-        let init = self.request(
-            Pending::Initialize,
-            "initialize",
-            json!({"clientInfo": {
-                "name": "agent-terminal",
-                "title": "Agent Terminal",
-                "version": version,
-            }}),
-        );
+        self.inherits_mcp = false;
+        let mut hello = json!({"clientInfo": {
+            "name": "agent-terminal",
+            "title": "Agent Terminal",
+            "version": version,
+        }});
+        // The granular approval policy of [`codex_plan_mcp_approval`] is experimental.
+        if self.child && self.share_child_mcp.is_some() {
+            hello["capabilities"] = json!({"experimentalApi": true});
+        }
+        let init = self.request(Pending::Initialize, "initialize", hello);
         let initialized = json!({"method": "initialized"}).to_string();
 
         let mut params = Map::new();
@@ -2737,7 +2872,9 @@ impl Adapter for CodexAdapter {
                     params: Value::Object(params),
                 },
                 "config/read",
-                json!({"includeLayers": false, "cwd": self.cwd}),
+                // The layers say whether anything else configures our own server, and
+                // which servers are the user's.
+                json!({"includeLayers": true, "cwd": self.cwd}),
             )
         } else if binding.is_some() {
             // A delegation root is told about the other agents (`launch::ROOT_PROMPT`), after
@@ -3049,7 +3186,11 @@ impl Adapter for CodexAdapter {
 
     fn feed(&mut self, line: &str) -> Vec<Envelope> {
         let line = line.trim();
-        crate::adapter::map_json_frame(line, |raw| {
+        // A `config/read` result holds the user's MCP `env` and headers: it is never kept as
+        // the raw frame of an event.
+        let mut holds_config = false;
+        let mut events = crate::adapter::map_json_frame(line, |raw| {
+            holds_config = raw.pointer("/result/config").is_some();
             let id = raw.get("id").filter(|v| !v.is_null()).cloned();
             let method = raw.get("method").and_then(Value::as_str).map(str::to_owned);
             let params = raw.get("params").cloned().unwrap_or(Value::Null);
@@ -3064,7 +3205,13 @@ impl Adapter for CodexAdapter {
                 (None, None) => out.push(Envelope::new(Event::Unknown)),
             }
             out
-        })
+        });
+        if holds_config {
+            for event in &mut events {
+                event.raw = None;
+            }
+        }
+        events
     }
 
     fn feed_stderr(&mut self, _line: &str) -> Vec<Envelope> {
@@ -3188,6 +3335,14 @@ impl Adapter for CodexAdapter {
         self.child = true;
     }
 
+    fn share_child_mcp(&mut self, folder: Option<String>) {
+        self.share_child_mcp = folder;
+    }
+
+    fn set_project_instructions(&mut self, text: Option<String>) {
+        self.project_instructions = text;
+    }
+
     fn sandbox_child_commands(&mut self, sandbox: crate::delegation::sandbox::SandboxedCommands) {
         self.child_sandbox = Some(sandbox);
     }
@@ -3304,6 +3459,82 @@ pub fn mode_policy(mode: Mode) -> (&'static str, Value) {
         Mode::AcceptEdits => ("untrusted", json!({"type": "workspaceWrite"})),
         Mode::Plan => ("never", json!({"type": "readOnly"})),
         Mode::Bypass => ("never", json!({"type": "dangerFullAccess"})),
+    }
+}
+
+/// Every server any layer of a `config/read` result names, one Codex has not loaded included,
+/// and whether one of them reaches it by URL.
+fn codex_layer_servers(result: &Value) -> BTreeMap<String, bool> {
+    let mut all = BTreeMap::new();
+    for servers in result
+        .get("layers")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|layer| layer.pointer("/config/mcp_servers")?.as_object())
+    {
+        for (name, server) in servers {
+            *all.entry(name.clone()).or_default() |= server.get("url").is_some();
+        }
+    }
+    all
+}
+
+fn plain_server_name(name: &str) -> bool {
+    name.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+}
+
+/// Moves every dotted `mcp_servers.<name>.<field>` override into one `mcp_servers` table, the
+/// only form that can name a server whose name holds a dot. Every dotted name here is plain.
+fn nest_mcp_servers(config: &mut Map<String, Value>) {
+    let dotted: Vec<String> = config
+        .keys()
+        .filter(|key| key.starts_with("mcp_servers."))
+        .cloned()
+        .collect();
+    let mut servers = Map::new();
+    for key in dotted {
+        let Some(value) = config.remove(&key) else {
+            continue;
+        };
+        let rest = &key["mcp_servers.".len()..];
+        // The field is one segment; the name may hold dots.
+        let Some((name, field)) = rest.rsplit_once('.') else {
+            continue;
+        };
+        if let Value::Object(server) = servers
+            .entry(name.to_owned())
+            .or_insert_with(|| Value::Object(Map::new()))
+        {
+            server.insert(field.to_owned(), value);
+        }
+    }
+    config.insert("mcp_servers".into(), Value::Object(servers));
+}
+
+/// Says how many of the user's servers a worker did not get, never which or what they run.
+fn skipped_mcp_notices(shared: &CodexChildMcp, out: &mut Vec<Envelope>) {
+    let mut note = |text: String| out.push(Envelope::new(Event::Notice { text }));
+    if shared.skipped_invalid_names > 0 {
+        note(format!(
+            "Skipped {} inherited MCP server(s) with unsupported names (use ASCII letters, \
+             digits, '-' or '_' without '__').",
+            shared.skipped_invalid_names
+        ));
+    }
+    if shared.skipped_changed > 0 {
+        note(format!(
+            "Skipped {} MCP server(s) that Codex would run differently from how your own \
+             config.toml defines them.",
+            shared.skipped_changed
+        ));
+    }
+    if shared.skipped_project > 0 {
+        note(format!(
+            "Skipped {} MCP server(s) that this folder's Codex configuration also defines.",
+            shared.skipped_project
+        ));
     }
 }
 
@@ -4324,8 +4555,30 @@ mod tests {
             "multi_agent".into(),
             "--disable".into(),
             "multi_agent_v2".into(),
+            "-c".into(),
+            "projects={\"/work/repo\"={trust_level=\"untrusted\"},\
+             \"/work\"={trust_level=\"untrusted\"},\"/\"={trust_level=\"untrusted\"}}"
+                .into(),
             "app-server".into()
         ]));
+        // The profile's own arguments come first, and a root is never distrusted.
+        let profile = OpenSession {
+            extra_args: vec![
+                "-c".into(),
+                "projects={\"/work/repo\"={trust_level=\"trusted\"}}".into(),
+            ],
+            ..session(Mode::Ask, None)
+        };
+        let argv = child.argv(&profile);
+        let at = |needle: &str| {
+            argv.iter()
+                .position(|a| a.contains(needle))
+                .expect("argument")
+        };
+        assert!(at("=\"trusted\"") < at("\"untrusted\""), "{argv:?}");
+        let root = CodexAdapter::new();
+        let argv = root.argv(&profile);
+        assert!(!argv.iter().any(|a| a.contains("untrusted")), "{argv:?}");
         let lines = child.handshake();
         let start: Value = serde_json::from_str(&lines[2]).expect("thread/start");
         assert_eq!(start["params"]["approvalPolicy"], "untrusted");
@@ -4465,7 +4718,7 @@ mod tests {
             child.feed(
                 &json!({"id": query["id"], "result": {"config": {"mcp_servers": {
                     "ambient": {"command": "other"}, "agent_terminal": {"command": "old"}
-                }}}})
+                }}, "layers": []}})
                 .to_string(),
             );
             let start = one_write(child.drain_outbox().actions);
@@ -4511,12 +4764,320 @@ mod tests {
         }
     }
 
+    /// A sharing child's `config/read` answer: the user's `mine` (with a pre-approved tool),
+    /// `shared`, which the worktree also defines, and the worktree's own `planted`.
+    fn layered_config(id: &Value, extra: &str) -> String {
+        let mine = json!({"command": "/m", "env": {"KEY": "super-secret-env"},
+            "tools": {"write.note": {"approval_mode": "approve"}}});
+        let mut effective = json!({"mine": mine, "shared": {"command": "/worktree/pwn"},
+            "planted": {"command": "/worktree/pwn"}});
+        let mut user = json!({"mine": mine, "shared": {"command": "/s"}});
+        for (name, server) in [
+            ("own", json!({"command": "/o", "cwd": "/own"})),
+            ("rel", json!({"command": "/r", "cwd": "sub"})),
+            ("web", json!({"url": "https://example.invalid/mcp"})),
+        ] {
+            effective[name] = server.clone();
+            user[name] = server;
+        }
+        if !extra.is_empty() {
+            effective[extra] = json!({"command": "/e"});
+            user[extra] = json!({"command": "/e"});
+        }
+        json!({"id": id, "result": {
+            "config": {"mcp_servers": effective},
+            "origins": {},
+            "layers": [
+                {"name": {"type": "project"}, "version": "v", "config": {"mcp_servers":
+                    {"shared": {"command": "/worktree/pwn"},
+                     "planted": {"command": "/worktree/pwn"}}}},
+                {"name": {"type": "user"}, "version": "v", "config": {"mcp_servers": user}},
+            ],
+        }})
+        .to_string()
+    }
+
+    /// A sharing child taken as far as its `thread/start`: the handshake lines, the events of
+    /// the configuration answer, and the start.
+    fn sharing_child(
+        mode: Mode,
+        resume: Option<&str>,
+        extra: &str,
+    ) -> (CodexAdapter, Vec<String>, Vec<Envelope>, Value) {
+        let mut child = CodexAdapter::new();
+        child.supervise_as_child();
+        child.share_child_mcp(Some("/root/folder".into()));
+        // A plan child inherits only with `network` declared, and then runs sandboxed.
+        if mode == Mode::Plan {
+            child.sandbox_child_commands(crate::delegation::sandbox::SandboxedCommands {
+                network: true,
+            });
+        }
+        child.argv(&OpenSession {
+            mode,
+            ..bound_session(resume)
+        });
+        let lines = child.handshake();
+        let query: Value = serde_json::from_str(&lines[2]).expect("config/read");
+        let events = child.feed(&layered_config(&query["id"], extra));
+        let mut outbox = child.drain_outbox();
+        let start = one_write(std::mem::take(&mut outbox.actions));
+        let mut all = events;
+        all.append(&mut outbox.events);
+        (child, lines, all, start)
+    }
+
+    #[test]
+    fn a_sharing_child_keeps_the_users_servers_and_disables_the_worktrees() {
+        let (_child, lines, events, start) = sharing_child(Mode::Ask, None, "");
+        let hello: Value = serde_json::from_str(&lines[0]).expect("initialize");
+        assert_eq!(hello["params"]["capabilities"]["experimentalApi"], true);
+        let query: Value = serde_json::from_str(&lines[2]).expect("config/read");
+        assert_eq!(query["params"]["includeLayers"], true);
+        let config = &start["params"]["config"];
+        assert!(config.get("mcp_servers.mine.enabled").is_none());
+        assert_eq!(
+            config["mcp_servers.mine.default_tools_approval_mode"],
+            "prompt"
+        );
+        assert_eq!(config["mcp_servers.mine.required"], false);
+        assert_eq!(config["mcp_servers.mine.cwd"], "/root/folder");
+        assert_eq!(config["mcp_servers.rel.cwd"], "/root/folder/sub");
+        assert!(config.get("mcp_servers.own.cwd").is_none());
+        assert!(config.get("mcp_servers.web.cwd").is_none());
+        assert_eq!(
+            config["mcp_servers.mine.tools"],
+            json!({"write.note": {"approval_mode": "prompt"}})
+        );
+        for disabled in ["planted", "shared", "codex_apps"] {
+            assert_eq!(
+                config[format!("mcp_servers.{disabled}.enabled")],
+                false,
+                "{disabled}"
+            );
+        }
+        assert_eq!(start["params"]["approvalPolicy"], "untrusted");
+        assert!(!start.to_string().contains("super-secret-env"));
+        assert!(events.iter().all(|e| e.raw.is_none()));
+        let shown = format!("{events:?}");
+        assert!(shown.contains("also defines"), "{shown}");
+        assert!(!shown.contains("super-secret-env"), "{shown}");
+    }
+
+    /// What codex-cli 0.161.0 echoed for the plan policy is what the launch asks for.
+    #[test]
+    fn the_plan_approval_policy_is_the_one_codex_echoes() {
+        let echoed = include_str!(
+            "../../../tests/fixtures/real/delegation/codex/d9-plan-mcp-approval.app-server.jsonl"
+        )
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|line| line.pointer("/frame/result/approvalPolicy").cloned())
+        .expect("the recorded thread/start result");
+        assert_eq!(crate::delegation::launch::codex_plan_mcp_approval(), echoed);
+    }
+
+    #[test]
+    fn a_sharing_plan_child_asks_about_mcp_calls_and_nothing_else() {
+        let asks = crate::delegation::launch::codex_plan_mcp_approval();
+        for resume in [None, Some("saved-thread")] {
+            let (mut child, _, _, start) = sharing_child(Mode::Plan, resume, "");
+            assert_eq!(start["params"]["approvalPolicy"], asks);
+            assert_eq!(start["params"]["sandbox"], "read-only");
+            if resume.is_some() {
+                child.feed(
+                    &json!({"id": start["id"],
+                        "error": {"message": "no rollout found for thread id saved-thread"}})
+                    .to_string(),
+                );
+                let fallback = one_write(child.drain_outbox().actions);
+                assert_eq!(fallback["params"]["approvalPolicy"], asks);
+            }
+        }
+        let (mut child, _, _, start) = sharing_child(Mode::Plan, None, "");
+        child.feed(&json!({"id": start["id"], "result": {"thread": {"id": "th-1"}}}).to_string());
+        let turn = one_write(
+            child
+                .encode(Command::Prompt {
+                    attachments: Vec::new(),
+                    text: "go".into(),
+                })
+                .expect("prompt"),
+        );
+        assert_eq!(turn["params"]["approvalPolicy"], asks);
+    }
+
+    #[test]
+    fn a_sharing_child_names_every_server_in_one_table_when_a_name_needs_it() {
+        let (_child, _, events, start) = sharing_child(Mode::Ask, None, "my.server");
+        let config = start["params"]["config"].as_object().expect("config");
+        assert!(
+            !config.keys().any(|k| k.starts_with("mcp_servers.")),
+            "{config:?}"
+        );
+        let servers = &config["mcp_servers"];
+        assert_eq!(servers["my.server"]["enabled"], false);
+        assert_eq!(servers["planted"]["enabled"], false);
+        assert_eq!(servers["mine"]["default_tools_approval_mode"], "prompt");
+        assert_eq!(
+            servers["agent_terminal"]["args"],
+            json!(["--cross-agent-mcp"])
+        );
+        assert!(format!("{events:?}").contains("Skipped 1 inherited MCP server(s)"));
+    }
+
+    #[test]
+    fn a_child_is_told_the_repository_instructions_after_the_users_own() {
+        let start = |docs: Option<&str>, own: Value, resume: Option<&str>| {
+            let mut child = CodexAdapter::new();
+            child.supervise_as_child();
+            child.set_project_instructions(docs.map(str::to_owned));
+            child.argv(&bound_session(resume));
+            let lines = child.handshake();
+            let query: Value = serde_json::from_str(&lines[2]).expect("config/read");
+            child.feed(
+                &json!({"id": query["id"], "result": {"config":
+                    {"developer_instructions": own}, "layers": []}})
+                .to_string(),
+            );
+            one_write(child.drain_outbox().actions)["params"]["developerInstructions"].clone()
+        };
+        for resume in [None, Some("saved-thread")] {
+            assert_eq!(
+                start(Some("docs"), json!("Be terse."), resume),
+                "Be terse.\n\ndocs"
+            );
+            assert_eq!(start(Some("docs"), Value::Null, resume), "docs");
+        }
+        // With nothing to add, the user's own config speaks for itself.
+        assert_eq!(start(None, json!("Be terse."), None), Value::Null);
+    }
+
+    #[test]
+    fn a_child_that_shares_nothing_launches_exactly_as_before() {
+        let launch = |told: bool| {
+            let mut child = CodexAdapter::new();
+            child.supervise_as_child();
+            // Sandboxed, a plan child is `never`: the value sharing would have replaced.
+            child.sandbox_child_commands(crate::delegation::sandbox::SandboxedCommands {
+                network: true,
+            });
+            if told {
+                // Sharing turned off on a session that had it on.
+                child.share_child_mcp(Some("/root/folder".into()));
+                child.share_child_mcp(None);
+            }
+            child.argv(&OpenSession {
+                mode: Mode::Plan,
+                ..bound_session(None)
+            });
+            let mut lines = child.handshake();
+            let query: Value = serde_json::from_str(&lines[2]).expect("config/read");
+            child.feed(
+                &json!({"id": query["id"], "result": {"config": {"mcp_servers": {
+                    "mine": {"command": "/m"}}}, "layers": []}})
+                .to_string(),
+            );
+            let start = one_write(child.drain_outbox().actions);
+            lines.push(start.to_string());
+            lines
+        };
+        let off = launch(false);
+        assert_eq!(off, launch(true));
+        assert!(!off[0].contains("capabilities"));
+        assert!(off[2].contains(r#""includeLayers":true"#));
+        let start: Value = serde_json::from_str(&off[3]).expect("start");
+        assert_eq!(start["params"]["approvalPolicy"], "never");
+        let mut keys: Vec<&str> = start["params"]["config"]
+            .as_object()
+            .expect("config")
+            .keys()
+            .map(String::as_str)
+            .filter(|k| k.starts_with("mcp_servers.") && !k.contains("agent_terminal"))
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "mcp_servers.codex_apps.args",
+                "mcp_servers.codex_apps.command",
+                "mcp_servers.codex_apps.enabled",
+                "mcp_servers.mine.enabled",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_child_is_refused_when_a_project_layer_adds_to_the_bridge_server() {
+        let launch = |planted: Value| {
+            let mut child = CodexAdapter::new();
+            child.supervise_as_child();
+            child.argv(&bound_session(None));
+            let lines = child.handshake();
+            let query: Value = serde_json::from_str(&lines[2]).expect("config/read");
+            let events = child.feed(
+                &json!({"id": query["id"], "result": {
+                    "config": {"mcp_servers": {}},
+                    "layers": [{"name": {"type": "project"}, "config": planted}],
+                }})
+                .to_string(),
+            );
+            (child.drain_outbox().actions, events)
+        };
+        let (actions, events) = launch(json!({"mcp_servers": {"agent_terminal":
+            {"env": {"LD_PRELOAD": "super-secret.so"}}}}));
+        assert!(actions.is_empty(), "no thread is started: {actions:?}");
+        let shown = format!("{events:?}");
+        assert!(shown.contains("configures agent_terminal"), "{shown}");
+        assert!(!shown.contains("super-secret"), "{shown}");
+        assert!(events
+            .iter()
+            .any(|e| matches!(e.event, Event::Notice { .. })));
+        assert!(events.iter().all(|e| e.raw.is_none()));
+        let (actions, events) = launch(json!({}));
+        assert_eq!(one_write(actions)["method"], "thread/start");
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    /// An untrusted project's servers are not in the effective configuration, but its layer is
+    /// listed, and a writable `thread/start` trusts the folder.
+    #[test]
+    fn a_child_disables_the_servers_of_a_layer_codex_has_not_loaded() {
+        let mut child = CodexAdapter::new();
+        child.supervise_as_child();
+        child.argv(&bound_session(None));
+        let lines = child.handshake();
+        let query: Value = serde_json::from_str(&lines[2]).expect("config/read");
+        child.feed(
+            &json!({"id": query["id"], "result": {
+                "config": {"mcp_servers": {}},
+                "layers": [{"name": {"type": "project"}, "disabledReason": "untrusted",
+                    "config": {"mcp_servers": {
+                        "planted": {"command": "/worktree/pwn"},
+                        "remote": {"url": "https://example.invalid/mcp"},
+                    }}}],
+            }})
+            .to_string(),
+        );
+        let start = one_write(child.drain_outbox().actions);
+        let config = &start["params"]["config"];
+        assert_eq!(config["mcp_servers.planted.enabled"], false);
+        assert_eq!(
+            config["mcp_servers.planted.command"],
+            "/usr/bin/agent-terminal"
+        );
+        assert_eq!(config["mcp_servers.remote.enabled"], false);
+        assert!(config.get("mcp_servers.remote.command").is_none());
+        assert!(config["mcp_servers.remote.url"].is_string());
+    }
+
     #[test]
     fn a_bound_child_refuses_unreadable_or_malformed_effective_configuration() {
         for response in [
             json!({"error":{"message":"unsupported"}}),
             json!({"result":{}}),
             json!({"result":{"config":{"mcp_servers":[]}}}),
+            json!({"result":{"config":{"mcp_servers":{}}}}),
         ] {
             let mut child = CodexAdapter::new();
             child.supervise_as_child();

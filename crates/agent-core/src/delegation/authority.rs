@@ -155,6 +155,15 @@ pub fn workspace_allowed(mode: TaskMode, ws: &WorkspaceRequest) -> Result<(), Er
     }
 }
 
+/// Whether a child takes the user's own MCP servers: they are network access, which a child has
+/// when its parent declared `network`, or declared nothing and the child writes. A plan child
+/// has none unless declared.
+pub fn inherits_mcp(mode: TaskMode, declared: Option<&[Capability]>) -> bool {
+    declared.map_or(mode.writes(), |declared| {
+        declared.contains(&Capability::Network)
+    })
+}
+
 /// The capabilities a principal effectively holds: its declared list when it has one (cut to
 /// what `mode` allows), or every capability `mode` allows when none were declared. A plan
 /// principal with nothing declared holds none: it has network only when declared.

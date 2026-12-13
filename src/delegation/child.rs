@@ -236,6 +236,7 @@ impl Supervisor {
             w.readback = super::readback::Readback::child(spec.driver, spec.mode)
                 .with_capabilities(spec.capabilities.clone())
                 .with_child_mcp(staged_mcp)
+                .with_shared_mcp(self.codex_mcp_folder(&spec).is_some())
                 .with_sandboxed(spec.sandboxed);
             Ok(())
         };
@@ -254,6 +255,8 @@ impl Supervisor {
                 .await?;
             self.dispatch_check(&input.from, worker, input.epoch, None, Some(&input.source))?;
             fresh_readback()?;
+            session.share_child_mcp(self.codex_mcp_folder(&spec));
+            session.set_project_instructions(self.project_instructions(worker));
             session.rebind_start();
             let notices = self
                 .state
@@ -654,6 +657,7 @@ impl Supervisor {
         runtime.readback = super::readback::Readback::child(driver, r.task_mode)
             .with_capabilities(spec.capabilities.clone())
             .with_child_mcp(child_mcp.clone())
+            .with_shared_mcp(self.codex_mcp_folder(&spec).is_some())
             .with_sandboxed(spec.sandboxed);
         runtime.pending = Some(DelegatedInput {
             operation: accepted.operation.clone(),
@@ -705,6 +709,94 @@ impl Supervisor {
         self.notify_registry();
         Ok(accepted.receipt)
     }
+    /// The root thread's folder, where an inherited MCP server that names none starts: never
+    /// the worker's worktree, which the worker writes. `None` when it is not known.
+    pub(super) fn root_folder(&self, root: &WorkerId) -> Option<String> {
+        let state = self.state.borrow();
+        let cwd = state.workers.get(root)?.cwd.to_str()?;
+        std::path::Path::new(cwd)
+            .is_absolute()
+            .then(|| cwd.to_owned())
+    }
+
+    /// The folder to share MCP servers into, for a Codex child that takes them.
+    fn codex_mcp_folder(&self, spec: &ChildSpec) -> Option<String> {
+        shares_codex_mcp(
+            spec.driver,
+            spec.mode,
+            &spec.profile,
+            spec.capabilities.as_deref(),
+        )
+        .then(|| self.root_folder(&spec.root))
+        .flatten()
+    }
+
+    /// What [`Supervisor::load_project_instructions`] read for this worker's next process.
+    fn project_instructions(&self, worker: &WorkerId) -> Option<String> {
+        self.state
+            .borrow()
+            .workers
+            .get(worker)
+            .and_then(|w| w.project_instructions.clone())
+    }
+
+    /// The supervisor's record of the worktree a worker runs in: its own lease, or that of the
+    /// worker whose tree it shares.
+    fn lease_holding(&self, spec: &ChildSpec) -> Option<super::workspace::WorktreeLease> {
+        spec.lease.clone().or_else(|| {
+            self.state
+                .borrow()
+                .child_specs
+                .values()
+                .filter_map(|other| other.lease.as_ref())
+                .find(|lease| spec.cwd.starts_with(&lease.worktree))
+                .cloned()
+        })
+    }
+
+    /// Reads a Codex worker's repository instruction files, which its Codex will not load from
+    /// the untrusted folder it runs in, for the process about to start: from the root thread's
+    /// checkout, never a worktree a worker writes.
+    pub(super) async fn load_project_instructions(&self, spec: &ChildSpec) {
+        if spec.driver != Driver::Codex {
+            return;
+        }
+        let (Some(resolved), Some(folder)) = (
+            (self.services.resolve)(&spec.profile),
+            self.root_folder(&spec.root),
+        ) else {
+            return;
+        };
+        let (env, cwd, lease) = (resolved.env, spec.cwd.clone(), self.lease_holding(spec));
+        let read = gtk4::gio::spawn_blocking(move || {
+            let child = crate::codex_home::child_env(&crate::codex_home::Inputs {
+                inherited: std::env::vars().collect(),
+                shell_path: None,
+                env_file: env.env,
+                clear: env.unset,
+            });
+            let home = crate::codex_home::resolve(&child).ok();
+            agent_kit::codex_docs::codex_project_instructions(
+                home.as_deref(),
+                std::path::Path::new(&folder),
+                &cwd,
+                lease.as_ref().map(|l| agent_kit::codex_docs::WorkerTree {
+                    worktree: &l.worktree,
+                    source_repo: &l.source_repo,
+                }),
+            )
+        })
+        .await;
+        let Ok(mut read) = read else {
+            tracing::warn!("reading a worker's repository instructions failed");
+            return;
+        };
+        if let Some(w) = self.state.borrow_mut().workers.get_mut(&spec.worker) {
+            w.project_instructions = read.text.take();
+            w.pending_notices.append(&mut read.notices);
+        }
+    }
+
     pub(super) async fn prepare_launch(
         self: &Rc<Self>,
         spec: &ChildSpec,
@@ -739,6 +831,8 @@ impl Supervisor {
         };
         self.stage_with_child_mcp(&spec.worker, generation, &spec.profile, child_mcp)
             .await?;
+        // After staging, which sets the launch's notices.
+        self.load_project_instructions(spec).await;
         Ok(approval)
     }
     pub(super) fn build_child(
@@ -911,6 +1005,8 @@ impl Supervisor {
             },
         );
         session.set_delegation_worker(worker.clone());
+        session.share_child_mcp(self.codex_mcp_folder(spec));
+        session.set_project_instructions(self.project_instructions(&spec.worker));
         // How its turns are paid for: its profile's server bills them, unless free to run.
         session.set_launched_server(resolved.source.clone().map(|source| source.provider));
         session.set_launched_free(resolved.free);
@@ -1309,6 +1405,20 @@ impl Supervisor {
     }
 }
 
+/// Whether a Codex child inherits the user's MCP servers: its profile shares them and its
+/// parent did not declare it without the network. A server, and the resources Codex reads from
+/// it unasked, is network the gate could not withhold once it runs.
+fn shares_codex_mcp(
+    driver: Driver,
+    mode: TaskMode,
+    profile: &Profile,
+    declared: Option<&[agent_core::delegation::authority::Capability]>,
+) -> bool {
+    driver == Driver::Codex
+        && profile.share_mcp_with_workers
+        && agent_core::delegation::authority::inherits_mcp(mode, declared)
+}
+
 /// Validates and freezes the explicit child MCP grants for one Claude child generation.
 /// Non-Claude drivers always receive an empty grant set.
 fn snapshot_child_mcp(
@@ -1467,6 +1577,31 @@ mod tests {
         env.env.push(("HOME".into(), "/first".into()));
         env.env.push(("HOME".into(), "/last".into()));
         assert_eq!(raw_home(&env, Some("/app".into())), Some("/last".into()));
+    }
+
+    #[test]
+    fn only_a_codex_child_that_may_use_the_network_takes_the_users_mcp_servers() {
+        use agent_core::delegation::authority::Capability::{Edit, Network};
+        let on = Profile::default();
+        let off = Profile {
+            share_mcp_with_workers: false,
+            ..Profile::default()
+        };
+        let shares = |mode, profile: &Profile, declared| {
+            shares_codex_mcp(Driver::Codex, mode, profile, declared)
+        };
+        for mode in [TaskMode::Ask, TaskMode::AcceptEdits] {
+            assert!(shares(mode, &on, None), "{mode:?}");
+        }
+        // A plan child has no network unless its parent declared it.
+        assert!(!shares(TaskMode::Plan, &on, None));
+        for mode in TaskMode::ALL {
+            assert!(shares(mode, &on, Some(&[Network])), "{mode:?}");
+            assert!(!shares(mode, &on, Some(&[Edit])), "{mode:?}");
+            assert!(!shares(mode, &on, Some(&[])), "{mode:?}");
+            assert!(!shares(mode, &off, None), "{mode:?}");
+        }
+        assert!(!shares_codex_mcp(Driver::Claude, TaskMode::Ask, &on, None));
     }
 
     #[test]

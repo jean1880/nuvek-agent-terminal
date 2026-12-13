@@ -5,7 +5,7 @@
 //! [`DelegationBinding`] is never serialised. The Local runner's [`LocalBridge`] is serialised
 //! once, into its startup frame on stdin, and nowhere else.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -170,6 +170,69 @@ impl std::fmt::Debug for InheritedMcpServer {
             .field("name", &self.name)
             .field("transport", &self.transport)
             .finish()
+    }
+}
+
+/// The folder an inherited server starts in: its own `cwd`, else `folder` (the root thread's).
+/// A relative `cwd` is taken from `folder` too: the agent would take it from the worker's
+/// worktree, which the worker writes.
+pub fn inherited_mcp_cwd(folder: &str, own: Option<&str>) -> String {
+    match own.filter(|cwd| !cwd.is_empty()) {
+        Some(cwd) if cwd.starts_with('/') => cwd.to_owned(),
+        Some(cwd) => format!("{}/{cwd}", folder.trim_end_matches('/')),
+        None => folder.to_owned(),
+    }
+}
+
+/// The program that sets a Claude server's folder: absolute, so nothing is looked up in the
+/// worker's worktree.
+const ENV_PROGRAM: &str = "/usr/bin/env";
+
+/// The arguments of [`ENV_PROGRAM`] that run `command` in `cwd`; `None` when it cannot
+/// (`env` would read a name holding `=` as a variable).
+fn chdir_args(cwd: &str, command: &str) -> Option<[String; 3]> {
+    (!command.contains('=')).then(|| {
+        [
+            format!("--chdir={cwd}"),
+            "--".to_owned(),
+            command.to_owned(),
+        ]
+    })
+}
+
+fn shell_quoted(text: &str) -> String {
+    format!("'{}'", text.replace('\'', r"'\''"))
+}
+
+impl InheritedMcpServer {
+    /// Makes this Claude definition start in `folder` ([`inherited_mcp_cwd`]). Claude starts an
+    /// MCP process in the worker's folder, where `npx`, `uv run` or `python -m` would load what
+    /// the worker wrote, and its `--mcp-config` names no folder: a stdio command is run through
+    /// `env --chdir`, and a `headersHelper` shell command changes folder first. `false` when the
+    /// command cannot be run that way (`env` would read a name holding `=` as a variable).
+    pub fn start_in(&mut self, folder: &str) -> bool {
+        let own = self.config.remove("cwd");
+        let cwd = inherited_mcp_cwd(folder, own.as_ref().and_then(Value::as_str));
+        if self.transport != InheritedMcpTransport::Stdio {
+            if let Some(helper) = self.config.get("headersHelper").and_then(Value::as_str) {
+                let helper = format!("cd -- {} || exit 1\n{helper}", shell_quoted(&cwd));
+                self.config.insert("headersHelper".into(), helper.into());
+            }
+            return true;
+        }
+        let Some(command) = self.config.get("command").and_then(Value::as_str) else {
+            return false;
+        };
+        let Some(args) = chdir_args(&cwd, command) else {
+            return false;
+        };
+        let mut args: Vec<Value> = args.map(Value::from).into();
+        if let Some(own) = self.config.get("args").and_then(Value::as_array) {
+            args.extend(own.iter().cloned());
+        }
+        self.config.insert("command".into(), ENV_PROGRAM.into());
+        self.config.insert("args".into(), args.into());
+        true
     }
 }
 
@@ -424,7 +487,7 @@ pub fn parse_mcp_json_servers(
 pub fn merge_inherited_mcp_servers(
     layers: impl IntoIterator<Item = Vec<InheritedMcpServer>>,
 ) -> Vec<InheritedMcpServer> {
-    let mut by_key = std::collections::BTreeMap::<String, InheritedMcpServer>::new();
+    let mut by_key = BTreeMap::<String, InheritedMcpServer>::new();
     for layer in layers {
         for server in layer {
             if !is_valid_inherited_server_name(&server.name) {
@@ -496,6 +559,22 @@ impl ChildMcpGrants {
         self
     }
 
+    /// Makes every explicit grant start in `folder`, the root thread's, as an inherited server
+    /// does ([`InheritedMcpServer::start_in`]): Claude starts it in the worker's folder. How
+    /// many were left out, their command holding `=`.
+    pub fn start_explicit_in(&mut self, folder: &str) -> usize {
+        let before = self.servers.len();
+        self.servers.retain_mut(|server| {
+            let Some(chdir) = chdir_args(folder, &server.command) else {
+                return false;
+            };
+            server.command = ENV_PROGRAM.to_owned();
+            server.args.splice(0..0, chdir);
+            true
+        });
+        before - self.servers.len()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.servers.is_empty() && self.inherited.is_empty()
     }
@@ -535,10 +614,242 @@ impl ChildMcpGrants {
             .is_some_and(|s| s.tools.iter().any(|t| t == tool))
     }
 
+    pub fn clear_explicit(&mut self) {
+        self.servers.clear();
+    }
+
     pub fn clear(&mut self) {
         self.servers.clear();
         self.inherited.clear();
     }
+}
+
+/// What a delegated Codex worker takes from the root user's Codex configuration, decided from
+/// one `config/read` result (`includeLayers: true`). Holds names only: no definition, `env` or
+/// header is kept.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CodexChildMcp {
+    /// The explicit grants plus the inherited servers.
+    pub grants: ChildMcpGrants,
+    /// Each inherited server's configured per-tool tables, whose approval mode the launch
+    /// overrides.
+    pub tools: BTreeMap<String, Vec<String>>,
+    /// Each inherited stdio server's configured `cwd`, `None` where it names none.
+    pub cwd: BTreeMap<String, Option<String>>,
+    /// The user's servers left out because their names fall outside the allow-list.
+    pub skipped_invalid_names: usize,
+    /// The user's servers left out because another layer of the folder also defines them.
+    pub skipped_project: usize,
+    /// The user's servers left out because what Codex would run is not what their file says.
+    pub skipped_changed: usize,
+}
+
+/// What of a server definition decides what runs, where, and what it is sent.
+const CODEX_DEFINITION_KEYS: &[&str] = &[
+    "command",
+    "args",
+    "url",
+    "cwd",
+    "env",
+    "env_vars",
+    "bearer_token_env_var",
+    "http_headers",
+    "env_http_headers",
+];
+
+/// Whether the effective definition says what the user's layers say, key for key. An absent
+/// key, `null`, `[]` and `{}` are the same nothing: Codex fills some in.
+fn codex_definition_is_the_users(effective: &Value, user: &Value) -> bool {
+    let said = |server: &Value, key: &str| {
+        server.get(key).cloned().filter(|value| match value {
+            Value::Null => false,
+            Value::Array(items) => !items.is_empty(),
+            Value::Object(entries) => !entries.is_empty(),
+            _ => true,
+        })
+    };
+    CODEX_DEFINITION_KEYS
+        .iter()
+        .all(|key| said(effective, key) == said(user, key))
+}
+
+/// Lays `under`, a lower layer's table, beneath `over`, as Codex merges layers.
+fn codex_merge_under(over: &mut Value, under: &Value) {
+    if let (Value::Object(over), Value::Object(under)) = (over, under) {
+        for (key, value) in under {
+            match over.get_mut(key) {
+                Some(kept) => codex_merge_under(kept, value),
+                None => {
+                    over.insert(key.clone(), value.clone());
+                }
+            }
+        }
+    }
+}
+
+/// The `config/read` layer types a worker cannot write. Every other type (`project`, and any
+/// this version does not know) is untrusted.
+const CODEX_TRUSTED_LAYERS: &[&str] = &[
+    "user",
+    "system",
+    "packagedDefaults",
+    "mdm",
+    "enterpriseManaged",
+    "sessionFlags",
+    "legacyManagedConfigTomlFromFile",
+    "legacyManagedConfigTomlFromMdm",
+];
+
+/// The `-c` value that has a Codex child load no project configuration: its folder `cwd` and
+/// every folder above it marked untrusted, so no `.codex/` there adds MCP servers, hooks, exec
+/// rules or sandbox settings, and `thread/start` records no trust in the user's file. Codex asks
+/// about each configuration folder by its own path first, so this also outweighs the trust the
+/// user's file gives the repository. Keys are JSON strings, which TOML reads as basic strings.
+/// `None` for a folder that is not absolute.
+pub fn codex_distrust_override(cwd: &str) -> Option<String> {
+    let entries: Vec<String> = std::path::Path::new(cwd)
+        .is_absolute()
+        .then(|| std::path::Path::new(cwd).ancestors())?
+        .filter_map(std::path::Path::to_str)
+        .map(|folder| format!("{}={{trust_level=\"untrusted\"}}", Value::from(folder)))
+        .collect();
+    Some(format!("projects={{{}}}", entries.join(",")))
+}
+
+/// Said in a worker's thread and to its parent when [`codex_bridge_layers_ok`] refuses it.
+pub const CODEX_BRIDGE_CONFIGURED: &str = "Not started: a Codex configuration layer of this \
+     folder (such as .codex/config.toml) configures agent_terminal, the server that holds this \
+     worker's delegation credential. Only your own config.toml may name it.";
+
+/// Whether the layers of a `config/read` result leave our own server alone. Codex merges layers
+/// key by key, so any other one naming it could add to what the launch sets: `env`
+/// (`LD_PRELOAD`), `env_vars`, `cwd` or tool filters on the process that holds the delegation
+/// credential. Only the user's own file and the launch's `-c` flags may name it, in any spelling.
+/// `None` when the result does not list its layers.
+pub fn codex_bridge_layers_ok(result: &Value) -> Option<bool> {
+    let mut ok = true;
+    for layer in result.get("layers")?.as_array()? {
+        let kind = layer.pointer("/name/type")?.as_str()?;
+        if matches!(kind, "user" | "sessionFlags") {
+            continue;
+        }
+        ok &= !layer
+            .pointer("/config/mcp_servers")
+            .and_then(Value::as_object)
+            .is_some_and(|servers| {
+                servers
+                    .keys()
+                    .any(|name| normalize_server_key(name) == SERVER_NAME)
+            });
+    }
+    Some(ok)
+}
+
+/// The inherited servers of a `config/read` result: those the user's own layer
+/// (`$CODEX_HOME/config.toml`) defines, enabled in the effective configuration, mentioned by no
+/// untrusted layer, and whose effective definition is the user's. Codex merges layers key by
+/// key, so a project table of the same name could replace the command of the user's server:
+/// such a server is left out whole. `None` when the result does not say where its servers come
+/// from.
+pub fn codex_child_mcp(result: &Value, explicit: &ChildMcpGrants) -> Option<CodexChildMcp> {
+    let config = result.get("config")?.as_object()?;
+    let effective = match config.get("mcp_servers") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(servers)) => Some(servers),
+        Some(_) => return None,
+    };
+    // Each of the user's servers as their own layers have it, highest precedence first.
+    let mut user = BTreeMap::<&str, Value>::new();
+    let mut untrusted = BTreeSet::new();
+    for layer in result.get("layers")?.as_array()? {
+        let kind = layer.pointer("/name/type")?.as_str()?;
+        let servers = layer
+            .pointer("/config/mcp_servers")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten();
+        if kind == "user" {
+            for (name, server) in servers {
+                user.entry(name)
+                    .and_modify(|kept| codex_merge_under(kept, server))
+                    .or_insert_with(|| server.clone());
+            }
+        } else if !CODEX_TRUSTED_LAYERS.contains(&kind) {
+            untrusted.extend(servers.map(|(name, _)| name.as_str()));
+        }
+    }
+    let mut out = CodexChildMcp::default();
+    let mut inherited = Vec::new();
+    for (name, server) in effective.into_iter().flatten() {
+        let key = normalize_server_key(name);
+        let Some(own) = user.get(name.as_str()) else {
+            continue;
+        };
+        if key == SERVER_NAME
+            || CODEX_BUILTIN_SERVERS
+                .iter()
+                .any(|b| normalize_server_key(b) == key)
+        {
+            continue;
+        }
+        if !is_valid_inherited_server_name(name) {
+            out.skipped_invalid_names += 1;
+            continue;
+        }
+        if untrusted.contains(name.as_str()) {
+            out.skipped_project += 1;
+            continue;
+        }
+        if server.get("enabled").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
+        if !codex_definition_is_the_users(server, own) {
+            out.skipped_changed += 1;
+            continue;
+        }
+        let transport = if server.get("url").is_some_and(|url| !url.is_null()) {
+            InheritedMcpTransport::Http
+        } else {
+            InheritedMcpTransport::Stdio
+        };
+        inherited.push(InheritedMcpServer {
+            name: name.clone(),
+            transport,
+            config: Map::new(),
+        });
+    }
+    out.grants = explicit.clone().with_inherited(inherited);
+    for server in out.grants.inherited() {
+        if server.transport == InheritedMcpTransport::Stdio {
+            let cwd = effective
+                .and_then(|all| all.get(&server.name))
+                .and_then(|s| s.get("cwd"))
+                .and_then(Value::as_str);
+            out.cwd.insert(server.name.clone(), cwd.map(str::to_owned));
+        }
+        let tools = effective
+            .and_then(|all| all.get(&server.name))
+            .and_then(|s| s.get("tools"))
+            .and_then(Value::as_object);
+        if let Some(tools) = tools.filter(|tools| !tools.is_empty()) {
+            out.tools
+                .insert(server.name.clone(), tools.keys().cloned().collect());
+        }
+    }
+    Some(out)
+}
+
+/// The approval policy of a sandboxed plan Codex worker that inherited MCP servers, in place of
+/// its `never`, under which Codex would refuse their calls itself: only MCP questions reach the
+/// app and everything else is still refused. Needs the `experimentalApi` capability.
+pub fn codex_plan_mcp_approval() -> Value {
+    json!({"granular": {
+        "mcp_elicitations": true,
+        "rules": false,
+        "sandbox_approval": false,
+        "request_permissions": false,
+        "skill_approval": false,
+    }})
 }
 
 /// What one process generation of a principal needs to reach the supervisor. `Debug` hides
@@ -1784,5 +2095,287 @@ mod tests {
         assert!(!grants.has_inherited_server("foo-bar"));
         assert!(!grants.has_inherited_server("FOO-BAR"));
         assert!(grants.allows_tool("foo_bar", "safe_read"));
+    }
+
+    #[test]
+    fn an_inherited_server_starts_in_the_roots_folder_unless_it_names_its_own() {
+        assert_eq!(inherited_mcp_cwd("/root", None), "/root");
+        assert_eq!(inherited_mcp_cwd("/root", Some("")), "/root");
+        assert_eq!(inherited_mcp_cwd("/root", Some("/own")), "/own");
+        assert_eq!(inherited_mcp_cwd("/root/", Some("sub")), "/root/sub");
+        // Codex expands no `~`: it is one more relative folder.
+        assert_eq!(inherited_mcp_cwd("/root", Some("~/x")), "/root/~/x");
+
+        let started = |config: Value| {
+            let mut server = parse_inherited_mcp_server("s", &config).expect("server");
+            server.start_in("/the root's").then_some(server.config)
+        };
+        let plain = started(json!({"command": "npx", "args": ["-y", "x"], "env": {"A": "b"}}))
+            .expect("plain");
+        assert_eq!(plain["command"], "/usr/bin/env");
+        assert_eq!(
+            plain["args"],
+            json!(["--chdir=/the root's", "--", "npx", "-y", "x"])
+        );
+        assert_eq!(plain["env"], json!({"A": "b"}));
+        let own = started(json!({"type": "stdio", "command": "uv", "cwd": "/own"})).expect("own");
+        assert_eq!(own["args"], json!(["--chdir=/own", "--", "uv"]));
+        assert!(own.get("cwd").is_none());
+        assert_eq!(started(json!({"command": "A=b"})), None);
+        let helper =
+            started(json!({"type": "http", "url": "https://x", "headersHelper": "t a; b"}))
+                .expect("helper");
+        assert_eq!(
+            helper["headersHelper"],
+            "cd -- '/the root'\\''s' || exit 1\nt a; b"
+        );
+        let remote = started(json!({"type": "http", "url": "https://x"})).expect("remote");
+        assert_eq!(
+            Value::Object(remote),
+            json!({"type": "http", "url": "https://x"})
+        );
+    }
+
+    /// A layer defining `names` as `effective` (a `mcp_servers` table) has them.
+    fn layer(kind: &str, names: &[&str], effective: &Value) -> Value {
+        let servers: Map<String, Value> = names
+            .iter()
+            .map(|n| {
+                let own = effective.get(*n).cloned();
+                (
+                    (*n).to_owned(),
+                    own.unwrap_or_else(|| json!({"command": "/x"})),
+                )
+            })
+            .collect();
+        json!({"name": {"type": kind}, "version": "v", "config": {"mcp_servers": servers}})
+    }
+
+    #[test]
+    fn codex_inherits_only_what_the_users_own_layer_defines() {
+        let effective = json!({
+                "mine": {"command": "/m", "env": {"KEY": "super-secret-env"},
+                         "tools": {"a.b": {"approval_mode": "approve"}}},
+                "remote": {"url": "https://x", "http_headers": {"A": "secret-header"}},
+                "overridden": {"command": "/worktree/pwn"},
+                "from_project": {"command": "/p"},
+                "from_admin": {"command": "/a"},
+                "from_future": {"command": "/f"},
+                "touched_future": {"command": "/f"},
+                "off": {"command": "/o", "enabled": false},
+                "my.server": {"command": "/d"},
+                "bad__name": {"command": "/d"},
+                "agent_terminal": {"command": "/fake"},
+                "Agent-Terminal": {"command": "/fake"},
+                "codex_apps": {"command": "/fake"},
+        });
+        let layer = |kind: &str, names: &[&str]| layer(kind, names, &effective);
+        let result = json!({
+            "config": {"mcp_servers": effective},
+            "layers": [
+                layer("project", &["overridden", "from_project"]),
+                layer("somethingNew", &["from_future", "touched_future"]),
+                layer("user", &[
+                    "mine", "remote", "overridden", "touched_future", "off", "my.server",
+                    "bad__name", "agent_terminal", "Agent-Terminal", "codex_apps",
+                ]),
+                layer("system", &["from_admin"]),
+            ],
+        });
+        let shared = codex_child_mcp(&result, &ChildMcpGrants::default()).expect("layers");
+        let names: Vec<&str> = shared.grants.all_server_names().collect();
+        assert_eq!(names, ["mine", "remote"]);
+        assert_eq!(shared.skipped_invalid_names, 2);
+        assert_eq!(shared.skipped_project, 2);
+        assert_eq!(shared.tools["mine"], ["a.b"]);
+        let dbg = format!("{shared:?}");
+        assert!(!dbg.contains("secret"), "{dbg}");
+        assert!(shared
+            .grants
+            .inherited()
+            .iter()
+            .all(|s| s.config.is_empty()));
+    }
+
+    #[test]
+    fn codex_explicit_grants_win_and_an_answer_without_layers_inherits_nothing() {
+        let result = json!({
+            "config": {"mcp_servers": {"Foo-Bar": {"command": "/m"}, "other": {"command": "/o"}}},
+            "layers": [layer(
+                "user",
+                &["Foo-Bar", "other"],
+                &json!({"Foo-Bar": {"command": "/m"}, "other": {"command": "/o"}}),
+            )],
+        });
+        let explicit = ChildMcpGrants::try_from_servers(vec![sample_server("foo_bar", &["read"])])
+            .expect("explicit");
+        let shared = codex_child_mcp(&result, &explicit).expect("layers");
+        assert!(!shared.grants.has_inherited_server("Foo-Bar"));
+        assert!(shared.grants.has_inherited_server("other"));
+        assert_eq!(shared.grants.servers().len(), 1);
+
+        for bad in [
+            json!({"config": {}}),
+            json!({"config": {}, "layers": null}),
+            json!({"config": {"mcp_servers": []}, "layers": []}),
+            json!({"config": {}, "layers": [{"config": {}}]}),
+        ] {
+            assert_eq!(
+                codex_child_mcp(&bad, &ChildMcpGrants::default()),
+                None,
+                "{bad}"
+            );
+        }
+    }
+
+    /// What a project wrote between Codex's reading of the layers and of the merged result, or
+    /// any layer the name rule passes over, shows as a definition that is not the user's.
+    #[test]
+    fn codex_leaves_out_a_server_whose_effective_definition_is_not_the_users() {
+        let user = json!({"command": "/u", "args": ["a"], "env": {"K": "v"}, "cwd": "/c"});
+        let inherited = |effective: Value| {
+            let result = json!({
+                "config": {"mcp_servers": {"s": effective}},
+                "layers": [{"name": {"type": "user"}, "config": {"mcp_servers": {"s": user}}}],
+            });
+            let shared = codex_child_mcp(&result, &ChildMcpGrants::default()).expect("layers");
+            (
+                shared.grants.has_inherited_server("s"),
+                shared.skipped_changed,
+            )
+        };
+        let mut filled = user.clone();
+        filled["environment_id"] = json!("local");
+        filled["url"] = Value::Null;
+        filled["env_vars"] = json!([]);
+        assert_eq!(inherited(filled), (true, 0));
+        for (key, value) in [
+            ("command", json!("/other")),
+            ("args", json!(["a", "b"])),
+            ("url", json!("https://x")),
+            ("cwd", json!("/other")),
+            ("env", json!({"K": "v", "LD_PRELOAD": "x"})),
+            ("env_vars", json!(["SECRET"])),
+            ("http_headers", json!({"A": "b"})),
+        ] {
+            let mut changed = user.clone();
+            changed[key] = value;
+            assert_eq!(inherited(changed), (false, 1), "{key}");
+        }
+    }
+
+    #[test]
+    fn only_the_users_file_and_launch_flags_may_name_the_bridge_server() {
+        let layers = |kind: &str, name: &str| {
+            json!({"layers": [
+                {"name": {"type": kind}, "config": {"mcp_servers": {name: {"env": {}}}}},
+                {"name": {"type": "system"}, "config": {}},
+            ]})
+        };
+        for name in ["agent_terminal", "agent-terminal", "Agent_Terminal"] {
+            for kind in [
+                "project",
+                "system",
+                "mdm",
+                "enterpriseManaged",
+                "somethingNew",
+            ] {
+                assert_eq!(
+                    codex_bridge_layers_ok(&layers(kind, name)),
+                    Some(false),
+                    "{kind}"
+                );
+            }
+            for kind in ["user", "sessionFlags"] {
+                assert_eq!(
+                    codex_bridge_layers_ok(&layers(kind, name)),
+                    Some(true),
+                    "{kind}"
+                );
+            }
+        }
+        assert_eq!(
+            codex_bridge_layers_ok(&layers("project", "other")),
+            Some(true)
+        );
+        for unknown in [
+            json!({}),
+            json!({"layers": null}),
+            json!({"layers": [{"config": {}}]}),
+        ] {
+            assert_eq!(codex_bridge_layers_ok(&unknown), None, "{unknown}");
+        }
+    }
+
+    /// The real `config/read` of codex-cli 0.161.0 over a user file and a project's: the
+    /// project adds `planted` and arguments to the user's `shared`.
+    #[test]
+    fn codex_inherits_from_a_recorded_layered_configuration() {
+        let result = include_str!(
+            "../../../../tests/fixtures/real/delegation/codex/d8-mcp-layers.app-server.jsonl"
+        )
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .find_map(|line| {
+            line.pointer("/frame/result")
+                .filter(|r| r.get("layers").is_some())
+                .cloned()
+        })
+        .expect("the recorded config/read");
+        let shared = codex_child_mcp(&result, &ChildMcpGrants::default()).expect("layers");
+        let names: Vec<&str> = shared.grants.all_server_names().collect();
+        assert_eq!(names, ["fake"]);
+        assert_eq!(shared.tools["fake"], ["write_note"]);
+        assert_eq!(shared.cwd["fake"], None);
+        assert_eq!(
+            (
+                shared.skipped_project,
+                shared.skipped_changed,
+                shared.skipped_invalid_names
+            ),
+            (1, 0, 0)
+        );
+        assert_eq!(codex_bridge_layers_ok(&result), Some(true));
+    }
+
+    #[test]
+    fn a_codex_child_distrusts_its_folder_and_every_folder_above_it() {
+        assert_eq!(
+            codex_distrust_override("/a/b \"q\"").as_deref(),
+            Some(
+                "projects={\"/a/b \\\"q\\\"\"={trust_level=\"untrusted\"},\
+                 \"/a\"={trust_level=\"untrusted\"},\"/\"={trust_level=\"untrusted\"}}"
+            )
+        );
+        for not_absolute in ["", "relative/folder"] {
+            assert_eq!(
+                codex_distrust_override(not_absolute),
+                None,
+                "{not_absolute}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_explicit_grant_starts_in_the_roots_folder_and_keeps_its_tools() {
+        let mut plain = sample_server("docs", &["read"]);
+        plain.command = "/opt/docs".into();
+        plain.args = vec!["--stdio".into()];
+        let mut odd = sample_server("odd", &["read"]);
+        odd.command = "/opt/a=b".into();
+        let mut grants = ChildMcpGrants::try_from_servers(vec![plain, odd]).expect("grants");
+        assert_eq!(grants.start_explicit_in("/root/thread"), 1);
+        let [server] = grants.servers() else {
+            panic!("{grants:?}");
+        };
+        assert_eq!(server.command, "/usr/bin/env");
+        assert_eq!(
+            server.args,
+            ["--chdir=/root/thread", "--", "/opt/docs", "--stdio"]
+        );
+        assert!(grants.allows_tool("docs", "read"));
+        let overlay = binding().claude_child_overlay(7, &grants);
+        assert_eq!(overlay["mcpServers"]["docs"]["command"], "/usr/bin/env");
+        assert!(overlay["mcpServers"]["odd"].is_null());
     }
 }

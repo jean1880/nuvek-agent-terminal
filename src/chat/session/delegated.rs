@@ -229,6 +229,21 @@ impl ChatSession {
         self.inner.expire_approvals(reason);
     }
 
+    /// Whether a delegated child's next launch inherits the user's MCP servers (Codex): `Some`
+    /// the root thread's folder.
+    pub(crate) fn share_child_mcp(&self, folder: Option<String>) {
+        self.inner.adapter.borrow_mut().share_child_mcp(folder);
+    }
+
+    /// The repository instructions the next process is told (a Codex worker's, which Codex
+    /// does not load itself).
+    pub(crate) fn set_project_instructions(&self, text: Option<String>) {
+        self.inner
+            .adapter
+            .borrow_mut()
+            .set_project_instructions(text);
+    }
+
     /// Stops the process for a rebind and returns that generation's watch; nothing restarts it
     /// until [`Self::rebind_start`].
     pub(crate) fn rebind_stop(&self) -> Option<ExitWatch> {

@@ -865,12 +865,51 @@ Architectural mandates, standards, and workflows for this codebase.
   notice, and an inherited server colliding with an explicit `child_mcp_servers` name
   (case-insensitive, `-` ≡ `_`) is skipped. Each accepted server is copied as-is into the `0600`
   `--mcp-config` overlay (`Debug` never prints `env` or `headers`, and the delegation capability
-  token reaches only `agent_terminal`'s `env`). `system/init` read-back requires the exact overlay
+  token reaches only `agent_terminal`'s `env`), but for its folder: **no inherited server starts
+  in the worker's worktree**, where the worker writes and `npx`, `uv run` or `python -m` load
+  what they find, unsandboxed and with the network. Claude starts it in the worker's folder and
+  takes no `cwd`, so a stdio command is run as `/usr/bin/env --chdir=<folder> -- <command>`
+  (`InheritedMcpServer::start_in`; a command holding `=` is left out) and a `headersHelper`
+  changes folder first: the definition's own `cwd` when absolute, else from the root thread's
+  folder. An explicit `child_mcp_servers` grant is run the same way from the root thread's
+  folder (`ChildMcpGrants::start_explicit_in`), and not at all when that folder is unknown. `system/init` read-back requires the exact overlay
   server set. In `ChildAuthority`, inherited servers require `Capability::Network` when
   capabilities are declared; writing workers defer with `rule_may_apply` enabled (like explicit
   `child_mcp_servers`), while plan workers defer with `rule_may_apply` disabled so the user is
-  always asked and calls are never auto-allowed. Turning `share_mcp_with_workers` off restores
+  always asked and calls are never auto-allowed. **A plan worker inherits none unless its parent
+  declared `network`** (`agent_core::delegation::authority::inherits_mcp`, the one rule for both
+  agents' launches and the gate). Turning `share_mcp_with_workers` off restores
   the baseline `--mcp-config` overlay and launch arguments byte-for-byte.
+  Delegated Codex workers inherit too, under the same switch on the Codex profile and the same
+  name rules, decided by `agent_core::delegation::launch::codex_child_mcp` from the
+  `config/read` (`includeLayers: true`) the adapter already asks before `thread/start`; the
+  adapter and the child read-back take it from the same frame. Only names the `user` layer
+  (`$CODEX_HOME/config.toml`) defines are inherited, and none that a `project` (or unknown)
+  layer also mentions: Codex merges layers key by key, so a worktree's `.codex/config.toml`
+  could otherwise replace the command of the user's server. A server is inherited only when its
+  effective definition (command, args, url, cwd, env, env_vars, headers) is the user layer's
+  too; a count-only notice says how many were not. **Ceiling:** Codex reads its files again at
+  `thread/start`, after `config/read`, so a process still writing the worktree's configuration
+  in between (a sibling in the same folder, or one the previous generation left running) is not
+  seen: added keys would merge into an inherited server. Every other server, `codex_apps`
+  included, is set `enabled = false`; a stdio server with no `cwd`, or a relative one, is given
+  the root thread's folder (`mcp_servers.<name>.cwd`), as for Claude below; a name holding a dot moves all overrides into one nested
+  `mcp_servers` table. Inherited servers get `default_tools_approval_mode = "prompt"` and each
+  configured `tools.<name>.approval_mode = "prompt"`, so a pre-approval in the user's file never
+  skips the gate. A sandboxed plan worker with inherited servers is sent
+  `codex_plan_mcp_approval` (granular, only `mcp_elicitations`; `experimentalApi`) wherever it
+  would be sent `never`, thread and turns, and the read-back requires it there: under `never`
+  Codex refuses the call itself and asks nobody, and its commands behave the same under both
+  (observed live, 0.161: they run in the sandbox, escalation is rejected unasked). An
+  unsandboxed plan worker is `untrusted`, which asks already. The read-back accepts a start of
+  `agent_terminal` or an inherited server only. A `config/read` result holds the user's `env`
+  and headers: it is never kept as an event's `raw` frame. A worker `inherits_mcp` does not
+  allow (declared without `network`, or a plan worker declared nothing) inherits nothing, and with the switch off the handshake and launch are unchanged.
+  **Accepted ceiling:** Codex's `list_mcp_resources`, `list_mcp_resource_templates` and
+  `read_mcp_resource` raise no approval (0.161) and have no switch, so a writing worker, and a
+  plan worker whose parent declared `network`, list and read an inherited server's resources
+  unasked: the gate judges its tool calls only. A worker `inherits_mcp` does not allow has no
+  server to read.
   A Claude profile's optional `child_mcp_servers` (`agent_core::delegation::launch::ChildMcpServer`,
   default empty) may also grant delegated Claude children explicit stdio MCP servers and exact
   callable tool names, snapshotted per process generation across the `--mcp-config` overlay
@@ -884,6 +923,45 @@ Architectural mandates, standards, and workflows for this codebase.
   stay judged. Its launch check accepts that shape (the skip flag with `hook_proven` false needs no
   hookless allow rules), but still refuses a workspace that plants agy configuration
   (`agy_l2::scan`), which guards the delegation capability, not the tool gate.
+- **Only the user configures a Codex child's `agent_terminal`**: Codex merges configuration
+  layers key by key, so a worktree's `.codex/config.toml` could add `env` (`LD_PRELOAD`),
+  `env_vars`, `cwd` or tool filters to the process holding the worker's delegation capability,
+  which the launch's own overrides do not remove. Every bound Codex child asks `config/read`
+  with its layers, and `codex_bridge_layers_ok` refuses the launch when any layer but the
+  user's file and the launch's `-c` flags names that server (any case, `-` ≡ `_`), a layer Codex
+  has not yet trusted included: the adapter never sends `thread/start`, and the read-back fails
+  the worker, with a note in its thread. A delegation root is not checked.
+- **A Codex child loads no project configuration**: a worker writes its folder, and a
+  `.codex/` there could add MCP servers, hooks, exec `rules` that run a command unsandboxed, and
+  `writable_roots` or network in the sandbox. Every child's `app-server` gets
+  `-c projects={…={trust_level="untrusted"}}` for its folder and every folder above it, after the
+  profile's arguments (`codex_distrust_override`; verified on 0.161, a linked worktree and a
+  subfolder under a repository the user trusts included), which also keeps `thread/start` from
+  writing trust into the user's file. The user's own file, its servers and the launch's
+  `approvalPolicy` and `sandbox` still apply. A project's `.codex/config.toml` (its `model`,
+  effort and every other setting) no longer reaches delegated Codex workers, even in a trusted
+  repository. The `-c` form with a dotted `projects."<path>"` key does not work.
+- **The app supplies a Codex child's instruction files**: Codex loads no `AGENTS.md` for an
+  untrusted folder and has no setting for it (0.161), so before each process
+  `Supervisor::load_project_instructions` reads them off the main thread
+  (`agent_kit::codex_docs`) from the **root thread's checkout**, never the worker's worktree, as
+  Codex picks them: from the project root (`project_root_markers`) down to where the worker's
+  folder is in its worktree (a level the checkout lacks is skipped), the first of
+  `AGENTS.override.md`,
+  `AGENTS.md` and `project_doc_fallback_filenames` in each, within `project_doc_max_bytes`
+  together, redacted. Those settings come from the user's own `config.toml` alone, and a
+  project it marks untrusted gets none (the source repository comes from the worker's lease
+  record). A worker's own edits to `AGENTS.md` never become its instructions: a sandboxed
+  command writes its worktree unasked, and these outrank its task. A file leading outside the
+  repository is left out (judged on the opened descriptor), with a note in its thread. They go as `developerInstructions`,
+  after the user's own, so Codex's `instructionSources` does not list them, and a resumed
+  thread keeps the ones it started with (observed live); they rank above the
+  user-role message Codex would have made of them, and the preamble says they grant nothing.
+- **A Codex child disables every server any layer names, loaded or not**: in a folder Codex
+  has not trusted, `config/read` leaves the project's servers out of the effective
+  configuration, and `thread/start` with a writable sandbox then trusts the folder and loads
+  them, so a server a worker wrote would run, unsandboxed, before the read-back saw its name.
+  The launch takes the names from the layers too and sets each `enabled = false`.
 - **A worker's commands run unasked only inside its agent's own sandbox**: with
   `worker_sandboxed_commands` on (default; Settings → Agents → Cross-agent delegation), a Claude
   or Codex worker with a lease worktree, a writing task mode and `exec` allowed (nothing declared,

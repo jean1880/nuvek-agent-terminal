@@ -873,6 +873,48 @@ mod tests {
         });
     }
     #[test]
+    fn a_codex_workers_next_process_is_told_its_repositorys_instructions() {
+        in_context(async {
+            let (dir, sup, root) = harness();
+            let worker = spawned(&sup.spawn_worker(&root, spawn_request("w")).await.unwrap());
+            pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
+            let mut spec = sup.state.borrow().child_specs[&worker].clone();
+            // A worker in a worktree of its own, which it writes; the root's folder is `dir`.
+            let worktree = tempfile::tempdir().unwrap();
+            std::fs::write(dir.path().join("AGENTS.md"), "the user's doc").unwrap();
+            std::fs::write(worktree.path().join("AGENTS.override.md"), "planted").unwrap();
+            spec.cwd = worktree.path().to_owned();
+            spec.lease = Some(super::super::workspace::WorktreeLease {
+                source_repo: dir.path().to_owned(),
+                worktree: worktree.path().to_owned(),
+                branch: "w".to_owned(),
+                base_commit: "0".to_owned(),
+            });
+            let told = || {
+                sup.state.borrow().workers[&worker]
+                    .project_instructions
+                    .clone()
+            };
+
+            // A Claude worker loads its own.
+            sup.load_project_instructions(&spec).await;
+            assert_eq!(told(), None);
+            spec.driver = Driver::Codex;
+            sup.load_project_instructions(&spec).await;
+            let docs = told().expect("instructions");
+            assert!(
+                docs.ends_with("--- AGENTS.md ---\nthe user's doc"),
+                "{docs}"
+            );
+            assert!(!docs.contains("planted"), "{docs}");
+            // Gone from the checkout, gone from the next process.
+            std::fs::remove_file(dir.path().join("AGENTS.md")).unwrap();
+            sup.load_project_instructions(&spec).await;
+            assert_eq!(told(), None);
+        });
+    }
+
+    #[test]
     fn spawn_fake_child_runs_task_records_run_and_result() {
         in_context(async {
             let (dir, sup, root) = harness();
@@ -3057,6 +3099,8 @@ pub(super) struct WorkerRt {
     /// Redacted launch notices queued during off-thread binding preparation until the session
     /// attaches or rebinds.
     pub pending_notices: Vec<String>,
+    /// The repository instructions its next Codex process is told.
+    pub project_instructions: Option<String>,
     /// The row's JSON columns as last parsed, for the registry's listings.
     pub parsed: RefCell<ParsedRow>,
 }
@@ -3810,6 +3854,7 @@ impl Supervisor {
             last_active: Instant::now(),
             bridge_notices: HashMap::new(),
             pending_notices: Vec::new(),
+            project_instructions: None,
             parsed: Default::default(),
         }
     }
@@ -3880,19 +3925,41 @@ impl Supervisor {
                 repo_root,
             )
         };
-        let inherit_mcp =
-            if role == Role::Child && driver == Driver::Claude && profile.share_mcp_with_workers {
+        let inherits_mcp = task_mode.is_some_and(|mode| {
+            let state = self.state.borrow();
+            let declared = state
+                .child_specs
+                .get(worker)
+                .and_then(|spec| spec.capabilities.as_deref());
+            agent_core::delegation::authority::inherits_mcp(mode, declared)
+        });
+        let root_dir = self
+            .state
+            .borrow()
+            .workers
+            .get(worker)
+            .map(|w| w.root.clone())
+            .and_then(|root| self.root_folder(&root));
+        let mcp_folder = root_dir.clone();
+        let inherit_mcp = match root_dir {
+            Some(root_dir)
+                if role == Role::Child
+                    && driver == Driver::Claude
+                    && profile.share_mcp_with_workers
+                    && inherits_mcp =>
+            {
                 let env = (self.services.resolve)(profile)
                     .map(|r| r.env)
                     .unwrap_or_default();
                 Some(super::seam::InheritMcpSource {
                     claude_json: super::child::claude_json_path(&env),
                     worker_dir,
+                    root_dir,
                     repo_root,
                 })
-            } else {
-                None
-            };
+            }
+            _ => None,
+        };
         let req = BindingRequest {
             driver,
             role,
@@ -3910,6 +3977,7 @@ impl Supervisor {
                 agent_core::delegation::launch::ChildMcpGrants::default()
             },
             inherit_mcp,
+            mcp_folder,
             sandboxed: sandboxed.filter(|_| role == Role::Child && driver == Driver::Claude),
         };
         if !opted_in(profile) {

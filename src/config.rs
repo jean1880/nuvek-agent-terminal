@@ -160,10 +160,10 @@ pub struct Profile {
     /// delegated Claude children launched from this profile. Empty by default.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub child_mcp_servers: Vec<agent_core::delegation::launch::ChildMcpServer>,
-    /// Whether delegated Claude workers launched from this profile inherit the root's MCP servers
-    /// from `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json`) and `.mcp.json`. On by
-    /// default; turn off to give delegated workers only `agent_terminal` (plus any explicit
-    /// `child_mcp_servers`).
+    /// Whether delegated Claude and Codex workers launched from this profile inherit the user's
+    /// MCP servers: Claude's from `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json`) and
+    /// `.mcp.json`, Codex's from `$CODEX_HOME/config.toml`. On by default; turn off to give
+    /// delegated workers only `agent_terminal` (plus any explicit `child_mcp_servers`).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub share_mcp_with_workers: bool,
 }

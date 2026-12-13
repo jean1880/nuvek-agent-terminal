@@ -432,7 +432,7 @@ impl DelegationHooks for Hooks {
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             return;
         };
-        let step = {
+        let (step, note) = {
             let mut state = sup.state.borrow_mut();
             let Some(w) = state.workers.get_mut(&self.worker) else {
                 return;
@@ -447,8 +447,17 @@ impl DelegationHooks for Hooks {
                 &v,
                 &sup.limits,
             );
-            w.readback.line(&v)
+            let step = w.readback.line(&v);
+            if let Some(inherited) = w.readback.take_inherited_mcp() {
+                *w.child_mcp.borrow_mut() = inherited;
+            }
+            let note = w.readback.take_note().zip(w.session());
+            (step, note)
         };
+        // Before the step stops the process, and outside the borrow its publication takes.
+        if let Some((text, session)) = note {
+            session.note(text);
+        }
         // A call this line showed may be awaited by its attestation.
         sup.state_changed(&self.worker);
         sup.readback_step(&self.worker, step);

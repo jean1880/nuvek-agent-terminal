@@ -20,6 +20,9 @@
 //! - **Overload.** The queue is bounded ([`WriterConfig`]): past the bound a write is refused at
 //!   once (never blocking its caller), counted as a failure and shown. The writes that are taken
 //!   keep their order.
+//! - **A panic of the writer itself** (outside a write's own guard) fails every write queued or
+//!   in hand, counted and shown, and a new connection takes over the same queue, at most
+//!   [`MAX_RESTARTS`] times; past that the writer stays closed.
 //! - **Checkpoints.** SQLite's automatic checkpoint is off on this connection: the writer
 //!   checkpoints (PASSIVE) every [`WriterConfig::checkpoint_every`] while there were writes, and
 //!   whenever the queue has been idle for [`WriterConfig::idle`]. With `synchronous=NORMAL` in
@@ -43,7 +46,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use agent_core::delegation::authority::RevocationEvent;
@@ -64,6 +67,11 @@ use crate::store::{
 pub const WAL_WARN_BYTES: i64 = 64 << 20;
 /// SQLite's default automatic checkpoint threshold, restored by the WAL guard.
 const AUTOCHECKPOINT_PAGES: i64 = 1000;
+/// How many times a writer that panicked starts again.
+const MAX_RESTARTS: u32 = 5;
+/// Tries at opening the new connection after a panic, this far apart.
+const REOPEN_TRIES: u32 = 3;
+const REOPEN_DELAY: Duration = Duration::from_millis(500);
 /// Most writes committed in one transaction.
 const MAX_BATCH: usize = 512;
 /// How long a read on the calling (main) thread waits for the writer to catch up
@@ -201,6 +209,63 @@ struct Shared {
 }
 
 impl Shared {
+    /// The `closed` flag, usable again after a panic unwound while it was held.
+    fn lock_closed(&self) -> MutexGuard<'_, bool> {
+        self.closed.lock().unwrap_or_else(|poisoned| {
+            self.closed.clear_poison();
+            poisoned.into_inner()
+        })
+    }
+
+    /// After the writer unwound: fails everything admitted and not settled, both what was in
+    /// hand (dropped by the unwinding) and what is still queued, and says so once. `reopen`
+    /// lets later writes queue again, for the next connection. Whether a shutdown was waiting.
+    fn abandon(&self, rx: &Receiver<Op>, reopen: bool) -> bool {
+        const WHY: &str = "the store writer stopped";
+        // Held throughout: no write is admitted while the counts are settled.
+        let mut closed = self.lock_closed();
+        *closed = true;
+        let mut queued = 0usize;
+        let mut shutting_down = false;
+        for op in rx.try_iter() {
+            match op {
+                Op::Write(w) => {
+                    queued += 1;
+                    self.fail(w.what, w.thread.as_deref(), WHY);
+                    if let Some(deliver) = w.deliver {
+                        deliver(false);
+                    }
+                }
+                Op::Durable(d) => {
+                    queued += 1;
+                    self.fail(d.what, None, WHY);
+                    (d.settle)(Err(StoreError::WriterGone));
+                }
+                // Dropped unanswered: its reader does not read.
+                Op::Barrier(_) => {}
+                Op::Shutdown(_) => shutting_down = true,
+            }
+        }
+        let admitted = self.pending.swap(0, Ordering::SeqCst);
+        self.queued_bytes.store(0, Ordering::SeqCst);
+        self.over_bound.store(false, Ordering::SeqCst);
+        let in_hand = admitted.saturating_sub(queued);
+        let lost = queued + in_hand;
+        // Counted at least once, so the user hears of it even with nothing queued.
+        let uncounted = if lost == 0 { 1 } else { in_hand };
+        self.failures.fetch_add(uncounted as u64, Ordering::SeqCst);
+        tracing::error!(lost, "{WHY} after a panic");
+        if let Ok(mut last) = self.last_failure.lock() {
+            *last = Some(match lost {
+                0 => "The store writer stopped unexpectedly".to_owned(),
+                1 => "The store writer stopped unexpectedly and 1 write was lost".to_owned(),
+                n => format!("The store writer stopped unexpectedly and {n} writes were lost"),
+            });
+        }
+        *closed = !reopen;
+        shutting_down
+    }
+
     fn fail(&self, what: &str, thread: Option<&str>, error: &str) {
         self.failures.fetch_add(1, Ordering::SeqCst);
         tracing::error!(what, thread, error, "a store write failed");
@@ -279,19 +344,13 @@ impl StoreWriter {
         let thread_shared = shared.clone();
         std::thread::Builder::new()
             .name("store-writer".into())
-            .spawn(move || {
-                let opened = Store::open(&path).and_then(|s| s.set_autocheckpoint(0).map(|()| s));
-                match opened {
-                    Ok(store) => {
-                        let _ = ready_tx.send(Ok(()));
-                        ensure_search_index(&store);
-                        mark_trusted_costs(&store);
-                        ensure_outcome_index(&store);
-                        run(store, rx, &thread_shared);
-                    }
-                    Err(e) => {
-                        let _ = ready_tx.send(Err(e));
-                    }
+            .spawn(move || match open_writer(&path) {
+                Ok(store) => {
+                    let _ = ready_tx.send(Ok(()));
+                    serve(store, &path, &rx, &thread_shared);
+                }
+                Err(e) => {
+                    let _ = ready_tx.send(Err(e));
                 }
             })?;
         ready_rx.recv().map_err(|_| StoreError::WriterGone)??;
@@ -745,8 +804,60 @@ fn ensure_outcome_index(store: &Store) {
     }
 }
 
-fn run(owned: Store, rx: Receiver<Op>, shared: &Shared) {
-    let store = &owned;
+/// The writer's own connection: SQLite's automatic checkpoint off.
+fn open_writer(path: &Path) -> Result<Store> {
+    let store = Store::open(path)?;
+    store.set_autocheckpoint(0)?;
+    Ok(store)
+}
+
+/// The writer thread's life: [`run`] until it is shut down, starting again on a new connection
+/// after a panic, which would otherwise leave every queued write waiting for ever.
+fn serve(mut store: Store, path: &Path, rx: &Receiver<Op>, shared: &Shared) {
+    let mut stop = Vec::new();
+    let mut restarts = 0;
+    loop {
+        let ran = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            ensure_search_index(&store);
+            mark_trusted_costs(&store);
+            ensure_outcome_index(&store);
+            run(&store, rx, shared, &mut stop);
+        }));
+        if ran.is_ok() {
+            break;
+        }
+        restarts += 1;
+        let again = stop.is_empty() && restarts <= MAX_RESTARTS;
+        // Shutting down: whoever waits is told by its sender dropping that not all was saved.
+        if shared.abandon(rx, again) || !again {
+            return;
+        }
+        drop(store);
+        let mut tries = 0;
+        store = loop {
+            match open_writer(path) {
+                Ok(store) => break store,
+                Err(e) => {
+                    tracing::error!(error = %e, "could not reopen the store writer");
+                    tries += 1;
+                    if tries >= REOPEN_TRIES {
+                        shared.abandon(rx, false);
+                        return;
+                    }
+                    std::thread::sleep(REOPEN_DELAY);
+                }
+            }
+        };
+    }
+    drop(store);
+    tracing::debug!("store writer: queue drained, connection closed");
+    for done in stop {
+        let _ = done.send(());
+    }
+}
+
+/// Runs what is queued until a shutdown (its askers left in `stop`) or every handle is gone.
+fn run(store: &Store, rx: &Receiver<Op>, shared: &Shared, stop: &mut Vec<Sender<()>>) {
     let config = shared.config;
     let mut dirty = false;
     let mut last_checkpoint = Instant::now();
@@ -774,32 +885,24 @@ fn run(owned: Store, rx: Receiver<Op>, shared: &Shared) {
                 Err(_) => break,
             }
         }
-        let mut stop = Vec::new();
-        dirty |= process(store, shared, ops, &mut stop);
+        dirty |= process(store, shared, ops, stop);
         if !stop.is_empty() {
             // Everything queued meanwhile goes too. Under the lock no write can slip in between
             // the last look and the close, so none is lost unseen: later ones are refused.
-            let closed = shared.closed.lock();
+            let mut closed = shared.lock_closed();
             loop {
                 let rest: Vec<Op> = rx.try_iter().take(MAX_BATCH).collect();
                 if rest.is_empty() {
                     break;
                 }
-                process(store, shared, rest, &mut stop);
+                process(store, shared, rest, stop);
             }
-            if let Ok(mut closed) = closed {
-                *closed = true;
-            }
-            drop(rx);
+            *closed = true;
+            drop(closed);
             // The app's other connections are still open, so closing this one does not
             // checkpoint: do it now (PASSIVE, never waiting on a reader), so the last commits
             // do not sit in the WAL until the next run.
             do_checkpoint(store, &mut wal_reported);
-            drop(owned);
-            tracing::debug!("store writer: queue drained, connection closed");
-            for done in stop {
-                let _ = done.send(());
-            }
             return;
         }
         if dirty && last_checkpoint.elapsed() >= config.checkpoint_every {
@@ -1487,6 +1590,92 @@ mod tests {
 
     fn setup() -> (tempfile::TempDir, std::path::PathBuf, StoreHandle) {
         setup_with(WriterConfig::default())
+    }
+
+    /// A write whose answer panics on the writer, outside the guard around its job.
+    fn panicking_write(writer: &StoreWriter) {
+        // Refused once the writer is closed, which the caller checks for itself.
+        let _ = writer.enqueue(Write {
+            what: "panic",
+            thread: None,
+            job: Box::new(|_| Ok(())),
+            deliver: Some(Box::new(|_| panic!("injected writer panic"))),
+            cost: DEFAULT_COST,
+            force: false,
+            caller_reports: false,
+        });
+    }
+
+    #[test]
+    fn a_panic_of_the_writer_fails_what_was_queued_and_writes_go_on() {
+        let (_dir, _path, handle) = setup();
+        let writer = handle.writer().expect("writer").clone();
+        let t = create(&handle);
+        assert!(writer.flush(Duration::from_secs(10)));
+
+        // Hold the writer so that everything below is queued before it panics, with more
+        // behind the panic than one batch takes.
+        let (release, held) = mpsc::channel::<()>();
+        writer
+            .write("hold", None, move |_| {
+                let _ = held.recv();
+                Ok(())
+            })
+            .expect("queued");
+        panicking_write(&writer);
+        for n in 0..MAX_BATCH + 50 {
+            handle.append_event(&t, None, &notice(n)).expect("queued");
+        }
+        let call = writer.call("read", |_| 1);
+        let durable = writer.durable_call("control", |_| Ok(1));
+        let barrier = writer.barrier();
+        release.send(()).expect("released");
+
+        let wait = Duration::from_secs(10);
+        assert_eq!(call.recv_timeout(wait), Err(RecvTimeoutError::Disconnected));
+        assert!(matches!(
+            durable.recv_timeout(wait),
+            Ok(Err(StoreError::WriterGone))
+        ));
+        assert_eq!(
+            barrier.recv_timeout(wait),
+            Err(RecvTimeoutError::Disconnected)
+        );
+        assert!(writer.flush(wait));
+        let (failures, last) = writer.failures();
+        assert!(failures > MAX_BATCH as u64, "{failures}");
+        assert!(last.expect("said").contains("store writer stopped"));
+
+        handle.append_event(&t, None, &notice(9999)).expect("taken");
+        assert!(writer.flush(wait));
+        assert!(!writer.is_closed());
+        assert_eq!(writer.pending(), 0);
+        assert!(texts(handle.reader(), &t).contains(&"n9999".to_owned()));
+        assert_eq!(writer.failures().0, failures, "counted once");
+        assert_eq!(writer.shutdown(wait), Shutdown::Drained);
+    }
+
+    #[test]
+    fn a_writer_that_keeps_panicking_closes_and_refuses() {
+        let (_dir, _path, handle) = setup();
+        let writer = handle.writer().expect("writer").clone();
+        let wait = Duration::from_secs(10);
+        for _ in 0..=MAX_RESTARTS {
+            panicking_write(&writer);
+            // Returns once the writer has dealt with the panic, whichever way it answers.
+            writer.flush(wait);
+            writer.flush(wait);
+        }
+        let deadline = Instant::now() + wait;
+        while !writer.is_closed() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(writer.is_closed());
+        assert!(matches!(
+            writer.write("late", None, |_| Ok(())),
+            Err(StoreError::WriterGone)
+        ));
+        assert_eq!(writer.pending(), 0);
     }
 
     #[test]

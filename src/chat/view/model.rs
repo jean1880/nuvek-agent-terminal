@@ -211,6 +211,59 @@ pub enum Tone {
     Warning,
 }
 
+/// The start of a long tool output the view keeps; the newest end takes the rest of the cap an
+/// imported conversation's output has.
+const LIVE_HEAD_CHARS: usize = 5_000;
+const LIVE_TAIL_CHARS: usize = agent_core::import::MAX_TOOL_OUTPUT_CHARS - LIVE_HEAD_CHARS;
+
+/// Where a tool's kept output was cut: the note's place in bytes, and how many characters it
+/// stands for.
+#[derive(Debug, Clone, Copy)]
+struct Cut {
+    at: usize,
+    chars: usize,
+}
+
+fn cut_note(chars: usize) -> String {
+    format!("\n[… {chars} characters of output cut here …]\n")
+}
+
+/// Keeps `output` to its start and its newest end, with a note between them saying how much was
+/// cut. `cut` is where an earlier call left that note; it counts only while the note is still
+/// there, so an output rewritten since is cut from the start.
+fn cut_output(output: &mut String, cut: &mut Option<Cut>) {
+    let found = cut.take().and_then(|c| {
+        let note = cut_note(c.chars);
+        let tail = c.at.checked_add(note.len())?;
+        (output.get(c.at..tail) == Some(note.as_str())).then_some((c, tail))
+    });
+    let (at, tail, before) = match found {
+        Some((c, tail)) => {
+            *cut = Some(c);
+            (c.at, tail, c.chars)
+        }
+        None => {
+            let cap = LIVE_HEAD_CHARS + LIVE_TAIL_CHARS;
+            if output.len() <= cap || output.chars().nth(cap).is_none() {
+                return;
+            }
+            let Some((at, _)) = output.char_indices().nth(LIVE_HEAD_CHARS) else {
+                return;
+            };
+            (at, at, 0)
+        }
+    };
+    let kept = &output[tail..];
+    let over = kept.chars().count().saturating_sub(LIVE_TAIL_CHARS);
+    if over == 0 {
+        return;
+    }
+    let dropped = kept.char_indices().nth(over).map_or(kept.len(), |(i, _)| i);
+    let chars = before + over;
+    output.replace_range(at..tail + dropped, &cut_note(chars));
+    *cut = Some(Cut { at, chars });
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tool {
     pub kind: ItemKind,
@@ -871,6 +924,8 @@ pub struct ThreadImage {
 
 #[derive(Debug, Default)]
 pub struct Transcript {
+    /// The tool items whose streamed output outgrew what is kept.
+    cuts: HashMap<ItemId, Cut>,
     items: HashMap<ItemId, Item>,
     /// Top-level items in display order (nested items live in their parent's `children`).
     order: Vec<ItemId>,
@@ -1052,6 +1107,7 @@ impl Transcript {
 
     /// Removes an item from the transcript (e.g. popping a queued user message).
     pub fn remove_item(&mut self, id: &str) -> Vec<Change> {
+        self.cuts.remove(id);
         if let Some(item) = self.items.remove(id) {
             if matches!(&item.body, Body::User { queued: true, .. }) {
                 self.queued_count = self.queued_count.saturating_sub(1);
@@ -1582,6 +1638,7 @@ impl Transcript {
                 status,
                 reported_model: None,
             };
+            self.cuts.remove(&id);
             if let Some(item) = self.items.get_mut(&id) {
                 item.body = Body::Tool(tool);
             } else {
@@ -1720,6 +1777,7 @@ impl Transcript {
                 }
             }
         }
+        self.cuts.remove(&id);
         self.items.insert(
             id.clone(),
             Item {
@@ -2052,7 +2110,9 @@ impl Transcript {
     /// Marks every finished reasoning block loaded from history as Replayed (it did not come
     /// from the live agent). A block the model did not share stays Unavailable, and one still
     /// streaming (a live session resumed mid-block) is left to its agent.
-    pub fn mark_replayed(&mut self) {
+    /// Whether any reasoning block's state moved.
+    pub fn mark_replayed(&mut self) -> bool {
+        let mut changed = false;
         for item in self.items.values_mut() {
             if let Body::Reasoning {
                 streaming: false,
@@ -2060,11 +2120,16 @@ impl Transcript {
                 ..
             } = &mut item.body
             {
-                if *state != Some(ReasoningState::Unavailable) {
+                if !matches!(
+                    *state,
+                    Some(ReasoningState::Unavailable | ReasoningState::Replayed)
+                ) {
                     *state = Some(ReasoningState::Replayed);
+                    changed = true;
                 }
             }
         }
+        changed
     }
 
     pub fn set_expanded(&mut self, id: &str, expanded: bool) {
@@ -2478,9 +2543,18 @@ impl Transcript {
                         t.status = (*status).into();
                         if let Some(o) = output {
                             t.output.clone_from(o);
+                            let mut cut = None;
+                            cut_output(&mut t.output, &mut cut);
+                            match cut {
+                                Some(cut) => self.cuts.insert(id.clone(), cut),
+                                None => self.cuts.remove(&id),
+                            };
                         }
                         if error.is_some() {
                             t.error.clone_from(error);
+                            if let Some(error) = &mut t.error {
+                                cut_output(error, &mut None);
+                            }
                         }
                         // A failure is what the user needs to see first.
                         if t.status == ToolStatus::Failed && t.kind != ItemKind::Subagent {
@@ -3019,6 +3093,8 @@ impl Transcript {
         let Some(item) = self.items.get_mut(id) else {
             return false;
         };
+        let output = matches!(item.body, Body::Tool(_))
+            && matches!(stream, StreamKind::ToolOutput | StreamKind::Assistant);
         let target: &mut String = match (&mut item.body, stream) {
             (Body::User { text, .. }, _) => text,
             (Body::Assistant { text, .. }, StreamKind::Assistant | StreamKind::Reasoning) => text,
@@ -3037,6 +3113,13 @@ impl Transcript {
                 return false;
             }
             target.push_str(text);
+        }
+        if output {
+            let mut cut = self.cuts.remove(id).filter(|_| !replace);
+            cut_output(target, &mut cut);
+            if let Some(cut) = cut {
+                self.cuts.insert(id.to_owned(), cut);
+            }
         }
         true
     }
@@ -6668,5 +6751,129 @@ mod tests {
         assert_eq!(format_tokens(200_000), "200k");
         assert_eq!(format_tokens(1_200_000), "1.2M");
         assert_eq!(format_tokens(1_000_000), "1M");
+    }
+
+    #[test]
+    fn long_live_tool_output_keeps_its_start_and_newest_end() {
+        let cap = agent_core::import::MAX_TOOL_OUTPUT_CHARS;
+        let mut t = Transcript::new();
+        t.apply(
+            &Envelope::item_started("run", ItemKind::Command, "yes", None, None),
+            Driver::Claude,
+        );
+        let output = |t: &Transcript| match &t.get("run").expect("item").body {
+            Body::Tool(tool) => tool.output.clone(),
+            _ => panic!("a tool item"),
+        };
+        let delta = |t: &mut Transcript, text: &str| {
+            t.apply(
+                &Envelope::delta("run", StreamKind::ToolOutput, text),
+                Driver::Claude,
+            );
+        };
+        delta(&mut t, "FIRST ");
+        delta(&mut t, &"é".repeat(cap - 6));
+        assert_eq!(
+            output(&t).chars().count(),
+            cap,
+            "at the cap, nothing is cut"
+        );
+        for _ in 0..50 {
+            delta(&mut t, &"x".repeat(1_000));
+        }
+        delta(&mut t, " LAST");
+        let kept = output(&t);
+        assert!(kept.starts_with("FIRST é") && kept.ends_with("x LAST"));
+        let note = "[… 50005 characters of output cut here …]";
+        assert!(kept.contains(note), "{}", &kept[..200]);
+        assert_eq!(kept.matches("cut here").count(), 1);
+        assert_eq!(kept.chars().count(), cap + note.chars().count() + 2);
+
+        // A result given whole is cut the same way, and one that fits replaces the cut one.
+        let complete = |t: &mut Transcript, text: String| {
+            t.apply(
+                &Envelope::new(Event::ItemCompleted {
+                    status: agent_core::event::ItemStatus::Failed,
+                    output: Some(text.clone()),
+                    error: Some(text),
+                })
+                .item("run"),
+                Driver::Claude,
+            );
+        };
+        complete(&mut t, "y".repeat(cap + 7));
+        assert!(output(&t).contains("[… 7 characters of output cut here …]"));
+        let Body::Tool(tool) = &t.get("run").expect("item").body else {
+            panic!("a tool item");
+        };
+        assert_eq!(tool.error.as_deref(), Some(output(&t).as_str()));
+        complete(&mut t, "short".into());
+        assert_eq!(output(&t), "short");
+        delta(&mut t, " more");
+        assert_eq!(output(&t), "short more");
+    }
+
+    #[test]
+    fn a_delta_after_a_cut_output_was_replaced_starts_over() {
+        let cap = agent_core::import::MAX_TOOL_OUTPUT_CHARS;
+        let mut t = Transcript::new();
+        let workers = |t: &mut Transcript| {
+            t.apply(
+                &Envelope::new(Event::WorkersUpdated {
+                    workers: vec![WorkerSnapshot {
+                        id: "w".into(),
+                        name: Some("Builder".into()),
+                        task: None,
+                        state: WorkerState::Running,
+                        activity: None,
+                        delegation: None,
+                    }],
+                    waiting_for: Vec::new(),
+                }),
+                Driver::Claude,
+            );
+        };
+        let id = Transcript::worker_item_id(Driver::Claude, "w");
+        let delta = |t: &mut Transcript, text: &str| {
+            t.apply(
+                &Envelope::delta(&id, StreamKind::ToolOutput, text),
+                Driver::Claude,
+            );
+        };
+        let output = |t: &Transcript| match &t.get(&id).expect("item").body {
+            Body::Tool(tool) => tool.output.clone(),
+            _ => panic!("a tool item"),
+        };
+        workers(&mut t);
+        delta(&mut t, &"x".repeat(cap + 10));
+        assert!(output(&t).contains("cut here"));
+        // The worker's card is built afresh, its output with it.
+        workers(&mut t);
+        assert_eq!(output(&t), "");
+        delta(&mut t, "fresh");
+        assert_eq!(output(&t), "fresh");
+    }
+
+    #[test]
+    fn a_cut_whose_note_is_gone_is_worked_out_again() {
+        let cap = agent_core::import::MAX_TOOL_OUTPUT_CHARS;
+        let mut long = "x".repeat(cap + 10);
+        let mut cut = None;
+        cut_output(&mut long, &mut cut);
+        let stale = cut.expect("cut");
+        // Shorter than the note's place, a character across it, and other text there.
+        for text in [
+            "short".to_owned(),
+            "é".repeat(LIVE_HEAD_CHARS),
+            "y".repeat(cap),
+        ] {
+            let (mut output, mut cut) = (text.clone(), Some(stale));
+            cut_output(&mut output, &mut cut);
+            assert_eq!(output, text);
+            assert!(cut.is_none());
+        }
+        let (mut output, mut cut) = ("é".repeat(cap + 3), Some(stale));
+        cut_output(&mut output, &mut cut);
+        assert!(output.contains("[… 3 characters of output cut here …]"));
     }
 }

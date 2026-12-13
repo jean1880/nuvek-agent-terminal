@@ -1325,7 +1325,7 @@ impl Inner {
         self.subagent_button.set(&subagents::running_first(&agents));
         if let Some(panel) = self.subagent_panel.borrow().as_ref() {
             let summary = agents.iter().find(|a| a.id == panel.id());
-            panel.refresh(&model, summary, changed);
+            panel.refresh(&model, summary, &changed.iter().cloned().collect());
         }
         drop(model);
         // A background task moves under its sub-agent once that is known.
@@ -1428,7 +1428,7 @@ impl Inner {
         {
             let model = self.model.borrow();
             let summary = model.subagents().into_iter().find(|a| a.id == id);
-            panel.refresh(&model, summary.as_ref(), &[]);
+            panel.refresh(&model, summary.as_ref(), &HashSet::new());
         }
         let weak = Rc::downgrade(self);
         let shown = id.to_owned();

@@ -454,6 +454,9 @@ pub struct SubagentPanel {
     earlier: RefCell<HashMap<String, (usize, gtk4::Button)>>,
     /// Lists whose earlier steps the user asked for.
     uncapped: RefCell<HashSet<String>>,
+    /// The steps whose rows were updated in place (tests).
+    #[cfg(test)]
+    pub(super) updated: RefCell<Vec<String>>,
     /// Lists synced at least once.
     seen: RefCell<HashSet<String>>,
     /// Brings the panel up to date from its owner's model (see [`Self::set_refresher`]).
@@ -516,6 +519,8 @@ impl SubagentPanel {
             rows: RefCell::new(HashMap::new()),
             earlier: RefCell::new(HashMap::new()),
             uncapped: RefCell::new(HashSet::new()),
+            #[cfg(test)]
+            updated: RefCell::default(),
             seen: RefCell::new(HashSet::new()),
             refresher: RefCell::new(None),
             this: this.clone(),
@@ -542,7 +547,7 @@ impl SubagentPanel {
         &self,
         model: &Transcript,
         summary: Option<&SubagentSummary>,
-        changed: &[String],
+        changed: &HashSet<String>,
     ) {
         let Some(item) = model.get(&self.id) else {
             set_if_changed(&self.status, "This sub-agent is no longer in the thread.");
@@ -679,7 +684,7 @@ impl SubagentPanel {
         &self,
         model: &Transcript,
         summary: &SubagentSummary,
-        changed: &[String],
+        changed: &HashSet<String>,
     ) {
         self.dialog.set_title(&summary.name);
         set_if_changed(&self.title, &summary.name);
@@ -701,7 +706,7 @@ impl SubagentPanel {
         model: &Transcript,
         title: &str,
         what: &str,
-        changed: &[String],
+        changed: &HashSet<String>,
     ) {
         self.dialog.set_title(title);
         set_if_changed(&self.title, title);
@@ -723,7 +728,7 @@ impl SubagentPanel {
         key: &str,
         ids: &[String],
         parent: &gtk4::Box,
-        changed: &[String],
+        changed: &HashSet<String>,
     ) {
         if self.seen.borrow_mut().insert(key.to_owned()) {
             let from = ids.len().saturating_sub(CHILD_CAP);
@@ -793,16 +798,18 @@ impl SubagentPanel {
 
     /// Builds `id` under `parent` the first time it is seen, else updates it when it changed;
     /// then the same for its own children.
-    fn sync(&self, model: &Transcript, id: &str, parent: &gtk4::Box, changed: &[String]) {
+    fn sync(&self, model: &Transcript, id: &str, parent: &gtk4::Box, changed: &HashSet<String>) {
         let Some(item) = model.get(id) else { return };
         let built = self.rows.borrow().contains_key(id);
         if !built {
             let row = Row::build(item, &self.sink);
             parent.append(&row.widget());
             self.rows.borrow_mut().insert(id.to_owned(), row);
-        } else if changed.iter().any(|c| c == id) {
+        } else if changed.contains(id) {
             if let Some(row) = self.rows.borrow().get(id) {
                 row.update(item);
+                #[cfg(test)]
+                self.updated.borrow_mut().push(id.to_owned());
             }
         }
         let children_box = self
@@ -904,14 +911,14 @@ pub(crate) mod tests {
         let (weak, shared) = (Rc::downgrade(&panel), model.clone());
         panel.set_refresher(move || {
             if let Some(panel) = weak.upgrade() {
-                panel.refresh(&shared.borrow(), None, &[]);
+                panel.refresh(&shared.borrow(), None, &HashSet::new());
             }
         });
-        panel.refresh(&model.borrow(), None, &[]);
+        panel.refresh(&model.borrow(), None, &HashSet::new());
         assert_eq!(panel.steps_shown(), CHILD_CAP);
         assert!(panel.row_widget("c99").is_some() && panel.row_widget("c59").is_none());
         started("c100", ItemKind::Command, Some("agent"));
-        panel.refresh(&model.borrow(), None, &[]);
+        panel.refresh(&model.borrow(), None, &HashSet::new());
         assert!(panel.row_widget("c100").is_some(), "a new step is added");
         let (count, button) = panel
             .earlier

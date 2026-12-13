@@ -881,3 +881,44 @@ fn a_replys_streamed_text_moves_the_revision_but_not_the_shape() {
     assert_ne!(a.revision, rev);
     assert_eq!(a.shape, shape);
 }
+
+#[test]
+fn a_change_marks_only_the_rows_it_touches() {
+    let mut a = Activity::new();
+    let feed = |a: &mut Activity, envelope: Envelope| a.apply_root(&envelope, None);
+    feed(
+        &mut a,
+        started(
+            "r1",
+            ItemKind::FileRead,
+            "Read",
+            json!({"file_path": "a.rs"}),
+        ),
+    );
+    feed(
+        &mut a,
+        started("reply", ItemKind::AssistantMessage, "", json!({})),
+    );
+    let touched = |a: &Activity, since: u64| {
+        (0..a.rows.len())
+            .filter(|&i| a.rows[i].changed > since)
+            .collect::<Vec<_>>()
+    };
+    let since = a.revision;
+    feed(
+        &mut a,
+        Envelope::delta("reply", StreamKind::Assistant, "Done"),
+    );
+    assert_eq!(touched(&a, since), [1], "the reply's own row");
+    let since = a.revision;
+    feed(
+        &mut a,
+        Envelope::new(Event::ItemCompleted {
+            status: ItemStatus::Failed,
+            output: None,
+            error: None,
+        })
+        .item("r1"),
+    );
+    assert_eq!(touched(&a, since), [0], "the step's phase");
+}

@@ -371,6 +371,8 @@ pub struct Row {
     pub at: Option<u64>,
     /// The main thread's turn it belongs to.
     pub turn: usize,
+    /// The revision that last changed what the row says, so a view redraws only those.
+    pub changed: u64,
 }
 
 /// Where an item lives: which track, and which step or sub-agent it is.
@@ -449,8 +451,15 @@ pub struct Activity {
     pub revision: u64,
     /// Bumped on every change but a reply's streamed text, for views that draw no reply.
     pub shape: u64,
+    /// The revision that last renamed a track: every row naming it may then read differently.
+    pub renamed: u64,
     /// Item ids kept over all streams (bounded by [`ITEMS_MAX`]).
     items_kept: usize,
+    /// Each phase's and each request's row, when it was kept.
+    phase_rows: Vec<Option<usize>>,
+    need_rows: Vec<Option<usize>>,
+    /// The phase holding each step.
+    step_phase: Vec<usize>,
 }
 
 impl Default for Activity {
@@ -596,6 +605,10 @@ impl Activity {
             worker_count: 0,
             revision: 0,
             shape: 0,
+            renamed: 0,
+            phase_rows: Vec::new(),
+            need_rows: Vec::new(),
+            step_phase: Vec::new(),
             items_kept: 0,
         }
     }
@@ -663,6 +676,7 @@ impl Activity {
         let agent = w.agent.map(str::to_owned);
         let activity = w.doing.map(|a| summary(a, 200));
         let track = &mut self.tracks[t];
+        let named = (track.name.clone(), track.agent.clone());
         let mut moved = false;
         for (slot, new) in [
             (&mut track.name, name),
@@ -676,6 +690,9 @@ impl Activity {
         }
         let before = self.tracks[t].state;
         self.worker_state(t, w.state, at);
+        if named != (self.tracks[t].name.clone(), self.tracks[t].agent.clone()) {
+            self.renamed = self.revision.wrapping_add(1);
+        }
         if moved || self.tracks[t].state != before {
             self.touch();
         }
@@ -712,8 +729,23 @@ impl Activity {
             kind,
             at,
             turn: self.turn,
+            changed: self.revision.wrapping_add(1),
         });
         Some(self.rows.len() - 1)
+    }
+
+    /// Marks `row` as changed by the change about to be counted.
+    fn mark_row(&mut self, row: usize) {
+        let next = self.revision.wrapping_add(1);
+        if let Some(row) = self.rows.get_mut(row) {
+            row.changed = next;
+        }
+    }
+
+    fn mark_phase(&mut self, phase: usize) {
+        if let Some(row) = self.phase_rows.get(phase).copied().flatten() {
+            self.mark_row(row);
+        }
     }
 
     /// Ends the track's open phase (a fork, join, reply or turn boundary).
@@ -865,6 +897,7 @@ impl Activity {
                         continue;
                     };
                     let track = &mut self.tracks[t];
+                    let named = (track.name.clone(), track.agent.clone());
                     if let Some(name) = w.name.as_ref().or(w.task.as_ref()) {
                         track.name = Some(summary(name, 120));
                     }
@@ -875,6 +908,9 @@ impl Activity {
                         track.activity = Some(summary(a, 200));
                     }
                     track.awaited = waiting_for.iter().any(|id| id == &w.id);
+                    if named != (track.name.clone(), track.agent.clone()) {
+                        self.renamed = self.revision.wrapping_add(1);
+                    }
                     self.worker_state(t, w.state, at);
                 }
                 self.touch();
@@ -942,6 +978,9 @@ impl Activity {
                             need.open = false;
                             need.closed = at;
                         }
+                        if let Some(row) = self.need_rows.get(n).copied().flatten() {
+                            self.mark_row(row);
+                        }
                         self.touch();
                     }
                 }
@@ -980,7 +1019,8 @@ impl Activity {
             closed: None,
         });
         self.folds[track].requests.insert(request, n);
-        self.push_row(track, RowKind::Need(n), at);
+        let row = self.push_row(track, RowKind::Need(n), at);
+        self.need_rows.push(row);
         self.touch();
     }
 
@@ -1061,6 +1101,7 @@ impl Activity {
                             _ => None,
                         };
                         self.tracks[child].name = name;
+                        self.renamed = self.revision.wrapping_add(1);
                         self.remember(stream, id, ItemRef::Agent(step, child));
                         return;
                     }
@@ -1101,7 +1142,11 @@ impl Activity {
             .open_phase
             .filter(|&p| self.phases.get(p).is_some_and(|ph| ph.kind == kind));
         match open {
-            Some(p) => self.phases[p].steps.push(step),
+            Some(p) => {
+                self.phases[p].steps.push(step);
+                self.step_phase.push(p);
+                self.mark_phase(p);
+            }
             None => {
                 let thinking = std::mem::take(&mut fold.thinking);
                 let p = self.phases.len();
@@ -1112,7 +1157,9 @@ impl Activity {
                     thinking,
                 });
                 self.folds[track].open_phase = Some(p);
-                self.push_row(track, RowKind::Phase(p), at);
+                let row = self.push_row(track, RowKind::Phase(p), at);
+                self.phase_rows.push(row);
+                self.step_phase.push(p);
             }
         }
         let t = &mut self.tracks[track];
@@ -1130,6 +1177,7 @@ impl Activity {
                     self.rows.get_mut(row).map(|r| &mut r.kind)
                 {
                     *prompt = Some(summary(text, TEXT_MAX));
+                    self.mark_row(row);
                     self.touch();
                 }
                 return;
@@ -1155,6 +1203,7 @@ impl Activity {
         if let Some(RowKind::Reply { text }) = self.rows.get_mut(row).map(|r| &mut r.kind) {
             *text = summary(&full, TEXT_MAX);
         }
+        self.mark_row(row);
         self.touch_text();
     }
 
@@ -1210,6 +1259,9 @@ impl Activity {
         step.ended = at;
         if status.failed() {
             self.tracks[step.track].failures += 1;
+        }
+        if let Some(&phase) = self.step_phase.get(s) {
+            self.mark_phase(phase);
         }
         self.touch();
     }
@@ -1359,13 +1411,13 @@ impl Activity {
         self.turn_open = false;
         if let Some(row) = self
             .rows
-            .iter_mut()
-            .rev()
-            .find(|r| matches!(r.kind, RowKind::Turn { .. }))
+            .iter()
+            .rposition(|r| matches!(r.kind, RowKind::Turn { .. }))
         {
-            if let RowKind::Turn { state: s, .. } = &mut row.kind {
+            if let RowKind::Turn { state: s, .. } = &mut self.rows[row].kind {
                 *s = Some(state);
             }
+            self.mark_row(row);
         }
         self.touch();
     }

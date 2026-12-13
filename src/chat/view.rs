@@ -322,6 +322,8 @@ pub(crate) struct Inner {
     subagent_changes: RefCell<Vec<String>>,
     delegation: RefCell<delegation::Workers>,
     worker_inspector: RefCell<Option<Rc<delegation::Inspector>>>,
+    /// A sub-agent to open in the inspector once the registry lists it.
+    pending_inspect: RefCell<Option<String>>,
     worker_flush_queued: Cell<bool>,
     /// The background shell task whose output is shown, while its dialog is open.
     task_panel: RefCell<Option<Rc<background::TaskOutputPanel>>>,
@@ -560,6 +562,7 @@ impl ChatView {
                 subagent_changes: RefCell::new(Vec::new()),
                 delegation: RefCell::new(delegation::Workers::default()),
                 worker_inspector: RefCell::new(None),
+                pending_inspect: RefCell::new(None),
                 worker_flush_queued: Cell::new(false),
                 task_panel: RefCell::new(None),
                 workspace: RefCell::new(None),

@@ -62,6 +62,10 @@ A thread belongs to the work, not to an agent. At any point you can hand it to a
   status with Open, Keep and Discard controls; a participant can also become an ordinary thread.
   The launch dialog shows cost/headroom and asks you to acknowledge exhausted accounts and
   Antigravity's forced permission mode.
+- **Running agents**: **Running Agents** in the window menu, or `Ctrl+Shift+M`, opens a window
+  listing every live thread and sub-agent of every window, by project folder, with its agent,
+  model, state, time in the current run and whether it waits for you. Choosing a row brings its
+  thread forward; a sub-agent's row also opens it in the thread's inspector.
 - **Scheduled and repeating prompts**: **Schedule…** in the composer send menu, `/schedule`,
   or `Ctrl+Shift+L` schedules a prompt once, daily, weekly or at an interval, targeting the
   current thread or a new thread/worktree. **Scheduled Prompts…** in the window menu (and

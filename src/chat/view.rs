@@ -5211,15 +5211,12 @@ pub(crate) mod tests {
         window.destroy();
     }
 
-    /// Loading older pages all the way to the first row keeps the rows built within the budget,
-    /// the far end waiting as a tail, and scrolling down again brings it back, still within it.
     /// History reduced on another thread and shown is what the replay on the main thread made:
     /// each reply under its own agent, and what it left open settled.
     #[test]
     fn history_reduced_off_the_main_thread_replays_the_same() {
         use agent_core::event::{ItemKind, ItemStatus, StreamKind, TurnState};
-        crate::testutil::gtk_init().expect("GTK");
-        adw::init().expect("libadwaita");
+        crate::testutil::adw_init().expect("libadwaita");
         let say = |id: &str, text: &str| {
             [
                 Envelope::item_started(id, ItemKind::AssistantMessage, "", None, None),
@@ -5269,11 +5266,12 @@ pub(crate) mod tests {
         assert_eq!(of(shown.inner().expect("view")), expected);
     }
 
+    /// Loading older pages all the way to the first row keeps the rows built within the budget,
+    /// the far end waiting as a tail, and scrolling down again brings it back, still within it.
     #[test]
     fn loading_older_rows_stays_within_the_budget() {
         use transcript::ROW_BUDGET;
-        crate::testutil::gtk_init().expect("GTK");
-        adw::init().expect("libadwaita");
+        crate::testutil::adw_init().expect("libadwaita");
         let ctx = glib::MainContext::default();
         let (view, window, inner) = live_window();
         let t = &inner.transcript;

@@ -2209,10 +2209,10 @@ impl Store {
     }
 
     fn touch(&self, thread: &str, at: i64) -> Result<()> {
-        let n = self.conn.execute(
-            "UPDATE threads SET updated_at = ?2 WHERE id = ?1",
-            params![thread, at],
-        )?;
+        let n = self
+            .conn
+            .prepare_cached("UPDATE threads SET updated_at = ?2 WHERE id = ?1")?
+            .execute(params![thread, at])?;
         require_row(n, thread)
     }
 
@@ -2631,9 +2631,8 @@ impl Store {
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
         Ok(self
             .conn
-            .query_row("SELECT value FROM meta WHERE key = ?1", params![key], |r| {
-                r.get(0)
-            })
+            .prepare_cached("SELECT value FROM meta WHERE key = ?1")?
+            .query_row(params![key], |r| r.get(0))
             .optional()?)
     }
 
@@ -2641,18 +2640,20 @@ impl Store {
     /// user-chosen names; never agent or user text (that goes through a redacting writer, such
     /// as [`Store::set_pending_prompt`]).
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
-        self.conn.execute(
-            "INSERT INTO meta (key, value) VALUES (?1, ?2)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![key, value],
-        )?;
+        self.conn
+            .prepare_cached(
+                "INSERT INTO meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            )?
+            .execute(params![key, value])?;
         Ok(())
     }
 
     /// Removes an app value entirely; removing a missing key is harmless.
     pub fn delete_meta(&self, key: &str) -> Result<()> {
         self.conn
-            .execute("DELETE FROM meta WHERE key = ?1", params![key])?;
+            .prepare_cached("DELETE FROM meta WHERE key = ?1")?
+            .execute(params![key])?;
         Ok(())
     }
 
@@ -3306,11 +3307,11 @@ impl Store {
     ) -> Result<i64> {
         let json = serde_json::to_string(scrubbed)?;
         self.conn
-            .execute(
+            .prepare_cached(
                 "INSERT INTO events (thread_id, provider_thread_id, at, envelope_json)
                  VALUES (?1, ?2, ?3, ?4)",
-                params![thread, provider_thread, at, json],
-            )
+            )?
+            .execute(params![thread, provider_thread, at, json])
             .map_err(|e| fk_or(e, thread))?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -5128,6 +5129,38 @@ mod tests {
             Some("recover me")
         );
         assert!(!s.has_messages(&t).unwrap());
+    }
+
+    #[test]
+    fn the_writers_hot_statements_stay_prepared() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let mut s = Store::open_in_memory().expect("open");
+        let t = s.create_thread("/p", None).expect("thread");
+        let env = Envelope::new(Event::Error {
+            message: "x".into(),
+        });
+        // SQLite asks the authorizer only while it prepares a statement.
+        let asked = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&asked);
+        s.conn
+            .authorizer(Some(move |_: rusqlite::hooks::AuthContext<'_>| {
+                seen.fetch_add(1, Ordering::Relaxed);
+                rusqlite::hooks::Authorization::Allow
+            }))
+            .expect("authorizer");
+        let run = || {
+            s.insert_event(&t, None, 1, &env).expect("event");
+            s.touch(&t, 1).expect("touch");
+            s.set_meta("k", "v").expect("set");
+            s.meta("k").expect("get");
+            s.delete_meta("k").expect("delete");
+        };
+        run();
+        assert!(asked.swap(0, Ordering::Relaxed) > 0);
+        run();
+        assert_eq!(asked.load(Ordering::Relaxed), 0);
     }
 
     #[test]

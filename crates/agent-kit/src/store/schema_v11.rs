@@ -187,7 +187,7 @@ pub(crate) const ATTACHMENT_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS events
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::store::{schema_version_within, SearchIndex, Store, StoreError, SCHEMA_VERSION};
+    use crate::store::{schema_version_within, SearchIndex, Store, StoreError};
     use agent_core::event::{Envelope, Event, TurnState};
     use rusqlite::{params, Connection};
 
@@ -332,7 +332,9 @@ mod tests {
     #[test]
     fn a_v10_build_refuses_a_v11_store() {
         let s = store();
-        assert_eq!(SCHEMA_VERSION, 11);
+        s.conn
+            .execute("DELETE FROM schema_version WHERE version > 11", [])
+            .expect("as v11 left it");
         assert!(matches!(
             schema_version_within(&s.conn, 10),
             Err(StoreError::SchemaTooNew {

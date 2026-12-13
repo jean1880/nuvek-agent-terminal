@@ -238,6 +238,7 @@ Architectural mandates, standards, and workflows for this codebase.
     queued and starts it again on a new connection. After an upgrade only the newest two intact
     backups stay, and `store/health.rs` runs `quick_check` at most once a day, off the main
     thread, reporting damage and changing nothing.
+    Schema v12 changes indexes only (`store/schema_v12.rs`).
     Schema v11 adds `threads.pin_rank` and the `thread_tags`, `search_items`, `search_state`,
     `schedules`, `spend_ledger` and `review_drafts` tables (empty until their features fill them,
     redacting text on write); these are made after open, never in a migration:

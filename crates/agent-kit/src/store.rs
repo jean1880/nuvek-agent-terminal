@@ -37,6 +37,7 @@ mod preflight;
 mod review;
 mod schedules;
 mod schema_v11;
+mod schema_v12;
 mod schema_v8;
 mod search;
 mod spend;
@@ -68,7 +69,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Schema version this build writes. Bump it and add a step to [`migrate`]. An existing store is
 /// only ever upgraded by the preflight (`preflight::run`), after a verified backup.
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 12;
 /// `PRAGMA synchronous = FULL`: a durable control write's level.
 const SYNC_FULL: i64 = 2;
 /// [`Store::meta`] key of the native sessions whose threads the user deleted (JSON list of
@@ -2873,15 +2874,7 @@ impl Store {
 
     /// Renumbers the pinned threads 0..n, keeping their order.
     fn renumber_pins(&self) -> Result<()> {
-        self.conn.execute(
-            "UPDATE threads SET pin_rank = (
-                 SELECT COUNT(*) FROM threads o
-                 WHERE o.pin_rank IS NOT NULL
-                   AND (o.pin_rank < threads.pin_rank
-                        OR (o.pin_rank = threads.pin_rank AND o.rowid < threads.rowid)))
-             WHERE pin_rank IS NOT NULL",
-            [],
-        )?;
+        self.conn.execute(RENUMBER_PINS_SQL, [])?;
         Ok(())
     }
 
@@ -4611,6 +4604,14 @@ fn status_name(status: ItemStatus) -> &'static str {
     }
 }
 
+/// [`Store::renumber_pins`]' update, over `threads_pinned`'s rows.
+const RENUMBER_PINS_SQL: &str = "UPDATE threads SET pin_rank = (
+         SELECT COUNT(*) FROM threads o
+         WHERE o.pin_rank IS NOT NULL
+           AND (o.pin_rank < threads.pin_rank
+                OR (o.pin_rank = threads.pin_rank AND o.rowid < threads.rowid)))
+     WHERE pin_rank IS NOT NULL";
+
 /// The rows [`Store::attachment_ids`] reads, by `events_attachments`' own term.
 const ATTACHMENT_ROWS_SQL: &str =
     "SELECT envelope_json FROM events WHERE instr(envelope_json, '\"attachments\"') > 0";
@@ -4958,6 +4959,10 @@ fn migrate_locked_to(conn: &Connection, current: i64, target: i64) -> Result<()>
     if current < 11 && target >= 11 {
         // Strictly additive: a column and new, empty tables; no rebuild, no event read.
         conn.execute_batch(schema_v11::SCHEMA_V11)?;
+    }
+    if current < 12 && target >= 12 {
+        // Indexes only: no table rebuild.
+        conn.execute_batch(schema_v12::SCHEMA_V12)?;
     }
     let broken: Option<String> = conn
         .query_row(
@@ -7858,8 +7863,7 @@ mod tests {
     }
 
     /// A v9 store (as a 1.1 beta wrote it) is brought to v10 keeping every operation, its rowid
-    /// and its carried epoch; the rebuilt table keeps its checks, and workers gain their driver
-    /// index.
+    /// and its carried epoch; the rebuilt table keeps its checks.
     #[test]
     fn a_v9_database_migrates_to_v10_keeping_every_operation() {
         let conn = v8_fixture();
@@ -7904,7 +7908,7 @@ mod tests {
                 |r| r.get(0),
             )
             .expect("index");
-        assert_eq!(indexed, 1);
+        assert_eq!(indexed, 0, "dropped by a later step");
         // The checks came back with the table: frozen fields, carried epochs, the target's root.
         let refused = |sql: &str| assert!(conn.execute_batch(sql).is_err(), "accepted: {sql}");
         refused("UPDATE delegation_operations SET target_worker_id = 'w_root' WHERE id = 'op1'");

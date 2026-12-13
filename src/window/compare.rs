@@ -146,6 +146,11 @@ struct Inner {
     kept: RefCell<Option<CompareWindow>>,
 }
 
+#[cfg(test)]
+thread_local! {
+    static LAST_OPENED: RefCell<Option<WeakCompareWindow>> = const { RefCell::new(None) };
+}
+
 /// A compare window. Cheap to clone: every clone is the same window, which stays alive until
 /// its `adw::Window` is destroyed, whoever holds a clone.
 #[derive(Clone)]
@@ -252,7 +257,25 @@ impl CompareWindow {
                 callback(&CompareWindow(inner));
             }
         });
-        Self(inner)
+        let window = Self(inner);
+        #[cfg(test)]
+        LAST_OPENED.with(|last| *last.borrow_mut() = Some(window.downgrade()));
+        window
+    }
+
+    /// The compare window made last, while it is open (tests).
+    #[cfg(test)]
+    pub(crate) fn last_opened() -> Option<Self> {
+        LAST_OPENED.with(|last| last.borrow().as_ref().and_then(WeakCompareWindow::upgrade))
+    }
+
+    /// Whether Refresh and Keep This One call anyone back (tests).
+    #[cfg(test)]
+    pub(crate) fn connected(&self) -> (bool, bool) {
+        (
+            self.0.on_refresh.borrow().is_some(),
+            self.0.on_keep.borrow().is_some(),
+        )
     }
 
     /// A weak hold on this window, for async work.

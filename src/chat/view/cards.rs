@@ -1853,9 +1853,14 @@ fn status_class(s: ToolStatus) -> &'static str {
 
 /// Lines of tool input/output shown in a card.
 const MAX_CARD_LINES: usize = 40;
+/// Characters of it shown, whatever the lines: one line can be megabytes, and laying it out
+/// freezes the window.
+const MAX_CARD_CHARS: usize = 16_000;
+/// The same once "Show More" is pressed: still its end only, past this. Copy gives all of it.
+const MAX_EXPANDED_CHARS: usize = 256 * 1024;
 
 /// A titled block of tool text (input, output, error) with a Copy button that copies all of it,
-/// and "Show More" when the card shows only the last [`MAX_CARD_LINES`] lines.
+/// and "Show More" when the card shows only its end ([`MAX_CARD_LINES`], [`MAX_CARD_CHARS`]).
 struct Section {
     root: gtk4::Box,
     body: gtk4::Label,
@@ -1923,13 +1928,13 @@ impl Section {
     }
 
     fn show(body: &gtk4::Label, more: &gtk4::Button, text: &str, expanded: bool) {
-        let capped = text.lines().count() > MAX_CARD_LINES;
-        more.set_visible(capped);
+        let cut = payload::cap_lines(text, MAX_CARD_LINES, MAX_CARD_CHARS);
+        more.set_visible(cut != text);
         more.set_label(if expanded { "Show Less" } else { "Show More" });
         body.set_text(&if expanded {
-            text.to_owned()
+            payload::cap_lines(text, usize::MAX, MAX_EXPANDED_CHARS)
         } else {
-            payload::cap_lines(text, MAX_CARD_LINES)
+            cut
         });
     }
 
@@ -4260,6 +4265,17 @@ pub(crate) mod tests {
         assert_eq!(shown(&card), MAX_CARD_LINES + 1);
         // Short text offers nothing more.
         assert!(!card.input_box.more.is_visible());
+
+        // Even expanded, a label never takes megabytes; Copy still does.
+        let huge = "x".repeat(1024 * 1024);
+        card.output_box.set_text(&huge);
+        card.output_box.more.emit_clicked();
+        let text = card.output_box.body.text();
+        let (note, kept) = text.split_once('\n').expect("a note");
+        assert_eq!(note, "… 786432 earlier characters not shown");
+        assert_eq!(kept.len(), MAX_EXPANDED_CHARS);
+        assert_eq!(card.output_box.full.borrow().len(), huge.len());
+        card.output_box.more.emit_clicked();
 
         // The approval card's details, raw request and diff, and the error row.
         let approval = ApprovalCard::new(&sink);

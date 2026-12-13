@@ -194,6 +194,9 @@ impl WorkerSubscriber for ThreadWorkerSubscriber {
     fn replayed(&self, event: &ScopedEnvelope) {
         self.view.replayed(event);
     }
+    fn replay_finished(&self) {
+        self.view.replay_finished();
+    }
     fn spoke(
         &self,
         from: &agent_core::delegation::WorkerId,

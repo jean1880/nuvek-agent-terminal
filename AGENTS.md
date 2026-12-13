@@ -445,7 +445,7 @@ Architectural mandates, standards, and workflows for this codebase.
     opens the worker's inspector on exactly that run at that step, and when the loaded history
     does not reach it, opens the stored events around it (`Store::events_around`, bounded, that
     run's only) in a read-only dialog with a reducer of its own: nothing there is answered and no
-    file is opened. Gallery tiles draw small copies (`attachments::thumbnail`), never the full image.
+    file is opened. Every tile (bubble, card, strip, grid, tray, gallery) draws a copy no larger than it shows (`attachments::thumbnail`); only the viewer, Copy Image and a drag read the full image, and loads of one image asked for together share one decode.
     `view/tray.rs` is the composer's staged images), `attachments.rs` (taking images in and
     loading them as textures, off the main thread), `agent_proc.rs` (gio process transport),
     `approval_server.rs` / `approval_hook.rs` (agy's approval socket and the

@@ -12,7 +12,9 @@ use std::path::PathBuf;
 use agent_core::attachment::{AttachmentRef, Origin, ToolImageSource};
 use agent_kit::attachments::BlobStore;
 use gtk4::prelude::*;
+use gtk4::subclass::prelude::ObjectSubclassIsExt;
 use gtk4::{gdk, gio, glib};
+use tokio::sync::oneshot;
 
 use crate::chat::PromptImage;
 
@@ -142,10 +144,8 @@ struct TextureCache {
 /// What decoded images may hold in memory at once (RGBA): a long thread's images are decoded
 /// again when scrolled back to rather than all kept.
 const CACHE_BUDGET: usize = 64 * 1024 * 1024;
-/// The same for the gallery's small copies.
-const THUMB_BUDGET: usize = 24 * 1024 * 1024;
-/// A small copy's short side, in pixels: a gallery tile on a 2x display.
-const THUMB_EDGE: u32 = 300;
+/// The same for the tiles' small copies.
+const THUMB_BUDGET: usize = 48 * 1024 * 1024;
 
 fn pixel_bytes(texture: &gdk::Texture) -> usize {
     let w = usize::try_from(texture.width()).unwrap_or(0);
@@ -194,51 +194,186 @@ fn stored_bytes(r: &AttachmentRef) -> Result<Vec<u8>, String> {
     })
 }
 
-/// A small copy of the stored image of `r`, for a page of many: [`texture`] would hold each at
-/// full size. Decoded on a worker, a few at a time.
-pub async fn thumbnail(r: &AttachmentRef) -> Result<gdk::Texture, String> {
-    if let Some(t) = THUMBS.with(|c| c.borrow_mut().get(&r.id)) {
-        return Ok(t);
-    }
-    let wanted = r.clone();
-    let texture = gio::spawn_blocking(move || -> Result<gdk::Texture, String> {
-        let bytes = stored_bytes(&wanted)?;
-        let (width, height, rgba) =
-            agent_kit::attachments::thumbnail(&bytes, THUMB_EDGE).map_err(|e| e.to_string())?;
-        // Held by its edge, so it always fits; a wrong size is said, never a panic.
-        let side = |v: u32| i32::try_from(v).map_err(|_| "The image is too large.".to_owned());
-        let (w, h) = (side(width)?, side(height)?);
-        Ok(gdk::MemoryTexture::new(
-            w,
-            h,
-            gdk::MemoryFormat::R8g8b8a8,
-            &glib::Bytes::from_owned(rgba),
-            width as usize * 4,
-        )
-        .upcast())
-    })
-    .await
-    .unwrap_or_else(|_| Err("The image couldn't be read.".to_owned()))?;
-    THUMBS.with(|c| c.borrow_mut().put(&r.id, texture.clone(), THUMB_BUDGET));
-    Ok(texture)
+/// What a load answers: the texture, or a sentence saying why there is none.
+type Loaded = Result<gdk::Texture, String>;
+
+thread_local! {
+    /// The loads being decoded now, by key, with everyone waiting for each.
+    static LOADING: RefCell<HashMap<String, Vec<oneshot::Sender<Loaded>>>> = RefCell::default();
 }
 
-/// The stored image of `r` as a texture: from the cache, or read (checked against its content
-/// address) and decoded on a worker. The error says why it is unavailable.
+/// One decode for everyone asking for `key` while it runs: `decode` is run on a worker for the
+/// first of them, and `keep` sees what it made. Its task is its own, so a caller that goes
+/// takes nothing from the others, and a failure is kept by none.
+async fn shared_load(
+    key: String,
+    decode: impl FnOnce() -> Loaded + Send + 'static,
+    keep: impl FnOnce(&gdk::Texture) + 'static,
+) -> Loaded {
+    let unread = || "The image couldn't be read.".to_owned();
+    let (send, answer) = oneshot::channel();
+    let first = LOADING.with(|loading| {
+        let mut loading = loading.borrow_mut();
+        let waiting = loading.entry(key.clone()).or_default();
+        waiting.push(send);
+        waiting.len() == 1
+    });
+    if first {
+        glib::spawn_future_local(async move {
+            let loaded = gio::spawn_blocking(decode)
+                .await
+                .unwrap_or_else(|_| Err("The image couldn't be read.".to_owned()));
+            if let Ok(texture) = &loaded {
+                keep(texture);
+            }
+            let waiting = LOADING.with(|loading| loading.borrow_mut().remove(&key));
+            for one in waiting.into_iter().flatten() {
+                // Gone meanwhile: nothing to tell.
+                let _ = one.send(loaded.clone());
+            }
+        });
+    }
+    answer.await.unwrap_or_else(|_| Err(unread()))
+}
+
+/// A small copy of the stored image of `r`, its short side at most `edge` pixels, to draw as a
+/// tile: [`texture`] would hold each at full size. Decoded on a worker, a few at a time.
+pub async fn thumbnail(r: &AttachmentRef, edge: u32) -> Result<gdk::Texture, String> {
+    let key = format!("{}@{edge}", r.id);
+    if let Some(t) = THUMBS.with(|c| c.borrow_mut().get(&key)) {
+        return Ok(t);
+    }
+    let (wanted, kept) = (r.clone(), key.clone());
+    shared_load(
+        key,
+        move || {
+            let bytes = stored_bytes(&wanted)?;
+            let (width, height, rgba) =
+                agent_kit::attachments::thumbnail(&bytes, edge).map_err(|e| e.to_string())?;
+            // Held by its edge, so it always fits; a wrong size is said, never a panic.
+            let side = |v: u32| i32::try_from(v).map_err(|_| "The image is too large.".to_owned());
+            let (w, h) = (side(width)?, side(height)?);
+            Ok(gdk::MemoryTexture::new(
+                w,
+                h,
+                gdk::MemoryFormat::R8g8b8a8,
+                &glib::Bytes::from_owned(rgba),
+                width as usize * 4,
+            )
+            .upcast())
+        },
+        move |t| THUMBS.with(|c| c.borrow_mut().put(&kept, t.clone(), THUMB_BUDGET)),
+    )
+    .await
+}
+
+/// The stored image of `r` as a texture, whole: from the cache, or read (checked against its
+/// content address) and decoded on a worker. The error says why it is unavailable.
 pub async fn texture(r: &AttachmentRef) -> Result<gdk::Texture, String> {
     if let Some(t) = CACHE.with(|c| c.borrow_mut().get(&r.id)) {
         return Ok(t);
     }
-    let wanted = r.clone();
-    let texture = gio::spawn_blocking(move || -> Result<gdk::Texture, String> {
-        let bytes = stored_bytes(&wanted)?;
-        gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes))
-            .map_err(|e| format!("The image couldn't be decoded: {e}"))
-    })
+    let (wanted, id) = (r.clone(), r.id.clone());
+    shared_load(
+        r.id.clone(),
+        move || {
+            let bytes = stored_bytes(&wanted)?;
+            gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes))
+                .map_err(|e| format!("The image couldn't be decoded: {e}"))
+        },
+        move |t| CACHE.with(|c| c.borrow_mut().put(&id, t.clone(), CACHE_BUDGET)),
+    )
     .await
-    .unwrap_or_else(|_| Err("The image couldn't be read.".to_owned()))?;
-    CACHE.with(|c| c.borrow_mut().put(&r.id, texture.clone(), CACHE_BUDGET));
-    Ok(texture)
+}
+
+/// The stored image of `r` as `mime`: its own bytes, or PNG made from them. Blocking.
+fn image_as(r: &AttachmentRef, mime: &str) -> Result<Vec<u8>, String> {
+    let bytes = stored_bytes(r)?;
+    if mime == r.mime {
+        return Ok(bytes);
+    }
+    let texture = gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes))
+        .map_err(|e| format!("The image couldn't be decoded: {e}"))?;
+    Ok(texture.save_to_png_bytes().to_vec())
+}
+
+/// What a tile's image drags out as: read from the store only once a drop asks for it, so no
+/// tile holds the image for the drag it may never see.
+pub fn drag_content(r: &AttachmentRef) -> gdk::ContentProvider {
+    let content: StoredImageContent = glib::Object::new();
+    content.imp().image.replace(Some(r.clone()));
+    content.upcast()
+}
+
+mod content {
+    use std::cell::RefCell;
+    use std::future::Future;
+    use std::pin::Pin;
+
+    use agent_core::attachment::AttachmentRef;
+    use gtk4::gdk::subclass::prelude::*;
+    use gtk4::prelude::*;
+    use gtk4::{gdk, gio, glib};
+
+    #[derive(Default)]
+    pub struct StoredImageContent {
+        pub image: RefCell<Option<AttachmentRef>>,
+    }
+
+    #[glib::object_subclass]
+    impl ObjectSubclass for StoredImageContent {
+        const NAME: &'static str = "AgentTerminalStoredImageContent";
+        type Type = super::StoredImageContent;
+        type ParentType = gdk::ContentProvider;
+    }
+
+    impl ObjectImpl for StoredImageContent {}
+
+    impl ContentProviderImpl for StoredImageContent {
+        fn formats(&self) -> gdk::ContentFormats {
+            let mut mimes = vec!["image/png"];
+            let image = self.image.borrow();
+            if let Some(own) = image.as_ref().map(|r| r.mime.as_str()) {
+                if own != "image/png" {
+                    // First, as the one that costs nothing to give.
+                    mimes.insert(0, own);
+                }
+            }
+            gdk::ContentFormats::new(&mimes)
+        }
+
+        fn write_mime_type_future(
+            &self,
+            mime_type: &str,
+            stream: &gio::OutputStream,
+            io_priority: glib::Priority,
+        ) -> Pin<Box<dyn Future<Output = Result<(), glib::Error>> + 'static>> {
+            let (image, mime, stream) = (
+                self.image.borrow().clone(),
+                mime_type.to_owned(),
+                stream.clone(),
+            );
+            Box::pin(async move {
+                let failed = |why: &str| glib::Error::new(gio::IOErrorEnum::Failed, why);
+                let Some(image) = image else {
+                    return Err(failed("No image"));
+                };
+                let bytes = gio::spawn_blocking(move || super::image_as(&image, &mime))
+                    .await
+                    .unwrap_or_else(|_| Err("The image couldn't be read.".to_owned()))
+                    .map_err(|why| failed(&why))?;
+                match stream.write_all_future(bytes, io_priority).await {
+                    Ok((_, _, None)) => Ok(()),
+                    Ok((_, _, Some(e))) | Err((_, e)) => Err(e),
+                }
+            })
+        }
+    }
+}
+
+glib::wrapper! {
+    pub struct StoredImageContent(ObjectSubclass<content::StoredImageContent>)
+        @extends gdk::ContentProvider;
 }
 
 /// A private copy of `r` for another app to open (`$XDG_RUNTIME_DIR/agent-terminal/open/`), so an
@@ -313,5 +448,60 @@ mod tests {
             data_base64: agent_kit::attachments::to_base64(&png),
         };
         assert!(ingest_tool_image(inline, Origin::ToolResult, "").is_ok());
+    }
+
+    /// Loads of one key asked for together are one decode; one that goes leaves the others
+    /// theirs, and a failure is asked for again.
+    #[test]
+    fn simultaneous_loads_of_one_image_decode_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let context = glib::MainContext::new();
+        context
+            .with_thread_default(|| {
+                let decodes = Arc::new(AtomicUsize::new(0));
+                let load = |fail: bool| {
+                    let decodes = decodes.clone();
+                    shared_load(
+                        "one".into(),
+                        move || {
+                            decodes.fetch_add(1, Ordering::SeqCst);
+                            if fail {
+                                return Err("no".into());
+                            }
+                            Ok(gdk::MemoryTexture::new(
+                                1,
+                                1,
+                                gdk::MemoryFormat::R8g8b8a8,
+                                &glib::Bytes::from_static(&[0; 4]),
+                                4,
+                            )
+                            .upcast())
+                        },
+                        |_| {},
+                    )
+                };
+                context.block_on(async {
+                    let first = glib::spawn_future_local(load(false));
+                    let second = glib::spawn_future_local(load(false));
+                    let (first, second) = (first.await.unwrap(), second.await.unwrap());
+                    assert_eq!(first.expect("first"), second.expect("second"));
+                    assert_eq!(decodes.load(Ordering::SeqCst), 1);
+
+                    // The caller that started the decode goes before it answers.
+                    let gone = glib::spawn_future_local(load(false));
+                    let stays = glib::spawn_future_local(load(false));
+                    glib::timeout_future(std::time::Duration::ZERO).await;
+                    gone.abort();
+                    assert!(stays.await.unwrap().is_ok());
+
+                    let before = decodes.load(Ordering::SeqCst);
+                    assert!(load(true).await.is_err());
+                    assert!(load(false).await.is_ok(), "a failure is not kept");
+                    assert_eq!(decodes.load(Ordering::SeqCst), before + 2);
+                });
+            })
+            .expect("context");
     }
 }

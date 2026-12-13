@@ -245,7 +245,6 @@ impl Tray {
             gtk4::ContentFit::Cover,
             &Rc::new(None),
             None,
-            super::images::Detail::Full,
         );
         tile.add_css_class("tray-tile");
         // The viewer opens on every staged image, starting at this one.

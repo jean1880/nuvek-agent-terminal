@@ -4,7 +4,9 @@
 //! Every tile takes its final size from the ref's dimensions before its texture arrives (a
 //! skeleton until then), so nothing moves when it loads and the transcript's stick-to-bottom
 //! scrolling stays put. A blob that cannot be read shows "Image unavailable" with the reason,
-//! never an empty box. Textures load off the main thread (`crate::attachments::texture`).
+//! never an empty box. A tile draws a copy no larger than it shows
+//! (`crate::attachments::thumbnail`), loaded off the main thread; only the viewer, a drag and Copy
+//! Image read the whole image.
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -96,15 +98,6 @@ pub type Open = Rc<dyn Fn(&gtk4::Widget, &AttachmentRef)>;
 /// Goes to where the image at this place in the viewer's list sits ("Show in Conversation").
 pub type Jump = Rc<dyn Fn(usize)>;
 
-/// Which texture a tile draws.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Detail {
-    /// The stored image: a conversation shows few at once.
-    Full,
-    /// A small copy, for a page of many.
-    Thumbnail,
-}
-
 /// One image as the viewer steps through it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Viewed {
@@ -129,15 +122,7 @@ pub fn group(
     let agent: Rc<Option<String>> = Rc::new(agent.map(str::to_owned));
     if refs.len() == 1 {
         let (w, h) = fitted(refs[0].width, refs[0].height, place.single());
-        let tile = tile(
-            &refs,
-            0,
-            (w, h),
-            gtk4::ContentFit::Contain,
-            &agent,
-            open,
-            Detail::Full,
-        );
+        let tile = tile(&refs, 0, (w, h), gtk4::ContentFit::Contain, &agent, open);
         tile.add_css_class("image-group");
         tile.set_halign(gtk4::Align::Start);
         return tile.upcast();
@@ -157,7 +142,6 @@ pub fn group(
             gtk4::ContentFit::Cover,
             &agent,
             open,
-            Detail::Full,
         );
         let i = i32::try_from(i).unwrap_or(0);
         grid.attach(&t, i % cols, i / cols, 1, 1);
@@ -176,15 +160,7 @@ pub fn strip(refs: &[AttachmentRef], open: Option<&Open>) -> gtk4::Box {
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 3);
     row.add_css_class("image-strip");
     for i in 0..refs.len().min(3) {
-        let t = tile(
-            &refs,
-            i,
-            (24, 24),
-            gtk4::ContentFit::Cover,
-            &agent,
-            open,
-            Detail::Full,
-        );
+        let t = tile(&refs, i, (24, 24), gtk4::ContentFit::Cover, &agent, open);
         t.add_css_class("thumb");
         row.append(&t);
     }
@@ -192,6 +168,19 @@ pub fn strip(refs: &[AttachmentRef], open: Option<&Open>) -> gtk4::Box {
         row.append(&label(&format!("+{}", refs.len() - 3), &["image-more"]));
     }
     row
+}
+
+/// The pixels of an image's short side a tile of `size` draws at `scale`: enough to cover
+/// the tile, and, for a strip of an image (its long side is held to four times this), to keep the
+/// long side sharp.
+fn tile_edge(r: &AttachmentRef, size: (i32, i32), scale: i32) -> u32 {
+    let (width, height) = (r.width.max(1), r.height.max(1));
+    let (w, h) = (size.0.max(1).unsigned_abs(), size.1.max(1).unsigned_abs());
+    // The scale that makes the image cover the tile.
+    let cover = (f64::from(w) / f64::from(width)).max(f64::from(h) / f64::from(height));
+    let short = f64::from(width.min(height)) * cover;
+    let long = f64::from(w.max(h)) / 4.0;
+    (f64::from(scale.max(1)) * short.max(long)).ceil().max(1.0) as u32
 }
 
 /// One image at `size`: a skeleton until its texture arrives, then the picture or the
@@ -204,7 +193,6 @@ pub fn tile(
     fit: gtk4::ContentFit,
     agent: &Rc<Option<String>>,
     open: Option<&Open>,
-    detail: Detail,
 ) -> gtk4::Overlay {
     let r = refs[index].clone();
     let frame = gtk4::Overlay::new();
@@ -245,28 +233,20 @@ pub fn tile(
     let tall = clamp(gtk4::Orientation::Vertical, size.1, picture.upcast_ref());
     let wide = clamp(gtk4::Orientation::Horizontal, size.0, tall.upcast_ref());
     frame.set_child(Some(&wide));
-    let texture: Rc<RefCell<Option<gdk::Texture>>> = Rc::default();
+    let wanted = r.clone();
 
     glib::spawn_future_local(glib::clone!(
         #[weak]
         frame,
         #[weak]
         picture,
-        #[strong]
-        texture,
         async move {
-            let loaded = match detail {
-                Detail::Full => crate::attachments::texture(&r).await,
-                Detail::Thumbnail => crate::attachments::thumbnail(&r).await,
-            };
+            // Read here, not as the tile is made: the caller has attached it by now, and until
+            // then GTK answers with the first monitor's scale, not its window's.
+            let edge = tile_edge(&wanted, size, frame.scale_factor());
+            let loaded = crate::attachments::thumbnail(&wanted, edge).await;
             match loaded {
-                Ok(t) => {
-                    picture.set_paintable(Some(&t));
-                    // A small copy is only drawn: never copied or dragged out as the image.
-                    if detail == Detail::Full {
-                        *texture.borrow_mut() = Some(t);
-                    }
-                }
+                Ok(t) => picture.set_paintable(Some(&t)),
                 Err(why) => {
                     let gone = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
                     gone.add_css_class("image-unavailable");
@@ -338,14 +318,17 @@ pub fn tile(
     frame.add_controller(menu_click);
     let drag = gtk4::DragSource::new();
     drag.set_actions(gdk::DragAction::COPY);
+    let dragged = r.clone();
     drag.connect_prepare(glib::clone!(
-        #[strong]
-        texture,
-        move |_, _, _| {
-            texture
-                .borrow()
-                .as_ref()
-                .map(|t| gdk::ContentProvider::for_value(&t.to_value()))
+        #[weak]
+        picture,
+        #[upgrade_or]
+        None,
+        move |source, _, _| {
+            // Nothing drawn (still loading, or unavailable): nothing to drag.
+            let shown = picture.paintable()?;
+            source.set_icon(Some(&shown), 0, 0);
+            Some(crate::attachments::drag_content(&dragged))
         }
     ));
     frame.add_controller(drag);
@@ -929,5 +912,77 @@ mod tests {
             suggested_name(&r(None, 1, 1, Origin::User)),
             "image-abababab.jpg"
         );
+    }
+
+    #[test]
+    #[ignore = "native GTK layout; run alone in an isolated display"]
+    fn native_a_tile_holds_a_small_copy_and_drags_the_stored_image() {
+        let ctx = crate::testutil::native_init();
+        let store = crate::attachments::blob_store().expect("a data folder");
+        let pixels = [200, 80, 80, 255].repeat(2000 * 1500);
+        let image = store
+            .ingest_rgba(2000, 1500, pixels, None, Origin::User)
+            .expect("stored")
+            .meta;
+        let refs: Rc<[AttachmentRef]> = vec![image.clone()].into();
+        let tile = tile(
+            &refs,
+            0,
+            (160, 160),
+            gtk4::ContentFit::Cover,
+            &Rc::new(None),
+            None,
+        );
+        assert!(crate::testutil::pump_until(&ctx, 10, || !tile.has_css_class("loading")));
+        let picture: gtk4::Picture =
+            crate::testutil::find_first(tile.upcast_ref()).expect("picture");
+        let shown = picture.paintable().expect("drawn");
+        // Covers 160 px at the display's own scale, and no more of the 2000 × 1500 stored.
+        assert_eq!(tile.scale_factor(), 1, "the test display");
+        assert_eq!(
+            (shown.intrinsic_width(), shown.intrinsic_height()),
+            (213, 160)
+        );
+        assert!(prepared(&tile).is_some(), "drags once drawn");
+
+        // A drag reads the image only when a drop asks, and gives the stored bytes.
+        let content = crate::attachments::drag_content(&image);
+        assert!(content.formats().contain_mime_type("image/png"));
+        assert!(content.formats().contain_mime_type(&image.mime));
+        let out = gio::MemoryOutputStream::new_resizable();
+        ctx.block_on(content.write_mime_type_future(&image.mime, &out, glib::Priority::DEFAULT))
+            .expect("written");
+        out.close(gio::Cancellable::NONE).expect("closed");
+        assert_eq!(
+            out.steal_as_bytes().as_ref(),
+            store.read(&image).expect("stored").as_slice()
+        );
+    }
+
+    /// What a drag from `tile` would carry.
+    fn prepared(tile: &gtk4::Overlay) -> Option<gdk::ContentProvider> {
+        let controllers = tile.observe_controllers();
+        let drag = (0..controllers.n_items())
+            .find_map(|i| controllers.item(i).and_downcast::<gtk4::DragSource>())
+            .expect("a drag source");
+        drag.emit_by_name("prepare", &[&0.0f64, &0.0f64])
+    }
+
+    #[test]
+    #[ignore = "native GTK layout; run alone in an isolated display"]
+    fn native_an_unavailable_tile_drags_nothing() {
+        let ctx = crate::testutil::native_init();
+        let refs: Rc<[AttachmentRef]> = vec![r(None, 40, 40, Origin::User)].into();
+        let tile = tile(
+            &refs,
+            0,
+            (160, 160),
+            gtk4::ContentFit::Cover,
+            &Rc::new(None),
+            None,
+        );
+        assert!(prepared(&tile).is_none(), "still loading");
+        assert!(crate::testutil::pump_until(&ctx, 10, || !tile.has_css_class("loading")));
+        assert!(prepared(&tile).is_none(), "no such image");
     }
 }

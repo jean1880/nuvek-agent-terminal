@@ -5,6 +5,8 @@
 //! reader here accepts the known variants, ignores unknown fields and never fails: a payload it
 //! cannot read yields an empty list, and the panel falls back to showing the raw JSON.
 
+use std::borrow::Cow;
+
 use agent_core::event::{ItemKind, Question};
 use serde_json::{Map, Value};
 
@@ -442,19 +444,40 @@ pub fn tool_input_text(kind: ItemKind, input: Option<&Value>, input_text: &str) 
     }
 }
 
-/// The last `max` lines of `text` (tool output matters most at its end), with a note of how
-/// many were cut. Short text is returned unchanged.
-pub fn cap_lines(text: &str, max: usize) -> String {
+/// The last `max_lines` lines of `text` (tool output matters most at its end), never more than
+/// its last `max_chars` characters (a single line can be megabytes), with a note of how much was
+/// cut. Short text is returned unchanged.
+pub fn cap_lines(text: &str, max_lines: usize, max_chars: usize) -> Cow<'_, str> {
     let total = text.lines().count();
-    if total <= max {
-        return text.to_owned();
+    let lines = if total <= max_lines {
+        Cow::Borrowed(text)
+    } else {
+        let kept: Vec<&str> = text.lines().skip(total - max_lines).collect();
+        Cow::Owned(kept.join("\n"))
+    };
+    // The byte where the last `max_chars` characters start.
+    let start = match max_chars.checked_sub(1) {
+        Some(before) => lines
+            .char_indices()
+            .rev()
+            .nth(before)
+            .map_or(0, |(at, _)| at),
+        None => lines.len(),
+    };
+    if start > 0 {
+        let dropped = text.chars().count() - lines[start..].chars().count();
+        return Cow::Owned(format!(
+            "… {dropped} earlier characters not shown\n{}",
+            &lines[start..]
+        ));
     }
-    let kept: Vec<&str> = text.lines().skip(total - max).collect();
-    format!(
-        "… {} earlier lines not shown\n{}",
-        total - max,
-        kept.join("\n")
-    )
+    if total <= max_lines {
+        return lines;
+    }
+    Cow::Owned(format!(
+        "… {} earlier lines not shown\n{lines}",
+        total - max_lines
+    ))
 }
 
 /// The answers payload for `answer_questions`: `{question text: chosen label(s)}`, multiple
@@ -743,11 +766,26 @@ mod tests {
 
     #[test]
     fn long_output_keeps_its_tail() {
-        assert_eq!(cap_lines("a\nb", 2), "a\nb");
+        assert_eq!(cap_lines("a\nb", 2, 100), "a\nb");
         assert_eq!(
-            cap_lines("1\n2\n3\n4", 2),
+            cap_lines("1\n2\n3\n4", 2, 100),
             "… 2 earlier lines not shown\n3\n4"
         );
+    }
+
+    #[test]
+    fn one_enormous_line_is_cut_by_characters() {
+        let line = "x".repeat(5 * 1024 * 1024);
+        let capped = cap_lines(&line, 40, 16_000);
+        let (note, kept) = capped.split_once('\n').expect("a note");
+        assert_eq!(note, "… 5226880 earlier characters not shown");
+        assert_eq!(kept.len(), 16_000);
+        // Never inside a character.
+        assert_eq!(
+            cap_lines("ééé", 40, 2),
+            "… 1 earlier characters not shown\néé"
+        );
+        assert_eq!(cap_lines("éé", 40, 2), "éé");
     }
 
     fn q(text: &str, multi: bool) -> Question {

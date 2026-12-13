@@ -1774,11 +1774,16 @@ mod tests {
     #[derive(Default)]
     struct Recorder {
         log: RefCell<Vec<Option<Vec<WorkerId>>>>,
+        /// How long the log was when the replay was said to be over.
+        finished: std::cell::Cell<Option<usize>>,
     }
     impl WorkerSubscriber for Recorder {
         fn scoped(&self, _env: &agent_core::delegation::scope::ScopedEnvelope) {}
         fn replayed(&self, _env: &agent_core::delegation::scope::ScopedEnvelope) {
             self.log.borrow_mut().push(None);
+        }
+        fn replay_finished(&self) {
+            self.finished.set(Some(self.log.borrow().len()));
         }
         fn registry(&self, _thread: &str, workers: &[WorkerSummary]) {
             self.log
@@ -1852,8 +1857,13 @@ mod tests {
             let recorder = Rc::new(Recorder::default());
             let erased: Rc<dyn WorkerSubscriber> = recorder.clone();
             sup.subscribe(&thread, Rc::downgrade(&erased));
-            pump_until(|| recorder.log.borrow().iter().any(Option::is_none)).await;
+            pump_until(|| recorder.finished.get().is_some()).await;
             let log = recorder.log.take();
+            assert_eq!(
+                recorder.finished.get(),
+                Some(log.iter().rposition(Option::is_none).unwrap() + 1),
+                "the end of the replay follows its last event"
+            );
             let first_replay = log.iter().position(Option::is_none).unwrap();
             assert!(
                 log[..first_replay]
@@ -3832,6 +3842,7 @@ impl Supervisor {
                 for env in history {
                     sub.replayed(&env);
                 }
+                sub.replay_finished();
                 loop {
                     let buffered = std::mem::take(&mut *gate.buffered.borrow_mut());
                     gate.bytes.set(0);

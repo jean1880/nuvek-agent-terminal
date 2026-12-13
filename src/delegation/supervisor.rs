@@ -3846,6 +3846,14 @@ impl Supervisor {
                 repo_root,
             )
         };
+        let inherits_mcp = task_mode.is_some_and(|mode| {
+            let state = self.state.borrow();
+            let declared = state
+                .child_specs
+                .get(worker)
+                .and_then(|spec| spec.capabilities.as_deref());
+            agent_core::delegation::authority::inherits_mcp(mode, declared)
+        });
         let root_dir = self
             .state
             .borrow()
@@ -3857,7 +3865,8 @@ impl Supervisor {
             Some(root_dir)
                 if role == Role::Child
                     && driver == Driver::Claude
-                    && profile.share_mcp_with_workers =>
+                    && profile.share_mcp_with_workers
+                    && inherits_mcp =>
             {
                 let env = (self.services.resolve)(profile)
                     .map(|r| r.env)

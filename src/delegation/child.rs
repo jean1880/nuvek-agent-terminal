@@ -700,9 +700,14 @@ impl Supervisor {
 
     /// The folder to share MCP servers into, for a Codex child that takes them.
     fn codex_mcp_folder(&self, spec: &ChildSpec) -> Option<String> {
-        shares_codex_mcp(spec.driver, &spec.profile, spec.capabilities.as_deref())
-            .then(|| self.root_folder(&spec.root))
-            .flatten()
+        shares_codex_mcp(
+            spec.driver,
+            spec.mode,
+            &spec.profile,
+            spec.capabilities.as_deref(),
+        )
+        .then(|| self.root_folder(&spec.root))
+        .flatten()
     }
 
     pub(super) async fn prepare_launch(
@@ -1239,14 +1244,13 @@ impl Supervisor {
 /// it unasked, is network the gate could not withhold once it runs.
 fn shares_codex_mcp(
     driver: Driver,
+    mode: TaskMode,
     profile: &Profile,
     declared: Option<&[agent_core::delegation::authority::Capability]>,
 ) -> bool {
     driver == Driver::Codex
         && profile.share_mcp_with_workers
-        && declared.is_none_or(|declared| {
-            declared.contains(&agent_core::delegation::authority::Capability::Network)
-        })
+        && agent_core::delegation::authority::inherits_mcp(mode, declared)
 }
 
 /// Validates and freezes the explicit child MCP grants for one Claude child generation.
@@ -1417,12 +1421,21 @@ mod tests {
             share_mcp_with_workers: false,
             ..Profile::default()
         };
-        assert!(shares_codex_mcp(Driver::Codex, &on, None));
-        assert!(shares_codex_mcp(Driver::Codex, &on, Some(&[Network])));
-        assert!(!shares_codex_mcp(Driver::Codex, &on, Some(&[Edit])));
-        assert!(!shares_codex_mcp(Driver::Codex, &on, Some(&[])));
-        assert!(!shares_codex_mcp(Driver::Codex, &off, None));
-        assert!(!shares_codex_mcp(Driver::Claude, &on, None));
+        let shares = |mode, profile: &Profile, declared| {
+            shares_codex_mcp(Driver::Codex, mode, profile, declared)
+        };
+        for mode in [TaskMode::Ask, TaskMode::AcceptEdits] {
+            assert!(shares(mode, &on, None), "{mode:?}");
+        }
+        // A plan child has no network unless its parent declared it.
+        assert!(!shares(TaskMode::Plan, &on, None));
+        for mode in TaskMode::ALL {
+            assert!(shares(mode, &on, Some(&[Network])), "{mode:?}");
+            assert!(!shares(mode, &on, Some(&[Edit])), "{mode:?}");
+            assert!(!shares(mode, &on, Some(&[])), "{mode:?}");
+            assert!(!shares(mode, &off, None), "{mode:?}");
+        }
+        assert!(!shares_codex_mcp(Driver::Claude, TaskMode::Ask, &on, None));
     }
 
     #[test]

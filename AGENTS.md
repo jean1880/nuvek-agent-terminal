@@ -854,7 +854,9 @@ Architectural mandates, standards, and workflows for this codebase.
   server set. In `ChildAuthority`, inherited servers require `Capability::Network` when
   capabilities are declared; writing workers defer with `rule_may_apply` enabled (like explicit
   `child_mcp_servers`), while plan workers defer with `rule_may_apply` disabled so the user is
-  always asked and calls are never auto-allowed. Turning `share_mcp_with_workers` off restores
+  always asked and calls are never auto-allowed. **A plan worker inherits none unless its parent
+  declared `network`** (`agent_core::delegation::authority::inherits_mcp`, the one rule for both
+  agents' launches and the gate). Turning `share_mcp_with_workers` off restores
   the baseline `--mcp-config` overlay and launch arguments byte-for-byte.
   Delegated Codex workers inherit too, under the same switch on the Codex profile and the same
   name rules, decided by `agent_core::delegation::launch::codex_child_mcp` from the
@@ -871,8 +873,8 @@ Architectural mandates, standards, and workflows for this codebase.
   `codex_plan_mcp_approval` (granular, only `mcp_elicitations`; `experimentalApi`), since under
   `never` Codex refuses the call itself and asks nobody. The read-back accepts a start of
   `agent_terminal` or an inherited server only. A `config/read` result holds the user's `env`
-  and headers: it is never kept as an event's `raw` frame. A worker declared without `network`
-  inherits nothing, and with the switch off the handshake and launch are unchanged.
+  and headers: it is never kept as an event's `raw` frame. A worker `inherits_mcp` does not
+  allow (declared without `network`, or a plan worker declared nothing) inherits nothing, and with the switch off the handshake and launch are unchanged.
   **Accepted limit:** Codex's `list_mcp_resources`, `list_mcp_resource_templates` and
   `read_mcp_resource` raise no approval (0.161), so a plan or writing worker reads an inherited
   server's resources unasked.

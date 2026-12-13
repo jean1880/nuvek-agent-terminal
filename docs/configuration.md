@@ -189,9 +189,9 @@ Servers in `.mcp.json` are included only when approved for that project in `~/.c
 `disabledMcpjsonServers`; a `.mcp.json` inside a worker's own worktree is never read. Server
 names must use ASCII letters, digits, `-` or `_` (no `__`), any server named `agent_terminal`
 is skipped, and the delegation bridge token goes only to `agent_terminal`.
-Writing workers treat inherited MCP servers like operator-trusted grants; plan workers always
-ask before running inherited MCP tools; and a parent that declares `capabilities` without
-`network` refuses them. Turn **Share my MCP servers with delegated workers** off in Settings →
+Writing workers treat inherited MCP servers like operator-trusted grants. A plan worker gets
+them only when its parent declared `network`, and always asks before running their tools; a
+parent that declares `capabilities` without `network` withholds them from any worker. Turn **Share my MCP servers with delegated workers** off in Settings →
 Agents → Claude Code (`"share_mcp_with_workers": false`) to give delegated Claude workers only
 `agent_terminal` (plus any explicit `child_mcp_servers`).
 
@@ -204,8 +204,9 @@ Delegated Codex workers inherit too, by default, from your own Codex configurati
 configures there is left out, with a notice, because Codex would merge the two. The same name
 rules apply, and `codex_apps` stays off. Every inherited tool call reaches the worker's gate,
 even a tool your file pre-approves (`approval_mode = "approve"`): a writing worker's calls can
-be matched by your rules, and a plan worker's always ask you. A worker whose parent declared
-`capabilities` without `network` gets no inherited server at all. One limit: Codex lists and
+be matched by your rules, and a plan worker's always ask you. A worker gets inherited servers
+only with network access: not when its parent declared `capabilities` without `network`, and a
+plan worker only when `network` was declared. One limit: Codex lists and
 reads an MCP server's *resources* without asking, so plan and writing workers can read them
 unasked. Turn the same switch off under Settings → Agents → Codex
 (`"share_mcp_with_workers": false` on the Codex profile) to give delegated Codex workers only

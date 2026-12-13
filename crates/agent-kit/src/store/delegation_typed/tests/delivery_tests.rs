@@ -1062,3 +1062,32 @@ fn peer_send_store_lifecycle_and_revocation_on_either_side() {
     assert_eq!(op_state(&f.s, &cb.operation), "failed");
     assert_eq!(delivery(&f.s, &cb_msg).0, "cancelled");
 }
+
+/// A grandchild sending to its non-root grandparent is a `Peer` dispatched delivery (not
+/// `ChildToParent` mailbox data): `is_dispatched_delivery` matches it for steer requeue and
+/// revocation cancellation.
+#[test]
+fn grandchild_to_non_root_grandparent_is_a_dispatched_delivery() {
+    let f = fx();
+    let gp = spawn(&f.s, &f.root.worker, "gp").worker.expect("gp");
+    let p = spawn(&f.s, &gp, "p").worker.expect("p");
+    let g = spawn(&f.s, &p, "g").worker.expect("g");
+
+    let send = send_with(&f.s, &g, &gp, "auto", None, "g-to-gp");
+    let msg = send.message.clone().expect("m");
+    assert_eq!(op_state(&f.s, &send.operation), "accepted");
+    f.s.reserve_delegation_dispatch(&send.operation)
+        .expect("s")
+        .expect("reserved");
+    f.s.record_delegation_dispatch(&send.operation, &DispatchFact::Submitted)
+        .expect("submitted");
+    // Exercises `is_dispatched_delivery` SQL directly on a grandchild -> grandparent row.
+    f.s.requeue_refused_delegation_steer(&msg)
+        .expect("grandchild -> grandparent steer requeued");
+    assert_eq!(delivery(&f.s, &msg).0, "queued_next_turn");
+
+    f.s.revoke_delegation(&f.root.worker, &RevocationEvent::Close(gp))
+        .expect("close gp");
+    assert_eq!(op_state(&f.s, &send.operation), "failed");
+    assert_eq!(delivery(&f.s, &msg).0, "cancelled");
+}

@@ -854,7 +854,7 @@ fn an_answer_past_eight_parts_is_cut_and_its_wake_fits_with_other_news() {
             driver: Driver::Claude,
             model: None,
             outcome: Outcome::Completed,
-            recipient: None,
+            peer_sender: None,
             text,
             shown: Shown::Event(1),
         };

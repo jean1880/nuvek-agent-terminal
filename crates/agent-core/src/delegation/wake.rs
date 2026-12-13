@@ -56,11 +56,17 @@ impl Outcome {
     }
 }
 
-/// The recipient of a [`Outcome::PeerMessage`].
+/// The sender of a [`Outcome::PeerMessage`].
+///
+/// A peer wake's [`Item::worker`] is the recipient (whose stream carries the message event, so
+/// reading the recipient's page covers and deduplicates the wake), while `PeerSender` holds the
+/// sender's display identity at queue time.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PeerRecipient {
+pub struct PeerSender {
     pub worker: WorkerId,
     pub name: String,
+    pub driver: Driver,
+    pub model: Option<String>,
 }
 
 /// How the parent could already have been shown an item: the sub-agent's event (by its sequence
@@ -81,8 +87,8 @@ pub struct Item {
     pub driver: Driver,
     pub model: Option<String>,
     pub outcome: Outcome,
-    /// The recipient worker when `outcome` is [`Outcome::PeerMessage`].
-    pub recipient: Option<PeerRecipient>,
+    /// The sender worker when `outcome` is [`Outcome::PeerMessage`] (`worker` is the recipient).
+    pub peer_sender: Option<PeerSender>,
     /// The result or report, as the sub-agent wrote it (redacted again when framed).
     pub text: String,
     pub shown: Shown,
@@ -238,7 +244,13 @@ impl Queue {
 
     fn was_shown(&self, item: &Item) -> bool {
         match &item.shown {
-            Shown::Event(seq) => self.covered.get(&item.worker).is_some_and(|c| c >= seq),
+            Shown::Event(seq) => {
+                self.covered.get(&item.worker).is_some_and(|c| c >= seq)
+                    || item
+                        .peer_sender
+                        .as_ref()
+                        .is_some_and(|s| self.covered.get(&s.worker).is_some_and(|c| c >= seq))
+            }
             Shown::Message(id) => self.presented.contains(id),
         }
     }
@@ -342,24 +354,30 @@ fn quote_marker(text: &str) -> String {
 }
 
 fn header(item: &Item) -> String {
+    if item.outcome == Outcome::PeerMessage {
+        if let Some(from) = &item.peer_sender {
+            let model = from
+                .model
+                .as_deref()
+                .filter(|m| !m.is_empty())
+                .map(|m| format!(" · {}", header_text(m, 128)))
+                .unwrap_or_default();
+            return format!(
+                "{MARKER} Sub-agent {} ({}{model}, {}) sent {} ({}) a message.",
+                header_text(&from.name, 128),
+                from.driver.info().key,
+                from.worker,
+                header_text(&item.name, 128),
+                item.worker,
+            );
+        }
+    }
     let model = item
         .model
         .as_deref()
         .filter(|m| !m.is_empty())
         .map(|m| format!(" · {}", header_text(m, 128)))
         .unwrap_or_default();
-    if item.outcome == Outcome::PeerMessage {
-        if let Some(to) = &item.recipient {
-            return format!(
-                "{MARKER} Sub-agent {} ({}{model}, {}) sent {} ({}) a message.",
-                header_text(&item.name, 128),
-                item.driver.info().key,
-                item.worker,
-                header_text(&to.name, 128),
-                to.worker,
-            );
-        }
-    }
     format!(
         "{MARKER} Sub-agent {} ({}{model}, {}) {}.",
         header_text(&item.name, 128),
@@ -480,7 +498,7 @@ mod tests {
             driver: Driver::Agy,
             model: Some("gemini-pro".into()),
             outcome,
-            recipient: None,
+            peer_sender: None,
             text: text.into(),
             shown,
         }
@@ -726,7 +744,7 @@ mod tests {
                 driver: Driver::Claude,
                 model: Some("模".repeat(300)),
                 outcome: Outcome::Message,
-                recipient: None,
+                peer_sender: None,
                 text: text.clone(),
                 shown: Shown::Event(n as i64),
             })
@@ -750,23 +768,25 @@ mod tests {
     }
 
     #[test]
-    fn peer_message_wake_names_both_workers_and_redacts_before_cut() {
+    fn peer_message_wake_names_both_workers_redacts_and_deduplicates_on_recipient_page() {
         let secret = format!("ghp_{}", "P".repeat(36));
         let item = Item {
-            worker: worker('a'),
+            worker: worker('b'),
             run: None,
-            name: "worker-a".into(),
-            driver: Driver::Claude,
-            model: Some("claude-sonnet".into()),
+            name: format!("worker-b {secret}"),
+            driver: Driver::Agy,
+            model: Some("gemini-pro".into()),
             outcome: Outcome::PeerMessage,
-            recipient: Some(PeerRecipient {
-                worker: worker('b'),
-                name: format!("worker-b {secret}"),
+            peer_sender: Some(PeerSender {
+                worker: worker('a'),
+                name: "worker-a".into(),
+                driver: Driver::Claude,
+                model: Some("claude-sonnet".into()),
             }),
             text: format!("{secret} {}", "z".repeat(40_000)),
-            shown: Shown::Message(MessageId::from_suffix(&"m".repeat(32)).unwrap()),
+            shown: Shown::Event(42),
         };
-        let text = frame(&[item], 0, WAKE_BUDGET);
+        let text = frame(std::slice::from_ref(&item), 0, WAKE_BUDGET);
         assert!(text.len() <= WAKE_BUDGET, "{} bytes", text.len());
         assert!(!text.contains(&secret));
         assert!(!text.contains("ghp_PPPP"));
@@ -775,5 +795,18 @@ mod tests {
             worker('a')
         )));
         assert!(text.contains(&format!("({}) a message.", worker('b'))));
+        assert!(text.contains(&format!(
+            "read the rest with cross_agent_read on {}",
+            worker('b')
+        )));
+
+        // Covering the recipient's page through seq 42 prunes the pending peer wake.
+        let mut q = Queue::default();
+        assert!(q.push(item.clone()));
+        assert_eq!(q.pending(), 1);
+        q.covered(&[worker('b')], 42);
+        assert_eq!(q.pending(), 0);
+        // Pushing again after the recipient's page already covered it is ignored.
+        assert!(!q.push(item));
     }
 }

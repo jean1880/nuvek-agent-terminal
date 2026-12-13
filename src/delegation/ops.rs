@@ -615,7 +615,7 @@ impl Supervisor {
             .settled_delivery_epoch(caller, &r.worker_id, epoch)
             .await
         {
-            Ok(epoch) => self.dispatch_check(caller, &r.worker_id, epoch, None),
+            Ok(epoch) => self.dispatch_check(caller, &r.worker_id, epoch, None, None),
             Err(e) => Err(e),
         };
         if let Err(e) = checked {
@@ -2103,6 +2103,7 @@ impl Supervisor {
         target: &WorkerId,
         epoch: AuthorityEpoch,
         expected: Option<&agent_core::delegation::RunId>,
+        source: Option<&super::seam::InputSource>,
     ) -> Result<(), ToolError> {
         if !self.profile_available(from) || !self.profile_available(target) {
             return Err(error(
@@ -2145,6 +2146,28 @@ impl Supervisor {
                     ErrorCode::AuthorityDenied,
                     "recipient mode exceeds sender authority",
                 ));
+            }
+            if let Some(super::seam::InputSource::Message {
+                kind, direction, ..
+            }) = source
+            {
+                let from_caps = state
+                    .child_specs
+                    .get(from)
+                    .and_then(|s| s.capabilities.as_deref());
+                let to_caps = state
+                    .child_specs
+                    .get(target)
+                    .and_then(|s| s.capabilities.as_deref());
+                agent_core::delegation::authority::peer_capabilities_allowed(
+                    *direction,
+                    *kind,
+                    self.principal_mode(from),
+                    from_caps,
+                    mode,
+                    to_caps,
+                )
+                .map_err(|c| error(c, "delivery exceeds sender capabilities"))?;
             }
         }
         Ok(())

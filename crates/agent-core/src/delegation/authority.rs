@@ -155,6 +155,46 @@ pub fn workspace_allowed(mode: TaskMode, ws: &WorkspaceRequest) -> Result<(), Er
     }
 }
 
+/// The capabilities a principal effectively holds: its declared list when it has one (cut to
+/// what `mode` allows), or every capability `mode` allows when none were declared.
+pub fn effective_capabilities(mode: Mode, declared: Option<&[Capability]>) -> Vec<Capability> {
+    let fits = |c: Capability| match c {
+        Capability::Edit | Capability::Exec => !matches!(mode.delegation_safe(), Mode::Plan),
+        Capability::Network => true,
+    };
+    let caps: Vec<Capability> = match declared {
+        Some(list) => list.iter().copied().filter(|c| fits(*c)).collect(),
+        None => Capability::ALL.into_iter().filter(|c| fits(*c)).collect(),
+    };
+    normalize_capabilities(caps)
+}
+
+/// A peer `instruction` requires the sender's effective capabilities to cover the recipient's so
+/// declared capability restrictions cannot be laundered through a more-capable sibling.
+/// `question`, `report` and `reply` (and non-peer directions) are judged by mode ceiling only.
+pub fn peer_capabilities_allowed(
+    dir: Direction,
+    kind: MessageKind,
+    sender_mode: Mode,
+    sender_caps: Option<&[Capability]>,
+    recipient_mode: Option<TaskMode>,
+    recipient_caps: Option<&[Capability]>,
+) -> Result<(), ErrorCode> {
+    if dir != Direction::Peer || kind != MessageKind::Instruction {
+        return Ok(());
+    }
+    let Some(r_mode) = recipient_mode else {
+        return Err(ErrorCode::AuthorityDenied);
+    };
+    let sender = effective_capabilities(sender_mode, sender_caps);
+    let recipient = effective_capabilities(r_mode.as_mode(), recipient_caps);
+    if recipient.iter().all(|c| sender.contains(c)) {
+        Ok(())
+    } else {
+        Err(ErrorCode::AuthorityDenied)
+    }
+}
+
 /// Every parent→child or peer delivery, any kind: the recipient's `task_mode` must be within the
 /// sender's live ceiling (an unknown recipient mode is refused). Child→parent: kind rules only.
 /// Called at acceptance and again at dispatch.
@@ -682,6 +722,76 @@ mod tests {
                 None
             ),
             Err(ErrorCode::AuthorityDenied)
+        );
+    }
+
+    #[test]
+    fn peer_instructions_cannot_launder_declared_capabilities() {
+        use Capability::{Edit, Exec, Network};
+        // No-edit sender cannot instruct an edit-capable sibling.
+        assert_eq!(
+            peer_capabilities_allowed(
+                Direction::Peer,
+                MessageKind::Instruction,
+                Mode::Ask,
+                Some(&[Network]),
+                Some(TaskMode::Ask),
+                None,
+            ),
+            Err(ErrorCode::AuthorityDenied)
+        );
+        assert_eq!(
+            peer_capabilities_allowed(
+                Direction::Peer,
+                MessageKind::Instruction,
+                Mode::Ask,
+                Some(&[Exec]),
+                Some(TaskMode::Ask),
+                Some(&[Edit]),
+            ),
+            Err(ErrorCode::AuthorityDenied)
+        );
+        // Non-instruction peer messages are judged by mode ceiling only.
+        for kind in [
+            MessageKind::Question,
+            MessageKind::Report,
+            MessageKind::Reply,
+        ] {
+            assert_eq!(
+                peer_capabilities_allowed(
+                    Direction::Peer,
+                    kind,
+                    Mode::Ask,
+                    Some(&[Network]),
+                    Some(TaskMode::Ask),
+                    None,
+                ),
+                Ok(()),
+                "{kind:?}"
+            );
+        }
+        // Sender covering recipient's effective capabilities is allowed.
+        assert_eq!(
+            peer_capabilities_allowed(
+                Direction::Peer,
+                MessageKind::Instruction,
+                Mode::Ask,
+                Some(&[Edit, Network]),
+                Some(TaskMode::Ask),
+                Some(&[Edit]),
+            ),
+            Ok(())
+        );
+        assert_eq!(
+            peer_capabilities_allowed(
+                Direction::Peer,
+                MessageKind::Instruction,
+                Mode::Ask,
+                None,
+                Some(TaskMode::Ask),
+                Some(&[Edit, Exec]),
+            ),
+            Ok(())
         );
     }
 

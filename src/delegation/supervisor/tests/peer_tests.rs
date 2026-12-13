@@ -535,3 +535,342 @@ fn peer_send_wake_is_dropped_after_parent_stopped() {
         stop(&sup).await;
     });
 }
+
+/// Blocker fix: if the root reads the recipient's page before a queued peer wake fires,
+/// `wake_shown` deduplicates it via `Shown::Event(seq)` on the recipient and no second wake runs.
+#[test]
+fn peer_wake_is_deduplicated_when_root_reads_recipient_page_first() {
+    in_context(async {
+        let (dir, sup, root) = harness();
+        let r = root_session(&sup, dir.path(), &root).await;
+        connect(&sup, &root, ConnId(71)).await;
+        let sib_a = spawn_idle(&sup, &root, plan_spawn("sib-a", "dd-a", "work")).await;
+        let sib_b = spawn_idle(&sup, &root, plan_spawn("sib-b", "dd-b", "work")).await;
+        pump_until(|| !r.session.status().running_turn && r.prompts().contains("sib-b")).await;
+        settle().await;
+        pump_until(|| !r.session.status().running_turn).await;
+
+        // Hold the root busy while sib_a sends to sib_b.
+        r.hold(true);
+        r.session.send_prompt("root busy reading");
+        pump_until(|| r.prompts().contains("root busy reading")).await;
+        let receipt = sup
+            .send_worker(
+                &sib_a,
+                peer_send(
+                    &sib_b,
+                    MessageKind::Report,
+                    "already read on b",
+                    Delivery::NextTurn,
+                    "dd-msg",
+                ),
+            )
+            .await
+            .expect("peer send");
+        let op = receipt["operation_id"].as_str().unwrap().to_owned();
+        pump_until(|| dispatch(&sup, &op) == "confirmed").await;
+
+        // Root reads sib_b's page before the wake fires.
+        let page = tool(
+            &sup,
+            ConnId(71),
+            1,
+            ToolRequest::Read(ReadRequest {
+                target: Some(sib_b.clone()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(
+            page.to_string().contains("already read on b"),
+            "root's read of sib_b must include the peer message: {page:#}"
+        );
+
+        // Releasing the root must NOT wake it again with the already-read message.
+        release(&sup, &r).await;
+        settle().await;
+        assert!(
+            !r.prompts().contains("already read on b"),
+            "deduplicated peer wake must not fire: {}",
+            r.prompts()
+        );
+
+        r.session.shutdown(false);
+        stop(&sup).await;
+    });
+}
+
+/// Root -> grandchild is classified as `ParentToChild` (a root instruction): succeeds for
+/// `instruction`, refuses `report`, obeys the root's mode ceiling, and produces no peer wake.
+#[test]
+fn root_can_instruct_grandchild_without_peer_wake() {
+    in_context(async {
+        let (dir, sup, root) = harness();
+        let r = root_session(&sup, dir.path(), &root).await;
+        let child = spawn_idle(&sup, &root, plan_spawn("child", "rg-c", "work")).await;
+        let grand = spawn_idle(&sup, &child, plan_spawn("grand", "rg-g", "work")).await;
+        pump_until(|| !r.session.status().running_turn && r.prompts().contains("child")).await;
+        settle().await;
+        pump_until(|| !r.session.status().running_turn).await;
+
+        // Root -> grandchild with `report` is refused InvalidArgument (ParentToChild only allows
+        // instruction/reply).
+        let bad = sup
+            .send_worker(
+                &root,
+                peer_send(
+                    &grand,
+                    MessageKind::Report,
+                    "not allowed",
+                    Delivery::NextTurn,
+                    "rg-bad",
+                ),
+            )
+            .await
+            .expect_err("root -> grandchild report refused");
+        assert_eq!(bad.code, ErrorCode::InvalidArgument);
+
+        // Root -> grandchild with `instruction` succeeds and does NOT wake the root.
+        let ok = sup
+            .send_worker(
+                &root,
+                peer_send(
+                    &grand,
+                    MessageKind::Instruction,
+                    "direct root instruction to grandchild",
+                    Delivery::NextTurn,
+                    "rg-ok",
+                ),
+            )
+            .await
+            .expect("root -> grandchild instruction allowed");
+        let op = ok["operation_id"].as_str().unwrap().to_owned();
+        pump_until(|| dispatch(&sup, &op) == "confirmed").await;
+        settle().await;
+        assert!(
+            !r.prompts()
+                .contains("direct root instruction to grandchild"),
+            "root must not be peer-woken for its own instruction"
+        );
+
+        r.session.shutdown(false);
+        stop(&sup).await;
+    });
+}
+
+/// Declared capabilities cannot be laundered via a peer `instruction`: a sender that may not
+/// edit cannot instruct an edit-capable sibling, at acceptance or at dispatch, while `question`
+/// is judged by mode ceiling only and an `instruction` to a covered sibling succeeds.
+#[test]
+fn peer_instruction_enforces_declared_capabilities_at_acceptance_and_dispatch() {
+    use agent_core::delegation::authority::Capability;
+    in_context(async {
+        let (dir, sup, root) = harness();
+        agent_kit::test_support::init_repo_at(dir.path(), &[("README.md", b"x\n")]);
+
+        let mut net_req = ask_spawn("net-only", "cap-net", "work");
+        net_req.capabilities = Some(vec![Capability::Network]);
+        let net_only = spawn_idle(&sup, &root, net_req).await;
+
+        let mut net2_req = ask_spawn("net-peer", "cap-net2", "work");
+        net2_req.capabilities = Some(vec![Capability::Network]);
+        let net_peer = spawn_idle(&sup, &root, net2_req).await;
+
+        // Default Ask worker (no declared capabilities -> effective [Edit, Exec, Network]).
+        let can_edit = spawn_idle(&sup, &root, ask_spawn("can-edit", "cap-edit", "work")).await;
+
+        // Acceptance: net_only -> can_edit instruction is refused AuthorityDenied.
+        let denied = sup
+            .send_worker(
+                &net_only,
+                peer_send(
+                    &can_edit,
+                    MessageKind::Instruction,
+                    "please edit main.rs",
+                    Delivery::NextTurn,
+                    "cap-deny",
+                ),
+            )
+            .await
+            .expect_err("cannot launder edit capability via peer instruction");
+        assert_eq!(denied.code, ErrorCode::AuthorityDenied);
+
+        // Acceptance: net_only -> can_edit question is allowed (mode ceiling only).
+        let q = sup
+            .send_worker(
+                &net_only,
+                peer_send(
+                    &can_edit,
+                    MessageKind::Question,
+                    "which file owns this?",
+                    Delivery::NextTurn,
+                    "cap-q",
+                ),
+            )
+            .await
+            .expect("peer question allowed under mode ceiling");
+        let q_op = q["operation_id"].as_str().unwrap().to_owned();
+        pump_until(|| dispatch(&sup, &q_op) == "confirmed").await;
+
+        // Acceptance: net_only -> net_peer instruction is allowed (capabilities covered).
+        let ok = sup
+            .send_worker(
+                &net_only,
+                peer_send(
+                    &net_peer,
+                    MessageKind::Instruction,
+                    "fetch the docs",
+                    Delivery::NextTurn,
+                    "cap-ok",
+                ),
+            )
+            .await
+            .expect("covered peer instruction allowed");
+        let ok_op = ok["operation_id"].as_str().unwrap().to_owned();
+        pump_until(|| dispatch(&sup, &ok_op) == "confirmed").await;
+
+        // Dispatch-time check: dispatch_check also refuses net_only -> can_edit Peer Instruction.
+        let epoch = sup.epoch(&net_only).unwrap();
+        let peer_inst = crate::delegation::seam::InputSource::Message {
+            id: agent_core::delegation::MessageId::from_suffix(&"c".repeat(32)).unwrap(),
+            kind: MessageKind::Instruction,
+            direction: agent_core::delegation::mailbox::Direction::Peer,
+        };
+        let disp_err = sup
+            .dispatch_check(&net_only, &can_edit, epoch, None, Some(&peer_inst))
+            .expect_err("dispatch_check must enforce peer capability ceiling");
+        assert_eq!(disp_err.code, ErrorCode::AuthorityDenied);
+
+        stop(&sup).await;
+    });
+}
+
+/// A non-root parent is not woken for peer messages to its child, but sees them on
+/// `cross_agent_read` for that child.
+#[test]
+fn non_root_parent_sees_peer_message_to_its_child_on_read_without_waking_root() {
+    in_context(async {
+        let (dir, sup, root) = harness();
+        let r = root_session(&sup, dir.path(), &root).await;
+        let sib_a = spawn_idle(&sup, &root, plan_spawn("sib-a", "nrp-a", "work")).await;
+        let sib_b = spawn_idle(&sup, &root, plan_spawn("sib-b", "nrp-b", "work")).await;
+        let cousin_a = spawn_idle(&sup, &sib_a, plan_spawn("cousin-a", "nrp-ca", "work")).await;
+        let cousin_b = spawn_idle(&sup, &sib_b, plan_spawn("cousin-b", "nrp-cb", "work")).await;
+        pump_until(|| !r.session.status().running_turn && r.prompts().contains("sib-b")).await;
+        settle().await;
+        pump_until(|| !r.session.status().running_turn).await;
+
+        let receipt = sup
+            .send_worker(
+                &cousin_a,
+                peer_send(
+                    &cousin_b,
+                    MessageKind::Report,
+                    "cousin handoff note",
+                    Delivery::NextTurn,
+                    "nrp-msg",
+                ),
+            )
+            .await
+            .expect("cousin send");
+        let op = receipt["operation_id"].as_str().unwrap().to_owned();
+        pump_until(|| dispatch(&sup, &op) == "confirmed").await;
+
+        // Non-root parent sib_b reads cousin_b's page and sees cousin_a's message.
+        connect(&sup, &sib_b, ConnId(72)).await;
+        let page = tool(
+            &sup,
+            ConnId(72),
+            1,
+            ToolRequest::Read(ReadRequest {
+                target: Some(cousin_b.clone()),
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert!(
+            page.to_string().contains("cousin handoff note"),
+            "non-root parent must see peer message to its child: {page:#}"
+        );
+
+        // Root is NOT woken because cousin_b's parent is sib_b, not root.
+        settle().await;
+        assert!(
+            !r.prompts().contains("cousin handoff note"),
+            "root must not be woken for a peer message whose recipient's parent is non-root"
+        );
+
+        r.session.shutdown(false);
+        stop(&sup).await;
+    });
+}
+
+/// NITs: sending to a closed recipient is refused `WorkerClosed`; a queued peer wake whose sender
+/// closes before the wake fires still frames and delivers cleanly with the sender's identity.
+#[test]
+fn closed_recipient_is_refused_and_wake_survives_sender_close() {
+    in_context(async {
+        let (dir, sup, root) = harness();
+        let r = root_session(&sup, dir.path(), &root).await;
+        let sib_a = spawn_idle(&sup, &root, plan_spawn("sib-a", "cl-a", "work")).await;
+        let sib_b = spawn_idle(&sup, &root, plan_spawn("sib-b", "cl-b", "work")).await;
+        let sib_c = spawn_idle(&sup, &root, plan_spawn("sib-c", "cl-c", "work")).await;
+        pump_until(|| !r.session.status().running_turn && r.prompts().contains("sib-c")).await;
+        settle().await;
+        pump_until(|| !r.session.status().running_turn).await;
+
+        // Hold root busy, send sib_a -> sib_b so a peer wake is queued, then close sib_a before
+        // releasing root: the queued wake still delivers cleanly with sib_a's name and id.
+        r.hold(true);
+        r.session.send_prompt("root busy while sender closes");
+        pump_until(|| r.prompts().contains("root busy while sender closes")).await;
+        let receipt = sup
+            .send_worker(
+                &sib_a,
+                peer_send(
+                    &sib_b,
+                    MessageKind::Report,
+                    "before sender closed",
+                    Delivery::NextTurn,
+                    "cl-msg",
+                ),
+            )
+            .await
+            .expect("peer send");
+        let op = receipt["operation_id"].as_str().unwrap().to_owned();
+        pump_until(|| dispatch(&sup, &op) == "confirmed").await;
+
+        sup.close_worker_call(&root, close_req(&sib_a, "close-sender-after-wake"))
+            .await
+            .unwrap();
+        settled(&sup, &root).await;
+
+        release(&sup, &r).await;
+        pump_until(|| r.prompts().contains("before sender closed")).await;
+        assert!(
+            r.prompts()
+                .contains(&format!("Sub-agent sib-a (claude · synthetic-model, {sib_a}) sent sib-b ({sib_b}) a message.")),
+            "{}",
+            r.prompts()
+        );
+
+        // Sending to a closed recipient (sib_a) from sib_c is refused WorkerClosed.
+        let closed_err = sup
+            .send_worker(
+                &sib_c,
+                peer_send(
+                    &sib_a,
+                    MessageKind::Question,
+                    "are you there?",
+                    Delivery::NextTurn,
+                    "cl-closed",
+                ),
+            )
+            .await
+            .expect_err("send to closed recipient refused");
+        assert_eq!(closed_err.code, ErrorCode::WorkerClosed);
+
+        r.session.shutdown(false);
+        stop(&sup).await;
+    });
+}

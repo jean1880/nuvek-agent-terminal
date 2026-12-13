@@ -12,7 +12,7 @@
 //! and the budget are `agent_core::delegation::wake`.
 use super::supervisor::{Supervisor, WorkerRt};
 use crate::chat::session::{ChatSession, HeldNews, TakenNews, WakeOutcome};
-use agent_core::delegation::wake::{self, Item, Outcome, PeerRecipient, Shown};
+use agent_core::delegation::wake::{self, Item, Outcome, PeerSender, Shown};
 use agent_core::delegation::{MessageId, RunId, WorkerId};
 use gtk4::glib;
 use std::rc::{Rc, Weak};
@@ -83,7 +83,7 @@ impl Supervisor {
                 driver: w.driver,
                 model: model_of(w),
                 outcome,
-                recipient: None,
+                peer_sender: None,
                 text: agent_core::redact::redact(text),
                 shown,
             };
@@ -116,15 +116,17 @@ impl Supervisor {
             }
             let root = to.root.clone();
             let item = Item {
-                worker: sender.clone(),
+                worker: recipient.clone(),
                 run: None,
-                name: from.row.name.clone(),
-                driver: from.driver,
-                model: model_of(from),
+                name: to.row.name.clone(),
+                driver: to.driver,
+                model: model_of(to),
                 outcome: Outcome::PeerMessage,
-                recipient: Some(PeerRecipient {
-                    worker: recipient.clone(),
-                    name: to.row.name.clone(),
+                peer_sender: Some(PeerSender {
+                    worker: sender.clone(),
+                    name: from.row.name.clone(),
+                    driver: from.driver,
+                    model: model_of(from),
                 }),
                 text: agent_core::redact::redact(text),
                 shown,

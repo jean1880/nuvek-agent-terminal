@@ -1,7 +1,7 @@
 //! Supervisor-owned delivery queues. Every write follows a durable reservation and a fresh authority check.
 use super::seam::{DelegatedInput, DelegatedOutcome, InputSource};
 use super::supervisor::{error, Supervisor};
-use agent_core::delegation::authority::delivery_allowed;
+use agent_core::delegation::authority::{delivery_allowed, peer_capabilities_allowed};
 use agent_core::delegation::mailbox::{
     plan_delivery, resolve_direction, DeliveryPlan, DeliveryState, Direction, TargetRuntime,
 };
@@ -110,6 +110,23 @@ impl Supervisor {
                 to.row.task_mode_kind(),
             )
             .map_err(|c| error(c, "delivery exceeds authority"))?;
+            let from_caps = state
+                .child_specs
+                .get(caller)
+                .and_then(|s| s.capabilities.as_deref());
+            let to_caps = state
+                .child_specs
+                .get(&target)
+                .and_then(|s| s.capabilities.as_deref());
+            peer_capabilities_allowed(
+                dir,
+                r.kind,
+                self.principal_mode(caller),
+                from_caps,
+                to.row.task_mode_kind(),
+                to_caps,
+            )
+            .map_err(|c| error(c, "delivery exceeds sender capabilities"))?;
             (target, dir)
         };
         let plan = if direction == Direction::ChildToParent {
@@ -195,12 +212,13 @@ impl Supervisor {
             .ok_or_else(|| error(ErrorCode::InternalError, "send accepted without a message"))?;
         if direction == Direction::Peer {
             // A sibling or cousin message also wakes the recipient's parent (when that parent is
-            // the root), as a worker's report does.
+            // the root), as a worker's report does. Keyed on the recipient's event seq so
+            // reading the recipient's page deduplicates it.
             self.queue_peer_wake(
                 caller,
                 &target,
                 &r.text,
-                agent_core::delegation::wake::Shown::Message(id.clone()),
+                agent_core::delegation::wake::Shown::Event(a.seq),
             );
         }
         let label = self.state.borrow().workers[caller].row.name.clone();
@@ -412,6 +430,7 @@ impl Supervisor {
             &entry.worker,
             entry.input.epoch,
             expected,
+            Some(&entry.input.source),
         ) {
             if !self.unwritten_auto_to_next_turn(&entry, e.code) {
                 self.fail_dispatch(&entry, &used, e);

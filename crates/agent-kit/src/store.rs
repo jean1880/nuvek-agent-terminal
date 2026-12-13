@@ -33,6 +33,7 @@ pub mod delegation;
 pub mod delegation_typed;
 mod health;
 mod images;
+mod pool;
 mod preflight;
 mod review;
 mod schedules;
@@ -1735,9 +1736,10 @@ impl Store {
     /// Opens (creating if needed) the database at `path`: parent directory
     /// `0700`, file `0600`, WAL mode, schema migrated.
     ///
-    /// An existing file goes through the upgrade preflight first (`preflight::run`): an older
-    /// schema is backed up, verified and migrated under the upgrade lock before anything else
-    /// writes to it. Only a missing file (a fresh install) is created and migrated directly.
+    /// An existing file goes through the upgrade preflight first (`preflight::run`, once per
+    /// process while the file stays at this build's schema): an older schema is backed up,
+    /// verified and migrated under the upgrade lock before anything else writes to it. Only a
+    /// missing file (a fresh install) is created and migrated directly.
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with(path, &preflight::Hooks::default())
     }
@@ -1754,7 +1756,7 @@ impl Store {
         let resolved;
         let path = if path.exists() {
             resolved = preflight::resolve(path)?;
-            preflight::run(&resolved, hooks)?;
+            preflight::run_once(&resolved, hooks)?;
             resolved.as_path()
         } else {
             let real_parent = std::fs::canonicalize(parent)?;

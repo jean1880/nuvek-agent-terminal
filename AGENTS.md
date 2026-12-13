@@ -235,6 +235,9 @@ Architectural mandates, standards, and workflows for this codebase.
     weaker than the scan's. A stream that goes on after it ended takes its last row from
     `heal_tail::LastRows` (rows this connection stored, cleared on a rollback or another
     connection's commit) before it scans the thread.
+    Worker-thread reads (`store_job`, delegation's `read`) go through `Store::with_pooled`,
+    which keeps their connections; the upgrade preflight runs once per process and file (again
+    if the schema version is not this build's), and waits for its lock only so long (then busy).
     A store that cannot open is never moved or removed: the run keeps threads in memory and a
     dialog says why (`threads::open_file_store`). A panic of the writer itself fails what was
     queued and starts it again on a new connection. After an upgrade only the newest two intact

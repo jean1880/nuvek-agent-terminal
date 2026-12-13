@@ -109,7 +109,7 @@ impl AppServices {
                     return None;
                 }
             }
-            Store::open(&path).ok().map(|s| job(&s))
+            Store::with_pooled(&path, job).ok()
         })
         .await
         .ok()

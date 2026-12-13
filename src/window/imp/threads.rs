@@ -1944,8 +1944,8 @@ pub(super) async fn store_job<T: Send + 'static>(
                 return None;
             }
         }
-        match Store::open(&path) {
-            Ok(store) => Some(job(&store)),
+        match Store::with_pooled(&path, job) {
+            Ok(found) => Some(found),
             Err(e) => {
                 warn!("Cannot open the thread store on a worker: {e}");
                 None

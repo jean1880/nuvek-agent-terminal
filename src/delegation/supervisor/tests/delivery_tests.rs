@@ -316,6 +316,47 @@ fn plant_staged(sup: &Rc<Supervisor>, worker: &WorkerId) {
 /// launch staged) both survive another worker's close or failure exit, move to the new epoch,
 /// and are delivered.
 #[test]
+fn sends_during_dispatch_wait_in_order() {
+    in_context(async {
+        let (_dir, sup, root) = harness();
+        let worker = spawn_idle(&sup, &root, "dispatching").await;
+        sup.state
+            .borrow_mut()
+            .workers
+            .get_mut(&worker)
+            .unwrap()
+            .dispatching = true;
+        let first = sup
+            .send_worker(&root, instruction(&worker, "first", "dispatch-first"))
+            .await
+            .unwrap();
+        let second = sup
+            .send_worker(&root, instruction(&worker, "second", "dispatch-second"))
+            .await
+            .unwrap();
+        let first_op = first["operation_id"].as_str().unwrap();
+        let second_op = second["operation_id"].as_str().unwrap();
+        {
+            let state = sup.state.borrow();
+            let queue = &state.deferred[&worker];
+            assert_eq!(queue.len(), 2);
+            assert_eq!(queue[0].input.operation.as_str(), first_op);
+            assert_eq!(queue[1].input.operation.as_str(), second_op);
+        }
+        sup.state
+            .borrow_mut()
+            .workers
+            .get_mut(&worker)
+            .unwrap()
+            .dispatching = false;
+        sup.drain_deferred(&worker);
+        pump_until(|| dispatch(&sup, first_op) == "confirmed").await;
+        pump_until(|| dispatch(&sup, second_op) == "confirmed").await;
+        stop(&sup).await;
+    });
+}
+
+#[test]
 fn queued_and_starting_work_of_siblings_survives_a_close_and_a_failure_exit() {
     for loss in [Loss::Close, Loss::FailureExit] {
         in_context(async {

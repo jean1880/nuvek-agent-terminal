@@ -125,13 +125,13 @@ impl Supervisor {
             )
             .map_err(|c| error(c, "delivery cannot target this run"))?
         };
-        if direction == Direction::ParentToChild && self.state.borrow().workers[&target].dispatching
+        let plan = if direction == Direction::ParentToChild
+            && self.state.borrow().workers[&target].dispatching
         {
-            return Err(error(
-                ErrorCode::CapacityReached,
-                "recipient is dispatching another entry",
-            ));
-        }
+            DeliveryPlan::QueueNextTurn
+        } else {
+            plan
+        };
         // From here to the delivery, the recipient is never paused to make room: the readiness
         // read now must still hold once the acceptance is in. Dropped on every return.
         let _hold = (direction == Direction::ParentToChild).then(|| self.hold_delivery(&target));

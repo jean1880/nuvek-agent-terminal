@@ -876,7 +876,9 @@ Architectural mandates, standards, and workflows for this codebase.
   many workers run, how many runs are open, how many starts wait and how deep a tree goes are
   never limited (only what one message, page or connection holds is, `limits::Limits`). An
   admitted start counts as a process until its own exists or it fails (`LaunchSlot`), and a
-  worker an instruction is on its way to is never paused (`DeliveryHold`). The supervisor's own check comes first (no run, pending input, preparation, dispatch,
+  worker an instruction is on its way to is never paused (`DeliveryHold`). A send arriving while
+  the worker is dispatching waits in its durable next-turn queue, in order; closure or failure
+  fails queued work. The supervisor's own check comes first (no run, pending input, preparation, dispatch,
   queued delivery or open request, its process up and read back, and never with a live
   descendant), and its hooks consent with the same planned rotation, so nothing is revoked and
   the epoch is unchanged. Silent too: its next instruction resumes the same native session

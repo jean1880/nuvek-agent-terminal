@@ -388,7 +388,7 @@ pub struct WaitRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<Cursor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timeout_ms: Option<u32>,
+    pub timeout_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_events: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -776,7 +776,7 @@ pub fn parse_request(
                 workers: a.opt_list("workers", WorkerId::parse)?,
                 mailbox: a.opt_bool("mailbox")?,
                 after: a.opt_parsed("after", Cursor::parse)?,
-                timeout_ms: a.opt_u32("timeout_ms")?,
+                timeout_ms: a.opt_u64("timeout_ms")?,
                 max_events: a.opt_u32("max_events")?,
                 max_bytes: a.opt_u32("max_bytes")?,
             })
@@ -858,12 +858,12 @@ fn check_base(base: &str, limits: &Limits) -> Result<(), ToolError> {
 }
 
 /// How long a bridge waits on the supervisor for any call but a wait.
-pub const CALL_TIMEOUT_MS: u32 = 30_000;
+pub const CALL_TIMEOUT_MS: u64 = 30_000;
 /// What a wait's own timeout is given on top, for the supervisor's answer to arrive.
-pub const CALL_SLACK_MS: u32 = 2_000;
+pub const CALL_SLACK_MS: u64 = 2_000;
 
 /// [`ToolRequest::call_timeout_ms`]: the one deadline every delegation client gives a call.
-pub fn call_timeout_ms(request: &ToolRequest) -> u32 {
+pub fn call_timeout_ms(request: &ToolRequest) -> u64 {
     request.call_timeout_ms()
 }
 
@@ -971,7 +971,6 @@ impl ToolRequest {
             }
             ToolRequest::Wait(r) => {
                 check_count("workers", r.workers.as_ref(), limits.wait_workers_max)?;
-                check_range("timeout_ms", r.timeout_ms, 0, limits.wait_timeout_max_ms)?;
                 check_range("max_events", r.max_events, 1, limits.page_events_max)?;
                 check_range(
                     "max_bytes",
@@ -1026,7 +1025,7 @@ impl ToolRequest {
 
     /// How long a bridge waits on the supervisor for this request: a wait's own timeout (its
     /// documented default when it names none) plus [`CALL_SLACK_MS`], else [`CALL_TIMEOUT_MS`].
-    pub fn call_timeout_ms(&self) -> u32 {
+    pub fn call_timeout_ms(&self) -> u64 {
         match self.normalised() {
             ToolRequest::Wait(WaitRequest {
                 timeout_ms: Some(timeout),
@@ -1284,7 +1283,6 @@ pub struct CapabilityLimits {
     pub max_message_bytes: u32,
     pub max_page_events: u32,
     pub max_page_bytes: u32,
-    pub max_wait_ms: u32,
     /// Agent processes delegated workers hold now, idle ones included. Never capped.
     #[serde(default)]
     pub live_processes: u32,
@@ -1298,7 +1296,6 @@ impl CapabilityLimits {
             max_message_bytes: l.max_message_bytes,
             max_page_events: l.page_events_max,
             max_page_bytes: l.page_bytes_max,
-            max_wait_ms: l.wait_timeout_max_ms,
             live_processes: 0,
         }
     }
@@ -2442,11 +2439,13 @@ mod tests {
         );
         assert_invalid(r, json!({"after": at(257)}), "after");
         let w = ToolName::CrossAgentWait;
-        let workers: Vec<String> = (0..=32).map(|i| format!("w_{i:08}")).collect();
-        assert!(parse(w, json!({"workers": workers[..32].to_vec()})).is_ok());
+        let workers: Vec<String> = (0..=256).map(|i| format!("w_{i:08}")).collect();
+        assert!(parse(w, json!({"workers": workers[..256].to_vec()})).is_ok());
         assert_invalid(w, json!({ "workers": workers }), "workers");
-        assert!(parse(w, json!({"timeout_ms": 30_000})).is_ok());
-        assert_invalid(w, json!({"timeout_ms": 30_001}), "timeout_ms");
+        assert!(parse(w, json!({"timeout_ms": 0})).is_ok());
+        assert!(parse(w, json!({"timeout_ms": 3_600_000})).is_ok());
+        assert!(parse(w, json!({"timeout_ms": u64::MAX})).is_ok());
+        assert_invalid(w, json!({"timeout_ms": -1}), "timeout_ms");
         assert_invalid(w, json!({"max_events": 501}), "max_events");
         let li = ToolName::CrossAgentList;
         assert!(parse(li, json!({"limit": 100})).is_ok());

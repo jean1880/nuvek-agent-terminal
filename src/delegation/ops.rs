@@ -63,6 +63,21 @@ fn local_peer_ok(token_pid: Option<u32>, peer_pid: Option<u32>, hello_pid: u32) 
     token_pid.is_some() && token_pid == peer_pid && token_pid == Some(hello_pid)
 }
 
+/// True when `id` is gone, closed, restricted, or fenced by a revocation without a newer token.
+fn worker_closed_or_revoked(state: &super::supervisor::Runtime, id: &WorkerId) -> bool {
+    match state.workers.get(id) {
+        None => true,
+        Some(w) => {
+            w.row.state == "closed"
+                || w.row.delegation_status == "restricted"
+                || state
+                    .fences
+                    .get(id)
+                    .is_some_and(|fence| w.token.as_ref().is_none_or(|t| t.epoch <= *fence))
+        }
+    }
+}
+
 #[cfg(test)]
 mod local_peer_tests {
     #[test]
@@ -891,6 +906,7 @@ impl Supervisor {
     /// Posts a notice to `worker`'s thread (the root's session or the child's backing thread)
     /// when its delegation bridge is refused or lost.
     pub(super) fn note_bridge_issue(self: &Rc<Self>, worker: &WorkerId, text: String) {
+        let text = agent_core::redact::redact(&text);
         let target = {
             let state = self.state.borrow();
             state.workers.get(worker).map(|w| {
@@ -1329,9 +1345,7 @@ impl Supervisor {
         if request.refresh {
             // At most once a minute per agent (the status's own gate); the wait never blocks the
             // main loop, and a probe still running when it ends is left to finish.
-            let wait = Duration::from_millis(u64::from(self.limits.wait_timeout_max_ms))
-                .min(USAGE_REFRESH_WAIT);
-            (self.services.catalog.refresh_usage)(wait).await;
+            (self.services.catalog.refresh_usage)(USAGE_REFRESH_WAIT).await;
         }
         let tags = (self.services.catalog.tags)().await;
         // The world may have moved during those awaits: answer only a caller still authorized.
@@ -1874,7 +1888,12 @@ impl Supervisor {
             .borrow_mut()
             .waits
             .insert((conn, id), caller.clone());
-        let until = Instant::now() + Duration::from_millis(r.timeout_ms.unwrap_or(10000) as u64);
+        // Chunk each glib timer so huge timeouts never overflow g_timeout_add's u32 ms range.
+        const MAX_WAIT_SLEEP: Duration = Duration::from_secs(3600);
+        let timeout_ms = r.timeout_ms.unwrap_or(self.limits.wait_timeout_default_ms);
+        let until = Instant::now().checked_add(Duration::from_millis(timeout_ms));
+        let explicit_workers = r.workers.as_ref().filter(|ws| !ws.is_empty());
+        let had_open_descendants = explicit_workers.is_none() && self.has_open_descendants(caller);
         loop {
             // Registered before the read, so a commit between the read and the wait still ends
             // the wait: it is woken by commits in its tree, a cancel or its close, never by a
@@ -1890,13 +1909,19 @@ impl Supervisor {
                 workers: r.workers.clone().unwrap_or_default(),
                 mailbox: r.mailbox.unwrap_or(true),
             };
+            let within = match until {
+                Some(u) => u
+                    .saturating_duration_since(Instant::now())
+                    .min(agent_kit::store_writer::READ_FLUSH_WAIT)
+                    .max(WAIT_READ_FLOOR),
+                None => agent_kit::store_writer::READ_FLUSH_WAIT,
+            };
             let bounds = PageBounds {
                 max_events: r.max_events,
                 max_bytes: r.max_bytes,
-                // The wait's own timeout holds even while its page is being read.
-                within: until
-                    .saturating_duration_since(Instant::now())
-                    .max(WAIT_READ_FLOOR),
+                // The wait's own timeout holds even while its page is being read, capped by
+                // READ_FLUSH_WAIT so a long wait never hangs on a stalled store writer.
+                within,
             };
             let result = self
                 .page(caller, filter, r.after.clone(), bounds, None)
@@ -1910,9 +1935,16 @@ impl Supervisor {
             };
             let available = page["events"].as_array().is_some_and(|a| !a.is_empty())
                 || page["messages"].as_array().is_some_and(|a| !a.is_empty());
-            let expired = Instant::now() >= until;
+            let expired = until.is_some_and(|u| Instant::now() >= u);
             let cancelled = !self.state.borrow().waits.contains_key(&(conn, id));
-            if available || expired || cancelled {
+            let workers_ended = match explicit_workers {
+                Some(ws) => {
+                    let state = self.state.borrow();
+                    ws.iter().all(|w| worker_closed_or_revoked(&state, w))
+                }
+                None => had_open_descendants && !self.has_open_descendants(caller),
+            };
+            if available || expired || cancelled || workers_ended {
                 self.state.borrow_mut().waits.remove(&(conn, id));
                 page["timed_out"] = json!(expired && !available);
                 if !cancelled {
@@ -1920,9 +1952,33 @@ impl Supervisor {
                 }
                 return Ok(page);
             }
-            let left = until.saturating_duration_since(Instant::now());
-            let _ = glib::future_with_timeout(left, changed).await;
+            let sleep = match until {
+                Some(u) => u
+                    .saturating_duration_since(Instant::now())
+                    .min(MAX_WAIT_SLEEP),
+                None => MAX_WAIT_SLEEP,
+            };
+            let _ = glib::future_with_timeout(sleep, changed).await;
         }
+    }
+    fn has_open_descendants(&self, caller: &WorkerId) -> bool {
+        let state = self.state.borrow();
+        let Some(root) = state.workers.get(caller).map(|w| &w.root) else {
+            return false;
+        };
+        state.workers.iter().any(|(id, w)| {
+            if id == caller || &w.root != root || worker_closed_or_revoked(&state, id) {
+                return false;
+            }
+            let mut cur = w.row.parent();
+            while let Some(parent) = cur {
+                if &parent == caller {
+                    return true;
+                }
+                cur = state.workers.get(&parent).and_then(|p| p.row.parent());
+            }
+            false
+        })
     }
     /// `request` from `caller`, ready for [`Self::accept`]: the limits and the operations
     /// being dispatched are read now.

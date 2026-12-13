@@ -138,7 +138,7 @@ pub struct Call {
     pub id: u64,
     pub tool: ToolName,
     pub args: Value,
-    pub timeout_ms: u32,
+    pub timeout_ms: u64,
     #[serde(default)]
     pub invocation: Option<InvocationKey>,
 }

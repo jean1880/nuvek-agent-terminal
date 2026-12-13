@@ -4609,6 +4609,7 @@ impl Supervisor {
             }
         }
         drop(state);
+        self.state_changed(root);
         self.notify_registry();
         self.schedule_wake(root, std::time::Duration::ZERO);
         self.release_closed(root);

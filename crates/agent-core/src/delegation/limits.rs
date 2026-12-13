@@ -5,7 +5,7 @@ use super::error::{ErrorCode, ToolError};
 /// Defaults the request normaliser fills.
 pub const DEFAULT_PAGE_EVENTS: u32 = 100;
 pub const DEFAULT_PAGE_BYTES: u32 = 64 * 1024;
-pub const DEFAULT_WAIT_TIMEOUT_MS: u32 = 10_000;
+pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 10_000;
 pub const DEFAULT_LIST_LIMIT: u32 = 50;
 
 /// Resource limits. Time values are milliseconds; sizes are bytes.
@@ -35,8 +35,7 @@ pub struct Limits {
     // Waits.
     pub waits_app: u32,
     pub waits_principal: u32,
-    pub wait_timeout_default_ms: u32,
-    pub wait_timeout_max_ms: u32,
+    pub wait_timeout_default_ms: u64,
     // Request sizes.
     pub max_task_bytes: u32,
     pub max_message_bytes: u32,
@@ -96,10 +95,9 @@ impl Default for Limits {
             agy_hello_window_ms: 30_000,
             observed_calls: 256,
             attestation_wait_ms: 2_000,
-            waits_app: 64,
-            waits_principal: 8,
+            waits_app: 1024,
+            waits_principal: 64,
             wait_timeout_default_ms: DEFAULT_WAIT_TIMEOUT_MS,
-            wait_timeout_max_ms: 30_000,
             max_task_bytes: 64 * 1024,
             max_message_bytes: 16 * 1024,
             max_name_chars: 80,
@@ -111,7 +109,7 @@ impl Default for Limits {
             page_bytes_min: 1024,
             page_bytes_default: DEFAULT_PAGE_BYTES,
             page_bytes_max: 256 * 1024,
-            wait_workers_max: 32,
+            wait_workers_max: 256,
             ack_batch_max: 100,
             list_page_default: DEFAULT_LIST_LIMIT,
             list_page_max: 100,

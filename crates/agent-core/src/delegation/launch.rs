@@ -247,8 +247,8 @@ impl LocalBridge {
     }
 }
 
-/// Codex's tool timeout for our server, above both bridge timeouts.
-pub const CODEX_TOOL_TIMEOUT_SEC: u64 = 60;
+/// Codex's tool timeout for our server (1 hour), so long `cross_agent_wait` calls are not cut short.
+pub const CODEX_TOOL_TIMEOUT_SEC: u64 = 3600;
 
 /// Built-in Codex servers seen in every fixture; a child disables them.
 pub const CODEX_BUILTIN_SERVERS: &[&str] = &["codex_apps"];
@@ -613,7 +613,7 @@ mod tests {
             c["mcp_servers.agent_terminal.default_tools_approval_mode"],
             "approve"
         );
-        assert_eq!(c["mcp_servers.agent_terminal.tool_timeout_sec"], 60);
+        assert_eq!(c["mcp_servers.agent_terminal.tool_timeout_sec"], 3600);
         let mut paths = Vec::new();
         token_paths(&Value::Object(c.clone()), "", &mut paths);
         assert_eq!(

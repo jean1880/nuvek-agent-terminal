@@ -211,6 +211,52 @@ pub enum Tone {
     Warning,
 }
 
+/// The start of a long tool output the view keeps; the newest end takes the rest of the cap an
+/// imported conversation's output has.
+const LIVE_HEAD_CHARS: usize = 5_000;
+const LIVE_TAIL_CHARS: usize = agent_core::import::MAX_TOOL_OUTPUT_CHARS - LIVE_HEAD_CHARS;
+
+/// Where a tool's kept output was cut: the note's place and length in bytes, and how many
+/// characters it stands for.
+#[derive(Debug, Clone, Copy)]
+struct Cut {
+    at: usize,
+    note: usize,
+    chars: usize,
+}
+
+/// Keeps `output` to its start and its newest end, with a note between them saying how much was
+/// cut. `cut` is where an earlier call left that note.
+fn cut_output(output: &mut String, cut: &mut Option<Cut>) {
+    let (at, tail, before) = match *cut {
+        Some(c) => (c.at, c.at + c.note, c.chars),
+        None => {
+            let cap = LIVE_HEAD_CHARS + LIVE_TAIL_CHARS;
+            if output.len() <= cap || output.chars().nth(cap).is_none() {
+                return;
+            }
+            let Some((at, _)) = output.char_indices().nth(LIVE_HEAD_CHARS) else {
+                return;
+            };
+            (at, at, 0)
+        }
+    };
+    let kept = &output[tail..];
+    let over = kept.chars().count().saturating_sub(LIVE_TAIL_CHARS);
+    if over == 0 {
+        return;
+    }
+    let dropped = kept.char_indices().nth(over).map_or(kept.len(), |(i, _)| i);
+    let chars = before + over;
+    let note = format!("\n[… {chars} characters of output cut here …]\n");
+    output.replace_range(at..tail + dropped, &note);
+    *cut = Some(Cut {
+        at,
+        note: note.len(),
+        chars,
+    });
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Tool {
     pub kind: ItemKind,
@@ -871,6 +917,8 @@ pub struct ThreadImage {
 
 #[derive(Debug, Default)]
 pub struct Transcript {
+    /// The tool items whose streamed output outgrew what is kept.
+    cuts: HashMap<ItemId, Cut>,
     items: HashMap<ItemId, Item>,
     /// Top-level items in display order (nested items live in their parent's `children`).
     order: Vec<ItemId>,
@@ -2485,9 +2533,18 @@ impl Transcript {
                         t.status = (*status).into();
                         if let Some(o) = output {
                             t.output.clone_from(o);
+                            let mut cut = None;
+                            cut_output(&mut t.output, &mut cut);
+                            match cut {
+                                Some(cut) => self.cuts.insert(id.clone(), cut),
+                                None => self.cuts.remove(&id),
+                            };
                         }
                         if error.is_some() {
                             t.error.clone_from(error);
+                            if let Some(error) = &mut t.error {
+                                cut_output(error, &mut None);
+                            }
                         }
                         // A failure is what the user needs to see first.
                         if t.status == ToolStatus::Failed && t.kind != ItemKind::Subagent {
@@ -3026,6 +3083,8 @@ impl Transcript {
         let Some(item) = self.items.get_mut(id) else {
             return false;
         };
+        let output = matches!(item.body, Body::Tool(_))
+            && matches!(stream, StreamKind::ToolOutput | StreamKind::Assistant);
         let target: &mut String = match (&mut item.body, stream) {
             (Body::User { text, .. }, _) => text,
             (Body::Assistant { text, .. }, StreamKind::Assistant | StreamKind::Reasoning) => text,
@@ -3044,6 +3103,13 @@ impl Transcript {
                 return false;
             }
             target.push_str(text);
+        }
+        if output {
+            let mut cut = self.cuts.remove(id).filter(|_| !replace);
+            cut_output(target, &mut cut);
+            if let Some(cut) = cut {
+                self.cuts.insert(id.to_owned(), cut);
+            }
         }
         true
     }
@@ -6675,5 +6741,65 @@ mod tests {
         assert_eq!(format_tokens(200_000), "200k");
         assert_eq!(format_tokens(1_200_000), "1.2M");
         assert_eq!(format_tokens(1_000_000), "1M");
+    }
+
+    #[test]
+    fn long_live_tool_output_keeps_its_start_and_newest_end() {
+        let cap = agent_core::import::MAX_TOOL_OUTPUT_CHARS;
+        let mut t = Transcript::new();
+        t.apply(
+            &Envelope::item_started("run", ItemKind::Command, "yes", None, None),
+            Driver::Claude,
+        );
+        let output = |t: &Transcript| match &t.get("run").expect("item").body {
+            Body::Tool(tool) => tool.output.clone(),
+            _ => panic!("a tool item"),
+        };
+        let delta = |t: &mut Transcript, text: &str| {
+            t.apply(
+                &Envelope::delta("run", StreamKind::ToolOutput, text),
+                Driver::Claude,
+            );
+        };
+        delta(&mut t, "FIRST ");
+        delta(&mut t, &"é".repeat(cap - 6));
+        assert_eq!(
+            output(&t).chars().count(),
+            cap,
+            "at the cap, nothing is cut"
+        );
+        for _ in 0..50 {
+            delta(&mut t, &"x".repeat(1_000));
+        }
+        delta(&mut t, " LAST");
+        let kept = output(&t);
+        assert!(kept.starts_with("FIRST é") && kept.ends_with("x LAST"));
+        let note = "[… 50005 characters of output cut here …]";
+        assert!(kept.contains(note), "{}", &kept[..200]);
+        assert_eq!(kept.matches("cut here").count(), 1);
+        assert_eq!(kept.chars().count(), cap + note.chars().count() + 2);
+
+        // A result given whole is cut the same way, and one that fits replaces the cut one.
+        let complete = |t: &mut Transcript, text: String| {
+            t.apply(
+                &Envelope::new(Event::ItemCompleted {
+                    status: agent_core::event::ItemStatus::Failed,
+                    output: Some(text.clone()),
+                    error: Some(text),
+                })
+                .item("run"),
+                Driver::Claude,
+            );
+        };
+        complete(&mut t, "y".repeat(cap + 7));
+        assert!(output(&t).contains("[… 7 characters of output cut here …]"));
+        let Body::Tool(tool) = &t.get("run").expect("item").body else {
+            panic!("a tool item");
+        };
+        assert_eq!(tool.error.as_deref(), Some(output(&t).as_str()));
+        complete(&mut t, "short".into());
+        assert_eq!(output(&t), "short");
+        delta(&mut t, " more");
+        assert_eq!(output(&t), "short more");
     }
 }

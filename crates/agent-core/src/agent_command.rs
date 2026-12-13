@@ -61,7 +61,10 @@ pub fn parse_argv(argv: &[String]) -> Option<AgentCommand> {
 /// (`{command}`, a string or an argv array), agy `run_command` (`{CommandLine}`). The command is
 /// read from the first non-empty of `CommandLine`, `command` and `cmd`, as the approval rules do.
 pub fn from_tool_input(tool: &str, input: &Value) -> Option<AgentCommand> {
-    if !matches!(tool, "Bash" | "bash" | "command_execution" | "run_command") {
+    if !matches!(
+        tool,
+        "Bash" | "Monitor" | "bash" | "command_execution" | "run_command"
+    ) {
         return None;
     }
     from_command_input(input)

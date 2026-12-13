@@ -73,9 +73,13 @@ fn agy_mcp(input: &Value) -> Effect {
 pub(crate) fn effect(driver: Driver, tool: &str, input: &Value) -> Effect {
     match driver {
         Driver::Claude => match tool {
-            "Read" | "Glob" | "Grep" | "LS" | "TodoWrite" | "AskUserQuestion" => Effect::Read,
+            "Read" | "Glob" | "Grep" | "LS" | "AskUserQuestion" => Effect::Read,
+            // Todo bookkeeping: `TodoWrite` is the older name of the `Task*` list tools.
+            "TodoWrite" | "TaskCreate" | "TaskGet" | "TaskList" | "TaskUpdate" => Effect::Read,
             "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => Effect::Edit,
-            "Bash" | "BashOutput" | "KillShell" => Effect::Exec,
+            // `Monitor` runs a shell command; `BashOutput`, `KillShell` and `TaskStop` read or
+            // end a background one.
+            "Bash" | "BashOutput" | "KillShell" | "Monitor" | "TaskStop" => Effect::Exec,
             "WebFetch" | "WebSearch" => Effect::Network,
             "Task" | "Agent" => Effect::Delegate,
             t => mcp_prefixed(t).unwrap_or(Effect::Unknown),
@@ -291,12 +295,16 @@ impl ChildAuthority {
     }
 
     /// A sandboxed Claude worker's `Bash` call that stays in the sandbox: allowed without a card
-    /// (the sandbox, not a card, keeps it to the worktree). `BashOutput` and `KillShell` start
-    /// nothing: they read or end a background command the worker already started, so they follow
-    /// the same conditions. Anything else that runs commands still asks.
+    /// (the sandbox, not a card, keeps it to the worktree). `Monitor` runs a command the same way
+    /// and is judged alike. `BashOutput`, `KillShell` and `TaskStop` start nothing: they read or
+    /// end a background command the worker already started, so they follow the same conditions.
+    /// Anything else that runs commands still asks.
     fn sandboxed_command(&self, tool: &str, input: &Value) -> bool {
         self.params.driver == Driver::Claude
-            && matches!(tool, "Bash" | "BashOutput" | "KillShell")
+            && matches!(
+                tool,
+                "Bash" | "Monitor" | "BashOutput" | "KillShell" | "TaskStop"
+            )
             && self.params.sandboxed.is_some()
             && self.worktree().is_some()
             && self.params.task_mode.writes()
@@ -520,6 +528,12 @@ mod tests {
             ("Bash", Effect::Exec),
             ("BashOutput", Effect::Exec),
             ("KillShell", Effect::Exec),
+            ("Monitor", Effect::Exec),
+            ("TaskStop", Effect::Exec),
+            ("TaskCreate", Effect::Read),
+            ("TaskGet", Effect::Read),
+            ("TaskList", Effect::Read),
+            ("TaskUpdate", Effect::Read),
             ("WebFetch", Effect::Network),
             ("WebSearch", Effect::Network),
             ("Task", Effect::Delegate),
@@ -1761,10 +1775,21 @@ mod tests {
             // The background-shell tools start nothing: allowed under the same conditions.
             let shell = json!({"bash_id": "bash_1"});
             let declared_edit = f.gate_with(Driver::Claude, mode, Some(vec![Capability::Edit]));
-            for tool in ["BashOutput", "KillShell"] {
+            for tool in ["BashOutput", "KillShell", "TaskStop"] {
                 assert!(is_allow(&gate.judge(tool, &shell, None)), "{tool}");
                 assert!(is_deny(&declared_edit.judge(tool, &shell, None)), "{tool}");
             }
+            // `Monitor` runs a command: judged as `Bash`, escape field included, and a nested
+            // agent launch through it is refused.
+            assert!(is_allow(&gate.judge("Monitor", &ls, None)), "{mode:?}");
+            let out = json!({"command": "ls", "dangerouslyDisableSandbox": true});
+            assert_eq!(gate.judge("Monitor", &out, None), GateVerdict::Defer);
+            assert!(is_deny(&gate.judge(
+                "Monitor",
+                &json!({"command": "claude -p x"}),
+                None
+            )));
+            assert!(is_deny(&declared_edit.judge("Monitor", &ls, None)));
             // A command that launches an agent CLI is refused, sandbox or not.
             let nested = json!({"command": "claude -p 'do it'"});
             assert!(is_deny(&gate.judge("Bash", &nested, None)));

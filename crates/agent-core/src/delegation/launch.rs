@@ -255,21 +255,35 @@ pub const CODEX_BUILTIN_SERVERS: &[&str] = &["codex_apps"];
 
 /// Claude child `--tools` for `plan`.
 pub const CLAUDE_CHILD_TOOLS_PLAN: &[&str] = &["Read", "Glob", "Grep"];
-/// Claude child `--tools` for `ask` and `accept_edits`: Claude's own tool list without its
-/// sub-agent tools. The read-back checks the init list against this same list, and the parent's
+/// The built-ins a writing Claude child must report in `system/init`: the read-back fails
+/// without any of them.
+pub const CLAUDE_CHILD_CORE_WRITE: &[&str] = &[
+    "Read",
+    "Glob",
+    "Grep",
+    "Edit",
+    "Write",
+    "NotebookEdit",
+    "Bash",
+];
+/// Claude child `--tools` for `ask` and `accept_edits`: the core, then extras that a CLI version
+/// may not have (it drops a name it does not know, and renames others), so the read-back
+/// accepts their absence. Claude's own sub-agent tools are not among them. The parent's
 /// declared capabilities bound what a call may do.
 pub const CLAUDE_CHILD_TOOLS_WRITE: &[&str] = &[
     "Read",
     "Glob",
     "Grep",
     "Edit",
-    "MultiEdit",
     "Write",
     "NotebookEdit",
-    "TodoWrite",
     "Bash",
-    "BashOutput",
-    "KillShell",
+    "Monitor",
+    "TaskStop",
+    "TaskCreate",
+    "TaskGet",
+    "TaskList",
+    "TaskUpdate",
     "WebFetch",
     "WebSearch",
 ];
@@ -369,6 +383,14 @@ fn child_tools(mode: TaskMode) -> &'static [&'static str] {
     }
 }
 
+/// What `system/init` must contain of [`child_tools`]; the rest of it may be missing.
+fn child_core(mode: TaskMode) -> &'static [&'static str] {
+    match mode {
+        TaskMode::Plan => CLAUDE_CHILD_TOOLS_PLAN,
+        TaskMode::Ask | TaskMode::AcceptEdits => CLAUDE_CHILD_CORE_WRITE,
+    }
+}
+
 /// `--restricted --strict-mcp-config --permission-prompt-tool stdio --permission-mode default
 /// --mcp-config <overlay> [--settings <sandbox>] --tools <list>`. `--restricted` keeps the
 /// user's, project's and local settings files out (only managed settings and `--settings`
@@ -439,7 +461,7 @@ pub fn is_own_bridge_call(server_name: &str, source: Option<&str>) -> bool {
     server_name == SERVER_NAME && source == Some("dynamic")
 }
 
-/// Claude child read-back: `system/init.tools` is exactly the `--tools` list plus our own
+/// Claude child read-back: `system/init.tools` is the `--tools` list (its extras may be missing) plus our own
 /// `mcp__agent_terminal__*`, and `mcp_servers` exactly `[agent_terminal]`. `false` → stop
 /// the child before its first turn.
 pub fn claude_child_init_ok(
@@ -456,7 +478,8 @@ pub fn claude_child_init_ok(
 }
 
 /// Claude child read-back with optional explicit child MCP grants: `system/init.tools` must
-/// contain every expected built-in for `mode` and no unexpected built-ins, plus only MCP tools
+/// contain the whole core of the list for `mode` (extras may be missing: a CLI drops a name it
+/// does not know) and no unexpected built-ins, plus only MCP tools
 /// from `agent_terminal` or an explicitly granted server (an allowed server may advertise all of
 /// its tools; exact callable tool filtering is enforced by host authority on `can_use_tool`).
 /// `init_mcp_servers` must match `{agent_terminal} ∪ grants` exactly, with no missing, extra,
@@ -468,6 +491,7 @@ pub fn claude_child_init_ok_with_grants(
     grants: &ChildMcpGrants,
 ) -> bool {
     let expected = child_tools(mode);
+    let required = child_core(mode);
     let tool_allowed = |t: &str| {
         if expected.contains(&t) {
             return true;
@@ -481,7 +505,7 @@ pub fn claude_child_init_ok_with_grants(
         false
     };
     let tools_ok = init_tools.iter().all(|t| tool_allowed(t))
-        && expected.iter().all(|e| init_tools.iter().any(|t| t == e));
+        && required.iter().all(|e| init_tools.iter().any(|t| t == e));
 
     let expected_server_count = 1 + grants.servers().len();
     let unique_servers: BTreeSet<&str> = init_mcp_servers.iter().map(String::as_str).collect();
@@ -701,9 +725,12 @@ mod tests {
         );
         for args in [plan, write] {
             assert!(!args.iter().any(|a| a.contains("atdc_")));
-            assert!(!args
-                .iter()
-                .any(|a| a.contains("Task") || a.contains("Agent")));
+            // No sub-agent tool: `Task` and `Agent` as whole names in the `--tools` list.
+            let list = args.iter().skip_while(|a| *a != "--tools").nth(1);
+            if let Some(list) = list {
+                assert!(!list.split(',').any(|t| matches!(t, "Task" | "Agent")));
+            }
+            assert!(!args.iter().any(|a| a.contains("Agent")));
         }
         assert!(is_own_bridge_call("agent_terminal", Some("dynamic")));
         assert!(!is_own_bridge_call("agent_terminal", None));
@@ -766,30 +793,46 @@ mod tests {
                 "Glob",
                 "Grep",
                 "Edit",
-                "MultiEdit",
                 "Write",
                 "NotebookEdit",
-                "TodoWrite",
                 "Bash",
-                "BashOutput",
-                "KillShell",
+                "Monitor",
+                "TaskStop",
+                "TaskCreate",
+                "TaskGet",
+                "TaskList",
+                "TaskUpdate",
                 "WebFetch",
                 "WebSearch",
             ] {
                 assert!(passed.contains(&tool), "{mode:?} {tool}");
             }
             assert!(!passed.iter().any(|t| matches!(*t, "Task" | "Agent")));
+            assert!(CLAUDE_CHILD_CORE_WRITE
+                .iter()
+                .all(|t| CLAUDE_CHILD_TOOLS_WRITE.contains(t)));
             let init = s(&passed);
             assert!(claude_child_init_ok(mode, &init, &servers), "{mode:?}");
-            // Missing one of the new tools, or an unlisted built-in, fails the read-back.
-            assert!(!claude_child_init_ok(
-                mode,
-                &init[..init.len() - 1],
-                &servers
-            ));
-            let mut extra = init.clone();
-            extra.push("Task".to_owned());
-            assert!(!claude_child_init_ok(mode, &extra, &servers));
+            // A CLI that has none of the extras still passes.
+            let core = s(CLAUDE_CHILD_CORE_WRITE);
+            assert!(claude_child_init_ok(mode, &core, &servers), "{mode:?}");
+            // A core tool missing fails.
+            for gone in CLAUDE_CHILD_CORE_WRITE {
+                let without: Vec<String> = init.iter().filter(|t| t != gone).cloned().collect();
+                assert!(
+                    !claude_child_init_ok(mode, &without, &servers),
+                    "{mode:?} {gone}"
+                );
+            }
+            // A built-in outside the list fails, however it is named.
+            for extra in ["Task", "Agent", "MultiEdit", "TodoWrite", "Skill"] {
+                let mut with = init.clone();
+                with.push(extra.to_owned());
+                assert!(
+                    !claude_child_init_ok(mode, &with, &servers),
+                    "{mode:?} {extra}"
+                );
+            }
         }
         let plan = claude_child_args(TaskMode::Plan, "/run/o.json", None);
         let at = plan.iter().position(|a| a == "--tools").expect("--tools");

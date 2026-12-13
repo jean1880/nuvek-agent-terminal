@@ -657,6 +657,15 @@ Architectural mandates, standards, and workflows for this codebase.
 
 ## 🔒 Security & Robustness
 
+- **A worker's own folder is not trusted input**: a delegated worker writes its folder, often
+  unsandboxed, so anything read from it can be the worker's own work. Before a change to
+  delegation, launch or a worker's authority goes to review, list every input that change reads
+  (configuration files and their layers, instruction files, MCP definitions and the folder they
+  start in, the environment, files the vendor CLI loads on its own) and say who can write each
+  one: the user, the root thread's checkout, or the worker. Anything the worker can write is
+  never taken as configuration, instructions or a server's working folder; read it from the
+  user's own files or the root thread's checkout, or leave it out. The review checks that list.
+
 - **agy runs only in dangerous permissive mode, and every risk of that is accepted**: headless
   agy has no working way to ask before it acts, so the app never binds it an approval socket
   (`bind_approval`, and a delegated agy in `child.rs`, both return `AGY_PERMISSIVE_ONLY`). Every

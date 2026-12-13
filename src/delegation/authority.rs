@@ -294,17 +294,15 @@ impl ChildAuthority {
         path_auto_matchable(abs, worktree, self.home()) && canonically_inside(abs, worktree)
     }
 
-    /// A sandboxed Claude worker's `Bash` call that stays in the sandbox: allowed without a card
-    /// (the sandbox, not a card, keeps it to the worktree). `Monitor` runs a command the same way
-    /// and is judged alike. `BashOutput`, `KillShell` and `TaskStop` start nothing: they read or
-    /// end a background command the worker already started, so they follow the same conditions.
+    /// (the sandbox, not a card, keeps it to the worktree). `BashOutput`, `KillShell` and
+    /// `TaskStop` start nothing: they read or end a background command the worker already
+    /// started, so they follow the same conditions. `Monitor` is not here: its `ws` form opens a
+    /// socket itself, so the sandbox cannot be assumed to cover it. Anything else that runs
+    /// commands still asks.
     /// Anything else that runs commands still asks.
     fn sandboxed_command(&self, tool: &str, input: &Value) -> bool {
         self.params.driver == Driver::Claude
-            && matches!(
-                tool,
-                "Bash" | "Monitor" | "BashOutput" | "KillShell" | "TaskStop"
-            )
+            && matches!(tool, "Bash" | "BashOutput" | "KillShell" | "TaskStop")
             && self.params.sandboxed.is_some()
             && self.worktree().is_some()
             && self.params.task_mode.writes()
@@ -394,6 +392,17 @@ impl ChildAuthority {
                         None => "to use tools it cannot recognise",
                     }
                 ),
+            };
+        }
+        // `Monitor`'s `ws` form opens a WebSocket itself (no shell, no sandbox): network too.
+        if self.params.driver == Driver::Claude
+            && tool == "Monitor"
+            && input.get("ws").is_some_and(|ws| !ws.is_null())
+            && self.params.capabilities.is_some()
+            && !self.allows(Capability::Network)
+        {
+            return GateVerdict::Deny {
+                reason: "this agent's parent did not allow it network access".to_owned(),
             };
         }
         if self.params.task_mode == TaskMode::Plan {
@@ -1779,11 +1788,24 @@ mod tests {
                 assert!(is_allow(&gate.judge(tool, &shell, None)), "{tool}");
                 assert!(is_deny(&declared_edit.judge(tool, &shell, None)), "{tool}");
             }
-            // `Monitor` runs a command: judged as `Bash`, escape field included, and a nested
-            // agent launch through it is refused.
-            assert!(is_allow(&gate.judge("Monitor", &ls, None)), "{mode:?}");
-            let out = json!({"command": "ls", "dangerouslyDisableSandbox": true});
-            assert_eq!(gate.judge("Monitor", &out, None), GateVerdict::Defer);
+            // `Monitor` is not covered by the sandbox (its `ws` form opens a socket itself): it
+            // always asks, and a nested agent launch through it is refused.
+            assert_eq!(
+                gate.judge("Monitor", &ls, None),
+                GateVerdict::Defer,
+                "{mode:?}"
+            );
+            // The `ws` form needs `network` when capabilities are declared.
+            let ws = json!({"ws": {"url": "wss://example.com/s"}, "description": "d", "timeout_ms": 1000});
+            assert_eq!(gate.judge("Monitor", &ws, None), GateVerdict::Defer);
+            let exec_only = f.gate_with(Driver::Claude, mode, Some(vec![Capability::Exec]));
+            assert!(is_deny(&exec_only.judge("Monitor", &ws, None)));
+            let net = f.gate_with(
+                Driver::Claude,
+                mode,
+                Some(vec![Capability::Exec, Capability::Network]),
+            );
+            assert_eq!(net.judge("Monitor", &ws, None), GateVerdict::Defer);
             assert!(is_deny(&gate.judge(
                 "Monitor",
                 &json!({"command": "claude -p x"}),

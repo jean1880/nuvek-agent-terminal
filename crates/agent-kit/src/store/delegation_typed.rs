@@ -480,6 +480,14 @@ enum Front {
     Done(Verdict<ReplayOutcome>),
 }
 
+/// One of an event's links as a page unit reads it: with its worker's depth.
+struct UnitLink {
+    worker_id: String,
+    run_id: Option<String>,
+    category: String,
+    depth: i64,
+}
+
 // ---------------------------------------------------------------------------------------------
 // The store API
 // ---------------------------------------------------------------------------------------------
@@ -2466,13 +2474,29 @@ impl Store {
         caller: &str,
         mailbox: bool,
     ) -> Result<Option<PageUnit>> {
-        let (at, json): (i64, String) = self.conn.query_row(
-            "SELECT at, envelope_json FROM events WHERE seq = ?1",
-            params![seq],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let (at, json): (i64, String) = self
+            .conn
+            .prepare_cached("SELECT at, envelope_json FROM events WHERE seq = ?1")?
+            .query_row(params![seq], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let env: Envelope = serde_json::from_str(&json)?;
-        let links = self.delegation_event_links(seq)?;
+        // The event's links with each worker's depth, in one query.
+        let links = self
+            .conn
+            .prepare_cached(
+                "SELECT l.worker_id, l.run_id, l.category, COALESCE(w.depth, 0)
+                 FROM delegation_event_links l
+                 LEFT JOIN delegation_workers w ON w.id = l.worker_id
+                 WHERE l.event_seq = ?1 ORDER BY l.worker_id",
+            )?
+            .query_map(params![seq], |r| {
+                Ok(UnitLink {
+                    worker_id: r.get(0)?,
+                    run_id: r.get(1)?,
+                    category: r.get(2)?,
+                    depth: r.get(3)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
         // An event is linked to its worker and every ancestor; the page names the deepest
         // in scope (the worker it came from), never whichever ancestor id sorts first.
         let mut in_scope = None;
@@ -2481,9 +2505,8 @@ impl Store {
             .iter()
             .filter(|l| scope.contains(l.worker_id.as_str()))
         {
-            let depth = self.delegation_worker(&l.worker_id)?.map_or(0, |w| w.depth);
-            if depth > deepest {
-                deepest = depth;
+            if l.depth > deepest {
+                deepest = l.depth;
                 in_scope = Some(l);
             }
         }

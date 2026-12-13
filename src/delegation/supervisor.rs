@@ -4101,6 +4101,7 @@ impl Supervisor {
                         let mut after = None;
                         let mut run = None;
                         let mut generation = ProcessGeneration(0);
+                        let links = s.delegation_links_in(&w.id, thread, high_water)?;
                         'pages: loop {
                             let page = s.events(thread, after, 256)?;
                             if page.is_empty() {
@@ -4109,17 +4110,12 @@ impl Supervisor {
                             for (seq, envelope) in page {
                                 if seq>high_water {break 'pages;}
                                 after = Some(seq);
-                                let mut own = None;
-                                for link in s
-                                    .delegation_event_links(seq)?
-                                    .into_iter()
-                                    .filter(|l| l.worker_id == w.id)
-                                {
-                                    own = Some((
-                                        ProcessGeneration::from_stored(link.process_generation),
-                                        link.run_id.and_then(|r| RunId::parse(&r).ok()),
-                                    ));
-                                }
+                                let own = links.get(&seq).map(|(stored, run)| {
+                                    (
+                                        ProcessGeneration::from_stored(*stored),
+                                        run.as_deref().and_then(|r| RunId::parse(r).ok()),
+                                    )
+                                });
                                 let (at_generation, at_run) =
                                     own.unwrap_or_else(|| (generation, run.clone()));
                                 // An image may be stored once a later run began: its run is its

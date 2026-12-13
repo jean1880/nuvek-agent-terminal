@@ -437,15 +437,23 @@ impl Workers {
     }
 
     /// What a message `from` one worker `to` another says of their cards: told by the one that
-    /// started it, or said back to that one.
-    fn heard(&self, from: &WorkerId, to: &WorkerId) -> News {
-        let starter = self.worker(from.as_str());
-        let up = starter.is_some_and(|w| w.summary.parent_id.as_ref() == Some(to));
+    /// started it, said back to that one, or (for peers) up from the sender and down to the
+    /// recipient along their tree lines.
+    fn heard(&self, from: &WorkerId, to: &WorkerId) -> Vec<News> {
+        let sender = self.worker(from.as_str());
+        let recipient = self.worker(to.as_str());
+        let up = sender.is_some_and(|w| w.summary.parent_id.as_ref() == Some(to));
         if up {
-            News::Said(from.as_str().to_owned())
-        } else {
-            News::Told(to.as_str().to_owned())
+            return vec![News::Said(from.as_str().to_owned())];
         }
+        let down = recipient.is_some_and(|w| w.summary.parent_id.as_ref() == Some(from));
+        if down || sender.is_none() {
+            return vec![News::Told(to.as_str().to_owned())];
+        }
+        vec![
+            News::Said(from.as_str().to_owned()),
+            News::Told(to.as_str().to_owned()),
+        ]
     }
 
     pub(super) fn summaries(&self) -> Vec<SubagentSummary> {
@@ -718,8 +726,9 @@ impl WorkerSubscriber for Subscriber {
         let Some(inner) = view.and_then(|view| view.imp().inner.borrow().clone()) else {
             return;
         };
-        let news = inner.delegation.borrow().heard(from, to);
-        inner.activity_panel.tell(news);
+        for news in inner.delegation.borrow().heard(from, to) {
+            inner.activity_panel.tell(news);
+        }
         inner.queue_worker_flush();
     }
     fn registry(&self, root_thread: &str, workers: &[WorkerSummary]) {
@@ -1910,9 +1919,18 @@ pub(crate) mod tests {
         // Whichever of the two a message is between is the one whose line it runs along.
         let [root, one, two] = ["w_rootroot", "w_childone", "w_childtwo"]
             .map(|id| WorkerId::parse(id).expect("worker"));
-        assert_eq!(workers.heard(&one, &two), News::Told("w_childtwo".into()));
-        assert_eq!(workers.heard(&two, &one), News::Said("w_childtwo".into()));
-        assert_eq!(workers.heard(&root, &one), News::Told("w_childone".into()));
+        assert_eq!(
+            workers.heard(&one, &two),
+            vec![News::Told("w_childtwo".into())]
+        );
+        assert_eq!(
+            workers.heard(&two, &one),
+            vec![News::Said("w_childtwo".into())]
+        );
+        assert_eq!(
+            workers.heard(&root, &one),
+            vec![News::Told("w_childone".into())]
+        );
         let parents: Vec<_> = workers.summaries().into_iter().map(|a| a.parent).collect();
         assert_eq!(
             parents,
@@ -3274,6 +3292,26 @@ pub(crate) mod tests {
         assert_eq!(
             super::super::subagents::count_text(&agents),
             "2 active · 1 finished"
+        );
+    }
+
+    #[test]
+    fn heard_maps_parent_child_and_peer_messages_to_card_pulses() {
+        let root = WorkerId::parse("w_root0000").unwrap();
+        let a = WorkerId::parse("w_workerAA").unwrap();
+        let b = WorkerId::parse("w_workerBB").unwrap();
+        let mut wa = summary(a.as_str(), "r_firstRun");
+        wa.parent_id = Some(root.clone());
+        let mut wb = summary(b.as_str(), "r_secondRun");
+        wb.parent_id = Some(root.clone());
+        let mut workers = Workers::default();
+        workers.registry(&[wa, wb]);
+
+        assert_eq!(workers.heard(&root, &a), vec![News::Told(a.to_string())]);
+        assert_eq!(workers.heard(&a, &root), vec![News::Said(a.to_string())]);
+        assert_eq!(
+            workers.heard(&a, &b),
+            vec![News::Said(a.to_string()), News::Told(b.to_string())]
         );
     }
 }

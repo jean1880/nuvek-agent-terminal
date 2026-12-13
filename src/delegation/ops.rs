@@ -2131,12 +2131,19 @@ impl Supervisor {
                 return Err(error(ErrorCode::StaleRun, "target run ended"));
             }
         }
-        if w.row.parent_id.as_deref() == Some(from.as_str()) {
+        let sender_unavailable = state
+            .workers
+            .get(from)
+            .is_none_or(|s| s.row.state == "closed" || s.row.delegation_status == "restricted");
+        if sender_unavailable {
+            return Err(error(ErrorCode::AuthorityDenied, "sender unavailable"));
+        }
+        if w.row.parent_id.is_some() {
             let mode = w.row.task_mode_kind();
             if mode.is_none_or(|m| !permits(self.principal_mode(from), m)) {
                 return Err(error(
                     ErrorCode::AuthorityDenied,
-                    "child mode exceeds sender authority",
+                    "recipient mode exceeds sender authority",
                 ));
             }
         }

@@ -935,11 +935,9 @@ impl ToolRequest {
             }
             ToolRequest::Send(r) => {
                 check_bytes("text", &r.text, 1, limits.max_message_bytes)?;
-                let dir = match r.target {
-                    Target::Parent => Direction::ChildToParent,
-                    Target::Worker(_) => Direction::ParentToChild,
-                };
-                if !kind_allowed(dir, r.kind) {
+                if matches!(r.target, Target::Parent)
+                    && !kind_allowed(Direction::ChildToParent, r.kind)
+                {
                     return Err(ToolError::invalid("kind", "not_allowed_for_target"));
                 }
                 Ok(())
@@ -2545,12 +2543,14 @@ mod tests {
         .expect_err("writer on shared");
         assert_eq!(e.code, ErrorCode::UnsupportedWorkspace);
         assert_eq!(field_of(&e).as_deref(), Some("workspace"));
-        // Kinds by direction.
-        assert_invalid(
+        // Kinds by direction: `target: "parent"` is statically child→parent (never instruction);
+        // `target: "w_..."` may be a child or a peer, so direction-specific kinds are checked
+        // once the tree relationship is resolved.
+        assert!(parse(
             ToolName::CrossAgentSend,
             with(send_example(), "kind", json!("report")),
-            "kind",
-        );
+        )
+        .is_ok());
         assert_invalid(
             ToolName::CrossAgentSend,
             with(

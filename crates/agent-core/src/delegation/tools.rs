@@ -135,9 +135,11 @@ impl ToolName {
             }
             ToolName::CrossAgentSend => {
                 "agent-terminal cross-agent delegation: send a message to a child worker \
-                 (instruction or reply) or to your parent (report, question or reply). delivery \
-                 auto, this_run (the child's running turn, where supported) or next_turn. Pass \
-                 an idempotency_key."
+                 (instruction or reply), to your parent (report, question or reply), or to \
+                 another worker in the same root's tree (instruction, report, question or reply; \
+                 your mode is the ceiling, and the recipient's parent is woken with the message \
+                 when that parent is the root). delivery auto, this_run (the recipient's running \
+                 turn, where supported) or next_turn. Pass an idempotency_key."
             }
             ToolName::CrossAgentRead => {
                 "agent-terminal cross-agent delegation: read a page of events and messages from \

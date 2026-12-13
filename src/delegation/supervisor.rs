@@ -2848,6 +2848,8 @@ mod tests {
     mod delivery_tests;
     /// The Local agent as a delegated child and as a parent, on the real runner.
     mod local_tests;
+    /// Peer (sibling and cousin) messaging under one root, mode ceilings, parent wakes and revocations.
+    mod peer_tests;
     /// Slow and failed writes of the store writer.
     mod stall_tests;
     /// Worker status, run agreement, startup deadlines and paging errors (PR-E).
@@ -4471,10 +4473,17 @@ impl Supervisor {
                 }
             }
             state.waits.retain(|_, w| !effect.kill_tokens.contains(w));
-            // The store cancels the covered workers' queued messages: their entries go too.
+            // The store cancels queued messages whose recipient or sender was covered: their
+            // entries go too.
             state.deferred.retain(|worker, _| {
                 !effect.kill_tokens.contains(worker) && !(effect.bump && covered.contains(worker))
             });
+            for q in state.deferred.values_mut() {
+                q.retain(|entry| {
+                    !effect.kill_tokens.contains(&entry.input.from)
+                        && !(effect.bump && covered.contains(&entry.input.from))
+                });
+            }
             state
                 .controls
                 .retain(|_, entry| !effect.kill_tokens.contains(&entry.worker));
@@ -4596,7 +4605,9 @@ impl Supervisor {
                     input.epoch = after;
                 }
                 for entry in deferred.get_mut(id).into_iter().flatten() {
-                    if entry.input.epoch == before {
+                    let sender_ok = !revoked.effect.kill_tokens.contains(&entry.input.from)
+                        && !fences.get(&entry.input.from).is_some_and(|f| *f >= before);
+                    if sender_ok && entry.input.epoch == before {
                         entry.input.epoch = after;
                     }
                 }

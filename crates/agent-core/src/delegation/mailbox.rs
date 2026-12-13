@@ -38,9 +38,33 @@ impl MessageKind {
 pub enum Direction {
     ParentToChild,
     ChildToParent,
+    /// Between two workers under the same root where neither is the other's parent
+    /// (siblings, cousins, or other relatives in the tree).
+    Peer,
+}
+
+/// Resolves the message direction between `sender` and `recipient` within the same root's tree.
+/// Returns `None` when `sender == recipient` or when `recipient` is the root (`recipient_parent`
+/// is `None`) and `sender` is not a direct child of it.
+pub fn resolve_direction(
+    sender: &str,
+    sender_parent: Option<&str>,
+    recipient: &str,
+    recipient_parent: Option<&str>,
+) -> Option<Direction> {
+    if recipient_parent == Some(sender) {
+        Some(Direction::ParentToChild)
+    } else if sender_parent == Some(recipient) {
+        Some(Direction::ChildToParent)
+    } else if recipient != sender && recipient_parent.is_some() {
+        Some(Direction::Peer)
+    } else {
+        None
+    }
 }
 
 /// Parent→child: `instruction`, `reply`. Child→parent: `report`, `question`, `reply`.
+/// Peer (sibling/cousin/relative under the same root): any kind.
 pub fn kind_allowed(dir: Direction, kind: MessageKind) -> bool {
     match (dir, kind) {
         (Direction::ParentToChild, MessageKind::Instruction | MessageKind::Reply) => true,
@@ -50,6 +74,13 @@ pub fn kind_allowed(dir: Direction, kind: MessageKind) -> bool {
             MessageKind::Report | MessageKind::Question | MessageKind::Reply,
         ) => true,
         (Direction::ChildToParent, MessageKind::Instruction) => false,
+        (
+            Direction::Peer,
+            MessageKind::Instruction
+            | MessageKind::Report
+            | MessageKind::Question
+            | MessageKind::Reply,
+        ) => true,
     }
 }
 
@@ -741,12 +772,15 @@ mod tests {
 
     #[test]
     fn kinds_follow_the_direction_rules() {
-        let allowed: Vec<(Direction, MessageKind)> =
-            [Direction::ParentToChild, Direction::ChildToParent]
-                .into_iter()
-                .flat_map(|d| MessageKind::ALL.into_iter().map(move |k| (d, k)))
-                .filter(|(d, k)| kind_allowed(*d, *k))
-                .collect();
+        let allowed: Vec<(Direction, MessageKind)> = [
+            Direction::ParentToChild,
+            Direction::ChildToParent,
+            Direction::Peer,
+        ]
+        .into_iter()
+        .flat_map(|d| MessageKind::ALL.into_iter().map(move |k| (d, k)))
+        .filter(|(d, k)| kind_allowed(*d, *k))
+        .collect();
         assert_eq!(
             allowed,
             vec![
@@ -755,6 +789,10 @@ mod tests {
                 (Direction::ChildToParent, MessageKind::Report),
                 (Direction::ChildToParent, MessageKind::Question),
                 (Direction::ChildToParent, MessageKind::Reply),
+                (Direction::Peer, MessageKind::Instruction),
+                (Direction::Peer, MessageKind::Report),
+                (Direction::Peer, MessageKind::Question),
+                (Direction::Peer, MessageKind::Reply),
             ]
         );
     }

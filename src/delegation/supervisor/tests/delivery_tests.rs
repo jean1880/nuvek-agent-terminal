@@ -225,6 +225,7 @@ fn a_follow_up_reserved_under_a_stale_epoch_is_refused_as_stale() {
                 source: crate::delegation::seam::InputSource::Message {
                     id: MessageId::from_suffix(&"5".repeat(32)).unwrap(),
                     kind: agent_core::delegation::mailbox::MessageKind::Instruction,
+                    direction: agent_core::delegation::mailbox::Direction::ParentToChild,
                 },
                 from: root.clone(),
                 from_label: "root".into(),
@@ -853,6 +854,7 @@ fn an_answer_past_eight_parts_is_cut_and_its_wake_fits_with_other_news() {
             driver: Driver::Claude,
             model: None,
             outcome: Outcome::Completed,
+            recipient: None,
             text,
             shown: Shown::Event(1),
         };
@@ -961,6 +963,7 @@ fn an_undelivered_follow_up_ends_its_run_failed_and_records_it() {
                 source: crate::delegation::seam::InputSource::Message {
                     id: MessageId::from_suffix(&"6".repeat(32)).unwrap(),
                     kind: agent_core::delegation::mailbox::MessageKind::Instruction,
+                    direction: agent_core::delegation::mailbox::Direction::ParentToChild,
                 },
                 from: root.clone(),
                 from_label: "root".into(),

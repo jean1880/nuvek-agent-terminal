@@ -735,6 +735,14 @@ Architectural mandates, standards, and workflows for this codebase.
   after 15 minutes, and every 30 while the same run goes on, a "still running" notice goes on the
   child's page, where its parent's wait and read see it, and wakes a root parent
   (`Supervisor::arm_check_in`); a timer for a run that ended or was replaced says nothing.
+  Peer messages (`Direction::Peer`) go between any two non-root workers under the same root
+  (siblings, cousins or other relatives, excluding self and cross-root targets, which are refused
+  `not_found`): they accept any `MessageKind`, enforce the sender's mode ceiling at acceptance
+  and dispatch (`delivery_allowed`, `dispatch_check`), wake the recipient's parent when that
+  parent is the root (`Outcome::PeerMessage`, redacted before `WAKE_BUDGET` and dropped after a
+  stop), pulse both cards along their tree lines via `WorkerSubscriber::spoke`, and fail/cancel
+  when either sender or recipient is closed or revoked (`latch_revoke`, `revoke_delegation`,
+  `fail_undispatched`, `drain_deferred`).
 - **Closing or losing one worker never leaves its siblings stale**: a `Close` or
   `GenerationExited` bumps the tree's authority epoch to fence what was in flight and revokes
   only that subtree; `commit_revoke` moves every other worker's token from the replaced epoch to

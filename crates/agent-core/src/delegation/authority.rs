@@ -155,7 +155,7 @@ pub fn workspace_allowed(mode: TaskMode, ws: &WorkspaceRequest) -> Result<(), Er
     }
 }
 
-/// Every parent→child delivery, any kind: the recipient's `task_mode` must be within the
+/// Every parent→child or peer delivery, any kind: the recipient's `task_mode` must be within the
 /// sender's live ceiling (an unknown recipient mode is refused). Child→parent: kind rules only.
 /// Called at acceptance and again at dispatch.
 pub fn delivery_allowed(
@@ -169,7 +169,7 @@ pub fn delivery_allowed(
     }
     match dir {
         Direction::ChildToParent => Ok(()),
-        Direction::ParentToChild => match recipient_mode {
+        Direction::ParentToChild | Direction::Peer => match recipient_mode {
             Some(m) if permits(sender_mode, m) => Ok(()),
             _ => Err(ErrorCode::AuthorityDenied),
         },
@@ -609,7 +609,11 @@ mod tests {
             MessageKind::Question,
             MessageKind::Reply,
         ];
-        for dir in [Direction::ParentToChild, Direction::ChildToParent] {
+        for dir in [
+            Direction::ParentToChild,
+            Direction::ChildToParent,
+            Direction::Peer,
+        ] {
             for kind in kinds {
                 let r = delivery_allowed(dir, kind, Mode::AcceptEdits, Some(TaskMode::Ask));
                 let expected = if kind_allowed(dir, kind) {
@@ -619,6 +623,45 @@ mod tests {
                 };
                 assert_eq!(r, expected, "{dir:?} {kind:?}");
             }
+        }
+        // Peer sends obey the sender's mode ceiling for every kind: a Plan worker cannot
+        // message a writing sibling, while a Plan→Plan peer send is allowed.
+        for kind in kinds {
+            assert_eq!(
+                delivery_allowed(Direction::Peer, kind, Mode::Plan, Some(TaskMode::Ask)),
+                Err(ErrorCode::AuthorityDenied),
+                "Plan -> Ask peer {kind:?}"
+            );
+            assert_eq!(
+                delivery_allowed(
+                    Direction::Peer,
+                    kind,
+                    Mode::Plan,
+                    Some(TaskMode::AcceptEdits)
+                ),
+                Err(ErrorCode::AuthorityDenied),
+                "Plan -> AcceptEdits peer {kind:?}"
+            );
+            assert_eq!(
+                delivery_allowed(Direction::Peer, kind, Mode::Plan, Some(TaskMode::Plan)),
+                Ok(()),
+                "Plan -> Plan peer {kind:?}"
+            );
+            assert_eq!(
+                delivery_allowed(
+                    Direction::Peer,
+                    kind,
+                    Mode::Ask,
+                    Some(TaskMode::AcceptEdits)
+                ),
+                Err(ErrorCode::AuthorityDenied),
+                "Ask -> AcceptEdits peer {kind:?}"
+            );
+            assert_eq!(
+                delivery_allowed(Direction::Peer, kind, Mode::AcceptEdits, None),
+                Err(ErrorCode::AuthorityDenied),
+                "unknown recipient mode peer {kind:?}"
+            );
         }
         // A child→parent report is judged by kind only.
         assert_eq!(

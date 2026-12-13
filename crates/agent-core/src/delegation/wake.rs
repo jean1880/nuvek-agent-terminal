@@ -37,6 +37,8 @@ pub enum Outcome {
     Failed,
     /// A message it sent its parent (`cross_agent_send` to `parent`): a report, a question.
     Message,
+    /// A message it sent to another worker in the same tree (wakes the recipient's parent).
+    PeerMessage,
     /// Its run has been going a long while. Only news: the run goes on, nothing is stopped.
     StillRunning,
 }
@@ -48,9 +50,17 @@ impl Outcome {
             Self::Interrupted => "finished: interrupted",
             Self::Failed => "finished: failed",
             Self::Message => "sent you a message",
+            Self::PeerMessage => "sent a peer a message",
             Self::StillRunning => "is still running",
         }
     }
+}
+
+/// The recipient of a [`Outcome::PeerMessage`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerRecipient {
+    pub worker: WorkerId,
+    pub name: String,
 }
 
 /// How the parent could already have been shown an item: the sub-agent's event (by its sequence
@@ -71,6 +81,8 @@ pub struct Item {
     pub driver: Driver,
     pub model: Option<String>,
     pub outcome: Outcome,
+    /// The recipient worker when `outcome` is [`Outcome::PeerMessage`].
+    pub recipient: Option<PeerRecipient>,
     /// The result or report, as the sub-agent wrote it (redacted again when framed).
     pub text: String,
     pub shown: Shown,
@@ -336,6 +348,18 @@ fn header(item: &Item) -> String {
         .filter(|m| !m.is_empty())
         .map(|m| format!(" · {}", header_text(m, 128)))
         .unwrap_or_default();
+    if item.outcome == Outcome::PeerMessage {
+        if let Some(to) = &item.recipient {
+            return format!(
+                "{MARKER} Sub-agent {} ({}{model}, {}) sent {} ({}) a message.",
+                header_text(&item.name, 128),
+                item.driver.info().key,
+                item.worker,
+                header_text(&to.name, 128),
+                to.worker,
+            );
+        }
+    }
     format!(
         "{MARKER} Sub-agent {} ({}{model}, {}) {}.",
         header_text(&item.name, 128),
@@ -456,6 +480,7 @@ mod tests {
             driver: Driver::Agy,
             model: Some("gemini-pro".into()),
             outcome,
+            recipient: None,
             text: text.into(),
             shown,
         }
@@ -701,6 +726,7 @@ mod tests {
                 driver: Driver::Claude,
                 model: Some("模".repeat(300)),
                 outcome: Outcome::Message,
+                recipient: None,
                 text: text.clone(),
                 shown: Shown::Event(n as i64),
             })
@@ -721,5 +747,33 @@ mod tests {
         let framed = frame(&many, 0, WAKE_BUDGET);
         assert!(framed.contains(many[MAX_PENDING - 1].worker.as_str()));
         assert!(framed.contains("earlier sub-agent notification(s) did not fit"));
+    }
+
+    #[test]
+    fn peer_message_wake_names_both_workers_and_redacts_before_cut() {
+        let secret = format!("ghp_{}", "P".repeat(36));
+        let item = Item {
+            worker: worker('a'),
+            run: None,
+            name: "worker-a".into(),
+            driver: Driver::Claude,
+            model: Some("claude-sonnet".into()),
+            outcome: Outcome::PeerMessage,
+            recipient: Some(PeerRecipient {
+                worker: worker('b'),
+                name: format!("worker-b {secret}"),
+            }),
+            text: format!("{secret} {}", "z".repeat(40_000)),
+            shown: Shown::Message(MessageId::from_suffix(&"m".repeat(32)).unwrap()),
+        };
+        let text = frame(&[item], 0, WAKE_BUDGET);
+        assert!(text.len() <= WAKE_BUDGET, "{} bytes", text.len());
+        assert!(!text.contains(&secret));
+        assert!(!text.contains("ghp_PPPP"));
+        assert!(text.contains(&format!(
+            "Sub-agent worker-a (claude · claude-sonnet, {}) sent worker-b",
+            worker('a')
+        )));
+        assert!(text.contains(&format!("({}) a message.", worker('b'))));
     }
 }

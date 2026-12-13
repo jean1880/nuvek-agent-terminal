@@ -3,7 +3,7 @@ use super::seam::{DelegatedInput, DelegatedOutcome, InputSource};
 use super::supervisor::{error, Supervisor};
 use agent_core::delegation::authority::delivery_allowed;
 use agent_core::delegation::mailbox::{
-    plan_delivery, DeliveryPlan, DeliveryState, Direction, TargetRuntime,
+    plan_delivery, resolve_direction, DeliveryPlan, DeliveryState, Direction, TargetRuntime,
 };
 use agent_core::delegation::wire::Delivery as DeliveryPolicy;
 use agent_core::delegation::wire::*;
@@ -96,16 +96,13 @@ impl Supervisor {
             if to.root != from.root {
                 return Err(error(ErrorCode::NotFound, "unknown worker"));
             }
-            let dir = if to.row.parent_id.as_deref() == Some(caller.as_str()) {
-                Direction::ParentToChild
-            } else if from.row.parent_id.as_deref() == Some(target.as_str()) {
-                Direction::ChildToParent
-            } else {
-                return Err(error(
-                    ErrorCode::NotFound,
-                    "messages only go between a worker and its parent",
-                ));
-            };
+            let dir = resolve_direction(
+                caller.as_str(),
+                from.row.parent_id.as_deref(),
+                target.as_str(),
+                to.row.parent_id.as_deref(),
+            )
+            .ok_or_else(|| error(ErrorCode::NotFound, "unknown worker"))?;
             delivery_allowed(
                 dir,
                 r.kind,
@@ -125,7 +122,7 @@ impl Supervisor {
             )
             .map_err(|c| error(c, "delivery cannot target this run"))?
         };
-        let plan = if direction == Direction::ParentToChild
+        let plan = if direction != Direction::ChildToParent
             && self.state.borrow().workers[&target].dispatching
         {
             DeliveryPlan::QueueNextTurn
@@ -134,7 +131,7 @@ impl Supervisor {
         };
         // From here to the delivery, the recipient is never paused to make room: the readiness
         // read now must still hold once the acceptance is in. Dropped on every return.
-        let _hold = (direction == Direction::ParentToChild).then(|| self.hold_delivery(&target));
+        let _hold = (direction != Direction::ChildToParent).then(|| self.hold_delivery(&target));
         let needs_rebind = |sup: &Self| {
             let state = sup.state.borrow();
             state.workers.get(&target).is_some_and(|w| {
@@ -170,7 +167,7 @@ impl Supervisor {
             Vec::new(),
         );
         let (accepted, _) = self
-            .accept(a, !needs_queue && direction == Direction::ParentToChild)
+            .accept(a, !needs_queue && direction != Direction::ChildToParent)
             .await?;
         let a = match accepted {
             Accepted::Replay(r) => return super::ops::replay_value(r),
@@ -196,13 +193,27 @@ impl Supervisor {
             .message
             .clone()
             .ok_or_else(|| error(ErrorCode::InternalError, "send accepted without a message"))?;
+        if direction == Direction::Peer {
+            // A sibling or cousin message also wakes the recipient's parent (when that parent is
+            // the root), as a worker's report does.
+            self.queue_peer_wake(
+                caller,
+                &target,
+                &r.text,
+                agent_core::delegation::wake::Shown::Message(id.clone()),
+            );
+        }
         let label = self.state.borrow().workers[caller].row.name.clone();
         let entry = Delivery {
             worker: target.clone(),
             input: DelegatedInput {
                 operation: a.operation.clone(),
                 epoch,
-                source: InputSource::Message { id, kind: r.kind },
+                source: InputSource::Message {
+                    id,
+                    kind: r.kind,
+                    direction,
+                },
                 from: caller.clone(),
                 from_label: label,
                 text: agent_core::redact::redact(&r.text),
@@ -1092,6 +1103,7 @@ mod tests {
                 source: InputSource::Message {
                     id: MessageId::from_suffix(&id.repeat(32)).unwrap(),
                     kind: MessageKind::Instruction,
+                    direction: Direction::ParentToChild,
                 },
                 from: WorkerId::from_suffix(&"f".repeat(32)).unwrap(),
                 from_label: "parent".into(),

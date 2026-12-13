@@ -958,15 +958,13 @@ impl Store {
             Some(r) if r.root_id == root.id => r,
             _ => return Ok(Err(ToolError::new(ErrorCode::NotFound, "unknown worker"))),
         };
-        let direction = if principal.parent_id.as_deref() == Some(recipient.id.as_str()) {
-            Direction::ChildToParent
-        } else if recipient.parent_id.as_deref() == Some(principal.id.as_str()) {
-            Direction::ParentToChild
-        } else {
-            return Ok(Err(ToolError::new(
-                ErrorCode::NotFound,
-                "messages go between a worker and its parent",
-            )));
+        let Some(direction) = agent_core::delegation::mailbox::resolve_direction(
+            principal.id.as_str(),
+            principal.parent_id.as_deref(),
+            recipient.id.as_str(),
+            recipient.parent_id.as_deref(),
+        ) else {
+            return Ok(Err(ToolError::new(ErrorCode::NotFound, "unknown worker")));
         };
         if !kind_allowed(direction, req.kind) {
             return Ok(Err(ToolError::invalid("kind", "direction")));
@@ -977,7 +975,7 @@ impl Store {
                 "the worker is closed",
             )));
         }
-        if direction == Direction::ParentToChild
+        if direction != Direction::ChildToParent
             && recipient.delegation_status == name_of(&DelegationStatusCode::Restricted)
         {
             return Ok(Err(ToolError::new(
@@ -1223,10 +1221,9 @@ impl Store {
         // The event first: the message row records its seq (its page unit), frozen at insert.
         let sender = self.worker_row(&worker_id(&row.sender_worker_id)?)?;
         let recipient = self.worker_row(&worker_id(&row.recipient_worker_id)?)?;
-        let child = if direction == Direction::ParentToChild {
-            &recipient
-        } else {
-            &sender
+        let child = match direction {
+            Direction::ParentToChild | Direction::Peer => &recipient,
+            Direction::ChildToParent => &sender,
         };
         let thread = self.event_thread(child)?;
         let env = Envelope::new(Event::DelegatedMessage {
@@ -1323,11 +1320,14 @@ impl Store {
         Ok(true)
     }
 
-    fn is_parent_to_child(&self, m: &str) -> Result<bool> {
+    /// Whether `m` is a delivery dispatched to a worker (parent→child or peer), as opposed to
+    /// child→parent mailbox data.
+    fn is_dispatched_delivery(&self, m: &str) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM delegation_messages m
-                 JOIN delegation_workers r ON r.id = m.recipient_worker_id
-                 WHERE m.id = ?1 AND r.parent_id = m.sender_worker_id)",
+                 JOIN delegation_workers s ON s.id = m.sender_worker_id
+                 WHERE m.id = ?1
+                   AND (s.parent_id IS NULL OR s.parent_id != m.recipient_worker_id))",
             params![m],
             |r| r.get(0),
         )?)
@@ -1373,9 +1373,9 @@ impl Store {
         self.step_operation(&op, OperationState::Failed, Some(&stored), now)?;
         let mut cancelled = Vec::new();
         for m in self.messages_of_operation(&row.id)? {
-            // Only a delivery that would drive a child is cancelled; a child→parent entry is
+            // Only a delivery that would drive a worker is cancelled; a child→parent entry is
             // mailbox data and stays as it is.
-            if !self.is_parent_to_child(&m)? {
+            if !self.is_dispatched_delivery(&m)? {
                 continue;
             }
             if self.try_step_message(&m, message, None, now)? {
@@ -1633,8 +1633,8 @@ impl Store {
             let row = s
                 .delegation_message(m.as_str())?
                 .ok_or_else(|| StoreError::NotFound(m.to_string()))?;
-            if !s.is_parent_to_child(m.as_str())? {
-                return Err(illegal("only a delivery to a child is requeued"));
+            if !s.is_dispatched_delivery(m.as_str())? {
+                return Err(illegal("only a delivery to a worker is requeued"));
             }
             let from: DeliveryState = parse_name("delivery state", &row.delivery_state)?;
             let policy: Delivery = parse_name("delivery policy", &row.delivery_policy)?;
@@ -1940,23 +1940,25 @@ impl Store {
                     self.set_delegation_carried_epoch(&row.id, i64_of(out.authority_epoch))?;
                 }
             }
-            // Queued parent→child deliveries of no operation (continuations) go too, when the
-            // event covers their recipient; child→parent mailbox entries are data and stay as
+            // Queued deliveries to workers (parent→child or peer) of no operation go too, when
+            // the event covers either side; child→parent mailbox entries are data and stay as
             // they are.
-            let queued: Vec<(String, String)> = {
+            let queued: Vec<(String, String, String)> = {
                 let mut stmt = self.conn.prepare(
-                    "SELECT m.id, m.recipient_worker_id FROM delegation_messages m
-                     JOIN delegation_workers r ON r.id = m.recipient_worker_id
+                    "SELECT m.id, m.sender_worker_id, m.recipient_worker_id
+                     FROM delegation_messages m
+                     JOIN delegation_workers s ON s.id = m.sender_worker_id
                      WHERE m.root_id = ?1 AND m.delivery_state IN ('queued', 'queued_next_turn')
-                       AND r.parent_id = m.sender_worker_id ORDER BY m.rowid",
+                       AND (s.parent_id IS NULL OR s.parent_id != m.recipient_worker_id)
+                     ORDER BY m.rowid",
                 )?;
                 let ids = stmt
-                    .query_map(params![root.id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .query_map(params![root.id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 ids
             };
-            for (m, recipient) in queued {
-                if !in_scope(Some(recipient.as_str())) {
+            for (m, sender, recipient) in queued {
+                if !in_scope(Some(recipient.as_str())) && !in_scope(Some(sender.as_str())) {
                     continue;
                 }
                 if self.try_step_message(&m, DeliveryState::Cancelled, None, now)? {
@@ -2699,7 +2701,7 @@ impl Store {
                 if row.kind == name_of(&OperationKind::Send) {
                     let mut to_child = false;
                     for m in s.messages_of_operation(&row.id)? {
-                        to_child |= s.is_parent_to_child(&m)?;
+                        to_child |= s.is_dispatched_delivery(&m)?;
                     }
                     if !to_child {
                         continue;

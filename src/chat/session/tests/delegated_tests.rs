@@ -251,6 +251,7 @@ fn instruction(plan: DeliveryPlan, text: &str) -> DelegatedInput {
         InputSource::Message {
             id: MessageId::from_suffix("message01").expect("message id"),
             kind: MessageKind::Instruction,
+            direction: agent_core::delegation::mailbox::Direction::ParentToChild,
         },
         plan,
         text,

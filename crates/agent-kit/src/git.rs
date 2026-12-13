@@ -948,11 +948,8 @@ fn take_checkpoint_capped(
 const DIFF: &[&str] = &["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M"];
 
 /// Above this many changed lines the diff text is not fetched at all, only
-/// its file list: the whole of `git diff` is read into memory before it is
-/// cut to [`crate::diff::MAX_DIFF_BYTES`], so this bounds that read.
-///
-/// Ceiling: a single enormous line (a minified file) can still be large.
-/// Upgrade path: stream the output and stop reading at the cap.
+/// its file list: a diff that size is not one to read in the panel. Memory is
+/// bounded apart from this, by [`capped_diff`].
 const MAX_FETCHED_DIFF_LINES: u64 = 200_000;
 
 /// The empty tree's id in this repository's hash (SHA-1 or SHA-256), the

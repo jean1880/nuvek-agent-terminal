@@ -1352,6 +1352,11 @@ The graph is a snapshot: confirm what it says in the source before editing. Refr
   process, the store or a worker thread) gets a test for each: the reply comes after the run,
   item or view it was for has changed; it never comes, and the waiting ends; the process or view
   it belongs to goes first. Leave one out only where it cannot happen, and say why in the PR.
+- **A test never times the code**: a test that acts while the code is between two steps (a
+  second request while the first still prepares) holds it there with a gate the test controls,
+  never a delay or the gap a poll happens to leave; replacing a poll with a wait removes that gap.
+  A flaky test is fixed only once it fails on demand (`cargo nextest run -p <crate> <test>
+  --stress-count 200`, or `make test-one` again and again for the app) and the fix names why.
 
 ## 🛠️ Development Workflow
 

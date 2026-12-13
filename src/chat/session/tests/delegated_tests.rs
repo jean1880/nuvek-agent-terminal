@@ -519,11 +519,16 @@ fn a_workers_image_belongs_to_the_run_it_came_in() {
 fn a_codex_worker_whose_sandbox_is_withdrawn_asks_again_from_its_next_turn() {
     in_loop(|ctx| {
         let live = Rc::new(Cell::new(true));
+        let withdrawn = Rc::new(Cell::new(0u32));
         let sandbox = crate::delegation::seam::ChildSandbox {
             commands: agent_core::delegation::sandbox::SandboxedCommands { network: false },
             live: {
                 let live = live.clone();
                 Rc::new(move || live.get())
+            },
+            withdrawn: {
+                let withdrawn = withdrawn.clone();
+                Rc::new(move || withdrawn.set(withdrawn.get() + 1))
             },
         };
         let child = codex_child_with(
@@ -564,6 +569,8 @@ fn a_codex_worker_whose_sandbox_is_withdrawn_asks_again_from_its_next_turn() {
             DelegatedOutcome::TurnStarted
         );
         assert!(pump_until(ctx, 10, || completed(2)));
+        // Its read-back was told once, before that turn was sent.
+        assert_eq!(withdrawn.get(), 1);
         let starts = child.sent("turn/start");
         assert_eq!(starts.len(), 2, "{starts:?}");
         assert_eq!(starts[1]["params"]["approvalPolicy"], "untrusted");
@@ -584,6 +591,7 @@ fn a_codex_worker_whose_sandbox_is_withdrawn_asks_again_from_its_next_turn() {
             child.sent("turn/start")[2]["params"]["approvalPolicy"],
             "untrusted"
         );
+        assert_eq!(withdrawn.get(), 1, "told once, for good");
         child.session.shutdown(false);
     });
 }

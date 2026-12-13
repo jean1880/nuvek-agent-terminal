@@ -541,3 +541,62 @@ fn spawns_are_admitted_whatever_their_number_or_depth() {
         stop(&sup).await;
     });
 }
+
+/// A Claude plan worker keeps its read-only sandboxed commands only while the machine's managed
+/// settings leave that sandbox alone: read at spawn and again before every process. One that
+/// could loosen it rules the worker out (its commands are refused) from the start, and narrows
+/// a worker spawned earlier from its next process.
+#[test]
+fn managed_settings_that_could_loosen_it_rule_a_claude_plan_workers_commands_out() {
+    use agent_core::delegation::sandbox::SandboxedCommands;
+    in_context(async {
+        TEST_SANDBOX.with(|s| s.set(true));
+        let managed = tempfile::tempdir().expect("tempdir");
+        let file = managed.path().join("managed-settings.json");
+        let dir_d = managed.path().join("managed-settings.d");
+        crate::delegation::managed::TEST_PATHS
+            .with(|p| *p.borrow_mut() = (file.clone(), dir_d.clone()));
+        let (_dir, sup, root) = harness();
+        assert_eq!(
+            sup.state.borrow().workers[&root].driver,
+            agent_core::adapter::Driver::Claude
+        );
+        // Harmless managed settings: eligible.
+        std::fs::write(&file, r#"{"sandbox":{"enabled":true}}"#).unwrap();
+        let first = spawned(
+            &sup.spawn_worker(&root, spawn_request("managed-ok"))
+                .await
+                .expect("spawn"),
+        );
+        assert_eq!(
+            sup.state.borrow().child_specs[&first].sandboxed,
+            Some(SandboxedCommands { network: false })
+        );
+        // A drop-in that turns the filesystem rules off: a new plan worker is ruled out.
+        std::fs::create_dir(&dir_d).unwrap();
+        std::fs::write(
+            dir_d.join("50-loose.json"),
+            r#"{"sandbox":{"filesystem":{"disabled":true}}}"#,
+        )
+        .unwrap();
+        let second = spawned(
+            &sup.spawn_worker(&root, spawn_request("managed-loose"))
+                .await
+                .expect("spawn"),
+        );
+        assert_eq!(sup.state.borrow().child_specs[&second].sandboxed, None);
+        // The earlier worker's next process: narrowed by the same verdict.
+        let mut spec = sup.state.borrow().child_specs[&first].clone();
+        sup.narrow_sandbox(&mut spec);
+        assert_eq!(spec.sandboxed, None);
+        // An unparseable document rules it out too.
+        std::fs::write(dir_d.join("50-loose.json"), "{").unwrap();
+        let third = spawned(
+            &sup.spawn_worker(&root, spawn_request("managed-broken"))
+                .await
+                .expect("spawn"),
+        );
+        assert_eq!(sup.state.borrow().child_specs[&third].sandboxed, None);
+        stop(&sup).await;
+    });
+}

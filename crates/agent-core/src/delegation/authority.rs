@@ -156,14 +156,17 @@ pub fn workspace_allowed(mode: TaskMode, ws: &WorkspaceRequest) -> Result<(), Er
 }
 
 /// The capabilities a principal effectively holds: its declared list when it has one (cut to
-/// what `mode` allows), or every capability `mode` allows when none were declared.
+/// what `mode` allows), or every capability `mode` allows when none were declared. A plan
+/// principal with nothing declared holds none: it has network only when declared.
 pub fn effective_capabilities(mode: Mode, declared: Option<&[Capability]>) -> Vec<Capability> {
+    let plan = matches!(mode.delegation_safe(), Mode::Plan);
     let fits = |c: Capability| match c {
-        Capability::Edit | Capability::Exec => !matches!(mode.delegation_safe(), Mode::Plan),
+        Capability::Edit | Capability::Exec => !plan,
         Capability::Network => true,
     };
     let caps: Vec<Capability> = match declared {
         Some(list) => list.iter().copied().filter(|c| fits(*c)).collect(),
+        None if plan => Vec::new(),
         None => Capability::ALL.into_iter().filter(|c| fits(*c)).collect(),
     };
     normalize_capabilities(caps)
@@ -790,6 +793,30 @@ mod tests {
                 None,
                 Some(TaskMode::Ask),
                 Some(&[Edit, Exec]),
+            ),
+            Ok(())
+        );
+        // A plan sender with nothing declared has no network, so it cannot drive a plan
+        // sibling declared network; an undeclared plan sibling it may instruct.
+        assert_eq!(
+            peer_capabilities_allowed(
+                Direction::Peer,
+                MessageKind::Instruction,
+                Mode::Plan,
+                None,
+                Some(TaskMode::Plan),
+                Some(&[Network]),
+            ),
+            Err(ErrorCode::AuthorityDenied)
+        );
+        assert_eq!(
+            peer_capabilities_allowed(
+                Direction::Peer,
+                MessageKind::Instruction,
+                Mode::Plan,
+                None,
+                Some(TaskMode::Plan),
+                None,
             ),
             Ok(())
         );

@@ -35,7 +35,11 @@ impl Supervisor {
                 .workers
                 .iter()
                 .filter(|(_, w)| {
-                    &w.root == root && w.row.parent_id.is_some() && w.session.is_none()
+                    &w.root == root
+                        && w.row.parent_id.is_some()
+                        && w.session.is_none()
+                        // A closed worker never starts again.
+                        && w.row.state != "closed"
                 })
                 .map(|(id, w)| (id.clone(), w.row.clone()))
                 .collect::<Vec<_>>()

@@ -2093,6 +2093,96 @@ mod tests {
         });
     }
     #[test]
+    fn a_closed_worker_and_a_closed_thread_are_released_and_stay_readable() {
+        in_context(async {
+            let (_dir, sup, root) = harness();
+            let thread = sup.state.borrow().roots[&root].row.root_thread_id.clone();
+            connect(&sup, &root, ConnId(11)).await;
+            let receipt = tool(
+                &sup,
+                ConnId(11),
+                1,
+                ToolRequest::Spawn(spawn_request("release")),
+            )
+            .await;
+            let worker = spawned(&receipt);
+            pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
+            assert!(sup.state.borrow().workers[&worker].session.is_some());
+            tool(
+                &sup,
+                ConnId(11),
+                2,
+                ToolRequest::Close(CloseRequest {
+                    worker_id: worker.clone(),
+                    expected_authority_epoch: None,
+                    idempotency_key: IdempotencyKey::parse("release-close").unwrap(),
+                }),
+            )
+            .await;
+            pump_until(|| sup.state.borrow().workers[&worker].session.is_none()).await;
+            {
+                let state = sup.state.borrow();
+                assert!(!state.child_specs.contains_key(&worker));
+                assert!(!state.deferred.contains_key(&worker));
+                assert_eq!(state.workers[&worker].row.state, "closed");
+            }
+            let read = tool(
+                &sup,
+                ConnId(11),
+                3,
+                ToolRequest::Read(ReadRequest {
+                    target: Some(worker.clone()),
+                    ..Default::default()
+                }),
+            )
+            .await;
+            assert!(!read["events"].as_array().unwrap().is_empty());
+
+            let generation = sup.root_generation_base(&thread);
+            let _ = sup.root_closing(&thread);
+            pump_until(|| !sup.state.borrow().roots.contains_key(&root)).await;
+            {
+                let state = sup.state.borrow();
+                assert!(state.threads.is_empty());
+                assert!(state.workers.is_empty());
+                assert!(state.child_specs.is_empty());
+                assert!(state.fences.is_empty());
+                assert!(state.wakes.is_empty());
+            }
+            assert_eq!(sup.root_generation_base(&thread), generation);
+            stop(&sup).await;
+        });
+    }
+    #[test]
+    fn a_new_generation_drops_the_dead_ones_stream_keys() {
+        use crate::delegation::seam::ChildPublish;
+        in_context(async {
+            let (_dir, sup, root) = harness();
+            let publisher =
+                crate::delegation::publish::Publisher::new(Rc::downgrade(&sup), root.clone());
+            let delta = |item: &str| {
+                agent_core::event::Envelope::new(agent_core::event::Event::ContentDelta {
+                    stream: agent_core::event::StreamKind::Assistant,
+                    text: "a".into(),
+                })
+                .item(item.to_owned())
+            };
+            let first = sup.state.borrow().workers[&root].generation;
+            publisher.publish(first, delta("one"));
+            publisher.publish(first, delta("two"));
+            assert_eq!(publisher.open_streams(), 2);
+            sup.state
+                .borrow_mut()
+                .workers
+                .get_mut(&root)
+                .unwrap()
+                .generation = first.next();
+            publisher.publish(first.next(), delta("three"));
+            assert_eq!(publisher.open_streams(), 1);
+            stop(&sup).await;
+        });
+    }
+    #[test]
     fn unavailable_child_profile_stops_its_subtree_and_rejects_later_delivery() {
         in_context(async {
             let (_dir, sup, root) = harness();
@@ -2775,6 +2865,9 @@ pub(super) struct Runtime {
     /// Per root, its children's news not yet given to it, and what it was already shown
     /// (see `wake.rs`).
     pub wakes: HashMap<WorkerId, agent_core::delegation::wake::Queue>,
+    /// The process generation each released tree's root had reached, by thread: a thread
+    /// opened again goes on from it.
+    pub root_generations: HashMap<String, ProcessGeneration>,
     /// Roots with a wake attempt already scheduled.
     pub wake_armed: HashSet<WorkerId>,
     /// Roots with a fallback offer set ([`super::wake::WAKE_FALLBACK`]).
@@ -3185,7 +3278,9 @@ impl Supervisor {
             .threads
             .get(thread)
             .and_then(|id| state.workers.get(id))
-            .map_or(ProcessGeneration(0), |w| w.generation)
+            .map(|w| w.generation)
+            .or_else(|| state.root_generations.get(thread).copied())
+            .unwrap_or(ProcessGeneration(0))
     }
     pub(crate) async fn start(
         services: AppServices,
@@ -3329,12 +3424,12 @@ impl Supervisor {
         if !self.preparation_current(thread, preparation) {
             return None;
         }
-        let generation = self
-            .state
-            .borrow()
-            .workers
-            .get(&id)
-            .map_or(ProcessGeneration(1), |w| w.generation.next());
+        // Read before the runtime is rebuilt: a released tree's is kept by its thread.
+        let generation = match self.state.borrow().workers.get(&id) {
+            Some(w) => w.generation,
+            None => self.root_generation_base(thread),
+        }
+        .next();
         {
             let mut state = self.state.borrow_mut();
             state.threads.insert(thread.into(), id.clone());
@@ -3379,6 +3474,9 @@ impl Supervisor {
         let state = self.state.borrow();
         !state.shutting_down && state.preparations.get(thread) == Some(&revision)
     }
+    pub(super) fn no_observed_calls(&self) -> ObservedCalls {
+        ObservedCalls::new(self.salt, self.limits.observed_calls as usize)
+    }
     pub(super) fn worker_rt(&self, row: WorkerRow, root: WorkerId, cwd: PathBuf) -> WorkerRt {
         let driver = row.driver_kind().unwrap_or(Driver::Claude);
         let mode = row
@@ -3403,7 +3501,7 @@ impl Supervisor {
             pending_overlay: None,
             token: None,
             generations: BTreeMap::new(),
-            observed: ObservedCalls::new(self.salt, self.limits.observed_calls as usize),
+            observed: self.no_observed_calls(),
             seen_calls: std::collections::VecDeque::new(),
             run: None,
             last_run: None,
@@ -3693,6 +3791,16 @@ impl Supervisor {
             }
         }
         self.root_stop(thread);
+        let stops = self.child_stops(thread);
+        // With nothing to revoke or to see exit, the tree is let go now.
+        let root = self.state.borrow().threads.get(thread).cloned();
+        if let Some(root) = root {
+            self.release_closed(&root);
+        }
+        stops
+    }
+    /// The child processes of `thread`'s tree still to be seen exiting.
+    fn child_stops(&self, thread: &str) -> Vec<ChildStop> {
         let state = self.state.borrow();
         let Some(root) = state.threads.get(thread) else {
             return Vec::new();
@@ -4249,6 +4357,7 @@ impl Supervisor {
         drop(state);
         self.notify_registry();
         self.schedule_wake(root, std::time::Duration::ZERO);
+        self.release_closed(root);
         Ok(())
     }
     /// Ends a revocation whose write failed. The stored epoch says whether it committed all the
@@ -4285,6 +4394,7 @@ impl Supervisor {
         if let Some(sup) = self.weak.upgrade() {
             sup.schedule_wake(root, std::time::Duration::ZERO);
         }
+        self.release_closed(root);
     }
     /// Drops every capability of `root`'s tree and closes the connections that hold one: what
     /// each may still do is unknown.

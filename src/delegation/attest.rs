@@ -656,6 +656,7 @@ impl Supervisor {
             self.begin_revoke(&root, RevocationEvent::GenerationExited(worker.clone()));
         }
         self.notify_registry();
+        self.release_closed(&root);
     }
     pub(super) fn readback_step(
         self: &std::rc::Rc<Self>,

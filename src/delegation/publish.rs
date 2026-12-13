@@ -167,6 +167,11 @@ impl Publisher {
             failed: Rc::new(Cell::new(false)),
         }
     }
+    /// How many streams the sanitiser is keyed for.
+    #[cfg(test)]
+    pub(super) fn open_streams(&self) -> usize {
+        self.keys.borrow().len()
+    }
     /// The run's result as it stands, for tests.
     #[cfg(test)]
     pub(super) fn result_so_far(&self) -> String {
@@ -391,6 +396,20 @@ impl Publisher {
             }
         });
     }
+    /// Forgets the streams of generations before `current`: their process is gone, and what
+    /// the sanitiser still held for them could only be published under a scope no longer theirs.
+    fn drop_dead_streams(&self, current: ProcessGeneration) {
+        let mut keys = self.keys.borrow_mut();
+        let mut sanitiser = self.sanitiser.borrow_mut();
+        keys.retain(|((generation, _, _), key)| {
+            let live = *generation == current.0;
+            if !live {
+                sanitiser.cancel(key);
+            }
+            live
+        });
+    }
+
     fn flush(&self, generation: ProcessGeneration, item: Option<&str>, cancel: bool) {
         let keys = {
             let mut all = self.keys.borrow_mut();
@@ -447,6 +466,7 @@ impl ChildPublish for Publisher {
         {
             let stream = *stream;
             let key = scope.stream_key(env.item.as_deref().unwrap_or(UNIDENTIFIED), stream);
+            self.drop_dead_streams(generation);
             {
                 let id = (generation.0, key.item.clone(), key.stream.clone());
                 let mut keys = self.keys.borrow_mut();

@@ -142,6 +142,11 @@ impl Queue {
         self.prune();
     }
 
+    /// `worker` closed: it has no further news to compare against what was shown.
+    pub fn forget_worker(&mut self, worker: &WorkerId) {
+        self.covered.remove(worker);
+    }
+
     /// These messages were presented to the parent.
     pub fn presented(&mut self, ids: &[MessageId]) {
         for id in ids {

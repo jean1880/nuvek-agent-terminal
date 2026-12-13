@@ -177,6 +177,7 @@ impl Supervisor {
         } else {
             // A removed profile must not carry its old MCP grants into a new generation.
             spec.profile.child_mcp_servers.clear();
+            spec.profile.share_mcp_with_workers = false;
         }
         self.narrow_sandbox(&mut spec);
         let child_mcp = snapshot_child_mcp(spec.driver, &spec.profile)?;
@@ -210,9 +211,14 @@ impl Supervisor {
                 .workers
                 .get_mut(worker)
                 .ok_or_else(|| error(ErrorCode::NotFound, "worker closed"))?;
+            let staged_mcp = w
+                .staged
+                .as_ref()
+                .map(|p| p.child_mcp.clone())
+                .unwrap_or_else(|| child_mcp.clone());
             w.readback = super::readback::Readback::child(spec.driver, spec.mode)
                 .with_capabilities(spec.capabilities.clone())
-                .with_child_mcp(child_mcp.clone())
+                .with_child_mcp(staged_mcp)
                 .with_sandboxed(spec.sandboxed);
             Ok(())
         };
@@ -232,6 +238,16 @@ impl Supervisor {
             self.dispatch_check(&input.from, worker, input.epoch, None)?;
             fresh_readback()?;
             session.rebind_start();
+            let notices = self
+                .state
+                .borrow_mut()
+                .workers
+                .get_mut(worker)
+                .map(|w| std::mem::take(&mut w.pending_notices))
+                .unwrap_or_default();
+            for notice in notices {
+                session.note(notice);
+            }
             session
         } else {
             fresh_readback()?;
@@ -875,8 +891,14 @@ impl Supervisor {
         // How its turns are paid for: its profile's server bills them, unless free to run.
         session.set_launched_server(resolved.source.clone().map(|source| source.provider));
         session.set_launched_free(resolved.free);
-        if let Some(w) = self.state.borrow_mut().workers.get_mut(&worker) {
+        let notices = if let Some(w) = self.state.borrow_mut().workers.get_mut(&worker) {
             w.session = Some(session.clone());
+            std::mem::take(&mut w.pending_notices)
+        } else {
+            Vec::new()
+        };
+        for notice in notices {
+            session.note(notice);
         }
         Ok(session)
     }
@@ -1204,6 +1226,24 @@ fn snapshot_child_mcp(
     .map_err(|reason| error(ErrorCode::InvalidArgument, &reason))
 }
 
+/// Resolves the Claude configuration JSON path (`$CLAUDE_CONFIG_DIR/.claude.json` when
+/// `CLAUDE_CONFIG_DIR` is set in the child environment, otherwise `$HOME/.claude.json`).
+pub(super) fn claude_json_path(env: &crate::agent_proc::AgentEnv) -> Option<PathBuf> {
+    let child = crate::agent_home::child_env(env);
+    claude_json_path_in_child(&child)
+}
+
+fn claude_json_path_in_child(child: &[(String, String)]) -> Option<PathBuf> {
+    if let Some(dir) = crate::codex_home::get(child, "CLAUDE_CONFIG_DIR").filter(|s| !s.is_empty())
+    {
+        let path = PathBuf::from(agent_kit::paths::expand_tilde(dir));
+        if path.is_absolute() {
+            return Some(path.join(".claude.json"));
+        }
+    }
+    crate::agent_home::home_in_child(child).map(|home| home.join(".claude.json"))
+}
+
 /// The home whose dotfiles a child's authority keeps out of automatic grants: the one its
 /// approval socket proves ([`crate::agent_home::effective_home`]), else the raw value it is
 /// given, so a home that cannot be proven never turns the protection off.
@@ -1329,5 +1369,32 @@ mod tests {
         env.env.push(("HOME".into(), "/first".into()));
         env.env.push(("HOME".into(), "/last".into()));
         assert_eq!(raw_home(&env, Some("/app".into())), Some("/last".into()));
+    }
+
+    #[test]
+    fn claude_json_path_prefers_claude_config_dir_over_home() {
+        let with_dir = vec![
+            ("HOME".into(), "/home/alice".into()),
+            ("CLAUDE_CONFIG_DIR".into(), "/custom/claude".into()),
+        ];
+        assert_eq!(
+            claude_json_path_in_child(&with_dir),
+            Some(PathBuf::from("/custom/claude/.claude.json"))
+        );
+
+        let empty_dir = vec![
+            ("HOME".into(), "/home/alice".into()),
+            ("CLAUDE_CONFIG_DIR".into(), "".into()),
+        ];
+        assert_eq!(
+            claude_json_path_in_child(&empty_dir),
+            Some(PathBuf::from("/home/alice/.claude.json"))
+        );
+
+        let home_only = vec![("HOME".into(), "/home/alice".into())];
+        assert_eq!(
+            claude_json_path_in_child(&home_only),
+            Some(PathBuf::from("/home/alice/.claude.json"))
+        );
     }
 }

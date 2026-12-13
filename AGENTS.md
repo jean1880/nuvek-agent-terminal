@@ -783,8 +783,24 @@ Architectural mandates, standards, and workflows for this codebase.
   `Grep`. For the declared limit above the web tools and `Monitor`'s `ws` form are `network`;
   `Monitor`, `TaskStop` (and the older `BashOutput`, `KillShell`) are `exec`; the todo tools are reads.
   `authority::tests::a_declared_limit_is_refused_and_no_rule_reaches_past_it` proves these.
+  By default (`share_mcp_with_workers: true` on the Claude profile, toggleable in Settings →
+  Agents → Claude Code as "Share my MCP servers with delegated workers"), delegated Claude
+  children also inherit the root's stdio/http/sse MCP servers from `~/.claude.json` (or
+  `$CLAUDE_CONFIG_DIR/.claude.json` when `CLAUDE_CONFIG_DIR` is set) — both top-level
+  `mcpServers` and `projects["<abs folder>"].mcpServers` for the repository root and worker
+  folder — plus `.mcp.json` at the repository root. Files are read off the main thread in
+  `prepare_binding` under a 4 MiB bound; missing, unreadable, oversized or invalid JSON files
+  post a redacted notice in the worker's thread without failing launch. Each accepted server is
+  copied as-is into the `0600` `--mcp-config` overlay (skipping `agent_terminal`; `Debug` never
+  prints `env` or `headers`, and the delegation capability token reaches only
+  `agent_terminal`'s `env`). `system/init` read-back requires the exact overlay server set. In
+  `ChildAuthority`, inherited servers require `Capability::Network` when capabilities are
+  declared; writing workers defer with `rule_may_apply` enabled (like explicit
+  `child_mcp_servers`), while plan workers defer with `rule_may_apply` disabled so the user is
+  always asked and calls are never auto-allowed. Turning `share_mcp_with_workers` off restores
+  the baseline `--mcp-config` overlay and launch arguments byte-for-byte.
   A Claude profile's optional `child_mcp_servers` (`agent_core::delegation::launch::ChildMcpServer`,
-  default empty) may grant delegated Claude children explicit stdio MCP servers and exact
+  default empty) may also grant delegated Claude children explicit stdio MCP servers and exact
   callable tool names, snapshotted per process generation across the `--mcp-config` overlay
   (never `--tools`, never receiving the bridge token), `system/init` server read-back, and
   `ChildAuthority::judge`/`rule_may_apply` (operator-trusted in plan mode too, requiring

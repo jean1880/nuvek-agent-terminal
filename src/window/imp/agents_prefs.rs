@@ -1666,6 +1666,28 @@ impl AgentTerminalWindow {
             }
         ));
         group.add(&delegation);
+        if driver == Driver::Claude {
+            let share_mcp = adw::SwitchRow::builder()
+                .title("Share my MCP servers with delegated workers")
+                .subtitle(
+                    "Delegated Claude workers inherit the MCP servers from your Claude \
+                     configuration and this repository's .mcp.json. Turn off to give them \
+                     only agent_terminal.",
+                )
+                .active(profile.share_mcp_with_workers)
+                .build();
+            let obj = self.obj();
+            share_mcp.connect_active_notify(glib::clone!(
+                #[weak]
+                obj,
+                move |row| {
+                    obj.imp().edit_agent_profile(Driver::Claude, |p| {
+                        p.share_mcp_with_workers = row.is_active();
+                    });
+                }
+            ));
+            group.add(&share_mcp);
+        }
         self.add_agent_detail_rows_linked(&group, driver, &profile, dialog, Some(detected));
         group
     }

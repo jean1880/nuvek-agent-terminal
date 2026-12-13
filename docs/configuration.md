@@ -180,9 +180,20 @@ environment file, default model, mode and effort, and whether it is enabled.
 `available_for_delegation` defaults to `false`; the corresponding Settings switch
 opts a profile in as a parent and child target. Route support remains a separate check.
 
+By default, delegated Claude workers inherit the root's stdio, HTTP and SSE MCP servers from
+`~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json` when the profile's environment file sets
+`CLAUDE_CONFIG_DIR`) — both top-level `mcpServers` and the per-project entry for the repository
+root or worker folder — and from `.mcp.json` at the repository root. The delegation bridge token
+still goes only to `agent_terminal`, and any user server named `agent_terminal` is skipped.
+Writing workers treat inherited MCP servers like operator-trusted grants; plan workers always
+ask before running inherited MCP tools; and a parent that declares `capabilities` without
+`network` refuses them. Turn **Share my MCP servers with delegated workers** off in Settings →
+Agents → Claude Code (`"share_mcp_with_workers": false`) to give delegated Claude workers only
+`agent_terminal` (plus any explicit `child_mcp_servers`).
+
 A Claude profile may also carry an optional `child_mcp_servers` list to grant delegated
 Claude children access to explicit stdio MCP servers and an exact allowlist of tool names
-(default empty, so delegated children see only `agent_terminal`):
+(default empty):
 
 ```jsonc
 "child_mcp_servers": [

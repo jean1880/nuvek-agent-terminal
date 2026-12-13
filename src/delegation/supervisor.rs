@@ -3020,6 +3020,9 @@ pub(super) struct WorkerRt {
     /// Recent bridge refusal/loss notices posted for this worker, keyed by notice text to throttle
     /// repeats (including alternating reasons) within the cooldown window.
     pub bridge_notices: HashMap<String, Instant>,
+    /// Redacted launch notices queued during off-thread binding preparation until the session
+    /// attaches or rebinds.
+    pub pending_notices: Vec<String>,
     /// The row's JSON columns as last parsed, for the registry's listings.
     pub parsed: RefCell<ParsedRow>,
 }
@@ -3770,6 +3773,7 @@ impl Supervisor {
             )),
             last_active: Instant::now(),
             bridge_notices: HashMap::new(),
+            pending_notices: Vec::new(),
             parsed: Default::default(),
         }
     }
@@ -3813,12 +3817,20 @@ impl Supervisor {
             };
             self.settled_epoch_for(worker, before).await?
         };
-        let (driver, role, task_mode, sandboxed) = {
+        let (driver, role, task_mode, sandboxed, worker_dir, repo_root) = {
             let state = self.state.borrow();
             let w = state
                 .workers
                 .get(worker)
                 .ok_or_else(|| error(ErrorCode::NotFound, "unknown worker"))?;
+            let spec = state.child_specs.get(worker);
+            let worker_dir = spec.map(|s| s.cwd.clone()).unwrap_or_else(|| w.cwd.clone());
+            let repo_root = spec.and_then(|s| match &s.scope {
+                agent_core::delegation::authority::WorkspaceScope::Lease {
+                    source_repo, ..
+                } => Some(PathBuf::from(source_repo)),
+                agent_core::delegation::authority::WorkspaceScope::Shared { .. } => None,
+            });
             (
                 w.driver,
                 if w.row.parent_id.is_none() {
@@ -3827,12 +3839,24 @@ impl Supervisor {
                     Role::Child
                 },
                 w.row.task_mode_kind(),
-                state
-                    .child_specs
-                    .get(worker)
-                    .and_then(|spec| spec.sandboxed),
+                spec.and_then(|spec| spec.sandboxed),
+                worker_dir,
+                repo_root,
             )
         };
+        let inherit_mcp =
+            if role == Role::Child && driver == Driver::Claude && profile.share_mcp_with_workers {
+                let env = (self.services.resolve)(profile)
+                    .map(|r| r.env)
+                    .unwrap_or_default();
+                Some(super::seam::InheritMcpSource {
+                    claude_json: super::child::claude_json_path(&env),
+                    worker_dir,
+                    repo_root,
+                })
+            } else {
+                None
+            };
         let req = BindingRequest {
             driver,
             role,
@@ -3849,6 +3873,7 @@ impl Supervisor {
             } else {
                 agent_core::delegation::launch::ChildMcpGrants::default()
             },
+            inherit_mcp,
             sandboxed: sandboxed.filter(|_| role == Role::Child && driver == Driver::Claude),
         };
         if !opted_in(profile) {
@@ -3919,6 +3944,10 @@ impl Supervisor {
             .workers
             .get_mut(worker)
             .ok_or_else(|| error(ErrorCode::NotFound, "worker closed during preparation"))?;
+        if role == Role::Child && driver == Driver::Claude {
+            w.readback.set_child_mcp(prep.child_mcp.clone());
+        }
+        w.pending_notices = prep.notices.clone();
         w.staged = Some(prep);
         Ok(())
     }

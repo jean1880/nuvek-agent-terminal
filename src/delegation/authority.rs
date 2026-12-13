@@ -256,6 +256,12 @@ impl ChildAuthority {
             && self.params.child_mcp.borrow().allows_tool(server, name)
     }
 
+    /// Whether `server` is an inherited MCP server on this Claude generation.
+    fn has_inherited_child_mcp(&self, server: &str) -> bool {
+        self.params.driver == Driver::Claude
+            && self.params.child_mcp.borrow().has_inherited_server(server)
+    }
+
     /// What a declaration leaves out of `effect`: `None` when allowed (or nothing was
     /// declared), `Some(None)` for a tool no capability names.
     fn undeclared(&self, effect: Effect) -> Option<Option<Capability>> {
@@ -362,16 +368,16 @@ impl ChildAuthority {
                 }
             }
             Effect::Mcp { own: false } => {
-                if parse_mcp_tool(tool)
-                    .is_some_and(|(server, name)| self.allows_child_mcp(server, name))
-                {
-                    if self.params.capabilities.is_some() && !self.allows(Capability::Network) {
-                        return GateVerdict::Deny {
-                            reason: "this agent's parent did not allow it network access"
-                                .to_owned(),
-                        };
+                if let Some((server, name)) = parse_mcp_tool(tool) {
+                    if self.allows_child_mcp(server, name) || self.has_inherited_child_mcp(server) {
+                        if self.params.capabilities.is_some() && !self.allows(Capability::Network) {
+                            return GateVerdict::Deny {
+                                reason: "this agent's parent did not allow it network access"
+                                    .to_owned(),
+                            };
+                        }
+                        return GateVerdict::Defer;
                     }
-                    return GateVerdict::Defer;
                 }
                 return GateVerdict::Deny {
                     reason: "delegated agents use no MCP server but agent-terminal's".to_owned(),
@@ -489,11 +495,13 @@ impl ApprovalGate for ChildAuthority {
                 let abs = absolute(path, cwd, &root);
                 read_auto_matchable(&abs, &root, self.home()) && canonically_inside(&abs, &root)
             }
-            // Only exact Claude child MCP grants (within declared network capability) may match
-            // saved/session rules; all other MCP servers and Local MCP tools remain denied.
+            // Explicit Claude child MCP grants (within declared network capability) may match
+            // saved/session rules in any task mode; inherited MCP servers match rules only for
+            // writing workers (plan workers always ask and never auto-allow).
             Action::Mcp { server, tool } => {
-                self.allows_child_mcp(server, tool)
-                    && (self.params.capabilities.is_none() || self.allows(Capability::Network))
+                let allowed = self.allows_child_mcp(server, tool)
+                    || (self.params.task_mode.writes() && self.has_inherited_child_mcp(server));
+                allowed && (self.params.capabilities.is_none() || self.allows(Capability::Network))
             }
             Action::LocalMcp { .. } => false,
         }
@@ -1960,6 +1968,79 @@ mod tests {
                 let net = f.gate_with(Driver::Claude, mode, Some(vec![Capability::Network]));
                 assert_eq!(net.judge(tool, &input, None), GateVerdict::Defer, "{tool}");
             }
+        }
+    }
+
+    #[test]
+    fn inherited_child_mcp_defers_for_writing_and_plan_never_auto_allows_plan_and_respects_network()
+    {
+        use agent_core::delegation::launch::{parse_inherited_mcp_server, ChildMcpGrants};
+        let f = Fixture::new();
+        let server = parse_inherited_mcp_server(
+            "docs",
+            &json!({
+                "type": "http",
+                "url": "https://docs.example.com/mcp"
+            }),
+        )
+        .expect("server");
+        let grants = ChildMcpGrants::default().with_inherited(vec![server]);
+        let action = Action::Mcp {
+            server: "docs".into(),
+            tool: "write_note".into(),
+        };
+
+        // Writing workers: Defer + rules may apply (same as explicit child_mcp_servers).
+        for mode in [TaskMode::Ask, TaskMode::AcceptEdits] {
+            for caps in [None, Some(vec![Capability::Network])] {
+                let gate = f.gate_with_mcp(Driver::Claude, mode, caps, grants.clone());
+                assert_eq!(
+                    gate.judge("mcp__docs__write_note", &json!({}), None),
+                    GateVerdict::Defer
+                );
+                assert!(gate.rule_may_apply(&action, None));
+                // Unlisted server stays denied.
+                assert!(is_deny(&gate.judge("mcp__other__ping", &json!({}), None)));
+            }
+        }
+
+        // Plan workers: Defer (user is asked), never auto-allowed by rules.
+        for caps in [None, Some(vec![Capability::Network])] {
+            let gate = f.gate_with_mcp(Driver::Claude, TaskMode::Plan, caps, grants.clone());
+            assert_eq!(
+                gate.judge("mcp__docs__write_note", &json!({}), None),
+                GateVerdict::Defer
+            );
+            assert!(!gate.rule_may_apply(&action, None));
+        }
+
+        // Declared capabilities without `network`: refused in every mode.
+        for (mode, caps) in [
+            (TaskMode::Ask, vec![Capability::Edit, Capability::Exec]),
+            (TaskMode::AcceptEdits, vec![Capability::Edit]),
+            (TaskMode::Plan, vec![]),
+        ] {
+            let gate = f.gate_with_mcp(Driver::Claude, mode, Some(caps), grants.clone());
+            assert!(is_deny(&gate.judge(
+                "mcp__docs__write_note",
+                &json!({}),
+                None
+            )));
+            assert!(!gate.rule_may_apply(&action, None));
+        }
+
+        // Non-Claude drivers never use inherited Claude MCP servers.
+        for driver in [Driver::Codex, Driver::Agy, Driver::Local] {
+            let gate = f.gate_with_mcp(driver, TaskMode::Ask, None, grants.clone());
+            let tool = match driver {
+                Driver::Codex => "mcp__docs__write_note",
+                Driver::Agy => "call_mcp_tool",
+                Driver::Local => agent_core::local_mcp::APPROVAL_TOOL,
+                Driver::Claude => unreachable!(),
+            };
+            let input = json!({"ServerName": "docs", "ToolName": "write_note"});
+            assert!(is_deny(&gate.judge(tool, &input, None)), "{driver:?}");
+            assert!(!gate.rule_may_apply(&action, None));
         }
     }
 }

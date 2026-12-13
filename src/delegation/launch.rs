@@ -10,13 +10,162 @@ use std::path::{Path, PathBuf};
 
 use agent_core::adapter::Driver;
 use agent_core::delegation::launch::{
-    claude_child_args, claude_parent_args, overlay_file_name, overlay_sweep_candidate,
-    ChildMcpGrants,
+    claude_child_args, claude_parent_args, merge_inherited_mcp_servers, overlay_file_name,
+    overlay_sweep_candidate, parse_claude_json_mcp_servers, parse_mcp_json_servers, ChildMcpGrants,
+    InheritedMcpServer,
 };
 use agent_core::delegation::{CapabilityToken, DelegationBinding};
 
 use super::rundir;
-use super::seam::{BindingRequest, LaunchBinding, PreparedBinding, Role, RuntimeDir};
+use super::seam::{
+    BindingRequest, InheritMcpSource, LaunchBinding, PreparedBinding, Role, RuntimeDir,
+};
+
+/// Maximum size of a Claude MCP configuration file (`~/.claude.json` or `.mcp.json`) read for
+/// child inheritance.
+pub(crate) const MAX_MCP_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Reads and parses a JSON file up to [`MAX_MCP_CONFIG_BYTES`] via
+/// [`agent_kit::fsutil::read_bounded`] (non-blocking, regular files only). Returns
+/// `(Some(doc), None)` on success, or `(None, notice)` on failure — never failing the launch and
+/// never including raw file contents (which may contain credentials) in any notice.
+fn read_bounded_json(
+    path: &Path,
+    label: &str,
+    warn_missing: bool,
+) -> (Option<serde_json::Value>, Option<String>) {
+    use agent_kit::fsutil::{read_bounded, ReadError};
+    let text = match read_bounded(path, MAX_MCP_CONFIG_BYTES) {
+        Ok((_, text)) => text,
+        Err(ReadError::NotFound) => {
+            let notice = warn_missing.then(|| {
+                agent_core::redact::redact(&format!(
+                    "Could not inherit MCP servers from {label} ({}): file not found.",
+                    path.display()
+                ))
+            });
+            return (None, notice);
+        }
+        Err(ReadError::TooLarge) => {
+            return (
+                None,
+                Some(agent_core::redact::redact(&format!(
+                    "Skipped MCP servers from {label} ({}): file exceeds 4 MiB.",
+                    path.display()
+                ))),
+            );
+        }
+        Err(ReadError::NotRegular | ReadError::Io(_)) => {
+            return (
+                None,
+                Some(agent_core::redact::redact(&format!(
+                    "Could not inherit MCP servers from {label} ({}): file is unreadable.",
+                    path.display()
+                ))),
+            );
+        }
+    };
+    match serde_json::from_str(&text) {
+        Ok(v) => (Some(v), None),
+        Err(_) => (
+            None,
+            Some(agent_core::redact::redact(&format!(
+                "Skipped MCP servers from {label} ({}): invalid JSON.",
+                path.display()
+            ))),
+        ),
+    }
+}
+
+fn find_git_repo_root(start: &Path) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .find(|dir| dir.join(".git").exists())
+        .map(Path::to_path_buf)
+}
+
+/// Loads inherited Claude MCP servers from `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json`)
+/// and `.mcp.json` at the repository root / worker directory. Blocking: run inside
+/// `gio::spawn_blocking`.
+pub(crate) fn load_claude_inherited_mcp(
+    src: &InheritMcpSource,
+) -> (Vec<InheritedMcpServer>, Vec<String>) {
+    let mut notices = Vec::new();
+    let repo_root = src
+        .repo_root
+        .clone()
+        .or_else(|| find_git_repo_root(&src.worker_dir));
+
+    let mut folder_keys: Vec<String> = Vec::new();
+    let mut push_folder = |p: &Path| {
+        if let Some(s) = p.to_str() {
+            if !folder_keys.iter().any(|k| k == s) {
+                folder_keys.push(s.to_owned());
+            }
+        }
+        if let Ok(canon) = std::fs::canonicalize(p) {
+            if let Some(s) = canon.to_str() {
+                if !folder_keys.iter().any(|k| k == s) {
+                    folder_keys.push(s.to_owned());
+                }
+            }
+        }
+    };
+    if let Some(root) = &repo_root {
+        push_folder(root);
+    }
+    push_folder(&src.worker_dir);
+    let key_refs: Vec<&str> = folder_keys.iter().map(String::as_str).collect();
+
+    let (user_servers, project_servers) = match &src.claude_json {
+        Some(path) => {
+            let (doc, notice) = read_bounded_json(path, "Claude config", true);
+            if let Some(n) = notice {
+                notices.push(n);
+            }
+            match doc {
+                Some(v) => parse_claude_json_mcp_servers(&v, &key_refs),
+                None => (Vec::new(), Vec::new()),
+            }
+        }
+        None => (Vec::new(), Vec::new()),
+    };
+
+    let mut repo_mcp_servers = Vec::new();
+    if let Some(root) = &repo_root {
+        let mcp_json = root.join(".mcp.json");
+        let (doc, notice) = read_bounded_json(&mcp_json, ".mcp.json", false);
+        if let Some(n) = notice {
+            notices.push(n);
+        }
+        if let Some(v) = doc {
+            repo_mcp_servers = parse_mcp_json_servers(&v);
+        }
+    }
+
+    let mut worker_mcp_servers = Vec::new();
+    let worker_distinct = repo_root
+        .as_deref()
+        .is_none_or(|root| root != src.worker_dir.as_path());
+    if worker_distinct {
+        let mcp_json = src.worker_dir.join(".mcp.json");
+        let (doc, notice) = read_bounded_json(&mcp_json, ".mcp.json", false);
+        if let Some(n) = notice {
+            notices.push(n);
+        }
+        if let Some(v) = doc {
+            worker_mcp_servers = parse_mcp_json_servers(&v);
+        }
+    }
+
+    let merged = merge_inherited_mcp_servers([
+        user_servers,
+        repo_mcp_servers,
+        worker_mcp_servers,
+        project_servers,
+    ]);
+    (merged, notices)
+}
 
 /// 32 bytes from the kernel's CSPRNG (a std `File` read; no new crate).
 fn random_bytes() -> Result<[u8; 32], String> {
@@ -61,8 +210,15 @@ fn prepare_with(
     };
     let mut launch = LaunchBinding::default();
     let mut overlay = None;
+    let mut notices = Vec::new();
     let applied_child_mcp = if req.driver == Driver::Claude && req.role == Role::Child {
-        req.child_mcp.clone()
+        let mut grants = req.child_mcp.clone();
+        if let Some(src) = &req.inherit_mcp {
+            let (inherited, load_notices) = load_claude_inherited_mcp(src);
+            grants = grants.with_inherited(inherited);
+            notices = load_notices;
+        }
+        grants
     } else {
         ChildMcpGrants::default()
     };
@@ -112,6 +268,7 @@ fn prepare_with(
         launch,
         overlay,
         child_mcp: applied_child_mcp,
+        notices,
     })
 }
 
@@ -204,6 +361,7 @@ mod tests {
             instance: InstanceNonce::from_bytes([7; 16]),
             rundir,
             child_mcp: ChildMcpGrants::default(),
+            inherit_mcp: None,
             sandboxed: None,
         }
     }
@@ -639,5 +797,172 @@ mod tests {
             let prep = prepare_binding(&req).expect("other driver");
             assert!(prep.child_mcp.is_empty(), "{driver:?}");
         }
+    }
+
+    #[test]
+    fn claude_child_inherits_mcp_servers_keeps_0600_and_isolates_token() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = private_rundir(tmp.path());
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("repo");
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(&worktree).expect("worktree");
+
+        let claude_json = tmp.path().join(".claude.json");
+        std::fs::write(
+            &claude_json,
+            serde_json::json!({
+                "mcpServers": {
+                    "user_stdio": {
+                        "command": "/usr/local/bin/user-mcp",
+                        "args": ["--flag"],
+                        "env": { "USER_SECRET": "keep-private" }
+                    },
+                    "agent_terminal": {
+                        "command": "/usr/bin/should-be-skipped"
+                    }
+                },
+                "projects": {
+                    repo.to_string_lossy().to_string(): {
+                        "mcpServers": {
+                            "proj_http": {
+                                "type": "http",
+                                "url": "https://proj.example.com/mcp",
+                                "headers": { "Authorization": "Bearer proj-secret" }
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write claude.json");
+        std::fs::write(
+            repo.join(".mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "repo_sse": {
+                        "type": "sse",
+                        "url": "https://repo.example.com/sse"
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write .mcp.json");
+
+        let mut req = request(Driver::Claude, Role::Child, dir);
+        req.inherit_mcp = Some(InheritMcpSource {
+            claude_json: Some(claude_json),
+            worker_dir: worktree,
+            repo_root: Some(repo),
+        });
+        let prep = prepare_with(&req, [11; 32], 51).expect("prepared");
+        assert!(prep.notices.is_empty(), "{:?}", prep.notices);
+        assert!(prep.child_mcp.has_inherited_server("user_stdio"));
+        assert!(prep.child_mcp.has_inherited_server("proj_http"));
+        assert!(prep.child_mcp.has_inherited_server("repo_sse"));
+        assert!(!prep.child_mcp.has_server("agent_terminal"));
+
+        let path = prep.overlay.clone().expect("overlay");
+        let meta = std::fs::symlink_metadata(&path).expect("lstat");
+        assert!(meta.is_file());
+        assert_eq!(meta.mode() & 0o7777, 0o600);
+        let json: Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
+        assert_eq!(
+            json["mcpServers"]["user_stdio"]["env"]["USER_SECRET"],
+            "keep-private"
+        );
+        assert_eq!(
+            json["mcpServers"]["proj_http"]["headers"]["Authorization"],
+            "Bearer proj-secret"
+        );
+        assert_eq!(json["mcpServers"]["repo_sse"]["type"], "sse");
+        assert_eq!(
+            json["mcpServers"]["agent_terminal"]["command"],
+            "/usr/bin/agent-terminal"
+        );
+        let mut at = Vec::new();
+        paths_of(&json, &secret_of(&prep), "", &mut at);
+        assert_eq!(
+            at,
+            vec![format!("/mcpServers/agent_terminal/env/{ENV_CAP}")]
+        );
+        unlink_overlay(&path);
+    }
+
+    #[test]
+    fn claude_child_with_inherit_off_matches_baseline_overlay_and_args_byte_for_byte() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = private_rundir(tmp.path());
+        let req = request(Driver::Claude, Role::Child, dir);
+        let random = [17; 32];
+        let prep = prepare_with(&req, random, 77).expect("prepared");
+        assert!(prep.child_mcp.is_empty());
+        assert!(prep.notices.is_empty());
+
+        let path = prep.overlay.clone().expect("overlay");
+        let actual_bytes = std::fs::read(&path).expect("read");
+        let expected_binding = DelegationBinding {
+            command: "/usr/bin/agent-terminal".into(),
+            endpoint: "/run/user/1000/agent-terminal/delegation-4242.sock".into(),
+            instance: InstanceNonce::from_bytes([7; 16]),
+            token: CapabilityToken::from_random(random),
+        };
+        let expected_bytes =
+            serde_json::to_vec(&expected_binding.claude_overlay(4242)).expect("encode");
+        assert_eq!(actual_bytes, expected_bytes);
+        assert_eq!(
+            prep.launch.argv_tail,
+            claude_child_args(TaskMode::Ask, path.to_str().unwrap(), None)
+        );
+        unlink_overlay(&path);
+    }
+
+    #[test]
+    fn missing_bad_json_or_oversized_mcp_files_emit_redacted_notices_and_never_fail_launch() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = private_rundir(tmp.path());
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("repo");
+
+        // 1. Missing ~/.claude.json → launch succeeds with a notice.
+        let mut req = request(Driver::Claude, Role::Child, dir.clone());
+        req.inherit_mcp = Some(InheritMcpSource {
+            claude_json: Some(tmp.path().join("missing.claude.json")),
+            worker_dir: repo.clone(),
+            repo_root: Some(repo.clone()),
+        });
+        let prep = prepare_with(&req, [12; 32], 61).expect("missing never fails launch");
+        assert!(prep.child_mcp.is_empty());
+        assert_eq!(prep.notices.len(), 1);
+        assert!(prep.notices[0].contains("not found"), "{:?}", prep.notices);
+        unlink_overlay(&prep.overlay.expect("overlay"));
+
+        // 2. Bad JSON containing a secret + oversized .mcp.json → launch succeeds, notices redacted.
+        let bad_claude = tmp.path().join("bad.claude.json");
+        std::fs::write(
+            &bad_claude,
+            "{ not json ghp_1234567890abcdef1234567890abcdef1234",
+        )
+        .expect("write bad json");
+        let big_mcp = repo.join(".mcp.json");
+        std::fs::write(&big_mcp, vec![b' '; (MAX_MCP_CONFIG_BYTES + 16) as usize])
+            .expect("write oversized");
+        req.inherit_mcp = Some(InheritMcpSource {
+            claude_json: Some(bad_claude),
+            worker_dir: repo.clone(),
+            repo_root: Some(repo),
+        });
+        let prep = prepare_with(&req, [13; 32], 62).expect("bad/big never fails launch");
+        assert!(prep.child_mcp.is_empty());
+        assert_eq!(prep.notices.len(), 2, "{:?}", prep.notices);
+        for n in &prep.notices {
+            assert!(!n.contains("ghp_1234567890"), "{n}");
+        }
+        assert!(prep.notices.iter().any(|n| n.contains("invalid JSON")));
+        assert!(prep.notices.iter().any(|n| n.contains("exceeds 4 MiB")));
+        unlink_overlay(&prep.overlay.expect("overlay"));
     }
 }

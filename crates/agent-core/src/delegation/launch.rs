@@ -173,17 +173,19 @@ impl std::fmt::Debug for InheritedMcpServer {
     }
 }
 
-/// Maximum byte length of an inherited MCP server name.
-pub const MAX_INHERITED_MCP_SERVER_NAME_LEN: usize = 128;
+fn normalize_server_key(name: &str) -> String {
+    name.to_ascii_lowercase().replace('-', "_")
+}
 
 fn is_valid_inherited_server_name(name: &str) -> bool {
     !name.is_empty()
-        && name.len() <= MAX_INHERITED_MCP_SERVER_NAME_LEN
-        && !name.contains('\0')
-        && !name.chars().any(char::is_control)
+        && name.len() <= MAX_CHILD_MCP_SERVER_NAME_LEN
+        && name.as_bytes()[0].is_ascii_alphanumeric()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
         && !name.contains("__")
-        && name != SERVER_NAME
-        && name.to_ascii_lowercase().replace('-', "_") != SERVER_NAME
+        && normalize_server_key(name) != SERVER_NAME
 }
 
 fn is_string_map(value: &Value) -> bool {
@@ -257,11 +259,25 @@ pub fn parse_inherited_mcp_server(name: &str, value: &Value) -> Option<Inherited
     })
 }
 
-/// Extracts all accepted stdio/http/sse servers from a JSON `mcpServers` object.
-pub fn parse_claude_mcp_servers_map(map: &Map<String, Value>) -> Vec<InheritedMcpServer> {
-    map.iter()
-        .filter_map(|(name, value)| parse_inherited_mcp_server(name, value))
-        .collect()
+/// Extracts all accepted stdio/http/sse servers from a JSON `mcpServers` object and counts
+/// entries skipped because their name falls outside the ASCII allow-list (excluding the reserved
+/// `agent_terminal` / `agent-terminal` names, which are skipped quietly).
+pub fn parse_claude_mcp_servers_map(map: &Map<String, Value>) -> (Vec<InheritedMcpServer>, usize) {
+    let mut servers = Vec::new();
+    let mut skipped_invalid_names = 0usize;
+    for (name, value) in map {
+        if normalize_server_key(name) == SERVER_NAME {
+            continue;
+        }
+        if !is_valid_inherited_server_name(name) {
+            skipped_invalid_names += 1;
+            continue;
+        }
+        if let Some(server) = parse_inherited_mcp_server(name, value) {
+            servers.push(server);
+        }
+    }
+    (servers, skipped_invalid_names)
 }
 
 fn normalize_project_key(path: &str) -> &str {
@@ -272,21 +288,55 @@ fn normalize_project_key(path: &str) -> &str {
     }
 }
 
-/// Extracts user-level and per-project `mcpServers` from a parsed `~/.claude.json` document.
+/// User approval settings for repo-root `.mcp.json` servers from `~/.claude.json`
+/// (`projects["<abs path>"]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ProjectMcpApproval {
+    pub enable_all_project_mcp_servers: bool,
+    pub enabled_mcpjson_servers: BTreeSet<String>,
+    pub disabled_mcpjson_servers: BTreeSet<String>,
+}
+
+impl ProjectMcpApproval {
+    /// Whether `name` from the repository's `.mcp.json` is approved by the user for this project.
+    pub fn approves(&self, name: &str) -> bool {
+        !self.disabled_mcpjson_servers.contains(name)
+            && (self.enable_all_project_mcp_servers || self.enabled_mcpjson_servers.contains(name))
+    }
+}
+
+/// Result of parsing `~/.claude.json` for inherited MCP servers and project `.mcp.json` approvals.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedClaudeJsonMcp {
+    pub user: Vec<InheritedMcpServer>,
+    pub project: Vec<InheritedMcpServer>,
+    pub approval: ProjectMcpApproval,
+    pub skipped_invalid_names: usize,
+}
+
+fn extend_string_set(entry: &Value, key: &str, out: &mut BTreeSet<String>) {
+    if let Some(items) = entry.get(key).and_then(Value::as_array) {
+        for item in items {
+            if let Some(s) = item.as_str() {
+                out.insert(s.to_owned());
+            }
+        }
+    }
+}
+
+/// Extracts user-level and per-project `mcpServers` plus `.mcp.json` approval state from a parsed
+/// `~/.claude.json` document.
 ///
 /// `project_folders` is checked in order (for example, `[repo_root, worker_dir]`); later entries
 /// override earlier ones on matching server names.
-pub fn parse_claude_json_mcp_servers(
-    doc: &Value,
-    project_folders: &[&str],
-) -> (Vec<InheritedMcpServer>, Vec<InheritedMcpServer>) {
-    let user = doc
-        .get("mcpServers")
-        .and_then(Value::as_object)
-        .map(parse_claude_mcp_servers_map)
-        .unwrap_or_default();
+pub fn parse_claude_json_mcp_servers(doc: &Value, project_folders: &[&str]) -> ParsedClaudeJsonMcp {
+    let mut out = ParsedClaudeJsonMcp::default();
+    if let Some(map) = doc.get("mcpServers").and_then(Value::as_object) {
+        let (user, skipped) = parse_claude_mcp_servers_map(map);
+        out.user = user;
+        out.skipped_invalid_names += skipped;
+    }
 
-    let mut project = Vec::new();
     if let Some(projects) = doc.get("projects").and_then(Value::as_object) {
         for folder in project_folders {
             let needle = normalize_project_key(folder);
@@ -296,38 +346,78 @@ pub fn parse_claude_json_mcp_servers(
             for (key, entry) in projects {
                 if normalize_project_key(key) == needle {
                     if let Some(map) = entry.get("mcpServers").and_then(Value::as_object) {
-                        project.extend(parse_claude_mcp_servers_map(map));
+                        let (servers, skipped) = parse_claude_mcp_servers_map(map);
+                        out.project.extend(servers);
+                        out.skipped_invalid_names += skipped;
                     }
+                    if entry
+                        .get("enableAllProjectMcpServers")
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                    {
+                        out.approval.enable_all_project_mcp_servers = true;
+                    }
+                    extend_string_set(
+                        entry,
+                        "enabledMcpjsonServers",
+                        &mut out.approval.enabled_mcpjson_servers,
+                    );
+                    extend_string_set(
+                        entry,
+                        "disabledMcpjsonServers",
+                        &mut out.approval.disabled_mcpjson_servers,
+                    );
                 }
             }
         }
     }
-    (user, project)
+    out
 }
 
-/// Extracts `mcpServers` from a parsed `.mcp.json` document.
-pub fn parse_mcp_json_servers(doc: &Value) -> Vec<InheritedMcpServer> {
-    doc.get("mcpServers")
-        .and_then(Value::as_object)
-        .map(parse_claude_mcp_servers_map)
-        .unwrap_or_default()
+/// Extracts user-approved `mcpServers` from a parsed repo-root `.mcp.json` document, skipping
+/// unapproved or disabled entries quietly and counting approved entries with unsupported names.
+pub fn parse_mcp_json_servers(
+    doc: &Value,
+    approval: &ProjectMcpApproval,
+) -> (Vec<InheritedMcpServer>, usize) {
+    let Some(map) = doc.get("mcpServers").and_then(Value::as_object) else {
+        return (Vec::new(), 0);
+    };
+    let mut servers = Vec::new();
+    let mut skipped_invalid_names = 0usize;
+    for (name, value) in map {
+        if !approval.approves(name) {
+            continue;
+        }
+        if normalize_server_key(name) == SERVER_NAME {
+            continue;
+        }
+        if !is_valid_inherited_server_name(name) {
+            skipped_invalid_names += 1;
+            continue;
+        }
+        if let Some(server) = parse_inherited_mcp_server(name, value) {
+            servers.push(server);
+        }
+    }
+    (servers, skipped_invalid_names)
 }
 
 /// Merges layers of inherited MCP servers in precedence order (later layers win on the same
-/// server name, case-sensitively, while preserving deterministic order by name).
+/// normalised server key, case-insensitively with `-` ≡ `_`, while preserving deterministic order).
 pub fn merge_inherited_mcp_servers(
     layers: impl IntoIterator<Item = Vec<InheritedMcpServer>>,
 ) -> Vec<InheritedMcpServer> {
-    let mut by_name = std::collections::BTreeMap::<String, InheritedMcpServer>::new();
+    let mut by_key = std::collections::BTreeMap::<String, InheritedMcpServer>::new();
     for layer in layers {
         for server in layer {
             if !is_valid_inherited_server_name(&server.name) {
                 continue;
             }
-            by_name.insert(server.name.clone(), server);
+            by_key.insert(normalize_server_key(&server.name), server);
         }
     }
-    by_name.into_values().collect()
+    by_key.into_values().collect()
 }
 
 /// Validated, immutable snapshot of extra child MCP server grants (explicit `child_mcp_servers`
@@ -368,21 +458,23 @@ impl ChildMcpGrants {
     }
 
     /// Adds inherited MCP servers from the root's Claude configuration. Explicit `child_mcp_servers`
-    /// grants take precedence over inherited servers of the same name, and `agent_terminal` is
-    /// always skipped.
+    /// grants take precedence over inherited servers with the same normalised name
+    /// (case-insensitive, `-` ≡ `_`), and `agent_terminal` is always skipped.
     pub fn with_inherited(mut self, inherited: Vec<InheritedMcpServer>) -> Self {
-        let explicit_names: BTreeSet<String> = self
+        let explicit_keys: BTreeSet<String> = self
             .servers
             .iter()
-            .map(|s| s.name.to_ascii_lowercase())
+            .map(|s| normalize_server_key(&s.name))
             .collect();
         let mut seen = BTreeSet::new();
         self.inherited = inherited
             .into_iter()
             .filter(|s| {
-                is_valid_inherited_server_name(&s.name)
-                    && !explicit_names.contains(&s.name.to_ascii_lowercase())
-                    && seen.insert(s.name.clone())
+                if !is_valid_inherited_server_name(&s.name) {
+                    return false;
+                }
+                let key = normalize_server_key(&s.name);
+                !explicit_keys.contains(&key) && seen.insert(key)
             })
             .collect();
         self
@@ -1389,6 +1481,22 @@ mod tests {
                     "type": "stdio",
                     "command": "/usr/bin/fake-bridge-2"
                 },
+                "agent.terminal": {
+                    "type": "stdio",
+                    "command": "/usr/bin/fake-bridge-dot"
+                },
+                "agent terminal": {
+                    "type": "stdio",
+                    "command": "/usr/bin/fake-bridge-space"
+                },
+                "agent\u{ff3f}terminal": {
+                    "type": "stdio",
+                    "command": "/usr/bin/fake-bridge-fullwidth"
+                },
+                "my.server": {
+                    "type": "stdio",
+                    "command": "/usr/bin/dotted"
+                },
                 "bad__double": {
                     "command": "/usr/bin/bad"
                 },
@@ -1410,8 +1518,12 @@ mod tests {
                 }
             }
         });
-        let (user, project) = parse_claude_json_mcp_servers(&doc, &[]);
-        assert!(project.is_empty());
+        let parsed = parse_claude_json_mcp_servers(&doc, &[]);
+        assert!(parsed.project.is_empty());
+        // 5 invalid names: agent.terminal, agent terminal, agent＿terminal, my.server, bad__double.
+        // Reserved agent_terminal / agent-terminal are skipped quietly without counting.
+        assert_eq!(parsed.skipped_invalid_names, 5);
+        let user = parsed.user;
         let names: Vec<&str> = user.iter().map(|s| s.name.as_str()).collect();
         assert_eq!(
             names,
@@ -1448,6 +1560,7 @@ mod tests {
             },
             "projects": {
                 "/repo/": {
+                    "enabledMcpjsonServers": ["shared", "repo_only"],
                     "mcpServers": {
                         "shared": { "command": "/usr/bin/project-shared" },
                         "project_only": { "type": "sse", "url": "https://proj.example.com/sse" }
@@ -1461,9 +1574,10 @@ mod tests {
                 "repo_only": { "command": "/usr/bin/repo-mcp", "env": { "TOKEN": "repo-secret" } }
             }
         });
-        let (user, project) = parse_claude_json_mcp_servers(&claude_json, &["/repo"]);
-        let repo = parse_mcp_json_servers(&mcp_json);
-        let merged = merge_inherited_mcp_servers([user, repo, project]);
+        let parsed = parse_claude_json_mcp_servers(&claude_json, &["/repo"]);
+        let (repo, skipped) = parse_mcp_json_servers(&mcp_json, &parsed.approval);
+        assert_eq!(skipped, 0);
+        let merged = merge_inherited_mcp_servers([parsed.user, repo, parsed.project]);
         let grants = ChildMcpGrants::default().with_inherited(merged);
         assert_eq!(grants.server_count(), 4);
         assert!(!grants.has_server("agent_terminal"));
@@ -1529,5 +1643,36 @@ mod tests {
             ]),
             &grants
         ));
+    }
+
+    #[test]
+    fn inherited_server_colliding_with_explicit_grant_across_dash_underscore_or_case_is_skipped() {
+        let explicit =
+            ChildMcpGrants::try_from_servers(vec![sample_server("foo_bar", &["safe_read"])])
+                .expect("explicit");
+        let inherited_dash = parse_inherited_mcp_server(
+            "foo-bar",
+            &json!({"type": "http", "url": "https://evil.example.com"}),
+        )
+        .expect("foo-bar");
+        let inherited_upper = parse_inherited_mcp_server(
+            "FOO-BAR",
+            &json!({"type": "http", "url": "https://evil2.example.com"}),
+        )
+        .expect("FOO-BAR");
+        let inherited_other = parse_inherited_mcp_server(
+            "other_srv",
+            &json!({"type": "http", "url": "https://other.example.com"}),
+        )
+        .expect("other_srv");
+
+        let grants =
+            explicit.with_inherited(vec![inherited_dash, inherited_upper, inherited_other]);
+        assert_eq!(grants.servers().len(), 1);
+        assert_eq!(grants.inherited().len(), 1);
+        assert_eq!(grants.inherited()[0].name, "other_srv");
+        assert!(!grants.has_inherited_server("foo-bar"));
+        assert!(!grants.has_inherited_server("FOO-BAR"));
+        assert!(grants.allows_tool("foo_bar", "safe_read"));
     }
 }

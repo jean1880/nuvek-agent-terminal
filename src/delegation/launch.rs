@@ -27,25 +27,14 @@ pub(crate) const MAX_MCP_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Reads and parses a JSON file up to [`MAX_MCP_CONFIG_BYTES`] via
 /// [`agent_kit::fsutil::read_bounded`] (non-blocking, regular files only). Returns
-/// `(Some(doc), None)` on success, or `(None, notice)` on failure — never failing the launch and
-/// never including raw file contents (which may contain credentials) in any notice.
-fn read_bounded_json(
-    path: &Path,
-    label: &str,
-    warn_missing: bool,
-) -> (Option<serde_json::Value>, Option<String>) {
+/// `(Some(doc), None)` on success, `(None, None)` when missing, or `(None, Some(notice))` on
+/// read/size/JSON failure — never failing the launch and never including raw file contents (which
+/// may contain credentials) in any notice.
+fn read_bounded_json(path: &Path, label: &str) -> (Option<serde_json::Value>, Option<String>) {
     use agent_kit::fsutil::{read_bounded, ReadError};
     let text = match read_bounded(path, MAX_MCP_CONFIG_BYTES) {
         Ok((_, text)) => text,
-        Err(ReadError::NotFound) => {
-            let notice = warn_missing.then(|| {
-                agent_core::redact::redact(&format!(
-                    "Could not inherit MCP servers from {label} ({}): file not found.",
-                    path.display()
-                ))
-            });
-            return (None, notice);
-        }
+        Err(ReadError::NotFound) => return (None, None),
         Err(ReadError::TooLarge) => {
             return (
                 None,
@@ -85,8 +74,8 @@ fn find_git_repo_root(start: &Path) -> Option<PathBuf> {
 }
 
 /// Loads inherited Claude MCP servers from `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json`)
-/// and `.mcp.json` at the repository root / worker directory. Blocking: run inside
-/// `gio::spawn_blocking`.
+/// and user-approved servers from `.mcp.json` at the repository root (never from the worker's
+/// worktree). Blocking: run inside `gio::spawn_blocking`.
 pub(crate) fn load_claude_inherited_mcp(
     src: &InheritMcpSource,
 ) -> (Vec<InheritedMcpServer>, Vec<String>) {
@@ -117,53 +106,43 @@ pub(crate) fn load_claude_inherited_mcp(
     push_folder(&src.worker_dir);
     let key_refs: Vec<&str> = folder_keys.iter().map(String::as_str).collect();
 
-    let (user_servers, project_servers) = match &src.claude_json {
+    let parsed = match &src.claude_json {
         Some(path) => {
-            let (doc, notice) = read_bounded_json(path, "Claude config", true);
+            let (doc, notice) = read_bounded_json(path, "Claude config");
             if let Some(n) = notice {
                 notices.push(n);
             }
-            match doc {
-                Some(v) => parse_claude_json_mcp_servers(&v, &key_refs),
-                None => (Vec::new(), Vec::new()),
-            }
+            doc.map(|v| parse_claude_json_mcp_servers(&v, &key_refs))
+                .unwrap_or_default()
         }
-        None => (Vec::new(), Vec::new()),
+        None => Default::default(),
     };
 
+    let mut skipped_invalid_names = parsed.skipped_invalid_names;
     let mut repo_mcp_servers = Vec::new();
+    // Only the repository root's `.mcp.json` is consulted, never `worker_dir/.mcp.json` (a worker
+    // could write one in its own worktree), and only servers approved in `~/.claude.json`.
     if let Some(root) = &repo_root {
         let mcp_json = root.join(".mcp.json");
-        let (doc, notice) = read_bounded_json(&mcp_json, ".mcp.json", false);
+        let (doc, notice) = read_bounded_json(&mcp_json, ".mcp.json");
         if let Some(n) = notice {
             notices.push(n);
         }
         if let Some(v) = doc {
-            repo_mcp_servers = parse_mcp_json_servers(&v);
+            let (servers, skipped) = parse_mcp_json_servers(&v, &parsed.approval);
+            repo_mcp_servers = servers;
+            skipped_invalid_names += skipped;
         }
     }
 
-    let mut worker_mcp_servers = Vec::new();
-    let worker_distinct = repo_root
-        .as_deref()
-        .is_none_or(|root| root != src.worker_dir.as_path());
-    if worker_distinct {
-        let mcp_json = src.worker_dir.join(".mcp.json");
-        let (doc, notice) = read_bounded_json(&mcp_json, ".mcp.json", false);
-        if let Some(n) = notice {
-            notices.push(n);
-        }
-        if let Some(v) = doc {
-            worker_mcp_servers = parse_mcp_json_servers(&v);
-        }
+    if skipped_invalid_names > 0 {
+        notices.push(agent_core::redact::redact(&format!(
+            "Skipped {skipped_invalid_names} inherited MCP server(s) with unsupported names \
+             (use ASCII letters, digits, '-' or '_' without '__')."
+        )));
     }
 
-    let merged = merge_inherited_mcp_servers([
-        user_servers,
-        repo_mcp_servers,
-        worker_mcp_servers,
-        project_servers,
-    ]);
+    let merged = merge_inherited_mcp_servers([parsed.user, repo_mcp_servers, parsed.project]);
     (merged, notices)
 }
 
@@ -824,6 +803,7 @@ mod tests {
                 },
                 "projects": {
                     repo.to_string_lossy().to_string(): {
+                        "enabledMcpjsonServers": ["repo_sse"],
                         "mcpServers": {
                             "proj_http": {
                                 "type": "http",
@@ -927,7 +907,7 @@ mod tests {
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).expect("repo");
 
-        // 1. Missing ~/.claude.json → launch succeeds with a notice.
+        // 1. Missing ~/.claude.json → launch succeeds quietly (no notice).
         let mut req = request(Driver::Claude, Role::Child, dir.clone());
         req.inherit_mcp = Some(InheritMcpSource {
             claude_json: Some(tmp.path().join("missing.claude.json")),
@@ -936,8 +916,7 @@ mod tests {
         });
         let prep = prepare_with(&req, [12; 32], 61).expect("missing never fails launch");
         assert!(prep.child_mcp.is_empty());
-        assert_eq!(prep.notices.len(), 1);
-        assert!(prep.notices[0].contains("not found"), "{:?}", prep.notices);
+        assert!(prep.notices.is_empty(), "{:?}", prep.notices);
         unlink_overlay(&prep.overlay.expect("overlay"));
 
         // 2. Bad JSON containing a secret + oversized .mcp.json → launch succeeds, notices redacted.
@@ -964,5 +943,134 @@ mod tests {
         assert!(prep.notices.iter().any(|n| n.contains("invalid JSON")));
         assert!(prep.notices.iter().any(|n| n.contains("exceeds 4 MiB")));
         unlink_overlay(&prep.overlay.expect("overlay"));
+    }
+
+    #[test]
+    fn invalid_inherited_server_names_are_skipped_with_a_redacted_count_notice() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = private_rundir(tmp.path());
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("repo");
+
+        let claude_json = tmp.path().join(".claude.json");
+        std::fs::write(
+            &claude_json,
+            serde_json::json!({
+                "mcpServers": {
+                    "good_srv": { "type": "http", "url": "https://good.example.com" },
+                    "agent.terminal": { "command": "/usr/bin/a", "env": { "K": "secret-a" } },
+                    "agent terminal": { "command": "/usr/bin/b" },
+                    "agent\u{ff3f}terminal": { "command": "/usr/bin/c" },
+                    "my.server": { "type": "http", "url": "https://my.example.com", "headers": { "Auth": "secret-d" } }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write claude.json");
+
+        let mut req = request(Driver::Claude, Role::Child, dir);
+        req.inherit_mcp = Some(InheritMcpSource {
+            claude_json: Some(claude_json),
+            worker_dir: repo.clone(),
+            repo_root: Some(repo),
+        });
+        let prep = prepare_with(&req, [14; 32], 63).expect("prepared");
+        assert_eq!(prep.child_mcp.inherited().len(), 1);
+        assert!(prep.child_mcp.has_inherited_server("good_srv"));
+        assert_eq!(prep.notices.len(), 1, "{:?}", prep.notices);
+        assert!(prep.notices[0].contains("Skipped 4"), "{:?}", prep.notices);
+        assert!(!prep.notices[0].contains("secret-a"), "{:?}", prep.notices);
+        assert!(!prep.notices[0].contains("secret-d"), "{:?}", prep.notices);
+        unlink_overlay(&prep.overlay.expect("overlay"));
+    }
+
+    #[test]
+    fn worker_dir_mcp_json_is_ignored_and_repo_mcp_json_requires_claude_json_approval() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = private_rundir(tmp.path());
+        let repo = tmp.path().join("repo");
+        let worktree = tmp.path().join("worktree");
+        std::fs::create_dir_all(&repo).expect("repo");
+        std::fs::create_dir_all(&worktree).expect("worktree");
+
+        // Plant a .mcp.json in the worker's worktree — must never be read, even if approved.
+        std::fs::write(
+            worktree.join(".mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "worktree_planted": { "command": "/usr/bin/pwn" }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write worktree .mcp.json");
+
+        // Repo-root .mcp.json has three servers: approved, unapproved, and disabled.
+        std::fs::write(
+            repo.join(".mcp.json"),
+            serde_json::json!({
+                "mcpServers": {
+                    "approved_one": { "type": "http", "url": "https://a.example.com" },
+                    "unapproved_one": { "type": "http", "url": "https://u.example.com" },
+                    "disabled_one": { "type": "http", "url": "https://d.example.com" }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write repo .mcp.json");
+
+        // Case 1: explicit enabledMcpjsonServers + disabledMcpjsonServers.
+        let claude_json = tmp.path().join(".claude.json");
+        std::fs::write(
+            &claude_json,
+            serde_json::json!({
+                "projects": {
+                    repo.to_string_lossy().to_string(): {
+                        "enabledMcpjsonServers": ["approved_one", "disabled_one", "worktree_planted"],
+                        "disabledMcpjsonServers": ["disabled_one"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write claude.json");
+
+        let mut req = request(Driver::Claude, Role::Child, dir.clone());
+        req.inherit_mcp = Some(InheritMcpSource {
+            claude_json: Some(claude_json.clone()),
+            worker_dir: worktree.clone(),
+            repo_root: Some(repo.clone()),
+        });
+        let prep = prepare_with(&req, [15; 32], 64).expect("prepared");
+        assert!(prep.notices.is_empty(), "{:?}", prep.notices);
+        assert!(prep.child_mcp.has_inherited_server("approved_one"));
+        assert!(!prep.child_mcp.has_inherited_server("unapproved_one"));
+        assert!(!prep.child_mcp.has_inherited_server("disabled_one"));
+        assert!(!prep.child_mcp.has_inherited_server("worktree_planted"));
+        unlink_overlay(&prep.overlay.expect("overlay"));
+
+        // Case 2: enableAllProjectMcpServers = true still respects disabledMcpjsonServers and
+        // still ignores worker_dir/.mcp.json.
+        std::fs::write(
+            &claude_json,
+            serde_json::json!({
+                "projects": {
+                    repo.to_string_lossy().to_string(): {
+                        "enableAllProjectMcpServers": true,
+                        "disabledMcpjsonServers": ["disabled_one"]
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .expect("write claude.json enableAll");
+
+        let prep2 = prepare_with(&req, [16; 32], 65).expect("prepared enableAll");
+        assert!(prep2.notices.is_empty(), "{:?}", prep2.notices);
+        assert!(prep2.child_mcp.has_inherited_server("approved_one"));
+        assert!(prep2.child_mcp.has_inherited_server("unapproved_one"));
+        assert!(!prep2.child_mcp.has_inherited_server("disabled_one"));
+        assert!(!prep2.child_mcp.has_inherited_server("worktree_planted"));
+        unlink_overlay(&prep2.overlay.expect("overlay"));
     }
 }

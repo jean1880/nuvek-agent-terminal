@@ -306,13 +306,11 @@ impl AgentTerminalWindow {
                                 match action {
                                     "Open" => { obj.imp().open_thread(&id, true); }
                                     "Keep" => {
-                                        let over = CompareWindow::new(obj.upcast_ref(), "Compare Agents");
-                                        load_group_compare(&over, gid.clone());
+                                        let over = obj.imp().open_group_compare(&gid);
                                         let (weak, gid_r) = (over.downgrade(), gid.clone());
                                         obj.imp().confirm_keep_group(&over, gid.clone(), index, Reread::new(move || {
                                             if let Some(over) = weak.upgrade() { load_group_compare(&over, gid_r); }
                                         }));
-                                        over.window().present();
                                     }
                                     "Discard" => obj.imp().set_thread_archived(&id, true),
                                     _ => {
@@ -1271,7 +1269,7 @@ impl AgentTerminalWindow {
     }
 
     /// Opens [`CompareWindow`] on `group_id` with Refresh and Keep This One wired up.
-    pub(super) fn open_group_compare(&self, group_id: &str) {
+    pub(super) fn open_group_compare(&self, group_id: &str) -> CompareWindow {
         let window = CompareWindow::new(self.obj().upcast_ref(), "Compare Agents");
         let gid = group_id.to_owned();
         load_group_compare(&window, gid.clone());
@@ -1290,6 +1288,7 @@ impl AgentTerminalWindow {
             obj.imp().confirm_keep_group(w, gid.clone(), column, reread);
         });
         window.window().present();
+        window
     }
 
     fn confirm_keep_group(
@@ -2227,6 +2226,20 @@ pub(super) mod tests {
         }
         crate::testutil::settle(&ctx);
         crate::testutil::capture_window(&preview, "ask-several-source-strip");
+
+        // The window the strip's Keep opens refreshes and keeps like any other.
+        find_button(view.upcast_ref(), "Keep")
+            .expect("Keep")
+            .emit_clicked();
+        let over = CompareWindow::last_opened().expect("compare window");
+        assert_eq!(over.connected(), (true, true), "Refresh and Keep This One");
+        assert!(pump_until(&ctx, 5, || over
+            .window()
+            .visible_dialog()
+            .is_some()));
+        over.window().visible_dialog().expect("dialog").close();
+        crate::testutil::settle(&ctx);
+        over.window().destroy();
 
         let cols = store.compare_columns(&group.sides()).expect("cols");
         assert_eq!(cols.len(), 2);

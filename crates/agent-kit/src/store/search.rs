@@ -1080,6 +1080,7 @@ mod tests {
         let path = dir.path().join("threads.db");
         let reader = Rc::new(Store::open(&path).expect("reader"));
         let writer = StoreWriter::spawn(&path).expect("writer");
+        writer.require_search_index();
         let queued = StoreHandle::Queued {
             reader,
             writer: writer.clone(),

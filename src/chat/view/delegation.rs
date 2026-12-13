@@ -172,6 +172,29 @@ impl Worker {
         })
     }
 
+    /// Settles the histories nothing alive will finish: those of a run that is not live, and
+    /// all of them once the worker's process is over.
+    fn settle_dead(&mut self) {
+        let live = self.live_scope();
+        let state = self.summary.state;
+        // A failed turn leaves a background worker's request answerable.
+        let over = matches!(
+            state,
+            WorkerState::Closed | WorkerState::Stopped | WorkerState::Unknown
+        ) || (state == WorkerState::Failed && !self.summary.waiting_on_user);
+        let keep: Vec<bool> = self
+            .histories
+            .iter()
+            .map(|history| self.keeps(history, live.as_ref()))
+            .collect();
+        for (history, keep) in self.histories.iter_mut().zip(keep) {
+            if over || !keep {
+                history.model.settle_stale();
+                history.model.mark_replayed();
+            }
+        }
+    }
+
     fn summary(&self) -> SubagentSummary {
         let identity = self.summary.identity.as_ref();
         let delegation = identity.map(|identity| WorkerDelegation {
@@ -388,25 +411,7 @@ impl Workers {
                 .find(|worker| worker.summary.worker_id == summary.worker_id)
             {
                 worker.summary = summary.clone();
-                let live = worker.live_scope();
-                let keep: Vec<bool> = worker
-                    .histories
-                    .iter()
-                    .map(|history| worker.keeps(history, live.as_ref()))
-                    .collect();
-                for (history, keep) in worker.histories.iter_mut().zip(keep) {
-                    if !keep
-                        || matches!(
-                            summary.state,
-                            WorkerState::Closed | WorkerState::Stopped | WorkerState::Unknown
-                        )
-                        // A failed turn leaves a background worker's request answerable.
-                        || (summary.state == WorkerState::Failed && !summary.waiting_on_user)
-                    {
-                        history.model.settle_stale();
-                        history.model.mark_replayed();
-                    }
-                }
+                worker.settle_dead();
             } else {
                 self.records.push(Worker {
                     summary: summary.clone(),
@@ -418,8 +423,14 @@ impl Workers {
         }
         let pending = std::mem::take(&mut self.pending);
         self.pending_bytes = 0;
+        let mut history = false;
         for (envelope, replayed) in pending {
+            history |= replayed;
             self.apply(&envelope, replayed);
+        }
+        // History that waited for its worker to be listed missed the end of the replay.
+        if history {
+            self.finish_replay();
         }
         if self.pending.is_empty() {
             self.overflow_noticed = false;
@@ -447,19 +458,23 @@ impl Workers {
             .iter_mut()
             .find(|record| record.summary.worker_id == *worker)
         {
+            let before = record.live_scope();
             record.canonical_scope = scope;
             let live = record.live_scope();
+            // Asked before every event, replayed ones included: history is settled only when
+            // the live run moves, never between two events of the same run.
+            let moved = live != before;
             let keep: Vec<bool> = record
                 .histories
                 .iter()
                 .map(|history| record.keeps(history, live.as_ref()))
                 .collect();
             for (history, keep) in record.histories.iter_mut().zip(keep) {
-                if !keep {
+                if keep {
+                    history.identity = record.summary.identity.clone();
+                } else if moved {
                     history.model.settle_stale();
                     history.model.mark_replayed();
-                } else {
-                    history.identity = record.summary.identity.clone();
                 }
             }
         }
@@ -559,16 +574,11 @@ impl Workers {
             }
             _ => {}
         }
-        if replayed
-            && (matches!(
-                worker.summary.state,
-                WorkerState::Unknown | WorkerState::Stopped | WorkerState::Closed
-            ) || (worker.summary.state == WorkerState::Failed
-                && !worker.summary.waiting_on_user))
-        {
-            worker.histories[at].model.settle_stale();
-            worker.histories[at].model.mark_replayed();
-        }
+    }
+
+    /// Settles what every worker's replayed history left open and nothing alive will finish.
+    fn finish_replay(&mut self) {
+        self.records.iter_mut().for_each(Worker::settle_dead);
     }
 }
 
@@ -583,6 +593,14 @@ impl WorkerSubscriber for Subscriber {
     }
     fn replayed(&self, envelope: &ScopedEnvelope) {
         self.apply(envelope, true);
+    }
+    fn replay_finished(&self) {
+        let view = self.view.upgrade();
+        let Some(inner) = view.and_then(|view| view.imp().inner.borrow().clone()) else {
+            return;
+        };
+        inner.delegation.borrow_mut().finish_replay();
+        inner.queue_worker_flush();
     }
     fn spoke(&self, from: &WorkerId, to: &WorkerId) {
         let view = self.view.upgrade();
@@ -1958,6 +1976,60 @@ pub(crate) mod tests {
                 .model
                 .running
         );
+    }
+
+    /// A closed worker's history is replayed with its scope asked before every event, as the
+    /// view does: what a later event adds is not lost to an early settling.
+    #[test]
+    fn a_closed_workers_replayed_history_is_settled_only_at_its_end() {
+        let steps = vec![agent_core::event::PlanStep {
+            text: "Read the code".into(),
+            status: agent_core::event::StepStatus::InProgress,
+        }];
+        let started = Envelope::new(Event::TurnStarted { model: None });
+        let planned = Envelope::new(Event::PlanUpdated {
+            steps: steps.clone(),
+        });
+        let completed = Envelope::turn_completed(TurnState::Completed, None);
+        // The second history lost its end: it is settled all the same. The third arrives before
+        // its worker is listed.
+        for (events, listed_first) in [
+            (
+                vec![started.clone(), planned.clone(), completed.clone()],
+                true,
+            ),
+            (vec![started.clone(), planned.clone()], true),
+            (vec![started, planned, completed], false),
+        ] {
+            let mut closed = summary("w_workerAA", "r_firstRun");
+            closed.state = WorkerState::Closed;
+            closed.run_id = None;
+            let mut workers = Workers::default();
+            if listed_first {
+                workers.registry(std::slice::from_ref(&closed));
+            }
+            let run = scope("w_workerAA", 1, "r_firstRun");
+            for envelope in events {
+                workers.set_scope(&run.worker, None);
+                workers.apply(
+                    &ScopedEnvelope {
+                        scope: run.clone(),
+                        envelope,
+                    },
+                    true,
+                );
+            }
+            if !listed_first {
+                workers.registry(std::slice::from_ref(&closed));
+            }
+            workers.finish_replay();
+            let model = &workers.worker("w_workerAA").expect("worker").histories[0].model;
+            assert!(!model.running);
+            assert!(model.order().iter().any(|id| matches!(
+                &model.get(id).expect("item").body,
+                super::super::model::Body::Plan { steps: shown, .. } if *shown == steps
+            )));
+        }
     }
 
     #[test]

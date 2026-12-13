@@ -432,6 +432,83 @@ impl HealTails {
     }
 }
 
+/// Most items whose streams' last rows are remembered ([`LastRows`]).
+pub(crate) const MAX_LAST_ROWS: usize = 1024;
+
+/// What one item's entry of [`LastRows`] knows.
+#[derive(Debug, Default)]
+struct ItemRows {
+    /// Known since the item started with no row: a stream not listed has none.
+    complete: bool,
+    /// The `seq` of each stream's last delta or snapshot row.
+    streams: Vec<(StreamKind, i64)>,
+    /// When it was last used, for eviction.
+    used: u64,
+}
+
+/// The last row of each stream this connection wrote, so a stream that goes on after it ended
+/// finds its context without scanning the thread. Only the store writes it, from rows it has
+/// just stored, so it is exact while nothing is taken back: the store clears it on any rollback
+/// and when another connection has committed. The least recently used item goes past
+/// [`MAX_LAST_ROWS`]; what is not here is scanned for.
+#[derive(Debug, Default)]
+pub(crate) struct LastRows {
+    items: HashMap<Key, ItemRows>,
+    clock: u64,
+}
+
+impl LastRows {
+    fn entry(&mut self, key: Key) -> &mut ItemRows {
+        if self.items.len() >= MAX_LAST_ROWS && !self.items.contains_key(&key) {
+            let oldest = self.items.iter().min_by_key(|(_, rows)| rows.used);
+            if let Some(oldest) = oldest.map(|(k, _)| k.clone()) {
+                self.items.remove(&oldest);
+            }
+        }
+        self.clock += 1;
+        let rows = self.items.entry(key).or_default();
+        rows.used = self.clock;
+        rows
+    }
+
+    /// The item's `ItemStarted` is stored and no row of it came before.
+    pub(crate) fn started(&mut self, thread: &str, item: &str) {
+        self.entry(key(thread, item)).complete = true;
+    }
+
+    /// A delta or snapshot row of the item's `stream` was stored as `seq`.
+    pub(crate) fn stored(&mut self, thread: &str, item: &str, stream: StreamKind, seq: i64) {
+        let streams = &mut self.entry(key(thread, item)).streams;
+        match streams.iter_mut().find(|(s, _)| *s == stream) {
+            Some(last) => last.1 = seq,
+            None => streams.push((stream, seq)),
+        }
+    }
+
+    /// The `seq` of the stream's last row (`Some(None)`: it has none), or `None` when only a
+    /// scan can tell.
+    pub(crate) fn last(
+        &mut self,
+        thread: &str,
+        item: &str,
+        stream: StreamKind,
+    ) -> Option<Option<i64>> {
+        let key = key(thread, item);
+        if !self.items.contains_key(&key) {
+            return None;
+        }
+        let rows = self.entry(key);
+        match rows.streams.iter().find(|(s, _)| *s == stream) {
+            Some((_, seq)) => Some(Some(*seq)),
+            None => rows.complete.then_some(None),
+        }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.items.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -232,7 +232,12 @@ Architectural mandates, standards, and workflows for this codebase.
     is bounded, and failures (refused writes included) are counted and shown.
     Split-secret heals use the in-memory tails of `heal_tail` only when they can
     vouch for every row of the item, else the SQL scan; redaction must never be
-    weaker than the scan's.
+    weaker than the scan's. A stream that goes on after it ended takes its last row from
+    `heal_tail::LastRows` (rows this connection stored, cleared on a rollback or another
+    connection's commit) before it scans the thread.
+    Worker-thread reads (`store_job`, delegation's `read`) go through `Store::with_pooled`,
+    which keeps their connections; the upgrade preflight runs once per process and file (again
+    if the schema version is not this build's), and waits for its lock only so long (then busy).
     A store that cannot open is never moved or removed: the run keeps threads in memory and a
     dialog says why (`threads::open_file_store`). A panic of the writer itself fails what was
     queued and starts it again on a new connection. After an upgrade only the newest two intact
@@ -249,15 +254,18 @@ Architectural mandates, standards, and workflows for this codebase.
     `schedules`, `spend_ledger` and `review_drafts` tables (empty until their features fill them,
     redacting text on write).
     These are made after open, never in a migration: `Store::ensure_search_fts` (the FTS5 index,
-    by the writer before its first job; no FTS5 is `SearchIndex::Unavailable`, never a failed
+    by the writer when first idle, or when a search asks first through
+    `StoreWriter::require_search_index`; no FTS5 is `SearchIndex::Unavailable`, never a failed
     open), `Store::ensure_spend_index` (`events_turns`, on first use) and
-    `Store::ensure_outcome_index` (`events_turn_ends` and `events_sessions`, by the writer before
-    its first job: the thread list reads each thread's `ThreadSummary::error` through them, the
+    `Store::ensure_outcome_index` (`events_turn_ends` and `events_sessions`, by the writer when
+    first idle, never before serving its queue: the thread list reads each thread's
+    `ThreadSummary::error` through them, only slower without them, the
     `agent_core::thread_error` rule in SQL, their WHERE terms repeated literally;
     `Store::dismiss_error` records the newest seq in `thread_error_dismissed:<thread>`, a
     per-thread meta key, and only later events count).
-    `Store::ensure_attachment_index` makes another, `events_attachments`, by the writer: the
-    attachment sweep and `Store::thread_images` read through it, repeating its WHERE term.
+    `Store::ensure_attachment_index` makes another, `events_attachments`, by the writer when
+    first idle: the attachment sweep and `Store::thread_images` read through it (only slower
+    without it), repeating its WHERE term.
     `store/search.rs` fills the search tables: `Store::index_thread` is the only way in (queued
     on the writer after a turn's or session's end, a user message and an import; in place on an
     inline store), folding the stored, scrubbed rows after the thread's watermark with the
@@ -460,7 +468,7 @@ Architectural mandates, standards, and workflows for this codebase.
     opens the worker's inspector on exactly that run at that step, and when the loaded history
     does not reach it, opens the stored events around it (`Store::events_around`, bounded, that
     run's only) in a read-only dialog with a reducer of its own: nothing there is answered and no
-    file is opened. Gallery tiles draw small copies (`attachments::thumbnail`), never the full image.
+    file is opened. Every tile (bubble, card, strip, grid, tray, gallery) draws a copy no larger than it shows (`attachments::thumbnail`); only the viewer, Copy Image and a drag read the full image, and loads of one image asked for together share one decode.
     `view/tray.rs` is the composer's staged images), `attachments.rs` (taking images in and
     loading them as textures, off the main thread), `agent_proc.rs` (gio process transport),
     `approval_server.rs` / `approval_hook.rs` (agy's approval socket and the

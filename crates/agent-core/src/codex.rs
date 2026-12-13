@@ -1537,19 +1537,23 @@ impl CodexAdapter {
         self.finish_effective_mode(out);
     }
 
-    /// Expire only this turn's unanswered requests, including requests with no item/started.
+    /// Expire this turn's requests and patch metadata, including entries whose turn was not
+    /// reported. Turnless MCP forms are separate and survive a turn ending.
     fn retire_turn_requests(&mut self, scope: RequestScope, out: &mut Vec<Envelope>) {
+        let retires = |pending: &RequestScope| {
+            pending.thread == scope.thread && (pending.turn == scope.turn || pending.turn.is_none())
+        };
         self.file_changes
-            .retain(|(item_scope, _), _| *item_scope != scope);
+            .retain(|(item_scope, _), _| !retires(item_scope));
         self.completed_patches
-            .retain(|(item_scope, _)| *item_scope != scope);
+            .retain(|(item_scope, _)| !retires(item_scope));
         remember_bounded(
             &mut self.ended_turns,
             &mut self.ended_turn_order,
             scope.clone(),
             TURN_TOMBSTONE_LIMIT,
         );
-        for (key, pending) in take_sorted_where(&mut self.approvals, |p| p.scope == scope) {
+        for (key, pending) in take_sorted_where(&mut self.approvals, |p| retires(&p.scope)) {
             self.waiting_patches.remove(&key);
             out.push(
                 Envelope::new(Event::ApprovalExpired)
@@ -6158,6 +6162,86 @@ mod tests {
         let out = patch_deadline(&mut a);
         assert!(matches!(&out[0].event, Event::ApprovalRequested {input, ..}
             if input.get("changes").is_none()));
+    }
+
+    fn native_child_patch_retirement(end: &str) {
+        for turn in [None, Some("child-turn")] {
+            let mut a = in_turn();
+            let params = |thread: &str, item: &str, changes: Value| {
+                let mut params = json!({"threadId":thread,"itemId":item,"item":{
+                    "type":"fileChange","id":item,"changes":changes}});
+                if let Some(turn) = turn {
+                    params["turnId"] = json!(turn);
+                }
+                params
+            };
+            for (thread, item, changes) in [
+                ("child", "cached", patch_changes()),
+                ("child", "held", json!([])),
+                ("other-child", "unrelated", patch_changes()),
+            ] {
+                a.feed(
+                    &json!({"method":"item/started",
+                    "params":params(thread, item, changes)})
+                    .to_string(),
+                );
+            }
+            let mut approval = params("child", "held", json!([]));
+            approval.as_object_mut().unwrap().remove("item");
+            a.feed(
+                &json!({"id":21,"method":"item/fileChange/requestApproval",
+                "params":approval})
+                .to_string(),
+            );
+            let wake = a
+                .drain_outbox()
+                .actions
+                .into_iter()
+                .find_map(|action| match action {
+                    Action::WakeAfter { id, .. } => Some(id),
+                    _ => None,
+                })
+                .expect("held approval wake");
+            assert!(
+                !a.workers.contains_key("child"),
+                "use the non-worker notification branch"
+            );
+            assert_eq!(a.file_changes.len(), 3);
+            assert_eq!(a.waiting_patches.len(), 1);
+            let params = match end {
+                "turn/completed" => json!({"threadId":"child",
+                    "turn":{"id":"child-turn","status":"completed"}}),
+                "thread/closed" => json!({"threadId":"child"}),
+                _ => unreachable!(),
+            };
+            let out = a.feed(&json!({"method":end,"params":params}).to_string());
+            assert!(out
+                .iter()
+                .any(|e| e.event == Event::ApprovalExpired && e.request.as_deref() == Some(&wake)));
+            assert_eq!(
+                a.file_changes.len(),
+                1,
+                "clear only the ending child's metadata"
+            );
+            assert!(a
+                .file_changes
+                .keys()
+                .all(|(scope, _)| scope.thread.as_deref() == Some("other-child")));
+            assert!(a.waiting_patches.is_empty());
+            assert!(!a.approvals.contains_key(&wake));
+            assert!(a.on_timeout(&wake).is_empty(), "stale wake stays silent");
+            assert_eq!(a.turn_id.as_deref(), Some("tu-1"), "parent remains running");
+        }
+    }
+
+    #[test]
+    fn native_child_patch_retirement_on_turn_completion() {
+        native_child_patch_retirement("turn/completed");
+    }
+
+    #[test]
+    fn native_child_patch_retirement_on_thread_closure() {
+        native_child_patch_retirement("thread/closed");
     }
 
     /// The frames from a fixture, replayed: server frames are fed (collecting the events),

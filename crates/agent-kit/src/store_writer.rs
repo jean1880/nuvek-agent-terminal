@@ -836,7 +836,8 @@ fn serve(mut store: Store, path: &Path, rx: &Receiver<Op>, shared: &Shared) {
             ensure_search_index(&store);
             mark_trusted_costs(&store);
             ensure_outcome_index(&store);
-            run(&store, rx, shared, &mut stop);
+            // After a restart, what the last connection committed still awaits a checkpoint.
+            run(&store, rx, shared, &mut stop, restarts > 0);
         }));
         if ran.is_ok() {
             break;
@@ -872,9 +873,15 @@ fn serve(mut store: Store, path: &Path, rx: &Receiver<Op>, shared: &Shared) {
 }
 
 /// Runs what is queued until a shutdown (its askers left in `stop`) or every handle is gone.
-fn run(store: &Store, rx: &Receiver<Op>, shared: &Shared, stop: &mut Vec<Sender<()>>) {
+/// `dirty`: there are commits not yet checkpointed.
+fn run(
+    store: &Store,
+    rx: &Receiver<Op>,
+    shared: &Shared,
+    stop: &mut Vec<Sender<()>>,
+    mut dirty: bool,
+) {
     let config = shared.config;
-    let mut dirty = false;
     let mut last_checkpoint = Instant::now();
     let mut wal_reported = 0i64;
     let mut checkpoint = |dirty: &mut bool, last: &mut Instant| {
@@ -1702,6 +1709,33 @@ mod tests {
             Err(RecvTimeoutError::Disconnected)
         );
         assert!(writer.is_closed());
+    }
+
+    #[test]
+    fn a_restarted_writer_checkpoints_what_was_committed_before_the_panic() {
+        let (_dir, path, handle) = setup_with(WriterConfig {
+            idle: Duration::from_secs(1),
+            ..WriterConfig::default()
+        });
+        let writer = handle.writer().expect("writer").clone();
+        let t = create(&handle);
+        handle.append_event(&t, None, &notice(1)).expect("queued");
+        assert!(writer.flush(Duration::from_secs(10)));
+        panicking_commit(&writer);
+        // `immutable` reads the database file alone: what a checkpoint has copied there.
+        let in_main_file = || {
+            rusqlite::Connection::open_with_flags(
+                format!("file:{}?immutable=1", path.display()),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI,
+            )
+            .and_then(|c| c.query_row("SELECT COUNT(*) FROM events", [], |r| r.get::<_, i64>(0)))
+            .is_ok_and(|n| n == 1)
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !in_main_file() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(in_main_file());
     }
 
     #[test]

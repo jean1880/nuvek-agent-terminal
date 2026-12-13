@@ -1853,9 +1853,12 @@ fn status_class(s: ToolStatus) -> &'static str {
 
 /// Lines of tool input/output shown in a card.
 const MAX_CARD_LINES: usize = 40;
+/// Characters of it shown, whatever the lines: one line can be megabytes, and laying it out
+/// freezes the window.
+const MAX_CARD_CHARS: usize = 16_000;
 
 /// A titled block of tool text (input, output, error) with a Copy button that copies all of it,
-/// and "Show More" when the card shows only the last [`MAX_CARD_LINES`] lines.
+/// and "Show More" when the card shows only its end ([`MAX_CARD_LINES`], [`MAX_CARD_CHARS`]).
 struct Section {
     root: gtk4::Box,
     body: gtk4::Label,
@@ -1923,14 +1926,10 @@ impl Section {
     }
 
     fn show(body: &gtk4::Label, more: &gtk4::Button, text: &str, expanded: bool) {
-        let capped = text.lines().count() > MAX_CARD_LINES;
-        more.set_visible(capped);
+        let cut = payload::cap_lines(text, MAX_CARD_LINES, MAX_CARD_CHARS);
+        more.set_visible(cut != text);
         more.set_label(if expanded { "Show Less" } else { "Show More" });
-        body.set_text(&if expanded {
-            text.to_owned()
-        } else {
-            payload::cap_lines(text, MAX_CARD_LINES)
-        });
+        body.set_text(if expanded { text } else { &cut });
     }
 
     fn set_visible(&self, visible: bool) {

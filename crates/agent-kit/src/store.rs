@@ -1992,13 +1992,6 @@ impl Store {
             .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))?)
     }
 
-    /// `PRAGMA quick_check`: `["ok"]` for a sound database, else its findings.
-    fn quick_check(&self) -> Result<Vec<String>> {
-        let mut stmt = self.conn.prepare("PRAGMA quick_check")?;
-        let rows = stmt.query_map([], |r| r.get(0))?;
-        Ok(rows.collect::<std::result::Result<_, _>>()?)
-    }
-
     /// Sets this connection's automatic checkpoint threshold in pages (0: off; SQLite's default
     /// is 1000). The store writer turns it off and checkpoints on its own thread instead.
     pub fn set_autocheckpoint(&self, pages: i64) -> Result<()> {

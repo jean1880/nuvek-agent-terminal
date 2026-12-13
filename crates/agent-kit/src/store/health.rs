@@ -3,7 +3,9 @@
 
 use std::path::{Path, PathBuf};
 
-use super::{preflight, Result, Store};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
+
+use super::{preflight, Result, BUSY_TIMEOUT};
 
 /// [`Store::meta`] key of when the check last ran (Unix seconds).
 pub const LAST_QUICK_CHECK_KEY: &str = "last_quick_check";
@@ -32,16 +34,35 @@ fn is_due(last: Option<&str>, now: u64) -> bool {
         .is_none_or(|last| last > now || now - last >= CHECK_EVERY_SECS)
 }
 
+/// `PRAGMA quick_check`: `["ok"]` for a sound database, else its findings.
+fn quick_check(conn: &Connection) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare("PRAGMA quick_check")?;
+    let rows = stmt.query_map([], |r| r.get(0))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
+}
+
 /// Checks the store at `path` when a day has passed since the time under
 /// [`LAST_QUICK_CHECK_KEY`], which the caller records. Reads the whole database: run it off
-/// the main thread. `Err` when the check could not be made (the store is busy, say).
+/// the main thread. Its connection is read-only: no upgrade, lock or permission change.
+/// `Err` when the check could not be made (the store is busy, say).
 pub fn daily_quick_check(path: &Path, now: u64) -> Result<QuickCheck> {
     let findings = (|| -> Result<Option<Vec<String>>> {
-        let store = Store::open(path)?;
-        if !is_due(store.meta(LAST_QUICK_CHECK_KEY)?.as_deref(), now) {
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        conn.busy_timeout(BUSY_TIMEOUT)?;
+        let last: Option<String> = conn
+            .query_row(
+                "SELECT value FROM meta WHERE key = ?1",
+                [LAST_QUICK_CHECK_KEY],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if !is_due(last.as_deref(), now) {
             return Ok(None);
         }
-        Ok(Some(store.quick_check()?))
+        Ok(Some(quick_check(&conn)?))
     })();
     let found = match findings {
         Ok(None) => return Ok(QuickCheck::NotDue),
@@ -67,6 +88,7 @@ mod tests {
     use std::io::{Seek, SeekFrom, Write};
 
     use super::*;
+    use crate::store::Store;
 
     const NOW: u64 = 2_000_000_000;
 
@@ -77,6 +99,21 @@ mod tests {
         assert!(!is_due(Some(&(NOW - 3600).to_string()), NOW));
         assert!(is_due(Some(&(NOW - CHECK_EVERY_SECS).to_string()), NOW));
         assert!(is_due(Some(&(NOW + 1).to_string()), NOW));
+    }
+
+    #[test]
+    fn the_check_changes_nothing_about_the_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tmp");
+        let path = dir.path().join("threads.db");
+        drop(Store::open(&path).expect("new store"));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o640)).expect("chmod");
+        assert_eq!(
+            daily_quick_check(&path, NOW).expect("checked"),
+            QuickCheck::Sound
+        );
+        let mode = std::fs::metadata(&path).expect("stat").permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
     }
 
     #[test]

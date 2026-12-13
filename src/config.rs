@@ -1604,8 +1604,8 @@ impl TerminalConfig {
     /// process-global state, the same way CLI detection takes its environment as
     /// parameters.
     fn config_home_from(xdg_config_home: Option<String>, home: Option<String>) -> PathBuf {
-        // An empty value counts as unset, per the specification.
-        if let Some(dir) = xdg_config_home.filter(|d| !d.trim().is_empty()) {
+        // An empty or relative value counts as unset, per the specification.
+        if let Some(dir) = xdg_config_home.filter(|d| Path::new(d).is_absolute()) {
             return PathBuf::from(dir);
         }
         PathBuf::from(home.unwrap_or_else(|| "/".to_string())).join(".config")
@@ -3141,6 +3141,20 @@ mod tests {
             ),
             expected
         );
+    }
+
+    #[test]
+    fn config_home_ignores_a_relative_xdg_value() {
+        for relative in ["config", "./config", "../config", "~/.config"] {
+            assert_eq!(
+                TerminalConfig::config_home_from(
+                    Some(relative.to_string()),
+                    Some("/home/someone".to_string())
+                ),
+                PathBuf::from("/home/someone/.config"),
+                "{relative}"
+            );
+        }
     }
 
     #[test]

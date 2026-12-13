@@ -2460,6 +2460,8 @@ impl Store {
                 .filter_map(|pt| pt.native_id.map(|n| (pt.driver, n)))
                 .collect();
             self.add_dismissed(&natives)?;
+            // Before the thread's own link to its group goes.
+            self.forget_compare_thread(t)?;
             for key in thread_meta_keys(t) {
                 self.delete_meta(&key)?;
             }

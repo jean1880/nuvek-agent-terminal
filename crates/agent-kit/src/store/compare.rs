@@ -412,6 +412,27 @@ impl Store {
         })
     }
 
+    /// Takes a thread about to be deleted out of the comparisons, inside the delete's
+    /// transaction: detached from the group it is a side of
+    /// ([`Store::detach_compare_participant`], which drops a group left with no sides), and
+    /// every group it is the source of dropped, with its sides' links.
+    pub(super) fn forget_compare_thread(&self, thread: &str) -> Result<()> {
+        use agent_core::ask_several::{group_meta_key, participant_meta_key};
+        if let Some(group_id) = self.meta(&participant_meta_key(thread))? {
+            self.detach_compare_participant(&group_id, thread)?;
+        }
+        for group in self.compare_groups_for_source(thread)? {
+            for participant in &group.participants {
+                let key = participant_meta_key(&participant.thread_id);
+                if self.meta(&key)?.as_deref() == Some(group.id.as_str()) {
+                    self.delete_meta(&key)?;
+                }
+            }
+            self.delete_meta(&group_meta_key(&group.id))?;
+        }
+        Ok(())
+    }
+
     /// Returns all compare groups whose `source_thread` matches `source`, newest first.
     pub fn compare_groups_for_source(
         &self,
@@ -774,6 +795,50 @@ mod tests {
 
     fn texts(column: &CompareColumn) -> Vec<&str> {
         column.entries.iter().map(|e| e.text.as_str()).collect()
+    }
+
+    #[test]
+    fn deleting_a_thread_takes_it_out_of_its_comparisons() {
+        use agent_core::ask_several::{participant_meta_key, CompareGroup, CompareParticipant};
+        let s = Store::open_in_memory().unwrap();
+        let thread = || s.create_thread("/w", None).unwrap();
+        let (source, a, b) = (thread(), thread(), thread());
+        let side = |thread: &str| CompareParticipant {
+            thread_id: thread.to_owned(),
+            label: "Codex".into(),
+            driver: agent_core::adapter::Driver::Codex,
+            profile_id: None,
+            model: None,
+            after_seq: 0,
+        };
+        let group = CompareGroup {
+            id: "g1".into(),
+            source_thread: source.clone(),
+            prompt_preview: "ask".into(),
+            created_at: 1,
+            participants: vec![side(&a), side(&b)],
+            kept_thread: Some(a.clone()),
+        };
+        s.save_compare_group(&group).unwrap();
+
+        s.delete_thread(&a).unwrap();
+        let left = s.compare_group("g1").unwrap().expect("one side left");
+        assert_eq!(left.participants, vec![side(&b)]);
+        assert_eq!(left.kept_thread, None);
+
+        s.delete_thread(&b).unwrap();
+        assert_eq!(s.meta("compare_group:g1").unwrap(), None);
+
+        let c = thread();
+        s.save_compare_group(&CompareGroup {
+            participants: vec![side(&c)],
+            kept_thread: None,
+            ..group
+        })
+        .unwrap();
+        s.delete_thread(&source).unwrap();
+        assert_eq!(s.meta("compare_group:g1").unwrap(), None);
+        assert_eq!(s.meta(&participant_meta_key(&c)).unwrap(), None);
     }
 
     #[test]

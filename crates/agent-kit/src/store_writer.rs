@@ -1983,7 +1983,9 @@ mod tests {
             barrier.recv_timeout(wait),
             Err(RecvTimeoutError::Disconnected)
         );
-        assert!(writer.flush(wait));
+        // A flush sent while the queue behind the panic is still being failed is failed with
+        // it (what came before it was lost); once the writer is back, one goes through.
+        assert!((0..20).any(|_| writer.flush(wait)), "the writer came back");
         let (failures, last) = writer.failures();
         // The arming write, those behind it, the call and the durable one.
         assert_eq!(failures, behind as u64 + 3);

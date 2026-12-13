@@ -3,13 +3,15 @@
 //! A child's finished run, its failure and every message it sends its parent are queued for
 //! the root (when the root is that parent), coalesced for [`WAKE_COALESCE`], and offered to the
 //! root's session (`ChatSession::wake_with`), which posts them as a notice and starts a turn
-//! with them. A root that cannot take them now is offered them again every [`WAKE_RETRY`] and
-//! after each of its turns. A root in dangerous permissive mode is woken the same way. What a
-//! page (`cross_agent_wait`,
+//! with them. A root that cannot take them now is waited on, nothing framed meanwhile: its
+//! session says when it is idle (`ChatSession::when_unblocked`), a rebind or revocation that
+//! ends offers again, as does each of its turns, and [`WAKE_FALLBACK`] covers what says
+//! nothing. A root in dangerous permissive mode is woken the same way. What a page
+//! (`cross_agent_wait`,
 //! `cross_agent_read`) already showed the root is never sent again. The decisions, the framing
 //! and the budget are `agent_core::delegation::wake`.
 use super::supervisor::{Supervisor, WorkerRt};
-use crate::chat::session::{HeldNews, TakenNews, WakeOutcome};
+use crate::chat::session::{ChatSession, HeldNews, TakenNews, WakeOutcome};
 use agent_core::delegation::wake::{self, Item, Outcome, Shown};
 use agent_core::delegation::{MessageId, RunId, WorkerId};
 use gtk4::glib;
@@ -20,8 +22,8 @@ use tracing::{info, warn};
 /// How long news waits for more before it is offered: sub-agents finishing close together
 /// share one wake turn.
 pub(super) const WAKE_COALESCE: Duration = Duration::from_millis(250);
-/// How often news a busy root could not take yet is offered again.
-pub(super) const WAKE_RETRY: Duration = Duration::from_secs(1);
+/// When news a root could not take is offered again though nothing said it could now.
+pub(super) const WAKE_FALLBACK: Duration = Duration::from_secs(30);
 
 /// The model a worker runs, as its identity reports it (else as requested).
 fn model_of(w: &WorkerRt) -> Option<String> {
@@ -137,8 +139,24 @@ impl Supervisor {
         });
     }
 
+    /// Offers `root` its news after [`WAKE_FALLBACK`], unless that is already set.
+    fn arm_wake_fallback(&self, root: &WorkerId) {
+        if !self.state.borrow_mut().wake_fallback.insert(root.clone()) {
+            return;
+        }
+        let weak = self.weak.clone();
+        let root = root.clone();
+        glib::spawn_future_local(async move {
+            glib::timeout_future(WAKE_FALLBACK).await;
+            if let Some(sup) = weak.upgrade() {
+                sup.state.borrow_mut().wake_fallback.remove(&root);
+                sup.offer_wake(&root);
+            }
+        });
+    }
+
     /// Offers `root` what waits for it now. With no session (its thread is not open) the news
-    /// waits for one to be attached; a busy one gets it again later.
+    /// waits for one to be attached; a busy one is waited on.
     fn offer_wake(self: &Rc<Self>, root: &WorkerId) {
         let (closed, blocked, session, pending) = {
             let state = self.state.borrow();
@@ -171,8 +189,18 @@ impl Supervisor {
                 "a delegation rebind or revocation is under way",
                 pending,
             );
-            self.schedule_wake(root, WAKE_RETRY);
+            self.arm_wake_fallback(root);
             return;
+        }
+        // Looked at before anything is taken or framed. A stopped root is let through: its
+        // session drops the news.
+        if let Some(reason) = session.wake_blocker().filter(|_| !session.wakes_held()) {
+            self.wait_for_idle(root, &session, reason, pending);
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.state.borrow_mut().wakes_framed += 1;
         }
         let Some((generation, (items, dropped))) = self
             .state
@@ -201,8 +229,7 @@ impl Supervisor {
                     queue.restore_taken(generation, items, dropped);
                 }
                 let reason = session.wake_blocker().unwrap_or("its root is busy");
-                self.note_hold(root, reason, count);
-                self.schedule_wake(root, WAKE_RETRY);
+                self.wait_for_idle(root, &session, reason, count);
             }
             WakeOutcome::HeldForUser => {
                 let fresh = {
@@ -232,6 +259,25 @@ impl Supervisor {
                 }
             }
         }
+    }
+
+    /// Leaves `root`'s news queued until its session says nothing blocks a wake.
+    fn wait_for_idle(
+        &self,
+        root: &WorkerId,
+        session: &ChatSession,
+        reason: &'static str,
+        pending: usize,
+    ) {
+        self.note_hold(root, reason, pending);
+        let weak = self.weak.clone();
+        let waiting = root.clone();
+        session.when_unblocked(Box::new(move || {
+            if let Some(sup) = weak.upgrade() {
+                sup.schedule_wake(&waiting, Duration::ZERO);
+            }
+        }));
+        self.arm_wake_fallback(root);
     }
 
     /// Logs that `root`'s `items` were held for `reason`, once until the reason changes.

@@ -1020,6 +1020,59 @@ impl Store {
             .optional()?)
     }
 
+    /// The run named by `worker`'s newest event stored in `thread` whose run row still exists,
+    /// leaving out images (one may be stored once a later run began). Walks
+    /// `delegation_event_links_worker` newest first, so it usually reads one row, never the
+    /// whole transcript.
+    pub fn last_delegation_run_in(&self, worker: &str, thread: &str) -> Result<Option<RunRow>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT l.run_id, e.envelope_json FROM delegation_event_links l
+             JOIN events e ON e.seq = l.event_seq
+             WHERE l.worker_id = ?1 AND l.run_id IS NOT NULL AND e.thread_id = ?2
+             ORDER BY l.event_seq DESC",
+        )?;
+        let mut rows = stmt.query(params![worker, thread])?;
+        while let Some(row) = rows.next()? {
+            let run: String = row.get(0)?;
+            let json: String = row.get(1)?;
+            let image = serde_json::from_str::<serde_json::Value>(&json)
+                .ok()
+                .and_then(|v| {
+                    v.pointer("/event/type")
+                        .and_then(|t| t.as_str())
+                        .map(|t| t == "attachments")
+                })
+                .unwrap_or(false);
+            if image {
+                continue;
+            }
+            if let Some(found) = self.delegation_run(&run)? {
+                return Ok(Some(found));
+            }
+        }
+        Ok(None)
+    }
+
+    /// `worker`'s links to events stored in `thread` up to `through`, by event: its process
+    /// generation and run there. One walk down `delegation_event_links_worker`, in place of a
+    /// query per event.
+    pub fn delegation_links_in(
+        &self,
+        worker: &str,
+        thread: &str,
+        through: i64,
+    ) -> Result<std::collections::HashMap<i64, (i64, Option<String>)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT l.event_seq, l.process_generation, l.run_id FROM delegation_event_links l
+             JOIN events e ON e.seq = l.event_seq
+             WHERE l.worker_id = ?1 AND l.event_seq <= ?3 AND e.thread_id = ?2",
+        )?;
+        let rows = stmt.query_map(params![worker, thread, through], |r| {
+            Ok((r.get::<_, i64>(0)?, (r.get(1)?, r.get(2)?)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// The worker's active run ([`ACTIVE_RUN_STATES`]), if any.
     pub fn active_delegation_run(&self, worker: &str) -> Result<Option<RunRow>> {
         Ok(self
@@ -1600,8 +1653,14 @@ mod tests {
         );
         deep.depth = 2;
         s.insert_delegation_worker(&deep).expect("depth 2");
-        let too_deep = worker("w_3", "ro", Some("w_deep"), "supervised", 3);
-        assert!(s.insert_delegation_worker(&too_deep).is_err());
+        // A tree goes deeper than any earlier cap, one level at a time.
+        let deeper = worker("w_3", "ro", Some("w_deep"), "supervised", 3);
+        s.insert_delegation_worker(&deeper).expect("depth 3");
+        let skipped = worker("w_5", "ro", Some("w_3"), "supervised", 5);
+        assert!(
+            s.insert_delegation_worker(&skipped).is_err(),
+            "depth 5 under 3"
+        );
         // Only supervised workers have a backing thread.
         let mut native = worker("w_native", "ro", Some("w_roroot"), "native", 1);
         native.backing_thread_id = Some("t".into());
@@ -1624,7 +1683,7 @@ mod tests {
         assert!(s
             .set_delegation_worker_status("w_deep", "bogus", None, "[]", 7)
             .is_err());
-        assert_eq!(s.delegation_workers_of_root("ro").expect("q").len(), 3);
+        assert_eq!(s.delegation_workers_of_root("ro").expect("q").len(), 4);
     }
 
     #[test]
@@ -1898,6 +1957,82 @@ mod tests {
             .expect("read")
             .iter()
             .any(|l| l.process_generation == 8));
+    }
+
+    /// The last run is the newest linked event's in the worker's own thread, skipping images
+    /// and links whose run is gone, and is read without walking the transcript.
+    #[test]
+    fn the_last_run_is_read_from_the_newest_link_that_names_one() {
+        let Tree {
+            s,
+            root_thread,
+            child_thread,
+            ..
+        } = tree();
+        s.insert_delegation_run(&run("r_1", "w_child", "completed"))
+            .expect("r_1");
+        s.insert_delegation_run(&run("r_2", "w_child", "completed"))
+            .expect("r_2");
+        let notice = |text: &str| Envelope::new(Event::Notice { text: text.into() });
+        let link = |seq: i64, run: Option<&str>| EventLinkRow {
+            process_generation: 0,
+            event_seq: seq,
+            worker_id: "w_child".into(),
+            root_id: "ro".into(),
+            run_id: run.map(Into::into),
+            category: "activity".into(),
+            invocation_id: None,
+        };
+        assert!(s
+            .last_delegation_run_in("w_child", &child_thread)
+            .expect("q")
+            .is_none());
+        let first = s
+            .append_event(&child_thread, None, &notice("a"))
+            .expect("e");
+        s.insert_delegation_event_link(&link(first, Some("r_1")))
+            .expect("l");
+        let second = s
+            .append_event(&child_thread, None, &notice("b"))
+            .expect("e");
+        s.insert_delegation_event_link(&link(second, Some("r_2")))
+            .expect("l");
+        // Newer, but an image (stored once a later run may have begun), one with no run, and one
+        // in another thread: none of them counts.
+        let image = s
+            .append_event(
+                &child_thread,
+                None,
+                &Envelope::new(Event::Attachments { refs: Vec::new() }),
+            )
+            .expect("e");
+        s.insert_delegation_event_link(&link(image, Some("r_1")))
+            .expect("l");
+        let unrun = s
+            .append_event(&child_thread, None, &notice("c"))
+            .expect("e");
+        s.insert_delegation_event_link(&link(unrun, None))
+            .expect("l");
+        let elsewhere = s.append_event(&root_thread, None, &notice("d")).expect("e");
+        s.insert_delegation_event_link(&link(elsewhere, Some("r_1")))
+            .expect("l");
+        let last = s
+            .last_delegation_run_in("w_child", &child_thread)
+            .expect("q")
+            .expect("a run");
+        assert_eq!(last.id, "r_2");
+        // The replay's links: the worker's own thread only, and none past `through`.
+        let links = s
+            .delegation_links_in("w_child", &child_thread, unrun)
+            .expect("links");
+        assert_eq!(links.len(), 4);
+        assert_eq!(links[&second], (0, Some("r_2".into())));
+        assert_eq!(links[&unrun], (0, None));
+        assert!(!links.contains_key(&elsewhere));
+        let early = s
+            .delegation_links_in("w_child", &child_thread, first)
+            .expect("links");
+        assert_eq!(early.len(), 1);
     }
 
     #[test]

@@ -1,50 +1,49 @@
-//! Only an observed exit releases process capacity. An idle delegated worker's process can be
-//! paused to make room (least recently active first) or after being idle for the user's idle
-//! time: a lossless, silent suspension its next instruction resumes ([`Supervisor::ensure_child`]).
+//! How many delegated workers run is never limited. An idle delegated worker's process is
+//! paused after the user's idle time: a lossless, silent suspension its next instruction resumes
+//! ([`Supervisor::ensure_child`]).
 //!
-//! Admission reserves: a slot admitted for a launch counts as a process from the moment it is
-//! admitted ([`LaunchSlot`]) until the launch holds one (or fails), so starts that await before
-//! their process exists can never take the same slot twice.
+//! A launch counts as a process from the moment it is admitted ([`LaunchSlot`]) until it holds
+//! one (or fails), so what is reported running includes starts on their way.
 use super::supervisor::{Supervisor, WorkerRt};
 use crate::agent_proc::{ExitWatch, StopPhase};
 use agent_core::delegation::limits::Usage;
-use agent_core::delegation::{ToolError, WorkerId};
+use agent_core::delegation::WorkerId;
 use gtk4::glib;
 use std::collections::HashSet;
-use std::rc::{Rc, Weak};
+use std::rc::Weak;
 use std::time::{Duration, Instant};
 
-/// The longest an admission waits for a process already stopping to free its slot: a stop's
-/// own worst case ([`wait_exit`] kills after five seconds), with room for its exit to be seen.
-const STOPPING_WAIT: Duration = Duration::from_secs(8);
+/// How long a stopping process has to exit before it is killed, and then to be reaped.
+const EXIT_GRACE: Duration = Duration::from_secs(5);
+const REAP_WAIT: Duration = Duration::from_secs(10);
 
-/// The bounded wait for a process already stopping, timed from when an admission first found no
-/// worker left to pause, never from the admission's start: time spent pausing workers of its own
-/// does not use it up. A pause made meanwhile starts it again.
-#[derive(Debug, Default)]
-struct StoppingWait(Option<Instant>);
-
-impl StoppingWait {
-    /// Whether it may wait a little longer at `now`; the first call starts the clock.
-    fn may_wait(&mut self, now: Instant) -> bool {
-        now.saturating_duration_since(*self.0.get_or_insert(now)) < STOPPING_WAIT
+/// Waits for `watch`'s process to be seen exiting, killing it after [`EXIT_GRACE`]. False when
+/// it still has not been [`REAP_WAIT`] later: nothing may then take it to be gone.
+#[must_use]
+pub(super) async fn wait_exit(watch: &ExitWatch) -> bool {
+    if watch.phase() == StopPhase::Exited {
+        return true;
     }
-
-    fn restart(&mut self) {
-        self.0 = None;
-    }
-}
-
-pub(super) async fn wait_exit(watch: &ExitWatch) {
-    let started = Instant::now();
-    let mut killed = false;
-    while watch.phase() != StopPhase::Exited {
-        if !killed && started.elapsed() >= Duration::from_secs(5) {
-            watch.kill_now();
-            killed = true;
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let tx = std::cell::Cell::new(Some(tx));
+    watch.connect_phase(move |phase| {
+        if phase == StopPhase::Exited {
+            if let Some(tx) = tx.take() {
+                let _ = tx.send(());
+            }
         }
-        glib::timeout_future(Duration::from_millis(20)).await;
+    });
+    let mut exited = std::pin::pin!(rx);
+    if glib::future_with_timeout(EXIT_GRACE, exited.as_mut())
+        .await
+        .is_err()
+    {
+        watch.kill_now();
+        if glib::future_with_timeout(REAP_WAIT, exited).await.is_err() {
+            tracing::warn!("a killed agent process has not been seen to exit");
+        }
     }
+    watch.phase() == StopPhase::Exited
 }
 
 /// Runs `release` on the supervisor's state now, or, if that is borrowed (a guard dropped
@@ -128,7 +127,7 @@ impl WorkerRt {
     }
 }
 impl Supervisor {
-    pub(super) fn usage(&self, root: &WorkerId) -> Usage {
+    pub(super) fn usage(&self) -> Usage {
         let state = self.state.borrow();
         let mut u = Usage::default();
         let mut bound = HashSet::new();
@@ -148,36 +147,10 @@ impl Supervisor {
             let (alive, current) = w.session.as_ref().map_or((false, None), |s| {
                 (s.lifecycle().alive, Some(s.process_generation()))
             });
-            // A process of a session no longer running it, or of an earlier generation, is on
-            // its way out.
-            let stopping = w
-                .generations
-                .keys()
-                .filter(|g| !alive || Some(**g) != current)
-                .count() as u32;
             // Started, or admitted to start, with its process not spawned yet.
             let starting = alive && current.is_some_and(|g| !w.generations.contains_key(&g));
             let launching = u32::from(starting || bound.contains(id));
             u.live_processes += (w.generations.len() as u32).max(launching);
-            // A stop whose slot the worker's own restart carries over frees nothing.
-            if !bound.contains(id) {
-                u.stopping_processes += stopping;
-            }
-            if !w.generations.is_empty() && w.run.is_none() {
-                u.idle_workers += 1;
-            }
-            if w.run.is_some() {
-                u.active_runs_app += 1;
-                if &w.root == root {
-                    u.active_runs_root += 1;
-                }
-            }
-            if w.pending.is_some() {
-                u.pending_app += 1;
-                if &w.root == root {
-                    u.pending_root += 1;
-                }
-            }
         }
         // A slot naming a worker not registered yet (a spawn between its acceptance and the
         // worker's registration) is still a launch on its way.
@@ -323,83 +296,5 @@ impl Supervisor {
             self.notify_registry();
         }
         paused
-    }
-    /// A process slot for one more launch, reserved at once ([`LaunchSlot`]): when every slot
-    /// is taken, pauses the least recently active idle worker that can resume losslessly (never
-    /// `except`, the one about to start) and waits for its exit, or waits (bounded) for a
-    /// process already stopping. Refused with [`agent_core::delegation::limits::processes_full`]
-    /// when neither frees one.
-    pub(super) async fn make_room(
-        self: &Rc<Self>,
-        root: &WorkerId,
-        except: Option<&WorkerId>,
-    ) -> Result<LaunchSlot, ToolError> {
-        let mut tried: Vec<WorkerId> = Vec::new();
-        let mut stopping = StoppingWait::default();
-        loop {
-            let usage = self.usage(root);
-            if usage.live_processes < self.limits.live_processes_app {
-                // Checked and taken with no await between: no other start can take it too.
-                return Ok(self.reserve_launch());
-            }
-            let next = self
-                .idle_children()
-                .into_iter()
-                .map(|(id, _)| id)
-                .find(|id| Some(id) != except && !tried.contains(id));
-            let Some(worker) = next else {
-                // Another start's pause (or any stop) is under way: its exit frees a slot.
-                if usage.stopping_processes > 0 && stopping.may_wait(Instant::now()) {
-                    glib::timeout_future(Duration::from_millis(20)).await;
-                    continue;
-                }
-                return Err(agent_core::delegation::limits::processes_full(
-                    &self.limits,
-                    &usage,
-                ));
-            };
-            tried.push(worker.clone());
-            let Some(watch) = self.pause_child(&worker) else {
-                continue;
-            };
-            stopping.restart();
-            let generation = self
-                .state
-                .borrow()
-                .workers
-                .get(&worker)
-                .map(|w| w.generation);
-            if let Some(watch) = watch {
-                wait_exit(&watch).await;
-            }
-            // Its watch reports the exit too; whichever comes first frees the slot once.
-            if let Some(generation) = generation {
-                self.observed_exit(&worker, generation);
-            }
-            self.notify_registry();
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_stopping_wait_runs_from_the_first_wait_and_a_pause_restarts_it() {
-        let t0 = Instant::now();
-        let mut wait = StoppingWait::default();
-        // Started late in a long admission: the full window is still there.
-        let first = t0 + Duration::from_secs(30);
-        assert!(wait.may_wait(first));
-        assert!(wait.may_wait(first + STOPPING_WAIT - Duration::from_millis(1)));
-        assert!(!wait.may_wait(first + STOPPING_WAIT));
-        wait.restart();
-        let later = first + Duration::from_secs(60);
-        assert!(
-            wait.may_wait(later),
-            "a pause made meanwhile starts it again"
-        );
-        assert!(!wait.may_wait(later + STOPPING_WAIT));
     }
 }

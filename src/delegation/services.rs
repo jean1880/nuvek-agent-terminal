@@ -114,10 +114,19 @@ impl AppServices {
             if let Some(writer) = self.handle.writer() {
                 writer.barrier_receipt().await.ok()?;
             }
-            gtk4::gio::spawn_blocking(move || Store::with_pooled(&path, job).ok())
-                .await
-                .ok()
-                .flatten()
+            gtk4::gio::spawn_blocking(move || {
+                Store::with_pooled(&path, job)
+                    .inspect_err(|e| {
+                        tracing::warn!(
+                            error = %agent_core::redact::redact(&e.to_string()),
+                            "cannot open the thread store for a delegation read"
+                        );
+                    })
+                    .ok()
+            })
+            .await
+            .ok()
+            .flatten()
         };
         gtk4::glib::future_with_timeout(limit, read)
             .await

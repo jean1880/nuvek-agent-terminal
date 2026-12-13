@@ -265,7 +265,7 @@ impl CallDispatcher for Supervisor {
                 root_id: w.root.clone(),
                 driver,
                 depth: w.row.depth as u8,
-                can_spawn: w.row.depth < (sup.limits.max_depth as i64),
+                can_spawn: w.row.depth < i64::from(u8::MAX),
                 task_mode_ceiling: ceiling(w.mode).to_vec(),
             };
             state.connections.insert(conn, worker);
@@ -312,9 +312,15 @@ impl CallDispatcher for Supervisor {
         }
     }
     fn cancel(&self, conn: ConnId, id: u64) {
-        let mut state = self.state.borrow_mut();
-        state.waits.remove(&(conn, id));
-        state.pages.remove(&(conn, id));
+        let waiting = {
+            let mut state = self.state.borrow_mut();
+            state.pages.remove(&(conn, id));
+            state.waits.remove(&(conn, id))
+        };
+        // A cancelled wait ends now, not at its next change or its timeout.
+        if let Some(worker) = waiting {
+            self.state_changed(&worker);
+        }
     }
     fn closed(&self, conn: ConnId) {
         // A connection its own credential still held: the bridge went away (a rotation or a
@@ -322,6 +328,14 @@ impl CallDispatcher for Supervisor {
         // Local runner's client may connect again with the same token; the others cannot, so
         // the worker needs a rebind, and says why, durably, where `list` and the activity panel can
         // see it.
+        let ended: Vec<WorkerId> = self
+            .state
+            .borrow()
+            .waits
+            .iter()
+            .filter(|((c, _), _)| *c == conn)
+            .map(|(_, w)| w.clone())
+            .collect();
         let lost = {
             let mut state = self.state.borrow_mut();
             state.waits.retain(|(c, _), _| *c != conn);
@@ -334,6 +348,9 @@ impl CallDispatcher for Supervisor {
                 Some((worker, w.driver))
             })
         };
+        for waiter in &ended {
+            self.state_changed(waiter);
+        }
         let Some((worker, driver)) = lost else {
             return;
         };
@@ -475,20 +492,16 @@ impl Supervisor {
                 "a worker can cancel only its descendants",
             ));
         }
-        let (root, bound) = {
-            let state = self.state.borrow();
-            let root = state.workers[caller].root.clone();
-            let bound = state
-                .workers
-                .iter()
-                .filter(|(id, _)| self.visible(&r.worker_id, id, true))
-                .filter_map(|(_, w)| w.run.clone())
-                .collect::<Vec<_>>();
-            (root, bound)
-        };
+        let bound = self
+            .state
+            .borrow()
+            .workers
+            .iter()
+            .filter(|(id, _)| self.visible(&r.worker_id, id, true))
+            .filter_map(|(_, w)| w.run.clone())
+            .collect::<Vec<_>>();
         let a = self.accept_request(
             caller,
-            &root,
             ToolRequest::Cancel(r.clone()),
             Resolution {
                 target: Some(r.worker_id.clone()),
@@ -558,26 +571,30 @@ impl Supervisor {
         bound: Vec<agent_core::delegation::RunId>,
         within: Duration,
     ) {
-        let deadline = Instant::now() + within;
-        loop {
-            let still_live = self
-                .state
+        let live = |sup: &Self| {
+            sup.state
                 .borrow()
                 .workers
                 .values()
-                .any(|w| w.run.as_ref().is_some_and(|r| bound.contains(r)));
-            if !still_live {
-                self.record_fact(op, DispatchFact::Confirmed);
-                return;
-            }
-            if self.state.borrow().shutting_down {
-                return;
-            }
-            if Instant::now() >= deadline {
-                self.record_fact(op, DispatchFact::Unknown);
-                return;
-            }
-            glib::timeout_future(Duration::from_millis(20)).await;
+                .any(|w| w.run.as_ref().is_some_and(|r| bound.contains(r)))
+        };
+        let tree = self
+            .state
+            .borrow()
+            .workers
+            .values()
+            .find(|w| w.run.as_ref().is_some_and(|r| bound.contains(r)))
+            .map(|w| w.root.clone());
+        if let Some(tree) = tree {
+            self.wait_until(&tree, within, |sup| {
+                !live(sup) || sup.state.borrow().shutting_down
+            })
+            .await;
+        }
+        if !live(self) {
+            self.record_fact(op, DispatchFact::Confirmed);
+        } else if !self.state.borrow().shutting_down {
+            self.record_fact(op, DispatchFact::Unknown);
         }
     }
     pub(super) fn cancel_bound_run(
@@ -681,7 +698,6 @@ impl Supervisor {
         let root = self.state.borrow().workers[caller].root.clone();
         let a = self.accept_request(
             caller,
-            &root,
             ToolRequest::Close(r.clone()),
             Resolution {
                 target: Some(r.worker_id.clone()),
@@ -721,12 +737,14 @@ impl Supervisor {
                 .unwrap_or_default();
             glib::spawn_future_local(async move {
                 let worktree = lease.worktree.clone();
+                for watch in watches {
+                    // A process not seen to exit may still be writing: keep its worktree.
+                    if !super::capacity::wait_exit(&watch).await {
+                        return;
+                    }
+                }
                 cleanup_after_exit(
-                    async {
-                        for watch in watches {
-                            super::capacity::wait_exit(&watch).await;
-                        }
-                    },
+                    std::future::ready(()),
                     || tab_open_in(&worktree),
                     |open| async move {
                         gio::spawn_blocking(move || {
@@ -1082,6 +1100,8 @@ impl Supervisor {
         let args = attestation_arguments(call.tool, &call.args, &self.limits)?;
         let until = Instant::now() + Duration::from_millis(self.limits.attestation_wait_ms);
         let attested = loop {
+            // Registered before the look, so a call recorded right after it is not missed.
+            let changed = self.changed(&worker);
             let matched = self
                 .state
                 .borrow_mut()
@@ -1095,10 +1115,11 @@ impl Supervisor {
             if matched {
                 break true;
             }
-            if call.invocation.is_none() || Instant::now() >= until {
+            let left = until.saturating_duration_since(Instant::now());
+            if call.invocation.is_none() || left.is_zero() {
                 break false;
             }
-            glib::timeout_future(Duration::from_millis(10)).await;
+            let _ = glib::future_with_timeout(left, changed).await;
             self.epoch(&worker)?;
         };
         // agy and the Local runner must show every call in their own stream first.
@@ -1229,7 +1250,7 @@ impl Supervisor {
                 root_id: w.root.clone(),
                 driver: w.driver,
                 depth: w.row.depth as u8,
-                can_spawn: w.row.depth < self.limits.max_depth as i64,
+                can_spawn: w.row.depth < i64::from(u8::MAX),
                 task_mode_ceiling: ceiling(self.principal_mode(worker)).to_vec(),
             }
         };
@@ -1745,8 +1766,7 @@ impl Supervisor {
         caller: &WorkerId,
         r: WaitRequest,
     ) -> Result<Value, ToolError> {
-        let root = self.state.borrow().workers[caller].root.clone();
-        let mut usage = self.usage(&root);
+        let mut usage = self.usage();
         usage.waits_principal = self
             .state
             .borrow()
@@ -1761,6 +1781,10 @@ impl Supervisor {
             .insert((conn, id), caller.clone());
         let until = Instant::now() + Duration::from_millis(r.timeout_ms.unwrap_or(10000) as u64);
         loop {
+            // Registered before the read, so a commit between the read and the wait still ends
+            // the wait: it is woken by commits in its tree, a cancel or its close, never by a
+            // timer.
+            let changed = self.changed(caller);
             // A cancelled wait reads nothing more; its answer is dropped by the bridge.
             if !self.state.borrow().waits.contains_key(&(conn, id)) {
                 return Ok(json!({"api_version":1,"events":[],"messages":[],"timed_out":false}));
@@ -1801,15 +1825,15 @@ impl Supervisor {
                 }
                 return Ok(page);
             }
-            glib::timeout_future(Duration::from_millis(25)).await;
+            let left = until.saturating_duration_since(Instant::now());
+            let _ = glib::future_with_timeout(left, changed).await;
         }
     }
-    /// `request` from `caller`, ready for [`Self::accept`]: the limits, the live processes of
-    /// `root` and the operations being dispatched are read now.
+    /// `request` from `caller`, ready for [`Self::accept`]: the limits and the operations
+    /// being dispatched are read now.
     pub(super) fn accept_request(
         &self,
         caller: &WorkerId,
-        root: &WorkerId,
         request: ToolRequest,
         resolution: Resolution,
         plan: AcceptPlan,
@@ -1822,7 +1846,6 @@ impl Supervisor {
             plan,
             warnings,
             limits: self.limits,
-            live_processes: self.usage(root).live_processes,
             dispatching: self.state.borrow().dispatching.clone(),
         }
     }
@@ -1948,10 +1971,8 @@ impl Supervisor {
         worker: &WorkerId,
         captured: AuthorityEpoch,
     ) -> Result<AuthorityEpoch, ToolError> {
-        let start = Instant::now();
-        while start.elapsed() < REVOCATION_SETTLE && self.revoking(worker) {
-            glib::timeout_future(Duration::from_millis(10)).await;
-        }
+        self.wait_until(worker, REVOCATION_SETTLE, |sup| !sup.revoking(worker))
+            .await;
         self.epoch_for(worker, captured)
     }
     /// The epoch a delivery from `from` to `target` that captured `captured` goes on under,

@@ -62,13 +62,16 @@ impl DelegationHooks for Hooks {
             // waited for, briefly, rather than failing the start: it ends on its own.
             let started = std::time::Instant::now();
             let epoch = loop {
+                let changed = sup.changed(&worker);
                 match sup.epoch(&worker) {
                     Ok(epoch) => break epoch,
                     Err(e)
                         if e.code == agent_core::delegation::ErrorCode::StaleEpoch
                             && started.elapsed() < std::time::Duration::from_secs(5) =>
                     {
-                        glib::timeout_future(std::time::Duration::from_millis(25)).await;
+                        let left =
+                            std::time::Duration::from_secs(5).saturating_sub(started.elapsed());
+                        let _ = glib::future_with_timeout(left, changed).await;
                     }
                     Err(e) => return Err(e.message),
                 }
@@ -435,6 +438,8 @@ impl DelegationHooks for Hooks {
             );
             w.readback.line(&v)
         };
+        // A call this line showed may be awaited by its attestation.
+        sup.state_changed(&self.worker);
         sup.readback_step(&self.worker, step);
         sup.delivery_echo(&self.worker, &v);
         let identity = {
@@ -656,6 +661,7 @@ impl Supervisor {
             self.begin_revoke(&root, RevocationEvent::GenerationExited(worker.clone()));
         }
         self.notify_registry();
+        self.release_closed(&root);
     }
     pub(super) fn readback_step(
         self: &std::rc::Rc<Self>,

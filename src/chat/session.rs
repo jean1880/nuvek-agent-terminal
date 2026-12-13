@@ -612,6 +612,10 @@ struct Inner {
     /// Turns started by sub-agent news since the user last spoke (see
     /// [`agent_core::delegation::wake::MAX_CONSECUTIVE_WAKES`]).
     auto_wakes: Cell<u32>,
+    /// Whom to tell, once, that nothing blocks a wake any more
+    /// ([`ChatSession::when_unblocked`]), and whether a look is queued.
+    unblocked: RefCell<Option<Box<dyn FnOnce()>>>,
+    unblock_look_queued: Cell<bool>,
     /// The user stopped this root (Stop, with or without a delegation supervisor): no sub-agent
     /// news wakes it, and no usage-limit continuation starts, until the user speaks again.
     wakes_held: Cell<bool>,
@@ -1451,6 +1455,8 @@ impl ChatSession {
             has_conversation: Cell::new(false),
             prompted: Cell::new(false),
             auto_wakes: Cell::new(0),
+            unblocked: RefCell::new(None),
+            unblock_look_queued: Cell::new(false),
             wakes_held: Cell::new(false),
             held_news: RefCell::new(None),
             provider_session_up: Cell::new(None),
@@ -1970,6 +1976,7 @@ impl Inner {
     /// [`Self::emit`] for an event of `origin`, the run a worker was in when it came, whatever
     /// run it is in by now.
     fn emit_in(&self, origin: Option<agent_core::delegation::scope::Scope>, mut env: Envelope) {
+        self.look_for_unblock();
         if let (Event::ControlResult { .. }, Some(id)) = (&env.event, env.request.as_deref()) {
             let asked = self.control_replies.borrow_mut().remove(id);
             if let Some(reply) = asked {
@@ -3440,6 +3447,7 @@ impl Inner {
                 agent_core::text::truncate_bytes(line, REMOTE_STDERR_LINE_BYTES).to_owned(),
             );
         }
+        self.look_for_unblock();
         // Every raw line, in arrival order, before agy's hold (read-back; memory only).
         if let Some(hooks) = &self.hooks {
             hooks.line(
@@ -5721,6 +5729,7 @@ impl Inner {
             }
             at
         }?;
+        self.look_for_unblock();
         self.queued_prompts.borrow_mut().remove(at)
     }
 
@@ -5730,6 +5739,7 @@ impl Inner {
     }
 
     fn pop_queued_input(&self) -> Option<(String, PromptInput)> {
+        self.look_for_unblock();
         let queued = self.queued_prompts.borrow_mut().pop_back()?;
         // The last message a dropped switch held was taken back: nothing is held any more.
         if self.switch_marked() == 0 {

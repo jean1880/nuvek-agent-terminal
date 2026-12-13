@@ -39,6 +39,7 @@ mod review;
 mod schedules;
 mod schema_v11;
 mod schema_v12;
+mod schema_v13;
 mod schema_v8;
 mod search;
 mod spend;
@@ -70,7 +71,7 @@ const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Schema version this build writes. Bump it and add a step to [`migrate`]. An existing store is
 /// only ever upgraded by the preflight (`preflight::run`), after a verified backup.
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 /// `PRAGMA synchronous = FULL`: a durable control write's level.
 const SYNC_FULL: i64 = 2;
 /// [`Store::meta`] key of the native sessions whose threads the user deleted (JSON list of
@@ -5174,6 +5175,11 @@ fn migrate_locked_to(conn: &Connection, current: i64, target: i64) -> Result<()>
     if current < 12 && target >= 12 {
         // Indexes only: no table rebuild.
         conn.execute_batch(schema_v12::SCHEMA_V12)?;
+    }
+    if current < 13 && target >= 13 {
+        // A tree goes as deep as its agents take it: the workers' depth check is loosened in
+        // place, no rebuild.
+        schema_v13::migrate(conn)?;
     }
     let broken: Option<String> = conn
         .query_row(

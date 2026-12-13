@@ -126,6 +126,8 @@ pub(super) struct BoundedTransport<R, W> {
     pending: Arc<std::sync::Mutex<BTreeSet<String>>>,
     cancellations: CancellationRegistry,
     ended: bool,
+    /// Told when a reply could not be written, which ends a wait for the next request.
+    broken: Arc<tokio::sync::Notify>,
 }
 
 impl<R: AsyncRead, W: AsyncWrite> BoundedTransport<R, W> {
@@ -136,6 +138,7 @@ impl<R: AsyncRead, W: AsyncWrite> BoundedTransport<R, W> {
             pending: Arc::default(),
             cancellations: CancellationRegistry::default(),
             ended: false,
+            broken: Arc::default(),
         }
     }
 
@@ -183,6 +186,7 @@ where
         let writer = self.writer.clone();
         let pending = self.pending.clone();
         let cancellations = self.cancellations.clone();
+        let broken = self.broken.clone();
         async move {
             let value = serde_json::to_value(message)
                 .map_err(|_| io::Error::from(io::ErrorKind::InvalidData))?;
@@ -198,8 +202,17 @@ where
                     cancellations.completed(&id);
                 }
             }
-            agent_kit::mcp_transport::write_value(&writer, value, MAX_FRAME, Duration::from_secs(5))
-                .await
+            let written = agent_kit::mcp_transport::write_value(
+                &writer,
+                value,
+                MAX_FRAME,
+                Duration::from_secs(5),
+            )
+            .await;
+            if written.is_err() && writer.lock().await.is_none() {
+                broken.notify_one();
+            }
+            written
         }
     }
 
@@ -208,7 +221,11 @@ where
             return None;
         }
         loop {
-            let Ok(Some(line)) = self.reader.next_frame().await else {
+            let next = tokio::select! {
+                next = self.reader.next_frame() => next,
+                () = self.broken.notified() => Ok(None),
+            };
+            let Ok(Some(line)) = next else {
                 self.ended = true;
                 return None;
             };
@@ -394,6 +411,33 @@ mod tests {
                 let second = Transport::<RoleServer>::receive(&mut transport).await;
                 (first.is_some(), second.is_some())
             })
+    }
+
+    #[test]
+    fn a_reply_that_cannot_be_written_ends_the_transport_without_more_input() {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .expect("runtime")
+            .block_on(async {
+                let (_still_open, input) = tokio::io::duplex(64);
+                let (output, peer) = tokio::io::duplex(64);
+                drop(peer);
+                let mut transport = BoundedTransport::with_io(input, output);
+                let reply =
+                    serde_json::from_value(json!({"jsonrpc":"2.0","id":1,"result":{}})).unwrap();
+                assert!(Transport::<RoleServer>::send(&mut transport, reply)
+                    .await
+                    .is_err());
+                let next = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    Transport::<RoleServer>::receive(&mut transport),
+                )
+                .await
+                .expect("receive ends");
+                assert!(next.is_none());
+            });
     }
 
     #[test]

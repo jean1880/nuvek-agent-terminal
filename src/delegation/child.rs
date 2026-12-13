@@ -148,11 +148,7 @@ impl Supervisor {
                 .get(worker)
                 .map(|w| (w.root.clone(), w.generations.is_empty()))
         };
-        let _slot = match restart {
-            Some((root, true)) => Some(self.make_room(&root, Some(worker)).await?),
-            Some((_, false)) => Some(self.reserve_launch()),
-            None => None,
-        };
+        let _slot = restart.map(|_| self.reserve_launch());
         if let Some(slot) = &_slot {
             slot.bind(worker);
             // Making room may have waited out a sibling's close: its epoch is known before the
@@ -223,7 +219,12 @@ impl Supervisor {
         let session = if let Some(session) = session {
             self.rotate_before_stop(worker, session.process_generation());
             if let Some(watch) = session.rebind_stop() {
-                super::capacity::wait_exit(&watch).await;
+                if !super::capacity::wait_exit(&watch).await {
+                    return Err(error(
+                        ErrorCode::RuntimeUnavailable,
+                        "the worker's previous process has not exited",
+                    ));
+                }
             }
             input.epoch = self
                 .settled_delivery_epoch(&input.from, worker, input.epoch)
@@ -327,17 +328,15 @@ impl Supervisor {
             .with_detail("route_status", serde_json::json!(route.status))
             .with_detail("blockers", serde_json::json!(route.blockers)));
         }
-        if depth > self.limits.max_depth as i64 {
+        if depth > i64::from(u8::MAX) {
             return Err(error(
                 ErrorCode::AuthorityDenied,
-                "maximum delegation depth reached",
+                "the caller is as deep as a tree can be counted",
             ));
         }
-        agent_core::delegation::limits::admit_spawn(&self.limits, &self.usage(&root), false)?;
-        // Every process slot taken: an idle worker is paused for this one, or the spawn is
-        // refused, saying why. The slot is this spawn's from now until its process exists or
-        // the spawn ends (`slot` drops on every return).
-        let slot = self.make_room(&root, None).await?;
+        // How many workers run is never limited. The launch counts as a process from now until
+        // its process exists or the spawn ends (`slot` drops on every return).
+        let slot = self.reserve_launch();
         // A restricted worker's limits reach the children it starts (a root has none).
         let parent_capabilities = self
             .state
@@ -495,9 +494,8 @@ impl Supervisor {
         }
         super::attest::sanitise_identity(&mut identity);
         let plan=SpawnPlan{driver,identity,workspace,launch_json:serde_json::json!({"model":model,"effort":effort,"capabilities":capabilities,"cwd":child_cwd,"source_repo":lease_plan.as_ref().map(|l|&l.source_repo),"branch":lease_plan.as_ref().map(|l|&l.branch),"base_commit":lease_plan.as_ref().map(|l|&l.base_commit)}).to_string(),cwd:child_cwd.to_string_lossy().into_owned(),state:SpawnState::Starting,process_generation:1};
-        let mut accept = self.accept_request(
+        let accept = self.accept_request(
             caller,
-            &root,
             ToolRequest::Spawn(r.clone()),
             agent_core::delegation::operation::Resolution {
                 target: None,
@@ -507,9 +505,6 @@ impl Supervisor {
             AcceptPlan::Spawn(Box::new(plan)),
             warnings,
         );
-        // The store admits one more process against the others: this spawn's own reserved
-        // slot is that one.
-        accept.live_processes = accept.live_processes.saturating_sub(1);
         let (accepted, _) = self.accept(accept, true).await?;
         let accepted = match accepted {
             Accepted::Replay(r) => return super::ops::replay_value(r),

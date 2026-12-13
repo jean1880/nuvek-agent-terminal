@@ -32,6 +32,8 @@ pub(crate) trait RouteTable {
     fn admit(&self, q: &RouteQuery) -> RouteSpec;
 }
 
+/// How long preparing a root waits for a revocation of its tree to be committed.
+const PREPARE_REVOCATION_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 /// The most delegated events held in memory at once: the replay gate's buffer, an inspector
 /// replay, a worker's unpublished events. Each says what happens past it.
 pub(super) const HISTORY_EVENTS: usize = 4096;
@@ -103,7 +105,8 @@ pub(crate) fn run_events(
 /// numbers so events included in that snapshot are never delivered twice.
 struct ReplayGate {
     subscriber: Weak<dyn WorkerSubscriber>,
-    buffered: RefCell<Vec<(i64, agent_core::delegation::scope::ScopedEnvelope)>>,
+    /// Each with the sequence its commit gave it; `None` when it was told without one.
+    buffered: RefCell<Vec<(Option<i64>, agent_core::delegation::scope::ScopedEnvelope)>>,
     bytes: std::cell::Cell<usize>,
     overflow: std::cell::Cell<bool>,
 }
@@ -119,10 +122,15 @@ impl WorkerSubscriber for ReplayGate {
         }
     }
     fn scoped(&self, env: &agent_core::delegation::scope::ScopedEnvelope) {
-        self.committed(env, i64::MAX);
+        self.hold(env, None);
     }
     fn committed(&self, env: &agent_core::delegation::scope::ScopedEnvelope, seq: i64) {
-        let bytes = serde_json::to_vec(&env.envelope).map_or(HISTORY_BYTES, |v| v.len());
+        self.hold(env, Some(seq));
+    }
+}
+impl ReplayGate {
+    fn hold(&self, env: &agent_core::delegation::scope::ScopedEnvelope, seq: Option<i64>) {
+        let bytes = super::publish::encoded_len(&env.envelope);
         if self.buffered.borrow().len() >= HISTORY_EVENTS
             || self.bytes.get().saturating_add(bytes) > HISTORY_BYTES
         {
@@ -577,7 +585,7 @@ mod tests {
     async fn stop(sup: &Rc<Supervisor>) {
         let stops = sup.shutdown();
         for stop in stops {
-            super::super::capacity::wait_exit(&stop.watch).await;
+            assert!(super::super::capacity::wait_exit(&stop.watch).await);
         }
         glib::timeout_future(Duration::from_millis(20)).await;
     }
@@ -1780,11 +1788,11 @@ mod tests {
             let thread = sup.state.borrow().roots[&root].row.root_thread_id.clone();
             sup.root_stop(&thread);
             assert!(
-                sup.usage(&root).live_processes >= 1,
+                sup.usage().live_processes >= 1,
                 "synthetic stop released a process slot"
             );
             assert!(sup.state.borrow().workers[&worker].token.is_none());
-            pump_until(|| sup.usage(&root).live_processes == 0).await;
+            pump_until(|| sup.usage().live_processes == 0).await;
             let text = std::fs::read_to_string(dir.path().join("frames.ndjson")).unwrap();
             assert!(!text.contains("MUST_NOT_RUN"));
             let message = sup
@@ -1834,6 +1842,37 @@ mod tests {
                 let _ = sup.child_workspace(&worker.worker_id);
             }
         }
+    }
+    #[test]
+    fn the_replay_gate_holds_an_event_under_its_own_sequence_or_none() {
+        struct Silent;
+        impl WorkerSubscriber for Silent {
+            fn scoped(&self, _: &agent_core::delegation::scope::ScopedEnvelope) {}
+            fn registry(&self, _: &str, _: &[WorkerSummary]) {}
+        }
+        let silent: Rc<dyn WorkerSubscriber> = Rc::new(Silent);
+        let gate = ReplayGate {
+            subscriber: Rc::downgrade(&silent),
+            buffered: RefCell::new(Vec::new()),
+            bytes: std::cell::Cell::new(0),
+            overflow: std::cell::Cell::new(false),
+        };
+        let id = WorkerId::parse("w_00000000").unwrap();
+        let env = agent_core::delegation::scope::ScopedEnvelope {
+            scope: agent_core::delegation::scope::Scope {
+                root: id.clone(),
+                worker: id,
+                generation: ProcessGeneration(1),
+                run: None,
+            },
+            envelope: agent_core::event::Envelope::new(agent_core::event::Event::Notice {
+                text: "n".into(),
+            }),
+        };
+        gate.scoped(&env);
+        gate.committed(&env, 7);
+        let held: Vec<_> = gate.buffered.borrow().iter().map(|(s, _)| *s).collect();
+        assert_eq!(held, [None, Some(7)]);
     }
     #[test]
     fn subscribers_can_reenter_runtime_during_registry_and_scoped_publication() {
@@ -2045,7 +2084,7 @@ mod tests {
                 );
                 context.block_on(async {
                     for stop in stops {
-                        super::super::capacity::wait_exit(&stop.watch).await;
+                        assert!(super::super::capacity::wait_exit(&stop.watch).await);
                     }
                 });
             })
@@ -2158,6 +2197,182 @@ mod tests {
             assert!(preparing.await.is_none());
             assert!(sup.state.borrow().workers[&root].staged.is_none());
             assert!(sup.state.borrow().workers[&root].token.is_none());
+            stop(&sup).await;
+        });
+    }
+    #[test]
+    fn a_closed_worker_and_a_closed_thread_are_released_and_stay_readable() {
+        in_context(async {
+            let (_dir, sup, root) = harness();
+            let thread = sup.state.borrow().roots[&root].row.root_thread_id.clone();
+            connect(&sup, &root, ConnId(11)).await;
+            let receipt = tool(
+                &sup,
+                ConnId(11),
+                1,
+                ToolRequest::Spawn(spawn_request("release")),
+            )
+            .await;
+            let worker = spawned(&receipt);
+            pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
+            assert!(sup.state.borrow().workers[&worker].session.is_some());
+            tool(
+                &sup,
+                ConnId(11),
+                2,
+                ToolRequest::Close(CloseRequest {
+                    worker_id: worker.clone(),
+                    expected_authority_epoch: None,
+                    idempotency_key: IdempotencyKey::parse("release-close").unwrap(),
+                }),
+            )
+            .await;
+            pump_until(|| sup.state.borrow().workers[&worker].session.is_none()).await;
+            {
+                let state = sup.state.borrow();
+                assert!(!state.child_specs.contains_key(&worker));
+                assert!(!state.deferred.contains_key(&worker));
+                assert_eq!(state.workers[&worker].row.state, "closed");
+            }
+            let read = tool(
+                &sup,
+                ConnId(11),
+                3,
+                ToolRequest::Read(ReadRequest {
+                    target: Some(worker.clone()),
+                    ..Default::default()
+                }),
+            )
+            .await;
+            assert!(!read["events"].as_array().unwrap().is_empty());
+
+            let generation = sup.root_generation_base(&thread);
+            let _ = sup.root_closing(&thread);
+            pump_until(|| !sup.state.borrow().roots.contains_key(&root)).await;
+            {
+                let state = sup.state.borrow();
+                assert!(state.threads.is_empty());
+                assert!(state.workers.is_empty());
+                assert!(state.child_specs.is_empty());
+                assert!(state.fences.is_empty());
+                assert!(state.wakes.is_empty());
+            }
+            assert_eq!(sup.root_generation_base(&thread), generation);
+            stop(&sup).await;
+        });
+    }
+    #[test]
+    fn a_state_change_wakes_only_its_trees_waiters_and_is_never_missed() {
+        in_context(async {
+            let (_dir, sup, root) = harness();
+            let brief = std::time::Duration::from_millis(30);
+            let mut waiting = std::pin::pin!(sup.changed(&root));
+            assert!(glib::future_with_timeout(brief, waiting.as_mut())
+                .await
+                .is_err());
+            sup.state_changed(&WorkerId::parse("w_00000000").unwrap());
+            assert!(glib::future_with_timeout(brief, waiting.as_mut())
+                .await
+                .is_err());
+            // Registered before the change, waited for after it.
+            let registered = sup.changed(&root);
+            sup.state_changed(&root);
+            assert!(glib::future_with_timeout(brief, registered).await.is_ok());
+
+            // `wait_until` looks again on each change, and gives up at its deadline.
+            let ready = Rc::new(std::cell::Cell::new(false));
+            let looks = Rc::new(std::cell::Cell::new(0));
+            let flip = {
+                let (sup, root, ready) = (sup.clone(), root.clone(), ready.clone());
+                glib::spawn_future_local(async move {
+                    glib::timeout_future(std::time::Duration::from_millis(100)).await;
+                    ready.set(true);
+                    sup.state_changed(&root);
+                })
+            };
+            let waited = sup
+                .wait_until(&root, std::time::Duration::from_secs(10), |_| {
+                    looks.set(looks.get() + 1);
+                    ready.get()
+                })
+                .await;
+            flip.await.unwrap();
+            assert!(waited);
+            assert_eq!(looks.get(), 2, "once on entry and once at the change");
+            assert!(!sup.wait_until(&root, brief, |_| false).await);
+            stop(&sup).await;
+        });
+    }
+    #[test]
+    fn many_changes_in_one_pass_build_each_threads_registry_once() {
+        #[derive(Default)]
+        struct Listed(std::cell::Cell<usize>);
+        impl WorkerSubscriber for Listed {
+            fn scoped(&self, _: &agent_core::delegation::scope::ScopedEnvelope) {}
+            fn registry(&self, _: &str, _: &[WorkerSummary]) {
+                self.0.set(self.0.get() + 1);
+            }
+        }
+        in_context(async {
+            let (_dir, sup, root) = harness();
+            let receipt = sup
+                .spawn_worker(&root, spawn_request("registry"))
+                .await
+                .unwrap();
+            let worker = spawned(&receipt);
+            pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
+            let thread = sup.state.borrow().roots[&root].row.root_thread_id.clone();
+            let views = [Rc::new(Listed::default()), Rc::new(Listed::default())];
+            for view in &views {
+                let erased: Rc<dyn WorkerSubscriber> = view.clone();
+                sup.subscribe(&thread, Rc::downgrade(&erased));
+                assert_eq!(view.0.get(), 1, "listed as it subscribes");
+                std::mem::forget(erased);
+            }
+            glib::timeout_future(std::time::Duration::from_millis(100)).await;
+            let listed = [views[0].0.get(), views[1].0.get()];
+            let builds = sup.state.borrow().registry_builds;
+            let parses = sup.state.borrow().workers[&worker].parsed.borrow().parses;
+            for _ in 0..50 {
+                sup.notify_registry();
+            }
+            glib::timeout_future(std::time::Duration::from_millis(100)).await;
+            assert_eq!(sup.state.borrow().registry_builds, builds + 1);
+            assert_eq!([views[0].0.get(), views[1].0.get()], listed.map(|n| n + 1));
+            assert_eq!(
+                sup.state.borrow().workers[&worker].parsed.borrow().parses,
+                parses,
+                "unchanged columns are not parsed again"
+            );
+            stop(&sup).await;
+        });
+    }
+    #[test]
+    fn a_new_generation_drops_the_dead_ones_stream_keys() {
+        use crate::delegation::seam::ChildPublish;
+        in_context(async {
+            let (_dir, sup, root) = harness();
+            let publisher =
+                crate::delegation::publish::Publisher::new(Rc::downgrade(&sup), root.clone());
+            let delta = |item: &str| {
+                agent_core::event::Envelope::new(agent_core::event::Event::ContentDelta {
+                    stream: agent_core::event::StreamKind::Assistant,
+                    text: "a".into(),
+                })
+                .item(item.to_owned())
+            };
+            let first = sup.state.borrow().workers[&root].generation;
+            publisher.publish(first, delta("one"));
+            publisher.publish(first, delta("two"));
+            assert_eq!(publisher.open_streams(), 2);
+            sup.state
+                .borrow_mut()
+                .workers
+                .get_mut(&root)
+                .unwrap()
+                .generation = first.next();
+            publisher.publish(first.next(), delta("three"));
+            assert_eq!(publisher.open_streams(), 1);
             stop(&sup).await;
         });
     }
@@ -2472,7 +2687,7 @@ mod tests {
             // App close: every thread's sub-agents end.
             let stops = sup.shutdown();
             for stop in stops {
-                super::super::capacity::wait_exit(&stop.watch).await;
+                assert!(super::super::capacity::wait_exit(&stop.watch).await);
             }
             pump_until(|| sup.state.borrow().workers[&child_b].generations.is_empty()).await;
         });
@@ -2802,6 +3017,44 @@ pub(super) struct WorkerRt {
     /// When the worker was last seen at work (or was created): an idle worker's process is
     /// paused least recently active first, and only once idle long enough.
     pub last_active: Instant,
+    /// The row's JSON columns as last parsed, for the registry's listings.
+    pub parsed: RefCell<ParsedRow>,
+}
+/// A row's identity and workspace, parsed again only when their column changes.
+#[derive(Default)]
+pub(super) struct ParsedRow {
+    identity: Option<(String, Option<agent_core::delegation::identity::Identity>)>,
+    workspace: Option<(String, Option<agent_core::delegation::wire::WorkspaceInfo>)>,
+    /// How many times either column was parsed.
+    #[cfg(test)]
+    pub parses: usize,
+}
+impl ParsedRow {
+    fn identity(&mut self, row: &WorkerRow) -> Option<agent_core::delegation::identity::Identity> {
+        let json = row.identity_json.as_deref()?;
+        if self.identity.as_ref().is_none_or(|(of, _)| of != json) {
+            #[cfg(test)]
+            {
+                self.parses += 1;
+            }
+            self.identity = Some((json.to_owned(), serde_json::from_str(json).ok()));
+        }
+        self.identity.as_ref()?.1.clone()
+    }
+    fn workspace(
+        &mut self,
+        row: &WorkerRow,
+    ) -> Option<agent_core::delegation::wire::WorkspaceInfo> {
+        let json = row.workspace_json.as_str();
+        if self.workspace.as_ref().is_none_or(|(of, _)| of != json) {
+            #[cfg(test)]
+            {
+                self.parses += 1;
+            }
+            self.workspace = Some((json.to_owned(), serde_json::from_str(json).ok()));
+        }
+        self.workspace.as_ref()?.1.clone()
+    }
 }
 impl WorkerRt {
     /// Whether the worker's current process has a request open that only the user can answer.
@@ -2841,11 +3094,29 @@ pub(super) struct Runtime {
     /// How long a task handed to a child may wait for its turn to open before the worker is
     /// failed as stalled; `None` is [`super::deferred::TASK_START_DEADLINE`] (tests shorten it).
     pub task_start_deadline: Option<std::time::Duration>,
+    /// When a run's parent is first told it is still running, then how often again; `None`
+    /// is the limits' `run_check_in_after_ms` and `run_check_in_every_ms` (tests shorten it).
+    pub run_check_in: Option<(std::time::Duration, std::time::Duration)>,
     /// Per root, its children's news not yet given to it, and what it was already shown
     /// (see `wake.rs`).
     pub wakes: HashMap<WorkerId, agent_core::delegation::wake::Queue>,
+    /// The process generation each released tree's root had reached, by thread: a thread
+    /// opened again goes on from it.
+    pub root_generations: HashMap<String, ProcessGeneration>,
+    /// A registry listing is owed to subscribers and its build is scheduled.
+    pub registry_dirty: bool,
+    /// How many thread listings were built.
+    #[cfg(test)]
+    pub registry_builds: usize,
+    /// Per root, those waiting for its tree to change (`waits.rs`).
+    pub changes: HashMap<WorkerId, super::waits::Waiters>,
     /// Roots with a wake attempt already scheduled.
     pub wake_armed: HashSet<WorkerId>,
+    /// Roots with a fallback offer set ([`super::wake::WAKE_FALLBACK`]).
+    pub wake_fallback: HashSet<WorkerId>,
+    /// How many times news was taken to be framed.
+    #[cfg(test)]
+    pub wakes_framed: usize,
     /// Per worker, the newest epoch a revocation covering it was latched under: work that
     /// captured that epoch or an older one is void (`Supervisor::epoch_for`), while a sibling's
     /// revocation only moves its work on to the new epoch.
@@ -3054,7 +3325,9 @@ impl Supervisor {
         // The stop ends a running turn as an exit would: said first, so the switch continues it.
         session.note_switch_interrupts_turn();
         if let Some(watch) = session.rebind_stop() {
-            super::capacity::wait_exit(&watch).await;
+            if !super::capacity::wait_exit(&watch).await {
+                return RootSwitch::Failed("the previous agent process has not exited".into());
+            }
         }
         let start = Instant::now();
         while self
@@ -3249,7 +3522,9 @@ impl Supervisor {
             .threads
             .get(thread)
             .and_then(|id| state.workers.get(id))
-            .map_or(ProcessGeneration(0), |w| w.generation)
+            .map(|w| w.generation)
+            .or_else(|| state.root_generations.get(thread).copied())
+            .unwrap_or(ProcessGeneration(0))
     }
     pub(crate) async fn start(
         services: AppServices,
@@ -3313,20 +3588,25 @@ impl Supervisor {
             *revision = revision.wrapping_add(1);
             *revision
         };
-        loop {
-            let revoking = {
-                let state = self.state.borrow();
-                state
-                    .threads
-                    .get(thread)
-                    .and_then(|id| state.roots.get(id))
-                    .is_some_and(|root| root.revoking)
-            };
-            if !revoking {
-                break;
-            }
-            glib::timeout_future(std::time::Duration::from_millis(10)).await;
-            if !self.preparation_current(thread, preparation) {
+        // An earlier preparation of this thread is now stale.
+        let earlier = self.state.borrow().threads.get(thread).cloned();
+        if let Some(root) = earlier {
+            self.state_changed(&root);
+        }
+        let known = self.state.borrow().threads.get(thread).cloned();
+        if let Some(root) = known {
+            let settled = self
+                .wait_until(&root, PREPARE_REVOCATION_WAIT, |sup| {
+                    !sup.preparation_current(thread, preparation)
+                        || !sup
+                            .state
+                            .borrow()
+                            .roots
+                            .get(&root)
+                            .is_some_and(|r| r.revoking)
+                })
+                .await;
+            if !settled || !self.preparation_current(thread, preparation) {
                 return None;
             }
         }
@@ -3388,17 +3668,19 @@ impl Supervisor {
             })
             .unwrap_or_default();
         for watch in old {
-            super::capacity::wait_exit(&watch).await;
+            if !super::capacity::wait_exit(&watch).await {
+                return None;
+            }
         }
         if !self.preparation_current(thread, preparation) {
             return None;
         }
-        let generation = self
-            .state
-            .borrow()
-            .workers
-            .get(&id)
-            .map_or(ProcessGeneration(1), |w| w.generation.next());
+        // Read before the runtime is rebuilt: a released tree's is kept by its thread.
+        let generation = match self.state.borrow().workers.get(&id) {
+            Some(w) => w.generation,
+            None => self.root_generation_base(thread),
+        }
+        .next();
         {
             let mut state = self.state.borrow_mut();
             state.threads.insert(thread.into(), id.clone());
@@ -3443,6 +3725,9 @@ impl Supervisor {
         let state = self.state.borrow();
         !state.shutting_down && state.preparations.get(thread) == Some(&revision)
     }
+    pub(super) fn no_observed_calls(&self) -> ObservedCalls {
+        ObservedCalls::new(self.salt, self.limits.observed_calls as usize)
+    }
     pub(super) fn worker_rt(&self, row: WorkerRow, root: WorkerId, cwd: PathBuf) -> WorkerRt {
         let driver = row.driver_kind().unwrap_or(Driver::Claude);
         let mode = row
@@ -3467,7 +3752,7 @@ impl Supervisor {
             pending_overlay: None,
             token: None,
             generations: BTreeMap::new(),
-            observed: ObservedCalls::new(self.salt, self.limits.observed_calls as usize),
+            observed: self.no_observed_calls(),
             seen_calls: std::collections::VecDeque::new(),
             run: None,
             last_run: None,
@@ -3481,6 +3766,7 @@ impl Supervisor {
                 agent_core::delegation::launch::ChildMcpGrants::default(),
             )),
             last_active: Instant::now(),
+            parsed: Default::default(),
         }
     }
     pub(super) async fn stage(
@@ -3596,6 +3882,9 @@ impl Supervisor {
         if let Some(w) = self.state.borrow_mut().workers.get_mut(worker) {
             w.preparing = false;
         }
+        if let Some(sup) = self.weak.upgrade() {
+            sup.schedule_wake(worker, std::time::Duration::ZERO);
+        }
         let prep = prepared
             .map_err(|_| error(ErrorCode::InternalError, "launch preparation worker failed"))?
             .map_err(|_| {
@@ -3684,7 +3973,9 @@ impl Supervisor {
             }
             sup.rotate_before_stop(&needed.0, session.process_generation());
             if let Some(watch) = session.rebind_stop() {
-                super::capacity::wait_exit(&watch).await;
+                if !super::capacity::wait_exit(&watch).await {
+                    return;
+                }
             }
             if sup.root_session_current(&needed.0, &session) && sup.epoch(&needed.0).is_ok() {
                 // A thread resuming from idle suspension had no cards or Codex grants to lose
@@ -3754,6 +4045,16 @@ impl Supervisor {
             }
         }
         self.root_stop(thread);
+        let stops = self.child_stops(thread);
+        // With nothing to revoke or to see exit, the tree is let go now.
+        let root = self.state.borrow().threads.get(thread).cloned();
+        if let Some(root) = root {
+            self.release_closed(&root);
+        }
+        stops
+    }
+    /// The child processes of `thread`'s tree still to be seen exiting.
+    fn child_stops(&self, thread: &str) -> Vec<ChildStop> {
         let state = self.state.borrow();
         let Some(root) = state.threads.get(thread) else {
             return Vec::new();
@@ -3858,7 +4159,10 @@ impl Supervisor {
             .borrow_mut()
             .subscribers
             .push((thread.into(), gate_weak.clone()));
-        self.notify_registry();
+        // The new subscriber is listed to at once: its replay must find its workers.
+        if let Some(sub) = sub.upgrade() {
+            sub.registry(thread, &self.summaries(thread));
+        }
         let Some(sup) = self.weak.upgrade() else {
             return;
         };
@@ -3906,6 +4210,7 @@ impl Supervisor {
                         let mut after = None;
                         let mut run = None;
                         let mut generation = ProcessGeneration(0);
+                        let links = s.delegation_links_in(&w.id, thread, high_water)?;
                         'pages: loop {
                             let page = s.events(thread, after, 256)?;
                             if page.is_empty() {
@@ -3914,17 +4219,12 @@ impl Supervisor {
                             for (seq, envelope) in page {
                                 if seq>high_water {break 'pages;}
                                 after = Some(seq);
-                                let mut own = None;
-                                for link in s
-                                    .delegation_event_links(seq)?
-                                    .into_iter()
-                                    .filter(|l| l.worker_id == w.id)
-                                {
-                                    own = Some((
-                                        ProcessGeneration::from_stored(link.process_generation),
-                                        link.run_id.and_then(|r| RunId::parse(&r).ok()),
-                                    ));
-                                }
+                                let own = links.get(&seq).map(|(stored, run)| {
+                                    (
+                                        ProcessGeneration::from_stored(*stored),
+                                        run.as_deref().and_then(|r| RunId::parse(r).ok()),
+                                    )
+                                });
                                 let (at_generation, at_run) =
                                     own.unwrap_or_else(|| (generation, run.clone()));
                                 // An image may be stored once a later run began: its run is its
@@ -3987,8 +4287,10 @@ impl Supervisor {
                         break;
                     }
                     for (seq, env) in buffered {
-                        if seq > high_water {
-                            sub.committed(&env, seq);
+                        match seq {
+                            Some(seq) if seq > high_water => sub.committed(&env, seq),
+                            Some(_) => {}
+                            None => sub.scoped(&env),
                         }
                     }
                 }
@@ -4198,6 +4500,7 @@ impl Supervisor {
         if let Some(sup) = self.weak.upgrade() {
             sup.interrupt_open_runs(&stopped);
         }
+        self.state_changed(root);
     }
     pub(crate) async fn revoke(
         self: &Rc<Self>,
@@ -4307,6 +4610,8 @@ impl Supervisor {
         }
         drop(state);
         self.notify_registry();
+        self.schedule_wake(root, std::time::Duration::ZERO);
+        self.release_closed(root);
         Ok(())
     }
     /// Ends a revocation whose write failed. The stored epoch says whether it committed all the
@@ -4340,6 +4645,11 @@ impl Supervisor {
         } else {
             self.notify_registry();
         }
+        self.state_changed(root);
+        if let Some(sup) = self.weak.upgrade() {
+            sup.schedule_wake(root, std::time::Duration::ZERO);
+        }
+        self.release_closed(root);
     }
     /// Drops every capability of `root`'s tree and closes the connections that hold one: what
     /// each may still do is unknown.
@@ -4414,8 +4724,10 @@ impl Supervisor {
             sub.spoke(from, to);
         }
     }
+    /// Something a registry lists may have changed. The listing is built once for all that
+    /// changes in this pass of the main loop ([`Self::publish_registry`]).
     pub(super) fn notify_registry(&self) {
-        let work = {
+        {
             let mut state = self.state.borrow_mut();
             // Every change a worker's work makes reaches the registry: one still at work now is
             // active now.
@@ -4423,15 +4735,46 @@ impl Supervisor {
             for w in state.workers.values_mut().filter(|w| w.at_work()) {
                 w.last_active = now;
             }
+            for waiter in state.changes.drain().flat_map(|(_, waiters)| waiters) {
+                let _ = waiter.send(());
+            }
+            if std::mem::replace(&mut state.registry_dirty, true) {
+                return;
+            }
+        }
+        let weak = self.weak.clone();
+        // Ahead of the next redraw, after what is already due on the loop.
+        glib::MainContext::ref_thread_default().spawn_local_with_priority(
+            glib::Priority::HIGH_IDLE,
+            async move {
+                if let Some(sup) = weak.upgrade() {
+                    sup.publish_registry();
+                }
+            },
+        );
+    }
+    /// Lists each subscribed thread's workers, once per thread, to its subscribers.
+    fn publish_registry(&self) {
+        let mut threads: BTreeMap<String, Vec<Rc<dyn WorkerSubscriber>>> = BTreeMap::new();
+        {
+            let mut state = self.state.borrow_mut();
+            state.registry_dirty = false;
             state.subscribers.retain(|(_, s)| s.strong_count() > 0);
-            state
-                .subscribers
-                .iter()
-                .filter_map(|(t, s)| Some((t.clone(), s.upgrade()?)))
-                .collect::<Vec<_>>()
-        };
-        for (thread, sub) in work {
-            sub.registry(&thread, &self.summaries(&thread));
+            for (thread, sub) in &state.subscribers {
+                if let Some(sub) = sub.upgrade() {
+                    threads.entry(thread.clone()).or_default().push(sub);
+                }
+            }
+        }
+        for (thread, subscribers) in threads {
+            #[cfg(test)]
+            {
+                self.state.borrow_mut().registry_builds += 1;
+            }
+            let workers = self.summaries(&thread);
+            for sub in subscribers {
+                sub.registry(&thread, &workers);
+            }
         }
     }
     pub(super) fn summaries(&self, thread: &str) -> Vec<WorkerSummary> {
@@ -4448,6 +4791,10 @@ impl Supervisor {
     }
     pub(super) fn summary(&self, id: &WorkerId, w: &WorkerRt) -> Option<WorkerSummary> {
         use agent_core::delegation::wire::*;
+        let (identity, workspace) = {
+            let mut parsed = w.parsed.borrow_mut();
+            (parsed.identity(&w.row), parsed.workspace(&w.row))
+        };
         let mut summary = WorkerSummary {
             worker_id: id.clone(),
             parent_id: w.row.parent(),
@@ -4459,13 +4806,9 @@ impl Supervisor {
                 .run
                 .as_ref()
                 .map(|_| agent_core::delegation::lifecycle::RunState::Running),
-            identity: w
-                .row
-                .identity_json
-                .as_deref()
-                .and_then(|v| serde_json::from_str(v).ok()),
+            identity,
             depth: w.row.depth as u8,
-            can_spawn: w.row.depth < self.limits.max_depth as i64,
+            can_spawn: w.row.depth < i64::from(u8::MAX),
             controls: Controls {
                 send: w.row.state != "closed",
                 this_run: agent_core::delegation::route::DelegationCaps::of(w.driver).this_run,
@@ -4473,7 +4816,7 @@ impl Supervisor {
                 close: w.row.state != "closed",
             },
             task_mode: w.row.task_mode_kind(),
-            workspace: serde_json::from_str(&w.row.workspace_json).unwrap_or(WorkspaceInfo {
+            workspace: workspace.unwrap_or(WorkspaceInfo {
                 kind: WorkspaceKind::SharedReadOnly,
                 path: None,
                 base_commit: None,

@@ -185,7 +185,7 @@ async fn connect(config: &Config, deadline: Instant) -> Result<(UnixStream, Welc
             .await
             .map_err(|_| unavailable("cannot connect to the delegation runtime"))?;
         write_frame(&mut socket, &Frame::Hello(config.hello.clone())).await?;
-        match read_frame(&mut socket).await? {
+        match read_frame(&mut socket, MAX_FRAME).await? {
             Frame::Welcome(welcome)
                 if welcome.api == API_VERSION
                     && welcome.limits.max_inflight > 0
@@ -226,11 +226,13 @@ async fn actor(
         // authenticate again, so a reconnect would only present a used credential to be refused.
         let single_use = welcome.principal.driver == agent_core::adapter::Driver::Agy;
         let max_inflight = (welcome.limits.max_inflight as usize).min(MAX_INFLIGHT);
+        // Checked by `connect`: within MAX_FRAME.
+        let max_frame = welcome.limits.max_frame as usize;
         let (mut reader, mut writer) = socket.into_split();
         let (incoming_tx, mut incoming) = mpsc::channel(1);
         let read_task = tokio::spawn(async move {
             loop {
-                let frame = read_frame(&mut reader).await;
+                let frame = read_frame(&mut reader, max_frame).await;
                 let stop = frame.is_err();
                 if incoming_tx.send(frame).await.is_err() || stop {
                     break;
@@ -251,8 +253,13 @@ async fn actor(
                             continue;
                         }
                         let id = call.id;
+                        let frame = Frame::Call(call);
+                        if encode_frame(&frame).is_ok_and(|b| b.len() - LENGTH_BYTES > max_frame) {
+                            let _ = reply.send(Err(ToolError::new(ErrorCode::InvalidArgument, "the call is larger than the delegation runtime accepts")));
+                            continue;
+                        }
                         pending.insert(id, reply);
-                        if write_frame(&mut writer, &Frame::Call(call)).await.is_err() { break; }
+                        if write_frame(&mut writer, &frame).await.is_err() { break; }
                     }
                     Some(Command::Cancel(id)) => {
                         if pending.contains_key(&id)
@@ -309,11 +316,18 @@ async fn actor(
     }
 }
 
-async fn read_frame(reader: &mut (impl AsyncRead + Unpin)) -> Result<Frame, ToolError> {
-    let mut header = [0u8; 4];
+/// The length prefix of a frame.
+const LENGTH_BYTES: usize = 4;
+
+/// One frame of at most `max_frame` bytes: [`MAX_FRAME`] until the welcome names the limit.
+async fn read_frame(
+    reader: &mut (impl AsyncRead + Unpin),
+    max_frame: usize,
+) -> Result<Frame, ToolError> {
+    let mut header = [0u8; LENGTH_BYTES];
     reader.read_exact(&mut header).await.map_err(|_| lost())?;
     let length = u32::from_be_bytes(header) as usize;
-    if length == 0 || length > MAX_FRAME {
+    if length == 0 || length > max_frame {
         return Err(lost());
     }
     let mut body = vec![0; length];
@@ -411,27 +425,27 @@ impl Blocking {
         self.client.next_id()
     }
 
-    /// Runs `call`, looking at `stop` every 20 ms while it waits. A stop drops the call, which
-    /// cancels it at the supervisor (accepted mutations are unchanged).
+    /// Runs `call`: its answer ends the wait at once, and `stop` is looked at every 20 ms
+    /// until then. A stop drops the call, which cancels it at the supervisor (accepted
+    /// mutations are unchanged).
     pub fn call(&self, call: Call, stop: &mut dyn FnMut() -> bool) -> Waited {
-        let (tx, mut rx) = oneshot::channel();
+        let (tx, rx) = std::sync::mpsc::channel();
         let client = self.client.clone();
         let task = self.handle.spawn(async move {
             let _ = tx.send(client.call(call).await);
         });
         loop {
-            match rx.try_recv() {
+            match rx.recv_timeout(Duration::from_millis(20)) {
                 Ok(result) => return Waited::Done(result),
-                Err(oneshot::error::TryRecvError::Closed) => {
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     return Waited::Done(Err(lost()));
                 }
-                Err(oneshot::error::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
             }
             if stop() {
                 task.abort();
                 return Waited::Stopped;
             }
-            std::thread::sleep(Duration::from_millis(20));
         }
     }
 }
@@ -462,10 +476,24 @@ pub mod test_support {
     }
 
     pub async fn read(reader: &mut (impl AsyncRead + Unpin)) -> Frame {
-        read_frame(reader).await.expect("frame")
+        read_frame(reader, MAX_FRAME).await.expect("frame")
     }
 
     pub async fn write(writer: &mut (impl AsyncWrite + Unpin), frame: &Frame) {
         write_frame(writer, frame).await.expect("write")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_frame_over_the_negotiated_limit_is_refused() {
+        let frame = Frame::Cancel { id: 1 };
+        let bytes = encode_frame(&frame).unwrap();
+        let body = bytes.len() - LENGTH_BYTES;
+        assert!(read_frame(&mut &bytes[..], body).await.is_ok());
+        assert!(read_frame(&mut &bytes[..], body - 1).await.is_err());
     }
 }

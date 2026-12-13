@@ -7,9 +7,10 @@ use crate::chat::ChatBackend;
 use agent_core::delegation::authority::RevocationEvent;
 use agent_core::delegation::ipc::CallOutcome;
 use agent_core::delegation::lifecycle::RunState;
-use agent_core::delegation::RunId;
+use agent_core::delegation::{Cursor, RunId};
 use agent_core::event::TurnState;
 use agent_kit::store_writer::WriterConfig;
+use serde_json::json;
 
 /// Longer than anything that once gave up on a write.
 const STALL: Duration = Duration::from_secs(10);
@@ -488,6 +489,120 @@ fn a_wait_on_a_wedged_store_returns_within_its_timeout() {
             assert!(state.pages.is_empty());
         }
         release.send(()).unwrap();
+        stop(&sup).await;
+    });
+}
+
+/// A long run is never stopped for its length: its parent is told it is still running, and
+/// told again while it goes on; once the run ends, nothing more is said of it.
+#[test]
+fn a_long_run_is_only_reported_to_its_parent_never_stopped() {
+    in_context(async {
+        let (dir, sup, root) = queued_harness(WriterConfig::default());
+        let r = root_session(&sup, dir.path(), &root).await;
+        sup.state.borrow_mut().run_check_in =
+            Some((Duration::from_millis(300), Duration::from_millis(400)));
+        let (worker, run) = one_holding(&sup, &root).await;
+        let still = || r.prompts().matches("still running after").count();
+        pump_until(|| still() >= 2).await;
+        assert_eq!(
+            sup.state.borrow().workers[&worker].run.as_ref(),
+            Some(&run),
+            "the run goes on"
+        );
+        let stored = run_state(&sup, run.as_str());
+        assert!(
+            matches!(stored.as_deref(), Some("reserved" | "running")),
+            "the stored run is still open: {stored:?}"
+        );
+
+        sup.complete_run_with(&worker, TurnState::Completed, None, done());
+        pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
+        settle().await;
+        let told = still();
+        glib::timeout_future(Duration::from_millis(1200)).await;
+        settle().await;
+        assert_eq!(still(), told, "a late timer for an ended run says nothing");
+        stop(&sup).await;
+    });
+}
+
+/// An idle wait sleeps until something changes: its cancel ends it at once, and a message
+/// committed in its tree ends the next one at once, though its timeout is far off.
+#[test]
+fn an_idle_wait_ends_at_its_cancel_or_a_commit_not_its_timeout() {
+    in_context(async {
+        let (_dir, sup, root) = queued_harness(WriterConfig::default());
+        let conn = ConnId(72);
+        connect(&sup, &root, conn).await;
+        let (worker, _) = one_holding(&sup, &root).await;
+        // Everything so far read, so the waits below start with nothing to show.
+        let mut cursor = None;
+        for id in 1.. {
+            let page = tool(
+                &sup,
+                conn,
+                id,
+                ToolRequest::Wait(WaitRequest {
+                    workers: Some(vec![worker.clone()]),
+                    timeout_ms: Some(1),
+                    after: cursor.clone(),
+                    ..Default::default()
+                }),
+            )
+            .await;
+            cursor = Some(Cursor::parse(page["next_cursor"].as_str().unwrap()).unwrap());
+            if page["timed_out"] == json!(true) {
+                break;
+            }
+        }
+        let wait = |id: u64| {
+            let sup = sup.clone();
+            let request = ToolRequest::Wait(WaitRequest {
+                workers: Some(vec![worker.clone()]),
+                timeout_ms: Some(30_000),
+                after: cursor.clone(),
+                ..Default::default()
+            });
+            glib::spawn_future_local(async move { sup.call(conn, call(id, request)).await })
+        };
+        let waiting = |id: u64| sup.state.borrow().waits.contains_key(&(conn, id));
+
+        let cancelled = wait(100);
+        pump_until(|| waiting(100)).await;
+        glib::timeout_future(Duration::from_millis(200)).await;
+        assert!(waiting(100), "an idle wait is still waiting");
+        let started = Instant::now();
+        sup.cancel(conn, 100);
+        glib::future_with_timeout(Duration::from_secs(5), cancelled)
+            .await
+            .expect("the cancelled wait ends")
+            .expect("joined");
+        assert!(started.elapsed() < Duration::from_secs(2));
+
+        let woken = wait(101);
+        pump_until(|| waiting(101)).await;
+        connect(&sup, &worker, ConnId(73)).await;
+        let started = Instant::now();
+        tool(
+            &sup,
+            ConnId(73),
+            1,
+            ToolRequest::Send(report_to_parent("done", "idle-wait-report")),
+        )
+        .await;
+        let answer = glib::future_with_timeout(Duration::from_secs(5), woken)
+            .await
+            .expect("the wait ends at the commit")
+            .expect("joined");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        match answer {
+            CallOutcome::Ok(page) => {
+                assert_eq!(page["timed_out"], json!(false), "{page}");
+                assert!(!page["messages"].as_array().unwrap().is_empty(), "{page}");
+            }
+            CallOutcome::Err(e) => panic!("{e:?}"),
+        }
         stop(&sup).await;
     });
 }

@@ -3,6 +3,7 @@
 //! them as Codex would and sends them itself. Call off the UI thread.
 
 use std::io::Read;
+use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use agent_core::redact::redact;
@@ -92,11 +93,7 @@ pub fn codex_project_instructions(codex_home: Option<&Path>, cwd: &Path) -> Proj
         };
         let shown = path.strip_prefix(root).unwrap_or(&path).display();
         // The worker writes its worktree: a link there must not read a file elsewhere.
-        let inside = path
-            .canonicalize()
-            .ok()
-            .filter(|real| real.starts_with(&real_root));
-        let Some(text) = inside.and_then(|real| read_start(&real, READ_CAP)) else {
+        let Some(text) = read_inside(&path, &real_root) else {
             out.notices.push(format!(
                 "Left {shown} out of the worker's instructions: it is not a readable file inside \
                  the repository."
@@ -135,9 +132,24 @@ pub fn codex_project_instructions(codex_home: Option<&Path>, cwd: &Path) -> Proj
 /// The first `cap` bytes of a regular file, `None` for anything else (never blocks on a pipe).
 fn read_start(path: &Path, cap: usize) -> Option<String> {
     let (file, _) = crate::fsutil::open_regular(path).ok()?;
+    read_from(file, cap)
+}
+
+fn read_from(file: std::fs::File, cap: usize) -> Option<String> {
     let mut bytes = Vec::new();
     file.take(cap as u64).read_to_end(&mut bytes).ok()?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The start of the regular file at `path`, only if it is under `root` (both resolved): judged
+/// by what was opened, so a link swapped after a check cannot lead elsewhere.
+fn read_inside(path: &Path, root: &Path) -> Option<String> {
+    let (file, _) = crate::fsutil::open_regular(path).ok()?;
+    let opened = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
+    if !opened.starts_with(root) {
+        return None;
+    }
+    read_from(file, READ_CAP)
 }
 
 fn strings(config: &Table, key: &str) -> Option<Vec<String>> {
@@ -282,6 +294,9 @@ mod tests {
     fn a_link_or_a_folder_that_is_no_file_of_the_repository_is_left_out() {
         let (_dir, home, _repo, wt) = tree();
         std::os::unix::fs::symlink(wt.join("../AGENTS.md"), wt.join("AGENTS.md")).expect("link");
+        // A linked folder on the way is judged by where the opened file is.
+        std::os::unix::fs::symlink(wt.join(".."), wt.join("up")).expect("link");
+        assert_eq!(read_inside(&wt.join("up/AGENTS.md"), &wt), None);
         std::fs::create_dir(wt.join("sub/AGENTS.md")).expect("folder");
         let got = codex_project_instructions(Some(&home), &wt.join("sub"));
         assert_eq!(got.text, None);

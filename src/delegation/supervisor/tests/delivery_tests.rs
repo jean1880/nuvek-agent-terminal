@@ -354,6 +354,41 @@ fn sends_during_dispatch_wait_in_order() {
     });
 }
 
+/// A queued send reports failure to its sender if its worker is lost before delivery.
+#[test]
+fn sends_queued_during_dispatch_fail_when_the_worker_is_lost() {
+    for loss in [Loss::Close, Loss::FailureExit] {
+        in_context(async {
+            let (_dir, sup, root) = harness();
+            let worker = spawn_idle(&sup, &root, "dispatch-loss").await;
+            sup.state
+                .borrow_mut()
+                .workers
+                .get_mut(&worker)
+                .unwrap()
+                .dispatching = true;
+            let request = instruction(&worker, "never delivered", "dispatch-loss-send");
+            let receipt = sup.send_worker(&root, request.clone()).await.unwrap();
+            let op = receipt["operation_id"].as_str().unwrap().to_owned();
+            assert_eq!(dispatch(&sup, &op), "accepted");
+            assert_eq!(sup.state.borrow().deferred[&worker].len(), 1);
+
+            lose(&sup, &root, &worker, loss).await;
+            pump_until(|| dispatch(&sup, &op) == "failed").await;
+            let error = sup.send_worker(&root, request).await.unwrap_err();
+            assert_eq!(
+                error.code,
+                match loss {
+                    Loss::Close => ErrorCode::WorkerClosed,
+                    Loss::FailureExit => ErrorCode::StaleEpoch,
+                },
+                "{loss:?}: the sender can read the stored failure"
+            );
+            stop(&sup).await;
+        });
+    }
+}
+
 /// A busy sibling's queued next-turn instruction and a starting sibling (its task waiting, a
 /// launch staged) both survive another worker's close or failure exit, move to the new epoch,
 /// and are delivered.

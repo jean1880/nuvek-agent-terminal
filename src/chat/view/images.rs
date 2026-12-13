@@ -170,17 +170,17 @@ pub fn strip(refs: &[AttachmentRef], open: Option<&Open>) -> gtk4::Box {
     row
 }
 
-/// The pixels of an image's short side a tile of `size` draws, on a 2x display: enough to cover
+/// The pixels of an image's short side a tile of `size` draws at `scale`: enough to cover
 /// the tile, and, for a strip of an image (its long side is held to four times this), to keep the
 /// long side sharp.
-fn tile_edge(r: &AttachmentRef, size: (i32, i32)) -> u32 {
+fn tile_edge(r: &AttachmentRef, size: (i32, i32), scale: i32) -> u32 {
     let (width, height) = (r.width.max(1), r.height.max(1));
     let (w, h) = (size.0.max(1).unsigned_abs(), size.1.max(1).unsigned_abs());
     // The scale that makes the image cover the tile.
     let cover = (f64::from(w) / f64::from(width)).max(f64::from(h) / f64::from(height));
     let short = f64::from(width.min(height)) * cover;
     let long = f64::from(w.max(h)) / 4.0;
-    (2.0 * short.max(long)).ceil().max(1.0) as u32
+    (f64::from(scale.max(1)) * short.max(long)).ceil().max(1.0) as u32
 }
 
 /// One image at `size`: a skeleton until its texture arrives, then the picture or the
@@ -233,7 +233,7 @@ pub fn tile(
     let tall = clamp(gtk4::Orientation::Vertical, size.1, picture.upcast_ref());
     let wide = clamp(gtk4::Orientation::Horizontal, size.0, tall.upcast_ref());
     frame.set_child(Some(&wide));
-    let edge = tile_edge(&r, size);
+    let edge = tile_edge(&r, size, frame.scale_factor());
     let wanted = r.clone();
 
     glib::spawn_future_local(glib::clone!(
@@ -317,7 +317,18 @@ pub fn tile(
     let drag = gtk4::DragSource::new();
     drag.set_actions(gdk::DragAction::COPY);
     let dragged = r.clone();
-    drag.connect_prepare(move |_, _, _| Some(crate::attachments::drag_content(&dragged)));
+    drag.connect_prepare(glib::clone!(
+        #[weak]
+        picture,
+        #[upgrade_or]
+        None,
+        move |source, _, _| {
+            // Nothing drawn (still loading, or unavailable): nothing to drag.
+            let shown = picture.paintable()?;
+            source.set_icon(Some(&shown), 0, 0);
+            Some(crate::attachments::drag_content(&dragged))
+        }
+    ));
     frame.add_controller(drag);
     frame
 }
@@ -924,11 +935,13 @@ mod tests {
         let picture: gtk4::Picture =
             crate::testutil::find_first(tile.upcast_ref()).expect("picture");
         let shown = picture.paintable().expect("drawn");
-        // Covers 160 px on a 2x display, and no more of the 2000 × 1500 stored.
+        // Covers 160 px at the display's own scale, and no more of the 2000 × 1500 stored.
+        assert_eq!(tile.scale_factor(), 1, "the test display");
         assert_eq!(
             (shown.intrinsic_width(), shown.intrinsic_height()),
-            (427, 320)
+            (213, 160)
         );
+        assert!(prepared(&tile).is_some(), "drags once drawn");
 
         // A drag reads the image only when a drop asks, and gives the stored bytes.
         let content = crate::attachments::drag_content(&image);
@@ -942,5 +955,32 @@ mod tests {
             out.steal_as_bytes().as_ref(),
             store.read(&image).expect("stored").as_slice()
         );
+    }
+
+    /// What a drag from `tile` would carry.
+    fn prepared(tile: &gtk4::Overlay) -> Option<gdk::ContentProvider> {
+        let controllers = tile.observe_controllers();
+        let drag = (0..controllers.n_items())
+            .find_map(|i| controllers.item(i).and_downcast::<gtk4::DragSource>())
+            .expect("a drag source");
+        drag.emit_by_name("prepare", &[&0.0f64, &0.0f64])
+    }
+
+    #[test]
+    #[ignore = "native GTK layout; run alone in an isolated display"]
+    fn native_an_unavailable_tile_drags_nothing() {
+        let ctx = crate::testutil::native_init();
+        let refs: Rc<[AttachmentRef]> = vec![r(None, 40, 40, Origin::User)].into();
+        let tile = tile(
+            &refs,
+            0,
+            (160, 160),
+            gtk4::ContentFit::Cover,
+            &Rc::new(None),
+            None,
+        );
+        assert!(prepared(&tile).is_none(), "still loading");
+        assert!(crate::testutil::pump_until(&ctx, 10, || !tile.has_css_class("loading")));
+        assert!(prepared(&tile).is_none(), "no such image");
     }
 }

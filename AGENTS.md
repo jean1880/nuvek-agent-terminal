@@ -772,10 +772,16 @@ Architectural mandates, standards, and workflows for this codebase.
   `Grep`. `Task` is Claude's own sub-agent tool, for a writing worker only (`init.tools` names
   it `Task`, the model's call is named `Agent`; `Agent` is never in the list, so one listed
   separately fails the read-back). Claude does not ask `can_use_tool` for the call itself in
-  `default` mode, but every tool call a sub-agent makes comes back as `can_use_tool` on the
-  worker's own stream (tied to its sub-agent by `agent_id`, observed live on Claude Code 2.1.346), so
+  `default` mode, but every sub-agent tool call that needs permission there (auto-allowed reads
+  do not) comes back as `can_use_tool` on the worker's own stream (tied to its sub-agent by
+  `agent_id`, observed live on Claude Code 2.1.346 under `--restricted`), so
   `ChildAuthority::judge` judges it exactly as the worker's own, the worktree and the declared
-  limits included. `decide` lets `Task`/`Agent` through to that ordinary gate (Defer) only for a
+  limits included. The tool's input has no permission-mode field there, and `mode:
+  "bypassPermissions"` or `"acceptEdits"` passed anyway is ignored (the sub-agent's write still
+  asked), as is a project agent definition's `permissionMode` (`--restricted` loads none). Since the
+  call itself never reaches the gate, `decide` also refuses one whose input names `mode`,
+  `permissionMode` or `permission_mode`, for a CLI that might honour it. `decide` lets `Task`/`Agent`
+  through to that ordinary gate (Defer) only for a
   writing Claude worker; a plan worker and every other driver's sub-agent tool stay denied, and so
   does a shell command (`Bash`, `Monitor`) that launches an agent CLI, which would escape
   supervision. If a CLI version stops asking for a sub-agent's calls, the tool must come out of the
@@ -877,7 +883,8 @@ Architectural mandates, standards, and workflows for this codebase.
   (default 15, 0 never; Settings → General → Threads) unseen and unheard from, the window's minute sweep
   (`suspend_idle_threads`) asks `ChatSession::suspend_if_idle`, which stops the agent process
   only when nothing would be lost (`Inner::suspend_blocker`: no turn, queue, approval, permission
-  card, model change, handoff, rebind, background tasks, Codex session grants, unresumable Codex thread, no
+  card, model change, handoff, rebind, background tasks (a Claude backgrounded sub-agent counts
+  even when Claude's task list does not carry it: `ClaudeAdapter::shown_tasks`), Codex session grants, unresumable Codex thread, no
   conversation yet, Bypass, delegated worker, active provider workers; the window adds background
   work, delegated runs, a delegated sub-agent's open question and
   pending sends). A delegation root suspends only with its hooks' consent

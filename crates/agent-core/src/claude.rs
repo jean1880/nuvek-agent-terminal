@@ -99,6 +99,9 @@ pub struct ClaudeAdapter {
     background_children: HashMap<String, String>,
     /// The running background tasks last reported (`background_tasks_changed`).
     tasks: Vec<BackgroundTask>,
+    /// The task list last announced (`Event::BackgroundTasks`), which also carries the
+    /// backgrounded sub-agents `tasks` lacks.
+    announced: Vec<BackgroundTask>,
     /// Background task id → the tool call that started it (`task_started`).
     task_tools: HashMap<String, String>,
     /// Shell calls that launch an agent (`cross-agent codex …`, `claude -p …`), by tool-use id:
@@ -188,6 +191,7 @@ impl ClaudeAdapter {
             background: HashSet::new(),
             background_children: HashMap::new(),
             tasks: Vec::new(),
+            announced: Vec::new(),
             task_tools: HashMap::new(),
             shell_agents: HashMap::new(),
             agent_items: HashMap::new(),
@@ -298,6 +302,22 @@ impl ClaudeAdapter {
     /// again after its notification) belongs to its first `Agent` call: that card runs again,
     /// and the `SendMessage` call completes on its own result like any tool.
     fn task_started(&mut self, v: &Value) -> Vec<Envelope> {
+        let mut out = self.task_started_cards(v);
+        out.extend(self.tasks_changed_event());
+        out
+    }
+
+    /// The task list as it should now be shown, if it differs from what was last announced.
+    fn tasks_changed_event(&mut self) -> Option<Envelope> {
+        let shown = self.shown_tasks();
+        if shown == self.announced {
+            return None;
+        }
+        self.announced.clone_from(&shown);
+        Some(Envelope::new(Event::BackgroundTasks { tasks: shown }))
+    }
+
+    fn task_started_cards(&mut self, v: &Value) -> Vec<Envelope> {
         let Some(tool) = str_of(v, "tool_use_id") else {
             return Vec::new();
         };
@@ -358,9 +378,6 @@ impl ClaudeAdapter {
         if let Some(t) = self.tasks.iter_mut().find(|t| t.id == task) {
             if t.tool_use_id.is_none() {
                 t.tool_use_id = Some(item);
-                out.push(Envelope::new(Event::BackgroundTasks {
-                    tasks: self.shown_tasks(),
-                }));
             }
         }
         out
@@ -402,7 +419,30 @@ impl ClaudeAdapter {
     /// The task list as shown: a shell task whose call launched an agent is that sub-agent,
     /// named as its card is (Claude's description of it is whatever the call said, even a log
     /// line).
+    ///
+    /// A backgrounded sub-agent the task list does not carry (Claude's list is the usual
+    /// source, but a sub-agent known only from `task_started` or its launch result is still
+    /// running) is listed under an id of its own, so whatever counts running tasks, such as the
+    /// idle pause of a delegated worker, counts it too.
     fn shown_tasks(&self) -> Vec<BackgroundTask> {
+        let listed = |item: &str| {
+            self.tasks.iter().any(|t| {
+                t.tool_use_id.as_deref() == Some(item)
+                    || self.task_tools.get(&t.id).map(String::as_str) == Some(item)
+            })
+        };
+        let mut unlisted: Vec<&String> = self
+            .background
+            .iter()
+            .filter(|item| self.open_items.contains(item) && !listed(item))
+            .collect();
+        unlisted.sort();
+        let unlisted = unlisted.into_iter().map(|item| BackgroundTask {
+            id: format!("agent:{item}"),
+            kind: BackgroundTaskKind::Agent,
+            description: None,
+            tool_use_id: Some(item.clone()),
+        });
         self.tasks
             .iter()
             .map(|task| {
@@ -423,6 +463,7 @@ impl ClaudeAdapter {
                     ..task.clone()
                 }
             })
+            .chain(unlisted)
             .collect()
     }
 
@@ -448,9 +489,7 @@ impl ClaudeAdapter {
             return Vec::new();
         }
         self.tasks = tasks;
-        vec![Envelope::new(Event::BackgroundTasks {
-            tasks: self.shown_tasks(),
-        })]
+        self.tasks_changed_event().into_iter().collect()
     }
 
     /// `task_notification`: a backgrounded sub-agent finished. Its item completes with the
@@ -511,6 +550,7 @@ impl ClaudeAdapter {
             })
             .item(id),
         );
+        out.extend(self.tasks_changed_event());
         out
     }
 
@@ -1002,6 +1042,7 @@ impl ClaudeAdapter {
                         }
                     }
                     self.background.insert(id.to_owned());
+                    out.extend(self.tasks_changed_event());
                     continue;
                 }
                 let content = b.get("content").unwrap_or(&Value::Null);
@@ -1618,7 +1659,8 @@ impl Adapter for ClaudeAdapter {
         self.background_children.clear();
         self.task_tools.clear();
         self.agent_calls.clear();
-        if !std::mem::take(&mut self.tasks).is_empty() {
+        self.tasks.clear();
+        if !std::mem::take(&mut self.announced).is_empty() {
             out.push(Envelope::new(Event::BackgroundTasks { tasks: Vec::new() }));
         }
         for item in std::mem::take(&mut self.open_items) {
@@ -3605,6 +3647,52 @@ mod tests {
             .collect()
     }
 
+    /// A backgrounded sub-agent known only from `task_started` or its launch result (Claude sent
+    /// no `background_tasks_changed` for it) still counts as a running task until its
+    /// notification, so a delegated worker with one is never paused as idle; one the task list
+    /// does carry is counted once.
+    #[test]
+    fn a_backgrounded_sub_agent_the_task_list_lacks_is_still_a_running_task() {
+        let ids = |out: &[Envelope]| task_lists(out).last().map(|l| l.len());
+        // Known from `task_started` alone.
+        let mut a = ClaudeAdapter::new();
+        a.feed(&agent_call("toolu_bg", true));
+        let out = a.feed(&task_started("t1", "toolu_bg", true));
+        assert_eq!(ids(&out), Some(1), "{out:?}");
+        let out = a.feed(&task_notification("t1", "toolu_bg", "completed", "OK"));
+        assert_eq!(ids(&out), Some(0), "{out:?}");
+
+        // Known from the launch result alone.
+        let mut a = ClaudeAdapter::new();
+        a.feed(&agent_call("toolu_bg", true));
+        let out = a.feed(&async_launched("toolu_bg"));
+        assert_eq!(ids(&out), Some(1), "{out:?}");
+        let out = a.feed(&task_notification("t1", "toolu_bg", "completed", "OK"));
+        assert_eq!(ids(&out), Some(0), "{out:?}");
+
+        // Listed by Claude too: one task, not two, and none left once it ends.
+        let mut a = ClaudeAdapter::new();
+        a.feed(&agent_call("toolu_bg", true));
+        a.feed(&tasks_changed(&["t1"]));
+        let out = a.feed(&task_started("t1", "toolu_bg", true));
+        assert_eq!(ids(&out), Some(1), "{out:?}");
+        let out = a.feed(&task_notification("t1", "toolu_bg", "completed", "OK"));
+        let out2 = a.feed(&tasks_changed(&[]));
+        assert_eq!(
+            task_lists(&out)
+                .into_iter()
+                .chain(task_lists(&out2))
+                .last()
+                .map(|l| l.len()),
+            Some(0)
+        );
+        // The process ending empties whatever was announced.
+        let mut a = ClaudeAdapter::new();
+        a.feed(&agent_call("toolu_bg", true));
+        a.feed(&task_started("t1", "toolu_bg", true));
+        assert_eq!(ids(&a.on_exit(Some(1))), Some(0));
+    }
+
     /// The command list a frame announced, as (name, kind), if it announced one.
     fn announced(out: &[Envelope]) -> Option<Vec<(String, AgentCommandKind)>> {
         out.iter().find_map(|e| match &e.event {
@@ -3990,9 +4078,11 @@ mod tests {
         a.feed(&task_started("task1", "toolu_bg", true));
         a.feed(&async_launched("toolu_bg"));
         let out = a.feed(&task_notification("task1", "toolu_bg", "failed", "boom"));
+        // The card fails, and the sub-agent no longer counts as a running task.
         assert!(matches!(
             out.as_slice(),
-            [e] if matches!(&e.event, Event::ItemCompleted { status: ItemStatus::Failed, error: Some(m), .. } if m == "boom")
+            [e, t] if matches!(&e.event, Event::ItemCompleted { status: ItemStatus::Failed, error: Some(m), .. } if m == "boom")
+                && matches!(&t.event, Event::BackgroundTasks { tasks } if tasks.is_empty())
         ));
 
         // Still running when the process exits: interrupted, and the task list empties.
@@ -4267,7 +4357,12 @@ mod tests {
         let mut a = ClaudeAdapter::new();
         a.feed(&init_frame());
         a.feed(&agent_call("toolu_bg", true));
-        assert!(a.feed(&async_launched("toolu_bg")).is_empty());
+        // It counts as a running task from then on.
+        let out = a.feed(&async_launched("toolu_bg"));
+        assert!(
+            matches!(out.as_slice(), [e] if matches!(&e.event, Event::BackgroundTasks { tasks } if tasks.len() == 1)),
+            "{out:?}"
+        );
         let out = a.feed(&json!({"type": "result", "subtype": "success"}).to_string());
         assert!(completions(&out, "toolu_bg").is_empty());
         let out = a.feed(&task_notification("task1", "toolu_bg", "completed", "OK"));

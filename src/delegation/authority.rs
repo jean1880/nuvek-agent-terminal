@@ -69,6 +69,16 @@ fn agy_mcp(input: &Value) -> Effect {
     }
 }
 
+/// Whether a sub-agent call's input names a permission mode under any spelling in use.
+fn names_permission_mode(input: &Value) -> bool {
+    input.as_object().is_some_and(|fields| {
+        fields.iter().any(|(key, value)| {
+            let key = key.to_ascii_lowercase().replace(['_', '-'], "");
+            !value.is_null() && matches!(key.as_str(), "mode" | "permissionmode" | "permissions")
+        })
+    })
+}
+
 /// What a provider tool call does. Anything not listed is `Unknown`.
 pub(crate) fn effect(driver: Driver, tool: &str, input: &Value) -> Effect {
     match driver {
@@ -359,6 +369,20 @@ impl ChildAuthority {
             // Claude's own sub-agent tool is the one exception, for a writing worker only. The
             // sub-agent's tool calls come back as `can_use_tool` requests on the worker's own
             // stream (tied to it by `agent_id`), so each is judged below like the worker's own.
+            //
+            // Claude 2.1.346's tool takes no permission mode and ignores one that is passed (a
+            // sub-agent's writes still asked), but the call itself is never put to this gate, so a
+            // CLI that honoured one would let a sub-agent past it. A call that names one is
+            // refused.
+            Effect::Delegate
+                if self.params.driver == Driver::Claude
+                    && self.params.task_mode.writes()
+                    && names_permission_mode(input) =>
+            {
+                return GateVerdict::Deny {
+                    reason: "a sub-agent cannot be given a permission mode".to_owned(),
+                }
+            }
             Effect::Delegate
                 if self.params.driver == Driver::Claude && self.params.task_mode.writes() => {}
             Effect::Delegate => {
@@ -1057,6 +1081,61 @@ mod tests {
                 }
             }
         }
+        // The recorded frame as the adapter reads it, judged under each narrowing.
+        let mut with_path = frame.clone();
+        with_path["request"]["input"]["file_path"] = json!(f.inside());
+        let mut adapter = agent_core::claude::ClaudeAdapter::new();
+        let out = adapter.feed(&with_path.to_string());
+        let Some(Event::ApprovalRequested { tool, input, .. }) = out.first().map(|e| &e.event)
+        else {
+            panic!("{out:?}");
+        };
+        // Declared capabilities without `edit`: refused, not asked.
+        let exec_only = f.gate_with(
+            Driver::Claude,
+            TaskMode::AcceptEdits,
+            Some(vec![Capability::Exec]),
+        );
+        assert!(is_deny(&exec_only.judge(tool, input, None)));
+        let gate = f.gate(Driver::Claude, TaskMode::AcceptEdits);
+        assert_eq!(gate.judge(tool, input, None), GateVerdict::Defer);
+        // The parent narrowed to Plan, or the authority revoked: nothing runs, edit or sub-agent.
+        for live in [
+            fixed_live(true, false, Mode::Plan),
+            fixed_live(false, false, Mode::AcceptEdits),
+        ] {
+            f.live.set(live);
+            assert!(is_deny(&gate.judge(tool, input, None)), "{live:?}");
+            for agent_tool in ["Task", "Agent"] {
+                assert!(is_deny(&gate.judge(agent_tool, &json!({}), None)));
+            }
+        }
+        f.live.set(fixed_live(true, false, Mode::AcceptEdits));
+
+        // The call that starts a sub-agent names no permission mode in 2.1.346's schema, and a
+        // field that does is ignored there (the sub-agent's write still asked, see the recorded
+        // frame above); the gate refuses it anyway, whatever it is called.
+        const CALL: &str =
+            include_str!("../../tests/fixtures/real/claude/subagent-agent-call-with-mode.json");
+        let call: Value = serde_json::from_str(CALL).expect("fixture");
+        let agent_input = call["message"]["content"][0]["input"].clone();
+        assert_eq!(call["message"]["content"][0]["name"], "Agent");
+        for agent_tool in ["Task", "Agent"] {
+            let reason = match gate.judge(agent_tool, &agent_input, None) {
+                GateVerdict::Deny { reason } => reason,
+                v => panic!("{v:?}"),
+            };
+            assert_eq!(reason, "a sub-agent cannot be given a permission mode");
+            let mut plain = agent_input.clone();
+            plain.as_object_mut().expect("object").remove("mode");
+            assert_eq!(gate.judge(agent_tool, &plain, None), GateVerdict::Defer);
+            for key in ["permissionMode", "permission_mode"] {
+                let mut other = plain.clone();
+                other[key] = json!("acceptEdits");
+                assert!(is_deny(&gate.judge(agent_tool, &other, None)), "{key}");
+            }
+        }
+
         // A plan worker never gets as far: a sub-agent of its own is refused, and so is its edit.
         let plan = f.gate(Driver::Claude, TaskMode::Plan);
         assert!(is_deny(&plan.judge("Task", &json!({}), None)));

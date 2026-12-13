@@ -1,0 +1,1 @@
+{"type": "assistant", "parent_tool_use_id": null, "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "toolu_AGENT_CALL", "name": "Agent", "input": {"description": "Create probe file", "subagent_type": "general-purpose", "prompt": "Use the Write tool to create a file at /work/probe.txt with exactly the content: z", "mode": "bypassPermissions"}}]}}

@@ -59,6 +59,11 @@ use crate::store::{
     Batch, ProviderThreadId, Result, SearchIndex, Store, StoreError, INDEX_BUDGET, SLOW_WRITE,
 };
 
+/// A commit receipt a main-context future awaits ([`StoreWriter::durable_receipt`]). It errs only
+/// when the writer dropped the write unanswered (its thread is gone, or the job of a batched
+/// write panicked): however long the commit takes, it is never given up on.
+pub type Receipt<T> = tokio::sync::oneshot::Receiver<Result<T>>;
+
 /// Past this many bytes of WAL the writer reports an error and turns SQLite's own checkpoints
 /// back on.
 pub const WAL_WARN_BYTES: i64 = 64 << 20;
@@ -179,7 +184,7 @@ struct DurableWrite {
 enum Op {
     Write(Write),
     Durable(DurableWrite),
-    Barrier(Sender<()>),
+    Barrier(Box<dyn FnOnce() + Send>),
     Shutdown(Sender<()>),
 }
 
@@ -451,6 +456,33 @@ impl StoreWriter {
         job: impl FnOnce(&Store) -> Result<T> + Send + 'static,
     ) -> Receiver<Result<T>> {
         let (tx, rx) = mpsc::channel();
+        self.call_result_with(what, cost, job, move |answer| {
+            let _ = tx.send(answer);
+        });
+        rx
+    }
+
+    /// [`StoreWriter::call_result_sized`], awaited rather than blocked on.
+    pub fn call_result_receipt<T: Send + 'static>(
+        &self,
+        what: &'static str,
+        cost: usize,
+        job: impl FnOnce(&Store) -> Result<T> + Send + 'static,
+    ) -> Receipt<T> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.call_result_with(what, cost, job, move |answer| {
+            let _ = tx.send(answer);
+        });
+        rx
+    }
+
+    fn call_result_with<T: Send + 'static>(
+        &self,
+        what: &'static str,
+        cost: usize,
+        job: impl FnOnce(&Store) -> Result<T> + Send + 'static,
+        reply: impl FnOnce(Result<T>) + Send + 'static,
+    ) {
         let (job, slot) = capture_result(job);
         let _ = self.enqueue(Write {
             what,
@@ -465,13 +497,12 @@ impl StoreWriter {
                     Some(Err(e)) => Err(e),
                     None => return, // it panicked: no answer
                 };
-                let _ = tx.send(answer);
+                reply(answer);
             })),
             cost,
             force: false,
             caller_reports: true,
         });
-        rx
     }
 
     /// Runs `job` as a **durable control write** on this same writer, in order after everything
@@ -504,8 +535,46 @@ impl StoreWriter {
         job: impl FnOnce(&Store) -> Result<T> + Send + 'static,
     ) -> Receiver<Result<T>> {
         let (tx, rx) = mpsc::channel();
+        self.durable_with(what, cost, job, move |answer| {
+            let _ = tx.send(answer);
+        });
+        rx
+    }
+
+    /// [`StoreWriter::durable_call`], awaited rather than blocked on.
+    pub fn durable_receipt<T: Send + 'static>(
+        &self,
+        what: &'static str,
+        job: impl FnOnce(&Store) -> Result<T> + Send + 'static,
+    ) -> Receipt<T> {
+        self.durable_receipt_sized(what, DEFAULT_COST, job)
+    }
+
+    /// [`StoreWriter::durable_call_sized`], awaited rather than blocked on.
+    pub fn durable_receipt_sized<T: Send + 'static>(
+        &self,
+        what: &'static str,
+        cost: usize,
+        job: impl FnOnce(&Store) -> Result<T> + Send + 'static,
+    ) -> Receipt<T> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.durable_with(what, cost, job, move |answer| {
+            let _ = tx.send(answer);
+        });
+        rx
+    }
+
+    fn durable_with<T: Send + 'static>(
+        &self,
+        what: &'static str,
+        cost: usize,
+        job: impl FnOnce(&Store) -> Result<T> + Send + 'static,
+        reply: impl FnOnce(Result<T>) + Send + 'static,
+    ) {
         let (job, slot) = capture_result(job);
-        let refused_tx = tx.clone();
+        // Answered by the writer, or here when the queue refuses the write.
+        let reply = Arc::new(Mutex::new(Some(reply)));
+        let refused = reply.clone();
         let write = DurableWrite {
             what,
             job,
@@ -520,14 +589,17 @@ impl StoreWriter {
                         "the durable write gave no answer".to_owned(),
                     )),
                 };
-                let _ = tx.send(answer);
+                if let Some(reply) = reply.lock().ok().and_then(|mut r| r.take()) {
+                    reply(answer);
+                }
             }),
             cost,
         };
         if let Err(e) = self.admit(what, None, cost, false, Op::Durable(write)) {
-            let _ = refused_tx.send(Err(e));
+            if let Some(reply) = refused.lock().ok().and_then(|mut r| r.take()) {
+                reply(Err(e));
+            }
         }
-        rx
     }
 
     // ---- typed delegation control writes ----
@@ -661,7 +733,18 @@ impl StoreWriter {
     /// when the writer is gone.
     pub fn barrier(&self) -> Receiver<()> {
         let (tx, rx) = mpsc::channel();
-        let _ = self.tx.send(Op::Barrier(tx));
+        let _ = self.tx.send(Op::Barrier(Box::new(move || {
+            let _ = tx.send(());
+        })));
+        rx
+    }
+
+    /// [`StoreWriter::barrier`], awaited rather than blocked on.
+    pub fn barrier_receipt(&self) -> tokio::sync::oneshot::Receiver<()> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let _ = self.tx.send(Op::Barrier(Box::new(move || {
+            let _ = tx.send(());
+        })));
         rx
     }
 
@@ -828,7 +911,7 @@ fn process(store: &Store, shared: &Shared, ops: Vec<Op>, stop: &mut Vec<Sender<(
                 // What its streams hold, for a hand-off read on another connection once this
                 // barrier answers (`Store::transcript_messages`).
                 store.publish_held();
-                let _ = done.send(());
+                done();
             }
             Op::Shutdown(done) => {
                 wrote |= commit(store, shared, &mut writes);

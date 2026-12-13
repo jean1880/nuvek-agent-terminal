@@ -104,6 +104,10 @@ mod tests {
         /// For the next harness on this thread: a `local` profile run by this runner binary on
         /// this model server.
         static TEST_LOCAL: RefCell<Option<(PathBuf, String)>> = const { RefCell::new(None) };
+        /// For the next harness on this thread: a file store behind a writer thread, so a test
+        /// can delay or refuse its writes (default: one in memory, written in place).
+        static TEST_WRITER: std::cell::Cell<Option<agent_kit::store_writer::WriterConfig>> =
+            const { std::cell::Cell::new(None) };
         /// For the next harness on this thread: what hears each committed worker event.
         static TEST_COMMITTED: RefCell<Option<CommittedHook>> = const { RefCell::new(None) };
         /// The "Run worker commands without asking" setting every harness on this thread reads
@@ -263,7 +267,22 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         }
-        let store = Rc::new(Store::open_in_memory().expect("store"));
+        let (handle, store_path) = match TEST_WRITER.with(std::cell::Cell::take) {
+            None => (
+                Rc::new(Store::open_in_memory().expect("store")).into(),
+                None,
+            ),
+            Some(config) => {
+                let path = dir.path().join("store.db");
+                let reader = Rc::new(Store::open(&path).expect("store"));
+                let writer = agent_kit::store_writer::StoreWriter::spawn_with(&path, config)
+                    .expect("writer");
+                (
+                    agent_kit::store_writer::StoreHandle::Queued { reader, writer },
+                    Some(path),
+                )
+            }
+        };
         let profile = Profile {
             id: "fixture".into(),
             name: "Fixture".into(),
@@ -298,8 +317,8 @@ mod tests {
             profiles
         };
         let services = AppServices {
-            handle: store.into(),
-            store_path: None,
+            handle,
+            store_path,
             app_pid: std::process::id(),
             bridge_command: PathBuf::from("/usr/bin/agent-terminal"),
             profiles: Rc::new(profiles),
@@ -2489,6 +2508,8 @@ mod tests {
     mod delivery_tests;
     /// The Local agent as a delegated child and as a parent, on the real runner.
     mod local_tests;
+    /// Slow and failed writes of the store writer.
+    mod stall_tests;
     /// Worker status, run agreement, startup deadlines and paging errors (PR-E).
     mod status_tests;
     /// A root's busy switch continues its task once, however the switch and its rebind interleave.
@@ -3678,7 +3699,7 @@ impl Supervisor {
     }
     pub(crate) fn subscribe(&self, thread: &str, sub: Weak<dyn WorkerSubscriber>) {
         let high_water = self.services.handle.writer().map(|w| {
-            w.durable_call("capture inspector replay boundary", |s| {
+            w.durable_receipt("capture inspector replay boundary", |s| {
                 s.delegation_event_high_water()
             })
         });
@@ -3710,16 +3731,8 @@ impl Supervisor {
         let thread = thread.to_owned();
         let registered_thread = thread.clone();
         glib::spawn_future_local(async move {
-            let high_water = if let Some(receiver) = high_water {
-                gio::spawn_blocking(move || {
-                    receiver
-                        .recv_timeout(std::time::Duration::from_secs(5))
-                        .ok()
-                        .and_then(Result::ok)
-                })
-                .await
-                .ok()
-                .flatten()
+            let high_water = if let Some(receipt) = high_water {
+                receipt.await.ok().and_then(Result::ok)
             } else {
                 inline_water
             };
@@ -4077,7 +4090,14 @@ impl Supervisor {
             .durable("revoke delegation", move |s| {
                 s.revoke_delegation(&root_id, &event)
             })
-            .await?;
+            .await;
+        let revoked = match revoked {
+            Ok(revoked) => revoked,
+            Err(e) => {
+                self.settle_failed_revoke(root, revision).await;
+                return Err(e);
+            }
+        };
         let mut state = self.state.borrow_mut();
         let mut moved = None;
         if let Some(r) = state.roots.get_mut(root) {
@@ -4138,6 +4158,48 @@ impl Supervisor {
         drop(state);
         self.notify_registry();
         Ok(())
+    }
+    /// Ends a revocation whose write failed. The stored epoch says whether it committed all the
+    /// same: if not, the tree carries on under it; if it did, or the epoch cannot be read, every
+    /// capability of the tree is dropped, since what each may still do is unknown.
+    async fn settle_failed_revoke(&self, root: &WorkerId, revision: u64) {
+        let root_id = root.clone();
+        let stored = self
+            .services
+            .read(move |s| s.delegation_root_of_worker(&root_id))
+            .await
+            .and_then(Result::ok)
+            .flatten()
+            .map(|row| row.authority_epoch);
+        let mut conns = Vec::new();
+        {
+            let mut state = self.state.borrow_mut();
+            let Runtime { roots, workers, .. } = &mut *state;
+            let Some(r) = roots.get_mut(root) else {
+                return;
+            };
+            let unknown = stored.is_none_or(|epoch| epoch > r.row.authority_epoch);
+            if let Some(epoch) = stored {
+                r.row.authority_epoch = r.row.authority_epoch.max(epoch);
+            }
+            if r.revision == revision {
+                r.revoking = false;
+            }
+            if unknown {
+                for w in workers.values_mut().filter(|w| &w.root == root) {
+                    conns.extend(w.token.take().and_then(|t| t.live_conn));
+                }
+            }
+        }
+        if let Some(ipc) = self.ipc.borrow().as_ref() {
+            for c in conns {
+                ipc.revoke(
+                    c,
+                    error(ErrorCode::StaleEpoch, "delegation authority revoked"),
+                );
+            }
+        }
+        self.notify_registry();
     }
     pub(super) fn epoch(&self, worker: &WorkerId) -> Result<AuthorityEpoch, ToolError> {
         let state = self.state.borrow();

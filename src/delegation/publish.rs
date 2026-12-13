@@ -26,9 +26,7 @@ fn shown_by(
 
 /// A publication's commit: its event's seq and, for a run's completion, the first part of the
 /// result (the message a wake names; the rest follow it in the mailbox).
-type Receipt = std::sync::mpsc::Receiver<
-    agent_kit::store::Result<(i64, Option<agent_core::delegation::MessageId>)>,
->;
+type Receipt = agent_kit::store_writer::Receipt<(i64, Option<agent_core::delegation::MessageId>)>;
 
 /// The most result bytes one message carries: the send cap, never above the store's bound.
 fn result_cap(sup: &Supervisor) -> usize {
@@ -312,12 +310,12 @@ impl Publisher {
         };
         let receipt = if let Some(writer) = sup.services.handle.writer() {
             if terminal {
-                writer.durable_call_sized("complete delegated event", bytes, job)
+                writer.durable_receipt_sized("complete delegated event", bytes, job)
             } else {
-                writer.call_result_sized("publish delegated event", bytes, job)
+                writer.call_result_receipt("publish delegated event", bytes, job)
             }
         } else {
-            let (tx, rx) = std::sync::mpsc::channel();
+            let (tx, rx) = tokio::sync::oneshot::channel();
             let _ = tx.send(sup.services.handle.reader().atomically(job));
             rx
         };
@@ -346,14 +344,10 @@ impl Publisher {
                     publishing.set(false);
                     return;
                 };
-                let receipt = next.receipt;
-                let result = gtk4::gio::spawn_blocking(move || {
-                    receipt
-                        .recv_timeout(std::time::Duration::from_secs(5))
-                        .map_err(|_| agent_kit::store::StoreError::WriterGone)?
-                })
-                .await
-                .unwrap_or(Err(agent_kit::store::StoreError::WriterGone));
+                let result = next
+                    .receipt
+                    .await
+                    .unwrap_or(Err(agent_kit::store::StoreError::WriterGone));
                 pending_bytes.set(pending_bytes.get().saturating_sub(next.bytes));
                 let Some(sup) = weak.upgrade() else {
                     publishing.set(false);
@@ -851,20 +845,16 @@ impl Supervisor {
         // publishes from here on (a turn ending in flight) is written after this end, and finds
         // the run already settled rather than ending it first.
         let receipt = if let Some(writer) = self.services.handle.writer() {
-            writer.durable_call("complete delegated run", job)
+            writer.durable_receipt("complete delegated run", job)
         } else {
-            let (tx, rx) = std::sync::mpsc::channel();
+            let (tx, rx) = tokio::sync::oneshot::channel();
             let _ = tx.send(self.services.handle.reader().atomically(job));
             rx
         };
         gtk4::glib::spawn_future_local(async move {
-            let committed = gtk4::gio::spawn_blocking(move || {
-                receipt
-                    .recv_timeout(std::time::Duration::from_secs(5))
-                    .map_err(|_| agent_kit::store::StoreError::WriterGone)?
-            })
-            .await
-            .unwrap_or(Err(agent_kit::store::StoreError::WriterGone));
+            let committed = receipt
+                .await
+                .unwrap_or(Err(agent_kit::store::StoreError::WriterGone));
             if let Err(e) = &committed {
                 (sup.services.report)(&format!("Cannot save delegation control state: {e}"));
             }

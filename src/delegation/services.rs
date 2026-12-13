@@ -91,7 +91,8 @@ pub(crate) type ResolveChild = dyn Fn(&Profile) -> Option<ResolvedChild>;
 pub(crate) type MakeAdapter = dyn Fn(Driver, &str) -> Box<dyn Adapter>;
 
 impl AppServices {
-    /// A read on its own connection, after the writer's barrier (`threads::store_job`).
+    /// A read on its own connection, after the writer's barrier (`threads::store_job`), however
+    /// long the writer takes to reach it; `None` when it is gone.
     pub(crate) async fn read<T: Send + 'static>(
         &self,
         job: impl FnOnce(&Store) -> T + Send + 'static,
@@ -99,39 +100,28 @@ impl AppServices {
         let Some(path) = self.store_path.clone() else {
             return Some(job(self.handle.reader()));
         };
-        let barrier = self.handle.writer().map(|w| w.barrier());
-        gtk4::gio::spawn_blocking(move || {
-            if let Some(barrier) = barrier {
-                if barrier
-                    .recv_timeout(std::time::Duration::from_secs(5))
-                    .is_err()
-                {
-                    return None;
-                }
-            }
-            Store::open(&path).ok().map(|s| job(&s))
-        })
-        .await
-        .ok()
-        .flatten()
+        if let Some(writer) = self.handle.writer() {
+            writer.barrier_receipt().await.ok()?;
+        }
+        gtk4::gio::spawn_blocking(move || Store::open(&path).ok().map(|s| job(&s)))
+            .await
+            .ok()
+            .flatten()
     }
 
     /// A durable control write (`StoreWriter::durable_call`). Any failure is
-    /// `persistence_failed`, and the caller dispatches nothing.
+    /// `persistence_failed`, and the caller dispatches nothing. A slow commit is no failure: it
+    /// is waited for, since the writer would still make it.
     pub(crate) async fn durable<T: Send + 'static>(
         &self,
         what: &'static str,
         job: impl FnOnce(&Store) -> agent_kit::store::Result<T> + Send + 'static,
     ) -> Result<T, ToolError> {
         let answer = if let Some(writer) = self.handle.writer() {
-            let receiver = writer.durable_call(what, job);
-            gtk4::gio::spawn_blocking(move || {
-                receiver
-                    .recv_timeout(std::time::Duration::from_secs(5))
-                    .map_err(|_| agent_kit::store::StoreError::WriterGone)?
-            })
-            .await
-            .unwrap_or(Err(agent_kit::store::StoreError::WriterGone))
+            writer
+                .durable_receipt(what, job)
+                .await
+                .unwrap_or(Err(agent_kit::store::StoreError::WriterGone))
         } else {
             self.handle.reader().atomically(job)
         };

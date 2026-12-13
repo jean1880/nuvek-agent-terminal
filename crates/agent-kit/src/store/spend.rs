@@ -79,6 +79,7 @@ LEFT JOIN delegation_roots r ON r.id = w.root_id
 LEFT JOIN threads rt ON rt.id = r.root_thread_id
 LEFT JOIN meta m ON m.key = 'thread_profile:' || e.thread_id
 WHERE json_extract(e.envelope_json, '$.event.type') = 'turn_completed' AND {filter}
+    AND +e.at > 0 -- 0: an imported turn of unknown time; `+` keeps it out of index choice
 ORDER BY e.at, e.seq";
 
 /// The live threads' turns from `?1` (epoch milliseconds) on.
@@ -516,6 +517,40 @@ mod tests {
         s.conn
             .query_row("SELECT COUNT(*) FROM spend_ledger", [], |r| r.get(0))
             .expect("count")
+    }
+
+    #[test]
+    fn importing_old_turns_leaves_todays_count_unchanged() {
+        let s = store();
+        let (t, p) = thread(&s, "/project", "claude", "opus");
+        turn(&s, &t, &p, None, 1, NOON);
+        let today = |s: &Store| {
+            s.spend_rows(NOON - DAY_MS / 2, &utc)
+                .expect("rows")
+                .rows
+                .len()
+        };
+        let all = |s: &Store| s.spend_rows(0, &utc).expect("rows").rows.len();
+        assert_eq!(today(&s), 1);
+        let (old, pt) = thread(&s, "/project", "claude", "opus");
+        let mut envs = Vec::new();
+        for at in [
+            Some(NOON - 40 * DAY_MS),
+            Some(NOON - 3 * DAY_MS),
+            None,
+            None,
+        ] {
+            let mut end = Envelope::turn_completed(TurnState::Completed, None);
+            end.at = at;
+            envs.push(end);
+        }
+        s.import_events(&old, Some(&pt), &envs).expect("import");
+        assert_eq!(today(&s), 1);
+        // Those the source dated are counted on their own days; the others nowhere.
+        assert_eq!(all(&s), 3);
+        s.delete_thread(&old).expect("delete");
+        assert_eq!(today(&s), 1);
+        assert_eq!(all(&s), 3);
     }
 
     #[test]

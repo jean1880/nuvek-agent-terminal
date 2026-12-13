@@ -3803,10 +3803,17 @@ impl Store {
     ) -> Result<usize> {
         // Gated and scrubbed before the write lock is taken, so the main connection (live
         // events) waits only for the inserts.
-        let rows: Vec<String> = gate_import(thread, envs, self.streams.borrow().enabled)
-            .into_iter()
-            .map(|env| Ok(serde_json::to_string(&scrub_envelope(env)?)?))
-            .collect::<Result<_>>()?;
+        let rows: Vec<(Option<i64>, String)> =
+            gate_import(thread, envs, self.streams.borrow().enabled)
+                .into_iter()
+                .map(|env| {
+                    // A turn whose source gave no time is dated 0, which the spending history
+                    // leaves out: dated now, old turns would count as today's.
+                    let untimed_turn = matches!(env.event, Event::TurnCompleted { .. });
+                    let at = env.at.or(untimed_turn.then_some(0));
+                    Ok((at, serde_json::to_string(&scrub_envelope(env)?)?))
+                })
+                .collect::<Result<_>>()?;
         let tx = self.write_txn()?;
         let existing: i64 = self.conn.query_row(
             "SELECT COUNT(*) FROM events WHERE thread_id = ?1",
@@ -3816,13 +3823,13 @@ impl Store {
         if existing > 0 {
             return Ok(0);
         }
-        let at = self.now();
-        for json in &rows {
+        let now = self.now();
+        for (at, json) in &rows {
             self.conn
                 .execute(
                     "INSERT INTO events (thread_id, provider_thread_id, at, envelope_json)
                      VALUES (?1, ?2, ?3, ?4)",
-                    params![thread, provider_thread, at, json],
+                    params![thread, provider_thread, at.unwrap_or(now), json],
                 )
                 .map_err(|e| fk_or(e, thread))?;
         }

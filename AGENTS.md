@@ -269,6 +269,8 @@ Architectural mandates, standards, and workflows for this codebase.
     over the `@at_*` names (`palette::tag_chip_css`), so `ThemeChoice::System` brings the
     desktop's; chip text is `@at_fg_strong` on the label itself, and `TAG_CHIP_TINT` is what
     `tag_chip_text_reads_on_every_tint` lets every scheme read at AA on every row state.
+    An imported history's rows take the source's own times (`Envelope::at`); an imported turn the
+    source gave no time is dated 0, which the spending history leaves out.
     `store/spend.rs` is the spending history: `Store::spend_rows` reads live threads' completed
     turns through `events_turns` (the query repeats its WHERE term with the literal
     `'turn_completed'`) plus `spend_ledger`, attributing a delegated worker's turns to its root

@@ -304,6 +304,7 @@ fn plant_staged(sup: &Rc<Supervisor>, worker: &WorkerId) {
         },
         overlay: None,
         child_mcp: agent_core::delegation::launch::ChildMcpGrants::default(),
+        notices: Vec::new(),
     };
     sup.state
         .borrow_mut()

@@ -54,12 +54,19 @@ impl Readback {
         self
     }
 
-    /// The explicit child MCP server snapshot for this Claude generation.
+    /// The explicit and inherited child MCP server snapshot for this Claude generation.
     pub(super) fn with_child_mcp(mut self, child_mcp: ChildMcpGrants) -> Self {
         if self.driver == Some(Driver::Claude) {
             self.child_mcp = child_mcp;
         }
         self
+    }
+
+    /// Updates the child MCP server snapshot after off-thread launch preparation finishes.
+    pub(super) fn set_child_mcp(&mut self, child_mcp: ChildMcpGrants) {
+        if self.driver == Some(Driver::Claude) {
+            self.child_mcp = child_mcp;
+        }
     }
 
     /// Whether the worker was launched to run its commands sandboxed (`ChildSpec::sandboxed`).
@@ -719,5 +726,51 @@ mod tests {
         });
         assert!(matches!(extra.line(&init_extra), Step::Stop(_)));
         assert!(!extra.ready);
+    }
+
+    #[test]
+    fn claude_readback_set_child_mcp_accepts_exact_inherited_servers() {
+        use agent_core::delegation::launch::{parse_inherited_mcp_server, CLAUDE_CHILD_TOOLS_PLAN};
+        let inherited = parse_inherited_mcp_server(
+            "docs",
+            &json!({"type": "http", "url": "https://docs.example.com/mcp"}),
+        )
+        .expect("server");
+        let grants = ChildMcpGrants::default().with_inherited(vec![inherited]);
+
+        let mut tools: Vec<String> = CLAUDE_CHILD_TOOLS_PLAN
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        tools.push("mcp__agent_terminal__cross_agent_read".into());
+        tools.push("mcp__docs__search".into());
+
+        let mut ok = Readback::child(Driver::Claude, TaskMode::Plan);
+        ok.set_child_mcp(grants.clone());
+        let init_ok = json!({
+            "type": "system",
+            "subtype": "init",
+            "tools": tools,
+            "mcp_servers": [
+                {"name": "agent_terminal"},
+                {"name": "docs"}
+            ]
+        });
+        assert!(matches!(ok.line(&init_ok), Step::Wait));
+        ok.line(&json!({"type": "assistant", "message": {"model": "claude-test"}}));
+        assert!(matches!(ok.ended(TurnState::Completed), Step::Task));
+        assert!(ok.ready);
+
+        // Missing inherited server fails read-back.
+        let mut missing = Readback::child(Driver::Claude, TaskMode::Plan);
+        missing.set_child_mcp(grants);
+        let init_missing = json!({
+            "type": "system",
+            "subtype": "init",
+            "tools": tools,
+            "mcp_servers": [{"name": "agent_terminal"}]
+        });
+        assert!(matches!(missing.line(&init_missing), Step::Stop(_)));
+        assert!(!missing.ready);
     }
 }

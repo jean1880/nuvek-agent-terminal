@@ -1094,6 +1094,9 @@ pub struct TerminalConfig {
     /// file. Not persisted.
     #[serde(skip)]
     save_blocked: std::cell::Cell<bool>,
+    /// The outside version a save was last refused over, so it is reported once. Not persisted.
+    #[serde(skip)]
+    refused_stamp: std::cell::Cell<Option<DiskStamp>>,
     /// Set when [`Self::normalize`] gave a profile an id (a migration, or a repair), so the
     /// loader persists the result once. Not persisted.
     #[serde(skip)]
@@ -1483,6 +1486,7 @@ impl Default for TerminalConfig {
             first_run: std::cell::Cell::default(),
             disk_stamp: std::cell::Cell::default(),
             save_blocked: std::cell::Cell::default(),
+            refused_stamp: std::cell::Cell::default(),
             ids_assigned: std::cell::Cell::default(),
         }
     }
@@ -2336,11 +2340,14 @@ impl TerminalConfig {
         let on_disk = disk_stamp(path);
         if on_disk.is_some() && on_disk != self.disk_stamp.get() {
             let Some(copy) = keep_copy(path, "external") else {
-                report_load_problem(format!(
-                    "Settings file {} was changed outside Agent Terminal and a copy of that \
-                     version could not be kept, so your change was not saved over it.",
-                    path.display()
-                ));
+                // Said once for each outside version: every later save is refused too.
+                if self.refused_stamp.replace(on_disk) != on_disk {
+                    report_load_problem(format!(
+                        "Settings file {} was changed outside Agent Terminal and a copy of that \
+                         version could not be kept, so your change was not saved over it.",
+                        path.display()
+                    ));
+                }
                 return false;
             };
             warn!(
@@ -2428,6 +2435,18 @@ mod tests {
         assert!(!saved);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited by hand");
         assert!(take_load_problem().is_some_and(|p| p.contains("not saved")));
+
+        // The same outside version is refused again, without a second report; a new one is
+        // reported.
+        let locked = std::fs::Permissions::from_mode(0o000);
+        std::fs::set_permissions(&path, locked.clone()).unwrap();
+        assert!(!cfg.save_to(&path));
+        assert_eq!(take_load_problem(), None);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::write(&path, "edited by hand again").unwrap();
+        std::fs::set_permissions(&path, locked).unwrap();
+        assert!(!cfg.save_to(&path));
+        assert!(take_load_problem().is_some());
     }
 
     #[test]

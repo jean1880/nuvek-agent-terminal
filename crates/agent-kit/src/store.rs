@@ -1359,6 +1359,104 @@ fn resume_mask(text: &mut String) -> Option<Mask> {
     Some(Mask::LineEnd(LineMask::default()))
 }
 
+/// The most ended streams a [`LiveGate`] remembers the mask of.
+const LIVE_RESUMES: usize = 4096;
+
+/// The delta gate ([`DeltaStreams`]) for one session's events as they are shown, so a view gets
+/// the text the store keeps: what a stream's redaction could still change is withheld until
+/// enough has followed, or its item or turn ends.
+#[derive(Default)]
+pub struct LiveGate {
+    streams: DeltaStreams,
+    /// How a stream that goes on after it ended is masked, from what was last shown of it.
+    resume: HashMap<GateKey, Mask>,
+}
+
+impl LiveGate {
+    /// What may be shown for `env`: first what the streams it ends were still holding, then
+    /// `env` itself with only its safe text (nothing for a delta that has none yet).
+    pub fn pass(&mut self, mut env: Envelope) -> Vec<Envelope> {
+        let item = env.item.as_deref().map(scrub_item);
+        let ends = match (&env.event, item.as_deref()) {
+            (Event::ItemCompleted { .. }, Some(item)) => self.streams.finish_item("", item),
+            (Event::TurnCompleted { .. } | Event::SessionExited { .. }, _) => {
+                self.streams.finish_thread("")
+            }
+            _ => Vec::new(),
+        };
+        let mut out = Vec::new();
+        self.end(ends, &mut out);
+        // A native frame may carry the very text withheld from a sibling delta.
+        if !matches!(env.event, Event::Unknown) {
+            env.raw = None;
+        }
+        let mut shown = true;
+        if let Some(item) = item.as_deref() {
+            match &mut env.event {
+                Event::ContentDelta { stream, text } => {
+                    let key = GateKey::new("", item, *stream);
+                    if !self.streams.is_open(&key) {
+                        let mask = self.resume.remove(&key);
+                        let ends = self.streams.open(&key, *stream, mask);
+                        self.end(ends, &mut out);
+                    }
+                    *text = self.streams.push(&key, text);
+                    self.note(key, text);
+                    shown = !text.is_empty();
+                }
+                Event::ContentSnapshot { stream, text } => {
+                    // The stream's whole text so far: it replaces what the deltas held.
+                    let key = GateKey::new("", item, *stream);
+                    self.streams.cancel(&key);
+                    let ends = self.streams.open(&key, *stream, None);
+                    self.end(ends, &mut out);
+                    *text = self.streams.push(&key, text);
+                    self.note(key, text);
+                }
+                _ => {}
+            }
+        }
+        if shown {
+            out.push(env);
+        }
+        out
+    }
+
+    /// Records how `key`'s stream is masked if it ends after showing `text` last.
+    fn note(&mut self, key: GateKey, text: &str) {
+        match resume_mask(&mut text.to_owned()) {
+            Some(mask) => {
+                if self.resume.len() >= LIVE_RESUMES && !self.resume.contains_key(&key) {
+                    if let Some(any) = self.resume.keys().next().cloned() {
+                        self.resume.remove(&any);
+                    }
+                }
+                self.resume.insert(key, mask);
+            }
+            None => {
+                self.resume.remove(&key);
+            }
+        }
+    }
+
+    fn end(&mut self, ends: Vec<StreamEnd>, out: &mut Vec<Envelope>) {
+        for end in ends {
+            if end.text.is_empty() {
+                continue;
+            }
+            let text = redact(&end.text);
+            self.note(GateKey::new("", &end.item, end.kind), &text);
+            out.push(
+                Envelope::new(Event::ContentDelta {
+                    stream: end.kind,
+                    text,
+                })
+                .item(end.item),
+            );
+        }
+    }
+}
+
 /// An imported history through a delta gate of its own: what [`Store::import_events`] stores,
 /// before it is scrubbed. Each stream's end is appended to its last row (by position), and a
 /// stream that goes on after it ended (a reused item, an eviction) is masked as a live one is.

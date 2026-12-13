@@ -31,7 +31,7 @@ use agent_core::line_split::MAX_AGENT_LINE_BYTES;
 use agent_core::transition::{
     decide_transition, plan_selection, ModelSelection, SessionState, Transition,
 };
-use agent_kit::store::{ProviderThreadId, Store, ThreadId, TranscriptMessage};
+use agent_kit::store::{LiveGate, ProviderThreadId, Store, ThreadId, TranscriptMessage};
 use agent_kit::store_writer::StoreHandle;
 use gtk4::glib;
 use tracing::{debug, info, warn};
@@ -364,6 +364,8 @@ struct Inner {
     agy_can_ask: RefCell<Option<Rc<dyn Fn() -> bool>>>,
     launch_env: RefCell<LaunchEnv>,
     proc: RefCell<Option<AgentProcess>>,
+    /// Holds back what of the streamed text could still be part of a secret ([`Self::emit_in`]).
+    live: RefCell<LiveGate>,
     state: RefCell<State>,
     /// A rendered, redacted handoff the new agent has not confirmed yet. Stored as
     /// `Event::HandoffSeeded` too, so a restart re-arms it; spent only by a completed turn.
@@ -1314,6 +1316,7 @@ impl ChatSession {
             agy_can_ask: RefCell::new(None),
             launch_env: RefCell::new(env),
             proc: RefCell::new(None),
+            live: RefCell::default(),
             state: RefCell::new(state),
             pending_handoff: RefCell::new(None),
             answer_adopting: Cell::new(false),
@@ -2038,9 +2041,14 @@ impl Inner {
         self.reply_turn.borrow_mut().observe(&env);
         // Every event is masked on the way to the view (not only approvals: tool input and
         // output, errors, notices and questions carry secrets too); the rules judged the real
-        // call. A secret split across two streaming deltas is only caught at persistence.
+        // call.
         let turn_ended = matches!(env.event, Event::TurnCompleted { .. }).then(|| env.clone());
-        (self.sink)(&crate::approval_server::masked_for_view(env));
+        // Streamed text goes through the store's own gate, so a secret split across deltas is
+        // withheld until it can be judged whole. Passed before the sink, which may re-enter.
+        let shown = self.live.borrow_mut().pass(env);
+        for env in shown {
+            (self.sink)(&crate::approval_server::masked_for_view(env));
+        }
         if let Some(ended) = turn_ended {
             self.offer_reply_question(&ended);
         }
@@ -10916,6 +10924,63 @@ mod tests {
         });
     }
 
+    /// A credential split anywhere across two deltas never reaches the view, which ends up with
+    /// the text the store keeps.
+    #[test]
+    fn a_secret_split_across_deltas_never_reaches_the_view() {
+        in_loop(|_| {
+            const SECRET: &str = "ghp_0123456789abcdefghijABCDEFGHIJ012345";
+            let store = Rc::new(Store::open_in_memory().expect("store"));
+            let thread = fresh(&store, "/w");
+            let log: Log = Rc::default();
+            let (session, seen) = harness(
+                FakeAdapter::boxed(Driver::Claude, &log),
+                open_on("sonnet"),
+                &store,
+                &thread,
+            );
+            let whole = format!("the key is {SECRET} and more");
+            let text = |env: &Envelope| match &env.event {
+                Event::ContentDelta { text, .. } => Some(text.clone()),
+                _ => None,
+            };
+            for at in 0..=whole.len() {
+                let item = format!("item-{at}");
+                seen.borrow_mut().clear();
+                for chunk in [&whole[..at], &whole[at..]] {
+                    session
+                        .inner
+                        .emit(Envelope::delta(item.clone(), StreamKind::Assistant, chunk));
+                }
+                session.inner.emit(
+                    Envelope::new(Event::ItemCompleted {
+                        status: ItemStatus::Completed,
+                        output: None,
+                        error: None,
+                    })
+                    .item(item.clone()),
+                );
+                let shown: String = seen.borrow().iter().filter_map(text).collect();
+                assert!(!shown.contains(&SECRET[..12]), "split at {at}: {shown}");
+                assert!(
+                    seen.borrow().iter().all(|e| !serde_json::to_string(e)
+                        .expect("json")
+                        .contains(&SECRET[..12])),
+                    "split at {at}"
+                );
+                assert_eq!(shown, agent_core::redact::redact(&whole), "split at {at}");
+                let stored: String = store
+                    .events(&thread, None, usize::MAX)
+                    .expect("events")
+                    .iter()
+                    .filter(|(_, e)| e.item.as_deref() == Some(item.as_str()))
+                    .filter_map(|(_, e)| text(e))
+                    .collect();
+                assert_eq!(shown, stored, "split at {at}");
+            }
+        });
+    }
+
     #[test]
     fn shutdown_persists_an_interrupted_turn_and_the_exit() {
         in_loop(|_| {
@@ -15120,9 +15185,10 @@ mod tests {
                     None
                 }
             });
+            // Its last word could still be part of a secret: it follows when the step is done.
             assert_eq!(
                 reasoning_delta.as_deref(),
-                Some("Observing the file contents to see existing functions.")
+                Some("Observing the file contents to see existing ")
             );
 
             // Redundant DONE step update should not emit a second Reasoning ItemStarted
@@ -15161,6 +15227,25 @@ mod tests {
                 })
                 .count();
             assert_eq!(reasoning_count, 1, "thinking item should not be duplicated");
+            let shown: String = seen
+                .borrow()
+                .iter()
+                .filter_map(|env| match &env.event {
+                    Event::ContentSnapshot {
+                        stream: StreamKind::Reasoning,
+                        text,
+                    }
+                    | Event::ContentDelta {
+                        stream: StreamKind::Reasoning,
+                        text,
+                    } => Some(text.clone()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                shown,
+                "Observing the file contents to see existing functions."
+            );
         });
     }
 

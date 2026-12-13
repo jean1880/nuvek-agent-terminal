@@ -808,6 +808,7 @@ preview.
 - the main checkout has uncommitted changes, is on another branch or a detached HEAD, or is in the
   middle of a merge, rebase, cherry-pick or revert;
 - a conflict is predicted, or the base already has every commit of the branch;
+- the merge would write over a file the main checkout does not track, an ignored one included;
 - this thread, or any tab or sub-agent in the main checkout, is working or about to (starting, a
   prompt or a switch waiting, a command running in its terminal); an idle one there is only a
   warning;

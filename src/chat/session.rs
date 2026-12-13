@@ -541,6 +541,8 @@ struct Inner {
     /// Provider workers (Codex sub-agents) the agent last listed as still active: they run in
     /// the agent's process, so stopping it to save memory would end them.
     active_workers: Cell<usize>,
+    /// Background tasks most recently reported by the agent process.
+    background_tasks: Cell<usize>,
     /// Original tool/input for a final authority check immediately before answering a card.
     approval_inputs: RefCell<HashMap<String, (String, serde_json::Value)>>,
     /// Requests a child's gate let through only as a card with no grant (`AskOnly`).
@@ -1428,6 +1430,7 @@ impl ChatSession {
             native_turn: RefCell::new(None),
             open_approvals: RefCell::new(Vec::new()),
             active_workers: Cell::new(0),
+            background_tasks: Cell::new(0),
             approval_inputs: RefCell::new(HashMap::new()),
             ask_only: RefCell::new(HashSet::new()),
             worker: RefCell::new(None),
@@ -2363,6 +2366,7 @@ impl Inner {
                 self.active_workers
                     .set(workers.iter().filter(|w| w.state.is_active()).count());
             }
+            Event::BackgroundTasks { tasks } => self.background_tasks.set(tasks.len()),
             Event::ApprovalResolved { .. } | Event::ApprovalExpired => {
                 if let Some(req) = &env.request {
                     let proposed = self.local_mcp_proposals.borrow_mut().remove(req);
@@ -4601,6 +4605,7 @@ impl Inner {
         }
         self.open_approvals.borrow_mut().clear();
         self.active_workers.set(0);
+        self.background_tasks.set(0);
         self.approval_inputs.borrow_mut().clear();
         self.ask_only.borrow_mut().clear();
         self.bound_generation.set(false);
@@ -4680,6 +4685,7 @@ impl Inner {
             ),
             (!worker && self.child.is_some(), "a delegated worker"),
             (self.active_workers.get() > 0, "active provider workers"),
+            (self.background_tasks.get() > 0, "background tasks"),
             (
                 !self.proc.borrow().as_ref().is_some_and(|p| p.is_alive()),
                 "no live process",

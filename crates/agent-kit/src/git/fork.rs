@@ -184,7 +184,19 @@ pub fn drop_fork_baseline(dir: &Path, thread: &str, commit: &str) -> Result<bool
         return Ok(false);
     }
     debug_assert!(refname.starts_with(&format!("{REF_ROOT}/")));
-    delete_ref(&repo, &refname)?;
+    #[cfg(test)]
+    tests::BEFORE_DELETE.with(|hook| {
+        if let Some(hook) = hook.borrow().as_ref() {
+            hook();
+        }
+    });
+    if let Err(err) = delete_ref(&repo, &refname, Some(commit)) {
+        // Moved since it was read: not the fork's to delete any more.
+        return match resolve(&repo, &refname)?.as_deref() {
+            Some(now) if now == commit => Err(err),
+            _ => Ok(false),
+        };
+    }
     Ok(true)
 }
 
@@ -475,6 +487,47 @@ mod tests {
     use super::*;
     use crate::test_support::{git as sh, git_or_skip, init_repo_at};
     use std::fs;
+
+    thread_local! {
+        /// Runs between `drop_fork_baseline`'s check and its delete, to move the ref.
+        pub(super) static BEFORE_DELETE: std::cell::RefCell<Option<Box<dyn Fn()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn a_ref_moved_after_the_check_is_not_deleted() {
+        let Some(tmp) = repo() else { return };
+        let dir = tmp.path();
+        let head = sh(dir, &["rev-parse", "HEAD"]);
+        let refname = fork_ref("abc-1").unwrap();
+        sh(dir, &["update-ref", &refname, &head]);
+        sh(dir, &["commit", "-q", "--allow-empty", "-m", "elsewhere"]);
+        let moved = sh(dir, &["rev-parse", "HEAD"]);
+        let (at, name, to) = (dir.to_path_buf(), refname.clone(), moved.clone());
+        BEFORE_DELETE.with(|hook| {
+            *hook.borrow_mut() = Some(Box::new(move || {
+                sh(&at, &["update-ref", &name, &to]);
+            }));
+        });
+        let dropped = drop_fork_baseline(dir, "abc-1", &head);
+        BEFORE_DELETE.with(|hook| *hook.borrow_mut() = None);
+        assert_eq!(dropped, Ok(false));
+        assert_eq!(sh(dir, &["rev-parse", &refname]), moved);
+    }
+
+    #[test]
+    fn deleting_a_symbolic_checkpoint_ref_leaves_its_branch() {
+        let Some(tmp) = repo() else { return };
+        let dir = tmp.path();
+        let head = sh(dir, &["rev-parse", "HEAD"]);
+        sh(dir, &["branch", "keep"]);
+        let refname = "refs/agent-terminal/1/0001";
+        sh(dir, &["symbolic-ref", refname, "refs/heads/keep"]);
+        let repo = discover(dir).unwrap().unwrap();
+        delete_ref(&repo, refname, None).unwrap();
+        assert_eq!(sh(dir, &["rev-parse", "refs/heads/keep"]), head);
+        assert!(list_refs(&repo).unwrap().is_empty());
+    }
 
     #[test]
     fn a_fork_ref_names_only_a_safe_thread_id_under_the_app_namespace() {

@@ -824,15 +824,13 @@ pub fn create_ref(repo: &RepoInfo, refname: &str, commit: &str) -> Result<(), St
     .map(|_| ())
 }
 
-/// Deletes `refname`.
-pub fn delete_ref(repo: &RepoInfo, refname: &str) -> Result<(), String> {
-    git_raw(
-        &repo.toplevel,
-        ["update-ref", "-d", refname],
-        &[],
-        QUERY_TIMEOUT_SECS,
-    )
-    .map(|_| ())
+/// Deletes `refname` itself: a symbolic ref here must never take the branch it points at with
+/// it. With `expected`, only while the ref still holds that object id, checked by git as it
+/// deletes.
+pub fn delete_ref(repo: &RepoInfo, refname: &str, expected: Option<&str>) -> Result<(), String> {
+    let mut args = vec!["update-ref", "--no-deref", "-d", refname];
+    args.extend(expected);
+    git_raw(&repo.toplevel, args, &[], QUERY_TIMEOUT_SECS).map(|_| ())
 }
 
 /// A checkpoint that was written.
@@ -927,7 +925,7 @@ fn take_checkpoint_capped(
     });
     let cutoff = now_unix().saturating_sub(RETENTION.as_secs());
     for doomed in refs_to_prune(&entries, key, max_per_tab, cutoff) {
-        if let Err(err) = delete_ref(repo, &doomed) {
+        if let Err(err) = delete_ref(repo, &doomed, None) {
             warn!("Could not prune {doomed}: {err}");
         }
     }

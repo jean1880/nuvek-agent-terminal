@@ -416,7 +416,7 @@ fn scheduled_prompt_reports_busy_during_running_turn_or_limit_wait() {
 }
 
 #[test]
-fn scheduled_prompt_restarts_suspended_process_and_carries_pending_handoff() {
+fn scheduled_prompt_restarts_stopped_process_and_carries_pending_handoff() {
     in_loop(|ctx| {
         let tmp = tempfile::tempdir().expect("tmp");
         let open = scripted(
@@ -463,11 +463,7 @@ fn scheduled_prompt_restarts_suspended_process_and_carries_pending_handoff() {
             carried: 1,
             total: 1,
         });
-        assert!(
-            session.inner.suspend(false),
-            "{:?}",
-            session.inner.suspend_blocker(false)
-        );
+        session.inner.stop_current();
         assert!(pump_until(ctx, 10, || !session.status().alive));
 
         let turns_before = seen

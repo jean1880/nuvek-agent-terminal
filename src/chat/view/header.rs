@@ -834,10 +834,7 @@ impl Header {
         let text = activity.text();
         self.activity.set_visible(text.is_some());
         let text = text.unwrap_or_default();
-        let lifecycle = matches!(
-            activity,
-            Activity::Starting | Activity::Resuming | Activity::Paused
-        );
+        let lifecycle = matches!(activity, Activity::Starting);
         self.lifecycle_text.set_visible(lifecycle);
         self.lifecycle_text
             .set_text(if lifecycle { &text } else { "" });
@@ -859,7 +856,6 @@ impl Header {
         for (class, on) in [
             ("activity-background", waiting),
             ("activity-finished", finished),
-            ("activity-paused", *activity == Activity::Paused),
         ] {
             if on {
                 self.activity.add_css_class(class);

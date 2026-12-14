@@ -152,11 +152,11 @@ impl DelegationHooks for Hooks {
                     .map(|r| r.row.root_thread_id.clone()),
             )
         };
-        // A child pauses only when the supervisor finds it idle too (no run, no pending input,
+        // A child rotates only when the supervisor finds it idle too (no run, no pending input,
         // nothing put to the user, no live descendant): the same rotation as a root's, so its
-        // authority and epoch stay as they are and its next instruction resumes it.
+        // authority and epoch stay as they are.
         if child {
-            if !sup.child_suspendable(&self.worker) {
+            if !sup.child_rotatable(&self.worker) {
                 return false;
             }
             sup.rotate_before_stop(&self.worker, generation);

@@ -111,7 +111,7 @@ pub struct ClaudeAdapter {
     /// (`SendMessage` to that id) restarts the same task under the `SendMessage` call's id, but
     /// its steps nest under the original call, so the original card is the one that runs again.
     /// Kept past the task list (a continuation comes after the task ended) and past an exit: the
-    /// next process resumes the same session (an idle suspend, a mode or model restart), and a
+    /// next process resumes the same session (a mode or model restart), and a
     /// sub-agent it continues is still the one on that card.
     agent_items: HashMap<String, String>,
     /// Open `Agent` calls. A sub-agent task started under any other open call (a `SendMessage`
@@ -4269,8 +4269,8 @@ mod tests {
 
     #[test]
     fn a_continued_sub_agent_keeps_its_card_across_a_restart() {
-        // An idle suspend, or a mode or model restart, resumes the same session in a new
-        // process: a sub-agent it continues still runs on its first card.
+        // A mode or model restart resumes the same session in a new process: a sub-agent it
+        // continues still runs on its first card.
         let mut a = ClaudeAdapter::new();
         a.feed(&init_frame());
         a.feed(&agent_call("toolu_a", true));

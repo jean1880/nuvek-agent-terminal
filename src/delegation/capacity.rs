@@ -1,6 +1,4 @@
-//! How many delegated workers run is never limited. An idle delegated worker's process is
-//! paused after the user's idle time: a lossless, silent suspension its next instruction resumes
-//! ([`Supervisor::ensure_child`]).
+//! How many delegated workers run is never limited, and none is stopped for being idle.
 //!
 //! A launch counts as a process from the moment it is admitted ([`LaunchSlot`]) until it holds
 //! one (or fails), so what is reported running includes starts on their way.
@@ -11,7 +9,7 @@ use agent_core::delegation::WorkerId;
 use gtk4::glib;
 use std::collections::HashSet;
 use std::rc::Weak;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// How long a stopping process has to exit before it is killed, and then to be reaped.
 const EXIT_GRACE: Duration = Duration::from_secs(5);
@@ -90,7 +88,7 @@ impl Drop for LaunchSlot {
     }
 }
 
-/// A delivery on its way to a worker: it is never paused under it ([`Supervisor::hold_delivery`]).
+/// A delivery on its way to a worker: it is never rotated under it ([`Supervisor::hold_delivery`]).
 pub(super) struct DeliveryHold {
     sup: Weak<Supervisor>,
     worker: WorkerId,
@@ -120,10 +118,9 @@ impl WorkerRt {
             || self.dispatching
             || self.waiting_on_user()
     }
-    /// A dispatch to the worker is over, delivered or not: it was active until now.
+    /// A dispatch to the worker is over, delivered or not.
     pub(super) fn end_dispatch(&mut self) {
         self.dispatching = false;
-        self.last_active = Instant::now();
     }
 }
 impl Supervisor {
@@ -182,7 +179,7 @@ impl Supervisor {
             id,
         }
     }
-    /// Keeps `worker` from being paused while a delivery is on its way to it, until the hold
+    /// Keeps `worker` from being rotated while a delivery is on its way to it, until the hold
     /// is dropped.
     pub(super) fn hold_delivery(&self, worker: &WorkerId) -> DeliveryHold {
         *self
@@ -214,12 +211,11 @@ impl Supervisor {
         };
         below.iter().any(|id| self.visible(worker, id, false))
     }
-    /// Whether the supervisor may pause `worker`'s process: a delegated worker, not closed or
-    /// failed, with its process up and started, nothing of its at work, no input queued or on
-    /// its way to it, no steer still awaiting its answer, and no live descendant (whose link through it a stop would cut). The
-    /// session has its own checks too
-    /// ([`crate::chat::session::ChatSession::suspend_child_if_idle`]).
-    pub(super) fn child_suspendable(&self, worker: &WorkerId) -> bool {
+    /// Whether the supervisor may agree to a planned rotation of `worker`'s process (a restart
+    /// for new settings): a delegated worker, not closed or failed, with its process up and
+    /// started, nothing of its at work, no input queued or on its way to it, no steer still
+    /// awaiting its answer, and no live descendant (whose link through it a stop would cut).
+    pub(super) fn child_rotatable(&self, worker: &WorkerId) -> bool {
         {
             let state = self.state.borrow();
             let Some(w) = state.workers.get(worker) else {
@@ -243,58 +239,5 @@ impl Supervisor {
             }
         }
         !self.has_live_descendant(worker)
-    }
-    /// Every worker [`Self::child_suspendable`] would pause, least recently active first, with
-    /// when it was last active.
-    pub(super) fn idle_children(&self) -> Vec<(WorkerId, Instant)> {
-        let candidates: Vec<(WorkerId, Instant)> = self
-            .state
-            .borrow()
-            .workers
-            .iter()
-            .filter(|(_, w)| w.row.parent_id.is_some() && !w.generations.is_empty())
-            .map(|(id, w)| (id.clone(), w.last_active))
-            .collect();
-        let mut idle: Vec<_> = candidates
-            .into_iter()
-            .filter(|(id, _)| self.child_suspendable(id))
-            .collect();
-        idle.sort_by_key(|(_, at)| *at);
-        idle
-    }
-    /// Asks `worker`'s session to pause its process (it refuses when anything would be lost).
-    /// Whether it stopped, and the watch of the generation that stopped. Never with the
-    /// supervisor's state borrowed: the session calls back into it.
-    fn pause_child(&self, worker: &WorkerId) -> Option<Option<ExitWatch>> {
-        let session = self.state.borrow().workers.get(worker)?.session.clone()?;
-        let watch = session.exit_watch();
-        if !session.suspend_child_if_idle() {
-            return None;
-        }
-        tracing::info!(%worker, "paused an idle delegated worker's process; its next instruction resumes it");
-        Some(watch)
-    }
-    /// Pauses every delegated worker idle for at least `idle_minutes` (0: never), as the idle
-    /// threads of a window are. Each resumes on its next instruction. How many were paused.
-    pub(crate) fn stop_idle_children(&self, idle_minutes: u32) -> usize {
-        if idle_minutes == 0 || self.state.borrow().shutting_down {
-            return 0;
-        }
-        let threshold = Duration::from_secs(u64::from(idle_minutes) * 60);
-        let now = Instant::now();
-        let due: Vec<WorkerId> = self
-            .idle_children()
-            .into_iter()
-            .filter(|(_, at)| now.saturating_duration_since(*at) >= threshold)
-            .map(|(id, _)| id)
-            .collect();
-        let paused = due
-            .iter()
-            .filter(|id| self.pause_child(id).is_some())
-            .count();
-        if paused > 0 {
-            self.notify_registry();
-        }
-        paused
     }
 }

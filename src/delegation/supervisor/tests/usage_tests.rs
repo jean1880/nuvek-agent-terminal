@@ -59,7 +59,7 @@ async fn reported(
 }
 
 #[test]
-fn a_resumed_workers_turns_are_summed_in_list_and_read() {
+fn a_workers_turns_are_summed_in_list_and_read() {
     in_context(async {
         let (dir, sup, root) = harness();
         std::fs::write(
@@ -79,17 +79,6 @@ fn a_resumed_workers_turns_are_summed_in_list_and_read() {
         settled(&sup, &worker, 1).await;
         let first = turns(&sup, &worker);
 
-        // Its process is let go; the next instruction resumes the session in a new one.
-        sup.state
-            .borrow_mut()
-            .workers
-            .get_mut(&worker)
-            .unwrap()
-            .last_active = Instant::now()
-            .checked_sub(Duration::from_secs(3600))
-            .expect("a past instant");
-        assert_eq!(sup.stop_idle_children(15), 1);
-        pump_until(|| sup.state.borrow().workers[&worker].generations.is_empty()).await;
         tool(
             &sup,
             ConnId(51),
@@ -109,14 +98,14 @@ fn a_resumed_workers_turns_are_summed_in_list_and_read() {
             .filter(|u| !u["input_tokens"].is_null())
             .collect();
         assert_eq!(counted.len(), 2, "{events:#?}");
-        // A resumed process's first total may hold the session's earlier cost, so its first
-        // turn has tokens and no cost.
+        // Claude's cost is the process's running total: a later turn in the same process costs
+        // only what it added to it (here nothing).
         let expected = |cost: Value| {
             json!({"input_tokens": 15, "cached_input_tokens": 5, "output_tokens": 3,
                    "reasoning_tokens": null, "cost_usd": cost})
         };
         assert_eq!(*counted[0], expected(json!(0.5)));
-        assert_eq!(*counted[1], expected(Value::Null));
+        assert_eq!(*counted[1], expected(json!(0.0)));
         assert_eq!(
             listed,
             json!({"input_tokens": 30, "cached_input_tokens": 10, "output_tokens": 6,

@@ -139,6 +139,15 @@ impl Thread {
         status.alive && !status.running_turn
     }
 
+    /// Completed turns seen, the prompt-less init turn included.
+    fn turns(&self) -> usize {
+        self.seen
+            .borrow()
+            .iter()
+            .filter(|e| matches!(e.event, Event::TurnCompleted { .. }))
+            .count()
+    }
+
     fn sent(dir: &Path) -> String {
         std::fs::read_to_string(dir.join("prompts.log")).unwrap_or_default()
     }
@@ -179,8 +188,7 @@ fn a_limit_wait_holds_wakes_but_never_the_continuation() {
     in_loop(|ctx| {
         let t = Thread::new(ctx);
         t.session.send_prompt("first");
-        assert!(pump_until(ctx, 10, || t.idle()
-            && t.session.inner.has_conversation.get()));
+        assert!(pump_until(ctx, 10, || t.idle() && t.turns() >= 2));
 
         t.session.set_limit_wait(true);
         assert_eq!(
@@ -209,8 +217,7 @@ fn a_root_the_user_stopped_never_continues_after_its_limit() {
     in_loop(|ctx| {
         let t = Thread::new(ctx);
         t.session.send_prompt("first");
-        assert!(pump_until(ctx, 10, || t.idle()
-            && t.session.inner.has_conversation.get()));
+        assert!(pump_until(ctx, 10, || t.idle() && t.turns() >= 2));
         t.session.set_limit_wait(true);
 
         t.session.interrupt();
@@ -485,8 +492,7 @@ fn a_stop_for_a_switch_never_holds_the_thread_from_continuing() {
     in_loop(|ctx| {
         let t = Thread::new(ctx);
         t.session.send_prompt("first");
-        assert!(pump_until(ctx, 10, || t.idle()
-            && t.session.inner.has_conversation.get()));
+        assert!(pump_until(ctx, 10, || t.idle() && t.turns() >= 2));
         t.session.interrupt_for_switch();
         assert!(!t.session.wakes_held());
         t.session.set_limit_wait(true);

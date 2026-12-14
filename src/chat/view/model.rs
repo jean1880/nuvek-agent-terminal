@@ -729,27 +729,14 @@ pub enum Activity {
     Finished,
     /// The agent process is starting and has not answered yet.
     Starting,
-    /// The agent, paused to save memory, is starting again for the message just sent.
-    Resuming,
-    /// The agent is paused to save memory; the next message resumes it.
-    Paused,
 }
 
 impl Activity {
-    /// What the header shows given where the agent process is in its life: a start (or a
-    /// resume) in progress says so over anything else, since nothing the thread does can show
-    /// until the agent is up; a paused agent says so unless something still runs or waits.
+    /// What the header shows given where the agent process is in its life: a start in progress
+    /// says so over anything else, since nothing the thread does can show until the agent is up.
     pub fn with_lifecycle(self, lifecycle: crate::chat::Lifecycle) -> Self {
         if lifecycle.starting {
-            return if lifecycle.resuming {
-                Self::Resuming
-            } else {
-                Self::Starting
-            };
-        }
-        let waits = matches!(self, Self::NeedsApproval | Self::NeedsAnswer);
-        if lifecycle.suspended && !self.busy() && !waits {
-            return Self::Paused;
+            return Self::Starting;
         }
         self
     }
@@ -818,8 +805,6 @@ impl Activity {
             }
             Self::Finished => Some("Completed".to_owned()),
             Self::Starting => Some("Starting…".to_owned()),
-            Self::Resuming => Some("Resuming…".to_owned()),
-            Self::Paused => Some("Paused: resumes when you send".to_owned()),
         }
     }
 
@@ -833,7 +818,6 @@ impl Activity {
                 | Self::WaitingForWorkers { .. }
                 | Self::Waiting { .. }
                 | Self::Starting
-                | Self::Resuming
         )
     }
 }
@@ -6182,53 +6166,28 @@ mod tests {
     }
 
     #[test]
-    fn the_header_says_when_the_agent_starts_resumes_or_is_paused() {
+    fn the_header_says_when_the_agent_starts() {
         use crate::chat::Lifecycle;
         let starting = Lifecycle {
             alive: true,
             starting: true,
-            ..Lifecycle::default()
-        };
-        let resuming = Lifecycle {
-            resuming: true,
-            ..starting
-        };
-        let paused = Lifecycle {
-            suspended: true,
-            ..Lifecycle::default()
         };
         let up = Lifecycle {
             alive: true,
-            ..Lifecycle::default()
+            starting: false,
         };
         let working = Activity::Working { background: 0 };
-        // A start or a resume says so over anything, even the turn the message just started.
+        // A start says so over anything, even the turn the message just started.
         assert_eq!(Activity::Idle.with_lifecycle(starting), Activity::Starting);
-        assert_eq!(working.clone().with_lifecycle(resuming), Activity::Resuming);
-        // Paused only says so when nothing runs or waits.
-        for quiet in [
-            Activity::Idle,
-            Activity::Finished,
-            Activity::Stopped,
-            Activity::Failed,
-        ] {
-            assert_eq!(quiet.with_lifecycle(paused), Activity::Paused);
-        }
-        assert_eq!(
-            Activity::NeedsApproval.with_lifecycle(paused),
-            Activity::NeedsApproval
-        );
-        assert_eq!(working.clone().with_lifecycle(paused), working);
-        // An agent that is up changes nothing.
+        assert_eq!(working.with_lifecycle(starting), Activity::Starting);
+        // An agent that is up, or stopped, changes nothing.
         assert_eq!(Activity::Finished.with_lifecycle(up), Activity::Finished);
         assert_eq!(
-            Activity::Paused.text().as_deref(),
-            Some("Paused: resumes when you send")
+            Activity::Finished.with_lifecycle(Lifecycle::default()),
+            Activity::Finished
         );
         assert_eq!(Activity::Starting.text().as_deref(), Some("Starting…"));
-        assert_eq!(Activity::Resuming.text().as_deref(), Some("Resuming…"));
-        assert!(Activity::Starting.busy() && Activity::Resuming.busy());
-        assert!(!Activity::Paused.busy(), "a paused agent does not spin");
+        assert!(Activity::Starting.busy());
     }
 
     #[test]

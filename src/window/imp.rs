@@ -5418,30 +5418,6 @@ impl AgentTerminalWindow {
         scroll_spin.update_property(&[gtk4::accessible::Property::Label("Scrollback Lines")]);
         crate::a11y::name_spin_buttons(&scroll_spin, "scrollback lines");
 
-        let suspend_spin = gtk4::SpinButton::builder()
-            .adjustment(&gtk4::Adjustment::new(
-                f64::from(config.idle_suspend_minutes),
-                0.0,
-                1440.0,
-                5.0,
-                15.0,
-                0.0,
-            ))
-            .valign(gtk4::Align::Center)
-            .build();
-        let suspend_row = adw::ActionRow::builder()
-            .title("Pause Idle Agents After (Minutes)")
-            .subtitle(
-                "A thread out of sight and idle this long stops its agent to free memory; \
-                 it picks up the same conversation when you send. 0 never pauses; default 15",
-            )
-            .build();
-        suspend_row.add_suffix(&suspend_spin);
-        suspend_spin.update_property(&[gtk4::accessible::Property::Label(
-            "Pause Idle Agents After (Minutes)",
-        )]);
-        crate::a11y::name_spin_buttons(&suspend_spin, "idle pause minutes");
-
         // Built from the configured profiles. Index 0 is auto-detection, so the
         // list is one longer than the profile list and every later index is
         // offset by one — see AUTO_INDEX below, which is the only place that
@@ -5759,7 +5735,6 @@ impl AgentTerminalWindow {
         general.add(&startup);
         // How threads and their agents behave, whatever page they are on.
         let threads = adw::PreferencesGroup::builder().title("Threads").build();
-        threads.add(&suspend_row);
         let continue_row = self.config_switch(
             "Continue When Usage Limits Reset",
             "A thread whose agent ran out of usage waits for its limit to reset, then restarts \
@@ -5915,16 +5890,6 @@ impl AgentTerminalWindow {
                 obj.imp().for_each_terminal_everywhere(|term| {
                     term.set_scrollback_lines(i64::from(lines))
                 });
-                obj.imp().schedule_config_save();
-            }
-        ));
-
-        suspend_spin.connect_value_changed(glib::clone!(
-            #[weak]
-            obj,
-            move |spin| {
-                // Read by the minute's sweep (`suspend_idle_threads`); nothing to apply now.
-                obj.imp().config.borrow_mut().idle_suspend_minutes = spin.value() as u32;
                 obj.imp().schedule_config_save();
             }
         ));

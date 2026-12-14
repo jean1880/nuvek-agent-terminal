@@ -220,7 +220,7 @@ pub trait ChatBackend {
     fn control(&self, control: Control) -> String;
     /// Current agent, model, mode and capabilities for the header and typeahead.
     fn status(&self) -> SessionStatus;
-    /// Where the agent process is in its life (starting, resuming, paused), for the header. A
+    /// Where the agent process is in its life (running, starting), for the header. A
     /// backend with no process to start says nothing.
     fn lifecycle(&self) -> Lifecycle {
         Lifecycle::default()
@@ -246,19 +246,14 @@ pub trait ChatBackend {
 /// Told each new [`Lifecycle`] of a session (`ChatSession::set_lifecycle_listener`).
 pub type LifecycleListener = std::rc::Rc<dyn Fn(Lifecycle)>;
 
-/// Where a thread's agent process is in its life. Presentation only: the header's "Starting…",
-/// "Resuming…" and "Paused" and the sidebar's `ThreadActivity` are read from it; nothing
-/// decides on it.
+/// Where a thread's agent process is in its life. Presentation only: the header's "Starting…"
+/// and the sidebar's `ThreadActivity` are read from it; nothing decides on it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Lifecycle {
     /// A process is running or starting.
     pub alive: bool,
     /// The process is starting and has not answered yet.
     pub starting: bool,
-    /// That start resumes an agent paused to save memory.
-    pub resuming: bool,
-    /// The agent is paused to save memory; the next prompt resumes it.
-    pub suspended: bool,
 }
 
 /// Actions originating in a supervised worker inspector. Native request ids are recovered

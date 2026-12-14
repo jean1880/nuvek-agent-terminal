@@ -259,18 +259,9 @@ impl ChatSession {
         watch
     }
 
-    /// Pauses a delegated worker's idle process for its supervisor, keeping its native session:
-    /// the same checks as a thread's idle suspension ([`ChatSession::suspend_if_idle`]), which
-    /// never stops a worker, and the supervisor's consent through its hooks (a planned
-    /// rotation: nothing revoked, the epoch unchanged). Silent; its next instruction resumes
-    /// it. Whether it stopped.
-    pub(crate) fn suspend_child_if_idle(&self) -> bool {
-        self.inner.suspend(true)
-    }
-
     /// Reads the end of a background task's output from a worker's running process. It is a
-    /// question to the process, never an instruction: no turn, nothing stored, and a paused or
-    /// stopped one is not started (false, `reply` dropped).
+    /// question to the process, never an instruction: no turn, nothing stored, and a stopped
+    /// one is not started (false, `reply` dropped).
     pub(crate) fn read_task_output(&self, task: &str, reply: crate::chat::ControlReply) -> bool {
         if !self.inner.state.borrow().alive {
             return false;
@@ -280,12 +271,6 @@ impl ChatSession {
         };
         self.inner.control_for(control, Some(reply));
         true
-    }
-
-    /// The process was stopped by idle suspension and has not started since: a rebind now is
-    /// that resume, which the user did not ask for and has nothing to be told about.
-    pub(crate) fn resumes_from_suspension(&self) -> bool {
-        self.inner.suspended.get()
     }
 
     /// Ends a rebind: starts the next generation (which takes the staged binding), sends the
@@ -347,8 +332,8 @@ impl Inner {
 
     /// Whether a wake turn must wait: anything the user's own prompt would queue behind or
     /// that a turn would cut short. A pending handoff waits for the user's next real prompt to
-    /// carry it, since a handoff frames what rides with it as the user's message. A dead process
-    /// is restarted only from idle suspension; one that exited on its own waits for the user.
+    /// carry it, since a handoff frames what rides with it as the user's message. A process that
+    /// exited waits for the user.
     fn wake_busy(&self) -> bool {
         self.wake_blocker().is_some()
     }
@@ -366,7 +351,7 @@ impl Inner {
         let wake = purpose == TurnPurpose::Wake;
         let scheduled = purpose == TurnPurpose::Scheduled;
         let state = self.state.borrow();
-        let process_gone = !state.alive && !self.suspended.get() && wake;
+        let process_gone = !state.alive && wake;
         let reasons = [
             (
                 (wake || scheduled) && self.limit_waiting.get(),

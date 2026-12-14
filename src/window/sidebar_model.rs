@@ -191,13 +191,11 @@ pub fn busy_reason(
 /// by [`thread_activity`] from state the window and session already hold; nothing decides on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadActivity {
-    /// The page is being built, or its agent is starting (or resuming) and has not reported its
-    /// session yet: the row spins.
+    /// The page is being built, or its agent is starting and has not reported its session yet:
+    /// the row spins.
     Starting,
     /// The agent is up.
     Live,
-    /// The agent was stopped to save memory; the next message resumes it. The row says "Paused".
-    Paused,
 }
 
 impl ThreadActivity {
@@ -206,24 +204,16 @@ impl ThreadActivity {
         match self {
             Self::Starting => "Starting the agent",
             Self::Live => "Agent running",
-            Self::Paused => "Paused to save memory; resumes when you send",
         }
     }
 }
 
 /// The activity of a thread's agent. `preparing`: the window is building the page or starting
-/// its session; `alive`, `starting` and `suspended`: what the session says of its process (all
-/// false with no session). `None`: no agent to speak of (a closed or unbuilt page, an agent that
-/// is not installed, a process that exited).
-pub fn thread_activity(
-    preparing: bool,
-    alive: bool,
-    starting: bool,
-    suspended: bool,
-) -> Option<ThreadActivity> {
-    if suspended && !alive {
-        Some(ThreadActivity::Paused)
-    } else if preparing || (alive && starting) {
+/// its session; `alive` and `starting`: what the session says of its process (both false with
+/// no session). `None`: no agent to speak of (a closed or unbuilt page, an agent that is not
+/// installed, a process that exited).
+pub fn thread_activity(preparing: bool, alive: bool, starting: bool) -> Option<ThreadActivity> {
+    if preparing || (alive && starting) {
         Some(ThreadActivity::Starting)
     } else if alive {
         Some(ThreadActivity::Live)
@@ -1741,31 +1731,26 @@ mod tests {
 
     #[test]
     fn a_threads_activity_follows_its_agent_process() {
-        use ThreadActivity::{Live, Paused, Starting};
-        // (preparing, alive, starting, suspended) -> activity
+        use ThreadActivity::{Live, Starting};
+        // (preparing, alive, starting) -> activity
         let table = [
-            ((false, false, false, false), None),
-            ((true, false, false, false), Some(Starting)),
-            ((false, true, true, false), Some(Starting)),
-            ((true, true, true, false), Some(Starting)),
-            ((false, true, false, false), Some(Live)),
+            ((false, false, false), None),
+            ((true, false, false), Some(Starting)),
+            ((false, true, true), Some(Starting)),
+            ((true, true, true), Some(Starting)),
+            ((false, true, false), Some(Live)),
             // The window is still applying what waited for the session: not up yet.
-            ((true, true, false, false), Some(Starting)),
-            ((false, false, false, true), Some(Paused)),
-            // A resume clears the pause before it spawns: a live process is never paused.
-            ((false, true, true, true), Some(Starting)),
-            ((false, true, false, true), Some(Live)),
-            // An exited process with no pause behind it: nothing to show.
-            ((false, false, true, false), None),
+            ((true, true, false), Some(Starting)),
+            // An exited process: nothing to show.
+            ((false, false, true), None),
         ];
-        for ((preparing, alive, starting, suspended), want) in table {
+        for ((preparing, alive, starting), want) in table {
             assert_eq!(
-                thread_activity(preparing, alive, starting, suspended),
+                thread_activity(preparing, alive, starting),
                 want,
-                "preparing {preparing}, alive {alive}, starting {starting}, suspended {suspended}"
+                "preparing {preparing}, alive {alive}, starting {starting}"
             );
         }
-        assert!(Paused.tooltip().contains("resumes when you send"));
     }
 
     #[test]
@@ -1812,10 +1797,10 @@ mod tests {
     fn a_change_of_activity_redraws_the_row() {
         let rows = vec![model_row("a", None)];
         let drawn = model_of(rows.clone(), Some("a"), true);
-        let mut paused = rows;
-        paused[0].activity = Some(ThreadActivity::Paused);
+        let mut starting = rows;
+        starting[0].activity = Some(ThreadActivity::Starting);
         assert_eq!(
-            redraw_for(Some(&drawn), &model_of(paused, Some("a"), true)),
+            redraw_for(Some(&drawn), &model_of(starting, Some("a"), true)),
             Redraw::Update
         );
     }

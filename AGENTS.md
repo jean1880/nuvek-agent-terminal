@@ -524,7 +524,7 @@ Architectural mandates, standards, and workflows for this codebase.
     tasks are its process's (`Workers::tasks`, keyed by worker and generation in `TaskKey`, since
     ids repeat): they outlive its run and go when that process does. Their output is asked of that
     process alone (`ChatBackend::worker_task_output`, `ChatSession::read_task_output`): no turn,
-    never stored or published, and a paused worker is not started for it; a worker that is gone
+    never stored or published, and a stopped worker is not started for it; a worker that is gone
     leaves the open dialog with what it read and says so. The open panel takes at most a third of
     the thread's height (`cards_height`) and scrolls; the focused card, and one newly waiting on
     the user, is brought into view. A message is a pulse along its line, towards whom it is for
@@ -1104,40 +1104,16 @@ Architectural mandates, standards, and workflows for this codebase.
   answer keeps the folder only if it is the one the card showed (`decide_as_shown`), and
   "Always allow" keeps one file. `always_allow::tests::session_edit_keeps_its_folder_and_nothing_more`
   proves each of these.
-- **An idle thread out of sight is suspended, never ended**: after `idle_suspend_minutes`
-  (default 15, 0 never; Settings → General → Threads) unseen and unheard from, the window's minute sweep
-  (`suspend_idle_threads`) asks `ChatSession::suspend_if_idle`, which stops the agent process
-  only when nothing would be lost (`Inner::suspend_blocker`: no turn, queue, approval, permission
-  card, model change, handoff, rebind, background tasks (a Claude backgrounded sub-agent counts
-  even when Claude's task list does not carry it: `ClaudeAdapter::shown_tasks`), Codex session grants, unresumable Codex thread, no
-  conversation yet, Bypass, delegated worker, active provider workers; the window adds background
-  work, delegated runs, a delegated sub-agent's open question and
-  pending sends). A delegation root suspends only with its hooks' consent
-  (`DelegationHooks::suspending`): a planned rotation (`rotate_before_stop`), so nothing is
-  revoked, and the rebind around its resume posts no notice; it also refuses while sub-agents are
-  alive. "A conversation" means a resumed start or a turn completed after a prompt (Claude's
-  prompt-less init turn names no transcript). The stop is silent: no exit reaches the view or the
-  store. A mode or same-agent model picked while suspended is kept for the resume (never Bypass);
-  other controls say, unstored, that the agent is paused. The next prompt resumes the same native
-  session (`ensure_alive`). A delegated worker is never stopped by that sweep; only its
-  supervisor pauses it (`ChatSession::suspend_child_if_idle`, the same `suspend_blocker` checks
-  with only the delegated-worker exclusion relaxed), when it has been idle for
-  `idle_suspend_minutes` (`Supervisor::stop_idle_children`, 0 never), never to make room: how
-  many workers run, how many runs are open, how many starts wait and how deep a tree goes are
-  never limited (only what one message, page or connection holds is, `limits::Limits`). An
-  admitted start counts as a process until its own exists or it fails (`LaunchSlot`), and a
-  worker an instruction is on its way to is never paused (`DeliveryHold`). A send arriving while
-  the worker is dispatching waits in its durable next-turn queue, in order; closure or failure
-  fails queued work. The supervisor's own check comes first (no run, pending input, preparation, dispatch,
-  queued delivery or open request, its process up and read back, and never with a live
-  descendant), and its hooks consent with the same planned rotation, so nothing is revoked and
-  the epoch is unchanged. Silent too: its next instruction resumes the same native session
-  through `ensure_child`. `capacity_tests` (supervisor and session) prove these.
-  The same sweep then lets go of the view and model of a suspended thread that is out of sight
-  and has nothing pending (`release_suspended_views`: a draft, staged images, a jump, a request,
-  review comments, a popped-out panel, an open dialog, a limit wait, the thread terminal text
-  goes to, a remote one all keep it). The session stays, its sink reaching whichever view the
-  slot holds; showing the page builds the view again from the store.
+- **No agent is ever stopped for being idle**: neither a thread's agent nor a delegated worker's
+  process is stopped, paused or suspended because it looks quiet, and a hidden thread keeps its
+  view. How many workers run, how many runs are open, how many starts wait and how deep a tree
+  goes are never limited (only what one message, page or connection holds is, `limits::Limits`).
+  An admitted start counts as a process until its own exists or it fails (`LaunchSlot`). A
+  send arriving while the worker is dispatching waits in its durable next-turn queue, in order;
+  closure or failure fails queued work. A planned rotation of a process (a delegation root's or
+  worker's restart for new settings) needs its supervisor's consent
+  (`DelegationHooks::suspending`, `Supervisor::child_rotatable`, `rotate_before_stop`): never
+  with work under way, input queued or on its way (`DeliveryHold`), or a live descendant.
 - **A thread stopped by its usage limit continues once it resets, unless told not to**: with
   `continue_after_limit` on (default; Settings → General → Threads), a root thread whose turn failed for
   quota (never a rate limit alone, which may be a tool's own 429, nor a usage reading, which may

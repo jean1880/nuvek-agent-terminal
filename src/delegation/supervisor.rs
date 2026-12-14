@@ -3090,9 +3090,6 @@ pub(super) struct WorkerRt {
     pub open_requests: OpenRequests,
     /// Active generation's validated child MCP grants (updated on generation bind; Claude only).
     pub child_mcp: Rc<RefCell<agent_core::delegation::launch::ChildMcpGrants>>,
-    /// When the worker was last seen at work (or was created): an idle worker's process is
-    /// paused least recently active first, and only once idle long enough.
-    pub last_active: Instant,
     /// Recent bridge refusal/loss notices posted for this worker, keyed by notice text to throttle
     /// repeats (including alternating reasons) within the cooldown window.
     pub bridge_notices: HashMap<String, Instant>,
@@ -3851,7 +3848,6 @@ impl Supervisor {
             child_mcp: Rc::new(RefCell::new(
                 agent_core::delegation::launch::ChildMcpGrants::default(),
             )),
-            last_active: Instant::now(),
             bridge_notices: HashMap::new(),
             pending_notices: Vec::new(),
             project_instructions: None,
@@ -4115,11 +4111,7 @@ impl Supervisor {
                 }
             }
             if sup.root_session_current(&needed.0, &session) && sup.epoch(&needed.0).is_ok() {
-                // A thread resuming from idle suspension had no cards or Codex grants to lose
-                // (suspension waits for them), so there is nothing to say.
-                if !session.resumes_from_suspension() {
-                    session.note("Delegation was rebound; previous permission cards and session grants have expired.");
-                }
+                session.note("Delegation was rebound; previous permission cards and session grants have expired.");
                 session.rebind_start();
             }
         });
@@ -4876,12 +4868,6 @@ impl Supervisor {
     pub(super) fn notify_registry(&self) {
         {
             let mut state = self.state.borrow_mut();
-            // Every change a worker's work makes reaches the registry: one still at work now is
-            // active now.
-            let now = Instant::now();
-            for w in state.workers.values_mut().filter(|w| w.at_work()) {
-                w.last_active = now;
-            }
             for waiter in state.changes.drain().flat_map(|(_, waiters)| waiters) {
                 let _ = waiter.send(());
             }

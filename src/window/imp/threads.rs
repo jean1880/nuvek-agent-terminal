@@ -105,7 +105,7 @@ fn keep_pending_switch(read_ok: bool, own: &Availability) -> bool {
 /// How an in-place agent switch reaches a thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum SwitchRoute {
-    /// Its session switches itself (a stopped or suspended one too: it restarts on the new one).
+    /// Its session switches itself (a stopped one too: it restarts on the new one).
     Live,
     /// Kept in `pending_switch` until the session starting on the thread's own agent, or the
     /// build in flight, settles; applied then.
@@ -485,7 +485,7 @@ pub(super) struct CloseReasons {
 }
 
 /// Why closing a thread must ask first; `None` when nothing would be lost. A draft is its own
-/// reason, beside `busy`, which stays about work alone (idle suspension reads it).
+/// reason, beside `busy`, which stays about work alone.
 pub(super) fn close_reasons(busy: bool, draft: bool) -> Option<CloseReasons> {
     (busy || draft).then_some(CloseReasons { busy, draft })
 }
@@ -795,17 +795,6 @@ pub(in crate::window) fn all_agent_roots() -> Vec<super::super::agents_model::Ro
         .collect()
 }
 
-/// Whether the idle sweep stops a thread's agent now: suspension on (`minutes` > 0), the
-/// thread out of sight, nothing holding it ([`ChatTab::holds_suspension`]), and unseen and
-/// unheard from for at least `minutes`. The session still has the last word
-/// ([`ChatSession::suspend_if_idle`]).
-fn suspension_due(minutes: u32, idle: std::time::Duration, shown: bool, held: bool) -> bool {
-    minutes > 0
-        && !shown
-        && !held
-        && idle >= std::time::Duration::from_secs(u64::from(minutes) * 60)
-}
-
 impl ChatTab {
     pub(super) fn answer_preparing(&self) -> bool {
         self.building
@@ -815,7 +804,7 @@ impl ChatTab {
     }
 
     pub(super) fn answer_source_blocked(&self) -> bool {
-        self.holds_suspension()
+        self.holds_work()
     }
     /// Whether closing this thread would cut work short. The one place the close question
     /// (the row's X, archive, the window) decides; extend it for background work.
@@ -970,11 +959,6 @@ pub(super) struct ChatTab {
     starting: bool,
     /// The thread's pre-turn baselines and the source of its file-change cards' diffs.
     pub(super) diffs: Rc<ThreadDiffs>,
-    /// When the thread was last shown, left or heard from: idle suspension counts from here.
-    /// A cell, so the selection handlers stamp it under a shared borrow of the registry: a
-    /// mutable one there can meet a borrow held up the stack, and panicking in a signal
-    /// handler aborts the app.
-    last_seen: std::cell::Cell<std::time::Instant>,
 }
 
 impl ChatTab {
@@ -999,10 +983,10 @@ impl ChatTab {
         self.wait_banner.set_revealed(true);
     }
 
-    /// Whether stopping the agent to free its memory must wait: [`Self::busy`] (a turn,
-    /// background work, a question, delegated workers), or anything about to happen (a build or
-    /// start, a close or switch question on screen, something waiting to be sent or applied).
-    fn holds_suspension(&self) -> bool {
+    /// Whether the thread has work on hand: [`Self::busy`] (a turn, background work, a
+    /// question, delegated workers), or anything about to happen (a build or start, a close or
+    /// switch question on screen, something waiting to be sent or applied).
+    fn holds_work(&self) -> bool {
         self.busy()
             || self.finish_held
             || self.building
@@ -1016,22 +1000,17 @@ impl ChatTab {
     }
 
     /// Whether a merge into the checkout this thread works in must wait for it: anything that
-    /// holds suspension ([`Self::holds_suspension`]: work, a start, a prompt, handoff or switch
+    /// holds work ([`Self::holds_work`]: work, a start, a prompt, handoff or switch
     /// waiting), or its session starting.
     pub(super) fn holds_merge(&self) -> bool {
-        self.holds_suspension() || self.slot.get().is_some_and(|s| s.lifecycle().starting)
+        self.holds_work() || self.slot.get().is_some_and(|s| s.lifecycle().starting)
     }
 
     /// Where this thread's agent process is, for its sidebar row ([`thread_activity`]): the page
     /// being built or its session started count as starting.
     fn activity(&self) -> Option<ThreadActivity> {
         let life = self.slot.get().map(|s| s.lifecycle()).unwrap_or_default();
-        thread_activity(
-            self.building || self.starting,
-            life.alive,
-            life.starting,
-            life.suspended,
-        )
+        thread_activity(self.building || self.starting, life.alive, life.starting)
     }
 
     pub(super) fn reset_transfer_preparation(&mut self) {
@@ -1111,8 +1090,8 @@ impl SessionSlot {
         self.session.borrow().clone()
     }
 
-    /// The session's sink to whichever view the thread has: none while the view is let go
-    /// ([`AgentTerminalWindow::release_suspended_views`]), which the store makes good.
+    /// The session's sink to whichever view the thread has: none while no view is built, which
+    /// the store makes good.
     fn show(&self, envelope: &Envelope) {
         self.heard.set(self.heard.get().wrapping_add(1));
         let view = self.view.borrow().as_ref().and_then(|v| v.upgrade());
@@ -3844,7 +3823,7 @@ fn describe_row(widget: &gtk4::ListBoxRow, row: &SidebarRow, now: i64) {
     let mut state = badge_text(row).unwrap_or_else(|| row.open.description().to_owned());
     if let Some(activity) = row
         .activity
-        .filter(|a| matches!(a, ThreadActivity::Starting | ThreadActivity::Paused))
+        .filter(|a| matches!(a, ThreadActivity::Starting))
     {
         state = format!("{state}, {}", activity.tooltip());
     }
@@ -4108,8 +4087,8 @@ impl AgentTerminalWindow {
         self.refresh_sidebar();
         // Relative times age; a minute is their resolution. Nobody sees them while the window is
         // hidden or minimised; a visible window keeps them current even unfocused, and regaining
-        // focus refreshes once (`watch_availability`). Idle agents are stopped on the same minute,
-        // hidden window or not.
+        // focus refreshes once (`watch_availability`). Usage-limit waits are checked on the same
+        // minute, hidden window or not.
         glib::timeout_add_seconds_local(
             60,
             glib::clone!(
@@ -4121,111 +4100,11 @@ impl AgentTerminalWindow {
                     if obj.is_mapped() {
                         obj.imp().refresh_sidebar();
                     }
-                    obj.imp().suspend_idle_threads();
                     obj.imp().continue_after_limits();
                     glib::ControlFlow::Continue
                 }
             ),
         );
-    }
-
-    /// Stops the agent of every thread here that has been out of sight and idle for
-    /// `idle_suspend_minutes`, to free its memory (hundreds of MB each). Its conversation
-    /// resumes with the next prompt. Nothing is stored or added to its transcript; its row says
-    /// "Paused" and its header "Paused: resumes when you send".
-    pub(super) fn suspend_idle_threads(&self) {
-        let minutes = self.config.borrow().idle_suspend_minutes;
-        if minutes == 0 || self.is_closing() {
-            return;
-        }
-        // Delegated workers idle as long give their process slots back the same way.
-        if let Some(sup) = crate::delegation::supervisor() {
-            sup.stop_idle_children(minutes);
-        }
-        let shown = self.shown_thread.borrow().clone();
-        let now = std::time::Instant::now();
-        // Collected first: a session stopping must not find the registry borrowed.
-        type Due = (String, Rc<ChatSession>, Option<ChatView>);
-        let due: Vec<Due> = self
-            .tabs
-            .borrow()
-            .iter()
-            .filter_map(|t| t.chat.as_ref())
-            .filter(|c| {
-                suspension_due(
-                    minutes,
-                    now.saturating_duration_since(c.last_seen.get()),
-                    shown.as_deref() == Some(c.thread.as_str()),
-                    c.holds_suspension(),
-                )
-            })
-            .filter_map(|c| c.slot.get().map(|s| (c.thread.clone(), s, c.view.clone())))
-            .collect();
-        let mut paused = false;
-        for (thread, session, view) in due {
-            if session.suspend_if_idle() {
-                info!(
-                    "Stopped the idle agent of thread {thread} ({minutes} min out of sight); it resumes with the next prompt"
-                );
-                paused = true;
-                // The suspension is silent (no event reaches the view): its header is told.
-                if let Some(view) = view {
-                    view.refresh_status();
-                }
-            }
-        }
-        if paused {
-            self.refresh_sidebar();
-        }
-        self.release_suspended_views();
-    }
-
-    /// Lets go of the view, and with it the model, of each thread whose agent is suspended, that
-    /// is out of sight and has nothing pending. The session stays; showing the page builds the
-    /// view again from the store ([`Self::ensure_built`]).
-    pub(super) fn release_suspended_views(&self) {
-        if self.is_closing() || self.obj().visible_dialog().is_some() {
-            return;
-        }
-        let shown = self.shown_thread.borrow().clone();
-        // The thread terminal text is sent to.
-        let target = self.last_chat_key.get();
-        let due: Vec<adw::TabPage> = self
-            .tabs
-            .borrow()
-            .iter()
-            .filter(|t| target != Some(t.key) && t.remote.is_none())
-            .filter(|t| !t.diff_panel.holds_pending())
-            .filter(|t| {
-                t.chat.as_ref().is_some_and(|c| {
-                    c.view.as_ref().is_some_and(|v| !v.holds_unsaved())
-                        && shown.as_deref() != Some(c.thread.as_str())
-                        && !c.holds_suspension()
-                        && c.limit_wait.is_none()
-                        && c.pending_scheduled.is_empty()
-                        && c.pending_jump.is_none()
-                        && c.slot.get().is_some_and(|s| s.lifecycle().suspended)
-                })
-            })
-            .map(|t| t.page.clone())
-            .collect();
-        for page in due {
-            let Some(panel) = self.with_page_tab(&page, |t| t.diff_panel.clone()) else {
-                continue;
-            };
-            let released = self.with_page_chat_mut(&page, |chat| {
-                *chat.slot.view.borrow_mut() = None;
-                (chat.view.take(), chat.holder.clone())
-            });
-            let Some((Some(view), holder)) = released else {
-                continue;
-            };
-            panel.clear_thread_pages();
-            holder.remove(&view);
-            let skeleton = loading::chat();
-            loading::settle(&skeleton);
-            holder.append(&skeleton);
-        }
     }
 
     /// The usage reading a limit wait of `chat` reads: its vendor's, kept per agent
@@ -5684,14 +5563,6 @@ impl AgentTerminalWindow {
                 spinner.set_tooltip_text(Some(ThreadActivity::Starting.tooltip()));
                 line.append(&spinner);
             }
-            Some(ThreadActivity::Paused) => {
-                let paused = Label::builder()
-                    .label("Paused")
-                    .css_classes(["thread-paused", "caption"])
-                    .tooltip_text(ThreadActivity::Paused.tooltip())
-                    .build();
-                line.append(&paused);
-            }
             _ => {}
         }
         if let Some(badge) = row.badge {
@@ -6085,9 +5956,6 @@ impl AgentTerminalWindow {
         else {
             return;
         };
-        // Idle suspension counts from the moment it went out of sight. A shared borrow: this
-        // runs inside the selection change, which a caller holding the registry can trigger.
-        self.with_chat(&left, |chat| chat.last_seen.set(std::time::Instant::now()));
         if !self.thread_page_looks_blank(&left) {
             return;
         }
@@ -6248,7 +6116,6 @@ impl AgentTerminalWindow {
             let key = tab.key;
             tab.chat.as_mut().map(|chat| {
                 chat.unread = false;
-                chat.last_seen.set(std::time::Instant::now());
                 (chat.thread.clone(), chat.title.clone(), dir, key)
             })
         }) else {
@@ -6988,7 +6855,6 @@ impl AgentTerminalWindow {
                 unavailable: false,
                 starting: false,
                 diffs,
-                last_seen: std::cell::Cell::new(std::time::Instant::now()),
             }),
             discovered_repo: None,
             // A remote thread's Changes toggle is shown insensitive (`sync_diff_toggle`).
@@ -7082,7 +6948,7 @@ impl AgentTerminalWindow {
             #[weak]
             obj,
             async move {
-                // A view let go while its agent was suspended: the session is still there.
+                // A page whose session already exists keeps it; only the view is built.
                 let retained = slot.get().is_some();
                 let driver = if retained { slot.driver() } else { driver };
                 let mut reads = 0;
@@ -8335,8 +8201,6 @@ impl AgentTerminalWindow {
                 chat.profile_id = None;
                 clear_profile = true;
             }
-            // Heard from: idle suspension counts from the thread's last event too.
-            chat.last_seen.set(std::time::Instant::now());
             // Whether its work ended on an error: the same rule the store's summary reads.
             let was_errored = chat.error.is_set();
             chat.error.observe(&env.event);
@@ -8444,7 +8308,7 @@ impl AgentTerminalWindow {
                     After::Sidebar
                 }
                 // Provider sub-agents (Codex workers) outlive the main turn like background
-                // tasks do: they hold the finish, the close question and idle suspension.
+                // tasks do: they hold the finish and the close question.
                 Event::WorkersUpdated { workers, .. } => {
                     chat.workers_active = workers.iter().filter(|w| w.state.is_active()).count();
                     release_held = held_finish_due(
@@ -12686,23 +12550,6 @@ pub(super) mod tests {
             .all(|e| e.driver.as_deref() == Some("codex")));
     }
 
-    /// The idle sweep stops an agent only with suspension on, the thread out of sight, nothing
-    /// holding it, and at least the configured minutes unseen.
-    #[test]
-    fn an_agent_is_suspended_only_when_out_of_sight_idle_and_long_enough() {
-        use std::time::Duration;
-        let min = |m: u64| Duration::from_secs(m * 60);
-        assert!(suspension_due(15, min(15), false, false));
-        assert!(suspension_due(15, min(90), false, false));
-        assert!(!suspension_due(15, min(14), false, false), "not yet");
-        assert!(!suspension_due(15, min(90), true, false), "on show");
-        assert!(
-            !suspension_due(15, min(90), false, true),
-            "something holds it"
-        );
-        assert!(!suspension_due(0, min(9999), false, false), "0 is never");
-    }
-
     #[test]
     fn the_switch_warning_names_the_agent_and_promises_other_threads_are_untouched() {
         let (heading, body) = switch_warning("Fix the build", Driver::Agy);
@@ -13931,107 +13778,6 @@ pub(super) mod tests {
         imp.open_thread(&id, true);
         let built = || imp.with_chat(&id, |c| c.view.is_some()) == Some(true);
         assert!(pump_until(&ctx, 10, built), "it opens whole the next time");
-        window.destroy();
-    }
-
-    /// A suspended thread out of sight lets go of its view, unless the view holds something; its
-    /// session stays, and showing it builds the view again from the store.
-    #[test]
-    fn a_suspended_hidden_thread_gives_up_its_view_until_shown() {
-        use crate::chat::session::tests::idle_claude;
-        use crate::testutil::{pump_until, settle};
-        crate::testutil::gtk_init().expect("GTK");
-        let app = adw::Application::builder()
-            .application_id("org.test.ReleasedView")
-            .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
-            .build();
-        app.register(None::<&gtk4::gio::Cancellable>).unwrap();
-        // No installed agent is started: the session is the test's own.
-        AgentAvailability::shared().set(Driver::Claude, Availability::Disabled);
-        let window = crate::window::AgentTerminalWindow::new(&app);
-        window.present();
-        let imp = window.imp();
-        let ctx = glib::MainContext::default();
-        let store = app_store();
-        let dir = tempfile::tempdir().unwrap();
-        let cwd = dir.path().to_string_lossy().into_owned();
-        let ids: Vec<String> = (0..2).map(|_| store.new_id().unwrap()).collect();
-        for id in &ids {
-            store
-                .create_thread_record(&agent_kit::store::ThreadRecord::new(id, &cwd))
-                .unwrap();
-        }
-        imp.reload_summaries();
-        let (hidden, other) = (&ids[0], &ids[1]);
-        let view_of = |id: &str| imp.with_chat(id, |c| c.view.clone()).flatten();
-        imp.open_thread(hidden, true);
-        assert!(pump_until(&ctx, 10, || view_of(hidden).is_some()));
-        let slot = imp.slot_of(hidden).expect("slot");
-        let weak_slot = Rc::downgrade(&slot);
-        let sink: EnvelopeSink = Rc::new(move |env: &Envelope| {
-            if let Some(slot) = weak_slot.upgrade() {
-                slot.show(env);
-            }
-        });
-        let session = ChatSession::new(
-            std::boxed::Box::new(agent_core::claude::ClaudeAdapter::new()),
-            idle_claude(dir.path()),
-            crate::chat::session::SessionStore {
-                handle: app_handle(),
-                provider: None,
-            },
-            hidden.clone(),
-            sink,
-            None,
-        );
-        *slot.session.borrow_mut() = Some(session.clone());
-        session.send_prompt("remember me");
-        let turns = || {
-            let events = store.events(hidden, None, 100).unwrap();
-            events
-                .iter()
-                .filter(|(_, e)| matches!(e.event, Event::TurnCompleted { .. }))
-                .count()
-        };
-        assert!(pump_until(&ctx, 10, || turns() >= 2), "the turn ended");
-        assert!(pump_until(&ctx, 10, || session.suspend_if_idle()));
-
-        imp.release_suspended_views();
-        assert!(view_of(hidden).is_some(), "the shown thread keeps its view");
-        imp.open_thread(other, true);
-        assert!(pump_until(&ctx, 10, || view_of(other).is_some()));
-        view_of(hidden).unwrap().set_draft("half a thought");
-        imp.release_suspended_views();
-        assert!(view_of(hidden).is_some(), "a draft keeps the view");
-        view_of(hidden).unwrap().set_draft("");
-
-        let weak = view_of(hidden).unwrap().downgrade();
-        imp.release_suspended_views();
-        assert!(view_of(hidden).is_none(), "the view is let go");
-        assert!(view_of(other).is_some());
-        assert!(
-            pump_until(&ctx, 10, || weak.upgrade().is_none()),
-            "and freed"
-        );
-        assert!(session.lifecycle().suspended);
-
-        imp.open_thread(hidden, true);
-        assert!(pump_until(&ctx, 10, || view_of(hidden).is_some()));
-        settle(&ctx);
-        assert!(Rc::ptr_eq(&slot.get().expect("session"), &session));
-        assert!(session.lifecycle().suspended, "showing it starts nothing");
-        let inner_has = |text: &str| {
-            let view = view_of(hidden).expect("view");
-            crate::testutil::find_all::<Label>(view.upcast_ref())
-                .iter()
-                .any(|label| label.text().contains(text))
-        };
-        assert!(inner_has("remember me"), "rebuilt from the store");
-        slot.show(&Envelope::new(Event::Notice {
-            text: "said after the rebuild".into(),
-        }));
-        assert!(pump_until(&ctx, 5, || inner_has("said after the rebuild")));
-        session.shutdown(true);
         window.destroy();
     }
 

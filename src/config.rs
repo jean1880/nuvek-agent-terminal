@@ -959,10 +959,6 @@ pub struct TerminalConfig {
     /// out; one found marks the window menu. On by default (an older config opts in); off, the
     /// app connects to nothing unless "Check for Updates…" is picked.
     pub check_updates_on_startup: bool,
-    /// Minutes a thread out of sight may sit idle before its agent process is stopped to free
-    /// its memory (an agent holds hundreds of MB); its conversation resumes with the next
-    /// prompt. 0 never stops one.
-    pub idle_suspend_minutes: u32,
     /// A thread whose agent hit its usage limit continues on its own once the limit resets: its
     /// process is started again if needed and the app asks it to carry on. On by default (an
     /// older config opts in); a thread's "Don't continue" cancels one wait.
@@ -1468,7 +1464,6 @@ impl Default for TerminalConfig {
             notify_scheduled: true,
             announce_events: true,
             check_updates_on_startup: true,
-            idle_suspend_minutes: 15,
             continue_after_limit: true,
             context_warning: agent_core::context_meter::ContextWarning::default(),
             spend_warn_enabled: false,
@@ -3115,8 +3110,6 @@ mod tests {
             TerminalConfig::default().scrollback_lines
         );
         assert_eq!(loaded.font_scale, TerminalConfig::default().font_scale);
-        // An older config gets idle suspension at its default, not 0 (never).
-        assert_eq!(loaded.idle_suspend_minutes, 15);
     }
 
     /// A text scale edited into the file is held to the setting's range, on the first load and

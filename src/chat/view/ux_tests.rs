@@ -27,28 +27,23 @@ fn native_header_lifecycle_hints_survive_narrow_breakpoints() {
         window.set_default_size(width, 100);
         window.set_child(Some(&header.bin));
         window.present();
-        for activity in [
-            model::Activity::Paused,
-            model::Activity::Resuming,
-            model::Activity::Starting,
-        ] {
-            header.set_activity(&activity);
-            crate::testutil::settle(&ctx);
-            assert!(
-                header.activity_words_shown(),
-                "{activity:?} hidden at {width}px"
-            );
-            assert_eq!(header.activity_shown(), activity.text());
-            let (edge, available) = header.right_edge();
-            assert!(
-                edge <= available + 1.0,
-                "{activity:?} clipped at {width}px: {edge} > {available}"
-            );
-            assert!(
-                window.width() <= width,
-                "{activity:?} expanded the window at {width}px"
-            );
-        }
+        let activity = model::Activity::Starting;
+        header.set_activity(&activity);
+        crate::testutil::settle(&ctx);
+        assert!(
+            header.activity_words_shown(),
+            "{activity:?} hidden at {width}px"
+        );
+        assert_eq!(header.activity_shown(), activity.text());
+        let (edge, available) = header.right_edge();
+        assert!(
+            edge <= available + 1.0,
+            "{activity:?} clipped at {width}px: {edge} > {available}"
+        );
+        assert!(
+            window.width() <= width,
+            "{activity:?} expanded the window at {width}px"
+        );
         // Ordinary work details still yield to narrow layouts.
         header.set_activity(&model::Activity::WaitingForWorkers {
             names: vec!["worker".into()],

@@ -538,11 +538,6 @@ struct Inner {
     native_turn: RefCell<Option<String>>,
     /// Open approval requests by the id the view knows them by, so revocation can end them.
     open_approvals: RefCell<Vec<String>>,
-    /// Provider workers (Codex sub-agents) the agent last listed as still active: they run in
-    /// the agent's process, so stopping it to save memory would end them.
-    active_workers: Cell<usize>,
-    /// Background tasks most recently reported by the agent process.
-    background_tasks: Cell<usize>,
     /// Original tool/input for a final authority check immediately before answering a card.
     approval_inputs: RefCell<HashMap<String, (String, serde_json::Value)>>,
     /// Requests a child's gate let through only as a card with no grant (`AskOnly`).
@@ -586,29 +581,16 @@ struct Inner {
     /// That agent rolled back before it started: the marked messages are held, with a notice,
     /// once they are back in the queue ([`Inner::announce_failed_switch`]).
     switch_failed: Cell<Option<Driver>>,
-    /// Set while [`Inner::suspend`] stops the process: its exit is not the thread's news, so the
-    /// adapter's exit envelopes reach neither the view nor the store.
-    quiet_exit: Cell<bool>,
-    /// The process was suspended and nothing has started since: the next start is a resume the
-    /// user did not ask for, so a delegation rebind around it says nothing.
-    suspended: Cell<bool>,
     /// The current process generation is up: its adapter accepted the handshake's answer
     /// ([`Adapter::handshake_answered`]), or it reported its session or started a turn.
     /// Presentation only (reset by every start).
     reported: Cell<bool>,
-    /// The current start resumes a suspended process: the header says "Resuming…" until it
-    /// is up. Presentation only.
-    resuming: Cell<bool>,
     /// The [`crate::chat::Lifecycle`] last given to `lifecycle_listener`.
     lifecycle_told: Cell<crate::chat::Lifecycle>,
     /// Told whenever the lifecycle changes, with or without an envelope (a silent handshake
     /// answer, a suspension). Set by the window; it must not call back into the session
     /// synchronously.
     lifecycle_listener: RefCell<Option<crate::chat::LifecycleListener>>,
-    /// The native session has a conversation an agent can resume: this process was started
-    /// resuming one, or a turn completed on it after a prompt was sent to it. A session id alone
-    /// (a fresh start, Claude's prompt-less init turn) may name no transcript yet.
-    has_conversation: Cell<bool>,
     /// The running process has taken a prompt (reset by every start).
     prompted: Cell<bool>,
     /// Whom to tell, once, that nothing blocks a wake any more
@@ -895,18 +877,6 @@ impl InFlight {
             Self::SendingQueue => "the queue is being sent",
             Self::QueueDue => "the queue is due",
             Self::Switching => "a switch is reading the thread",
-        }
-    }
-
-    fn suspend_reason(self) -> &'static str {
-        match self {
-            Self::Starting => "starting",
-            Self::Stopping => "stopping",
-            Self::Rebinding => "rebinding",
-            Self::Delivering => "delivering",
-            Self::SendingQueue => "dispatching the queue",
-            Self::QueueDue => "a queued dispatch",
-            Self::Switching => "switching",
         }
     }
 }
@@ -1429,8 +1399,6 @@ impl ChatSession {
             interrupted: Cell::new(false),
             native_turn: RefCell::new(None),
             open_approvals: RefCell::new(Vec::new()),
-            active_workers: Cell::new(0),
-            background_tasks: Cell::new(0),
             approval_inputs: RefCell::new(HashMap::new()),
             ask_only: RefCell::new(HashSet::new()),
             worker: RefCell::new(None),
@@ -1446,13 +1414,9 @@ impl ChatSession {
             rollbacks: Cell::new(0),
             switch_confirming: Cell::new(None),
             switch_failed: Cell::new(None),
-            quiet_exit: Cell::new(false),
-            suspended: Cell::new(false),
             reported: Cell::new(false),
-            resuming: Cell::new(false),
             lifecycle_told: Cell::new(crate::chat::Lifecycle::default()),
             lifecycle_listener: RefCell::new(None),
-            has_conversation: Cell::new(false),
             prompted: Cell::new(false),
             unblocked: RefCell::new(None),
             unblock_look_queued: Cell::new(false),
@@ -1828,13 +1792,6 @@ impl ChatSession {
         self.inner.store.forget_thread(&self.inner.thread);
     }
 
-    /// Stops the agent process if the thread is idle in every way that matters, keeping the
-    /// conversation: the next prompt starts it again, resuming the same native session. Nothing
-    /// is said to the view or stored. Whether it stopped.
-    pub fn suspend_if_idle(&self) -> bool {
-        self.inner.suspend(false)
-    }
-
     /// Where the agent process is in its life, for the header and the sidebar (read-only).
     pub fn lifecycle(&self) -> crate::chat::Lifecycle {
         self.inner.lifecycle()
@@ -2047,10 +2004,6 @@ impl Inner {
         self.track_show_image_calls(&env);
         self.track_reply_images(&env);
         let delivery = ScopedFlag::set(&self.delivering);
-        // A prompted turn ran on this native session: there is a conversation to resume.
-        if self.prompted.get() && matches!(env.event, Event::TurnCompleted { .. }) {
-            self.has_conversation.set(true);
-        }
         let env = self.route_codex_permission(env);
         // A supervised child's events cross its publication boundary first: what it
         // withholds goes nowhere, and what it passes is the sanitised envelope.
@@ -2362,11 +2315,6 @@ impl Inner {
                     }
                 }
             }
-            Event::WorkersUpdated { workers, .. } => {
-                self.active_workers
-                    .set(workers.iter().filter(|w| w.state.is_active()).count());
-            }
-            Event::BackgroundTasks { tasks } => self.background_tasks.set(tasks.len()),
             Event::ApprovalResolved { .. } | Event::ApprovalExpired => {
                 if let Some(req) = &env.request {
                     let proposed = self.local_mcp_proposals.borrow_mut().remove(req);
@@ -2817,13 +2765,8 @@ impl Inner {
         self.end_pending_switch();
         let generation = self.generation.get() + 1;
         self.generation.set(generation);
-        self.resuming.set(self.suspended.replace(false));
         self.reported.set(false);
         self.provider_session_up.set(None);
-        // A fresh native session (no resume: a new thread, a switch) has nothing to resume yet,
-        // whatever the previous one had.
-        self.has_conversation
-            .set(self.open.borrow().resume.is_some());
         self.prompted.set(false);
         self.clear_agy_read();
         self.canary_cancelled.borrow_mut().clear();
@@ -4597,10 +4540,8 @@ impl Inner {
         self.codex_grants.borrow_mut().clear();
         self.codex_grant_paths.borrow_mut().clear();
         self.codex_turn_grant_paths.borrow_mut().clear();
-        if !self.quiet_exit.get() {
-            for env in envelopes {
-                self.emit(env);
-            }
+        for env in envelopes {
+            self.emit(env);
         }
         // After the expiries above, which still need the ids cards were shown again under.
         self.codex_shown.borrow_mut().clear();
@@ -4608,8 +4549,6 @@ impl Inner {
             a.expire_all("the agent exited");
         }
         self.open_approvals.borrow_mut().clear();
-        self.active_workers.set(0);
-        self.background_tasks.set(0);
         self.approval_inputs.borrow_mut().clear();
         self.ask_only.borrow_mut().clear();
         self.bound_generation.set(false);
@@ -4649,8 +4588,7 @@ impl Inner {
     }
 
     /// The session's own machinery at work (a start, a stop, a rebind, an event or the queue
-    /// going out), the first found: neither a wake ([`Self::wake_blocker`]) nor an idle
-    /// suspension ([`Self::suspend_blocker`]) may cut into it. Each names it in its own words.
+    /// going out), the first found: a wake ([`Self::wake_blocker`]) may not cut into it.
     fn work_in_flight(&self) -> Option<InFlight> {
         [
             (self.starting.borrow().is_some(), InFlight::Starting),
@@ -4665,107 +4603,16 @@ impl Inner {
         .find_map(|(on, what)| on.then_some(what))
     }
 
-    /// What stops [`Self::suspend`] now, if anything (the first reason found). The process can
-    /// be stopped and resumed later with nothing lost only when it is alive, has a conversation
-    /// to resume (a native id, and a turn on it or a resumed start), and holds no work,
-    /// question or state that lives only in the process or in flight. Never with session grants
-    /// Codex's own process holds (they would end unannounced). `worker`: the supervisor pausing
-    /// one of its delegated workers, the only way one is ever suspended (a thread's idle sweep
-    /// never stops a worker; the supervisor never stops anything else this way).
-    fn suspend_blocker(&self, worker: bool) -> Option<&'static str> {
-        let state = self.state.borrow();
-        let checks = [
-            (worker && self.child.is_none(), "not a delegated worker"),
-            (!state.alive, "not running"),
-            (state.running_turn, "a turn is running"),
-            (state.native_id.is_none(), "no session id to resume"),
-            (
-                !self.has_conversation.get(),
-                "no conversation yet to resume",
-            ),
-            (
-                !self.codex_grants.borrow().is_empty(),
-                "Codex session grants",
-            ),
-            (!worker && self.child.is_some(), "a delegated worker"),
-            (self.active_workers.get() > 0, "active provider workers"),
-            (self.background_tasks.get() > 0, "background tasks"),
-            (
-                !self.proc.borrow().as_ref().is_some_and(|p| p.is_alive()),
-                "no live process",
-            ),
-            InFlight::reason(self.work_in_flight(), InFlight::suspend_reason),
-            (self.prompt_in_flight.get(), "a prompt in flight"),
-            (self.handoff_in_flight.get(), "a handoff in flight"),
-            (!self.queued_prompts.borrow().is_empty(), "queued prompts"),
-            (!self.held_retries.borrow().is_empty(), "held retries"),
-            (
-                !self.pre_init_prompts.borrow().is_empty(),
-                "input before init",
-            ),
-            (self.pending_model.borrow().is_some(), "a model change"),
-            (self.deferred_mode.get().is_some(), "a deferred mode"),
-            (self.rollback.borrow().is_some(), "a switch not confirmed"),
-            (
-                self.provisional_native.borrow().is_some(),
-                "a Codex thread not yet resumable",
-            ),
-            (!self.open_approvals.borrow().is_empty(), "an open approval"),
-            (!self.pending_rules.borrow().is_empty(), "a pending rule"),
-            (
-                !self.codex_permissions.borrow().is_empty()
-                    || !self.held_permissions.borrow().is_empty(),
-                "an open permission request",
-            ),
-            (self.agy_reading.get().is_some(), "a transcript read"),
-        ];
-        checks
-            .into_iter()
-            .find_map(|(blocked, why)| blocked.then_some(why))
-    }
-
-    /// Stops an idle agent process to free its memory, keeping its native session so the next
-    /// prompt resumes it ([`Self::ensure_alive`]). Silent: no exit reaches the view or the
-    /// store, since nothing ended for the user. A delegation root's or delegated worker's stop
-    /// is a planned rotation its hooks agree to (nothing revoked; the next prompt or instruction
-    /// rebinds quietly). False, doing nothing, while [`Self::suspend_blocker`] names a reason or
-    /// the hooks refuse. `worker`: as for [`Self::suspend_blocker`].
-    fn suspend(&self, worker: bool) -> bool {
-        if let Some(why) = self.suspend_blocker(worker) {
-            tracing::debug!(thread = %self.thread, why, "idle agent not suspended");
-            return false;
-        }
-        let generation = ProcessGeneration(self.process_generation.get());
-        if let Some(hooks) = &self.hooks {
-            if !hooks.suspending(generation) {
-                return false;
-            }
-        }
-        let _quiet = ScopedFlag::set(&self.quiet_exit);
-        self.stop_current();
-        self.suspended.set(true);
-        // Silent for the view and the store, but not for the lifecycle.
-        self.notify_lifecycle();
-        true
-    }
-
     /// Where the agent process is in its life ([`ChatSession::lifecycle`]).
     fn lifecycle(&self) -> crate::chat::Lifecycle {
         let alive = self.state.borrow().alive;
         let starting = alive && !self.reported.get();
-        crate::chat::Lifecycle {
-            alive,
-            starting,
-            resuming: starting && self.resuming.get(),
-            // A stopped process with nothing started since: the next prompt resumes it.
-            suspended: !alive && self.suspended.get(),
-        }
+        crate::chat::Lifecycle { alive, starting }
     }
 
     /// The current process is up (see `reported`).
     fn mark_up(&self) {
         self.reported.set(true);
-        self.resuming.set(false);
         self.notify_lifecycle();
     }
 
@@ -4781,15 +4628,13 @@ impl Inner {
         }
     }
 
-    /// No process, none starting, and nothing that owns the next start (idle suspension, a
-    /// rebind, a switch reading the thread, a close, a delegated worker's supervisor): the app
+    /// No process, none starting, and nothing that owns the next start (a rebind, a switch reading the thread, a close, a delegated worker's supervisor): the app
     /// may start the agent itself for what the user just asked of it, as a message would. Pure:
     /// it asks the supervisor nothing ([`Self::start_unasked`] does, once it has decided).
     fn startable_now(&self) -> bool {
         !self.state.borrow().alive
             && self.proc.borrow().is_none()
             && self.starting.borrow().is_none()
-            && !self.suspended.get()
             && !self.rebinding.get()
             && !self.switch_reading.get()
             && !self.closing.get()
@@ -4977,28 +4822,18 @@ impl Inner {
                         }
                     };
                     if !written {
-                        // Suspension is not a failure: say what it is, and how to resume.
-                        let paused = self.suspended.get();
                         if let Some(id) = control {
-                            let error = if paused {
-                                "The agent is paused to save memory; send a message to resume it."
-                            } else {
-                                "The agent is not running; send a message to start it again."
-                            };
                             self.emit(
                                 Envelope::new(Event::ControlResult {
                                     ok: None,
-                                    error: Some(error.to_owned()),
+                                    error: Some(
+                                        "The agent is not running; send a message to start it \
+                                         again."
+                                            .to_owned(),
+                                    ),
                                 })
                                 .request(id),
                             );
-                        } else if paused {
-                            // Said, not stored: a pause is not part of the thread's history.
-                            self.deliver(&Envelope::new(Event::Notice {
-                                text: "The agent is paused to save memory; send a message to \
-                                       resume it."
-                                    .to_owned(),
-                            }));
                         } else {
                             self.error("The agent is not running.");
                         }
@@ -6079,22 +5914,6 @@ impl Inner {
             ));
             return;
         }
-        // Suspended: there is no process to tell. The mode is kept for the resume, which starts
-        // in it (as any restart does), and the picker shows it now. Never dangerous permissive
-        // mode: it is entered on a running agent only, through its own path.
-        if self.suspended.get() {
-            if mode == Mode::Bypass {
-                self.refuse_mode(
-                    "The agent is paused to save memory; send a message to resume it before \
-                     choosing dangerous permissive mode.",
-                    false,
-                );
-                return;
-            }
-            self.choose_mode(mode);
-            self.emit(Envelope::new(Event::ModeChanged { mode }));
-            return;
-        }
         // Stopped (an exit, a failed start): nothing to tell, so the agent starts again in the
         // chosen mode, as a message would start it. Never into dangerous permissive mode, which
         // is entered on a running agent only.
@@ -6443,26 +6262,6 @@ impl Inner {
                 mode: None,
                 resume: native,
             });
-            return;
-        }
-        // Suspended, same agent: no process to tell, and starting one here would skip a
-        // delegation root's rebind. The choice is kept for the resume, which launches with it
-        // (as any restart does), and shown now. Another agent starts its own process below.
-        if self.suspended.get() && same_driver {
-            {
-                let mut open = self.open.borrow_mut();
-                if !target_model.is_empty() {
-                    open.model = Some(target_model.clone());
-                }
-                open.effort.clone_from(&effort);
-            }
-            self.state.borrow_mut().effort.clone_from(&effort);
-            if !target_model.is_empty() {
-                *self.selected.borrow_mut() = Some(target_model.clone());
-                self.emit(Envelope::new(Event::ModelChanged {
-                    model: target_model,
-                }));
-            }
             return;
         }
         match transition {
@@ -9384,159 +9183,6 @@ pub(crate) mod tests {
         });
     }
 
-    /// Idle suspension stops the agent process without a word to the view or the store, and
-    /// the next prompt starts it again resuming the same native session.
-    #[test]
-    fn an_idle_session_suspends_silently_and_the_next_prompt_resumes_it() {
-        in_loop(|ctx| {
-            let tmp = tempfile::tempdir().expect("tmp");
-            let store = Rc::new(Store::open_in_memory().expect("store"));
-            let thread = fresh(&store, &tmp.path().to_string_lossy());
-            let (session, seen) = harness(
-                Box::new(agent_core::claude::ClaudeAdapter::new()),
-                idle_claude(tmp.path()),
-                &store,
-                &thread,
-            );
-            let turns_done = |seen: &Seen| {
-                seen.borrow()
-                    .iter()
-                    .filter(|e| matches!(e.event, Event::TurnCompleted { .. }))
-                    .count()
-            };
-            let life = |starting: bool, resuming: bool, suspended: bool| crate::chat::Lifecycle {
-                alive: !suspended,
-                starting,
-                resuming,
-                suspended,
-            };
-            session.reload_session();
-            assert_eq!(
-                session.lifecycle(),
-                life(true, false, false),
-                "a fresh start is starting, not resuming"
-            );
-            assert!(
-                pump_until(ctx, 10, || has(&seen, |e| matches!(
-                    e,
-                    Event::SessionStarted { native_id, .. } if native_id == "s1"
-                )) && turns_done(&seen) == 1),
-                "the agent never reported its session and ended its init turn"
-            );
-            assert_eq!(
-                session.lifecycle(),
-                life(false, false, false),
-                "up once it reported"
-            );
-            // The process started at construction is replaced by the reload, and may or may not
-            // have logged its launch before it was stopped: count from the one that is up.
-            let launched = lines(tmp.path().join("args.log")).len();
-            assert!(launched >= 1);
-            assert_eq!(
-                session.inner.suspend_blocker(false),
-                Some("no conversation yet to resume"),
-                "Claude's prompt-less init turn leaves no transcript to resume"
-            );
-            session.send_prompt("first");
-            assert!(pump_until(ctx, 10, || turns_done(&seen) == 2));
-            assert!(session.status().alive);
-            let before = seen.borrow().len();
-            let stored = || {
-                session
-                    .inner
-                    .store
-                    .read(|s| s.events(&thread, None, 1000))
-                    .expect("read")
-                    .expect("events")
-                    .into_iter()
-                    .map(|(_, e)| e.event)
-                    .collect::<Vec<_>>()
-            };
-            let stored_before = stored();
-
-            assert_eq!(session.inner.suspend_blocker(false), None);
-            assert!(session.suspend_if_idle(), "an idle session suspends");
-            assert!(!session.status().alive);
-            assert_eq!(session.lifecycle(), life(false, false, true), "paused");
-            assert!(
-                !session.suspend_if_idle(),
-                "a suspended one has nothing to stop"
-            );
-            pump_until(ctx, 1, || false);
-            assert_eq!(seen.borrow().len(), before, "nothing reached the view");
-            assert_eq!(stored(), stored_before, "nothing about it was stored");
-
-            // A mode picked while paused is kept for the resume, not refused for a dead process;
-            // dangerous permissive mode is not, and nothing about it is stored.
-            session.set_mode(Mode::Plan);
-            assert!(has(&seen, |e| matches!(
-                e,
-                Event::ModeChanged { mode: Mode::Plan }
-            )));
-            session.set_mode(Mode::Bypass);
-            assert_eq!(
-                session.status().mode,
-                Mode::Plan,
-                "Bypass refused while paused"
-            );
-            // So is a model picked on the same agent, without starting anything.
-            session.switch(Driver::Claude, Some("opus".into()), None);
-            assert!(has(&seen, |e| matches!(
-                e,
-                Event::ModelChanged { model } if model == "opus"
-            )));
-            assert_eq!(
-                lines(tmp.path().join("args.log")).len(),
-                launched,
-                "nothing started"
-            );
-            assert!(!has(&seen, |e| matches!(e, Event::Error { .. })));
-            assert!(
-                !stored().iter().any(|e| matches!(e, Event::Notice { .. })),
-                "the paused notice is not stored"
-            );
-
-            assert_eq!(
-                session.lifecycle(),
-                life(false, false, true),
-                "a mode or model picked while paused starts nothing"
-            );
-            session.send_prompt("after a pause");
-            assert_eq!(
-                session.lifecycle(),
-                life(true, true, false),
-                "the message sent while paused resumes it"
-            );
-            assert!(
-                pump_until(ctx, 10, || lines(tmp.path().join("prompts.log"))
-                    .iter()
-                    .any(|l| l.contains("after a pause"))),
-                "the prompt never reached a resumed agent"
-            );
-            let launches = lines(tmp.path().join("args.log"));
-            assert_eq!(launches.len(), launched + 1, "one resume: {launches:?}");
-            assert!(
-                launches[..launched].iter().all(|l| !l.contains("--resume")),
-                "{launches:?}"
-            );
-            let resumed = &launches[launched];
-            assert!(resumed.contains("--resume=s1"), "{launches:?}");
-            assert!(
-                resumed.contains("--permission-mode plan"),
-                "the resume starts in the mode picked while paused: {launches:?}"
-            );
-            assert!(
-                resumed.contains("--model opus"),
-                "the resume starts with the model picked while paused: {launches:?}"
-            );
-            assert!(
-                pump_until(ctx, 10, || session.lifecycle() == life(false, false, false)),
-                "the resumed agent never reported: {:?}",
-                session.lifecycle()
-            );
-        });
-    }
-
     /// An agent counts as up only once its adapter accepted the answer to its handshake: blank,
     /// malformed, foreign or refused replies leave it starting. The lifecycle listener hears the
     /// change even when no envelope carries it (Codex's `initialize` result has none), so no
@@ -9650,62 +9296,6 @@ pub(crate) mod tests {
                 Some(crate::chat::Lifecycle::default()),
                 "the exit itself was told"
             );
-        });
-    }
-
-    /// The suspended same-agent switch with no model named keeps the one the agent reported:
-    /// it never resumes on an empty model or on the store's `"default"` sentinel.
-    #[test]
-    fn a_paused_switch_naming_no_model_keeps_the_reported_one() {
-        in_loop(|ctx| {
-            let tmp = tempfile::tempdir().expect("tmp");
-            let store = Rc::new(Store::open_in_memory().expect("store"));
-            let thread = fresh(&store, &tmp.path().to_string_lossy());
-            let (session, seen) = harness(
-                Box::new(agent_core::claude::ClaudeAdapter::new()),
-                idle_claude(tmp.path()),
-                &store,
-                &thread,
-            );
-            session.reload_session();
-            assert!(pump_until(ctx, 10, || has(&seen, |e| matches!(
-                e,
-                Event::TurnCompleted { .. }
-            ))));
-            // The process started at construction may or may not have logged before the reload
-            // replaced it: count from the one that is up.
-            let launched = lines(tmp.path().join("args.log")).len();
-            session.send_prompt("first");
-            assert!(pump_until(ctx, 10, || seen
-                .borrow()
-                .iter()
-                .filter(|e| matches!(e.event, Event::TurnCompleted { .. }))
-                .count()
-                == 2));
-            assert!(session.suspend_if_idle(), "an idle session suspends");
-            session.switch(Driver::Claude, None, Some("high".into()));
-            assert!(
-                !has(&seen, |e| matches!(
-                    e,
-                    Event::ModelChanged { model } if model.is_empty() || model == "default"
-                )),
-                "no empty or sentinel model is shown"
-            );
-            session.send_prompt("after a pause");
-            assert!(pump_until(ctx, 10, || lines(tmp.path().join("args.log"))
-                .len()
-                == launched + 1));
-            let launches = lines(tmp.path().join("args.log"));
-            let resumed = &launches[launched];
-            assert!(
-                resumed.contains("--model m"),
-                "the reported model is kept: {launches:?}"
-            );
-            assert!(
-                !resumed.contains("--model default"),
-                "never the sentinel: {launches:?}"
-            );
-            assert!(resumed.contains("--effort high"), "{launches:?}");
         });
     }
 
@@ -10129,98 +9719,6 @@ pub(crate) mod tests {
             total: 0,
         };
         assert!(seeded_handoff_events(&empty, "“source”").is_empty());
-    }
-
-    /// Suspension waits for anything a stopped process would lose: no session id yet, a turn
-    /// running, an active provider worker, a delegated worker's process.
-    #[test]
-    fn a_session_with_anything_going_on_is_not_suspended() {
-        in_loop(|ctx| {
-            let tmp = tempfile::tempdir().expect("tmp");
-            let store = Rc::new(Store::open_in_memory().expect("store"));
-            let thread = fresh(&store, &tmp.path().to_string_lossy());
-            let (session, seen) = harness(
-                Box::new(agent_core::claude::ClaudeAdapter::new()),
-                idle_claude(tmp.path()),
-                &store,
-                &thread,
-            );
-            assert!(!session.suspend_if_idle(), "nothing is running yet");
-            session.reload_session();
-            assert!(pump_until(ctx, 10, || has(&seen, |e| matches!(
-                e,
-                Event::TurnCompleted { .. }
-            ))));
-            // A session id with no prompted turn on it may name no transcript to resume.
-            assert_eq!(
-                session.inner.suspend_blocker(false),
-                Some("no conversation yet to resume")
-            );
-            session.send_prompt("first");
-            assert!(pump_until(ctx, 10, || session.inner.has_conversation.get()
-                && !session.status().running_turn));
-            assert_eq!(session.inner.suspend_blocker(false), None, "idle now");
-            // Codex's own session grants would end unannounced.
-            session
-                .inner
-                .codex_grants
-                .borrow_mut()
-                .push("Network access".into());
-            assert_eq!(
-                session.inner.suspend_blocker(false),
-                Some("Codex session grants")
-            );
-            session.inner.codex_grants.borrow_mut().clear();
-            // Provider workers live in the agent's process: stopping it would end them, even
-            // with no turn running. Only an observed exit lets go.
-            let workers = |state| {
-                Envelope::new(Event::WorkersUpdated {
-                    workers: vec![agent_core::event::WorkerSnapshot {
-                        id: "w1".into(),
-                        name: None,
-                        task: None,
-                        state,
-                        activity: None,
-                        delegation: None,
-                    }],
-                    waiting_for: Vec::new(),
-                })
-            };
-            session
-                .inner
-                .emit(workers(agent_core::event::WorkerState::Running));
-            assert_eq!(
-                session.inner.suspend_blocker(false),
-                Some("active provider workers")
-            );
-            assert!(!session.suspend_if_idle(), "a running worker keeps it up");
-            session
-                .inner
-                .emit(workers(agent_core::event::WorkerState::Stopping));
-            assert_eq!(
-                session.inner.suspend_blocker(false),
-                Some("active provider workers"),
-                "a stop in progress is still active"
-            );
-            session
-                .inner
-                .emit(workers(agent_core::event::WorkerState::Completed));
-            assert_eq!(
-                session.inner.suspend_blocker(false),
-                None,
-                "settled workers let go"
-            );
-            session.inner.state.borrow_mut().mode = Mode::Bypass;
-            assert!(
-                session.suspend_if_idle(),
-                "an idle Bypass session suspends to save memory"
-            );
-            assert!(!session.status().alive);
-            session.inner.state.borrow_mut().mode = Mode::Ask;
-            session.send_prompt("a turn that never ends");
-            assert!(!session.suspend_if_idle(), "a turn is running");
-            assert!(session.status().alive, "prompt resumed it");
-        });
     }
 
     fn retired(old: &str, new: &str) -> RetiredModel {

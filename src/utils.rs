@@ -820,7 +820,9 @@ pub fn exec_command(argv: Option<&[String]>) -> Vec<String> {
             let argv: Vec<String> = argv.iter().map(|a| shell_quote(a)).collect();
             vec!["-ic".to_string(), format!("exec {}", argv.join(" "))]
         }
-        None => vec!["-ic".to_string(), "exec $SHELL".to_string()],
+        // The shell itself (`$0`, the program spawned), not `$SHELL`: that may be unset, and a
+        // bare `exec` returns at once, ending the session.
+        None => vec!["-ic".to_string(), "exec \"$0\"".to_string()],
     }
 }
 
@@ -1597,7 +1599,28 @@ mod tests {
     fn startup_command_without_a_profile_falls_back_to_the_shell() {
         let cmd = get_startup_command(None, Launch::Fresh);
         assert_eq!(cmd[0], "-ic");
-        assert_eq!(cmd[1], "exec $SHELL");
+        assert_eq!(cmd[1], "exec \"$0\"");
+    }
+
+    /// The shell execs itself, whatever `$SHELL` says: with it unset (a container, a service),
+    /// `exec $SHELL` was a bare `exec`, so the shell exited at once and a thread's drawer closed.
+    #[test]
+    fn startup_command_without_a_profile_runs_without_shell_set() {
+        use std::os::unix::process::CommandExt;
+        if !std::path::Path::new("/bin/sh").exists() || !std::path::Path::new("/bin/echo").exists()
+        {
+            return;
+        }
+        let cmd = get_startup_command(None, Launch::Fresh);
+        // The spawned shell is its own argv[0]; /bin/echo stands in for it so the exec shows.
+        let out = std::process::Command::new("/bin/sh")
+            .arg0("/bin/echo")
+            .args(["-c", &cmd[1]])
+            .env_remove("SHELL")
+            .output()
+            .expect("run /bin/sh");
+        assert!(out.status.success());
+        assert_eq!(out.stdout, b"\n", "the shell did not exec itself");
     }
 
     #[test]

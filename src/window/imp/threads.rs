@@ -8719,7 +8719,11 @@ impl AgentTerminalWindow {
             &attention_toast_title(name, question, 1),
             "Switch",
             10,
-            adw::ToastPriority::High,
+            // Normal, never High: a High toast sends the shown one back to the queue while it
+            // still hides, and libadwaita 1.5 aborts (`show_toast: !info->widget`) when the High
+            // one is then dismissed at once, as an answered ask dismisses this one. One toast a
+            // thread has no need to jump the queue.
+            adw::ToastPriority::Normal,
             move |imp| {
                 imp.open_thread(&thread_id, true);
                 // Switching to it is looking at it, focused or not.

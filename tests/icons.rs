@@ -146,6 +146,32 @@ fn bundled_svgs_are_plain_enough_for_gtks_parser() {
 }
 
 #[test]
+fn bundled_svgs_are_recognised_from_their_first_256_bytes() {
+    // gdk-pixbuf picks a loader by sniffing the start of the file. Older shared-mime-info
+    // (Ubuntu 24.04) looks for the `<svg` root only in the first 256 bytes; past that, the file
+    // is plain XML and fails to load as "Unrecognized image file format". A comment header goes
+    // inside the element, after the opening tag.
+    const SNIFF: usize = 256;
+    fn walk(dir: &Path, bad: &mut Vec<String>) {
+        for entry in fs::read_dir(dir).expect("read assets").flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, bad);
+            } else if path.extension().is_some_and(|e| e == "svg") {
+                let text = fs::read_to_string(&path).expect("read an svg");
+                match text.find("<svg") {
+                    Some(at) if at + "<svg".len() <= SNIFF => {}
+                    found => bad.push(format!("{}: <svg at {found:?}", path.display())),
+                }
+            }
+        }
+    }
+    let mut bad = Vec::new();
+    walk(&manifest().join("assets"), &mut bad);
+    assert!(bad.is_empty(), "{bad:#?}");
+}
+
+#[test]
 fn registered_theme_resolves_bundled_icons() {
     // The crate's `testutil` is not visible to an integration test: the same check, in short.
     assert!(

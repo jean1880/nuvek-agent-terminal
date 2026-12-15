@@ -25,6 +25,8 @@ jobs:
     if: github.event_name != 'push' && !github.event.pull_request.draft
     uses: ./.github/workflows/quality-gate.yml
 
+  # Push or dispatch, written as "not a pull request": Forgejo re-evaluates a caller's `if` inside
+  # the called workflow, where the event is `workflow_call`, so naming push there skips the job.
   coverage:
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: github.event_name != 'pull_request'
     uses: ./.github/workflows/coverage.yml

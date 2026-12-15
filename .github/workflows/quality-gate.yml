@@ -36,7 +36,11 @@ jobs:
       - uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
         with:
           tool: cargo-nextest@0.9.148
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # Restored and saved apart, so a failed run still leaves its build for the next one
+      # (`actions/cache` saves only after a successful job).
+      - name: Restore the build cache
+        id: cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry
@@ -56,14 +60,25 @@ jobs:
           test -z "$(git status --porcelain --untracked-files=normal)"
           test "$(git rev-parse HEAD)" = "$tested"
           echo "tested_commit=$tested" >> "$GITHUB_OUTPUT"
+      - name: Save the build cache
+        if: always() && steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
       # Diagnosis only (the job has already failed): where test_window_initialization's SIGILL
-      # is raised, if it was the crash.
+      # is raised, if it was the crash. That crash is seen on GitHub's hosted runners only.
       - name: Rerun the crashing test under gdb
-        if: failure() && steps.gate.outcome == 'failure'
+        if: failure() && steps.gate.outcome == 'failure' && github.server_url == 'https://github.com'
         continue-on-error: true
         run: make test-gdb T=test_window_initialization
+      # GitHub only: upload-artifact v4 and later refuse other forges, and a self-hosted forge's
+      # jobs may not reach its upload address.
       - name: Preserve test diagnostics
-        if: always()
+        if: always() && github.server_url == 'https://github.com'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: ux-gate-${{ github.sha }}

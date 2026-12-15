@@ -75,20 +75,11 @@ jobs:
         if: failure() && steps.gate.outcome == 'failure' && github.server_url == 'https://github.com'
         continue-on-error: true
         run: make test-gdb T=test_window_initialization
-      # upload-artifact v4 and later refuse any forge but GitHub; Forgejo has its own port.
+      # GitHub only: upload-artifact v4 and later refuse other forges, and a self-hosted forge's
+      # jobs may not reach its upload address.
       - name: Preserve test diagnostics
         if: always() && github.server_url == 'https://github.com'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: ux-gate-${{ github.sha }}
-          path: |
-            target/qa-artifacts/
-            target/nextest/ci/junit.xml
-          if-no-files-found: warn
-          retention-days: 14
-      - name: Preserve test diagnostics (Forgejo)
-        if: always() && github.server_url != 'https://github.com'
-        uses: https://code.forgejo.org/forgejo/upload-artifact@16871d9e8cfcf27ff31822cac382bbb5450f1e1e # v4 (v4.3.1, GHES check disabled)
         with:
           name: ux-gate-${{ github.sha }}
           path: |

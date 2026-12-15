@@ -1727,6 +1727,10 @@ pub struct AgentTerminalWindow {
     /// Every toast shown, so a test can read it and press its button.
     #[cfg(test)]
     test_toasts: RefCell<Vec<adw::Toast>>,
+    /// Each thread's one "needs approval / has a question" toast, shown or queued, and how many
+    /// asks it stands for: a later ask updates it, never stacks another, and showing the thread
+    /// or answering its asks dismisses it.
+    attention_toasts: RefCell<std::collections::HashMap<String, (adw::Toast, u32)>>,
     /// A change arrived while a reload was running: load again when it ends.
     summaries_stale: std::cell::Cell<bool>,
     /// The sidebar's "Show Archived" toggle.

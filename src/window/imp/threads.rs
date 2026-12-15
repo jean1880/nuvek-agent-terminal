@@ -787,6 +787,15 @@ fn turn_notification_id(thread: &str) -> String {
     format!("turn-{thread}")
 }
 
+/// The attention toast's text: what the one ask is, or how many are waiting.
+fn attention_toast_title(name: &str, question: bool, count: u32) -> String {
+    match (count, question) {
+        (0 | 1, true) => format!("'{name}' has a question"),
+        (0 | 1, false) => format!("'{name}' needs approval"),
+        (n, _) => format!("'{name}' has {n} requests waiting"),
+    }
+}
+
 /// Every window's thread pages as the Running Agents window lists them.
 pub(in crate::window) fn all_agent_roots() -> Vec<super::super::agents_model::Root> {
     delegation::every_window()
@@ -8434,9 +8443,7 @@ impl AgentTerminalWindow {
             finished_thread,
         );
         if withdraw_ask {
-            if let Some(app) = self.obj().application() {
-                app.withdraw_notification(&approval_notification_id(thread));
-            }
+            self.withdraw_approval_notice(thread);
         }
         if release_held {
             let weak = self.obj().downgrade();
@@ -8683,27 +8690,83 @@ impl AgentTerminalWindow {
         toast
     }
 
-    /// Bumps an interactive in-app toast when a thread needs attention and the user is away from it.
-    fn bump_thread_attention_toast(&self, page: &adw::TabPage, thread: &str, question: bool) {
+    /// Shows an interactive in-app toast when a thread needs attention and the user is away
+    /// from it. A thread has at most one such toast: a later ask while it is shown or queued
+    /// updates its count instead of stacking another.
+    pub(super) fn bump_thread_attention_toast(
+        &self,
+        page: &adw::TabPage,
+        thread: &str,
+        question: bool,
+    ) {
         let title = page.title();
-        let name = if title.is_empty() { "Thread" } else { &title };
-        let msg = if question {
-            format!("'{name}' has a question")
-        } else {
-            format!("'{name}' needs approval")
-        };
+        let name = display_title(&title);
+        let name = if name.is_empty() { "Thread" } else { name };
+        let existing = self
+            .attention_toasts
+            .borrow_mut()
+            .get_mut(thread)
+            .map(|(toast, count)| {
+                *count += 1;
+                (toast.clone(), *count)
+            });
+        if let Some((toast, count)) = existing {
+            toast.set_title(&attention_toast_title(name, question, count));
+            return;
+        }
         let thread_id = thread.to_owned();
-        self.action_toast(&msg, "Switch", 10, adw::ToastPriority::High, move |imp| {
-            imp.open_thread(&thread_id, true);
+        let toast = self.held_action_toast(
+            &attention_toast_title(name, question, 1),
+            "Switch",
+            10,
+            adw::ToastPriority::High,
+            move |imp| {
+                imp.open_thread(&thread_id, true);
+                // Switching to it is looking at it, focused or not.
+                imp.withdraw_thread_notifications(&thread_id);
+            },
+        );
+        // Gone by timeout, by its close button or by its Switch: the next ask gets a new one.
+        let obj = self.obj().downgrade();
+        let key = thread.to_owned();
+        toast.connect_dismissed(move |gone| {
+            if let Some(window) = obj.upgrade() {
+                let mut toasts = window.imp().attention_toasts.borrow_mut();
+                if toasts.get(&key).is_some_and(|(t, _)| t == gone) {
+                    toasts.remove(&key);
+                }
+            }
         });
+        self.attention_toasts
+            .borrow_mut()
+            .insert(thread.to_owned(), (toast, 1));
     }
 
-    /// Withdraws a thread's approval and turn-done notifications.
+    /// Takes down a thread's attention toast, shown or still queued.
+    fn dismiss_attention_toast(&self, thread: &str) {
+        // Out of the registry first: dismissing runs the toast's `dismissed` handler.
+        let toast = self.attention_toasts.borrow_mut().remove(thread);
+        if let Some((toast, _)) = toast {
+            toast.dismiss();
+        }
+    }
+
+    /// A thread no longer waits on the user: its approval notification and toast go.
+    pub(super) fn withdraw_approval_notice(&self, thread: &str) {
+        if let Some(app) = self.obj().application() {
+            app.withdraw_notification(&approval_notification_id(thread));
+        }
+        self.dismiss_attention_toast(thread);
+    }
+
+    /// Withdraws a thread's approval and turn-done notifications and its attention toast: the
+    /// thread was looked at (or is gone), so everything that pointed at it is addressed.
     pub(super) fn withdraw_thread_notifications(&self, thread: &str) {
         if let Some(app) = self.obj().application() {
             app.withdraw_notification(&approval_notification_id(thread));
             app.withdraw_notification(&turn_notification_id(thread));
         }
+        self.dismiss_attention_toast(thread);
     }
 
     /// Ends every live thread session on purpose (the window is closing), so each thread's
@@ -17144,5 +17207,80 @@ pub(in crate::window) mod agent_test_support {
     pub(in crate::window) fn set_waiting(window: &AgentTerminalWindow, thread: &str, on: bool) {
         window.imp().with_chat_mut(thread, |c| c.approval = on);
         window.imp().refresh_sidebar();
+    }
+}
+
+#[cfg(test)]
+mod attention_toast_tests {
+    use super::agent_test_support::{new_thread, shell_ready, thread_of};
+    use super::*;
+    use crate::availability::{AgentAvailability, Availability};
+
+    #[test]
+    fn one_ask_names_itself_and_more_are_counted() {
+        assert_eq!(attention_toast_title("T", false, 1), "'T' needs approval");
+        assert_eq!(attention_toast_title("T", true, 1), "'T' has a question");
+        assert_eq!(
+            attention_toast_title("T", true, 4),
+            "'T' has 4 requests waiting"
+        );
+    }
+
+    /// A thread's asks make one toast, not a stack; its Switch shows the thread and takes the
+    /// toast down, and so does the thread's asks being answered.
+    #[test]
+    #[ignore = "presents windows; run on a private display"]
+    fn attention_toasts_coalesce_and_clear_when_the_thread_is_looked_at() {
+        crate::testutil::gtk_init().unwrap();
+        crate::testutil::adw_init().unwrap();
+        let test = crate::window::imp::test_support::test_app("ca.nuvek.AttentionToastTest", true);
+        let ctx = glib::MainContext::default();
+        // No agent is Ready, so no thread starts a process.
+        for driver in Driver::ALL {
+            AgentAvailability::shared().set(driver, Availability::Missing);
+        }
+        let window = crate::window::imp::test_support::test_window(&test, &ctx);
+        shell_ready(&window);
+        let imp = window.imp();
+        let away = new_thread(&window);
+        let away_thread = thread_of(&window, &away);
+        let shown = new_thread(&window);
+        assert_eq!(imp.selected_page().as_ref(), Some(&shown));
+
+        let toasts = || imp.test_toasts.borrow().len();
+        let before = toasts();
+        imp.bump_thread_attention_toast(&away, &away_thread, false);
+        imp.bump_thread_attention_toast(&away, &away_thread, true);
+        imp.bump_thread_attention_toast(&away, &away_thread, false);
+        assert_eq!(toasts(), before + 1, "three asks stacked toasts");
+        let toast = imp.attention_toasts.borrow()[&away_thread].0.clone();
+        assert!(
+            toast
+                .title()
+                .is_some_and(|t| t.ends_with("has 3 requests waiting")),
+            "{:?}",
+            toast.title()
+        );
+
+        toast.emit_by_name::<()>("button-clicked", &[]);
+        crate::testutil::settle(&ctx);
+        assert_eq!(imp.selected_page().as_ref(), Some(&away), "Switch shows it");
+        assert!(
+            imp.attention_toasts.borrow().is_empty(),
+            "Switch leaves its toast up"
+        );
+
+        // A later ask is a new toast; its answer takes it down.
+        imp.bump_thread_attention_toast(&away, &away_thread, true);
+        assert_eq!(toasts(), before + 2);
+        imp.withdraw_approval_notice(&away_thread);
+        assert!(imp.attention_toasts.borrow().is_empty());
+
+        // Looking at the thread (or closing it) takes it down too.
+        imp.bump_thread_attention_toast(&away, &away_thread, false);
+        imp.withdraw_thread_notifications(&away_thread);
+        assert!(imp.attention_toasts.borrow().is_empty());
+        window.destroy();
+        crate::testutil::settle(&ctx);
     }
 }

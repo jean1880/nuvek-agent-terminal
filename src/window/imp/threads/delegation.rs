@@ -527,9 +527,7 @@ impl AgentTerminalWindow {
             withdraw = !chat.waiting_on_user();
         }
         if withdraw {
-            if let Some(app) = self.obj().application() {
-                app.withdraw_notification(&approval_notification_id(thread));
-            }
+            self.withdraw_approval_notice(thread);
         }
         if let Some((page, question)) = notify {
             let heading = if question {

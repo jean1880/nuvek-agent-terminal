@@ -21,15 +21,20 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  # Releases are built, attested and published on GitHub only; on any other host the three root
+  # jobs skip, and every job that needs them skips with them.
   gate:
+    if: github.server_url == 'https://github.com'
     uses: ./.github/workflows/quality-gate.yml
 
   # The full suite under coverage, held to the floor: no release on a partial run.
   coverage:
+    if: github.server_url == 'https://github.com'
     uses: ./.github/workflows/coverage.yml
 
   version:
     name: Version
+    if: github.server_url == 'https://github.com'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:

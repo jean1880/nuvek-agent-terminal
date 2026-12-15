@@ -1,0 +1,36 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "Monthly: each PR runs the whole CI, so fewer, larger batches; security updates still arrive at any time",
+  "schedule": ["* * 1-7 * *"],
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": ["* * 1-7 * *"]
+  },
+  "packageRules": [
+    {
+      "description": "The gtk-rs crates pin the same glib and their -sys crates, so they only build when they move together, whatever the update type",
+      "matchManagers": ["cargo"],
+      "matchPackageNames": [
+        "gtk4*",
+        "gdk4*",
+        "gsk4*",
+        "gdk-pixbuf*",
+        "glib*",
+        "gio*",
+        "gobject-sys",
+        "pango*",
+        "cairo*",
+        "graphene*",
+        "libadwaita*",
+        "vte4*",
+        "sourceview5*"
+      ],
+      "groupName": "gtk-rs"
+    },
+    {
+      "description": "The fuzz targets' own workspace moves as one",
+      "matchFileNames": ["fuzz/**"],
+      "groupName": "fuzz"
+    }
+  ]
+}

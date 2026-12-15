@@ -2937,6 +2937,10 @@ pub(super) mod tests {
             profile.disabled = true;
             profile.command = "/nonexistent/schedule-test-agent".into();
         }
+        // Start-up detection ends on its own: where no agent is installed it puts up the welcome
+        // page, which would hide the thread and take its focus mid-test. Let it end first, so
+        // the shell below replaces it.
+        assert!(pump_until(&ctx, 20, || !imp.detecting.get()));
         imp.finish_shell(None);
         imp.reveal_shell();
         imp.config.borrow_mut().notify_scheduled = false;

@@ -830,7 +830,7 @@ pub struct KeyFileHold(Option<std::sync::Arc<agent_kit::provider_key::KeyFile>>)
 
 impl KeyFileHold {
     /// The file's path, if it holds one.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     pub fn path(&self) -> Option<&std::path::Path> {
         self.0
             .as_deref()

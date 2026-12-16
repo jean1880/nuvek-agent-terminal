@@ -54,15 +54,9 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant};
 
-use agent_core::delegation::authority::RevocationEvent;
-use agent_core::delegation::ids::{OperationId, WorkerId};
-use agent_core::delegation::operation::OperationState;
 use agent_core::event::{Envelope, Event};
 
-use crate::store::delegation_typed::{
-    Accept, Accepted, AckRequest, AckResult, Completed, Completion, DispatchFact, PublishEvent,
-    Published, Reconciled, Reserved, Revoked, Verdict,
-};
+use crate::store::delegation_typed::{Accept, Accepted, Verdict};
 use crate::store::{
     Batch, ProviderThreadId, Result, SearchIndex, Store, StoreError, INDEX_BUDGET, SLOW_WRITE,
 };
@@ -740,76 +734,6 @@ impl StoreWriter {
         self.durable_call("accept a delegated operation", move |s| {
             s.accept_delegation(&accept)
         })
-    }
-
-    /// Step 2: reserve a dispatch ([`Store::reserve_delegation_dispatch`]).
-    pub fn delegation_reserve(&self, op: OperationId) -> Receiver<Result<Verdict<Reserved>>> {
-        self.durable_call("reserve a delegated dispatch", move |s| {
-            s.reserve_delegation_dispatch(&op)
-        })
-    }
-
-    /// Step 4: record a dispatch fact ([`Store::record_delegation_dispatch`]).
-    pub fn delegation_record(
-        &self,
-        op: OperationId,
-        fact: DispatchFact,
-    ) -> Receiver<Result<OperationState>> {
-        self.durable_call("record a delegated dispatch", move |s| {
-            s.record_delegation_dispatch(&op, &fact)
-        })
-    }
-
-    /// Step 5: complete a run ([`Store::complete_delegation_run`]).
-    pub fn delegation_complete(&self, completion: Completion) -> Receiver<Result<Completed>> {
-        self.durable_call("complete a delegated run", move |s| {
-            s.complete_delegation_run(&completion)
-        })
-    }
-
-    /// Step 6: revoke ([`Store::revoke_delegation`]).
-    pub fn delegation_revoke(
-        &self,
-        root_worker: WorkerId,
-        event: RevocationEvent,
-    ) -> Receiver<Result<Revoked>> {
-        self.durable_call("revoke delegated authority", move |s| {
-            s.revoke_delegation(&root_worker, &event)
-        })
-    }
-
-    /// A mailbox ACK ([`Store::acknowledge_delegation_messages`]).
-    pub fn delegation_ack(&self, ack: AckRequest) -> Receiver<Result<Verdict<AckResult>>> {
-        self.durable_call("acknowledge delegated messages", move |s| {
-            s.acknowledge_delegation_messages(&ack)
-        })
-    }
-
-    /// Startup reconciliation ([`Store::reconcile_delegation_after_restart`]).
-    pub fn delegation_reconcile(&self) -> Receiver<Result<Reconciled>> {
-        self.durable_call("reconcile delegation after a restart", |s| {
-            s.reconcile_delegation_after_restart()
-        })
-    }
-
-    /// Closing a thread's delegation before its deletion ([`Store::close_and_revoke_for_delete`]).
-    pub fn delegation_close_for_delete(&self, thread: String) -> Receiver<Result<Option<Revoked>>> {
-        self.durable_call("close delegation for a deletion", move |s| {
-            s.close_and_revoke_for_delete(&thread)
-        })
-    }
-
-    /// Publishes one event with its links ([`Store::publish_delegation_event`]): an ordinary
-    /// (batched) write whose seq is handed back only once its batch committed.
-    pub fn delegation_publish(&self, event: PublishEvent) -> Receiver<Result<Published>> {
-        let ends = ends_items(&event.envelope).then(|| event.thread.clone());
-        let answer = self.call_result("publish a delegated event", move |s| {
-            s.publish_delegation_event(&event)
-        });
-        if let Some(thread) = ends {
-            self.index_for_search(&thread);
-        }
-        answer
     }
 
     /// Queues indexing `thread` for search ([`Store::index_thread`], at most [`INDEX_BUDGET`]

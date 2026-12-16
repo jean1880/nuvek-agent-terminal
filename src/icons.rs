@@ -11,8 +11,8 @@
 //! "hero" icons (status pages) are rasterised from the SVG at the exact device size instead:
 //! see [`hero_paintable`].
 
-// Constants name bundled glyphs ahead of the buttons and rows that will use them.
-#![allow(dead_code)]
+// `tests/icons.rs` compiles this module on its own, where most of it goes unused.
+#![cfg_attr(test, allow(dead_code))]
 
 use std::cell::{Cell, RefCell};
 
@@ -48,20 +48,23 @@ pub fn set_hero_tint(hex: String) {
 /// The fill the bundled symbolic SVGs are authored with, replaced by [`HERO_TINT`].
 const SVG_INK: &str = "#2e3436";
 
+// The brand marks reach the app through `Driver::info().brand_icon`; these names are the
+// icon test's.
+#[cfg(test)]
 pub const CLAUDE_ICON: &str = "agent-claude-symbolic";
+#[cfg(test)]
 pub const AGY_ICON: &str = "agent-agy-symbolic";
 pub const CODEX_ICON: &str = "agent-codex-symbolic";
+#[cfg(test)]
 pub const LOCAL_ICON: &str = "agent-local-symbolic";
 pub const THINKING_ICON: &str = "agent-thinking-symbolic";
 pub const MCP_ICON: &str = "agent-mcp-symbolic";
 pub const SUBAGENT_ICON: &str = "agent-subagent-symbolic";
+#[cfg(test)]
 pub const APP_ICON: &str = "ca.nuvek.AgentTerminal-symbolic";
 /// [`APP_ART`] by icon name, for widgets that take a name at a large size (About).
 pub const APP_ICON_COLOUR: &str = "ca.nuvek.AgentTerminal";
-// Original glyphs for features whose buttons and rows are still being wired.
-pub const HANDOFF_ICON: &str = "agent-handoff-symbolic";
 pub const COMPACT_ICON: &str = "agent-compact-symbolic";
-pub const USAGE_ICON: &str = "agent-usage-symbolic";
 pub const WORKTREE_ICON: &str = "agent-worktree-symbolic";
 pub const CHECKPOINT_ICON: &str = "agent-checkpoint-symbolic";
 pub const EXTERNAL_ICON: &str = "agent-external-symbolic";
@@ -76,10 +79,9 @@ pub const PIN_ICON: &str = "agent-pin-symbolic";
 /// the constants above; the test proves each has a file. Every other name is a plain literal
 /// at its use site (`at-…` copies of Adwaita glyphs), covered by the source scan in
 /// `tests/icons.rs`.
+#[cfg(test)]
 pub const ICONS: &[&str] = &[
-    HANDOFF_ICON,
     COMPACT_ICON,
-    USAGE_ICON,
     WORKTREE_ICON,
     CHECKPOINT_ICON,
     EXTERNAL_ICON,

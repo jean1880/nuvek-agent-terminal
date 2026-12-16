@@ -1196,7 +1196,7 @@ pub struct ProfileModels {
 }
 
 impl ProfileModels {
-    #[cfg_attr(not(test), allow(dead_code))] // the app groups by profile (`grouped`)
+    #[cfg(test)] // the app groups by profile (`grouped`)
     pub fn new(
         catalog: Rc<ModelCatalog>,
         source_of: Rc<dyn Fn(Driver) -> Option<ServerSource>>,

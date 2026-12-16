@@ -623,6 +623,7 @@ impl Activity {
     }
 
     /// The track a worker's envelopes go to, made when first seen.
+    #[cfg(test)]
     pub fn worker_track(&self, worker: &str) -> Option<TrackId> {
         self.by_key.get(worker).copied()
     }

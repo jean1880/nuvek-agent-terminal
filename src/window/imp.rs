@@ -5827,7 +5827,7 @@ impl AgentTerminalWindow {
 
         let git = adw::PreferencesPage::builder()
             .title("Git")
-            .icon_name("agent-checkpoint-symbolic")
+            .icon_name(crate::icons::CHECKPOINT_ICON)
             .build();
         let history = adw::PreferencesGroup::builder()
             .title("Checkpoints and Worktrees")

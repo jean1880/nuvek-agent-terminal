@@ -1156,10 +1156,6 @@ impl LocalAdapter {
         self
     }
 
-    pub fn child_policy(&self) -> Option<&LocalChildPolicy> {
-        self.child.as_ref()
-    }
-
     fn write(command: &Command) -> Result<Vec<Action>, AdapterError> {
         serde_json::to_string(command)
             .map(|line| vec![Action::Write(vec![line])])

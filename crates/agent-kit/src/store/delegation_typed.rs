@@ -2563,24 +2563,6 @@ impl Store {
         }))
     }
 
-    /// The cursor a reader holds after `seq` for `filter` (e.g. right after a publication).
-    pub fn delegation_cursor(
-        &self,
-        root_worker: &WorkerId,
-        filter: &PageFilter,
-        seq: u64,
-    ) -> Result<Cursor> {
-        let root = self
-            .delegation_root_of_worker(root_worker)?
-            .ok_or_else(|| StoreError::NotFound(root_worker.to_string()))?;
-        Ok(encode_cursor(&CursorPayload {
-            root: root_worker.clone(),
-            stream_epoch: u64_of(root.stream_epoch),
-            last_seq: seq,
-            filter_digest: agent_core::delegation::page::filter_digest(filter),
-        }))
-    }
-
     // ---- mailbox ACK ----
 
     /// A durable ACK: idempotent on its key (a retry replays the stored outcome and

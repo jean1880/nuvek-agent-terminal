@@ -1085,7 +1085,7 @@ impl ChatSession {
     ///   driver and `open.model` when there is none.
     /// - `approval` (agy): the socket exported to the process; envelopes for its requests flow
     ///   through this session.
-    #[cfg_attr(not(test), allow(dead_code))] // exercised by tests; kept as API
+    #[cfg(test)]
     pub fn new(
         adapter: Box<dyn Adapter>,
         open: OpenSession,
@@ -1107,6 +1107,7 @@ impl ChatSession {
 
     /// [`Self::new`] with the profile's environment applied to every process it starts, and
     /// agy's approval as an [`Approval`] (so a socket that could not be bound says why).
+    #[cfg(test)]
     pub fn with_env(
         adapter: Box<dyn Adapter>,
         open: OpenSession,

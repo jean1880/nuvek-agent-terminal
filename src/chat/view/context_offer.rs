@@ -33,7 +33,7 @@ impl ContextOffer {
         let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
         card.add_css_class("context-offer");
         let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-        let icon = gtk4::Image::from_icon_name("agent-compact-symbolic");
+        let icon = gtk4::Image::from_icon_name(crate::icons::COMPACT_ICON);
         icon.add_css_class("context-offer-icon");
         icon.set_valign(gtk4::Align::Start);
         icon.set_accessible_role(gtk4::AccessibleRole::Presentation);

@@ -44,9 +44,6 @@ impl Supervisor {
                 state.controls.retain(|_, c| !tree.contains(&c.worker));
                 state.roots.remove(root);
                 state.threads.remove(&thread);
-                state.wakes.remove(root);
-                state.wake_armed.remove(root);
-                state.wake_fallback.remove(root);
             } else {
                 for id in &tree {
                     let observed = self.no_observed_calls();
@@ -73,9 +70,6 @@ impl Supervisor {
                     state.delivery_holds.remove(id);
                     state.controls.retain(|_, c| &c.worker != id);
                     // Its fence stays: work still in flight from before the close is void.
-                    if let Some(queue) = state.wakes.get_mut(root) {
-                        queue.forget_worker(id);
-                    }
                 }
             }
         }

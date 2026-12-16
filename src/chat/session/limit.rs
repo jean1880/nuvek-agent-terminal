@@ -51,7 +51,7 @@ impl Inner {
     fn continue_after_limit(self: &Rc<Self>) -> ContinueOutcome {
         // A thread on another machine never continues on its own: that would start its agent
         // there with nobody asking. The user's next message does.
-        if self.child.is_some() || self.wakes_held.get() || self.remote.is_some() {
+        if self.child.is_some() || self.stopped_by_user.get() || self.remote.is_some() {
             return ContinueOutcome::Refused;
         }
         // A delegation root may need a rebind first: the hook starts it and says no.

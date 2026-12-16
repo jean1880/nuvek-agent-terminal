@@ -43,7 +43,6 @@ mod limit;
 mod reply_questions;
 mod scheduled;
 
-pub(crate) use delegated::{HeldNews, TakenNews, WakeOutcome};
 pub(crate) use limit::ContinueOutcome;
 pub(crate) use scheduled::ScheduledOutcome;
 
@@ -168,9 +167,6 @@ struct PendingStart {
     generation: u64,
     writes: Vec<String>,
     prompts: Vec<QueuedPrompt>,
-    /// Sub-agent news riding on those messages: settled once the writes reach a process, given
-    /// back (by being dropped) when they never do.
-    news: Vec<TakenNews>,
     /// A scheduled prompt rode in `writes`: if the hook check fails, cancel it rather than
     /// sending an unattended turn into a hookless process.
     has_scheduled: bool,
@@ -593,22 +589,15 @@ struct Inner {
     lifecycle_listener: RefCell<Option<crate::chat::LifecycleListener>>,
     /// The running process has taken a prompt (reset by every start).
     prompted: Cell<bool>,
-    /// Whom to tell, once, that nothing blocks a wake any more
-    /// ([`ChatSession::when_unblocked`]), and whether a look is queued.
-    unblocked: RefCell<Option<Box<dyn FnOnce()>>>,
-    unblock_look_queued: Cell<bool>,
-    /// The user stopped this root (Stop, with or without a delegation supervisor): no sub-agent
-    /// news wakes it, and no usage-limit continuation starts, until the user speaks again.
-    wakes_held: Cell<bool>,
-    /// Sub-agent news the supervisor holds for the user while this root is in dangerous
-    /// permissive mode ([`delegated::HeldNews`]).
-    held_news: RefCell<Option<Rc<dyn delegated::HeldNews>>>,
+    /// The user stopped this root: no usage-limit continuation or scheduled run starts until
+    /// the user speaks again.
+    stopped_by_user: Cell<bool>,
     /// The start generation whose process reported its native session (`Event::SessionStarted`):
     /// a Codex prompt to that live process is written at once, never held in the adapter's own
     /// queue. Cleared by every start and every teardown.
     provider_session_up: Cell<Option<u64>>,
-    /// The window waits for this thread's usage limit to reset (`continue_after_limit`): sub-agent
-    /// news does not wake it meanwhile; only the continuation starts a turn. Cleared by the window
+    /// The window waits for this thread's usage limit to reset (`continue_after_limit`): only
+    /// the continuation starts a turn meanwhile. Cleared by the window
     /// (which ends its wait once a switch's new agent is up) and by the agent working again
     /// ([`agent_core::limit_wait::limit_over`]); never by a switch alone, which may roll back.
     limit_waiting: Cell<bool>,
@@ -868,7 +857,7 @@ impl InFlight {
         (work.is_some(), work.map_or("", words))
     }
 
-    fn wake_reason(self) -> &'static str {
+    fn blocker_reason(self) -> &'static str {
         match self {
             Self::Starting => "the agent is starting",
             Self::Stopping => "the agent is stopping",
@@ -1418,10 +1407,7 @@ impl ChatSession {
             lifecycle_told: Cell::new(crate::chat::Lifecycle::default()),
             lifecycle_listener: RefCell::new(None),
             prompted: Cell::new(false),
-            unblocked: RefCell::new(None),
-            unblock_look_queued: Cell::new(false),
-            wakes_held: Cell::new(false),
-            held_news: RefCell::new(None),
+            stopped_by_user: Cell::new(false),
             provider_session_up: Cell::new(None),
             limit_waiting: Cell::new(false),
             switch_continuation: RefCell::new(None),
@@ -1607,7 +1593,7 @@ impl ChatSession {
 
     /// Stops the running turn for a switch the user confirmed ("Stop and Switch"): not a Stop of
     /// the thread, so it is not held from continuing on its own (the switch's own continuation,
-    /// sub-agent news, a later usage-limit continuation), as the user's Stop holds it.
+    /// a later usage-limit continuation), as the user's Stop holds it.
     pub(crate) fn interrupt_for_switch(&self) {
         self.inner.end_pending_switch();
         self.inner.command(Command::Interrupt);
@@ -1639,7 +1625,7 @@ impl ChatSession {
     }
 
     /// The window waits (or no longer waits) for this thread's usage limit to reset: while it
-    /// does, sub-agent news does not wake the agent; only the continuation does.
+    /// does, a scheduled run waits; only the continuation starts a turn.
     pub(crate) fn set_limit_wait(&self, waiting: bool) {
         self.inner.limit_waiting.set(waiting);
     }
@@ -1932,7 +1918,6 @@ impl Inner {
     /// [`Self::emit`] for an event of `origin`, the run a worker was in when it came, whatever
     /// run it is in by now.
     fn emit_in(&self, origin: Option<agent_core::delegation::scope::Scope>, mut env: Envelope) {
-        self.look_for_unblock();
         if let (Event::ControlResult { .. }, Some(id)) = (&env.event, env.request.as_deref()) {
             let asked = self.control_replies.borrow_mut().remove(id);
             if let Some(reply) = asked {
@@ -2299,7 +2284,6 @@ impl Inner {
                 if let Some(hooks) = &self.hooks {
                     hooks.mode_changed(*mode);
                 }
-                self.wake_mode_changed(*mode);
             }
             Event::CommandsChanged { commands } => {
                 self.state.borrow_mut().commands = commands.as_slice().into();
@@ -2790,7 +2774,6 @@ impl Inner {
             generation,
             writes: Vec::new(),
             prompts: Vec::new(),
-            news: Vec::new(),
             has_scheduled: false,
         });
         self.state.borrow_mut().alive = true;
@@ -2822,13 +2805,8 @@ impl Inner {
         // A sink can re-enter while the refusal is said (stop the session, or replace it with a
         // new start whose own proof is still out). So the hookless launch is fixed before
         // anything is emitted, and spawned only if this start is still the session's afterwards.
-        let (writes, prompts, news, spec) = match verdict {
-            Ok(()) => (
-                pending.writes,
-                pending.prompts,
-                pending.news,
-                self.launch_spec(),
-            ),
+        let (writes, prompts, spec) = match verdict {
+            Ok(()) => (pending.writes, pending.prompts, self.launch_spec()),
             Err(reason) => {
                 let refused = self.refuse_unproven_hook(reason);
                 let scheduled = pending.has_scheduled;
@@ -2854,16 +2832,16 @@ impl Inner {
                     if self.generation.get() != generation || self.stopping.get() {
                         return;
                     }
-                    (Vec::new(), Vec::new(), Vec::new(), spec)
+                    (Vec::new(), Vec::new(), spec)
                 } else {
-                    (pending.writes, pending.prompts, pending.news, spec)
+                    (pending.writes, pending.prompts, spec)
                 }
             }
         };
         if self.generation.get() != generation || self.stopping.get() {
             return;
         }
-        self.spawn_spec_with_writes(generation, spec, writes, prompts, news);
+        self.spawn_spec_with_writes(generation, spec, writes, prompts);
     }
 
     /// The hook could not be proven right before a start: agy runs without the skip flag and
@@ -2924,7 +2902,7 @@ impl Inner {
     }
 
     fn spawn_spec(self: &Rc<Self>, generation: u64, spec: SpawnSpec) {
-        self.spawn_spec_with_writes(generation, spec, Vec::new(), Vec::new(), Vec::new());
+        self.spawn_spec_with_writes(generation, spec, Vec::new(), Vec::new());
     }
 
     fn spawn_spec_with_writes(
@@ -2933,17 +2911,16 @@ impl Inner {
         mut spec: SpawnSpec,
         writes: Vec<String>,
         prompts: Vec<QueuedPrompt>,
-        news: Vec<TakenNews>,
     ) {
         // A model server's key never enters the agent's environment: it goes to a key file for
         // this one process, written off the main thread before the spawn.
         if let Some(key) = crate::agent_proc::take_provider_key(&mut spec) {
-            self.spawn_with_key_file(generation, spec, key, writes, prompts, news);
+            self.spawn_with_key_file(generation, spec, key, writes, prompts);
             return;
         }
         if self.adapter.borrow().driver() != Driver::Agy || self.hooks.is_none() {
             self.spawn_spec_now(generation, spec, None);
-            self.flush_or_keep(generation, writes, prompts, news);
+            self.flush_or_keep(generation, writes, prompts);
             return;
         }
         let Some(hooks) = self.hooks.clone() else {
@@ -2982,7 +2959,6 @@ impl Inner {
             generation,
             writes,
             prompts,
-            news,
             has_scheduled: false,
         });
         self.state.borrow_mut().alive = true;
@@ -3063,7 +3039,7 @@ impl Inner {
                 return;
             }
             inner.spawn_spec_now(generation, spec, Some(facts));
-            inner.flush_or_keep(generation, pending.writes, pending.prompts, pending.news);
+            inner.flush_or_keep(generation, pending.writes, pending.prompts);
         });
     }
 
@@ -3077,13 +3053,11 @@ impl Inner {
         key: String,
         writes: Vec<String>,
         prompts: Vec<QueuedPrompt>,
-        news: Vec<TakenNews>,
     ) {
         *self.starting.borrow_mut() = Some(PendingStart {
             generation,
             writes,
             prompts,
-            news,
             has_scheduled: false,
         });
         self.state.borrow_mut().alive = true;
@@ -3105,7 +3079,7 @@ impl Inner {
                 Ok(file) => {
                     spec.key_file = file;
                     inner.spawn_spec_now(generation, spec, None);
-                    inner.flush_or_keep(generation, pending.writes, pending.prompts, pending.news);
+                    inner.flush_or_keep(generation, pending.writes, pending.prompts);
                 }
                 Err(reason) => {
                     let message = format!("The agent was not started: {reason}.");
@@ -3114,12 +3088,7 @@ impl Inner {
                     // next.
                     if inner.rollback.borrow().is_some() {
                         inner.not_spawned(message);
-                        inner.flush_or_keep(
-                            generation,
-                            pending.writes,
-                            pending.prompts,
-                            pending.news,
-                        );
+                        inner.flush_or_keep(generation, pending.writes, pending.prompts);
                         return;
                     }
                     // Any other start ends as a refused one always has.
@@ -3134,23 +3103,12 @@ impl Inner {
     /// After a held start's spawn: its writes go to the process, or, when it did not spawn (a
     /// failed spawn may already have rolled back to the previous agent), the messages behind
     /// them are queued again.
-    fn flush_or_keep(
-        &self,
-        generation: u64,
-        writes: Vec<String>,
-        prompts: Vec<QueuedPrompt>,
-        news: Vec<TakenNews>,
-    ) {
+    fn flush_or_keep(&self, generation: u64, writes: Vec<String>, prompts: Vec<QueuedPrompt>) {
         let spawned = self.generation.get() == generation
             && self.proc.borrow().as_ref().is_some_and(|p| p.is_alive());
         if spawned {
             self.flush_start_writes(generation, writes);
-            for news in news {
-                self.news_delivered(news);
-            }
         } else {
-            // Given back before the messages are queued again, so the resend can take it.
-            drop(news);
             self.keep_unsent_prompts(prompts);
         }
     }
@@ -3390,7 +3348,6 @@ impl Inner {
                 agent_core::text::truncate_bytes(line, REMOTE_STDERR_LINE_BYTES).to_owned(),
             );
         }
-        self.look_for_unblock();
         // Every raw line, in arrival order, before agy's hold (read-back; memory only).
         if let Some(hooks) = &self.hooks {
             hooks.line(
@@ -4412,7 +4369,7 @@ impl Inner {
             // usage limit) owns it now.
             if inner.generation.get() == generation
                 && inner.startable_now()
-                && !inner.wakes_held.get()
+                && !inner.stopped_by_user.get()
                 && !inner.limit_waiting.get()
             {
                 if inner.start_unasked() {
@@ -5108,22 +5065,12 @@ impl Inner {
             .item(item.clone()),
         );
         if self.root_prompt_allowed() {
-            // Held sub-agent news rides on a live message as on any other the user sends.
-            let news = self.news_for_prompt(text, false);
-            let sent = news.as_ref().map_or_else(
-                || text.to_owned(),
-                |news| agent_core::delegation::wake::with_user_prompt(news.text(), text),
-            );
             let accepted = self.command(Command::Steer {
                 attachments: input.wire(),
-                text: sent.clone(),
+                text: text.to_owned(),
             });
-            // Kept before settling, so news given back is taken out of the replayed copy too.
             if accepted {
-                self.remember_pre_init_prompt(&sent, None, &input.images);
-            }
-            self.settle_news(news, accepted, &sent, text);
-            if accepted {
+                self.remember_pre_init_prompt(text, None, &input.images);
                 return;
             }
         }
@@ -5221,11 +5168,9 @@ impl Inner {
             .item(item.clone()),
         );
 
-        let news = self.news_for_prompt(text, handoff.is_some());
-        let sent = match (&handoff, &news) {
-            (Some(h), _) => provider_message_with_handoff(&h.summary, &h.fence, text),
-            (None, Some(news)) => agent_core::delegation::wake::with_user_prompt(news.text(), text),
-            (None, None) => text.to_owned(),
+        let sent = match &handoff {
+            Some(h) => provider_message_with_handoff(&h.summary, &h.fence, text),
+            None => text.to_owned(),
         };
         let queued = QueuedPrompt {
             item_id: item,
@@ -5235,7 +5180,6 @@ impl Inner {
             for_switch: false,
         };
         let accepted = self.dispatch_in_flight(&sent, handoff, &input.images);
-        self.settle_news(news, accepted, &sent, text);
         if accepted {
             self.note_unspawned_prompt(queued);
         } else {
@@ -5518,20 +5462,15 @@ impl Inner {
             } else {
                 self.pending_handoff.borrow().clone()
             };
-            let news = self.news_for_prompt(&queued.text, handoff.is_some());
-            let sent = match (&handoff, &news) {
-                (Some(h), _) => provider_message_with_handoff(&h.summary, &h.fence, &queued.text),
-                (None, Some(news)) => {
-                    agent_core::delegation::wake::with_user_prompt(news.text(), &queued.text)
-                }
-                (None, None) => queued.text.clone(),
+            let sent = match &handoff {
+                Some(h) => provider_message_with_handoff(&h.summary, &h.fence, &queued.text),
+                None => queued.text.clone(),
             };
             let queued = QueuedPrompt {
                 stored: true,
                 ..queued
             };
             let accepted = self.dispatch_in_flight(&sent, handoff, &queued.images);
-            self.settle_news(news, accepted, &sent, &queued.text);
             if !accepted {
                 self.hold_queued_prompt(queued);
                 return;
@@ -5589,7 +5528,6 @@ impl Inner {
             }
             at
         }?;
-        self.look_for_unblock();
         self.queued_prompts.borrow_mut().remove(at)
     }
 
@@ -5599,7 +5537,6 @@ impl Inner {
     }
 
     fn pop_queued_input(&self) -> Option<(String, PromptInput)> {
-        self.look_for_unblock();
         let queued = self.queued_prompts.borrow_mut().pop_back()?;
         // The last message a dropped switch held was taken back: nothing is held any more.
         if self.switch_marked() == 0 {
@@ -6355,7 +6292,7 @@ impl Inner {
         let sent = self.adapter.borrow().driver() == driver && self.state.borrow().alive;
         if sent {
             // The user asked for the work to go on here: a stop the switch made is over.
-            self.wakes_held.set(false);
+            self.stopped_by_user.set(false);
             self.send_prompt_now(super::SWITCH_CONTINUATION);
         }
         self.settle_carried(sent);
@@ -8273,9 +8210,9 @@ impl ChatBackend for ChatSession {
 
     fn interrupt(&self) {
         // The user stopped this root, delegation or not: nothing continues it on its own (a
-        // usage-limit continuation, sub-agent news, scheduled runs) until the user speaks again.
+        // usage-limit continuation, scheduled runs) until the user speaks again.
         if self.inner.child.is_none() {
-            self.inner.wakes_held.set(true);
+            self.inner.stopped_by_user.set(true);
         }
         if let Some(schedule_id) = self.inner.active_schedule.borrow_mut().take() {
             let mut stopped = self.inner.stopped_schedules.borrow_mut();

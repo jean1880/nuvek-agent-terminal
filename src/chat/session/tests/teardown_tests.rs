@@ -114,7 +114,6 @@ fn plant_unspawned(
             stored,
             for_switch: false,
         }],
-        news: Vec::new(),
         has_scheduled: false,
     });
 }

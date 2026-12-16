@@ -556,7 +556,7 @@ pub struct ScheduleState<'a> {
     pub in_worktree: bool,
     pub mode: Mode,
     pub child: bool,
-    pub wakes_held: bool,
+    pub stopped_by_user: bool,
     pub limit_waiting: bool,
     pub has_open_approval: bool,
     pub busy_reason: Option<&'a str>,
@@ -619,7 +619,7 @@ pub fn decide(state: &ScheduleState<'_>) -> ScheduleDecision {
             ScheduleDecision::Defer("waiting for usage limit reset".to_owned())
         };
     }
-    if state.wakes_held {
+    if state.stopped_by_user {
         return if past_grace {
             ScheduleDecision::Skip(LastOutcome::SkippedBusy)
         } else {
@@ -804,7 +804,7 @@ mod tests {
             in_worktree: false,
             mode: Mode::Plan,
             child: false,
-            wakes_held: false,
+            stopped_by_user: false,
             limit_waiting: false,
             has_open_approval: false,
             busy_reason: None,

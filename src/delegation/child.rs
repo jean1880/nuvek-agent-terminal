@@ -1076,11 +1076,9 @@ impl Supervisor {
             }),
             Some(EventCategory::Lifecycle),
         );
-        let failed_worker = worker.clone();
         let failed = self
             .services
             .durable("fail delegated worker", move |s| {
-                let mut published = None;
                 let at = super::supervisor::now();
                 if let Some(run) = run {
                     s.end_delegation_run_if_open(run.as_str(), "failed", Some(&e.message), at)?;
@@ -1090,26 +1088,18 @@ impl Supervisor {
                 {
                     s.set_delegation_worker_state(worker.as_str(), "failed", Some(&e.message), at)?;
                     if let Some(notice) = &notice {
-                        published = Some(s.publish_delegation_event(notice)?.seq);
+                        s.publish_delegation_event(notice)?;
                     }
                 }
                 if let Some(operation) = operation {
                     s.record_delegation_dispatch(&operation, &DispatchFact::Failed(e))?;
                 }
-                Ok(published)
+                Ok(())
             })
             .await;
-        match failed {
-            // Its parent hears why, as from the failure event on its page.
-            Ok(Some(seq)) => self.queue_wake(
-                &failed_worker,
-                None,
-                agent_core::delegation::wake::Outcome::Failed,
-                &reason,
-                agent_core::delegation::wake::Shown::Event(seq),
-            ),
-            Ok(None) => {}
-            Err(_) => (self.services.report)("Delegated worker stopped, but its failure state could not be committed. Its durable outcome remains unknown."),
+        // On success its parent reads why from the failure event on its page.
+        if failed.is_err() {
+            (self.services.report)("Delegated worker stopped, but its failure state could not be committed. Its durable outcome remains unknown.");
         }
     }
     /// Ends the open run of each stopped worker as interrupted, unless it already ended. Call

@@ -48,8 +48,8 @@ impl ChatSession {
     }
 
     /// Whether the user stopped this thread and has not spoken since.
-    pub(crate) fn is_wakes_held(&self) -> bool {
-        self.inner.wakes_held.get()
+    pub(crate) fn is_stopped_by_user(&self) -> bool {
+        self.inner.stopped_by_user.get()
     }
 
     /// Whether the thread is currently waiting for a usage-limit reset.
@@ -87,7 +87,7 @@ impl Inner {
         if self.remote.is_some() {
             return ScheduledOutcome::Refused("a remote thread cannot run a scheduled prompt");
         }
-        if self.wakes_held.get() {
+        if self.stopped_by_user.get() {
             return ScheduledOutcome::Refused("the thread was stopped");
         }
         if self.state.borrow().mode == Mode::Bypass

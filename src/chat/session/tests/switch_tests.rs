@@ -233,7 +233,7 @@ fn a_stop_drops_a_switch_continuation_still_armed() {
             "{:?}",
             prompts(&s.log)
         );
-        assert!(s.session.inner.wakes_held.get(), "still stopped");
+        assert!(s.session.inner.stopped_by_user.get(), "still stopped");
         s.session.shutdown(false);
     });
 }

@@ -5,7 +5,6 @@
 //! session's own queue (`queued_prompts`). A delivery that cannot be written now is refused, and
 //! the supervisor, which owns every deferred delivery, decides what happens to it.
 
-use gtk4::glib;
 use std::rc::Rc;
 
 use agent_core::adapter::{Adapter, Command, Control, Driver, Mode, OpenSession};
@@ -63,10 +62,6 @@ fn message_id(input: &DelegatedInput) -> Option<MessageId> {
 /// Why a turn nobody typed would start ([`Inner::turn_blocker`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TurnPurpose {
-    /// Sub-agent news. It waits for the user's next prompt to carry a pending handoff (a handoff
-    /// frames what rides with it as the user's message), never runs while the thread waits for
-    /// its usage limit, and never restarts a process that exited on its own.
-    Wake,
     /// The thread continuing once its usage limit reset: the one turn the limit wait is for. It
     /// carries a pending handoff itself, and starts a process that exited meanwhile again.
     LimitContinue,
@@ -75,106 +70,7 @@ pub(super) enum TurnPurpose {
     Scheduled,
 }
 
-/// What became of sub-agent news offered to a root session ([`ChatSession::wake_with`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum WakeOutcome {
-    /// Posted as a notice, and a turn started with it.
-    Started,
-    /// A prompt cannot be sent now; offer it again later.
-    Busy,
-    /// Never: the user stopped this root and has not spoken since, or it is not a root.
-    Held,
-    /// Not sent: the root is in dangerous permissive mode, which never runs a turn nobody asked
-    /// for. The supervisor keeps it, tells the thread, and installs [`HeldNews`] so the user's
-    /// next message carries it or leaving the mode offers it again; it is not retried on a timer.
-    HeldForUser,
-}
-
-/// Sub-agent news a root in dangerous permissive mode holds for the user, kept by the
-/// supervisor ([`ChatSession::hold_news_for_user`]). Called with no session borrow held.
-pub(crate) trait HeldNews {
-    /// Takes what waits now, framed and redacted within `WAKE_BUDGET`; `None` when nothing does
-    /// or it cannot be given now.
-    fn take(&self) -> Option<TakenNews>;
-    /// The root left dangerous permissive mode: what waits is offered as an ordinary wake.
-    fn release(&self);
-}
-
-/// News taken from the supervisor's queue to ride on a user's prompt. Dropped without
-/// [`Self::delivered`] (the prompt never reached a process, whichever path dropped it), it is
-/// given back exactly once.
-pub(crate) struct TakenNews {
-    text: String,
-    give_back: Option<Box<dyn FnOnce()>>,
-}
-
-impl TakenNews {
-    /// `text` (the framed news, `wake::frame`), and how to put it back in the queue.
-    pub(crate) fn new(text: String, give_back: Box<dyn FnOnce()>) -> Self {
-        Self {
-            text,
-            give_back: Some(give_back),
-        }
-    }
-
-    /// The framed news.
-    pub(crate) fn text(&self) -> &str {
-        &self.text
-    }
-
-    /// It reached the agent: never given back. Returns the text, for its notice.
-    fn delivered(mut self) -> String {
-        self.give_back = None;
-        std::mem::take(&mut self.text)
-    }
-}
-
-impl Drop for TakenNews {
-    fn drop(&mut self) {
-        if let Some(give_back) = self.give_back.take() {
-            give_back();
-        }
-    }
-}
-
 impl ChatSession {
-    /// Offers a root the framed, redacted news of its sub-agents (`wake::frame`). If nothing
-    /// is in the way it is posted to the thread as a notice and starts a turn as the agent's
-    /// input; a suspended process is resumed for it. Never queued here: on `Busy` the
-    /// supervisor keeps it and offers it again.
-    pub(crate) fn wake_with(&self, text: &str) -> WakeOutcome {
-        self.inner.wake_with(text)
-    }
-
-    /// The user stopped this root: no sub-agent news wakes it until the user speaks again.
-    pub(crate) fn hold_wakes(&self) {
-        self.inner.wakes_held.set(true);
-    }
-
-    /// Whether the user stopped this root and has not spoken to it since.
-    pub(crate) fn wakes_held(&self) -> bool {
-        self.inner.wakes_held.get()
-    }
-
-    /// What keeps a wake from starting a turn now, if anything: the first reason found.
-    pub(crate) fn wake_blocker(&self) -> Option<&'static str> {
-        self.inner.wake_blocker()
-    }
-
-    /// Calls `then` once, from the main context, when nothing blocks a wake any more
-    /// ([`Self::wake_blocker`]). A later call replaces an earlier one. A transition that says
-    /// nothing is not seen, so a caller that must not be stranded keeps a fallback of its own.
-    pub(crate) fn when_unblocked(&self, then: Box<dyn FnOnce()>) {
-        *self.inner.unblocked.borrow_mut() = Some(then);
-        self.inner.look_for_unblock();
-    }
-
-    /// After [`WakeOutcome::HeldForUser`]: where the user's next prompt in dangerous permissive
-    /// mode takes the held news from, and what leaving the mode tells.
-    pub(crate) fn hold_news_for_user(&self, news: Rc<dyn HeldNews>) {
-        *self.inner.held_news.borrow_mut() = Some(news);
-    }
-
     /// Confirms `mode` as the agent would (`Event::ModeChanged`), for tests that need a root in
     /// dangerous permissive mode without the restart that enters it.
     #[cfg(test)]
@@ -301,64 +197,25 @@ impl ChatSession {
 }
 
 impl Inner {
-    /// Something that could have blocked a wake may have changed: look once the caller, which
-    /// may hold borrows and be part-way through the change, has returned.
-    pub(super) fn look_for_unblock(&self) {
-        if self.unblocked.borrow().is_none() || self.unblock_look_queued.replace(true) {
-            return;
-        }
-        let weak = self.weak_self.borrow().clone();
-        glib::spawn_future_local(async move {
-            let Some(inner) = weak.and_then(|w| w.upgrade()) else {
-                return;
-            };
-            inner.unblock_look_queued.set(false);
-            if inner.wake_blocker().is_none() {
-                let then = inner.unblocked.borrow_mut().take();
-                if let Some(then) = then {
-                    then();
-                }
-            }
-        });
-    }
-
-    /// The user wrote to the agent: the run of automatic wakes ends, and a stop is over.
+    /// The user wrote to the agent: a stop is over.
     pub(super) fn user_spoke(&self) {
-        self.wakes_held.set(false);
+        self.stopped_by_user.set(false);
         let _ = self
             .store
             .reset_schedule_unattended_for_thread(&self.thread);
     }
 
-    /// Whether a wake turn must wait: anything the user's own prompt would queue behind or
-    /// that a turn would cut short. A pending handoff waits for the user's next real prompt to
-    /// carry it, since a handoff frames what rides with it as the user's message. A process that
-    /// exited waits for the user.
-    fn wake_busy(&self) -> bool {
-        self.wake_blocker().is_some()
-    }
-
-    /// [`Self::wake_busy`]'s first reason, for the journal.
-    fn wake_blocker(&self) -> Option<&'static str> {
-        self.turn_blocker(TurnPurpose::Wake)
-    }
-
-    /// What keeps a turn nobody typed, for `purpose`, from starting now. A thread waiting for
-    /// its usage limit is not woken (the limit would refuse the turn; the news reaches it after
-    /// the continuation), and a pending handoff waits for a prompt that carries it: the user's,
-    /// or the continuation's.
+    /// What keeps a turn nobody typed, for `purpose`, from starting now. A scheduled run waits
+    /// while the thread waits for its usage limit (the limit would refuse the turn).
     pub(super) fn turn_blocker(&self, purpose: TurnPurpose) -> Option<&'static str> {
-        let wake = purpose == TurnPurpose::Wake;
         let scheduled = purpose == TurnPurpose::Scheduled;
         let state = self.state.borrow();
-        let process_gone = !state.alive && wake;
         let reasons = [
             (
-                (wake || scheduled) && self.limit_waiting.get(),
+                scheduled && self.limit_waiting.get(),
                 "the thread waits for its usage limit",
             ),
             (state.running_turn, "a turn is running"),
-            (process_gone, "the agent process is gone"),
             (
                 self.proc
                     .borrow()
@@ -367,7 +224,7 @@ impl Inner {
                 "the agent's input failed",
             ),
             (self.prompt_in_flight.get(), "a prompt is in flight"),
-            InFlight::reason(self.work_in_flight(), InFlight::wake_reason),
+            InFlight::reason(self.work_in_flight(), InFlight::blocker_reason),
             (
                 !self.queued_prompts.borrow().is_empty(),
                 "prompts are queued",
@@ -393,171 +250,15 @@ impl Inner {
                 "a model change is pending",
             ),
             (self.rollback.borrow().is_some(), "a rollback is pending"),
-            (
-                wake && self.pending_handoff.borrow().is_some(),
-                "a handoff waits for a prompt",
-            ),
             (self.handoff_in_flight.get(), "a handoff is in flight"),
         ];
         reasons.into_iter().find_map(|(on, why)| on.then_some(why))
-    }
-
-    fn wake_with(self: &Rc<Self>, text: &str) -> WakeOutcome {
-        use agent_core::delegation::wake::{decide, Decision, ParentState};
-        let state = if self.child.is_some() || self.wakes_held.get() {
-            ParentState::Stopped
-        } else if self.wake_busy() {
-            ParentState::Busy
-        } else {
-            ParentState::Idle
-        };
-        match decide(state, 1) {
-            Decision::Nothing | Decision::Drop => WakeOutcome::Held,
-            Decision::Hold => WakeOutcome::Busy,
-            Decision::HoldForUser => WakeOutcome::HeldForUser,
-            Decision::Wake => self.start_wake(text),
-        }
-    }
-
-    /// The sub-agent news held for the user ([`WakeOutcome::HeldForUser`]) that rides on the
-    /// user's own prompt `text`, in dangerous permissive mode only: never on a slash command (it
-    /// would stop being one) nor beside a `handoff`, which frames what rides with it as the
-    /// user's message, nor while a prompt could wait inside the adapter, out of the session's
-    /// sight: Codex keeps prompts in its own queue until its thread has started or resumed, and
-    /// drops them if that fails, so news is attached only while the live process of the current
-    /// start has reported its session. A gone process never counts: the prompt would restart
-    /// the agent, and wait in that queue. Nor, for any agent, while its live process can take no
-    /// write (an earlier write to its stdin failed): the line would be dropped. It waits for the
-    /// next prompt then.
-    ///
-    /// Residual, as for an ordinary wake: a line queued to a writable process can still fail
-    /// later in the pipe, after the news was spent; that is not tracked.
-    pub(super) fn news_for_prompt(&self, text: &str, handoff: bool) -> Option<TakenNews> {
-        let (live, writable) = self
-            .proc
-            .borrow()
-            .as_ref()
-            .map_or((false, false), |p| (p.is_alive(), p.can_write()));
-        let adapter_may_queue = self.adapter.borrow().driver() == Driver::Codex
-            && !(self.provider_session_up.get() == Some(self.generation.get())
-                && self.starting.borrow().is_none()
-                && writable);
-        if handoff
-            || self.child.is_some()
-            || self.state.borrow().mode != Mode::Bypass
-            || Self::is_slash_command(text)
-            || adapter_may_queue
-            || (live && !writable)
-        {
-            return None;
-        }
-        let news = self.held_news.borrow().clone()?;
-        news.take()
-    }
-
-    /// The prompt carrying `news` was accepted (`sent`) or not. Spent only on positive
-    /// evidence that its line went somewhere it can arrive: written to a process that can take
-    /// writes ([`AgentProcess::can_write`]), posted then as the app's notice, as a wake is; or
-    /// held with a start still waiting on its checks (`PendingStart`), settled when those
-    /// writes reach a process and given back when they never do. Anything else (not sent, no
-    /// process, one that exited and is still draining, a failed stdin) gives it back, and no
-    /// notice is left behind.
-    ///
-    /// [`AgentProcess::can_write`]: crate::agent_proc::AgentProcess::can_write
-    ///
-    /// `decorated` is the prompt as sent (the news, then `plain`, the user's own text). When
-    /// the news goes back, the copy kept to replay Claude's pre-init input after a restart
-    /// becomes `plain`, so the replay never carries news that is back in the queue.
-    pub(super) fn settle_news(
-        &self,
-        news: Option<TakenNews>,
-        sent: bool,
-        decorated: &str,
-        plain: &str,
-    ) {
-        let Some(news) = news else {
-            return;
-        };
-        if !sent {
-            drop(news);
-            return;
-        }
-        if self.wrote_now() {
-            self.news_delivered(news);
-            return;
-        }
-        if let Some(pending) = self.starting.borrow_mut().as_mut() {
-            pending.news.push(news);
-            return;
-        }
-        if let Some(kept) = self
-            .pre_init_prompts
-            .borrow_mut()
-            .iter_mut()
-            .rev()
-            .find(|kept| kept.text == decorated)
-        {
-            kept.text = plain.to_owned();
-        }
-        drop(news);
     }
 
     /// Whether a line written just now reached a process that can take it. Nothing runs between
     /// a synchronous write and this check, so a process that can take writes now took that line.
     pub(super) fn wrote_now(&self) -> bool {
         self.proc.borrow().as_ref().is_some_and(|p| p.can_write())
-    }
-
-    /// `news` reached the agent's process: posted as the app's notice.
-    pub(super) fn news_delivered(&self, news: TakenNews) {
-        info!("the user's message carries its sub-agents' held news");
-        let text = news.delivered();
-        self.emit(Envelope::new(Event::Notice { text }));
-    }
-
-    /// The agent confirmed `mode`: once it is out of dangerous permissive mode, news held for
-    /// the user is offered as an ordinary wake.
-    pub(super) fn wake_mode_changed(&self, mode: Mode) {
-        if mode == Mode::Bypass || self.child.is_some() {
-            return;
-        }
-        let news = self.held_news.borrow_mut().take();
-        if let Some(news) = news {
-            news.release();
-        }
-    }
-
-    /// Posts `text` as a notice and sends it as a prompt, as `send_prompt_now` does a user's,
-    /// but stored only as that notice: it is the app speaking, never the user.
-    fn start_wake(self: &Rc<Self>, text: &str) -> WakeOutcome {
-        // A delegation root may need a rebind first (after suspension, its credentials were
-        // rotated): the hook starts it and says no; the supervisor offers the news again.
-        if !self.root_prompt_allowed() || !self.apply_retired() || self.wake_busy() {
-            return WakeOutcome::Busy;
-        }
-        info!("waking the agent with its sub-agents' news");
-        // Only the copy this dispatch keeps is taken back, never a user's prompt with the same
-        // text.
-        let kept_before = self.pre_init_prompts.borrow().len();
-        if !self.dispatch_in_flight(text, None, &[]) {
-            return WakeOutcome::Busy;
-        }
-        // Started only on positive evidence, as held news is spent: the line went to a process
-        // that can take writes, or is held with a start still waiting on its checks. Otherwise
-        // (a process that exited and still drains, say) it was dropped: no turn runs, nothing is
-        // kept to replay, and the supervisor keeps the news and offers it again.
-        if !self.wrote_now() && self.starting.borrow().is_none() {
-            self.prompt_in_flight.set(false);
-            self.state.borrow_mut().running_turn = false;
-            self.pre_init_prompts.borrow_mut().truncate(kept_before);
-            return WakeOutcome::Busy;
-        }
-        // Posted only once the turn is sent: a send refused is offered again, and must not leave
-        // a notice behind each time. The agent's reply comes later, so the notice still leads it.
-        self.emit(Envelope::new(Event::Notice {
-            text: text.to_owned(),
-        }));
-        WakeOutcome::Started
     }
 
     fn deliver_delegated(self: &Rc<Self>, input: DelegatedInput) -> DelegatedOutcome {

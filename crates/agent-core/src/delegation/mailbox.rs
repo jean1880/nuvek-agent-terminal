@@ -46,10 +46,10 @@ pub enum Direction {
 /// Resolves the message direction between `sender` and `recipient` within the same root's tree.
 ///
 /// - Direct parent → child, or the root (`sender_parent.is_none()`) → any non-root descendant:
-///   `ParentToChild` (sender's mode ceiling, `instruction`/`reply` only, no peer wake).
+///   `ParentToChild` (sender's mode ceiling, `instruction`/`reply` only).
 /// - Direct child → parent: `ChildToParent`.
 /// - Any other pair of non-root workers under the same root (excluding self): `Peer` (any kind,
-///   sender's mode ceiling, capability ceiling for `instruction`, wakes recipient's root parent).
+///   sender's mode ceiling, capability ceiling for `instruction`).
 /// - Self, or a non-direct-child targeting the root: `None` (`not_found`).
 pub fn resolve_direction(
     sender: &str,

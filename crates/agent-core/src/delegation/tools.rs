@@ -128,11 +128,10 @@ impl ToolName {
                  (an isolated git worktree, or the shared tree read-only for plan). To limit the \
                  child on purpose, list what it may do in capabilities (edit, exec, network); a \
                  limit written only in the task text is not enforced. Returns a \
-                 receipt with the worker id. You need not poll: when you are idle you are woken \
-                 with each child's result and messages. A sub-agent that spawns workers is not \
-                 woken and should cross_agent_wait for them. Use cross_agent_wait or \
-                 cross_agent_read to look sooner. Pass an idempotency_key; retrying with the \
-                 same key never starts a second agent."
+                 receipt with the worker id. Nothing tells you when a child finishes: collect its \
+                 result and messages with cross_agent_wait or cross_agent_read when you need \
+                 them. Pass an idempotency_key; retrying with the same key never starts a second \
+                 agent."
             }
             ToolName::CrossAgentSend => {
                 "agent-terminal cross-agent delegation: send a message to a child worker or \
@@ -140,8 +139,8 @@ impl ToolName {
                  (report, question or reply), or to another non-root worker in the same root's \
                  tree (instruction, report, question or reply; your mode is the ceiling, an \
                  instruction also requires your effective capabilities to cover the recipient's, \
-                 and the recipient's parent hears it via wake when it is the root or via \
-                 cross_agent_read/wait on its child otherwise; non-direct descendants cannot \
+                 and the recipient's parent sees it via cross_agent_read/wait on its child; \
+                 non-direct descendants cannot \
                  message the root). delivery auto, this_run (the recipient's running turn, where \
                  supported) or next_turn. Pass an idempotency_key."
             }
@@ -160,10 +159,9 @@ impl ToolName {
                  cross_agent_read. timeout_ms has no maximum (omitted defaults to 10000 ms; 0 \
                  returns immediately), though a very long wait may still be bounded by the \
                  calling client's own MCP tool timeout. A wait whose explicit workers are all \
-                 closed or unknown returns immediately. A timeout never stops a worker. A root \
-                 is woken with its children's results when idle, so it need not wait; a \
-                 sub-agent that spawns workers is not woken and should wait. A worker in state \
-                 waiting with waiting_on_user true needs the user, not you."
+                 closed or unknown returns immediately. A timeout never stops a worker. Nothing \
+                 tells a parent when its children finish; wait or read for their results. A \
+                 worker in state waiting with waiting_on_user true needs the user, not you."
             }
             ToolName::CrossAgentList => {
                 "agent-terminal cross-agent delegation: list the workers you started (your \

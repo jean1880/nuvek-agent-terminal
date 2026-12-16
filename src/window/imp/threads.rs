@@ -971,8 +971,7 @@ pub(super) struct ChatTab {
 }
 
 impl ChatTab {
-    /// The thread no longer waits for its usage limit: its session may be woken by sub-agent
-    /// news again.
+    /// The thread no longer waits for its usage limit: its scheduled runs may start again.
     fn end_limit_wait(&mut self) {
         self.limit_wait = None;
         self.wait_banner.set_revealed(false);
@@ -4185,7 +4184,7 @@ impl AgentTerminalWindow {
         let wait = chat.limit_wait.insert(wait);
         wait.back_off(now, gap);
         chat.show_limit_wait(now);
-        // Sub-agent news waits too: the limit would refuse the turn it started.
+        // Scheduled runs wait too: the limit would refuse the turn they started.
         if let Some(session) = chat.slot.get() {
             session.set_limit_wait(true);
         }

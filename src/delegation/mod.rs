@@ -29,7 +29,6 @@ pub(crate) mod services;
 mod show_image;
 pub(crate) mod supervisor;
 mod waits;
-mod wake;
 mod workspace;
 
 pub(crate) use authority::withdraw_worker_sandboxes;

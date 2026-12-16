@@ -25,8 +25,6 @@ use tracing::{info, warn};
 /// What a page shows its caller, marked once the result carrying it has been written.
 pub(super) struct PageMarks {
     caller: WorkerId,
-    scope: Vec<WorkerId>,
-    through: Option<u64>,
     presented: Vec<agent_core::delegation::MessageId>,
 }
 
@@ -1693,7 +1691,6 @@ impl Supervisor {
                 .and_then(|s| serde_json::to_value(s).ok());
             (root, scope, snapshot)
         };
-        let shown_scope = scope.clone();
         let query = PageQuery {
             root_worker: root,
             filter,
@@ -1713,8 +1710,6 @@ impl Supervisor {
             .map_err(|_| error(ErrorCode::PersistenceFailed, "cannot read delegation page"))??;
         let marks = PageMarks {
             caller: caller.clone(),
-            scope: shown_scope,
-            through: out.last_seq,
             presented: out.presented,
         };
         Ok((out.page, marks))
@@ -1725,36 +1720,27 @@ impl Supervisor {
             *slot = Some(marks);
         }
     }
-    /// The caller has its page: its messages are marked presented and, once that committed,
-    /// what it showed is never woken for again. A failed write leaves the news queued.
+    /// The caller has its page: its messages are marked presented.
     fn mark_page(self: &Rc<Self>, marks: PageMarks) {
-        let PageMarks {
-            caller,
-            scope,
-            through,
-            presented,
-        } = marks;
-        let (principal, ids) = (caller.clone(), presented.clone());
-        let job = move |s: &agent_kit::store::Store| s.mark_delegation_presented(&principal, &ids);
+        let PageMarks { caller, presented } = marks;
+        let job =
+            move |s: &agent_kit::store::Store| s.mark_delegation_presented(&caller, &presented);
         let report = self.services.report.clone();
         let failed = move |e| report(&format!("Cannot mark delegation messages presented: {e}"));
         let Some(writer) = self.services.handle.writer() else {
-            match self.services.handle.reader().atomically(job) {
-                Ok(_) => self.wake_shown(&caller, &scope, through, &presented),
-                Err(e) => failed(e),
+            if let Err(e) = self.services.handle.reader().atomically(job) {
+                failed(e);
             }
             return;
         };
         // Queued now, ahead of whatever the caller asks next (an acknowledgement of these).
         let receipt = writer.durable_receipt("present delegation messages", job);
-        let sup = self.clone();
         glib::spawn_future_local(async move {
-            match receipt
+            if let Err(e) = receipt
                 .await
                 .unwrap_or(Err(agent_kit::store::StoreError::WriterGone))
             {
-                Ok(_) => sup.wake_shown(&caller, &scope, through, &presented),
-                Err(e) => failed(e),
+                failed(e);
             }
         });
     }

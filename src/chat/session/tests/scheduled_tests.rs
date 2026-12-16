@@ -138,12 +138,12 @@ fn scheduled_prompt_refuses_bypass_stopped_and_non_worktree_agy() {
         ));
         session.inner.state.borrow_mut().mode = Mode::AcceptEdits;
 
-        session.inner.wakes_held.set(true);
+        session.inner.stopped_by_user.set(true);
         assert!(matches!(
             session.send_scheduled("s1", 100, "Run", false),
             ScheduledOutcome::Refused(_)
         ));
-        session.inner.wakes_held.set(false);
+        session.inner.stopped_by_user.set(false);
 
         // Hookless (forced-permissive) Agy refuses even inside a worktree.
         *session.inner.adapter.borrow_mut() = Box::new(AgyAdapter::new("agy"));
@@ -384,11 +384,11 @@ fn scheduled_prompt_reports_busy_during_running_turn_or_limit_wait() {
         ));
         assert!(session.scheduled_busy_reason().is_some());
 
-        // Clicking Stop during the scheduled turn records stopped_schedules and sets wakes_held.
+        // Clicking Stop during the scheduled turn records stopped_schedules and sets stopped_by_user.
         session.interrupt();
         assert_eq!(session.take_stopped_schedules(), vec!["sched-1".to_owned()]);
         assert!(session.take_stopped_schedules().is_empty());
-        assert!(session.is_wakes_held());
+        assert!(session.is_stopped_by_user());
         assert!(matches!(
             session.send_scheduled("sched-1", 300, "After stop", false),
             ScheduledOutcome::Refused(_)

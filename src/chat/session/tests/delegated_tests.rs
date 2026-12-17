@@ -321,7 +321,6 @@ fn codex_child_with(
         SessionStore::from(store.clone()),
         thread.clone(),
         sink,
-        Err(None),
         minimal_env(dir.path()),
         SessionOptions {
             generation_base: ProcessGeneration(0),
@@ -378,7 +377,6 @@ fn claude_child_running(
         SessionStore::from(store),
         thread,
         sink,
-        Err(None),
         LaunchEnv::default(),
         SessionOptions {
             generation_base: ProcessGeneration(0),
@@ -1035,7 +1033,6 @@ fn agy_final_launch_guard_holds_writes_and_records_only_actual_generation_facts(
                 SessionStore::from(store),
                 thread,
                 sink,
-                Err(None),
                 LaunchEnv {
                     env: vec![
                         ("HOME".into(), home.to_string_lossy().into_owned()),
@@ -1063,7 +1060,6 @@ fn agy_final_launch_guard_holds_writes_and_records_only_actual_generation_facts(
                 tmp.path().canonicalize().expect("physical")
             );
             assert_eq!(facts.effective_home.as_ref(), Some(&home));
-            assert!(!facts.hook_proven);
             assert!(!facts.argv.is_empty());
             assert!(session.delegation_launch_facts().is_none());
             session.send_prompt("held during final launch check");
@@ -1131,7 +1127,6 @@ fn agy_final_launch_refusal_exposes_no_process_or_successful_facts() {
             SessionStore::from(store),
             thread,
             sink,
-            Err(None),
             LaunchEnv::default(),
             SessionOptions {
                 generation_base: ProcessGeneration(0),
@@ -1164,7 +1159,6 @@ fn a_refused_launch_keeps_its_message_and_sends_it_first_next_time() {
             SessionStore::from(store),
             thread,
             sink,
-            Err(None),
             LaunchEnv::default(),
             SessionOptions {
                 generation_base: ProcessGeneration(0),
@@ -1222,7 +1216,6 @@ fn held_agy(
         SessionStore::from(store),
         thread,
         sink,
-        Err(None),
         LaunchEnv::default(),
         SessionOptions {
             generation_base: ProcessGeneration(0),
@@ -1321,7 +1314,7 @@ fn a_failed_spawn_keeps_its_message_ahead_of_newer_ones() {
 }
 
 #[test]
-fn shutdown_cancels_a_pending_proof_even_if_the_process_is_already_dead() {
+fn shutdown_cancels_a_pending_start_even_if_the_process_is_already_dead() {
     in_loop(|ctx| {
         let tmp = tempfile::tempdir().expect("tmp");
         let (session, _) = claude_child(ctx, tmp.path(), Mode::Ask, TestGate::defer(false));
@@ -1331,14 +1324,11 @@ fn shutdown_cancels_a_pending_proof_even_if_the_process_is_already_dead() {
             generation,
             writes: vec!["must not reach a replacement process".to_owned()],
             prompts: Vec::new(),
-            news: Vec::new(),
-            has_scheduled: false,
         });
         let process_generation = session.process_generation();
         session.shutdown(false);
         assert!(session.inner.starting.borrow().is_none());
         assert!(session.inner.pre_init_prompts.borrow().is_empty());
-        session.inner.finish_proven_start(generation, Ok(()));
         assert_eq!(session.process_generation(), process_generation);
         assert!(session.inner.proc.borrow().is_none());
         assert!(!session.status().alive);
@@ -1362,7 +1352,6 @@ fn root_prompt_gate_holds_direct_and_automatic_queued_input_without_losing_it() 
                 SessionStore::from(store),
                 thread,
                 sink,
-                Err(None),
                 LaunchEnv::default(),
                 SessionOptions {
                     generation_base: ProcessGeneration(0),
@@ -1386,65 +1375,6 @@ fn root_prompt_gate_holds_direct_and_automatic_queued_input_without_losing_it() 
                 session.inner.queued_prompts.borrow()[0].text,
                 "held queued prompt"
             );
-            session.shutdown(false);
-        });
-    }
-}
-
-#[test]
-fn an_agy_child_whose_hook_does_not_prove_runs_forced() {
-    for mode in [Mode::Plan, Mode::Ask, Mode::AcceptEdits] {
-        in_loop(|ctx| {
-            let tmp = tempfile::tempdir().expect("tmp");
-            let store = Rc::new(Store::open_in_memory().expect("store"));
-            let thread = fresh(&store, &tmp.path().to_string_lossy());
-            let (sink, seen) = make_sink();
-            set_test_hook_check(std::sync::Arc::new(|_| {
-                Err("workspace hook appeared".into())
-            }));
-            let handle = ApprovalHandle::bind(
-                &tmp.path().join("rt"),
-                "child",
-                tmp.path(),
-                mode,
-                Duration::from_secs(5),
-            )
-            .expect("socket");
-            let mut open = fake_agy(tmp.path());
-            open.mode = mode;
-            let session = ChatSession::with_options(
-                Box::new(AgyAdapter::new("agy")),
-                open,
-                SessionStore::from(store),
-                thread,
-                sink,
-                Ok(handle),
-                LaunchEnv::default(),
-                SessionOptions {
-                    generation_base: ProcessGeneration(0),
-                    hooks: Some(Rc::new(TestHooks::default())),
-                    child: Some(ChildPolicy {
-                        gate: TestGate::defer(false),
-                        publish: Rc::new(TestPublish::default()),
-                        mode,
-                        sandboxed: None,
-                    }),
-                },
-            );
-            // It starts, forced into dangerous permissive mode and said so, rather than not at
-            // all: its limits are not enforced while it runs this way.
-            let args = tmp.path().join("args.log");
-            assert!(
-                pump_until(ctx, 10, || args.exists()),
-                "the child never started"
-            );
-            assert!(std::fs::read_to_string(&args)
-                .unwrap_or_default()
-                .contains("--dangerously-skip-permissions"));
-            assert!(has(&seen, |event| matches!(
-                event,
-                Event::PermissionsForced { reason: Some(_) }
-            )));
             session.shutdown(false);
         });
     }
@@ -1616,7 +1546,6 @@ fn a_child_turn_model_change_and_usage_never_touch_the_root() {
             root_store.clone(),
             root_thread.clone(),
             root_sink,
-            Err(None),
             minimal_env(root_dir.path()),
         );
         assert!(pump_until(ctx, 10, || has(&root_seen, |e| matches!(
@@ -1788,7 +1717,6 @@ fn a_refused_launch_releases_its_binding_and_a_spawned_one_keeps_it() {
             SessionStore::from(store),
             thread,
             sink,
-            Err(None),
             LaunchEnv::default(),
             SessionOptions {
                 generation_base: ProcessGeneration(0),
@@ -1842,7 +1770,6 @@ fn the_staged_binding_is_used_once_and_inherited_credentials_are_stripped() {
             SessionStore::from(store),
             thread,
             sink,
-            Err(None),
             LaunchEnv::default(),
             SessionOptions {
                 generation_base: ProcessGeneration(7),
@@ -1976,9 +1903,8 @@ fn hooks_see_raw_lines_and_turn_boundaries_with_the_native_turn() {
     });
 }
 
-/// "Stop turn" on an approval card stops a root as the window's Stop does: its hooks are told
-/// (the supervisor then holds its sub-agents' news until the user speaks), from agy's hook card
-/// and from Claude's, answered or not, and only for Stop turn.
+/// "Stop turn" on an approval card stops a root as the window's Stop does: its hooks are told,
+/// from agy's hook card and from Claude's, answered or not, and only for Stop turn.
 #[test]
 fn an_approval_cards_stop_turn_tells_the_hooks_the_root_stopped() {
     in_loop(|ctx| {
@@ -1993,7 +1919,6 @@ fn an_approval_cards_stop_turn_tells_the_hooks_the_root_stopped() {
             SessionStore::from(store),
             thread,
             sink,
-            Err(None),
             minimal_env(dir.path()),
             SessionOptions {
                 generation_base: ProcessGeneration(0),
@@ -2007,31 +1932,15 @@ fn an_approval_cards_stop_turn_tells_the_hooks_the_root_stopped() {
             Event::TurnCompleted { .. }
         ))));
 
-        // agy's hook card: the post-answer path, as its socket would take it.
-        for decision in [Decision::Allow, Decision::Deny] {
-            session.inner.finish_hook_approval("h1", decision, true);
-        }
-        assert_eq!(hooks.root_stops.get(), 0, "only Stop turn is a stop");
-        for answered in [true, false] {
-            session
-                .inner
-                .finish_hook_approval("h1", Decision::Cancel, answered);
-        }
-        assert_eq!(
-            hooks.root_stops.get(),
-            2,
-            "agy's Stop turn, answered or not"
-        );
-
         // Claude's card.
         feed(&session, &can_use_tool("r1", "touch a"));
         session.respond_approval("r1", Decision::Deny);
         assert_eq!(resolution(&seen, "r1"), Some(Decision::Deny));
-        assert_eq!(hooks.root_stops.get(), 2);
+        assert_eq!(hooks.root_stops.get(), 0);
         feed(&session, &can_use_tool("r2", "touch b"));
         session.respond_approval("r2", Decision::Cancel);
         assert_eq!(resolution(&seen, "r2"), Some(Decision::Cancel));
-        assert_eq!(hooks.root_stops.get(), 3, "Claude's Stop turn");
+        assert_eq!(hooks.root_stops.get(), 1, "Claude's Stop turn");
         session.shutdown(false);
     });
 }
@@ -2066,7 +1975,6 @@ fn a_rebind_around_a_roots_switch_lets_the_switch_start_the_new_agent() {
             SessionStore::from(handle),
             thread,
             sink,
-            Err(None),
             minimal_env(dir.path()),
             SessionOptions {
                 generation_base: ProcessGeneration(0),
@@ -2106,85 +2014,6 @@ fn a_rebind_around_a_roots_switch_lets_the_switch_start_the_new_agent() {
     });
 }
 
-/// Sub-agent news offered to a root: it waits while a turn runs, starts a turn shown as the app's notice (never a user message), and never wakes a root
-/// the user stopped until the user speaks.
-#[test]
-fn a_root_is_woken_by_news_only_when_idle_and_never_after_a_stop() {
-    use crate::chat::session::WakeOutcome;
-    in_loop(|ctx| {
-        let dir = tempfile::tempdir().expect("dir");
-        let store = Rc::new(Store::open_in_memory().expect("store"));
-        let thread = fresh(&store, &dir.path().to_string_lossy());
-        let (sink, seen) = make_sink();
-        let hooks = Rc::new(TestHooks::default());
-        let session = ChatSession::with_options(
-            Box::new(agent_core::claude::ClaudeAdapter::new()),
-            super::idle_claude(dir.path()),
-            SessionStore::from(store),
-            thread,
-            sink,
-            Err(None),
-            minimal_env(dir.path()),
-            SessionOptions {
-                generation_base: ProcessGeneration(0),
-                hooks: Some(hooks),
-                child: None,
-            },
-        );
-        let prompts =
-            || std::fs::read_to_string(dir.path().join("prompts.log")).unwrap_or_default();
-        let idle = |s: &ChatSession| s.status().alive && !s.status().running_turn;
-        assert!(pump_until(ctx, 10, || has(&seen, |e| matches!(
-            e,
-            Event::TurnCompleted { .. }
-        )) && idle(&session)));
-        let turns = || {
-            seen.borrow()
-                .iter()
-                .filter(|e| matches!(e.event, Event::TurnCompleted { .. }))
-                .count()
-        };
-        session.send_prompt("first");
-        assert!(pump_until(ctx, 10, || turns() >= 2 && idle(&session)));
-
-        // A running turn is never cut into.
-        session.send_prompt("second");
-        assert!(session.status().running_turn);
-        assert_eq!(session.wake_with("news while busy"), WakeOutcome::Busy);
-        assert!(pump_until(ctx, 10, || idle(&session)));
-        assert!(!prompts().contains("news while busy"));
-
-        // An idle root is woken for the news.
-        assert_eq!(session.wake_with("news when idle"), WakeOutcome::Started);
-        assert!(pump_until(ctx, 10, || prompts().contains("news when idle")));
-        assert!(has(&seen, |e| matches!(
-            e,
-            Event::Notice { text } if text == "news when idle"
-        )));
-        assert!(!has(&seen, |e| matches!(
-            e,
-            Event::ContentSnapshot { text, .. } if text.contains("news when idle")
-        )));
-        assert!(pump_until(ctx, 10, || idle(&session)));
-
-        // Further news continues to wake the root.
-        assert_eq!(session.wake_with("more news"), WakeOutcome::Started);
-        assert!(pump_until(ctx, 10, || idle(&session)));
-
-        // A stopped root takes none until the user speaks again.
-        session.hold_wakes();
-        assert_eq!(session.wake_with("news after a stop"), WakeOutcome::Held);
-        assert!(!has(&seen, |e| matches!(
-            e,
-            Event::Notice { text } if text.contains("news after a stop")
-        )));
-        session.send_prompt("carry on");
-        assert!(pump_until(ctx, 10, || idle(&session)));
-        assert_eq!(session.wake_with("news later"), WakeOutcome::Started);
-        session.shutdown(false);
-    });
-}
-
 /// Continuing after a usage limit: sent with its notice when idle, never into a running turn,
 /// the process started again (same session) when it is gone, and never into a root the user
 /// stopped or a delegated worker.
@@ -2202,7 +2031,6 @@ fn a_thread_continues_after_its_limit_only_when_idle_and_restarts_a_gone_agent()
             SessionStore::from(store),
             thread,
             sink,
-            Err(None),
             minimal_env(dir.path()),
             SessionOptions {
                 generation_base: ProcessGeneration(0),
@@ -2249,631 +2077,19 @@ fn a_thread_continues_after_its_limit_only_when_idle_and_restarts_a_gone_agent()
         assert!(pump_until(ctx, 10, || idle(&session)));
 
         // A root the user stopped never continues on its own.
-        session.hold_wakes();
+        session.inner.stopped_by_user.set(true);
         assert_eq!(session.continue_after_limit(), ContinueOutcome::Refused);
         assert_eq!(notices(), 2);
         session.shutdown(false);
     });
 }
 
-/// A wake whose send is refused posts no notice (the supervisor offers it again each second,
-/// and each offer would otherwise leave one); the retry that is sent posts exactly one.
-#[test]
-fn a_refused_wake_posts_no_notice_and_its_retry_posts_one() {
-    use crate::chat::session::WakeOutcome;
-    in_loop(|ctx| {
-        let dir = tempfile::tempdir().expect("dir");
-        let store = Rc::new(Store::open_in_memory().expect("store"));
-        let thread = fresh(&store, &dir.path().to_string_lossy());
-        let (sink, seen) = make_sink();
-        let hooks = Rc::new(TestHooks::default());
-        let session = ChatSession::with_options(
-            Box::new(agent_core::claude::ClaudeAdapter::new()),
-            super::idle_claude(dir.path()),
-            SessionStore::from(store),
-            thread,
-            sink,
-            Err(None),
-            minimal_env(dir.path()),
-            SessionOptions {
-                generation_base: ProcessGeneration(0),
-                hooks: Some(hooks.clone()),
-                child: None,
-            },
-        );
-        let prompts =
-            || std::fs::read_to_string(dir.path().join("prompts.log")).unwrap_or_default();
-        let notices = || {
-            seen.borrow()
-                .iter()
-                .filter(|e| matches!(&e.event, Event::Notice { text } if text == "news"))
-                .count()
-        };
-        assert!(pump_until(ctx, 10, || has(&seen, |e| matches!(
-            e,
-            Event::TurnCompleted { .. }
-        )) && session.status().alive
-            && !session.status().running_turn));
-
-        // `start_wake`'s own gate passes; the send's gate refuses it.
-        hooks
-            .hold_after_check
-            .set(Some(hooks.prompt_checks.get() + 1));
-        for _ in 0..3 {
-            assert_eq!(session.wake_with("news"), WakeOutcome::Busy);
-        }
-        assert_eq!(notices(), 0, "a refused send leaves no notice");
-        assert!(!session.status().running_turn);
-        assert!(!session.inner.prompt_in_flight.get());
-
-        hooks.hold_after_check.set(None);
-        assert_eq!(session.wake_with("news"), WakeOutcome::Started);
-        assert_eq!(notices(), 1);
-        assert!(pump_until(ctx, 10, || prompts().contains("news")));
-        assert!(pump_until(ctx, 10, || !session.status().running_turn));
-        assert_eq!(notices(), 1, "exactly one notice for the one wake");
-        session.shutdown(false);
-    });
-}
-
-/// The supervisor's held news, faked: what it gives, what was given back, and releases.
-#[derive(Default)]
-struct FakeNews {
-    text: Rc<RefCell<Option<String>>>,
-    taken: Cell<usize>,
-    given_back: Rc<Cell<usize>>,
-    released: Cell<usize>,
-}
-
-impl crate::chat::session::HeldNews for FakeNews {
-    fn take(&self) -> Option<crate::chat::session::TakenNews> {
-        let text = self.text.borrow_mut().take()?;
-        self.taken.set(self.taken.get() + 1);
-        let (slot, back) = (self.text.clone(), self.given_back.clone());
-        let kept = text.clone();
-        Some(crate::chat::session::TakenNews::new(
-            text,
-            Box::new(move || {
-                *slot.borrow_mut() = Some(kept);
-                back.set(back.get() + 1);
-            }),
-        ))
-    }
-
-    fn release(&self) {
-        self.released.set(self.released.get() + 1);
-    }
-}
-
-/// News held for the user in dangerous permissive mode rides on the user's next message, shown
-/// as the app's notice; a message that is not sent gives it back and leaves no notice; a slash
-/// command never carries it; leaving the mode releases it, and an ordinary wake then starts.
-#[test]
-fn held_news_in_dangerous_permissive_mode_rides_only_on_the_users_message() {
-    use crate::chat::session::WakeOutcome;
-    in_loop(|ctx| {
-        let dir = tempfile::tempdir().expect("dir");
-        let store = Rc::new(Store::open_in_memory().expect("store"));
-        let thread = fresh(&store, &dir.path().to_string_lossy());
-        let (sink, seen) = make_sink();
-        let hooks = Rc::new(TestHooks::default());
-        let session = ChatSession::with_options(
-            Box::new(agent_core::claude::ClaudeAdapter::new()),
-            super::idle_claude(dir.path()),
-            SessionStore::from(store),
-            thread,
-            sink,
-            Err(None),
-            minimal_env(dir.path()),
-            SessionOptions {
-                generation_base: ProcessGeneration(0),
-                hooks: Some(hooks.clone()),
-                child: None,
-            },
-        );
-        let prompts =
-            || std::fs::read_to_string(dir.path().join("prompts.log")).unwrap_or_default();
-        let notices = |needle: &str| {
-            seen.borrow()
-                .iter()
-                .filter(|e| matches!(&e.event, Event::Notice { text } if text.contains(needle)))
-                .count()
-        };
-        let idle = |s: &ChatSession| s.status().alive && !s.status().running_turn;
-        assert!(pump_until(ctx, 10, || has(&seen, |e| matches!(
-            e,
-            Event::TurnCompleted { .. }
-        )) && idle(&session)));
-
-        session.confirm_mode(Mode::Bypass);
-        assert_eq!(session.status().mode, Mode::Bypass);
-
-        let news = Rc::new(FakeNews::default());
-        *news.text.borrow_mut() = Some("[agent-terminal] held news".into());
-        session.hold_news_for_user(news.clone());
-
-        // A slash command never carries it.
-        session.send_prompt("/hello");
-        assert_eq!(news.taken.get(), 0);
-        assert!(pump_until(ctx, 10, || idle(&session)));
-
-        // A message whose send is refused gives it back and leaves no notice.
-        hooks
-            .hold_after_check
-            .set(Some(hooks.prompt_checks.get() + 1));
-        session.send_prompt("first try");
-        assert_eq!(news.taken.get(), 1);
-        assert_eq!(news.given_back.get(), 1);
-        assert_eq!(notices("held news"), 0);
-        assert!(!prompts().contains("held news"));
-
-        // Sent from the queue once the send is allowed: it carries the news, and the thread
-        // shows the news as the app's notice, not as the user's message.
-        hooks.hold_after_check.set(None);
-        session.inner.dispatch_queued_prompt();
-        assert!(pump_until(ctx, 10, || prompts().contains("first try")));
-        let sent = prompts();
-        assert!(sent.contains("held news"), "{sent}");
-        assert!(sent.contains("The user's message follows."), "{sent}");
-        assert_eq!(news.taken.get(), 2);
-        assert_eq!(notices("held news"), 1);
-        assert!(!has(&seen, |e| matches!(
-            e,
-            Event::ContentSnapshot { text, .. } if text.contains("held news")
-        )));
-        assert!(pump_until(ctx, 10, || idle(&session)));
-
-        // Nothing waits now: the next message goes alone.
-        session.send_prompt("second");
-        assert!(pump_until(ctx, 10, || prompts().contains("second")));
-        assert_eq!(news.taken.get(), 2);
-        assert!(pump_until(ctx, 10, || idle(&session)));
-
-        // Leaving the mode releases the news to an ordinary wake.
-        session.confirm_mode(Mode::Ask);
-        assert_eq!(news.released.get(), 1);
-        assert_eq!(session.wake_with("news after"), WakeOutcome::Started);
-        assert!(pump_until(ctx, 10, || prompts().contains("news after")));
-        session.shutdown(false);
-    });
-}
-
-/// Held news riding on a message written into a start still waiting on its launch check is
-/// not spent there: the launch is refused, the news is given back once and no notice is left;
-/// the message's resend, once the agent starts, carries it and posts its notice once.
-#[test]
-fn held_news_in_a_refused_launch_is_given_back_once_and_goes_with_the_resend() {
-    in_loop(|ctx| {
-        let tmp = tempfile::tempdir().expect("tmp");
-        let store = Rc::new(Store::open_in_memory().expect("store"));
-        let thread = fresh(&store, &tmp.path().to_string_lossy());
-        let (sink, seen) = make_sink();
-        let hooks = Rc::new(TestHooks::default());
-        hooks.refuse_spawn.set(true);
-        let session = ChatSession::with_options(
-            Box::new(AgyAdapter::new("agy")),
-            scripted(tmp.path(), "cat > \"$D/stdin.log\""),
-            SessionStore::from(store),
-            thread,
-            sink,
-            Err(None),
-            LaunchEnv::default(),
-            SessionOptions {
-                generation_base: ProcessGeneration(0),
-                hooks: Some(hooks.clone()),
-                child: None,
-            },
-        );
-        let notices = || {
-            seen.borrow()
-                .iter()
-                .filter(
-                    |e| matches!(&e.event, Event::Notice { text } if text.contains("held news")),
-                )
-                .count()
-        };
-        session.confirm_mode(Mode::Bypass);
-        let news = Rc::new(FakeNews::default());
-        *news.text.borrow_mut() = Some("[agent-terminal] held news".into());
-        session.hold_news_for_user(news.clone());
-
-        session.send_prompt("the kept message");
-        assert_eq!(news.taken.get(), 1);
-        assert_eq!(news.given_back.get(), 0, "held with the start's writes");
-        assert_eq!(
-            notices(),
-            0,
-            "not posted before the write reaches a process"
-        );
-        assert!(pump_until(ctx, 10, || !session.status().alive));
-        assert_eq!(
-            news.given_back.get(),
-            1,
-            "given back when the launch is refused"
-        );
-        assert_eq!(notices(), 0, "and no notice is left behind");
-
-        hooks.refuse_spawn.set(false);
-        session.send_prompt("the next message");
-        let written = || std::fs::read_to_string(tmp.path().join("stdin.log")).unwrap_or_default();
-        assert!(pump_until(ctx, 10, || written().contains("the kept message")));
-        assert!(pump_until(ctx, 10, || notices() == 1));
-        let stdin = written();
-        assert_eq!(stdin.matches("held news").count(), 1, "{stdin:?}");
-        assert_eq!(news.taken.get(), 2);
-        assert_eq!(news.given_back.get(), 1, "given back exactly once");
-        session.shutdown(false);
-    });
-}
-
-/// Codex holds a prompt in its own queue until its thread has started or resumed, and drops it
-/// if that fails: held news is never attached to a prompt sent before then (it stays held, no
-/// notice), and is once the thread is up.
-#[test]
-fn held_news_waits_until_the_codex_thread_is_up() {
-    in_loop(|ctx| {
-        let dir = tempfile::tempdir().expect("dir");
-        let store = Rc::new(Store::open_in_memory().expect("store"));
-        let thread = fresh(&store, &dir.path().to_string_lossy());
-        let (sink, seen) = make_sink();
-        let session = ChatSession::with_env(
-            Box::new(CodexAdapter::new()),
-            scripted_codex(dir.path(), Mode::Ask, None),
-            store,
-            thread,
-            sink,
-            Err(None),
-            minimal_env(dir.path()),
-        );
-        let started = || has(&seen, |e| matches!(e, Event::SessionStarted { .. }));
-        assert!(!started(), "the thread answers only once the loop runs");
-        session.confirm_mode(Mode::Bypass);
-        let news = Rc::new(FakeNews::default());
-        *news.text.borrow_mut() = Some("[agent-terminal] held news".into());
-        session.hold_news_for_user(news.clone());
-
-        session.send_prompt("before the thread is up");
-        assert_eq!(news.taken.get(), 0, "never into the adapter's own queue");
-        assert!(!has(&seen, |e| matches!(
-            e,
-            Event::Notice { text } if text.contains("held news")
-        )));
-
-        assert!(pump_until(ctx, 10, started));
-        let taken = session.inner.news_for_prompt("now", false);
-        assert!(taken.is_some(), "attached once the thread is up");
-        assert_eq!(news.taken.get(), 1);
-        drop(taken);
-        assert_eq!(news.given_back.get(), 1, "an unsent take is given back");
-        session.shutdown(false);
-    });
-}
-
-/// Readiness belongs to the process that reported it: once a ready Codex root's process is
-/// gone, the next message restarts it and waits in the adapter's queue for the resume, so it
-/// carries no news (not taken, no notice: a failed resume could only drop it). The news goes,
-/// once, with a message sent after the replacement is up.
-#[test]
-fn held_news_never_rides_on_a_message_that_restarts_a_gone_codex_process() {
-    in_loop(|ctx| {
-        let dir = tempfile::tempdir().expect("dir");
-        let store = Rc::new(Store::open_in_memory().expect("store"));
-        let thread = fresh(&store, &dir.path().to_string_lossy());
-        let (sink, seen) = make_sink();
-        let session = ChatSession::with_env(
-            Box::new(CodexAdapter::new()),
-            scripted_codex(dir.path(), Mode::Ask, None),
-            store,
-            thread,
-            sink,
-            Err(None),
-            minimal_env(dir.path()),
-        );
-        let starts = || {
-            seen.borrow()
-                .iter()
-                .filter(|e| matches!(e.event, Event::SessionStarted { .. }))
-                .count()
-        };
-        let notices = || {
-            seen.borrow()
-                .iter()
-                .filter(
-                    |e| matches!(&e.event, Event::Notice { text } if text.contains("held news")),
-                )
-                .count()
-        };
-        let idle = |s: &ChatSession| s.status().alive && !s.status().running_turn;
-        assert!(pump_until(ctx, 10, || starts() == 1 && idle(&session)));
-        session.confirm_mode(Mode::Bypass);
-        let news = Rc::new(FakeNews::default());
-        *news.text.borrow_mut() = Some("[agent-terminal] held news".into());
-        session.hold_news_for_user(news.clone());
-
-        // The process goes; its readiness goes with it.
-        session.inner.stop_current();
-        assert!(!session.status().alive);
-        session.send_prompt("after the exit\nsuccess");
-        assert_eq!(
-            news.taken.get(),
-            0,
-            "never framed into the restart's queued prompt"
-        );
-        assert_eq!(notices(), 0);
-        assert_eq!(news.given_back.get(), 0);
-
-        assert!(pump_until(ctx, 10, || starts() == 2 && idle(&session)));
-        session.send_prompt("once it is up\nsuccess");
-        assert_eq!(news.taken.get(), 1);
-        assert!(pump_until(ctx, 10, || idle(&session)));
-        assert_eq!(notices(), 1, "delivered once");
-        let frames = std::fs::read_to_string(dir.path().join("frames.ndjson")).unwrap_or_default();
-        assert_eq!(frames.matches("held news").count(), 1, "{frames}");
-        assert_eq!(news.given_back.get(), 0);
-        session.shutdown(false);
-    });
-}
-
-/// A ready root whose stdin closed while its process stays alive takes no news: a line written
-/// to it would be dropped, so the news is neither taken nor spent, and no notice is posted.
-#[test]
-fn held_news_is_never_taken_by_a_process_whose_stdin_failed() {
-    in_loop(|ctx| {
-        let dir = tempfile::tempdir().expect("dir");
-        let store = Rc::new(Store::open_in_memory().expect("store"));
-        let thread = fresh(&store, &dir.path().to_string_lossy());
-        let (sink, seen) = make_sink();
-        let session = ChatSession::with_env(
-            Box::new(agent_core::claude::ClaudeAdapter::new()),
-            scripted(
-                dir.path(),
-                "IFS= read -r handshake\n\
-                 echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\",\"model\":\"m\",\"claude_code_version\":\"2.1.293\"}'\n\
-                 echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}'\n\
-                 exec 0<&-\n\
-                 sleep 30",
-            ),
-            store,
-            thread,
-            sink,
-            Err(None),
-            minimal_env(dir.path()),
-        );
-        let writable = |s: &ChatSession| {
-            s.inner
-                .proc
-                .borrow()
-                .as_ref()
-                .is_some_and(|p| p.can_write())
-        };
-        assert!(pump_until(ctx, 10, || has(&seen, |e| matches!(
-            e,
-            Event::TurnCompleted { .. }
-        )) && session.status().alive
-            && !session.status().running_turn));
-        // A write fails once the agent closed its stdin; the process stays alive.
-        session.send_prompt("into a closed pipe");
-        assert!(pump_until(ctx, 10, || !writable(&session)));
-        assert!(session
-            .inner
-            .proc
-            .borrow()
-            .as_ref()
-            .is_some_and(|p| p.is_alive()));
-
-        session.confirm_mode(Mode::Bypass);
-        let news = Rc::new(FakeNews::default());
-        *news.text.borrow_mut() = Some("[agent-terminal] held news".into());
-        session.hold_news_for_user(news.clone());
-        assert!(session.inner.news_for_prompt("now", false).is_none());
-        session.inner.state.borrow_mut().running_turn = false;
-        session.inner.prompt_in_flight.set(false);
-        session.send_prompt("dropped too");
-        assert_eq!(news.taken.get(), 0, "never taken");
-        assert_eq!(news.given_back.get(), 0);
-        assert!(!has(&seen, |e| matches!(
-            e,
-            Event::Notice { text } if text.contains("held news")
-        )));
-
-        // Leaving the mode releases the news to a wake, which this process cannot take: it
-        // stays with the supervisor (busy, offered again), with no notice.
-        session.inner.state.borrow_mut().running_turn = false;
-        session.inner.prompt_in_flight.set(false);
-        session.confirm_mode(Mode::Ask);
-        assert_eq!(news.released.get(), 1);
-        assert_eq!(
-            session.wake_with("released news"),
-            crate::chat::session::WakeOutcome::Busy
-        );
-        assert_eq!(session.wake_blocker(), Some("the agent's input failed"));
-        assert!(!has(&seen, |e| matches!(
-            e,
-            Event::Notice { text } if text.contains("released news")
-        )));
-        session.shutdown(false);
-    });
-}
-
-/// A Claude process that exited while its output still drains (a child of it holds stdout
-/// open) is not yet seen as gone by the session: a message then is dropped, and the held news
-/// riding on it is given back, never spent, with no notice. The next agent's process takes it,
-/// once.
-#[test]
-fn held_news_is_given_back_when_its_message_reaches_an_exited_process() {
-    in_loop(|ctx| {
-        let dir = tempfile::tempdir().expect("dir");
-        let store = Rc::new(Store::open_in_memory().expect("store"));
-        let thread = fresh(&store, &dir.path().to_string_lossy());
-        let (sink, seen) = make_sink();
-        let session = ChatSession::with_env(
-            Box::new(agent_core::claude::ClaudeAdapter::new()),
-            scripted(
-                dir.path(),
-                "IFS= read -r handshake\n\
-                 echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\",\"model\":\"m\",\"claude_code_version\":\"2.1.293\"}'\n\
-                 echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}'\n\
-                 if [ ! -e \"$D/launched\" ]; then touch \"$D/launched\"; sleep 4 & exit 0; fi\n\
-                 while IFS= read -r line; do printf '%s\\n' \"$line\" >> \"$D/prompts.log\"; \
-                 case \"$line\" in *'\"type\":\"user\"'*) \
-                 echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}';; esac; done",
-            ),
-            store,
-            thread,
-            sink,
-            Err(None),
-            minimal_env(dir.path()),
-        );
-        let prompts =
-            || std::fs::read_to_string(dir.path().join("prompts.log")).unwrap_or_default();
-        let notices = || {
-            seen.borrow()
-                .iter()
-                .filter(
-                    |e| matches!(&e.event, Event::Notice { text } if text.contains("held news")),
-                )
-                .count()
-        };
-        let exited = |s: &ChatSession| {
-            s.inner
-                .proc
-                .borrow()
-                .as_ref()
-                .is_some_and(|p| !p.is_alive())
-        };
-        // Exited, and still draining: the session has not closed it out.
-        assert!(pump_until(ctx, 10, || exited(&session)
-            && !session.status().running_turn));
-        assert!(session.status().alive, "the exit is not handled yet");
-
-        // A wake into it is dropped by the process: not started, no notice, nothing kept.
-        assert_eq!(
-            session.wake_blocker(),
-            None,
-            "nothing in the session stops it"
-        );
-        assert_eq!(
-            session.wake_with("woken into an exited process"),
-            crate::chat::session::WakeOutcome::Busy
-        );
-        assert!(!has(&seen, |e| matches!(
-            e,
-            Event::Notice { text } if text.contains("woken into an exited process")
-        )));
-        assert!(!session.status().running_turn);
-        assert!(!session.inner.prompt_in_flight.get());
-
-        session.confirm_mode(Mode::Bypass);
-        let news = Rc::new(FakeNews::default());
-        *news.text.borrow_mut() = Some("[agent-terminal] held news".into());
-        session.hold_news_for_user(news.clone());
-        session.send_prompt("into an exited process");
-        assert_eq!(news.taken.get(), 1, "taken for the message");
-        assert_eq!(news.given_back.get(), 1, "and given back, never spent");
-        assert_eq!(notices(), 0);
-
-        // The exit is handled; the next message starts the agent again and carries the news.
-        assert!(pump_until(ctx, 10, || !session.status().alive));
-        session.inner.state.borrow_mut().running_turn = false;
-        session.inner.prompt_in_flight.set(false);
-        session.send_prompt("once it runs again");
-        assert!(pump_until(ctx, 10, || prompts().contains("once it runs again")));
-        assert!(pump_until(ctx, 10, || notices() == 1));
-        assert_eq!(prompts().matches("held news").count(), 1, "{}", prompts());
-        assert_eq!(news.taken.get(), news.given_back.get() + 1, "spent once");
-        session.shutdown(false);
-    });
-}
-
-/// Claude refuses `--thinking-display` and exits before its `init`, its output still draining
-/// when a message is sent: that message's news goes back, and the restart without the flag
-/// replays the user's own text only. The news is delivered exactly once, later.
-#[test]
-fn the_thinking_retry_never_replays_news_that_was_given_back() {
-    in_loop(|ctx| {
-        let dir = tempfile::tempdir().expect("dir");
-        let store = Rc::new(Store::open_in_memory().expect("store"));
-        let thread = fresh(&store, &dir.path().to_string_lossy());
-        let (sink, seen) = make_sink();
-        let open = scripted(
-            dir.path(),
-            "IFS= read -r handshake\n\
-             case \"$*\" in *--thinking-display*) \
-             echo \"error: unknown option '--thinking-display'\" >&2; sleep 4 & exit 1;; esac\n\
-             echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\",\"model\":\"m\",\"claude_code_version\":\"2.1.293\"}'\n\
-             echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}'\n\
-             while IFS= read -r line; do printf '%s\\n' \"$line\" >> \"$D/prompts.log\"; \
-             case \"$line\" in *'\"type\":\"user\"'*) \
-             echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}';; esac; done",
-        );
-        // The probe said this binary takes the flag, so the first launch passes it.
-        crate::claude_probe::note_version(&open.program, "2.1.293 (Claude Code)");
-        let session = ChatSession::with_env(
-            Box::new(agent_core::claude::ClaudeAdapter::new()),
-            open,
-            store,
-            thread,
-            sink,
-            Err(None),
-            minimal_env(dir.path()),
-        );
-        let prompts =
-            || std::fs::read_to_string(dir.path().join("prompts.log")).unwrap_or_default();
-        let notices = || {
-            seen.borrow()
-                .iter()
-                .filter(
-                    |e| matches!(&e.event, Event::Notice { text } if text.contains("held news")),
-                )
-                .count()
-        };
-        let exited = |s: &ChatSession| {
-            s.inner
-                .proc
-                .borrow()
-                .as_ref()
-                .is_some_and(|p| !p.is_alive())
-        };
-        assert!(pump_until(ctx, 10, || exited(&session)));
-        assert!(
-            session.status().alive,
-            "the refusal's exit is not handled yet"
-        );
-
-        session.confirm_mode(Mode::Bypass);
-        let news = Rc::new(FakeNews::default());
-        *news.text.borrow_mut() = Some("[agent-terminal] held news".into());
-        session.hold_news_for_user(news.clone());
-        session.send_prompt("sent before init");
-        assert_eq!(news.taken.get(), 1);
-        assert_eq!(
-            news.given_back.get(),
-            1,
-            "the dropped message gives it back"
-        );
-
-        // The exit is handled: Claude restarts without the flag and replays the message.
-        assert!(pump_until(ctx, 10, || prompts().contains("sent before init")));
-        assert!(pump_until(ctx, 10, || session.status().alive
-            && !session.status().running_turn));
-        assert!(!prompts().contains("held news"), "{}", prompts());
-        assert_eq!(notices(), 0);
-
-        session.inner.prompt_in_flight.set(false);
-        session.send_prompt("later");
-        assert!(pump_until(ctx, 10, || prompts().contains("later")));
-        assert!(pump_until(ctx, 10, || notices() == 1));
-        assert_eq!(prompts().matches("held news").count(), 1, "{}", prompts());
-        session.shutdown(false);
-    });
-}
-
-/// A continuation (or a wake) that reached no process takes back only the copy it kept for
+/// A continuation that reached no process takes back only the copy it kept for
 /// Claude's pre-init replay: a user's prompt kept there with the very same text stays.
 #[test]
 fn a_dropped_continuation_takes_back_only_its_own_kept_copy() {
     use crate::chat::session::limit::CONTINUE_PROMPT;
-    use crate::chat::session::{ContinueOutcome, WakeOutcome};
+    use crate::chat::session::ContinueOutcome;
     in_loop(|ctx| {
         let dir = tempfile::tempdir().expect("dir");
         let store = Rc::new(Store::open_in_memory().expect("store"));
@@ -2887,7 +2103,6 @@ fn a_dropped_continuation_takes_back_only_its_own_kept_copy() {
             store,
             thread,
             sink,
-            Err(None),
             minimal_env(dir.path()),
         );
         let exited = |s: &ChatSession| {
@@ -2907,160 +2122,17 @@ fn a_dropped_continuation_takes_back_only_its_own_kept_copy() {
                 .map(|k| k.text.clone())
                 .collect()
         };
-        for text in [CONTINUE_PROMPT, "news to wake with"] {
-            session.inner.pre_init_prompts.borrow_mut().push(Sent {
-                text: text.to_owned(),
-                handoff: None,
-                images: Vec::new(),
-            });
-        }
+        session.inner.pre_init_prompts.borrow_mut().push(Sent {
+            text: CONTINUE_PROMPT.to_owned(),
+            handoff: None,
+            images: Vec::new(),
+        });
         assert_eq!(session.continue_after_limit(), ContinueOutcome::Busy);
-        assert_eq!(session.wake_with("news to wake with"), WakeOutcome::Busy);
         assert_eq!(
             kept(&session),
-            vec![CONTINUE_PROMPT.to_owned(), "news to wake with".to_owned()],
-            "the user's copies stay, the dropped sends leave none"
+            vec![CONTINUE_PROMPT.to_owned()],
+            "the user's copy stays, the dropped send leaves none"
         );
-        session.shutdown(false);
-    });
-}
-
-/// The same as a live message: one written mid-turn into Claude's refused `--thinking-display`
-/// start gives its news back, and the restart replays the user's own text only.
-#[test]
-fn the_thinking_retry_never_replays_news_given_back_by_a_live_message() {
-    in_loop(|ctx| {
-        let dir = tempfile::tempdir().expect("dir");
-        let store = Rc::new(Store::open_in_memory().expect("store"));
-        let thread = fresh(&store, &dir.path().to_string_lossy());
-        let (sink, seen) = make_sink();
-        let open = scripted(
-            dir.path(),
-            "IFS= read -r handshake\n\
-             case \"$*\" in *--thinking-display*) \
-             echo \"error: unknown option '--thinking-display'\" >&2; sleep 4 & exit 1;; esac\n\
-             echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\",\"model\":\"m\",\"claude_code_version\":\"2.1.293\"}'\n\
-             echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}'\n\
-             while IFS= read -r line; do printf '%s\\n' \"$line\" >> \"$D/prompts.log\"; \
-             case \"$line\" in *'\"type\":\"user\"'*) \
-             echo '{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false}';; esac; done",
-        );
-        crate::claude_probe::note_version(&open.program, "2.1.293 (Claude Code)");
-        let session = ChatSession::with_env(
-            Box::new(agent_core::claude::ClaudeAdapter::new()),
-            open,
-            store,
-            thread,
-            sink,
-            Err(None),
-            minimal_env(dir.path()),
-        );
-        let prompts =
-            || std::fs::read_to_string(dir.path().join("prompts.log")).unwrap_or_default();
-        let notices = || {
-            seen.borrow()
-                .iter()
-                .filter(
-                    |e| matches!(&e.event, Event::Notice { text } if text.contains("held news")),
-                )
-                .count()
-        };
-        let exited = |s: &ChatSession| {
-            s.inner
-                .proc
-                .borrow()
-                .as_ref()
-                .is_some_and(|p| !p.is_alive())
-        };
-        assert!(pump_until(ctx, 10, || exited(&session)));
-        assert!(
-            session.status().alive,
-            "the refusal's exit is not handled yet"
-        );
-
-        session.confirm_mode(Mode::Bypass);
-        // A turn counts as running, so the message goes as live input.
-        session.inner.state.borrow_mut().running_turn = true;
-        let news = Rc::new(FakeNews::default());
-        *news.text.borrow_mut() = Some("[agent-terminal] held news".into());
-        session.hold_news_for_user(news.clone());
-        session.steer_prompt("steered before init");
-        assert_eq!(news.taken.get(), 1);
-        assert_eq!(
-            news.given_back.get(),
-            1,
-            "the dropped message gives it back"
-        );
-        assert!(
-            session
-                .inner
-                .pre_init_prompts
-                .borrow()
-                .iter()
-                .all(|kept| !kept.text.contains("held news")),
-            "the kept copy is the user's own text"
-        );
-
-        assert!(pump_until(ctx, 10, || prompts().contains("steered before init")));
-        assert!(!prompts().contains("held news"), "{}", prompts());
-        assert_eq!(notices(), 0);
-        session.shutdown(false);
-    });
-}
-
-/// A message the user writes while a turn runs (live input) carries held news like any other:
-/// framed ahead of it, shown as the app's notice, and taken from the supervisor.
-#[test]
-fn held_news_rides_on_a_live_message_written_mid_turn() {
-    in_loop(|ctx| {
-        let dir = tempfile::tempdir().expect("dir");
-        let store = Rc::new(Store::open_in_memory().expect("store"));
-        let thread = fresh(&store, &dir.path().to_string_lossy());
-        let (sink, seen) = make_sink();
-        let hooks = Rc::new(TestHooks::default());
-        let session = ChatSession::with_options(
-            Box::new(agent_core::claude::ClaudeAdapter::new()),
-            super::idle_claude(dir.path()),
-            SessionStore::from(store),
-            thread,
-            sink,
-            Err(None),
-            minimal_env(dir.path()),
-            SessionOptions {
-                generation_base: ProcessGeneration(0),
-                hooks: Some(hooks),
-                child: None,
-            },
-        );
-        let prompts =
-            || std::fs::read_to_string(dir.path().join("prompts.log")).unwrap_or_default();
-        assert!(pump_until(ctx, 10, || has(&seen, |e| matches!(
-            e,
-            Event::TurnCompleted { .. }
-        )) && session.status().alive
-            && !session.status().running_turn));
-        session.confirm_mode(Mode::Bypass);
-        session.send_prompt("start a turn");
-        assert!(session.status().running_turn);
-        let news = Rc::new(FakeNews::default());
-        *news.text.borrow_mut() = Some("[agent-terminal] held news".into());
-        session.hold_news_for_user(news.clone());
-
-        session.steer_prompt("and one more thing");
-        assert_eq!(news.taken.get(), 1);
-        assert_eq!(news.given_back.get(), 0);
-        assert!(pump_until(ctx, 10, || prompts().contains("and one more thing")));
-        let line = prompts()
-            .lines()
-            .find(|l| l.contains("and one more thing"))
-            .map(str::to_owned)
-            .unwrap_or_default();
-        assert!(line.contains("held news"), "{line}");
-        assert!(line.contains("The user's message follows."), "{line}");
-        assert!(has(&seen, |e| matches!(
-            e,
-            Event::Notice { text } if text == "[agent-terminal] held news"
-        )));
         session.shutdown(false);
     });
 }

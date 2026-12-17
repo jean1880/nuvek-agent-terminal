@@ -89,7 +89,6 @@ fn a_delegation_roots_new_local_settings_wait_for_its_sub_agents() {
             SessionStore::from(store.clone()),
             thread,
             sink,
-            Err(None),
             crate::agent_proc::AgentEnv::default(),
             SessionOptions {
                 generation_base: ProcessGeneration(0),
@@ -157,7 +156,6 @@ fn a_delegation_roots_new_local_settings_wait_for_its_sub_agents() {
             SessionStore::from(store),
             child_thread,
             sink,
-            Err(None),
             crate::agent_proc::AgentEnv::default(),
             SessionOptions {
                 generation_base: ProcessGeneration(0),

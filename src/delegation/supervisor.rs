@@ -163,7 +163,7 @@ mod tests {
         }
     }
     fn harness() -> (tempfile::TempDir, Rc<Supervisor>, WorkerId) {
-        harness_with("claude", false)
+        harness_with("claude")
     }
     thread_local! {
         /// Catalog services for the next harness on this thread (default: none).
@@ -326,12 +326,8 @@ mod tests {
             }
         });
     }
-    /// `command` picks the fixture profile's driver. (`_hook_proven` is kept for callers; agy runs
-    /// in dangerous permissive mode only, so there is no hook to prove.)
-    fn harness_with(
-        command: &str,
-        _hook_proven: bool,
-    ) -> (tempfile::TempDir, Rc<Supervisor>, WorkerId) {
+    /// `command` picks the fixture profile's driver.
+    fn harness_with(command: &str) -> (tempfile::TempDir, Rc<Supervisor>, WorkerId) {
         let dir = tempfile::tempdir().expect("private directory");
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1036,9 +1032,8 @@ mod tests {
                     model: None,
                     billing: None,
                 }),
-                (999, None),
+                999,
                 false,
-                None,
             );
             assert_eq!(
                 sup.state.borrow().workers[&worker].run.as_ref(),
@@ -1202,8 +1197,6 @@ mod tests {
                 physical_cwd: dir.path().to_owned(),
                 effective_home: None,
                 config_redirect_vars: vec![],
-                hook_proven: false,
-                forced_permissive: false,
             };
             sup.state
                 .borrow_mut()
@@ -1306,8 +1299,6 @@ mod tests {
                 physical_cwd: dir.path().to_owned(),
                 effective_home: None,
                 config_redirect_vars: vec![],
-                hook_proven: false,
-                forced_permissive: false,
             };
             let hooks = super::super::attest::Hooks {
                 supervisor: Rc::downgrade(&sup),
@@ -1357,7 +1348,6 @@ mod tests {
                 mode: Mode::Plan,
                 resume: None,
                 new_session_id: None,
-                approval_hook: false,
                 forced_permissive: false,
                 delegation: None,
             };
@@ -1370,7 +1360,6 @@ mod tests {
                 },
                 thread.clone(),
                 Rc::new(|_| {}),
-                Err(None),
                 resolved.env,
                 super::super::seam::SessionOptions {
                     generation_base: sup.root_generation_base(&thread),
@@ -1462,7 +1451,6 @@ mod tests {
             mode: Mode::Plan,
             resume: None,
             new_session_id: None,
-            approval_hook: false,
             forced_permissive: false,
             delegation: None,
         };
@@ -1475,7 +1463,6 @@ mod tests {
             },
             thread.clone(),
             Rc::new(|_| {}),
-            Err(None),
             resolved.env,
             super::super::seam::SessionOptions {
                 generation_base: sup.root_generation_base(&thread),
@@ -1628,7 +1615,7 @@ mod tests {
     #[test]
     fn unregistered_agy_is_unavailable_and_a_refused_child_tells_its_parent_why() {
         in_context(async {
-            let (dir, sup, root) = harness_with("agy", true);
+            let (dir, sup, root) = harness_with("agy");
             connect(&sup, &root, ConnId(21)).await;
             let caps = tool(
                 &sup,
@@ -2297,7 +2284,6 @@ mod tests {
                 assert!(state.workers.is_empty());
                 assert!(state.child_specs.is_empty());
                 assert!(state.fences.is_empty());
-                assert!(state.wakes.is_empty());
             }
             assert_eq!(sup.root_generation_base(&thread), generation);
             stop(&sup).await;
@@ -2920,8 +2906,10 @@ mod tests {
     mod delivery_tests;
     /// The Local agent as a delegated child and as a parent, on the real runner.
     mod local_tests;
-    /// Peer (sibling and cousin) messaging under one root, mode ceilings, parent wakes and revocations.
+    /// Peer (sibling and cousin) messaging under one root, mode ceilings and revocations.
     mod peer_tests;
+    /// A root's own session is never prompted on its sub-agents' behalf.
+    mod root_tests;
     /// Slow and failed writes of the store writer.
     mod stall_tests;
     /// Worker status, run agreement, startup deadlines and paging errors (PR-E).
@@ -2930,8 +2918,6 @@ mod tests {
     mod switch_continuation_tests;
     /// A worker's token usage in `list` and `read`.
     mod usage_tests;
-    /// A root is told its sub-agents' results without polling for them.
-    mod wake_tests;
 }
 /// How long a revocation's write goes unanswered before the tree's capabilities are dropped
 /// while it is still waited for.
@@ -3177,12 +3163,6 @@ pub(super) struct Runtime {
     /// How long a task handed to a child may wait for its turn to open before the worker is
     /// failed as stalled; `None` is [`super::deferred::TASK_START_DEADLINE`] (tests shorten it).
     pub task_start_deadline: Option<std::time::Duration>,
-    /// When a run's parent is first told it is still running, then how often again; `None`
-    /// is the limits' `run_check_in_after_ms` and `run_check_in_every_ms` (tests shorten it).
-    pub run_check_in: Option<(std::time::Duration, std::time::Duration)>,
-    /// Per root, its children's news not yet given to it, and what it was already shown
-    /// (see `wake.rs`).
-    pub wakes: HashMap<WorkerId, agent_core::delegation::wake::Queue>,
     /// The process generation each released tree's root had reached, by thread: a thread
     /// opened again goes on from it.
     pub root_generations: HashMap<String, ProcessGeneration>,
@@ -3193,13 +3173,6 @@ pub(super) struct Runtime {
     pub registry_builds: usize,
     /// Per root, those waiting for its tree to change (`waits.rs`).
     pub changes: HashMap<WorkerId, super::waits::Waiters>,
-    /// Roots with a wake attempt already scheduled.
-    pub wake_armed: HashSet<WorkerId>,
-    /// Roots with a fallback offer set ([`super::wake::WAKE_FALLBACK`]).
-    pub wake_fallback: HashSet<WorkerId>,
-    /// How many times news was taken to be framed.
-    #[cfg(test)]
-    pub wakes_framed: usize,
     /// Per worker, the newest epoch a revocation covering it was latched under: work that
     /// captured that epoch or an older one is void (`Supervisor::epoch_for`), while a sibling's
     /// revocation only moves its work on to the new epoch.
@@ -4011,9 +3984,6 @@ impl Supervisor {
         if let Some(w) = self.state.borrow_mut().workers.get_mut(worker) {
             w.preparing = false;
         }
-        if let Some(sup) = self.weak.upgrade() {
-            sup.schedule_wake(worker, std::time::Duration::ZERO);
-        }
         let prep = prepared
             .map_err(|_| error(ErrorCode::InternalError, "launch preparation worker failed"))?
             .map_err(|_| {
@@ -4052,21 +4022,16 @@ impl Supervisor {
         Ok(())
     }
     pub(crate) fn attach_root_session(self: &Rc<Self>, thread: &str, session: Weak<ChatSession>) {
-        let id = {
-            let mut state = self.state.borrow_mut();
-            let Some(id) = state.threads.get(thread).cloned() else {
-                return;
-            };
-            if let Some(w) = state.workers.get_mut(&id) {
-                w.root_session = session;
-                if let Some(s) = w.root_session.upgrade() {
-                    w.mode = s.effective_mode().delegation_safe();
-                }
-            }
-            id
+        let mut state = self.state.borrow_mut();
+        let Some(id) = state.threads.get(thread).cloned() else {
+            return;
         };
-        // News that waited for the thread to open.
-        self.schedule_wake(&id, super::wake::WAKE_COALESCE);
+        if let Some(w) = state.workers.get_mut(&id) {
+            w.root_session = session;
+            if let Some(s) = w.root_session.upgrade() {
+                w.mode = s.effective_mode().delegation_safe();
+            }
+        }
     }
     pub(crate) fn before_root_turn(self: &Rc<Self>, thread: &str) -> RootTurnGate {
         let needed = {
@@ -4121,22 +4086,17 @@ impl Supervisor {
         let id = self.state.borrow().threads.get(thread).cloned();
         if let Some(id) = id {
             self.release_waits(&id);
-            // What the turn did not wait for is told now, once the session has settled.
-            self.schedule_wake(&id, super::wake::WAKE_COALESCE);
         }
     }
-    /// The user's Stop of a root: its tree is revoked and stopped, and the root is not woken by
-    /// its sub-agents' news until the user speaks again.
+    /// The user's Stop of a root: its tree is revoked and stopped.
     pub(crate) fn root_stop(self: &Rc<Self>, thread: &str) {
-        self.stop_root(thread, true);
+        self.stop_root(thread);
     }
-    /// "Stop and Switch": the tree is revoked and stopped as by [`Self::root_stop`], but the
-    /// thread is not stopped by the user. Its work goes on after the switch, so sub-agent news
-    /// is neither dropped nor held, whether the switch continues it, ends idle or fails.
+    /// "Stop and Switch": the tree is revoked and stopped as by [`Self::root_stop`].
     pub(crate) fn root_stop_for_switch(self: &Rc<Self>, thread: &str) {
-        self.stop_root(thread, false);
+        self.stop_root(thread);
     }
-    fn stop_root(self: &Rc<Self>, thread: &str, by_user: bool) {
+    fn stop_root(self: &Rc<Self>, thread: &str) {
         {
             let mut state = self.state.borrow_mut();
             let revision = state.preparations.entry(thread.into()).or_default();
@@ -4150,14 +4110,7 @@ impl Supervisor {
                 .workers
                 .get(&root)
                 .and_then(WorkerRt::session);
-            // A stopped root is not woken by its sub-agents' news until the user speaks again.
-            if by_user {
-                self.forget_wakes(&root);
-            }
             if let Some(session) = session {
-                if by_user {
-                    session.hold_wakes();
-                }
                 session.interrupt_run();
             }
             self.begin_revoke(&root, RevocationEvent::RootStop);
@@ -4749,7 +4702,6 @@ impl Supervisor {
         drop(state);
         self.state_changed(root);
         self.notify_registry();
-        self.schedule_wake(root, std::time::Duration::ZERO);
         self.release_closed(root);
         Ok(())
     }
@@ -4785,9 +4737,6 @@ impl Supervisor {
             self.notify_registry();
         }
         self.state_changed(root);
-        if let Some(sup) = self.weak.upgrade() {
-            sup.schedule_wake(root, std::time::Duration::ZERO);
-        }
         self.release_closed(root);
     }
     /// Drops every capability of `root`'s tree and closes the connections that hold one: what

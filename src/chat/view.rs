@@ -3800,7 +3800,6 @@ pub(crate) mod tests {
             store.clone(),
             thread.clone(),
             Rc::new(move |env| received.borrow_mut().push(env.clone())),
-            None,
         );
         PendingInitSession {
             session,

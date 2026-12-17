@@ -557,10 +557,7 @@ pub(super) fn ssh_env_from(mut env: Vec<String>) -> Vec<String> {
     let own: Vec<&str> = agent_core::delegation::env::STRIP_ON_SPAWN
         .iter()
         .copied()
-        .chain([
-            agent_core::approval::ENV_SOCKET,
-            crate::approval_server::ENV_HOOK_BIN,
-        ])
+        .chain(["AGENT_TERMINAL_APPROVAL_SOCKET"])
         .collect();
     env.retain(|entry| {
         let name = entry
@@ -5827,7 +5824,7 @@ impl AgentTerminalWindow {
 
         let git = adw::PreferencesPage::builder()
             .title("Git")
-            .icon_name("agent-checkpoint-symbolic")
+            .icon_name(crate::icons::CHECKPOINT_ICON)
             .build();
         let history = adw::PreferencesGroup::builder()
             .title("Checkpoints and Worktrees")
@@ -9909,8 +9906,7 @@ mod tests {
         let mut env = vec![
             "PATH=/usr/bin".to_owned(),
             "HOME=/home/me".to_owned(),
-            format!("{}=/run/socket", agent_core::approval::ENV_SOCKET),
-            format!("{}=/usr/bin/hook", crate::approval_server::ENV_HOOK_BIN),
+            format!("{}=/run/socket", "AGENT_TERMINAL_APPROVAL_SOCKET"),
         ];
         for name in agent_core::delegation::env::STRIP_ON_SPAWN {
             env.push(format!("{name}=secret"));

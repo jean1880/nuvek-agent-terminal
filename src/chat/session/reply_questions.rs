@@ -193,7 +193,7 @@ impl Inner {
         .request(format!("reply:{item}"));
         // A chip puts its text in the composer: text the view had to mask is not what the
         // agent said, so offer nothing rather than a changed option.
-        if crate::approval_server::masked_for_view(offer.clone()) != offer {
+        if crate::tool_policy::masked_for_view(offer.clone()) != offer {
             debug!(chars, "quick replies not offered: an option held a secret");
             return;
         }
@@ -411,7 +411,7 @@ mod session_tests {
             vec!["-c".into(), "cat > /dev/null".into()],
             dir.to_string_lossy().into_owned(),
         );
-        let session = ChatSession::new(adapter, open, store.clone(), thread.clone(), sink, None);
+        let session = ChatSession::new(adapter, open, store.clone(), thread.clone(), sink);
         assert!(pump_until(ctx, 10, || session.inner.state.borrow().alive));
         (session, seen, store, thread)
     }

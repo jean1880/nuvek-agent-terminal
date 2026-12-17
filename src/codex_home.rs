@@ -48,10 +48,7 @@ pub fn child_env(inputs: &Inputs) -> Vec<(String, String)> {
         .map(|(k, v)| format!("{k}={v}"))
         .collect();
     crate::utils::strip_env(&mut block, &inputs.clear);
-    let own = [
-        agent_core::approval::ENV_SOCKET,
-        crate::approval_server::ENV_HOOK_BIN,
-    ];
+    let own = ["AGENT_TERMINAL_APPROVAL_SOCKET"];
     let mut env: Vec<(String, String)> = block
         .into_iter()
         .filter_map(|entry| {
@@ -167,11 +164,11 @@ mod tests {
         assert_eq!(get(&child, "PATH"), Some("/shell/bin"));
         // An inherited approval socket never reaches the child.
         let socket = Inputs {
-            inherited: env(&[(agent_core::approval::ENV_SOCKET, "/run/x"), ("HOME", "/h")]),
+            inherited: env(&[("AGENT_TERMINAL_APPROVAL_SOCKET", "/run/x"), ("HOME", "/h")]),
             ..Inputs::default()
         };
         assert_eq!(
-            get(&child_env(&socket), agent_core::approval::ENV_SOCKET),
+            get(&child_env(&socket), "AGENT_TERMINAL_APPROVAL_SOCKET"),
             None
         );
         // Empty counts as unset.

@@ -10,8 +10,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use agent_core::delegation::agy_guard::{
-    allow_rules_missing, argv_redirect, env_redirect, l2_directories, L2Refusal, ALLOW_RULES,
-    WORKSPACE_SOURCE_NAMES,
+    argv_redirect, env_redirect, l2_directories, L2Refusal, WORKSPACE_SOURCE_NAMES,
 };
 use agent_core::delegation::Limits;
 
@@ -22,12 +21,7 @@ pub(crate) struct L2Input {
     pub env: Vec<(String, String)>,
     pub physical_cwd: PathBuf,
     pub verified_home: PathBuf,
-    /// No approval hook: the allow rules in `~/.gemini/antigravity-cli/settings.json` must exist.
-    pub hookless: bool,
 }
-
-/// agy's hookless allow rules, under the verified home.
-const AGY_SETTINGS: &str = ".gemini/antigravity-cli/settings.json";
 
 /// The git toplevel of a directory: `Ok(None)` outside a repository.
 type Discover<'a> = &'a dyn Fn(&Path) -> Result<Option<PathBuf>, String>;
@@ -63,9 +57,6 @@ fn scan_with(input: &L2Input, limits: &Limits, bounds: &Bounds<'_>) -> Result<()
         return Err(L2Refusal::EnvRedirect(name));
     }
     check_home(input)?;
-    if input.hookless {
-        check_allow_rules(&input.verified_home)?;
-    }
     for dir in searched_directories(&input.physical_cwd, bounds)? {
         scan_directory(&dir, &input.physical_cwd, limits)?;
     }
@@ -90,30 +81,6 @@ fn check_home(input: &L2Input) -> Result<(), L2Refusal> {
         Ok(())
     } else {
         Err(L2Refusal::HomeMismatch)
-    }
-}
-
-fn check_allow_rules(home: &Path) -> Result<(), L2Refusal> {
-    let text = match std::fs::read_to_string(home.join(AGY_SETTINGS)) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(L2Refusal::AllowRulesMissing(
-                ALLOW_RULES.iter().map(|r| (*r).to_owned()).collect(),
-            ));
-        }
-        Err(_) => {
-            return Err(L2Refusal::Unreadable(
-                "antigravity-cli/settings.json".into(),
-            ))
-        }
-    };
-    let missing = allow_rules_missing(&text)?;
-    if missing.is_empty() {
-        Ok(())
-    } else {
-        Err(L2Refusal::AllowRulesMissing(
-            missing.into_iter().map(str::to_owned).collect(),
-        ))
     }
 }
 
@@ -286,7 +253,6 @@ mod tests {
                 ],
                 physical_cwd: self.cwd.clone(),
                 verified_home: self.home.clone(),
-                hookless: false,
             }
         }
 
@@ -547,36 +513,6 @@ mod tests {
             .env
             .push(("HOME".into(), link.to_string_lossy().into_owned()));
         assert_eq!(t.scan(&linked, &Limits::default()), Ok(()));
-    }
-
-    #[test]
-    fn hookless_needs_every_allow_rule() {
-        let t = Tree::new();
-        let mut input = t.input();
-        input.hookless = true;
-        assert_eq!(
-            t.scan(&input, &Limits::default()),
-            Err(L2Refusal::AllowRulesMissing(
-                ALLOW_RULES.iter().map(|r| (*r).to_owned()).collect()
-            ))
-        );
-        let settings = t.home.join(AGY_SETTINGS);
-        fs::write(&settings, "{not json").expect("write");
-        assert!(matches!(
-            t.scan(&input, &Limits::default()),
-            Err(L2Refusal::Unreadable(_))
-        ));
-        let some = serde_json::json!({"permissions": {"allow": &ALLOW_RULES[..7]}});
-        fs::write(&settings, some.to_string()).expect("write");
-        assert_eq!(
-            t.scan(&input, &Limits::default()),
-            Err(L2Refusal::AllowRulesMissing(
-                vec![ALLOW_RULES[7].to_owned()]
-            ))
-        );
-        let all = serde_json::json!({"permissions": {"allow": ALLOW_RULES}});
-        fs::write(&settings, all.to_string()).expect("write");
-        assert_eq!(t.scan(&input, &Limits::default()), Ok(()));
     }
 
     #[test]

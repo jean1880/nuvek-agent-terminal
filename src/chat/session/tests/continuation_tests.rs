@@ -1,11 +1,11 @@
-//! Turns nobody typed around a usage limit and a switch: sub-agent news waits while the thread
+//! Turns nobody typed around a usage limit and a switch: a scheduled run waits while the thread
 //! waits for its limit, the continuation after the limit carries a pending handoff (as the app's
 //! notice, never the user's message), and "Continue in" another agent continues there. Real
 //! Claude adapters over scripted processes; nothing reaches a provider.
 
 use super::super::scripted_tests::minimal_env;
 use super::*;
-use crate::chat::session::{ContinueOutcome, WakeOutcome};
+use crate::chat::session::ContinueOutcome;
 use crate::delegation::seam::SessionOptions;
 use agent_core::delegation::ProcessGeneration;
 
@@ -93,7 +93,6 @@ impl Thread {
             SessionStore::from(store.clone()),
             thread.clone(),
             sink,
-            Err(None),
             minimal_env(&old),
             SessionOptions {
                 generation_base: ProcessGeneration(0),
@@ -117,7 +116,6 @@ impl Thread {
                 default_model: None,
                 default_effort: None,
                 env: env.clone(),
-                approval: Err(None),
             })
         }));
         let t = Self {
@@ -180,11 +178,11 @@ impl Thread {
     }
 }
 
-/// While the thread waits for its usage limit, sub-agent news does not wake it (the limit would
-/// refuse that turn), yet the continuation the wait is for still starts; once that turn has
-/// completed the agent works again, and the news goes through.
+/// While the thread waits for its usage limit, a scheduled run waits (the limit would refuse
+/// that turn), yet the continuation the wait is for still starts; once that turn has completed
+/// the agent works again, and nothing holds a scheduled run any more.
 #[test]
-fn a_limit_wait_holds_wakes_but_never_the_continuation() {
+fn a_limit_wait_holds_scheduled_runs_but_never_the_continuation() {
     in_loop(|ctx| {
         let t = Thread::new(ctx);
         t.session.send_prompt("first");
@@ -192,20 +190,17 @@ fn a_limit_wait_holds_wakes_but_never_the_continuation() {
 
         t.session.set_limit_wait(true);
         assert_eq!(
-            t.session.wake_blocker(),
+            t.session.scheduled_busy_reason(),
             Some("the thread waits for its usage limit")
         );
-        assert_eq!(t.session.wake_with("news"), WakeOutcome::Busy);
         assert_eq!(t.session.continue_after_limit(), ContinueOutcome::Started);
         assert!(pump_until(ctx, 10, || t
             .sent_old()
             .contains("Your usage limit has reset")));
-        assert!(!t.sent_old().contains("news"));
         assert!(pump_until(ctx, 10, || t.idle()));
 
         // The continuation's turn completed: the session no longer waits, whatever the window does.
-        assert_eq!(t.session.wake_with("news"), WakeOutcome::Started);
-        assert!(pump_until(ctx, 10, || t.sent_old().contains("news")));
+        assert_eq!(t.session.scheduled_busy_reason(), None);
         t.session.shutdown(false);
     });
 }
@@ -235,9 +230,9 @@ fn a_root_the_user_stopped_never_continues_after_its_limit() {
 
 /// The session and its window agree on when the agent works again
 /// ([`agent_core::limit_wait::limit_over`]): a turn that completes with nothing to show does not
-/// end the wait for sub-agent news while the window still waits; an answer does.
+/// end the wait while the window still waits; an answer does.
 #[test]
-fn a_turn_with_no_output_does_not_end_the_limit_wait_for_wakes() {
+fn a_turn_with_no_output_does_not_end_the_limit_wait() {
     in_loop(|ctx| {
         let t = Thread::on(ctx, super::idle_claude);
         t.session.send_prompt("first");
@@ -254,7 +249,7 @@ fn a_turn_with_no_output_does_not_end_the_limit_wait_for_wakes() {
                 .count()
                 >= 3));
         assert_eq!(
-            t.session.wake_blocker(),
+            t.session.scheduled_busy_reason(),
             Some("the thread waits for its usage limit")
         );
         t.session.shutdown(false);
@@ -262,15 +257,18 @@ fn a_turn_with_no_output_does_not_end_the_limit_wait_for_wakes() {
 }
 
 /// A thread waiting for its usage limit that switches to another agent waits for nothing any
-/// more: the next sub-agent news wakes the new agent.
+/// more.
 #[test]
-fn a_switch_to_another_agent_ends_the_limit_wait_for_wakes() {
+fn a_switch_to_another_agent_ends_the_limit_wait() {
     in_loop(|ctx| {
         let t = Thread::new(ctx);
         t.session.send_prompt("first");
         assert!(pump_until(ctx, 10, || t.idle()));
         t.session.set_limit_wait(true);
-        assert_eq!(t.session.wake_with("held news"), WakeOutcome::Busy);
+        assert_eq!(
+            t.session.scheduled_busy_reason(),
+            Some("the thread waits for its usage limit")
+        );
 
         t.session.switch(Driver::Codex, None, None);
         assert!(pump_until(ctx, 10, || t.session.status().driver
@@ -281,16 +279,15 @@ fn a_switch_to_another_agent_ends_the_limit_wait_for_wakes() {
         t.session.send_prompt("go on");
         assert!(pump_until(ctx, 10, || t.idle()
             && t.session.inner.pending_handoff.borrow().is_none()));
-        assert_eq!(t.session.wake_with("news after"), WakeOutcome::Started);
-        assert!(pump_until(ctx, 10, || t.sent_new().contains("news after")));
+        assert_eq!(t.session.scheduled_busy_reason(), None);
         t.session.shutdown(false);
     });
 }
 
 /// A switch whose new agent cannot start rolls back to the agent the thread waits for: the
-/// session still holds sub-agent news for the limit, as the window still waits.
+/// session still waits for the limit, as the window does.
 #[test]
-fn a_switch_that_rolls_back_keeps_the_limit_wait_for_wakes() {
+fn a_switch_that_rolls_back_keeps_the_limit_wait() {
     in_loop(|ctx| {
         let t = Thread::new(ctx);
         t.session.send_prompt("first");
@@ -317,7 +314,6 @@ fn a_switch_that_rolls_back_keeps_the_limit_wait_for_wakes() {
                 default_model: None,
                 default_effort: None,
                 env: env.clone(),
-                approval: Err(None),
             })
         }));
         t.session.switch(Driver::Codex, None, None);
@@ -326,7 +322,7 @@ fn a_switch_that_rolls_back_keeps_the_limit_wait_for_wakes() {
             && t.idle()
             && t.session.inner.rollback.borrow().is_none()));
         assert_eq!(
-            t.session.wake_blocker(),
+            t.session.scheduled_busy_reason(),
             Some("the thread waits for its usage limit")
         );
         t.session.shutdown(false);
@@ -361,7 +357,6 @@ fn the_server_a_process_was_launched_on_outlives_a_settings_change() {
                     default_model: None,
                     default_effort: None,
                     env: env.clone(),
-                    approval: Err(None),
                 })
             })
         };
@@ -414,11 +409,6 @@ fn the_continuation_after_a_limit_carries_and_spends_a_pending_handoff() {
             carried: 1,
             total: 1,
         });
-        assert_eq!(
-            t.session.wake_blocker(),
-            Some("a handoff waits for a prompt"),
-            "news still waits for a prompt that carries it"
-        );
         assert_eq!(t.session.continue_after_limit(), ContinueOutcome::Started);
         assert!(pump_until(ctx, 10, || t
             .sent_old()
@@ -494,12 +484,12 @@ fn a_stop_for_a_switch_never_holds_the_thread_from_continuing() {
         t.session.send_prompt("first");
         assert!(pump_until(ctx, 10, || t.idle() && t.turns() >= 2));
         t.session.interrupt_for_switch();
-        assert!(!t.session.wakes_held());
+        assert!(!t.session.is_stopped_by_user());
         t.session.set_limit_wait(true);
         assert_eq!(t.session.continue_after_limit(), ContinueOutcome::Started);
         assert!(pump_until(ctx, 10, || t.idle()));
 
-        t.session.hold_wakes();
+        t.session.inner.stopped_by_user.set(true);
         assert!(t
             .session
             .continue_after_switch_to(Driver::Codex, t.session.work_epoch()));
@@ -507,7 +497,7 @@ fn a_stop_for_a_switch_never_holds_the_thread_from_continuing() {
         assert!(pump_until(ctx, 10, || t
             .sent_new()
             .contains("Continue the unfinished task")));
-        assert!(!t.session.wakes_held());
+        assert!(!t.session.is_stopped_by_user());
         t.session.shutdown(false);
     });
 }

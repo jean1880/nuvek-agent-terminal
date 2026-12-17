@@ -8,7 +8,7 @@ use agent_core::adapter::OpenSession;
 use super::seam::SessionOptions;
 use super::seam::{AuthorityParams, ChildPolicy, DelegatedInput, InputSource, LiveAuthority};
 use super::supervisor::{error, opted_in, Supervisor};
-use crate::chat::session::{Approval, ChatSession, SessionStore};
+use crate::chat::session::{ChatSession, SessionStore};
 use crate::chat::EnvelopeSink;
 use crate::config::Profile;
 use agent_core::adapter::Driver;
@@ -212,8 +212,7 @@ impl Supervisor {
                 .child_specs
                 .insert(worker.clone(), spec.clone());
         }
-        let approval = self
-            .prepare_launch(&spec, generation, child_mcp.clone())
+        self.prepare_launch(&spec, generation, child_mcp.clone())
             .await?;
         input.epoch = self
             .settled_delivery_epoch(&input.from, worker, input.epoch)
@@ -271,7 +270,7 @@ impl Supervisor {
             session
         } else {
             fresh_readback()?;
-            self.build_child(&spec, approval)?
+            self.build_child(&spec)?
         };
         if spec.driver == Driver::Claude {
             let mut bootstrap = input.clone();
@@ -684,13 +683,13 @@ impl Supervisor {
             .prepare_launch(&spec, ProcessGeneration(1), child_mcp)
             .await;
         match prepared {
-            Ok(approval) => {
+            Ok(()) => {
                 if let Err(e) =
                     self.dispatch_check(caller, &worker, epoch, accepted.run.as_ref(), None)
                 {
                     self.fail_worker(&worker, e);
                 } else {
-                    if let Err(e) = self.build_child(&spec, approval) {
+                    if let Err(e) = self.build_child(&spec) {
                         self.fail_worker(&worker, e);
                         return Ok(accepted.receipt);
                     }
@@ -802,7 +801,7 @@ impl Supervisor {
         spec: &ChildSpec,
         generation: ProcessGeneration,
         child_mcp: agent_core::delegation::launch::ChildMcpGrants,
-    ) -> Result<Approval, ToolError> {
+    ) -> Result<(), ToolError> {
         #[cfg(test)]
         {
             let hold = self.state.borrow().hold_launch.clone();
@@ -820,25 +819,21 @@ impl Supervisor {
                     )
                 })??;
         }
-        let approval = if spec.driver == Driver::Agy {
+        if spec.driver == Driver::Agy {
             // agy runs only in dangerous permissive mode, a delegated one too: no hook socket,
             // and its own tool calls are not judged. The workspace check still guards the
             // delegation capability.
             self.recheck_agy(&spec.worker).await?;
-            Err(Some(crate::chat::session::AGY_PERMISSIVE_ONLY.to_owned()))
-        } else {
-            Err(None)
-        };
+        }
         self.stage_with_child_mcp(&spec.worker, generation, &spec.profile, child_mcp)
             .await?;
         // After staging, which sets the launch's notices.
         self.load_project_instructions(spec).await;
-        Ok(approval)
+        Ok(())
     }
     pub(super) fn build_child(
         self: &Rc<Self>,
         spec: &ChildSpec,
-        approval: Approval,
     ) -> Result<Rc<ChatSession>, ToolError> {
         let resolved = (self.services.resolve)(&spec.profile).ok_or_else(|| {
             error(
@@ -951,7 +946,6 @@ impl Supervisor {
             resume: spec.resume.clone(),
             new_session_id: (spec.driver == Driver::Claude && spec.resume.is_none())
                 .then(|| gtk4::glib::uuid_string_random().to_string()),
-            approval_hook: false,
             forced_permissive: false,
             delegation: None,
         };
@@ -984,7 +978,6 @@ impl Supervisor {
             },
             spec.thread.clone(),
             sink,
-            approval,
             env,
             SessionOptions {
                 generation_base,
@@ -1076,11 +1069,9 @@ impl Supervisor {
             }),
             Some(EventCategory::Lifecycle),
         );
-        let failed_worker = worker.clone();
         let failed = self
             .services
             .durable("fail delegated worker", move |s| {
-                let mut published = None;
                 let at = super::supervisor::now();
                 if let Some(run) = run {
                     s.end_delegation_run_if_open(run.as_str(), "failed", Some(&e.message), at)?;
@@ -1090,26 +1081,18 @@ impl Supervisor {
                 {
                     s.set_delegation_worker_state(worker.as_str(), "failed", Some(&e.message), at)?;
                     if let Some(notice) = &notice {
-                        published = Some(s.publish_delegation_event(notice)?.seq);
+                        s.publish_delegation_event(notice)?;
                     }
                 }
                 if let Some(operation) = operation {
                     s.record_delegation_dispatch(&operation, &DispatchFact::Failed(e))?;
                 }
-                Ok(published)
+                Ok(())
             })
             .await;
-        match failed {
-            // Its parent hears why, as from the failure event on its page.
-            Ok(Some(seq)) => self.queue_wake(
-                &failed_worker,
-                None,
-                agent_core::delegation::wake::Outcome::Failed,
-                &reason,
-                agent_core::delegation::wake::Shown::Event(seq),
-            ),
-            Ok(None) => {}
-            Err(_) => (self.services.report)("Delegated worker stopped, but its failure state could not be committed. Its durable outcome remains unknown."),
+        // On success its parent reads why from the failure event on its page.
+        if failed.is_err() {
+            (self.services.report)("Delegated worker stopped, but its failure state could not be committed. Its durable outcome remains unknown.");
         }
     }
     /// Ends the open run of each stopped worker as interrupted, unless it already ended. Call

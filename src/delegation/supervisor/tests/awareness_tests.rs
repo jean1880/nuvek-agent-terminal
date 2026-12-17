@@ -55,7 +55,7 @@ async fn running_worker(sup: &Rc<Supervisor>, root: &WorkerId, key: &str) -> Wor
 
 fn feed(sup: &Rc<Supervisor>, worker: &WorkerId, env: Envelope) {
     let scope = sup.scope(worker).expect("scope");
-    sup.on_child_envelope(worker, scope, env, (1, None), false, None);
+    sup.on_child_envelope(worker, scope, env, 1, false);
 }
 
 fn state_of(sup: &Rc<Supervisor>, worker: &WorkerId) -> String {
@@ -215,14 +215,7 @@ fn an_earlier_runs_scope_reaches_the_worker_only_while_its_request_is_open() {
         let (_dir, sup, root) = harness();
         let worker = running_worker(&sup, &root, "answer-routing").await;
         let run_a = sup.scope(&worker).expect("scope");
-        sup.on_child_envelope(
-            &worker,
-            run_a.clone(),
-            approval("a"),
-            (1, None),
-            false,
-            None,
-        );
+        sup.on_child_envelope(&worker, run_a.clone(), approval("a"), 1, false);
         {
             let mut state = sup.state.borrow_mut();
             let w = state.workers.get_mut(&worker).unwrap();
@@ -233,14 +226,7 @@ fn an_earlier_runs_scope_reaches_the_worker_only_while_its_request_is_open() {
         let mut old_generation = run_a.clone();
         old_generation.generation = ProcessGeneration(old_generation.generation.0 + 1);
         assert!(!sup.scope_is_current(&old_generation));
-        sup.on_child_envelope(
-            &worker,
-            run_a.clone(),
-            resolved("a"),
-            (2, None),
-            false,
-            None,
-        );
+        sup.on_child_envelope(&worker, run_a.clone(), resolved("a"), 2, false);
         assert!(!sup.scope_is_current(&run_a), "settled request: refused");
         stop(&sup).await;
     });
@@ -252,14 +238,7 @@ fn a_resolution_from_an_earlier_run_still_settles_its_request() {
         let (_dir, sup, root) = harness();
         let worker = running_worker(&sup, &root, "late").await;
         let run_a = sup.scope(&worker).expect("scope");
-        sup.on_child_envelope(
-            &worker,
-            run_a.clone(),
-            approval("a"),
-            (1, None),
-            false,
-            None,
-        );
+        sup.on_child_envelope(&worker, run_a.clone(), approval("a"), 1, false);
         assert_eq!(state_of(&sup, &worker), "waiting");
         // A later run is reserved in the same process before the answer is committed.
         {
@@ -268,7 +247,7 @@ fn a_resolution_from_an_earlier_run_still_settles_its_request() {
             w.last_run = w.run.take();
             w.run = Some(agent_core::delegation::RunId::parse("r_awareRun2").unwrap());
         }
-        sup.on_child_envelope(&worker, run_a, resolved("a"), (2, None), false, None);
+        sup.on_child_envelope(&worker, run_a, resolved("a"), 2, false);
         assert!(!summary_of(&sup, &root, &worker).waiting_on_user);
         assert_eq!(state_of(&sup, &worker), "running");
         stop(&sup).await;

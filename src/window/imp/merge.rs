@@ -341,10 +341,7 @@ pub(super) fn merge_dialog(plan: &MergePlan, tabs: &TabLines) -> MergeDialog {
 }
 
 /// [`merge_dialog`] starting on `initial`.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "test helper wrapping merge_dialog_full")
-)]
+#[cfg(test)]
 pub(super) fn merge_dialog_with(
     plan: &MergePlan,
     tabs: &TabLines,

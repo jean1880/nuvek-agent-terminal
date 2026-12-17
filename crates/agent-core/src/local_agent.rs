@@ -1156,10 +1156,6 @@ impl LocalAdapter {
         self
     }
 
-    pub fn child_policy(&self) -> Option<&LocalChildPolicy> {
-        self.child.as_ref()
-    }
-
     fn write(command: &Command) -> Result<Vec<Action>, AdapterError> {
         serde_json::to_string(command)
             .map(|line| vec![Action::Write(vec![line])])
@@ -1721,7 +1717,7 @@ mod tests {
             mode: Mode::AcceptEdits,
             resume: None,
             new_session_id: Some("s-1".into()),
-            approval_hook: false,
+
             forced_permissive: false,
             delegation: None,
         }

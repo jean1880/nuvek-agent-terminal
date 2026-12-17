@@ -3,7 +3,7 @@
 //!
 //! Everything runs on the GTK main thread. The session is shared as an `Rc`; every callback it
 //! hands out (process lines, process exit, approval envelopes, side-process results) holds a
-//! `Weak`, so dropping the session ends the process and removes the approval socket.
+//! `Weak`, so dropping the session ends the process.
 //!
 //! No `RefCell` borrow is ever held across a call that can re-enter (the sink, an adapter call
 //! that emits, the process): the view may call straight back into the backend from the sink.
@@ -43,7 +43,6 @@ mod limit;
 mod reply_questions;
 mod scheduled;
 
-pub(crate) use delegated::{HeldNews, TakenNews, WakeOutcome};
 pub(crate) use limit::ContinueOutcome;
 pub(crate) use scheduled::ScheduledOutcome;
 
@@ -51,7 +50,6 @@ use super::{ChatBackend, EnvelopeSink, PromptImage, PromptInput, SessionStatus};
 use crate::agent_proc::{
     run_side, AgentEnv, AgentProcess, ExitWatch, SpawnSpec, StopPhase, AGY_TIMEOUT,
 };
-use crate::approval_server::ApprovalHandle;
 use crate::delegation::seam::{
     ChildPolicy, DelegationHooks, DelegationLaunchFacts, GateVerdict, SessionOptions, TurnBoundary,
 };
@@ -60,11 +58,6 @@ use agent_core::delegation::ProcessGeneration;
 /// Process environment the adapter does not own: what the agent's profile adds (its env file)
 /// and what the app removes (`clear_env`, a launching agent session's markers).
 pub type LaunchEnv = AgentEnv;
-
-/// agy's approval socket, or why it has none: `Err(None)` when the hook is not installed (and
-/// for Claude and Codex, which never use one); `Err(Some(reason))` when it is installed but the
-/// socket could not be bound (say, the package was upgraded under the running app).
-pub type Approval = Result<ApprovalHandle, Option<String>>;
 
 /// Everything a switch to another agent starts with. The window builds it from that agent's
 /// profile; this module does not know profiles.
@@ -79,9 +72,6 @@ pub struct AgentLaunch {
     /// The agent's configured default effort, used when the switch names none.
     pub default_effort: Option<String>,
     pub env: LaunchEnv,
-    /// agy: the approval socket for the new process. Without one agy cannot ask (Ask runs as
-    /// Plan; see [`effective_mode`]).
-    pub approval: Approval,
     /// The profile this launch moves the thread to (its id), when it is not the thread's own: the
     /// window binds the thread to it once this process's session starts
     /// ([`ChatSession::launched_profile`]), and never for another process.
@@ -125,55 +115,13 @@ pub struct SwitchTarget {
     pub label: String,
 }
 
-/// How long a state-changing tool step may run before its hook query must have arrived.
-const CANARY_GRACE: Duration = Duration::from_secs(8);
-
-/// Proves agy's approval hook for one launch ([`crate::hook_config::check_target`]); run off the
-/// main thread before every agy process that would get `--dangerously-skip-permissions`.
-pub(crate) type HookCheck =
-    std::sync::Arc<dyn Fn(&crate::hook_config::HookTarget) -> Result<(), String> + Send + Sync>;
-
-/// The real launch proof. Under test it accepts everything unless the test installed its own
-/// (as [`Inner::home`] reads no real home): a test session must never read this machine's
-/// `~/.gemini`. Tests of the proof itself install the real check with [`set_test_hook_check`].
-fn default_hook_check() -> HookCheck {
-    #[cfg(test)]
-    {
-        TEST_HOOK_CHECK
-            .with(|check| check.borrow().clone())
-            .unwrap_or_else(|| std::sync::Arc::new(|_| Ok(())))
-    }
-    #[cfg(not(test))]
-    {
-        std::sync::Arc::new(crate::hook_config::check_target)
-    }
-}
-
-#[cfg(test)]
-thread_local! {
-    /// Each test runs on its own thread, so this never leaks between tests.
-    static TEST_HOOK_CHECK: RefCell<Option<HookCheck>> = const { RefCell::new(None) };
-}
-
-/// The check every session this test thread creates from now on runs before a hooked agy start.
-#[cfg(test)]
-fn set_test_hook_check(check: HookCheck) {
-    TEST_HOOK_CHECK.with(|slot| *slot.borrow_mut() = Some(check));
-}
-
-/// An agy process waiting on its fresh hook proof: what was written to it meanwhile, in order,
+/// A process waiting for its provider key or delegation launch check: what was written to it meanwhile, in order,
 /// and the user messages behind those writes, as the user wrote them: a start that ends without
 /// a process (refused, failed to spawn, torn down) queues them again rather than dropping them.
 struct PendingStart {
     generation: u64,
     writes: Vec<String>,
     prompts: Vec<QueuedPrompt>,
-    /// Sub-agent news riding on those messages: settled once the writes reach a process, given
-    /// back (by being dropped) when they never do.
-    news: Vec<TakenNews>,
-    /// A scheduled prompt rode in `writes`: if the hook check fails, cancel it rather than
-    /// sending an unattended turn into a hookless process.
-    has_scheduled: bool,
 }
 
 fn delegation_redirect_names(spec: &SpawnSpec) -> Vec<String> {
@@ -192,15 +140,6 @@ fn delegation_redirect_names(spec: &SpawnSpec) -> Vec<String> {
     names.into_iter().collect()
 }
 
-/// What a refused fresh hook proof changed, to be said once its hookless process has spawned.
-struct RefusedHook {
-    /// The socket taken from the session, dropped (closed) with the announcement: closing it
-    /// may expire cards through the sink.
-    socket: Option<ApprovalHandle>,
-    mode_changed: Option<Mode>,
-    text: String,
-}
-
 /// The HOME a process launched with `env` set after `unset` sees: the last HOME it sets, else
 /// `inherited` (the app's) unless it unsets HOME.
 fn launch_home(
@@ -217,61 +156,6 @@ fn launch_home(
                 .then(|| inherited.map(PathBuf::from))
                 .flatten()
         })
-}
-
-/// The hooked tool names a started item of this kind can be. `None`: not watched (see
-/// [`Inner::watch_tool_step`]).
-fn canary_tools(kind: ItemKind) -> Option<&'static [&'static str]> {
-    match kind {
-        ItemKind::Command => Some(&[
-            "run_command",
-            "send_command_input",
-            "manage_task",
-            "schedule",
-        ]),
-        ItemKind::FileChange => Some(&[
-            "replace_file_content",
-            "multi_replace_file_content",
-            "write_to_file",
-            "edit_file",
-            "sed_file",
-            "notebook_edit",
-        ]),
-        ItemKind::McpTool => Some(&["call_mcp_tool"]),
-        ItemKind::Subagent => Some(&[
-            "start_subagent",
-            "invoke_subagent",
-            "define_subagent",
-            "browser_subagent",
-            "manage_subagents",
-            "send_message",
-        ]),
-        ItemKind::WebSearch => Some(&["search_web", "read_url_content"]),
-        ItemKind::FileRead
-        | ItemKind::Tool
-        | ItemKind::UserMessage
-        | ItemKind::AssistantMessage
-        | ItemKind::Reasoning => None,
-    }
-}
-
-/// The tool a started step names (the adapter records the step's own tool name in its input),
-/// when it is one of the `tools` its kind is watched for.
-fn step_tool(input: Option<&serde_json::Value>, tools: &[&str]) -> Option<String> {
-    input
-        .and_then(|i| i.get("tool_name"))
-        .and_then(serde_json::Value::as_str)
-        .filter(|name| tools.contains(name))
-        .map(str::to_owned)
-}
-
-/// Uses up the hook query that covers a step: one for its own tool when it names one, else one
-/// for any tool of its kind.
-fn consume_for_step(approval: &ApprovalHandle, exact: Option<&str>, tools: &[&str]) -> bool {
-    match exact {
-        Some(name) => approval.consume_query(&[name]),
-        None => approval.consume_query(tools),
-    }
 }
 
 /// Room assumed for the user's next prompt when budgeting a handoff, in budget units.
@@ -315,6 +199,9 @@ fn accepted_model_choice(driver: Driver, requested: Option<&str>, reported: &str
 /// and the folder its card offered for "Allow for session" (pinned against a later re-resolve).
 type PendingRule = (crate::always_allow::Action, Option<String>, Option<PathBuf>);
 
+/// How long a Claude tool approval waits before it is denied and its card expires.
+const DEFAULT_DEADLINE: Duration = Duration::from_secs(570);
+
 /// How long whoever asked for a control's answer itself waits for it.
 const REPLY_WAITS: Duration = Duration::from_secs(30);
 
@@ -332,19 +219,7 @@ struct Inner {
     thread: ThreadId,
     provider_thread: RefCell<ProviderThreadId>,
     sink: EnvelopeSink,
-    /// Cleared (never re-set) when the canary proves the hook is not gating agy.
-    approval: RefCell<Option<ApprovalHandle>>,
-    /// Why agy has no socket although its hook is installed (see [`Approval`]); said in the
-    /// notice instead of "install the hook".
-    unbound: RefCell<Option<String>>,
-    /// How long a tool step may wait for its hook query to show up.
-    canary_grace: Cell<Duration>,
-    /// Tool item ids a hook refused before they ran (`ItemStatus::Declined`): the canary lets
-    /// them off, and only them.
-    canary_cancelled: RefCell<HashSet<String>>,
-    /// The fresh proof every hooked agy start waits on (see [`Inner::start_process`]).
-    hook_check: RefCell<HookCheck>,
-    /// The agy start waiting on that proof, if any.
+    /// A start waiting for its provider key or delegation check, if any.
     starting: RefCell<Option<PendingStart>>,
     factory: RefCell<Option<AdapterFactory>>,
     /// The profile the next [`Inner::switch`] moves the thread to ([`ChatSession::switch_to`]);
@@ -359,9 +234,6 @@ struct Inner {
     /// The profile the installed agent was launched on is free to run ([`AgentLaunch::free`]):
     /// its turns are stamped free. Replaced at every install, rollbacks included.
     launched_free: Cell<bool>,
-    /// Whether a switch to agy now would get its approval hook (the window's cached proof). Only
-    /// says so before the switch; the launch itself proves the hook as always.
-    agy_can_ask: RefCell<Option<Rc<dyn Fn() -> bool>>>,
     launch_env: RefCell<LaunchEnv>,
     proc: RefCell<Option<AgentProcess>>,
     /// Holds back what of the streamed text could still be part of a secret ([`Self::emit_in`]).
@@ -388,8 +260,6 @@ struct Inner {
     /// resolved id its events report: what is stored and what retirement is judged on.
     selected: RefCell<Option<String>>,
     pending_model: RefCell<Option<PendingModel>>,
-    /// The hook already enforces this mode; only agy's process restart waits for the turn.
-    deferred_mode: Cell<Option<Mode>>,
     ctl_seq: Cell<u64>,
     /// Whoever asked for a control's answer itself, by its id: that answer goes only there. `None`
     /// once it was given up on: what still comes is dropped, never shown to anyone else.
@@ -407,7 +277,7 @@ struct Inner {
     /// `generation`, a restart of the same agent keeps it. A side process (agy's usage or model
     /// list) that finishes after a switch is answered with an error, never fed to the new agent.
     adapter_epoch: Cell<u64>,
-    /// The mode the user last chose. The running mode can differ (agy without its hook cannot
+    /// The mode the user last chose. The running mode can differ (agy cannot
     /// ask), and a switch to an agent that can honour it goes back to it.
     wanted_mode: Cell<Mode>,
     /// The user's last choice other than [`Mode::Bypass`]: what is stored, and what a switch to
@@ -427,9 +297,9 @@ struct Inner {
             ),
         >,
     >,
-    /// This thread's session rules, each tagged with its agent; shared with agy's approval
-    /// server, kept through a same-agent restart, cleared by a cross-agent switch.
-    session_rules: crate::approval_server::SessionRules,
+    /// This thread's session rules, each tagged with its agent; kept through a same-agent
+    /// restart, cleared by a cross-agent switch.
+    session_rules: crate::tool_policy::SessionRules,
     /// The Always rules ([`crate::always_allow::path`]), cached and re-read when the file
     /// changes; `None` offers no "Always".
     saved_rules: RefCell<Option<crate::always_allow::StoreCache>>,
@@ -470,8 +340,7 @@ struct Inner {
     agy_deadline: Cell<Duration>,
     /// An exit that arrived during that read; handled once the held lines are in.
     agy_deferred_exit: Cell<Option<(u64, Option<i32>)>>,
-    /// How long a Claude permission request may wait for the user before it is denied (agy's
-    /// socket has the same bound). Injectable for tests.
+    /// How long a Claude permission request may wait before it is denied. Injectable for tests.
     approval_deadline: Cell<Duration>,
     /// Claude's `--thinking-display summarized` for the running process.
     thinking: ThinkingFlag,
@@ -519,16 +388,12 @@ struct Inner {
     watches: RefCell<Vec<(u64, ExitWatch)>>,
     /// A rebind stopped the process: nothing starts one until `rebind_start`.
     rebinding: Cell<bool>,
-    /// Why agy runs in dangerous permissive mode whatever the chosen mode (no hook gates it);
-    /// `None`: it does not. Worked out again at every start (`launch_spec`), and set in place
-    /// when the canary finds the hook not gating a running process.
+    /// Why agy runs in dangerous permissive mode whatever the chosen mode; `None` for other
+    /// agents. Worked out again at every start (`launch_spec`).
     forced: RefCell<Option<String>>,
     /// The view has been told `forced` once: the first launch always says it, so a reopened
     /// thread whose stored history was forced is unlocked when its agent is not.
     forced_told: Cell<bool>,
-    /// Tool steps of this process seen without a hook query while its hook still proved
-    /// installed: the second one forces the process.
-    canary_misses: Cell<u32>,
     /// Restarts made in a row after the agent exited on its own with a failure; reset once a
     /// started agent reports its session.
     crash_restarts: Cell<u32>,
@@ -593,22 +458,15 @@ struct Inner {
     lifecycle_listener: RefCell<Option<crate::chat::LifecycleListener>>,
     /// The running process has taken a prompt (reset by every start).
     prompted: Cell<bool>,
-    /// Whom to tell, once, that nothing blocks a wake any more
-    /// ([`ChatSession::when_unblocked`]), and whether a look is queued.
-    unblocked: RefCell<Option<Box<dyn FnOnce()>>>,
-    unblock_look_queued: Cell<bool>,
-    /// The user stopped this root (Stop, with or without a delegation supervisor): no sub-agent
-    /// news wakes it, and no usage-limit continuation starts, until the user speaks again.
-    wakes_held: Cell<bool>,
-    /// Sub-agent news the supervisor holds for the user while this root is in dangerous
-    /// permissive mode ([`delegated::HeldNews`]).
-    held_news: RefCell<Option<Rc<dyn delegated::HeldNews>>>,
+    /// The user stopped this root: no usage-limit continuation or scheduled run starts until
+    /// the user speaks again.
+    stopped_by_user: Cell<bool>,
     /// The start generation whose process reported its native session (`Event::SessionStarted`):
     /// a Codex prompt to that live process is written at once, never held in the adapter's own
     /// queue. Cleared by every start and every teardown.
     provider_session_up: Cell<Option<u64>>,
-    /// The window waits for this thread's usage limit to reset (`continue_after_limit`): sub-agent
-    /// news does not wake it meanwhile; only the continuation starts a turn. Cleared by the window
+    /// The window waits for this thread's usage limit to reset (`continue_after_limit`): only
+    /// the continuation starts a turn meanwhile. Cleared by the window
     /// (which ends its wait once a switch's new agent is up) and by the agent working again
     /// ([`agent_core::limit_wait::limit_over`]); never by a switch alone, which may roll back.
     limit_waiting: Cell<bool>,
@@ -711,10 +569,7 @@ fn remote_spec(remote: &RemoteLaunch, argv: &[String], unset: &[String]) -> Spaw
     for name in agent_core::delegation::env::STRIP_ON_SPAWN
         .iter()
         .copied()
-        .chain([
-            agent_core::approval::ENV_SOCKET,
-            crate::approval_server::ENV_HOOK_BIN,
-        ])
+        .chain(["AGENT_TERMINAL_APPROVAL_SOCKET"])
     {
         if !unset.iter().any(|u| u == name) {
             unset.push(name.to_owned());
@@ -868,7 +723,7 @@ impl InFlight {
         (work.is_some(), work.map_or("", words))
     }
 
-    fn wake_reason(self) -> &'static str {
+    fn blocker_reason(self) -> &'static str {
         match self {
             Self::Starting => "the agent is starting",
             Self::Stopping => "the agent is stopping",
@@ -901,13 +756,6 @@ impl Drop for ScopedFlag<'_> {
     }
 }
 
-/// The mode a session keeps as the user's. agy without its approval hook runs forced into
-/// dangerous permissive mode whatever this says (`Inner::forced`): the chosen mode is kept, not
-/// narrowed, so it applies again as soon as a start proves the hook.
-fn effective_mode(_hookless_agy: bool, wanted: Mode) -> Mode {
-    wanted
-}
-
 /// Whether `mode` is no wider than a supervised child's fixed task mode `ceiling`: Plan, then
 /// Ask, then Accept edits. Dangerous permissive mode is never within any child's.
 fn mode_within(mode: Mode, ceiling: Mode) -> bool {
@@ -922,25 +770,17 @@ fn mode_within(mode: Mode, ceiling: Mode) -> bool {
     mode != Mode::Bypass && rank(mode) <= rank(ceiling)
 }
 
-/// Why agy has no approval socket when its hooks file has not been checked yet (a switch to agy
-/// before the first check finished). Not "not installed": that is not known yet.
-pub(crate) const HOOK_NOT_CHECKED: &str = "the approval hook has not been checked yet";
-
-/// What agy does, said in every notice about it.
-const HOOKLESS_STILL: &str = "It runs in dangerous permissive mode: it runs commands and edits \
+/// agy runs in dangerous permissive mode only: the app binds it no approval hook.
+const AGY_PERMISSIVE_NOTICE: &str =
+    "It runs in dangerous permissive mode: it runs commands and edits \
                               files without asking you first, whatever mode you choose, and the \
                               mode picker stays locked on it.";
 
-/// Why agy runs forced into dangerous permissive mode when no other reason is known.
-const FORCED_NO_HOOK: &str = AGY_PERMISSIVE_ONLY;
-
-/// agy runs in dangerous permissive mode only: the app binds it no approval hook.
 pub(crate) const AGY_PERMISSIVE_ONLY: &str = "Antigravity runs only in dangerous permissive mode";
 
-/// The notice for agy: it never asks before acting. (`_unbound`, the old hook's reason, no
-/// longer changes what is said: there is no hook to install or fix.)
-fn hookless_text(_unbound: Option<&str>) -> String {
-    format!("Antigravity cannot ask you before acting. {HOOKLESS_STILL}")
+/// The notice for agy: it never asks before acting.
+fn agy_permissive_text() -> String {
+    format!("Antigravity cannot ask you before acting. {AGY_PERMISSIVE_NOTICE}")
 }
 
 /// The most of a streaming reply kept to find the images its markdown names; an image named
@@ -1090,41 +930,27 @@ impl ChatSession {
 
     /// Starts the agent process and returns the live session.
     ///
-    /// - `open` describes the process; its `approval_hook` field is overwritten from `approval`
-    ///   (hook on only when there is a socket to export, one source for both).
     /// - The store's active provider thread for `thread` is used, or created from the adapter's
     ///   driver and `open.model` when there is none.
-    /// - `approval` (agy): the socket exported to the process; envelopes for its requests flow
-    ///   through this session.
-    #[cfg_attr(not(test), allow(dead_code))] // exercised by tests; kept as API
+    #[cfg(test)]
     pub fn new(
         adapter: Box<dyn Adapter>,
         open: OpenSession,
         store: impl Into<SessionStore>,
         thread: ThreadId,
         sink: EnvelopeSink,
-        approval: Option<ApprovalHandle>,
     ) -> Rc<Self> {
-        Self::with_env(
-            adapter,
-            open,
-            store,
-            thread,
-            sink,
-            approval.ok_or(None),
-            LaunchEnv::default(),
-        )
+        Self::with_env(adapter, open, store, thread, sink, LaunchEnv::default())
     }
 
-    /// [`Self::new`] with the profile's environment applied to every process it starts, and
-    /// agy's approval as an [`Approval`] (so a socket that could not be bound says why).
+    /// [`Self::new`] with the profile's environment applied to every process it starts.
+    #[cfg(test)]
     pub fn with_env(
         adapter: Box<dyn Adapter>,
         open: OpenSession,
         store: impl Into<SessionStore>,
         thread: ThreadId,
         sink: EnvelopeSink,
-        approval: Approval,
         env: LaunchEnv,
     ) -> Rc<Self> {
         Self::build(
@@ -1133,7 +959,6 @@ impl ChatSession {
             store.into(),
             thread,
             sink,
-            approval,
             env,
             SessionOptions::default(),
         )
@@ -1161,7 +986,6 @@ impl ChatSession {
             store.into(),
             thread,
             sink,
-            Err(None),
             env,
             SessionOptions::default(),
             Some((remote, listed)),
@@ -1193,13 +1017,10 @@ impl ChatSession {
         store: SessionStore,
         thread: ThreadId,
         sink: EnvelopeSink,
-        approval: Approval,
         env: LaunchEnv,
         opts: SessionOptions,
     ) -> Rc<Self> {
-        Self::build_with(
-            adapter, open, store, thread, sink, approval, env, opts, None,
-        )
+        Self::build_with(adapter, open, store, thread, sink, env, opts, None)
     }
 
     /// [`Self::build`], on another machine when `remote` is given.
@@ -1210,7 +1031,6 @@ impl ChatSession {
         store: SessionStore,
         thread: ThreadId,
         sink: EnvelopeSink,
-        approval: Approval,
         env: LaunchEnv,
         mut opts: SessionOptions,
         remote: Option<(RemoteLaunch, HostCheck)>,
@@ -1228,25 +1048,17 @@ impl ChatSession {
         let remote_refused = remote
             .as_ref()
             .and_then(|_| agent_core::remote::chat_cli(driver).err());
-        let approval = if remote.is_some() {
-            // Sub-agents run on this machine and an approval socket is this machine's: a remote
-            // thread is never a delegation root and never has a socket.
+        if remote.is_some() {
+            // Sub-agents run on this machine: a remote thread is never a delegation root.
             opts.hooks = None;
             opts.child = None;
             // The adapter's cwd would reach Codex's requests as a path there: the process
             // starts in the folder instead (`cd --` in its command line).
             open.cwd = String::new();
-            Err(None)
-        } else {
-            approval
-        };
-        let (approval, unbound) = match approval {
-            Ok(handle) => (Some(handle), None),
-            Err(reason) => (None, reason),
-        };
+        }
         if let Some(child) = &opts.child {
             // A child requests a child's policies, starts in no mode wider than its task's, and
-            // its approval socket judges every call by its gate first.
+            // its supported tool requests are judged by its gate first.
             adapter.supervise_as_child();
             if let Some(sandbox) = &child.sandboxed {
                 adapter.sandbox_child_commands(sandbox.commands);
@@ -1254,16 +1066,12 @@ impl ChatSession {
             if !mode_within(open.mode, child.mode) {
                 open.mode = child.mode;
             }
-            if let Some(handle) = &approval {
-                handle.set_gate(child.gate.clone());
-            }
         }
-        open.approval_hook = approval.is_some();
-        let hookless_agy = driver == Driver::Agy && approval.is_none();
         // No process starts in dangerous permissive mode, whatever asked for it (a stored
         // choice, a fork, a profile default): it is only ever entered by the user, in-session.
         let wanted_mode = open.mode.session_safe();
-        open.mode = effective_mode(hookless_agy, wanted_mode);
+        let hookless_agy = driver == Driver::Agy;
+        open.mode = wanted_mode;
         // Read by the caller off the main thread, after the writer's barrier, when it could;
         // else here (behind the same barrier).
         let active = match known_provider {
@@ -1310,18 +1118,12 @@ impl ChatSession {
             thread,
             provider_thread: RefCell::new(provider_thread),
             sink,
-            approval: RefCell::new(approval),
-            unbound: RefCell::new(unbound),
-            canary_grace: Cell::new(CANARY_GRACE),
-            canary_cancelled: RefCell::new(HashSet::new()),
-            hook_check: RefCell::new(default_hook_check()),
             starting: RefCell::new(None),
             factory: RefCell::new(None),
             switch_target: RefCell::new(None),
             launched_profile: RefCell::new(None),
             launched_server: RefCell::new(None),
             launched_free: Cell::new(false),
-            agy_can_ask: RefCell::new(None),
             launch_env: RefCell::new(env),
             proc: RefCell::new(None),
             live: RefCell::default(),
@@ -1335,7 +1137,6 @@ impl ChatSession {
             retired: RefCell::new(None),
             selected: RefCell::new(selected),
             pending_model: RefCell::new(None),
-            deferred_mode: Cell::new(None),
             ctl_seq: Cell::new(0),
             control_replies: RefCell::default(),
             generation: Cell::new(0),
@@ -1348,7 +1149,7 @@ impl ChatSession {
             safe_mode: Cell::new(wanted_mode),
             pending_rules: RefCell::new(HashMap::new()),
             local_mcp_proposals: RefCell::new(HashMap::new()),
-            session_rules: crate::approval_server::SessionRules::default(),
+            session_rules: crate::tool_policy::SessionRules::default(),
             saved_rules: RefCell::new(
                 crate::always_allow::path().map(crate::always_allow::StoreCache::new),
             ),
@@ -1371,7 +1172,7 @@ impl ChatSession {
             agy_reads: Cell::new(0),
             agy_reader: RefCell::new(std::sync::Arc::new(agy_transcript::read_step)),
             agy_deadline: Cell::new(AGY_READ_DEADLINE),
-            approval_deadline: Cell::new(crate::approval_server::DEFAULT_DEADLINE),
+            approval_deadline: Cell::new(DEFAULT_DEADLINE),
             thinking: ThinkingFlag::default(),
             pre_init_prompts: RefCell::new(Vec::new()),
             turn_images: RefCell::default(),
@@ -1394,7 +1195,6 @@ impl ChatSession {
             rebinding: Cell::new(false),
             forced: RefCell::new(None),
             forced_told: Cell::new(false),
-            canary_misses: Cell::new(0),
             crash_restarts: Cell::new(0),
             interrupted: Cell::new(false),
             native_turn: RefCell::new(None),
@@ -1418,10 +1218,7 @@ impl ChatSession {
             lifecycle_told: Cell::new(crate::chat::Lifecycle::default()),
             lifecycle_listener: RefCell::new(None),
             prompted: Cell::new(false),
-            unblocked: RefCell::new(None),
-            unblock_look_queued: Cell::new(false),
-            wakes_held: Cell::new(false),
-            held_news: RefCell::new(None),
+            stopped_by_user: Cell::new(false),
             provider_session_up: Cell::new(None),
             limit_waiting: Cell::new(false),
             switch_continuation: RefCell::new(None),
@@ -1442,11 +1239,10 @@ impl ChatSession {
             // Said by `start_process`, which refuses it at every start.
             warn!("a thread on another machine refused its agent");
         }
-        inner.attach_approval();
         // Hookless agy runs forced into dangerous permissive mode: said every time the thread
         // opens on it, whatever its mode, since nothing asks before it acts.
         if hookless_agy {
-            inner.hookless_notice();
+            inner.agy_permissive_notice();
         }
         inner.start_process();
         Rc::new(Self { inner })
@@ -1554,17 +1350,6 @@ impl ChatSession {
         }
     }
 
-    /// Lets the picker say, before a switch to agy, whether it could ask first
-    /// ([`ChatBackend::switch_caveats`]). Without it, agy is assumed unable to.
-    pub fn set_agy_can_ask(&self, can_ask: Rc<dyn Fn() -> bool>) {
-        *self.inner.agy_can_ask.borrow_mut() = Some(can_ask);
-    }
-
-    /// The current launch environment, including any cross-agent switch since the thread opened.
-    pub(crate) fn launch_environment(&self) -> LaunchEnv {
-        self.inner.launch_env.borrow().clone()
-    }
-
     /// The mode the user chose, which the running one can differ from (agy without its hook
     /// cannot ask), as a new process would get it (a fork, a handoff): never dangerous
     /// permissive mode, which ends with its agent; the last safe choice instead.
@@ -1607,7 +1392,7 @@ impl ChatSession {
 
     /// Stops the running turn for a switch the user confirmed ("Stop and Switch"): not a Stop of
     /// the thread, so it is not held from continuing on its own (the switch's own continuation,
-    /// sub-agent news, a later usage-limit continuation), as the user's Stop holds it.
+    /// a later usage-limit continuation), as the user's Stop holds it.
     pub(crate) fn interrupt_for_switch(&self) {
         self.inner.end_pending_switch();
         self.inner.command(Command::Interrupt);
@@ -1639,7 +1424,7 @@ impl ChatSession {
     }
 
     /// The window waits (or no longer waits) for this thread's usage limit to reset: while it
-    /// does, sub-agent news does not wake the agent; only the continuation does.
+    /// does, a scheduled run waits; only the continuation starts a turn.
     pub(crate) fn set_limit_wait(&self, waiting: bool) {
         self.inner.limit_waiting.set(waiting);
     }
@@ -1822,11 +1607,6 @@ impl ChatSession {
         self.inner.launch_facts.borrow().clone()
     }
 
-    #[cfg(test)]
-    fn set_canary_grace(&self, grace: Duration) {
-        self.inner.canary_grace.set(grace);
-    }
-
     /// The command line, working directory and environment the next start would use.
     #[cfg(test)]
     fn launch_spec(&self) -> SpawnSpec {
@@ -1847,22 +1627,8 @@ fn create_provider_thread(
 }
 
 impl Inner {
-    /// Routes the current approval handle's envelopes through this session.
-    fn attach_approval(self: &Rc<Self>) {
-        if let Some(handle) = self.approval() {
-            handle.share_session_rules(self.session_rules.clone());
-            let weak = Rc::downgrade(self);
-            handle.attach(move |env| {
-                if let Some(inner) = weak.upgrade() {
-                    inner.emit(env);
-                }
-            });
-            handle.set_mode(self.state.borrow().mode);
-        }
-    }
-
-    fn hookless_notice(&self) {
-        let text = hookless_text(self.unbound.borrow().as_deref());
+    fn agy_permissive_notice(&self) {
+        let text = agy_permissive_text();
         self.notice(text);
     }
 
@@ -1932,12 +1698,11 @@ impl Inner {
     /// [`Self::emit`] for an event of `origin`, the run a worker was in when it came, whatever
     /// run it is in by now.
     fn emit_in(&self, origin: Option<agent_core::delegation::scope::Scope>, mut env: Envelope) {
-        self.look_for_unblock();
         if let (Event::ControlResult { .. }, Some(id)) = (&env.event, env.request.as_deref()) {
             let asked = self.control_replies.borrow_mut().remove(id);
             if let Some(reply) = asked {
                 let Some(reply) = reply else { return };
-                reply(match crate::approval_server::masked_for_view(env).event {
+                reply(match crate::tool_policy::masked_for_view(env).event {
                     Event::ControlResult { error: Some(e), .. } => Err(e),
                     Event::ControlResult { ok, .. } => Ok(ok.unwrap_or_default()),
                     _ => Err("it could not be masked".to_owned()),
@@ -2047,7 +1812,7 @@ impl Inner {
         // withheld until it can be judged whole. Passed before the sink, which may re-enter.
         let shown = self.live.borrow_mut().pass(env);
         for env in shown {
-            (self.sink)(&crate::approval_server::masked_for_view(env));
+            (self.sink)(&crate::tool_policy::masked_for_view(env));
         }
         if let Some(ended) = turn_ended {
             self.offer_reply_question(&ended);
@@ -2079,7 +1844,7 @@ impl Inner {
     fn deliver(&self, env: &Envelope) {
         let delivery = ScopedFlag::set(&self.delivering);
         self.apply(env);
-        (self.sink)(&crate::approval_server::masked_for_view(env.clone()));
+        (self.sink)(&crate::tool_policy::masked_for_view(env.clone()));
         drop(delivery);
         // An exit, a failed spawn: whatever the envelope changed of the lifecycle.
         self.notify_lifecycle();
@@ -2293,13 +2058,9 @@ impl Inner {
             Event::ModeChanged { mode } => {
                 self.state.borrow_mut().mode = *mode;
                 self.open.borrow_mut().mode = *mode;
-                if let Some(a) = self.approval() {
-                    a.set_mode(*mode);
-                }
                 if let Some(hooks) = &self.hooks {
                     hooks.mode_changed(*mode);
                 }
-                self.wake_mode_changed(*mode);
             }
             Event::CommandsChanged { commands } => {
                 self.state.borrow_mut().commands = commands.as_slice().into();
@@ -2474,7 +2235,7 @@ impl Inner {
     }
 
     /// Drops a switch still waiting to read the thread ([`Self::with_thread_handoff`]): a later
-    /// switch, a stop of the turn, or a process stopped or started meanwhile (a canary restart,
+    /// switch, a stop of the turn, or a process stopped or started meanwhile (a reload,
     /// a close). What the user queued for its new agent is held ([`Self::hold_for_switch`]);
     /// a closing thread says nothing (its close asked first: [`ChatSession::has_unsent_held`]).
     fn end_pending_switch(&self) {
@@ -2632,22 +2393,12 @@ impl Inner {
             self.state.borrow_mut().mode = safe;
             self.wanted_mode.set(safe);
         }
-        // One source for the hook flag and the socket env var: both come from `approval`.
-        let approval = self.approval();
-        self.open.borrow_mut().approval_hook = approval.is_some();
         // The delegation binding staged for exactly the next process generation; a start the
         // supervisor did not stage takes none, so it gets no token (fail closed).
         let driver = self.adapter.borrow().driver();
-        // agy with no hook to gate it runs in dangerous permissive mode, and the thread says so;
-        // worked out again for every process, so it lifts once a start proves the hook.
-        let forced = (driver == Driver::Agy && approval.is_none()).then(|| {
-            self.unbound
-                .borrow()
-                .clone()
-                .unwrap_or_else(|| FORCED_NO_HOOK.to_owned())
-        });
-        // It keeps its delegation binding: the supervisor's launch check accepts a forced agy (the
-        // skip flag with no proven hook), so its sub-agents keep working.
+        // agy runs in dangerous permissive mode, and the thread says so on every start.
+        let forced = (driver == Driver::Agy).then(|| AGY_PERMISSIVE_ONLY.to_owned());
+        // Its delegation binding remains protected by the workspace scan.
         self.open.borrow_mut().forced_permissive = forced.is_some();
         self.set_forced(forced);
         let next = ProcessGeneration(self.process_generation.get() + 1);
@@ -2707,13 +2458,11 @@ impl Inner {
         if let Some(remote) = &self.remote {
             return remote_spec(remote, &argv, &launch.unset);
         }
-        // The profile's environment first, so it can never override the approval socket or the
-        // delegation binding.
+        // The profile's environment first, so it cannot override the delegation binding.
         let mut env = launch.env.clone();
         // A model server's Claude names this process's model for its own aliases and subagents:
         // bound at every spawn, so a respawn on another model moves them with it.
         agent_core::provider::bind_thread_model(&mut env, open.model.as_deref());
-        env.extend(approval.as_ref().map(|a| a.env()).unwrap_or_default());
         if let Some(binding) = binding {
             env.extend(binding.env);
         }
@@ -2725,17 +2474,6 @@ impl Inner {
                 unset.push(name.to_owned());
             }
         }
-        if approval.is_none() {
-            if !unset.iter().any(|u| u == agent_core::approval::ENV_SOCKET) {
-                unset.push(agent_core::approval::ENV_SOCKET.to_owned());
-            }
-            if !unset
-                .iter()
-                .any(|u| u == crate::approval_server::ENV_HOOK_BIN)
-            {
-                unset.push(crate::approval_server::ENV_HOOK_BIN.to_owned());
-            }
-        }
         SpawnSpec {
             argv,
             cwd: (!open.cwd.is_empty()).then(|| open.cwd.clone()),
@@ -2745,12 +2483,8 @@ impl Inner {
         }
     }
 
-    /// Starts the next process generation. An agy process that would get
-    /// `--dangerously-skip-permissions` first waits for a fresh proof of its hook sources, read
-    /// off the main thread just before the spawn: a proof cached earlier (which built the socket
-    /// and drives the UI) is never what passes the flag, since a hook file may have appeared
-    /// since. Meanwhile the session is starting (alive, no process) and writes to it are held.
-    /// A failed proof starts it hookless instead.
+    /// Starts the next process generation, with provider keys and delegation checked off the
+    /// main thread when required. Writes wait while that preparation is pending.
     fn start_process(self: &Rc<Self>) {
         // An agent that cannot run on another machine (agy, the Local agent) never starts there.
         // Nor on a machine no longer listed in Settings: asked at every start (the first, a
@@ -2769,147 +2503,10 @@ impl Inner {
         self.provider_session_up.set(None);
         self.prompted.set(false);
         self.clear_agy_read();
-        self.canary_cancelled.borrow_mut().clear();
-        self.canary_misses.set(0);
         self.interrupted.set(false);
         *self.starting.borrow_mut() = None;
-        if self.adapter.borrow().driver() != Driver::Agy || self.approval().is_none() {
-            self.spawn_generation(generation);
-            self.notify_lifecycle();
-            return;
-        }
-        let target = {
-            let open = self.open.borrow();
-            crate::hook_config::HookTarget::new(
-                &self.launch_env.borrow(),
-                Some(PathBuf::from(&open.cwd)).filter(|cwd| !cwd.as_os_str().is_empty()),
-            )
-        };
-        let check = self.hook_check.borrow().clone();
-        *self.starting.borrow_mut() = Some(PendingStart {
-            generation,
-            writes: Vec::new(),
-            prompts: Vec::new(),
-            news: Vec::new(),
-            has_scheduled: false,
-        });
-        self.state.borrow_mut().alive = true;
+        self.spawn_generation(generation);
         self.notify_lifecycle();
-        let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            let verdict = gtk4::gio::spawn_blocking(move || check(&target))
-                .await
-                .unwrap_or_else(|_| Err("the hook check panicked".to_owned()));
-            if let Some(inner) = weak.upgrade() {
-                inner.finish_proven_start(generation, verdict);
-            }
-        });
-    }
-
-    /// The fresh proof for start `generation` is in. A start that was stopped or replaced
-    /// meanwhile is dropped; otherwise the process spawns, with the skip flag only on `Ok`.
-    fn finish_proven_start(self: &Rc<Self>, generation: u64, verdict: Result<(), String>) {
-        if self.generation.get() != generation {
-            return;
-        }
-        let Some(pending) = self
-            .starting
-            .borrow_mut()
-            .take_if(|p| p.generation == generation)
-        else {
-            return;
-        };
-        // A sink can re-enter while the refusal is said (stop the session, or replace it with a
-        // new start whose own proof is still out). So the hookless launch is fixed before
-        // anything is emitted, and spawned only if this start is still the session's afterwards.
-        let (writes, prompts, news, spec) = match verdict {
-            Ok(()) => (
-                pending.writes,
-                pending.prompts,
-                pending.news,
-                self.launch_spec(),
-            ),
-            Err(reason) => {
-                let refused = self.refuse_unproven_hook(reason);
-                let scheduled = pending.has_scheduled;
-                if scheduled {
-                    self.prompt_in_flight.set(false);
-                    self.state.borrow_mut().running_turn = false;
-                    self.handoff_in_flight.set(false);
-                    *self.active_schedule.borrow_mut() = None;
-                    self.adapter.borrow_mut().discard_queued_prompts();
-                }
-                let spec = self.launch_spec();
-                if self.generation.get() != generation || self.stopping.get() {
-                    return;
-                }
-                self.announce_refused_hook(generation, refused);
-                if self.generation.get() != generation || self.stopping.get() {
-                    return;
-                }
-                if scheduled {
-                    self.notice(
-                        "Scheduled prompt cancelled: agy could not verify its approval hook.",
-                    );
-                    if self.generation.get() != generation || self.stopping.get() {
-                        return;
-                    }
-                    (Vec::new(), Vec::new(), Vec::new(), spec)
-                } else {
-                    (pending.writes, pending.prompts, pending.news, spec)
-                }
-            }
-        };
-        if self.generation.get() != generation || self.stopping.get() {
-            return;
-        }
-        self.spawn_spec_with_writes(generation, spec, writes, prompts, news);
-    }
-
-    /// The hook could not be proven right before a start: agy runs without the skip flag and
-    /// without its socket from now on, exactly as after a canary trip. Only changes state, and
-    /// never reaches the sink; [`Self::announce_refused_hook`] says it.
-    fn refuse_unproven_hook(&self, reason: String) -> RefusedHook {
-        warn!(%reason, "agy's approval hook could not be proven for this start; it runs hookless");
-        // Taken, not dropped here: closing the socket may expire cards through the sink.
-        let socket = self.approval.borrow_mut().take();
-        if self.wanted_mode.get() == Mode::Bypass {
-            self.wanted_mode.set(self.safe_mode.get());
-        }
-        let mode = effective_mode(true, self.open.borrow().mode.session_safe());
-        let changed = self.state.borrow().mode != mode;
-        self.open.borrow_mut().mode = mode;
-        self.state.borrow_mut().mode = mode;
-        let text = format!(
-            "Antigravity's approval hook was checked again just before it started, and could not \
-             be confirmed: {reason}. {HOOKLESS_STILL}"
-        );
-        *self.unbound.borrow_mut() = Some(reason);
-        RefusedHook {
-            socket,
-            mode_changed: changed.then_some(mode),
-            text,
-        }
-    }
-
-    /// Says what [`Self::refuse_unproven_hook`] did, each event only while start `generation` is
-    /// still the session's (a sink handling one may stop or replace it).
-    fn announce_refused_hook(&self, generation: u64, refused: RefusedHook) {
-        let RefusedHook {
-            socket,
-            mode_changed,
-            text,
-        } = refused;
-        drop(socket); // closes it
-        if let Some(mode) = mode_changed {
-            if self.generation.get() != generation {
-                return;
-            }
-            self.emit(Envelope::new(Event::ModeChanged { mode }));
-        }
-        if self.generation.get() == generation {
-            self.notice(text);
-        }
     }
 
     fn spawn_generation(self: &Rc<Self>, generation: u64) {
@@ -2924,7 +2521,7 @@ impl Inner {
     }
 
     fn spawn_spec(self: &Rc<Self>, generation: u64, spec: SpawnSpec) {
-        self.spawn_spec_with_writes(generation, spec, Vec::new(), Vec::new(), Vec::new());
+        self.spawn_spec_with_writes(generation, spec, Vec::new(), Vec::new());
     }
 
     fn spawn_spec_with_writes(
@@ -2933,17 +2530,16 @@ impl Inner {
         mut spec: SpawnSpec,
         writes: Vec<String>,
         prompts: Vec<QueuedPrompt>,
-        news: Vec<TakenNews>,
     ) {
         // A model server's key never enters the agent's environment: it goes to a key file for
         // this one process, written off the main thread before the spawn.
         if let Some(key) = crate::agent_proc::take_provider_key(&mut spec) {
-            self.spawn_with_key_file(generation, spec, key, writes, prompts, news);
+            self.spawn_with_key_file(generation, spec, key, writes, prompts);
             return;
         }
         if self.adapter.borrow().driver() != Driver::Agy || self.hooks.is_none() {
             self.spawn_spec_now(generation, spec, None);
-            self.flush_or_keep(generation, writes, prompts, news);
+            self.flush_or_keep(generation, writes, prompts);
             return;
         }
         let Some(hooks) = self.hooks.clone() else {
@@ -2971,19 +2567,11 @@ impl Inner {
             physical_cwd: PathBuf::new(),
             effective_home: home,
             config_redirect_vars: redirects,
-            hook_proven: self.approval().is_some()
-                && spec
-                    .argv
-                    .iter()
-                    .any(|arg| arg == "--dangerously-skip-permissions"),
-            forced_permissive: self.open.borrow().forced_permissive,
         };
         *self.starting.borrow_mut() = Some(PendingStart {
             generation,
             writes,
             prompts,
-            news,
-            has_scheduled: false,
         });
         self.state.borrow_mut().alive = true;
         let cwd = spec.cwd.clone();
@@ -3063,7 +2651,7 @@ impl Inner {
                 return;
             }
             inner.spawn_spec_now(generation, spec, Some(facts));
-            inner.flush_or_keep(generation, pending.writes, pending.prompts, pending.news);
+            inner.flush_or_keep(generation, pending.writes, pending.prompts);
         });
     }
 
@@ -3077,14 +2665,11 @@ impl Inner {
         key: String,
         writes: Vec<String>,
         prompts: Vec<QueuedPrompt>,
-        news: Vec<TakenNews>,
     ) {
         *self.starting.borrow_mut() = Some(PendingStart {
             generation,
             writes,
             prompts,
-            news,
-            has_scheduled: false,
         });
         self.state.borrow_mut().alive = true;
         let weak = Rc::downgrade(self);
@@ -3105,7 +2690,7 @@ impl Inner {
                 Ok(file) => {
                     spec.key_file = file;
                     inner.spawn_spec_now(generation, spec, None);
-                    inner.flush_or_keep(generation, pending.writes, pending.prompts, pending.news);
+                    inner.flush_or_keep(generation, pending.writes, pending.prompts);
                 }
                 Err(reason) => {
                     let message = format!("The agent was not started: {reason}.");
@@ -3114,12 +2699,7 @@ impl Inner {
                     // next.
                     if inner.rollback.borrow().is_some() {
                         inner.not_spawned(message);
-                        inner.flush_or_keep(
-                            generation,
-                            pending.writes,
-                            pending.prompts,
-                            pending.news,
-                        );
+                        inner.flush_or_keep(generation, pending.writes, pending.prompts);
                         return;
                     }
                     // Any other start ends as a refused one always has.
@@ -3134,23 +2714,12 @@ impl Inner {
     /// After a held start's spawn: its writes go to the process, or, when it did not spawn (a
     /// failed spawn may already have rolled back to the previous agent), the messages behind
     /// them are queued again.
-    fn flush_or_keep(
-        &self,
-        generation: u64,
-        writes: Vec<String>,
-        prompts: Vec<QueuedPrompt>,
-        news: Vec<TakenNews>,
-    ) {
+    fn flush_or_keep(&self, generation: u64, writes: Vec<String>, prompts: Vec<QueuedPrompt>) {
         let spawned = self.generation.get() == generation
             && self.proc.borrow().as_ref().is_some_and(|p| p.is_alive());
         if spawned {
             self.flush_start_writes(generation, writes);
-            for news in news {
-                self.news_delivered(news);
-            }
         } else {
-            // Given back before the messages are queued again, so the resend can take it.
-            drop(news);
             self.keep_unsent_prompts(prompts);
         }
     }
@@ -3331,10 +2900,6 @@ impl Inner {
         true
     }
 
-    fn approval(&self) -> Option<ApprovalHandle> {
-        self.approval.borrow().clone()
-    }
-
     /// Whether an Antigravity `step_update` line needs its thinking (and tool-call args) read
     /// from the native transcript. `agy` streams token usage over stdout but omits the raw
     /// thinking block, persisting it to disk. Pure: the read itself is the caller's job, on a
@@ -3390,7 +2955,6 @@ impl Inner {
                 agent_core::text::truncate_bytes(line, REMOTE_STDERR_LINE_BYTES).to_owned(),
             );
         }
-        self.look_for_unblock();
         // Every raw line, in arrival order, before agy's hold (read-back; memory only).
         if let Some(hooks) = &self.hooks {
             hooks.line(
@@ -3665,7 +3229,6 @@ impl Inner {
             if lost_resume {
                 self.hand_off_to_fresh_codex_thread();
             }
-            self.watch_tool_step(&env);
             self.arm_approval_deadline(&env);
             if auto {
                 self.auto_approve(&env);
@@ -3675,84 +3238,6 @@ impl Inner {
             }
         }
         self.drain_outbox();
-    }
-
-    // ---- hook canary ----
-
-    /// agy runs with `--dangerously-skip-permissions`, so the hook is its only gate. If the hook
-    /// entry is not really firing (edited away, a narrower matcher, a different agy build), every
-    /// tool would run unasked. So each state-changing tool step must be matched by a query the
-    /// hook sent us. The query and the step travel on different channels, hence the grace.
-    ///
-    /// Scope: command (task management and scheduling included), file edit, MCP, subagent and web
-    /// steps. Unclassified (`Tool`) steps are not watched: agy's internal steps (finish, wait) are
-    /// not known to be hooked, and killing a healthy session over one would be worse than missing
-    /// it.
-    fn watch_tool_step(self: &Rc<Self>, env: &Envelope) {
-        match &env.event {
-            Event::ItemStarted { kind, input, .. } => {
-                let Some(tools) = canary_tools(*kind) else {
-                    return;
-                };
-                let Some(approval) = self.approval() else {
-                    return;
-                };
-                // The step names its tool: only a query for that very tool covers it. A step
-                // that does not name one of the kind's tools falls back to the whole group.
-                let exact = step_tool(input.as_ref(), tools);
-                if self.adapter.borrow().driver() != Driver::Agy
-                    || consume_for_step(&approval, exact.as_deref(), tools)
-                {
-                    return;
-                }
-                let item_id = env.item.clone();
-                if let Some(id) = &item_id {
-                    if self.canary_cancelled.borrow().contains(id) {
-                        return;
-                    }
-                }
-                let weak = Rc::downgrade(self);
-                let generation = self.generation.get();
-                let process_generation = self.process_generation.get();
-                let grace = self.canary_grace.get();
-                glib::spawn_future_local(async move {
-                    glib::timeout_future(grace).await;
-                    let Some(inner) = weak.upgrade() else { return };
-                    // That process is already gone: replaced, or stopped or exited, which leaves
-                    // `generation` as it was. A dead agy runs no more tools to gate.
-                    if inner.generation.get() != generation
-                        || inner.process_generation.get() != process_generation
-                        || !inner.state.borrow().alive
-                    {
-                        return;
-                    }
-                    if inner
-                        .approval()
-                        .is_some_and(|a| consume_for_step(&a, exact.as_deref(), tools))
-                    {
-                        return;
-                    }
-                    if let Some(id) = &item_id {
-                        if inner.canary_cancelled.borrow().contains(id) {
-                            return;
-                        }
-                    }
-                    inner.trip_canary();
-                });
-            }
-            // Only a step the adapter reports refused before it ran (`Declined`) is let off: it
-            // ran nothing. A step that ran and then failed, or was interrupted, ran unasked all
-            // the same; its error text is never read here, as a tool can print anything.
-            Event::ItemCompleted {
-                status: ItemStatus::Declined,
-                ..
-            } => {
-                if let Some(id) = &env.item {
-                    self.canary_cancelled.borrow_mut().insert(id.clone());
-                }
-            }
-            _ => {}
-        }
     }
 
     /// The user's home, for the dotfile rule of the path check; none under test.
@@ -3958,7 +3443,7 @@ impl Inner {
             _ => true,
         });
         *remembers = action.as_ref().and_then(|a| {
-            crate::approval_server::card_note(
+            crate::tool_policy::card_note(
                 a,
                 &ctx,
                 options.contains(&Decision::AllowForSession),
@@ -4200,64 +3685,6 @@ impl Inner {
         n
     }
 
-    /// The hook is not gating agy: stop it now and carry on without the skip flag (plan mode, no
-    /// socket), so commands are refused again.
-    /// A tool step arrived with no hook query for it. The agent is never stopped for that: the
-    /// hook is proved again first. Still proven, the first such step is taken for a pairing the
-    /// app missed and the agent carries on; a second one, or a proof that fails, means the hook
-    /// is not gating this process, which then carries on forced into dangerous permissive mode,
-    /// said so in the thread (the next start proves the hook again).
-    fn trip_canary(self: &Rc<Self>) {
-        if self.forced.borrow().is_some() {
-            return;
-        }
-        let generation = self.generation.get();
-        let target = {
-            let open = self.open.borrow();
-            crate::hook_config::HookTarget::new(
-                &self.launch_env.borrow(),
-                Some(PathBuf::from(&open.cwd)).filter(|cwd| !cwd.as_os_str().is_empty()),
-            )
-        };
-        let check = self.hook_check.borrow().clone();
-        let weak = Rc::downgrade(self);
-        glib::spawn_future_local(async move {
-            let verdict = gtk4::gio::spawn_blocking(move || check(&target))
-                .await
-                .unwrap_or_else(|_| Err("the hook check panicked".to_owned()));
-            let Some(inner) = weak.upgrade() else { return };
-            if inner.generation.get() == generation && inner.state.borrow().alive {
-                inner.canary_verdict(verdict);
-            }
-        });
-    }
-
-    /// [`Self::trip_canary`]'s fresh proof is in.
-    fn canary_verdict(&self, verdict: Result<(), String>) {
-        if self.forced.borrow().is_some() {
-            return;
-        }
-        let reason = match verdict {
-            Ok(()) => {
-                let misses = self.canary_misses.get() + 1;
-                self.canary_misses.set(misses);
-                if misses < 2 {
-                    warn!("agy ran a tool without a hook query, but its hook still proves installed; carrying on");
-                    return;
-                }
-                "Antigravity ran tools without asking its approval hook, though the hook is \
-                 installed"
-                    .to_owned()
-            }
-            Err(reason) => format!("Antigravity's approval hook is not working: {reason}"),
-        };
-        warn!(%reason, "agy is not gated by its hook; it carries on in dangerous permissive mode");
-        let text = format!("{reason}. Antigravity keeps working. {HOOKLESS_STILL}");
-        // Forced first: anything the notice reaches already sees it.
-        self.set_forced(Some(reason));
-        self.notice(text);
-    }
-
     fn on_exit(self: &Rc<Self>, generation: u64, code: Option<i32>) {
         if generation != self.generation.get() {
             return;
@@ -4412,7 +3839,7 @@ impl Inner {
             // usage limit) owns it now.
             if inner.generation.get() == generation
                 && inner.startable_now()
-                && !inner.wakes_held.get()
+                && !inner.stopped_by_user.get()
                 && !inner.limit_waiting.get()
             {
                 if inner.start_unasked() {
@@ -4478,7 +3905,6 @@ impl Inner {
     /// open turn was interrupted, never failed.
     /// `failed_turn`: the app gave up on the process, and an open turn failed for this reason.
     fn finish_process(&self, code: Option<i32>, deliberate: bool, failed_turn: Option<&str>) {
-        self.deferred_mode.set(None);
         // Whatever the gone process reported is not the next one's.
         self.provider_session_up.set(None);
         // A start still waiting on its checks never spawns: its writes and delegation binding go,
@@ -4545,9 +3971,6 @@ impl Inner {
         }
         // After the expiries above, which still need the ids cards were shown again under.
         self.codex_shown.borrow_mut().clear();
-        if let Some(a) = self.approval() {
-            a.expire_all("the agent exited");
-        }
         self.open_approvals.borrow_mut().clear();
         self.approval_inputs.borrow_mut().clear();
         self.ask_only.borrow_mut().clear();
@@ -4789,7 +4212,6 @@ impl Inner {
             for env in outbox.events {
                 self.observe(&env);
                 self.emit(env.clone());
-                self.watch_tool_step(&env);
             }
             self.execute(outbox.actions);
         }
@@ -4813,7 +4235,7 @@ impl Inner {
                                 }
                                 true
                             }
-                            // Held until the start's hook proof is in, then written in order.
+                            // Held until the start's preparation finishes, then written in order.
                             (None, Some(pending)) => {
                                 pending.writes.extend(lines);
                                 true
@@ -4848,7 +4270,7 @@ impl Inner {
                         }
                         None => false,
                     };
-                    // A start still waiting on its hook proof ends the way an interrupted agy
+                    // A start still waiting on preparation ends the way an interrupted agy
                     // does (it exits): what it held is dropped, its messages included (the user
                     // stopped them), and the next prompt restarts it.
                     if !interrupted && self.starting.borrow().is_some() {
@@ -4927,9 +4349,7 @@ impl Inner {
             self.prepare_model_change(model.clone(), effort, true);
         }
         // Without the hook agy cannot ask, so Ask is never put on its command line.
-        let mode = delta
-            .mode
-            .map(|m| effective_mode(self.ask_unavailable(), m));
+        let mode = delta.mode;
         let native = self.state.borrow().native_id.clone();
         {
             let mut open = self.open.borrow_mut();
@@ -4969,8 +4389,7 @@ impl Inner {
     /// agy with no approval handle: Plan and Accept edits go to its `--mode` flag, but it cannot
     /// ask before acting.
     fn ask_unavailable(&self) -> bool {
-        (self.approval().is_none() || self.forced.borrow().is_some())
-            && self.adapter.borrow().driver() == Driver::Agy
+        self.adapter.borrow().driver() == Driver::Agy
     }
 
     /// A first word like `/model` or `/compact`: a command for the agent, which it only
@@ -5108,22 +4527,12 @@ impl Inner {
             .item(item.clone()),
         );
         if self.root_prompt_allowed() {
-            // Held sub-agent news rides on a live message as on any other the user sends.
-            let news = self.news_for_prompt(text, false);
-            let sent = news.as_ref().map_or_else(
-                || text.to_owned(),
-                |news| agent_core::delegation::wake::with_user_prompt(news.text(), text),
-            );
             let accepted = self.command(Command::Steer {
                 attachments: input.wire(),
-                text: sent.clone(),
+                text: text.to_owned(),
             });
-            // Kept before settling, so news given back is taken out of the replayed copy too.
             if accepted {
-                self.remember_pre_init_prompt(&sent, None, &input.images);
-            }
-            self.settle_news(news, accepted, &sent, text);
-            if accepted {
+                self.remember_pre_init_prompt(text, None, &input.images);
                 return;
             }
         }
@@ -5221,11 +4630,9 @@ impl Inner {
             .item(item.clone()),
         );
 
-        let news = self.news_for_prompt(text, handoff.is_some());
-        let sent = match (&handoff, &news) {
-            (Some(h), _) => provider_message_with_handoff(&h.summary, &h.fence, text),
-            (None, Some(news)) => agent_core::delegation::wake::with_user_prompt(news.text(), text),
-            (None, None) => text.to_owned(),
+        let sent = match &handoff {
+            Some(h) => provider_message_with_handoff(&h.summary, &h.fence, text),
+            None => text.to_owned(),
         };
         let queued = QueuedPrompt {
             item_id: item,
@@ -5235,7 +4642,6 @@ impl Inner {
             for_switch: false,
         };
         let accepted = self.dispatch_in_flight(&sent, handoff, &input.images);
-        self.settle_news(news, accepted, &sent, text);
         if accepted {
             self.note_unspawned_prompt(queued);
         } else {
@@ -5423,14 +4829,6 @@ impl Inner {
         if self.queued_dispatch_pending.replace(false) {
             let strong = self.weak_self.borrow().as_ref().and_then(|w| w.upgrade());
             if let Some(strong) = strong {
-                if !self.stopping.get() && !self.state.borrow().running_turn {
-                    if let Some(mode) = self.deferred_mode.take() {
-                        // Restart after the final envelope reached the view, before user input.
-                        let restarting = ScopedFlag::set(&self.dispatching_queue);
-                        strong.command(Command::SetMode { mode });
-                        drop(restarting);
-                    }
-                }
                 strong.dispatch_queued_prompt();
             }
         }
@@ -5518,20 +4916,15 @@ impl Inner {
             } else {
                 self.pending_handoff.borrow().clone()
             };
-            let news = self.news_for_prompt(&queued.text, handoff.is_some());
-            let sent = match (&handoff, &news) {
-                (Some(h), _) => provider_message_with_handoff(&h.summary, &h.fence, &queued.text),
-                (None, Some(news)) => {
-                    agent_core::delegation::wake::with_user_prompt(news.text(), &queued.text)
-                }
-                (None, None) => queued.text.clone(),
+            let sent = match &handoff {
+                Some(h) => provider_message_with_handoff(&h.summary, &h.fence, &queued.text),
+                None => queued.text.clone(),
             };
             let queued = QueuedPrompt {
                 stored: true,
                 ..queued
             };
             let accepted = self.dispatch_in_flight(&sent, handoff, &queued.images);
-            self.settle_news(news, accepted, &sent, &queued.text);
             if !accepted {
                 self.hold_queued_prompt(queued);
                 return;
@@ -5589,7 +4982,6 @@ impl Inner {
             }
             at
         }?;
-        self.look_for_unblock();
         self.queued_prompts.borrow_mut().remove(at)
     }
 
@@ -5599,7 +4991,6 @@ impl Inner {
     }
 
     fn pop_queued_input(&self) -> Option<(String, PromptInput)> {
-        self.look_for_unblock();
         let queued = self.queued_prompts.borrow_mut().pop_back()?;
         // The last message a dropped switch held was taken back: nothing is held any more.
         if self.switch_marked() == 0 {
@@ -5701,24 +5092,6 @@ impl Inner {
         if let Some(card) = permission {
             self.respond_codex_permissions(request, decision, &card, false);
             return;
-        }
-        if let Some(handle) = self.approval() {
-            let keeps_rule = matches!(decision, Decision::AllowForSession | Decision::AllowAlways);
-            if keeps_rule {
-                let weak = Rc::downgrade(self);
-                let answered = request.to_owned();
-                handle.respond_with_rule_then(request, decision, custom_rule, move |decision| {
-                    if let Some(inner) = weak.upgrade() {
-                        inner.emit(
-                            Envelope::new(Event::ApprovalResolved { decision }).request(answered),
-                        );
-                    }
-                });
-            } else {
-                let answered = handle.respond_with_rule(request, decision, custom_rule);
-                self.finish_hook_approval(request, decision, answered);
-            }
-            return; // the hook owns agy's answers; a taken request is no longer pending
         }
         // Automatic Pattern Approvals off: an "Always allow" (a card shown before the switch
         // turned off) is allowed once, keeping nothing. agy's server applies the same itself.
@@ -5847,17 +5220,6 @@ impl Inner {
         // a stale or expired card must never create an optimistic session or saved grant.
     }
 
-    fn finish_hook_approval(self: &Rc<Self>, request: &str, decision: Decision, answered: bool) {
-        if answered {
-            self.emit(Envelope::new(Event::ApprovalResolved { decision }).request(request));
-        }
-        // Stop turn still stops when a stricter mode denied the call or its hook went away.
-        if decision == Decision::Cancel {
-            self.stopped_from_card();
-            self.command(Command::Interrupt);
-        }
-    }
-
     /// The user chose "Stop turn" on a card: a stop of the turn, as the window's Stop is. A
     /// delegation root's hooks are told (the window's Stop tells the supervisor itself), so
     /// its sub-agents' news does not wake it again until the user speaks, and a switch still
@@ -5898,7 +5260,7 @@ impl Inner {
             if mode == Mode::Bypass {
                 self.refuse_mode(
                     "Antigravity already runs in dangerous permissive mode here, because its \
-                     approval hook is not working; your own mode is kept for when it does.",
+                     process cannot ask before acting; your own mode is kept for this thread.",
                     true,
                 );
                 return;
@@ -5909,7 +5271,7 @@ impl Inner {
             self.emit(Envelope::new(Event::ModeChanged { mode }));
             self.notice(format!(
                 "{} is kept for this thread. Antigravity still runs in dangerous permissive mode \
-                 until its approval hook works.",
+                 because it runs only in dangerous permissive mode.",
                 mode.label()
             ));
             return;
@@ -5939,28 +5301,22 @@ impl Inner {
         let running = self.state.borrow().running_turn;
         // Hookless agy's busy change was confirmed by the view. Carry the unfinished task
         // as well as native history, since transport writes may not have reached the agent.
-        let handoff =
-            if restarts && running && self.approval().is_none() && mode != self.state.borrow().mode
-            {
-                match self.thread_handoff(Driver::Agy) {
-                    Ok(handoff) => Some(handoff),
-                    Err(e) => {
-                        self.error(format!(
-                            "Could not read the unfinished task to continue: {e}"
-                        ));
-                        return;
-                    }
+        let handoff = if restarts && running && mode != self.state.borrow().mode {
+            match self.thread_handoff(Driver::Agy) {
+                Ok(handoff) => Some(handoff),
+                Err(e) => {
+                    self.error(format!(
+                        "Could not read the unfinished task to continue: {e}"
+                    ));
+                    return;
                 }
-            } else {
-                None
-            };
+            }
+        } else {
+            None
+        };
         // Failed preflight leaves the chosen and persisted modes exactly as they were.
         self.choose_mode(mode);
         if restarts && mode == self.state.borrow().mode {
-            return;
-        }
-        if restarts && running && self.approval().is_some() {
-            self.defer_mode(mode);
             return;
         }
         // A restart that carries the unfinished task forward (the handoff below and its
@@ -5972,9 +5328,6 @@ impl Inner {
             self.command(Command::SetMode { mode })
         };
         if accepted {
-            if let Some(a) = self.approval() {
-                a.set_mode(mode);
-            }
             if let Some(handoff) = handoff {
                 if handoff.carried > 0 {
                     self.arm_handoff(handoff);
@@ -5985,17 +5338,6 @@ impl Inner {
             // Refused: whatever a stop took over has no continuation to carry it.
             self.settle_carried(false);
         }
-    }
-
-    fn defer_mode(&self, mode: Mode) {
-        self.deferred_mode.set(Some(mode));
-        // State and launch settings follow the effective hook policy, so a reload or model
-        // switch cannot restore the old policy. The pending hint describes only the restart.
-        self.apply(&Envelope::new(Event::ModeChanged { mode }));
-        self.emit(Envelope::new(Event::ModeChangeDeferred {
-            requested: mode,
-            effective: mode,
-        }));
     }
 
     fn control(self: &Rc<Self>, control: Control) -> String {
@@ -6082,11 +5424,10 @@ impl Inner {
         if self.wanted_mode.get() == Mode::Bypass {
             out.push("Dangerous permissive mode ends.".to_owned());
         }
-        let can_ask = self.agy_can_ask.borrow().as_ref().is_some_and(|f| f());
-        if to == Driver::Agy && !can_ask {
+        if to == Driver::Agy {
             out.push(format!(
-                "Antigravity cannot ask you before acting here: its approval hook is not ready. \
-                 {HOOKLESS_STILL}"
+                "Antigravity cannot ask you before acting here: it runs only in dangerous permissive mode. \
+                 {AGY_PERMISSIVE_NOTICE}"
             ));
         }
         out
@@ -6355,7 +5696,7 @@ impl Inner {
         let sent = self.adapter.borrow().driver() == driver && self.state.borrow().alive;
         if sent {
             // The user asked for the work to go on here: a stop the switch made is over.
-            self.wakes_held.set(false);
+            self.stopped_by_user.set(false);
             self.send_prompt_now(super::SWITCH_CONTINUATION);
         }
         self.settle_carried(sent);
@@ -6543,7 +5884,7 @@ impl Inner {
                 inner.hand_off_to(driver, model, effort, from, target, &factory, handoff)
             };
             if switched {
-                // Not yet "went ahead": its start may still fail (a hook proof still out, then
+                // Not yet "went ahead": its start may still fail (preparation still out, then
                 // a spawn that fails), so the marks stay until the agent reports it started.
                 inner.switch_installed(driver);
                 inner.end_switch(busy, revision);
@@ -6700,7 +6041,7 @@ impl Inner {
             self.emit(Envelope::new(Event::ModeChanged { mode: new_mode }));
         }
         if hookless_agy {
-            self.hookless_notice();
+            self.agy_permissive_notice();
         }
         // A new agent that cannot even be spawned rolls back to the old one right here
         // (`roll_back`): that switch did not go ahead.
@@ -6730,12 +6071,6 @@ impl Inner {
         *self.adapter.borrow_mut() = launch.adapter;
         self.adapter_epoch.set(self.adapter_epoch.get() + 1);
         *self.launch_env.borrow_mut() = launch.env;
-        let (approval, unbound) = match launch.approval {
-            Ok(handle) => (Some(handle), None),
-            Err(reason) => (None, reason),
-        };
-        *self.approval.borrow_mut() = approval;
-        *self.unbound.borrow_mut() = unbound;
         // The user's own mode, as far as the new agent can honour it (agy without its hook
         // cannot ask). A thread that went through hookless agy gets its Ask back here.
         // Dangerous permissive mode ends with the agent it was entered on.
@@ -6747,8 +6082,8 @@ impl Inner {
                 driver.info().long_label
             ));
         }
-        let hookless_agy = driver == Driver::Agy && self.approval().is_none();
-        let new_mode = effective_mode(hookless_agy, self.wanted_mode.get());
+        let hookless_agy = driver == Driver::Agy;
+        let new_mode = self.wanted_mode.get();
         let mode_changed = self.state.borrow().mode != new_mode;
         {
             let mut open = self.open.borrow_mut();
@@ -6772,7 +6107,6 @@ impl Inner {
             state.mode = new_mode;
         }
         *self.selected.borrow_mut() = installed.selected;
-        self.attach_approval();
         // The user's choice, stored with the agent it now applies to (see record_chosen_mode).
         self.record_chosen_mode();
         (new_mode, mode_changed, hookless_agy)
@@ -6780,7 +6114,7 @@ impl Inner {
 
     /// Takes the thread back to the agent a switch left, because the new one never started
     /// (`reason`). The old provider thread is active again and its own session resumes, with a
-    /// fresh launch (and approval socket: the old one closed with its process). The handoff the
+    /// fresh launch. The handoff the
     /// new agent was owed is withdrawn: the old agent has the history in its own session.
     fn roll_back(self: &Rc<Self>, previous: Previous, reason: &str) {
         self.rollbacks.set(self.rollbacks.get().wrapping_add(1));
@@ -6842,7 +6176,7 @@ impl Inner {
             self.emit(Envelope::new(Event::ModeChanged { mode: new_mode }));
         }
         if hookless_agy {
-            self.hookless_notice();
+            self.agy_permissive_notice();
         }
         self.start_process();
         // Messages the failed switch took over reached no agent, and its handoff is gone: the
@@ -7186,7 +6520,7 @@ impl Inner {
         let wire = original.request.clone().unwrap_or_default();
         let mut env = original.clone();
         env.request = Some(shown.to_owned());
-        let masked = crate::approval_server::masked_for_view(original.clone());
+        let masked = crate::tool_policy::masked_for_view(original.clone());
         let shown_exactly = matches!((&masked.event, &original.event), (
             Event::ApprovalRequested { title: mt, input: mi, .. },
             Event::ApprovalRequested { title, input, .. },
@@ -7485,7 +6819,7 @@ impl Inner {
         let Some(request) = env.request.clone() else {
             return Some(env);
         };
-        let masked = crate::approval_server::masked_for_view(env.clone());
+        let masked = crate::tool_policy::masked_for_view(env.clone());
         let Event::FormRequested {
             form: masked_form, ..
         } = &masked.event
@@ -7603,7 +6937,7 @@ impl Inner {
     /// grant to offer. A root's approvals pass unchanged.
     fn gate_child_approval(self: &Rc<Self>, env: Envelope) -> Option<Envelope> {
         if self.child.is_none() || self.adapter.borrow().driver() == Driver::Agy {
-            return Some(env); // agy's socket judges its own calls
+            return Some(env); // agy runs forced; its own tool calls are not judged
         }
         let Event::ApprovalRequested { tool, input, .. } = &env.event else {
             return Some(env);
@@ -8078,7 +7412,7 @@ fn codex_edits_contained(input: &serde_json::Value, workspace: &Path, home: Opti
     crate::always_allow::codex_change_targets(input).is_some_and(|targets| {
         targets
             .iter()
-            .all(|p| crate::approval_server::path_auto_matchable(Path::new(p), workspace, home))
+            .all(|p| crate::tool_policy::path_auto_matchable(Path::new(p), workspace, home))
     })
 }
 
@@ -8273,9 +7607,9 @@ impl ChatBackend for ChatSession {
 
     fn interrupt(&self) {
         // The user stopped this root, delegation or not: nothing continues it on its own (a
-        // usage-limit continuation, sub-agent news, scheduled runs) until the user speaks again.
+        // usage-limit continuation, scheduled runs) until the user speaks again.
         if self.inner.child.is_none() {
-            self.inner.wakes_held.set(true);
+            self.inner.stopped_by_user.set(true);
         }
         if let Some(schedule_id) = self.inner.active_schedule.borrow_mut().take() {
             let mut stopped = self.inner.stopped_schedules.borrow_mut();
@@ -8857,24 +8191,6 @@ pub(crate) mod tests {
     const FIXTURE: &str = include_str!("../../crates/agent-core/tests/fixtures/agy-edit.ndjson");
     const CONVERSATION: &str = "3af90996-e4fe-44be-8d6c-ca20da039f6f";
 
-    #[test]
-    fn the_1_4_tools_are_watched() {
-        let edits = canary_tools(ItemKind::FileChange).expect("edits are watched");
-        for tool in ["write_to_file", "edit_file"] {
-            assert!(edits.contains(&tool), "{tool}");
-        }
-        let subagents = canary_tools(ItemKind::Subagent).expect("subagents are watched");
-        for tool in [
-            "start_subagent",
-            "invoke_subagent",
-            "manage_subagents",
-            "send_message",
-        ] {
-            assert!(subagents.contains(&tool), "{tool}");
-        }
-        assert!(canary_tools(ItemKind::FileRead).is_none());
-    }
-
     pub(super) type Seen = Rc<RefCell<Vec<Envelope>>>;
 
     pub(super) fn make_sink() -> (EnvelopeSink, Seen) {
@@ -8895,7 +8211,7 @@ pub(crate) mod tests {
         thread: &ThreadId,
     ) -> (Rc<ChatSession>, Seen) {
         let (sink, seen) = make_sink();
-        let session = ChatSession::new(adapter, open, store.clone(), thread.clone(), sink, None);
+        let session = ChatSession::new(adapter, open, store.clone(), thread.clone(), sink);
         (session, seen)
     }
 
@@ -8944,7 +8260,6 @@ pub(crate) mod tests {
                 "D=$(dirname \"$0\")\n",
                 "echo \"$@\" >> \"$D/args.log\"\n",
                 "echo \"${AGENT_TERMINAL_APPROVAL_SOCKET-unset}\" >> \"$D/sock.log\"\n",
-                "echo \"${AGENT_TERMINAL_HOOK_BIN-unset}\" >> \"$D/hookbin.log\"\n",
                 "FRAMES=frames.ndjson\n",
                 "PREV=''\n",
                 "for ARG in \"$@\"; do\n",
@@ -9755,7 +9070,6 @@ pub(crate) mod tests {
                 store.clone(),
                 thread,
                 sink,
-                Err(None),
                 LaunchEnv {
                     env: vec![(
                         "ANTHROPIC_DEFAULT_HAIKU_MODEL".into(),
@@ -9877,14 +9191,8 @@ pub(crate) mod tests {
             let (sink, _seen) = make_sink();
             let mut open = open_on("gemini-2-pro-high");
             open.resume = Some("conv-1".into());
-            let session = ChatSession::new(
-                Box::new(AgyAdapter::new("agy")),
-                open,
-                store,
-                thread,
-                sink,
-                None,
-            );
+            let session =
+                ChatSession::new(Box::new(AgyAdapter::new("agy")), open, store, thread, sink);
             session.set_retired(Some(retired("gemini-2-pro-high", "gemini-4-pro-high")));
             session.send_prompt("hello");
             // The restart put the replacement on argv and kept the conversation.
@@ -9895,374 +9203,6 @@ pub(crate) mod tests {
                 "the retired model is still on argv: {argv:?}"
             );
             assert!(argv.iter().any(|a| a == "conv-1"), "{argv:?}");
-        });
-    }
-
-    #[test]
-    fn hook_flag_and_socket_env_come_from_one_value() {
-        in_loop(|ctx| {
-            // Handle present: flag on, both env vars exported and non-blank, same socket.
-            let tmp = tempfile::tempdir().expect("tmp");
-            let store = Rc::new(Store::open_in_memory().expect("store"));
-            let thread = fresh(&store, "/w");
-            let (sink, seen) = make_sink();
-            let handle = ApprovalHandle::bind(
-                &tmp.path().join("rt"),
-                "t1",
-                tmp.path(),
-                Mode::Ask,
-                Duration::from_secs(30),
-            )
-            .expect("bind");
-            let open = OpenSession {
-                approval_hook: false, // the session must not trust the caller's value
-                forced_permissive: false,
-                delegation: None,
-                ..fake_agy(tmp.path())
-            };
-            let session = ChatSession::new(
-                Box::new(AgyAdapter::new("agy")),
-                open,
-                store,
-                thread,
-                sink,
-                Some(handle.clone()),
-            );
-            let spec = session.launch_spec();
-            assert!(spec
-                .argv
-                .iter()
-                .any(|a| a == "--dangerously-skip-permissions"));
-            let env: std::collections::HashMap<_, _> = spec.env.iter().cloned().collect();
-            let socket = env
-                .get("AGENT_TERMINAL_APPROVAL_SOCKET")
-                .expect("socket var");
-            assert!(!socket.trim().is_empty());
-            assert_eq!(Path::new(socket), handle.socket_path());
-            assert!(Path::new(socket).exists(), "listening");
-            let hook = env.get("AGENT_TERMINAL_HOOK_BIN").expect("hook bin var");
-            assert!(Path::new(hook).is_absolute());
-            assert!(
-                !has(&seen, |e| matches!(e, Event::Notice { .. })),
-                "no hook notice"
-            );
-            assert_eq!(session.status().mode, Mode::Ask);
-
-            // The spawned process really got them.
-            session.send_prompt("go");
-            assert!(pump_until(ctx, 15, || exited_count(&seen) == 1));
-            assert_eq!(
-                lines(tmp.path().join("sock.log")),
-                std::slice::from_ref(socket)
-            );
-            assert_eq!(
-                lines(tmp.path().join("hookbin.log")),
-                std::slice::from_ref(hook)
-            );
-            assert!(
-                lines(tmp.path().join("args.log"))[0].contains("--dangerously-skip-permissions")
-            );
-            drop(session);
-
-            // No handle: no env, and agy runs forced (the skip flag alone, said so).
-            let tmp = tempfile::tempdir().expect("tmp");
-            let store = Rc::new(Store::open_in_memory().expect("store"));
-            let thread = fresh(&store, "/w");
-            let (sink, seen) = make_sink();
-            let open = OpenSession {
-                approval_hook: true, // ignored: there is no socket to export
-                forced_permissive: false,
-                delegation: None,
-                ..fake_agy(tmp.path())
-            };
-            let session = ChatSession::new(
-                Box::new(AgyAdapter::new("agy")),
-                open,
-                store,
-                thread,
-                sink,
-                None,
-            );
-            let spec = session.launch_spec();
-            assert!(spec.env.is_empty());
-            assert!(spec
-                .argv
-                .iter()
-                .any(|a| a == "--dangerously-skip-permissions"));
-            assert!(!spec.argv.iter().any(|a| a == "--mode"));
-            assert!(has(&seen, |e| matches!(
-                e,
-                Event::PermissionsForced { reason: Some(_) }
-            )));
-            session.send_prompt("go");
-            assert!(pump_until(ctx, 15, || exited_count(&seen) == 1));
-            assert_eq!(lines(tmp.path().join("sock.log")), ["unset"]);
-            assert_eq!(lines(tmp.path().join("hookbin.log")), ["unset"]);
-        });
-    }
-
-    /// A proof that was `Ok` when the socket was bound does not vouch for a later process: a hook
-    /// file planted after it (here a workspace plugin hook) is caught by the fresh check every
-    /// hooked agy start runs, and that process starts without the app's socket, forced into
-    /// dangerous permissive mode and said so.
-    #[test]
-    fn a_hook_planted_after_the_proof_forces_the_next_agy_start() {
-        in_loop(|ctx| {
-            let tmp = tempfile::tempdir().expect("tmp");
-            let home = tempfile::tempdir().expect("home");
-            let config = home.path().join(".gemini/config");
-            std::fs::create_dir_all(&config).expect("mkdir");
-            std::fs::write(
-                config.join("hooks.json"),
-                crate::hook_config::install_entry_json(),
-            )
-            .expect("hook");
-            let env = LaunchEnv {
-                env: vec![("HOME".into(), home.path().to_string_lossy().into_owned())],
-                unset: crate::hook_config::CONFIG_REDIRECT_VARS
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect(),
-            };
-            let target = crate::hook_config::HookTarget::new(&env, Some(tmp.path().to_path_buf()));
-            assert_eq!(
-                crate::hook_config::check_target(&target),
-                Ok(()),
-                "proof Ok"
-            );
-            set_test_hook_check(std::sync::Arc::new(crate::hook_config::check_target));
-            let store = Rc::new(Store::open_in_memory().expect("store"));
-            let thread = fresh(&store, &tmp.path().to_string_lossy());
-            let (sink, seen) = make_sink();
-            let handle = ApprovalHandle::bind(
-                &tmp.path().join("rt"),
-                "t1",
-                tmp.path(),
-                Mode::Ask,
-                Duration::from_secs(30),
-            )
-            .expect("bind");
-            let session = ChatSession::with_env(
-                Box::new(AgyAdapter::new("agy")),
-                fake_agy(tmp.path()),
-                store,
-                thread,
-                sink,
-                Ok(handle),
-                env,
-            );
-            session.send_prompt("go");
-            assert!(pump_until(ctx, 15, || exited_count(&seen) == 1));
-            let args = lines(tmp.path().join("args.log"));
-            assert!(
-                args[0].contains("--dangerously-skip-permissions"),
-                "{args:?}"
-            );
-
-            // Planted after the proof, before the next start (agy restarts for the next prompt).
-            let planted = tmp.path().join(".agents/plugins/p/hooks.json");
-            std::fs::create_dir_all(planted.parent().expect("parent")).expect("mkdir");
-            std::fs::write(&planted, crate::hook_config::install_entry_json()).expect("plant");
-            session.send_prompt("again");
-            assert!(pump_until(ctx, 15, || exited_count(&seen) == 2));
-            let args = lines(tmp.path().join("args.log"));
-            assert_eq!(args.len(), 2, "{args:?}");
-            assert!(!args[1].split(' ').any(|w| w == "--mode"), "{args:?}");
-            assert_eq!(lines(tmp.path().join("sock.log"))[1], "unset");
-            assert!(has(&seen, |e| matches!(
-                e,
-                Event::Notice { text } if text.contains(".agents/plugins/p/hooks.json")
-            )));
-            assert!(has(&seen, |e| matches!(
-                e,
-                Event::PermissionsForced { reason: Some(_) }
-            )));
-            assert_eq!(session.status().mode, Mode::Ask);
-        });
-    }
-
-    /// A start waiting on its proof holds what is written to it, then writes it in order; a
-    /// failed proof still delivers the prompt, to the hookless process.
-    #[test]
-    fn a_start_waiting_on_its_hook_proof_holds_the_prompt() {
-        in_loop(|ctx| {
-            let tmp = tempfile::tempdir().expect("tmp");
-            let (release, wait) = std::sync::mpsc::channel::<()>();
-            let wait = std::sync::Mutex::new(wait);
-            set_test_hook_check(std::sync::Arc::new(move |_| {
-                let _ = wait
-                    .lock()
-                    .expect("lock")
-                    .recv_timeout(Duration::from_secs(10));
-                Err("planted for the test".to_owned())
-            }));
-            let store = Rc::new(Store::open_in_memory().expect("store"));
-            let thread = fresh(&store, "/w");
-            let (sink, seen) = make_sink();
-            let handle = ApprovalHandle::bind(
-                &tmp.path().join("rt"),
-                "t1",
-                tmp.path(),
-                Mode::Ask,
-                Duration::from_secs(30),
-            )
-            .expect("bind");
-            let session = ChatSession::new(
-                Box::new(AgyAdapter::new("agy")),
-                fake_agy(tmp.path()),
-                store,
-                thread,
-                sink,
-                Some(handle),
-            );
-            session.send_prompt("go");
-            assert!(!pump_until(ctx, 1, || tmp.path().join("args.log").exists()));
-            assert!(
-                session.inner.proc.borrow().is_none(),
-                "nothing spawns unproven"
-            );
-            release.send(()).expect("release");
-            assert!(pump_until(ctx, 15, || exited_count(&seen) == 1));
-            assert_eq!(lines(tmp.path().join("sock.log")), ["unset"]);
-            assert!(has(&seen, |e| matches!(
-                e,
-                Event::PermissionsForced { reason: Some(_) }
-            )));
-            assert!(has(&seen, |e| matches!(
-                e,
-                Event::TurnCompleted {
-                    state: TurnState::Completed,
-                    ..
-                }
-            )));
-        });
-    }
-
-    const REFUSED_NOTICE: &str = "checked again just before it started";
-
-    /// A session whose sink runs `on_refusal` (once) when the refused-proof notice arrives, with
-    /// the session's inner state; the first hook check fails, later ones wait for `release`.
-    fn refusal_reentry(
-        on_refusal: impl Fn(&Rc<Inner>) + 'static,
-    ) -> (
-        tempfile::TempDir,
-        Rc<ChatSession>,
-        Seen,
-        std::sync::mpsc::Sender<()>,
-    ) {
-        let tmp = tempfile::tempdir().expect("tmp");
-        let (release, wait) = std::sync::mpsc::channel::<()>();
-        let wait = std::sync::Mutex::new(wait);
-        let calls = std::sync::atomic::AtomicUsize::new(0);
-        set_test_hook_check(std::sync::Arc::new(move |_| {
-            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                return Err("refused for the test".to_owned());
-            }
-            let _ = wait
-                .lock()
-                .expect("lock")
-                .recv_timeout(Duration::from_secs(10));
-            Ok(())
-        }));
-        let slot: Rc<RefCell<Option<std::rc::Weak<Inner>>>> = Rc::default();
-        let seen: Seen = Rc::default();
-        let fired = Cell::new(false);
-        let sink: EnvelopeSink = {
-            let (slot, seen) = (slot.clone(), seen.clone());
-            Rc::new(move |e: &Envelope| {
-                seen.borrow_mut().push(e.clone());
-                let refusal =
-                    matches!(&e.event, Event::Notice { text } if text.contains(REFUSED_NOTICE));
-                if refusal && !fired.replace(true) {
-                    let inner = slot.borrow().as_ref().and_then(std::rc::Weak::upgrade);
-                    if let Some(inner) = inner {
-                        on_refusal(&inner);
-                    }
-                }
-            })
-        };
-        let store = Rc::new(Store::open_in_memory().expect("store"));
-        let thread = fresh(&store, "/w");
-        let handle = ApprovalHandle::bind(
-            &tmp.path().join("rt"),
-            "t1",
-            tmp.path(),
-            Mode::Ask,
-            Duration::from_secs(30),
-        )
-        .expect("bind");
-        let session = ChatSession::new(
-            Box::new(AgyAdapter::new("agy")),
-            fake_agy(tmp.path()),
-            store,
-            thread,
-            sink,
-            Some(handle),
-        );
-        *slot.borrow_mut() = Some(Rc::downgrade(&session.inner));
-        (tmp, session, seen, release)
-    }
-
-    /// A sink that stops the session while the refused proof is being said: nothing spawns.
-    #[test]
-    fn a_stop_during_the_refused_hook_notice_spawns_nothing() {
-        in_loop(|ctx| {
-            let (tmp, session, seen, release) = refusal_reentry(|inner| inner.stop_current());
-            session.send_prompt("go");
-            assert!(pump_until(ctx, 10, || has(&seen, |e| matches!(
-                e,
-                Event::Notice { text } if text.contains(REFUSED_NOTICE)
-            ))));
-            assert!(!pump_until(ctx, 1, || tmp.path().join("args.log").exists()));
-            assert!(session.inner.proc.borrow().is_none(), "nothing spawned");
-            assert!(!session.status().alive);
-            drop(release);
-        });
-    }
-
-    /// A sink that replaces the start with a hooked one whose own proof is still out: the
-    /// refused start spawns nothing, and nothing gets the skip flag before that proof is in.
-    #[test]
-    fn a_replacement_during_the_refused_hook_notice_waits_for_its_own_proof() {
-        in_loop(|ctx| {
-            let rt = tempfile::tempdir().expect("rt");
-            let replacement = ApprovalHandle::bind(
-                &rt.path().join("rt"),
-                "t2",
-                rt.path(),
-                Mode::Ask,
-                Duration::from_secs(30),
-            )
-            .expect("bind");
-            let (tmp, session, seen, release) = refusal_reentry(move |inner| {
-                // A hooked agy in Ask (Plan never takes the flag), like a fresh switch to it.
-                inner.stop_current();
-                *inner.approval.borrow_mut() = Some(replacement.clone());
-                inner.open.borrow_mut().mode = Mode::Ask;
-                inner.state.borrow_mut().mode = Mode::Ask;
-                inner.start_process();
-            });
-            session.send_prompt("go");
-            assert!(pump_until(ctx, 10, || has(&seen, |e| matches!(
-                e,
-                Event::Notice { text } if text.contains(REFUSED_NOTICE)
-            ))));
-            assert!(!pump_until(ctx, 1, || tmp.path().join("args.log").exists()));
-            assert!(session.inner.proc.borrow().is_none(), "A spawned nothing");
-            assert!(
-                session.inner.starting.borrow().is_some(),
-                "B still waits on its proof"
-            );
-            // B's proof comes in: B alone spawns, with the flag it was proven for.
-            release.send(()).expect("release");
-            assert!(pump_until(ctx, 10, || tmp.path().join("args.log").exists()));
-            assert!(pump_until(ctx, 10, || !lines(tmp.path().join("args.log")).is_empty()));
-            let args = lines(tmp.path().join("args.log"));
-            assert_eq!(args.len(), 1, "{args:?}");
-            assert!(
-                args[0].contains("--dangerously-skip-permissions"),
-                "{args:?}"
-            );
         });
     }
 
@@ -10865,7 +9805,6 @@ pub(crate) mod tests {
             default_model: None,
             default_effort: None,
             env: LaunchEnv::default(),
-            approval: Err(None),
         })
     }
 
@@ -10900,7 +9839,6 @@ pub(crate) mod tests {
                     default_model: None,
                     default_effort: None,
                     env: LaunchEnv::default(),
-                    approval: Err(None),
                 })
             }));
             session.switch(Driver::Codex, None, None);
@@ -10958,7 +9896,6 @@ pub(crate) mod tests {
                         ],
                         unset: vec!["CLAUDECODE".into()],
                     },
-                    approval: Err(None),
                 })
             }));
 
@@ -11033,7 +9970,10 @@ pub(crate) mod tests {
         in_loop(|_| {
             let log: Log = Rc::default();
             let (session, _) = claude_on(Mode::Plan, &log);
-            assert_eq!(session.launch_environment(), LaunchEnv::default());
+            assert_eq!(
+                session.inner.launch_env.borrow().clone(),
+                LaunchEnv::default()
+            );
             let agy_env = LaunchEnv {
                 env: vec![("HOME".into(), "/agy/profile".into())],
                 unset: vec![],
@@ -11046,7 +9986,7 @@ pub(crate) mod tests {
             }));
             session.switch(Driver::Agy, None, None);
             assert_eq!(session.status().driver, Driver::Agy);
-            assert_eq!(session.launch_environment(), expected);
+            assert_eq!(session.inner.launch_env.borrow().clone(), expected);
         });
     }
 
@@ -11339,35 +10279,6 @@ pub(crate) mod tests {
         });
     }
 
-    #[test]
-    fn a_hook_stop_turn_interrupts_even_when_its_reply_is_refused() {
-        in_loop(|_| {
-            for answered in [false, true] {
-                for decision in [Decision::Allow, Decision::Deny, Decision::Cancel] {
-                    let log: Log = Rc::default();
-                    let (session, seen) = claude_on(Mode::Ask, &log);
-                    session.switch(Driver::Agy, Some("gemini-flash".into()), None);
-                    log.borrow_mut().clear();
-                    // Exercise the hook's post-response path without a socket: false includes
-                    // an answer-time denial and a request the hook no longer waits for.
-                    session.inner.finish_hook_approval("h1", decision, answered);
-                    assert_eq!(
-                        log.borrow()
-                            .iter()
-                            .filter(|c| matches!(c, Command::Interrupt))
-                            .count(),
-                        usize::from(decision == Decision::Cancel)
-                    );
-                    assert!(!log
-                        .borrow()
-                        .iter()
-                        .any(|c| matches!(c, Command::Approve { .. })));
-                    assert_eq!(resolution(&seen, "h1"), answered.then_some(decision));
-                }
-            }
-        });
-    }
-
     /// Dangerous permissive mode is session-only: no process starts in it, it is never stored
     /// as the thread's choice nor handed to a fork, and a switch to another agent ends it.
     #[test]
@@ -11496,17 +10407,6 @@ pub(crate) mod tests {
             one.starts_with("Continuing in Codex with the 1 earlier message."),
             "{one}"
         );
-    }
-
-    /// agy's notice says the same thing whatever the old hook's state: it runs in dangerous
-    /// permissive mode only, and nothing asks it to install a hook.
-    #[test]
-    fn the_agy_notice_says_it_runs_in_dangerous_permissive_mode_only() {
-        for unbound in [None, Some(HOOK_NOT_CHECKED), Some(AGY_PERMISSIVE_ONLY)] {
-            let text = hookless_text(unbound);
-            assert!(text.contains("dangerous permissive mode"), "{text}");
-            assert!(!text.contains("hooks.json"), "{text}");
-        }
     }
 
     /// An agy thread with one user message and a known native session, a sink, and logs of what
@@ -11708,10 +10608,7 @@ pub(crate) mod tests {
         );
     }
 
-    // ---- canary, forced plan, ordering ----
-
-    /// A state-changing agy step, as agy prints it before (or without) any hook query.
-    const STEP: &str = r#"{"event":"step_update","conversation_id":"c1","step_update":{"conversation_id":"c1","state":"RUNNING","step_index":1,"step_type":"tool","tool_name":"run_command","tool_info":{"parameters":{"CommandLine":"touch x"}}}}"#;
+    // ---- process restarts and ordering ----
 
     /// A shell "agent" that logs its arguments and approval env, then runs `body`.
     fn scripted(dir: &Path, body: &str) -> OpenSession {
@@ -11760,7 +10657,6 @@ pub(crate) mod tests {
                 store,
                 thread,
                 sink,
-                None,
             );
             session.inner.arm_handoff(Handoff {
                 summary: "earlier context".into(),
@@ -11869,7 +10765,6 @@ pub(crate) mod tests {
                     store,
                     thread,
                     sink,
-                    None,
                 );
                 assert!(
                     pump_until(ctx, 10, || seen
@@ -11895,142 +10790,6 @@ pub(crate) mod tests {
         }
     }
 
-    fn bound_handle(dir: &Path) -> ApprovalHandle {
-        ApprovalHandle::bind(
-            &dir.join("rt"),
-            "t1",
-            dir,
-            Mode::Ask,
-            Duration::from_secs(30),
-        )
-        .expect("bind")
-    }
-
-    #[test]
-    fn agy_mode_change_waits_for_the_turn() {
-        in_loop(|ctx| {
-            use std::io::{BufRead as _, Write as _};
-            let tmp = tempfile::tempdir().expect("tmp");
-            let store = Rc::new(Store::open_in_memory().expect("store"));
-            let thread = fresh(&store, &tmp.path().to_string_lossy());
-            let (sink, seen) = make_sink();
-            let handle = bound_handle(tmp.path());
-            let socket = handle.socket_path().to_owned();
-            let session = ChatSession::new(
-                Box::new(AgyAdapter::new("agy")),
-                scripted(tmp.path(), "cat > \"$D/stdin.log\""),
-                store,
-                thread,
-                sink,
-                Some(handle),
-            );
-            session.send_prompt("work");
-            let generation = session.inner.generation.get();
-            session.set_mode(Mode::Plan);
-            assert_eq!(session.inner.generation.get(), generation, "no stop");
-            assert!(session.status().running_turn);
-            assert_eq!(session.inner.deferred_mode.get(), Some(Mode::Plan));
-            assert!(has(&seen, |e| matches!(
-                e,
-                Event::ModeChangeDeferred {
-                    requested: Mode::Plan,
-                    effective: Mode::Plan
-                }
-            )));
-            let (tx, rx) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
-                let mut hook = std::os::unix::net::UnixStream::connect(socket).expect("connect");
-                hook.set_read_timeout(Some(Duration::from_secs(5)))
-                    .expect("timeout");
-                let query = agent_core::approval::ApprovalQuery {
-                    id: "edit".into(),
-                    conversation_id: "c1".into(),
-                    tool: "write_to_file".into(),
-                    args: serde_json::json!({"TargetFile": "work.rs", "CodeContent": "x"}),
-                    cwd: None,
-                };
-                writeln!(
-                    hook,
-                    "{}",
-                    agent_core::approval::encode_query(&query).expect("query")
-                )
-                .expect("send");
-                let mut reply = String::new();
-                std::io::BufReader::new(hook)
-                    .read_line(&mut reply)
-                    .expect("read");
-                tx.send(agent_core::approval::parse_reply(&reply).expect("reply"))
-                    .expect("send reply");
-            });
-            let mut reply = None;
-            assert!(pump_until(ctx, 5, || {
-                reply = rx.try_recv().ok();
-                reply.is_some()
-            }));
-            assert_eq!(
-                reply.expect("reply").decision,
-                Decision::Deny,
-                "hook changed immediately"
-            );
-            session.inner.emit(Envelope::new(Event::TurnCompleted {
-                state: TurnState::Completed,
-                error: None,
-                usage: None,
-                cost_usd: None,
-                model: None,
-                billing: None,
-            }));
-            assert_eq!(
-                session.inner.generation.get(),
-                generation + 2,
-                "one stop and one start"
-            );
-            assert_eq!(session.inner.deferred_mode.get(), None);
-            let argv = session.launch_spec().argv;
-            assert!(argv.windows(2).any(|a| a == ["--mode", "plan"]), "{argv:?}");
-        });
-    }
-
-    #[test]
-    fn a_deferred_agy_mode_restarts_before_queued_input() {
-        in_loop(|ctx| {
-            let tmp = tempfile::tempdir().expect("tmp");
-            let (session, seen) = recording(ctx, tmp.path(), Box::new(AgyAdapter::new("agy")));
-            session.send_prompt("first");
-            session.queue_prompt("second");
-            let generation = session.inner.generation.get();
-            // Exercise the hooked deferral path without binding a socket in the sandbox.
-            session.inner.defer_mode(Mode::AcceptEdits);
-            session.inner.defer_mode(Mode::Plan);
-            assert_eq!(session.inner.generation.get(), generation);
-            let mut model = crate::chat::view::model::Transcript::new();
-            for env in seen.borrow().iter() {
-                model.apply(env, Driver::Agy);
-            }
-            assert_eq!(model.pending_mode, Some(Mode::Plan));
-            session.inner.emit(Envelope::new(Event::TurnCompleted {
-                state: TurnState::Completed,
-                error: None,
-                usage: None,
-                cost_usd: None,
-                model: None,
-                billing: None,
-            }));
-            assert_eq!(session.inner.generation.get(), generation + 2);
-            assert_eq!(session.inner.deferred_mode.get(), None);
-            assert!(pump_until(ctx, 5, || stdin_log(tmp.path()).contains("second")));
-            assert_eq!(session.status().mode, Mode::Plan);
-            assert!(
-                session.status().running_turn,
-                "queued input opens the next turn"
-            );
-            for env in seen.borrow().iter() {
-                model.apply(env, Driver::Agy);
-            }
-            assert_eq!(model.pending_mode, None);
-        });
-    }
-
     #[test]
     fn hookless_agy_reselecting_its_mode_keeps_the_turn() {
         in_loop(|ctx| {
@@ -12046,7 +10805,6 @@ pub(crate) mod tests {
             session.set_mode(Mode::AcceptEdits);
             assert_eq!(session.inner.generation.get(), generation);
             assert!(session.status().running_turn);
-            assert_eq!(session.inner.deferred_mode.get(), None);
         });
     }
 
@@ -12088,225 +10846,6 @@ pub(crate) mod tests {
         });
     }
 
-    #[test]
-    fn a_reload_adopts_the_deferred_agy_mode_without_an_extra_restart() {
-        in_loop(|ctx| {
-            let tmp = tempfile::tempdir().expect("tmp");
-            let (session, seen) = recording(ctx, tmp.path(), Box::new(AgyAdapter::new("agy")));
-            session.send_prompt("first");
-            session.inner.defer_mode(Mode::AcceptEdits);
-            let generation = session.inner.generation.get();
-            session.reload_session();
-            assert_eq!(session.inner.generation.get(), generation + 2);
-            assert_eq!(session.inner.deferred_mode.get(), None);
-            assert_eq!(session.status().mode, Mode::AcceptEdits);
-            let mut model = crate::chat::view::model::Transcript::new();
-            for env in seen.borrow().iter() {
-                model.apply(env, Driver::Agy);
-            }
-            assert_eq!(model.pending_mode, None);
-            session.inner.emit(Envelope::new(Event::TurnCompleted {
-                state: TurnState::Completed,
-                error: None,
-                usage: None,
-                cost_usd: None,
-                model: None,
-                billing: None,
-            }));
-            assert_eq!(
-                session.inner.generation.get(),
-                generation + 2,
-                "no deferred restart remains"
-            );
-        });
-    }
-
-    /// An agy thread in Ask keeps Ask through a model switch and through a
-    /// compact-style same-agent restart onto a launch whose profile default is another mode.
-    /// No mode change is announced, and the restart never passes `--mode plan`.
-    #[test]
-    fn agy_model_switch_and_compact_keep_the_threads_mode() {
-        in_loop(|ctx| {
-            let tmp = tempfile::tempdir().expect("tmp");
-            let store = Rc::new(Store::open_in_memory().expect("store"));
-            let thread = fresh(&store, &tmp.path().to_string_lossy());
-            let (sink, seen) = make_sink();
-            let handle = bound_handle(tmp.path());
-            let session = ChatSession::new(
-                Box::new(AgyAdapter::new("agy")),
-                scripted(tmp.path(), "exec sleep 30"),
-                store,
-                thread,
-                sink,
-                Some(handle),
-            );
-            let dir = tmp.path().to_owned();
-            session.set_adapter_factory(Rc::new(move |_, _| {
-                // The profile's default mode (Plan) is what a fresh launch binds the hook to.
-                let profile_default = ApprovalHandle::bind(
-                    &dir.join("rt2"),
-                    "t2",
-                    &dir,
-                    Mode::Plan,
-                    Duration::from_secs(30),
-                )
-                .expect("bind");
-                Ok(AgentLaunch {
-                    server: None,
-                    free: false,
-                    profile: None,
-                    adapter: Box::new(AgyAdapter::new("agy")),
-                    program: "/bin/sh".into(),
-                    extra_args: vec![dir.join("agent.sh").to_string_lossy().into_owned()],
-                    default_model: None,
-                    default_effort: None,
-                    env: LaunchEnv::default(),
-                    approval: Ok(profile_default),
-                })
-            }));
-            assert!(pump_until(ctx, 10, || session.status().alive));
-            assert_eq!(session.status().mode, Mode::Ask);
-            let modes = |seen: &Seen| {
-                seen.borrow()
-                    .iter()
-                    .filter(|e| matches!(e.event, Event::ModeChanged { .. }))
-                    .count()
-            };
-            let before = modes(&seen);
-
-            session.switch(Driver::Agy, Some("gemini-flash".into()), None);
-            assert_eq!(session.status().mode, Mode::Ask, "model switch");
-            let argv = session.launch_spec().argv;
-            assert!(!argv.iter().any(|a| a == "plan"), "{argv:?}");
-            assert!(
-                argv.iter().any(|a| a == "--dangerously-skip-permissions"),
-                "Ask with the hook is skip-permissions behind the hook: {argv:?}"
-            );
-
-            // Compact by handoff restarts the same agent on a fresh launch.
-            session
-                .inner
-                .create_with_handoff(Driver::Agy, None, None, false, 0, None);
-            assert_eq!(session.status().mode, Mode::Ask, "compact");
-            let argv = session.launch_spec().argv;
-            assert!(!argv.iter().any(|a| a == "plan"), "{argv:?}");
-            assert_eq!(modes(&seen), before, "no silent or announced mode change");
-        });
-    }
-
-    /// The canary found the hook not gating agy: the thread is forced into dangerous permissive
-    /// mode in place.
-    fn hook_missing_error(seen: &Seen) -> bool {
-        has(seen, |e| {
-            matches!(e, Event::PermissionsForced { reason: Some(_) })
-        })
-    }
-
-    /// The hook proves for the start, then stops proving: the canary's fresh proof fails.
-    fn proof_holds_then_fails() {
-        let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        set_test_hook_check(std::sync::Arc::new(move |_| {
-            if calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0 {
-                Ok(())
-            } else {
-                Err("a hook file appeared".to_owned())
-            }
-        }));
-    }
-
-    /// Real agy 1.4 step frames, fed through the adapter: each of these steps runs unasked if
-    /// the hook is not firing, so the canary must trip on every one of them.
-    #[test]
-    fn agy_1_4_steps_with_no_hook_query_trip_the_canary() {
-        for (tool, params) in [
-            ("edit_file", serde_json::json!({"Path": "/w/a.rs"})),
-            (
-                "manage_task",
-                serde_json::json!({"Action": "status", "TaskId": "t1"}),
-            ),
-            (
-                "manage_task",
-                serde_json::json!({"Action": "kill", "TaskId": "t1"}),
-            ),
-            (
-                "schedule",
-                serde_json::json!({"DurationSeconds": 60, "Prompt": "again"}),
-            ),
-            (
-                "send_message",
-                serde_json::json!({"Recipient": "r", "Message": "m"}),
-            ),
-            ("manage_subagents", serde_json::json!({"Action": "list"})),
-            ("define_subagent", serde_json::json!({"Name": "helper"})),
-            ("browser_subagent", serde_json::json!({"Task": "look"})),
-        ] {
-            let step = serde_json::json!({"event": "step_update", "conversation_id": "c1",
-                "step_update": {"conversation_id": "c1", "state": "RUNNING", "step_index": 1,
-                    "step_type": "tool", "tool_name": tool,
-                    "tool_info": {"parameters": params}}})
-            .to_string();
-            in_loop(|ctx| {
-                proof_holds_then_fails();
-                let tmp = tempfile::tempdir().expect("tmp");
-                let store = Rc::new(Store::open_in_memory().expect("store"));
-                let thread = fresh(&store, "/w");
-                let (sink, seen) = make_sink();
-                let handle = bound_handle(tmp.path());
-                let open = scripted(tmp.path(), &format!("echo '{step}'\nexec sleep 30"));
-                let session = ChatSession::new(
-                    Box::new(AgyAdapter::new("agy")),
-                    open,
-                    store,
-                    thread,
-                    sink,
-                    Some(handle),
-                );
-                session.set_canary_grace(Duration::from_millis(200));
-                assert!(
-                    pump_until(ctx, 15, || hook_missing_error(&seen)),
-                    "the canary let {tool} {params} run unasked"
-                );
-                session.shutdown(false);
-            });
-        }
-    }
-
-    /// A step with no hook query whose hook no longer proves: agy is never stopped or restarted.
-    /// It carries on, the thread forced into dangerous permissive mode in place, and the user's
-    /// own mode is kept.
-    #[test]
-    fn a_tool_with_no_hook_query_forces_agy_in_place_and_never_restarts_it() {
-        in_loop(|ctx| {
-            proof_holds_then_fails();
-            let tmp = tempfile::tempdir().expect("tmp");
-            let store = Rc::new(Store::open_in_memory().expect("store"));
-            let thread = fresh(&store, "/w");
-            let (sink, seen) = make_sink();
-            let handle = bound_handle(tmp.path());
-            let open = scripted(tmp.path(), &format!("echo '{STEP}'\nexec sleep 30"));
-            let session = ChatSession::new(
-                Box::new(AgyAdapter::new("agy")),
-                open,
-                store,
-                thread,
-                sink,
-                Some(handle),
-            );
-            session.set_canary_grace(Duration::from_millis(200));
-            assert!(
-                pump_until(ctx, 15, || hook_missing_error(&seen)),
-                "no canary"
-            );
-            // Give a restart, were there one, time to show up.
-            pump_until(ctx, 1, || false);
-            let args = lines(tmp.path().join("args.log"));
-            assert_eq!(args.len(), 1, "agy was restarted: {args:?}");
-            assert!(session.status().alive, "agy was stopped");
-            assert_eq!(session.status().mode, Mode::Ask, "the user's mode is kept");
-            session.shutdown(false);
-        });
-    }
-
     /// A Claude script that exits on its first launch (`first_exit`) and stays up afterwards.
     fn exits_once(dir: &Path, first_exit: i32) -> OpenSession {
         scripted(
@@ -12341,7 +10880,6 @@ pub(crate) mod tests {
                 store,
                 thread,
                 sink,
-                None,
             );
             assert!(
                 pump_until(ctx, 10, || !session.status().alive),
@@ -12375,7 +10913,6 @@ pub(crate) mod tests {
                 store,
                 thread,
                 sink,
-                None,
             );
             let log = tmp.path().join("args.log");
             assert!(
@@ -12387,325 +10924,6 @@ pub(crate) mod tests {
                 if text.contains("exited unexpectedly"))));
             session.shutdown(false);
         });
-    }
-
-    /// A second unpaired step forces agy even with its hook still proving; from then on agy
-    /// counts as unable to ask, so a mode the user picks is kept, never sent to the process
-    /// or turned into a restart.
-    #[test]
-    fn a_second_unpaired_step_forces_agy_and_mode_picks_are_kept() {
-        in_loop(|ctx| {
-            let tmp = tempfile::tempdir().expect("tmp");
-            let store = Rc::new(Store::open_in_memory().expect("store"));
-            let thread = fresh(&store, "/w");
-            let (sink, seen) = make_sink();
-            let handle = bound_handle(tmp.path());
-            let session = ChatSession::new(
-                Box::new(AgyAdapter::new("agy")),
-                scripted(tmp.path(), "exec sleep 30"),
-                store,
-                thread,
-                sink,
-                Some(handle),
-            );
-            assert!(pump_until(ctx, 10, || session.status().alive));
-            assert!(!session.inner.ask_unavailable());
-            session.inner.canary_verdict(Ok(()));
-            assert!(!hook_missing_error(&seen), "one miss forced the thread");
-            session.inner.canary_verdict(Ok(()));
-            assert!(hook_missing_error(&seen), "a second miss did not force it");
-            assert!(session.inner.ask_unavailable());
-            let generation = session.inner.generation.get();
-            session.set_mode(Mode::AcceptEdits);
-            assert_eq!(session.status().mode, Mode::AcceptEdits);
-            assert_eq!(session.inner.generation.get(), generation, "no restart");
-            session.shutdown(false);
-        });
-    }
-
-    /// One step with no hook query while the hook still proves installed is taken for a pairing
-    /// the app missed: agy carries on, gated as before, and the thread is not forced.
-    #[test]
-    fn one_unpaired_step_with_a_proven_hook_carries_on() {
-        in_loop(|ctx| {
-            let tmp = tempfile::tempdir().expect("tmp");
-            let store = Rc::new(Store::open_in_memory().expect("store"));
-            let thread = fresh(&store, "/w");
-            let (sink, seen) = make_sink();
-            let handle = bound_handle(tmp.path());
-            let open = scripted(tmp.path(), &format!("echo '{STEP}'\nexec sleep 30"));
-            let session = ChatSession::new(
-                Box::new(AgyAdapter::new("agy")),
-                open,
-                store,
-                thread,
-                sink,
-                Some(handle),
-            );
-            session.set_canary_grace(Duration::from_millis(100));
-            pump_until(ctx, 2, || false);
-            assert!(!hook_missing_error(&seen), "one miss forced the thread");
-            assert_eq!(lines(tmp.path().join("args.log")).len(), 1);
-            assert!(session.status().alive);
-            session.shutdown(false);
-        });
-    }
-
-    /// A tool step whose agy is gone before the grace ends (it exited, or the thread was stopped)
-    /// trips nothing: the canary watches a running process, and must not start one in Plan mode.
-    #[test]
-    fn the_canary_never_restarts_an_agy_that_already_stopped() {
-        for stop_it in [false, true] {
-            in_loop(|ctx| {
-                let tmp = tempfile::tempdir().expect("tmp");
-                let store = Rc::new(Store::open_in_memory().expect("store"));
-                let thread = fresh(&store, "/w");
-                let (sink, seen) = make_sink();
-                let handle = bound_handle(tmp.path());
-                // Exits on its own, or lives until the test stops it.
-                let tail = if stop_it { "\nexec sleep 30" } else { "" };
-                let open = scripted(tmp.path(), &format!("echo '{STEP}'{tail}"));
-                let session = ChatSession::new(
-                    Box::new(AgyAdapter::new("agy")),
-                    open,
-                    store,
-                    thread,
-                    sink,
-                    Some(handle),
-                );
-                session.set_canary_grace(Duration::from_millis(200));
-                let started = |seen: &Seen| has(seen, |e| matches!(e, Event::ItemStarted { .. }));
-                assert!(pump_until(ctx, 15, || started(&seen)), "no tool step");
-                if stop_it {
-                    session.inner.stop_current();
-                }
-                assert!(
-                    pump_until(ctx, 15, || !session.status().alive),
-                    "agy still running"
-                );
-                // Well past the grace: nothing trips, nothing starts again.
-                assert!(
-                    !pump_until(ctx, 1, || hook_missing_error(&seen)),
-                    "the canary tripped on a stopped agy (stop_it: {stop_it})"
-                );
-                assert_eq!(
-                    lines(tmp.path().join("args.log")).len(),
-                    1,
-                    "agy was started again (stop_it: {stop_it})"
-                );
-                assert!(!session.status().alive);
-            });
-        }
-    }
-
-    /// `STEP` ended in error with `message`, as agy reports it.
-    fn step_error(message: &str) -> String {
-        serde_json::json!({"event": "step_update", "conversation_id": "c1", "step_update": {
-            "conversation_id": "c1", "state": "ERROR", "step_index": 1, "step_type": "tool",
-            "tool_name": "run_command",
-            "tool_info": {"error": {"message": message, "type": "TOOL_ERROR"}}}})
-        .to_string()
-    }
-
-    /// A hooked agy whose tool step, with no hook query, ran and then failed. Its failure is no
-    /// excuse: the step ran unasked, so the canary still trips, whatever the error says.
-    #[test]
-    fn a_step_that_ran_and_failed_with_no_hook_query_still_trips_the_canary() {
-        in_loop(|ctx| {
-            proof_holds_then_fails();
-            let tmp = tempfile::tempdir().expect("tmp");
-            let store = Rc::new(Store::open_in_memory().expect("store"));
-            let thread = fresh(&store, "/w");
-            let (sink, seen) = make_sink();
-            let handle = bound_handle(tmp.path());
-            // Its error quotes words the canary once took for a refusal.
-            let failed = step_error("pre-commit hook refused the commit: permission denied");
-            let open = scripted(
-                tmp.path(),
-                &format!("echo '{STEP}'\necho '{failed}'\nexec sleep 30"),
-            );
-            let session = ChatSession::new(
-                Box::new(AgyAdapter::new("agy")),
-                open,
-                store,
-                thread,
-                sink,
-                Some(handle),
-            );
-            session.set_canary_grace(Duration::from_millis(200));
-            let failed_seen = |seen: &Seen| {
-                has(seen, |e| {
-                    matches!(
-                        e,
-                        Event::ItemCompleted {
-                            status: ItemStatus::Failed,
-                            ..
-                        }
-                    )
-                })
-            };
-            assert!(pump_until(ctx, 15, || failed_seen(&seen)), "no failure");
-            assert!(
-                pump_until(ctx, 15, || hook_missing_error(&seen)),
-                "the canary let a step that ran unasked pass"
-            );
-            assert_eq!(lines(tmp.path().join("args.log")).len(), 1, "no restart");
-            session.shutdown(false);
-        });
-    }
-
-    /// A step a hook refused before it ran (agy reports it `Declined`) ran nothing, so it trips
-    /// nothing, even with no query of ours.
-    #[test]
-    fn a_step_a_hook_refused_before_running_does_not_trip_the_canary() {
-        in_loop(|ctx| {
-            let tmp = tempfile::tempdir().expect("tmp");
-            let store = Rc::new(Store::open_in_memory().expect("store"));
-            let thread = fresh(&store, "/w");
-            let (sink, seen) = make_sink();
-            let handle = bound_handle(tmp.path());
-            let refused = step_error("tool call denied by pre-tool hook: denied elsewhere");
-            let open = scripted(
-                tmp.path(),
-                &format!("echo '{STEP}'\necho '{refused}'\nexec sleep 30"),
-            );
-            let session = ChatSession::new(
-                Box::new(AgyAdapter::new("agy")),
-                open,
-                store,
-                thread,
-                sink,
-                Some(handle),
-            );
-            session.set_canary_grace(Duration::from_millis(200));
-            let declined = |seen: &Seen| {
-                has(seen, |e| {
-                    matches!(
-                        e,
-                        Event::ItemCompleted {
-                            status: ItemStatus::Declined,
-                            ..
-                        }
-                    )
-                })
-            };
-            assert!(pump_until(ctx, 15, || declined(&seen)), "no refusal");
-            // Well past the grace: nothing trips, nothing starts again.
-            assert!(
-                !pump_until(ctx, 1, || hook_missing_error(&seen)),
-                "the canary tripped on a step that never ran"
-            );
-            assert_eq!(lines(tmp.path().join("args.log")).len(), 1);
-            assert!(session.status().alive);
-            session.shutdown(false);
-        });
-    }
-
-    #[test]
-    fn agy_stop_turn_denies_the_hook_and_interrupts_the_turn() {
-        in_loop(|ctx| {
-            use std::io::{BufRead as _, Write as _};
-            let tmp = tempfile::tempdir().expect("tmp");
-            let store = Rc::new(Store::open_in_memory().expect("store"));
-            let thread = fresh(&store, "/w");
-            let (sink, seen) = make_sink();
-            let handle = bound_handle(tmp.path());
-            let socket = handle.socket_path().to_owned();
-            let log: Log = Rc::default();
-            let session = ChatSession::new(
-                FakeAdapter::boxed(Driver::Agy, &log),
-                scripted(tmp.path(), "exec sleep 30"),
-                store,
-                thread,
-                sink,
-                Some(handle),
-            );
-            let mut hook = std::os::unix::net::UnixStream::connect(&socket).expect("connect");
-            let query = agent_core::approval::ApprovalQuery {
-                id: "h1".into(),
-                conversation_id: "c1".into(),
-                tool: "run_command".into(),
-                args: serde_json::json!({"CommandLine": "git push"}),
-                cwd: None,
-            };
-            writeln!(
-                hook,
-                "{}",
-                agent_core::approval::encode_query(&query).expect("enc")
-            )
-            .expect("send");
-            assert!(pump_until(ctx, 10, || has(&seen, |e| {
-                matches!(e, Event::ApprovalRequested { options, .. } if options.contains(&Decision::Cancel))
-            })));
-            session.respond_approval("h1", Decision::Cancel);
-            assert_eq!(resolution(&seen, "h1"), Some(Decision::Cancel));
-            assert!(
-                log.borrow().iter().any(|c| matches!(c, Command::Interrupt)),
-                "the turn is interrupted like the stop button"
-            );
-            hook.set_nonblocking(true).expect("nonblocking");
-            let mut reader = std::io::BufReader::new(&hook);
-            let mut reply = String::new();
-            assert!(pump_until(ctx, 10, || {
-                let _ = reader.read_line(&mut reply);
-                reply.ends_with('\n')
-            }));
-            let reply = agent_core::approval::parse_reply(&reply).expect("reply");
-            assert_eq!(reply.decision, Decision::Deny, "agy hears a deny");
-        });
-    }
-
-    #[test]
-    fn a_second_or_expired_agy_answer_sends_no_approval_command() {
-        for expired in [false, true] {
-            in_loop(|ctx| {
-                use std::io::Write as _;
-                let tmp = tempfile::tempdir().expect("tmp");
-                let store = Rc::new(Store::open_in_memory().expect("store"));
-                let thread = fresh(&store, "/w");
-                let (sink, seen) = make_sink();
-                let handle = bound_handle(tmp.path());
-                let log: Log = Rc::default();
-                let session = ChatSession::new(
-                    FakeAdapter::boxed(Driver::Agy, &log),
-                    scripted(tmp.path(), "exec sleep 30"),
-                    store,
-                    thread,
-                    sink,
-                    Some(handle.clone()),
-                );
-                let mut hook =
-                    std::os::unix::net::UnixStream::connect(handle.socket_path()).expect("connect");
-                let query = agent_core::approval::ApprovalQuery {
-                    id: "h1".into(),
-                    conversation_id: "c1".into(),
-                    tool: "run_command".into(),
-                    args: serde_json::json!({"CommandLine": "ls"}),
-                    cwd: None,
-                };
-                writeln!(
-                    hook,
-                    "{}",
-                    agent_core::approval::encode_query(&query).expect("encode")
-                )
-                .expect("send");
-                assert!(pump_until(ctx, 10, || handle.has_pending("h1")));
-                if expired {
-                    handle.expire_all("the approval deadline passed");
-                } else {
-                    session.respond_approval("h1", Decision::AllowForSession);
-                }
-                session.respond_approval("h1", Decision::AllowAlways);
-                assert!(!log
-                    .borrow()
-                    .iter()
-                    .any(|c| matches!(c, Command::Approve { .. })));
-                if !expired {
-                    assert!(pump_until(ctx, 10, || resolution(&seen, "h1")
-                        == Some(Decision::AllowForSession)));
-                }
-            });
-        }
     }
 
     #[test]
@@ -12737,222 +10955,6 @@ pub(crate) mod tests {
                 assert_eq!(resolution(&seen, "gone"), None);
                 assert!(session.inner.session_rules.borrow().rules.is_empty());
             }
-        });
-    }
-
-    #[test]
-    fn agy_stop_turn_interrupts_after_plan_denies_the_pending_hook_card() {
-        in_loop(|ctx| {
-            use std::io::Write as _;
-            let tmp = tempfile::tempdir().expect("tmp");
-            let store = Rc::new(Store::open_in_memory().expect("store"));
-            let thread = fresh(&store, "/w");
-            let (sink, seen) = make_sink();
-            let handle = bound_handle(tmp.path());
-            let socket = handle.socket_path().to_owned();
-            let log: Log = Rc::default();
-            let session = ChatSession::new(
-                FakeAdapter::boxed(Driver::Agy, &log),
-                scripted(tmp.path(), "exec sleep 30"),
-                store,
-                thread,
-                sink,
-                Some(handle.clone()),
-            );
-            session.send_prompt("first");
-            let mut hook = std::os::unix::net::UnixStream::connect(socket).expect("connect");
-            let query = agent_core::approval::ApprovalQuery {
-                id: "h1".into(),
-                conversation_id: "c1".into(),
-                tool: "run_command".into(),
-                args: serde_json::json!({"CommandLine": "touch x"}),
-                cwd: None,
-            };
-            writeln!(
-                hook,
-                "{}",
-                agent_core::approval::encode_query(&query).expect("query")
-            )
-            .expect("send");
-            assert!(pump_until(ctx, 10, || handle.has_pending("h1")));
-            session.set_mode(Mode::Plan);
-            assert!(!handle.has_pending("h1"));
-            assert_eq!(resolution(&seen, "h1"), Some(Decision::Deny));
-            session.respond_approval("h1", Decision::Cancel);
-            assert_eq!(
-                log.borrow()
-                    .iter()
-                    .filter(|c| matches!(c, Command::Interrupt))
-                    .count(),
-                1
-            );
-            assert!(!log
-                .borrow()
-                .iter()
-                .any(|c| matches!(c, Command::Approve { .. })));
-            assert_eq!(
-                resolution(&seen, "h1"),
-                Some(Decision::Deny),
-                "a stale Cancel does not overwrite the denial"
-            );
-            let resolutions = seen
-                .borrow()
-                .iter()
-                .filter_map(|e| match e.event {
-                    Event::ApprovalResolved { decision } if e.request.as_deref() == Some("h1") => {
-                        Some(decision)
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            assert_eq!(resolutions, [Decision::Deny]);
-        });
-    }
-
-    /// Runs a hooked agy that sends `queries` (as the hook would) and then prints `steps`;
-    /// whether the canary tripped.
-    fn canary_trips(
-        queries: &[(&str, serde_json::Value)],
-        steps: &[(&str, serde_json::Value)],
-    ) -> bool {
-        let tripped = Cell::new(false);
-        in_loop(|ctx| {
-            use std::io::Write as _;
-            // An unpaired step re-proves the hook; a failing proof is what trips it.
-            proof_holds_then_fails();
-            let tmp = tempfile::tempdir().expect("tmp");
-            let store = Rc::new(Store::open_in_memory().expect("store"));
-            let thread = fresh(&store, "/w");
-            let (sink, seen) = make_sink();
-            let handle = bound_handle(tmp.path());
-            let socket = handle.socket_path().to_owned();
-            let printed: Vec<String> = steps
-                .iter()
-                .enumerate()
-                .map(|(i, (tool, params))| {
-                    let line = serde_json::json!({"event": "step_update", "conversation_id": "c1",
-                        "step_update": {"conversation_id": "c1", "state": "RUNNING",
-                            "step_index": i + 1, "step_type": "tool", "tool_name": tool,
-                            "tool_info": {"parameters": params}}});
-                    format!("echo '{line}'")
-                })
-                .collect();
-            let body = format!(
-                "while [ ! -e \"$D/go\" ]; do sleep 0.05; done\n{}\nexec sleep 30",
-                printed.join("\n")
-            );
-            let session = ChatSession::new(
-                Box::new(AgyAdapter::new("agy")),
-                scripted(tmp.path(), &body),
-                store,
-                thread,
-                sink,
-                Some(handle),
-            );
-            session.set_canary_grace(Duration::from_millis(300));
-            let mut hooks = Vec::new();
-            for (i, (tool, args)) in queries.iter().enumerate() {
-                let mut hook = std::os::unix::net::UnixStream::connect(&socket).expect("connect");
-                let query = agent_core::approval::ApprovalQuery {
-                    id: format!("h{i}"),
-                    conversation_id: "c1".into(),
-                    tool: (*tool).into(),
-                    args: args.clone(),
-                    cwd: None,
-                };
-                writeln!(
-                    hook,
-                    "{}",
-                    agent_core::approval::encode_query(&query).expect("enc")
-                )
-                .expect("send");
-                hooks.push(hook);
-            }
-            // Let the server record the queries before the steps arrive.
-            let _ = pump_until(ctx, 1, || false);
-            std::fs::write(tmp.path().join("go"), "").expect("go");
-            tripped.set(pump_until(ctx, 3, || hook_missing_error(&seen)));
-            drop(hooks);
-            session.shutdown(false);
-        });
-        tripped.get()
-    }
-
-    /// A query for one tool never covers an unhooked step of another, even one watched in the
-    /// same group; each step uses up the query for its own tool.
-    #[test]
-    fn a_hook_query_covers_only_the_step_of_its_own_tool() {
-        let run = ("run_command", serde_json::json!({"CommandLine": "ls"}));
-        let kill = serde_json::json!({"Action": "kill", "TaskId": "t1"});
-        let status = serde_json::json!({"Action": "status", "TaskId": "t1"});
-        assert!(
-            canary_trips(&[run], &[("manage_task", kill.clone())]),
-            "a run_command query covered an unhooked manage_task"
-        );
-        assert!(
-            !canary_trips(
-                &[("manage_task", kill.clone())],
-                &[("manage_task", kill.clone())]
-            ),
-            "a manage_task query did not cover its own step"
-        );
-        assert!(
-            canary_trips(
-                &[("manage_task", status.clone())],
-                &[("manage_task", status), ("manage_task", kill)]
-            ),
-            "a consumed status query covered a later unhooked kill"
-        );
-    }
-
-    #[test]
-    fn a_tool_whose_hook_query_arrived_first_is_left_alone() {
-        in_loop(|ctx| {
-            use std::io::Write as _;
-            let tmp = tempfile::tempdir().expect("tmp");
-            let store = Rc::new(Store::open_in_memory().expect("store"));
-            let thread = fresh(&store, "/w");
-            let (sink, seen) = make_sink();
-            let handle = bound_handle(tmp.path());
-            let socket = handle.socket_path().to_owned();
-            // agy prints the step only once the test has sent the hook query.
-            let body = format!(
-                "while [ ! -e \"$D/go\" ]; do sleep 0.05; done\necho '{STEP}'\nexec sleep 30"
-            );
-            let session = ChatSession::new(
-                Box::new(AgyAdapter::new("agy")),
-                scripted(tmp.path(), &body),
-                store,
-                thread,
-                sink,
-                Some(handle),
-            );
-            session.set_canary_grace(Duration::from_millis(200));
-            let mut hook = std::os::unix::net::UnixStream::connect(&socket).expect("connect");
-            let query = agent_core::approval::ApprovalQuery {
-                id: "h1".into(),
-                conversation_id: "c1".into(),
-                tool: "run_command".into(),
-                args: serde_json::json!({"CommandLine": "touch x"}),
-                cwd: None,
-            };
-            writeln!(
-                hook,
-                "{}",
-                agent_core::approval::encode_query(&query).expect("enc")
-            )
-            .expect("send");
-            assert!(pump_until(ctx, 10, || has(&seen, |e| {
-                matches!(e, Event::ApprovalRequested { .. })
-            })));
-            std::fs::write(tmp.path().join("go"), "").expect("go");
-            // Long enough for the step to arrive and the grace to pass.
-            assert!(
-                !pump_until(ctx, 2, || hook_missing_error(&seen)),
-                "false positive"
-            );
-            assert_eq!(lines(tmp.path().join("args.log")).len(), 1, "not restarted");
-            assert_eq!(session.status().mode, Mode::Ask);
         });
     }
 
@@ -13020,7 +11022,6 @@ pub(crate) mod tests {
                 store,
                 "no-such-thread".into(),
                 sink,
-                None,
             );
             session.set_adapter_factory(Rc::new(move |d, _| {
                 launch_of(FakeAdapter::boxed(d, &Log::default()))
@@ -13519,7 +11520,7 @@ pub(crate) mod tests {
         let thread = fresh(&store, &dir.to_string_lossy());
         let (sink, seen) = make_sink();
         let open = scripted(dir, "cat > \"$D/stdin.log\"");
-        let session = ChatSession::new(adapter, open, store, thread, sink, None);
+        let session = ChatSession::new(adapter, open, store, thread, sink);
         (with_rules_in(ctx, dir, session), seen)
     }
 
@@ -14578,8 +12579,6 @@ pub(crate) mod tests {
                 cannot_ask(&said),
                 "no proof of the hook: say agy cannot ask"
             );
-            session.set_agy_can_ask(Rc::new(|| true));
-            assert!(!cannot_ask(&session.switch_caveats(Driver::Agy)));
 
             session.switch(Driver::Agy, None, None);
             assert!(has(&seen, |e| matches!(e, Event::Notice { text }

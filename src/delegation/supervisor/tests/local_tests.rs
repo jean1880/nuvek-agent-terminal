@@ -460,7 +460,6 @@ fn a_local_root_spawns_a_sub_agent_and_hears_its_result() {
             mode: Mode::Ask,
             resume: None,
             new_session_id: None,
-            approval_hook: false,
             forced_permissive: false,
             delegation: None,
         };
@@ -473,7 +472,6 @@ fn a_local_root_spawns_a_sub_agent_and_hears_its_result() {
             },
             thread.clone(),
             Rc::new(|_| {}),
-            Err(None),
             resolved.env,
             crate::delegation::seam::SessionOptions {
                 generation_base: sup.root_generation_base(&thread),

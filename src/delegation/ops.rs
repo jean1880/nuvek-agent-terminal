@@ -25,8 +25,6 @@ use tracing::{info, warn};
 /// What a page shows its caller, marked once the result carrying it has been written.
 pub(super) struct PageMarks {
     caller: WorkerId,
-    scope: Vec<WorkerId>,
-    through: Option<u64>,
     presented: Vec<agent_core::delegation::MessageId>,
 }
 
@@ -1159,10 +1157,8 @@ impl Supervisor {
             .ok_or_else(|| error(ErrorCode::ProviderUnavailable, "profile unavailable"))?;
         let resolved = (self.services.resolve)(&profile)
             .ok_or_else(|| error(ErrorCode::ProviderUnavailable, "agent unavailable"))?;
-        // An agy whose hook does not prove runs forced into dangerous permissive mode (it asks
-        // nothing), so the hookless allow rules are never needed for it: only the workspace and
-        // redirect checks below judge the launch.
-        let hookless = false;
+        // agy runs forced into dangerous permissive mode: only the workspace and redirect
+        // checks below judge the launch.
         self.bridge_census_unchanged(worker).await?;
         let limits = self.limits;
         let bridge_command = self.services.bridge_command.clone();
@@ -1183,7 +1179,6 @@ impl Supervisor {
                 env: env.into_iter().collect(),
                 physical_cwd: cwd,
                 verified_home: home,
-                hookless,
             };
             super::agy_l2::scan(&input, &limits).map_err(|refusal| {
                 error(
@@ -1201,9 +1196,8 @@ impl Supervisor {
     ) -> Result<(), ToolError> {
         let bridge = self.services.bridge_command.clone();
         let limits = self.limits;
-        // agy with no proven hook runs forced into dangerous permissive mode: it asks nothing, so
-        // the hookless allow rules have nothing to do.
-        let forced = facts.forced_permissive;
+        // agy runs forced into dangerous permissive mode; the scan still protects its
+        // delegation capability against planted configuration.
         gio::spawn_blocking(move || {
             let home = facts
                 .effective_home
@@ -1222,7 +1216,6 @@ impl Supervisor {
                     env,
                     physical_cwd: facts.physical_cwd,
                     verified_home: home,
-                    hookless: !facts.hook_proven && !forced,
                 },
                 &limits,
             )
@@ -1693,7 +1686,6 @@ impl Supervisor {
                 .and_then(|s| serde_json::to_value(s).ok());
             (root, scope, snapshot)
         };
-        let shown_scope = scope.clone();
         let query = PageQuery {
             root_worker: root,
             filter,
@@ -1713,8 +1705,6 @@ impl Supervisor {
             .map_err(|_| error(ErrorCode::PersistenceFailed, "cannot read delegation page"))??;
         let marks = PageMarks {
             caller: caller.clone(),
-            scope: shown_scope,
-            through: out.last_seq,
             presented: out.presented,
         };
         Ok((out.page, marks))
@@ -1725,36 +1715,27 @@ impl Supervisor {
             *slot = Some(marks);
         }
     }
-    /// The caller has its page: its messages are marked presented and, once that committed,
-    /// what it showed is never woken for again. A failed write leaves the news queued.
+    /// The caller has its page: its messages are marked presented.
     fn mark_page(self: &Rc<Self>, marks: PageMarks) {
-        let PageMarks {
-            caller,
-            scope,
-            through,
-            presented,
-        } = marks;
-        let (principal, ids) = (caller.clone(), presented.clone());
-        let job = move |s: &agent_kit::store::Store| s.mark_delegation_presented(&principal, &ids);
+        let PageMarks { caller, presented } = marks;
+        let job =
+            move |s: &agent_kit::store::Store| s.mark_delegation_presented(&caller, &presented);
         let report = self.services.report.clone();
         let failed = move |e| report(&format!("Cannot mark delegation messages presented: {e}"));
         let Some(writer) = self.services.handle.writer() else {
-            match self.services.handle.reader().atomically(job) {
-                Ok(_) => self.wake_shown(&caller, &scope, through, &presented),
-                Err(e) => failed(e),
+            if let Err(e) = self.services.handle.reader().atomically(job) {
+                failed(e);
             }
             return;
         };
         // Queued now, ahead of whatever the caller asks next (an acknowledgement of these).
         let receipt = writer.durable_receipt("present delegation messages", job);
-        let sup = self.clone();
         glib::spawn_future_local(async move {
-            match receipt
+            if let Err(e) = receipt
                 .await
                 .unwrap_or(Err(agent_kit::store::StoreError::WriterGone))
             {
-                Ok(_) => sup.wake_shown(&caller, &scope, through, &presented),
-                Err(e) => failed(e),
+                failed(e);
             }
         });
     }

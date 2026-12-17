@@ -174,7 +174,7 @@ fn holds_settings(dir: &Path) -> Option<bool> {
         let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
         if name.starts_with(".env")
             || name == ".github"
-            || crate::approval_server::sensitive_anywhere(&Path::new("/").join(&name), None)
+            || crate::tool_policy::sensitive_anywhere(&Path::new("/").join(&name), None)
         {
             return Some(true);
         }
@@ -215,10 +215,10 @@ impl Findings {
         {
             self.danger("Codex's own settings folder");
         }
-        if homes.is_empty() && crate::approval_server::sensitive_anywhere(path, None)
+        if homes.is_empty() && crate::tool_policy::sensitive_anywhere(path, None)
             || homes
                 .iter()
-                .any(|h| crate::approval_server::sensitive_anywhere(path, Some(h)))
+                .any(|h| crate::tool_policy::sensitive_anywhere(path, Some(h)))
         {
             self.danger(
                 "files that can run code or hold credentials (such as .git, agent instructions \

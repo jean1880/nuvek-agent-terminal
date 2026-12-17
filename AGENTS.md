@@ -104,7 +104,7 @@ Architectural mandates, standards, and workflows for this codebase.
     `local_context` (its instruction settings, precedence, prompt composition and the
     whole-request budget planner) and `local_mcp` (its MCP server definitions, tool identity
     and aliases, the mode gate and the revision-bound approval card) and `sensitive` (the
-    file and folder names an edit or read of always asks about, shared by agy's hook policy and
+    file and folder names an edit or read of always asks about, shared by the app's tool policy and
     the Local agent's gate) and `export` (a thread as Markdown or JSON: agent labels and
     dividers, capped fenced tool output, a final redaction pass; `agent-kit`'s `export` reads,
     renders and writes it `0600` and atomically) and `remote` (machines reached with the user's
@@ -499,9 +499,8 @@ Architectural mandates, standards, and workflows for this codebase.
     file is opened. Every tile (bubble, card, strip, grid, tray, gallery) draws a copy no larger than it shows (`attachments::thumbnail`); only the viewer, Copy Image and a drag read the full image, and loads of one image asked for together share one decode.
     `view/tray.rs` is the composer's staged images), `attachments.rs` (taking images in and
     loading them as textures, off the main thread), `agent_proc.rs` (gio process transport),
-    `approval_server.rs` / `approval_hook.rs` (agy's approval socket and the
-    `--approval-hook` client), `hook_config.rs` (is the hook installed in
-    `~/.gemini/config/hooks.json`), `model_catalog.rs`, `account_status.rs`,
+    `tool_policy.rs` (shared tool classification, path checks, approval-card wording, event
+    masking and session rules), `model_catalog.rs`, `account_status.rs`,
     `claude_probe.rs` / `codex_probe.rs` (prompt-less probes of Claude and
     `codex app-server`: models, usage and account), `probe.rs` (probe targets,
     coalescing, disconnectable listeners). Every probe and side process runs in
@@ -671,28 +670,26 @@ Architectural mandates, standards, and workflows for this codebase.
   user's own files or the root thread's checkout, or leave it out. The review checks that list.
 
 - **agy runs only in dangerous permissive mode, and every risk of that is accepted**: headless
-  agy has no working way to ask before it acts, so the app never binds it an approval socket
-  (`bind_approval`, and a delegated agy in `child.rs`, both return `AGY_PERMISSIVE_ONLY`). Every
-  agy process, thread or sub-agent, runs with `--dangerously-skip-permissions` alone
+  agy has no working way to ask before it acts, so the app has no agy approval hook or socket.
+  Every agy process, thread or sub-agent, runs with `--dangerously-skip-permissions` alone
   (`OpenSession::forced_permissive`, no `--mode`). The thread is **forced** (`Inner::forced`,
   `Event::PermissionsForced`): the mode picker is locked on "Dangerous permissive (forced)", and
   the user's chosen mode is only kept and stored. Forced is not `Mode::Bypass`: it is never chosen,
-  never stored, and never answers sub-agent cards (`allow_worker_requests`). With no socket, the
-  hook proof and the canary never run. A delegated agy's own tool calls are not judged (its task
-  mode and declared limits are not enforced); only its `cross_agent_*` bridge calls are. The
-  adapter still strips the flag from profile arguments, with `--gemini_dir`/`--app_data_dir`, and
+  never stored, and never answers sub-agent cards (`allow_worker_requests`). A delegated agy's
+  own tool calls are not judged (its task mode and declared limits are not enforced); only its
+  `cross_agent_*` bridge calls are. The adapter still strips the flag from profile arguments,
+  with `--gemini_dir`/`--app_data_dir`, and
   the workspace scan (`agy_l2::scan`) still refuses planted agy configuration for delegation,
-  since that guards the delegation capability. The approval-hook code that remains (approval
-  server, `hook_config`, the canary) is the route any hooked process would take, and is
-  exercised by tests only.
+  since that guards the delegation capability. Shared rule and path checks live in
+  `tool_policy.rs`; Claude and Codex keep their session and saved rules.
 - **Dangerous permissive mode (`Mode::Bypass`) is confirmed, session-only and never a
   default**: picking it (dropdown or `/mode`) always shows the warning first, and Cancel changes
   nothing. No process starts in it (`ChatSession::with_env` applies `Mode::session_safe`), it is
   never stored as the thread's choice (`ModeChosen` keeps the last safe mode), a fork or handoff
   gets the safe mode, a switch to another agent ends it, and Settings never offers it. Natively:
   Claude `bypassPermissions` (entered by a resumed restart, since a live `setMode` is a no-op),
-  Codex `never` + `dangerFullAccess`, agy the hook allowing everything; hookless agy refuses it
-  (it already runs forced, which is not this mode: see the agy rule above).
+  Codex `never` + `dangerFullAccess`; agy refuses it (it already runs forced, which is not this
+  mode: see the agy rule above).
   It never propagates to a delegated worker (its task mode stays inside the root's safe mode), but
   while the root is in it, the root's view answers each live worker approval that offers Allow
   (`allow_worker_requests`): once, keeping no rule, through the shelf's own route, so the worker's
@@ -755,32 +752,24 @@ Architectural mandates, standards, and workflows for this codebase.
   start-up, and only against the file store (an in-memory or demo store knows no thread's images).
   "Open in Image Viewer" hands another app a private copy under `$XDG_RUNTIME_DIR/agent-terminal/
   open`, removed at quit. No image is ever fetched from the network.
-- **A root hears its sub-agents without polling, and never after a stop**: a child's finished
-  run, failure or message to its root is posted in the root's thread as the app's notice and
-  starts a turn with it (`delegation/wake.rs`, decided in `agent_core::delegation::wake`):
-  redacted before it is cut to `WAKE_BUDGET`, coalesced, held while the root is busy, a run's end
-  queued once (by worker and run), never sent
-  again once a `cross_agent_wait`/`read` page showed it (marked only after the result frame was
-  written for a call neither cancelled nor cut off, and after the presented marks committed:
-  `CallDispatcher::delivered`), and dropped once the user stops the root (until
-  the user speaks) or its thread closes. A root in dangerous permissive mode is woken the same
-  way. A run is never stopped for its length:
-  after 15 minutes, and every 30 while the same run goes on, a "still running" notice goes on the
-  child's page, where its parent's wait and read see it, and wakes a root parent
-  (`Supervisor::arm_check_in`); a timer for a run that ended or was replaced says nothing.
+- **The app never prompts a parent for its sub-agents**: agents run unmonitored. A child's
+  finished run, failure or message to its parent goes to the parent's mailbox and the child's
+  page, and nothing more: no turn is started in the root, no notice is posted in its thread, no
+  news rides on the user's next message, and no timer reports a long run. A parent learns of
+  its children only by calling `cross_agent_wait` or `cross_agent_read`, and the tool
+  descriptions say so. A run is never stopped for its length. Do not add a path that starts a
+  root's turn on a child's behalf; `root_tests::an_idle_root_is_never_prompted_by_its_childs_result_or_report`
+  guards it.
   Root-to-descendant messages (direct child or deeper descendant, such as root → grandchild) are
-  classified as `Direction::ParentToChild` (`instruction`/`reply`, root's mode ceiling, no peer
-  wake). Peer messages (`Direction::Peer`) go between any two non-root workers under the same
+  classified as `Direction::ParentToChild` (`instruction`/`reply`, root's mode ceiling). Peer
+  messages (`Direction::Peer`) go between any two non-root workers under the same
   root (siblings, cousins, or other relatives such as grandchild → non-root grandparent; self,
   cross-root targets, and non-direct-child → root are refused `not_found` because the root is the
   user's session, not a supervised worker listed by `cross_agent_list`): they accept any
   `MessageKind`, enforce the sender's mode ceiling at acceptance and dispatch (`delivery_allowed`,
   `dispatch_check`) plus the sender's effective capabilities for `instruction`
   (`peer_capabilities_allowed`, so declared restrictions cannot be laundered through a sibling),
-  wake the recipient's parent when that parent is the root (`Outcome::PeerMessage`, keyed on the
-  recipient's event seq so reading the recipient's page deduplicates it, redacted before
-  `WAKE_BUDGET`, dropped after a stop, and still delivered cleanly if the sender closes after
-  queueing), remain visible to a non-root parent via `cross_agent_read`/`cross_agent_wait` on its
+  remain visible to the recipient's parent via `cross_agent_read`/`cross_agent_wait` on its
   child, pulse both cards along their tree lines via `WorkerSubscriber::spoke`, and fail/cancel
   when either sender or recipient is closed or revoked (`latch_revoke`, `revoke_delegation`,
   `fail_undispatched`, `drain_deferred`).
@@ -933,8 +922,8 @@ Architectural mandates, standards, and workflows for this codebase.
   **Accepted exception:** every agy child runs forced into dangerous
   permissive mode like a thread does: none of its own tool calls reaches `judge` (no hook asks),
   so its task mode and declared limits are not enforced; only its `cross_agent_*` bridge calls
-  stay judged. Its launch check accepts that shape (the skip flag with `hook_proven` false needs no
-  hookless allow rules), but still refuses a workspace that plants agy configuration
+  stay judged. Its launch check accepts that shape without requiring allow rules, but still
+  refuses a workspace that plants agy configuration
   (`agy_l2::scan`), which guards the delegation capability, not the tool gate.
 - **Only the user configures a Codex child's `agent_terminal`**: Codex merges configuration
   layers key by key, so a worktree's `.codex/config.toml` could add `env` (`LD_PRELOAD`),
@@ -1149,12 +1138,12 @@ Architectural mandates, standards, and workflows for this codebase.
   then calls `ChatSession::continue_after_limit`, which sends the app's continue prompt as a
   notice in the same native session, starting the process again if it is gone. A handoff still
   waiting for a prompt rides on it and is spent as a user prompt's would be; the prompt is never
-  stored as the user's message. Never into a running turn or anything else a wake waits for
-  (`TurnPurpose::LimitContinue`), never for a delegated worker, never for a root the user
+  stored as the user's message. Never into a running turn or anything else a turn nobody typed
+  waits for (`TurnPurpose::LimitContinue`), never for a delegated worker, never for a root the user
   stopped (Stop ends its wait, delegation or not, and the session refuses a continuation until
   the user speaks again; the stop inside "Stop and Switch" is not one, and a switch's
-  continuation ends a stop that held the root). While the thread waits, sub-agent news does not wake it (`TurnPurpose::Wake`); it
-  arrives after the continuation. The wait ends when the agent works again (`limit_over`, the
+  continuation ends a stop that held the root). While the thread waits, a scheduled run waits
+  too. The wait ends when the agent works again (`limit_over`, the
   one test for the window and the session), the thread switches agent or moves its agent to or
   from a model server (`AgentSource`: the agent and the server its process was launched on,
   `ChatSession::launched_server`, never the live Settings; the hand-off included; once the new agent is up, `LimitRecord::moved_on`, so a switch that
@@ -1184,7 +1173,7 @@ Architectural mandates, standards, and workflows for this codebase.
   and `context_meter::tests` prove these.
 - **Agent processes get a cleaned environment**: `clear_env` and any inherited
   approval-socket variables are removed (`SpawnSpec::unset`), then the profile's
-  env file, then its model provider's variables, then the approval socket.
+  env file, then its model provider's variables.
 - **A profile on a model server never falls back to its vendor**: a profile's `provider` (Settings
   → Agents → Model Provider, Claude and Codex only) starts the agent on that server
   (`agent_core::provider`: Claude through `ANTHROPIC_BASE_URL`, with the vendor's own credential

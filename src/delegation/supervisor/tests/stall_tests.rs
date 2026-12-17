@@ -1,9 +1,7 @@
 //! A store writer that is slow is waited for, however long it takes; one that fails leaves
 //! the tree in a state that matches what was stored.
 use super::super::super::publish::RunEnd;
-use super::wake_tests::{release, root_session, settle, Root};
 use super::*;
-use crate::chat::ChatBackend;
 use agent_core::delegation::authority::RevocationEvent;
 use agent_core::delegation::ipc::CallOutcome;
 use agent_core::delegation::lifecycle::RunState;
@@ -171,18 +169,10 @@ async fn one_holding(sup: &Rc<Supervisor>, root: &WorkerId) -> (WorkerId, RunId)
     (worker, run)
 }
 
-/// How many times `root` was told about `worker`.
-fn told(root: &Root, worker: &WorkerId) -> usize {
-    root.prompts().matches(&format!(", {worker})")).count()
-}
-
-/// Waits for `worker`'s run to end, then for anything still to be told, and checks its root
-/// heard of it once and the worker was not failed (its turn's own end may say `failed`).
-async fn ended_once(sup: &Rc<Supervisor>, root: &Root, worker: &WorkerId) {
+/// Waits for `worker`'s run to end, and checks the worker was not failed (its turn's own end
+/// may say `failed`).
+async fn ended(sup: &Rc<Supervisor>, worker: &WorkerId) {
     pump_until(|| sup.state.borrow().workers[worker].run.is_none()).await;
-    pump_until(|| told(root, worker) >= 1).await;
-    settle().await;
-    assert_eq!(told(root, worker), 1, "{}", root.prompts());
     let state = sup.state.borrow();
     let w = &state.workers[worker];
     assert_eq!(w.row.delegation_reason, None);
@@ -196,15 +186,14 @@ fn done() -> RunEnd {
 }
 
 #[test]
-fn a_slow_write_at_a_runs_end_settles_it_and_wakes_the_root_once() {
+fn a_slow_write_at_a_runs_end_settles_it() {
     in_context(async {
-        let (dir, sup, root) = queued_harness(WriterConfig::default());
-        let r = root_session(&sup, dir.path(), &root).await;
+        let (_dir, sup, root) = queued_harness(WriterConfig::default());
         let (worker, run) = one_holding(&sup, &root).await;
         stall(&sup, STALL);
         sup.complete_run_with(&worker, TurnState::Completed, None, done());
         glib::timeout_future(STALL).await;
-        ended_once(&sup, &r, &worker).await;
+        ended(&sup, &worker).await;
         assert_eq!(
             run_state(&sup, run.as_str()).as_deref(),
             Some("completed"),
@@ -215,10 +204,9 @@ fn a_slow_write_at_a_runs_end_settles_it_and_wakes_the_root_once() {
 }
 
 #[test]
-fn a_slow_write_while_a_turn_is_published_wakes_the_root_once() {
+fn a_slow_write_while_a_turn_is_published_ends_the_run() {
     in_context(async {
         let (dir, sup, root) = queued_harness(WriterConfig::default());
-        let r = root_session(&sup, dir.path(), &root).await;
         let hold = dir.path().join("hold-bootstrap");
         std::fs::write(&hold, "").unwrap();
         let worker = spawned(
@@ -232,18 +220,17 @@ fn a_slow_write_while_a_turn_is_published_wakes_the_root_once() {
         stall(&sup, STALL);
         std::fs::remove_file(&hold).unwrap();
         glib::timeout_future(STALL).await;
-        ended_once(&sup, &r, &worker).await;
+        ended(&sup, &worker).await;
         assert_eq!(sup.state.borrow().workers[&worker].row.state, "completed");
         stop(&sup).await;
     });
 }
 
 /// A turn ends while a cancel's completion of the same run is on its way, the writes landing
-/// in either order: the run ends once, and the root hears of it once.
+/// in either order: the run ends once, and the worker is not failed.
 fn cancel_races_completion(turn_first: bool) {
     in_context(async {
-        let (dir, sup, root) = queued_harness(WriterConfig::default());
-        let r = root_session(&sup, dir.path(), &root).await;
+        let (_dir, sup, root) = queued_harness(WriterConfig::default());
         let (worker, _) = one_holding(&sup, &root).await;
         let session = sup.child_session(&worker).unwrap();
         let writer = sup.services.handle.writer().unwrap().clone();
@@ -259,18 +246,18 @@ fn cancel_races_completion(turn_first: bool) {
             session.interrupt_run();
         }
         glib::timeout_future(pause).await;
-        ended_once(&sup, &r, &worker).await;
+        ended(&sup, &worker).await;
         stop(&sup).await;
     });
 }
 
 #[test]
-fn a_cancel_behind_the_turns_own_end_wakes_the_root_once() {
+fn a_cancel_behind_the_turns_own_end_ends_the_run_once() {
     cancel_races_completion(true);
 }
 
 #[test]
-fn a_turns_own_end_behind_a_cancel_wakes_the_root_once() {
+fn a_turns_own_end_behind_a_cancel_ends_the_run_once() {
     cancel_races_completion(false);
 }
 
@@ -327,119 +314,6 @@ fn a_cancel_whose_run_never_ends_stops_waiting_at_its_deadline() {
     });
 }
 
-/// A root busy with a turn of its own while its child finishes, so the news waits for it, and
-/// bound to `conn` to read it itself.
-async fn news_waiting(
-    sup: &Rc<Supervisor>,
-    dir: &std::path::Path,
-    root: &WorkerId,
-    conn: ConnId,
-) -> (Root, WorkerId) {
-    let r = root_session(sup, dir, root).await;
-    connect(sup, root, conn).await;
-    r.hold(true);
-    r.session.send_prompt("busy with my own work");
-    pump_until(|| r.prompts().contains("busy with my own work")).await;
-    let worker = spawned(&sup.spawn_worker(root, spawn_request("news")).await.unwrap());
-    pump_until(|| {
-        sup.state
-            .borrow()
-            .wakes
-            .get(root)
-            .is_some_and(|q| q.pending() == 1)
-    })
-    .await;
-    assert!(sup.services.handle.writer().unwrap().flush(STALL));
-    (r, worker)
-}
-
-fn wait_for(worker: &WorkerId) -> ToolRequest {
-    ToolRequest::Wait(WaitRequest {
-        workers: Some(vec![worker.clone()]),
-        timeout_ms: Some(1000),
-        ..Default::default()
-    })
-}
-
-/// The root's turn ends: it is then told what it was never shown.
-async fn told_after_its_turn(sup: &Rc<Supervisor>, root: &Root, worker: &WorkerId) {
-    release(sup, root).await;
-    pump_until(|| told(root, worker) >= 1).await;
-    settle().await;
-    assert_eq!(told(root, worker), 1, "{}", root.prompts());
-}
-
-/// A wait is under way, its page not read yet, when `gone` happens.
-fn wait_lost_while_reading(gone: fn(&Supervisor, ConnId, u64)) {
-    in_context(async move {
-        let (dir, sup, root) = queued_harness(WriterConfig::default());
-        let conn = ConnId(61);
-        let (r, worker) = news_waiting(&sup, dir.path(), &root, conn).await;
-        let pause = Duration::from_secs(2);
-        stall(&sup, pause);
-        let waiting = glib::spawn_future_local({
-            let (sup, request) = (sup.clone(), wait_for(&worker));
-            async move { sup.call(conn, call(1, request)).await }
-        });
-        glib::timeout_future(pause / 4).await;
-        gone(&sup, conn, 1);
-        waiting.await.unwrap();
-        // As a server that still wrote the answer would say.
-        sup.delivered(conn, 1);
-        told_after_its_turn(&sup, &r, &worker).await;
-        r.session.shutdown(false);
-        stop(&sup).await;
-    });
-}
-
-#[test]
-fn a_wait_cancelled_while_its_page_is_read_leaves_the_news_queued() {
-    wait_lost_while_reading(|sup, conn, id| sup.cancel(conn, id));
-}
-
-#[test]
-fn a_bridge_gone_while_its_page_is_read_leaves_the_news_queued() {
-    wait_lost_while_reading(|sup, conn, _| sup.closed(conn));
-}
-
-#[test]
-fn a_page_whose_result_was_never_written_leaves_the_news_queued() {
-    in_context(async {
-        let (dir, sup, root) = queued_harness(WriterConfig::default());
-        let conn = ConnId(62);
-        let (r, worker) = news_waiting(&sup, dir.path(), &root, conn).await;
-        let answer = sup.call(conn, call(1, wait_for(&worker))).await;
-        assert!(matches!(answer, CallOutcome::Ok(_)), "{answer:?}");
-        sup.closed(conn);
-        told_after_its_turn(&sup, &r, &worker).await;
-        r.session.shutdown(false);
-        stop(&sup).await;
-    });
-}
-
-#[test]
-fn a_page_whose_presented_mark_fails_leaves_the_news_queued() {
-    in_context(async {
-        let config = WriterConfig {
-            max_queued: 500,
-            ..WriterConfig::default()
-        };
-        let (dir, sup, root) = queued_harness(config);
-        let conn = ConnId(63);
-        let (r, worker) = news_waiting(&sup, dir.path(), &root, conn).await;
-        let answer = sup.call(conn, call(1, wait_for(&worker))).await;
-        assert!(matches!(answer, CallOutcome::Ok(_)), "{answer:?}");
-        let writer = sup.services.handle.writer().unwrap().clone();
-        stall(&sup, Duration::from_secs(1));
-        while writer.write("fill the queue", None, |_| Ok(())).is_ok() {}
-        sup.delivered(conn, 1);
-        assert!(writer.flush(STALL));
-        told_after_its_turn(&sup, &r, &worker).await;
-        r.session.shutdown(false);
-        stop(&sup).await;
-    });
-}
-
 /// Holds the writer until the returned sender is used or dropped: its barrier never answers.
 fn wedge(sup: &Rc<Supervisor>) -> std::sync::mpsc::Sender<()> {
     let (release, held) = std::sync::mpsc::channel();
@@ -489,40 +363,6 @@ fn a_wait_on_a_wedged_store_returns_within_its_timeout() {
             assert!(state.pages.is_empty());
         }
         release.send(()).unwrap();
-        stop(&sup).await;
-    });
-}
-
-/// A long run is never stopped for its length: its parent is told it is still running, and
-/// told again while it goes on; once the run ends, nothing more is said of it.
-#[test]
-fn a_long_run_is_only_reported_to_its_parent_never_stopped() {
-    in_context(async {
-        let (dir, sup, root) = queued_harness(WriterConfig::default());
-        let r = root_session(&sup, dir.path(), &root).await;
-        sup.state.borrow_mut().run_check_in =
-            Some((Duration::from_millis(300), Duration::from_millis(400)));
-        let (worker, run) = one_holding(&sup, &root).await;
-        let still = || r.prompts().matches("still running after").count();
-        pump_until(|| still() >= 2).await;
-        assert_eq!(
-            sup.state.borrow().workers[&worker].run.as_ref(),
-            Some(&run),
-            "the run goes on"
-        );
-        let stored = run_state(&sup, run.as_str());
-        assert!(
-            matches!(stored.as_deref(), Some("reserved" | "running")),
-            "the stored run is still open: {stored:?}"
-        );
-
-        sup.complete_run_with(&worker, TurnState::Completed, None, done());
-        pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
-        settle().await;
-        let told = still();
-        glib::timeout_future(Duration::from_millis(1200)).await;
-        settle().await;
-        assert_eq!(still(), told, "a late timer for an ended run says nothing");
         stop(&sup).await;
     });
 }

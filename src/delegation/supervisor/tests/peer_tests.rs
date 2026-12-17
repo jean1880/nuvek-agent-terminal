@@ -1,10 +1,9 @@
 //! Peer messaging between workers under one root: siblings, cousins, cross-root refusal,
-//! mode-ceiling enforcement, recipient-parent wake, activity-panel `spoke` pulse, and
-//! late/missing/orphaned failure cases (recipient closes while queued, sender revoked before
-//! delivery, parent wake dropped after parent stopped).
-use super::wake_tests::{release, root_session, settle};
+//! mode-ceiling enforcement, activity-panel `spoke` pulse, the root never prompted for a
+//! peer message, and late/missing/orphaned failure cases (recipient closes while queued,
+//! sender revoked before delivery).
+use super::root_tests::{root_session, settle};
 use super::*;
-use crate::chat::ChatBackend;
 use agent_core::delegation::mailbox::MessageKind;
 use agent_core::delegation::wire::Target;
 
@@ -285,10 +284,10 @@ fn peer_send_enforces_sender_mode_ceiling() {
     });
 }
 
-/// Criterion 4: a sibling message wakes the recipient's parent (the root) via the existing wake
-/// path, redacting secrets before cutting to `WAKE_BUDGET`, and emits `WorkerSubscriber::spoke`.
+/// A sibling message emits `WorkerSubscriber::spoke` and never prompts the recipient's parent
+/// (the root): the root sees it only by reading the recipient's page.
 #[test]
-fn peer_send_wakes_recipient_parent_redacted_and_notifies_spoke() {
+fn peer_send_notifies_spoke_and_never_prompts_the_root() {
     in_context(async {
         let (dir, sup, root) = harness();
         let r = root_session(&sup, dir.path(), &root).await;
@@ -301,10 +300,6 @@ fn peer_send_wakes_recipient_parent_redacted_and_notifies_spoke() {
 
         let sib_a = spawn_idle(&sup, &root, plan_spawn("sib-a", "w-sa", "work")).await;
         let sib_b = spawn_idle(&sup, &root, plan_spawn("sib-b", "w-sb", "work")).await;
-        // Wait for spawn-completion wakes to finish so we isolate the peer-message wake.
-        pump_until(|| !r.session.status().running_turn && r.prompts().contains("sib-b")).await;
-        settle().await;
-        pump_until(|| !r.session.status().running_turn).await;
 
         let secret = format!("ghp_{}", "S".repeat(36));
         let receipt = sup
@@ -332,17 +327,12 @@ fn peer_send_wakes_recipient_parent_redacted_and_notifies_spoke() {
             seen_spoke.borrow()
         );
 
-        // Recipient's parent (the root) is woken with the redacted message naming both workers.
-        pump_until(|| r.prompts().contains("coordinated update")).await;
-        let prompts = r.prompts();
+        // The root is not prompted with it.
+        settle().await;
         assert!(
-            prompts.contains(&format!("sent sib-b ({sib_b}) a message.")),
-            "{prompts}"
-        );
-        assert!(!prompts.contains(&secret), "secret must be redacted");
-        assert!(
-            !prompts.contains("ghp_SSSS"),
-            "secret prefix must be redacted"
+            !r.prompts().contains("coordinated update"),
+            "{}",
+            r.prompts()
         );
 
         r.session.shutdown(false);
@@ -463,155 +453,15 @@ fn peer_send_fails_when_sender_revoked_before_delivery() {
     });
 }
 
-/// Criterion 6 (late/missing/orphaned): if the recipient's parent (the root) stopped before a
-/// peer wake fires, the wake is dropped per the existing stop rule.
-#[test]
-fn peer_send_wake_is_dropped_after_parent_stopped() {
-    in_context(async {
-        let (dir, sup, root) = harness();
-        let r = root_session(&sup, dir.path(), &root).await;
-        let root_thread = sup.state.borrow().roots[&root].row.root_thread_id.clone();
-        let sib_a = spawn_idle(&sup, &root, plan_spawn("sib-a", "ps-a", "work")).await;
-        let sib_b = spawn_idle(&sup, &root, plan_spawn("sib-b", "ps-b", "work")).await;
-        pump_until(|| !r.session.status().running_turn && r.prompts().contains("sib-b")).await;
-        settle().await;
-        pump_until(|| !r.session.status().running_turn).await;
-
-        // Hold the root in a running turn, send a sibling message so its wake is queued,
-        // then stop the root before the turn releases: the queued peer wake must be dropped.
-        r.hold(true);
-        r.session.send_prompt("root busy");
-        pump_until(|| r.prompts().contains("root busy")).await;
-        let receipt = sup
-            .send_worker(
-                &sib_a,
-                peer_send(
-                    &sib_b,
-                    MessageKind::Report,
-                    "queued before stop",
-                    Delivery::NextTurn,
-                    "ps-q",
-                ),
-            )
-            .await
-            .expect("peer send");
-        let op = receipt["operation_id"].as_str().unwrap().to_owned();
-        pump_until(|| dispatch(&sup, &op) == "confirmed").await;
-
-        sup.root_stop(&root_thread);
-        release(&sup, &r).await;
-        settle().await;
-        assert!(
-            !r.prompts().contains("queued before stop"),
-            "stopped root must not be woken by a peer wake queued before stop: {}",
-            r.prompts()
-        );
-
-        // A late peer wake arriving after the stop is also dropped.
-        sup.queue_peer_wake(
-            &sib_a,
-            &sib_b,
-            "late peer message after stop",
-            agent_core::delegation::wake::Shown::Message(
-                agent_core::delegation::MessageId::from_suffix(&"9".repeat(32)).unwrap(),
-            ),
-        );
-        settle().await;
-        assert!(
-            !r.prompts().contains("late peer message after stop"),
-            "stopped root must not be woken by peer message after stop: {}",
-            r.prompts()
-        );
-        assert_eq!(
-            sup.state
-                .borrow()
-                .wakes
-                .get(&root)
-                .map_or(0, |q| q.pending()),
-            0
-        );
-
-        r.session.shutdown(false);
-        stop(&sup).await;
-    });
-}
-
-/// Blocker fix: if the root reads the recipient's page before a queued peer wake fires,
-/// `wake_shown` deduplicates it via `Shown::Event(seq)` on the recipient and no second wake runs.
-#[test]
-fn peer_wake_is_deduplicated_when_root_reads_recipient_page_first() {
-    in_context(async {
-        let (dir, sup, root) = harness();
-        let r = root_session(&sup, dir.path(), &root).await;
-        connect(&sup, &root, ConnId(71)).await;
-        let sib_a = spawn_idle(&sup, &root, plan_spawn("sib-a", "dd-a", "work")).await;
-        let sib_b = spawn_idle(&sup, &root, plan_spawn("sib-b", "dd-b", "work")).await;
-        pump_until(|| !r.session.status().running_turn && r.prompts().contains("sib-b")).await;
-        settle().await;
-        pump_until(|| !r.session.status().running_turn).await;
-
-        // Hold the root busy while sib_a sends to sib_b.
-        r.hold(true);
-        r.session.send_prompt("root busy reading");
-        pump_until(|| r.prompts().contains("root busy reading")).await;
-        let receipt = sup
-            .send_worker(
-                &sib_a,
-                peer_send(
-                    &sib_b,
-                    MessageKind::Report,
-                    "already read on b",
-                    Delivery::NextTurn,
-                    "dd-msg",
-                ),
-            )
-            .await
-            .expect("peer send");
-        let op = receipt["operation_id"].as_str().unwrap().to_owned();
-        pump_until(|| dispatch(&sup, &op) == "confirmed").await;
-
-        // Root reads sib_b's page before the wake fires.
-        let page = tool(
-            &sup,
-            ConnId(71),
-            1,
-            ToolRequest::Read(ReadRequest {
-                target: Some(sib_b.clone()),
-                ..Default::default()
-            }),
-        )
-        .await;
-        assert!(
-            page.to_string().contains("already read on b"),
-            "root's read of sib_b must include the peer message: {page:#}"
-        );
-
-        // Releasing the root must NOT wake it again with the already-read message.
-        release(&sup, &r).await;
-        settle().await;
-        assert!(
-            !r.prompts().contains("already read on b"),
-            "deduplicated peer wake must not fire: {}",
-            r.prompts()
-        );
-
-        r.session.shutdown(false);
-        stop(&sup).await;
-    });
-}
-
 /// Root -> grandchild is classified as `ParentToChild` (a root instruction): succeeds for
-/// `instruction`, refuses `report`, obeys the root's mode ceiling, and produces no peer wake.
+/// `instruction`, refuses `report` and obeys the root's mode ceiling.
 #[test]
-fn root_can_instruct_grandchild_without_peer_wake() {
+fn root_can_instruct_grandchild() {
     in_context(async {
         let (dir, sup, root) = harness();
         let r = root_session(&sup, dir.path(), &root).await;
         let child = spawn_idle(&sup, &root, plan_spawn("child", "rg-c", "work")).await;
         let grand = spawn_idle(&sup, &child, plan_spawn("grand", "rg-g", "work")).await;
-        pump_until(|| !r.session.status().running_turn && r.prompts().contains("child")).await;
-        settle().await;
-        pump_until(|| !r.session.status().running_turn).await;
 
         // Root -> grandchild with `report` is refused InvalidArgument (ParentToChild only allows
         // instruction/reply).
@@ -630,7 +480,7 @@ fn root_can_instruct_grandchild_without_peer_wake() {
             .expect_err("root -> grandchild report refused");
         assert_eq!(bad.code, ErrorCode::InvalidArgument);
 
-        // Root -> grandchild with `instruction` succeeds and does NOT wake the root.
+        // Root -> grandchild with `instruction` succeeds.
         let ok = sup
             .send_worker(
                 &root,
@@ -646,12 +496,6 @@ fn root_can_instruct_grandchild_without_peer_wake() {
             .expect("root -> grandchild instruction allowed");
         let op = ok["operation_id"].as_str().unwrap().to_owned();
         pump_until(|| dispatch(&sup, &op) == "confirmed").await;
-        settle().await;
-        assert!(
-            !r.prompts()
-                .contains("direct root instruction to grandchild"),
-            "root must not be peer-woken for its own instruction"
-        );
 
         r.session.shutdown(false);
         stop(&sup).await;
@@ -745,10 +589,9 @@ fn peer_instruction_enforces_declared_capabilities_at_acceptance_and_dispatch() 
     });
 }
 
-/// A non-root parent is not woken for peer messages to its child, but sees them on
-/// `cross_agent_read` for that child.
+/// A non-root parent sees peer messages to its child on `cross_agent_read` for that child.
 #[test]
-fn non_root_parent_sees_peer_message_to_its_child_on_read_without_waking_root() {
+fn non_root_parent_sees_peer_message_to_its_child_on_read() {
     in_context(async {
         let (dir, sup, root) = harness();
         let r = root_session(&sup, dir.path(), &root).await;
@@ -756,9 +599,6 @@ fn non_root_parent_sees_peer_message_to_its_child_on_read_without_waking_root() 
         let sib_b = spawn_idle(&sup, &root, plan_spawn("sib-b", "nrp-b", "work")).await;
         let cousin_a = spawn_idle(&sup, &sib_a, plan_spawn("cousin-a", "nrp-ca", "work")).await;
         let cousin_b = spawn_idle(&sup, &sib_b, plan_spawn("cousin-b", "nrp-cb", "work")).await;
-        pump_until(|| !r.session.status().running_turn && r.prompts().contains("sib-b")).await;
-        settle().await;
-        pump_until(|| !r.session.status().running_turn).await;
 
         let receipt = sup
             .send_worker(
@@ -793,37 +633,22 @@ fn non_root_parent_sees_peer_message_to_its_child_on_read_without_waking_root() 
             "non-root parent must see peer message to its child: {page:#}"
         );
 
-        // Root is NOT woken because cousin_b's parent is sib_b, not root.
-        settle().await;
-        assert!(
-            !r.prompts().contains("cousin handoff note"),
-            "root must not be woken for a peer message whose recipient's parent is non-root"
-        );
-
         r.session.shutdown(false);
         stop(&sup).await;
     });
 }
 
-/// NITs: sending to a closed recipient is refused `WorkerClosed`; a queued peer wake whose sender
-/// closes before the wake fires still frames and delivers cleanly with the sender's identity.
+/// Sending to a closed recipient is refused `WorkerClosed`, and a message whose sender closes
+/// after it was confirmed stays delivered.
 #[test]
-fn closed_recipient_is_refused_and_wake_survives_sender_close() {
+fn closed_recipient_is_refused_and_a_delivered_message_survives_sender_close() {
     in_context(async {
         let (dir, sup, root) = harness();
         let r = root_session(&sup, dir.path(), &root).await;
         let sib_a = spawn_idle(&sup, &root, plan_spawn("sib-a", "cl-a", "work")).await;
         let sib_b = spawn_idle(&sup, &root, plan_spawn("sib-b", "cl-b", "work")).await;
         let sib_c = spawn_idle(&sup, &root, plan_spawn("sib-c", "cl-c", "work")).await;
-        pump_until(|| !r.session.status().running_turn && r.prompts().contains("sib-c")).await;
-        settle().await;
-        pump_until(|| !r.session.status().running_turn).await;
 
-        // Hold root busy, send sib_a -> sib_b so a peer wake is queued, then close sib_a before
-        // releasing root: the queued wake still delivers cleanly with sib_a's name and id.
-        r.hold(true);
-        r.session.send_prompt("root busy while sender closes");
-        pump_until(|| r.prompts().contains("root busy while sender closes")).await;
         let receipt = sup
             .send_worker(
                 &sib_a,
@@ -844,15 +669,7 @@ fn closed_recipient_is_refused_and_wake_survives_sender_close() {
             .await
             .unwrap();
         settled(&sup, &root).await;
-
-        release(&sup, &r).await;
-        pump_until(|| r.prompts().contains("before sender closed")).await;
-        assert!(
-            r.prompts()
-                .contains(&format!("Sub-agent sib-a (claude · synthetic-model, {sib_a}) sent sib-b ({sib_b}) a message.")),
-            "{}",
-            r.prompts()
-        );
+        assert_eq!(dispatch(&sup, &op), "confirmed");
 
         // Sending to a closed recipient (sib_a) from sib_c is refused WorkerClosed.
         let closed_err = sup

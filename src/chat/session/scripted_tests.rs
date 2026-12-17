@@ -62,7 +62,6 @@ impl Fixture {
                 seen.borrow_mut().push(env.clone());
                 observe(env);
             }),
-            Err(None),
             minimal_env(self.dir.path()),
         )
     }
@@ -541,7 +540,6 @@ fn scripted_spawn_failure_reports_an_error_and_retry_keeps_the_user_history() {
                 model.borrow_mut().apply(event, Driver::Codex);
                 seen.borrow_mut().push(event.clone());
             }),
-            Err(None),
             minimal_env(fixture.dir.path()),
         );
         assert!(!session.status().alive);
@@ -611,7 +609,6 @@ fn scripted_codex_claude_codex_switch_routes_replies_and_recovers_a_failed_switc
                 ),
                 default_effort: None,
                 env: env.clone(),
-                approval: Err(None),
             })
         }));
         session.switch(Driver::Claude, None, None);

@@ -2112,12 +2112,6 @@ impl Store {
         self.tails.borrow_mut().set_enabled(enabled);
     }
 
-    /// The item's tail may no longer vouch for it (one of its deltas was refused): it heals by
-    /// the scan.
-    pub fn distrust_tail(&self, thread: &str, item: &str) {
-        self.tails.borrow_mut().refuse(thread, item);
-    }
-
     /// Forgets the thread's heal tails (its page closed). Its next heal scans the table. Its
     /// delta streams end too: what they still held is stored, redacted, in their last rows.
     pub fn forget_tails(&self, thread: &str) {

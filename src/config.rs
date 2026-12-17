@@ -908,12 +908,6 @@ impl ThemeChoice {
 /// added and retired without invalidating existing config files.
 pub struct TerminalConfig {
     pub local_defaults: agent_core::local_context::LocalDefaults,
-    /// Retained so existing config files keep round-tripping, but no longer
-    /// surfaced in Settings: nothing ever consumed it. Sourcing a script into the
-    /// TTY before `exec` breaks the CLI's terminal handshake, so when this returns
-    /// it will be as a per-profile environment file merged into the spawn
-    /// environment rather than fed to the terminal.
-    pub startup_script: String,
     pub scrollback_lines: u32,
     pub font_scale: f64,
     /// Superseded by `profiles`/`default_profile` in 2.0. Still parsed so a 1.x
@@ -1445,7 +1439,6 @@ impl Default for TerminalConfig {
     fn default() -> Self {
         Self {
             local_defaults: Default::default(),
-            startup_script: "~/.config/agent-terminal/startup.sh".to_string(),
             scrollback_lines: 10000,
             font_scale: 1.0,
             cli_client: CliClient::default(),
@@ -2467,7 +2460,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         let cfg = TerminalConfig {
-            startup_script: "/tmp/startup.sh".to_string(),
             scrollback_lines: 500,
             font_scale: 1.5,
             cli_client: CliClient::Claude,
@@ -2480,7 +2472,6 @@ mod tests {
         cfg.save_to(&path);
 
         let loaded = TerminalConfig::load_from(&path);
-        assert_eq!(loaded.startup_script, cfg.startup_script);
         assert_eq!(loaded.scrollback_lines, cfg.scrollback_lines);
         assert_eq!(loaded.font_scale, cfg.font_scale);
         assert_eq!(loaded.cli_client, cfg.cli_client);
@@ -4156,9 +4147,9 @@ mod tests {
     }
 
     #[test]
-    fn legacy_startup_script_still_parses() {
-        // The Settings row is gone, but a config file written by v1.x still
-        // carries the key and must not be rejected.
+    fn a_retired_startup_script_key_is_ignored() {
+        // The setting is gone, but a config file written before still carries the key and
+        // must load with its other settings.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         std::fs::File::create(&path)
@@ -4167,7 +4158,6 @@ mod tests {
             .unwrap();
 
         let loaded = TerminalConfig::load_from(&path);
-        assert_eq!(loaded.startup_script, "/tmp/old.sh");
         assert_eq!(loaded.scrollback_lines, 200);
     }
 

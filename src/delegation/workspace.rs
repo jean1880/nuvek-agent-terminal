@@ -70,7 +70,7 @@ fn no_symlink_component(path: &Path) -> bool {
 /// A worktree path that would put the child where the sensitive-file list applies (inside a
 /// `.git`, an agent config directory, …).
 fn sensitive_location(path: &Path) -> bool {
-    crate::approval_server::sensitive_anywhere(path, None)
+    crate::tool_policy::sensitive_anywhere(path, None)
 }
 
 /// Physical containment: the worktree is neither inside the source tree nor holds it, has no

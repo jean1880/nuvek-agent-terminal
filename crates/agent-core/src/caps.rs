@@ -8,10 +8,10 @@ pub struct Capabilities {
     /// `SetModel` applies to the next turn without a restart (Claude `set_model`, Codex
     /// `turn/start`). False (agy) means the session restarts and resumes with the new model.
     pub model_switch_in_session: bool,
-    /// Changing mode needs a process restart (agy); the hook can enforce it before that.
+    /// Changing mode through the adapter needs a process restart (agy).
     #[serde(default)]
     pub mode_change_restarts: bool,
-    /// Approvals can be answered live (Claude control protocol; agy via the approval hook).
+    /// Approvals can be answered live (Claude, Codex and the Local runner protocols).
     pub live_approvals: bool,
     /// Interrupt keeps the process (Claude); false means the process exits (agy SIGINT).
     pub interrupt_keeps_process: bool,

@@ -11,25 +11,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 
-/// The event's sequence number and, for a run's completion, the parent's report message: the
-/// row that carries the result, so the parent's wake is skipped exactly when a page showed it.
-/// How a page could have shown a run's end to the parent: by its report message, the row with
-/// the result (a page showing only the "turn completed" event has not shown it), else by the
-/// event.
-fn shown_by(
-    seq: i64,
-    report: Option<agent_core::delegation::MessageId>,
-) -> agent_core::delegation::wake::Shown {
-    use agent_core::delegation::wake::Shown;
-    report.map_or(Shown::Event(seq), Shown::Message)
-}
-
-/// A publication's commit: its event's seq; for a run's completion, the first part of the
-/// result (the message a wake names; the rest follow it in the mailbox); and whether it is
-/// this publication that ends the run for its parent, which a run another completion already
-/// ended is not.
-type Receipt =
-    agent_kit::store_writer::Receipt<(i64, Option<agent_core::delegation::MessageId>, bool)>;
+/// A publication's commit: its event's seq.
+type Receipt = agent_kit::store_writer::Receipt<i64>;
 
 /// The most result bytes one message carries: the send cap, never above the store's bound.
 fn result_cap(sup: &Supervisor) -> usize {
@@ -43,22 +26,10 @@ pub(super) fn result_bound(sup: &Supervisor) -> usize {
 }
 
 /// A run's result split for its parent's mailbox (`mailbox::result_parts`), redacted whole
-/// first, and the text its parent's wake carries: the first part, led by where the others are
-/// when there are several (so cutting the wake to fit never loses that).
-pub(super) fn result_messages(
-    sup: &Supervisor,
-    text: &str,
-    already_cut: usize,
-) -> (Vec<String>, String) {
+/// first.
+pub(super) fn result_messages(sup: &Supervisor, text: &str, already_cut: usize) -> Vec<String> {
     let redacted = agent_core::redact::redact(text);
-    let split =
-        agent_core::delegation::mailbox::result_parts(&redacted, result_cap(sup), already_cut);
-    let first = split.parts.first().cloned().unwrap_or_default();
-    let wake = match split.parts.len() {
-        0 | 1 => first,
-        n => format!("[result in {n} parts; read them with cross_agent_read]\n{first}"),
-    };
-    (split.parts, wake)
+    agent_core::delegation::mailbox::result_parts(&redacted, result_cap(sup), already_cut).parts
 }
 struct PendingPublication {
     scope: Scope,
@@ -66,8 +37,8 @@ struct PendingPublication {
     receipt: Receipt,
     bytes: usize,
     bootstrap: bool,
-    /// A run's terminal event: the result it carries, for the parent's wake.
-    result: Option<String>,
+    /// A run's terminal event, whose end the store may hold even when its write failed.
+    terminal: bool,
 }
 
 pub(super) struct Publisher {
@@ -239,7 +210,6 @@ impl Publisher {
                 _ => {}
             }
         }
-        let mut wake_text = None;
         let completion = if !bootstrap {
             if let (Event::TurnCompleted { state, usage, .. }, Some(run)) = (&env.event, &scope.run)
             {
@@ -251,8 +221,7 @@ impl Publisher {
                     usage.as_ref(),
                     Some(&text),
                 );
-                let (parts, wake) = result_messages(&sup, &text, cut);
-                wake_text = Some(wake);
+                let parts = result_messages(&sup, &text, cut);
                 Some(Completion {
                     run: run.clone(),
                     state: agent_core::delegation::lifecycle::run_state_after(*state),
@@ -290,13 +259,9 @@ impl Publisher {
             return;
         }
         let terminal = completion.is_some();
-        let result = wake_text;
         let job = move |s: &agent_kit::store::Store| {
-            let mut unreported = false;
             if let Some(mut completion) = completion {
                 let stored = s.delegation_run(completion.run.as_str())?;
-                // A run whose dispatch could not be known ended with nothing told of it.
-                unreported = stored.as_ref().is_some_and(|r| r.state == "unknown");
                 if !stored.is_some_and(|r| r.settled()) {
                     if let Some(link) = completion.event.links.first() {
                         if s.delegation_worker(link.worker.as_str())?
@@ -305,9 +270,7 @@ impl Publisher {
                             completion.worker_state = agent_core::event::WorkerState::Closed;
                         }
                     }
-                    return s
-                        .complete_delegation_run(&completion)
-                        .map(|c| (c.event.seq, c.notification.map(|(id, _)| id), true));
+                    return s.complete_delegation_run(&completion).map(|c| c.event.seq);
                 }
             }
             if event.links.is_empty() {
@@ -316,10 +279,8 @@ impl Publisher {
                     event.provider_thread.as_deref(),
                     &event.envelope,
                 )
-                .map(|seq| (seq, None, unreported))
             } else {
-                s.publish_delegation_event(&event)
-                    .map(|p| (p.seq, None, unreported))
+                s.publish_delegation_event(&event).map(|p| p.seq)
             }
         };
         let receipt = if let Some(writer) = sup.services.handle.writer() {
@@ -340,7 +301,7 @@ impl Publisher {
             receipt,
             bytes,
             bootstrap,
-            result,
+            terminal,
         });
         if self.publishing.replace(true) {
             return;
@@ -368,18 +329,17 @@ impl Publisher {
                     return;
                 };
                 match result {
-                    Ok((seq, report, ends_run)) => sup.on_child_envelope(
+                    Ok(seq) => sup.on_child_envelope(
                         &worker,
                         next.scope,
                         next.envelope,
-                        (seq, report),
+                        seq,
                         next.bootstrap,
-                        next.result.as_deref().filter(|_| ends_run),
                     ),
                     Err(_) => {
                         // A run's end the store holds all the same is no failure of it.
-                        if let (Some(run), Some(report)) = (&next.scope.run, &next.result) {
-                            if sup.adopt_stored_end(&worker, run, report).await {
+                        if let (Some(run), true) = (&next.scope.run, next.terminal) {
+                            if sup.adopt_stored_end(&worker, run).await {
                                 continue;
                             }
                         }
@@ -585,15 +545,6 @@ pub(super) fn encoded_len(env: &Envelope) -> usize {
     }
 }
 
-/// A run's end, as its parent's wake says it.
-fn wake_outcome(state: TurnState) -> agent_core::delegation::wake::Outcome {
-    use agent_core::delegation::wake::Outcome;
-    match state {
-        TurnState::Completed => Outcome::Completed,
-        TurnState::Interrupted => Outcome::Interrupted,
-        TurnState::Failed => Outcome::Failed,
-    }
-}
 pub(super) fn category(event: &Event) -> Option<EventCategory> {
     Some(match event {
         Event::SessionStarted { .. }
@@ -679,30 +630,19 @@ impl Supervisor {
         worker: &WorkerId,
         scope: Scope,
         env: Envelope,
-        // The event's sequence number, and a completion's report message (see `Receipt`).
-        (seq, report): (i64, Option<agent_core::delegation::MessageId>),
+        // The event's sequence number.
+        seq: i64,
         bootstrap: bool,
-        // For the publication that ended its run, what the parent is woken with.
-        result: Option<&str>,
     ) {
         // Committed: the window may act on it (a metered turn's cost) as it does for a thread's.
         (self.services.committed)(&env.event);
         let mut ended = false;
-        let report_end;
         {
             let mut state = self.state.borrow_mut();
             let Some(w) = state.workers.get_mut(worker) else {
                 return;
             };
             let before = w.row.state.clone();
-            // The run this publication ended is told to the parent however late its commit
-            // is, even once the worker moved on.
-            report_end = result.filter(|_| {
-                matches!(env.event, Event::TurnCompleted { .. })
-                    && !bootstrap
-                    && !w.readback.failed
-                    && w.row.state != "closed"
-            });
             let current = w.row.state != "closed" && w.generation == scope.generation;
             // Requests belong to a process generation, not to a run: a resolution captured
             // under an earlier run still settles its request once a later run is current.
@@ -818,17 +758,6 @@ impl Supervisor {
                 );
             }
         }
-        if let (Some(text), Event::TurnCompleted { state, .. }, Some(run)) =
-            (report_end, &env.event, &scope.run)
-        {
-            self.queue_wake(
-                worker,
-                Some(run),
-                wake_outcome(*state),
-                text,
-                shown_by(seq, report),
-            );
-        }
         if ended {
             // A steer's answer may still come after its turn ended: its correlation stays
             // until that answer or its settle deadline (`arm_steer_settle`).
@@ -864,8 +793,8 @@ impl Supervisor {
     /// Ends `worker`'s current run as `state` in one transaction: the run's end, the worker's
     /// state, the terminal event with its links, the dispatch that failed with it (recorded
     /// after the run's end, so it never ends the run itself) and its parent's report. Only once
-    /// that committed are the parent woken, the worker's memory moved on, its queued work
-    /// drained and, with `end.stop_after`, its session stopped.
+    /// that committed is the worker's memory moved on, its queued work drained and, with
+    /// `end.stop_after`, its session stopped.
     pub(super) fn complete_run_with(
         self: &std::rc::Rc<Self>,
         worker: &WorkerId,
@@ -911,10 +840,10 @@ impl Supervisor {
                 link.run = Some(run.clone());
             }
         }
-        let (parts, reported) = match &result {
-            Some(text) => result_messages(self, text, 0),
-            None => (Vec::new(), String::new()),
-        };
+        let parts = result
+            .as_deref()
+            .map(|text| result_messages(self, text, 0))
+            .unwrap_or_default();
         let mut completion = Completion {
             run,
             state: agent_core::delegation::lifecycle::run_state_after(state),
@@ -946,7 +875,7 @@ impl Supervisor {
             if stored.is_some_and(|w| w.state == "closed") {
                 completion.worker_state = agent_core::event::WorkerState::Closed;
             }
-            s.complete_delegation_run(&completion).map(Ended::Here)
+            s.complete_delegation_run(&completion).map(|_| Ended::Here)
         };
         // Queued on the store writer now, not when a future first runs: anything the session
         // publishes from here on (a turn ending in flight) is written after this end, and finds
@@ -966,17 +895,7 @@ impl Supervisor {
                 &agent_core::delegation::lifecycle::worker_state_after(state),
             );
             match committed {
-                Ok(Ended::Here(completed)) => {
-                    sup.queue_wake(
-                        &worker,
-                        Some(&completed_run),
-                        wake_outcome(state),
-                        &reported,
-                        shown_by(
-                            completed.event.seq,
-                            completed.notification.map(|(id, _)| id),
-                        ),
-                    );
+                Ok(Ended::Here) => {
                     sup.run_ended(&worker, &completed_run, worker_state, stop_after);
                 }
                 Ok(Ended::Already(stored)) => sup.run_ended(
@@ -987,10 +906,7 @@ impl Supervisor {
                 ),
                 Err(e) => {
                     (sup.services.report)(&format!("Cannot save delegation control state: {e}"));
-                    if !sup
-                        .adopt_stored_end(&worker, &completed_run, &reported)
-                        .await
-                    {
+                    if !sup.adopt_stored_end(&worker, &completed_run).await {
                         sup.fail_worker(
                             &worker,
                             super::supervisor::error(
@@ -1004,15 +920,13 @@ impl Supervisor {
         });
     }
     /// After the write ending `run` failed: whether the store holds its end all the same (read
-    /// back, never assumed). If so the worker's memory follows it and its parent hears of it.
-    /// When it cannot be read, every capability of the tree is dropped.
+    /// back, never assumed). If so the worker's memory follows it. When it cannot be read,
+    /// every capability of the tree is dropped.
     async fn adopt_stored_end(
         self: &std::rc::Rc<Self>,
         worker: &WorkerId,
         run: &agent_core::delegation::RunId,
-        report: &str,
     ) -> bool {
-        use agent_core::delegation::wake::{Outcome, Shown};
         let (run_id, worker_id) = (run.to_string(), worker.to_string());
         let stored = self
             .services
@@ -1042,13 +956,6 @@ impl Supervisor {
         if !stored_run.settled() {
             return false;
         }
-        let outcome = match stored_run.state.as_str() {
-            "completed" => Outcome::Completed,
-            "interrupted" => Outcome::Interrupted,
-            _ => Outcome::Failed,
-        };
-        // Which event showed it is unknown: no page counts as having shown it.
-        self.queue_wake(worker, Some(run), outcome, report, Shown::Event(i64::MAX));
         self.run_ended(worker, run, stored_worker.state, None);
         true
     }
@@ -1095,7 +1002,7 @@ impl Supervisor {
 /// What [`Supervisor::complete_run_with`]'s write did.
 enum Ended {
     /// This write ended the run.
-    Here(agent_kit::store::delegation_typed::Completed),
+    Here,
     /// The run had ended already; the worker's stored state.
     Already(Option<String>),
 }

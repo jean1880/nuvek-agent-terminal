@@ -88,12 +88,12 @@ fn a_closed_bridge_says_why_persists_it_and_tells_the_registry() {
     });
 }
 
-/// The live agy failure: a fresh agy child's process starts asynchronously (hook proof, launch
+/// The live agy failure: a fresh agy child's process starts asynchronously (launch
 /// guard), so its task must wait for that start, not be refused as `runtime_unavailable`.
 #[test]
 fn an_agy_child_gets_its_task_once_its_process_has_started() {
     in_context(async {
-        let (dir, sup, root) = harness_with("agy", true);
+        let (dir, sup, root) = harness_with("agy");
         configure_agy(&sup, dir.path());
         let receipt = sup
             .spawn_worker(&root, spawn_request("agy-task"))
@@ -509,29 +509,8 @@ fn a_cancel_between_taking_the_task_and_delivering_it_stays_a_cancel() {
                 w.row.delegation_reason
             );
         }
-        // It ended through the one completion: the parent's wake, a terminal event linked to
-        // the run and the parent's report, the wake only once that committed. (The wake is
-        // taken before the read below presents the report, which would settle it.)
-        pump_until(|| {
-            sup.state
-                .borrow()
-                .wakes
-                .get(&root)
-                .is_some_and(|q| q.pending() > 0)
-        })
-        .await;
-        let (items, _) = sup
-            .state
-            .borrow_mut()
-            .wakes
-            .get_mut(&root)
-            .map(|q| q.take())
-            .unwrap_or_default();
-        assert!(
-            items.iter().any(|i| i.worker == worker
-                && i.outcome == agent_core::delegation::wake::Outcome::Interrupted),
-            "the parent was not woken with the cancel"
-        );
+        // It ended through the one completion: a terminal event linked to the run and the
+        // parent's report.
         connect(&sup, &root, ConnId(46)).await;
         let page = tool(
             &sup,

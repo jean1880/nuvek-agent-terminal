@@ -965,7 +965,7 @@ impl Transcript {
         self.items.get(id)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // kept as API; exercised by tests
+    #[cfg(test)]
     pub fn get_mut(&mut self, id: &str) -> Option<&mut Item> {
         self.items.get_mut(id)
     }
@@ -1341,12 +1341,12 @@ impl Transcript {
         })
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // kept as API; exercised by tests
+    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.order.len()
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // kept as API; exercised by tests
+    #[cfg(test)]
     pub fn item_for_request(&self, request: &str) -> Option<&ItemId> {
         self.requests.get(request)
     }

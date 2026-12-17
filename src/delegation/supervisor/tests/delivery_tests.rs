@@ -634,8 +634,6 @@ fn a_sibling_closed_during_the_launch_proof_leaves_the_launch_allowed() {
                 physical_cwd: dir.path().to_owned(),
                 effective_home: Some(dir.path().to_owned()),
                 config_redirect_vars: vec![],
-                hook_proven: true,
-                forced_permissive: false,
             };
             let hooks = crate::delegation::attest::Hooks {
                 supervisor: Rc::downgrade(&sup),
@@ -781,8 +779,7 @@ fn part_body(part: &str) -> &str {
         .map_or(part, |(_, text)| text)
 }
 
-/// A long answer reaches the parent whole, in parts it can page through, and its wake says
-/// where the rest is.
+/// A long answer reaches the parent whole, in parts it can page through.
 #[test]
 fn a_long_answer_is_read_back_in_full_from_its_parts() {
     in_context(async {
@@ -794,18 +791,6 @@ fn a_long_answer_is_read_back_in_full_from_its_parts() {
         assert!(answer.len() > cap * 3);
         std::fs::write(dir.path().join("task-result"), &answer).unwrap();
         let worker = spawn_idle(&sup, &root, "long-answer").await;
-        // The wake waiting for the root (taken before a read presents the first part, which
-        // settles it) carries that part and says where the rest is.
-        pump_until(|| {
-            sup.state
-                .borrow()
-                .wakes
-                .get(&root)
-                .is_some_and(|q| q.pending() > 0)
-        })
-        .await;
-        let (items, _) = sup.state.borrow_mut().wakes.get_mut(&root).unwrap().take();
-        let item = items.iter().find(|i| i.worker == worker).unwrap().clone();
         let parts = read_reports(&sup, ConnId(72), &worker).await;
         assert!(
             parts.len() > 1 && parts.len() <= MAX_RESULT_PARTS,
@@ -818,57 +803,25 @@ fn a_long_answer_is_read_back_in_full_from_its_parts() {
         }
         let rebuilt: String = parts.iter().map(|p| part_body(p)).collect();
         assert_eq!(rebuilt.trim_end(), answer.trim_end(), "read back in full");
-        assert!(
-            item.text.starts_with(&format!(
-                "[result in {} parts; read them with cross_agent_read]\n{}",
-                parts.len(),
-                parts[0]
-            )),
-            "{}",
-            item.text.chars().take(120).collect::<String>()
-        );
         stop(&sup).await;
     });
 }
 
-/// An answer past eight parts is cut, the last part saying so; every part is within the
-/// message cap, and a wake with it and two other children's news stays within its budget,
-/// still saying where the parts are. (One agent message past the stream sanitiser's bound is
-/// withheld before it gets here, so the split is driven directly.)
+/// An answer past eight parts is cut, the last part saying so, and every part is within
+/// the message cap. (One agent message past the stream sanitiser's bound is withheld before
+/// it gets here, so the split is driven directly.)
 #[test]
-fn an_answer_past_eight_parts_is_cut_and_its_wake_fits_with_other_news() {
-    use agent_core::delegation::wake::{frame, Item, Outcome, Shown, WAKE_BUDGET};
+fn an_answer_past_eight_parts_is_cut() {
     in_context(async {
         let (_dir, sup, _root) = harness();
         let cap = sup.limits.max_message_bytes as usize;
         let answer = "é".repeat(cap * 5);
-        let (parts, wake) = crate::delegation::publish::result_messages(&sup, &answer, 0);
+        let parts = crate::delegation::publish::result_messages(&sup, &answer, 0);
         assert_eq!(parts.len(), MAX_RESULT_PARTS);
         for part in &parts {
             assert!(part.len() <= cap, "{} bytes", part.len());
         }
         assert!(parts[MAX_RESULT_PARTS - 1].contains("were cut"));
-        let item = |c: char, text: String| Item {
-            worker: WorkerId::from_suffix(&c.to_string().repeat(24)).unwrap(),
-            run: None,
-            name: format!("child {c}"),
-            driver: Driver::Claude,
-            model: None,
-            outcome: Outcome::Completed,
-            peer_sender: None,
-            text,
-            shown: Shown::Event(1),
-        };
-        let news = [
-            item('a', wake),
-            item('b', "b".repeat(cap)),
-            item('c', "c".repeat(cap)),
-        ];
-        let framed = frame(&news, 0, WAKE_BUDGET);
-        assert!(framed.len() <= WAKE_BUDGET, "{} bytes", framed.len());
-        assert!(framed.contains(&format!(
-            "[result in {MAX_RESULT_PARTS} parts; read them with cross_agent_read]"
-        )));
         stop(&sup).await;
     });
 }
@@ -1617,7 +1570,7 @@ fn a_secret_at_the_results_bound_is_redacted_before_it_is_cut() {
         let mut items = Vec::new();
         accumulate(&mut items, None, &text, false, bound + RESULT_LOOKAHEAD);
         let (whole, cut) = take_result(&mut items);
-        let (parts, _) = result_messages(&sup, &whole, cut);
+        let parts = result_messages(&sup, &whole, cut);
         assert!(
             parts.iter().all(|p| !p.contains("ghp_Ab3D")),
             "a piece of the secret survived the cut"

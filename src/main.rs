@@ -17,8 +17,6 @@ mod account_status;
 mod agent_home;
 mod agent_proc;
 mod always_allow;
-mod approval_hook;
-mod approval_server;
 mod attachments;
 mod availability;
 mod brand;
@@ -34,7 +32,6 @@ mod diff_tool;
 mod editor_tool;
 mod environment_review;
 mod freshness;
-mod hook_config;
 mod icons;
 mod launch;
 mod local_headroom;
@@ -52,6 +49,7 @@ pub mod terminal_stub;
 #[cfg(test)]
 mod testutil;
 mod theme;
+mod tool_policy;
 mod uninstall;
 mod usage_file;
 mod utils;
@@ -87,9 +85,9 @@ fn main() -> glib::ExitCode {
         );
         return glib::ExitCode::from(code.clamp(0, 255) as u8);
     }
-    // agy's PreToolUse gate: a short-lived blocking client, before logging or any GTK setup.
+    // An agy hook a user registered for an earlier build may still run this: it has no gate to
+    // reach now, so it says nothing and exits, never starting the app.
     if std::env::args().nth(1).as_deref() == Some("--approval-hook") {
-        let _ = approval_hook::main();
         return glib::ExitCode::SUCCESS;
     }
     // A terminal conversation, not an instance: before logging, so the journal's lines do not
@@ -736,9 +734,6 @@ pub(crate) const GLOBAL_CSS: &str = "
         }
         .terminal-drawer {
             border-top: 1px solid @at_border;
-        }
-        .hook-entry {
-            color: @at_fg;
         }
         headerbar .subtitle {
             font-size: 82%;

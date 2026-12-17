@@ -2539,7 +2539,7 @@ mod tests {
             mode: Mode::AcceptEdits,
             resume: resume.map(str::to_owned),
             new_session_id: None,
-            approval_hook: false,
+
             forced_permissive: false,
             delegation: None,
         };
@@ -4477,7 +4477,7 @@ mod tests {
             mode: Mode::AcceptEdits,
             resume: Some("abc".into()),
             new_session_id: Some("zzz".into()),
-            approval_hook: false,
+
             forced_permissive: false,
             delegation: None,
         };
@@ -4894,7 +4894,7 @@ mod tests {
             mode: Mode::Ask,
             resume: None,
             new_session_id: None,
-            approval_hook: false,
+
             forced_permissive: false,
             delegation: None,
         };
@@ -4959,7 +4959,7 @@ mod tests {
                 mode: Mode::Ask,
                 resume: None,
                 new_session_id: None,
-                approval_hook: false,
+
                 forced_permissive: false,
                 delegation: None,
             };

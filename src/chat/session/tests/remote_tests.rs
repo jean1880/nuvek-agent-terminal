@@ -141,7 +141,7 @@ fn a_remote_agent_runs_through_batch_ssh_with_nothing_of_this_machine() {
         let env = std::fs::read_to_string(tmp.path().join("env")).expect("env");
         assert!(!env.contains("AT_PROFILE_SECRET") && !env.contains("s3cret-value"));
         assert!(!env.contains("export HOME="), "clear_env applies: {env}");
-        assert!(!env.contains(agent_core::approval::ENV_SOCKET));
+        assert!(!env.contains("AGENT_TERMINAL_APPROVAL_SOCKET"));
         for name in agent_core::delegation::env::STRIP_ON_SPAWN {
             assert!(!env.contains(&format!("export {name}=")), "{name}");
         }
@@ -150,9 +150,8 @@ fn a_remote_agent_runs_through_batch_ssh_with_nothing_of_this_machine() {
         let spec = session.inner.launch_spec();
         assert!(spec.env.is_empty(), "no variable is added: {:?}", spec.env);
         assert!(spec.cwd.is_none(), "no local folder");
-        for name in ["HOME", agent_core::approval::ENV_SOCKET]
+        for name in ["HOME", "AGENT_TERMINAL_APPROVAL_SOCKET"]
             .into_iter()
-            .chain([crate::approval_server::ENV_HOOK_BIN])
             .chain(agent_core::delegation::env::STRIP_ON_SPAWN)
         {
             assert!(spec.unset.iter().any(|u| u == name), "{name} is removed");

@@ -261,8 +261,7 @@ pub enum Event {
         requested: crate::adapter::Mode,
         effective: crate::adapter::Mode,
     },
-    /// The agent runs in dangerous permissive mode because nothing can gate it (agy with no
-    /// working approval hook), whatever mode the user chose (`reason`: why); `None` when that
+    /// The agent runs in dangerous permissive mode because it cannot ask before acting (agy), whatever mode the user chose (`reason`: why); `None` when that
     /// ended. Never the user's choice: the chosen mode is kept and shown again once it lifts.
     PermissionsForced {
         #[serde(default)]
@@ -527,7 +526,7 @@ pub enum Decision {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseCapability {
-    /// Answer over the live session (Claude `control_response`, agy approval hook).
+    /// Answer over the live session (Claude `control_response`, Codex or the Local runner).
     Live,
     /// The process that asked is gone; the request is shown as expired.
     Expired,

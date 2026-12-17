@@ -2761,7 +2761,6 @@ pub(super) mod tests {
             store.clone(),
             thread.clone(),
             Rc::new(move |env| sink.borrow_mut().push(env.clone())),
-            None,
         );
         session.send_prompt("startup check");
         assert!(pump_until(&ctx, 10, || seen

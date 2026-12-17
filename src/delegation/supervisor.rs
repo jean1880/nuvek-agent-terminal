@@ -163,7 +163,7 @@ mod tests {
         }
     }
     fn harness() -> (tempfile::TempDir, Rc<Supervisor>, WorkerId) {
-        harness_with("claude", false)
+        harness_with("claude")
     }
     thread_local! {
         /// Catalog services for the next harness on this thread (default: none).
@@ -326,12 +326,8 @@ mod tests {
             }
         });
     }
-    /// `command` picks the fixture profile's driver. (`_hook_proven` is kept for callers; agy runs
-    /// in dangerous permissive mode only, so there is no hook to prove.)
-    fn harness_with(
-        command: &str,
-        _hook_proven: bool,
-    ) -> (tempfile::TempDir, Rc<Supervisor>, WorkerId) {
+    /// `command` picks the fixture profile's driver.
+    fn harness_with(command: &str) -> (tempfile::TempDir, Rc<Supervisor>, WorkerId) {
         let dir = tempfile::tempdir().expect("private directory");
         {
             use std::os::unix::fs::PermissionsExt;
@@ -1201,8 +1197,6 @@ mod tests {
                 physical_cwd: dir.path().to_owned(),
                 effective_home: None,
                 config_redirect_vars: vec![],
-                hook_proven: false,
-                forced_permissive: false,
             };
             sup.state
                 .borrow_mut()
@@ -1305,8 +1299,6 @@ mod tests {
                 physical_cwd: dir.path().to_owned(),
                 effective_home: None,
                 config_redirect_vars: vec![],
-                hook_proven: false,
-                forced_permissive: false,
             };
             let hooks = super::super::attest::Hooks {
                 supervisor: Rc::downgrade(&sup),
@@ -1356,7 +1348,6 @@ mod tests {
                 mode: Mode::Plan,
                 resume: None,
                 new_session_id: None,
-                approval_hook: false,
                 forced_permissive: false,
                 delegation: None,
             };
@@ -1369,7 +1360,6 @@ mod tests {
                 },
                 thread.clone(),
                 Rc::new(|_| {}),
-                Err(None),
                 resolved.env,
                 super::super::seam::SessionOptions {
                     generation_base: sup.root_generation_base(&thread),
@@ -1461,7 +1451,6 @@ mod tests {
             mode: Mode::Plan,
             resume: None,
             new_session_id: None,
-            approval_hook: false,
             forced_permissive: false,
             delegation: None,
         };
@@ -1474,7 +1463,6 @@ mod tests {
             },
             thread.clone(),
             Rc::new(|_| {}),
-            Err(None),
             resolved.env,
             super::super::seam::SessionOptions {
                 generation_base: sup.root_generation_base(&thread),
@@ -1627,7 +1615,7 @@ mod tests {
     #[test]
     fn unregistered_agy_is_unavailable_and_a_refused_child_tells_its_parent_why() {
         in_context(async {
-            let (dir, sup, root) = harness_with("agy", true);
+            let (dir, sup, root) = harness_with("agy");
             connect(&sup, &root, ConnId(21)).await;
             let caps = tool(
                 &sup,

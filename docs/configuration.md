@@ -12,7 +12,6 @@ agent-terminal [OPTIONS]
 | `-d`, `--dir DIR` | With `--resume`: resume in `DIR` instead of looking the folder up. |
 | `-h`, `--help` | Show the options (`--help-all` adds GTK's own). |
 | `--uninstall [--yes \| --keep-data]` | Remove Agent Terminal, asking whether to remove your configuration and data too. Must come first; see [Uninstalling](install.md#uninstalling). |
-| `--approval-hook` | Internal: agy's approval hook runs this. Not for direct use. |
 | `--chat-demo` | Open a window showing a scripted chat, with no agent running. |
 
 To see the whole window with demo threads instead of yours (for screenshots), set
@@ -37,15 +36,15 @@ agent-terminal --resume <id> --dir ~/git/some-project
 | `XDG_CONFIG_HOME` | Where `agent-terminal/config.json` lives (default `~/.config`). Point it at a scratch folder to run an isolated copy. |
 | `XDG_STATE_HOME` | Where the thread store, hand-off briefs and approval rules live (default `~/.local/state`). |
 | `XDG_CACHE_HOME` | Where the model catalogue is cached (default `~/.cache`). |
-| `XDG_RUNTIME_DIR` | Private runtime files: agy's approval socket, diff temp files, the delegation socket. Set by your login session; without it agy's approval hook and delegation are unavailable. |
+| `XDG_RUNTIME_DIR` | Private runtime files: diff temp files and the delegation socket. Set by your login session; without it delegation is unavailable. |
 | `AGENT_TERMINAL_DEMO_THREADS` | Set to `1` for demo threads in place of yours (in memory, no agents run). |
 | `AGENT_TERMINAL_DEMO_SCENE` | Opens a demo on one scene. With `--chat-demo`: `diff`, `workers`, `usage`, `queue`, `requests` or `requests-risky`. With `AGENT_TERMINAL_DEMO_THREADS=1`: `closing` (the closing screen). |
 | `AGENT_TERMINAL_DEMO_CODEX_WORKERS` | With `--chat-demo`, `1` plays the Codex sub-agent script. |
 | `AGENT_TERMINAL_DEMO_STRESS` | With `--chat-demo`, preloads that many transcript items (a long-thread stress test). |
 
 The app sets these itself for the agent processes it starts. Never set them yourself:
-`AGENT_TERMINAL_HOOK_BIN` (the binary agy's approval hook runs, taken from the running app),
-`AGENT_TERMINAL_APPROVAL_SOCKET`, and the `AGENT_TERMINAL_DELEGATION_*` variables.
+the `AGENT_TERMINAL_DELEGATION_*` variables. The legacy
+`AGENT_TERMINAL_APPROVAL_SOCKET` trigger is always removed from inherited environments.
 
 The test runs have their own variables; see [`tests/qa/README.md`](../tests/qa/README.md#environment-variables)
 and [`.env.example`](../.env.example).

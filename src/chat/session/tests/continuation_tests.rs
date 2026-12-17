@@ -93,7 +93,6 @@ impl Thread {
             SessionStore::from(store.clone()),
             thread.clone(),
             sink,
-            Err(None),
             minimal_env(&old),
             SessionOptions {
                 generation_base: ProcessGeneration(0),
@@ -117,7 +116,6 @@ impl Thread {
                 default_model: None,
                 default_effort: None,
                 env: env.clone(),
-                approval: Err(None),
             })
         }));
         let t = Self {
@@ -316,7 +314,6 @@ fn a_switch_that_rolls_back_keeps_the_limit_wait() {
                 default_model: None,
                 default_effort: None,
                 env: env.clone(),
-                approval: Err(None),
             })
         }));
         t.session.switch(Driver::Codex, None, None);
@@ -360,7 +357,6 @@ fn the_server_a_process_was_launched_on_outlives_a_settings_change() {
                     default_model: None,
                     default_effort: None,
                     env: env.clone(),
-                    approval: Err(None),
                 })
             })
         };

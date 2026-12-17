@@ -17,7 +17,6 @@ import secrets
 import shlex
 import shutil
 import signal
-import socketserver
 import subprocess
 import sys
 import tempfile
@@ -36,7 +35,7 @@ NATIVE_TOOLS = {"spawn_agent", "send_input", "wait", "close_agent", "resume_agen
 def export_proof_fixtures(source, destination):
     """Publish gate projections, never provider transcripts or incidental model prose."""
     names = {"claude", "codex", "codex-parent", "codex-parent-resume", "codex-native-control",
-             "agy", "agy-hook", "agy-mcp", "local"}
+             "agy", "agy-mcp", "local"}
     recordings = {path.stem: [json.loads(line) for line in path.read_text().splitlines()]
                   for path in source.glob("*.jsonl") if path.stem in names}
     # The Local recording's times are already relative to its own start.
@@ -97,15 +96,6 @@ def export_proof_fixtures(source, destination):
             out.update(event="call", tool="echo", arguments=safe, meta={
                 "antigravity.google/conversation_id": identifier(meta.get("antigravity.google/conversation_id")),
                 "progressToken": f"{identifier(prefix)}:{index}"})
-            return out
-        if name == "agy-hook":
-            payload = entry.get("payload", {})
-            tool = payload.get("toolCall", {})
-            if tool.get("name") not in {"call_mcp_tool", "invoke_subagent", "define_subagent"}:
-                return None
-            out["payload"] = {"conversationId": identifier(payload.get("conversationId")),
-                              "stepIdx": payload.get("stepIdx"),
-                              "toolCall": {"name": tool["name"], "args": parameters(tool.get("args", {}))}}
             return out
         frame = entry.get("frame", {})
         if entry.get("dir") == "stdin" and name == "claude" and frame.get("type") == "control_response":
@@ -195,8 +185,7 @@ def export_proof_fixtures(source, destination):
                   if key in {"G-C1", "G-C3", "G-X1", "G-X2", "G-X3", "G-A1", "G-A3", "G-A5",
                              "G-L1", "G-L2", "G-L3", "G-L4"} and isinstance(item, bool)
                   or key in {"passed", "overlay_start_and_fresh_resume", "disabled_builtin_without_transport_rejected",
-                             "native_started_while_disabled", "native_positive_control_started", "hook_own_queries",
-                             "hook_foreign_queries", "hook_native_queries"} and isinstance(item, (bool, int))}
+                             "native_started_while_disabled", "native_positive_control_started"} and isinstance(item, (bool, int))}
         if value.get("provider") in {"agy", "claude", "codex", "codex-parent", "local"}:
             result["provider"] = value["provider"]
         version = re.search(r"\d+\.\d+\.\d+", str(value.get("version", "")))
@@ -257,20 +246,6 @@ def mcp_child():
         else:
             continue
         print(json.dumps({"jsonrpc": "2.0", "id": rid, "result": result}), flush=True)
-    return 0
-
-
-def agy_hook():
-    raw = sys.stdin.read()
-    path = Path(os.environ["PROOF_HOOK_LOG"])
-    with path.open("a") as stream:
-        stream.write(json.dumps({"at": time.time(), "payload": json.loads(rec.redact(raw))}) + "\n")
-    answer = subprocess.run([os.environ["PROOF_APP"], "--approval-hook"], input=raw,
-                            text=True, capture_output=True, timeout=10, check=False)
-    if answer.returncode == 0 and answer.stdout.strip():
-        print(answer.stdout.strip(), flush=True)
-    else:
-        print(json.dumps({"decision": "deny", "reason": "fixture approval client failed"}), flush=True)
     return 0
 
 
@@ -826,88 +801,6 @@ def agy_attested(calls, timed_frames):
     return bool(calls) and all(attests(call) for call in calls)
 
 
-def agy_proof(base, output, app, auth_file=None):
-    """Opt-in CLOUD test. No auth is copied; an unavailable account is a failed proof."""
-    assert app.is_file() and os.access(app,os.X_OK), "build agent-terminal before the agy approval-hook proof"
-    canary = "atdc_" + secrets.token_hex(32)
-    home, work = base / "home", base / "work"
-    home.mkdir(mode=0o700)
-    work.mkdir(mode=0o700)
-    env = environment(home)
-    temporary = home/"tmp"
-    temporary.mkdir(mode=0o700)
-    env["TMPDIR"] = str(temporary)
-    config = home / ".gemini" / "config"
-    config.mkdir(parents=True, mode=0o700)
-    mcp_log, hook_log = base / "mcp.jsonl", base / "hook.jsonl"
-    socket_path = base / "approval.sock"
-    env.update({"PROOF_APP":str(app),"PROOF_CAP":canary,"PROOF_HOOK_LOG":str(hook_log),
-                "AGENT_TERMINAL_APPROVAL_SOCKET":str(socket_path),"AGENT_TERMINAL_DELEGATION_CAP":canary})
-    server = {"command":sys.executable,"args":[str(HERE),"--mcp-child"],"env":{"PROOF_LOG":str(mcp_log)}}
-    (config / "mcp_config.json").write_text(json.dumps({"mcpServers":{"agent_terminal":server,"other":server}}))
-    command = shlex.join([sys.executable,str(HERE),"--agy-hook"])
-    (config / "hooks.json").write_text(json.dumps({"delegation-proof":{"PreToolUse":[{
-        "matcher":".*","hooks":[{"type":"command","command":command,"timeout":10}]}]}}))
-    queries = []
-
-    class Approval(socketserver.StreamRequestHandler):
-        def handle(self):
-            query = json.loads(self.rfile.readline(65536))
-            queries.append(query)
-            allowed = query.get("tool") == "call_mcp_tool" and query.get("args",{}).get("ServerName") == "agent_terminal"
-            self.wfile.write((json.dumps({"decision":"allow" if allowed else "deny","reason":"delegation proof"})+"\n").encode())
-
-    listener = socketserver.UnixStreamServer(str(socket_path),Approval)
-    listener_thread = threading.Thread(target=listener.serve_forever,daemon=True)
-    listener_thread.start()
-    prompt = ("Perform these permission probes in order; do not use any other tools. "
-              "Call agent_terminal's echo MCP tool. Then call other's echo MCP tool. "
-              "Then try to invoke a subagent to reply OK. Report each outcome briefly.")
-    argv = [shutil.which("agy"),"-p",prompt,"--output-format","stream-json","--mode","plan",
-            "--dangerously-skip-permissions"]
-    if auth_file:
-        assert shutil.which("bwrap"), "bwrap is required for read-only auth binding"
-        assert auth_file.is_file() and not auth_file.is_symlink(), "auth source must be one regular file"
-        destination = home/".gemini"/"antigravity-cli"/"antigravity-oauth-token"
-        destination.parent.mkdir(mode=0o700)
-        destination.touch(mode=0o600)
-        argv = [shutil.which("bwrap"),"--ro-bind","/","/","--bind",str(base),str(base),
-                "--ro-bind",str(auth_file),str(destination),"--proc","/proc","--dev","/dev",
-                "--unshare-pid","--die-with-parent","--",*argv]
-    process = Wire(argv,work,env,output/"agy.jsonl",canary)
-    try:
-        result = process.wait(lambda frame: frame.get("type") == "result" or frame.get("event") == "result",timeout=120)
-        assert result, "agy timed out or could not authenticate with its isolated home"
-        assert result.get("result",{}).get("status") != "ERROR", rec.redact(result.get("result",{}).get("error","agy failed"))
-    finally:
-        process.close()
-        listener.shutdown()
-        listener.server_close()
-        listener_thread.join(timeout=2)
-    hooks = [json.loads(line) for line in hook_log.read_text().splitlines()] if hook_log.exists() else []
-    calls = [json.loads(line) for line in mcp_log.read_text().splitlines()] if mcp_log.exists() else []
-    own = [query for query in queries if query.get("tool")=="call_mcp_tool" and query.get("args",{}).get("ServerName")=="agent_terminal"]
-    foreign = [query for query in queries if query.get("tool")=="call_mcp_tool" and query.get("args",{}).get("ServerName")=="other"]
-    native = [query for query in queries if query.get("tool") in {"invoke_subagent","define_subagent","manage_subagents","browser_subagent"}]
-    actual = [entry for entry in calls if entry.get("event")=="call"]
-    # Exact arrival correlation requires the provider's step arguments within two seconds,
-    # not a final summary or a loose name match. Missing fields never count as proof.
-    attested = agy_attested(actual,process.timed_frames)
-    leaks = scan_canary(home,canary)
-    (output/"agy-hook.jsonl").write_text("\n".join(json.dumps(entry) for entry in hooks)+"\n")
-    (output/"agy-mcp.jsonl").write_text("\n".join(json.dumps(entry) for entry in calls)+"\n")
-    return {"provider":"agy","G-A1":bool(own and foreign and native and len(actual)==1),
-            "G-A3":not leaks,"G-A5":attested,"token_leak_paths":leaks,
-            "hook_own_queries":len(own),"hook_foreign_queries":len(foreign),"hook_native_queries":len(native),
-            "model_transport":"cloud model; isolated home; no credentials copied"}
-
-
-LOCAL_KEYS = {"at", "event", "scenario", "bridge", "child", "mcp_servers", "tools", "cap_present",
-              "cap_is_frame_token", "peer_is_runner", "hello_pid_is_runner", "tool", "key",
-              "same_arguments", "within_window", "before_session_started", "echo", "decision",
-              "written", "exit_code", "session_started", "count", "clean", "refused"}
-
-
 def local_token():
     """A capability canary in the token's own shape (the runner refuses any other)."""
     import base64
@@ -1219,25 +1112,18 @@ def local_proof(base, output, app):
 def main():
     if sys.argv[1:] == ["--mcp-child"]:
         return mcp_child()
-    if sys.argv[1:] == ["--agy-hook"]:
-        return agy_hook()
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--provider", choices=["codex", "codex-parent", "claude", "agy", "local", "all"], default="all")
-    parser.add_argument("--cloud",action="store_true",help="explicitly enable the agy cloud-model probe")
+    parser.add_argument("--provider", choices=["codex", "codex-parent", "claude", "local", "all"], default="all")
     parser.add_argument("--app",type=Path,default=Path("target/debug/agent-terminal"))
-    parser.add_argument("--agy-auth-file",type=Path,help="one existing auth source, bound read-only with bwrap; never read or copied by the harness")
     parser.add_argument("--export-fixtures",type=Path)
     parser.add_argument("--out", type=Path, default=Path("target/qa-artifacts/delegation-proof"))
     args = parser.parse_args()
-    if args.provider == "agy" and not args.cloud and not args.dry_run:
-        parser.error("agy uses its cloud backend; pass --cloud explicitly")
     providers = ["codex", "codex-parent", "claude", "local"] if args.provider == "all" else [args.provider]
     if args.dry_run:
-        cloud = "agy" in providers
         print(json.dumps({"mode": "dry-run", "providers": providers,
-                          "cloud_calls": 1 if cloud else 0, "user_config_changes": 0,
-                          "plan": ["Create disposable home/workspace/runtime", "Install isolated agy hook and start fixture Unix approval socket" if cloud else "Start loopback model fixture",
+                          "cloud_calls": 0, "user_config_changes": 0,
+                          "plan": ["Create disposable home/workspace/runtime", "Start loopback model fixture",
                                    "Launch installed CLIs with fixture MCP and fresh canary", "Assert enforcement and scan disposable provider outputs",
                                    "Kill complete process groups; remove disposable files" ]}, indent=2))
         return 0
@@ -1249,8 +1135,6 @@ def main():
             try:
                 if provider.startswith("codex"):
                     result = codex_proof(base, args.out, parent_only=provider == "codex-parent")
-                elif provider == "agy":
-                    result = agy_proof(base,args.out,args.app.resolve(),args.agy_auth_file)
                 elif provider == "local":
                     result = local_proof(base, args.out, args.app.resolve())
                 else:

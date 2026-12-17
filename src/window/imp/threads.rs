@@ -29,9 +29,7 @@ use crate::availability::{
     classify, probe_targets, unavailable_banner, AgentAvailability, Availability,
 };
 use crate::chat::session::ContinueOutcome;
-use crate::chat::session::{
-    build_handoff, retired_notice, AgentLaunch, Approval, ChatSession, RetiredModel,
-};
+use crate::chat::session::{build_handoff, retired_notice, AgentLaunch, ChatSession, RetiredModel};
 use crate::chat::view::model::{reset_clock, reset_epoch};
 use crate::chat::view::usage::UsageIndicator;
 use crate::chat::view::{ChatView, Replayed, ViewAction};
@@ -2621,8 +2619,6 @@ struct StartJob {
     resolved: ResolvedAgent,
     /// The active provider thread (its native session id and model), to resume.
     provider: Option<agent_kit::store::ProviderThread>,
-    /// agy's hook verdict (always `Ok` for the others).
-    hook: Result<(), String>,
 }
 
 /// Why a thread on another machine is never switched to another agent or profile.
@@ -2663,7 +2659,6 @@ fn remote_agent_launch(
         default_model: None,
         default_effort: None,
         env: agent_env(Vec::new(), clear),
-        approval: Err(None),
         profile: None,
         server: None,
         free: false,
@@ -2956,8 +2951,6 @@ struct BuildJob {
     loaded: LoadedThread,
     /// `loaded`'s history, reduced for the view.
     replayed: Replayed,
-    /// agy's hook verdict (always `Ok` for the others, which do not use the hook).
-    hook: Result<(), String>,
 }
 
 /// The saved open-thread ids that still exist (archived or deleted ones drop out), at most `max`.
@@ -3321,14 +3314,6 @@ pub(super) fn unset_list(patterns: &[String]) -> Vec<String> {
 /// [`unset_list`] of the environment `env` (`NAME=value` entries) in place of this process's.
 fn unset_list_from(mut env: Vec<String>, patterns: &[String]) -> Vec<String> {
     let mut names = crate::utils::strip_env(&mut env, patterns);
-    for own in [
-        agent_core::approval::ENV_SOCKET,
-        crate::approval_server::ENV_HOOK_BIN,
-    ] {
-        if !names.iter().any(|n| n == own) {
-            names.push(own.to_owned());
-        }
-    }
     for own in agent_core::delegation::env::STRIP_ON_SPAWN {
         if !names.iter().any(|n| n == own) {
             names.push(own.to_owned());
@@ -3344,14 +3329,13 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Builds the adapter, its approval socket and environment for `driver` from the config, using
+/// Builds the adapter and environment for `driver` from the config, using
 /// the cached resolution (a switch cannot wait). An agent that is not Ready (missing, switched
 /// off, still being detected) or has no resolved binary is refused with the reason: nothing is
 /// ever spawned from a guessed command name.
 fn agent_launch(
     driver: Driver,
     thread: &str,
-    cwd: &str,
     requested: Option<&str>,
 ) -> Result<AgentLaunch, String> {
     // The profile a switch named (the picker's group); otherwise the thread's own while it runs
@@ -3388,8 +3372,6 @@ fn agent_launch(
     agent_launch_with(
         &AgentAvailability::shared().get(driver),
         driver,
-        thread,
-        cwd,
         profile_id.as_deref(),
     )
     .map(|mut launch| {
@@ -3434,8 +3416,6 @@ fn requested_profile(
 fn agent_launch_with(
     state: &Availability,
     driver: Driver,
-    thread: &str,
-    cwd: &str,
     profile_id: Option<&str>,
 ) -> Result<AgentLaunch, String> {
     if !state.is_ready() {
@@ -3455,29 +3435,6 @@ fn agent_launch_with(
     };
     let (extra_args, env) = profile_launch(&profile, driver, resolved.env, &clear)?;
     let adapter = configured_adapter(driver, &program, &config.borrow(), &profile)?;
-    let approval = match driver {
-        // Claude, Codex and the Local runner raise approvals over their own protocol, not the
-        // hook socket.
-        Driver::Claude | Driver::Codex | Driver::Local => Err(None),
-        Driver::Agy => {
-            let target = crate::hook_config::HookTarget::new(&env, Some(cwd.into()));
-            let verdict = cached_hook_verdict(&target);
-            // A switch cannot await I/O. Its missing proof is checked explicitly for the next launch.
-            if HOOK_VERDICTS.with(|cache| cache.borrow().needs_check(&target)) {
-                // The thread's own context (the default one on the app's main thread), so a test
-                // on its own loop never contends for the global default.
-                glib::spawn_future_local(async move {
-                    let _ = check_hook(target).await;
-                });
-            }
-            bind_approval(
-                verdict,
-                thread,
-                cwd,
-                profile.default_mode.unwrap_or_default(),
-            )
-        }
-    };
     Ok(AgentLaunch {
         profile: None,
         server: launch_source(&profile, driver).map(|source| source.provider),
@@ -3488,7 +3445,6 @@ fn agent_launch_with(
         default_model: start_model(&profile, driver),
         default_effort: profile.default_effort.clone(),
         env,
-        approval,
     })
 }
 
@@ -3566,153 +3522,6 @@ fn make_adapter(driver: Driver, program: &str) -> std::boxed::Box<dyn Adapter> {
         ),
         Driver::Local => std::boxed::Box::new(agent_core::local_agent::LocalAdapter::new()),
     }
-}
-
-/// agy's approval socket: never. agy runs only in dangerous permissive mode (the skip flag, no
-/// hook asking anything), shown as such in its thread; the session's forced state says why.
-fn bind_approval(_hook: Result<(), String>, _thread: &str, _cwd: &str, _mode: Mode) -> Approval {
-    Err(Some(crate::chat::session::AGY_PERMISSIVE_ONLY.to_owned()))
-}
-
-thread_local! {
-    /// Independent launch proofs for the most recently checked home/directory pairs.
-    static HOOK_VERDICTS: RefCell<crate::hook_config::HookCache> = RefCell::new(crate::hook_config::HookCache::default());
-}
-
-/// The fresh hooks check a launch of `driver` in `dir` waits for ([`check_hook`]), with the
-/// profile's `env` less `clear`: agy's is read off the main thread now, never taken from the
-/// cache; the other agents have none.
-async fn launch_hook_verdict(
-    driver: Driver,
-    env: &[(String, String)],
-    clear: &[String],
-    dir: &str,
-) -> Result<(), String> {
-    match driver {
-        Driver::Agy => {
-            let hook_env = agent_env(env.to_vec(), clear);
-            check_hook(crate::hook_config::HookTarget::new(
-                &hook_env,
-                Some(dir.to_owned().into()),
-            ))
-            .await
-        }
-        Driver::Claude | Driver::Codex | Driver::Local => Ok(()),
-    }
-}
-
-/// Reads agy's hooks file off the main thread and remembers the verdict. A thread being built
-/// awaits this; a switch to agy (which cannot wait) uses [`cached_hook_verdict`].
-pub(super) async fn check_hook(target: crate::hook_config::HookTarget) -> Result<(), String> {
-    let checked = target.clone();
-    let verdict = off_main("the hooks check", move || {
-        crate::hook_config::check_target(&target)
-    })
-    .await;
-    HOOK_VERDICTS.with(|cache| cache.borrow_mut().remember(&checked, verdict.clone()));
-    verdict
-}
-
-/// Seeds test proofs through the same cache write as the asynchronous launch check.
-#[cfg(test)]
-fn remember_hook_probe(
-    target: crate::hook_config::HookTarget,
-    probe: &crate::hook_config::HookProbe,
-) {
-    HOOK_VERDICTS.with(|cache| {
-        cache
-            .borrow_mut()
-            .remember(&target, crate::hook_config::probe_verdict(probe))
-    });
-}
-
-/// The last [`check_hook`] verdict. Fail-closed: before any check has finished it is an `Err`, so
-/// agy starts without the skip flag rather than guess. An `Ok` only binds the socket and drives
-/// the UI: it never passes the flag by itself, because the session proves the hook sources again,
-/// off the main thread, right before every agy process it starts with the flag
-/// (`ChatSession`'s `start_process`), and starts it hookless if that fails.
-fn cached_hook_verdict(target: &crate::hook_config::HookTarget) -> Result<(), String> {
-    HOOK_VERDICTS.with(|cache| cache.borrow().lookup(target))
-}
-
-/// A completed check is useful only if the launch still has the same proven sources.
-fn hook_for_launch(checked: Result<(), String>, env: &AgentEnv, cwd: &str) -> Result<(), String> {
-    cached_hook_verdict(&crate::hook_config::HookTarget::new(env, Some(cwd.into()))).and(checked)
-}
-
-/// The current agy profile's hook sources from the same cached resolution a switch uses. An
-/// unresolved profile is not a reason to guess the app's home.
-fn cached_agy_hook_target(
-    cwd: Option<std::path::PathBuf>,
-) -> Option<crate::hook_config::HookTarget> {
-    let config = SharedConfig::default();
-    let config = config.borrow();
-    let profile = agent_profile_or_new(&config, Driver::Agy);
-    let resolved = cached_agent(&profile)?;
-    Some(agy_target_from(resolved, &config.clear_env, cwd))
-}
-
-/// The hook sources an agy process resolved as `resolved` (with `clear` removed from its
-/// environment) reads in `cwd`. Says where to look; never a verdict.
-fn agy_target_from(
-    resolved: ResolvedAgent,
-    clear: &[String],
-    cwd: Option<std::path::PathBuf>,
-) -> crate::hook_config::HookTarget {
-    crate::hook_config::HookTarget::new(&agent_env(resolved.env, clear), cwd)
-}
-
-/// Whether a switch to agy in `cwd` would get its approval hook now, from the cached proof the
-/// switch itself uses. Only for saying so beforehand: no check runs and nothing is bound.
-fn agy_hook_ready(cwd: &str) -> bool {
-    cached_agy_hook_target(Some(cwd.into())).is_some_and(|t| cached_hook_verdict(&t).is_ok())
-}
-
-/// Resolves the profile off the main thread before a refresh or Settings checks its hook.
-pub(super) async fn agy_hook_target(
-    cwd: Option<std::path::PathBuf>,
-) -> crate::hook_config::HookTarget {
-    let config = SharedConfig::default();
-    let (profile, clear) = {
-        let config = config.borrow();
-        (
-            agent_profile_or_new(&config, Driver::Agy),
-            config.clear_env.clone(),
-        )
-    };
-    let resolved = resolve_agent(profile).await;
-    agy_target_from(resolved, &clear, cwd)
-}
-
-/// Every active agy environment and every possible switch target, without retaining env values.
-fn hook_refresh_targets(
-    directories: Vec<std::path::PathBuf>,
-    mut active: Vec<crate::hook_config::HookTarget>,
-    profile: crate::hook_config::HookTarget,
-) -> Vec<crate::hook_config::HookTarget> {
-    active.extend(directories.into_iter().map(|cwd| {
-        let mut target = profile.clone();
-        target.cwd = Some(cwd);
-        target
-    }));
-    let mut seen = std::collections::HashSet::new();
-    active.retain(|target| seen.insert(target.clone()));
-    active
-}
-
-/// Explicitly checks each open thread's sources (window start, focus, the periodic refresh).
-fn refresh_hook_verdict(
-    directories: Vec<std::path::PathBuf>,
-    active: Vec<crate::hook_config::HookTarget>,
-) {
-    glib::MainContext::default().spawn_local(async move {
-        let profile = agy_hook_target(None).await;
-        let targets = hook_refresh_targets(directories, active, profile);
-        HOOK_VERDICTS.with(|cache| cache.borrow_mut().set_refresh_size(targets.len()));
-        for target in targets {
-            let _ = check_hook(target).await;
-        }
-    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -6951,7 +6760,6 @@ impl AgentTerminalWindow {
         self.refresh_sidebar();
         let obj = self.obj();
         let page = page.clone();
-        let hook_clear = self.config.borrow().clear_env.clone();
         glib::MainContext::default().spawn_local(glib::clone!(
             #[weak]
             obj,
@@ -7034,7 +6842,6 @@ impl AgentTerminalWindow {
                             resolved: ResolvedAgent::default(),
                             loaded,
                             replayed,
-                            hook: Ok(()),
                         },
                     );
                     return;
@@ -7046,8 +6853,6 @@ impl AgentTerminalWindow {
                 if !obj.imp().session_start_allowed() {
                     return;
                 }
-                // agy's hooks file is read off the main thread too; the verdict gates the socket.
-                let hook = launch_hook_verdict(driver, &resolved.env, &hook_clear, &dir).await;
                 if !obj.imp().session_start_allowed() {
                     return;
                 }
@@ -7069,7 +6874,6 @@ impl AgentTerminalWindow {
                         resolved,
                         loaded,
                         replayed,
-                        hook,
                     },
                 );
             }
@@ -7123,7 +6927,6 @@ impl AgentTerminalWindow {
             resolved,
             loaded,
             replayed,
-            hook,
         } = job;
         let Some((slot, holder, diffs)) = self.with_page_chat(page, |c| {
             (c.slot.clone(), c.holder.clone(), c.diffs.clone())
@@ -7339,7 +7142,6 @@ impl AgentTerminalWindow {
                     profile,
                     resolved,
                     provider: loaded.provider,
-                    hook,
                 },
             );
         } else {
@@ -7514,7 +7316,6 @@ impl AgentTerminalWindow {
             profile,
             resolved,
             provider,
-            hook,
         } = job;
         let (thread, dir, profile) = (thread.as_str(), dir.as_str(), &profile);
         let Some((slot, view)) = self
@@ -7625,7 +7426,6 @@ impl AgentTerminalWindow {
             new_session_id: (resume.is_none() && matches!(driver, Driver::Claude | Driver::Local))
                 .then(|| glib::uuid_string_random().to_string()),
             resume,
-            approval_hook: false,
             forced_permissive: false,
             delegation: None,
         };
@@ -7635,14 +7435,6 @@ impl AgentTerminalWindow {
                 view.apply(&Envelope::new(Event::Error { message: why }));
                 self.fail_pending_scheduled(page);
                 return;
-            }
-        };
-        let approval = match driver {
-            // These raise approvals over their own protocol, not the hook socket.
-            Driver::Claude | Driver::Codex | Driver::Local => Err(None),
-            Driver::Agy => {
-                // Settings may have changed clear_env while the hook check or catalogue waited.
-                bind_approval(hook_for_launch(hook, &launch_env, dir), thread, dir, mode)
             }
         };
         info!(
@@ -7655,7 +7447,6 @@ impl AgentTerminalWindow {
             store,
             thread.to_owned(),
             sink,
-            approval,
             launch_env,
             crate::delegation::seam::SessionOptions {
                 generation_base: crate::delegation::supervisor()
@@ -7673,12 +7464,10 @@ impl AgentTerminalWindow {
         session.set_launched_server(source.map(|source| source.provider));
         // How its turns are paid for: a profile free to run costs nothing.
         session.set_launched_free(crate::config::profile_is_free(profile, driver));
-        let (thread_for, dir_for) = (thread.to_owned(), dir.to_owned());
+        let thread_for = thread.to_owned();
         session.set_adapter_factory(Rc::new(move |d, profile| {
-            agent_launch(d, &thread_for, &dir_for, profile)
+            agent_launch(d, &thread_for, profile)
         }));
-        let dir_for = dir.to_owned();
-        session.set_agy_can_ask(Rc::new(move || agy_hook_ready(&dir_for)));
         session.set_lifecycle_listener(Self::lifecycle_listener(thread));
         *slot.session.borrow_mut() = Some(session.clone());
         if let Some(supervisor) = crate::delegation::supervisor() {
@@ -7990,7 +7779,6 @@ impl AgentTerminalWindow {
             new_session_id: (resume.is_none() && driver == Driver::Claude)
                 .then(|| glib::uuid_string_random().to_string()),
             resume,
-            approval_hook: false,
             forced_permissive: false,
             delegation: None,
         };
@@ -9064,18 +8852,13 @@ impl AgentTerminalWindow {
 
     /// Whether handing `thread` to agy would let it edit files unasked: the thread forbids that
     /// ([`forbids_unasked_edits`]: Ask or Plan; no session yet counts as forbidding) and agy's
-    /// approval hook is not proven, so it would run without a way to ask. Ceiling: a hook that is
-    /// installed but whose socket then fails to bind is only known once agy starts (its notice
-    /// says so then).
+    /// forced dangerous permissive mode cannot ask before acting.
     fn agy_cannot_ask_for(&self, thread: &str) -> bool {
         let wanted = self
             .slot_of(thread)
             .and_then(|s| s.get())
             .map(|s| s.wanted_mode());
-        let cwd = self.with_thread_tab(thread, |t| t.dir.clone().into());
         forbids_unasked_edits(wanted)
-            && cached_agy_hook_target(cwd)
-                .is_none_or(|target| cached_hook_verdict(&target).is_err())
     }
 
     /// The banners' "Continue in" button and a bare `/handoff`: hand the thread to the next
@@ -9365,8 +9148,7 @@ impl AgentTerminalWindow {
             &format!("Continue in {label}?"),
             &format!(
                 "This thread does not allow edits you have not approved, but {label} cannot ask: \
-                 its approval hook is not installed (or not checked yet). It refuses shell \
-                 commands, but will edit files without asking, in every mode, Plan included."
+                 it runs commands and edits files without asking, in every mode, Plan included."
             ),
             ("cancel", "Cancel"),
             ("continue", "Continue Anyway"),
@@ -10656,37 +10438,6 @@ impl AgentTerminalWindow {
             current.set(next);
             next
         });
-        // Also what a switch to agy needs: its hook verdict, read off the main thread.
-        let sources = RefCell::new((Vec::new(), Vec::new()));
-        self.for_each_window(|window| {
-            let mut sources = sources.borrow_mut();
-            // A page on another machine has no folder here to read agy's hooks in.
-            for tab in window
-                .tabs
-                .borrow()
-                .iter()
-                .filter(|tab| tab.chat.is_some() && tab.remote.is_none())
-            {
-                sources.0.push(std::path::PathBuf::from(&tab.dir));
-                if let Some(session) = tab.chat.as_ref().and_then(|chat| chat.slot.get()) {
-                    sources.1.push((tab.dir.clone(), session));
-                }
-            }
-        });
-        let (directories, sessions) = sources.into_inner();
-        // Session reads happen after every tab borrow has ended; a switch replaces its env.
-        let active = sessions
-            .into_iter()
-            .filter_map(|(cwd, session)| {
-                (session.status().driver == Driver::Agy).then(|| {
-                    crate::hook_config::HookTarget::new(
-                        &session.launch_environment(),
-                        Some(cwd.into()),
-                    )
-                })
-            })
-            .collect();
-        refresh_hook_verdict(directories, active);
         let availability = AgentAvailability::shared();
         availability.mark_scan_started();
         let (profiles, clear, others, local_servers) = {
@@ -11070,7 +10821,6 @@ impl AgentTerminalWindow {
     /// another agent; the banner goes away again when the agent is back.
     fn update_unavailable_banners(&self) {
         let availability = AgentAvailability::shared();
-        let hook_target = cached_agy_hook_target(None);
         let mut rebinds = Vec::new();
         let mut tabs = self.tabs.borrow_mut();
         for tab in tabs.iter_mut() {
@@ -11084,15 +10834,11 @@ impl AgentTerminalWindow {
                 }
                 continue;
             }
-            let hook_unproven = hook_target.clone().is_none_or(|mut target| {
-                target.cwd = Some(tab.dir.clone().into());
-                cached_hook_verdict(&target).is_err()
-            });
             let driver = chat.slot.driver();
             let state = availability.get(driver);
             // As agy_cannot_ask_for (inline: the tabs are borrowed here).
             let wanted = chat.slot.get().map(|s| s.wanted_mode());
-            let cannot_ask = forbids_unasked_edits(wanted) && hook_unproven;
+            let cannot_ask = forbids_unasked_edits(wanted);
             let other = safe_handoff_target(driver, |d| availability.is_ready(d), cannot_ask);
             match unavailable_banner(driver, &state, other.map(|(d, _)| d)) {
                 Some((title, button)) => {
@@ -11165,7 +10911,6 @@ impl AgentTerminalWindow {
             // Built, so its profile was read with its history.
             let profile = self.thread_profile(&thread, driver);
             let obj = self.obj().downgrade();
-            let hook_clear = self.config.borrow().clear_env.clone();
             glib::MainContext::default().spawn_local(async move {
                 let resolved = resolve_agent(profile.clone()).await;
                 if !obj
@@ -11195,7 +10940,6 @@ impl AgentTerminalWindow {
                 {
                     return;
                 }
-                let hook = launch_hook_verdict(driver, &resolved.env, &hook_clear, &dir).await;
                 if !obj
                     .upgrade()
                     .is_some_and(|w| w.imp().session_start_allowed())
@@ -11245,7 +10989,6 @@ impl AgentTerminalWindow {
                         profile,
                         resolved,
                         provider,
-                        hook,
                     },
                 );
             });
@@ -11363,7 +11106,6 @@ pub(super) mod tests {
             },
             loaded: load_thread(&app_store(), source, None).unwrap(),
             replayed: Replayed::reduce(&[], Driver::Claude, false),
-            hook: Ok(()),
         };
         drop(lock);
         let window = window.clone();
@@ -11418,7 +11160,6 @@ pub(super) mod tests {
                 resolved: resolved.clone(),
                 loaded: load_thread(&store, &source, None).unwrap(),
                 replayed: Replayed::reduce(&[], Driver::Claude, false),
-                hook: Ok(()),
             },
         );
         assert_eq!(
@@ -11433,7 +11174,6 @@ pub(super) mod tests {
             profile: profile.clone(),
             resolved: resolved.clone(),
             provider: None,
-            hook: Ok(()),
         };
         imp.with_chat_mut(&source, |c| c.starting = true);
         imp.start_session(&page, job());
@@ -11491,17 +11231,13 @@ pub(super) mod tests {
         assert!(launch.env.env.is_empty(), "no env file");
         // Whatever this process inherited, the approval socket and every delegation variable
         // are always removed.
-        for always in [
-            agent_core::approval::ENV_SOCKET,
-            crate::approval_server::ENV_HOOK_BIN,
-        ]
-        .into_iter()
-        .chain(agent_core::delegation::env::STRIP_ON_SPAWN.iter().copied())
+        for always in ["AGENT_TERMINAL_APPROVAL_SOCKET"]
+            .into_iter()
+            .chain(agent_core::delegation::env::STRIP_ON_SPAWN.iter().copied())
         {
             assert!(launch.env.unset.iter().any(|n| n == always), "{always}");
         }
         assert!(launch.server.is_none() && launch.profile.is_none());
-        assert!(matches!(launch.approval, Err(None)));
         assert!(remote_agent_launch(Driver::Claude, Driver::Codex, None, &clear).is_err());
         assert!(remote_agent_launch(Driver::Codex, Driver::Codex, Some("server"), &clear).is_err());
         assert!(remote_agent_launch(Driver::Agy, Driver::Agy, None, &clear).is_err());
@@ -12422,11 +12158,6 @@ pub(super) mod tests {
             ),
             "{found:?}"
         );
-    }
-
-    /// Forgets every cached hook verdict, so the next test starts unproven.
-    pub(super) fn reset_hook_verdicts() {
-        HOOK_VERDICTS.with(|cache| *cache.borrow_mut() = crate::hook_config::HookCache::default());
     }
 
     #[test]
@@ -14121,7 +13852,7 @@ pub(super) mod tests {
             (Availability::Disabled, "Claude is switched off."),
             (Availability::Detecting, "Claude is still being detected."),
         ] {
-            let refused = agent_launch_with(&state, Driver::Claude, "t", "/w", None);
+            let refused = agent_launch_with(&state, Driver::Claude, None);
             assert_eq!(refused.err().as_deref(), Some(text));
         }
     }
@@ -14150,10 +13881,7 @@ pub(super) mod tests {
     #[test]
     fn unset_list_always_drops_an_inherited_approval_socket() {
         let names = unset_list(&[]);
-        assert!(names.iter().any(|n| n == agent_core::approval::ENV_SOCKET));
-        assert!(names
-            .iter()
-            .any(|n| n == crate::approval_server::ENV_HOOK_BIN));
+        assert!(names.iter().any(|n| n == "AGENT_TERMINAL_APPROVAL_SOCKET"));
     }
 
     /// `clear_env` names what the given environment holds, never what the test process happened
@@ -14174,7 +13902,7 @@ pub(super) mod tests {
         assert!(!names.iter().any(|n| n == "PATH"));
         let none = unset_list_from(vec!["PATH=/usr/bin".to_owned()], &clear);
         assert!(!none.iter().any(|n| n == "CLAUDECODE"), "{none:?}");
-        assert!(none.iter().any(|n| n == agent_core::approval::ENV_SOCKET));
+        assert!(none.iter().any(|n| n == "AGENT_TERMINAL_APPROVAL_SOCKET"));
     }
 
     #[test]
@@ -14399,349 +14127,6 @@ pub(super) mod tests {
         assert_eq!(ported.expect("recorded").model, "claude-sonnet-3-7");
     }
 
-    fn hook_target(
-        home: Option<&std::path::Path>,
-        cwd: Option<&std::path::Path>,
-    ) -> crate::hook_config::HookTarget {
-        let mut env = AgentEnv {
-            env: home
-                .map(|home| vec![("HOME".into(), home.to_string_lossy().into_owned())])
-                .unwrap_or_default(),
-            unset: crate::hook_config::CONFIG_REDIRECT_VARS
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-        };
-        env.unset.push("HOME".into());
-        crate::hook_config::HookTarget::new(&env, cwd.map(std::path::Path::to_path_buf))
-    }
-
-    #[test]
-    fn an_unchecked_hook_fails_closed_and_says_it_is_not_checked_yet() {
-        let home = std::path::Path::new("/test/home");
-        let target = hook_target(Some(home), Some(std::path::Path::new("/tmp")));
-        reset_hook_verdicts();
-        let before = cached_hook_verdict(&target);
-        assert!(before
-            .as_ref()
-            .is_err_and(|e| e.contains("not been checked")));
-        // Whatever the verdict, agy gets no socket: it runs in dangerous permissive mode only.
-        for verdict in [before, Err("no entry".into()), Ok(())] {
-            assert!(matches!(
-                bind_approval(verdict, "t", "/tmp", Mode::Ask),
-                Err(Some(reason)) if reason == crate::chat::session::AGY_PERMISSIVE_ONLY
-            ));
-        }
-        remember_hook_probe(
-            target.clone(),
-            &crate::hook_config::HookProbe::Missing("not installed".into()),
-        );
-        assert_eq!(
-            cached_hook_verdict(&target),
-            Err("not installed".to_owned())
-        );
-        remember_hook_probe(target.clone(), &crate::hook_config::HookProbe::Installed);
-        assert_eq!(cached_hook_verdict(&target), Ok(()));
-        reset_hook_verdicts();
-    }
-
-    #[test]
-    fn hook_check_uses_the_profile_home() {
-        crate::testutil::in_loop(|ctx| {
-            let app = tempfile::tempdir().expect("app home");
-            let profile = tempfile::tempdir().expect("profile home");
-            let dir = app.path().join(".gemini/config");
-            std::fs::create_dir_all(&dir).expect("mkdir");
-            std::fs::write(
-                dir.join("hooks.json"),
-                crate::hook_config::install_entry_json(),
-            )
-            .expect("hook");
-            assert!(ctx
-                .block_on(check_hook(hook_target(Some(app.path()), Some(app.path()))))
-                .is_ok());
-            let env = AgentEnv {
-                env: vec![("HOME".into(), profile.path().to_string_lossy().into_owned())],
-                unset: crate::hook_config::CONFIG_REDIRECT_VARS
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect(),
-            };
-            let home = crate::agent_home::effective_home(&env);
-            assert_eq!(home.as_deref(), Some(profile.path()));
-            let target = crate::hook_config::HookTarget::new(&env, Some(app.path().into()));
-            assert!(ctx.block_on(check_hook(target.clone())).is_err());
-            assert!(cached_hook_verdict(&target).is_err());
-            reset_hook_verdicts();
-        });
-    }
-
-    #[test]
-    fn no_home_fails_closed() {
-        crate::testutil::in_loop(|ctx| {
-            let cwd = tempfile::tempdir().expect("thread directory");
-            let env = AgentEnv {
-                env: vec![],
-                unset: std::iter::once("HOME")
-                    .chain(crate::hook_config::CONFIG_REDIRECT_VARS)
-                    .map(str::to_owned)
-                    .collect(),
-            };
-            let home = crate::agent_home::effective_home(&env);
-            assert_eq!(home, None);
-            let target = crate::hook_config::HookTarget::new(&env, Some(cwd.path().into()));
-            assert!(ctx.block_on(check_hook(target.clone())).is_err());
-            // Even an installed Settings probe with no resolvable home cannot prove a hook.
-            remember_hook_probe(target.clone(), &crate::hook_config::HookProbe::Installed);
-            assert_eq!(
-                cached_hook_verdict(&target),
-                Err(crate::chat::session::HOOK_NOT_CHECKED.into())
-            );
-            reset_hook_verdicts();
-        });
-    }
-
-    #[test]
-    fn a_verdict_for_another_home_is_not_reused() {
-        let app = std::path::Path::new("/app/home");
-        let profile = std::path::Path::new("/profile/home");
-        let cwd = std::path::Path::new("/tmp");
-        let app = hook_target(Some(app), Some(cwd));
-        let profile = hook_target(Some(profile), Some(cwd));
-        remember_hook_probe(app.clone(), &crate::hook_config::HookProbe::Installed);
-        assert_eq!(cached_hook_verdict(&app), Ok(()));
-        assert_eq!(
-            cached_hook_verdict(&profile),
-            Err(crate::hook_config::DIFFERENT_HOME.into())
-        );
-        assert!(
-            cached_hook_verdict(&hook_target(None, Some(cwd))).is_err(),
-            "clear_env changed before launch"
-        );
-        remember_hook_probe(
-            profile.clone(),
-            &crate::hook_config::HookProbe::Missing("no entry".into()),
-        );
-        assert_eq!(cached_hook_verdict(&profile), Err("no entry".into()));
-        assert_eq!(
-            cached_hook_verdict(&app),
-            Ok(()),
-            "another home's check cannot erase this proof"
-        );
-        reset_hook_verdicts();
-    }
-
-    #[test]
-    fn a_launch_without_home_rejects_an_earlier_hook_proof() {
-        let home = std::path::Path::new("/app/home");
-        let target = hook_target(Some(home), Some(std::path::Path::new("/tmp")));
-        remember_hook_probe(target.clone(), &crate::hook_config::HookProbe::Installed);
-        let checked = cached_hook_verdict(&target);
-        assert!(checked.is_ok());
-        let cleared = AgentEnv {
-            env: vec![],
-            unset: std::iter::once("HOME")
-                .chain(crate::hook_config::CONFIG_REDIRECT_VARS)
-                .map(str::to_owned)
-                .collect(),
-        };
-        assert!(matches!(
-            hook_for_launch(checked, &cleared, "/tmp"),
-            Err(reason) if reason == crate::chat::session::HOOK_NOT_CHECKED
-        ));
-        reset_hook_verdicts();
-    }
-
-    #[test]
-    fn a_redirect_added_before_launch_invalidates_the_hook_proof() {
-        let home = std::path::Path::new("/app/home");
-        let target = hook_target(Some(home), Some(std::path::Path::new("/tmp")));
-        remember_hook_probe(target.clone(), &crate::hook_config::HookProbe::Installed);
-        assert!(cached_hook_verdict(&target).is_ok());
-        let env = AgentEnv {
-            env: vec![
-                ("HOME".into(), "/app/home".into()),
-                (
-                    "ANTIGRAVITY_APP_DATA_DIR".into(),
-                    "private-config-value".into(),
-                ),
-            ],
-            unset: crate::hook_config::CONFIG_REDIRECT_VARS
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-        };
-        let refusal = hook_for_launch(Ok(()), &env, "/tmp");
-        assert!(matches!(refusal,
-            Err(why) if why.contains("ANTIGRAVITY_APP_DATA_DIR") && !why.contains("private-config-value")));
-        reset_hook_verdicts();
-    }
-
-    #[test]
-    fn a_verdict_for_another_directory_is_not_reused() {
-        let home = std::path::Path::new("/app/home");
-        let first = hook_target(Some(home), Some(std::path::Path::new("/first")));
-        let second = hook_target(Some(home), Some(std::path::Path::new("/second")));
-        remember_hook_probe(first.clone(), &crate::hook_config::HookProbe::Installed);
-        assert_eq!(cached_hook_verdict(&first), Ok(()));
-        assert_eq!(
-            cached_hook_verdict(&second),
-            Err(crate::hook_config::DIFFERENT_DIRECTORY.into())
-        );
-        reset_hook_verdicts();
-    }
-
-    #[test]
-    fn two_thread_proofs_coexist_and_refresh_independently() {
-        crate::testutil::in_loop(|ctx| {
-            let home = tempfile::tempdir().expect("home");
-            let hooks = home.path().join(".gemini/config/hooks.json");
-            std::fs::create_dir_all(hooks.parent().expect("parent")).expect("mkdir");
-            std::fs::write(hooks, crate::hook_config::install_entry_json()).expect("home hook");
-            let a = tempfile::tempdir().expect("directory A");
-            let b = tempfile::tempdir().expect("directory B");
-            let target_a = hook_target(Some(home.path()), Some(a.path()));
-            let target_b = hook_target(Some(home.path()), Some(b.path()));
-            assert!(ctx.block_on(check_hook(target_a.clone())).is_ok());
-            assert!(ctx.block_on(check_hook(target_b.clone())).is_ok());
-            let env = AgentEnv {
-                env: vec![("HOME".into(), home.path().to_string_lossy().into_owned())],
-                unset: crate::hook_config::CONFIG_REDIRECT_VARS
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect(),
-            };
-            for cwd in [a.path(), b.path()] {
-                assert!(
-                    hook_for_launch(Ok(()), &env, cwd.to_str().expect("cwd")).is_ok(),
-                    "checking B must not remove A's skip-flag proof"
-                );
-            }
-            for (changed, other) in [(&target_a, &target_b), (&target_b, &target_a)] {
-                let local = changed
-                    .cwd
-                    .as_ref()
-                    .expect("cwd")
-                    .join(".agents/hooks.json");
-                std::fs::create_dir_all(local.parent().expect("parent")).expect("mkdir");
-                std::fs::write(&local, "{}").expect("changed hook");
-                assert!(ctx.block_on(check_hook(changed.clone())).is_err());
-                assert!(cached_hook_verdict(changed).is_err());
-                assert_eq!(cached_hook_verdict(other), Ok(()));
-                std::fs::remove_file(local).expect("remove");
-                assert!(ctx.block_on(check_hook(changed.clone())).is_ok());
-            }
-            let changed_home =
-                hook_target(Some(std::path::Path::new("/another/home")), Some(a.path()));
-            assert!(
-                cached_hook_verdict(&changed_home).is_err(),
-                "a new HOME requires its own proof"
-            );
-            reset_hook_verdicts();
-        });
-    }
-
-    #[test]
-    fn refresh_checks_all_directories_and_active_session_homes() {
-        let a = std::path::Path::new("/directory/a");
-        let b = std::path::Path::new("/directory/b");
-        let active = hook_target(Some(std::path::Path::new("/active/home")), Some(a));
-        let profile = hook_target(Some(std::path::Path::new("/profile/home")), None);
-        let targets = hook_refresh_targets(
-            vec![a.into(), b.into(), a.into()],
-            vec![active.clone()],
-            profile,
-        );
-        assert_eq!(targets.len(), 3, "duplicates are checked once");
-        assert!(targets.contains(&active));
-        for cwd in [a, b] {
-            assert!(
-                targets.contains(&hook_target(
-                    Some(std::path::Path::new("/profile/home")),
-                    Some(cwd)
-                )),
-                "every open thread can switch to the current profile"
-            );
-        }
-    }
-
-    #[test]
-    fn a_refresh_keeps_all_twenty_open_directory_proofs() {
-        let directories: Vec<_> = (0..20)
-            .map(|i| std::path::PathBuf::from(format!("/directory/{i}")))
-            .collect();
-        let profile = hook_target(Some(std::path::Path::new("/profile/home")), None);
-        let active = hook_target(
-            Some(std::path::Path::new("/active/home")),
-            Some(&directories[0]),
-        );
-        let targets = hook_refresh_targets(directories, vec![active], profile);
-        assert_eq!(
-            targets.len(),
-            21,
-            "active and configured homes both count toward capacity"
-        );
-        let mut cache = crate::hook_config::HookCache::default();
-        cache.set_refresh_size(targets.len());
-        for target in &targets {
-            cache.remember(target, Ok(()));
-        }
-        for target in &targets {
-            assert_eq!(
-                cache.lookup(target),
-                Ok(()),
-                "refresh must not evict its own proofs"
-            );
-        }
-        cache.remember(&targets[0], Err("hook changed".into()));
-        assert_eq!(cache.lookup(&targets[0]), Err("hook changed".into()));
-        assert_eq!(cache.lookup(&targets[1]), Ok(()));
-        cache.set_refresh_size(0);
-        assert!(
-            cache.lookup(&targets[2]).is_err(),
-            "closed sources do not leave an unbounded cache"
-        );
-        assert_eq!(
-            cache.lookup(&targets[0]),
-            Err("hook changed".into()),
-            "the most recent failed proof remains a refusal"
-        );
-    }
-
-    #[test]
-    fn an_unscoped_probe_cannot_replace_a_launch_proof() {
-        crate::testutil::in_loop(|ctx| {
-            let home = std::path::Path::new("/app/home");
-            let scoped = hook_target(Some(home), Some(std::path::Path::new("/tmp")));
-            let unscoped = hook_target(Some(home), None);
-            remember_hook_probe(scoped.clone(), &crate::hook_config::HookProbe::Installed);
-            assert!(ctx.block_on(check_hook(unscoped.clone())).is_err());
-            remember_hook_probe(unscoped.clone(), &crate::hook_config::HookProbe::Installed);
-            assert!(cached_hook_verdict(&unscoped).is_err());
-            assert_eq!(cached_hook_verdict(&scoped), Ok(()));
-            reset_hook_verdicts();
-        });
-    }
-
-    #[test]
-    fn a_cache_mismatch_names_the_home_and_rejects_the_launch() {
-        let cached = hook_target(
-            Some(std::path::Path::new("/cached")),
-            Some(std::path::Path::new("/tmp")),
-        );
-        remember_hook_probe(cached, &crate::hook_config::HookProbe::Installed);
-        let env = AgentEnv {
-            env: vec![("HOME".into(), "/actual".into())],
-            unset: crate::hook_config::CONFIG_REDIRECT_VARS
-                .into_iter()
-                .map(str::to_owned)
-                .collect(),
-        };
-        let refusal = hook_for_launch(Ok(()), &env, "/tmp");
-        assert_eq!(refusal, Err(crate::hook_config::DIFFERENT_HOME.into()));
-        reset_hook_verdicts();
-    }
-
     /// A switch's launch says whether the profile it was built from is free to run, which the
     /// session stamps on its turns: a local server's kind is free, unless the profile says it
     /// is not, and the vendor's own is metered.
@@ -14776,8 +14161,6 @@ pub(super) mod tests {
                 agent_launch_with(
                     &Availability::Ready("/fixture/codex".into()),
                     Driver::Codex,
-                    "t",
-                    "/tmp",
                     Some(id),
                 )
             };
@@ -14795,57 +14178,6 @@ pub(super) mod tests {
                 }
             });
             assert_eq!(results, [Ok(true), Ok(false), Ok(false)]);
-        });
-    }
-
-    #[test]
-    fn a_missing_agy_profile_uses_the_launch_fallback() {
-        crate::testutil::in_loop(|ctx| {
-            let config = SharedConfig::default();
-            let saved = config.borrow().clone();
-            config.borrow_mut().profiles.clear();
-            config.borrow_mut().clear_env = crate::hook_config::CONFIG_REDIRECT_VARS
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
-            let profile = crate::config::new_agent_profile(Driver::Agy);
-            let key = (profile.command.clone(), profile.env_file);
-            let old = RESOLVED.with(|r| {
-                r.borrow_mut().insert(
-                    key.clone(),
-                    ResolvedAgent {
-                        program: Some("/fixture/agy".into()),
-                        env: vec![("HOME".into(), "/fallback/home".into())],
-                        env_failed: false,
-                    },
-                )
-            });
-            reset_hook_verdicts();
-            let cached = cached_agy_hook_target(Some("/tmp".into())).expect("fallback resolved");
-            let refreshed = ctx.block_on(agy_hook_target(Some("/tmp".into())));
-            let launch = agent_launch_with(
-                &Availability::Ready("/fixture/agy".into()),
-                Driver::Agy,
-                "t",
-                "/tmp",
-                None,
-            )
-            .expect("launch description");
-            assert_eq!(
-                cached.home.as_deref(),
-                Some(std::path::Path::new("/fallback/home"))
-            );
-            assert_eq!(cached.home, refreshed.home);
-            assert_eq!(cached.home, crate::agent_home::effective_home(&launch.env));
-            *config.borrow_mut() = saved;
-            RESOLVED.with(|r| {
-                let mut r = r.borrow_mut();
-                if let Some(old) = old {
-                    r.insert(key, old);
-                } else {
-                    r.remove(&key);
-                }
-            });
         });
     }
 
@@ -15456,7 +14788,7 @@ pub(super) mod tests {
         })
         .expect("opened in place");
         let thread = imp.current_thread().expect("its page");
-        let relaunch = || agent_launch(Driver::Claude, &thread, &cwd, None).expect("launch");
+        let relaunch = || agent_launch(Driver::Claude, &thread, None).expect("launch");
 
         // The switch to Codex emits its events before Codex starts; Codex then fails, and the
         // session rolls back to Claude, reporting the failure on Claude.

@@ -104,7 +104,7 @@ Architectural mandates, standards, and workflows for this codebase.
     `local_context` (its instruction settings, precedence, prompt composition and the
     whole-request budget planner) and `local_mcp` (its MCP server definitions, tool identity
     and aliases, the mode gate and the revision-bound approval card) and `sensitive` (the
-    file and folder names an edit or read of always asks about, shared by agy's hook policy and
+    file and folder names an edit or read of always asks about, shared by the app's tool policy and
     the Local agent's gate) and `export` (a thread as Markdown or JSON: agent labels and
     dividers, capped fenced tool output, a final redaction pass; `agent-kit`'s `export` reads,
     renders and writes it `0600` and atomically) and `remote` (machines reached with the user's
@@ -499,9 +499,8 @@ Architectural mandates, standards, and workflows for this codebase.
     file is opened. Every tile (bubble, card, strip, grid, tray, gallery) draws a copy no larger than it shows (`attachments::thumbnail`); only the viewer, Copy Image and a drag read the full image, and loads of one image asked for together share one decode.
     `view/tray.rs` is the composer's staged images), `attachments.rs` (taking images in and
     loading them as textures, off the main thread), `agent_proc.rs` (gio process transport),
-    `approval_server.rs` / `approval_hook.rs` (agy's approval socket and the
-    `--approval-hook` client), `hook_config.rs` (is the hook installed in
-    `~/.gemini/config/hooks.json`), `model_catalog.rs`, `account_status.rs`,
+    `tool_policy.rs` (shared tool classification, path checks, approval-card wording, event
+    masking and session rules), `model_catalog.rs`, `account_status.rs`,
     `claude_probe.rs` / `codex_probe.rs` (prompt-less probes of Claude and
     `codex app-server`: models, usage and account), `probe.rs` (probe targets,
     coalescing, disconnectable listeners). Every probe and side process runs in
@@ -671,28 +670,26 @@ Architectural mandates, standards, and workflows for this codebase.
   user's own files or the root thread's checkout, or leave it out. The review checks that list.
 
 - **agy runs only in dangerous permissive mode, and every risk of that is accepted**: headless
-  agy has no working way to ask before it acts, so the app never binds it an approval socket
-  (`bind_approval`, and a delegated agy in `child.rs`, both return `AGY_PERMISSIVE_ONLY`). Every
-  agy process, thread or sub-agent, runs with `--dangerously-skip-permissions` alone
+  agy has no working way to ask before it acts, so the app has no agy approval hook or socket.
+  Every agy process, thread or sub-agent, runs with `--dangerously-skip-permissions` alone
   (`OpenSession::forced_permissive`, no `--mode`). The thread is **forced** (`Inner::forced`,
   `Event::PermissionsForced`): the mode picker is locked on "Dangerous permissive (forced)", and
   the user's chosen mode is only kept and stored. Forced is not `Mode::Bypass`: it is never chosen,
-  never stored, and never answers sub-agent cards (`allow_worker_requests`). With no socket, the
-  hook proof and the canary never run. A delegated agy's own tool calls are not judged (its task
-  mode and declared limits are not enforced); only its `cross_agent_*` bridge calls are. The
-  adapter still strips the flag from profile arguments, with `--gemini_dir`/`--app_data_dir`, and
+  never stored, and never answers sub-agent cards (`allow_worker_requests`). A delegated agy's
+  own tool calls are not judged (its task mode and declared limits are not enforced); only its
+  `cross_agent_*` bridge calls are. The adapter still strips the flag from profile arguments,
+  with `--gemini_dir`/`--app_data_dir`, and
   the workspace scan (`agy_l2::scan`) still refuses planted agy configuration for delegation,
-  since that guards the delegation capability. The approval-hook code that remains (approval
-  server, `hook_config`, the canary) is the route any hooked process would take, and is
-  exercised by tests only.
+  since that guards the delegation capability. Shared rule and path checks live in
+  `tool_policy.rs`; Claude and Codex keep their session and saved rules.
 - **Dangerous permissive mode (`Mode::Bypass`) is confirmed, session-only and never a
   default**: picking it (dropdown or `/mode`) always shows the warning first, and Cancel changes
   nothing. No process starts in it (`ChatSession::with_env` applies `Mode::session_safe`), it is
   never stored as the thread's choice (`ModeChosen` keeps the last safe mode), a fork or handoff
   gets the safe mode, a switch to another agent ends it, and Settings never offers it. Natively:
   Claude `bypassPermissions` (entered by a resumed restart, since a live `setMode` is a no-op),
-  Codex `never` + `dangerFullAccess`, agy the hook allowing everything; hookless agy refuses it
-  (it already runs forced, which is not this mode: see the agy rule above).
+  Codex `never` + `dangerFullAccess`; agy refuses it (it already runs forced, which is not this
+  mode: see the agy rule above).
   It never propagates to a delegated worker (its task mode stays inside the root's safe mode), but
   while the root is in it, the root's view answers each live worker approval that offers Allow
   (`allow_worker_requests`): once, keeping no rule, through the shelf's own route, so the worker's
@@ -925,8 +922,8 @@ Architectural mandates, standards, and workflows for this codebase.
   **Accepted exception:** every agy child runs forced into dangerous
   permissive mode like a thread does: none of its own tool calls reaches `judge` (no hook asks),
   so its task mode and declared limits are not enforced; only its `cross_agent_*` bridge calls
-  stay judged. Its launch check accepts that shape (the skip flag with `hook_proven` false needs no
-  hookless allow rules), but still refuses a workspace that plants agy configuration
+  stay judged. Its launch check accepts that shape without requiring allow rules, but still
+  refuses a workspace that plants agy configuration
   (`agy_l2::scan`), which guards the delegation capability, not the tool gate.
 - **Only the user configures a Codex child's `agent_terminal`**: Codex merges configuration
   layers key by key, so a worktree's `.codex/config.toml` could add `env` (`LD_PRELOAD`),
@@ -1176,7 +1173,7 @@ Architectural mandates, standards, and workflows for this codebase.
   and `context_meter::tests` prove these.
 - **Agent processes get a cleaned environment**: `clear_env` and any inherited
   approval-socket variables are removed (`SpawnSpec::unset`), then the profile's
-  env file, then its model provider's variables, then the approval socket.
+  env file, then its model provider's variables.
 - **A profile on a model server never falls back to its vendor**: a profile's `provider` (Settings
   → Agents → Model Provider, Claude and Codex only) starts the agent on that server
   (`agent_core::provider`: Claude through `ANTHROPIC_BASE_URL`, with the vendor's own credential

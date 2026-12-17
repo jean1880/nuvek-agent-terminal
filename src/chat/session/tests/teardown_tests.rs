@@ -114,7 +114,6 @@ fn plant_unspawned(
             stored,
             for_switch: false,
         }],
-        has_scheduled: false,
     });
 }
 
@@ -494,31 +493,6 @@ fn a_reload_preserves_queued_prompt_order_and_one_prompt_per_turn() {
 }
 
 #[test]
-fn a_canary_trip_leaves_the_turn_and_its_queue_alone() {
-    in_loop(|ctx| {
-        let log: Log = Rc::default();
-        let (_, _, session, seen) = queued_session(Driver::Agy, &log);
-        session.send_prompt("first");
-        session.queue_prompt("second");
-        let generation = session.inner.generation.get();
-        // Its proof failing forces the thread in place: nothing restarts, nothing is resent.
-        session
-            .inner
-            .canary_verdict(Err("a hook file appeared".into()));
-        assert!(pump_until(ctx, 2, || seen.borrow().iter().any(
-            |e| matches!(e.event, Event::PermissionsForced { reason: Some(_) })
-        )));
-        assert_eq!(session.inner.generation.get(), generation);
-        assert_eq!(session.status().mode, Mode::Ask);
-        assert_eq!(prompts(&log), ["first"]);
-        assert!(session.status().running_turn);
-        turn_completed(&session, TurnState::Completed);
-        assert_eq!(prompts(&log), ["first", "second"]);
-        session.shutdown(false);
-    });
-}
-
-#[test]
 fn a_completed_turn_reaches_the_view_before_the_next_user_message() {
     in_loop(|_| {
         let log: Log = Rc::default();
@@ -630,7 +604,6 @@ fn session_with_reentering_sink(
                 reenter(&session, event);
             }
         }),
-        None,
     );
     *target.borrow_mut() = Some(Rc::downgrade(&session));
     (store, thread, session)
@@ -639,72 +612,60 @@ fn session_with_reentering_sink(
 #[test]
 fn a_restart_from_the_sink_waits_for_current_delivery_before_dispatching() {
     in_loop(|_| {
-        for canary in [false, true] {
-            let log: Log = Rc::default();
-            let callback_log = log.clone();
-            let (_, _, session) = session_with_reentering_sink(&log, move |session, env| {
-                if matches!(
-                    env.event,
-                    Event::TurnCompleted {
-                        state: TurnState::Completed,
-                        ..
-                    }
-                ) {
-                    if canary {
-                        session.inner.trip_canary();
-                    } else {
-                        session.reload_session();
-                    }
-                    assert_eq!(
-                        prompts(&callback_log),
-                        ["first"],
-                        "dispatch waits until the sink returns"
-                    );
+        let log: Log = Rc::default();
+        let callback_log = log.clone();
+        let (_, _, session) = session_with_reentering_sink(&log, move |session, env| {
+            if matches!(
+                env.event,
+                Event::TurnCompleted {
+                    state: TurnState::Completed,
+                    ..
                 }
-            });
-            session.send_prompt("first");
-            session.queue_prompt("second");
-            turn_completed(&session, TurnState::Completed);
-            assert_eq!(prompts(&log), ["first", "second"]);
-            assert!(session.status().running_turn);
-            session.shutdown(false);
-        }
+            ) {
+                session.reload_session();
+                assert_eq!(
+                    prompts(&callback_log),
+                    ["first"],
+                    "dispatch waits until the sink returns"
+                );
+            }
+        });
+        session.send_prompt("first");
+        session.queue_prompt("second");
+        turn_completed(&session, TurnState::Completed);
+        assert_eq!(prompts(&log), ["first", "second"]);
+        assert!(session.status().running_turn);
+        session.shutdown(false);
     });
 }
 
 #[test]
 fn a_restart_during_queued_delivery_dispatches_after_requeueing() {
     in_loop(|ctx| {
-        for canary in [false, true] {
-            let log: Log = Rc::default();
-            let callback_log = log.clone();
-            let armed = Rc::new(Cell::new(false));
-            let callback_armed = armed.clone();
-            let (_, _, session) = session_with_reentering_sink(&log, move |session, env| {
-                if matches!(&env.event, Event::ItemStarted { kind: ItemKind::UserMessage, title, .. } if title.is_empty())
-                    && callback_armed.replace(false)
-                {
-                    if canary {
-                        session.inner.trip_canary();
-                    } else {
-                        session.reload_session();
-                    }
-                    assert_eq!(
-                        prompts(&callback_log),
-                        ["first"],
-                        "restart never dispatches inside the sink"
-                    );
-                }
-            });
-            session.send_prompt("first");
-            session.queue_prompt("second");
-            armed.set(true);
-            turn_completed(&session, TurnState::Completed);
-            assert!(pump_until(ctx, 5, || prompts(&log) == ["first", "second"]));
-            assert!(session.status().running_turn);
-            assert!(session.inner.queued_prompts.borrow().is_empty());
-            session.shutdown(false);
-        }
+        let log: Log = Rc::default();
+        let callback_log = log.clone();
+        let armed = Rc::new(Cell::new(false));
+        let callback_armed = armed.clone();
+        let (_, _, session) = session_with_reentering_sink(&log, move |session, env| {
+            if matches!(&env.event, Event::ItemStarted { kind: ItemKind::UserMessage, title, .. } if title.is_empty())
+                && callback_armed.replace(false)
+            {
+                session.reload_session();
+                assert_eq!(
+                    prompts(&callback_log),
+                    ["first"],
+                    "restart never dispatches inside the sink"
+                );
+            }
+        });
+        session.send_prompt("first");
+        session.queue_prompt("second");
+        armed.set(true);
+        turn_completed(&session, TurnState::Completed);
+        assert!(pump_until(ctx, 5, || prompts(&log) == ["first", "second"]));
+        assert!(session.status().running_turn);
+        assert!(session.inner.queued_prompts.borrow().is_empty());
+        session.shutdown(false);
     });
 }
 
@@ -932,14 +893,7 @@ fn a_refused_steer_is_not_stored_twice_at_dispatch() {
             refuse_steer: true,
             ..*FakeAdapter::unboxed(Driver::Codex, &log)
         });
-        let session = ChatSession::new(
-            adapter,
-            open_on("m1"),
-            store.clone(),
-            thread.clone(),
-            sink,
-            None,
-        );
+        let session = ChatSession::new(adapter, open_on("m1"), store.clone(), thread.clone(), sink);
         session.send_prompt("first");
         session.steer_prompt("second");
         assert_eq!(session.inner.queued_prompts.borrow().len(), 1);
@@ -970,14 +924,8 @@ fn a_refused_steer_with_a_failed_store_write_keeps_a_unique_id_after_reopen() {
                 refuse_steer: true,
                 ..*FakeAdapter::unboxed(Driver::Codex, &log)
             });
-            let session = ChatSession::new(
-                adapter,
-                open_on("m1"),
-                store.clone(),
-                thread.clone(),
-                sink,
-                None,
-            );
+            let session =
+                ChatSession::new(adapter, open_on("m1"), store.clone(), thread.clone(), sink);
             session.send_prompt(&format!("first {round}"));
             let provider = session
                 .inner

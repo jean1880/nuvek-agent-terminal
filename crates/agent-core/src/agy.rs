@@ -2,10 +2,8 @@
 //! (`event` = `init` | `step_update` | `result`). Verified against agy 1.3.0 (see
 //! `tests/fixtures/README.md`).
 //!
-//! No process, file or socket I/O happens here. Approvals do NOT go through this adapter: agy
-//! runs with `--dangerously-skip-permissions` and the app's PreToolUse hook
-//! (`agent-terminal --approval-hook`, see [`crate::approval`]) is the gate, so `Approve` and
-//! `Answer` are unsupported on purpose.
+//! No process, file or socket I/O happens here. agy always runs with
+//! `--dangerously-skip-permissions`; `Approve` and `Answer` are unsupported.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -44,7 +42,7 @@ const SIDE_COMMANDS: &[&str] = &[
 /// Source of the per-adapter item-id prefix used until the conversation id is known.
 static ADAPTER_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// The flag the adapter alone decides on (it is the hook's fail-safe, see [`Adapter::argv`]).
+/// The flag the adapter supplies for every process (see [`Adapter::argv`]).
 const SKIP_PERMISSIONS: &str = "--dangerously-skip-permissions";
 
 /// What a profile argument is to the adapter's launch decisions.
@@ -62,7 +60,7 @@ enum ProfileArg {
 /// `=value`. Names are compared with `-` and `_` treated alike, so near-spellings are caught too.
 /// The undocumented config-directory flags ([`agy_guard::CONFIG_DIR_FLAGS`]) move agy's whole
 /// configuration (hooks, MCP servers, settings) away from `$HOME/.gemini`, the one the app's
-/// hook proof reads (verified live for `--gemini_dir=`, agy 1.3.5); they take a value, inline
+/// delegation checks (verified live for `--gemini_dir=`, agy 1.3.5); they take a value, inline
 /// or as the next argument.
 fn classify_profile_arg(arg: &str) -> ProfileArg {
     let Some((name, inline_value)) = agy_guard::flag_name(arg) else {
@@ -450,7 +448,7 @@ impl AgyAdapter {
             })
             .or_else(|| info.parameters.clone());
         if let Some(p) = params.as_mut().and_then(Value::as_object_mut) {
-            // The step's own name, whatever the call's arguments claim (the canary reads it). An MCP
+            // The step's own name, whatever the call's arguments claim (the transcript reads it). An MCP
             // call keeps its argument: that names the MCP tool, which the card shows.
             if name != "call_mcp_tool" || !p.contains_key("tool_name") {
                 p.insert("tool_name".to_string(), Value::String(name.clone()));
@@ -576,23 +574,9 @@ impl Adapter for AgyAdapter {
         &self.caps
     }
 
-    /// Fail-safe: `--dangerously-skip-permissions` makes the app's PreToolUse hook the ONLY gate,
-    /// so it is passed solely when the hook is installed (`approval_hook`). Plan never needs it.
-    /// For the same reason `session.extra_args` can never carry it
-    /// (`--dangerously-skip-permissions` or `--dangerously-skip-permissions=…`, one dash or two):
-    /// those are dropped silently (no I/O here) and the adapter alone decides.
-    ///
-    /// The hook proof reads `$HOME/.gemini`, so `extra_args` cannot move agy's configuration
-    /// either: `--gemini_dir` and `--app_data_dir` (with their value, inline or next) are dropped
-    /// the same way. Dropping rather than refusing the skip flag keeps the launch what the session
-    /// believes it is: with the flag kept, agy would load other hook files while the session
-    /// treats the app's hook as the gate, and its Ask and Accept-edits modes would no longer mean
-    /// what they say.
-    ///
-    /// The mode is agy's own `--mode` flag. Without the hook, agy cannot ask before acting, so Ask
-    /// is sent as `--mode plan` (the session normally never asks for it). Verified live: headless
-    /// agy refuses shell commands without the skip flag in every mode, but applies file edits in
-    /// every mode, Plan included (it plans, then edits).
+    /// Every process runs with the skip flag alone: headless agy cannot ask before acting.
+    /// Profile arguments cannot supply another skip flag or redirect the configuration away
+    /// from `$HOME/.gemini`, where delegation checks its registration.
     fn argv(&self, session: &OpenSession) -> Vec<String> {
         let mut argv = vec![session.program.clone()];
         argv.extend(profile_args(&session.extra_args));
@@ -613,27 +597,7 @@ impl Adapter for AgyAdapter {
             argv.push("--conversation".to_owned());
             argv.push(id.clone());
         }
-        let plan = || ["--mode", "plan"].map(str::to_owned);
-        let accept_edits = || ["--mode", "accept-edits"].map(str::to_owned);
-        // No hook gates it and the thread says so: agy acts without asking, whatever the mode,
-        // rather than running in a mode that cannot run a command.
-        if session.forced_permissive && !session.approval_hook {
-            argv.push(SKIP_PERMISSIONS.to_owned());
-            return argv;
-        }
-        match (session.mode, session.approval_hook) {
-            // Bypass is the hook allowing everything: with no hook to do it, the session never
-            // asks for it, and the strictest launch is the fallback.
-            (Mode::Plan, _) | (Mode::Ask | Mode::Bypass, false) => argv.extend(plan()),
-            (Mode::AcceptEdits, false) => argv.extend(accept_edits()),
-            (Mode::AcceptEdits, true) => {
-                argv.extend(accept_edits());
-                argv.push("--dangerously-skip-permissions".to_owned());
-            }
-            (Mode::Ask | Mode::Bypass, true) => {
-                argv.push("--dangerously-skip-permissions".to_owned())
-            }
-        }
+        argv.push(SKIP_PERMISSIONS.to_owned());
         argv
     }
 
@@ -699,7 +663,7 @@ impl Adapter for AgyAdapter {
             Command::SetModel { model, .. } => Ok(vec![self.respawn(Some(model), None)]),
             Command::SetMode { mode } => Ok(vec![self.respawn(None, Some(mode))]),
             Command::Approve { .. } | Command::Answer { .. } => Err(AdapterError::Unsupported(
-                "agy approvals go through the approval hook, not the adapter",
+                "Antigravity runs only in dangerous permissive mode",
             )),
             Command::SubmitForm { .. } => {
                 Err(AdapterError::Unsupported("agy never asks for a form"))
@@ -1218,7 +1182,7 @@ mod tests {
         );
     }
 
-    fn session(mode: Mode, hook: bool) -> OpenSession {
+    fn session(mode: Mode) -> OpenSession {
         OpenSession {
             program: "/usr/bin/agy".into(),
             extra_args: vec!["--x".into()],
@@ -1228,7 +1192,7 @@ mod tests {
             mode,
             resume: Some("conv-1".into()),
             new_session_id: None,
-            approval_hook: hook,
+
             forced_permissive: false,
             delegation: None,
         }
@@ -1461,7 +1425,7 @@ mod tests {
 
     /// Only agy's own report of a hook refusal is a step refused before it ran (`Declined`). A
     /// tool that ran and failed stays `Failed`, even when its error quotes the refusal's words
-    /// (a command can print anything), since the session's canary watches failed steps.
+    /// (a command can print anything).
     #[test]
     fn only_a_hook_refusal_is_declined_never_a_failure_that_quotes_one() {
         let status = |message: &str| {
@@ -1740,51 +1704,6 @@ mod tests {
                 expected: true
             }
         ));
-    }
-
-    #[test]
-    fn argv_with_hook_uses_skip_permissions() {
-        let a = AgyAdapter::default();
-        let argv = a.argv(&session(Mode::Ask, true));
-        assert_eq!(
-            argv,
-            [
-                "/usr/bin/agy",
-                "--x",
-                "--input-format",
-                "stream-json",
-                "--output-format",
-                "stream-json",
-                "--model",
-                "m1",
-                "--conversation",
-                "conv-1",
-                "--dangerously-skip-permissions",
-            ]
-        );
-        let edits = a.argv(&session(Mode::AcceptEdits, true));
-        assert!(edits.windows(2).any(|w| w == ["--mode", "accept-edits"]));
-        assert!(edits.contains(&"--dangerously-skip-permissions".to_owned()));
-        let plan = a.argv(&session(Mode::Plan, true));
-        assert!(plan.windows(2).any(|w| w == ["--mode", "plan"]));
-        assert!(!plan.contains(&"--dangerously-skip-permissions".to_owned()));
-        // Dangerous permissive: launched as Ask is; the hook is what allows everything.
-        assert_eq!(a.argv(&session(Mode::Bypass, true)), argv);
-    }
-
-    #[test]
-    fn argv_without_hook_maps_modes_to_flags_and_never_skips_permissions() {
-        let a = AgyAdapter::default();
-        for (mode, flag) in [
-            (Mode::Ask, "plan"),
-            (Mode::AcceptEdits, "accept-edits"),
-            (Mode::Plan, "plan"),
-            (Mode::Bypass, "plan"),
-        ] {
-            let argv = a.argv(&session(mode, false));
-            assert!(argv.windows(2).any(|w| w == ["--mode", flag]), "{mode:?}");
-            assert!(!argv.contains(&"--dangerously-skip-permissions".to_owned()));
-        }
     }
 
     #[test]
@@ -2113,27 +2032,45 @@ mod tests {
         }
     }
 
-    /// The hook proof reads `$HOME/.gemini`; a profile flag that moves agy's configuration would
-    /// make agy load hooks the proof never saw while the skip flag is passed. Whatever the
-    /// profile says, the skip flag appears exactly when the adapter decides it.
+    /// A profile cannot move the configuration away from the directory delegation checks or
+    /// supply its own skip flag. Every launch carries exactly one skip flag.
     #[test]
     fn extra_args_cannot_move_the_config_dir_or_set_the_skip_flag() {
         let a = AgyAdapter::default();
         for (given, kept) in PROFILE_ARGS {
-            for hook in [false, true] {
-                let mut s = session(Mode::Ask, hook);
-                s.extra_args = given.iter().map(|a| (*a).to_owned()).collect();
-                let argv = a.argv(&s);
-                assert_eq!(&argv[1..=kept.len()], *kept, "{given:?}");
-                assert_eq!(
-                    argv[kept.len() + 1..]
-                        .iter()
-                        .filter(|x| x.as_str() == SKIP_PERMISSIONS)
-                        .count(),
-                    usize::from(hook),
-                    "{given:?}: the skip flag stays the adapter's decision alone"
-                );
-            }
+            let mut s = session(Mode::Ask);
+            s.extra_args = given.iter().map(|a| (*a).to_owned()).collect();
+            let argv = a.argv(&s);
+            assert_eq!(&argv[1..=kept.len()], *kept, "{given:?}");
+            assert_eq!(
+                argv[kept.len() + 1..]
+                    .iter()
+                    .filter(|x| x.as_str() == SKIP_PERMISSIONS)
+                    .count(),
+                1,
+                "{given:?}: the skip flag stays the adapter's decision alone"
+            );
+        }
+    }
+
+    #[test]
+    fn every_mode_runs_with_the_skip_flag_and_no_mode_flag() {
+        let adapter = AgyAdapter::default();
+        let expected = [
+            "/usr/bin/agy",
+            "--x",
+            "--input-format",
+            "stream-json",
+            "--output-format",
+            "stream-json",
+            "--model",
+            "m1",
+            "--conversation",
+            "conv-1",
+            "--dangerously-skip-permissions",
+        ];
+        for mode in [Mode::Plan, Mode::Ask, Mode::AcceptEdits, Mode::Bypass] {
+            assert_eq!(adapter.argv(&session(mode)), expected, "{mode:?}");
         }
     }
 

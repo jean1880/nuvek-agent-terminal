@@ -133,9 +133,6 @@ impl Inner {
             self.pre_init_prompts.borrow_mut().truncate(kept_before);
             return ScheduledOutcome::Busy("the agent process is not ready");
         }
-        if let Some(pending) = self.starting.borrow_mut().as_mut() {
-            pending.has_scheduled = true;
-        }
 
         // Scheduled runs are autonomous: never call `user_spoke()` or reset `unattended_runs`.
         // Cancel any deferred "Continue in" target now that this turn moved forward,

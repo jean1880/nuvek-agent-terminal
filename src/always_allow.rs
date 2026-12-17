@@ -11,7 +11,7 @@
 //! `cargo test` rule. An incoming argv that carries an option able to run other code
 //! ([`exec_option`]) never matches, and a prefix rule never extends a program that runs its own
 //! arguments. Paths are canonicalised and must pass agy's containment check
-//! ([`crate::approval_server::path_auto_matchable`]). Commands that carry a secret (as
+//! ([`crate::tool_policy::path_auto_matchable`]). Commands that carry a secret (as
 //! [`agent_core::redact`] sees them, in the raw text or the joined argv) are never remembered and
 //! never auto-match. Every rule goes through [`decide`], which re-checks what may be kept for the
 //! scope asked for ([`Rule::check`]) whatever button the card showed.
@@ -651,7 +651,7 @@ pub fn session_widening(action: &Action, ctx: &Context) -> Option<Vec<String>> {
 ///   project folder elsewhere in home (`~/scripts/crates/x/src`) widens, while `~/git` (every
 ///   repository), `~/bin` (on PATH), `/tmp`, `/etc` and `/run` never do;
 /// - this call itself is not one a folder rule may match (a sensitive file or a link out:
-///   [`crate::approval_server::folder_auto_matchable`]), so the call that makes the rule is
+///   [`crate::tool_policy::folder_auto_matchable`]), so the call that makes the rule is
 ///   always one it covers.
 ///
 /// What [`decide`] keeps and the card says, from one place.
@@ -670,7 +670,7 @@ pub fn session_folder(action: &Action, ctx: &Context) -> Option<PathBuf> {
     {
         return None;
     }
-    let file = crate::approval_server::canonical_target(&full);
+    let file = crate::tool_policy::canonical_target(&full);
     let folder = file.parent()?.to_owned();
     if folder_too_broad(&folder, home) {
         return None;
@@ -686,7 +686,7 @@ pub fn session_folder(action: &Action, ctx: &Context) -> Option<PathBuf> {
         }
     }
     (folder_identity(&folder).is_some()
-        && crate::approval_server::folder_auto_matchable(&full, &folder, Some(home)))
+        && crate::tool_policy::folder_auto_matchable(&full, &folder, Some(home)))
     .then_some(folder)
 }
 
@@ -870,7 +870,7 @@ fn has_option_checks(program: &str) -> bool {
 /// being out of the agent's reach. Every such program is defined in `.git/config` or the home
 /// dotfiles (`~/.gitconfig`, `~/.config/git`; a `.gitattributes` file only selects a driver
 /// defined there), and those are sensitive edit targets
-/// ([`crate::approval_server::path_auto_matchable`]): only a rule the user chose, warned that
+/// ([`crate::tool_policy::path_auto_matchable`]): only a rule the user chose, warned that
 /// the file is sensitive, lets an edit of one through unasked.
 pub fn exec_option(argv: &[String]) -> Option<&str> {
     let program = basename(argv.first()?);
@@ -1011,7 +1011,7 @@ impl ActionKind {
 
     /// The kind of a provider's tool name (agy, Claude or Codex), if it is one rules cover.
     pub fn of_tool(tool: &str) -> Option<Self> {
-        use crate::approval_server::{classify, ToolClass};
+        use crate::tool_policy::{classify, ToolClass};
         match tool {
             "run_command" | "Bash" | "bash" | "command_execution" => Some(Self::Shell),
             "call_mcp_tool" => Some(Self::Mcp),
@@ -1090,7 +1090,7 @@ impl Action {
 
     /// The action an approval request describes (`tool` and `input` as the agent sent them), or
     /// `None` when no rule can describe it. A file call must name exactly one path, counting
-    /// every path argument the call carries ([`crate::approval_server::named_paths`] plus
+    /// every path argument the call carries ([`crate::tool_policy::named_paths`] plus
     /// `notebook_path`): two different paths, a non-text path value or none at all is `None`.
     pub fn of(tool: &str, input: &Value) -> Option<Self> {
         if tool == agent_core::local_mcp::APPROVAL_TOOL {
@@ -1102,7 +1102,7 @@ impl Action {
         }
         let kind = ActionKind::of_tool(tool)?;
         let path = || -> Option<String> {
-            let named = crate::approval_server::named_paths(input)?;
+            let named = crate::tool_policy::named_paths(input)?;
             if named.is_empty() {
                 // A Codex patch names its files only in the changes the adapter attaches; no
                 // other tool has such a fallback.
@@ -1130,7 +1130,7 @@ impl Action {
                 }
                 // agy matches argument names without regard to case and acts on the last one,
                 // so every spelling present must agree.
-                use crate::approval_server::sole_str;
+                use crate::tool_policy::sole_str;
                 let server = sole_str(input, &["ServerName", "server_name", "server"])?;
                 let tool = sole_str(input, &["ToolName", "tool_name", "tool", "Name"])?;
                 Some(Self::Mcp {
@@ -1201,11 +1201,11 @@ impl Context<'_> {
 
     /// Inside the workspace, no `..`, no symlink on the way, not a sensitive target.
     fn path_ok(&self, path: &Path) -> bool {
-        crate::approval_server::path_auto_matchable(path, self.workspace, self.home)
+        crate::tool_policy::path_auto_matchable(path, self.workspace, self.home)
     }
 
     /// Whether a read command stays in the workspace, as far as its words say: its working
-    /// directory and every path it names pass [`crate::approval_server::read_auto_matchable`]
+    /// directory and every path it names pass [`crate::tool_policy::read_auto_matchable`]
     /// (inside, no `..`, no symlink, not a secret, not under `.git`, not a home dotfile). A path
     /// is a plain argument, the value of `--opt=value`, the rest of a short option cluster
     /// (`-f.env`), and the path part of a git `<rev>:<path>` (no hidden part at all there).
@@ -1221,7 +1221,7 @@ impl Context<'_> {
         let readable = |word: &str| {
             !word.starts_with('~')
                 && self.absolute(word).is_some_and(|p| {
-                    crate::approval_server::read_auto_matchable(&p, self.workspace, self.home)
+                    crate::tool_policy::read_auto_matchable(&p, self.workspace, self.home)
                 })
         };
         // git names a file in a revision as `<rev>:<path>` (`git show HEAD:.env`).
@@ -1285,7 +1285,7 @@ impl Context<'_> {
         };
         let path = named_path
             .as_deref()
-            .map(crate::approval_server::canonical_target);
+            .map(crate::tool_policy::canonical_target);
         Probe {
             local: self.driver == "local",
             workspace_key: self.workspace_key(),
@@ -1316,7 +1316,7 @@ pub enum Target {
     /// A canonical absolute folder: an edit of any file below it. "Allow for session" on an edit
     /// keeps the file's folder ([`session_folder`]); a typed edit pattern ending in `/` is one.
     /// Session only ([`Rule::check`]); matched through
-    /// [`crate::approval_server::folder_auto_matchable`] (no `..`, no link out, not sensitive).
+    /// [`crate::tool_policy::folder_auto_matchable`] (no `..`, no link out, not sensitive).
     ///
     /// `identity` is the folder's device and inode when the grant was made ([`folder_identity`]),
     /// and `handle` holds the folder open from then on ([`FolderHandle`]). A rule matches only
@@ -1493,7 +1493,7 @@ impl Rule {
                 }
                 (
                     Target::Path {
-                        path: crate::approval_server::canonical_target(&full)
+                        path: crate::tool_policy::canonical_target(&full)
                             .to_string_lossy()
                             .into_owned(),
                     },
@@ -1571,7 +1571,7 @@ impl Rule {
         }
         if let Target::Path { path: p } | Target::Dir { dir: p, .. } = &mut self.target {
             // Outside the workspace or sensitive is the user's call ([`Self::warnings`]).
-            let canonical = crate::approval_server::canonical_target(Path::new(p));
+            let canonical = crate::tool_policy::canonical_target(Path::new(p));
             *p = canonical.to_string_lossy().into_owned();
         }
         // A typed folder is the user's choice, but never `/`, home or above it, and never without
@@ -1749,7 +1749,7 @@ impl Rule {
                 (Some(p), Some(home)) => {
                     let dir = Path::new(dir);
                     folder_still_granted(handle.identity(), folder_identity(dir), *identity)
-                        && crate::approval_server::folder_auto_matchable(p, dir, Some(home))
+                        && crate::tool_policy::folder_auto_matchable(p, dir, Some(home))
                 }
                 _ => false,
             },
@@ -4623,9 +4623,8 @@ mod tests {
         assert!(matches!(&ls.target, Target::Argv { prefix: false, .. }));
 
         // The card says the session pattern only when this call is one it covers (review #5).
-        let note = |command: &str| {
-            crate::approval_server::card_note(&shell(command), &at_root, true, false)
-        };
+        let note =
+            |command: &str| crate::tool_policy::card_note(&shell(command), &at_root, true, false);
         assert_eq!(
             note("zsh -lc 'git log -5'").as_deref(),
             Some("“Allow for session” allows `git log …` in this workspace")
@@ -5230,7 +5229,7 @@ mod tests {
             assert!(!rule.matches(&edit(&refused), &c), "{refused:?}");
         }
         assert!(!rule.matches(&shell("cat a.rs"), &c));
-        let note = crate::approval_server::card_note(&a, &c, true, false).expect("note");
+        let note = crate::tool_policy::card_note(&a, &c, true, false).expect("note");
         assert!(
             note.contains(&format!("allows edits in {}/", src.display())),
             "the card names the folder"
@@ -5282,7 +5281,7 @@ mod tests {
         assert!(matches!(elsewhere.target, Target::Dir { .. }));
         assert!(!elsewhere.warnings(Scope::Session, Some(&c)).is_empty());
         assert!(rule.warnings(Scope::Session, Some(&c)).is_empty());
-        let note = crate::approval_server::card_note(&there, &c, true, false).expect("note");
+        let note = crate::tool_policy::card_note(&there, &c, true, false).expect("note");
         assert!(
             note.contains("outside this thread's workspace"),
             "the card says the folder is outside the workspace"

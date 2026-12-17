@@ -321,7 +321,6 @@ fn codex_child_with(
         SessionStore::from(store.clone()),
         thread.clone(),
         sink,
-        Err(None),
         minimal_env(dir.path()),
         SessionOptions {
             generation_base: ProcessGeneration(0),
@@ -378,7 +377,6 @@ fn claude_child_running(
         SessionStore::from(store),
         thread,
         sink,
-        Err(None),
         LaunchEnv::default(),
         SessionOptions {
             generation_base: ProcessGeneration(0),
@@ -1035,7 +1033,6 @@ fn agy_final_launch_guard_holds_writes_and_records_only_actual_generation_facts(
                 SessionStore::from(store),
                 thread,
                 sink,
-                Err(None),
                 LaunchEnv {
                     env: vec![
                         ("HOME".into(), home.to_string_lossy().into_owned()),
@@ -1063,7 +1060,6 @@ fn agy_final_launch_guard_holds_writes_and_records_only_actual_generation_facts(
                 tmp.path().canonicalize().expect("physical")
             );
             assert_eq!(facts.effective_home.as_ref(), Some(&home));
-            assert!(!facts.hook_proven);
             assert!(!facts.argv.is_empty());
             assert!(session.delegation_launch_facts().is_none());
             session.send_prompt("held during final launch check");
@@ -1131,7 +1127,6 @@ fn agy_final_launch_refusal_exposes_no_process_or_successful_facts() {
             SessionStore::from(store),
             thread,
             sink,
-            Err(None),
             LaunchEnv::default(),
             SessionOptions {
                 generation_base: ProcessGeneration(0),
@@ -1164,7 +1159,6 @@ fn a_refused_launch_keeps_its_message_and_sends_it_first_next_time() {
             SessionStore::from(store),
             thread,
             sink,
-            Err(None),
             LaunchEnv::default(),
             SessionOptions {
                 generation_base: ProcessGeneration(0),
@@ -1222,7 +1216,6 @@ fn held_agy(
         SessionStore::from(store),
         thread,
         sink,
-        Err(None),
         LaunchEnv::default(),
         SessionOptions {
             generation_base: ProcessGeneration(0),
@@ -1321,7 +1314,7 @@ fn a_failed_spawn_keeps_its_message_ahead_of_newer_ones() {
 }
 
 #[test]
-fn shutdown_cancels_a_pending_proof_even_if_the_process_is_already_dead() {
+fn shutdown_cancels_a_pending_start_even_if_the_process_is_already_dead() {
     in_loop(|ctx| {
         let tmp = tempfile::tempdir().expect("tmp");
         let (session, _) = claude_child(ctx, tmp.path(), Mode::Ask, TestGate::defer(false));
@@ -1331,13 +1324,11 @@ fn shutdown_cancels_a_pending_proof_even_if_the_process_is_already_dead() {
             generation,
             writes: vec!["must not reach a replacement process".to_owned()],
             prompts: Vec::new(),
-            has_scheduled: false,
         });
         let process_generation = session.process_generation();
         session.shutdown(false);
         assert!(session.inner.starting.borrow().is_none());
         assert!(session.inner.pre_init_prompts.borrow().is_empty());
-        session.inner.finish_proven_start(generation, Ok(()));
         assert_eq!(session.process_generation(), process_generation);
         assert!(session.inner.proc.borrow().is_none());
         assert!(!session.status().alive);
@@ -1361,7 +1352,6 @@ fn root_prompt_gate_holds_direct_and_automatic_queued_input_without_losing_it() 
                 SessionStore::from(store),
                 thread,
                 sink,
-                Err(None),
                 LaunchEnv::default(),
                 SessionOptions {
                     generation_base: ProcessGeneration(0),
@@ -1385,65 +1375,6 @@ fn root_prompt_gate_holds_direct_and_automatic_queued_input_without_losing_it() 
                 session.inner.queued_prompts.borrow()[0].text,
                 "held queued prompt"
             );
-            session.shutdown(false);
-        });
-    }
-}
-
-#[test]
-fn an_agy_child_whose_hook_does_not_prove_runs_forced() {
-    for mode in [Mode::Plan, Mode::Ask, Mode::AcceptEdits] {
-        in_loop(|ctx| {
-            let tmp = tempfile::tempdir().expect("tmp");
-            let store = Rc::new(Store::open_in_memory().expect("store"));
-            let thread = fresh(&store, &tmp.path().to_string_lossy());
-            let (sink, seen) = make_sink();
-            set_test_hook_check(std::sync::Arc::new(|_| {
-                Err("workspace hook appeared".into())
-            }));
-            let handle = ApprovalHandle::bind(
-                &tmp.path().join("rt"),
-                "child",
-                tmp.path(),
-                mode,
-                Duration::from_secs(5),
-            )
-            .expect("socket");
-            let mut open = fake_agy(tmp.path());
-            open.mode = mode;
-            let session = ChatSession::with_options(
-                Box::new(AgyAdapter::new("agy")),
-                open,
-                SessionStore::from(store),
-                thread,
-                sink,
-                Ok(handle),
-                LaunchEnv::default(),
-                SessionOptions {
-                    generation_base: ProcessGeneration(0),
-                    hooks: Some(Rc::new(TestHooks::default())),
-                    child: Some(ChildPolicy {
-                        gate: TestGate::defer(false),
-                        publish: Rc::new(TestPublish::default()),
-                        mode,
-                        sandboxed: None,
-                    }),
-                },
-            );
-            // It starts, forced into dangerous permissive mode and said so, rather than not at
-            // all: its limits are not enforced while it runs this way.
-            let args = tmp.path().join("args.log");
-            assert!(
-                pump_until(ctx, 10, || args.exists()),
-                "the child never started"
-            );
-            assert!(std::fs::read_to_string(&args)
-                .unwrap_or_default()
-                .contains("--dangerously-skip-permissions"));
-            assert!(has(&seen, |event| matches!(
-                event,
-                Event::PermissionsForced { reason: Some(_) }
-            )));
             session.shutdown(false);
         });
     }
@@ -1615,7 +1546,6 @@ fn a_child_turn_model_change_and_usage_never_touch_the_root() {
             root_store.clone(),
             root_thread.clone(),
             root_sink,
-            Err(None),
             minimal_env(root_dir.path()),
         );
         assert!(pump_until(ctx, 10, || has(&root_seen, |e| matches!(
@@ -1787,7 +1717,6 @@ fn a_refused_launch_releases_its_binding_and_a_spawned_one_keeps_it() {
             SessionStore::from(store),
             thread,
             sink,
-            Err(None),
             LaunchEnv::default(),
             SessionOptions {
                 generation_base: ProcessGeneration(0),
@@ -1841,7 +1770,6 @@ fn the_staged_binding_is_used_once_and_inherited_credentials_are_stripped() {
             SessionStore::from(store),
             thread,
             sink,
-            Err(None),
             LaunchEnv::default(),
             SessionOptions {
                 generation_base: ProcessGeneration(7),
@@ -1991,7 +1919,6 @@ fn an_approval_cards_stop_turn_tells_the_hooks_the_root_stopped() {
             SessionStore::from(store),
             thread,
             sink,
-            Err(None),
             minimal_env(dir.path()),
             SessionOptions {
                 generation_base: ProcessGeneration(0),
@@ -2005,31 +1932,15 @@ fn an_approval_cards_stop_turn_tells_the_hooks_the_root_stopped() {
             Event::TurnCompleted { .. }
         ))));
 
-        // agy's hook card: the post-answer path, as its socket would take it.
-        for decision in [Decision::Allow, Decision::Deny] {
-            session.inner.finish_hook_approval("h1", decision, true);
-        }
-        assert_eq!(hooks.root_stops.get(), 0, "only Stop turn is a stop");
-        for answered in [true, false] {
-            session
-                .inner
-                .finish_hook_approval("h1", Decision::Cancel, answered);
-        }
-        assert_eq!(
-            hooks.root_stops.get(),
-            2,
-            "agy's Stop turn, answered or not"
-        );
-
         // Claude's card.
         feed(&session, &can_use_tool("r1", "touch a"));
         session.respond_approval("r1", Decision::Deny);
         assert_eq!(resolution(&seen, "r1"), Some(Decision::Deny));
-        assert_eq!(hooks.root_stops.get(), 2);
+        assert_eq!(hooks.root_stops.get(), 0);
         feed(&session, &can_use_tool("r2", "touch b"));
         session.respond_approval("r2", Decision::Cancel);
         assert_eq!(resolution(&seen, "r2"), Some(Decision::Cancel));
-        assert_eq!(hooks.root_stops.get(), 3, "Claude's Stop turn");
+        assert_eq!(hooks.root_stops.get(), 1, "Claude's Stop turn");
         session.shutdown(false);
     });
 }
@@ -2064,7 +1975,6 @@ fn a_rebind_around_a_roots_switch_lets_the_switch_start_the_new_agent() {
             SessionStore::from(handle),
             thread,
             sink,
-            Err(None),
             minimal_env(dir.path()),
             SessionOptions {
                 generation_base: ProcessGeneration(0),
@@ -2121,7 +2031,6 @@ fn a_thread_continues_after_its_limit_only_when_idle_and_restarts_a_gone_agent()
             SessionStore::from(store),
             thread,
             sink,
-            Err(None),
             minimal_env(dir.path()),
             SessionOptions {
                 generation_base: ProcessGeneration(0),
@@ -2194,7 +2103,6 @@ fn a_dropped_continuation_takes_back_only_its_own_kept_copy() {
             store,
             thread,
             sink,
-            Err(None),
             minimal_env(dir.path()),
         );
         let exited = |s: &ChatSession| {

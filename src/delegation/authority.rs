@@ -16,7 +16,7 @@ use serde_json::Value;
 
 use super::seam::{ApprovalGate, AuthorityParams, Effect, GateVerdict, LiveAuthority};
 use crate::always_allow::Action;
-use crate::approval_server::{
+use crate::tool_policy::{
     canonical_target, classify, classify_call, edit_targets, path_auto_matchable,
     read_auto_matchable, sole_str, ToolClass,
 };

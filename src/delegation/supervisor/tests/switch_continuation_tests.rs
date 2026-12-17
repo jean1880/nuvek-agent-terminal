@@ -251,7 +251,6 @@ async fn busy_root(
         mode: Mode::Ask,
         resume: None,
         new_session_id: None,
-        approval_hook: false,
         forced_permissive: false,
         delegation: None,
     };
@@ -268,7 +267,6 @@ async fn busy_root(
                 }
             })
         },
-        Err(None),
         crate::agent_proc::AgentEnv::default(),
         crate::delegation::seam::SessionOptions {
             generation_base: sup.root_generation_base(&thread),
@@ -291,7 +289,6 @@ async fn busy_root(
             default_model: None,
             default_effort: None,
             env: crate::agent_proc::AgentEnv::default(),
-            approval: Err(None),
         })
     }));
     sup.attach_root_session(&thread, Rc::downgrade(&session));

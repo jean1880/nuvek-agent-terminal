@@ -156,10 +156,6 @@ impl AgentTerminalWindow {
                 .build();
             group.add(&self.agent_enabled_row(driver, dialog));
             group.add(&self.agent_account_row(driver, dialog));
-            if driver == Driver::Agy {
-                // Read-only: setup shows the hook and the entry to copy, and never writes it.
-                self.add_hook_rows(&group);
-            }
             page.add(&group);
         }
         let threads = adw::PreferencesGroup::builder()

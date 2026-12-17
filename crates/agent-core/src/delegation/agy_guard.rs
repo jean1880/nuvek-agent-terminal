@@ -70,7 +70,6 @@ pub enum L2Refusal {
     ArgvRedirect(String),
     EnvRedirect(String),
     HomeMismatch,
-    AllowRulesMissing(Vec<String>),
     WorkspaceSource(String),
     Unreadable(String),
     ScanLimit,
@@ -85,9 +84,6 @@ impl std::fmt::Display for L2Refusal {
             }
             Self::EnvRedirect(name) => write!(f, "{name} moves its configuration"),
             Self::HomeMismatch => f.write_str("its home folder could not be verified"),
-            Self::AllowRulesMissing(rules) => {
-                write!(f, "its settings lack the allow rules {}", rules.join(", "))
-            }
             Self::WorkspaceSource(path) => write!(f, "the workspace declares {path}"),
             Self::Unreadable(path) => write!(f, "{path} could not be read"),
             Self::ScanLimit => f.write_str("the workspace's .agents folder is too large to check"),
@@ -150,23 +146,6 @@ pub fn l2_directories(physical_cwd: &Path, toplevel: Option<&Path>) -> Vec<PathB
         },
         None => all,
     }
-}
-
-/// The allow rules missing from agy's `settings.json` (`permissions.allow`). Unparsable JSON
-/// is a refusal.
-pub fn allow_rules_missing(settings_json: &str) -> Result<Vec<&'static str>, L2Refusal> {
-    let v: serde_json::Value = serde_json::from_str(settings_json)
-        .map_err(|_| L2Refusal::Unreadable("antigravity-cli/settings.json".into()))?;
-    let present: Vec<&str> = v
-        .get("permissions")
-        .and_then(|p| p.get("allow"))
-        .and_then(|a| a.as_array())
-        .map(|a| a.iter().filter_map(|r| r.as_str()).collect())
-        .unwrap_or_default();
-    Ok(ALLOW_RULES
-        .into_iter()
-        .filter(|r| !present.contains(r))
-        .collect())
 }
 
 /// The ppid in `/proc/<pid>/stat`, parsed after the LAST `)` (comm may hold spaces and
@@ -258,9 +237,6 @@ mod tests {
             .collect();
         assert_eq!(required, ALLOW_RULES.to_vec());
         assert_eq!(allow_rule(ToolName::ShowImage), IMAGE_ALLOW_RULE);
-        // A settings file with the delegation rules only (an earlier registration) misses none.
-        let earlier = serde_json::json!({"permissions": {"allow": ALLOW_RULES}}).to_string();
-        assert_eq!(allow_rules_missing(&earlier), Ok(vec![]));
         assert!(WORKSPACE_SOURCE_NAMES.contains(&"sidecars.json"));
         assert!(WORKSPACE_SOURCE_NAMES.contains(&"sidecars"));
     }
@@ -353,19 +329,6 @@ mod tests {
         );
         let foreign_top = l2_directories(Path::new("/r/a"), Some(Path::new("/elsewhere")));
         assert_eq!(foreign_top.last(), Some(&PathBuf::from("/")));
-    }
-
-    #[test]
-    fn allow_rules_missing_lists_absent_rules() {
-        let all = serde_json::json!({"permissions": {"allow": ALLOW_RULES}}).to_string();
-        assert_eq!(allow_rules_missing(&all), Ok(vec![]));
-        let some = serde_json::json!({"permissions": {"allow": &ALLOW_RULES[..6]}}).to_string();
-        assert_eq!(allow_rules_missing(&some), Ok(ALLOW_RULES[6..].to_vec()));
-        assert_eq!(allow_rules_missing("{}"), Ok(ALLOW_RULES.to_vec()));
-        assert!(matches!(
-            allow_rules_missing("{not json"),
-            Err(L2Refusal::Unreadable(_))
-        ));
     }
 
     #[test]

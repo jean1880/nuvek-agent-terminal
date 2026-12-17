@@ -157,16 +157,15 @@ impl Driver {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
-    /// Ask before edits and commands (Claude `default`; agy: hook asks for everything gated).
+    /// Ask before edits and commands (Claude `default`).
     #[default]
     Ask,
-    /// Edits allowed, commands ask (Claude `acceptEdits`; agy `--mode accept-edits` + hook).
+    /// Edits allowed, commands ask (Claude `acceptEdits`).
     AcceptEdits,
-    /// Read-only planning (Claude `plan`; agy `--mode plan`).
+    /// Read-only planning (Claude `plan`).
     Plan,
     /// Dangerous permissive mode: every request is approved without asking (Claude
-    /// `bypassPermissions`; Codex `never` + `dangerFullAccess`; agy the skip flag with the hook
-    /// allowing everything); a delegated worker's approvals are answered Allow on its behalf,
+    /// `bypassPermissions`; Codex `never` + `dangerFullAccess`); a delegated worker's approvals are answered Allow on its behalf,
     /// though the worker never runs in it. Session-only: never stored as a choice or a default,
     /// and a new process (reopen, fork, agent switch) never starts in it
     /// ([`Mode::session_safe`]).
@@ -268,7 +267,7 @@ mod open_session_tests {
             mode: Mode::Ask,
             resume: None,
             new_session_id: None,
-            approval_hook: false,
+
             forced_permissive: false,
             delegation: Some(DelegationBinding {
                 command: "/usr/bin/agent-terminal".into(),
@@ -310,10 +309,6 @@ pub struct OpenSession {
     /// Native id to create with (Claude `--session-id=`); agy assigns its own.
     #[serde(default)]
     pub new_session_id: Option<String>,
-    /// The app's approval hook is installed and its socket is exported to this process.
-    /// agy only: without it the adapter must not use `--dangerously-skip-permissions`.
-    #[serde(default)]
-    pub approval_hook: bool,
     /// agy only: no approval hook gates this process, and it runs in dangerous permissive mode
     /// anyway, said so in the thread (the app's "forced" state), rather than not at all or in a
     /// mode that cannot run commands.

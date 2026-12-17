@@ -86,7 +86,6 @@ pub(super) async fn root_session(
         mode: Mode::Ask,
         resume: None,
         new_session_id: None,
-        approval_hook: false,
         forced_permissive: false,
         delegation: None,
     };
@@ -104,7 +103,6 @@ pub(super) async fn root_session(
         },
         thread.clone(),
         sink,
-        Err(None),
         crate::agent_proc::AgentEnv::default(),
         crate::delegation::seam::SessionOptions {
             generation_base: sup.root_generation_base(&thread),

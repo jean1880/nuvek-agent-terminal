@@ -14,7 +14,7 @@ use agent_core::event::{Envelope, Event};
 use agent_kit::store::ThreadId;
 use tracing::{info, warn};
 
-use super::{Approval, ChatSession, InFlight, Inner, LaunchEnv, SessionStore};
+use super::{ChatSession, InFlight, Inner, LaunchEnv, SessionStore};
 use crate::agent_proc::{ExitWatch, StopPhase};
 use crate::chat::{ChatBackend, EnvelopeSink};
 use crate::delegation::seam::{DelegatedInput, DelegatedOutcome, InputSource, SessionOptions};
@@ -92,11 +92,10 @@ impl ChatSession {
         store: SessionStore,
         thread: ThreadId,
         sink: EnvelopeSink,
-        approval: Approval,
         env: LaunchEnv,
         opts: SessionOptions,
     ) -> Rc<Self> {
-        Self::build(adapter, open, store, thread, sink, approval, env, opts)
+        Self::build(adapter, open, store, thread, sink, env, opts)
     }
 
     /// Names the worker this session is (a root principal or a supervised child): the
@@ -381,7 +380,7 @@ impl Inner {
     }
 
     /// Revocation: every open approval ends. Claude and Codex requests are answered Deny (with
-    /// the reason), agy's are denied and expired by its socket, and a Codex permission card
+    /// the reason), and a Codex permission card
     /// still being checked on disk is answered Deny without being shown.
     fn expire_approvals(self: &Rc<Self>, reason: &str) {
         let message = if reason.is_empty() {
@@ -389,11 +388,8 @@ impl Inner {
         } else {
             reason.to_owned()
         };
-        if let Some(handle) = self.approval() {
-            handle.expire_all(&message);
-        }
         if self.adapter.borrow().driver() == Driver::Agy {
-            // agy's cards are its socket's, all expired above.
+            // agy runs forced and has no tool approval cards.
             self.open_approvals.borrow_mut().clear();
             return;
         }

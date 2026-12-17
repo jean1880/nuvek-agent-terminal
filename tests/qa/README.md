@@ -80,8 +80,7 @@ comments, absolute paths (no `~` or `$HOME`).
 | `COVERAGE_FLOOR` | `make coverage`'s minimum line coverage |
 
 **Never set these yourself.** The app sets them for the agent processes it starts, and tests
-check that it does: `AGENT_TERMINAL_APPROVAL_SOCKET` (agy's approval hook), `AGENT_TERMINAL_HOOK_BIN`
-(set from the running binary), `AGENT_TERMINAL_DELEGATION_ENDPOINT`, `_INSTANCE`, `_CAP` and
+check that it does: `AGENT_TERMINAL_DELEGATION_ENDPOINT`, `_INSTANCE`, `_CAP` and
 `_APP_PID` (delegated workers), and `AGENT_TERMINAL_RESTART_FIXTURE` (a test re-running itself as
 a child process).
 
@@ -156,7 +155,7 @@ Capture a 950×650 clip of the window.
 - **Nothing installed** (`setup-nothing-installed.png`): seed profiles whose commands
   are absolute paths that do not exist, such as `/nonexistent/claude`. The file name still
   picks the agent.
-- **Signed out** (`setup-signin.png`, `setup-agy-hook.png`, `setup-approvals.png`): seed
+- **Signed out** (`setup-signin.png`, `setup-approvals.png`): seed
   the default commands, each with an `env_file` that only exports `HOME` to an empty
   scratch directory. The account probes then find no sign-in, and no real account name
   can reach a picture. Never capture a signed-in account row.

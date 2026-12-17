@@ -3294,7 +3294,7 @@ impl ApprovalCard {
         self.buttons.set_sensitive(sensitive);
         set_row_visible(&self.buttons, show_buttons);
         // While the choice is open, say what the remembering buttons keep: the gate wrote it
-        // (`approval_server::card_note`), judged where the call runs.
+        // (`tool_policy::card_note`), judged where the call runs.
         let remembering = a.options.contains(&Decision::AllowForSession)
             || a.options.contains(&Decision::AllowAlways);
         match a
@@ -3624,7 +3624,7 @@ pub(crate) fn build_approval_suggestions(
                 });
             }
         }
-    } else if crate::approval_server::classify(tool) == crate::approval_server::ToolClass::Edit {
+    } else if crate::tool_policy::classify(tool) == crate::tool_policy::ToolClass::Edit {
         let p = std::path::Path::new(initial);
         if let Some(parent) = p.parent() {
             let p_str = parent.to_string_lossy();

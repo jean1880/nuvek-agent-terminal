@@ -1,5 +1,5 @@
 //! Preferences → Agents: each chat agent's command, arguments, env file, model provider,
-//! defaults and on/off, the default agent for new threads, and agy's approval-hook status.
+//! defaults and on/off, the default agent for new threads.
 //!
 //! Every row applies on change and persists through the shared config (atomic writes). Rows
 //! that can hold an invalid value say so inline and do not persist it. An agent's settings live
@@ -2441,8 +2441,8 @@ impl AgentTerminalWindow {
         let mode_row = self.choice_row(
             "Default Mode",
             if driver == Driver::Agy {
-                "New threads start here; a thread keeps its own. Without the approval hook, \
-                 Ask before edits runs as Plan"
+                "Your choice is kept for this thread. Antigravity runs only in dangerous \
+                 permissive mode: it runs commands and edits files without asking"
             } else {
                 "New threads start here; a thread keeps its own"
             },
@@ -2493,131 +2493,7 @@ impl AgentTerminalWindow {
         group.add(&effort_row);
 
         if driver == Driver::Agy {
-            self.add_hook_rows(group);
             group.add(&always_allowed_rows());
-        }
-    }
-
-    /// agy's approval hook: whether hooks.json installs it, the entry to add, and a Copy button.
-    /// Read-only towards `~/.gemini`: the app never writes the hook file. Shared by Settings →
-    /// Agents and setup.
-    pub(super) fn add_hook_rows(&self, group: &adw::PreferencesGroup) {
-        let entry = crate::hook_config::install_entry_json();
-        let hook = adw::ActionRow::builder()
-            .title("Approval Hook")
-            .subtitle("Checking ~/.gemini/config/hooks.json…")
-            .build();
-        let copy = Button::builder()
-            .icon_name("at-edit-copy-symbolic")
-            .tooltip_text("Copy the hooks.json entry")
-            .valign(Align::Center)
-            .css_classes(["flat"])
-            .build();
-        copy.update_property(&[gtk4::accessible::Property::Label(
-            "Copy the hooks.json entry",
-        )]);
-        let to_copy = entry.clone();
-        copy.connect_clicked(move |b| {
-            b.clipboard().set_text(&to_copy);
-            if let Some(obj) = window_of(b) {
-                obj.imp().show_toast("Copied the hooks.json entry");
-            }
-        });
-        hook.add_suffix(&copy);
-        group.add(&hook);
-
-        let json = Label::builder()
-            .label(&entry)
-            .xalign(0.0)
-            .wrap(true)
-            .wrap_mode(gtk4::pango::WrapMode::WordChar)
-            .selectable(true)
-            .css_classes(["monospace", "caption", "hook-entry"])
-            .margin_top(8)
-            .margin_bottom(8)
-            .margin_start(12)
-            .margin_end(12)
-            .build();
-        let expander = adw::ExpanderRow::builder()
-            .title("Hook Entry")
-            .subtitle(
-                "Not needed: Antigravity runs only in dangerous permissive mode, running \
-                 commands and editing files without asking, and its threads say so. An entry \
-                 already in ~/.gemini/config/hooks.json does nothing and can be removed.",
-            )
-            .build();
-        expander.add_row(&json);
-        group.add(&expander);
-
-        glib::MainContext::default().spawn_local(glib::clone!(
-            #[weak]
-            hook,
-            async move {
-                // Settings checks the home-level installation, never a thread's launch proof.
-                let target = super::threads::agy_hook_target(None).await;
-                let (probe, bound) = blocking_or(
-                    move || {
-                        (
-                            crate::hook_config::probe_settings(&target),
-                            crate::approval_server::socket_bindable(),
-                        )
-                    },
-                    (
-                        crate::hook_config::HookProbe::Unreadable(
-                            "the hooks check panicked".into(),
-                        ),
-                        false,
-                    ),
-                )
-                .await;
-                crate::hook_config::log_verdict(
-                    crate::hook_config::badge(&probe, bound),
-                    &probe,
-                    bound,
-                );
-                let (detail, class) = hook_status(&probe, bound);
-                let detail = format!(
-                    "{detail}\nAny other Antigravity hooks file (home or plugin) must also route \
-                     through this app's approval hook, or Antigravity runs without skipping permissions."
-                );
-                hook.set_subtitle(&detail);
-                hook.remove_css_class("error");
-                hook.remove_css_class("warning");
-                if let Some(class) = class {
-                    hook.add_css_class(class);
-                }
-            }
-        ));
-    }
-}
-
-/// The Approval Hook row's text and style class for a probe of the hooks file and whether the
-/// approval socket can be bound. Every state that is not Ready says why.
-fn hook_status(
-    probe: &crate::hook_config::HookProbe,
-    socket_bound: bool,
-) -> (String, Option<&'static str>) {
-    use crate::hook_config::{HookBadge, HookProbe};
-    match crate::hook_config::badge(probe, socket_bound) {
-        HookBadge::Ready => (
-            "Ready: Hook entry present and runtime directory available.".to_owned(),
-            None,
-        ),
-        HookBadge::Missing => (
-            "Not installed: Antigravity cannot ask before acting until the entry below is added."
-                .to_owned(),
-            Some("error"),
-        ),
-        HookBadge::Unreadable => {
-            let text = match probe {
-                HookProbe::Unreadable(why) => format!("Could not verify: {why}"),
-                // The badge's only other unverified case: installed, with no socket to bind.
-                _ => "Could not verify: the hook entry is present, but no approval socket can \
-                      be bound ($XDG_RUNTIME_DIR is unset or not a directory). Treat \
-                      Antigravity as ungated."
-                    .to_owned(),
-            };
-            (text, Some("warning"))
         }
     }
 }
@@ -2985,25 +2861,6 @@ pub(super) mod tests {
         *timer.pending.borrow_mut() = Some(std::boxed::Box::new(move || seen.set(true)));
         drop(timer);
         assert!(saved.get());
-    }
-
-    #[test]
-    fn a_hook_with_no_bindable_socket_says_why_it_is_unverified() {
-        use crate::hook_config::HookProbe;
-        // The entry is installed, but $XDG_RUNTIME_DIR is unusable, so no socket can be bound.
-        let (text, class) = hook_status(&HookProbe::Installed, false);
-        assert_eq!(class, Some("warning"));
-        assert!(text.contains("socket"), "no reason given: {text}");
-        assert!(text.contains("XDG_RUNTIME_DIR"), "no reason given: {text}");
-        assert!(text.contains("ungated"), "{text}");
-        // An unreadable file still names its own reason; ready and missing are unchanged.
-        let (text, _) = hook_status(&HookProbe::Unreadable("permission denied".into()), true);
-        assert_eq!(text, "Could not verify: permission denied");
-        assert_eq!(hook_status(&HookProbe::Installed, true).1, None);
-        assert_eq!(
-            hook_status(&HookProbe::Missing("no entry".into()), true).1,
-            Some("error")
-        );
     }
 
     #[test]

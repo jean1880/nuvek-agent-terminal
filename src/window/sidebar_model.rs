@@ -1113,7 +1113,7 @@ pub fn forbids_unasked_edits(wanted: Option<Mode>) -> bool {
 
 /// The agent an automatic handoff from `from` lands on (a rate-limit or unavailable banner, a
 /// bare `/handoff`), and whether it would edit files unasked. While `agy_cannot_ask` (the thread
-/// forbids unasked edits, see [`forbids_unasked_edits`], and agy's approval hook is not proven),
+/// forbids unasked edits, see [`forbids_unasked_edits`], and agy cannot ask before acting),
 /// agy is skipped: it would apply edits on its own, in every mode, Plan included. It is still
 /// returned, flagged, when no other agent is usable, so the caller can say so and confirm rather
 /// than offer nothing.

@@ -88,12 +88,12 @@ fn a_closed_bridge_says_why_persists_it_and_tells_the_registry() {
     });
 }
 
-/// The live agy failure: a fresh agy child's process starts asynchronously (hook proof, launch
+/// The live agy failure: a fresh agy child's process starts asynchronously (launch
 /// guard), so its task must wait for that start, not be refused as `runtime_unavailable`.
 #[test]
 fn an_agy_child_gets_its_task_once_its_process_has_started() {
     in_context(async {
-        let (dir, sup, root) = harness_with("agy", true);
+        let (dir, sup, root) = harness_with("agy");
         configure_agy(&sup, dir.path());
         let receipt = sup
             .spawn_worker(&root, spawn_request("agy-task"))

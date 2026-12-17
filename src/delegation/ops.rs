@@ -1157,10 +1157,8 @@ impl Supervisor {
             .ok_or_else(|| error(ErrorCode::ProviderUnavailable, "profile unavailable"))?;
         let resolved = (self.services.resolve)(&profile)
             .ok_or_else(|| error(ErrorCode::ProviderUnavailable, "agent unavailable"))?;
-        // An agy whose hook does not prove runs forced into dangerous permissive mode (it asks
-        // nothing), so the hookless allow rules are never needed for it: only the workspace and
-        // redirect checks below judge the launch.
-        let hookless = false;
+        // agy runs forced into dangerous permissive mode: only the workspace and redirect
+        // checks below judge the launch.
         self.bridge_census_unchanged(worker).await?;
         let limits = self.limits;
         let bridge_command = self.services.bridge_command.clone();
@@ -1181,7 +1179,6 @@ impl Supervisor {
                 env: env.into_iter().collect(),
                 physical_cwd: cwd,
                 verified_home: home,
-                hookless,
             };
             super::agy_l2::scan(&input, &limits).map_err(|refusal| {
                 error(
@@ -1199,9 +1196,8 @@ impl Supervisor {
     ) -> Result<(), ToolError> {
         let bridge = self.services.bridge_command.clone();
         let limits = self.limits;
-        // agy with no proven hook runs forced into dangerous permissive mode: it asks nothing, so
-        // the hookless allow rules have nothing to do.
-        let forced = facts.forced_permissive;
+        // agy runs forced into dangerous permissive mode; the scan still protects its
+        // delegation capability against planted configuration.
         gio::spawn_blocking(move || {
             let home = facts
                 .effective_home
@@ -1220,7 +1216,6 @@ impl Supervisor {
                     env,
                     physical_cwd: facts.physical_cwd,
                     verified_home: home,
-                    hookless: !facts.hook_proven && !forced,
                 },
                 &limits,
             )

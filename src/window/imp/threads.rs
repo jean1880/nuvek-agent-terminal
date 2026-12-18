@@ -13,6 +13,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 mod delegation;
+mod folder_threads;
 pub(super) mod message_search;
 
 use agent_core::adapter::{Adapter, Control, Driver, Mode, OpenSession};
@@ -4946,6 +4947,9 @@ impl AgentTerminalWindow {
                 .list
                 .append(&self.folder_header(&sidebar, &group, &home));
             keys.push(None);
+            let more = group
+                .shows_more()
+                .then(|| self.show_all_row(&group.folder, group.total(), &home));
             for row in group.rows {
                 let widget = self.sidebar_row_widget(&row, now);
                 if needs_attention(&row, selected.as_ref(), focused) {
@@ -4957,6 +4961,10 @@ impl AgentTerminalWindow {
                 }
                 drawn_rows.push(DrawnRow::new(&widget));
                 keys.push(Some(row.key));
+            }
+            if let Some(more) = more {
+                sidebar.list.append(&more);
+                keys.push(None);
             }
         }
         *sidebar.keys.borrow_mut() = keys;
@@ -5032,10 +5040,12 @@ impl AgentTerminalWindow {
                 .css_classes(["folder-label", "caption-heading"])
                 .build(),
         );
-        if group.hidden > 0 {
+        // An expanded group's rows past its cap are named by its "Show all" row, not here.
+        let behind_header = if group.expanded { 0 } else { group.hidden };
+        if behind_header > 0 {
             inner.append(
                 &Label::builder()
-                    .label(group.hidden.to_string())
+                    .label(behind_header.to_string())
                     .css_classes(["folder-count", "dim-label", "caption"])
                     .build(),
             );
@@ -5043,7 +5053,7 @@ impl AgentTerminalWindow {
         // The label may be cut and the count is a bare number: the tooltip and the accessible
         // name say both in full.
         let shown = crate::utils::tildify(&folder, home);
-        let name = match group.hidden {
+        let name = match behind_header {
             0 => shown,
             1 => format!("{shown} · 1 thread hidden"),
             n => format!("{shown} · {n} threads hidden"),
@@ -13575,6 +13585,94 @@ pub(super) mod tests {
         imp.open_thread(&id, true);
         let built = || imp.with_chat(&id, |c| c.view.is_some()) == Some(true);
         assert!(pump_until(&ctx, 10, built), "it opens whole the next time");
+        window.destroy();
+    }
+
+    /// An expanded folder with more threads than it lists draws a "Show all" row; its dialog
+    /// lists every thread of the folder, and picking one opens it and closes the dialog.
+    #[test]
+    fn a_folders_show_all_dialog_lists_and_opens_every_thread() {
+        use crate::testutil::{find_all_by_class, pump_until, pump_until_dialog_open, settle};
+        use crate::window::sidebar_model::FOLDER_ROWS_SHOWN;
+        crate::testutil::gtk_init().expect("GTK");
+        let app = adw::Application::builder()
+            .application_id("org.test.FolderShowAll")
+            .flags(gtk4::gio::ApplicationFlags::NON_UNIQUE)
+            .build();
+        app.register(None::<&gtk4::gio::Cancellable>).unwrap();
+        let window = crate::window::AgentTerminalWindow::new(&app);
+        // A dialog opens only over a window that is shown.
+        window.present();
+        let imp = window.imp();
+        let ctx = glib::MainContext::default();
+        let folder = tempfile::tempdir().unwrap();
+        let dir = folder.path().to_string_lossy().into_owned();
+        let store = app_store();
+        let total = FOLDER_ROWS_SHOWN + 3;
+        let ids: Vec<String> = (0..total)
+            .map(|i| {
+                let id = store.new_id().unwrap();
+                let title = format!("capped {i}");
+                let mut record = agent_kit::store::ThreadRecord::new(&id, &dir);
+                record.title = Some(&title);
+                record.at_ms = Some(1_000 + i64::try_from(i).unwrap());
+                store.create_thread_record(&record).unwrap();
+                store.append_user_message(&id, None, "Hello").unwrap();
+                id
+            })
+            .collect();
+        imp.reload_summaries();
+        let sidebar = imp.sidebar.borrow().clone().expect("sidebar");
+        let in_folder = || {
+            imp.sidebar_rows()
+                .into_iter()
+                .filter(|r| r.folder == dir)
+                .count()
+        };
+        assert!(pump_until(&ctx, 10, || in_folder() == total));
+        sidebar.expanded.borrow_mut().insert(dir.clone());
+        imp.refresh_sidebar();
+
+        let drawn = sidebar.drawn.borrow().clone().expect("drawn");
+        let group = drawn
+            .groups
+            .iter()
+            .find(|g| g.folder == dir)
+            .expect("the folder's group");
+        assert_eq!(
+            (group.rows.len(), group.hidden),
+            (FOLDER_ROWS_SHOWN, 3),
+            "only the newest are listed"
+        );
+        let more = find_all_by_class::<gtk4::Button>(sidebar.list.upcast_ref(), "folder-show-all");
+        assert_eq!(more.len(), 1, "one Show all row");
+        assert_eq!(
+            more[0].label().as_deref(),
+            Some(format!("Show All {total} Threads…").as_str())
+        );
+
+        let dialog = imp.show_folder_threads(&dir);
+        assert!(pump_until_dialog_open(&ctx, &dialog, 5));
+        let list = find_all_by_class::<gtk4::ListBox>(dialog.upcast_ref(), "boxed-list")
+            .pop()
+            .expect("the dialog's list");
+        let mut rows = Vec::new();
+        let mut child = list.first_child();
+        while let Some(widget) = child {
+            child = widget.next_sibling();
+            if let Ok(row) = widget.downcast::<gtk4::ListBoxRow>() {
+                rows.push(row);
+            }
+        }
+        assert_eq!(rows.len(), total, "every thread of the folder");
+        rows.last().unwrap().activate();
+        settle(&ctx);
+        let opened = ids
+            .iter()
+            .filter(|id| imp.page_of_thread(id).is_some())
+            .count();
+        assert_eq!(opened, 1, "the picked thread opened");
+        assert!(dialog.parent().is_none(), "and the dialog closed");
         window.destroy();
     }
 

@@ -97,7 +97,10 @@ A thread belongs to the work, not to an agent. At any point you can hand it to a
 
 ### Chat threads
 
-- **A sidebar of threads**, grouped by folder and searchable. **Pin to Top** (or
+- **A sidebar of threads**, grouped by folder and searchable. An expanded folder lists its
+  five newest threads (and the one on screen); **Show All N Threads…** under them opens a
+  dialog of every thread in that folder, with a filter box. A search lists every match.
+  **Pin to Top** (or
   `Ctrl+Shift+P` for the shown thread) lifts a thread into a **Pinned** section above
   everything else, in the order you choose: **Move Up** and **Move Down**, or
   `Alt+Shift+Up` and `Alt+Shift+Down` on the selected row. A pinned thread keeps its pin

@@ -901,20 +901,51 @@ pub fn sidebar_sections(
     }
 }
 
+/// How many threads an expanded folder group lists in the sidebar outside a search: its newest.
+/// The rest are reached through the group's "Show all" dialog, so a folder with a long history
+/// does not push every other folder out of reach.
+pub const FOLDER_ROWS_SHOWN: usize = 5;
+
 /// A folder group as the sidebar draws it: its header, and the rows under it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderGroup {
     pub folder: String,
-    /// The rows drawn under the header: all of them when expanded, else only the shown row.
+    /// The rows drawn under the header: when expanded, its [`FOLDER_ROWS_SHOWN`] newest (all of
+    /// them during a search), else only the shown row; the shown row is always among them.
     pub rows: Vec<SidebarRow>,
     pub expanded: bool,
-    /// Rows the collapsed header hides.
+    /// Rows the group does not draw: behind the collapsed header, or past the expanded
+    /// group's cap (then listed by its "Show all" dialog).
     pub hidden: usize,
 }
 
+impl FolderGroup {
+    /// How many threads the group holds, drawn or not.
+    pub fn total(&self) -> usize {
+        self.rows.len() + self.hidden
+    }
+
+    /// Whether the expanded group draws a "Show all" row under its rows.
+    pub fn shows_more(&self) -> bool {
+        self.expanded && self.hidden > 0
+    }
+}
+
+/// The folder dialog's filter: whether the shown form of `title` holds `text` (already
+/// lowercased); nothing typed keeps every thread.
+pub fn title_matches(title: &str, text: &str) -> bool {
+    text.is_empty() || display_title(title).to_lowercase().contains(text)
+}
+
+/// The "Show all" row's label under an expanded group that leaves threads out.
+pub fn show_all_label(total: usize) -> String {
+    format!("Show All {total} Threads…")
+}
+
 /// Folds the folder groups: each is collapsed unless the user expanded it (`expanded`) or a
-/// search is on (its matches must be seen). A collapsed group still draws the `selected` row,
-/// so the thread on screen never vanishes from the list.
+/// search is on (its matches must be seen). An expanded group outside a search draws only its
+/// [`FOLDER_ROWS_SHOWN`] newest rows. Either way the group still draws the `selected` row, so
+/// the thread on screen never vanishes from the list.
 pub fn fold_groups(
     groups: Vec<(String, Vec<SidebarRow>)>,
     expanded: &std::collections::HashSet<String>,
@@ -926,8 +957,14 @@ pub fn fold_groups(
         .map(|(folder, rows)| {
             let open = searching || expanded.contains(&folder);
             let total = rows.len();
-            let rows: Vec<SidebarRow> = if open {
+            let rows: Vec<SidebarRow> = if searching {
                 rows
+            } else if open {
+                rows.into_iter()
+                    .enumerate()
+                    .filter(|(at, r)| *at < FOLDER_ROWS_SHOWN || Some(&r.key) == selected)
+                    .map(|(_, r)| r)
+                    .collect()
             } else {
                 rows.into_iter()
                     .filter(|r| Some(&r.key) == selected)
@@ -2086,6 +2123,67 @@ mod tests {
                 .all(|g| g.expanded && g.hidden == 0),
             "a search shows every match"
         );
+    }
+
+    /// An expanded folder lists only its newest few threads, plus the shown one when it is
+    /// older; the rest are counted for its "Show all" row. A search lists every match.
+    #[test]
+    fn an_expanded_folder_lists_its_newest_threads_and_counts_the_rest() {
+        let many: Vec<_> = (0..12).map(|i| row(&format!("t{i}"), "/w", i)).collect();
+        let groups = group_rows(many, &q(""), false);
+        let open: std::collections::HashSet<String> = ["/w".to_owned()].into();
+        let titles = |g: &FolderGroup| g.rows.iter().map(|r| r.title.clone()).collect::<Vec<_>>();
+
+        let folded = fold_groups(groups.clone(), &open, false, None);
+        assert_eq!(
+            titles(&folded[0]),
+            [
+                "Thread t11",
+                "Thread t10",
+                "Thread t9",
+                "Thread t8",
+                "Thread t7"
+            ],
+            "the newest {FOLDER_ROWS_SHOWN}, newest first"
+        );
+        assert_eq!((folded[0].hidden, folded[0].total()), (7, 12));
+        assert!(folded[0].shows_more());
+        assert_eq!(show_all_label(folded[0].total()), "Show All 12 Threads…");
+
+        let shown = RowKey::Thread("t2".into());
+        let folded = fold_groups(groups.clone(), &open, false, Some(&shown));
+        assert_eq!(
+            titles(&folded[0]).last().map(String::as_str),
+            Some("Thread t2"),
+            "an older shown thread stays listed, in its place"
+        );
+        assert_eq!((folded[0].rows.len(), folded[0].hidden), (6, 6));
+
+        let searched = fold_groups(groups.clone(), &open, true, None);
+        assert_eq!((searched[0].rows.len(), searched[0].hidden), (12, 0));
+        assert!(!searched[0].shows_more(), "a search lists every match");
+
+        let collapsed = fold_groups(groups, &std::collections::HashSet::new(), false, None);
+        assert!(
+            !collapsed[0].shows_more(),
+            "a collapsed group has no Show all row"
+        );
+
+        let few = group_rows(
+            (0..5).map(|i| row(&format!("f{i}"), "/w", i)).collect(),
+            &q(""),
+            false,
+        );
+        let folded = fold_groups(few, &open, false, None);
+        assert!(
+            folded[0].hidden == 0 && !folded[0].shows_more(),
+            "five fit without one"
+        );
+
+        // The dialog's filter reads the shown title, ignoring case.
+        assert!(title_matches("Fix the Sidebar", ""));
+        assert!(title_matches("Fix the Sidebar", "sidebar"));
+        assert!(!title_matches("Fix the Sidebar", "dialog"));
     }
 
     /// Active threads get their own section, most urgent first, and leave their folder group;

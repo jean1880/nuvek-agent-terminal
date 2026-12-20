@@ -11,7 +11,7 @@ pub const MAX_OPTION_CHARS: usize = 120;
 const MAX_QUESTION_CHARS: usize = 300;
 pub const MAX_REPLY_BYTES: usize = 200_000;
 
-/// Why a reply was not read as a question with choices. Carries no text from the reply.
+/// Why a reply was not read as a question with choices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Skip {
     Empty,
@@ -56,7 +56,7 @@ pub fn extract(text: &str) -> Option<Question> {
     extract_or_why(text).ok()
 }
 
-/// [`extract`], saying why not when there is none (for one log line per decision).
+/// Extracts a question, or says why there is none.
 pub fn extract_or_why(text: &str) -> Result<Question, Skip> {
     if text.trim().is_empty() {
         return Err(Skip::Empty);
@@ -133,7 +133,7 @@ fn kind(events: &[Event<'_>], block: Span) -> Kind {
     }
 }
 
-/// The list and its question paragraph: `[question, list]` or `[list, question]` at the tail.
+/// Finds the list and its question paragraph at the tail.
 fn tail_shape(events: &[Event<'_>], blocks: &[Span]) -> Result<(Span, Span), Skip> {
     let n = blocks.len();
     let kinds: Vec<Kind> = blocks.iter().map(|b| kind(events, *b)).collect();
@@ -176,9 +176,7 @@ fn ends_with_question(text: &str) -> bool {
     .ends_with(['?', '？'])
 }
 
-/// The question's last sentence reads as a choice rather than a yes/no about something else.
-/// Returns whether the cue is a strong one ("which", "prefer", "pick", "choose", "rather"; a bare "or" is not): the question names
-/// alternatives, which is what lets short imperative items ("Use A", "Use B") pass as choices.
+/// Judges whether the question reads as a choice and whether the cue is strong.
 fn judge_question(question: &str) -> Result<bool, Skip> {
     let body = question.trim_end_matches(|c: char| !c.is_alphanumeric());
     let sentence = body
@@ -226,8 +224,7 @@ fn judge_question(question: &str) -> Result<bool, Skip> {
     }
 }
 
-/// Each item's rendered plain text, or why the list is not a plain list of short single-line
-/// items.
+/// Reads each item's plain text, or says why the list is not a plain list.
 fn read_items(list: &[Event<'_>]) -> Result<Vec<String>, Skip> {
     let mut items = Vec::new();
     let mut cur: Option<ItemReader> = None;
@@ -315,15 +312,12 @@ fn has_bare_link(text: &str) -> bool {
     lower.contains("://") || lower.contains("www.") || lower.contains("mailto:")
 }
 
-/// Characters the user cannot see (or that reorder what they see), and any control or unusual
-/// whitespace. A reply that carries one in an option could hide what a click puts in the
-/// composer.
+/// Returns whether a character is invisible, reordering, control or unusual whitespace.
 fn is_hidden(c: char) -> bool {
     crate::text::is_hidden(c)
 }
 
-/// A code span that is something to run rather than a name: several words, a shell sigil, a
-/// flag, a pipe or a redirect.
+/// Returns whether a code span is something to run rather than a name.
 fn looks_like_command(span: &str) -> bool {
     let s = span.trim();
     s.starts_with(['$', '>'])
@@ -400,7 +394,7 @@ fn first_word(item: &str) -> String {
         .to_lowercase()
 }
 
-/// The list is a set of alternatives, not steps, a report of what was done, or questions.
+/// Judges whether the list is a set of alternatives.
 fn judge_options(options: &[String], strong_cue: bool, ordered: bool) -> Result<(), Skip> {
     let n = options.len();
     let firsts: Vec<String> = options.iter().map(|o| first_word(o)).collect();

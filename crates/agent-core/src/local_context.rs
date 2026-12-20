@@ -153,7 +153,7 @@ impl LocalDefaults {
     }
 }
 
-/// An immutable generation snapshot delivered on stdin, never on the command line.
+/// An immutable generation snapshot delivered on stdin.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LocalLaunchContext {
@@ -163,8 +163,7 @@ pub struct LocalLaunchContext {
 }
 
 impl LocalLaunchContext {
-    /// A delegated child's context: its profile's instructions and budget, and no MCP server
-    /// (a child uses no server but agent-terminal's own delegation tools).
+    /// Returns the context of a delegated child.
     pub fn for_delegated_child(self) -> Self {
         Self {
             mcp_servers: Vec::new(),
@@ -225,7 +224,7 @@ impl InstructionScope {
     }
 }
 
-/// Source metadata is safe to retain in diagnostics; the document itself is not.
+/// Metadata about where an instruction came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstructionSource {
     pub path: String,
@@ -304,7 +303,7 @@ impl InstructionSnapshot {
     }
 }
 
-/// Application policy precedes global instructions, then root-to-folder project instructions.
+/// Composes the system message from policy and instructions.
 pub fn compose_system(
     cwd: &str,
     mode: crate::adapter::Mode,
@@ -340,9 +339,7 @@ pub fn compose_system(
     crate::redact::redact(&out)
 }
 
-/// Without a model tokenizer, estimate one token per two serialized UTF-8 bytes, plus eight
-/// tokens per message. This deliberately counts JSON escaping, tool arguments and reasoning.
-/// It is conservative for typical prose/code, not a guarantee for every model tokenizer.
+/// Returns the estimated token count for a number of bytes and messages.
 pub fn estimated_tokens(bytes: usize, messages: usize) -> usize {
     bytes.div_ceil(2).saturating_add(messages.saturating_mul(8))
 }
@@ -404,8 +401,7 @@ impl ContextBudget {
     }
 }
 
-/// Where each exchange begins: at every user message but one the runner added inside a turn
-/// (`ChatMessage::continues_exchange`), which stays part of the exchange it follows.
+/// Returns where each exchange begins.
 pub fn exchange_starts(messages: &[crate::local_agent::ChatMessage]) -> Vec<usize> {
     let mut starts: Vec<_> = messages
         .iter()
@@ -424,8 +420,7 @@ fn encoded_len(value: &impl Serialize) -> Result<usize, String> {
         .map_err(|_| "Cannot serialize the Local request.".into())
 }
 
-/// Built-ins first, then the app's delegation tools in their fixed order, then MCP tools by
-/// server priority.
+/// Returns the sort key that orders schemas.
 fn schema_key(candidate: &SchemaCandidate) -> (u8, usize, &str, &str) {
     use crate::local_mcp::ToolIdentity;
     match &candidate.tool.identity {
@@ -489,8 +484,7 @@ pub const MAX_PROMPT_IMAGE_BYTES: usize = 3_932_160;
 
 pub const MAX_IMAGE_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 
-/// [`plan_request_with`], sending only the image bytes the messages already hold: any other
-/// image goes as its placeholder.
+/// Plans a request, sending only the image bytes the messages already hold.
 pub fn plan_request(
     model: &str,
     system: &str,
@@ -501,15 +495,7 @@ pub fn plan_request(
     plan_request_with(model, system, candidates, history, budget, &mut |_| None)
 }
 
-/// Select complete schemas, then newest whole exchanges. The current exchange must fit, its
-/// images included: they are never left out. An older exchange that no longer fits with its
-/// images is sent with each image as its placeholder text before it is dropped, and so is
-/// every exchange older than it. Each image costs [`crate::local_agent::image_tokens`] of the
-/// input allowance, and its data URL counts against [`MAX_IMAGE_REQUEST_BYTES`].
-///
-/// `resolve` gives the base64 of a kept image whose bytes the message does not hold (a
-/// replayed one, read back from its blob); `None` sends its placeholder instead. It is asked
-/// only about images the plan keeps.
+/// Plans a request by selecting schemas, then the newest whole exchanges.
 pub fn plan_request_with(
     model: &str,
     system: &str,
@@ -670,9 +656,7 @@ pub fn plan_request_with(
     })
 }
 
-/// Reserve the complete assistant call record and a bounded result for every call before any
-/// dispatch. All old exchanges may be dropped, but the active exchange is indivisible, its
-/// images included.
+/// Reserves room for a call batch's assistant record and results.
 pub fn reserve_batch(
     model: &str,
     system: &str,
@@ -740,11 +724,7 @@ fn every_mode_is_listed(mode: crate::adapter::Mode) {
     }
 }
 
-/// [`reserve_batch`] that holds whatever mode the next request is planned in: the user may
-/// change the mode while the calls run, and the next request then carries that mode's policy
-/// text and built-in schemas. The least room any mode leaves is reserved, so the results always
-/// fit. `schemas` are those this request advertised; each mode's own built-in schemas take the
-/// place of the built-in ones among them, and the rest (MCP tools) are kept.
+/// Reserves room for a call batch whichever mode the next request is planned in.
 pub fn reserve_batch_for_any_mode(
     model: &str,
     cwd: &str,
@@ -861,8 +841,7 @@ mod tests {
         }
     }
 
-    /// Delegation schemas come after the built-ins and before MCP tools, and one that does not
-    /// fit is left out (and said), never failing the request as a built-in would.
+    /// Tests that delegation schemas rank after built-ins and can be left out.
     #[test]
     fn delegation_schemas_rank_after_builtins_and_are_excludable() {
         use crate::delegation::ToolName;
@@ -1060,9 +1039,7 @@ mod tests {
             .contains("current exchange"));
     }
 
-    /// The runner's nudge belongs to the exchange it follows: under a tight budget the plan
-    /// keeps the prompt, its tool results and the reasoning-only reply with it, and drops only
-    /// older exchanges; never the nudge alone.
+    /// Tests that a nudge is planned with its exchange.
     #[test]
     fn a_nudge_is_planned_with_its_exchange_never_alone() {
         let budget = ContextBudget::default();

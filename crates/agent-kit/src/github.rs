@@ -39,9 +39,7 @@ fn host_ok(host: &str) -> bool {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.')))
 }
 
-/// Reads a remote URL as a GitHub repository: `https://github.com/o/r(.git)`,
-/// `ssh://git@github.com[:port]/o/r.git`, `git@github.com:o/r.git` or `git://github.com/o/r`.
-/// Any user, password or token in the URL is dropped, never carried into what is built from it.
+/// Reads a remote URL as a GitHub repository.
 pub fn parse_remote(url: &str) -> Option<GithubRepo> {
     let url = url.trim();
     let (authority, path) = if let Some((scheme, rest)) = url.split_once("://") {
@@ -74,7 +72,7 @@ pub fn parse_remote(url: &str) -> Option<GithubRepo> {
     })
 }
 
-/// Percent-encodes a branch name for a URL path: everything but unreserved characters and `/`.
+/// Percent-encodes a branch name for a URL path.
 fn encode_ref(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for b in name.bytes() {
@@ -87,8 +85,7 @@ fn encode_ref(name: &str) -> String {
     out
 }
 
-/// GitHub's page for opening a pull request from `head` into `base` (the repository's default
-/// branch when `None`).
+/// Builds GitHub's page for opening a pull request from `head` into `base`.
 pub fn compare_url(repo: &GithubRepo, base: Option<&str>, head: &str) -> String {
     let range = match base {
         Some(base) => format!("{}...{}", encode_ref(base), encode_ref(head)),
@@ -109,7 +106,7 @@ pub enum PushState {
     Unknown,
 }
 
-/// A remote setting shown to the user, without the user, password or token of a URL.
+/// Returns a remote setting without the user, password or token of a URL.
 fn without_userinfo(value: &str) -> String {
     match value.split_once("://") {
         Some((scheme, rest)) => {
@@ -145,14 +142,12 @@ impl PrState {
             .map(|repo| compare_url(repo, self.base.as_deref(), &self.remote_branch))
     }
 
-    /// Whether the branch must be pushed before its pull request shows every commit.
+    /// Returns whether the branch must be pushed before its pull request shows every commit.
     pub fn needs_push(&self) -> bool {
         self.push != PushState::UpToDate
     }
 
-    /// Whether the push destination is the branch pull requests go into. The base is read from
-    /// the push remote's repository (and is unknown when that differs from the fetch one), so
-    /// equal names are the same branch of the same repository.
+    /// Returns whether the push destination is the branch pull requests go into.
     pub fn on_base(&self) -> bool {
         self.base.as_deref() == Some(self.remote_branch.as_str())
     }
@@ -171,8 +166,7 @@ fn line(dir: &Path, args: &[&str]) -> Option<String> {
     (out.status.success() && !text.is_empty()).then_some(text)
 }
 
-/// Reads, in `dir`'s repository, what opening a pull request would involve. Blocking: run it off
-/// the main thread. Reads only; never fetches.
+/// Reads what opening a pull request from `dir`'s repository would involve.
 pub fn pr_state(dir: &Path) -> Result<PrOutcome, String> {
     let Some(repo) = crate::git::discover(dir)? else {
         return Ok(PrOutcome::Unavailable(
@@ -315,9 +309,7 @@ pub fn pr_state(dir: &Path) -> Result<PrOutcome, String> {
     }))
 }
 
-/// The arguments of the `git` command [`push_branch`] runs, and the one a confirmation shows:
-/// never forced, with the fully qualified refspec. Only a branch with no upstream gets one
-/// (`pr_state` reports a tracked branch as `Unknown`).
+/// Builds the arguments of the `git` command that pushes the branch.
 pub fn push_args(state: &PrState) -> Vec<String> {
     let mut args = vec!["push".to_owned()];
     if state.push == PushState::NoUpstream {
@@ -331,8 +323,7 @@ pub fn push_args(state: &PrState) -> Vec<String> {
     args
 }
 
-/// A repository's identity from its URL: `host/owner/name` for a GitHub one, whatever the scheme
-/// (https, ssh, scp-style) or `.git` suffix; the trimmed URL otherwise.
+/// Returns a repository's identity from its URL.
 fn repo_identity(url: &str) -> String {
     match parse_remote(url) {
         Some(r) => format!("{}/{}", r.host, r.slug()).to_ascii_lowercase(),
@@ -340,9 +331,7 @@ fn repo_identity(url: &str) -> String {
     }
 }
 
-/// Pushes `state`'s branch to its remote, never forced. A branch with no upstream gets one
-/// (`--set-upstream`); one with an upstream pushes to it. Blocking. Git's own message on failure,
-/// with anything secret-shaped in it masked.
+/// Pushes `state`'s branch to its remote.
 pub fn push_branch(dir: &Path, state: &PrState) -> Result<(), String> {
     for (name, what) in [
         (&state.remote, "remote name"),

@@ -2,8 +2,7 @@ use super::*;
 use crate::window::sidebar_model::{group_rows, show_all_label, title_matches};
 
 impl AgentTerminalWindow {
-    /// The row under an expanded folder group that leaves threads out: a button that opens
-    /// [`Self::show_folder_threads`] for `folder`, saying how many threads it holds.
+    /// Builds the row that opens a folder group's full thread list.
     pub(super) fn show_all_row(&self, folder: &str, total: usize, home: &str) -> gtk4::ListBoxRow {
         let obj = self.obj();
         let label = show_all_label(total);
@@ -32,7 +31,7 @@ impl AgentTerminalWindow {
             .build()
     }
 
-    /// Every thread in `folder`'s sidebar group, newest first, in a dialog with a filter box.
+    /// Opens a dialog listing every thread in `folder`'s group.
     pub(super) fn show_folder_threads(&self, folder: &str) -> adw::Dialog {
         let obj = self.obj();
         let home = env::var("HOME").unwrap_or_default();

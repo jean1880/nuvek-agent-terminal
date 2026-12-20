@@ -18,8 +18,7 @@ pub(crate) const AGY_SERVER_KEYS: [&str; 3] = ["ServerName", "server_name", "ser
 
 const AGY_TOOL_KEYS: [&str; 2] = ["ToolName", "tool_name"];
 
-/// Our own `show_image`: it only reads an image file in the agent's folder for the user to see
-/// (`delegation::show_image`), so it is a read in every mode, plan included.
+/// Returns the effect of one of our own tools.
 fn own_tool_effect(name: &str) -> Effect {
     if name == agent_core::delegation::ToolName::ShowImage.as_str() {
         Effect::Read
@@ -28,7 +27,7 @@ fn own_tool_effect(name: &str) -> Effect {
     }
 }
 
-/// `mcp__<server>__<tool>` split into `(server, tool)`; `None` for any other shape.
+/// Splits `mcp__<server>__<tool>` into server and tool.
 fn parse_mcp_tool(tool: &str) -> Option<(&str, &str)> {
     let (server, name) = tool.strip_prefix("mcp__")?.split_once("__")?;
     if server.is_empty() || name.is_empty() {
@@ -37,8 +36,7 @@ fn parse_mcp_tool(tool: &str) -> Option<(&str, &str)> {
     Some((server, name))
 }
 
-/// `mcp__<server>__<tool>` as an MCP effect (our `show_image` a read); `None` for any other
-/// shape.
+/// Reads `mcp__<server>__<tool>` as an MCP effect.
 fn mcp_prefixed(tool: &str) -> Option<Effect> {
     let (server, name) = parse_mcp_tool(tool)?;
     Some(if server == SERVER_NAME {
@@ -48,9 +46,7 @@ fn mcp_prefixed(tool: &str) -> Option<Effect> {
     })
 }
 
-/// agy's `call_mcp_tool`, `list_resources` and `read_resource`: ours only when every server
-/// argument it carries, matched as agy matches names (without regard to case), names
-/// `agent_terminal` and there is at least one; our `show_image` a read.
+/// Returns the effect of an agy MCP call.
 fn agy_mcp(input: &Value) -> Effect {
     if sole_str(input, &AGY_SERVER_KEYS) != Some(SERVER_NAME) {
         return Effect::Mcp { own: false };
@@ -61,7 +57,7 @@ fn agy_mcp(input: &Value) -> Effect {
     }
 }
 
-/// Whether a sub-agent call's input names a permission mode under any spelling in use.
+/// Returns whether a sub-agent call's input names a permission mode.
 fn names_permission_mode(input: &Value) -> bool {
     input.as_object().is_some_and(|fields| {
         fields.iter().any(|(key, value)| {
@@ -71,7 +67,7 @@ fn names_permission_mode(input: &Value) -> bool {
     })
 }
 
-/// Whether a sub-agent call's input names an isolation (`worktree`, `remote`, anything).
+/// Returns whether a sub-agent call's input names an isolation.
 fn names_isolation(input: &Value) -> bool {
     input.as_object().is_some_and(|fields| {
         fields
@@ -156,8 +152,7 @@ fn edit_paths<'a>(driver: Driver, tool: &str, input: &'a Value) -> Vec<&'a str> 
     }
 }
 
-/// `target` made absolute: as given when absolute, else against the call's cwd (when it is
-/// absolute), else against `root`. `..` is left in place for the containment check to refuse.
+/// Makes `target` absolute against the call's cwd or `root`.
 fn absolute(target: &str, cwd: Option<&str>, root: &Path) -> PathBuf {
     let t = Path::new(target);
     if t.is_absolute() {
@@ -169,8 +164,7 @@ fn absolute(target: &str, cwd: Option<&str>, root: &Path) -> PathBuf {
     }
 }
 
-/// The target's canonical form (symlinks resolved in its longest existing ancestor) lies in the
-/// canonical `root`. Defence in depth on top of the lexical, no-symlink containment check.
+/// Returns whether the target's canonical form lies in the canonical `root`.
 fn canonically_inside(target: &Path, root: &Path) -> bool {
     match std::fs::canonicalize(root) {
         Ok(real_root) => canonical_target(target).starts_with(real_root),
@@ -186,7 +180,7 @@ pub(crate) fn claude_sandbox_broken() -> bool {
     CLAUDE_SANDBOX_BROKEN.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Records that Claude's command sandbox cannot run here; `true` only the first time.
+/// Records that Claude's command sandbox cannot run here; returns true the first time.
 pub(crate) fn mark_claude_sandbox_broken() -> bool {
     !CLAUDE_SANDBOX_BROKEN.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
@@ -198,7 +192,7 @@ pub(crate) fn sandbox_withdrawals() -> u64 {
     SANDBOX_WITHDRAWALS.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// The setting was turned off: every running worker's sandboxed commands ask again.
+/// Makes every running worker's sandboxed commands ask again.
 pub(crate) fn withdraw_worker_sandboxes() {
     SANDBOX_WITHDRAWALS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
@@ -237,7 +231,7 @@ impl ChildAuthority {
         self.params.home.as_deref()
     }
 
-    /// Whether the parent's declaration (if any) lets the child use `capability`.
+    /// Returns whether the parent's declaration lets the child use `capability`.
     fn allows(&self, capability: Capability) -> bool {
         self.params
             .capabilities
@@ -245,7 +239,7 @@ impl ChildAuthority {
             .is_none_or(|declared| declared.contains(&capability))
     }
 
-    /// Whether `(server, name)` is an exact child MCP tool granted to this Claude generation.
+    /// Returns whether `(server, name)` is a child MCP tool granted to this Claude generation.
     fn allows_child_mcp(&self, server: &str, name: &str) -> bool {
         self.params.driver == Driver::Claude
             && self.params.child_mcp.borrow().allows_tool(server, name)
@@ -257,8 +251,7 @@ impl ChildAuthority {
             && self.params.child_mcp.borrow().has_inherited_server(server)
     }
 
-    /// What a declaration leaves out of `effect`: `None` when allowed (or nothing was
-    /// declared), `Some(None)` for a tool no capability names.
+    /// Returns what a declaration leaves out of `effect`.
     fn undeclared(&self, effect: Effect) -> Option<Option<Capability>> {
         self.params.capabilities.as_ref()?;
         let needed = match effect {
@@ -271,8 +264,7 @@ impl ChildAuthority {
         (!self.allows(needed)).then_some(Some(needed))
     }
 
-    /// Whether the live authority still holds for this child: valid, not bootstrapping, and the
-    /// child's task mode still inside the parent's live ceiling.
+    /// Checks whether the live authority still holds for this child.
     fn holds(&self, live: &LiveAuthority) -> Result<(), String> {
         if !live.valid {
             return Err("this agent's delegated authority is no longer valid".to_owned());
@@ -289,19 +281,12 @@ impl ChildAuthority {
         Ok(())
     }
 
-    /// An edit target may be auto-matched: inside the lease (no `..`, no symlink or extra hard
-    /// link on the way, canonically inside too) and not a sensitive file.
+    /// Returns whether an edit target may be auto-matched.
     fn edit_matchable(&self, abs: &Path, worktree: &Path) -> bool {
         path_auto_matchable(abs, worktree, self.home()) && canonically_inside(abs, worktree)
     }
 
-    /// A sandboxed Claude worker's `Bash` call that does not ask to leave the sandbox runs unasked
-    /// (the sandbox, not a card, keeps it to the worktree). `BashOutput`, `KillShell` and
-    /// `TaskStop` start nothing: they read or end a background command the worker already
-    /// started, so they follow the same conditions. `Monitor` is not here: its `ws` form opens a
-    /// socket itself, so the sandbox cannot be assumed to cover it. Anything else that runs
-    /// commands still asks. A plan worker's `Bash` runs in a sandbox with the whole filesystem
-    /// read-only (no worktree or `exec` needed: it is a read), and nothing else of its runs.
+    /// Returns whether a sandboxed Claude worker's command runs unasked.
     fn sandboxed_command(&self, tool: &str, input: &Value) -> bool {
         let fits = if self.params.task_mode.writes() {
             matches!(tool, "Bash" | "BashOutput" | "KillShell" | "TaskStop")
@@ -318,10 +303,7 @@ impl ChildAuthority {
             && !(self.params.claude_sandbox_broken)()
     }
 
-    /// A plan worker's command: run unasked in its read-only sandbox when
-    /// [`Self::sandboxed_command`] holds, else refused, never asked (no card, no rule): one that
-    /// asks to leave the sandbox, a sandbox that cannot start here, the setting off, or any other
-    /// agent's command.
+    /// Judges a plan worker's command.
     fn judge_plan_command(&self, tool: &str, input: &Value) -> GateVerdict {
         if self.sandboxed_command(tool, input) {
             return GateVerdict::Allow {
@@ -1063,10 +1045,7 @@ mod tests {
         )));
     }
 
-    /// A recorded `can_use_tool` request for a tool call a Claude sub-agent (started by the
-    /// worker's `Task` tool) made: it arrives on the worker's own stream, tied to its sub-agent
-    /// only by `agent_id`. It is judged as the worker's own call would be: the gate neither
-    /// reads that field nor lets it widen anything.
+    /// Tests that a Claude sub-agent's edit is judged like the worker's own.
     #[test]
     fn a_claude_sub_agents_edit_is_judged_like_the_workers_own() {
         use agent_core::adapter::Adapter;
@@ -1211,8 +1190,7 @@ mod tests {
         }
     }
 
-    /// `show_image` only reads an image for the user to see: a read for every driver, allowed to
-    /// a plan child and to one whose parent declared it may do nothing beyond reading.
+    /// Tests that `show_image` is a read even for a plan child declared nothing.
     #[test]
     fn show_image_is_a_read_even_for_a_plan_child_declared_nothing() {
         let f = Fixture::new();
@@ -1275,9 +1253,7 @@ mod tests {
         }
     }
 
-    /// A Local child's own delegation tools are agent-terminal's server (they defer to the
-    /// supervisor), its built-ins map to their effects, and a declared limit refuses its writes
-    /// and commands, never asks.
+    /// Tests a Local child's tools and declared limits.
     #[test]
     fn a_local_childs_tools_and_declared_limits() {
         let f = Fixture::new();
@@ -1937,9 +1913,7 @@ mod tests {
         }
     }
 
-    /// A sandboxed Claude worker in its own worktree runs a `Bash` call that stays in the sandbox
-    /// without a card; asking to leave the sandbox, the setting off, a shared workspace, a
-    /// broken sandbox, or any other tool or agent still asks, and every refusal stands.
+    /// Tests that a sandboxed worker runs commands unasked only inside the sandbox.
     #[test]
     fn a_sandboxed_worker_runs_its_commands_unasked_only_inside_the_sandbox() {
         use agent_core::delegation::sandbox::SandboxedCommands;
@@ -2057,10 +2031,7 @@ mod tests {
         assert_eq!(shared.judge("Bash", &ls, None), GateVerdict::Defer);
     }
 
-    /// A sandboxed plan worker's `Bash` runs unasked, any command, in its read-only sandbox (no
-    /// card, no rule), whatever its parent declared; asking to leave the sandbox, a sandbox that
-    /// cannot start here, the setting off (at spawn or since), any other command tool and any
-    /// other agent's command are refused, never asked. Network stays the declaration's.
+    /// Tests that a plan worker runs any command only inside its read-only sandbox.
     #[test]
     fn a_plan_worker_runs_any_command_only_inside_its_read_only_sandbox() {
         use agent_core::delegation::sandbox::SandboxedCommands;
@@ -2145,8 +2116,7 @@ mod tests {
         }
     }
 
-    /// A writing Claude worker's web tools: refused when its parent declared capabilities
-    /// without `network`, allowed on to the normal gate when it declared `network` or nothing.
+    /// Tests that a writing Claude worker's web tools follow the declared network capability.
     #[test]
     fn a_writing_claude_workers_web_tools_follow_the_declared_network_capability() {
         let f = Fixture::new();

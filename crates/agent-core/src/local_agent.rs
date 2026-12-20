@@ -12,14 +12,13 @@ pub const RUNNER_FLAG: &str = "--local-agent";
 
 const MAX_SESSION_ID: usize = 64;
 
-/// Whether `id` can name a Local session (and so a transcript file): `[A-Za-z0-9-]{1,64}`.
+/// Returns whether `id` can name a Local session.
 pub fn valid_session_id(id: &str) -> bool {
     (1..=MAX_SESSION_ID).contains(&id.len())
         && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-/// What the runner is started with. [`RunnerArgs::to_args`] and [`RunnerArgs::parse`] are each
-/// other's inverse, so the adapter and the runner never disagree on a flag.
+/// What the runner is started with.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunnerArgs {
     pub server: String,
@@ -32,7 +31,7 @@ pub struct RunnerArgs {
 }
 
 impl RunnerArgs {
-    /// The server's own flags: what a profile's provider contributes ([`crate::provider`]).
+    /// Builds the server flags a profile's provider contributes.
     pub fn server_args(server: &str, key_env: Option<&str>) -> Vec<String> {
         let mut out = vec!["--server".to_owned(), server.to_owned()];
         if let Some(key) = key_env {
@@ -41,7 +40,7 @@ impl RunnerArgs {
         out
     }
 
-    /// The session's flags: everything but the server.
+    /// Builds the session flags: everything but the server.
     pub fn session_args(&self) -> Vec<String> {
         let mut out = vec![
             "--cwd".to_owned(),
@@ -67,8 +66,7 @@ impl RunnerArgs {
         out
     }
 
-    /// Reads the arguments after [`RUNNER_FLAG`]. Every value is checked here, so the runner
-    /// never acts on a malformed one; the error says which.
+    /// Parses and checks the arguments after the runner flag.
     pub fn parse(args: &[String]) -> Result<Self, String> {
         let mut out = RunnerArgs::default();
         let mut it = args.iter();
@@ -132,8 +130,7 @@ fn mode_from_key(key: &str) -> Option<Mode> {
         .find(|m| mode_key(*m) == key)
 }
 
-/// The runner's tools. Inputs use the field names Claude's tools do (`file_path`, `old_string`,
-/// `new_string`, `content`, `command`), so cards, titles and edit diffs read them unchanged.
+/// The runner's tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
     ReadFile,
@@ -266,8 +263,7 @@ impl Tool {
         })
     }
 
-    /// Built-ins accept exactly their advertised fields; card aliases for other agents must
-    /// never become a second interpretation of the Local executor's arguments.
+    /// Checks that a tool's input holds exactly its advertised fields.
     pub fn validate_arguments(self, input: &Value) -> Result<(), &'static str> {
         let object = input
             .as_object()
@@ -300,8 +296,7 @@ impl Tool {
     }
 }
 
-/// The tools offered in `mode`: a plan is read-only, so the model is not offered what it may not
-/// use.
+/// Returns the tools offered in `mode`.
 pub fn tools_for(mode: Mode) -> Vec<Tool> {
     Tool::ALL
         .into_iter()
@@ -319,14 +314,7 @@ pub enum Gate {
     Refuse(&'static str),
 }
 
-/// The gate for `tool` in `mode`. `outside` says the call reaches past what may run unasked
-/// (`local_tools::must_ask`): a write of a path outside the working folder (or one that cannot
-/// be resolved), of a sensitive file or of a file with a second hard link, or a read outside
-/// it, of a sensitive file, or a search from home or above (`local_tools::read_must_ask`).
-/// That always asks unless every request is approved (Bypass), a read in Plan mode included:
-/// a plan refuses mutation, not disclosure. The runner remembers no answer: "Allow for session"
-/// and "Always allow" run the one call, and the app's own rules (scoped as each card says)
-/// answer later cards it covers.
+/// Returns the gate for `tool` in `mode`.
 pub fn gate(tool: Tool, mode: Mode, outside: bool) -> Gate {
     if !tool.writes() {
         return if outside && mode != Mode::Bypass {
@@ -343,9 +331,7 @@ pub fn gate(tool: Tool, mode: Mode, outside: bool) -> Gate {
     }
 }
 
-/// What a supervised delegation child may do, sent in its startup frame. The app enforces it
-/// (`ChildAuthority::judge`); the runner only uses it to offer what can be allowed and to ask
-/// before every write and command.
+/// What a supervised delegation child may do, sent in its startup frame.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalChildPolicy {
@@ -355,8 +341,7 @@ pub struct LocalChildPolicy {
 }
 
 impl LocalChildPolicy {
-    /// The most restrictive policy: a plan child that may do nothing beyond reading. What a
-    /// child adapter falls back to when none was given (fail closed).
+    /// Returns the most restrictive policy: a plan child that may only read.
     pub fn read_only() -> Self {
         Self {
             task_mode: crate::delegation::authority::TaskMode::Plan,
@@ -385,8 +370,7 @@ impl LocalChildPolicy {
     }
 }
 
-/// The built-ins a supervised child is offered in `mode`: those of the mode, less what its
-/// parent did not declare.
+/// Returns the built-ins a supervised child is offered in `mode`.
 pub fn child_tools(policy: &LocalChildPolicy, mode: Mode) -> Vec<Tool> {
     tools_for(mode)
         .into_iter()
@@ -394,9 +378,7 @@ pub fn child_tools(policy: &LocalChildPolicy, mode: Mode) -> Vec<Tool> {
         .collect()
 }
 
-/// The gate of a supervised child: every write and command asks the app, whose inherited
-/// authority judges it (and answers Accept edits itself), in every mode; a plan refuses them.
-/// Reads are gated as a root's are. A child never runs in Bypass: it is gated as Ask.
+/// Returns the gate of a supervised child for `tool` in `mode`.
 pub fn child_gate(tool: Tool, mode: Mode, outside: bool) -> Gate {
     let mode = if mode == Mode::Bypass {
         Mode::Ask
@@ -422,9 +404,7 @@ pub enum BridgeState {
     Degraded,
 }
 
-/// The delegation tools offered in `state`, as the stdio bridge lists them. They run with no
-/// card in every mode, a plan included: the supervisor judges each call (the caller's live
-/// mode ceiling, depth, limits and capabilities), as it does for every other agent.
+/// Returns the delegation tools offered in `state`.
 pub fn delegation_tools(state: BridgeState) -> &'static [crate::delegation::ToolName] {
     match state {
         BridgeState::Ready => &crate::delegation::ToolName::ALL,
@@ -435,8 +415,7 @@ pub fn delegation_tools(state: BridgeState) -> &'static [crate::delegation::Tool
     }
 }
 
-/// A delegation tool in the chat request's function shape: the schema the shared parser
-/// enforces.
+/// Returns a delegation tool in the chat request's function shape.
 pub fn delegation_schema(tool: crate::delegation::ToolName) -> Value {
     json!({
         "type": "function",
@@ -482,14 +461,12 @@ impl ChildPolicyEcho {
     }
 }
 
-/// Child read-back: the runner applied exactly `policy`, runs no user MCP server and its
-/// delegation client is connected. `false` stops the child before its task.
+/// Returns whether a child's read-back matches the policy it was given.
 pub fn child_echo_ok(policy: &LocalChildPolicy, echo: &ChildPolicyEcho) -> bool {
     *echo == ChildPolicyEcho::of(policy, 0, BridgeState::Ready)
 }
 
-/// One message of the conversation, in the OpenAI chat shape every target server takes, and as
-/// the transcript keeps it.
+/// One message of the conversation, in the OpenAI chat shape.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ChatMessage {
     pub role: String,
@@ -507,10 +484,7 @@ pub struct ChatMessage {
     pub continues_exchange: bool,
 }
 
-/// One image of a message. What is kept on disk is the ref and the path of the app's stored
-/// blob (`<data>/agent-terminal/attachments/<id>.<ext>`); the bytes are held in memory only
-/// while the turn that sent them runs, and read back from the blob when the conversation is
-/// replayed into a later request.
+/// One image of a message.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MessageImage {
     pub meta: AttachmentRef,
@@ -520,14 +494,14 @@ pub struct MessageImage {
     pub data_base64: Option<String>,
 }
 
-/// Drops the reasoning of earlier turns: it is sent back only within the turn that made it.
+/// Drops the reasoning of earlier turns.
 pub fn forget_reasoning(messages: &mut [ChatMessage]) {
     for message in messages {
         message.reasoning_content = None;
     }
 }
 
-/// Drops the image bytes held in memory: a later request reads them back from their blobs.
+/// Drops the image bytes held in memory.
 pub fn forget_image_data(messages: &mut [ChatMessage]) {
     for image in messages.iter_mut().flat_map(|m| m.images.iter_mut()) {
         image.data_base64 = None;
@@ -558,8 +532,7 @@ impl ChatMessage {
         }
     }
 
-    /// The message with its images replaced by their placeholders in its text: what an older
-    /// exchange is sent as when its images no longer fit.
+    /// Returns the message with its images replaced by placeholders.
     pub fn without_images(&self) -> Self {
         if self.images.is_empty() {
             return self.clone();
@@ -572,10 +545,7 @@ impl ChatMessage {
         }
     }
 
-    /// The message as a request carries it. Without images it is the message as serialized
-    /// (content a plain string). With images, content is the OpenAI-compatible parts: each
-    /// image (an `image_url` data URL, or its placeholder text when its bytes are not in hand),
-    /// then the text, left out when empty.
+    /// Returns the message as a request carries it.
     pub(crate) fn request_value(&self, form: ImageForm) -> Value {
         let mut value = serde_json::to_value(self)
             .unwrap_or_else(|_| json!({"role": self.role, "content": self.content}));
@@ -611,11 +581,7 @@ impl ChatMessage {
 
 pub const MAX_IMAGE_TOKENS: usize = 1600;
 
-/// An image's estimated cost in tokens: `ceil(width × height / 750)`, at most
-/// [`MAX_IMAGE_TOKENS`]. There is no tokenizer here and vision encoders differ (patches of 14
-/// or 28 pixels, merged in twos or fours, tiles); one token per 750 pixels is about what a
-/// 28×28-patch encoder spends, and the cap stands for the downscaling servers apply to a large
-/// image before encoding it. Like [`crate::local_context::estimated_tokens`], an estimate.
+/// Returns an image's estimated cost in tokens.
 pub fn image_tokens(meta: &AttachmentRef) -> usize {
     let pixels = u64::from(meta.width) * u64::from(meta.height);
     usize::try_from(pixels.div_ceil(750))
@@ -623,16 +589,13 @@ pub fn image_tokens(meta: &AttachmentRef) -> usize {
         .min(MAX_IMAGE_TOKENS)
 }
 
-/// The length of the data URL an image is sent as, from its stored size: what it adds to a
-/// request's bytes.
+/// Returns the length of the data URL an image is sent as.
 pub fn image_data_url_len(meta: &AttachmentRef) -> usize {
     let bytes = usize::try_from(meta.bytes).unwrap_or(usize::MAX);
     "data:;base64,".len() + meta.mime.len() + bytes.div_ceil(3).saturating_mul(4)
 }
 
-/// A stored image's bytes as base64, when they are the image `meta` names: its content
-/// address (SHA-256) and size match. Anything else (a damaged or replaced blob) is `None`, and
-/// the image goes as its placeholder.
+/// Encodes a stored image as base64 when it matches `meta`.
 pub fn encode_stored_image(meta: &AttachmentRef, bytes: &[u8]) -> Option<String> {
     if meta.file_name().is_none() || bytes.len() as u64 != meta.bytes {
         return None;
@@ -640,7 +603,7 @@ pub fn encode_stored_image(meta: &AttachmentRef, bytes: &[u8]) -> Option<String>
     (content_address(bytes) == meta.id).then(|| base64_encode(bytes))
 }
 
-/// The content address of stored bytes: lowercase hex SHA-256 ([`AttachmentRef::id`]).
+/// Returns the content address of stored bytes.
 pub fn content_address(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(bytes)
@@ -669,8 +632,7 @@ pub fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
-/// How many bytes standard, padded base64 `text` decodes to, or `None` when it is not that
-/// (a wrong length, a character outside the alphabet, padding anywhere but the end).
+/// Returns how many bytes padded base64 text decodes to, or `None` if invalid.
 pub fn base64_decoded_len(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     if !bytes.len().is_multiple_of(4) {
@@ -717,8 +679,7 @@ pub struct ToolFunction {
 }
 
 impl ToolCall {
-    /// The call's arguments as JSON. Models write them, so they may be malformed: the error is
-    /// what the model is told.
+    /// Returns the call's arguments as JSON.
     pub fn input(&self) -> Result<Value, String> {
         let text = self.function.arguments.trim();
         if text.is_empty() {
@@ -732,8 +693,7 @@ impl ToolCall {
     }
 }
 
-/// The body of a streamed `/v1/chat/completions` request: usage asked for in the last chunk,
-/// tools offered when there are any (a server may refuse an empty list).
+/// Builds the body of a streamed chat completions request.
 pub fn chat_request(model: &str, messages: &[ChatMessage], tools: &[Tool]) -> Value {
     request_body(model, messages, tools, ImageForm::Data)
 }
@@ -752,7 +712,7 @@ fn request_body(model: &str, messages: &[ChatMessage], tools: &[Tool], form: Ima
     body
 }
 
-/// Request construction with already selected complete schemas and an explicit output cap.
+/// Builds a request from selected schemas and an output cap.
 pub fn schema_request(
     model: &str,
     messages: &[ChatMessage],
@@ -762,7 +722,7 @@ pub fn schema_request(
     sized_request(model, messages, schemas, response_tokens, ImageForm::Data)
 }
 
-/// [`schema_request`] in a chosen image form ([`ImageForm::Sizing`] for the planner).
+/// Builds a schema request in a chosen image form.
 pub(crate) fn sized_request(
     model: &str,
     messages: &[ChatMessage],
@@ -796,11 +756,7 @@ pub struct Reply {
     pub finish_reason: Option<String>,
 }
 
-/// Reads a streamed `/v1/chat/completions` reply line by line (SSE `data:` lines). Text and
-/// reasoning come out as they arrive. Tool calls are put together from their fragments by
-/// `index`, since some servers send `arguments` in pieces and others whole (Ollama). Reasoning is
-/// read from `reasoning` (Ollama) or `reasoning_content` (vLLM, llama.cpp, LM Studio), and from
-/// `<think>` tags a server leaves in the text.
+/// Reads a streamed chat completions reply line by line.
 #[derive(Debug, Default)]
 pub struct StreamReader {
     reply: Reply,
@@ -830,12 +786,12 @@ impl StreamReader {
         }
     }
 
-    /// Whether `name` is a whole tool name that was offered: a built-in or a known alias.
+    /// Returns whether `name` is a tool name that was offered.
     fn known(&self, name: &str) -> bool {
         Tool::from_name(name).is_some() || self.known_names.iter().any(|n| n == name)
     }
 
-    /// Whether the server said the reply is over (`data: [DONE]`).
+    /// Returns whether the server said the reply is over.
     pub fn is_done(&self) -> bool {
         self.done
     }
@@ -934,8 +890,7 @@ impl StreamReader {
         }
     }
 
-    /// The reply, once the stream ended. Calls without a name are dropped; calls without an id
-    /// get one, since the answer must name it.
+    /// Returns the reply and its events once the stream ended.
     pub fn finish(mut self) -> (Reply, Vec<StreamEvent>) {
         let rest = self.think.flush();
         self.keep(&rest);
@@ -961,8 +916,7 @@ impl StreamReader {
     }
 }
 
-/// The message of an error body: OpenAI's `{"error": {"message": …}}`, or `{"error": "…"}`
-/// (Ollama, llama.cpp), or `{"detail": …}` (some proxies).
+/// Returns the message of an error body.
 pub fn error_message(body: &Value) -> Option<String> {
     match body.get("error") {
         Some(Value::String(text)) => Some(text.clone()),
@@ -987,7 +941,7 @@ pub fn refuses_tools(error: &str) -> bool {
         || error.contains("tools are not supported")
 }
 
-/// Splits `<think>…</think>` out of streamed text, including a tag cut across two pieces.
+/// Splits `<think>` blocks out of streamed text.
 #[derive(Debug, Default)]
 struct ThinkSplitter {
     inside: bool,
@@ -1046,7 +1000,7 @@ impl ThinkSplitter {
     }
 }
 
-/// The adapter: a codec over the runner's canonical pipes, keeping what `on_exit` must close.
+/// The adapter: a codec over the runner's canonical pipes.
 #[derive(Debug)]
 pub struct LocalAdapter {
     context: crate::local_context::LocalLaunchContext,
@@ -1161,8 +1115,7 @@ impl Adapter for LocalAdapter {
         &self.caps
     }
 
-    /// `extra_args` carries the server ([`RunnerArgs::server_args`], from the profile's
-    /// provider); the rest comes from the session.
+    /// Builds the runner's argv for a session.
     fn argv(&self, session: &OpenSession) -> Vec<String> {
         let mut argv = vec![session.program.clone(), RUNNER_FLAG.to_owned()];
         argv.extend(session.extra_args.iter().cloned());
@@ -1297,7 +1250,7 @@ impl Adapter for LocalAdapter {
         }
     }
 
-    /// The runner logs to stderr; what matters reaches stdout as events.
+    /// Ignores a stderr line.
     fn feed_stderr(&mut self, _line: &str) -> Vec<Envelope> {
         Vec::new()
     }
@@ -1452,8 +1405,7 @@ mod tests {
         }
     }
 
-    /// The binding reaches only the startup frame of the launch it was staged for, once; never
-    /// argv, and never a later start the supervisor did not stage.
+    /// Tests that the bridge binding rides one startup frame and never argv.
     #[test]
     fn the_bridge_rides_one_startup_frame_and_never_argv() {
         let bound = bound_session();
@@ -1544,8 +1496,7 @@ mod tests {
         );
     }
 
-    /// A child asks before every write and command in every mode (the app answers Accept
-    /// edits), refuses them in a plan, and is never in Bypass; reads are gated as a root's.
+    /// Tests that a child's gate asks for every write and command.
     #[test]
     fn the_child_gate_asks_for_every_write_and_command() {
         for tool in Tool::ALL {

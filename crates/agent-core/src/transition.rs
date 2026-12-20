@@ -12,7 +12,7 @@ pub struct ModelSelection {
     pub effort: Option<String>,
 }
 
-/// How a same-driver selection change can be applied (T3 `ProviderSelectionTransitionPlan`).
+/// How a same-driver selection change can be applied.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectionPlan {
     ApplyOnNextTurn,
@@ -21,7 +21,7 @@ pub enum SelectionPlan {
     Reject(String),
 }
 
-/// What the caller must do to reach the target state (T3 `ProviderSessionTransition`).
+/// What the caller must do to reach the target state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Transition {
     Reuse,
@@ -40,13 +40,7 @@ pub struct SessionState {
     pub capabilities: Capabilities,
 }
 
-/// Classifies a selection change (T3 `turnScopedSelectionTransition` / `acpSelectionTransition`,
-/// folded into the verified per-agent behaviour in [`Capabilities`]).
-///
-/// A different driver always needs a handoff. Within a driver, an agent that switches models
-/// inside the session (Claude) applies the change on the next turn, unless the effort changes
-/// too (effort is a process flag, so that needs a restart); one that cannot switch in session
-/// (agy) must be restarted and resumed. `caps` are the capabilities of the live (current) session.
+/// Classifies a selection change.
 pub fn plan_selection(
     caps: &Capabilities,
     current: &ModelSelection,
@@ -61,16 +55,7 @@ pub fn plan_selection(
     }
 }
 
-/// Decides how to move from `current` (the live session, if any) to `target`.
-///
-/// Branch order follows T3 `decideProviderSessionTransition`:
-/// 1. an unavailable target is rejected, and no live session means a fresh one with a handoff;
-/// 2. a driver change is a handoff;
-/// 3. a same-driver selection change takes the plan's `CreateWithHandoff`/`Reject` outcome
-///    first, even when the workspace or mode also changed, and a missing plan is rejected;
-/// 4. a workspace or mode change restarts and resumes;
-/// 5. otherwise the plan decides (`ApplyOnNextTurn` switches in session, `RestartSession`
-///    restarts), and an unchanged selection reuses the session.
+/// Decides how to move from the current session to the target.
 pub fn decide_transition(
     current: Option<&SessionState>,
     target: &SessionState,

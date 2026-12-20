@@ -52,8 +52,7 @@ pub(super) fn best_for_problem(text: &str) -> Option<String> {
     (text.trim().len() > MAX_BEST_FOR_BYTES).then(|| format!("At most {MAX_BEST_FOR_BYTES} bytes"))
 }
 
-/// The profile an edit of a model of `driver` is scoped to: a Local server's own, unless the
-/// edit is for every server; a vendor agent's models are never scoped.
+/// Returns the profile an edit of a model of `driver` is scoped to.
 pub(super) fn scope_profile(
     driver: Driver,
     every_server: bool,
@@ -80,7 +79,7 @@ impl Owned {
     }
 }
 
-/// One model's row and what it shows. Its widgets' handlers own it, so it holds them weakly.
+/// One model's row and what it shows.
 struct ModelRow {
     window: glib::WeakRef<crate::window::AgentTerminalWindow>,
     id: String,
@@ -117,7 +116,7 @@ impl ModelRow {
         }
     }
 
-    /// Shows `e` (the model's effective tags) in the widgets, without writing anything.
+    /// Shows the model's effective tags in the widgets without writing anything.
     fn show(&self, e: Option<&Effective>) {
         let (Some(row), Some(tier_row), Some(best_for)) = (
             self.row.upgrade(),
@@ -168,8 +167,7 @@ impl ModelRow {
         });
     }
 
-    /// Writes `edit` for this model, off the main thread; a refusal is said and the widgets go
-    /// back to what is saved.
+    /// Writes `edit` for this model off the main thread.
     fn write(self: &Rc<Self>, edit: Edit) {
         let Some((file, user)) = self.files() else {
             return;
@@ -208,9 +206,7 @@ impl ModelRow {
         });
     }
 
-    /// Moves the user's entry between "this server" and "every server": written at the new
-    /// scope, and removed from the old one, in one write. The row's scope changes only once the
-    /// write succeeded; a refusal puts the switch back.
+    /// Moves the user's entry between "this server" and "every server".
     fn rescope(self: &Rc<Self>, every: bool) {
         let before = self.owned();
         let after = Owned {
@@ -344,8 +340,7 @@ impl AgentTerminalWindow {
         group
     }
 
-    /// The enabled profiles that run a chat agent, each with the models its server or vendor
-    /// lists now.
+    /// Returns the enabled chat profiles with the models each lists.
     fn model_tag_profiles(&self) -> Vec<(Profile, Vec<agent_core::catalog::CatalogModel>)> {
         let catalog = ModelCatalog::shared();
         self.config

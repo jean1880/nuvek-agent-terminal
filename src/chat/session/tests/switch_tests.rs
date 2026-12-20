@@ -87,9 +87,7 @@ enum Overtaken {
     StopTurn,
 }
 
-/// A message written for the new agent while the switch waited is never sent to the old one
-/// unasked once the switch is dropped: the user is told, and it waits in the queue until the
-/// user sends again (then it goes, with the new one, to the agent the thread is on).
+/// Tests that a dropped switch holds the messages written for its new agent.
 #[test]
 fn a_dropped_switch_holds_the_messages_written_for_its_new_agent_and_says_so() {
     for how in [Overtaken::Stop, Overtaken::StopTurn] {
@@ -136,7 +134,7 @@ fn a_dropped_switch_holds_the_messages_written_for_its_new_agent_and_says_so() {
     }
 }
 
-/// Taking the held message back (the composer's edit) ends the hold: nothing is left to send.
+/// Tests that taking the held message back ends the hold.
 #[test]
 fn taking_the_held_message_back_ends_the_hold() {
     in_loop(|ctx| {
@@ -155,8 +153,7 @@ fn taking_the_held_message_back_ends_the_hold() {
     });
 }
 
-/// A busy switch whose turn ended while the thread was read has nothing to continue: it goes
-/// ahead as an idle switch and never sends the continuation, which would redo finished work.
+/// Tests that a busy switch whose turn ended meanwhile sends no continuation.
 #[test]
 fn a_busy_switch_whose_turn_ended_meanwhile_sends_no_continuation() {
     for old in [Driver::Claude, Driver::Agy] {
@@ -196,8 +193,7 @@ fn a_busy_switch_whose_turn_ended_meanwhile_sends_no_continuation() {
     }
 }
 
-/// The user's Stop wins over a switch continuation still armed (here one a delegation rebind
-/// holds until its restart): the rebind's end sends nothing, and the thread stays stopped.
+/// Tests that a stop drops a switch continuation still armed.
 #[test]
 fn a_stop_drops_a_switch_continuation_still_armed() {
     in_loop(|ctx| {
@@ -224,9 +220,7 @@ fn a_stop_drops_a_switch_continuation_still_armed() {
     });
 }
 
-/// The messages a busy switch took over (`carried_unsent`) are queued again when the user's Stop
-/// drops its continuation, but the Stop sends nothing: the end of the interrupted turn leaves
-/// them held, and says so, until the user writes again.
+/// Tests that a stop that drops a switch continuation never sends what it carried.
 #[test]
 fn a_stop_that_drops_a_switch_continuation_never_sends_what_it_carried() {
     in_loop(|ctx| {
@@ -288,9 +282,7 @@ enum Failure {
     Factory,
 }
 
-/// A switch to another agent that fails after the wait never sends what the user wrote for the
-/// new agent to the outgoing one, even in dangerous permissive mode: it is held, and the user
-/// told, as for a cancelled switch.
+/// Tests that a failed switch never sends the new agent's messages to the old one.
 #[test]
 fn a_failed_switch_never_sends_the_messages_written_for_its_new_agent_to_the_old_one() {
     use agent_kit::store_writer::Shutdown;
@@ -325,8 +317,7 @@ fn a_failed_switch_never_sends_the_messages_written_for_its_new_agent_to_the_old
     }
 }
 
-/// An earlier switch's new agent still waiting to report its start never lets a later, failed
-/// switch's messages reach the old agent: the hold is the failed switch's, whatever came before.
+/// Tests that a stale confirmation never releases a failed switch's messages.
 #[test]
 fn a_stale_confirmation_never_releases_a_failed_switchs_messages() {
     in_loop(|ctx| {
@@ -352,8 +343,7 @@ fn a_stale_confirmation_never_releases_a_failed_switchs_messages() {
     });
 }
 
-/// Messages given back behind one written for a switch's new agent are held with it, so the user
-/// is told that, and how to send them, never that they go when the agent next starts.
+/// Tests that messages given back behind a held one are said to be held.
 #[test]
 fn messages_given_back_behind_a_held_one_are_said_to_be_held() {
     in_loop(|_| {
@@ -385,10 +375,7 @@ fn messages_given_back_behind_a_held_one_are_said_to_be_held() {
     });
 }
 
-/// A busy switch on the same agent whose read fails: the task was not carried, so what the user
-/// wrote for the new model is held (the one rule for a switch that did not happen), and the end
-/// of the old turn does not send it. One whose turn ended first goes ahead as an idle switch,
-/// whose read is not needed: the message then goes, on the new model.
+/// Tests that a busy same-agent switch whose read fails holds or sends on the new model.
 #[test]
 fn a_busy_same_agent_switch_whose_read_fails_holds_or_sends_on_the_new_model() {
     use agent_kit::store_writer::Shutdown;
@@ -442,9 +429,7 @@ fn a_busy_same_agent_switch_whose_read_fails_holds_or_sends_on_the_new_model() {
     }
 }
 
-/// The whole switch keeps the window responsive on a long thread: the transcript is read and
-/// the handoff built off the main thread, so no main-loop iteration of the switch, from the
-/// click to the new agent, takes long.
+/// Tests that a switch on a long thread never holds the main loop.
 #[test]
 fn a_switch_on_a_long_thread_never_holds_the_main_loop() {
     in_loop(|ctx| {
@@ -506,9 +491,7 @@ fn notice_starting(seen: &Seen, start: &str) -> bool {
     )
 }
 
-/// The composer's mid-turn path to an agent that takes live input (`steer_prompt`): while a
-/// switch waits, the message is for the new agent and is never written into the outgoing one,
-/// even in dangerous permissive mode; when the switch is cancelled or fails it is held.
+/// Tests that a message steered while a switch waits never reaches the outgoing agent.
 #[test]
 fn a_message_steered_while_a_switch_waits_never_reaches_the_outgoing_agent() {
     for fails in [false, true] {
@@ -552,9 +535,7 @@ fn a_message_steered_while_a_switch_waits_never_reaches_the_outgoing_agent() {
     }
 }
 
-/// The composer's path for a busy agent without live input (`queue_prompt`): a message queued
-/// while a switch waits is the new agent's, and is held if the switch does not happen, not sent
-/// to the old agent when its turn ends. The same for a failed busy model switch on one agent.
+/// Tests that a message queued while a switch waits is held if the switch does not happen.
 #[test]
 fn a_message_queued_while_a_switch_waits_is_held_if_the_switch_does_not_happen() {
     use agent_kit::store_writer::Shutdown;
@@ -594,8 +575,7 @@ fn a_message_queued_while_a_switch_waits_is_held_if_the_switch_does_not_happen()
     }
 }
 
-/// A new agent that cannot even be spawned rolls back to the old one at once: that switch
-/// failed, so what was written for the new agent is held, not drained to the old one.
+/// Tests that a switch whose new agent cannot spawn holds what was written for it.
 #[test]
 fn a_switch_whose_new_agent_cannot_spawn_holds_what_was_written_for_it() {
     in_loop(|ctx| {
@@ -621,8 +601,7 @@ fn a_switch_whose_new_agent_cannot_spawn_holds_what_was_written_for_it() {
     });
 }
 
-/// Held messages count as unsent for the close (`has_unsent_held`), and a later message from
-/// the user, steered mid-turn, releases them like a send: they then go as usual.
+/// Tests that held messages block a silent close and a steer releases them.
 #[test]
 fn held_messages_block_a_silent_close_and_a_steer_releases_them() {
     in_loop(|ctx| {
@@ -647,8 +626,7 @@ fn held_messages_block_a_silent_close_and_a_steer_releases_them() {
     });
 }
 
-/// Closing the thread drops a waiting switch without a "cancelled" notice: the close is not
-/// news (it asked first about what was held).
+/// Tests that a close drops a waiting switch without a notice.
 #[test]
 fn a_close_drops_a_waiting_switch_without_a_notice() {
     in_loop(|ctx| {
@@ -667,9 +645,7 @@ fn a_close_drops_a_waiting_switch_without_a_notice() {
     });
 }
 
-/// A move to another profile of the same agent (another model server) is a new process on that
-/// profile, never a model change in the running one: the factory is asked for it by name and the
-/// thread's notice says where it went. A later model change stays on that process.
+/// Tests that a move to another server of the same agent is a new process on it.
 #[test]
 fn a_move_to_another_server_of_the_same_agent_is_a_new_process_on_it() {
     in_loop(|ctx| {
@@ -712,8 +688,7 @@ fn a_move_to_another_server_of_the_same_agent_is_a_new_process_on_it() {
     });
 }
 
-/// A move to another server whose process cannot start goes back to the thread's own profile:
-/// the factory is asked again with no profile named.
+/// Tests that a move to a server that cannot start returns to the thread's own profile.
 #[test]
 fn a_move_to_a_server_that_cannot_start_returns_to_the_threads_own_profile() {
     in_loop(|ctx| {
@@ -754,9 +729,7 @@ fn a_move_to_a_server_that_cannot_start_returns_to_the_threads_own_profile() {
     });
 }
 
-/// A move to a keyed model server whose key file cannot be written (no usable runtime
-/// directory) is a start that got no process: it rolls back to the agent the thread ran, which is
-/// up again, rather than leave the thread on an agent no start can bring up.
+/// Tests that a move whose key file cannot be written rolls back to the running agent.
 #[test]
 fn a_move_whose_key_file_cannot_be_written_rolls_back_to_the_running_agent() {
     in_loop(|ctx| {
@@ -813,8 +786,7 @@ fn a_move_whose_key_file_cannot_be_written_rolls_back_to_the_running_agent() {
     });
 }
 
-/// Overlapping moves: A → B, then a move to C whose launch is refused. C installs nothing, so the
-/// running process is still B's and still says so: its start binds the thread to B.
+/// Tests that a refused move leaves the running process on its own profile.
 #[test]
 fn a_refused_move_leaves_the_running_process_launched_on_its_own_profile() {
     in_loop(|ctx| {
@@ -851,8 +823,7 @@ fn a_refused_move_leaves_the_running_process_launched_on_its_own_profile() {
     });
 }
 
-/// A → B, then a move to C that cannot spawn: the rollback goes back to B's process on B's
-/// profile (the factory is asked for B again), not to the profile the thread started on.
+/// Tests that a failed move rolls back onto the previous process's profile.
 #[test]
 fn a_failed_move_rolls_back_onto_the_profile_the_previous_process_ran_on() {
     in_loop(|ctx| {

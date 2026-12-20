@@ -17,11 +17,7 @@ use super::seam::{
 
 pub(crate) const MAX_MCP_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Reads and parses a JSON file up to [`MAX_MCP_CONFIG_BYTES`] via
-/// [`agent_kit::fsutil::read_bounded`] (non-blocking, regular files only). Returns
-/// `(Some(doc), None)` on success, `(None, None)` when missing, or `(None, Some(notice))` on
-/// read/size/JSON failure — never failing the launch and never including raw file contents (which
-/// may contain credentials) in any notice.
+/// Reads and parses a bounded JSON file, reporting a notice when it cannot.
 fn read_bounded_json(path: &Path, label: &str) -> (Option<serde_json::Value>, Option<String>) {
     use agent_kit::fsutil::{read_bounded, ReadError};
     let text = match read_bounded(path, MAX_MCP_CONFIG_BYTES) {
@@ -65,9 +61,7 @@ fn find_git_repo_root(start: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// Loads inherited Claude MCP servers from `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json`)
-/// and user-approved servers from `.mcp.json` at the repository root (never from the worker's
-/// worktree). Blocking: run inside `gio::spawn_blocking`.
+/// Loads the Claude MCP servers a delegated child inherits.
 pub(crate) fn load_claude_inherited_mcp(
     src: &InheritMcpSource,
 ) -> (Vec<InheritedMcpServer>, Vec<String>) {
@@ -148,7 +142,7 @@ pub(crate) fn load_claude_inherited_mcp(
     (merged, notices)
 }
 
-/// 32 bytes from the kernel's CSPRNG (a std `File` read; no new crate).
+/// Returns 32 random bytes from the kernel.
 fn random_bytes() -> Result<[u8; 32], String> {
     let mut bytes = [0u8; 32];
     std::fs::File::open("/dev/urandom")
@@ -163,15 +157,14 @@ fn utf8(path: &Path, what: &str) -> Result<String, String> {
         .ok_or_else(|| format!("the {what} path is not valid UTF-8"))
 }
 
-/// Mints the token and, for Claude, writes the overlay (`O_EXCL|O_NOFOLLOW`, `0600`). Blocking:
-/// run in `gio::spawn_blocking`.
+/// Mints the delegation token and, for Claude, writes the overlay.
 pub(crate) fn prepare_binding(req: &BindingRequest) -> Result<PreparedBinding, String> {
     static ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let attempt = ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     prepare_with(req, random_bytes()?, attempt)
 }
 
-/// [`prepare_binding`] with the random bytes and attempt given (tests pin them).
+/// Prepares a binding from given random bytes and attempt.
 fn prepare_with(
     req: &BindingRequest,
     random: [u8; 32],
@@ -268,9 +261,7 @@ fn prepare_with(
     })
 }
 
-/// Creates `path` (inside `dir`) with `O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC`, mode `0600`,
-/// proves its owner and mode by `fstat` before writing, then writes and syncs. The directory is
-/// re-proven first. Any failure after the create unlinks the file.
+/// Creates an overlay file inside `dir`, writes it and syncs it.
 fn write_overlay(dir: &RuntimeDir, path: &Path, body: &[u8], uid: u32) -> Result<(), String> {
     rundir::check(dir.path(), uid)?;
     if path.parent() != Some(dir.path()) {
@@ -301,7 +292,7 @@ fn write_overlay(dir: &RuntimeDir, path: &Path, body: &[u8], uid: u32) -> Result
     written
 }
 
-/// Removes an overlay after its generation's observed exit. A file already gone is fine.
+/// Removes an overlay after its generation has exited.
 pub(crate) fn unlink_overlay(path: &Path) {
     match std::fs::remove_file(path) {
         Ok(()) => {}
@@ -310,8 +301,7 @@ pub(crate) fn unlink_overlay(path: &Path) {
     }
 }
 
-/// Startup: removes every `mcp-<pid>-*.json` whose app pid is not a live agent-terminal. Other
-/// names are left alone.
+/// Removes every overlay whose app pid is not a live agent-terminal.
 pub(crate) fn sweep_overlays(dir: &RuntimeDir, live_app_pid: &dyn Fn(u32) -> bool) {
     let entries = match std::fs::read_dir(dir.path()) {
         Ok(entries) => entries,
@@ -363,8 +353,7 @@ mod tests {
         }
     }
 
-    /// A sandboxed Claude worker's launch carries exactly one `--settings`, its sandbox (network
-    /// only when declared); a root or a worker that asks for every command carries none.
+    /// Tests that a sandboxed Claude child launches with its sandbox settings.
     #[test]
     fn a_sandboxed_claude_child_launches_with_its_sandbox_settings() {
         use agent_core::delegation::sandbox::SandboxedCommands;
@@ -403,13 +392,7 @@ mod tests {
         unlink_overlay(&root.overlay.expect("overlay"));
     }
 
-    /// A Claude worker whose profile passes `--settings` as a file (which cannot be merged with
-    /// a sandbox block), or widens where it may write (`--add-dir`, `additionalDirectories`, an
-    /// allow rule for a writing tool in its settings or `--allowedTools`), or allows `Bash`
-    /// natively (a matching rule would approve an unsandboxed retry unasked), is
-    /// not eligible: its launch carries no sandbox `--settings`, and what Claude is started with
-    /// is the profile's own settings alone. One whose inline settings widen nothing is: its
-    /// launch carries the sandbox, merged with the profile's into one `--settings`.
+    /// Tests that a profile that would lose or widen the sandbox launches without it.
     #[test]
     fn a_profile_that_would_lose_or_widen_the_sandbox_launches_without_it() {
         use agent_core::delegation::authority::{TaskMode, WorkspaceScope};
@@ -609,8 +592,7 @@ mod tests {
         );
     }
 
-    /// The Local runner's binding is only the open binding: no overlay file, no environment and
-    /// no argument, for a root and for a child.
+    /// Tests that the Local runner gets only the open binding.
     #[test]
     fn the_local_runner_gets_only_the_open_binding() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -662,8 +644,7 @@ mod tests {
         assert!(!target.exists(), "nothing written through the link");
     }
 
-    /// Two attempts at the same generation (the first never started; its file may still be on
-    /// its way out) each get their own overlay, so the second is never refused for the first's.
+    /// Tests that each attempt at a generation gets its own overlay.
     #[test]
     fn each_attempt_at_a_generation_gets_its_own_overlay() {
         let tmp = tempfile::tempdir().expect("tempdir");

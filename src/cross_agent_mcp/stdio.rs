@@ -21,8 +21,7 @@ struct ActiveRequest {
     cancelled: bool,
 }
 
-/// rmcp's 2026 lifecycle only interprets cancellation for subscriptions. Delegation waits
-/// still need cancellation, so the transport also signals the exact active request's token.
+/// Tracks the cancellation token of each active request.
 #[derive(Clone, Default)]
 pub(super) struct CancellationRegistry(
     Arc<std::sync::Mutex<std::collections::BTreeMap<String, ActiveRequest>>>,
@@ -142,8 +141,7 @@ impl<R: AsyncRead, W: AsyncWrite> BoundedTransport<R, W> {
 }
 
 impl<R, W: AsyncWrite + Unpin> BoundedTransport<R, W> {
-    /// Writes a reply the transport answers by itself. A reply that cannot be written means the
-    /// transport is dead: it is marked ended and `None` is returned.
+    /// Writes a reply the transport answers by itself.
     async fn reply_or_end(&mut self, value: Value) -> Option<()> {
         if agent_kit::mcp_transport::write_value(
             &self.writer,
@@ -381,7 +379,7 @@ where
 mod tests {
     use super::*;
 
-    /// Feeds `input` to a transport whose reader has gone, and reports what two receives see.
+    /// Feeds `input` to a transport whose reader has gone and reports what two receives see.
     fn receive_twice_with_a_dead_peer(input: &str) -> (bool, bool) {
         tokio::runtime::Builder::new_current_thread()
             .enable_io()

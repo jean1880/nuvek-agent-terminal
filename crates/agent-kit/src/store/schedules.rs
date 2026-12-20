@@ -320,8 +320,7 @@ impl Store {
         self.query_schedules(&sql, params![now])
     }
 
-    /// Pause active schedules when a real-money spending warning is reached. Existing user,
-    /// ended and safety pauses are retained. Returns only transitions, for visible feedback.
+    /// Pauses active schedules when a real-money spending warning is reached.
     pub fn pause_schedules_for_budget(&self) -> Result<Vec<ScheduleRecord>> {
         self.atomically(|s| {
             let records = s
@@ -345,8 +344,7 @@ impl Store {
         })
     }
 
-    /// Update a new-thread target alongside its editable timing fields. Validation is shared
-    /// with creation; an invalid target leaves every stored field unchanged.
+    /// Updates a new-thread target alongside its editable timing fields.
     pub fn update_schedule_target(&self, id: &str, target: &Target) -> Result<()> {
         let (thread, folder, driver, profile, mode, model, worktree) = target_columns(target)?;
         let tx = self.write_txn()?;
@@ -384,8 +382,7 @@ impl Store {
         Ok(out)
     }
 
-    /// Updates a schedule's prompt, rule, missed policy, end condition and next due timestamp,
-    /// resetting `unattended_runs` to 0 and clearing any pause.
+    /// Updates a schedule's prompt, rule, missed policy, end condition and next due time.
     pub fn update_schedule(
         &self,
         id: &str,

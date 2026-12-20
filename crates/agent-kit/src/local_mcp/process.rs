@@ -50,16 +50,11 @@ impl Scrubber {
         values.dedup();
         Self(values)
     }
-    /// Strict hand-off: changed object keys cannot preserve call identity or schema meaning.
-    /// What it masks is shown for review (an approval card shows exactly what runs), so a
-    /// value under a name sensitive only through `KEY`/`TOKEN` stays readable unless it looks
-    /// like a credential (`redact_keyed_shown`). Resolved credentials are always masked.
+    /// Masks credentials in a call's arguments for hand-off.
     pub fn value(&self, value: &mut serde_json::Value) -> Result<(), &'static str> {
         self.strict(value, Rule::Shown)
     }
-    /// Discovery metadata (tool names, descriptions, schemas): only the exact resolved
-    /// credential values are masked. Field names never mask a schema, or the model would see
-    /// enums and patterns the validator does not.
+    /// Masks the exact resolved credentials in discovery metadata.
     pub fn metadata(&self, value: &mut serde_json::Value) -> Result<(), &'static str> {
         self.strict(value, Rule::Exact)
     }
@@ -217,8 +212,7 @@ impl Scrubber {
         }
         false
     }
-    /// These masks, also masking `secret` exactly (the runner's delegation capability: no model
-    /// text should ever hold it, and none is ever shown if one did).
+    /// Returns these masks also masking `secret` exactly.
     pub fn with_secret(mut self, secret: &str) -> Self {
         if !secret.is_empty() && !self.0.iter().any(|s| s == secret) {
             self.0.push(secret.to_owned());
@@ -229,7 +223,7 @@ impl Scrubber {
     pub fn longest_secret(&self) -> usize {
         self.0.first().map_or(0, String::len)
     }
-    /// Emit only a prefix whose secret matches can be decided using the retained lookahead.
+    /// Drains the part of a stream that can be emitted without splitting a secret.
     pub fn drain_stream(&self, pending: &mut String, complete: bool) -> String {
         let limit = if complete {
             pending.len()
@@ -257,7 +251,7 @@ impl Scrubber {
     pub fn scrub(&self, text: &str) -> String {
         agent_core::redact::redact(&self.scrub_exact(text))
     }
-    /// Only the exact resolved credentials, whole and by line: for discovery metadata.
+    /// Masks only the exact resolved credentials in text.
     pub fn scrub_exact(&self, text: &str) -> String {
         let mut safe = String::new();
         let mut at = 0;
@@ -747,8 +741,7 @@ mod tests {
         );
         assert!(environment(&config, &effective).is_err());
     }
-    /// No user definition can carry or reference any variable the app strips from every spawn
-    /// (the delegation binding and the approval socket), whatever its spelling.
+    /// Tests that no definition can carry a variable the app strips from spawns.
     #[test]
     fn every_stripped_control_variable_is_refused_as_name_and_reference() {
         let effective = BTreeMap::from([("PATH".into(), "/bin".into())]);

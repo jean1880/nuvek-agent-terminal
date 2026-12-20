@@ -28,10 +28,7 @@ pub struct Snapshot {
     pub probing: bool,
 }
 
-/// Merges an update in: a new account replaces the old one (`None` keeps it), and windows are
-/// matched by (group, label): known ones are replaced in place, new ones appended, windows the
-/// update does not mention are kept (a per-turn event carries only two of the plan's windows).
-/// Returns whether anything changed.
+/// Merges an update into the account and its windows and returns whether anything changed.
 pub fn merge(
     snap: &mut Snapshot,
     account: Option<Account>,
@@ -92,17 +89,6 @@ fn agy_accounts_path(env: &crate::agent_proc::AgentEnv) -> Option<PathBuf> {
 }
 
 /// The app-wide account and usage of each agent.
-///
-/// Ceiling: ONE slot per driver. Every profile of a driver shares it, and [`Self::observe`] takes
-/// no profile, so two profiles signed in to different accounts of one agent would overwrite each
-/// other here; the probe runs in the agent's configured profile's environment. Keying by
-/// profile is a separate change; any key it introduces must come from the profile name and the
-/// env-file path, never from env values, and is never logged or persisted.
-///
-/// When to probe: [`Self::refresh_if_due`] (focus, the periodic timer) probes an agent only when
-/// its last reading or attempt is [`ACCOUNT_TTL`] old; a live `QuotaUpdated` counts as a reading,
-/// so an agent in use is never probed. A signed-out agy is never probed by a clock: only
-/// [`Self::recheck`] (the user's "Check again") does.
 pub struct AccountStatus {
     claude: RefCell<Snapshot>,
     agy: RefCell<Snapshot>,
@@ -136,7 +122,7 @@ impl AccountStatus {
         }
     }
 
-    /// The app-wide instance (one per main thread).
+    /// Returns the app-wide instance.
     pub fn shared() -> Rc<AccountStatus> {
         SHARED.with(Rc::clone)
     }
@@ -155,7 +141,7 @@ impl AccountStatus {
         self.slot(driver).borrow().clone()
     }
 
-    /// Calls `f` (on the main thread) after every change. The id disconnects it.
+    /// Calls `f` after every change and returns an id that disconnects it.
     pub fn connect_changed(&self, f: impl Fn() + 'static) -> u64 {
         self.listeners.add(f)
     }
@@ -164,8 +150,7 @@ impl AccountStatus {
         self.listeners.remove(id);
     }
 
-    /// Calls `f` after every successful reading, even one that changed nothing shown (so no
-    /// repaint): what keeps an outside reader's `read_at` current. Never disconnected.
+    /// Calls `f` after every successful reading and returns its id.
     pub fn connect_read(&self, f: impl Fn() + 'static) -> u64 {
         self.read_listeners.add(f)
     }
@@ -178,9 +163,7 @@ impl AccountStatus {
         self.update_at(driver, account, windows, now_epoch());
     }
 
-    /// A successful reading at `now` (a probe that answered, or a live update): merged in, and
-    /// the agent's clock restarts. Listeners hear of it when the data changed or it was not
-    /// already shown as Fresh.
+    /// Records a successful reading at `now` and notifies listeners.
     fn update_at(
         &self,
         driver: Driver,
@@ -216,8 +199,7 @@ impl AccountStatus {
         self.tried_at.set(tried);
     }
 
-    /// Records whether a probe of `driver` is running; listeners hear of a change. Only the
-    /// probes themselves (and the demo's loading scene) set it.
+    /// Records whether a probe of `driver` is running.
     pub(crate) fn set_probing(&self, driver: Driver, probing: bool) {
         let changed =
             std::mem::replace(&mut self.slot(driver).borrow_mut().probing, probing) != probing;
@@ -226,15 +208,13 @@ impl AccountStatus {
         }
     }
 
-    /// `driver`'s probe ended at `now`, answered or not: its clock restarts and it is no longer
-    /// loading.
+    /// Records that `driver`'s probe ended at `now`.
     fn probe_finished(&self, driver: Driver, now: i64) {
         self.mark_tried(driver, now);
         self.set_probing(driver, false);
     }
 
-    /// Whether a background check at `now` should probe `driver`: the user asked to check it, or
-    /// its last reading (or failed attempt) is [`ACCOUNT_TTL`] old, or there was none.
+    /// Returns whether a background check at `now` should probe `driver`.
     pub fn is_due(&self, driver: Driver, now: i64) -> bool {
         if self.is_rechecking(driver) {
             return true;
@@ -246,8 +226,7 @@ impl AccountStatus {
         is_due(last, now, ACCOUNT_TTL)
     }
 
-    /// Records whether `driver` says no one is signed in. Signing out also forgets the account
-    /// and windows shown for it, which belonged to whoever was signed in before.
+    /// Records whether `driver` says no one is signed in.
     pub fn set_signed_out(&self, driver: Driver, signed_out: bool) {
         let changed = {
             let mut snap = self.slot(driver).borrow_mut();
@@ -268,9 +247,7 @@ impl AccountStatus {
         }
     }
 
-    /// The user signed in (or says so): the next [`Self::refresh`] probes `driver` again, agy
-    /// included. The verdict stands until that probe answers, so nothing claims "signed in"
-    /// before anything checked.
+    /// Marks `driver` for probing again after the user signed in.
     pub fn recheck(&self, driver: Driver) {
         let mut forced = self.forced.borrow_mut();
         if !forced.contains(&driver) {
@@ -288,7 +265,7 @@ impl AccountStatus {
         self.slot(driver).borrow().signed_out
     }
 
-    /// Ingests an envelope from `driver`'s thread; only `QuotaUpdated` matters here.
+    /// Ingests an envelope from `driver`'s thread.
     pub fn observe(&self, driver: Driver, envelope: &Envelope) {
         match &envelope.event {
             Event::QuotaUpdated { account, windows } => {
@@ -299,8 +276,7 @@ impl AccountStatus {
         }
     }
 
-    /// The plan's extra usage as `driver` last reported it; listeners hear of a change. Not a
-    /// reading of the windows: their clock is left alone.
+    /// Records the plan's extra usage as `driver` last reported it.
     pub fn set_extra(&self, driver: Driver, extra: ExtraUsage) {
         let changed = {
             let mut snap = self.slot(driver).borrow_mut();
@@ -313,12 +289,7 @@ impl AccountStatus {
         }
     }
 
-    /// Probes every agent in the background and returns at once. No agent is sent a prompt, and
-    /// each runs in the environment its threads get, so the account shown is the one a thread
-    /// would use. Asked again while a refresh runs, it runs once more when that one ends.
-    ///
-    /// A signed-out agy is not probed again: probing it starts agy's own login, which opens a
-    /// browser each time. [`Self::recheck`] (the user's "Check again") probes it once more.
+    /// Probes every agent in the background and returns at once.
     pub fn refresh(self: &Rc<Self>, targets: &ProbeTargets) {
         if self.refreshing.replace(true) {
             debug!("account status refresh already running; queued another");
@@ -328,9 +299,7 @@ impl AccountStatus {
         self.run(targets, |_| true);
     }
 
-    /// The background check (focus, the periodic timer): probes only the agents that are due at
-    /// `now` ([`Self::is_due`]). Nothing due: nothing spawns. A refresh already running answers
-    /// for this one.
+    /// Probes only the agents that are due at `now`.
     pub fn refresh_if_due(self: &Rc<Self>, targets: &ProbeTargets, now: i64) {
         if self.refreshing.get() {
             debug!("account status refresh already running");
@@ -350,14 +319,7 @@ impl AccountStatus {
         self.run(targets, |d| due.contains(&d));
     }
 
-    /// A caller asked for fresh usage (`cross_agent_capabilities` with `refresh`): probes the
-    /// agents whose last reading *or attempt* is at least `floor` seconds old at `now`, so a
-    /// failing probe cannot be restarted by every call. The same gate as the clock otherwise: a
-    /// signed-out agy is never probed (that opens its browser login), and this never marks an
-    /// agent for "Check again". Decided per agent, whatever else runs: an agent already being
-    /// probed (by the clock, the user or another caller) is not probed twice, and the others
-    /// that are due start now. Returns the agents the caller may wait for: those started and
-    /// those already being probed.
+    /// Probes the agents whose last reading or attempt is at least `floor` seconds old.
     pub fn refresh_if_older_than(
         self: &Rc<Self>,
         targets: &ProbeTargets,
@@ -380,10 +342,7 @@ impl AccountStatus {
         waiting
     }
 
-    /// [`Self::refresh_if_older_than`], then waits (on the main loop, never blocking it) until
-    /// every probe it may wait for has ended, or `timeout`. The listener is removed on return
-    /// and when the future is dropped; a probe still running is left to finish, and updates the
-    /// shared status for everyone.
+    /// Refreshes stale agents, then waits until their probes end or `timeout`.
     pub async fn refresh_and_wait(
         self: &Rc<Self>,
         targets: &ProbeTargets,
@@ -411,7 +370,7 @@ impl AccountStatus {
                 }
             }
         });
-        /// Disconnects the listener however the wait ends (answered, timed out or dropped).
+        /// Disconnects the listener however the wait ends.
         struct Listening(std::rc::Weak<AccountStatus>, u64);
         impl Drop for Listening {
             fn drop(&mut self) {
@@ -426,15 +385,12 @@ impl AccountStatus {
         }
     }
 
-    /// A signed-out agy is never probed unless the user asked to check it: probing it starts
-    /// agy's own login, which opens a browser.
+    /// Returns whether `driver` may be probed.
     fn probeable(&self, driver: Driver) -> bool {
         !(driver == Driver::Agy && self.is_signed_out(driver) && !self.is_rechecking(driver))
     }
 
-    /// The probes to start for the agents `wanted` accepts: each has a target (missing, disabled
-    /// and still-detecting agents have none), may be probed (a signed-out agy only when the user
-    /// asked to check it), and is not being probed already (never two probes of one agent).
+    /// Returns the probes to start for the agents `wanted` accepts.
     fn jobs(
         &self,
         targets: &ProbeTargets,
@@ -448,7 +404,7 @@ impl AccountStatus {
             .collect()
     }
 
-    /// Probes the agents with a target that `wanted` accepts; `refreshing` is already set.
+    /// Probes the agents with a target that `wanted` accepts.
     fn run(self: &Rc<Self>, targets: &ProbeTargets, wanted: impl Fn(Driver) -> bool) {
         let jobs = self.jobs(targets, wanted);
         self.forced
@@ -471,7 +427,7 @@ impl AccountStatus {
         self.spawn_probes(jobs, finish);
     }
 
-    /// Starts `jobs`; `finish` runs as each one ends.
+    /// Starts `jobs` and runs `finish` as each ends.
     fn spawn_probes(
         self: &Rc<Self>,
         jobs: Vec<(Driver, crate::probe::ProbeTarget)>,
@@ -581,8 +537,7 @@ mod tests {
         }
     }
 
-    /// Signed out forgets the previous account; an account reported later is someone signed in;
-    /// a recheck keeps the verdict until the probe it queues answers.
+    /// Tests that signed-out state follows what the agent reports.
     #[test]
     fn signed_out_follows_what_the_agent_reports() {
         let status = AccountStatus::new();
@@ -717,8 +672,7 @@ mod tests {
         assert_eq!(st.snapshot(Driver::Claude).windows[0].used, 0.5);
     }
 
-    /// A thread's extra usage reaches the agent's snapshot, beside its windows; another account
-    /// or signing out forgets it.
+    /// Tests that a thread's extra usage is kept beside its account's windows.
     #[test]
     fn extra_usage_is_kept_beside_the_windows_of_its_account() {
         let st = AccountStatus::new();
@@ -860,8 +814,7 @@ mod tests {
         });
     }
 
-    /// An agent is loading from the moment its probe starts (listeners hear of it) until that
-    /// probe ends, failed included; an agent not probed never is.
+    /// Tests that an agent is loading only while its probe runs.
     #[test]
     fn an_agent_is_loading_only_while_its_probe_runs() {
         use crate::testutil::{in_loop, pump_until};
@@ -893,8 +846,7 @@ mod tests {
         });
     }
 
-    /// `refresh=true` probes at most once a minute per agent, counted from the last attempt too,
-    /// so a failing probe cannot be restarted by every call; and it never probes a signed-out agy.
+    /// Tests that an on-demand refresh has a floor and never opens agy's login.
     #[test]
     fn an_on_demand_refresh_has_a_floor_and_never_opens_agy_login() {
         use crate::testutil::{in_loop, pump_until};
@@ -953,8 +905,7 @@ mod tests {
         });
     }
 
-    /// The wait ends when the probe does, or at its timeout, and leaves no listener behind either
-    /// way (nor when the future is dropped).
+    /// Tests that waiting for a refresh removes its listener.
     #[test]
     fn waiting_for_a_refresh_removes_its_listener() {
         use crate::testutil::in_loop;
@@ -1027,8 +978,7 @@ mod tests {
         });
     }
 
-    /// An agent whose probe the clock already runs is not probed twice, and does not stop an
-    /// on-demand refresh from starting the other agents that are due.
+    /// Tests that an on-demand refresh is decided per agent.
     #[test]
     fn an_on_demand_refresh_is_decided_per_agent() {
         use crate::testutil::{in_loop, pump_until};
@@ -1066,8 +1016,7 @@ mod tests {
         });
     }
 
-    /// Every successful reading reaches the read listeners, even one that changes nothing shown
-    /// (no repaint), so the usage file's `read_at` keeps up with a live agent.
+    /// Tests that a reading that changes nothing still reaches the read listeners.
     #[test]
     fn a_reading_that_changes_nothing_still_reaches_the_read_listeners() {
         let st = AccountStatus::new();
@@ -1088,7 +1037,7 @@ mod tests {
         assert_eq!(st.snapshot(Driver::Claude).read_at, Some(NOW + 120));
     }
 
-    /// An agent on a model server uses no vendor account, so its vendor is never probed.
+    /// Tests that an agent on a model server is never probed for its vendor account.
     #[test]
     fn an_agent_on_a_model_server_is_never_probed_for_its_vendor_account() {
         use agent_core::provider::{ModelProvider, ProviderKind};

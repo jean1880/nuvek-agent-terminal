@@ -26,8 +26,7 @@ pub const SENSITIVE_NAMES: &[&str] = &[
     "gemini.md",
 ];
 
-/// Whether a path, given as its lowercased component names, is sensitive: any component in
-/// [`SENSITIVE_NAMES`], or `.github/workflows` anywhere in it.
+/// Returns whether a path, given as lowercased component names, is sensitive.
 pub fn names_sensitive<S: AsRef<str>>(names: &[S]) -> bool {
     names.iter().any(|p| SENSITIVE_NAMES.contains(&p.as_ref()))
         || names

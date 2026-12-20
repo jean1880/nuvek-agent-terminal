@@ -7,8 +7,7 @@ use crate::delegation::supervisor::RootSwitch;
 use agent_core::delegation::scope::{Scope, ScopedEnvelope};
 use agent_core::delegation::wire::WorkerSummary;
 
-/// The thread's notice when an opted-in Antigravity root starts unbound because its managed
-/// registration is unusable (`Supervisor::agy_root_problem`).
+/// Returns the notice for an Antigravity root that starts unbound: registration unusable.
 pub(super) fn unbound_notice(reason: &str) -> String {
     format!(
         "Antigravity started without cross-agent delegation: {reason}. Set it up in Settings → \
@@ -16,8 +15,7 @@ pub(super) fn unbound_notice(reason: &str) -> String {
     )
 }
 
-/// The thread's notice when an Antigravity root starts unbound because its workspace withholds
-/// delegation (`RootSwitch::Unbound`): the fix is in the folder, not in Settings.
+/// Returns the notice for an Antigravity root that starts unbound: workspace withholds delegation.
 pub(super) fn workspace_unbound_notice(reason: &str) -> String {
     format!(
         "Antigravity started without cross-agent delegation: {reason}. Once that is fixed in \
@@ -33,8 +31,7 @@ fn switch_notice(outcome: RootSwitch, problem: Option<String>) -> Option<String>
     }
 }
 
-/// A preparation continuation belongs to one slot and one start attempt. Stop, transfer and
-/// a newer attempt invalidate it; clearing an old attempt must not clear a newer spinner.
+/// A preparation continuation for one slot and start attempt.
 pub(super) struct PendingStart {
     slot: std::rc::Weak<SessionSlot>,
     serial: u64,
@@ -83,9 +80,7 @@ impl PendingStart {
 #[path = "delegation_tests.rs"]
 pub(super) mod tests;
 
-/// Whether any tab, thread or terminal, in any window is in `path` or below it. No disk access
-/// on the UI path: workspace removal also proves containment and ownership on its worker
-/// before invoking git without --force.
+/// Returns whether any tab in any window is in `path` or below it.
 fn tab_open_in(path: &std::path::Path) -> bool {
     every_window().iter().any(|window| {
         window
@@ -97,8 +92,7 @@ fn tab_open_in(path: &std::path::Path) -> bool {
     })
 }
 
-/// Every window of the application, including one holding only terminal tabs, and any window
-/// an open thread is registered to that the application does not list.
+/// Returns every window of the application.
 pub(super) fn every_window() -> Vec<crate::window::AgentTerminalWindow> {
     let mut windows: Vec<crate::window::AgentTerminalWindow> = gtk4::gio::Application::default()
         .and_downcast::<gtk4::Application>()
@@ -120,7 +114,7 @@ pub(super) fn every_window() -> Vec<crate::window::AgentTerminalWindow> {
 }
 const KEPT_DIFF_RUNS: usize = 4;
 
-/// Holds `diffs` for `scope`, letting go of that worker's oldest beyond [`KEPT_DIFF_RUNS`].
+/// Holds `diffs` for `scope`, dropping that worker's oldest beyond the limit.
 pub(super) fn keep_diffs<T>(kept: &mut Vec<(Scope, T)>, scope: Scope, diffs: T) {
     let worker = scope.worker.clone();
     kept.push((scope, diffs));
@@ -174,7 +168,7 @@ pub(super) fn worker_diffs(slot: &SessionSlot, scope: &Scope) -> Option<Rc<Threa
     Some(source)
 }
 
-/// One weak UI subscriber also records diffs in each child's actual working directory.
+/// A weak UI subscriber that also records diffs in each child's working directory.
 struct ThreadWorkerSubscriber {
     slot: std::rc::Weak<SessionSlot>,
     view: Rc<dyn WorkerSubscriber>,
@@ -300,7 +294,7 @@ fn scope_matches_slot(slot: &SessionSlot, scope: &Scope) -> bool {
     })
 }
 
-/// The session and process generation of `worker`, one of this thread's, while its process is up.
+/// Returns the session and process generation of a running worker.
 pub(super) fn running_worker(
     slot: &SessionSlot,
     worker: &agent_core::delegation::WorkerId,
@@ -370,8 +364,7 @@ pub(super) fn worker_action(slot: &SessionSlot, action: WorkerAction) -> bool {
     true
 }
 
-/// Switches the slot's session to `driver`, on `target`'s profile when one is named (another
-/// model server: a new process there, see [`crate::chat::session::ChatSession::switch_to`]).
+/// Switches the slot's session to `driver`.
 pub(super) fn switch(
     slot: &SessionSlot,
     driver: Driver,
@@ -464,9 +457,7 @@ pub(super) fn stop_target(stop: ChildStop) -> super::super::closing::StopTarget 
 }
 
 impl AgentTerminalWindow {
-    /// Applies a delegated sub-agent's wait for the user to its root thread: the row's approval
-    /// badge, the desktop notification and the unread mark a thread's own approval gets, and
-    /// their withdrawal once nothing is left to answer.
+    /// Applies a sub-agent's wait for the user to its root thread.
     fn apply_child_ask(&self, thread: &str, change: ChildAskChange) {
         let in_view = self.selected_row_key() == Some(RowKey::Thread(thread.to_owned()));
         let focused = self.obj().is_active();

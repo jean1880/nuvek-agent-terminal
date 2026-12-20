@@ -10,9 +10,7 @@ fn is_beside(width: i32, main_min: i32, side_min: i32) -> bool {
     width >= main_min.max(MAIN_LEAST) + GAP + side_min
 }
 
-/// The side child's width beside the main one: its natural width, no more than two fifths of
-/// the row and never under its minimum or leaving the main child less than it needs. Only for a
-/// `width` where [`is_beside`] holds.
+/// Returns the side child's width beside the main one.
 fn side_width(width: i32, main_min: i32, side_min: i32, side_natural: i32) -> i32 {
     let cap = ((width - GAP) * 2 / 5).max(side_min);
     let room = (width - GAP - main_min.max(MAIN_LEAST)).max(side_min);
@@ -49,14 +47,13 @@ mod imp {
         }
     }
 
-    /// How a child measures: (minimum, natural) along `orientation` for `for_size`.
+    /// Returns a child's minimum and natural size along `orientation`.
     fn size(w: &gtk4::Widget, orientation: gtk4::Orientation, for_size: i32) -> (i32, i32) {
         let (min, nat, _, _) = w.measure(orientation, for_size);
         (min, nat)
     }
 
-    /// The two children as they are laid out in `width`: the main child's width, the side
-    /// child's width and whether the side one is beside it.
+    /// The two children's widths and whether the side one is beside the main one.
     struct Plan {
         beside: bool,
         main_w: i32,
@@ -175,7 +172,7 @@ glib::wrapper! {
 }
 
 impl BesideBox {
-    /// `main` always shows; `side` goes beside it or below it, and takes no room while hidden.
+    /// Builds a container with a main child and a side child.
     pub fn new(main: &impl IsA<gtk4::Widget>, side: &impl IsA<gtk4::Widget>) -> Self {
         let this: Self = glib::Object::new();
         main.as_ref().set_parent(&this);
@@ -185,7 +182,7 @@ impl BesideBox {
         this
     }
 
-    /// Whether the side child is beside the main one in the current allocation (tests).
+    /// Returns whether the side child is beside the main one, for tests.
     #[cfg(test)]
     pub fn is_beside_now(&self) -> bool {
         let (main, side) = match (

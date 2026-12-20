@@ -24,7 +24,7 @@ pub struct Entry {
 }
 
 impl Entry {
-    /// How the place reads in a list: "<target> → <resolved>" when it resolves elsewhere.
+    /// Returns how the place reads in a list.
     pub fn words(&self) -> String {
         match &self.resolved {
             Some(real) => format!("{} → {real}", self.target.words()),
@@ -45,14 +45,12 @@ pub struct Request {
     pub renderable: bool,
 }
 
-/// Whether `s` is safe to print as a line: no control, bidi or zero-width characters.
+/// Returns whether `s` is safe to print as a line.
 pub(super) fn plain(s: &str) -> bool {
     !agent_core::text::has_control_or_bidi(s, &[])
 }
 
-/// How a Codex special place (`project`, `temp`, `slash_tmp`, `root`, `minimal`) reads, the same
-/// on the card and in the policy's warnings; `None` for a name it does not know, which each
-/// caller words in its own way.
+/// Returns how a Codex special place reads, or `None` for an unknown name.
 pub(crate) fn special_words(name: &str) -> Option<&'static str> {
     Some(match name {
         "project" => "the project",
@@ -90,8 +88,7 @@ impl Target {
 }
 
 impl Request {
-    /// Reads the adapter's input. A shape it does not know exactly gives an unrenderable
-    /// request (never a partial summary of one).
+    /// Reads the adapter's input into a permission request.
     pub fn parse(input: &Value) -> Self {
         let mut request = Self {
             cwd: String::new(),
@@ -149,7 +146,7 @@ impl Request {
         self.entries.iter().filter(move |e| e.access == access)
     }
 
-    /// Places it would read or write (not the denied ones).
+    /// Returns the places the request would read or write.
     fn granted(&self) -> impl Iterator<Item = &Entry> {
         self.entries.iter().filter(|e| e.access != Access::Deny)
     }
@@ -158,13 +155,12 @@ impl Request {
         self.network == Some(true)
     }
 
-    /// A grant that reaches the whole filesystem: Allow is no longer the suggested button.
+    /// Returns whether the grant reaches the whole filesystem.
     pub fn reaches_everything(&self) -> bool {
         self.granted().any(|e| e.target.reaches_everything())
     }
 
-    /// Words that must be shown prominently, whoever wrote them: the adapter's warning, and the
-    /// whole-filesystem notice this view adds itself.
+    /// Returns the words that must be shown prominently.
     pub fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
         if self.reaches_everything() {
@@ -327,8 +323,7 @@ pub(super) mod tests {
     use super::*;
     use serde_json::json;
 
-    /// A Codex permission request as the adapter hands it to the card: `entries` and `network`
-    /// in the workspace `/w`, offering "Allow for session" when `session_allowed`.
+    /// Builds a Codex permission request as the adapter hands it to the card.
     pub(in crate::chat::view) fn request_input(
         entries: Value,
         network: Value,

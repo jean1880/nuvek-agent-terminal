@@ -102,7 +102,7 @@ impl Conn {
         }
     }
 
-    /// Closes without telling anyone (the server is being dropped).
+    /// Closes without telling anyone.
     pub(super) fn teardown(&self) {
         if self.phase.replace(Phase::Closed) == Phase::Closed {
             return;
@@ -113,7 +113,7 @@ impl Conn {
     }
 }
 
-/// Shuts the socket down and closes it. Never blocks: a socket close is a local fd operation.
+/// Shuts the socket down and closes it.
 pub(super) fn close_io(io: &gio::SocketConnection) {
     let socket = io.socket();
     let _ = socket.shutdown(true, true);
@@ -176,8 +176,7 @@ pub(super) fn start(server: &Rc<IpcServer>, id: ConnId, io: gio::SocketConnectio
     *conn.hello_timer.borrow_mut() = Some(timer);
 }
 
-/// Closes the connection now: aborts its tasks, drops its outbox, removes it from the server,
-/// and tells the dispatcher if it ever saw it. Idempotent.
+/// Closes the connection now.
 fn close(conn: &Rc<Conn>, why: &'static str) {
     if conn.phase.replace(Phase::Closed) == Phase::Closed {
         return;
@@ -194,7 +193,7 @@ fn close(conn: &Rc<Conn>, why: &'static str) {
     }
 }
 
-/// Sends `revoked`, then closes once it is flushed (or the write deadline passes).
+/// Sends `revoked`, then closes once it is flushed.
 pub(super) fn revoke(_server: &IpcServer, conn: &Rc<Conn>, error: ToolError) {
     drain(conn, Frame::Revoked { error });
 }
@@ -219,8 +218,7 @@ fn drain(conn: &Rc<Conn>, last: Frame) {
     ensure_pump(conn);
 }
 
-/// Queues a frame on an authenticated connection; an overflow closes it. False when the
-/// connection is (now) closed or draining.
+/// Queues a frame on an authenticated connection and returns whether it was queued.
 fn send(conn: &Rc<Conn>, frame: Frame) -> bool {
     let call = match &frame {
         Frame::Result(result) => Some(result.id),
@@ -241,8 +239,7 @@ fn send(conn: &Rc<Conn>, frame: Frame) -> bool {
     true
 }
 
-/// The frame's bytes. A result too large to frame becomes an `internal_error` result: the
-/// call still gets an answer.
+/// Encodes a frame into bytes.
 fn encode(frame: Frame) -> Option<Vec<u8>> {
     match encode_frame(&frame) {
         Ok(b) => Some(b),
@@ -276,8 +273,7 @@ fn ensure_pump(conn: &Rc<Conn>) {
     *conn.pump.borrow_mut() = Some(task);
 }
 
-/// Writes the outbox in order, each frame within `deadline`. A failure or a missed deadline
-/// closes the connection; a draining connection closes once the outbox is empty.
+/// Writes the outbox in order, each frame within `deadline`.
 async fn pump(conn: Rc<Conn>, deadline: Duration) {
     let out = conn.io.output_stream();
     loop {
@@ -306,8 +302,7 @@ async fn pump(conn: Rc<Conn>, deadline: Duration) {
     }
 }
 
-/// Reads frames one at a time and acts on each. Ends by closing the connection, or when a
-/// final frame is draining.
+/// Reads frames one at a time and acts on each.
 async fn read_loop(conn: Rc<Conn>) {
     let input = conn.io.input_stream();
     let mut decoder = FrameDecoder::new();
@@ -378,7 +373,7 @@ async fn read_loop(conn: Rc<Conn>) {
     }
 }
 
-/// Acts on one decoded frame. False: stop reading (closed or draining).
+/// Acts on one decoded frame and returns whether to keep reading.
 async fn on_frame(conn: &Rc<Conn>, frame: Frame) -> bool {
     let Some(server) = conn.server.upgrade() else {
         conn.teardown();

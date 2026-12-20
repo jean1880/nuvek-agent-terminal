@@ -5,8 +5,7 @@ pub const MODEL_TTL: i64 = 60 * 60;
 pub const MODEL_PICKER_AGE: i64 = 15 * 60;
 pub const DUE_SLACK: i64 = 60;
 
-/// One optional time (epoch seconds) per agent: a last read or a last attempt. Persisted as is
-/// in the model cache, where a missing field reads as never.
+/// One optional time per agent.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReadAt {
     #[serde(default)]
@@ -47,8 +46,7 @@ pub fn latest(a: Option<i64>, b: Option<i64>) -> Option<i64> {
     }
 }
 
-/// The next moment at or after `now` when a reading taken at one of `reads` changes how it may
-/// be shown (Fresh to Aging at 2×`ttl`, Aging to Expired past 6×`ttl`): when to repaint.
+/// Returns the next moment a reading's freshness changes.
 pub fn next_boundary(reads: impl IntoIterator<Item = i64>, now: i64, ttl: i64) -> Option<i64> {
     reads
         .into_iter()
@@ -57,7 +55,7 @@ pub fn next_boundary(reads: impl IntoIterator<Item = i64>, now: i64, ttl: i64) -
         .min()
 }
 
-/// The wall clock, in epoch seconds: what callers pass as `now` outside tests.
+/// Returns the wall clock in epoch seconds.
 pub fn now_epoch() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -72,15 +70,13 @@ pub enum Freshness {
     Expired,
 }
 
-/// The age of a reading taken at `at`, or `None` when there is none or it lies in the future
-/// beyond [`DUE_SLACK`] (a clock that moved back: the timestamp vouches for nothing). A small
-/// skew counts as "just now".
+/// Returns the age of a reading, if it has one.
 pub fn age_of(at: Option<i64>, now: i64) -> Option<i64> {
     let age = now.checked_sub(at?)?;
     (age >= -DUE_SLACK).then_some(age.max(0))
 }
 
-/// Fresh below 2×`ttl`, Aging up to 6×`ttl`, Expired beyond, or when `age` is `None`.
+/// Returns the freshness of a reading from its age.
 pub fn freshness(age: Option<i64>, ttl: i64) -> Freshness {
     match age {
         Some(a) if a < 2 * ttl => Freshness::Fresh,
@@ -89,8 +85,7 @@ pub fn freshness(age: Option<i64>, ttl: i64) -> Freshness {
     }
 }
 
-/// Whether something last read (or tried) at `last` should be read again at `now`: never read,
-/// a timestamp in the future, or within [`DUE_SLACK`] of `ttl` old.
+/// Returns whether something last read at a time should be read again.
 pub fn is_due(last: Option<i64>, now: i64, ttl: i64) -> bool {
     match last {
         None => true,
@@ -101,15 +96,14 @@ pub fn is_due(last: Option<i64>, now: i64, ttl: i64) -> bool {
     }
 }
 
-/// `just now`, `38 min ago`, `3 h ago`, …
+/// Returns an age as words like `38 min ago`.
 pub fn ago(age: i64) -> String {
     crate::utils::describe_age(std::time::Duration::from_secs(
         u64::try_from(age).unwrap_or(0),
     ))
 }
 
-/// The muted line for an Aging reading: `Last read 14:32 (38 min ago)`, plus why it is old when
-/// the last attempt failed. `clock` is the reading's local `HH:MM`, formatted by the caller.
+/// Returns the muted line for an aging reading.
 pub fn last_read_text(clock: &str, age: i64, failed: bool) -> String {
     let mut text = format!("Last read {clock} ({})", ago(age));
     if failed {
@@ -126,8 +120,7 @@ pub struct CatalogStatus {
     pub read_at: Option<i64>,
 }
 
-/// The picker footer's text (its Refresh button sits beside it): `Refreshing…`, `Updated 3 h
-/// ago`, `Could not refresh; showing list from 3 h ago`.
+/// Returns the picker footer's text.
 pub fn picker_footer(status: CatalogStatus, now: i64) -> String {
     let age = age_of(status.read_at, now);
     match (status.refreshing, status.failed, age) {

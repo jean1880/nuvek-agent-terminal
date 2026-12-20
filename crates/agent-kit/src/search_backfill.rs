@@ -22,7 +22,7 @@ impl Backfill {
         self.remaining.load(Ordering::SeqCst)
     }
 
-    /// Whether it has ended: every thread indexed, stopped, or the writer gone.
+    /// Whether it has ended.
     pub fn finished(&self) -> bool {
         self.finished.load(Ordering::SeqCst)
     }
@@ -32,9 +32,7 @@ impl Backfill {
         self.stop.store(true, Ordering::SeqCst);
     }
 
-    /// [`Backfill::stop`], then waits at most `wait` for it to end (a job it already queued is
-    /// answered first, so the writer must still be running); whether it did. Call it before the
-    /// writer shuts down, so the backfill never queues a job the closed writer refuses.
+    /// [`Backfill::stop`], then waits at most `wait` for it to end.
     pub fn stop_and_wait(&self, wait: Duration) -> bool {
         self.stop();
         let started = Instant::now();
@@ -70,8 +68,7 @@ fn ending(writer: &StoreWriter, backfill: &Backfill) -> bool {
     backfill.stop.load(Ordering::SeqCst) || writer.is_closed()
 }
 
-/// Waits while the writer has more than [`YIELD_AT`] writes waiting; whether the backfill may
-/// queue its next job (false: it should end).
+/// Waits while the writer has more than [`YIELD_AT`] writes waiting.
 fn may_queue(writer: &StoreWriter, backfill: &Backfill) -> bool {
     while writer.pending() > YIELD_AT {
         if ending(writer, backfill) {

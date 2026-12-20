@@ -153,9 +153,7 @@ pub const MAX_SAID: usize = 3;
 pub const MAX_TEXT: usize = 480;
 pub const MAX_HELD: usize = 16;
 
-/// Announcements made while one was waiting to be shown, joined: each urgency's texts in
-/// order, a repeat dropped, at most [`MAX_SAID`] within [`MAX_TEXT`] characters, the rest
-/// counted. The polite text first, then the assertive.
+/// Announcements made.
 pub fn coalesce(pending: &[Announcement]) -> (Option<String>, Option<String>) {
     let mut held = Pending::default();
     for a in pending {
@@ -164,8 +162,7 @@ pub fn coalesce(pending: &[Announcement]) -> (Option<String>, Option<String>) {
     (held.take(Urgency::Polite), held.take(Urgency::Assertive))
 }
 
-/// What waits to be shown, bounded: up to [`MAX_HELD`] distinct texts of each urgency, and a
-/// count of those past it.
+/// What waits to be shown, bounded.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Pending {
     polite: Held,
@@ -186,7 +183,7 @@ impl Pending {
         }
     }
 
-    /// Holds `announcement` (a repeat of one held is dropped).
+    /// Holds `announcement`.
     pub fn push(&mut self, announcement: Announcement) {
         let held = self.held(announcement.urgency);
         if held.texts.contains(&announcement.text) {
@@ -220,8 +217,7 @@ impl Pending {
     }
 }
 
-/// `texts` read one after another: the first [`MAX_SAID`] that fit in [`MAX_TEXT`] characters,
-/// and "And N more." for the rest and `more` besides.
+/// `texts` read one after another.
 fn join(texts: &[String], more: usize) -> Option<String> {
     if texts.is_empty() && more == 0 {
         return None;
@@ -265,7 +261,7 @@ fn quoted(title: &str) -> String {
     }
 }
 
-/// `head`, then the first line of `detail` when there is one: "Turn failed: …".
+/// `head`, then the first line of `detail` when there is one.
 fn with_detail(head: &str, detail: Option<&str>) -> String {
     let detail = detail
         .and_then(|d| d.lines().map(str::trim).find(|l| !l.is_empty()))
@@ -283,15 +279,12 @@ fn with_detail(head: &str, detail: Option<&str>) -> String {
     }
 }
 
-/// `text` redacted, without hidden characters, its whitespace collapsed, cut to [`MAX_PART`]
-/// characters (with an ellipsis).
+/// `text` redacted, without hidden characters, its whitespace collapsed, cut to [`MAX_PART`].
 pub fn part(text: &str) -> String {
     plain(text, MAX_PART)
 }
 
-/// `text` as one plain line a screen reader may be given: redacted, without control, bidi,
-/// zero-width or other hidden characters, its whitespace collapsed, cut to `max` characters
-/// with an ellipsis. Announcements' parts and transcript rows' names both come from it.
+/// `text` as one plain line a screen reader may be given.
 pub fn plain(text: &str, max: usize) -> String {
     let redacted = crate::redact::redact(text);
     let words: Vec<&str> = redacted

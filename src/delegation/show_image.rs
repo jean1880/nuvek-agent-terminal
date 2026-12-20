@@ -20,7 +20,7 @@ pub(super) enum Outcome {
     Failed(String),
 }
 
-/// Reads and stores each image `images` names, relative to `cwd`. Blocking: run it on a worker.
+/// Reads and stores each image a call names.
 pub(super) fn read_images(
     cwd: &Path,
     images: &[ImageSpec],
@@ -86,7 +86,7 @@ pub(super) fn result_line(outcome: &Outcome) -> String {
     }
 }
 
-/// The tool's output: how many were shown, and a line per image, in order.
+/// Returns the tool's output.
 pub(super) fn output(outcomes: &[Outcome]) -> Value {
     let shown = outcomes
         .iter()
@@ -111,8 +111,7 @@ pub(super) fn keep_first(outcomes: &mut [Outcome], kept: usize, why: &str) {
 }
 
 impl Supervisor {
-    /// `show_image` for `worker`: read in its working folder off the main thread, then shown on
-    /// the call's own item in its thread. Its authority is checked again after the read.
+    /// Reads the images a worker names and shows them on the call's item.
     pub(super) async fn show_images(
         self: &Rc<Self>,
         conn: ConnId,
@@ -184,8 +183,7 @@ mod tests {
         }
     }
 
-    /// Inside the folder is read and stored as the agent's; outside, a link out, a pipe and a
-    /// file that is no image are refused with a sentence; each image has its own line.
+    /// Checks that images inside the folder are shown and the rest refused with a sentence.
     #[test]
     fn images_inside_the_folder_are_shown_and_the_rest_refused_with_a_reason() {
         let work = tempfile::tempdir().expect("tempdir");

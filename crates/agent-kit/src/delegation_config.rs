@@ -24,7 +24,7 @@ struct Edit {
     after: Option<String>,
 }
 
-/// Contains private preimages: deliberately has no Debug or public serialisation API.
+/// A reviewed plan holding private preimages.
 pub struct Preview {
     home: PathBuf,
     state: PathBuf,
@@ -47,12 +47,11 @@ pub struct Change {
 }
 
 impl Preview {
-    /// Safe to show: names and intended edits only, no existing file contents. One line per
-    /// [`Self::changes`] row.
+    /// Returns a summary safe to show.
     pub fn summary(&self) -> &str {
         &self.summary
     }
-    /// What applying does, target by target, in the order it does it. Safe to show.
+    /// Returns what applying does, target by target.
     pub fn changes(&self) -> &[Change] {
         &self.changes
     }
@@ -60,11 +59,11 @@ impl Preview {
     pub fn home(&self) -> &Path {
         &self.home
     }
-    /// Whether applying it would change anything: a file edit or a permission repair.
+    /// Returns whether applying would change anything.
     pub fn changed(&self) -> bool {
         !self.repairs.is_empty() || self.edits.iter().any(|e| e.before != e.after)
     }
-    /// The permission repairs applying it would make first (only from [`preview_repairing`]).
+    /// Returns the permission repairs applying would make first.
     pub fn repairs(&self) -> &[Repair] {
         &self.repairs
     }
@@ -150,8 +149,7 @@ fn fail(message: impl Into<String>) -> String {
     message.into()
 }
 
-/// A group- or world-writable directory or file on a registration path that the user owns, and
-/// that is neither a symlink nor hard-linked: the one unsafe condition a review may repair.
+/// A group- or world-writable path the user owns that a review may repair.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Repair {
     path: PathBuf,
@@ -159,7 +157,7 @@ pub struct Repair {
 }
 
 impl Repair {
-    /// The path and its permission change, e.g. `/home/u/.gemini: 775 → 755`.
+    /// Returns the path and its permission change as text.
     pub fn describe(&self) -> String {
         format!(
             "{}: {:o} → {:o}",
@@ -174,9 +172,7 @@ fn safe_path(home: &Path, path: &Path) -> Result<(), String> {
     check_path(home, path, None)
 }
 
-/// Every component from `home` down to `path` must be owned, not a symlink, not hard-linked and
-/// not group- or world-writable. With `repairs`, a writable but otherwise safe component is
-/// recorded there instead of refused. Messages name the path, never its contents.
+/// Checks a path and its parents are safe, recording safe writable ones as repairs.
 fn check_path(
     home: &Path,
     path: &Path,
@@ -242,9 +238,7 @@ fn check_path(
     Ok(())
 }
 
-/// Removes group and world write from each reviewed path, parents first, through a descriptor
-/// opened without following links. A path that is no longer the reviewed, owned file or
-/// directory with the reviewed mode is refused, not changed.
+/// Removes group and world write from each reviewed path.
 fn repair(repairs: &[Repair]) -> Result<(), String> {
     let mut ordered: Vec<_> = repairs.iter().collect();
     ordered.sort_by_key(|r| r.path.components().count());
@@ -347,8 +341,7 @@ fn subobject<'a>(
         .ok_or_else(|| fail(format!("{key} must be an object")))
 }
 
-/// Plans only the managed server and exact allow rules; no directories or files are written.
-/// Any unsafe path refuses the plan.
+/// Plans the managed server and allow rules without writing anything.
 pub fn preview(
     home: &Path,
     state: &Path,
@@ -358,9 +351,7 @@ pub fn preview(
     plan(home, state, command, action, false)
 }
 
-/// As [`preview`], but group- or world-writable paths that are otherwise safe are listed as
-/// repairs (see [`Preview::repairs`]) instead of refused. [`apply`] makes them first, then
-/// plans again strictly and refuses if that plan differs from this one.
+/// Plans like a preview, listing otherwise safe writable paths as repairs.
 pub fn preview_repairing(
     home: &Path,
     state: &Path,
@@ -645,9 +636,7 @@ fn replace(
     }
 }
 
-/// Applies a reviewed preview. A crash or partial failure leaves the private journal for undo.
-/// Its permission repairs come first; the plan is then made again strictly and must match the
-/// reviewed one exactly.
+/// Applies a reviewed preview.
 pub fn apply(plan: Preview) -> Result<(), String> {
     let plan = if plan.repairs.is_empty() {
         plan
@@ -718,7 +707,7 @@ pub fn apply(plan: Preview) -> Result<(), String> {
     Ok(())
 }
 
-/// Restores only unchanged postimages. Refuses later user edits or a journal for another home.
+/// Restores the unchanged postimages.
 pub fn undo(home: &Path, state: &Path) -> Result<(), String> {
     let home = fs::canonicalize(home).map_err(|_| fail("cannot resolve the selected home"))?;
     let _lock = lock(&home, state)?;
@@ -776,10 +765,7 @@ pub enum Removal {
     NotOurs,
 }
 
-/// Removes the managed agy registration for good (uninstall): the `agent_terminal` server and
-/// the allow rules the app added, keeping everything else. Acts only when the app's recovery
-/// journal in `state` exists, and takes the command from the registered entry, so a registration
-/// made by another binary path is still removed and one made by another tool never is.
+/// Removes the managed agy registration the app added.
 pub fn remove_owned(home: &Path, state: &Path) -> Result<Removal, String> {
     let canonical = fs::canonicalize(home).map_err(|_| fail("cannot resolve the selected home"))?;
     if read(&canonical, &state.join(JOURNAL), 16 * MAX_FILE)?.is_none() {
@@ -817,10 +803,7 @@ pub fn remove_owned(home: &Path, state: &Path) -> Result<Removal, String> {
     apply(plan).map(|()| Removal::Removed)
 }
 
-/// Non-quota diagnostic of the actual installed headless shim in the selected environment.
-/// Bindings are stripped after profile overrides: this proves the MCP lifecycle and expected
-/// unbound behaviour, not a provider's authentication, route admission or live capability.
-/// Blocking; all I/O is bounded and the process group is stopped on every outcome.
+/// Runs a non-quota diagnostic of the installed headless shim.
 pub fn bridge_diagnostic(
     command: &Path,
     env: &[(String, String)],
@@ -1289,7 +1272,7 @@ mod tests {
         fs::symlink_metadata(path).unwrap().mode() & 0o777
     }
 
-    /// A umask-002 layout: owned, but group-writable directory and file.
+    /// Builds a umask-002 layout for tests.
     fn group_writable(home: &Path) -> (PathBuf, PathBuf) {
         let gemini = home.join(".gemini");
         let mcp = gemini.join("config/mcp_config.json");

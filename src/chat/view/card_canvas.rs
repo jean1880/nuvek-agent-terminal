@@ -206,7 +206,7 @@ mod imp {
             }
         }
 
-        /// Closed, or its page left: what was on its way is over.
+        /// Closed, or its page left.
         fn unmap(&self) {
             self.parent_unmap();
             self.pulses.borrow_mut().clear();
@@ -309,8 +309,7 @@ impl CardCanvas {
         this
     }
 
-    /// Shows exactly `cards`, in this order, joined as `tree` says. One already shown stays the
-    /// widget it is, so it keeps the keyboard focus.
+    /// Shows exactly `cards`, in this order, joined as `tree` says.
     pub fn set_cards(&self, cards: Vec<gtk4::Widget>, tree: Tree) {
         self.imp().tree.replace(tree);
         let old = self.imp().cards.replace(cards.clone());
@@ -325,16 +324,14 @@ impl CardCanvas {
         self.queue_resize();
     }
 
-    /// Asks for `floor` pixels of height when there is room for it, without needing them: the
-    /// panel's chosen height must never keep a window from getting smaller.
+    /// Asks for `floor` pixels of height when there is room for it.
     pub fn set_natural_floor(&self, floor: i32) {
         if self.imp().natural_floor.replace(floor) != floor {
             self.queue_resize();
         }
     }
 
-    /// Shows a message going along `card`'s line. Nothing while the panel is closed or its page
-    /// is not the one shown: it is never shown late.
+    /// Shows a message going along `card`'s line.
     pub fn pulse(&self, card: &gtk4::Widget, way: Way) {
         let imp = self.imp();
         let shows = self.is_mapped();
@@ -387,7 +384,7 @@ impl CardCanvas {
         });
     }
 
-    /// Drops the pulses that are over and draws again. False once none is left.
+    /// Drops the pulses that are over and draws again.
     fn settle_pulses(&self) -> bool {
         let moving = crate::brand::animations_enabled();
         let mut pulses = self.imp().pulses.borrow_mut();
@@ -396,7 +393,7 @@ impl CardCanvas {
         !pulses.is_empty()
     }
 
-    /// The pulses shown now, and whether the frame clock runs for them (tests).
+    /// The pulses shown now, and whether the frame clock runs for them.
     #[cfg(test)]
     pub fn pulses(&self) -> (Vec<(gtk4::Widget, Way)>, bool) {
         let pulses = self.imp().pulses.borrow();
@@ -404,7 +401,7 @@ impl CardCanvas {
         (shown, self.imp().tick.borrow().is_some())
     }
 
-    /// Where the cards and lines last went (tests).
+    /// Where the cards and lines last went.
     #[cfg(test)]
     pub fn layout(&self) -> Option<Layout> {
         self.imp().layout.borrow().clone()

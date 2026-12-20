@@ -3,8 +3,7 @@ use crate::chat::ChatBackend;
 use agent_kit::test_support::ScriptedModel;
 use serde_json::json;
 
-/// This build's own binary, beside the test binary: `make test` builds it with the tests. A
-/// missing one fails, never skips.
+/// This build's own binary, beside the test binary.
 fn runner() -> PathBuf {
     let exe = std::env::current_exe().expect("test binary");
     let default = exe
@@ -61,8 +60,7 @@ fn runner() -> PathBuf {
     runner
 }
 
-/// Makes the harness's root a Local principal whose token was issued to process `runner`, and
-/// returns that token.
+/// Makes the harness's root a Local principal for `runner` and returns its token.
 fn local_principal(sup: &Rc<Supervisor>, root: &WorkerId, runner: u32) -> CapabilityToken {
     let cap = CapabilityToken::from_random([71; 32]);
     let epoch = sup.epoch(root).unwrap();
@@ -86,8 +84,7 @@ fn local_hello(sup: &Rc<Supervisor>, cap: &CapabilityToken, pid: u32) -> Hello {
     }
 }
 
-/// G-L2 on the real supervisor: the worker's own valid token, presented from any process but
-/// its runner (whatever pid the hello claims), is refused; from its runner it is accepted.
+/// G-L2 on the real supervisor.
 #[test]
 fn a_local_token_from_another_process_is_refused() {
     in_context(async {
@@ -125,8 +122,7 @@ fn a_local_token_from_another_process_is_refused() {
     });
 }
 
-/// G-L3 on the real supervisor: a Local call whose key its stream never showed, or that names
-/// none, is denied as unattested; the same call shown first in its stream is accepted.
+/// G-L3 on the real supervisor.
 #[test]
 fn an_unobserved_local_call_is_denied() {
     in_context(async {
@@ -181,8 +177,7 @@ fn an_unobserved_local_call_is_denied() {
     });
 }
 
-/// A harness whose `local` profile runs the real runner on `model`, with the IPC socket bound
-/// as the app binds it.
+/// A harness whose `local` profile runs the real runner on `model`.
 fn local_harness(model: &ScriptedModel) -> (tempfile::TempDir, Rc<Supervisor>, WorkerId) {
     TEST_LOCAL.with(|l| *l.borrow_mut() = Some((runner(), model.base.clone())));
     let (dir, sup, root) = harness();
@@ -197,8 +192,7 @@ fn local_harness(model: &ScriptedModel) -> (tempfile::TempDir, Rc<Supervisor>, W
     (dir, sup, root)
 }
 
-/// Waits for `worker`'s run to complete; on a failure or a timeout, says where it stood and
-/// what the model was sent.
+/// Waits for `worker`'s run to complete.
 async fn finished(sup: &Rc<Supervisor>, worker: &WorkerId, model: &ScriptedModel) {
     let start = Instant::now();
     loop {
@@ -258,10 +252,7 @@ fn tree_text(dir: &std::path::Path) -> String {
     out
 }
 
-/// A Local child on the real runner: it writes in its own worktree (its Accept edits answered
-/// by the app, inside the lease), is refused an agent launch by its inherited authority,
-/// reports to its parent through its own pinned and attested client, and its final reply is
-/// its result in its parent's mailbox. Its capability is in no environment, argument or file.
+/// A Local child on the real runner.
 #[test]
 fn a_local_child_runs_on_the_real_runner_and_reports_to_its_parent() {
     if !agent_kit::test_support::git_or_skip() {
@@ -375,8 +366,7 @@ fn a_local_child_runs_on_the_real_runner_and_reports_to_its_parent() {
     });
 }
 
-/// A Local root on the real runner spawns a sub-agent (a scripted Claude), waits for it and
-/// gets its result, through its own pinned and attested client.
+/// A Local root on the real runner spawns a sub-agent.
 #[test]
 fn a_local_root_spawns_a_sub_agent_and_hears_its_result() {
     const ANSWER: &str = "The helper's own answer.";

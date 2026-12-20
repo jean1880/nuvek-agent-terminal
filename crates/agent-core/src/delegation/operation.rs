@@ -9,7 +9,7 @@ use crate::event::WorkerState;
 
 pub use super::wire::DispatchState as OperationState;
 
-/// What an operation does; idempotency is unique per principal, kind and key.
+/// What an operation does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OperationKind {
@@ -21,7 +21,7 @@ pub enum OperationKind {
 }
 
 impl OperationKind {
-    /// The kind of a mutating request; `None` for reads, waits, lists and capabilities.
+    /// Returns the kind of a mutating request, if it is one.
     pub fn of(req: &ToolRequest) -> Option<Self> {
         match req {
             ToolRequest::Spawn(_) => Some(OperationKind::Spawn),
@@ -38,9 +38,7 @@ impl OperationKind {
     }
 }
 
-/// Legal: `Accepted → {DispatchReserved, Failed}`; `DispatchReserved → {Submitted, Confirmed,
-/// Failed, Unknown}`; `Submitted → {Confirmed, Failed, Unknown}`. `Accepted → Failed` is also
-/// the revocation path (`stale_epoch`).
+/// Returns the next state of an operation, or an error for an illegal step.
 pub fn operation_step(
     from: OperationState,
     to: OperationState,
@@ -62,11 +60,7 @@ pub fn operation_step(
     }
 }
 
-/// The one way back an operation may take: a send whose steer the run refused after it was
-/// written (`submitted`, or `unknown` once its answer was overdue), or that was reserved for a
-/// run that ended before it was written (`dispatch_reserved`), is accepted again, to be
-/// reserved and dispatched anew on the next turn. Not an [`operation_step`]: only the refused
-/// steer's own path takes it, on the run's own answer or its end.
+/// Returns the state an operation takes when a refused steer is requeued.
 pub fn requeue_refused_steer(from: OperationState) -> Result<OperationState, LifecycleError> {
     match from {
         OperationState::Submitted | OperationState::Unknown | OperationState::DispatchReserved => {
@@ -79,8 +73,7 @@ pub fn requeue_refused_steer(from: OperationState) -> Result<OperationState, Lif
     }
 }
 
-/// A steer whose answer was overdue (`unknown`) and then came, accepted: `confirmed`. Not an
-/// [`operation_step`]: only that late answer's own path takes it.
+/// Returns the confirmed state for a late accepted steer.
 pub fn confirm_late_steer(from: OperationState) -> Result<OperationState, LifecycleError> {
     match from {
         OperationState::Unknown => Ok(OperationState::Confirmed),
@@ -91,8 +84,7 @@ pub fn confirm_late_steer(from: OperationState) -> Result<OperationState, Lifecy
     }
 }
 
-/// After a restart, a reservation or submission whose outcome was not recorded is `Unknown`
-/// (never re-dispatched).
+/// Returns the state an operation takes after a restart.
 pub fn on_restart(state: OperationState) -> OperationState {
     match state {
         OperationState::DispatchReserved | OperationState::Submitted => OperationState::Unknown,
@@ -100,9 +92,7 @@ pub fn on_restart(state: OperationState) -> OperationState {
     }
 }
 
-/// Sorted-key JSON of the normalised, scrubbed request without its idempotency key and epoch:
-/// stored and compared byte for byte, never hashed. It holds the request's syntax, not its
-/// resolution (`"parent"` and `"HEAD"` stay as written).
+/// The canonical, scrubbed form of a request, used to compare replays.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct CanonicalRequest(String);
@@ -120,7 +110,7 @@ impl CanonicalRequest {
 
 const FREE_TEXT_FIELDS: [&str; 3] = ["name", "task", "text"];
 
-/// Builds the canonical request with `scrub` (the app passes `redact::redact`).
+/// Builds the canonical request.
 pub fn canonical_request(req: &ToolRequest, scrub: impl Fn(&str) -> String) -> CanonicalRequest {
     let mut args = req.normalised().args_value();
     if let Value::Object(map) = &mut args {
@@ -136,7 +126,7 @@ pub fn canonical_request(req: &ToolRequest, scrub: impl Fn(&str) -> String) -> C
     CanonicalRequest(canonical_json(&wrapped))
 }
 
-/// What a request resolved to, fixed at acceptance and never recomputed.
+/// What a request resolved to.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Resolution {
     pub target: Option<WorkerId>,
@@ -165,12 +155,7 @@ pub enum IdempotencyDecision {
     Conflict(OperationId),
 }
 
-/// The one replay precedence, for the supervisor and the store alike. A used key decides
-/// first, whatever the epochs: the identical canonical request is `Replay` (its stored outcome,
-/// a failure or an unknown delivery included, never a fresh success), a different one is
-/// `Conflict`. Only an unused key looks at the epoch: an `expected_epoch` that is not current is
-/// `Err(StaleEpoch)`, else it is `New`. A retry after an epoch bump therefore gets back what its
-/// first attempt did, and nothing is ever run twice.
+/// Decides how a request relates to an earlier use of its idempotency key.
 pub fn idempotency(
     existing: Option<&StoredOperation>,
     kind: OperationKind,
@@ -209,8 +194,7 @@ fn missing_receipt(op: &StoredOperation) -> ReplayOutcome {
     )
 }
 
-/// Replay rules. The stored receipt is refreshed in exactly two fields,
-/// `replayed` and `dispatch`; nothing else of it ever changes.
+/// Returns the stored operation replayed with its receipt refreshed.
 pub fn replay(op: &StoredOperation, dispatching_now: bool) -> ReplayOutcome {
     match op.dispatch {
         OperationState::Accepted | OperationState::Submitted | OperationState::Confirmed => {
@@ -385,8 +369,7 @@ mod tests {
         );
     }
 
-    /// A replay never manufactures a success: a failed operation replays its failure and an
-    /// unknown one stays unknown, whichever epoch the retry carries.
+    /// Checks that a replay after an epoch bump keeps a failure or an unknown outcome.
     #[test]
     fn a_replay_after_an_epoch_bump_keeps_a_failure_or_an_unknown_delivery() {
         let mut failed = stored(OperationState::Failed);

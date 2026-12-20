@@ -11,9 +11,7 @@ pub struct Prepared {
     pub cwd: PathBuf,
 }
 
-/// Starts `prepared` detached: no stdin, no output, its own process group, the user's
-/// environment. A thread waits for it so it does not linger as a zombie, and logs how it ended.
-/// `what` is the kind of tool ("diff tool", "editor") and `name` the configured name.
+/// Starts `prepared` detached.
 pub fn spawn_detached(what: &str, name: &str, prepared: &Prepared) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -35,8 +33,7 @@ pub fn spawn_detached(what: &str, name: &str, prepared: &Prepared) -> Result<(),
     Ok(())
 }
 
-/// The environment the app's probe needs to find a program, read on the main thread so a worker
-/// can use it.
+/// The environment the app's probe needs to find a program.
 pub fn probe_env() -> (Option<String>, Option<String>, Option<String>) {
     (
         std::env::var("PATH").ok(),

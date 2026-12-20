@@ -66,9 +66,7 @@ impl ToolName {
         Self::ALL.into_iter().find(|t| t.as_str() == s)
     }
 
-    /// Spawn, send, cancel and close. Read mutates only with `acknowledge`
-    /// ([`super::wire::ToolRequest::is_mutating`]). Attestation is not limited to these: for
-    /// agy every tool is attested.
+    /// Spawn, send, cancel and close.
     pub fn is_mutating(self) -> bool {
         match self {
             ToolName::CrossAgentSpawn
@@ -83,7 +81,7 @@ impl ToolName {
         }
     }
 
-    /// Self-explanatory: Claude may defer the tool behind ToolSearch, where only this is seen.
+    /// Self-explanatory.
     pub fn description(self) -> &'static str {
         match self {
             ToolName::CrossAgentCapabilities => {
@@ -177,13 +175,12 @@ impl ToolName {
         }
     }
 
-    /// The input schema: `additionalProperties: false`, field bounds (default
-    /// limits).
+    /// The input schema.
     pub fn input_schema(self) -> Value {
         input_schema_with(self, &Limits::default())
     }
 
-    /// The output schema (`structuredContent`).
+    /// The output schema.
     pub fn output_schema(self) -> Value {
         match self {
             ToolName::CrossAgentCapabilities => capabilities_output(),
@@ -624,7 +621,7 @@ fn worker_summary() -> Value {
     })
 }
 
-/// `StateRef`, or null: the value's enum follows its domain.
+/// `StateRef`, or null.
 fn state_ref() -> Value {
     json!({"oneOf": [
         {"type": "object", "properties": {"domain": {"const": "worker"},
@@ -687,8 +684,7 @@ fn page_output(wait: bool) -> Value {
     json!({"type": "object", "properties": props, "required": required})
 }
 
-/// Optional: absent when a route has none. Each name's meaning goes in the description, since
-/// the parent reads this schema rather than the app's source.
+/// Optional: absent when a route has none.
 fn route_caveats() -> Value {
     use super::route::RouteCaveat;
     let explained: Vec<String> = RouteCaveat::ALL
@@ -706,7 +702,7 @@ fn route_caveats() -> Value {
     })
 }
 
-/// `profiles[].usage`: the plan's quota windows and the headroom they leave. Never the account.
+/// `profiles[].usage`.
 fn usage_schema() -> Value {
     json!({"type": "object", "properties": {
         "headroom": {"type": "string", "enum": ["ok", "low", "exhausted", "unknown"],
@@ -829,8 +825,7 @@ fn capabilities_output() -> Value {
 mod tests {
     use super::*;
 
-    /// `ALL` is hand-maintained: `next` has no wildcard, so a new tool does not compile until
-    /// it is chained in, and the walk must equal `ALL`.
+    /// `ALL` is hand-maintained.
     #[test]
     fn all_lists_every_tool_once_in_order() {
         use ToolName::*;
@@ -892,10 +887,7 @@ mod tests {
         }
     }
 
-    /// A small validator for exactly the JSON Schema subset these schemas use. An unknown
-    /// keyword or pattern is an error, so the subset cannot silently grow. Every object schema
-    /// with `properties` is treated as closed: an output field the schema does not describe
-    /// fails.
+    /// A small validator for exactly the JSON Schema subset these schemas use.
     fn validate(schema: &Value, v: &Value, path: &str) -> Result<(), String> {
         const KEYWORDS: [&str; 17] = [
             "type",
@@ -1206,7 +1198,7 @@ mod tests {
         assert!(validate(state_schema, &Value::Null, "s").is_ok());
     }
 
-    /// `show_image` answers in short lines, one per image, never the image itself.
+    /// `show_image` answers in short lines, one per image.
     #[test]
     fn show_image_output_is_lines_of_text() {
         let lines: Vec<String> = (0..MAX_SHOW_IMAGES)

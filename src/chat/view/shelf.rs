@@ -2,8 +2,7 @@ use gtk4::prelude::*;
 
 use super::cards::label;
 
-/// One shelf: a collapsible card whose header says what it holds, over content that scrolls
-/// inside the card, and an optional action under it.
+/// One shelf: a collapsible card with a header, scrolling content and an optional action.
 pub struct Shelf {
     pub frame: gtk4::Box,
     pub revealer: gtk4::Revealer,
@@ -13,8 +12,7 @@ pub struct Shelf {
 }
 
 impl Shelf {
-    /// `icon` and `what` head the card ("Show `what`"); `footer`, if any, sits under `content`,
-    /// which scrolls past `height` pixels. Collapsed and hidden to start with.
+    /// `icon` and `what` head the card.
     pub fn new(
         icon: &str,
         what: &'static str,

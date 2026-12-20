@@ -19,7 +19,7 @@ use crate::chat::DiffReply;
 use crate::diff_tool::{self, DiffTools};
 use crate::editor_tool::{self, EditorTools};
 
-/// What a row asks of the view (the view owns the model and the backend).
+/// What a row asks of the view.
 pub enum RowEvent {
     Toggle {
         id: String,
@@ -67,7 +67,7 @@ pub enum RowEvent {
 
 pub type RowSink = Rc<dyn Fn(RowEvent)>;
 
-/// Opens an image of item `item` through `sink` ([`RowEvent::OpenImage`]).
+/// Opens an image of item `item` through `sink`.
 fn image_opener(sink: &RowSink, item: &str) -> super::images::Open {
     let (sink, item) = (sink.clone(), item.to_owned());
     Rc::new(move |_, r| {
@@ -86,8 +86,7 @@ pub fn accent_class(driver: Driver) -> &'static str {
     driver.info().accent_class
 }
 
-/// An agent's brand mark, tinted by the enclosing `accent-*` class (`.accent-dot`). Codex
-/// honours the user's override file (`icons::driver_icon`).
+/// An agent's brand mark, tinted by the enclosing `accent-*` class.
 pub fn brand_image(driver: Driver) -> gtk4::Image {
     let image = gtk4::Image::from_gicon(&crate::icons::driver_icon(driver));
     image.set_pixel_size(14);
@@ -95,9 +94,7 @@ pub fn brand_image(driver: Driver) -> gtk4::Image {
     image
 }
 
-/// A plain label. NOT selectable: a selectable label claims the press (it places a caret), so a
-/// label inside a button or any click target would swallow the click. Content that a person
-/// may want to copy opts in with [`content_label`] or an explicit `set_selectable(true)`.
+/// A plain label.
 pub fn label(text: &str, classes: &[&str]) -> gtk4::Label {
     let l = gtk4::Label::new(Some(text));
     l.set_xalign(0.0);
@@ -108,15 +105,14 @@ pub fn label(text: &str, classes: &[&str]) -> gtk4::Label {
     l
 }
 
-/// A label for content (never inside a button or click target): selectable, so it can be copied.
+/// A label for content.
 pub fn content_label(text: &str, classes: &[&str]) -> gtk4::Label {
     let l = label(text, classes);
     l.set_selectable(true);
     l
 }
 
-/// A card above the composer whose header opens and closes its body: the plan, the running
-/// sub-agents. Built by [`collapsible`].
+/// A card above the composer whose header opens and closes its body.
 pub struct Collapsible {
     pub card: gtk4::Box,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -125,9 +121,7 @@ pub struct Collapsible {
     pub body: gtk4::Revealer,
 }
 
-/// A collapsible card: a header button (`icon`, `title`, a chevron) over `content`, open or
-/// closed to start with. The chevron, the tooltip ("Hide …"/"Show …" + `what`) and the
-/// accessible expanded state follow every toggle.
+/// A collapsible card.
 pub fn collapsible(
     icon: &str,
     title: &gtk4::Label,
@@ -183,11 +177,7 @@ pub fn collapsible(
     Collapsible { card, toggle, body }
 }
 
-/// Hides `revealer`'s child once it has closed and shows it again as it starts to open. GTK
-/// measures a closed revealer's child on every size request (`tests::
-/// a_closed_revealer_measures_its_child_unless_hidden`), so every collapsed card's body was
-/// re-wrapped on each width change; a hidden child is skipped. Nothing shows differently: a
-/// closed revealer draws nothing, and the child is shown before the opening transition starts.
+/// Hides `revealer`'s child once it has closed and shows it again as it starts to open.
 pub(super) fn measure_only_when_open(revealer: &gtk4::Revealer) {
     let sync = |r: &gtk4::Revealer| {
         if let Some(child) = r.child() {
@@ -207,7 +197,7 @@ pub(super) fn wrapping(l: &gtk4::Label) {
     l.set_hexpand(true);
 }
 
-/// Wraps `l` between words, and inside a word too long for a line, without making it expand.
+/// Wraps `l` between words, and inside a word too long for a line.
 pub(super) fn wrap_words(l: &gtk4::Label) {
     l.set_wrap(true);
     l.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
@@ -220,8 +210,7 @@ pub(super) fn wrapped_text(text: &str, classes: &[&str]) -> gtk4::Label {
     l
 }
 
-/// A card's head: the `icon` beside its wrapping `heading` (a question card's look). Returns the
-/// head and its icon.
+/// A card's head: the `icon` beside its wrapping `heading`.
 pub(super) fn card_head(icon: &str, heading: &str) -> (gtk4::Box, gtk4::Image) {
     let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
     let image = gtk4::Image::from_icon_name(icon);
@@ -232,8 +221,7 @@ pub(super) fn card_head(icon: &str, heading: &str) -> (gtk4::Box, gtk4::Image) {
     (head, image)
 }
 
-/// A one-line chip naming whose words follow, cut at `max_chars` with the whole text as its
-/// tooltip.
+/// A one-line chip naming whose words follow, cut at `max_chars`.
 pub(super) fn chip(text: &str, max_chars: i32) -> gtk4::Label {
     let chip = label(text, &["question-chip"]);
     chip.set_halign(gtk4::Align::Start);
@@ -252,14 +240,10 @@ pub(super) fn mono(text: &str) -> gtk4::Label {
     l
 }
 
-/// Where a label's file links go: set once its row knows where to send them.
+/// Where a label's file links go.
 pub(super) type LinkSink = Rc<RefCell<Option<Rc<dyn Fn(agent_kit::editor::Location)>>>>;
 
-/// Routes `label`'s links by `agent_kit::editor::link_action`: one that names a file on this
-/// machine (a path, a `path:line`, a local `file:` URL) goes to `links`, to be opened in the
-/// editor (with nowhere to go it opens nothing); a web or mail link is left to GTK when
-/// [`system_link_allowed`] says so; anything else opens nothing. So no local path ever reaches
-/// the system's handler for URIs.
+/// Routes `label`'s links by `agent_kit::editor::link_action`.
 pub(super) fn route_file_links(label: &gtk4::Label, links: &LinkSink) {
     let links = Rc::clone(links);
     label.connect_activate_link(move |label, uri| {
@@ -279,11 +263,7 @@ pub(super) fn route_file_links(label: &gtk4::Label, links: &LinkSink) {
     });
 }
 
-/// Whether `uri`, a link [`agent_kit::editor::link_action`] would hand the system, may go there
-/// from `label`: always in a local thread's view; in a thread on another machine
-/// ([`super::ChatView::web_links_only`]) and in any label outside a thread's view (the compare
-/// window, whose columns may be remote threads, and every other [`guard_links`] label), only
-/// [`agent_core::remote::remote_link_allowed`] links do.
+/// Whether `uri` may be opened from `label`.
 fn system_link_allowed(label: &gtk4::Label, uri: &str) -> bool {
     let remote = label
         .ancestor(super::ChatView::static_type())
@@ -292,15 +272,12 @@ fn system_link_allowed(label: &gtk4::Label, uri: &str) -> bool {
     system_link_allowed_for(remote, uri)
 }
 
-/// [`system_link_allowed`] once it is known whether the label's thread is remote: `None` for a
-/// label in no thread's view, which cannot tell and so is held to the remote rule.
+/// [`system_link_allowed`] once it is known whether the label's thread is remote.
 fn system_link_allowed_for(remote: Option<bool>, uri: &str) -> bool {
     remote == Some(false) || agent_core::remote::remote_link_allowed(uri)
 }
 
-/// Guards a label whose markup came from [`super::markdown`] outside any thread's view (no file
-/// to open, and no telling which machine wrote it): its file links, and every link but a plain
-/// web one ([`agent_core::remote::remote_link_allowed`]), open nothing.
+/// Guards a label whose markup came from [`super::markdown`] outside any thread's view.
 pub fn guard_links(label: &gtk4::Label) {
     route_file_links(label, &Rc::default());
 }
@@ -311,7 +288,7 @@ fn link_handler(sink: &RowSink) -> Rc<dyn Fn(agent_kit::editor::Location)> {
     Rc::new(move |location| sink(RowEvent::OpenLocation { location }))
 }
 
-/// A [`LinkSink`] that sends a file link to `sink` ([`link_handler`]).
+/// A [`LinkSink`] that sends a file link to `sink`.
 pub(super) fn links_to(sink: &RowSink) -> LinkSink {
     Rc::new(RefCell::new(Some(link_handler(sink))))
 }
@@ -362,7 +339,7 @@ impl BlockWidget {
         }
     }
 
-    /// Updates in place when the kind matches; returns false when it must be rebuilt.
+    /// Updates in place when the kind matches.
     fn update(&self, old: &Block, new: &Block) -> bool {
         match (self, old, new) {
             (Self::Text(l), Block::Text { kind: a, .. }, Block::Text { kind: b, markup })
@@ -400,8 +377,7 @@ fn scheme_id(light: bool, has: impl Fn(&str) -> bool) -> Option<&'static str> {
     ids.iter().copied().find(|id| has(id))
 }
 
-/// The source-view scheme for the colours in use: a light one under a light palette, a dark one
-/// under a dark one. `None` when none of its ids is installed (the buffer's default then).
+/// The source-view scheme for the colours in use.
 fn current_scheme() -> Option<sourceview5::StyleScheme> {
     let manager = sourceview5::StyleSchemeManager::default();
     let id = scheme_id(crate::palette::is_light(), |id| {
@@ -417,8 +393,7 @@ thread_local! {
         const { RefCell::new(Vec::new()) };
 }
 
-/// Re-draws what took the palette's colours when it was built: every live source buffer's
-/// scheme and every markdown view's inline colours.
+/// Re-draws what took the palette's colours when it was built.
 fn recolour_all() {
     let scheme = current_scheme();
     let buffers: Vec<sourceview5::Buffer> = SOURCE_BUFFERS.with(|all| {
@@ -439,8 +414,7 @@ fn recolour_all() {
     }
 }
 
-/// Whether a registry of weak entries is worth sweeping for dead ones as `len` grows past
-/// 64: at each power of two, so the sweeps cost a constant per added entry.
+/// Whether a registry of weak entries is worth sweeping for dead ones as `len` grows past 64.
 fn prune_due(len: usize) -> bool {
     len >= 64 && len.is_power_of_two()
 }
@@ -463,8 +437,7 @@ fn refresh_action(rendered: u64, current: u64, has_text: bool, mapped: bool) -> 
     }
 }
 
-/// Gives `buffer` the source-view scheme of the colours in use, and keeps it in step when they
-/// change.
+/// Gives `buffer` the source-view scheme of the colours in use.
 pub(super) fn apply_scheme(buffer: &sourceview5::Buffer) {
     crate::palette::on_change(recolour_all);
     buffer.set_style_scheme(current_scheme().as_ref());
@@ -477,8 +450,7 @@ pub(super) fn apply_scheme(buffer: &sourceview5::Buffer) {
     });
 }
 
-/// A flat "Copy" icon button, named for what it copies (`what`: "Copy output"). Give it its text
-/// with [`wire_copy`].
+/// A flat "Copy" icon button, named for what it copies.
 pub(super) fn copy_button(what: &str) -> gtk4::Button {
     let copy = gtk4::Button::from_icon_name("at-edit-copy-symbolic");
     copy.add_css_class("flat");
@@ -633,21 +605,19 @@ impl MarkdownInner {
         &self.root
     }
 
-    /// Sends the file links of the text (a path, `path:line`, or such inline code) to `sink`, to
-    /// be opened in the editor. Applies to blocks built before the call too.
+    /// Sends the file links of the text.
     pub fn send_links_to(&self, sink: &RowSink) {
         *self.links.borrow_mut() = Some(link_handler(sink));
     }
 
-    /// Activates the first link of the text blocks whose href is `href`, as a click on it would
-    /// (tests). Whether a block had it.
+    /// Activates the first link of the text blocks whose href is `href`, as a click on it would.
     #[cfg(test)]
     pub fn activate_link(&self, href: &str) -> bool {
         self.link_label(href)
             .is_some_and(|label| label.emit_by_name::<bool>("activate-link", &[&href]))
     }
 
-    /// The text block's label with a link to `href`, if one has (tests).
+    /// The text block's label with a link to `href`, if one has.
     #[cfg(test)]
     pub fn link_label(&self, href: &str) -> Option<gtk4::Label> {
         let attribute = format!("href=\"{}\"", markdown::escape(href));
@@ -676,8 +646,7 @@ impl MarkdownInner {
         self.render(text, generation);
     }
 
-    /// Parses again under the colours now in use, when the text was parsed under older ones and
-    /// the view is on screen. A hidden one stays stale until it is mapped.
+    /// Parses the text again under the colours now in use.
     fn refresh(&self) {
         let generation = crate::palette::generation();
         let action = refresh_action(
@@ -743,8 +712,7 @@ impl MarkdownInner {
 
 const ROW_LABEL_TITLE: usize = 80;
 
-/// A transcript row's root: a list item of the transcript's list, which a screen reader steps
-/// through item by item. Every row's root is one (`Row::build`), named by [`row_label`].
+/// A transcript row's root.
 pub(super) fn list_item(orientation: gtk4::Orientation, spacing: i32) -> gtk4::Box {
     gtk4::Box::builder()
         .orientation(orientation)
@@ -770,9 +738,7 @@ fn plan_title(
     }
 }
 
-/// What a screen reader names a transcript row by: who wrote it, or what it is ("You",
-/// "Claude", "Tool: Run cargo test", a plan by its title). Its words are its children's, read
-/// after the name. Every row has one.
+/// What a screen reader names a transcript row by.
 pub fn row_label(body: &Body) -> String {
     match body {
         Body::User { queued: true, .. } => "You (queued)".to_owned(),
@@ -803,8 +769,7 @@ pub fn row_label(body: &Body) -> String {
     }
 }
 
-/// Whether a row is still growing (a reply or reasoning streaming in, a tool running): a
-/// screen reader hears it as busy until it is done.
+/// Whether a row is still growing.
 pub fn row_busy(body: &Body) -> bool {
     match body {
         Body::Assistant { streaming, .. } | Body::Reasoning { streaming, .. } => *streaming,
@@ -850,8 +815,7 @@ pub enum Row {
 }
 
 impl Row {
-    /// Lets a file-change card's diff take review comments ([`ToolCard::allow_comments`]); no
-    /// other row has one.
+    /// Lets a file-change card's diff take review comments.
     pub fn allow_comments(&self) {
         if let Self::Tool(card) = self {
             card.allow_comments();
@@ -1009,8 +973,7 @@ impl Row {
         }
     }
 
-    /// Focuses a pending answer after an explicit user jump. Historical/expired cards never
-    /// take focus; approval buttons are ordered with Deny/Cancel before permission grants.
+    /// Focuses a pending answer after an explicit user jump.
     pub fn focus_pending_action(&self) -> bool {
         let area = match self {
             Self::Approval(a) if a.buttons.is_visible() && a.buttons.is_sensitive() => {
@@ -1306,7 +1269,7 @@ fn notice(text: &str, tone: Tone) -> gtk4::Box {
 
 pub use agent_core::event::turn_changes_text;
 
-/// The paths a turn changed, one a line, for the row's tooltip; `more` says how many are left.
+/// The paths a turn changed, one a line, for the row's tooltip.
 pub fn turn_changes_paths(files: u32, paths: &[String]) -> Option<String> {
     if paths.is_empty() {
         return None;
@@ -1319,7 +1282,7 @@ pub fn turn_changes_paths(files: u32, paths: &[String]) -> Option<String> {
     Some(text)
 }
 
-/// The row closing a turn: what it changed in the repository, and a way to the Changes panel.
+/// The row closing a turn.
 fn turn_changes_row(
     files: u32,
     added: u64,
@@ -1384,7 +1347,7 @@ fn divider(text: &str, class: &str, driver: Option<Driver>) -> gtk4::Widget {
     divider_parts(text, class, driver).0
 }
 
-/// [`divider`] and its words, for a divider whose text can change (a switch named later).
+/// [`divider`] and its words, for a divider whose text can change.
 fn divider_parts(text: &str, class: &str, driver: Option<Driver>) -> (gtk4::Widget, gtk4::Label) {
     let root = list_item(gtk4::Orientation::Horizontal, 12);
     root.add_css_class("divider");
@@ -1476,16 +1439,6 @@ impl ReasoningRow {
     }
 
     /// Puts `text` in the paragraph labels, touching only those whose text changed.
-    ///
-    /// One label for the whole block re-laid out every character of it on each frame while it
-    /// streamed: its size request alone took 19 ms per frame at 6k characters and 106 ms at 30k
-    /// (release build), the stutter while thinking. A streamed delta now changes only the last
-    /// paragraph, so a frame costs what that paragraph does (under 1 ms at any length).
-    /// Measured by `tests::stream_cost_of_a_long_thinking_block` in `view.rs`.
-    ///
-    /// Ceiling: a single paragraph with no blank line in it still costs its whole length per
-    /// frame, and a selection cannot span two paragraphs. Upgrade path: an append-only
-    /// `TextView`, which lays out only the lines that changed.
     fn show_text(&self, text: &str) {
         let parts: Vec<&str> = if text.is_empty() {
             Vec::new()
@@ -1522,8 +1475,7 @@ impl ReasoningRow {
         }
     }
 
-    /// One widget, four states ([`super::model::reasoning_view`]): streaming, complete, replayed
-    /// from history, and not shared by the model (a dim, closed line with nothing to open).
+    /// One widget, four states.
     fn update(&self, text: &str, view: &super::model::ReasoningView, expanded: bool) {
         use agent_core::event::ReasoningState;
         let text = text.trim();
@@ -1555,13 +1507,13 @@ impl ReasoningRow {
         }));
     }
 
-    /// The card's title and whether it shows at all (tests).
+    /// The card's title and whether it shows at all.
     #[cfg(test)]
     pub(super) fn reasoning_state(&self) -> (String, bool) {
         (self.title.text().to_string(), self.root.is_visible())
     }
 
-    /// The paragraph labels' texts (tests).
+    /// The paragraph labels' texts.
     #[cfg(test)]
     pub(super) fn reasoning_paragraphs(&self) -> Vec<String> {
         self.paragraphs
@@ -1571,7 +1523,7 @@ impl ReasoningRow {
             .collect()
     }
 
-    /// The paragraph labels themselves, to tell a kept label from a replaced one (tests).
+    /// The paragraph labels themselves, to tell a kept label from a replaced one.
     #[cfg(test)]
     pub(super) fn reasoning_labels(&self) -> Vec<gtk4::Label> {
         self.paragraphs.borrow().clone()
@@ -1674,7 +1626,7 @@ impl ReadOpenUi {
         }
     }
 
-    /// Shows the bar for `location` (a read's file), or hides it when there is none.
+    /// Shows the bar for `location`.
     fn show(&self, location: Option<agent_kit::editor::Location>) {
         self.bar.set_visible(location.is_some());
         *self.at.borrow_mut() = location;
@@ -1727,8 +1679,7 @@ struct FileDiffUi {
     root: Rc<RefCell<Option<std::path::PathBuf>>>,
 }
 
-/// Shows or hides "Open in ‹tool›" and words the "View diff" tooltip to match the configured
-/// tool. Cheap; run on build and whenever the tool changes.
+/// Shows or hides "Open in ‹tool›" and words the "View diff" tooltip.
 fn refresh_diff_tool(open: &gtk4::Button, label: &gtk4::Label, toggle: &gtk4::ToggleButton) {
     let tool = DiffTools::shared().get();
     open.set_visible(tool.is_some());
@@ -1747,8 +1698,7 @@ fn refresh_diff_tool(open: &gtk4::Button, label: &gtk4::Label, toggle: &gtk4::To
     }
 }
 
-/// Words "Open in ‹editor›" for the configured editor, or the plain "Open" and the hint that it
-/// cannot jump to a line when there is none. Cheap; run on build and whenever the editor changes.
+/// Words the "Open in ‹editor›" label for the configured editor.
 fn refresh_editor(button: &gtk4::Button, label: &gtk4::Label) {
     match EditorTools::shared().get() {
         Some(t) => {
@@ -1789,8 +1739,7 @@ const MAX_CARD_LINES: usize = 40;
 const MAX_CARD_CHARS: usize = 16_000;
 const MAX_EXPANDED_CHARS: usize = 256 * 1024;
 
-/// A titled block of tool text (input, output, error) with a Copy button that copies all of it,
-/// and "Show More" when the card shows only its end ([`MAX_CARD_LINES`], [`MAX_CARD_CHARS`]).
+/// A titled block of tool text.
 struct Section {
     root: gtk4::Box,
     body: gtk4::Label,
@@ -1848,7 +1797,7 @@ impl Section {
         section
     }
 
-    /// Shows `text` (all of it to Copy), cut to the last lines unless the person asked for it all.
+    /// Shows `text` (all of it to Copy), cut to the last lines.
     fn set_text(&self, text: &str) {
         if *self.full.borrow() == text {
             return;
@@ -2041,8 +1990,7 @@ impl ToolCard {
         }
     }
 
-    /// A tool result's images in the header strip and the body; the images the agent chose to
-    /// show below the card. Rebuilt only when the refs change.
+    /// A tool result's images in the header strip and the body.
     fn show_images(&self, images: &[agent_core::attachment::AttachmentRef]) {
         let ids: Vec<String> = images.iter().map(|r| r.id.clone()).collect();
         if *self.images_shown.borrow() == ids {
@@ -2186,9 +2134,7 @@ impl ToolCard {
         }
     }
 
-    /// Lets the card's diff take review comments for the thread's review: only a thread's own
-    /// transcript asks (never an approval, nor a sub-agent's card in the inspector). A diff that
-    /// names its files from a repository takes them; the agent's own edit does not.
+    /// Lets the card's diff take review comments for the thread's review.
     pub fn allow_comments(&self) {
         let (sink, root) = (self.diff.sink.clone(), Rc::clone(&self.diff.root));
         self.diff.text.allow_comments(Rc::new(move |place, note| {
@@ -2238,7 +2184,7 @@ impl ToolCard {
         }
     }
 
-    /// Whether the card's diff offers review comments at all (tests).
+    /// Whether the card's diff offers review comments at all.
     #[cfg(test)]
     pub(super) fn takes_comments(&self) -> bool {
         self.diff.text.comment_button().0
@@ -2250,7 +2196,7 @@ impl ToolCard {
         &self.diff.text
     }
 
-    /// The diff section's state (tests): toggle on, status text, diff text.
+    /// The diff section's state.
     #[cfg(test)]
     pub(super) fn diff_state(&self) -> (bool, String, String, String, Option<String>) {
         (
@@ -2262,7 +2208,7 @@ impl ToolCard {
         )
     }
 
-    /// Whether the card offers a diff at all, and whether it offers "Open in" (tests).
+    /// Whether the card offers a diff at all, and whether it offers "Open in".
     #[cfg(test)]
     pub(super) fn diff_buttons(&self) -> (bool, bool, String) {
         (
@@ -2272,7 +2218,7 @@ impl ToolCard {
         )
     }
 
-    /// The editor button: its label and tooltip (tests).
+    /// The editor button.
     #[cfg(test)]
     pub(super) fn editor_button(&self) -> (String, Option<String>) {
         (
@@ -2281,14 +2227,13 @@ impl ToolCard {
         )
     }
 
-    /// Clicks "Open in ‹editor›" (tests).
+    /// Clicks "Open in ‹editor›".
     #[cfg(test)]
     pub(super) fn click_open_editor(&self) {
         self.diff.editor.emit_clicked();
     }
 
-    /// A read card's "Open in ‹editor›": whether it shows, its label and its accessible name's
-    /// place (tests).
+    /// A read card's "Open in ‹editor›".
     #[cfg(test)]
     pub(super) fn read_open(&self) -> (bool, String, Option<String>) {
         (
@@ -2298,14 +2243,13 @@ impl ToolCard {
         )
     }
 
-    /// Clicks a read card's "Open in ‹editor›" (tests).
+    /// Clicks a read card's "Open in ‹editor›".
     #[cfg(test)]
     pub(super) fn click_read_open(&self) {
         self.read.button.emit_clicked();
     }
 
-    /// Clicks "View diff" (tests).
-    /// Whether the card shows its spinner (tests).
+    /// Clicks "View diff".
     #[cfg(test)]
     pub(super) fn spinning(&self) -> bool {
         self.status.visible_child_name().as_deref() == Some("spinner")
@@ -2524,13 +2468,7 @@ pub struct ApprovalCard {
     sink: RowSink,
 }
 
-/// A flow box of chips or buttons that wraps onto more lines when its card is narrow, with every
-/// child at its own natural width.
-///
-/// Its `halign` stays Fill, never Start or End. A flow box with another alignment is measured
-/// on its own natural width by `gtk_widget_allocate`, and a row not yet given a width then has
-/// its children measured at 0 px ("Trying to measure GtkFlowBoxChild ... for width of 0"). Left
-/// to fill, the children still pack at the start of each line; for the end, see [`button_row`].
+/// A flow box of chips or buttons that wraps when its card is narrow.
 pub(super) fn chip_flow(max_per_line: u32) -> gtk4::FlowBox {
     let flow = gtk4::FlowBox::new();
     flow.set_selection_mode(gtk4::SelectionMode::None);
@@ -2541,9 +2479,7 @@ pub(super) fn chip_flow(max_per_line: u32) -> gtk4::FlowBox {
     flow
 }
 
-/// A row of buttons, pushed to the end of its card, that wraps onto more lines when the card is
-/// narrow, in the order given. Returns the row to put in the card and the flow box to fill; show
-/// or hide them together with [`set_row_visible`].
+/// A row of buttons at the end of its card that wraps when the card is narrow.
 pub(super) fn button_row() -> (gtk4::Box, gtk4::FlowBox) {
     let flow = chip_flow(8);
     flow.set_min_children_per_line(1);
@@ -2556,10 +2492,7 @@ pub(super) fn button_row() -> (gtk4::Box, gtk4::FlowBox) {
     (row, flow)
 }
 
-/// A card's footer: `outcome` (wrapping, hidden until there is one) above a [`button_row`].
-/// Above the buttons, not beside them: the buttons wrap, and a wrapping label beside a wrapping
-/// row is where GTK's height-for-width measuring disagrees with itself. Returns the footer and
-/// the flow box to fill.
+/// A card's footer: `outcome`.
 pub(super) fn outcome_footer(outcome: &gtk4::Label) -> (gtk4::Box, gtk4::FlowBox) {
     let footer = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     wrapping(outcome);
@@ -2570,7 +2503,7 @@ pub(super) fn outcome_footer(outcome: &gtk4::Label) -> (gtk4::Box, gtk4::FlowBox
     (footer, flow)
 }
 
-/// Shows or hides a [`button_row`]'s flow box with the row around it, which would leave a gap.
+/// Shows or hides a [`button_row`]'s flow box with the row around it.
 pub(super) fn set_row_visible(flow: &gtk4::FlowBox, visible: bool) {
     flow.set_visible(visible);
     if let Some(row) = flow.parent() {
@@ -2578,8 +2511,7 @@ pub(super) fn set_row_visible(flow: &gtk4::FlowBox, visible: bool) {
     }
 }
 
-/// Adds `button` to a [`button_row`]. The flow box's own wrapper takes no focus, so Tab goes
-/// from button to button.
+/// Adds `button` to a [`button_row`].
 pub(super) fn add_button(flow: &gtk4::FlowBox, button: &impl IsA<gtk4::Widget>) {
     flow.insert(button, -1);
     if let Some(wrapper) = button.parent() {
@@ -2587,7 +2519,7 @@ pub(super) fn add_button(flow: &gtk4::FlowBox, button: &impl IsA<gtk4::Widget>) 
     }
 }
 
-/// The buttons of a [`button_row`], in order (tests).
+/// The buttons of a [`button_row`], in order.
 #[cfg(test)]
 pub(super) fn row_buttons(flow: &gtk4::FlowBox) -> Vec<gtk4::Widget> {
     let mut out = Vec::new();
@@ -2681,8 +2613,7 @@ pub fn decision_label(d: Decision) -> &'static str {
     }
 }
 
-/// The button for `d` on a card for `tool`. A permission request's Allow lasts the turn, not
-/// "once", and its session grant is a button, not a menu item.
+/// The button for `d` on a card for `tool`.
 fn button_label(tool: &str, d: Decision) -> &'static str {
     match (tool == permission::TOOL, d) {
         (true, Decision::Allow) => "Allow for this turn",
@@ -2712,10 +2643,7 @@ fn decision_outcome(d: Decision) -> &'static str {
 const APPROVAL_VISIBLE_LINES: usize = 12;
 const APPROVAL_LINE_CHARS: usize = 400;
 
-/// What an approval card shows of a request that is not a file edit or a plan, and whether that
-/// was cut. For a shell command: the command line (a strict `zsh -lc '…'` wrapper unwrapped, as
-/// rules see it) and its working directory; otherwise the readable input. Either is cut to
-/// [`APPROVAL_VISIBLE_LINES`] lines of at most [`APPROVAL_LINE_CHARS`] characters.
+/// What an approval card shows of a request that is not a file edit or a plan.
 fn approval_input_text(tool: &str, input: &Value) -> (String, bool) {
     if input.is_null() {
         return (String::new(), false);
@@ -2755,13 +2683,12 @@ fn approval_input_text(tool: &str, input: &Value) -> (String, bool) {
     )
 }
 
-/// The first `max` lines of `text`, each cut to `width` characters, with a note of what "Show
-/// raw" holds; true when anything was cut.
+/// The first `max` lines of `text`, each cut to `width` characters.
 fn head_lines(text: &str, max: usize, width: usize) -> (String, bool) {
     head_lines_in(text, max, width, "Show Raw")
 }
 
-/// [`head_lines`], naming the control (`rest_in`) that holds what was cut.
+/// [`head_lines`], naming the control.
 fn head_lines_in(text: &str, max: usize, width: usize, rest_in: &str) -> (String, bool) {
     let total = text.lines().count();
     let keep = if total <= max {
@@ -2869,8 +2796,7 @@ impl ApprovalCard {
         }
     }
 
-    /// What the card shows of a file edit (tests): the files line, whether the diff and the "Show
-    /// raw" expander are visible, and the diff's text.
+    /// What the card shows of a file edit.
     #[cfg(test)]
     pub(super) fn diff_view(&self) -> (String, bool, bool, String) {
         (
@@ -3150,8 +3076,7 @@ impl ApprovalCard {
         }
     }
 
-    /// A Codex permission request: the places it names, its warning (or why it can only be
-    /// refused), and what each grant lasts.
+    /// A Codex permission request.
     fn show_permission(&self, request: &permission::Request, pending: bool, options: &[Decision]) {
         self.places.root.set_visible(request.renderable);
         if request.renderable {
@@ -3180,8 +3105,7 @@ impl ApprovalCard {
         self.note.set_visible(pending && !note.is_empty());
     }
 
-    /// What the card shows of a permission request (tests): the places text, the warning, the
-    /// note, and whether the raw request is open.
+    /// What the card shows of a permission request.
     #[cfg(test)]
     pub(super) fn permission_view(&self) -> (String, String, String, bool) {
         (
@@ -3204,7 +3128,7 @@ impl ApprovalCard {
         )
     }
 
-    /// The labels of the card's direct buttons, in order (tests).
+    /// The labels of the card's direct buttons, in order.
     #[cfg(test)]
     pub(super) fn button_labels(&self) -> Vec<String> {
         row_buttons(&self.buttons)
@@ -3218,7 +3142,7 @@ impl ApprovalCard {
             .collect()
     }
 
-    /// Presses the direct button labelled `label` (tests); false when there is none.
+    /// Presses the direct button labelled `label`.
     #[cfg(test)]
     pub(super) fn press(&self, label: &str) -> bool {
         row_buttons(&self.buttons)
@@ -3229,7 +3153,7 @@ impl ApprovalCard {
             .is_some()
     }
 
-    /// Whether the buttons show and can be pressed, and the outcome line (tests).
+    /// Whether the buttons show and can be pressed, and the outcome line.
     #[cfg(test)]
     pub(super) fn actionable(&self) -> (bool, bool, String) {
         (
@@ -3239,7 +3163,7 @@ impl ApprovalCard {
         )
     }
 
-    /// What the card says "Always allow" saves, when it shows it (tests).
+    /// What the card says "Always allow" saves, when it shows it.
     #[cfg(test)]
     pub(super) fn remembers_text(&self) -> Option<String> {
         self.remembers
@@ -3248,9 +3172,7 @@ impl ApprovalCard {
     }
 }
 
-/// What an option button holds: its label and, under it, a dim description. Shared by the
-/// question card and the quick-reply chips so both read alike. Wraps: a long option must not set
-/// the transcript's minimum width.
+/// What an option button holds.
 pub(super) fn option_content(text: &str, description: Option<&str>) -> gtk4::Box {
     let inner = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     let ol = label(text, &["option-label"]);
@@ -3270,9 +3192,7 @@ pub(super) fn option_content(text: &str, description: Option<&str>) -> gtk4::Box
 pub(super) const CHOOSE_ONE: &str = "Choose one";
 pub(super) const CHOOSE_ANY: &str = "Choose any";
 
-/// One answer option of a question: a toggle that reads to assistive technology as a radio
-/// button (single choice) or a check box (multiple choice), with its checked state kept in step
-/// by [`set_choice_checked`].
+/// One answer option of a question.
 fn choice_button(multi: bool) -> gtk4::ToggleButton {
     let role = if multi {
         gtk4::AccessibleRole::Checkbox
@@ -3287,9 +3207,7 @@ fn choice_button(multi: bool) -> gtk4::ToggleButton {
     b
 }
 
-/// The mark in front of an option: a ring with a dot for one choice, a square with a tick for
-/// any number. Drawn by the style sheet and the bundled tick, never by a system icon; hidden
-/// from assistive technology, since the option's role and state say it.
+/// The mark in front of an option.
 fn choice_indicator(multi: bool) -> gtk4::Box {
     let mark = gtk4::Box::builder()
         .accessible_role(gtk4::AccessibleRole::Presentation)
@@ -3347,8 +3265,7 @@ const PREVIEW_NONE: &str = "This option has no preview";
 const PREVIEW_MAX_LINES: usize = 200;
 const PREVIEW_MAX_CHARS: usize = 20_000;
 
-/// `preview` as the card draws it: at most `PREVIEW_MAX_LINES` lines and `PREVIEW_MAX_CHARS`
-/// characters, cut at a line where it can be, and saying so when it was cut.
+/// `preview` as the card draws it.
 fn shown_preview(preview: &str) -> std::borrow::Cow<'_, str> {
     let lines = preview.lines().count();
     if lines <= PREVIEW_MAX_LINES && preview.chars().count() <= PREVIEW_MAX_CHARS {
@@ -3380,8 +3297,6 @@ fn shown_preview(preview: &str) -> std::borrow::Cow<'_, str> {
 }
 
 /// The area that shows the preview of the option the keyboard is on, else the chosen one's.
-/// Monospace and not wrapped, so a mockup keeps its columns: it scrolls instead. The text is the
-/// agent's: set as plain text, never as markup, so nothing in it can act as a link or style.
 #[derive(Clone)]
 struct OptionPreview {
     scroll: gtk4::ScrolledWindow,
@@ -3412,7 +3327,7 @@ impl OptionPreview {
         Self { scroll, text }
     }
 
-    /// Shows `option`'s preview, or says there is none (`None`: no option in view).
+    /// Shows `option`'s preview, or says there is none.
     fn show(&self, option: Option<&agent_core::event::QuestionOption>) {
         let (text, name, empty) = match option {
             Some(o) => match &o.preview {
@@ -3771,8 +3686,7 @@ pub(crate) fn build_approval_suggestions(
     suggestions
 }
 
-/// The always-allow dialog's pattern suggestions: toggle buttons that keep `entry` in step.
-/// None when there is nothing to choose between.
+/// The always-allow dialog's pattern suggestions.
 pub(super) fn suggestion_flow(
     entry: &gtk4::Entry,
     tool: &str,
@@ -3926,8 +3840,7 @@ fn confirm_approval_rule(
     });
 }
 
-/// The rule dialog for `decision`, its pattern entry prefilled with `initial_pattern`, and the
-/// "all workspaces" check.
+/// The rule dialog for `decision` with its pattern entry prefilled.
 fn rule_dialog(
     tool: &str,
     initial_pattern: &str,
@@ -4052,9 +3965,7 @@ fn rule_dialog(
     (dialog, entry, global_check)
 }
 
-/// Why the dialog's pattern cannot be a rule for `tool` kept for `scope` (an empty entry means
-/// the prefilled pattern), or `None` when it can: [`crate::always_allow::Rule::new`] then
-/// [`crate::always_allow::Rule::check`], the checks the session applies when it is saved.
+/// Why the dialog's pattern cannot be a rule for `tool` kept for `scope`.
 pub(super) fn pattern_error(
     tool: &str,
     text: &str,
@@ -4097,8 +4008,7 @@ pub(crate) mod tests {
         assert!(!row_busy(&body));
     }
 
-    /// A link the system would open: any in a local thread, only a plain web link in a thread on
-    /// another machine, whose transcript the other machine wrote.
+    /// A link the system would open.
     #[test]
     fn a_remote_threads_transcript_hands_the_system_only_plain_web_links() {
         for refused in [
@@ -4228,8 +4138,7 @@ pub(crate) mod tests {
         assert!(prune_due(64) && prune_due(128));
     }
 
-    /// A light palette takes the first light scheme installed, a dark one the first dark one,
-    /// and with none installed there is no scheme (the buffer's default).
+    /// Checks that a palette takes the first installed scheme of its polarity.
     #[test]
     fn source_scheme_follows_polarity() {
         let all = |_: &str| true;
@@ -4290,9 +4199,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// GTK measures a closed revealer's child on every size request (GTK 4.22 included), so a
-    /// collapsed card's body cost a resize what an open one did. [`measure_only_when_open`]
-    /// hides it once closed and shows it again before it opens.
+    /// GTK measures a closed revealer's child on every size request.
     pub(crate) fn a_closed_revealer_measures_its_child_unless_hidden() {
         use gtk4::subclass::prelude::ObjectSubclassIsExt;
         let measured = |revealer: &gtk4::Revealer, child: &counting::Counter, width: i32| {
@@ -4331,8 +4238,7 @@ pub(crate) mod tests {
         assert_eq!(child.is_visible(), sliding.is_child_revealed());
     }
 
-    /// A question with a previewed first option, an unpreviewed second one, and a second
-    /// question whose options have none.
+    /// A question with a previewed first option and a second question whose options have none.
     fn previewed_card() -> super::super::model::QuestionCard {
         use agent_core::event::{Question, QuestionOption};
         let option = |label: &str, preview: Option<&str>| QuestionOption {
@@ -4366,8 +4272,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// `card` in a scroller, so a card taller than the test display never asks the window for more
-    /// height than it can have.
+    /// `card` in a scroller.
     fn scrolled(card: &gtk4::Box) -> gtk4::ScrolledWindow {
         gtk4::ScrolledWindow::builder().child(card).build()
     }
@@ -4690,8 +4595,7 @@ pub(crate) mod tests {
         assert_eq!(shown(&streamed), ["Other."]);
     }
 
-    /// Every `.card-section` and `.code-block` has a Copy button, and output cut to the last
-    /// 40 lines can be shown whole (and copied whole).
+    /// Checks that every card section and code block has a Copy button.
     pub(crate) fn blocks_copy_and_long_output_shows_full() {
         let sink: RowSink = Rc::new(|_| {});
         let output: String = (1..=100).map(|n| format!("line {n}\n")).collect();
@@ -4869,7 +4773,7 @@ pub(crate) mod tests {
         approval_buttons_wrap();
     }
 
-    /// A Codex-shaped approval: one card, `transcript` resolved by `resolution` (or pending).
+    /// A Codex-shaped approval.
     fn codex_card(
         tool: &str,
         input: Value,
@@ -4907,8 +4811,7 @@ pub(crate) mod tests {
         (card, events)
     }
 
-    /// A git command's approval says the operation in words above the command, keeps the
-    /// command line itself, and does not suggest Allow for one that can lose work.
+    /// Checks that a git command's approval says the operation in words above the command.
     pub(crate) fn a_git_approval_reads_as_its_operation() {
         let allow = vec![Decision::Allow, Decision::Deny];
         let suggested = |card: &ApprovalCard| {
@@ -4970,7 +4873,7 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// Codex cards carry Deny and a separate Stop turn; a refusal is styled as one.
+    /// Codex cards carry Deny and a separate Stop turn.
     fn codex_approval_card_checks() {
         let all = vec![
             Decision::Allow,
@@ -5022,8 +4925,7 @@ pub(crate) mod tests {
         reasoning_file_links_open_in_the_editor();
     }
 
-    /// `Rule::new` is a `Result`: the rule dialog shows why a pattern cannot be a rule as it is
-    /// typed, and Save (and Save for Session) stay disabled until it can.
+    /// `Rule::new` is a `Result`.
     fn rule_dialog_validates_the_pattern_inline() {
         let (dialog, entry, _) = rule_dialog("command_execution", "ls -la", Decision::AllowAlways);
         let enabled = |d: &adw::AlertDialog| {
@@ -5073,8 +4975,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// A reasoning paragraph's file links go to the row's sink; a link that is no local file and
-    /// no web link is stopped; and a guarded label (release notes) opens no file at all.
+    /// A reasoning paragraph's file links go to the row's sink.
     fn reasoning_file_links_open_in_the_editor() {
         let events = Rc::new(RefCell::new(Vec::new()));
         let received = events.clone();
@@ -5114,9 +5015,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// A Codex command card shows the bare command and its folder,
-    /// with the request's JSON behind a capped "Show Raw"; a large input shows at most the cap;
-    /// Claude's ExitPlanMode shows its plan as markdown, not JSON.
+    /// Checks that a Codex command card shows the bare command and its folder.
     fn approval_cards_show_the_command_and_cap_the_rest() {
         let w0 = include_str!("../../../tests/fixtures/real/codex/ask-shell-decline.jsonl")
             .lines()
@@ -5245,8 +5144,7 @@ pub(crate) mod tests {
         assert_eq!(opened, ["src/plan.rs", "/etc/passwd"]);
     }
 
-    /// From the Codex frame: the rule dialog's entry holds the bare command,
-    /// not the wrapper and not the card's footer sentence.
+    /// From the Codex frame.
     fn rule_dialog_prefills_the_bare_w0_command() {
         let params = include_str!("../../../tests/fixtures/real/codex/ask-shell-decline.jsonl")
             .lines()
@@ -5404,9 +5302,7 @@ pub(crate) mod tests {
         assert!(tc.error.is_selectable());
     }
 
-    /// Widget-tree walk: no selectable label has a button, list row or click gesture above it.
-    /// Builds every card kind that carries a click target, plus the always-allow dialog's
-    /// suggestion buttons.
+    /// Widget-tree walk.
     pub(crate) fn click_targets_hold_no_selectable_labels() {
         let events = Rc::new(RefCell::new(Vec::new()));
         let received = events;
@@ -5472,8 +5368,7 @@ pub(crate) mod tests {
         Decision::Cancel,
     ];
 
-    /// A Codex permission request is the same approval card with a summary of what it asks:
-    /// the places grouped one per line, what each button lasts, and no rule machinery.
+    /// A Codex permission request is the same approval card with a summary of what it asks.
     pub(crate) fn permission_cards_say_what_is_asked() {
         let input = permission_input(
             serde_json::json!([
@@ -5592,8 +5487,7 @@ pub(crate) mod tests {
         permission_lists_are_bounded();
     }
 
-    /// Anything the card cannot say exactly, or that reaches everything, is not made easy to
-    /// grant: the raw request opens, only a refusal is offered, or Allow loses its emphasis.
+    /// Checks that a card that cannot say a request exactly is not made easy to grant.
     fn permission_cards_fail_closed() {
         let mut unreadable = permission_input(
             serde_json::json!([{"access": "read", "target": {"kind": "mystery"}}]),
@@ -5661,7 +5555,7 @@ pub(crate) mod tests {
         assert!(card.permission_view().1.contains("home folder"));
     }
 
-    /// Two hundred paths do not make a two-hundred-line card: twelve lines, then Show More.
+    /// Checks that a card of two hundred paths shows twelve lines and Show More.
     fn permission_lists_are_bounded() {
         let many: Vec<Value> = (0..200)
             .map(|i| entry("write", &format!("/w/out/{i:03}")))

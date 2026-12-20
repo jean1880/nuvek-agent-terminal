@@ -20,16 +20,16 @@ pub(super) const LOAD_FAILED: &str = "Saved comments could not be read; new ones
 
 pub(super) const SELECT_FIRST: &str = "Select lines in this file's diff to comment on them";
 
-/// Writes `thread`'s whole draft list (already redacted).
+/// Writes `thread`'s whole draft list.
 pub(super) type PersistHandler = Rc<dyn Fn(String, Vec<ReviewDraft>)>;
-/// Queues a composed review to the thread; `Err` says why it could not.
+/// Queues a composed review to the thread.
 pub(super) type SendHandler = Rc<dyn Fn(String) -> Result<(), String>>;
-/// What a check of the working files answers: one result per ask, in order.
+/// What a check of the working files answers.
 pub(super) type CheckDone = Box<dyn FnOnce(Vec<Checked>)>;
 /// Looks for each comment in its working file, off the main thread, and answers on it.
 pub(super) type CheckHandler = Rc<dyn Fn(Vec<CheckAsk>, CheckDone)>;
 
-/// A row's Comment button, held weakly (its row owns it), with the row's path.
+/// A row's Comment button, held weakly.
 type RowButton = (glib::WeakRef<gtk4::Button>, String);
 
 /// One comment, with the panel's own id for it.
@@ -39,7 +39,7 @@ struct Entry {
     draft: ReviewDraft,
 }
 
-/// A file view built so far: what its marks and comment list are drawn from.
+/// A file view built so far.
 struct FileMarks {
     path: String,
     chunk: Rc<str>,
@@ -48,8 +48,7 @@ struct FileMarks {
     column: glib::WeakRef<gtk4::Box>,
 }
 
-/// The review's state, shared by the panel and the handlers of its widgets. Cheap to clone:
-/// every field is a reference, and widgets are held weakly (the panel's tree owns them).
+/// The review's state, shared by the panel and the handlers of its widgets.
 #[derive(Clone)]
 pub(super) struct Review {
     thread: Rc<RefCell<Option<String>>>,
@@ -85,7 +84,7 @@ pub(crate) fn count_words(n: usize) -> String {
     }
 }
 
-/// What the bar says for `total` comments of which `gone` are not in the diff on show.
+/// Returns what the bar says for `total` comments.
 pub(super) fn bar_words(total: usize, gone: usize) -> String {
     let mut words = count_words(total);
     if gone > 0 {
@@ -107,8 +106,7 @@ fn place_words(side: Side, start: u32, end: u32) -> String {
     }
 }
 
-/// What the bar says after a send of what the working files showed, when any comment was not
-/// at its lines: `Checked against the files: 1 moved, 2 no longer there, 1 not checked`.
+/// Returns what the bar says after a send when a comment was not found.
 pub(super) fn recheck_words(checks: impl Iterator<Item = Checked>) -> Option<String> {
     let (mut moved, mut gone, mut unchecked) = (0, 0, 0);
     for check in checks {
@@ -152,8 +150,7 @@ pub(super) struct Bar {
 
 pub(super) const CHECKING: &str = "Checking lines…";
 
-/// The review bar: the comments on files not in the diff, the count, "Send Review" and
-/// "Discard".
+/// Builds the review bar.
 pub(super) fn bar() -> Bar {
     let status = gtk4::Label::builder()
         .xalign(0.0)
@@ -276,8 +273,7 @@ impl Review {
         self.sync_bar();
     }
 
-    /// Binds the review to `thread`. True when that is new (the caller then loads its drafts);
-    /// a panel's thread never changes, so a second, different thread is refused.
+    /// Binds the review to `thread`.
     pub(super) fn bind(&self, thread: &str) -> bool {
         let fresh = {
             let mut bound = self.thread.borrow_mut();
@@ -300,8 +296,7 @@ impl Review {
         self.thread.borrow().clone()
     }
 
-    /// Takes the drafts the store holds for `thread`. Comments made before they arrived are
-    /// kept with them, and the merged list is written back.
+    /// Takes the drafts the store holds for `thread`.
     pub(super) fn restore(&self, thread: &str, stored: Vec<ReviewDraft>) {
         if self.thread.borrow().as_deref() != Some(thread)
             || self.loaded.get()
@@ -326,8 +321,7 @@ impl Review {
         self.render_all();
     }
 
-    /// The store could not be read: the drafts it holds are left alone (nothing is written over
-    /// them), and comments made now stay in this panel only.
+    /// The store could not be read.
     pub(super) fn load_failed(&self, thread: &str) {
         if self.thread.borrow().as_deref() == Some(thread) && !self.loaded.get() {
             self.load_failed.set(true);
@@ -367,7 +361,7 @@ impl Review {
             .collect()
     }
 
-    /// After any change: written, marks and lists redrawn, the bar recounted.
+    /// After any change.
     fn changed(&self) {
         self.notice.borrow_mut().take();
         self.sort();
@@ -380,9 +374,7 @@ impl Review {
         self.add_on(path, span, note, self.base.get().key());
     }
 
-    /// Adds a comment made on one of the thread's file-change cards (`path` from the
-    /// repository's top, as the panel names files). Refused (`None`) with no thread bound yet;
-    /// else how many comments the review then holds.
+    /// Adds a comment made on one of the thread's file-change cards.
     pub(super) fn add_from_card(
         &self,
         path: &str,
@@ -446,10 +438,7 @@ impl Review {
         }
     }
 
-    /// The comments as the review sends them: each placed in the diff on show (a moved one with
-    /// its new lines), with whether it came from a card and what the working file said of it when
-    /// `checks` (by entry id) has it. When `only` is given, comments added afterwards (not in
-    /// `only`) are left out.
+    /// The comments as the review sends them.
     fn comments_checked(
         &self,
         checks: &HashMap<u64, Checked>,
@@ -493,11 +482,7 @@ impl Review {
             .collect()
     }
 
-    /// "Send Review": with a check handler, first has each new-side comment looked for in its
-    /// working file (the button spinning, nothing else sent meanwhile), then sends; without one,
-    /// sends at once. Removed lines are never looked for. Comments added while the files are
-    /// checked stay for the next review instead of going out unchecked, and a diff refresh
-    /// landing meanwhile never shifts the lines the check verified.
+    /// Sends the review, first checking each new-side comment against its file.
     pub(super) fn send_now(&self) {
         if self.checking.get() || self.send.borrow().is_none() || self.entries.borrow().is_empty() {
             return;
@@ -549,7 +534,7 @@ impl Review {
         );
     }
 
-    /// Spins the send button (and keeps Send and Discard off) while the files are checked.
+    /// Spins the send button.
     fn set_checking(&self, on: bool) {
         self.checking.set(on);
         if let (Some(face), Some(spinner)) = (self.send_face.upgrade(), self.spinner.upgrade()) {
@@ -563,7 +548,7 @@ impl Review {
         self.sync_bar();
     }
 
-    /// Whether the files are being checked for a send (tests).
+    /// Whether the files are being checked for a send.
     #[cfg(test)]
     pub(super) fn is_checking(&self) -> bool {
         self.checking.get()
@@ -573,9 +558,7 @@ impl Review {
                 .is_some_and(|f| f.visible_child_name().as_deref() == Some("busy"))
     }
 
-    /// Composes the review, with what the files said of each comment, and hands it to the
-    /// window to queue. What went is deleted; comments past the message budget (and any added
-    /// while checking) stay for the next review, and the bar says so.
+    /// Composes the review, with what the files said of each comment, and hands it to the window.
     fn deliver(&self, checks: &HashMap<u64, Checked>, snapped: Vec<(u64, ReviewComment)>) {
         let Some(send) = self.send.borrow().clone() else {
             return;
@@ -631,8 +614,7 @@ impl Review {
         }
     }
 
-    /// Takes the diff on show: each file's text by path, and its base. File views come later,
-    /// as their rows are expanded.
+    /// Takes the diff on show.
     pub(super) fn show(&self, base: DiffBase, chunks: HashMap<String, Rc<str>>) {
         self.base.set(base);
         *self.chunks.borrow_mut() = chunks;
@@ -684,8 +666,7 @@ impl Review {
         self.render_orphans();
     }
 
-    /// Lists, in the bar, the comments on files the diff on show does not list, so each can be
-    /// edited or deleted there.
+    /// Lists, in the bar, the comments on files the diff on show does not list.
     fn render_orphans(&self) {
         let Some(orphans) = self.orphans.upgrade() else {
             return;
@@ -712,7 +693,7 @@ impl Review {
         }
     }
 
-    /// Shows every row's Comment button while there is a thread.
+    /// Shows every row's Comment button.
     fn sync_buttons(&self) {
         let shown = self.thread.borrow().is_some();
         for (button, _) in self.buttons.borrow().iter() {
@@ -785,8 +766,7 @@ impl Review {
         }
     }
 
-    /// One comment under its file's diff (or, `with_path`, in the bar for a file not in it):
-    /// where it is, its note, Edit and Delete.
+    /// One comment under its file's diff.
     fn comment_row(
         &self,
         entry: &Entry,
@@ -887,8 +867,7 @@ impl Review {
         row
     }
 
-    /// The row's Comment button for `path`: hidden without a thread, on only while the file's
-    /// view has a selection; `why_not` (no text diff) keeps it off and says why.
+    /// The row's Comment button for `path`.
     pub(super) fn comment_button(&self, path: &str, why_not: Option<&str>) -> gtk4::Button {
         let button = gtk4::Button::builder()
             .icon_name("at-chat-message-new-symbolic")
@@ -922,9 +901,7 @@ impl Review {
             .collect()
     }
 
-    /// Wraps a file's freshly built `view` (of `chunk`) for commenting: its commented-line tag,
-    /// a visible caret, Ctrl+Alt+M, the Comment button following its selection, and the list of
-    /// its comments under it. Returns what the row shows.
+    /// Wraps a file's freshly built `view`.
     pub(super) fn decorate(&self, path: &str, chunk: &str, view: &gtk4::TextView) -> gtk4::Widget {
         let buffer = view.buffer();
         if let Some(tag) = buffer.create_tag(Some(TAG_COMMENTED), &[]) {
@@ -996,9 +973,7 @@ impl Review {
         column.upcast()
     }
 
-    /// Starts a comment on `path`'s selected lines (or the caret's line): refused with the reason
-    /// when they are only headers or too many, else the note editor at the selection. Returns
-    /// the popover it opened; nothing while the file's view is not on screen.
+    /// Starts a comment on `path`'s selected lines.
     pub(super) fn comment_on(&self, path: &str) -> Option<gtk4::Popover> {
         self.thread.borrow().as_ref()?;
         let (chunk, view, column) = self
@@ -1040,7 +1015,7 @@ impl Review {
             .collect()
     }
 
-    /// The bar's words when it is shown (tests).
+    /// The bar's words when it is shown.
     #[cfg(test)]
     pub(super) fn bar_view(&self) -> Option<(String, bool)> {
         let (bar, status, send) = (
@@ -1052,7 +1027,7 @@ impl Review {
             .then(|| (status.text().to_string(), send.is_sensitive()))
     }
 
-    /// The rows of `path`'s view tagged as commented (tests).
+    /// The rows of `path`'s view tagged as commented.
     #[cfg(test)]
     pub(super) fn marked_rows(&self, path: &str) -> Vec<i32> {
         let Some(view) = self
@@ -1072,7 +1047,7 @@ impl Review {
             .collect()
     }
 
-    /// `path`'s built view (tests).
+    /// `path`'s built view.
     #[cfg(test)]
     pub(super) fn view_of(&self, path: &str) -> Option<gtk4::TextView> {
         self.files

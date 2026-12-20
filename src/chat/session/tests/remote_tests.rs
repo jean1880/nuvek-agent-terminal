@@ -16,9 +16,7 @@ fn launch(cli: &str) -> RemoteLaunch {
     }
 }
 
-/// A fake `ssh` in `dir` that writes what it was started with (its exported environment, then
-/// its arguments, one a line, and a line more in `runs` each time it runs) with shell builtins
-/// only, and exits `code`. It runs nothing else.
+/// Writes a fake `ssh` in `dir` that records its arguments.
 fn fake_ssh(dir: &Path, code: i32) -> std::path::PathBuf {
     fake_ssh_saying(dir, code, "")
 }
@@ -72,7 +70,7 @@ fn remote_session_listed(
     (session, seen)
 }
 
-/// How many times the fake `ssh` in `dir` ran ([`fake_ssh`] appends a line to `runs`).
+/// How many times the fake `ssh` in `dir` ran.
 fn runs(dir: &Path) -> usize {
     std::fs::read_to_string(dir.join("runs"))
         .map(|s| s.lines().count())
@@ -278,8 +276,7 @@ fn a_remote_card_offers_allow_once_and_deny_and_no_rule_answers_it() {
     });
 }
 
-/// [`fake_ssh`] that stays up, reading its standard input until the session closes it, as a live
-/// agent there would: shell builtins only.
+/// Writes a fake `ssh` that stays up until the session closes its input.
 fn live_fake_ssh(dir: &Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let script = dir.join("ssh");
@@ -299,10 +296,7 @@ fn is_set_mode_bypass(command: &Command) -> bool {
     matches!(command, Command::SetMode { mode: Mode::Bypass })
 }
 
-/// Dangerous permissive mode is refused on another machine for a live agent there, by the
-/// session itself and so for every caller: the mode never changes, nothing is ever told to enter
-/// it and nothing restarts into it. An agent that reports it on its own is kept in the safe mode,
-/// told so, and the thread says it once; no card is auto-answered meanwhile.
+/// Checks that dangerous permissive mode is refused for a live remote agent.
 #[test]
 fn dangerous_permissive_mode_is_refused_for_a_live_remote_agent() {
     in_loop(|ctx| {
@@ -377,9 +371,7 @@ fn dangerous_permissive_mode_is_refused_for_a_live_remote_agent() {
     });
 }
 
-/// Real [`ClaudeAdapter`] in a remote session whose initial `system/init` frame reports
-/// `bypassPermissions`: it is refused on arrival, the session keeps its safe mode, tells the
-/// user once, and sends `set_permission_mode` back over ssh.
+/// Real [`ClaudeAdapter`] in a remote session whose initial `system/init` frame reports.
 #[test]
 fn real_claude_adapter_refuses_bypass_on_initial_remote_init() {
     use std::os::unix::fs::PermissionsExt;
@@ -434,8 +426,7 @@ fn real_claude_adapter_refuses_bypass_on_initial_remote_init() {
     });
 }
 
-/// Even a start that somehow had dangerous permissive mode in hand goes in a safe mode: Claude
-/// there is never started with its bypass.
+/// Even a start that somehow had dangerous permissive mode in hand goes in a safe mode.
 #[test]
 fn a_remote_start_never_carries_dangerous_permissive_mode() {
     in_loop(|_| {
@@ -455,8 +446,7 @@ fn a_remote_start_never_carries_dangerous_permissive_mode() {
     });
 }
 
-/// The session itself refuses a switch to another agent or another profile, before anything
-/// stops: whoever asked, the agent and its process stay.
+/// The session itself refuses a switch to another agent or another profile, before anything.
 #[test]
 fn a_remote_session_never_switches_agent_or_profile() {
     in_loop(|_| {
@@ -496,8 +486,7 @@ fn a_remote_session_never_switches_agent_or_profile() {
     });
 }
 
-/// Images to Codex there are refused mid-turn as at a turn's start: never steered in as this
-/// machine's paths.
+/// Images to Codex there are refused mid-turn as at a turn's start.
 #[test]
 fn images_steered_into_a_remote_codex_turn_are_refused() {
     in_loop(|_| {
@@ -532,8 +521,7 @@ fn images_steered_into_a_remote_codex_turn_are_refused() {
     });
 }
 
-/// A machine removed from Settings is never reached again: the crash restart that follows is
-/// refused with the reason, and ssh does not run again.
+/// Checks that a restart after the machine is removed is refused.
 #[test]
 fn a_restart_after_the_machine_is_removed_is_refused() {
     in_loop(|ctx| {
@@ -609,8 +597,7 @@ fn an_allow_for_a_remote_codex_permission_request_is_answered_deny() {
     });
 }
 
-/// A session id or model the other machine reported holding a NUL or a control character is
-/// never kept, so no later start puts it on a command line.
+/// Checks that a remote session id or model with a control character is not kept.
 #[test]
 fn a_remote_session_id_or_model_with_a_control_character_is_never_kept() {
     in_loop(|_| {
@@ -642,8 +629,7 @@ fn a_remote_session_id_or_model_with_a_control_character_is_never_kept() {
     });
 }
 
-/// ssh stopping at a host key is not tried again unasked: the thread says why and the window
-/// is told to offer a terminal page there.
+/// ssh stopping at a host key is not tried again unasked.
 #[test]
 fn a_host_key_failure_is_not_retried_and_offers_a_terminal() {
     in_loop(|ctx| {
@@ -677,9 +663,7 @@ fn a_host_key_failure_is_not_retried_and_offers_a_terminal() {
     });
 }
 
-/// The agent there writing "Permission denied" or a host-key line to the same standard error
-/// before an exit 255 is not ssh stopping at a login: the thread is retried as usual, its reason
-/// is ssh's own word (none here), and no terminal page is offered.
+/// The agent there writing "Permission denied" or a host-key line to the same standard error.
 #[test]
 fn what_the_agent_there_writes_never_reads_as_ssh_stopping_at_a_login() {
     in_loop(|ctx| {

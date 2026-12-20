@@ -2,8 +2,7 @@ use std::collections::HashSet;
 
 use super::model::ThreadImage;
 
-/// An image's identity in the stored dismissed set: the same one the gallery finds an image by
-/// (worker, run, item and image together; a worker's item ids may come again in another run).
+/// Returns an image's identity in the stored dismissed set.
 pub fn key(t: &ThreadImage) -> String {
     const SEP: char = '\u{1f}';
     let (generation, run) = t
@@ -52,8 +51,7 @@ pub struct Splice {
     pub added: Vec<ThreadImage>,
 }
 
-/// Edits that, applied one after another to `old`, give `new`: what is in both stays, so what
-/// the user scrolled to and focused is not rebuilt. Runs of new items go in as one edit.
+/// Returns the edits that turn the old image list into the new one.
 pub fn splices(old: &[ThreadImage], new: &[ThreadImage]) -> Vec<Splice> {
     let mut left: HashSet<String> = old.iter().map(key).collect();
     let mut out = Vec::new();

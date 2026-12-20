@@ -12,7 +12,7 @@ use crate::account_status::Snapshot;
 use crate::config::Profile;
 use crate::model_tags_file::TagsState;
 
-/// The narrow app services the supervisor holds (built from `window::imp::threads`).
+/// The narrow app services the supervisor holds.
 #[derive(Clone)]
 pub(crate) struct AppServices {
     pub handle: StoreHandle,
@@ -35,8 +35,7 @@ pub(crate) const USAGE_REFRESH_FLOOR: i64 = 60;
 /// The models an agent offers as one of its profiles runs it.
 pub(crate) type ProfileModelsFn = Rc<dyn Fn(Driver, &Profile) -> Vec<CatalogModel>>;
 
-/// What `cross_agent_capabilities` reports about models and plan usage. The default knows no
-/// model, no usage and no tag file (tests that do not exercise it).
+/// What `cross_agent_capabilities` reports about models and plan usage.
 #[derive(Clone)]
 pub(crate) struct CatalogServices {
     pub models: ProfileModelsFn,
@@ -75,8 +74,7 @@ pub(crate) type ResolveChild = dyn Fn(&Profile) -> Option<ResolvedChild>;
 pub(crate) type MakeAdapter = dyn Fn(Driver, &str) -> Box<dyn Adapter>;
 
 impl AppServices {
-    /// A read on its own connection, after the writer's barrier (`threads::store_job`); `None`
-    /// when it cannot be made within [`READ_FLUSH_WAIT`].
+    /// A read on its own connection, after the writer's barrier.
     pub(crate) async fn read<T: Send + 'static>(
         &self,
         job: impl FnOnce(&Store) -> T + Send + 'static,
@@ -84,8 +82,7 @@ impl AppServices {
         self.read_within(READ_FLUSH_WAIT, job).await
     }
 
-    /// [`Self::read`] given up after `limit`. Unlike a write, a read leaves nothing behind when
-    /// given up, so a writer that never answers its barrier holds nobody for longer.
+    /// [`Self::read`] given up after `limit`.
     pub(crate) async fn read_within<T: Send + 'static>(
         &self,
         limit: std::time::Duration,
@@ -118,9 +115,7 @@ impl AppServices {
             .flatten()
     }
 
-    /// A durable control write (`StoreWriter::durable_call`). Any failure is
-    /// `persistence_failed`, and the caller dispatches nothing. A slow commit is no failure: it
-    /// is waited for, since the writer would still make it.
+    /// A durable control write.
     pub(crate) async fn durable<T: Send + 'static>(
         &self,
         what: &'static str,
@@ -143,7 +138,7 @@ impl AppServices {
         })
     }
 
-    /// An ordinary write (`StoreWriter::write_sized`).
+    /// An ordinary write.
     pub(crate) fn write(
         &self,
         what: &'static str,

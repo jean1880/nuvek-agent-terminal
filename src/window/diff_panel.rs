@@ -45,9 +45,7 @@ fn recolour_read_only() {
     });
 }
 
-/// Paints diff views with the terminal's background and text colours, so
-/// the panel reads as part of the terminal whatever the desktop's own light
-/// or dark style.
+/// Paints diff views with the terminal's colours.
 fn apply_view_colours(colours: &DiffColours) {
     let css = format!(
         ".{VIEW_CLASS}, .{VIEW_CLASS} text {{ background-color: {}; color: {}; }}",
@@ -127,10 +125,7 @@ fn file_view(text: &str, colours: &DiffColours) -> gtk4::TextView {
     view
 }
 
-/// Each listed file's diff text, by `diff.stats` index, with why it shows none when it has none
-/// (`too_large` when the whole diff was too large to fetch). Chunk `i` is `stats[i]`'s: git
-/// writes `--numstat` and the patch in the same order. A diff cut short has fewer chunks than
-/// files; a too-large one has none.
+/// Returns each listed file's diff text, with why it shows none when it has none.
 fn file_texts(diff: &TabDiff, too_large: &'static str) -> Vec<(String, Option<&'static str>)> {
     let chunks: Vec<&str> = if diff.too_large {
         Vec::new()
@@ -155,7 +150,7 @@ fn file_texts(diff: &TabDiff, too_large: &'static str) -> Vec<(String, Option<&'
         .collect()
 }
 
-/// The heading over a folder's files; `first` has no space above it.
+/// Builds the heading over a folder's files.
 fn folder_header(folder: &str, first: bool) -> gtk4::Label {
     let heading = if folder.is_empty() {
         "Repository root".to_owned()
@@ -190,10 +185,7 @@ fn diff_note(diff: &TabDiff) -> Option<String> {
     }
 }
 
-/// A read-only list of `diff`'s files, laid out as the panel lays them out (a heading per
-/// folder, a collapsed row per file, its diff built when first expanded), with nothing to act
-/// on: no tick boxes, tools, editor or comments. For a diff shown outside a thread's panel (the
-/// compare window); follows the active palette dynamically.
+/// Builds a read-only list of a diff's files.
 pub(crate) fn read_only_files(diff: &TabDiff) -> gtk4::Box {
     crate::palette::on_change(recolour_read_only);
     let colours = crate::theme::Theme::diff_colours(crate::palette::in_effect());
@@ -275,11 +267,7 @@ pub(crate) fn read_only_files(diff: &TabDiff) -> gtk4::Box {
     list
 }
 
-/// What a Ctrl+click on `row` of a file's diff opens: the file at the row's line in the new
-/// file ([`crate::diff::new_line_at`]: an added or context row is its own line, a removed row or
-/// a hunk header the nearest one). `None` for a row with no line in the new file (the file
-/// header, a deleted file, a row past what was shown): such a click opens nothing rather than
-/// guessing, and stays a plain click.
+/// Returns what a Ctrl+click on a row of a file's diff opens.
 fn ctrl_click_edit(text: &str, path: &str, row: usize) -> Option<EditFile> {
     Some(EditFile {
         path: path.to_owned(),
@@ -287,9 +275,7 @@ fn ctrl_click_edit(text: &str, path: &str, row: usize) -> Option<EditFile> {
     })
 }
 
-/// Ctrl+click on a row of `view` (the diff `text` of `path`) opens the file in the editor at
-/// that row's line; a plain click still selects text. A click on a row with no line is left to
-/// the view.
+/// Opens the file in the editor at a row's line on Ctrl+click.
 fn open_at_ctrl_click(
     view: &gtk4::TextView,
     text: &str,
@@ -338,8 +324,7 @@ pub struct PrWords {
     pub enabled: bool,
 }
 
-/// The bar's words for `outcome` (the result of `agent_kit::github::pr_state`). Three states,
-/// never two: ready, not possible here (and why), and could not be read.
+/// Returns the bar's words for a pull-request state result.
 pub fn pr_words(outcome: &Result<PrOutcome, String>) -> PrWords {
     let off = |status: String| PrWords {
         status,
@@ -386,8 +371,7 @@ pub fn pr_words(outcome: &Result<PrOutcome, String>) -> PrWords {
     }
 }
 
-/// What the "Merge into …" bar of a worktree tab names: the worktree's branch, and the branch it
-/// merges back into (`None`: not recorded, so the main checkout's branch at merge time).
+/// What the "Merge into …" bar of a worktree tab names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeOffer {
     pub branch: String,
@@ -442,8 +426,7 @@ impl CommitFile {
     }
 }
 
-/// What "Commit…" hands the window: the repository whose diff is on show, the whole files and
-/// partial-hunk patches chosen in it, and how many files were listed.
+/// What "Commit…" hands the window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitAsk {
     pub repo: PathBuf,
@@ -483,8 +466,7 @@ impl CommitOff {
     }
 }
 
-/// Why no commit is offered, if one is not: the view on show, how many files it lists and how
-/// many are ticked, the operation git has half done, and whether a push runs.
+/// Returns why no commit is offered, if none is.
 pub fn commit_off(
     uncommitted: bool,
     listed: usize,
@@ -507,8 +489,7 @@ pub fn commit_off(
     }
 }
 
-/// Whether a listed file can be ticked for a commit. A name that is not valid UTF-8 reached the
-/// panel decoded lossily, and would name some other file to git.
+/// Returns whether a listed file can be ticked for a commit.
 pub fn committable(stat: &crate::diff::FileStat) -> bool {
     agent_kit::commit::committable_path(&stat.path)
         && stat
@@ -520,7 +501,7 @@ pub fn committable(stat: &crate::diff::FileStat) -> bool {
 pub const UNCOMMITTABLE: &str =
     "This file's name cannot be passed on exactly (it is not valid UTF-8): commit it in a terminal";
 
-/// The tick box of a row that cannot be committed from here: unticked, off, and saying why.
+/// Builds the tick box of a row that cannot be committed.
 fn uncommittable_tick() -> gtk4::CheckButton {
     let check = gtk4::CheckButton::builder()
         .valign(gtk4::Align::Center)
@@ -538,7 +519,7 @@ folder is not in one. To track them, run git init in it.";
 pub const SESSION_NOT_STARTED: &str = "This session's changes are tracked from the moment \
 its first turn starts.";
 
-/// The panel's session line, e.g. `This session: 3 files changed, +12 −4`.
+/// Returns the panel's session line.
 pub fn session_words(stat: crate::git::SessionStat) -> String {
     if stat.files == 0 {
         return "This session: no files changed".to_owned();
@@ -558,7 +539,7 @@ pub fn chosen_words(chosen: usize, listed: usize) -> String {
     }
 }
 
-/// The words beside a usable Commit button when partial-hunk selections may be present.
+/// Returns the words beside a usable Commit button.
 pub fn chosen_words_with_hunks(chosen: usize, listed: usize, partial: bool) -> String {
     if !partial {
         return chosen_words(chosen, listed);
@@ -574,17 +555,16 @@ type EditHandler = Rc<dyn Fn(EditFile)>;
 type PrHandler = Rc<dyn Fn(PrState)>;
 type CommitHandler = Rc<dyn Fn(CommitAsk)>;
 type MergeHandler = Rc<dyn Fn()>;
-/// A row's tick box, held weakly (its row owns it), with the row's path.
+/// A row's tick box with the row's path.
 type Tick = (glib::WeakRef<gtk4::CheckButton>, String);
-/// A hunk's tick box (held weakly: its row's expander owns it), with its file path and identity key.
+/// A hunk's tick box with its file path and identity key.
 type HunkTick = (glib::WeakRef<gtk4::CheckButton>, String, HunkKey);
 type HunkKey = String;
 type PopHandler = Rc<dyn Fn()>;
 /// A popped-out panel's parent window and its destroy handler.
 type ParentWatch = (glib::WeakRef<gtk4::Window>, glib::SignalHandlerId);
 
-/// Coordinate-free identity for a hunk so refresh keeps exclusions matched to the same hunk even
-/// when earlier hunks are added or reverted and line numbers shift.
+/// Returns a coordinate-free identity for a hunk.
 fn hunk_key(hunk: &agent_kit::diff::DiffHunk) -> HunkKey {
     let heading = hunk
         .header
@@ -605,7 +585,7 @@ struct HunkFile {
 /// The diff on show: its left side, and its right side when that is a checkpoint.
 type Sides = (String, Option<String>);
 
-/// The "Commit…" bar and the files it would commit. Cheap to clone: every field is a reference.
+/// The "Commit…" bar and the files it would commit.
 #[derive(Clone)]
 struct CommitBar {
     bar: gtk4::Box,
@@ -617,8 +597,7 @@ struct CommitBar {
     data: CommitData,
 }
 
-/// The commit bar's state, shared by the panel and the bar's handlers. Cheap to clone: every
-/// field is a reference.
+/// The commit bar's state, shared by the panel and the bar's handlers.
 #[derive(Clone)]
 struct CommitData {
     committing: Rc<Cell<bool>>,
@@ -683,7 +662,7 @@ impl CommitData {
         (whole, patches)
     }
 
-    /// `(active, inconsistent)` state of `path`'s row checkbox.
+    /// Returns the active and inconsistent state of a row's checkbox.
     fn chosen_file_state(&self, path: &str) -> (bool, bool) {
         if self.unticked.borrow().contains(path) {
             return (false, false);
@@ -709,7 +688,7 @@ impl CommitData {
         }
     }
 
-    /// Drops stale hunk choices after a refresh, promoting all-unticked to whole-file unticked.
+    /// Drops stale hunk choices after a refresh.
     fn prune_hunk_choices(&self) {
         let groups = self.hunk_groups.borrow();
         let mut unticked_hunks = self.unticked_hunks.borrow_mut();
@@ -739,8 +718,7 @@ impl std::ops::Deref for CommitBar {
     }
 }
 
-/// A [`CommitBar`] for its own widgets' handlers: the widgets held weakly, so no handler keeps
-/// the widget it is connected to alive.
+/// A commit bar held weakly for its own widgets' handlers.
 #[derive(Clone)]
 struct WeakCommitBar {
     bar: glib::WeakRef<gtk4::Box>,
@@ -843,8 +821,7 @@ impl CommitBar {
         }
     }
 
-    /// The bar for the bar's own signal handlers: its widgets held weakly, so no handler keeps
-    /// the widget it is connected to alive.
+    /// Returns the bar held weakly for its own signal handlers.
     fn downgrade(&self) -> WeakCommitBar {
         WeakCommitBar {
             bar: self.bar.downgrade(),
@@ -892,8 +869,7 @@ impl CommitBar {
     }
 }
 
-/// Where the reader is in the file list: the files open, the one with the keyboard's focus and
-/// how far down.
+/// Where the reader is in the file list.
 struct ReadingPlace {
     expanded: BTreeSet<String>,
     focused: Option<String>,
@@ -901,7 +877,7 @@ struct ReadingPlace {
     scroll: f64,
 }
 
-/// The panel's widgets. Cheap to clone: every field is a reference.
+/// The panel's widgets.
 #[derive(Clone)]
 pub struct DiffPanel {
     pub root: gtk4::Box,
@@ -1482,8 +1458,7 @@ impl DiffPanel {
             .update_property(&[gtk4::accessible::Property::Label(words)]);
     }
 
-    /// The file in focus in the panel (the row last expanded or focused), while the panel is on
-    /// show and lists it; its path as the panel shows it, from the repository's top.
+    /// Returns the path of the file in focus in the panel, if any.
     pub fn focused_file(&self) -> Option<String> {
         if !self.is_shown() {
             return None;
@@ -1496,13 +1471,12 @@ impl DiffPanel {
         self.detached.borrow().is_some()
     }
 
-    /// Whether the panel is on show: beside the thread, or in its own window.
+    /// Returns whether the panel is on show.
     pub fn is_shown(&self) -> bool {
         self.is_beside() || self.is_detached()
     }
 
-    /// Whether the panel is on show beside its page: docked, or laid over the page in a
-    /// narrow window.
+    /// Returns whether the panel is on show beside its page.
     pub fn is_beside(&self) -> bool {
         match self.split() {
             Some(split) => split.shows_sidebar() && !self.is_detached(),
@@ -1510,14 +1484,14 @@ impl DiffPanel {
         }
     }
 
-    /// Puts the thread's activity summary on the panel's Activity page (once).
+    /// Puts the thread's activity summary on the Activity page.
     pub fn set_activity(&self, widget: &impl IsA<gtk4::Widget>) {
         if self.activity_page.first_child().is_none() {
             self.activity_page.append(widget);
         }
     }
 
-    /// Shows the Activity page (`true`) or Changes, as the panel's switch does (tests).
+    /// Shows the Activity page or Changes, for tests.
     #[cfg(test)]
     pub fn show_activity(&self, activity: bool) {
         self.show_activity.set_active(activity);
@@ -1532,7 +1506,7 @@ impl DiffPanel {
         self.pages.visible_child_name().as_deref() == Some("activity")
     }
 
-    /// Puts the thread's images on the panel's Images page (once).
+    /// Puts the thread's images on the Images page.
     pub fn set_images(&self, widget: &impl IsA<gtk4::Widget>) {
         if self.images_page.first_child().is_none() {
             self.images_page.append(widget);
@@ -1544,8 +1518,7 @@ impl DiffPanel {
         self.show_images.set_active(true);
     }
 
-    /// What F6 reaches in the panel: the page on show (Changes, the Activity summary or the
-    /// Images).
+    /// Returns the widget F6 reaches in the panel.
     pub fn region_root(&self) -> gtk4::Widget {
         match self.pages.visible_child_name().as_deref() {
             Some("activity") => self.activity_page.clone().upcast(),
@@ -1554,8 +1527,7 @@ impl DiffPanel {
         }
     }
 
-    /// Puts the panel in `split`, the page's split view, as its end sidebar: from then on that
-    /// view's `show-sidebar` is whether the panel is shown beside the page.
+    /// Puts the panel in the page's split view as its end sidebar.
     pub fn attach(&self, split: &adw::OverlaySplitView) {
         split.set_sidebar(Some(&self.root));
         *self.split.borrow_mut() = Some(split.downgrade());
@@ -1573,7 +1545,7 @@ impl DiffPanel {
         });
     }
 
-    /// The split view the panel sits in, while it lives.
+    /// Returns the split view the panel sits in.
     pub fn split(&self) -> Option<adw::OverlaySplitView> {
         self.split
             .borrow()
@@ -1581,14 +1553,12 @@ impl DiffPanel {
             .and_then(glib::WeakRef::upgrade)
     }
 
-    /// Calls `pop` when the pop-out button is clicked (out, or back in when popped out).
+    /// Sets the function called when the pop-out button is clicked.
     pub fn connect_pop(&self, pop: impl Fn() + 'static) {
         *self.pop_handler.borrow_mut() = Some(Rc::new(pop));
     }
 
-    /// Moves the panel into a window of its own, titled after `title`, or brings that window to
-    /// the front if it is already out. Closing the window (or [`Self::dock`]) puts the panel
-    /// back; `parent` closing closes it too.
+    /// Moves the panel into a window of its own.
     pub fn pop_out(&self, parent: &gtk4::Window, title: &str) {
         if let Some(window) = self.detached.borrow().as_ref() {
             window.present();
@@ -1622,14 +1592,14 @@ impl DiffPanel {
         window.present();
     }
 
-    /// Puts a popped-out panel back beside the thread, shown, and closes its window.
+    /// Puts a popped-out panel back beside the thread.
     pub fn dock(&self) {
         if let Some(window) = self.take_back() {
             window.destroy();
         }
     }
 
-    /// Moves the content back beside the thread and returns the (now empty) window it was in.
+    /// Moves the content back beside the thread and returns its window.
     fn take_back(&self) -> Option<adw::Window> {
         let window = self.detached.borrow_mut().take()?;
         if let Some((parent, watch)) = self.parent_watch.borrow_mut().take() {
@@ -1653,18 +1623,17 @@ impl DiffPanel {
         }
     }
 
-    /// The widget dialogs about this panel are shown over: in whichever window it is in.
+    /// Returns the widget dialogs about this panel are shown over.
     pub fn dialog_parent(&self) -> gtk4::Widget {
         self.content.clone().upcast()
     }
 
-    /// Calls `open` with the branch's state when "Open a PR" is clicked.
+    /// Sets the function called when "Open a PR" is clicked.
     pub fn connect_open_pr(&self, open: impl Fn(PrState) + 'static) {
         *self.pr_handler.borrow_mut() = Some(Rc::new(open));
     }
 
-    /// Shows the branch's pull-request state from a refresh, unless a newer refresh has started.
-    /// `None`: not a repository, and no bar at all.
+    /// Shows the branch's pull-request state from a refresh.
     pub fn show_pr(&self, generation: u64, outcome: Option<Result<PrOutcome, String>>) {
         if !self.generation.is_current(generation) {
             return;
@@ -1693,9 +1662,7 @@ impl DiffPanel {
         self.pr_bar.set_visible(true);
     }
 
-    /// While the push behind "Push & Open PR" runs, the button spins and says so, and cannot be
-    /// pressed again, whatever refreshes land meanwhile. Its end gives the button back as the
-    /// last refresh left it (pressable only with a branch ready to open).
+    /// Sets whether the push behind "Push & Open PR" is running.
     pub fn set_pushing(&self, pushing: bool) {
         self.pr_pushing.set(pushing);
         self.pr_face
@@ -1711,8 +1678,7 @@ impl DiffPanel {
         self.commit.sync(pushing);
     }
 
-    /// Binds the panel's comments to its tab's thread: until then none can be made. True the
-    /// first time, when the caller loads the thread's saved drafts ([`Self::restore_review`]).
+    /// Binds the panel's comments to its tab's thread.
     pub fn bind_review(&self, thread: &str) -> bool {
         self.review.bind(thread)
     }
@@ -1722,12 +1688,12 @@ impl DiffPanel {
         self.review.restore(thread, drafts);
     }
 
-    /// The saved drafts could not be read: nothing is written over them.
+    /// Marks that the saved drafts could not be read.
     pub fn review_load_failed(&self, thread: &str) {
         self.review.load_failed(thread);
     }
 
-    /// Calls `persist` with the thread and its whole draft list (redacted) after every change.
+    /// Sets the function called with the thread's drafts after every change.
     pub fn connect_review_persist(
         &self,
         persist: impl Fn(String, Vec<agent_kit::store::ReviewDraft>) + 'static,
@@ -1735,18 +1701,17 @@ impl DiffPanel {
         self.review.set_persist(Rc::new(persist));
     }
 
-    /// Calls `send` with the composed review when "Send Review" is clicked; `Err` is shown.
+    /// Sets the function called with the composed review.
     pub fn connect_send_review(&self, send: impl Fn(String) -> Result<(), String> + 'static) {
         self.review.set_send(Rc::new(send));
     }
 
-    /// Calls `merge` when "Merge into …" is clicked.
+    /// Sets the function called when "Merge into …" is clicked.
     pub fn connect_merge(&self, merge: impl Fn() + 'static) {
         *self.merge_handler.borrow_mut() = Some(Rc::new(merge));
     }
 
-    /// Shows, from a refresh, the "Merge into …" bar of a worktree tab (`None`: no bar), unless a
-    /// newer refresh has started.
+    /// Shows the "Merge into …" bar of a worktree tab from a refresh.
     pub fn show_merge(&self, generation: u64, offer: Option<MergeOffer>) {
         if !self.generation.is_current(generation) {
             return;
@@ -1770,7 +1735,7 @@ impl DiffPanel {
             .set_sensitive(!self.merging.get() && !self.merge_preparing.get());
     }
 
-    /// While a merge runs, its button spins and says so, and cannot be pressed again.
+    /// Sets whether a merge is running.
     pub fn set_merging(&self, merging: bool) {
         self.merging.set(merging);
         self.merge_face
@@ -1783,14 +1748,13 @@ impl DiffPanel {
         self.sync_merge();
     }
 
-    /// Ends (or starts) the wait between a "Merge into …" press and its dialog being up.
+    /// Sets whether a "Merge into …" dialog is being prepared.
     pub fn set_merge_preparing(&self, preparing: bool) {
         self.merge_preparing.set(preparing);
         self.sync_merge();
     }
 
-    /// The merge bar's status, button label, whether it can be pressed and whether a merge is
-    /// running, when it is shown (tests).
+    /// Returns the merge bar's status, label, and button and running states, for tests.
     #[cfg(test)]
     pub fn merge_view(&self) -> Option<(String, String, bool, bool)> {
         self.merge_bar.is_visible().then(|| {
@@ -1809,9 +1773,7 @@ impl DiffPanel {
         self.merge_button.emit_clicked();
     }
 
-    /// Calls `check` with the new-side comments when "Send Review" is clicked, before the review
-    /// is composed: it must look for each in its working file off the main thread and call `done`
-    /// on it with one answer per comment, in order. The button spins until then.
+    /// Sets the function called with the new-side comments when "Send Review" is clicked.
     pub fn connect_review_check(
         &self,
         check: impl Fn(Vec<agent_kit::review_check::CheckAsk>, review::CheckDone) + 'static,
@@ -1819,8 +1781,7 @@ impl DiffPanel {
         self.review.set_check(Rc::new(check));
     }
 
-    /// Adds a comment made on one of the thread's file-change cards to the review (`path` from
-    /// the repository's top). `None` while no thread is bound; else how many comments there are.
+    /// Adds a comment made on a file-change card to the review.
     pub fn add_card_comment(
         &self,
         path: &str,
@@ -1835,13 +1796,12 @@ impl DiffPanel {
         self.commit.repo.borrow().clone()
     }
 
-    /// Calls `commit` with the chosen files when "Commit…" is clicked.
+    /// Sets the function called with the chosen files when "Commit…" is clicked.
     pub fn connect_commit(&self, commit: impl Fn(CommitAsk) + 'static) {
         *self.commit.handler.borrow_mut() = Some(Rc::new(commit));
     }
 
-    /// Shows, from a refresh, the repository its diff came from (`None`: none) and the operation
-    /// git has half done there, unless a newer refresh has started.
+    /// Shows the repository its diff came from and the operation git has half done.
     pub fn show_commit(&self, generation: u64, repo: Option<PathBuf>, op: Option<InProgress>) {
         if !self.generation.is_current(generation) {
             return;
@@ -1851,8 +1811,7 @@ impl DiffPanel {
         self.commit.sync(self.pr_pushing.get());
     }
 
-    /// While a commit runs, its button spins and says so, and neither it nor the PR button can
-    /// be pressed, whatever refreshes land meanwhile.
+    /// Sets whether a commit is running.
     pub fn set_committing(&self, committing: bool) {
         self.commit.committing.set(committing);
         self.commit
@@ -1869,19 +1828,18 @@ impl DiffPanel {
         self.commit.sync(self.pr_pushing.get());
     }
 
-    /// Ends (or starts) the wait between a "Commit…" press and its dialog being up: the button
-    /// is off meanwhile, so one press opens one dialog.
+    /// Sets whether a commit dialog is being prepared.
     pub fn set_preparing(&self, preparing: bool) {
         self.commit.preparing.set(preparing);
         self.commit.sync(self.pr_pushing.get());
     }
 
-    /// The commit message being written in this tab, kept while its dialog is closed.
+    /// Returns the commit message being written in this tab.
     pub fn commit_draft(&self) -> String {
         self.commit.draft.borrow().clone()
     }
 
-    /// Keeps (or, with an empty text, clears) the commit message being written.
+    /// Keeps the commit message being written.
     pub fn set_commit_draft(&self, text: &str) {
         *self.commit.draft.borrow_mut() = text.to_owned();
     }
@@ -1907,8 +1865,7 @@ impl DiffPanel {
         .then_some(*seq)
     }
 
-    /// The commit bar's words, whether it can be pressed and whether a commit is running, when
-    /// it is shown (tests).
+    /// Returns the commit bar's words, button and running states, for tests.
     #[cfg(test)]
     pub fn commit_view(&self) -> Option<(String, bool, bool)> {
         self.commit.bar.is_visible().then(|| {
@@ -1938,7 +1895,7 @@ impl DiffPanel {
         })
     }
 
-    /// Shows or hides the panel beside its page (its split view's sidebar, once attached).
+    /// Shows or hides the panel beside its page.
     pub fn set_shown(&self, shown: bool) {
         match self.split() {
             Some(split) => split.set_show_sidebar(shown),
@@ -1954,15 +1911,14 @@ impl DiffPanel {
             .unwrap_or_default()
     }
 
-    /// Selects [`DiffBase::Uncommitted`] in the dropdown.
-    /// Shows `base`, e.g. "This session" for a new thread's panel.
+    /// Selects a diff base in the dropdown.
     pub fn select_base(&self, base: DiffBase) {
         if let Some(pos) = DiffBase::ALL.iter().position(|b| *b == base) {
             self.base.set_selected(pos as u32);
         }
     }
 
-    /// Shows what this session changed (`None`: not known, the line is hidden).
+    /// Shows what this session changed.
     pub fn set_session_stat(&self, stat: Option<crate::git::SessionStat>) {
         match stat {
             Some(stat) => {
@@ -1977,8 +1933,7 @@ impl DiffPanel {
         self.select_base(DiffBase::Uncommitted);
     }
 
-    /// Calls `refresh` when the user asks for one: the refresh button, the
-    /// retry button, or a change of base.
+    /// Sets the function called when the user asks for a refresh.
     pub fn connect_refresh(&self, refresh: impl Fn() + Clone + 'static) {
         let on_click = refresh.clone();
         self.refresh.connect_clicked(move |_| on_click());
@@ -1987,8 +1942,7 @@ impl DiffPanel {
         self.base.connect_selected_notify(move |_| refresh());
     }
 
-    /// Recolours the diff text, as when the terminal theme changes: every file
-    /// view built so far, and those built from now on.
+    /// Recolours the diff text.
     pub fn set_colours(&self, colours: &DiffColours) {
         apply_view_colours(colours);
         *self.colours.borrow_mut() = colours.clone();
@@ -1998,9 +1952,7 @@ impl DiffPanel {
         }
     }
 
-    /// What the panel shows: the stack page, the status title, the summary,
-    /// the diff text (every file's, expanded or not, then the note) and how
-    /// many files are listed.
+    /// Returns what the panel shows, for tests.
     #[cfg(test)]
     pub fn visible_state(&self) -> (String, String, String, String, usize) {
         let mut text = self.chunks.borrow().concat();
@@ -2048,8 +2000,7 @@ impl DiffPanel {
         out
     }
 
-    /// Marks a refresh as started and returns its generation, which
-    /// [`Self::show`] must be given back.
+    /// Marks a refresh as started and returns its generation.
     pub fn begin(&self) -> u64 {
         let generation = self.generation.next();
         self.begun_base.set(self.base());
@@ -2057,7 +2008,7 @@ impl DiffPanel {
         generation
     }
 
-    /// Shows a finished refresh, unless a newer one has started since.
+    /// Shows a finished refresh.
     pub fn show(&self, generation: u64, result: Result<DiffOutcome, String>) {
         if !self.generation.is_current(generation) {
             return;
@@ -2114,19 +2065,17 @@ impl DiffPanel {
         self.stack.set_visible_child_name("status");
     }
 
-    /// Calls `open` when a file row's "Open in …" is clicked.
+    /// Sets the function called when a file row's "Open in …" is clicked.
     pub fn connect_open(&self, open: impl Fn(OpenFile) + 'static) {
         *self.open_handler.borrow_mut() = Some(Rc::new(open));
     }
 
-    /// Calls `open` when a file row's "Open in ‹editor›" is clicked.
+    /// Sets the function called when a file row's "Open in editor" is clicked.
     pub fn connect_open_in_editor(&self, open: impl Fn(EditFile) + 'static) {
         *self.edit_handler.borrow_mut() = Some(Rc::new(open));
     }
 
-    /// A row's "Open in ‹editor›" button. Always on offer: with no editor configured it opens
-    /// the system's handler, and the tooltip says that cannot jump to a line. It opens at the
-    /// row's first changed line (`line`).
+    /// Builds a row's "Open in editor" button.
     fn editor_button(&self, path: String, line: Option<u32>) -> gtk4::Button {
         let button = gtk4::Button::builder()
             .icon_name("at-document-edit-symbolic")
@@ -2163,8 +2112,7 @@ impl DiffPanel {
         button
     }
 
-    /// A row's "Open in ‹tool›" button: hidden while no tool is configured, and following the
-    /// setting when it changes. Renamed files open as the new path (the old side reads empty).
+    /// Builds a row's "Open in tool" button.
     fn open_button(&self, path: String) -> gtk4::Button {
         let button = gtk4::Button::builder()
             .icon_name(crate::icons::EXTERNAL_ICON)
@@ -2211,7 +2159,7 @@ impl DiffPanel {
         button
     }
 
-    /// A row's "include in the commit" tick box: ticked unless the user unticked this path.
+    /// Builds a row's "include in the commit" tick box.
     fn commit_tick(&self, path: &str) -> gtk4::CheckButton {
         let (active, inconsistent) = self.commit.chosen_file_state(path);
         let check = gtk4::CheckButton::builder()
@@ -2360,7 +2308,7 @@ impl DiffPanel {
         *self.undo_to.borrow_mut() = to;
     }
 
-    /// Calls `undo` with the revision to restore to when Undo is clicked.
+    /// Sets the function called when Undo is clicked.
     pub fn connect_undo(&self, undo: impl Fn(String) + 'static) {
         let undo_to = Rc::clone(&self.undo_to);
         self.undo.connect_clicked(move |_| {
@@ -2517,8 +2465,7 @@ impl DiffPanel {
         glib::idle_add_local_once(move || adjustment.set_value(place.scroll));
     }
 
-    /// One changed file: a collapsed row (name, `+3 −1`, "Open in …") that expands to its own
-    /// diff, built on first expand. `why_hidden`: shown instead of a diff there is no text for.
+    /// Builds one changed file's collapsed row.
     fn file_row(
         &self,
         stat: &crate::diff::FileStat,
@@ -2931,10 +2878,7 @@ pub(crate) mod tests {
             .collect()
     }
 
-    /// GTK: run from the window's construction test. The commit bar shows only for the
-    /// Uncommitted view of a repository with changes, the ticks survive a refresh, untick-all
-    /// turns Commit off, a merge or a push in flight turns it off with the reason, a refresh
-    /// mid-commit keeps it busy, and Commit hands over the ticked files.
+    /// Checks that the merge bar names the base or says it is not recorded.
     #[test]
     fn the_merge_bar_names_the_base_or_says_it_is_not_recorded() {
         let named = MergeOffer {
@@ -2956,8 +2900,7 @@ pub(crate) mod tests {
         assert!(unnamed.words().0.ends_with("the main checkout's branch"));
     }
 
-    /// GTK: run from the window's construction test. The bar shows only for a worktree; one
-    /// press asks once, and the button stays off until the dialog is up and while a merge runs.
+    /// Checks that the merge bar shows only for a worktree.
     pub(crate) fn the_merge_bar_shows_only_for_a_worktree() {
         let panel = DiffPanel::new(&crate::theme::Theme::diff_colours(Default::default()));
         let presses = Rc::new(Cell::new(0));
@@ -2996,9 +2939,7 @@ pub(crate) mod tests {
         assert_eq!(panel.merge_view().map(|v| (v.2, v.3)), Some((true, false)));
     }
 
-    /// The panel's Activity page holds the thread's summary: the switch shows it, it then is
-    /// what F6 reaches in the panel, it follows the thread's events, and the pop-out still
-    /// moves only Changes.
+    /// Checks that the Activity page shows the thread's summary.
     #[test]
     #[ignore = "native GTK layout; run alone in an isolated display"]
     fn native_the_activity_page_shows_the_threads_summary() {
@@ -3043,8 +2984,7 @@ pub(crate) mod tests {
         window.destroy();
     }
 
-    /// The Images page gathers every image in the thread as a tile, once the history is
-    /// replayed, and F6 reaches it while it is the page shown.
+    /// Checks that the Images page shows every image in the thread.
     #[test]
     #[ignore = "native GTK layout; run alone in an isolated display"]
     fn native_the_images_page_shows_every_image_in_the_thread() {
@@ -3428,8 +3368,7 @@ index 1111111..2222222 100644
         );
     }
 
-    /// A one-file diff of `path` whose hunk starts at `at` (rows: four header rows, the hunk,
-    /// then ` keep`, `-old one`, `-old two`, `+<added>`, ` tail`).
+    /// Builds a one-file diff whose hunk starts at a line.
     fn one_file(path: &str, at: u32, added: &str) -> Result<DiffOutcome, String> {
         let text = format!(
             "diff --git a/{path} b/{path}\nindex 1..2 100644\n--- a/{path}\n+++ b/{path}\n\
@@ -3460,10 +3399,7 @@ index 1111111..2222222 100644
         save.emit_clicked();
     }
 
-    /// GTK: run from the window's construction test. Comments are made from a selection in a
-    /// file's view, refused on header lines, marked, kept redacted and written whole after every
-    /// change, restored from the store, re-anchored when the diff moves or changes, and sent as
-    /// one composed, fenced message, after which they are gone; a failed send keeps them.
+    /// Checks that comments are kept anchored and sent as one review.
     pub(crate) fn comments_are_kept_anchored_and_sent_as_one_review() {
         let ctx = glib::MainContext::default();
         let panel = DiffPanel::new(&crate::theme::Theme::diff_colours(Default::default()));
@@ -3723,8 +3659,7 @@ index 1111111..2222222 100644
         buffer.iter_at_line(n).expect("line")
     }
 
-    /// Delivers a key press to the review's own key controller on `widget`; whether it was
-    /// handled.
+    /// Delivers a key press to the review's key controller and returns whether it was handled.
     fn press(
         widget: &impl IsA<gtk4::Widget>,
         key: gtk4::gdk::Key,
@@ -3743,8 +3678,7 @@ index 1111111..2222222 100644
         keys.emit_by_name::<bool>("key-pressed", &[&key.into_glib(), &0u32, &state])
     }
 
-    /// A panel bound to `thread`, in a shown window, with `a.rs` expanded and on screen, whose
-    /// writes and sends are logged.
+    /// A panel bound to a thread in a shown window, with logged writes and sends.
     struct Rig {
         window: adw::Window,
         panel: DiffPanel,
@@ -3752,8 +3686,7 @@ index 1111111..2222222 100644
         sent: Rc<RefCell<Vec<String>>>,
     }
 
-    /// GTK. A review `send` refuses (a thread with no session yet) is kept whole, saved as it
-    /// was, and the bar says why.
+    /// Checks that a refused review send is kept whole.
     pub(crate) fn a_refused_review_is_kept(send: impl Fn(String) -> Result<(), String> + 'static) {
         let rig = Rig::new("t1", one_file("a.rs", 10, "new one"));
         rig.panel.restore_review("t1", Vec::new());
@@ -3824,10 +3757,7 @@ index 1111111..2222222 100644
         }
     }
 
-    /// GTK: run from the window's construction test. A comment's Edit and Delete; a comment on a
-    /// file not in the diff is listed in the bar with its own Delete; comments past the message
-    /// budget stay, and the bar says so; comments made before the stored ones arrive are kept
-    /// with them; after a failed read nothing is written, and the bar keeps saying so.
+    /// Checks the review rows, the message budget and loading.
     pub(crate) fn review_rows_budget_and_loading() {
         let ctx = glib::MainContext::default();
 
@@ -3970,9 +3900,7 @@ index 1111111..2222222 100644
         rig.window.close();
     }
 
-    /// GTK: run from the window's construction test. The panel pops out into its own window,
-    /// keeps its place (hidden) beside the thread, and comes back shown; the PR bar follows the
-    /// branch and hands the clicked state over.
+    /// Checks that the panel pops out, docks and offers a pull request.
     pub(crate) fn the_panel_pops_out_docks_and_offers_a_pr(parent: &gtk4::Window) {
         let panel = DiffPanel::new(&crate::theme::Theme::diff_colours(Default::default()));
         let split = adw::OverlaySplitView::new();
@@ -4063,12 +3991,7 @@ index 1111111..2222222 100644
         assert_eq!(panel.pr_view().map(|v| v.2), Some(false));
     }
 
-    /// GTK: run from the window's construction test. Comments made on the thread's file-change
-    /// cards join the panel's one review; "Send Review" first looks for each new-side comment in
-    /// its working file, off the main thread, the button spinning and nothing sent meanwhile,
-    /// and the one message then names lines found, moved, gone, or not checked (a file outside
-    /// the thread's folder, through a link that leads out), never a removed line's. A comment
-    /// deleted while the files are checked is not sent.
+    /// Checks that card comments join the review and are checked before sending.
     pub(crate) fn card_comments_join_the_review_and_are_checked_when_sent() {
         use crate::diff::{CommentSpan, Side};
         use agent_core::review::{Checked, Unchecked};

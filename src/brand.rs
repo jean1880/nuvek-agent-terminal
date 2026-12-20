@@ -7,13 +7,12 @@ use gtk4::gdk;
 pub const FAST_MS: u32 = 150;
 pub const CROSSFADE_MS: u32 = 220;
 
-/// Whether the desktop wants animations (`gtk-enable-animations`). Without a display (tests)
-/// it says yes, as GTK's own default does.
+/// Whether the desktop wants animations.
 pub fn animations_enabled() -> bool {
     gtk4::Settings::default().is_none_or(|s| s.is_gtk_enable_animations())
 }
 
-/// The stylesheet name of `driver`'s colour, without the `@`: `brand_claude`.
+/// The stylesheet name of `driver`'s colour.
 pub fn colour_name(driver: Driver) -> String {
     format!("brand_{}", driver.info().key)
 }
@@ -51,10 +50,7 @@ fn contrast(a: (f64, f64, f64), b: (f64, f64, f64)) -> f64 {
 
 const LIGHT_GROUND: (f64, f64, f64) = (0.9, 0.9, 0.9);
 
-/// `driver`'s colour for a light window: the accent darkened just enough to keep
-/// [`MIN_CONTRAST`] against [`LIGHT_GROUND`] (so a little over that against white). The bright
-/// accents themselves fall to about 2.2-2.8:1 on white. The desktop's own theme (Settings →
-/// System) and the bundled light schemes are light.
+/// `driver`'s colour for a light window.
 pub fn rgb_on_light(driver: Driver) -> (f64, f64, f64) {
     let (r, g, b) = rgb(driver);
     (0..=100)
@@ -64,8 +60,7 @@ pub fn rgb_on_light(driver: Driver) -> (f64, f64, f64) {
         .unwrap_or((0.0, 0.0, 0.0))
 }
 
-/// The stylesheet defining every agent's colour name: the accents themselves on a dark window,
-/// their [`rgb_on_light`] shades on a light one.
+/// The stylesheet defining every agent's colour name.
 pub fn css(dark: bool) -> String {
     Driver::ALL
         .iter()
@@ -85,15 +80,12 @@ thread_local! {
     static PROVIDER: RefCell<Option<gtk4::CssProvider>> = const { RefCell::new(None) };
 }
 
-/// Whether the window is dark. Without libadwaita running (some tests), it is: the app's own
-/// themes all are.
+/// Whether the window is dark.
 fn window_is_dark() -> bool {
     !adw::is_initialized() || adw::StyleManager::default().is_dark()
 }
 
-/// Defines the agents' colour names for every stylesheet on the display, once per process, and
-/// redefines them whenever the window turns light or dark. Every loader of a stylesheet naming
-/// them calls it first, so no path draws one undefined.
+/// Defines the agents' colour names for every stylesheet on the display, once per process.
 pub fn install() {
     if PROVIDER.with(|p| p.borrow().is_some()) {
         return;
@@ -120,8 +112,7 @@ pub fn install() {
     PROVIDER.with(|p| p.replace(Some(provider)));
 }
 
-/// The app icon's three cursor dots as widgets, one per agent in slot order (`Driver::ALL`):
-/// each a `brand-dot` in its agent's colour. [`set_lead`] lights one, [`set_working`] several.
+/// The app icon's three cursor dots as widgets, one per agent in slot order.
 pub fn dots() -> gtk4::Box {
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 5);
     row.add_css_class("brand-dots");
@@ -136,12 +127,7 @@ pub fn dots() -> gtk4::Box {
     row
 }
 
-/// The loading mark for one agent, in its colour (CSS `brand-drip`): one droplet, never two. It
-/// goes once round a loop counter-clockwise to the top, hangs there, falls through the loop and
-/// lands low in it as a flattened ripple, whose spread edge just meets the bottom of the mark;
-/// once the ripple fades a new droplet forms at the top. The droplet that loops and the one that
-/// falls are two widgets handing over at the top, never shown together. Decorative: the label
-/// beside it says what is loading. With animations off the droplet rests at the top.
+/// The loading mark for one agent, in its colour.
 pub fn drip(driver: Driver) -> gtk4::Overlay {
     let dot_class = format!("dot-{}", driver.info().key);
     let drop = |extra: Option<&str>| {
@@ -177,8 +163,7 @@ pub fn drip(driver: Driver) -> gtk4::Overlay {
     overlay
 }
 
-/// Lights `lead`'s dot in a [`dots`] row and dims the other two; `None` shows all three alike.
-/// The dots ease between the two (CSS), so a switch of agent reads as the light moving.
+/// Lights `lead`'s dot in a [`dots`] row and dims the other two.
 pub fn set_lead(dots: &gtk4::Box, lead: Option<Driver>) {
     let mut child = dots.first_child();
     for driver in Driver::ALL {
@@ -201,10 +186,7 @@ pub fn set_lead(dots: &gtk4::Box, lead: Option<Driver>) {
     }
 }
 
-/// Lights every agent at work in a [`dots`] row: `lead` (the thread's own agent) as
-/// [`set_lead`] does, each other driver in `also` as `working`, and dims the rest. A driver in
-/// both is the lead. Only dimmed dots lose their colour, so a thread whose Claude waits on an
-/// agy sub-agent shows both lit.
+/// Lights every agent at work in a [`dots`] row.
 pub fn set_working(dots: &gtk4::Box, lead: Driver, also: &[Driver]) {
     let mut child = dots.first_child();
     for driver in Driver::ALL {
@@ -253,9 +235,7 @@ mod tests {
         );
     }
 
-    /// On a light window every agent's colour keeps 3:1 against the light ground (the bright
-    /// accents do not: Codex's is about 2.2:1 on white), darkened no more than that needs, and
-    /// keeps its hue.
+    /// On a light window every agent's colour keeps 3:1 against the light ground.
     #[test]
     fn a_light_window_gets_legible_shades_of_the_same_colours() {
         let white = LIGHT_GROUND;
@@ -283,8 +263,7 @@ mod tests {
         assert_eq!(hex(rgb(Driver::Claude)), Driver::Claude.info().accent_hex);
     }
 
-    /// On every bundled light scheme's background each agent's light shade keeps 3:1, the
-    /// non-text minimum, though a cream background is darker than white.
+    /// Checks that each agent's light shade keeps 3:1 on every light scheme background.
     #[test]
     fn brand_agent_colours_read_on_light_backgrounds() {
         for choice in crate::config::ThemeChoice::ALL {
@@ -309,8 +288,7 @@ mod tests {
         }
     }
 
-    /// GTK refuses an empty class with a critical: the looping droplet has no extra class and
-    /// must add none (every loading mark logged one).
+    /// GTK refuses an empty class with a critical.
     #[test]
     fn a_drip_adds_no_empty_class() {
         crate::testutil::gtk_init().expect("GTK init");
@@ -326,8 +304,7 @@ mod tests {
         assert!(empty.is_empty(), "{empty:?}");
     }
 
-    /// The agents' colours have one source: no stylesheet or drawing code writes one out
-    /// (they name `@brand_*`, or read [`rgb`]), so a change to agent-core recolours everything.
+    /// The agents' colours have one source.
     #[test]
     fn no_copy_of_an_agent_colour_outside_agent_core() {
         let sources = [

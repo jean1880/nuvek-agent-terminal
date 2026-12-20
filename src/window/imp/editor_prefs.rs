@@ -10,14 +10,12 @@ use crate::editor_tool::EditorTools;
 const NONE_INDEX: u32 = 0;
 const CUSTOM_INDEX: u32 = PRESETS.len() as u32 + 1;
 
-/// The Command field's title while its text is wrong. Row titles are Pango markup, and `why`
-/// can quote what was typed (`&`, `<`, an unbalanced quote), so it is escaped.
+/// The Command field's title.
 fn command_error_title(why: &str) -> String {
     format!("Command — {}", gtk4::glib::markup_escape_text(why))
 }
 
-/// The editor a field's text describes: a preset when the argv is exactly one, else a custom
-/// editor named after its program. `Err` is the reason to show; `Ok(None)` is an empty field.
+/// The editor a field's text describes.
 pub(super) fn tool_from_text(text: &str) -> Result<Option<EditorTool>, String> {
     let argv = parse_argv(text)?;
     if argv.is_empty() {
@@ -228,7 +226,7 @@ impl AgentTerminalWindow {
         ));
     }
 
-    /// Applies a validated editor (or none): the config, its save, and every card and panel row.
+    /// Applies a validated editor.
     pub(super) fn set_editor(&self, tool: Option<EditorTool>) {
         if self.config.borrow().editor == tool {
             return;
@@ -243,8 +241,7 @@ impl AgentTerminalWindow {
 pub(super) mod tests {
     use super::*;
 
-    /// The Editor group, driven as a user drives it: what is typed or chosen is what is saved,
-    /// and an invalid command is shown and never saved. Run from the window test.
+    /// Checks that the Editor group saves only valid values and applies them live.
     pub(in crate::window) fn the_group_saves_only_what_is_valid_and_applies_live(
         window: &crate::window::AgentTerminalWindow,
     ) {

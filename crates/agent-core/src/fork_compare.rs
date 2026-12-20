@@ -2,8 +2,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::compare::Side;
 
-/// Where a fork came from: its source thread and the source's last stored event at the fork,
-/// and the snapshot of the source's working tree taken then, when there was one.
+/// Where a fork came from.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct ForkLink {
     pub source_thread: String,
@@ -28,9 +27,7 @@ pub struct ForkLink {
 
 const MAX_NOT_COMPARED: usize = 100_000;
 
-/// A stored [`ForkLink::not_compared`]: the strings of a list that are git-valid relative
-/// paths (no empty, `.`, `..` or `.git` component, and no NUL); none at all for anything that is
-/// not a list, or too long a one.
+/// Deserializes a stored list of paths, keeping only valid relative paths.
 fn lenient_paths<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     let value = serde_json::Value::deserialize(d)?;
     let Some(list) = value.as_array().filter(|l| l.len() <= MAX_NOT_COMPARED) else {
@@ -50,7 +47,7 @@ fn lenient_paths<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Erro
         .collect())
 }
 
-/// A settled pair: `thread` was kept and `over` archived (Keep This One).
+/// A settled pair.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Kept {
     pub thread: String,
@@ -59,7 +56,7 @@ pub struct Kept {
 
 const MAX_KEPT_ID: usize = 128;
 
-/// A stored [`ForkLink::kept`]: `None` for anything that is not two distinct, non-empty ids.
+/// Deserializes a stored kept record.
 fn lenient_kept<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Kept>, D::Error> {
     let value = serde_json::Value::deserialize(d)?;
     let id = |key: &str| {
@@ -76,7 +73,7 @@ fn lenient_kept<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Kept>, D::Erro
     })
 }
 
-/// Whether `id` reads as a git object id: 40 (SHA-1) or 64 (SHA-256) lowercase hex digits.
+/// Returns whether an id reads as a git object id.
 pub fn is_object_id(id: &str) -> bool {
     matches!(id.len(), 40 | 64) && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -91,10 +88,7 @@ impl ForkLink {
         }
     }
 
-    /// A link read back from storage: `None` for anything malformed (not JSON of this shape, no
-    /// source, a negative sequence). Unknown fields are ignored, so a later build's link reads,
-    /// and one from an earlier build has no baseline. A baseline that is not a pair of object
-    /// ids is dropped and the link kept: the fork still compares by transcript.
+    /// Parses a link read back from storage.
     pub fn parse(json: &str) -> Option<Self> {
         let mut link: Self = serde_json::from_str(json).ok()?;
         if link.source_thread.trim().is_empty() || link.fork_seq < 0 {
@@ -143,9 +137,7 @@ pub struct Pairing {
 }
 
 impl Pairing {
-    /// The two columns, source first: for `this` and [`Pairing::other`], the source's events
-    /// after the fork point and the fork's whole transcript; two siblings, each whole, `this`
-    /// first.
+    /// Returns the two columns of a comparison for a thread.
     pub fn sides(&self, this: &str) -> [Side; 2] {
         let whole = |thread: &str| Side {
             thread: thread.to_owned(),
@@ -162,10 +154,7 @@ impl Pairing {
         }
     }
 
-    /// The baseline tree each of [`Self::sides`] is compared against, in the same order, from
-    /// the link of the thread the pairing was found for (`own`) and the other's (`other`). A
-    /// fork and its source share the fork's baseline; two siblings each have their own (they
-    /// may have been forked at different times).
+    /// Returns the baseline tree each side is compared against.
     pub fn bases(&self, own: Option<&ForkLink>, other: Option<&ForkLink>) -> [Option<String>; 2] {
         let base = |link: Option<&ForkLink>| link.and_then(|l| l.base_tree.clone());
         match self.relation {
@@ -175,8 +164,7 @@ impl Pairing {
         }
     }
 
-    /// The paths each of [`Self::sides`] is not compared at ([`ForkLink::not_compared`]), in the
-    /// same order and from the same links as [`Self::bases`].
+    /// Returns the paths each side is not compared at.
     pub fn not_compared(
         &self,
         own: Option<&ForkLink>,
@@ -191,9 +179,7 @@ impl Pairing {
         }
     }
 
-    /// Which of `this` and [`Self::other`] was kept over the other, when the pair was settled
-    /// ([`settle`]): read from the link of the pair's fork (both, for two siblings), and only when
-    /// it names exactly these two threads.
+    /// Returns which of the pair was kept over the other, when the pair was settled.
     pub fn kept(
         &self,
         this: &str,
@@ -238,10 +224,7 @@ impl SettleRefused {
     }
 }
 
-/// The links to write when `kept` is kept over `other` (Keep This One), each with its fork's id
-/// and [`ForkLink::kept`] set: the fork's own link when one was forked from the other, both links
-/// when they are two forks of one source. Refused when the two are no pair, are settled already,
-/// or a link to write already records another pair (which is never overwritten).
+/// Returns the links to write when one thread is kept over another.
 pub fn settle(
     kept: &str,
     kept_link: Option<&ForkLink>,
@@ -286,8 +269,7 @@ pub fn settle(
         .collect())
 }
 
-/// The links to write when a [`settle`] of `kept` over `other` is undone: those of the two that
-/// still record exactly that, with [`ForkLink::kept`] cleared.
+/// Returns the links to write when a settle is undone.
 pub fn unsettle(
     kept: &str,
     kept_link: Option<&ForkLink>,
@@ -315,9 +297,7 @@ pub fn unsettle(
         .collect()
 }
 
-/// The words of a fork's branch name, from its source's title: lowercase ASCII letters and
-/// digits joined by `-`, at most 32 characters, never starting or ending with `-`; `thread` when
-/// nothing is left. A fork in its own worktree is on `fork/<slug>-<n>`.
+/// Returns the words of a fork's branch name from its source's title.
 pub fn branch_slug(title: &str) -> String {
     let mut slug = String::new();
     for word in title
@@ -343,10 +323,7 @@ pub fn branch_slug(title: &str) -> String {
     }
 }
 
-/// Every thread `thread` can be compared with: its source (while `exists` says it does), then
-/// the threads forked from it, then the other forks of its source. `own` is its link, if it is a
-/// fork; `links` every stored link, by fork. Only threads `exists` accepts are paired, each
-/// once, never `thread` itself.
+/// Returns every thread a thread can be compared with.
 pub fn pairings(
     thread: &str,
     own: Option<&ForkLink>,

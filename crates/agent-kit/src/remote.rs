@@ -29,8 +29,7 @@ impl RemoteError {
     }
 }
 
-/// How the app reaches `ssh`: the program (a resolved path, or a test's fake) and the exact
-/// environment it runs in (`KEY=value` entries).
+/// How the app reaches `ssh`.
 #[derive(Debug, Clone, Default)]
 pub struct Ssh {
     pub program: String,
@@ -38,8 +37,7 @@ pub struct Ssh {
 }
 
 impl Ssh {
-    /// Runs `argv` (whose `argv[0]` is replaced by [`Self::program`]) and returns its stdout, or
-    /// why it failed.
+    /// Runs `argv` on the machine and returns its stdout.
     fn run(&self, argv: &[String]) -> Result<String, RemoteError> {
         let Some((_, args)) = argv.split_first() else {
             return Err(RemoteError::Refused("empty command line".into()));
@@ -87,7 +85,7 @@ pub fn cached_probe(alias: &str, cli: &str) -> Option<RemoteProbe> {
         .cloned()
 }
 
-/// Forgets every kept probe of `alias` (it was removed or renamed in Settings).
+/// Forgets every kept probe of `alias`.
 pub fn forget(alias: &str) {
     if let Ok(mut probes) = PROBES.lock() {
         let cache = probes.get_or_insert_with(ProbeCache::default);
@@ -97,8 +95,7 @@ pub fn forget(alias: &str) {
     }
 }
 
-/// Where `cli` is on `alias`: the kept answer, else a probe now (kept when it succeeds, unless
-/// [`forget`] ran for `alias` while it was in flight).
+/// Where `cli` is on `alias`.
 pub fn probe(ssh: &Ssh, alias: &str, cli: &str) -> Result<RemoteProbe, RemoteError> {
     let epoch = {
         let mut probes = PROBES
@@ -129,8 +126,7 @@ pub fn probe(ssh: &Ssh, alias: &str, cli: &str) -> Result<RemoteProbe, RemoteErr
     Ok(found)
 }
 
-/// The canonical absolute path of `dir` (as typed: `~` allowed) on `alias`. Asked only after a
-/// probe there found a POSIX login shell (`probe`, the proof): the folder's quoting is POSIX.
+/// The canonical absolute path of `dir`.
 pub fn check_folder(
     ssh: &Ssh,
     alias: &str,
@@ -153,9 +149,7 @@ mod tests {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
 
-    /// A fake `ssh`: records its arguments, one per line, and then plays the "remote" side by
-    /// running the last argument in a local `sh` with `$SHELL`, `PATH` and `HOME` set as a
-    /// login there would have them. Nothing is ever connected to.
+    /// Writes a fake `ssh` that records its arguments and plays the remote side.
     fn fake_ssh(dir: &std::path::Path, home: &std::path::Path, bin: &std::path::Path) -> Ssh {
         let script = dir.join("ssh");
         let record = dir.join("argv");
@@ -228,8 +222,7 @@ mod tests {
         assert!(check_folder(&ssh, "-oProxyCommand=x", "~", &found).is_err());
     }
 
-    /// The folder check's quoting is POSIX: it is never sent to a machine whose login shell is
-    /// not (fish would read `\'` inside quotes as an escaped quote), and ssh is never run.
+    /// The folder check's quoting is POSIX.
     #[test]
     fn the_folder_check_needs_a_posix_login_shell() {
         let base = tempfile::tempdir().unwrap();
@@ -304,8 +297,7 @@ mod tests {
         assert!(cached_probe("unknown-key-box", "codex").is_none());
     }
 
-    /// A `probe` in flight when `forget` runs must not write its stale answer back into the
-    /// cache afterwards.
+    /// Checks that an in-flight probe does not repopulate after `forget`.
     #[test]
     fn an_in_flight_probe_does_not_repopulate_after_forget() {
         let base = tempfile::tempdir().unwrap();

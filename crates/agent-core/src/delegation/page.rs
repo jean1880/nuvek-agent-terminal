@@ -32,9 +32,7 @@ fn push_field(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(s.as_bytes());
 }
 
-/// A 128-bit digest of the filter, independent of the order of `workers` (hand-written
-/// FNV-1a over a length-prefixed encoding; it detects reuse with another filter and is not a
-/// secret).
+/// A 128-bit digest of the filter, independent of the order of `workers`.
 pub fn filter_digest(f: &PageFilter) -> [u8; 16] {
     let mut workers: Vec<&str> = f.workers.iter().map(WorkerId::as_str).collect();
     workers.sort_unstable();
@@ -56,7 +54,7 @@ pub fn filter_digest(f: &PageFilter) -> [u8; 16] {
     fnv1a_128(&buf).to_be_bytes()
 }
 
-/// The cursor for `p`: base64url of a versioned binary record, at most 102 bytes.
+/// The cursor for `p`.
 pub fn encode_cursor(p: &CursorPayload) -> Cursor {
     let root = p.root.as_str().as_bytes();
     let mut buf = Vec::with_capacity(2 + root.len() + 32);
@@ -94,9 +92,7 @@ fn parse_cursor(c: &Cursor) -> Option<CursorPayload> {
     })
 }
 
-/// `InvalidArgument` (field `after`) for a malformed cursor or one issued for another filter;
-/// `CursorExpired` for another stream epoch (re-read with no cursor). The caller checks the
-/// root.
+/// `InvalidArgument`.
 pub fn decode_cursor(
     c: &Cursor,
     f: &PageFilter,
@@ -112,14 +108,14 @@ pub fn decode_cursor(
     Ok(p)
 }
 
-/// One unit per seq: a message seq is a message only, never also an event.
+/// One unit per seq.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnitKind {
     Event,
     Message,
 }
 
-/// An upper bound of what a unit or envelope costs; never claimed to be exact.
+/// An upper bound of what a unit or envelope costs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Reservation {
     pub json: usize,
@@ -127,8 +123,7 @@ pub struct Reservation {
 }
 
 impl Reservation {
-    /// `json = len(json(v))`; `transport = len(json(v)) + len(json_string(json(v))) + 4`
-    /// (a separator and slack in both copies).
+    /// `json = len(json(v))`.
     pub fn unit(v: &Value) -> Reservation {
         let Ok(json) = serde_json::to_string(v) else {
             return Reservation {
@@ -145,8 +140,7 @@ impl Reservation {
         }
     }
 
-    /// The page with empty unit arrays and every variable envelope field at its maximum
-    /// (snapshot, ack, a 256-byte cursor, all flags).
+    /// The page with empty unit arrays and every variable envelope field at its maximum.
     pub fn max_envelope(page_with_empty_units: &Value) -> Reservation {
         Reservation {
             json: json_len(page_with_empty_units),
@@ -155,8 +149,7 @@ impl Reservation {
     }
 }
 
-/// Step 1, reservation: units in seq order while `json(snapshot + units) <= max_bytes` and
-/// `envelope + units <= budget`. Always takes the first unit if there is one; never skips.
+/// Step 1, reservation.
 pub fn reserve(
     envelope: Reservation,
     snapshot_json: usize,
@@ -205,9 +198,7 @@ fn settle_n(
     }
 }
 
-/// Steps 2–4: `build(n)` serialises the real page with the first `n` units, and its measured
-/// `transport_cost` decides. Drops the last unit while over budget, never below one. `true`
-/// when a unit was dropped. `InternalError` only if the one-unit page is over budget (a bug).
+/// Drops units from the page until its measured transport cost fits the budget.
 pub fn settle(
     taken: usize,
     budget: usize,
@@ -243,10 +234,7 @@ pub struct Assembled {
     pub truncated: bool,
 }
 
-/// "Selection, then measurement" for a read or wait page. The snapshot is always
-/// in and counts first; units are whole and in seq order; the first unit is always taken;
-/// `render` builds the real page (cursor from `last_seq`, `truncated`) and its measured size
-/// decides.
+/// "Selection, then measurement" for a read or wait page.
 pub fn assemble(
     envelope: Reservation,
     snapshot: Option<&Value>,
@@ -297,9 +285,7 @@ pub fn assemble(
     })
 }
 
-/// The same reservation and measurement over `WorkerSummary` values for `list` (at least one
-/// worker when any is available). `render(workers, truncated)` builds the real page, whose
-/// `next_cursor` resumes at the first worker not taken.
+/// The same reservation and measurement over `WorkerSummary` values for `list`.
 pub fn assemble_list(
     envelope: Reservation,
     workers: &[Value],

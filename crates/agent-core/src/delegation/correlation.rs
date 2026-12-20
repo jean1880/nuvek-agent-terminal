@@ -12,7 +12,7 @@ use crate::adapter::Driver;
 
 pub const MAX_KEY_FIELD_BYTES: usize = 256;
 
-/// How a provider identifies one tool call (copied from `_meta`, nothing else).
+/// How a provider identifies one tool call.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "provider", rename_all = "snake_case")]
 pub enum InvocationKey {
@@ -35,7 +35,7 @@ pub enum InvocationKey {
 pub const MAX_LOCAL_ITEM_ID: usize = 64;
 
 impl InvocationKey {
-    /// A Local key the runner could have minted: `[A-Za-z0-9-]{1,64}`. Other keys pass.
+    /// A Local key the runner could have minted.
     pub fn is_well_formed(&self) -> bool {
         match self {
             InvocationKey::Local { item_id } => {
@@ -65,9 +65,7 @@ fn agy_step(progress_token: &str) -> Option<u64> {
     n.parse().ok()
 }
 
-/// The whitelisted keys only; every other `_meta` entry, Codex
-/// `x-codex-turn-metadata` included, is ignored. A present but malformed or over-long value
-/// gives `None`.
+/// The whitelisted keys only.
 pub fn invocation_from_meta(meta: &Map<String, Value>) -> Option<InvocationKey> {
     if meta.contains_key("claudecode/toolUseId") {
         return key_field(meta, "claudecode/toolUseId").map(|id| InvocationKey::Claude {
@@ -93,9 +91,7 @@ pub fn invocation_from_meta(meta: &Map<String, Value>) -> Option<InvocationKey> 
     None
 }
 
-/// The transcript item a call's key names, as each adapter ids that call's item: Claude's
-/// `tool_use.id`, Codex's `mcpToolCall` item id (its `callId`), and agy's step item
-/// `<conv8>:step-<n>` (the first 8 characters of its conversation id).
+/// The transcript item a call's key names, as each adapter ids that call's item.
 pub fn item_id(key: &InvocationKey) -> String {
     match key {
         InvocationKey::Claude { tool_use_id } => tool_use_id.clone(),
@@ -111,9 +107,7 @@ pub fn item_id(key: &InvocationKey) -> String {
     }
 }
 
-/// Whether a started item is a call to our `show_image`: Claude titles it
-/// `mcp__agent_terminal__show_image`, Codex `agent_terminal.show_image`, and agy's
-/// `call_mcp_tool` names the server and tool in its input (in any of its spellings).
+/// Whether a started item is a call to our `show_image`.
 pub fn is_show_image_item(
     kind: crate::event::ItemKind,
     title: &str,
@@ -136,9 +130,7 @@ pub fn is_show_image_item(
         && field(&["ToolName", "tool_name", "toolName", "tool"]) == Some(name)
 }
 
-/// The item a `show_image` call's images go on: the item its key names when that item is one of
-/// the thread's open `show_image` calls (`open`, oldest first); else the newest open one (agy's
-/// item id can carry another prefix, or the call came with no key); else the keyed id as it is.
+/// The item a `show_image` call's images go on.
 pub fn show_image_item(exact: Option<String>, open: &[String]) -> Option<String> {
     match exact {
         Some(id) if open.contains(&id) => Some(id),
@@ -146,8 +138,7 @@ pub fn show_image_item(exact: Option<String>, open: &[String]) -> Option<String>
     }
 }
 
-/// The attestation form of a call's arguments. Its `Debug` prints only the length: it may
-/// hold un-redacted text.
+/// The attestation form of a call's arguments.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AttestationArgs(String);
 
@@ -167,11 +158,7 @@ impl AttestationArgs {
     }
 }
 
-/// The ONE helper for both the stream step (`record`) and the bridge call (`attest`).
-/// `raw` may be an object or a JSON string holding one. Validated by the tool's schema,
-/// syntax-normalised (defaults filled), every input field kept (`idempotency_key` and
-/// `expected_authority_epoch` included), NOT scrubbed, sorted-key JSON. Distinct from
-/// `operation::canonical_request`, which is scrubbed and drops the key and epoch.
+/// The ONE helper for both the stream step.
 pub fn attestation_arguments(
     tool: ToolName,
     raw: &Value,
@@ -192,8 +179,7 @@ pub fn attestation_arguments(
     )))
 }
 
-/// Whether a call by a `driver` principal must be attested. agy: every tool, always.
-/// Claude and Codex: every tool, once their gate (G-C5 / G-X5) passed.
+/// Whether a call by a `driver` principal must be attested.
 pub fn attestation_required(driver: Driver, tool: ToolName, gate_passed: bool) -> bool {
     let _every_tool = tool;
     match driver {
@@ -236,8 +222,7 @@ fn le_u64(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(word)
 }
 
-/// Keyed SipHash-2-4 as in the reference implementation (Aumasson & Bernstein,
-/// `veorq/SipHash`), with a 64-bit (`out128 == false`) or 128-bit output, little-endian.
+/// Keyed SipHash-2-4 as in the reference implementation.
 fn siphash24(key: &[u8; 16], msg: &[u8], out128: bool) -> Vec<u8> {
     let k0 = le_u64(&key[..8]);
     let k1 = le_u64(&key[8..]);
@@ -287,10 +272,7 @@ pub(crate) fn siphash24_128(key: &[u8; 16], msg: &[u8]) -> [u8; 16] {
     out
 }
 
-/// One principal generation's observed native calls to `agent_terminal`, newest last. Each
-/// keeps its key, its tool and a 128-bit digest of its attestation arguments: keyed
-/// SipHash-2-4-128 (hand-rolled to the reference specification), key = the caller's 16-byte
-/// salt. Never persisted or logged.
+/// One principal generation's observed native calls to `agent_terminal`, newest last.
 pub struct ObservedCalls {
     salt: [u8; 16],
     cap: usize,
@@ -307,7 +289,7 @@ impl fmt::Debug for ObservedCalls {
 }
 
 impl ObservedCalls {
-    /// `salt`: 16 random bytes from the app (the SipHash key), one per principal generation.
+    /// `salt`: 16 random bytes from the app.
     pub fn new(salt: [u8; 16], cap: usize) -> Self {
         Self {
             salt,
@@ -328,7 +310,7 @@ impl ObservedCalls {
         self.calls.is_empty()
     }
 
-    /// Records a call seen in the stream; past `cap`, the oldest is dropped.
+    /// Records a call seen in the stream.
     pub fn record(
         &mut self,
         key: InvocationKey,
@@ -342,7 +324,7 @@ impl ObservedCalls {
         self.calls.push_back((key, tool, digest));
     }
 
-    /// Consumes the matching observed call, if any. Never grants authority.
+    /// Consumes the matching observed call, if any.
     pub fn attest(
         &mut self,
         key: Option<&InvocationKey>,
@@ -385,7 +367,7 @@ mod tests {
         meta(json!({"claudecode/toolUseId": "toolu_01JqmgHtuKFaLatCTWfyf523", "progressToken": 2}))
     }
 
-    /// Scrubbed `_meta` from tests/fixtures/real/delegation/codex/d3-d6-mcp-approval.mcp-server.jsonl.
+    /// Scrubbed `_meta` from a recorded Codex MCP approval.
     fn codex_meta() -> Map<String, Value> {
         meta(json!({
             "callId": "exec-c520e370-5e14-491f-82f2-1dee3b60ab00",
@@ -416,7 +398,7 @@ mod tests {
         }))
     }
 
-    /// Scrubbed `_meta` from tests/fixtures/real/delegation/agy/d1-d3-mcp-exchange.global.mcp-server.jsonl.
+    /// Scrubbed `_meta` from a recorded agy MCP exchange.
     fn agy_meta() -> Map<String, Value> {
         meta(json!({
             "antigravity.google/artifacts_dir": "$TMP_HOME/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000001",
@@ -454,8 +436,7 @@ mod tests {
         assert_eq!(invocation_from_meta(&Map::new()), None);
     }
 
-    /// A Local key travels only in the runner's own `Call`: no `_meta` spelling produces one,
-    /// and only an id the runner could have minted is well formed.
+    /// A Local key travels only in the runner's own `Call`.
     #[test]
     fn local_keys_never_come_from_meta() {
         for m in [
@@ -662,8 +643,7 @@ mod tests {
         assert!(!format!("{o1:?}").contains("salt"));
     }
 
-    /// Reference vectors (`veorq/SipHash` `vectors.h`, also the paper's appendix): key
-    /// 00..0f, message 00..(n-1).
+    /// Reference vectors.
     #[test]
     fn siphash_matches_the_reference_vectors() {
         let key: [u8; 16] = std::array::from_fn(|i| i as u8);
@@ -711,8 +691,7 @@ mod tests {
         }
     }
 
-    /// A call's images go on the item of the call itself: the id its key names, as each adapter
-    /// ids that item, and the newest open `show_image` call when the key cannot be matched.
+    /// A call's images go on the item of the call itself.
     #[test]
     fn show_image_lands_on_its_own_tool_item() {
         use crate::event::ItemKind;

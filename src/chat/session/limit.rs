@@ -21,13 +21,12 @@ pub(crate) enum ContinueOutcome {
 }
 
 impl ChatSession {
-    /// Sends [`CONTINUE_PROMPT`] if nothing is in the way, restarting the agent's process (the
-    /// same native session) when it is gone.
+    /// Sends [`CONTINUE_PROMPT`] if nothing is in the way, restarting the agent's process.
     pub(crate) fn continue_after_limit(&self) -> ContinueOutcome {
         self.inner.continue_after_limit()
     }
 
-    /// Whether this session is a delegated worker (never a thread that continues on its own).
+    /// Whether this session is a delegated worker.
     pub(crate) fn is_delegated_child(&self) -> bool {
         self.inner.child.is_some()
     }

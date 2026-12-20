@@ -77,7 +77,7 @@ fn driver_named(name: &str) -> Result<Driver, String> {
         })
 }
 
-/// The profile `text` names: its id, else its name (case-insensitive); never ambiguous.
+/// The profile `text` names.
 pub fn resolve_profile<'a>(profiles: &'a [Profile], text: &str) -> Result<&'a Profile, String> {
     let text = text.trim();
     if let Some(p) = profiles.iter().find(|p| p.id == text) {
@@ -271,7 +271,6 @@ fn list_text(tags: &ModelTags, json_out: bool) -> Result<String, String> {
 }
 
 /// Runs `args` (everything after `tags`) against `paths`, with `profiles` to name `--profile`.
-/// `Ok` is what to print; `Err` is the message for a non-zero exit.
 pub fn run(args: &[String], paths: &Paths<'_>, profiles: &[Profile]) -> Result<String, String> {
     let o = parse_args(args)?;
     let state = load_now(paths.file, paths.user);

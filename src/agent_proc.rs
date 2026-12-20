@@ -42,8 +42,7 @@ type PhaseCallback = Rc<dyn Fn(StopPhase)>;
 type WriteFailureCallback = Box<dyn FnOnce(String)>;
 type LongLineCallback = Rc<dyn Fn()>;
 
-/// How far an agent process is through being stopped, for a caller watching it leave
-/// ([`ExitWatch`]).
+/// How far an agent process is through being stopped, for a caller watching it leave.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopPhase {
     Running,
@@ -86,7 +85,7 @@ impl Shared {
         }
     }
 
-    /// Tells the watchers the current phase. Cloned out first: a watcher may connect another.
+    /// Tells the watchers the current phase.
     fn notify(&self) {
         let phase = self.phase();
         let watchers: Vec<PhaseCallback> = if phase == StopPhase::Exited {
@@ -99,8 +98,7 @@ impl Shared {
         }
     }
 
-    /// SIGKILL to the group now, once: not when it is already gone (its pid could be reused),
-    /// nor again when it was already sent (SIGKILL cannot be ignored; the exit is on its way).
+    /// SIGKILL to the group now, once.
     fn kill(&self) {
         if self.exited.get() || self.killed.replace(true) {
             return;
@@ -109,11 +107,7 @@ impl Shared {
         self.notify();
     }
 
-    /// Signals the agent's whole process group; falls back to the agent alone.
-    ///
-    /// Ceiling: a tool child that called `setsid` itself (a daemon) is in another group and is
-    /// not reached, and once the agent has exited and been reaped nothing is signalled (its
-    /// pid could be reused). Upgrade path: a cgroup (`systemd-run --user --scope`).
+    /// Signals the agent's whole process group.
     fn signal(&self, signal: i32) {
         if let Some(pid) = self.pid {
             if unsafe { libc::kill(-pid, signal) } == 0 {
@@ -131,7 +125,7 @@ impl Shared {
         }
     }
 
-    /// Reports the exit once, when the process is reaped (pipes drained or the drain window over).
+    /// Reports the exit once, when the process is reaped.
     fn finish(&self) {
         let Some(code) = self.exit_code.get() else {
             return;
@@ -148,14 +142,7 @@ fn app_pid() -> libc::pid_t {
     libc::pid_t::try_from(std::process::id()).unwrap_or(0)
 }
 
-/// Runs in the forked child, before exec (so async-signal-safe calls only): the child is sent
-/// SIGTERM when the app dies, however it dies. [`terminate_all`] runs only on a clean shutdown;
-/// after a crash an agent left running keeps working on its own, with no window to report to
-/// (one went on editing and committing in a repo after the app aborted).
-///
-/// Linux sends the signal when the *thread* that forked exits, not the process. Every spawn here
-/// is on the main thread (`AgentProcess` is not `Send`, and side processes run on the main
-/// context), which lives as long as the app. Elsewhere this does nothing.
+/// Runs in the forked child, before exec.
 fn die_with_app(parent: libc::pid_t) {
     #[cfg(target_os = "linux")]
     unsafe {
@@ -179,17 +166,13 @@ fn nul_in_spec(spec: &SpawnSpec) -> bool {
         || spec.unset.iter().any(|k| k.contains('\0'))
 }
 
-/// A running agent. Dropping it terminates the process (SIGTERM, then SIGKILL after a grace).
+/// A running agent.
 pub struct AgentProcess {
     shared: Rc<Shared>,
 }
 
 impl AgentProcess {
-    /// Starts the process. `on_stdout` / `on_stderr` get each line without its newline (one over
-    /// [`MAX_AGENT_LINE_BYTES`] is skipped: [`Self::connect_long_line`]);
-    /// `on_exit` is called exactly once with the exit code (`None` when killed by a signal),
-    /// after both pipes reached EOF or the drain window after the exit is over; no line is
-    /// delivered after it. All callbacks run on the main thread.
+    /// Starts the process.
     pub fn spawn(
         spec: &SpawnSpec,
         on_stdout: impl Fn(&str) + 'static,
@@ -282,8 +265,7 @@ impl AgentProcess {
         !self.shared.exited.get()
     }
 
-    /// Whether a line written now is queued for the agent: it is alive and no earlier write to
-    /// its stdin failed. A queued line may still fail later, in the pipe.
+    /// Whether a line written now is queued for the agent.
     pub fn can_write(&self) -> bool {
         !self.shared.exited.get() && !self.shared.stdin_dead.get()
     }
@@ -293,7 +275,7 @@ impl AgentProcess {
         self.shared.pid
     }
 
-    /// Queues one line for stdin (a newline is appended). Writes happen in call order.
+    /// Queues one line for stdin.
     pub fn write_line(&self, line: &str) {
         let shared = &self.shared;
         if shared.exited.get() || shared.stdin_dead.get() {
@@ -307,20 +289,17 @@ impl AgentProcess {
         pump(shared);
     }
 
-    /// `f` is told, once, why a write to stdin failed while the process carried on running: what
-    /// was written never reached it. A process that is exiting, or was asked to stop, is left to
-    /// the exit report.
+    /// `f` is told, once, why a write to stdin failed while the process carried on running.
     pub fn connect_write_failure(&self, f: impl FnOnce(String) + 'static) {
         *self.shared.on_write_failure.borrow_mut() = Some(Box::new(f));
     }
 
-    /// `f` is told of each line of stdout (the frames) skipped for being over
-    /// [`MAX_AGENT_LINE_BYTES`].
+    /// `f` is told of each line of stdout.
     pub fn connect_long_line(&self, f: impl Fn() + 'static) {
         *self.shared.on_long_line.borrow_mut() = Some(Rc::new(f));
     }
 
-    /// SIGINT (what agy treats as "stop this turn"; it then exits).
+    /// SIGINT, which agy treats as "stop this turn".
     pub fn interrupt(&self) {
         if self.is_alive() {
             self.shared.signal(SIGINT);
@@ -332,8 +311,7 @@ impl AgentProcess {
         terminate(&self.shared);
     }
 
-    /// A handle that follows this process to its exit, and outlives this value: dropping the
-    /// `AgentProcess` starts its termination, and the watch sees it through.
+    /// A handle that follows this process to its exit, and outlives this value.
     pub fn exit_watch(&self) -> ExitWatch {
         ExitWatch {
             shared: self.shared.clone(),
@@ -341,9 +319,7 @@ impl AgentProcess {
     }
 }
 
-/// Follows one agent process until it has exited: its [`StopPhase`], a callback on each change,
-/// and an immediate kill. Closing the window waits on these instead of blocking in
-/// [`terminate_all`].
+/// Follows one agent process until it has exited.
 #[derive(Clone)]
 pub struct ExitWatch {
     shared: Rc<Shared>,
@@ -354,15 +330,14 @@ impl ExitWatch {
         self.shared.phase()
     }
 
-    /// `f` is called on the main thread with every later phase, ending with
-    /// [`StopPhase::Exited`] (after which it is dropped). Not called for the current phase.
+    /// `f` is called on the main thread with every later phase, ending with [`StopPhase::Exited`].
     pub fn connect_phase(&self, f: impl Fn(StopPhase) + 'static) {
         if !self.shared.exited.get() {
             self.shared.watchers.borrow_mut().push(Rc::new(f));
         }
     }
 
-    /// SIGKILL to the process group now, without waiting out the grace.
+    /// SIGKILL to the process group now.
     pub fn kill_now(&self) {
         if !self.shared.exited.get() {
             warn!(program = %self.shared.name, "killing an agent without waiting for it");
@@ -394,15 +369,7 @@ fn terminate(shared: &Rc<Shared>) {
     });
 }
 
-/// Stops every agent this app started, for its shutdown: SIGTERM to each process group, a wait of
-/// at most [`SHUTDOWN_GRACE`], then SIGKILL to the groups whose agent is still running. Blocks:
-/// the main loop is over by then, so [`terminate`]'s timer would never fire (and agents run in
-/// their own session, so nothing else would stop them).
-///
-/// A group is signalled only while a process with the leader's pid exists (running, or a zombie
-/// no one reaps once the loop is over, which keeps its pid reserved). Ceilings: a leader GLib
-/// reaped just before quitting, whose pid was reused within that instant, would be hit; a tool
-/// child that left the group (`setsid`) is not reached (see [`Shared::signal`]).
+/// Stops every agent this app started, for its shutdown.
 pub fn terminate_all() {
     let groups = LIVE.with(|l| std::mem::take(&mut *l.borrow_mut()));
     let signal_group = |pid: i32, signal: i32| {
@@ -437,13 +404,13 @@ pub fn terminate_all() {
     }
 }
 
-/// How many agents [`terminate_all`] would still have to stop (tests).
+/// How many agents [`terminate_all`] would still have to stop.
 #[cfg(test)]
 pub(crate) fn live_agents() -> usize {
     LIVE.with(|l| l.borrow().len())
 }
 
-/// The state letter (`R`, `S`, `Z`, …) of `pid` from `/proc`; `None` once it has been reaped.
+/// The state letter.
 fn leader_state(pid: i32) -> Option<char> {
     let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     stat.rsplit(')').next()?.trim_start().chars().next()
@@ -557,8 +524,7 @@ fn pump(shared: &Rc<Shared>) {
     });
 }
 
-/// Tells [`AgentProcess::connect_write_failure`] once the process has had time to be seen
-/// exiting, which a broken pipe usually means.
+/// Tells [`AgentProcess::connect_write_failure`] the process has had time to be seen exiting.
 fn report_write_failure(shared: Rc<Shared>, why: String) {
     glib::spawn_future_local(async move {
         glib::timeout_future(WRITE_FAILURE_GRACE).await;
@@ -574,10 +540,7 @@ fn report_write_failure(shared: Rc<Shared>, why: String) {
 
 pub const AGY_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// The environment an agent's processes get beyond the user's own: what its profile adds (the env
-/// file) and what the app removes (`clear_env`, an approval socket inherited from a launching
-/// session). Threads, side processes and the background probes all use the same value, so the
-/// model list and usage indicator come from the account a thread would use.
+/// The environment an agent's processes get beyond the user's own.
 #[derive(Clone, Default, PartialEq)]
 pub struct AgentEnv {
     pub env: Vec<(String, String)>,
@@ -596,8 +559,7 @@ impl std::fmt::Debug for AgentEnv {
     }
 }
 
-/// Gives a launch the user's shell `PATH` (when it has been read), so an agent's tools find what
-/// the user's terminal finds. Set before the profile's own variables, which win.
+/// Gives a launch the user's shell `PATH`.
 fn use_shell_path(launcher: &gio::SubprocessLauncher) {
     if let Some(path) = crate::utils::known_shell_path() {
         launcher.setenv("PATH", path, true);
@@ -605,8 +567,7 @@ fn use_shell_path(launcher: &gio::SubprocessLauncher) {
 }
 
 impl AgentEnv {
-    /// The value of `name` a process launched with this environment sees: the profile's (the
-    /// last wins), else the app's own unless this environment removes it.
+    /// The value of `name` a process launched with this environment sees.
     pub fn lookup(&self, name: &str) -> Option<String> {
         if let Some((_, value)) = self.env.iter().rev().find(|(k, _)| k == name) {
             return Some(value.clone());
@@ -628,10 +589,7 @@ impl AgentEnv {
     }
 }
 
-/// The entries of `env` a child is given: a model server's thread-model placeholder that no
-/// spawn bound ([`agent_core::provider::bind_thread_model`]) is never exported as a model name,
-/// and the variable that carries a model server's key to the spawn is never exported at all (the
-/// key goes to its key file: [`agent_core::provider::CLAUDE_KEY_VAR`]).
+/// The entries of `env` a child is given.
 fn exported(env: &[(String, String)]) -> impl Iterator<Item = (&String, &String)> {
     env.iter()
         .filter(|(k, v)| {
@@ -640,8 +598,7 @@ fn exported(env: &[(String, String)]) -> impl Iterator<Item = (&String, &String)
         .map(|(k, v)| (k, v))
 }
 
-/// Takes a model server's key out of `spec`'s environment, where a launch carried it to the
-/// spawn ([`agent_core::provider::CLAUDE_KEY_VAR`]): what [`write_key_file`] writes.
+/// Takes a model server's key out of `spec`'s environment.
 pub fn take_provider_key(spec: &mut SpawnSpec) -> Option<String> {
     let key = spec
         .env
@@ -654,14 +611,12 @@ pub fn take_provider_key(spec: &mut SpawnSpec) -> Option<String> {
     key
 }
 
-/// Writes `key` to a new key file for one agent process, off the main thread, and binds the
-/// settings overlay in `argv` to read it. `Err` refuses the start: no runtime directory (there is
-/// no `/tmp` fallback), or the file could not be written privately.
+/// Writes `key` to a new key file for one agent process and binds the settings overlay to it.
 pub async fn write_key_file(argv: &mut [String], key: String) -> Result<KeyFileHold, String> {
     write_key_file_in(&key_root()?, argv, key).await
 }
 
-/// [`write_key_file`] under `root` (`agent_kit::provider_key::key_root`).
+/// [`write_key_file`] under `root`.
 pub async fn write_key_file_in(
     root: &std::path::Path,
     argv: &mut [String],
@@ -692,7 +647,7 @@ thread_local! {
         const { RefCell::new(None) };
 }
 
-/// Where key files go; `Err` without a usable runtime directory: there is no `/tmp` fallback.
+/// Where key files go.
 fn key_root() -> Result<std::path::PathBuf, String> {
     #[cfg(test)]
     if let Some(root) = TEST_KEY_ROOT.with(|r| r.borrow().clone()) {
@@ -713,8 +668,7 @@ static INSTANCES: std::sync::Mutex<
     )>,
 > = std::sync::Mutex::new(Vec::new());
 
-/// This instance's claim on `root`, taken the first time it is needed. Blocking: off the main
-/// thread.
+/// This instance's claim on `root`, taken the first time it is needed.
 fn instance_in(
     root: &std::path::Path,
 ) -> std::io::Result<std::sync::Arc<agent_kit::provider_key::Instance>> {
@@ -729,8 +683,7 @@ fn instance_in(
     Ok(instance)
 }
 
-/// Start-up housekeeping, off the main thread: this instance takes its lock, then the key files
-/// of instances that are gone (their lock free) go.
+/// Start-up housekeeping, off the main thread.
 pub fn sweep_stale_key_files() {
     let Ok(root) = key_root() else {
         return;
@@ -744,9 +697,7 @@ pub fn sweep_stale_key_files() {
     }));
 }
 
-/// Exit housekeeping, once the agents are gone: this instance's key files still there (a removal
-/// queued off the main thread may not have run yet) go now. One unlink each, on the calling
-/// thread: acceptable at exit.
+/// Exit housekeeping, once the agents are gone.
 pub fn remove_own_key_files() {
     let claims = INSTANCES
         .lock()
@@ -761,8 +712,7 @@ pub fn release_key_file(file: agent_kit::provider_key::KeyFile) {
     drop(gtk4::gio::spawn_blocking(move || drop(file)));
 }
 
-/// A model server's key file, kept by the one process that reads it ([`SpawnSpec::key_file`])
-/// and removed (off the main thread) when that process exits, or when the last holder goes.
+/// A model server's key file, kept by the one process that reads it.
 #[derive(Debug, Clone, Default)]
 pub struct KeyFileHold(Option<std::sync::Arc<agent_kit::provider_key::KeyFile>>);
 
@@ -784,9 +734,7 @@ impl Drop for KeyFileHold {
     }
 }
 
-/// Runs a one-shot side process (agy `-p /model --output-format json`, `agy models`) and returns
-/// its stdout and whether it exited with status 0. A failure to start is `("<reason>", false)`; a
-/// timeout with nothing printed is `("timed out", false)`. See [`run_side_full`].
+/// Runs a one-shot side process.
 pub async fn run_side(
     argv: Vec<String>,
     cwd: Option<String>,
@@ -812,11 +760,7 @@ pub struct SideOutput {
 const PIPE_GRACE: Duration = Duration::from_secs(1);
 const SIDE_OUTPUT_CAP: usize = 1 << 20;
 
-/// [`run_side`] with both streams, read as they arrive: a process killed at `timeout` still
-/// leaves what it printed. agy, signed out, prints its login prompt on stderr and then waits for
-/// a browser login; that prompt is the only sign of it.
-///
-/// Its stdin is `/dev/null` (never the app's), and it is killed when `timeout` passes.
+/// [`run_side`] with both streams, read as they arrive.
 pub async fn run_side_full(
     argv: Vec<String>,
     cwd: Option<String>,
@@ -931,9 +875,7 @@ mod tests {
         (proc, out, err, exit)
     }
 
-    /// A model server's key reaches its process only through a private key file, which the
-    /// settings overlay's helper reads and which goes when the process exits: never through the
-    /// environment every child of the agent inherits.
+    /// A model server's key reaches its process only through a private key file.
     #[test]
     fn a_model_servers_key_is_a_private_file_gone_with_its_process() {
         use std::os::unix::fs::PermissionsExt;
@@ -1091,7 +1033,7 @@ mod tests {
         });
     }
 
-    /// Whether `pid` is gone (or only a zombie waiting to be reaped).
+    /// Whether `pid` is gone.
     fn is_gone(pid: i32) -> bool {
         leader_state(pid).is_none_or(|s| s == 'Z')
     }
@@ -1122,9 +1064,7 @@ mod tests {
         });
     }
 
-    /// Closing the window waits on these watches: they must report SIGTERM, the SIGKILL that
-    /// follows the grace for an agent that ignores it, and the exit, and leave nothing for
-    /// `terminate_all` to wait on.
+    /// Closing the window waits on these watches.
     #[test]
     fn an_exit_watch_follows_a_stubborn_agent_through_the_kill_to_its_exit() {
         in_loop(|ctx| {
@@ -1235,8 +1175,7 @@ mod tests {
         });
     }
 
-    /// A NUL anywhere gio would make a C string of (a session id an agent reported, say) is an
-    /// error, never a panic.
+    /// A NUL anywhere gio would make a C string of.
     #[test]
     fn a_nul_in_the_command_line_is_an_error_not_a_panic() {
         in_loop(|_| {
@@ -1329,8 +1268,7 @@ mod tests {
         assert_eq!(out.trim(), "eof:set:unset");
     }
 
-    /// A variable `clear_env` names is unset for an agent; its env file exporting the same value
-    /// it had puts it back, read with the patterns as an agent's resolution reads it.
+    /// A variable `clear_env` names is unset for an agent.
     #[test]
     fn an_env_file_puts_back_a_cleared_variable_even_at_its_inherited_value() {
         std::env::set_var("AT_CLEARED_REEXPORT", "same");
@@ -1351,7 +1289,7 @@ mod tests {
         assert_eq!(out.trim(), "same");
     }
 
-    /// An unbound thread-model placeholder never reaches a child as a model name.
+    /// An unbound thread-model placeholder.
     #[test]
     fn an_unbound_thread_model_is_never_exported() {
         let env = AgentEnv {
@@ -1373,8 +1311,7 @@ mod tests {
         assert_eq!(out.trim(), "unset:kept");
     }
 
-    /// agy, signed out, prints its login prompt on stderr and waits: killed at the timeout, the
-    /// prompt must survive (it is the only sign the agent needs a login).
+    /// agy, signed out, prints its login prompt on stderr and waits.
     #[test]
     fn a_timed_out_side_process_keeps_what_it_printed() {
         in_loop(|ctx| {
@@ -1402,8 +1339,7 @@ mod tests {
         });
     }
 
-    /// The browser agy opens to sign in inherits its pipes and outlives it: the output must
-    /// still come back, after the grace rather than when the helper exits.
+    /// The browser agy opens to sign in inherits its pipes and outlives it.
     #[test]
     fn a_helper_holding_the_pipes_neither_hides_the_output_nor_holds_the_result() {
         in_loop(|ctx| {

@@ -15,8 +15,7 @@ use super::model::{FormCard, FormState};
 
 const BUTTON_OPTIONS: usize = 6;
 
-/// How a link is handed to the desktop: the URL, the window to attach to, and a callback with
-/// the outcome. Replaced in tests so none opens a browser.
+/// How a link is handed to the desktop.
 pub(super) type Launcher =
     Rc<dyn Fn(&str, Option<gtk4::Window>, Box<dyn FnOnce(Result<(), String>)>)>;
 
@@ -69,7 +68,7 @@ pub struct FormCardWidget {
     inner: Rc<Inner>,
 }
 
-/// Shows or hides a button of a [`button_row`], with the wrapper that would leave a gap.
+/// Shows or hides a button of a button row.
 fn show_in_row(button: &gtk4::Button, shown: bool) {
     button.set_visible(shown);
     if let Some(wrapper) = button.parent() {
@@ -98,8 +97,7 @@ impl FormCardWidget {
         self.inner.update(card);
     }
 
-    /// Takes keyboard focus to the first field (or, for a link or a form with no fields, the
-    /// first button): the user asked to be taken to this card. Never called on its own.
+    /// Moves keyboard focus to the first field or button of the card.
     pub fn focus_first(&self) -> bool {
         let inner = &self.inner;
         if !matches!(inner.state.get(), FormState::Pending) {
@@ -326,8 +324,7 @@ impl Inner {
         });
     }
 
-    /// Submit, or Enter in the last field: sends only a valid answer. An invalid one marks
-    /// every field and takes the user to the first that needs them.
+    /// Submits the form if every answer is valid, else marks the invalid fields.
     fn attempt(&self) {
         if self.state.get() != FormState::Pending {
             return;
@@ -357,7 +354,7 @@ impl Inner {
         }
     }
 
-    /// Open in Browser: only a link that still passes the host check, handed to the desktop.
+    /// Opens the link in the browser.
     fn open_link(self: &Rc<Self>) {
         let Form::Link { url } = &self.form else {
             return;
@@ -390,7 +387,7 @@ impl Inner {
         );
     }
 
-    /// Re-judges the draft: field errors where the user has been, Submit and its reason.
+    /// Re-judges the draft.
     fn refresh(&self) {
         let draft = self.draft.borrow();
         for (index, field) in self.fields.iter().enumerate() {
@@ -451,7 +448,7 @@ impl Inner {
         }
     }
 
-    /// The line above the buttons: why Submit is off, or how the form ended. Empty hides it.
+    /// Sets the line above the buttons.
     fn say(&self, text: &str) {
         self.status.set_text(text);
         self.status.set_visible(!text.is_empty());
@@ -526,7 +523,7 @@ impl Inner {
     }
 }
 
-/// The link block: "Opens <host>", a warning when the link needs one, and the whole link.
+/// Builds the link block.
 fn build_link(url: &str, body: &gtk4::Box) {
     let host = form::link_host(url).unwrap_or_default();
     let host_line = label("", &["form-host"]);
@@ -545,7 +542,7 @@ fn build_link(url: &str, body: &gtk4::Box) {
     body.append(&frame);
 }
 
-/// The label row of a field: its name, and "Required" when it must be answered.
+/// Builds the label row of a field.
 fn field_head(spec: &FormField) -> gtk4::Box {
     let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let name = label(&spec.label(), &["form-field-label"]);
@@ -596,8 +593,7 @@ fn describe_limits(input: &FieldInput) -> Option<String> {
     }
 }
 
-/// Wires the hooks every field has: its value reaches the draft, and leaving it lets its
-/// error show.
+/// Wires the hooks every field has.
 fn wire(ui_root: &gtk4::Box, index: usize, weak: &Weak<Inner>) {
     let focus = gtk4::EventControllerFocus::new();
     let weak = weak.clone();
@@ -621,7 +617,7 @@ fn wire(ui_root: &gtk4::Box, index: usize, weak: &Weak<Inner>) {
     ui_root.add_controller(focus);
 }
 
-/// What differs between a text field and a number field, which are otherwise the same entry.
+/// What differs between a text field and a number field.
 struct EntryKind {
     placeholder: &'static str,
     purpose: gtk4::InputPurpose,
@@ -629,8 +625,7 @@ struct EntryKind {
     value: fn(&str) -> Value,
 }
 
-/// A single-line field. It is an `Entry` even for a number (a spin button always holds a number,
-/// so a field nobody touched would send 0). Enter in the last field tries to submit.
+/// Builds a single-line entry field.
 fn entry_field(
     kind: EntryKind,
     accessible: &str,
@@ -1001,7 +996,7 @@ fn build_field(
     }
 }
 
-/// "Clear" for an optional yes/no or single choice: puts it back to "not answered".
+/// Builds the Clear button of an optional field.
 fn clear_button(
     field: &str,
     guard: &Rc<Cell<bool>>,
@@ -1030,7 +1025,7 @@ fn clear_button(
 
 #[cfg(test)]
 impl FormCardWidget {
-    /// The status line (the reason Submit is off, or the outcome).
+    /// Returns the status line's text.
     pub(super) fn status(&self) -> String {
         self.inner.status.text().to_string()
     }
@@ -1074,7 +1069,7 @@ impl FormCardWidget {
             .map_or_else(Vec::new, |f| f.marks.clone())
     }
 
-    /// The error under field `index`, when shown.
+    /// Returns the error under a field, if shown.
     pub(super) fn error(&self, index: usize) -> Option<String> {
         let ui = self.inner.fields.get(index)?;
         (ui.error.is_visible() && ui.error.has_css_class("form-error"))
@@ -1096,7 +1091,7 @@ impl FormCardWidget {
             .is_some_and(|b| b.has_css_class("suggested-action"))
     }
 
-    /// The first label of the card with CSS class `class` (visible or not).
+    /// Returns the first label with a CSS class.
     fn label_with(&self, class: &str) -> Option<gtk4::Label> {
         crate::testutil::descendants(self.inner.root.upcast_ref())
             .into_iter()
@@ -1129,7 +1124,7 @@ impl FormCardWidget {
             .then(|| self.inner.refusal.text().to_string())
     }
 
-    /// The app's own warning about secrets, when the form has a text field.
+    /// Returns the app's warning about secrets, if shown.
     pub(super) fn secret_note(&self) -> Option<String> {
         self.label_with("form-secret-note")
             .map(|l| l.text().to_string())
@@ -1163,7 +1158,7 @@ impl FormCardWidget {
 
 #[cfg(test)]
 impl FormCardWidget {
-    /// The user has been through field `index` (as focus leaving it does).
+    /// Marks a field as visited.
     pub(super) fn visit(&self, index: usize) {
         if let Some(field) = self.inner.fields.get(index) {
             field.visited.set(true);
@@ -1171,7 +1166,7 @@ impl FormCardWidget {
         self.inner.refresh();
     }
 
-    /// What the card would send right now, or `None` when Submit is off.
+    /// Returns what the card would send right now.
     pub(super) fn answer(&self) -> Option<serde_json::Map<String, Value>> {
         self.inner.draft.borrow().check().ok()
     }

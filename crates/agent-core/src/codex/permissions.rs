@@ -95,9 +95,7 @@ struct Typed {
     glob_depth: Option<u64>,
 }
 
-/// Reads a permission request's params. `workspace` is the thread's folder (the session's
-/// `cwd`): the only project root this app can name, so a `project_roots` entry is typeable
-/// only when the request's `cwd` is that folder.
+/// Reads a permission request's params.
 pub(super) fn parse(params: &Value, workspace: Option<&str>) -> Parsed {
     let requested = params.get("permissions").cloned().unwrap_or(Value::Null);
     let reason = params
@@ -164,18 +162,17 @@ pub(super) const MAX_ENTRIES: usize = 64;
 const MAX_TITLE: usize = 300;
 const MAX_SUMMARY: usize = 600;
 
-/// Text that reads as what it is: not empty, and nothing [`crate::text::is_hidden`] (which could
-/// make a path look like another).
+/// Text that reads as what it is.
 pub(super) fn displayable(text: &str) -> bool {
     !text.is_empty() && !crate::text::has_hidden(text)
 }
 
-/// `text` without hidden characters (see [`displayable`]), for a name shown as is.
+/// `text` without hidden characters.
 pub(super) fn visible(text: &str) -> String {
     crate::text::without_hidden(text)
 }
 
-/// Whether `path` is absolute with no `.` or `..` component: it names one place as written.
+/// Whether `path` is absolute with no `.` or `..` component.
 pub fn is_plain_absolute(path: &Path) -> bool {
     path.is_absolute()
         && path
@@ -191,8 +188,7 @@ pub fn clip(text: &str, max: usize) -> String {
     }
 }
 
-/// `path` with `.` dropped and `..` applied lexically (`/a/b/../c` is `/a/c`; `..` at the root
-/// stays there). Only called on absolute paths.
+/// `path` with `.` dropped and `..` applied lexically.
 fn normal(path: &Path) -> PathBuf {
     let mut out = PathBuf::from("/");
     for part in path.components() {
@@ -207,8 +203,7 @@ fn normal(path: &Path) -> PathBuf {
     out
 }
 
-/// No target is both denied and asked for: which one Codex would honour is not something the
-/// card can show, so such a request is unrenderable.
+/// No target is both denied and asked for.
 fn consistent(typed: &Typed) -> bool {
     let place = |t: &Target| match t {
         Target::Path(p) => p.clone(),
@@ -290,7 +285,7 @@ fn typed(requested: &Value, cwd: Option<&Path>, project: Option<&Path>) -> Optio
     Some(out)
 }
 
-/// The items of an optional array field: absent or `null` is none; anything else fails.
+/// The items of an optional array field.
 fn array(value: Option<&Value>) -> Option<&[Value]> {
     match value {
         None | Some(Value::Null) => Some(&[]),
@@ -425,8 +420,7 @@ fn entry_view(entry: &Entry) -> Value {
     json!({"access": entry.access.wire(), "target": target})
 }
 
-/// The grant for an Allow: the typed entries in the form each was asked in, the network flag
-/// and the glob depth. Paths are the resolved ones the card showed.
+/// The grant for an Allow.
 fn grant(typed: &Typed) -> Value {
     let mut fs = Map::new();
     for (key, access) in [("read", Access::Read), ("write", Access::Write)] {
@@ -479,13 +473,7 @@ fn grant(typed: &Typed) -> Value {
     Value::Object(grant)
 }
 
-/// `grant` with literal paths renamed to where they really lead: `paths` maps a path the grant
-/// holds (in `read`/`write` or a `path` entry) to an absolute path with no `.` or `..`. Only
-/// names change: a key the grant does not hold, or a target that is not a plain absolute path,
-/// is an error and nothing is rewritten. Globs and special places are never touched.
-///
-/// Only the session builds `paths`, from a verdict it re-verified on disk just before the
-/// answer; the view never supplies it.
+/// `grant` with literal paths renamed to where they really lead.
 pub(super) fn rewrite_paths(grant: &Value, paths: &Value) -> Result<Value, String> {
     let paths = paths.as_object().ok_or("the path renames are not a map")?;
     for (from, to) in paths {
@@ -535,7 +523,7 @@ pub(super) fn rewrite_paths(grant: &Value, paths: &Value) -> Result<Value, Strin
     }
 }
 
-/// One target in words: its path, its pattern, or the special place's name.
+/// One target in words.
 fn words(target: &Target) -> String {
     match target {
         Target::Path(path) => path.clone(),
@@ -573,8 +561,7 @@ pub fn sentence<S: AsRef<str>>(parts: &[S]) -> String {
     }
 }
 
-/// What a grant gives, entry by entry, for the session-grant notice: "write to /w/out, read
-/// files matching /data/*.csv and use the network". Deny entries grant nothing.
+/// What a grant gives, entry by entry, for the session-grant notice.
 fn summary(typed: &Typed) -> String {
     let mut parts: Vec<String> = typed
         .entries
@@ -594,8 +581,7 @@ fn summary(typed: &Typed) -> String {
     clip(&sentence(&parts), MAX_SUMMARY)
 }
 
-/// "Codex asks to write to 2 locations, read /etc/hosts and use the network". A read-only or
-/// network-only request never says "write"; deny entries are what stays blocked.
+/// "Codex asks to write to 2 locations, read /etc/hosts and use the network".
 fn title(typed: &Typed) -> String {
     let of = |access| {
         typed
@@ -873,8 +859,7 @@ mod tests {
         assert_eq!(p.input["glob_depth"], 4);
     }
 
-    /// SEC-02: `project_roots` is Codex's project root, which the app vouches for only as the
-    /// thread's folder, and only when the request came from there.
+    /// SEC-02: `project_roots` is Codex's project root.
     #[test]
     fn the_project_is_the_threads_folder_or_the_request_is_unrenderable() {
         let project = |sub: Value| {
@@ -896,8 +881,7 @@ mod tests {
         );
     }
 
-    /// SEC-04 and SEC-07: a place both denied and asked for, and a glob that does not say by
-    /// itself where it reaches, cannot be shown exactly.
+    /// SEC-04 and SEC-07.
     #[test]
     fn contradictions_and_unanchored_globs_are_unrenderable() {
         let glob = |pattern: &str| json!({"fileSystem": {"entries": [entry("read", json!({"type": "glob_pattern", "pattern": pattern}))]}});
@@ -929,7 +913,7 @@ mod tests {
         }
     }
 
-    /// The session may name a granted path by where it really leads; nothing else can change.
+    /// The session may name a granted path by where it really leads.
     #[test]
     fn a_grant_can_only_rename_the_paths_it_holds() {
         let p = parse(&req(json!({"fileSystem": {

@@ -28,8 +28,7 @@ fn stream_name(stream: StreamKind) -> &'static str {
 }
 
 impl Scope {
-    /// The concrete key: worker handle, generation, `Envelope.item` and the stream kind in
-    /// snake_case.
+    /// Returns the concrete key for an item and stream kind.
     pub fn stream_key(&self, item: &str, stream: StreamKind) -> StreamKey {
         StreamKey {
             worker: self.worker.as_str().to_owned(),

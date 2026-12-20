@@ -7,7 +7,7 @@ pub(crate) const TOTAL_CAP: usize = 16 << 20;
 pub(crate) const MAX_ITEMS: usize = 4096;
 pub(crate) const ROW_OVERHEAD: usize = std::mem::size_of::<(i64, String)>();
 
-/// One stream's rows: `(seq, scrubbed text)` in append order.
+/// One stream's rows.
 pub(crate) type StreamRows = Vec<(i64, String)>;
 
 #[derive(Debug, Default, Clone)]
@@ -19,7 +19,7 @@ struct ItemTail {
 
 type Key = (String, String);
 
-/// How to take one change back (see the transaction notes on [`HealTails`]).
+/// How to take one change back.
 #[derive(Debug)]
 enum Undo {
     Restore(Key, Option<ItemTail>),
@@ -32,15 +32,6 @@ enum Undo {
 }
 
 /// Every tail of one store connection.
-///
-/// **Transactional.** The tails follow the store's transactions, so they only ever vouch for
-/// rows the database really holds: [`HealTails::begin`] opens a level (a batch, a job's or an
-/// append's savepoint), and every change made inside it is journalled. [`HealTails::release`]
-/// keeps the level's changes (folded into the level around it; at the outermost level they are
-/// committed), [`HealTails::rollback`] takes them all back. A level is released only when its
-/// SQL savepoint or transaction was released or committed, and rolled back whenever that was
-/// rolled back (an error, an `Err` job, a panic, a lost transaction, a failed COMMIT). Changes
-/// made outside any level are already committed.
 #[derive(Debug)]
 pub(crate) struct HealTails {
     items: HashMap<Key, ItemTail>,
@@ -99,7 +90,7 @@ impl HealTails {
         self.levels.push(self.journal.len());
     }
 
-    /// Keeps the innermost level's changes. At the outermost level they are committed.
+    /// Keeps the innermost level's changes.
     pub(crate) fn release(&mut self) {
         self.levels.pop();
         if self.levels.is_empty() {
@@ -150,8 +141,7 @@ impl HealTails {
         }
     }
 
-    /// Drops every tail, for good: nothing a rollback could bring back (the database changed
-    /// under them). Open levels stay balanced, with nothing left to take back.
+    /// Drops every tail, for good.
     pub(crate) fn reset_all(&mut self) {
         self.items.clear();
         self.total = 0;
@@ -159,7 +149,7 @@ impl HealTails {
         self.levels.fill(0);
     }
 
-    /// Whether a level is open (changes are journalled).
+    /// Whether a level is open.
     #[cfg(test)]
     pub(crate) fn in_level(&self) -> bool {
         !self.levels.is_empty()
@@ -171,7 +161,7 @@ impl HealTails {
         }
     }
 
-    /// Replaces the key's tail (`None`: removes it), journalled; returns nothing, keeps `total`.
+    /// Replaces the key's tail.
     fn set(&mut self, key: Key, new: Option<ItemTail>) {
         let old = match new {
             Some(tail) => {
@@ -186,15 +176,14 @@ impl HealTails {
         self.journal(Undo::Restore(key, old));
     }
 
-    /// Whether [`HealTails::arm`] would start a new trusted tail for the item: the store then
-    /// first checks the item has no rows yet ([`HealTails::refuse`] if it has).
+    /// Whether [`HealTails::arm`] would start a new trusted tail for the item.
     pub(crate) fn would_arm(&self, thread: &str, item: &str) -> bool {
         self.enabled
             && self.items.len() < self.max_items
             && !self.items.contains_key(&key(thread, item))
     }
 
-    /// The item started, but already has rows in the store (a reused id): never trusted.
+    /// The item started.
     pub(crate) fn refuse(&mut self, thread: &str, item: &str) {
         let k = key(thread, item);
         if !self.enabled || (!self.items.contains_key(&k) && self.items.len() >= self.max_items) {
@@ -203,7 +192,7 @@ impl HealTails {
         self.set(k, Some(ItemTail::default()));
     }
 
-    /// The item started (its `ItemStarted` is stored).
+    /// The item started.
     pub(crate) fn arm(&mut self, thread: &str, item: &str) {
         if !self.enabled {
             return;
@@ -222,7 +211,7 @@ impl HealTails {
         }
     }
 
-    /// A delta row of the item was stored as `seq` with this (scrubbed) text.
+    /// A delta row of the item was stored as `seq` with this.
     pub(crate) fn record(
         &mut self,
         thread: &str,
@@ -283,7 +272,7 @@ impl HealTails {
             .map(|t| t.streams.clone())
     }
 
-    /// Every trusted tail: `((thread, item), rows by stream)`. For the invariant test.
+    /// Every trusted tail.
     #[cfg(test)]
     pub(crate) fn all_trusted(&self) -> Vec<(Key, Vec<(StreamKind, StreamRows)>)> {
         self.items
@@ -293,7 +282,7 @@ impl HealTails {
             .collect()
     }
 
-    /// The stream's rows were healed: the first holds `whole`, the rest are empty.
+    /// The stream's rows were healed.
     pub(crate) fn healed(&mut self, thread: &str, item: &str, stream: StreamKind, whole: &str) {
         let k = key(thread, item);
         let Some(mut tail) = self.items.get(&k).cloned() else {
@@ -314,9 +303,7 @@ impl HealTails {
         self.set(k, Some(tail));
     }
 
-    /// Delta row `seq` of the stream now holds `text` (the end of its stream was appended to
-    /// it). A trusted tail without that row cannot vouch for the item any more; one that would
-    /// overflow is dropped as [`HealTails::record`] drops it.
+    /// Delta row `seq` of the stream now holds `text`.
     pub(crate) fn amended(
         &mut self,
         thread: &str,
@@ -349,7 +336,7 @@ impl HealTails {
         self.set(k, Some(tail));
     }
 
-    /// The item completed: its tail is spent.
+    /// The item completed.
     pub(crate) fn consume(&mut self, thread: &str, item: &str) {
         let k = key(thread, item);
         if self.items.contains_key(&k) {
@@ -372,7 +359,7 @@ impl HealTails {
         }
     }
 
-    /// Something on the thread failed: none of its tails can vouch for the DB any more.
+    /// Something on the thread failed.
     pub(crate) fn distrust_thread(&mut self, thread: &str) {
         for k in self.keys_of(thread) {
             if self.items.get(&k).is_some_and(|t| t.trusted) {
@@ -397,11 +384,7 @@ struct ItemRows {
     used: u64,
 }
 
-/// The last row of each stream this connection wrote, so a stream that goes on after it ended
-/// finds its context without scanning the thread. Only the store writes it, from rows it has
-/// just stored, so it is exact while nothing is taken back: the store clears it on any rollback
-/// and when another connection has committed. The least recently used item goes past
-/// [`MAX_LAST_ROWS`]; what is not here is scanned for.
+/// The last row of each stream this connection wrote.
 #[derive(Debug, Default)]
 pub(crate) struct LastRows {
     items: HashMap<Key, ItemRows>,
@@ -436,8 +419,7 @@ impl LastRows {
         }
     }
 
-    /// The `seq` of the stream's last row (`Some(None)`: it has none), or `None` when only a
-    /// scan can tell.
+    /// The `seq` of the stream's last row.
     pub(crate) fn last(
         &mut self,
         thread: &str,

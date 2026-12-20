@@ -15,7 +15,7 @@ use sourceview5::prelude::*;
 use super::cards::{label, wrap_words};
 use super::typeahead::{apply_completion, Key, KeyOutcome, LatestRequest, Popup};
 
-/// Reads a thread's branch for a saved prompt's `{branch}`. Blocking: run off the main thread.
+/// Reads a thread's branch for a saved prompt's `{branch}`.
 pub type BranchReader = Box<dyn FnOnce() -> HeadBranch + Send + 'static>;
 
 const FILE_DEBOUNCE: Duration = Duration::from_millis(120);
@@ -32,8 +32,7 @@ fn reset_preedit(active: &Cell<bool>) {
     active.set(false);
 }
 
-/// Whether a pasted or dropped file is one the composer attaches, by its extension (its content
-/// is checked when it is taken in).
+/// Whether a pasted or dropped file is one the composer attaches, by its extension.
 pub fn looks_like_image(path: &std::path::Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         matches!(
@@ -50,8 +49,7 @@ pub fn file_label(path: &std::path::Path) -> String {
         .unwrap_or_else(|| "The image".to_owned())
 }
 
-/// Per-thread prompt recall. The draft is held while browsing, so Down restores exactly what
-/// the user had typed before they pressed Up.
+/// Per-thread prompt recall.
 #[derive(Debug, Default)]
 struct PromptHistory {
     entries: Vec<String>,
@@ -136,26 +134,23 @@ pub enum Entry {
 
 /// What the composer asks of the view.
 pub trait ComposerHost {
-    /// Enter on a non-empty prompt (already trimmed). The host decides between a built-in and
-    /// sending it.
+    /// Enter on a non-empty prompt.
     fn submit(&self, text: &str);
     fn interrupt(&self);
-    /// Whether a turn is running (Esc interrupts, the button stops).
+    /// Whether a turn is running.
     fn running(&self) -> bool;
     /// A built-in was chosen from the popup.
     fn run_builtin(&self, name: &str);
     /// Candidates for a `/` or `$` trigger.
     fn command_items(&self, trigger: &Trigger) -> Vec<CompletionItem>;
-    /// Asks for `@` suggestions; `None` when the agent cannot answer them.
+    /// Asks for `@` suggestions.
     fn request_files(&self, query: &str) -> Option<String>;
     fn placeholder(&self) -> String;
     /// Pulls the most recently queued prompt out of the queue to allow editing, if any.
     fn pop_queued_prompt(&self) -> Option<String> {
         None
     }
-    /// Enter with images staged (or none): `false` keeps the text and images in the composer
-    /// (the agent cannot take them, or the message is a command). A host that takes no images
-    /// sends text alone and refuses the rest.
+    /// Enter with images staged.
     fn submit_input(&self, input: crate::chat::PromptInput) -> bool {
         if input.images.is_empty() {
             self.submit(&input.text);
@@ -168,17 +163,13 @@ pub trait ComposerHost {
     fn pop_queued_input(&self) -> Option<crate::chat::PromptInput> {
         self.pop_queued_prompt().map(crate::chat::PromptInput::text)
     }
-    /// The tray's fit warning for the current agent ("Antigravity can't take images."), if any.
+    /// The tray's fit warning for the current agent.
     fn image_note(&self) -> Option<String> {
         None
     }
-    /// A sentence for the user about the composer's images (a toast).
+    /// A sentence for the user about the composer's images.
     fn notify(&self, _text: &str) {}
-    /// A saved prompt was chosen: its text for this thread, placeholders filled, or `None` when
-    /// there is no such prompt any more. `draft` is the rest of the draft (where `{file}` looks
-    /// for an `@path`), `selection` the text selected in the composer, if any, and `branch`
-    /// what [`Self::saved_branch_reader`]'s reader found (`None`: none was asked for). Nothing
-    /// is sent: the composer puts the text in the draft.
+    /// A saved prompt was chosen.
     fn expand_saved(
         &self,
         _name: &str,
@@ -188,8 +179,7 @@ pub trait ComposerHost {
     ) -> Option<Resolved> {
         None
     }
-    /// How to read the branch for saved prompt `name`, when its text asks for `{branch}`. The
-    /// composer runs it off the main thread before it expands the prompt.
+    /// How to read the branch for saved prompt `name`, when its text asks for `{branch}`.
     fn saved_branch_reader(&self, _name: &str) -> Option<BranchReader> {
         None
     }
@@ -401,7 +391,7 @@ impl Composer {
         self.view.clone().upcast()
     }
 
-    /// Whether the text view is its window's focus widget (tests).
+    /// Whether the text view is its window's focus widget.
     #[cfg(test)]
     pub fn is_focus(&self) -> bool {
         self.view.is_focus()
@@ -429,9 +419,7 @@ impl Composer {
         self.refresh_trigger();
     }
 
-    /// Puts a suggested reply in the box with the cursor after it, and focuses the box. Nothing
-    /// is sent. A draft already there is kept: the suggestion follows it after a space, so a
-    /// click never throws typing away.
+    /// Puts a suggested reply in the box with the cursor after it, and focuses the box.
     pub fn fill(&self, text: &str) {
         let draft = self.text();
         if draft.trim().is_empty() {
@@ -443,8 +431,7 @@ impl Composer {
         self.view.grab_focus();
     }
 
-    /// Appends `block` at the cursor, set apart from the text around it by a blank line, with the
-    /// cursor after it, and focuses the box. Nothing is sent.
+    /// Appends `block` at the cursor, set apart by a blank line, and focuses the box.
     pub fn insert_block(&self, block: &str) {
         let cursor = self.buffer.iter_at_mark(&self.buffer.get_insert());
         let before = self.buffer.text(&self.buffer.start_iter(), &cursor, false);
@@ -459,7 +446,7 @@ impl Composer {
         self.view.grab_focus();
     }
 
-    /// Whether the cursor sits after the last character (tests).
+    /// Whether the cursor sits after the last character.
     #[cfg(test)]
     pub fn cursor_at_end(&self) -> bool {
         self.buffer.cursor_position() == self.buffer.char_count()
@@ -479,8 +466,7 @@ impl Composer {
         self.history.borrow_mut().replace(entries);
     }
 
-    /// Send ⇄ stop. `stop_note` is what stopping does to this agent when it is more than ending
-    /// the turn (agy exits, and restarts on the next message).
+    /// Send ⇄ stop.
     pub fn set_running(&self, running: bool, stop_note: Option<&str>) {
         if running {
             self.send.set_icon_name("at-media-playback-stop-symbolic");
@@ -521,8 +507,7 @@ impl Composer {
         self.refresh_accessibility();
     }
 
-    /// Keep the editable field's name stable, and expose its changing hint and completion
-    /// without moving keyboard focus out of the prompt.
+    /// Keeps the editable field's name stable and exposes its changing hint and completion.
     fn refresh_accessibility(&self) {
         let mut description = format!(
             "{} Enter sends; Shift+Enter adds a line.",
@@ -553,7 +538,7 @@ impl Composer {
         self.placeholder.text().to_string()
     }
 
-    /// Whether the send button is the stop button (tests).
+    /// Whether the send button is the stop button.
     #[cfg(test)]
     pub fn shows_stop(&self) -> bool {
         self.send.has_css_class("stop")
@@ -816,12 +801,12 @@ impl Composer {
         }
     }
 
-    /// Takes an image in for the next message (a drop on the thread, a paste).
+    /// Takes an image in for the next message.
     pub fn add_image(&self, source: crate::attachments::Source, what: String) {
         self.tray.add(source, what);
     }
 
-    /// Tells the user something about the composer's images (a toast, through the host).
+    /// Tells the user something about the composer's images.
     pub fn notify_host(&self, text: &str) {
         if let Some(host) = self.host() {
             host.notify(text);
@@ -873,9 +858,7 @@ impl Composer {
         });
     }
 
-    /// Ctrl+V: a text paste stays a text paste, as it always was. A list of image files (copied
-    /// in a file manager) attaches them, and a bare image (a screenshot tool, "Copy Image")
-    /// attaches it. True when the paste was taken as images.
+    /// Ctrl+V: a text paste stays a text paste, as it always was.
     fn paste_images(self: &Rc<Self>) -> bool {
         let clipboard = self.view.clipboard();
         let formats = clipboard.formats();
@@ -1016,7 +999,7 @@ impl Composer {
         }
     }
 
-    /// A `ControlResult` for an `@file` request. Returns whether it was ours.
+    /// A `ControlResult` for an `@file` request.
     pub fn file_reply(&self, request: &str, files: Vec<String>) -> bool {
         if !self.files.borrow_mut().accept(request) {
             return false;
@@ -1171,12 +1154,7 @@ impl Composer {
         }
     }
 
-    /// Puts saved prompt `name`'s text where its `/name` was typed (`range` of `text`), with the
-    /// first placeholder left to fill selected, else the cursor after the text. Never submits.
-    ///
-    /// A prompt that asks for `{branch}` waits for the branch, read off the main thread: the
-    /// typed `/name` stays until the answer comes, and the answer is used only if the draft is
-    /// still exactly `text` and no other saved prompt was chosen meanwhile.
+    /// Puts saved prompt `name`'s text where its `/name` was typed.
     fn expand_saved(&self, name: &str, text: &str, range: std::ops::Range<usize>) {
         let Some(host) = self.host() else {
             return;
@@ -1248,7 +1226,7 @@ impl Composer {
         (!text.is_empty()).then_some(text)
     }
 
-    /// Selects the byte range `range` of `text` (the buffer's text).
+    /// Selects the byte range `range` of `text`.
     fn select_bytes(&self, text: &str, range: std::ops::Range<usize>) {
         let chars = |byte: usize| {
             text.get(..byte)
@@ -1330,8 +1308,7 @@ fn entry_description(entry: &Entry) -> String {
     }
 }
 
-/// Candidates for a `/` or `$` trigger (wraps `completion_items_with` so the host stays small).
-/// `saved` are the saved prompts offered in this thread, as items.
+/// Candidates for a `/` or `$` trigger.
 pub fn items_for(
     trigger: &Trigger,
     commands: &[agent_core::event::AgentCommand],
@@ -1341,10 +1318,7 @@ pub fn items_for(
     completion_items_with(builtins(), commands, saved, caps, trigger)
 }
 
-/// `block` as it goes into a draft between `before` and `after` (the text either side of the
-/// cursor): a blank line apart from any text before it, and from any text after it, counting the
-/// newlines already there. With nothing after it, one newline ends it so typing starts on a new
-/// line.
+/// `block` as it goes into a draft between `before` and `after`.
 fn block_with_separators(before: &str, block: &str, after: &str) -> String {
     let newlines = |s: &str, from_end: bool| -> usize {
         let it: Box<dyn Iterator<Item = char>> = if from_end {
@@ -1716,8 +1690,7 @@ pub(super) mod tests {
         window.destroy();
     }
 
-    /// Runs on the window smoke test's GTK thread. Exercise the actual button callback: a
-    /// non-empty draft previously made the visually labelled Stop button submit another turn.
+    /// Runs on the window smoke test's GTK thread.
     pub(crate) fn stop_preserves_a_draft_and_completions_stay_in_the_field() {
         let host = Rc::new(Host::default());
         host.running.set(true);

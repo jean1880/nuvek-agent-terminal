@@ -24,7 +24,7 @@ fn message(sup: &Rc<Supervisor>, id: &str) -> agent_kit::store::delegation::Mess
         .unwrap()
 }
 
-/// A child whose task turn stays open: busy until its run is cancelled.
+/// A child whose task turn stays open.
 async fn spawn_holding(sup: &Rc<Supervisor>, root: &WorkerId, key: &str) -> WorkerId {
     let mut request = spawn_request(key);
     request.task = "hold".into();
@@ -89,8 +89,7 @@ fn refusal(tag: &str) -> Envelope {
     env
 }
 
-/// A refused `auto` steer falls back to the next turn: its success receipt is honoured, the
-/// message is delivered in the next run and confirmed there.
+/// A refused `auto` steer falls back to the next turn.
 #[test]
 fn a_refused_auto_steer_is_delivered_on_the_next_turn() {
     in_context(async {
@@ -124,7 +123,7 @@ fn a_refused_auto_steer_is_delivered_on_the_next_turn() {
     });
 }
 
-/// A `this_run` steer the run refuses has no next turn: it fails, saying so.
+/// Checks that a refused `this_run` steer has no next turn.
 #[test]
 fn a_refused_strict_steer_still_fails() {
     in_context(async {
@@ -159,8 +158,7 @@ fn a_refused_strict_steer_still_fails() {
     });
 }
 
-/// An `auto` message whose run ends while it is being accepted is never written to that run:
-/// it goes to the next turn and is delivered there, never failed.
+/// Checks that an `auto` message whose run ends during acceptance goes to the next turn.
 #[test]
 fn an_auto_send_whose_run_ends_during_its_acceptance_waits_for_the_next_turn() {
     in_context(async {
@@ -203,8 +201,7 @@ fn an_auto_send_whose_run_ends_during_its_acceptance_waits_for_the_next_turn() {
     });
 }
 
-/// A follow-up run reserved under an epoch that moved on is refused as stale, never reported
-/// as a storage failure.
+/// A follow-up run reserved under an epoch that moved on is refused as stale.
 #[test]
 fn a_follow_up_reserved_under_a_stale_epoch_is_refused_as_stale() {
     in_context(async {
@@ -237,8 +234,7 @@ fn a_follow_up_reserved_under_a_stale_epoch_is_refused_as_stale() {
     });
 }
 
-/// A cancel accepted while a sibling's revocation is still being committed waits it out and
-/// goes out under the new epoch, rather than failing on the change.
+/// Checks that a cancel accepted during a sibling's revocation goes out under the new epoch.
 #[test]
 fn a_cancel_accepted_during_a_siblings_revocation_still_cancels() {
     in_context(async {
@@ -284,7 +280,7 @@ fn a_cancel_accepted_during_a_siblings_revocation_still_cancels() {
     });
 }
 
-/// A binding staged for `worker` that never launched (a launch about to start).
+/// A binding staged for `worker` that has not launched.
 fn plant_staged(sup: &Rc<Supervisor>, worker: &WorkerId) {
     let binding = PreparedBinding {
         worker: worker.clone(),
@@ -384,9 +380,7 @@ fn sends_queued_during_dispatch_fail_when_the_worker_is_lost() {
     }
 }
 
-/// A busy sibling's queued next-turn instruction and a starting sibling (its task waiting, a
-/// launch staged) both survive another worker's close or failure exit, move to the new epoch,
-/// and are delivered.
+/// A busy sibling's queued next-turn instruction and a starting sibling.
 #[test]
 fn queued_and_starting_work_of_siblings_survives_a_close_and_a_failure_exit() {
     for loss in [Loss::Close, Loss::FailureExit] {
@@ -472,8 +466,7 @@ fn queued_and_starting_work_of_siblings_survives_a_close_and_a_failure_exit() {
     }
 }
 
-/// A compromised bridge's exit fences that worker: its token dies and its connection is
-/// revoked, its queued work goes, while a sibling's queued instruction stays.
+/// A compromised bridge's exit fences that worker.
 #[test]
 fn a_compromise_exit_fences_its_worker_and_leaves_siblings_queued_work() {
     in_context(async {
@@ -596,8 +589,7 @@ fn a_sibling_closed_during_binding_preparation_leaves_the_launch_going() {
     });
 }
 
-/// An agy launch whose proof is being checked while a sibling is closed is allowed, its token
-/// moved to the new epoch; the same launch is refused when the close covers its own worker.
+/// Checks that an agy launch checked while a sibling closes moves its token to the new epoch.
 #[test]
 fn a_sibling_closed_during_the_launch_proof_leaves_the_launch_allowed() {
     for own in [false, true] {
@@ -653,8 +645,7 @@ fn a_sibling_closed_during_the_launch_proof_leaves_the_launch_allowed() {
     }
 }
 
-/// An instruction already taken off the queue for dispatch (its worker being started again)
-/// when a sibling is closed is still delivered.
+/// An instruction already taken off the queue for dispatch.
 #[test]
 fn a_sibling_closed_during_dispatch_leaves_the_delivery_going() {
     in_context(async {
@@ -690,8 +681,7 @@ fn a_sibling_closed_during_dispatch_leaves_the_delivery_going() {
     });
 }
 
-/// A retry after the epoch moved on gets what its first attempt did; a changed request under
-/// the same key is a conflict; an unused key with a stale epoch is refused.
+/// A retry after the epoch moved on gets what its first attempt did.
 #[test]
 fn a_retry_after_an_epoch_bump_replays_its_receipt_through_the_supervisor() {
     in_context(async {
@@ -795,9 +785,7 @@ fn a_long_answer_is_read_back_in_full_from_its_parts() {
     });
 }
 
-/// An answer past eight parts is cut, the last part saying so, and every part is within
-/// the message cap. (One agent message past the stream sanitiser's bound is withheld before
-/// it gets here, so the split is driven directly.)
+/// Checks that an answer past eight parts is cut and every part is within the cap.
 #[test]
 fn an_answer_past_eight_parts_is_cut() {
     in_context(async {
@@ -814,7 +802,7 @@ fn an_answer_past_eight_parts_is_cut() {
     });
 }
 
-/// Only messages to a child are requeued: a child's report to its parent is mailbox data.
+/// Only messages to a child are requeued.
 #[test]
 fn a_childs_report_is_never_requeued() {
     in_context(async {
@@ -851,9 +839,7 @@ fn startup_checks(dir: &std::path::Path) -> usize {
         .count()
 }
 
-/// The delivery's own target exits (its generation's revocation commits) while the delivery
-/// prepares to start it again and its parent stays current: the delivery fails, and no new
-/// process is started for it.
+/// The delivery's own target exits.
 #[test]
 fn a_targets_own_exit_during_preparation_fails_the_delivery() {
     in_context(async {
@@ -884,9 +870,7 @@ fn a_targets_own_exit_during_preparation_fails_the_delivery() {
     });
 }
 
-/// A follow-up whose delivery fails after it reserved its run ends that run in memory, and its
-/// end's journal record takes the run's start time (none is left behind). The store's side of
-/// that end is not exercised here: this operation was never stored.
+/// Checks that a follow-up whose delivery fails ends its reserved run in memory.
 #[test]
 fn an_undelivered_follow_up_ends_its_run_failed_and_records_it() {
     in_context(async {
@@ -934,10 +918,7 @@ fn an_undelivered_follow_up_ends_its_run_failed_and_records_it() {
     });
 }
 
-/// A cancel that finds the task still pending (its child at its startup check) ends the run
-/// through the one completion, and the child is stopped only after that end committed: the
-/// run is interrupted with its reason, the task's dispatch failed, the parent told, and the
-/// worker not failed.
+/// A cancel that finds the task still pending.
 #[test]
 fn a_cancel_with_the_task_still_pending_keeps_its_completion() {
     in_context(async {
@@ -1001,8 +982,7 @@ fn a_cancel_with_the_task_still_pending_keeps_its_completion() {
     });
 }
 
-/// A busy worker's steer, sent as a Codex run takes it: queued, reserved, submitted and
-/// awaiting the run's answer under `tag`.
+/// A busy worker's steer, sent as a Codex run takes it.
 async fn steer_in_flight(
     sup: &Rc<Supervisor>,
     root: &WorkerId,
@@ -1063,8 +1043,7 @@ async fn steer_in_flight(
     (worker, run, op, id)
 }
 
-/// A steer refused only after its turn ended is still requeued and delivered next turn: its
-/// correlation outlives the turn.
+/// A steer refused only after its turn ended is still requeued and delivered next turn.
 #[test]
 fn a_refusal_after_the_turn_ended_still_requeues_the_steer() {
     in_context(async {
@@ -1144,8 +1123,7 @@ fn acceptance(tag: &str) -> Envelope {
     env
 }
 
-/// A steer whose answer is overdue: its outcome is recorded unknown, and it is never sent
-/// again on a guess.
+/// A steer whose answer is overdue.
 async fn overdue_steer(
     sup: &Rc<Supervisor>,
     root: &WorkerId,
@@ -1160,8 +1138,7 @@ async fn overdue_steer(
     (worker, run, op, id)
 }
 
-/// Silence is no refusal: an overdue steer is unknown, not delivered again, and a late
-/// acceptance confirms it, delivered once, in the run it was pinned to.
+/// Checks that an overdue steer is unknown, not delivered again.
 #[test]
 fn an_overdue_steer_is_unknown_and_a_late_acceptance_confirms_it_once() {
     in_context(async {
@@ -1187,8 +1164,7 @@ fn an_overdue_steer_is_unknown_and_a_late_acceptance_confirms_it_once() {
     });
 }
 
-/// A late refusal proves the overdue steer was not delivered: `auto` is requeued once, as a
-/// new attempt with a correlation of its own, and delivered on the next turn.
+/// Checks that a late refusal proves the overdue steer was not delivered.
 #[test]
 fn a_late_refusal_requeues_an_overdue_steer_once_under_a_new_correlation() {
     in_context(async {
@@ -1218,8 +1194,7 @@ fn a_late_refusal_requeues_an_overdue_steer_once_under_a_new_correlation() {
     });
 }
 
-/// An overdue steer that never hears back is no longer waited for once its late window ends:
-/// its outcome stays unknown, nothing is sent again, and its worker can be paused again.
+/// Checks that an overdue steer with no reply is no longer waited for.
 #[test]
 fn an_overdue_steer_with_no_answer_at_all_stops_holding_its_worker() {
     in_context(async {
@@ -1259,9 +1234,7 @@ fn an_overdue_strict_steer_stays_unknown() {
     });
 }
 
-/// A cancel with the task still pending while an instruction waits for the worker: the run
-/// ends with its report, the waiting instruction runs on a fresh generation (never on the
-/// session the cancel would stop), and that newer session is neither stopped nor muted.
+/// A cancel with the task still pending while an instruction waits for the worker.
 #[test]
 fn a_pending_cancel_never_stops_the_newer_work_it_leaves_queued() {
     in_context(async {
@@ -1318,8 +1291,7 @@ fn a_pending_cancel_never_stops_the_newer_work_it_leaves_queued() {
     });
 }
 
-/// A worker's committed turn reaches the window's hook (its sink reaches no window), so its
-/// metered cost can start a budget check.
+/// A worker's committed turn reaches the window's hook.
 #[test]
 fn a_committed_worker_turn_reaches_the_window() {
     use crate::delegation::seam::ChildPublish;
@@ -1356,8 +1328,7 @@ fn a_committed_worker_turn_reaches_the_window() {
     });
 }
 
-/// A worker started on a profile free to run stamps its turns free: the resolved profile's
-/// cost reaches the worker's session through its launch, as a thread's does through its own.
+/// A worker started on a profile free to run stamps its turns free.
 #[test]
 fn a_worker_on_a_free_profile_stamps_its_turns_free() {
     let heard: Rc<RefCell<Vec<Event>>> = Rc::default();
@@ -1388,8 +1359,7 @@ fn a_worker_on_a_free_profile_stamps_its_turns_free() {
     });
 }
 
-/// An image stored once the worker's next run has begun is recorded, and delivered, in the run
-/// it came in.
+/// Checks that an image stored after the next run began is recorded in the run it came in.
 #[test]
 fn a_late_image_is_recorded_in_the_run_it_came_in() {
     use crate::delegation::seam::ChildPublish;
@@ -1445,8 +1415,7 @@ fn a_late_image_is_recorded_in_the_run_it_came_in() {
     });
 }
 
-/// Two items still held by the stream sanitiser at the turn's end are released in the order
-/// they began.
+/// Checks that two items held by the stream sanitiser are released in the order they began.
 #[test]
 fn items_released_at_the_turns_end_keep_their_order() {
     use crate::delegation::seam::ChildPublish;
@@ -1487,8 +1456,7 @@ fn items_released_at_the_turns_end_keep_their_order() {
     });
 }
 
-/// A run's result keeps each assistant item's text in order: a snapshot (a split secret's
-/// heal) replaces only its own item.
+/// A run's result keeps each assistant item's text in order.
 #[test]
 fn a_snapshot_replaces_only_its_own_items_text() {
     use crate::delegation::publish::{accumulate, take_result};
@@ -1505,7 +1473,7 @@ fn a_snapshot_replaces_only_its_own_items_text() {
     assert_eq!(take_result(&mut items), ("x".repeat(20), 10));
 }
 
-/// Each run's result starts at its turn: nothing of an earlier run is carried into it.
+/// Each run's result starts at its turn.
 #[test]
 fn a_runs_result_starts_with_its_turn() {
     use crate::delegation::seam::ChildPublish;
@@ -1532,7 +1500,7 @@ fn a_runs_result_starts_with_its_turn() {
     });
 }
 
-/// A secret straddling the result's bound is redacted whole before the cut: none of it shows.
+/// A secret straddling the result's bound is redacted whole before the cut.
 #[test]
 fn a_secret_at_the_results_bound_is_redacted_before_it_is_cut() {
     use crate::delegation::publish::{

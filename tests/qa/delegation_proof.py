@@ -677,11 +677,7 @@ def claude_proof(base, output):
 
 
 def claude_granted_mcp_proof(base, output):
-    """A selected server still asks the host; a deny never reaches the server.
-
-    The app's unit tests decide the exact grant. This exercises the installed CLI's
-    permission callback with the same restricted launch and an ambient allow rule.
-    """
+    """Checks that a selected server still asks the host and a deny never reaches it."""
     for allow, read_only in ((False, False), (True, False), (False, True), (True, True)):
         root = base / (f"selected-mcp-{'allow' if allow else 'deny'}-{'read' if read_only else 'write'}")
         home, work, runtime = root / "home", root / "work", root / "runtime"
@@ -792,8 +788,7 @@ def local_token():
 
 
 class ChatFixture:
-    """A loopback OpenAI-compatible chat model with scripted replies. Records only the tool
-    NAMES each request offered and whether the canary appeared anywhere in a request."""
+    """A loopback OpenAI-compatible chat model with scripted replies."""
     def __init__(self, canary):
         self.replies = []
         self.offered = []
@@ -847,9 +842,7 @@ class ChatFixture:
 
 
 class DelegationFixture:
-    """A stand-in for the app's delegation socket (4-byte big-endian length, then JSON). It
-    welcomes any hello, recording the peer pid the kernel reports (SO_PEERCRED), and answers
-    every call with an empty worker list."""
+    """A stand-in for the app's delegation socket."""
     def __init__(self, path):
         import socket
         import struct
@@ -922,9 +915,7 @@ class DelegationFixture:
 
 
 def local_proof(base, output, app):
-    """The Local runner (this build's binary) is its own provider: G-L1 its capability only in
-    its startup frame, G-L2 its connection from its own process, G-L3 every call shown under its
-    own key first, G-L4 a delegated child supervised as its policy says."""
+    """Proves the Local runner's capability, connection, call keys and child supervision."""
     assert app.is_file() and os.access(app, os.X_OK), "build agent-terminal before the Local proof"
     canary = local_token()
     instance = secrets.token_hex(16)

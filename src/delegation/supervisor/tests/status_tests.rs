@@ -23,8 +23,7 @@ async fn settled_dispatch(sup: &Rc<Supervisor>, operation: &str) -> (String, Opt
     out.unwrap()
 }
 
-/// a bridge connection that closes leaves the worker `rebind_required` with a reason, in
-/// memory and in the store, and the registry hears about it.
+/// Checks that a closing bridge connection leaves the worker `rebind_required`.
 #[test]
 fn a_closed_bridge_says_why_persists_it_and_tells_the_registry() {
     in_context(async {
@@ -82,8 +81,7 @@ fn a_closed_bridge_says_why_persists_it_and_tells_the_registry() {
     });
 }
 
-/// The live agy failure: a fresh agy child's process starts asynchronously (launch
-/// guard), so its task must wait for that start, not be refused as `runtime_unavailable`.
+/// The live agy failure.
 #[test]
 fn an_agy_child_gets_its_task_once_its_process_has_started() {
     in_context(async {
@@ -112,8 +110,7 @@ fn an_agy_child_gets_its_task_once_its_process_has_started() {
     });
 }
 
-/// a task whose dispatch fails ends its run in memory as well as in the store, so `list`
-/// and `cancel` agree, and the worker says why it cannot proceed.
+/// Checks that a task whose dispatch fails ends its run in memory and in the store.
 #[test]
 fn a_failed_dispatch_ends_the_run_so_list_and_cancel_agree() {
     in_context(async {
@@ -172,7 +169,7 @@ fn a_failed_dispatch_ends_the_run_so_list_and_cancel_agree() {
     });
 }
 
-/// `list` reports the run `cancel` checks: the store's active run, with its stored state.
+/// `list` reports the run `cancel` checks.
 #[test]
 fn list_reports_the_run_cancel_would_target() {
     in_context(async {
@@ -218,8 +215,7 @@ fn list_reports_the_run_cancel_would_target() {
     });
 }
 
-/// a task handed to the agent whose turn never opens is a stall: the worker fails with a
-/// reason and its run ends, instead of `starting` for ever.
+/// Checks that a task whose turn does not open fails the worker with a reason.
 #[test]
 fn a_task_that_never_starts_is_a_stall_with_a_reason() {
     in_context(async {
@@ -264,9 +260,7 @@ fn a_task_that_starts_in_time_is_not_a_stall() {
     });
 }
 
-/// A cursor reused with another filter is refused naming the filter it was issued for; a
-/// read refused that way does not use up its idempotency key; and listing a worker with no
-/// children is empty by design (`target` names the subtree root, which is never listed).
+/// A cursor reused with another filter is refused naming the filter it was issued for.
 #[test]
 fn a_cursor_error_names_its_filter_and_a_refused_read_keeps_its_key() {
     in_context(async {
@@ -379,9 +373,7 @@ fn follow_up(worker: &WorkerId, key: &str) -> SendRequest {
     instruction(worker, "follow-up", key)
 }
 
-/// A follow-up's run starts with the state its predecessor left (`waiting` after an
-/// interruption, `failed` after a failed turn); that state is no evidence that the new turn
-/// opened, so a silent follow-up is still a stall.
+/// A follow-up's run starts with the state its predecessor left.
 #[test]
 fn a_silent_follow_up_is_a_stall_whatever_its_predecessor_left() {
     for predecessor in ["interrupted", "failed"] {
@@ -424,9 +416,7 @@ fn a_silent_follow_up_is_a_stall_whatever_its_predecessor_left() {
     }
 }
 
-/// A cancel that lands after the task left `pending` but before it was delivered stays a
-/// cancel: the run ends interrupted and the worker is not failed (nor its authority revoked
-/// a second time).
+/// Checks that a cancel landing after the task left `pending` stays a cancel.
 #[test]
 fn a_cancel_between_taking_the_task_and_delivering_it_stays_a_cancel() {
     in_context(async {

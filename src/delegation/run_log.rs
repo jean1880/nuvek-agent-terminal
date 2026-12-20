@@ -30,8 +30,7 @@ fn model_field(value: Option<&String>) -> Option<String> {
     Some(agent_core::delegation::error::truncate_bytes(&safe, MAX_MODEL_BYTES).to_owned())
 }
 
-/// The record for a run of the worker `row` that ended as `outcome` after `elapsed`, with
-/// `usage` and `result` as the run's end reported them. Pure: everything is passed in.
+/// Builds the log fields for a run of `row` that ended as `outcome`.
 pub(super) fn fields(
     row: &WorkerRow,
     outcome: RunState,
@@ -60,8 +59,7 @@ pub(super) fn fields(
     }
 }
 
-/// Writes the record: the journal's identifier is the app's, each field its own (`F_DRIVER`,
-/// `F_OUTCOME`, …), and a field with no value is left out.
+/// Writes the record.
 pub(super) fn log(f: &RunEndFields) {
     tracing::info!(
         driver = %f.driver,

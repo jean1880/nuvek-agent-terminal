@@ -33,11 +33,7 @@ fn paths() -> (PathBuf, PathBuf) {
     }
 }
 
-/// Why the managed settings at `file` and in `dir` could loosen a plan worker's read-only
-/// sandbox, or `None`. Blocking: run off the main thread. A file or folder that is absent is
-/// fine; one that exists but cannot be read whole (not a regular file, too large, not UTF-8,
-/// unreadable), is not valid JSON, or a folder with too many documents, rules it out. Only the
-/// folder's `*.json` documents are read, in name order.
+/// Why the managed settings could loosen a plan worker's read-only sandbox, or `None`.
 pub(super) fn claude_managed_block_at(file: &Path, dir: &Path) -> Option<String> {
     let label = |path: &Path| {
         path.file_name().map_or_else(
@@ -84,8 +80,7 @@ pub(super) fn claude_managed_block_at(file: &Path, dir: &Path) -> Option<String>
         .map(|why| format!("{}/{why}", label(dir)))
 }
 
-/// Reads the machine's managed settings off the main thread, keeps the verdict for
-/// [`claude_managed_blocked`] and returns it. A reader that could not run counts as unreadable.
+/// Reads the machine's managed settings, keeps the verdict and returns it.
 pub(super) async fn refresh_claude_managed() -> Option<String> {
     let (file, dir) = paths();
     let verdict = gtk4::gio::spawn_blocking(move || claude_managed_block_at(&file, &dir))
@@ -111,8 +106,7 @@ pub(super) fn claude_managed_blocked() -> Option<String> {
         .clone()
 }
 
-/// The notice a root's thread is given, once per reason: redacted, and naming file and key
-/// names only.
+/// The notice a root's thread is given, once per reason.
 pub(super) fn notice(root: &str, why: &str) -> Option<String> {
     let mut noticed = NOTICED
         .lock()

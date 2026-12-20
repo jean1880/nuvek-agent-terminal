@@ -2,13 +2,7 @@ use crate::adapter::Driver;
 use crate::event::{Event, ItemKind, TurnState};
 use crate::provider::ModelProvider;
 
-/// Whether `event` shows the agent at work again, so the thread no longer waits for (or is
-/// stopped by) its usage limit: an item of its own, or a turn that completed with output. The one
-/// test of it, for the window and the session alike. A turn merely starting is not: Claude starts
-/// one itself to read a finished task, and a retry the limit refuses starts one too; hiding the
-/// banner then took the offer away (2026-10-11). Nor is a turn that completed with nothing to
-/// show. Only a top-level item counts: a sub-agent started before the limit can still stream
-/// under it.
+/// Whether `event` shows the agent at work again.
 pub fn limit_over(event: &Event) -> bool {
     match event {
         Event::ItemStarted {
@@ -23,11 +17,7 @@ pub fn limit_over(event: &Event) -> bool {
     }
 }
 
-/// Whether `event` says the agent refused the thread's work over its usage limit: only a turn
-/// that failed for quota ([`crate::quota::is_quota_exhausted`]). A rate limit alone is not (agy
-/// raises one for a tool's own 429, and a usage reading may name a window the thread does not
-/// use), nor a turn that failed on one (a 429 passes on its own); one inside the turn only says
-/// when the limit resets.
+/// Whether `event` says the agent refused the thread's work over its usage limit.
 pub fn limit_refused(event: &Event) -> bool {
     match event {
         Event::TurnCompleted {
@@ -41,12 +31,7 @@ pub fn limit_refused(event: &Event) -> bool {
     }
 }
 
-/// What a thread keeps of its usage limit whether or not it waits for it, from one wait to the
-/// next: that the limit stopped it (set by a refusal, [`limit_refused`]; a banner's rate limit, a
-/// usage reading at 100 % or a tool's 429 never set it), and the back-off its refused
-/// continuations built up ([`Self::backoff`]). Kept until the agent works again
-/// ([`limit_over`]) or the thread runs another agent; ending a wait ("Don't Continue", a
-/// continuation sent) keeps it.
+/// What a thread keeps of its usage limit from one wait to the next.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LimitRecord {
     refused: bool,
@@ -55,9 +40,7 @@ pub struct LimitRecord {
     agent: Option<AgentSource>,
 }
 
-/// Where a thread's agent runs, which is whose limit it hits: the agent, and the model server
-/// its profile runs it on (`None`: the vendor's own). Claude on its vendor and Claude on a server
-/// are two sources, with limits of their own.
+/// Where a thread's agent runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentSource {
     pub driver: Driver,
@@ -73,17 +56,14 @@ impl AgentSource {
         }
     }
 
-    /// Whether the agent here uses its vendor's quota, whose usage windows a wait may read: not
-    /// on a model server, nor the Local agent (its server is the user's own). Without one, a
-    /// wait ends on its back-off alone.
+    /// Whether the agent here uses its vendor's quota, whose usage windows a wait may read.
     pub fn has_vendor_quota(&self) -> bool {
         self.driver != Driver::Local && self.server.is_none()
     }
 }
 
 impl LimitRecord {
-    /// Reads one of the thread's events, from its agent running at `source` then; returns
-    /// whether it is a refusal.
+    /// Reads one of the thread's events, from its agent running at `source` then.
     pub fn observe(&mut self, source: &AgentSource, event: &Event) -> bool {
         if limit_over(event) {
             *self = Self::default();
@@ -97,10 +77,7 @@ impl LimitRecord {
         refused
     }
 
-    /// Whether `event`, from the agent at `source`, shows the thread on another agent or model
-    /// server than the one whose limit this is, and that agent up (its session or a turn
-    /// started): a switch or a move that has taken, so the old source's limit is not waited out.
-    /// Not before: a switch whose agent never starts rolls back to the old one, still limited.
+    /// Whether `event` shows the thread on another agent or model server.
     pub fn moved_on(&self, source: &AgentSource, event: &Event) -> bool {
         self.agent.as_ref().is_some_and(|agent| agent != source)
             && matches!(
@@ -109,27 +86,22 @@ impl LimitRecord {
             )
     }
 
-    /// Whether the limit stopped the thread and its agent has not worked since.
+    /// Whether the limit stopped the thread and its agent has not worked.
     pub fn stopped(&self) -> bool {
         self.refused
     }
 
-    /// The thread runs another agent now: the old one's limit is not its own.
+    /// The thread runs another agent now.
     pub fn forget(&mut self) {
         *self = Self::default();
     }
 
-    /// The thread was sent its continuation: a refusal before the agent works again is one of it.
+    /// The thread was sent its continuation.
     pub fn continued(&mut self) {
         self.continued = true;
     }
 
-    /// The least a refusal just observed holds the thread ([`LimitWait::back_off`]). The first
-    /// since the agent last worked holds it for nothing more (its reset time or windows decide);
-    /// each one of a continuation at least [`BACKOFF_MIN`] and at least double the last, up to
-    /// [`BACKOFF_MAX`]; any other (the user's own retry) as long as the last. So refusals no
-    /// window explains (every window shown free, or none reported) never loop, and the gaps
-    /// never shrink.
+    /// The least a refusal just observed holds the thread.
     pub fn backoff(&mut self) -> i64 {
         if std::mem::take(&mut self.continued) {
             self.gap = self.gap.saturating_mul(2).clamp(BACKOFF_MIN, BACKOFF_MAX);
@@ -159,8 +131,7 @@ impl Window {
         self.used >= 1.0
     }
 
-    /// Shown exhausted a grace past its own reset time. A window the agent stops reporting is
-    /// kept as last seen (`AccountStatus` merges readings), so such a copy is usually stale.
+    /// Shown exhausted a grace past its own reset time.
     fn past_reset(&self, now: i64) -> bool {
         self.exhausted()
             && self
@@ -218,9 +189,7 @@ fn backed_off_by(held: &[Window], now: i64) -> Vec<BackedOff> {
 }
 
 impl LimitWait {
-    /// The limit was hit at `now`; `reset` is when the agent said it resets, if it did (a time
-    /// already past says nothing). `held`: the agent's quota windows as known now, whose
-    /// exhausted ones are taken as what stopped the thread.
+    /// The limit was hit at `now`.
     pub fn new(reset: Option<i64>, now: i64, held: &[Window]) -> Self {
         Self {
             reset: reset.filter(|r| *r > now),
@@ -241,15 +210,12 @@ impl LimitWait {
         }
     }
 
-    /// A refusal at `now` earned the thread `gap` seconds ([`LimitRecord::backoff`]): it does not
-    /// continue before then. Only ever later.
+    /// A refusal at `now` earned the thread `gap` seconds.
     pub fn back_off(&mut self, now: i64, gap: i64) {
         self.not_before = self.not_before.max(now.saturating_add(gap));
     }
 
-    /// Free at `now`: not exhausted, or past its own reset (a stale copy) once any back-off a
-    /// refusal put on that same copy has ended. If a stale guess is wrong, the next turn fails
-    /// on the limit and that refusal backs the copy off for longer.
+    /// Free at `now`: not exhausted, or past its own reset.
     fn free(&self, w: &Window, now: i64) -> bool {
         !w.exhausted()
             || (w.past_reset(now)
@@ -259,8 +225,7 @@ impl LimitWait {
                     .any(|b| b.key == w.key && Some(b.reset) == w.resets_at && now < b.until))
     }
 
-    /// Until when a window that is not free holds the thread, if known: its reset still ahead,
-    /// else the end of the back-off a refusal put on that copy.
+    /// Until when a window that is not free holds the thread, if known.
     fn holds_until(&self, w: &Window, now: i64) -> Option<i64> {
         w.resets_at
             .filter(|r| r.saturating_add(GRACE) > now)
@@ -272,11 +237,7 @@ impl LimitWait {
             })
     }
 
-    /// The agent refused work again at `now` (a retry during the wait), with `reset` if known and
-    /// `held` its windows then. The refusal is evidence as at the start of a wait: readings from
-    /// before it no longer count, a reset time it came after (the agent's, or the one the windows
-    /// named) is disproved, the copies past their
-    /// reset are backed off, and a later reset time than the one waited for replaces it.
+    /// The agent refused work again at `now`.
     pub fn learn(&mut self, reset: Option<i64>, now: i64, held: &[Window]) {
         self.since = self.since.max(now);
         self.blind_at = self.blind_at.max(now.saturating_add(BACKOFF_MIN));
@@ -298,16 +259,14 @@ impl LimitWait {
         }
     }
 
-    /// When the limit resets, if known: what the thread says it waits for (no earlier than its
-    /// back-off ends).
+    /// When the limit resets, if known.
     pub fn reset(&self) -> Option<i64> {
         self.reset
             .or(self.expected)
             .map(|at| at.max(self.not_before))
     }
 
-    /// What to do at `now`. `reading`: the agent's latest quota windows and when they arrived.
-    /// Never [`Step::Continue`] before the back-off ends.
+    /// What to do at `now`.
     pub fn step(&mut self, now: i64, reading: Option<(i64, &[Window])>) -> Step {
         let judged = self.judge(now, reading);
         if (judged == Step::Continue || self.blind_due(now)) && now >= self.not_before {
@@ -319,10 +278,7 @@ impl LimitWait {
         }
     }
 
-    /// Nothing will say the limit is over (no reset time, and no window reported or one still
-    /// holding the thread that names no time): it is tried again once `blind_at` has
-    /// passed, and every time a window still holding it names too. A refusal of that try backs
-    /// the next one off further ([`LimitRecord::backoff`]).
+    /// Nothing will say the limit is over.
     fn blind_due(&self, now: i64) -> bool {
         self.reset.is_none()
             && self.unnamed
@@ -492,8 +448,7 @@ mod tests {
         assert!(record.moved_on(&claude, &up));
     }
 
-    /// When each wait ends with a continuation: the first tick (each minute from `refusal`) at
-    /// which `wait` continues on `reading`.
+    /// When each wait ends with a continuation.
     fn continues_after(wait: &mut LimitWait, refusal: i64, reading: &[Window]) -> i64 {
         let mut t = refusal + 60;
         while wait.step(t, Some((refusal + 1, reading))) != Step::Continue {

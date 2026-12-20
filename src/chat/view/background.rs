@@ -105,8 +105,7 @@ impl TaskOutputPanel {
         self.closed.get()
     }
 
-    /// Starts a read unless one is out; false when it should not (one is out, or the panel is
-    /// done).
+    /// Starts a read unless one is out.
     pub fn begin_read(&self) -> bool {
         if self.closed.get() || self.in_flight.get() {
             return false;
@@ -115,7 +114,7 @@ impl TaskOutputPanel {
         true
     }
 
-    /// The worker was closed, paused or lost: what was read last stays, and nothing more comes.
+    /// The worker was closed, paused or lost.
     pub fn mark_lost(&self) {
         self.lost.set(true);
         self.status.set_text(
@@ -124,7 +123,7 @@ impl TaskOutputPanel {
         );
     }
 
-    /// The task left the background list: the next read is the last.
+    /// The task left the background list.
     pub fn mark_ended(&self) {
         self.ended.set(true);
     }
@@ -133,8 +132,7 @@ impl TaskOutputPanel {
         self.ended.get()
     }
 
-    /// Shows a read's result: the output (following its end unless the user scrolled up), or
-    /// why it could not be read.
+    /// Shows a read's result.
     pub fn show(&self, result: Result<TaskOutput, String>) {
         self.in_flight.set(false);
         if self.lost.get() {
@@ -182,7 +180,7 @@ impl TaskOutputPanel {
         }
     }
 
-    /// The shown text and status (tests).
+    /// The shown text and status.
     #[cfg(test)]
     pub fn shown(&self) -> (String, String) {
         let (start, end) = self.buffer.bounds();
@@ -209,8 +207,7 @@ pub fn size_note(out: &TaskOutput) -> Option<String> {
     })
 }
 
-/// Terminal output as plain text: escape sequences (colours, cursor moves, titles) dropped, and
-/// a line redrawn with carriage returns (a progress bar) kept as its last state.
+/// Terminal output as plain text.
 pub fn plain_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();

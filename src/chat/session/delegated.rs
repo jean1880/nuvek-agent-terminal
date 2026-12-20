@@ -12,7 +12,7 @@ use crate::agent_proc::{ExitWatch, StopPhase};
 use crate::chat::{ChatBackend, EnvelopeSink};
 use crate::delegation::seam::{DelegatedInput, DelegatedOutcome, InputSource, SessionOptions};
 
-/// What the agent reads before a delegated message: who sent it, and that it is data.
+/// What the agent reads before a delegated message.
 fn message_label(kind: &MessageKind, from_label: &str, id: &MessageId) -> String {
     let kind = match kind {
         MessageKind::Instruction => "instruction",
@@ -26,7 +26,7 @@ fn message_label(kind: &MessageKind, from_label: &str, id: &MessageId) -> String
     )
 }
 
-/// The text the agent is sent for `input`: the label, then the scrubbed canonical text.
+/// The text the agent is sent for `input`.
 pub(super) fn labelled_text(input: &DelegatedInput) -> String {
     let label = match &input.source {
         InputSource::Bootstrap => "[agent-terminal startup check]".to_owned(),
@@ -39,8 +39,7 @@ pub(super) fn labelled_text(input: &DelegatedInput) -> String {
     format!("{label}\n{}", input.text)
 }
 
-/// The mailbox id a delivery is recorded under: the message's own, or for the spawn's task and
-/// the startup check (which have none), one derived from the operation.
+/// The mailbox id a delivery is recorded under.
 fn message_id(input: &DelegatedInput) -> Option<MessageId> {
     match &input.source {
         InputSource::Message { id, .. } => Some(id.clone()),
@@ -52,7 +51,7 @@ fn message_id(input: &DelegatedInput) -> Option<MessageId> {
     }
 }
 
-/// Why a turn nobody typed would start ([`Inner::turn_blocker`]).
+/// Why a turn nobody typed would start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TurnPurpose {
     LimitContinue,
@@ -60,15 +59,13 @@ pub(super) enum TurnPurpose {
 }
 
 impl ChatSession {
-    /// Confirms `mode` as the agent would (`Event::ModeChanged`), for tests that need a root in
-    /// dangerous permissive mode without the restart that enters it.
+    /// Confirms `mode` as the agent would.
     #[cfg(test)]
     pub(crate) fn confirm_mode(&self, mode: Mode) {
         self.inner.emit(Envelope::new(Event::ModeChanged { mode }));
     }
 
-    /// The exact provider-facing body, shared with receipt correlation. Rendering is pure and
-    /// never writes input or consumes a launch binding.
+    /// The exact provider-facing body, shared with receipt correlation.
     pub(crate) fn render_delegated_input(input: &DelegatedInput) -> String {
         labelled_text(input)
     }
@@ -87,20 +84,18 @@ impl ChatSession {
         Self::build(adapter, open, store, thread, sink, env, opts)
     }
 
-    /// Names the worker this session is (a root principal or a supervised child): the
-    /// recipient recorded on every delegated message it is given. Until it is named,
-    /// [`Self::deliver_delegated`] refuses rather than record a message with no recipient.
+    /// Names the worker this session is.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_delegation_worker(&self, worker: WorkerId) {
         *self.inner.worker.borrow_mut() = Some(worker);
     }
 
-    /// Delivers one reserved, authority-checked input (`StartTurn`, `WriteLive` or `SteerNow`).
+    /// Delivers one reserved, authority-checked input.
     pub(crate) fn deliver_delegated(&self, input: DelegatedInput) -> DelegatedOutcome {
         self.inner.deliver_delegated(input)
     }
 
-    /// Interrupts the running turn; false when there is none.
+    /// Interrupts the running turn.
     pub(crate) fn interrupt_run(&self) -> bool {
         if !self.inner.state.borrow().running_turn {
             return false;
@@ -108,19 +103,17 @@ impl ChatSession {
         self.inner.command(Command::Interrupt)
     }
 
-    /// Ends every pending approval (revocation): Claude and Codex deny, agy expires.
+    /// Ends every pending approval.
     pub(crate) fn expire_approvals(&self, reason: &str) {
         self.inner.expire_approvals(reason);
     }
 
-    /// Whether a delegated child's next launch inherits the user's MCP servers (Codex): `Some`
-    /// the root thread's folder.
+    /// Whether a delegated child's next launch inherits the user's MCP servers.
     pub(crate) fn share_child_mcp(&self, folder: Option<String>) {
         self.inner.adapter.borrow_mut().share_child_mcp(folder);
     }
 
-    /// The repository instructions the next process is told (a Codex worker's, which Codex
-    /// does not load itself).
+    /// The repository instructions the next process is told.
     pub(crate) fn set_project_instructions(&self, text: Option<String>) {
         self.inner
             .adapter
@@ -128,8 +121,7 @@ impl ChatSession {
             .set_project_instructions(text);
     }
 
-    /// Stops the process for a rebind and returns that generation's watch; nothing restarts it
-    /// until [`Self::rebind_start`].
+    /// Stops the process for a rebind and returns that generation's watch.
     pub(crate) fn rebind_stop(&self) -> Option<ExitWatch> {
         self.inner.rebinding.set(true);
         if let Some(owed) = self.inner.switch_continuation.borrow_mut().as_mut() {
@@ -142,9 +134,7 @@ impl ChatSession {
         watch
     }
 
-    /// Reads the end of a background task's output from a worker's running process. It is a
-    /// question to the process, never an instruction: no turn, nothing stored, and a stopped
-    /// one is not started (false, `reply` dropped).
+    /// Reads the end of a background task's output from a worker's running process.
     pub(crate) fn read_task_output(&self, task: &str, reply: crate::chat::ControlReply) -> bool {
         if !self.inner.state.borrow().alive {
             return false;
@@ -156,9 +146,7 @@ impl ChatSession {
         true
     }
 
-    /// Ends a rebind: starts the next generation (which takes the staged binding), sends the
-    /// continuation a busy switch around the rebind owes once its handoff is prepared (now, or
-    /// when that switch has read the thread), then what was queued meanwhile.
+    /// Ends a rebind: starts the next generation.
     pub(crate) fn rebind_start(&self) {
         self.inner.rebinding.set(false);
         self.inner.ensure_alive();
@@ -170,7 +158,7 @@ impl ChatSession {
         self.status().mode
     }
 
-    /// The contract's process generation: bumped only when a process starts.
+    /// The contract's process generation.
     pub(crate) fn process_generation(&self) -> ProcessGeneration {
         ProcessGeneration(self.inner.process_generation.get())
     }
@@ -184,7 +172,7 @@ impl ChatSession {
 }
 
 impl Inner {
-    /// The user wrote to the agent: a stop is over.
+    /// The user wrote to the agent.
     pub(super) fn user_spoke(&self) {
         self.stopped_by_user.set(false);
         let _ = self
@@ -192,8 +180,7 @@ impl Inner {
             .reset_schedule_unattended_for_thread(&self.thread);
     }
 
-    /// What keeps a turn nobody typed, for `purpose`, from starting now. A scheduled run waits
-    /// while the thread waits for its usage limit (the limit would refuse the turn).
+    /// What keeps a turn nobody typed, for `purpose`, from starting now.
     pub(super) fn turn_blocker(&self, purpose: TurnPurpose) -> Option<&'static str> {
         let scheduled = purpose == TurnPurpose::Scheduled;
         let state = self.state.borrow();
@@ -242,8 +229,7 @@ impl Inner {
         reasons.into_iter().find_map(|(on, why)| on.then_some(why))
     }
 
-    /// Whether a line written just now reached a process that can take it. Nothing runs between
-    /// a synchronous write and this check, so a process that can take writes now took that line.
+    /// Whether a line written just now reached a process that can take it.
     pub(super) fn wrote_now(&self) -> bool {
         self.proc.borrow().as_ref().is_some_and(|p| p.can_write())
     }
@@ -361,9 +347,7 @@ impl Inner {
         }
     }
 
-    /// Revocation: every open approval ends. Claude and Codex requests are answered Deny (with
-    /// the reason), and a Codex permission card
-    /// still being checked on disk is answered Deny without being shown.
+    /// Revocation: every open approval ends.
     fn expire_approvals(self: &Rc<Self>, reason: &str) {
         let message = if reason.is_empty() {
             "The delegated agent's authority was revoked.".to_owned()

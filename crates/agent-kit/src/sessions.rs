@@ -15,12 +15,6 @@ pub enum SessionFormat {
 const MAX_SESSION_ID_LEN: usize = 128;
 
 /// Checks a session ID before it goes anywhere near an argv or a path.
-///
-/// It arrives from the command line or a paste, and is then used both as a
-/// command argument and as a filename inside the session store. So: ASCII
-/// letters, digits, `-` and `_` only (no `/` or `.`, so no path traversal), and
-/// no leading `-` (so it cannot be read as a flag). Surrounding whitespace from
-/// a paste is trimmed rather than rejected.
 pub fn validate_session_id(id: &str) -> Result<&str, String> {
     let id = id.trim();
     if id.is_empty() {
@@ -43,14 +37,6 @@ pub fn validate_session_id(id: &str) -> Result<&str, String> {
     Ok(id)
 }
 /// Finds the directory `session_id` was recorded in, using a session store.
-///
-/// Looks for `<id>.jsonl` directly in `store` and one level down (Claude keeps
-/// one subdirectory per project), then takes the first record carrying a string
-/// `cwd`. Returns `None` if there is no transcript, no `cwd`, or the directory
-/// has since been removed. Resuming from the wrong directory fails in a way the
-/// user can't see from the tab, so it's better to find out here.
-///
-/// Blocking filesystem I/O: call it off the main thread.
 pub fn find_session_dir(store: &str, session_id: &str) -> Option<String> {
     use std::io::BufRead;
 
@@ -84,10 +70,7 @@ pub fn find_session_dir(store: &str, session_id: &str) -> Option<String> {
     }
 }
 
-/// Finds the `<id>.jsonl` transcript for `session_id` in a
-/// [`SessionFormat::Jsonl`] store: directly inside it or one level down.
-///
-/// Blocking filesystem I/O: call it off the main thread.
+/// Finds the `<id>.jsonl` transcript for `session_id` in a [`SessionFormat::Jsonl`] store.
 pub fn find_transcript(store: &str, session_id: &str) -> Option<std::path::PathBuf> {
     let store = std::path::PathBuf::from(expand_tilde(store));
     let file_name = format!("{session_id}.jsonl");
@@ -151,10 +134,7 @@ pub fn list_sessions_in(
 
 const AGY_HISTORY_WINDOW: u64 = 4 * 1024 * 1024;
 
-/// Reads up to `bytes` bytes of `file` from `start`, lossily decoded (so one corrupt record
-/// cannot hide the ones after it), one line per item. `discard_first` drops the first piece:
-/// callers that start one byte before a tail window set it, since that piece is then always a
-/// partial (or empty) line. `u64::MAX` reads to the end.
+/// Reads up to `bytes` bytes of `file` from `start`, lossily decoded.
 pub(crate) fn read_line_window(
     file: &mut std::fs::File,
     start: u64,
@@ -183,10 +163,6 @@ pub struct AgyRow {
 }
 
 /// Reads the rows in the tail of an AGY history log, oldest first.
-///
-/// Rows without a valid `conversationId` or a `timestamp` are skipped; a
-/// corrupt line does not hide the ones after it. `Err` means the log itself
-/// could not be read. Blocking: call it off the main thread.
 pub fn read_agy_history(path: &str) -> Result<Vec<AgyRow>, String> {
     let path = expand_tilde(path);
     let mut file =
@@ -222,9 +198,6 @@ pub fn read_agy_history(path: &str) -> Result<Vec<AgyRow>, String> {
 }
 
 /// Lists AGY sessions from its history log, newest first.
-///
-/// The title is a session's first prompt in the window — AGY records no title
-/// of its own — and the directory its latest `workspace`.
 pub(crate) fn list_agy_sessions(path: &str) -> Result<Vec<SessionSummary>, String> {
     let rows = read_agy_history(path)?;
 
@@ -288,14 +261,6 @@ pub(crate) const SUMMARY_WINDOW: u64 = 256 * 1024;
 const MAX_TITLE_CHARS: usize = 120;
 
 /// Lists the sessions in a store, newest first.
-///
-/// Looks at `*.jsonl` directly in `store` and one directory down, the same
-/// places [`find_session_dir`] searches. A file whose name is not a valid
-/// session ID is skipped: it could not be resumed anyway. `title_pointer` is
-/// the profile's `session_title`.
-///
-/// `Err` means the store itself could not be read — an unreadable store must
-/// not look like an empty one. Blocking: call it off the main thread.
 pub fn list_sessions(
     store: &str,
     title_pointer: Option<&str>,
@@ -318,13 +283,7 @@ pub struct TranscriptFile {
     pub modified: std::time::SystemTime,
 }
 
-/// The `*.jsonl` transcripts one directory below `root` (and directly in it when
-/// `include_root_files`), newest first. Shallow on purpose: the root may be user-named, and a
-/// session's own `<session>/subagents/` transcripts sit two levels down, out of sight. A file
-/// whose name is not a valid session ID, or whose modification time cannot be read, is left out.
-///
-/// `Err` only when `root` itself cannot be read; an unreadable subdirectory adds nothing.
-/// Blocking: call it off the main thread.
+/// The `*.jsonl` transcripts one directory below `root`.
 pub fn transcript_files(
     root: &std::path::Path,
     include_root_files: bool,
@@ -502,7 +461,7 @@ mod tests {
         );
     }
 
-    /// A captured-shape AGY history log: two sessions, interleaved, plus noise.
+    /// A captured-shape AGY history log.
     fn agy_history(dir: &std::path::Path, workspace: &std::path::Path) -> String {
         let ws = workspace.display();
         let body = format!(
@@ -614,7 +573,7 @@ mod tests {
         assert_eq!(find_session_dir("/nonexistent/store", "abc"), None);
     }
 
-    /// Writes a transcript and backdates it, so ordering is deterministic.
+    /// Writes a backdated transcript file.
     fn transcript(dir: &std::path::Path, id: &str, body: &str, age_secs: u64) {
         let path = dir.join(format!("{id}.jsonl"));
         std::fs::write(&path, body).unwrap();

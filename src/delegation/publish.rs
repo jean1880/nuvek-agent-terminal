@@ -10,22 +10,21 @@ use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
 
-/// A publication's commit: its event's seq.
+/// A publication's commit.
 type Receipt = agent_kit::store_writer::Receipt<i64>;
 
-/// The most result bytes one message carries: the send cap, never above the store's bound.
+/// The most result bytes one message carries.
 fn result_cap(sup: &Supervisor) -> usize {
     (sup.limits.max_message_bytes as usize)
         .min(agent_kit::store::delegation_typed::MAX_RESULT_BYTES)
 }
 
-/// The most result bytes a publisher keeps while a run goes on: every part's worth.
+/// The most result bytes a publisher keeps.
 pub(super) fn result_bound(sup: &Supervisor) -> usize {
     result_cap(sup).saturating_mul(agent_core::delegation::mailbox::MAX_RESULT_PARTS)
 }
 
-/// A run's result split for its parent's mailbox (`mailbox::result_parts`), redacted whole
-/// first.
+/// A run's result split for its parent's mailbox.
 pub(super) fn result_messages(sup: &Supervisor, text: &str, already_cut: usize) -> Vec<String> {
     let redacted = agent_core::redact::redact(text);
     agent_core::delegation::mailbox::result_parts(&redacted, result_cap(sup), already_cut).parts
@@ -60,9 +59,7 @@ pub(super) struct ResultItem {
     cut: usize,
 }
 
-/// Adds `text` to `item`'s share of `items` (replacing it for a snapshot), within `limit`
-/// bytes in all.
-/// One sanitiser stream: its generation, item and stream kind.
+/// Adds `text` to `item`'s share of `items`.
 type StreamId = (u64, String, String);
 
 const UNIDENTIFIED: &str = "unidentified";
@@ -148,7 +145,7 @@ impl Publisher {
             .collect::<Vec<_>>();
         take_result(&mut { items }).0
     }
-    /// Stores and delivers `env` in the worker's current run, or in `origin`, the one it came in.
+    /// Stores and delivers `env` in the worker's current run, or in `origin`.
     fn enqueue(&self, env: Envelope, origin: Option<&Scope>) {
         if self.failed.get() {
             return;
@@ -345,8 +342,7 @@ impl Publisher {
             }
         });
     }
-    /// Forgets the streams of generations before `current`: their process is gone, and what
-    /// the sanitiser still held for them could only be published under a scope no longer theirs.
+    /// Forgets the streams of generations before `current`.
     fn drop_dead_streams(&self, current: ProcessGeneration) {
         let mut keys = self.keys.borrow_mut();
         let mut sanitiser = self.sanitiser.borrow_mut();
@@ -478,8 +474,7 @@ impl ChildPublish for Publisher {
         self.flush(generation, None, true);
     }
 }
-/// Whether a control entry is a steer awaiting its run's answer, rather than a write awaiting
-/// its echo.
+/// Whether a control entry is a steer awaiting its run's answer.
 fn is_steer(entry: &super::deferred::Delivery) -> bool {
     matches!(
         entry.input.plan,
@@ -489,8 +484,7 @@ fn is_steer(entry: &super::deferred::Delivery) -> bool {
 
 const STREAM_OVERHEAD: usize = 256;
 
-/// The bytes `env` takes encoded, without building the encoding: what the backlog and history
-/// bounds count. A streamed text is measured from the text alone.
+/// The bytes `env` takes encoded.
 pub(super) fn encoded_len(env: &Envelope) -> usize {
     struct Counted(usize);
     impl std::io::Write for Counted {
@@ -547,8 +541,7 @@ pub(super) fn category(event: &Event) -> Option<EventCategory> {
         _ => return None,
     })
 }
-/// A turn's own events: its start and end and the work it did, as against its session's
-/// lifecycle, the requests it put and its errors.
+/// A turn's own events.
 fn in_turn(event: &Event) -> bool {
     matches!(
         event,
@@ -757,11 +750,7 @@ impl Supervisor {
         }
         self.notify_registry();
     }
-    /// Ends `worker`'s current run as `state` in one transaction: the run's end, the worker's
-    /// state, the terminal event with its links, the dispatch that failed with it (recorded
-    /// after the run's end, so it never ends the run itself) and its parent's report. Only once
-    /// that committed is the worker's memory moved on, its queued work drained and, with
-    /// `end.stop_after`, its session stopped.
+    /// Ends `worker`'s current run as `state` in one transaction.
     pub(super) fn complete_run_with(
         self: &std::rc::Rc<Self>,
         worker: &WorkerId,
@@ -880,9 +869,7 @@ impl Supervisor {
             }
         });
     }
-    /// After the write ending `run` failed: whether the store holds its end all the same (read
-    /// back, never assumed). If so the worker's memory follows it. When it cannot be read,
-    /// every capability of the tree is dropped.
+    /// After the write ending `run` failed.
     async fn adopt_stored_end(
         self: &std::rc::Rc<Self>,
         worker: &WorkerId,
@@ -919,8 +906,7 @@ impl Supervisor {
         self.run_ended(worker, run, stored_worker.state, None);
         true
     }
-    /// `run`'s end is stored: the worker's memory moves on (unless it already did), its
-    /// session is stopped when `stop_after` asks, and its queued work drains.
+    /// `run`'s end is stored.
     fn run_ended(
         self: &std::rc::Rc<Self>,
         worker: &WorkerId,

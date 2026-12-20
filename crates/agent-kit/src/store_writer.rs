@@ -14,9 +14,7 @@ use crate::store::{
     Batch, ProviderThreadId, Result, SearchIndex, Store, StoreError, INDEX_BUDGET, SLOW_WRITE,
 };
 
-/// A commit receipt a main-context future awaits ([`StoreWriter::durable_receipt`]). It errs only
-/// when the writer dropped the write unanswered (its thread is gone, or the job of a batched
-/// write panicked): however long the commit takes, it is never given up on.
+/// A commit receipt a main-context future awaits.
 pub type Receipt<T> = tokio::sync::oneshot::Receiver<Result<T>>;
 
 pub const WAL_WARN_BYTES: i64 = 64 << 20;
@@ -60,13 +58,10 @@ pub enum Shutdown {
 }
 
 type WriteJob = Box<dyn FnOnce(&Store) -> Result<()> + Send>;
-/// Hands a job's answer back once its outcome is known: `true` committed, `false` not.
+/// Hands a job's answer back once its outcome is known.
 type Deliver = Box<dyn FnOnce(bool) + Send>;
 
-/// Wraps a fallible job as a [`WriteJob`] whose result is kept in the returned slot for the
-/// caller's answer. The job's own `Err` still fails the write (so its savepoint rolls back), as
-/// `StoreError::Failed` with the same message. The slot stays empty if the job panicked; how the
-/// kept result is settled is each caller's.
+/// Wraps a fallible job as a [`WriteJob`] whose result is kept in a slot.
 fn capture_result<T: Send + 'static>(
     job: impl FnOnce(&Store) -> Result<T> + Send + 'static,
 ) -> (WriteJob, Arc<Mutex<Option<Result<T>>>>) {
@@ -111,8 +106,7 @@ enum Failure<'a> {
     Other(&'a str),
 }
 
-/// A control write ([`StoreWriter::durable_call`]): one transaction of its own, committed under
-/// `synchronous=FULL`, never batched with any other write.
+/// A control write ([`StoreWriter::durable_call`]): one transaction of its own, committed.
 struct DurableWrite {
     what: &'static str,
     job: WriteJob,
@@ -127,7 +121,7 @@ enum Op {
     Shutdown(Sender<()>),
 }
 
-/// A queued delta that later deltas of its stream may still join, until the writer takes it.
+/// A queued delta that later deltas of its stream may still join.
 struct Stretch {
     env: Mutex<Option<Envelope>>,
     joined: AtomicUsize,
@@ -170,7 +164,7 @@ struct Shared {
 }
 
 impl Shared {
-    /// The `closed` flag, usable again after a panic unwound while it was held.
+    /// The `closed` flag, usable again after a panic unwound.
     fn lock_closed(&self) -> MutexGuard<'_, bool> {
         self.closed.lock().unwrap_or_else(|poisoned| {
             self.closed.clear_poison();
@@ -178,10 +172,7 @@ impl Shared {
         })
     }
 
-    /// After the writer unwound: fails everything admitted and not settled, both what was in
-    /// hand (dropped by the unwinding) and what is still queued, and says so once. `reopen`
-    /// lets later writes queue again, for the next connection, unless a shutdown was waiting:
-    /// then the writer is ending and stays closed. Whether one was.
+    /// After the writer unwound.
     fn abandon(&self, rx: &Receiver<Op>, reopen: bool) -> bool {
         const WHY: &str = "the store writer stopped";
         let mut closed = self.lock_closed();
@@ -251,8 +242,7 @@ impl Shared {
         self.queued_bytes.fetch_sub(cost, Ordering::SeqCst);
     }
 
-    /// Settled before it is answered: once its outcome is known a write is never counted
-    /// again, whatever happens next.
+    /// Settled before it is answered.
     fn finish_ok(&self, done: Done) {
         self.settle(done.cost);
         if let Some(deliver) = done.deliver {
@@ -280,15 +270,14 @@ impl Shared {
     }
 }
 
-/// Hands a write's answer back. A panic in doing so is not the writer's: the write is already
-/// settled, and the rest of its batch still has to be.
+/// Hands a write's answer back.
 fn answering(what: &str, answer: impl FnOnce()) {
     if std::panic::catch_unwind(AssertUnwindSafe(answer)).is_err() {
         tracing::error!(what, "handing back a store write's answer panicked");
     }
 }
 
-/// A handle on the store writer thread; cheap to clone, and `Send`.
+/// A handle on the store writer thread.
 #[derive(Clone)]
 pub struct StoreWriter {
     tx: Sender<Op>,
@@ -296,8 +285,7 @@ pub struct StoreWriter {
 }
 
 impl StoreWriter {
-    /// Opens the store at `path` on a new writer thread, blocking until it is open (the schema
-    /// is migrated by whoever opened the store first, so this is one quick open).
+    /// Opens the store at `path` on a new writer thread, blocking until it is open.
     pub fn spawn(path: &Path) -> Result<Self> {
         Self::spawn_with(path, WriterConfig::default())
     }
@@ -335,8 +323,6 @@ impl StoreWriter {
     }
 
     /// Queues `job` (`what` names it in logs and the failure message: "store an event").
-    /// `Err` when it was not queued: the writer is gone, or its queue is full (both counted in
-    /// [`StoreWriter::failures`]). A job that fails later is counted there too.
     pub fn write(
         &self,
         what: &'static str,
@@ -346,8 +332,7 @@ impl StoreWriter {
         self.write_sized(what, thread, DEFAULT_COST, false, job)
     }
 
-    /// [`StoreWriter::write`] with its size counted against the byte bound; `force` admits it
-    /// past the bound (a write that carries a heal must never be refused).
+    /// [`StoreWriter::write`] with its size counted against the byte bound.
     pub fn write_sized(
         &self,
         what: &'static str,
@@ -373,8 +358,7 @@ impl StoreWriter {
         self.admit(what, thread, cost, force, Op::Write(write))
     }
 
-    /// Queues `op` (a write or a durable write) under the queue's bounds; refused (and counted)
-    /// when the writer is gone or the queue is full and `force` is not set.
+    /// Queues `op` (a write or a durable write) under the queue's bounds; refused (and counted).
     fn admit(
         &self,
         what: &'static str,
@@ -429,10 +413,7 @@ impl StoreWriter {
         }
     }
 
-    /// Runs `job` on the writer after everything queued before it, inside a batch like any
-    /// write (so it may open transactions of its own, which become savepoints), and hands its
-    /// result back once that batch is committed. The receiver errors when the writer is gone,
-    /// the queue is full, the job panicked or its batch did not commit.
+    /// Runs `job` on the writer after everything queued before it, inside a batch like any write.
     pub fn call<T: Send + 'static>(
         &self,
         what: &'static str,
@@ -465,10 +446,7 @@ impl StoreWriter {
         rx
     }
 
-    /// [`StoreWriter::call`] for a job that can fail: an `Err` rolls its savepoint back (no
-    /// partial rows, no tail change) and is handed back as it was, for the caller to report.
-    /// `Ok` is handed back once its batch is committed; a batch that is not turns it into an
-    /// `Err`. The receiver errors when the writer is gone, the queue is full or the job panicked.
+    /// [`StoreWriter::call`] for a job that can fail.
     pub fn call_result<T: Send + 'static>(
         &self,
         what: &'static str,
@@ -478,7 +456,6 @@ impl StoreWriter {
     }
 
     /// A commit receipt with the captured payload charged to the bounded write queue.
-    /// Like `call_result`, delivery occurs only after the whole batch commits.
     pub fn call_result_sized<T: Send + 'static>(
         &self,
         what: &'static str,
@@ -492,7 +469,7 @@ impl StoreWriter {
         rx
     }
 
-    /// [`StoreWriter::call_result_sized`], awaited rather than blocked on.
+    /// [`StoreWriter::call_result_sized`], awaited.
     pub fn call_result_receipt<T: Send + 'static>(
         &self,
         what: &'static str,
@@ -535,20 +512,7 @@ impl StoreWriter {
         });
     }
 
-    /// Runs `job` as a **durable control write** on this same writer, in order after everything
-    /// queued before it, and hands its result back once it is committed under
-    /// `synchronous=FULL`:
-    ///
-    /// 1. the writes batched before it are committed (and answered) first;
-    /// 2. `synchronous` is switched to FULL outside any transaction and read back;
-    /// 3. `job` runs in a transaction of its own, committed with an fsync;
-    /// 4. the previous level is restored and read back, before any later write is batched.
-    ///
-    /// It is never batched with another write, durable or not. An error at either switch refuses
-    /// the operation (`StoreError::Durability`) and is counted like any failed write, as are a
-    /// refused enqueue (writer gone, queue full), a failed commit and a panic. The job's own `Err`
-    /// is handed back as it was, for the caller to report (not counted), like
-    /// [`StoreWriter::call_result`]. The receiver always answers, a panic included.
+    /// Runs `job` as a **durable control write** on this same writer, in order after everything.
     pub fn durable_call<T: Send + 'static>(
         &self,
         what: &'static str,
@@ -571,7 +535,7 @@ impl StoreWriter {
         rx
     }
 
-    /// [`StoreWriter::durable_call`], awaited rather than blocked on.
+    /// [`StoreWriter::durable_call`], awaited.
     pub fn durable_receipt<T: Send + 'static>(
         &self,
         what: &'static str,
@@ -580,7 +544,7 @@ impl StoreWriter {
         self.durable_receipt_sized(what, DEFAULT_COST, job)
     }
 
-    /// [`StoreWriter::durable_call_sized`], awaited rather than blocked on.
+    /// [`StoreWriter::durable_call_sized`], awaited.
     pub fn durable_receipt_sized<T: Send + 'static>(
         &self,
         what: &'static str,
@@ -637,10 +601,7 @@ impl StoreWriter {
         })
     }
 
-    /// Queues indexing `thread` for search ([`Store::index_thread`], at most [`INDEX_BUDGET`]
-    /// events) after everything queued before it. A write of its own, never forced: refused when
-    /// the queue is full (counted and shown like any refusal), and its failure never touches the
-    /// events it indexes.
+    /// Queues indexing `thread` for search.
     pub fn index_for_search(&self, thread: &str) {
         let t = thread.to_owned();
         let _ = self.write("index a thread for search", Some(thread), move |s| {
@@ -648,9 +609,7 @@ impl StoreWriter {
         });
     }
 
-    /// Queues making the full-text index, for a search that cannot wait for the writer's first
-    /// idle moment: a barrier taken after this answers once the index exists (or this SQLite
-    /// was found to have no FTS5). Once it exists this is one read.
+    /// Queues making the full-text index, for a search that cannot wait for the writer's first.
     pub fn require_search_index(&self) {
         let _ = self.write("make the search index", None, |s| {
             ensure_search_index(s);
@@ -658,19 +617,12 @@ impl StoreWriter {
         });
     }
 
-    /// Whether the writer has stopped taking writes (it was shut down, or died).
+    /// Whether the writer has stopped taking writes.
     pub fn is_closed(&self) -> bool {
         self.shared.closed.lock().map_or(true, |closed| *closed)
     }
 
-    /// Queues one event. An event of an item, or a turn's or session's end, is never refused:
-    /// they go in past the queue's bound (a writer stall then grows the queue, said at error
-    /// level once per stall). Events of no item that end nothing may be refused.
-    ///
-    /// Streamed text is the exception, so a stall cannot grow the queue without end: it goes
-    /// past the bound on the number of writes but not the one on bytes. While the writer is
-    /// behind, consecutive deltas of a stream are joined into one write; past the byte bound
-    /// they are refused and counted, and so is the rest of that item's stream.
+    /// Queues one event.
     pub fn append_event(
         &self,
         thread: &str,
@@ -796,8 +748,7 @@ impl StoreWriter {
         gone()
     }
 
-    /// Answers once everything queued before it is committed (or has failed). Errors at once
-    /// when the writer is gone.
+    /// Answers once everything queued before it is committed.
     pub fn barrier(&self) -> Receiver<()> {
         let (tx, rx) = mpsc::channel();
         self.shared.lock_streams().tail = None;
@@ -807,7 +758,7 @@ impl StoreWriter {
         rx
     }
 
-    /// [`StoreWriter::barrier`], awaited rather than blocked on.
+    /// [`StoreWriter::barrier`], awaited.
     pub fn barrier_receipt(&self) -> tokio::sync::oneshot::Receiver<()> {
         let (tx, rx) = tokio::sync::oneshot::channel();
         self.shared.lock_streams().tail = None;
@@ -817,29 +768,28 @@ impl StoreWriter {
         rx
     }
 
-    /// Blocks until everything queued so far is committed, at most `wait`; whether it was.
+    /// Blocks until everything queued is committed.
     pub fn flush(&self, wait: Duration) -> bool {
         self.barrier().recv_timeout(wait).is_ok()
     }
 
-    /// Writes queued and not yet committed (or failed).
+    /// Writes queued and not yet committed.
     pub fn pending(&self) -> usize {
         self.shared.pending.load(Ordering::SeqCst)
     }
 
-    /// How many writes failed so far (refused ones included), and what the last one said.
+    /// How many writes failed.
     pub fn failures(&self) -> (u64, Option<String>) {
         let last = self.shared.last_failure.lock().ok().and_then(|l| l.clone());
         (self.shared.failures.load(Ordering::SeqCst), last)
     }
 
-    /// Of [`StoreWriter::failures`], the writes refused because the queue was full.
+    /// Of [`StoreWriter::failures`], the writes refused.
     pub fn overloaded(&self) -> u64 {
         self.shared.overloaded.load(Ordering::SeqCst)
     }
 
-    /// Drains the queue and stops the writer (its connection closes, which checkpoints),
-    /// waiting at most `wait`, and says how it went. Writes queued afterwards are refused.
+    /// Drains the queue and stops the writer.
     pub fn shutdown(&self, wait: Duration) -> Shutdown {
         let (tx, rx) = mpsc::channel();
         if self.tx.send(Op::Shutdown(tx)).is_err() {
@@ -853,8 +803,7 @@ impl StoreWriter {
     }
 }
 
-/// Appends `more`'s text to the queued delta in `stretch`, when the writer has not taken it,
-/// it is the same stream of the same item, and both bounds hold. `queued`: the bytes waiting.
+/// Appends `more`'s text to the queued delta in `stretch`.
 fn join_delta(stretch: &Stretch, more: &Envelope, queued: usize, max_queued: usize) -> bool {
     let Event::ContentDelta {
         stream: kind,
@@ -889,7 +838,7 @@ fn join_delta(stretch: &Stretch, more: &Envelope, queued: usize, max_queued: usi
     true
 }
 
-/// A turn's or a session's end: after it, the thread is indexed for search.
+/// A turn's or a session's end.
 fn ends_items(env: &Envelope) -> bool {
     matches!(
         env.event,
@@ -897,9 +846,7 @@ fn ends_items(env: &Envelope) -> bool {
     )
 }
 
-/// Makes sure the store's full-text index exists ([`Store::ensure_search_fts`]) on the writer's
-/// own connection, off the main thread. Once it exists this is one read. Neither a SQLite
-/// without FTS5 nor a failure stops the writer: the store works on without search, and says so.
+/// Makes sure the store's full-text index exists.
 fn ensure_search_index(store: &Store) {
     match store.ensure_search_fts() {
         Ok(SearchIndex::Ready) => {}
@@ -913,33 +860,28 @@ fn ensure_search_index(store: &Store) {
     }
 }
 
-/// Records where per-turn costs begin ([`Store::ensure_spend_cost_marker`]), before any queued
-/// write: an event stored from here on was stored by a build that records each turn's own cost.
-/// Once recorded this is one read. A failure is logged and stops nothing: the next start tries
-/// again, and until then every stored cost is counted.
+/// Records where per-turn costs begin ([`Store::ensure_spend_cost_marker`]), before any.
 fn mark_trusted_costs(store: &Store) {
     if let Err(e) = store.ensure_spend_cost_marker() {
         tracing::error!(error = %e, "could not record where per-turn costs begin");
     }
 }
 
-/// Makes sure the indexes the thread list reads error marks through exist
-/// ([`Store::ensure_outcome_index`]). Once it exists this is one read. A
-/// failure is logged and stops nothing: the list reads the marks without it, only slower.
+/// Makes sure the indexes the thread list reads error marks through exist.
 fn ensure_outcome_index(store: &Store) {
     if let Err(e) = store.ensure_outcome_index() {
         tracing::error!(error = %e, "could not create the thread outcome index");
     }
 }
 
-/// As [`ensure_outcome_index`], for the attachment rows ([`Store::ensure_attachment_index`]).
+/// As [`ensure_outcome_index`], for the attachment rows.
 fn ensure_attachment_index(store: &Store) {
     if let Err(e) = store.ensure_attachment_index() {
         tracing::error!(error = %e, "could not create the attachment index");
     }
 }
 
-/// The writer's own connection: SQLite's automatic checkpoint off, the WAL file's size capped.
+/// The writer's own connection.
 fn open_writer(path: &Path) -> Result<Store> {
     let store = Store::open(path)?;
     store.set_autocheckpoint(0)?;
@@ -947,8 +889,7 @@ fn open_writer(path: &Path) -> Result<Store> {
     Ok(store)
 }
 
-/// The writer thread's life: [`run`] until it is shut down, starting again on a new connection
-/// after a panic, which would otherwise leave every queued write waiting for ever.
+/// The writer thread's life.
 fn serve(mut store: Store, path: &Path, rx: &Receiver<Op>, shared: &Shared) {
     let mut stop = Vec::new();
     let mut restarts = 0;
@@ -990,10 +931,7 @@ fn serve(mut store: Store, path: &Path, rx: &Receiver<Op>, shared: &Shared) {
     }
 }
 
-/// Runs what is queued until a shutdown (its askers left in `stop`) or every handle is gone.
-/// `build_due`: the after-open indexes are still to be made, at the first idle moment (cleared
-/// before they are tried, so a build that panics is not repeated by each restart).
-/// `dirty`: there are commits not yet checkpointed.
+/// Runs what is queued until a shutdown.
 fn run(
     store: &Store,
     rx: &Receiver<Op>,
@@ -1056,8 +994,7 @@ fn run(
     }
 }
 
-/// Runs `ops` in order: consecutive writes as one batch, a barrier or shutdown after the writes
-/// before it. Whether anything may have been written.
+/// Runs `ops` in order.
 fn process(store: &Store, shared: &Shared, ops: Vec<Op>, stop: &mut Vec<Sender<()>>) -> bool {
     let mut wrote = false;
     let mut writes = Vec::new();
@@ -1083,13 +1020,12 @@ fn process(store: &Store, shared: &Shared, ops: Vec<Op>, stop: &mut Vec<Sender<(
     wrote | commit(store, shared, &mut writes)
 }
 
-/// Runs `writes` as one batch (see the module docs); each write's outcome is settled.
-/// Whether there was anything to write.
+/// Runs `writes` as one batch.
 fn commit(store: &Store, shared: &Shared, writes: &mut Vec<Write>) -> bool {
     run_batch(store, shared, std::mem::take(writes))
 }
 
-/// The body of [`commit`], reusable by tests without a thread.
+/// The body of [`commit`], reusable by tests.
 fn run_batch(store: &Store, shared: &Shared, writes: Vec<Write>) -> bool {
     if writes.is_empty() {
         return false;
@@ -1189,8 +1125,7 @@ fn run_batch(store: &Store, shared: &Shared, writes: Vec<Write>) -> bool {
     true
 }
 
-/// Runs one durable write ([`Store::durably`]) and settles it: its own `Err` goes back to its
-/// caller uncounted; any other failure (a `synchronous` switch, the commit, a panic) is counted.
+/// Runs one durable write.
 fn run_durable(store: &Store, shared: &Shared, d: DurableWrite) {
     let DurableWrite {
         what,
@@ -1273,7 +1208,7 @@ fn do_checkpoint(store: &Store, wal_reported: &mut i64) {
     }
 }
 
-/// Bytes `env` encodes to, without keeping the encoding: what it is counted as in the queue.
+/// Returns the bytes `env` encodes to.
 fn encoded_len(env: &Envelope) -> usize {
     struct Count(usize);
     impl std::io::Write for Count {
@@ -1309,8 +1244,7 @@ impl From<Rc<Store>> for StoreHandle {
 }
 
 impl StoreHandle {
-    /// The connection reads run on. No barrier: what the writer has not committed yet is not
-    /// there. Use [`StoreHandle::read`] when a read must see this thread's own writes.
+    /// Returns the connection reads run on.
     pub fn reader(&self) -> &Store {
         match self {
             Self::Inline(store) => store,
@@ -1325,10 +1259,7 @@ impl StoreHandle {
         }
     }
 
-    /// Runs `f` on the reader once every write queued so far is committed. Blocks the calling
-    /// thread until then, at most [`READ_FLUSH_WAIT`]; past that it does not read at all
-    /// ([`StoreError::Behind`]): a stale read could hand off a thread without its last turn.
-    /// Keep it to reads that need their own writes and cannot wait asynchronously.
+    /// Runs `f` on the reader once every write queued.
     pub fn read<T>(&self, f: impl FnOnce(&Store) -> T) -> Result<T> {
         if let Self::Queued { writer, .. } = self {
             let started = Instant::now();
@@ -1349,8 +1280,7 @@ impl StoreHandle {
         Ok(f(self.reader()))
     }
 
-    /// Runs `job` now (inline) or queues it (writer). Queued, `Ok` means accepted: a failure
-    /// later is logged and counted by the writer.
+    /// Runs `job` now (inline) or queues it (writer).
     pub fn write(
         &self,
         what: &'static str,
@@ -1393,9 +1323,7 @@ impl StoreHandle {
         writer.append_event(thread, provider_thread, env)
     }
 
-    /// Indexes `thread` for search: queued after its writes ([`StoreWriter::index_for_search`]),
-    /// or in place on an inline store, where a failure is only logged (the index is never worth
-    /// failing a write for).
+    /// Indexes `thread` for search.
     pub fn index_for_search(&self, thread: &str) {
         match self {
             Self::Inline(store) => {
@@ -1407,7 +1335,7 @@ impl StoreHandle {
         }
     }
 
-    /// Stores a user prompt; returns its item id (made here, so it is known before the write).
+    /// Stores a user prompt.
     pub fn append_user_message(
         &self,
         thread: &str,
@@ -1445,7 +1373,7 @@ impl StoreHandle {
         Ok(())
     }
 
-    /// [`Self::append_user_message`] with the refs of the images sent with it.
+    /// Appends a user message together with its image refs.
     pub fn append_user_input(
         &self,
         thread: &str,
@@ -1603,8 +1531,7 @@ impl StoreHandle {
         })
     }
 
-    /// A new provider thread for `thread` on `driver`/`model`, made the active one. Queued as
-    /// one write: both rows or neither.
+    /// A new provider thread for `thread` on `driver`/`model`, made the active one.
     pub fn create_provider_thread(
         &self,
         thread: &str,
@@ -1625,8 +1552,7 @@ impl StoreHandle {
         Ok(id)
     }
 
-    /// The thread's page closed: its heal tails go (in order after its last writes), and so
-    /// does what the writer remembers of its items' admission.
+    /// The thread's page closed.
     pub fn forget_thread(&self, thread: &str) {
         let t = thread.to_owned();
         let _ = self.write("forget a closed thread", Some(thread), move |s| {
@@ -1653,8 +1579,7 @@ impl StoreHandle {
     }
 }
 
-/// Test access to the writer's batch logic without its thread: runs `jobs` as the writer would
-/// one batch of them, and returns how many failed.
+/// Test access to the writer's batch logic.
 #[cfg(test)]
 pub(crate) fn run_jobs_as_batch(store: &Store, jobs: Vec<WriteJob>) -> u64 {
     let shared = Shared {
@@ -1731,7 +1656,7 @@ mod tests {
         });
     }
 
-    /// Holds the writer until the returned sender is used, so that what follows is all queued.
+    /// Holds the writer until the returned sender is used.
     fn held(writer: &StoreWriter) -> Sender<()> {
         let (release, held) = mpsc::channel::<()>();
         writer
@@ -1987,8 +1912,7 @@ mod tests {
             .expect("sqlite_master")
     }
 
-    /// A barrier sent at once is answered before the after-open indexes are built; a search
-    /// that asks for its index has it by the next barrier.
+    /// A barrier sent at once is answered before the after-open indexes are built.
     #[test]
     fn the_writer_serves_its_queue_before_it_builds_the_indexes() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2022,7 +1946,7 @@ mod tests {
         assert_eq!(writer.shutdown(Duration::from_secs(30)), Shutdown::Drained);
     }
 
-    /// The first idle moment builds them all; the spending index is left to its first use.
+    /// Checks that the first idle moment builds the indexes.
     #[test]
     fn the_idle_writer_builds_the_after_open_indexes() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2271,10 +2195,7 @@ mod tests {
         );
     }
 
-    /// Under a tiny bound, a stalled writer: every event of an item is stored (none refused),
-    /// a turn's end too; events of no item may be refused, and are counted. Every split secret
-    /// is healed, including one a fresh writer finds stored by an earlier run and whose item
-    /// starts again.
+    /// Under a tiny bound, a stalled writer.
     #[test]
     fn no_event_of_an_item_is_ever_refused_and_every_split_secret_heals() {
         let dir = tempfile::tempdir().expect("tmp");
@@ -2687,8 +2608,7 @@ mod tests {
         assert!(!all.contains(a) && !all.contains(b), "{all}");
     }
 
-    /// A hand-off reads the transcript through the handle while the writer still holds the
-    /// unfinished line: the read has it, redacted, from the reader's connection too.
+    /// A hand-off reads the transcript through the handle.
     #[test]
     fn a_read_mid_turn_has_the_unfinished_line_redacted() {
         let (_dir, path, handle) = setup();
@@ -2733,8 +2653,7 @@ mod tests {
         );
     }
 
-    /// A delta committed after the barrier that published the held text (the rest of the same
-    /// line) does not erase it: a read still shows the line in progress.
+    /// A delta committed after the barrier that published the held text.
     #[test]
     fn a_write_after_a_barrier_keeps_the_held_line_in_a_read() {
         let (_dir, path, handle) = setup();
@@ -2796,7 +2715,7 @@ mod tests {
         );
     }
 
-    /// `meta(key)` as another connection sees it: committed rows only.
+    /// Reads `meta(key)` as another connection sees it.
     fn committed_meta(path: &Path, key: &str) -> Option<String> {
         let conn =
             rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)

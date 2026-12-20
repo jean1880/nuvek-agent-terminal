@@ -25,8 +25,7 @@ impl DiffTools {
         SHARED.with(std::rc::Rc::clone)
     }
 
-    /// The tool to open files in, when one is configured and valid. A tool that fails
-    /// validation (a hand edit) is treated as none: the buttons hide rather than fail.
+    /// The tool to open files in, when one is configured and valid.
     pub fn get(&self) -> Option<DiffTool> {
         self.current
             .borrow()
@@ -52,7 +51,7 @@ impl DiffTools {
         self.expand_by_default.set(on);
     }
 
-    /// Calls `f` (on the main thread) whenever the tool changes; the id disconnects it.
+    /// Calls `f` (on the main thread) whenever the tool changes.
     pub fn connect_changed(&self, f: impl Fn() + 'static) -> u64 {
         self.listeners.add(f)
     }
@@ -62,7 +61,7 @@ impl DiffTools {
     }
 }
 
-/// The button label: "Open in Meld".
+/// The button label.
 pub fn open_label(tool: &DiffTool) -> String {
     format!("Open in {}", tool.name)
 }
@@ -96,10 +95,7 @@ fn temp_from(root: &Path, rel: &Path, side: Side) -> Result<PathBuf, String> {
         .map_err(|e| format!("Could not write the temporary file: {e}"))
 }
 
-/// Everything short of starting the process: resolves and confines the path, reads the old side
-/// from git into a private temp file, finds the program, and fills the argv. Blocking.
-///
-/// `locate` is `SystemProbe::locate`; only an absolute answer is used.
+/// Everything short of starting the process.
 pub fn prepare(
     tool: &DiffTool,
     req: &OpenRequest,
@@ -153,7 +149,7 @@ fn file_root(toplevel: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("Could not resolve the repository: {e}"))
 }
 
-/// The whole open, blocking: [`prepare`] then [`spawn_detached`].
+/// The whole open, blocking.
 pub fn open_blocking(
     tool: &DiffTool,
     req: &OpenRequest,
@@ -180,8 +176,7 @@ pub async fn open(tool: DiffTool, req: OpenRequest) -> Result<(), String> {
     .unwrap_or_else(|_| Err("opening the diff tool panicked".to_owned()))
 }
 
-/// Opens a file of the diff panel: the repository is found from the tab's `dir` first.
-/// `old_rev` and `new_side` come from the diff on show.
+/// Opens a file of the diff panel.
 pub async fn open_from_dir(
     tool: DiffTool,
     dir: PathBuf,
@@ -212,8 +207,7 @@ pub async fn open_from_dir(
     .unwrap_or_else(|_| Err("opening the diff tool panicked".to_owned()))
 }
 
-/// The presets that are installed, by index into [`difftool::PRESETS`], found off the main
-/// thread (the probe may start the user's shell). Only absolute locations count.
+/// The installed presets, by index into [`difftool::PRESETS`].
 pub async fn installed_presets() -> Vec<bool> {
     let (path, home, shell) = (
         std::env::var("PATH").ok(),
@@ -231,7 +225,7 @@ pub async fn installed_presets() -> Vec<bool> {
     .unwrap_or_default()
 }
 
-/// Start-up housekeeping: files left by a crashed run, older than a day, go.
+/// Start-up housekeeping.
 pub fn sweep_stale() {
     let Some(root) = filediff::temp_root(std::env::var("XDG_RUNTIME_DIR").ok().as_deref()) else {
         return;
@@ -244,7 +238,7 @@ pub fn sweep_stale() {
     });
 }
 
-/// Exit housekeeping: this process's temp files go.
+/// Exit housekeeping.
 pub fn remove_own() {
     if let Some(root) = filediff::temp_root(std::env::var("XDG_RUNTIME_DIR").ok().as_deref()) {
         filediff::remove_own_temp(&root);

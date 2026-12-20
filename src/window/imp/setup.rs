@@ -15,8 +15,7 @@ thread_local! {
     static FIRST_RUN_SETUP_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether the startup update check must wait: a first-run walkthrough is open, or this
-/// window's config is a first run and no walkthrough has closed yet.
+/// Whether the startup update check must wait.
 pub(super) fn holds_update_check(window_is_first_run: bool) -> bool {
     FIRST_RUN_SETUP_OPEN.with(std::cell::Cell::get)
         || (window_is_first_run && !SETUP_FINISHED.with(std::cell::Cell::get))
@@ -35,13 +34,12 @@ impl AgentTerminalWindow {
         self.present_setup(true);
     }
 
-    /// Shows the walkthrough (a re-run from Settings; it holds nothing back).
+    /// Shows the walkthrough.
     pub(super) fn show_setup(&self) {
         self.present_setup(false);
     }
 
-    /// Shows the walkthrough. `holds_update_check`: it is the first-run one, which alone releases
-    /// the startup update check when it closes.
+    /// Shows the walkthrough.
     fn present_setup(&self, holds_update_check: bool) {
         let obj = self.obj();
         let dialog = adw::Dialog::builder()
@@ -187,8 +185,7 @@ impl AgentTerminalWindow {
 mod tests {
     use super::*;
 
-    /// Closing the walkthrough writes the settings file, which is what ends "first run": a reload
-    /// after it is not a first start.
+    /// Closing the walkthrough writes the settings file.
     #[test]
     #[ignore = "native GTK layout; run alone in an isolated display"]
     fn native_closing_setup_ends_the_first_run() {
@@ -232,8 +229,7 @@ mod tests {
         crate::testutil::settle(&ctx);
     }
 
-    /// The walkthrough's "Get Started" lies fully inside the dialog, clear of its edge, in a
-    /// narrow window (the dialog becomes a bottom sheet) and a wide one.
+    /// Checks that the walkthrough's "Get Started" button lies inside the dialog.
     #[test]
     #[ignore = "native GTK layout; run alone in an isolated display"]
     fn native_welcome_button_is_inside_the_dialog() {

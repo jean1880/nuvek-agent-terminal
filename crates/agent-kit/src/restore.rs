@@ -28,8 +28,7 @@ pub struct RestorePlan {
     pub protected: Vec<String>,
 }
 
-/// Of the paths a pin skipped, those the target has, a skipped directory (a
-/// nested repository, `dir/`) protecting everything under it.
+/// Of the paths a pin skipped, those the target has, a skipped directory.
 pub fn protected_paths(skipped: &[String], target_files: &[String]) -> Vec<String> {
     skipped
         .iter()
@@ -47,8 +46,7 @@ fn covers(p: &str, path: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Pathspecs that leave `protected` out of a restore. `top`: from
-/// the toplevel; `literal`: a `*` in a name is not a glob.
+/// Pathspecs that leave `protected` out of a restore.
 fn exclusions(protected: &[String]) -> Vec<String> {
     protected
         .iter()
@@ -137,8 +135,7 @@ fn restore_files(
     Ok(())
 }
 
-/// Failing once files may already have changed: says so, and how to get
-/// back what was there.
+/// Failing once files may already have changed.
 pub fn partly_applied(err: &str, pinned: &str) -> String {
     format!(
         "{err}\n\nThe undo may have been partly applied. Your files as they were \
@@ -147,8 +144,7 @@ pub fn partly_applied(err: &str, pinned: &str) -> String {
     )
 }
 
-/// Deletes an undo point that turned out not to be needed: nothing to undo,
-/// or the undo was cancelled.
+/// Deletes an undo point that turned out not to be needed.
 pub fn discard(repo: &RepoInfo, pinned: &Pinned) {
     if let Err(err) = crate::git::delete_ref(repo, &pinned.refname, None) {
         tracing::warn!("Could not delete {}: {err}", pinned.refname);
@@ -177,8 +173,7 @@ fn unix_nanos() -> u128 {
         .map_or(0, |d| d.as_nanos())
 }
 
-/// Pins the working tree as it is now, under a ref of its own. Unlike a
-/// checkpoint it is never skipped as unchanged: the undo must exist.
+/// Pins the working tree as it is now, under a ref of its own.
 pub fn pin(repo: &RepoInfo, key: u64) -> Result<Pinned, String> {
     let snapshot = match snapshot_tree(repo, &format!("restore-{key}-{}", unix_nanos()))? {
         SnapshotOutcome::Taken(snapshot) => snapshot,
@@ -230,7 +225,6 @@ fn ignored_in_target(repo: &RepoInfo, target_set: &HashSet<&[u8]>) -> Result<Vec
 }
 
 /// Pins the working tree and works out what restoring to `target` would do.
-/// With nothing to undo, the pin is discarded again and the plan is empty.
 pub fn prepare(repo: &RepoInfo, key: u64, target: &str) -> Result<RestorePlan, String> {
     let mut pinned = pin(repo, key)?;
     let target_listing = git_raw(
@@ -292,10 +286,7 @@ const RESTORE_TIMEOUT_SECS: u64 = 120;
 
 const LISTED_PATHS: usize = 30;
 
-/// The confirmation's text: what will change, what will be deleted, what is
-/// left alone, and how to take it back. `to` finishes "Puts … back to", e.g.
-/// "how they were before the last turn". `mid_turn` warns that the session
-/// looks busy.
+/// The confirmation's text.
 pub fn summary(plan: &RestorePlan, to: &str, mid_turn: bool) -> String {
     let deleted: std::collections::HashSet<&str> =
         plan.deleted.iter().map(String::as_str).collect();
@@ -354,10 +345,7 @@ pub fn summary(plan: &RestorePlan, to: &str, mid_turn: bool) -> String {
     text
 }
 
-/// `rel` inside `toplevel`, or `None` if it could lead anywhere else: an
-/// absolute path, a `..`, or a directory on the way that resolves outside
-/// (a symlink). `toplevel` must already be canonical. The last component is
-/// not resolved, so a symlink there is itself what gets deleted.
+/// `rel` inside `toplevel`, or `None` if it could lead anywhere else.
 pub fn contained(toplevel: &Path, rel: &Path) -> Option<PathBuf> {
     if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
         return None;
@@ -375,16 +363,7 @@ pub struct Restored {
     pub refused: Vec<String>,
 }
 
-/// Puts the working tree back to `plan.target`. HEAD and the index are left
-/// alone, and so are `plan.protected`. Undo by restoring to
-/// `plan.pinned.commit`. An error after files may have changed says so and
-/// names the pin.
-///
-/// Ceiling: between the check that the tree still matches the pin and the
-/// restore itself there is a window of one snapshot's `write-tree`; anything
-/// written in it is overwritten without being pinned. The confirmation warns
-/// when the session looks busy, which is when that happens. Upgrade path:
-/// restore from the pinned index state rather than the live tree.
+/// Puts the working tree back to `plan.target`.
 pub fn apply(repo: &RepoInfo, plan: &RestorePlan) -> Result<Restored, String> {
     let toplevel = repo
         .toplevel

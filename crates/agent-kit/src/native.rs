@@ -46,11 +46,7 @@ fn short_title(title: &str) -> Option<String> {
     one_line_title(title).map(|t| t.chars().take(MAX_NATIVE_TITLE_CHARS).collect())
 }
 
-/// The newest `limit` sessions of every agent, newest first.
-///
-/// An agent whose store is missing or unreadable contributes nothing; an empty list is not an
-/// error here, because a fresh machine has no history. Claude sessions with no conversation in them
-/// (only housekeeping records) are left out.
+/// Returns the newest sessions of every agent, newest first.
 pub fn recent_native_sessions(home: &Path, limit: usize) -> Vec<NativeSession> {
     let mut all = claude_sessions(home, limit);
     all.extend(agy_sessions(home, limit));
@@ -169,11 +165,6 @@ fn head_info(path: &Path) -> HeadInfo {
 }
 
 /// Reads a saved session back as envelopes for the chat view.
-///
-/// Claude: finds `<native_id>.jsonl` under `~/.claude/projects`, refuses a file over
-/// [`MAX_TRANSCRIPT_BYTES`], and streams it line by line through the importer (which keeps only
-/// the newest items). agy: the session's prompts from `history.jsonl` (only the tail of that log is
-/// read, as in listing) plus a notice that its replies are not shown. Codex is not supported.
 pub fn read_native_history(home: &Path, s: &NativeSession) -> Result<Vec<Envelope>, String> {
     let id = validate_session_id(&s.native_id)?;
     match s.driver {

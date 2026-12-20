@@ -28,7 +28,7 @@ use super::{ChatView, Inner};
 use crate::chat::{DiffAsk, WorkerAction};
 use crate::delegation::seam::WorkerSubscriber;
 
-/// The run of `scope`, as the store names it for an image.
+/// Returns the image run of `scope`.
 fn image_run(scope: &Scope) -> agent_kit::store::ImageRun {
     agent_kit::store::ImageRun {
         generation: scope.generation.0,
@@ -103,8 +103,7 @@ impl History {
         }));
     }
 
-    /// Settles what nothing alive will finish. Settling says only that something moved, so
-    /// every row is then drawn again.
+    /// Settles what nothing alive will finish.
     fn settle(&mut self) {
         let settled = self.model.settle_stale();
         if self.model.mark_replayed() || settled {
@@ -130,7 +129,7 @@ impl History {
         }
     }
 
-    /// Lets the transcript go; the store has it.
+    /// Lets the transcript go.
     fn release(&mut self) {
         let dropped = Dropped {
             steps: self.steps(),
@@ -235,8 +234,7 @@ impl Worker {
         })
     }
 
-    /// Whether `history` is still live next to `live`: its scope is the live one, or an earlier
-    /// run of the same process still has a request open that the user can answer.
+    /// Whether `history` is still live next to `live`.
     fn keeps(&self, history: &History, live: Option<&Scope>) -> bool {
         live.is_some_and(|live| {
             history.scope == *live
@@ -247,8 +245,7 @@ impl Worker {
         })
     }
 
-    /// Drops the transcripts of all but the live runs, the `viewed` one, those with a request
-    /// still open and the last [`KEPT_RUNS`].
+    /// Drops the transcripts of all but the live runs, the `viewed` one.
     fn release_old(&mut self, viewed: Option<&Scope>) {
         let old = self.histories.len().saturating_sub(KEPT_RUNS);
         let live = self.live_scope();
@@ -264,8 +261,7 @@ impl Worker {
         }
     }
 
-    /// Settles the histories nothing alive will finish: those of a run that is not live, and
-    /// all of them once the worker's process is over.
+    /// Settles the histories nothing alive will finish.
     fn settle_dead(&mut self) {
         let live = self.live_scope();
         let state = self.summary.state;
@@ -335,8 +331,7 @@ impl Worker {
     }
 }
 
-/// How the activity panel names item `item` of the run `scope`: a worker's item ids are its own,
-/// and come again in its other runs.
+/// How the activity panel names item `item` of the run `scope`.
 fn nested_id(scope: &Scope, item: &str) -> String {
     format!(
         "{}/{}/{}/{item}",
@@ -347,9 +342,7 @@ fn nested_id(scope: &Scope, item: &str) -> String {
 }
 
 impl Workers {
-    /// The sub-agents each worker's own provider started in its latest run, under that worker or
-    /// under the one that started them, for the activity panel. Never a delegated worker: those
-    /// have their own records.
+    /// The sub-agents each worker's own provider started in its latest run.
     pub(super) fn nested(&self) -> Vec<SubagentSummary> {
         let latest = self.records.iter().filter_map(|w| w.histories.last());
         latest
@@ -374,9 +367,7 @@ impl Workers {
             .collect()
     }
 
-    /// What runs in the background of each worker, for the activity panel: under the one of its
-    /// own sub-agents that started it, else under the worker. Only while the process that said
-    /// so is up (`running`: the generation of a worker's process), since it ends with it.
+    /// What runs in the background of each worker, for the activity panel.
     pub(super) fn tasks(
         &self,
         running: impl Fn(&WorkerId) -> Option<ProcessGeneration>,
@@ -417,9 +408,7 @@ impl Workers {
         found
     }
 
-    /// What a message `from` one worker `to` another says of their cards: told by the one that
-    /// started it, said back to that one, or (for peers) up from the sender and down to the
-    /// recipient along their tree lines.
+    /// What a message `from` one worker `to` another says of their cards.
     fn heard(&self, from: &WorkerId, to: &WorkerId) -> Vec<News> {
         let sender = self.worker(from.as_str());
         let recipient = self.worker(to.as_str());
@@ -461,9 +450,7 @@ impl Workers {
         })
     }
 
-    /// What a worker waits on the user for, as the parent's status says it: an approval
-    /// (`NeedsApproval`) before a question or form (`NeedsAnswer`); `None` when none waits.
-    /// A worker's requests count as its parent's own: the thread is held up either way.
+    /// What a worker waits on the user.
     pub(super) fn needs_user(&self) -> Option<Activity> {
         let mut needs = None;
         for (_, history) in self.live_histories() {
@@ -527,7 +514,7 @@ impl Workers {
         }
     }
 
-    /// Whether a drop since the last call still needs its notice.
+    /// Returns whether the overflow notice is still due.
     fn take_overflow_notice(&mut self) -> bool {
         let notice = self.overflowed && !self.overflow_noticed;
         self.overflow_noticed |= self.overflowed;
@@ -957,8 +944,7 @@ impl Inspector {
 }
 
 impl Inner {
-    /// Keep the root's request first, then a live worker's. The scope is the one displayed,
-    /// never inferred from a request id (which another worker can also use).
+    /// Keeps the root's request first.
     pub(super) fn refresh_interruption(&self) {
         let model = self.model.borrow();
         let workers = self.delegation.borrow();
@@ -990,13 +976,7 @@ impl Inner {
         }
     }
 
-    /// Dangerous permissive mode approves whatever still reaches the thread, its live workers'
-    /// approvals included. A worker's session answers its own requests before they are shown
-    /// while the root is in the mode (`LiveAuthority::root_bypass`), so what reaches here is a
-    /// card already shown when the mode was entered: each is answered Allow (once, no rule) on
-    /// the shelf's own route, so the worker re-checks its inherited authority at the answer and
-    /// still denies what that forbids. Questions and forms, and a card that offers no Allow,
-    /// still wait for the user. Called deferred, never while the supervisor publishes.
+    /// Dangerous permissive mode approves whatever still reaches the thread.
     fn allow_worker_requests(self: &Rc<Self>) {
         if self.backend.status().mode != Mode::Bypass {
             return;
@@ -1318,8 +1298,7 @@ impl Inner {
         }
     }
 
-    /// Notes the run the inspector shows, and reads it from the store if its transcript was
-    /// dropped. A failed read is tried again only when the run is chosen `again`.
+    /// Notes the run the inspector shows.
     fn read_dropped_run(self: &Rc<Self>, worker: &str, scope: Option<&Scope>, again: bool) {
         let mut workers = self.delegation.borrow_mut();
         workers.viewed = scope.cloned();
@@ -1437,7 +1416,7 @@ impl Inner {
         self.worker_request(&scope, event);
     }
 
-    /// The open worker inspector's dialog, if one is.
+    /// The open worker inspector's dialog, if one.
     pub(super) fn worker_dialog(&self) -> Option<adw::Dialog> {
         self.worker_inspector
             .borrow()
@@ -1445,9 +1424,7 @@ impl Inner {
             .map(|inspector| inspector.panel.dialog().clone())
     }
 
-    /// Opens `worker`'s inspector on `run`, whose item `native` (the worker's own id) holds
-    /// image `image`, at that step. A worker's ids may come again in another run, so only that
-    /// one is taken. False when it, or that part of it, is not loaded.
+    /// Opens `worker`'s inspector on `run`, whose item `native` holds image `image`.
     pub(super) fn show_worker_image(
         self: &Rc<Self>,
         worker: &str,
@@ -1479,8 +1456,7 @@ impl Inner {
         found.is_some_and(|(scope, id, owners)| self.show_worker_step(scope, &id, owners))
     }
 
-    /// Opens the sub-agent [`Workers::nested`] named `id`: its worker's inspector, at that
-    /// sub-agent's card. False when `id` is none of those.
+    /// Opens the sub-agent [`Workers::nested`] named `id`.
     pub(super) fn open_nested(self: &Rc<Self>, id: &str) -> bool {
         let found = {
             let mut workers = self.delegation.borrow_mut();
@@ -1499,8 +1475,7 @@ impl Inner {
         })
     }
 
-    /// Opens the inspector of `scope`'s worker on that run, at its step `id`, whose capped lists
-    /// are `owners`.
+    /// Opens the inspector of `scope`'s worker on that run, at its step `id`.
     fn show_worker_step(self: &Rc<Self>, scope: Scope, id: &str, mut owners: Vec<String>) -> bool {
         let worker = scope.worker.as_str();
         if let Some(dialog) = self.images_dialog() {
@@ -1902,8 +1877,7 @@ pub(crate) mod tests {
         })
     }
 
-    /// What a worker's own provider starts hangs from the worker, or from the sub-agent that
-    /// started it, under ids no other run or worker has; a worker started by a worker names it.
+    /// Checks that what a worker's own provider starts hangs from the worker.
     #[test]
     fn a_workers_own_sub_agents_hang_from_it() {
         let mut workers = Workers::default();
@@ -1984,8 +1958,7 @@ pub(crate) mod tests {
         })
     }
 
-    /// Two workers' tasks of one id are two, each under whichever of its worker's agents started
-    /// it, readable only where the agent shares it; they outlive the run, never the process.
+    /// Checks that two workers' tasks of one id are two.
     #[test]
     fn a_workers_background_tasks_are_its_own_and_go_with_its_process() {
         let mut workers = Workers::default();
@@ -2051,8 +2024,7 @@ pub(crate) mod tests {
         assert_eq!(workers.tasks(up(2)).len(), 1);
     }
 
-    /// A worker's background command has a card, and its output is read from that worker alone.
-    /// When the worker is gone the dialog keeps what it read and says no more can be.
+    /// Checks that a worker's background command has a card.
     #[test]
     #[ignore = "native GTK; run alone in an isolated display"]
     fn native_a_workers_background_output_is_read_from_it() {
@@ -2227,8 +2199,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// A closed worker's history is replayed with its scope asked before every event, as the
-    /// view does: what a later event adds is not lost to an early settling.
+    /// Checks that a closed worker's history is replayed with its scope asked before every event.
     #[test]
     fn a_closed_workers_replayed_history_is_settled_only_at_its_end() {
         let steps = vec![agent_core::event::PlanStep {
@@ -2364,7 +2335,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Choosing a run whose transcript was dropped reads it back from the backend.
+    /// Checks that choosing a run whose transcript was dropped reads it back from the backend.
     #[test]
     #[ignore = "native GTK layout; run alone in an isolated display"]
     fn native_a_dropped_run_is_read_back_when_chosen() {
@@ -2428,11 +2399,7 @@ pub(crate) mod tests {
         window.destroy();
     }
 
-    /// Every image of the thread and its workers is listed from the store's answer, and its link
-    /// goes to it: an earlier run's step, older than the steps the inspector first builds, is
-    /// opened and brought into view, in its own run though a later one has the same id and
-    /// image; a message of the thread closes what covers it; and one older than the loaded
-    /// history opens the stored conversation around it.
+    /// Checks that every image of the thread and its workers is listed from the store's answer.
     #[test]
     #[ignore = "native GTK layout; run alone in an isolated display"]
     fn native_an_images_link_goes_to_where_it_sits() {
@@ -3043,8 +3010,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// Dangerous permissive mode answers a live worker's approvals Allow, once each, and
-    /// nothing else: not its questions, not a card without Allow, not the root's own requests.
+    /// Dangerous permissive mode answers a live worker's approvals Allow, once each.
     fn bypass_allows_worker_requests_ui_checks() {
         let backend = Rc::new(Backend {
             actions: RefCell::new(Vec::new()),
@@ -3131,15 +3097,13 @@ pub(crate) mod tests {
         assert_eq!(backend.actions.borrow().len(), 2);
     }
 
-    /// Requests left open by run A of a process stay answerable once run B has started, by the
-    /// user and by dangerous permissive mode, and a resolution reported in run B settles the
-    /// card in run A's history.
+    /// Requests left open by run A of a process stay answerable once run B has started.
     fn requests_across_runs_ui_checks() {
         requests_across_runs(true);
         requests_across_runs(false);
     }
 
-    /// One view per answerer: the user's answer or dangerous permissive mode's.
+    /// Checks requests across runs for one answerer.
     fn requests_across_runs(by_user: bool) {
         let backend = Rc::new(Backend {
             actions: RefCell::new(Vec::new()),

@@ -1,4 +1,4 @@
-/// How the reading came to be: reported by the agent, or worked out by the app.
+/// How the reading came to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Source {
     #[default]
@@ -6,8 +6,7 @@ pub enum Source {
     Estimated,
 }
 
-/// How full the window is. `Warn` is at the warning threshold (75% unless the setting says
-/// otherwise) or at the agent's own auto-compact point when that comes first; `Hot` is at 90%.
+/// How full the window is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
     Ok,
@@ -30,9 +29,7 @@ impl Level {
     }
 }
 
-/// When the thread offers to compact: "Warn When Context Runs Low" in Settings, one setting for
-/// every thread. Stored as the percentage used (0 for never); the bar turns amber at the same
-/// point (at 75% when the offer is off).
+/// When the thread offers to compact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ContextWarning {
     Off,
@@ -50,7 +47,7 @@ impl ContextWarning {
         ContextWarning::At90,
     ];
 
-    /// The stored value: percent of the window used, 0 for never.
+    /// Returns the stored percentage.
     pub fn percent(self) -> u8 {
         match self {
             ContextWarning::Off => 0,
@@ -60,7 +57,7 @@ impl ContextWarning {
         }
     }
 
-    /// The choice a stored value names; `None` for any other number.
+    /// The choice a stored value names.
     pub fn from_percent(percent: u8) -> Option<Self> {
         Self::ALL.into_iter().find(|w| w.percent() == percent)
     }
@@ -70,7 +67,7 @@ impl ContextWarning {
         self != ContextWarning::Off
     }
 
-    /// Fraction of the window at which the bar warns: the threshold, or 75% when off.
+    /// Fraction of the window at which the bar warns.
     pub fn fraction(self) -> f64 {
         match self {
             ContextWarning::Off => Level::WARN_AT,
@@ -144,8 +141,7 @@ impl ContextMeter {
         self.window.filter(|w| *w > 0)
     }
 
-    /// Whether the agent reported anything: a window, or tokens used. Codex's 0 with no window
-    /// is its "no figure", not an empty thread.
+    /// Whether the agent reported anything.
     pub fn has_reading(&self) -> bool {
         self.window().is_some() || self.used > 0
     }
@@ -160,8 +156,7 @@ impl ContextMeter {
         own.map_or(threshold, |o| o.min(threshold))
     }
 
-    /// Whether the reading is past the warning point (`Warn` or `Hot`). An unknown window is
-    /// never low: nothing says how much is left.
+    /// Whether the reading is past the warning point.
     pub fn is_low(&self) -> bool {
         matches!(self.state(), ContextState::Known { level, .. } if level != Level::Ok)
     }
@@ -203,8 +198,7 @@ impl ContextMeter {
         }
     }
 
-    /// The header button's text: "37% left" ("~37% left" for an estimate), or a dim
-    /// "context ?" with no window.
+    /// The header button's text.
     pub fn text(&self) -> String {
         match self.percent_left() {
             Some(p) if self.is_estimate() => format!("~{p}% left"),
@@ -213,7 +207,7 @@ impl ContextMeter {
         }
     }
 
-    /// The popover's heading: the header's text, saying when it is an estimate.
+    /// The popover's heading.
     pub fn summary(&self) -> String {
         match self.state() {
             ContextState::Unknown => "Context size not reported".to_owned(),
@@ -224,7 +218,7 @@ impl ContextMeter {
         }
     }
 
-    /// What the window holds so far, for the panel and the tooltip: "50k / 200k", "1.2k tokens".
+    /// What the window holds so far, for the panel and the tooltip.
     pub fn used_text(&self) -> String {
         match self.window() {
             Some(w) => format!("{} / {}", format_tokens(self.used), format_tokens(w)),
@@ -266,8 +260,7 @@ impl ContextMeter {
         t
     }
 
-    /// What the offer to compact says while the reading is low: how much is left, and that
-    /// nothing happens until a button is pressed. `None` when it is not low.
+    /// What the offer to compact says while the reading is low.
     pub fn offer_text(&self) -> Option<String> {
         let ContextState::Known { left, .. } = self.state() else {
             return None;
@@ -294,19 +287,14 @@ impl ContextMeter {
     }
 }
 
-/// Offers once per crossing: the offer is made when a reading first passes the warning point,
-/// and again only after a reading below it (a compaction, a new agent or model) re-arms it. A
-/// reading with no window says nothing either way. Kept in memory only, per open thread: a
-/// reopened thread already past the point is primed from its history, not offered again.
+/// A latch that offers once per crossing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct WarnLatch {
     warned: bool,
 }
 
 impl WarnLatch {
-    /// A new reading (`None`: the gauge was cleared). True when the offer is to be shown now:
-    /// the first low reading since the last one that was not, with the warning on. A crossing
-    /// while the warning is off is still a crossing: turning it on later does not offer for it.
+    /// Takes a new reading and returns whether the offer is shown now.
     pub fn observe(&mut self, meter: Option<&ContextMeter>) -> bool {
         let Some(meter) = meter else {
             self.warned = false;
@@ -325,8 +313,7 @@ impl WarnLatch {
         meter.warning.enabled()
     }
 
-    /// Takes a reading without offering (history replayed, a changed threshold): one already
-    /// past the point counts as warned.
+    /// Takes a reading without offering.
     pub fn prime(&mut self, meter: Option<&ContextMeter>) {
         let Some(meter) = meter else {
             self.warned = false;
@@ -337,7 +324,7 @@ impl WarnLatch {
         }
     }
 
-    /// Whether the current crossing was already offered (or primed).
+    /// Whether the current crossing was already offered.
     pub fn warned(&self) -> bool {
         self.warned
     }
@@ -376,7 +363,7 @@ impl MeterAction {
     ];
 }
 
-/// One popover button: its words, and why it is off when it is.
+/// One popover button.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionRow {
     pub action: MeterAction,
@@ -385,8 +372,7 @@ pub struct ActionRow {
     pub reason: Option<String>,
 }
 
-/// The offer's buttons: the popover's Compact (where the agent has its own) and Continue, never
-/// the breakdown.
+/// The offer's buttons.
 pub fn offer_actions(compact_command: Option<&str>, agent: &str, running: bool) -> Vec<ActionRow> {
     actions(compact_command, agent, running, false)
         .into_iter()
@@ -394,9 +380,7 @@ pub fn offer_actions(compact_command: Option<&str>, agent: &str, running: bool) 
         .collect()
 }
 
-/// The popover's rows. `compact_command` is the agent's native one (`/compact`), if any.
-/// Compact and Continue wait for the turn to end; the breakdown only reads. An agent with no
-/// native command gets no Compact row, since compacting by hand-off is Continue.
+/// The popover's rows.
 pub fn actions(
     compact_command: Option<&str>,
     agent: &str,

@@ -28,8 +28,7 @@ pub struct Config {
 }
 
 impl Config {
-    /// A client of `endpoint` that presents `cap` for app instance `instance`, as process
-    /// `pid` running this build.
+    /// A client of `endpoint` that presents `cap` for app instance `instance`.
     pub fn new(endpoint: PathBuf, instance: InstanceNonce, cap: CapabilityToken, pid: u32) -> Self {
         Self {
             endpoint,
@@ -56,7 +55,7 @@ enum State {
     Degraded(ToolError),
 }
 
-/// Where a client stands, for a caller that cannot await (the Local runner's offers).
+/// Where a client stands, for a caller that cannot await.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
     Connecting,
@@ -79,8 +78,7 @@ pub struct Client {
 }
 
 impl Client {
-    /// Starts the connection actor on the current tokio runtime. `started` opens the welcome
-    /// deadline.
+    /// Starts the connection actor on the current tokio runtime.
     pub fn start(config: Result<Config, ToolError>, started: Instant) -> Self {
         let (commands, receiver) = mpsc::channel(COMMAND_QUEUE);
         let (state_tx, state) = watch::channel(State::Connecting);
@@ -103,7 +101,7 @@ impl Client {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Where it stands now, without waiting.
+    /// Returns the connection's current status.
     pub fn status(&self) -> Status {
         match self.state.borrow().clone() {
             State::Connecting => Status::Connecting,
@@ -162,8 +160,7 @@ impl Client {
     }
 }
 
-/// Cancels its call at the supervisor when the wait for it is dropped before the answer came
-/// (a deadline, the caller giving up); disarmed once answered.
+/// Cancels its call at the supervisor when the wait for it is dropped before.
 struct CancelOnDrop {
     id: u64,
     commands: mpsc::Sender<Command>,
@@ -319,7 +316,7 @@ async fn actor(
 
 const LENGTH_BYTES: usize = 4;
 
-/// One frame of at most `max_frame` bytes: [`MAX_FRAME`] until the welcome names the limit.
+/// One frame of at most `max_frame` bytes.
 async fn read_frame(
     reader: &mut (impl AsyncRead + Unpin),
     max_frame: usize,
@@ -349,8 +346,7 @@ async fn write_frame(
         .map_err(|_| lost())
 }
 
-/// A [`Client`] on a runtime thread of its own, for a synchronous caller (the Local runner).
-/// Dropping it ends the connection.
+/// A [`Client`] on a runtime thread of its own, for a synchronous caller.
 pub struct Blocking {
     handle: tokio::runtime::Handle,
     shutdown: Option<oneshot::Sender<()>>,
@@ -407,8 +403,7 @@ impl Blocking {
         self.client.status()
     }
 
-    /// Waits until the connection is ready or has failed, at most `limit`, on the client's own
-    /// state channel.
+    /// Waits until the connection is ready or has failed, at most `limit`.
     pub fn wait_ready(&self, limit: Duration) -> Status {
         let (tx, rx) = std::sync::mpsc::channel();
         let client = self.client.clone();
@@ -424,9 +419,7 @@ impl Blocking {
         self.client.next_id()
     }
 
-    /// Runs `call`: its answer ends the wait at once, and `stop` is looked at every 20 ms
-    /// until then. A stop drops the call, which cancels it at the supervisor (accepted
-    /// mutations are unchanged).
+    /// Runs `call`.
     pub fn call(&self, call: Call, stop: &mut dyn FnMut() -> bool) -> Waited {
         let (tx, rx) = std::sync::mpsc::channel();
         let client = self.client.clone();

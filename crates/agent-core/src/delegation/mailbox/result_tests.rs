@@ -1,6 +1,6 @@
 use super::*;
 
-/// The text a part carries, without its "[part i/n]" header and the omission note.
+/// The text a part carries.
 fn body(part: &str) -> &str {
     let text = part
         .strip_prefix("[part ")
@@ -123,8 +123,7 @@ fn a_cap_too_small_for_a_header_and_note_still_bounds_every_part() {
     }
 }
 
-/// The note's room is reserved for the most that can be cut, so the last part always ends with
-/// it, whole, at any cap that fits a header and a note, including where the count gains a digit.
+/// Checks that the note's room is reserved for the most that can be cut.
 #[test]
 fn the_omission_note_survives_every_boundary_of_a_cap_that_fits_it() {
     for cap in 96..=160 {

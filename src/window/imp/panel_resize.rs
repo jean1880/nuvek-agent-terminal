@@ -7,8 +7,7 @@ use gtk4::gdk;
 const BAND_BEFORE: f64 = 2.0;
 const BAND_AFTER: f64 = 6.0;
 
-/// A panel's width: the narrowest it gets, its default, the widest a drag makes it, and the
-/// width the user dragged it to.
+/// A panel's width.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct PanelWidth {
     pub(super) min: f64,
@@ -27,7 +26,7 @@ impl PanelWidth {
         }
     }
 
-    /// With a stored dragged width, held to the panel's range (a hand-edited value included).
+    /// With a stored dragged width, held to the panel's range.
     pub(super) fn with_dragged(self, width: Option<u32>) -> Self {
         Self {
             dragged: width.map(|w| f64::from(w).clamp(self.min, self.cap)),
@@ -35,44 +34,36 @@ impl PanelWidth {
         }
     }
 
-    /// The width the panel keeps: dragged, or its default.
+    /// Returns the width the panel keeps.
     pub(super) fn wanted(&self) -> f64 {
         self.dragged.unwrap_or(self.default)
     }
 
-    /// The panel's width in a view `total` pixels wide, as libadwaita lays it out: its own,
-    /// unless the view is narrower, never below its minimum.
+    /// The panel's width in a view `total` pixels wide.
     pub(super) fn width_in(&self, total: f64) -> f64 {
         total.min(self.wanted()).max(self.min)
     }
 
-    /// The whole view's share with its own width as the top: libadwaita gives the sidebar
-    /// `clamp(total × fraction, min, max)`, which is [`Self::width_in`] with a fraction of 1.
+    /// The whole view's share with its own width as the top.
     pub(super) fn apply(&self, split: &adw::OverlaySplitView) {
         split.set_min_sidebar_width(self.min);
         split.set_max_sidebar_width(self.wanted().max(self.min));
         split.set_sidebar_width_fraction(1.0);
     }
 
-    /// A drag's wanted width held to the panel's range, leaving `page_min` pixels of a view
-    /// `total` wide for the page (never below the range's bottom).
+    /// A drag's wanted width held to the panel's range.
     pub(super) fn clamp_drag(&self, wanted: f64, total: f64, page_min: f64) -> f64 {
         let top = self.cap.min(total - page_min).max(self.min);
         wanted.clamp(self.min, top).round()
     }
 }
 
-/// What the panel shows when its split view stops laying it over the page: what it showed
-/// there last (`docked`), or the overlay the user opened since (`shown_now`).
+/// What the panel shows when its split view stops laying it over the page.
 pub(super) fn shown_on_uncollapse(docked: bool, shown_now: bool) -> bool {
     docked || shown_now
 }
 
-/// Keeps `split`'s panel as the user left it through a resize. By itself libadwaita hides the
-/// sidebar when the view collapses and shows it again when it uncollapses, so a panel the user
-/// hid came back after a narrow spell. Pinned, it changes only here: hidden on collapse (an
-/// overlay never opens by itself), and on uncollapse shown only if it was shown beside the page
-/// before ([`shown_on_uncollapse`]). `shown` is whether it starts shown beside the page.
+/// Keeps `split`'s panel as the user left it through a resize.
 pub(super) fn keep_shown_through_collapse(split: &adw::OverlaySplitView, shown: bool) {
     split.set_pin_sidebar(true);
     let docked = Rc::new(Cell::new(shown));
@@ -96,8 +87,7 @@ pub(super) fn keep_shown_through_collapse(split: &adw::OverlaySplitView, shown: 
     });
 }
 
-/// Whether `x` is in the grab band of an edge at `edge`, the band leaning to the end side
-/// (`end_is_right`: left to right text).
+/// Whether `x` is in the grab band of an edge at `edge`.
 pub(super) fn in_band(x: f64, edge: f64, end_is_right: bool) -> bool {
     if end_is_right {
         (edge - BAND_BEFORE..=edge + BAND_AFTER).contains(&x)
@@ -106,8 +96,7 @@ pub(super) fn in_band(x: f64, edge: f64, end_is_right: bool) -> bool {
     }
 }
 
-/// The shown panel's inner edge in the split's coordinates, its width, and whether the panel is
-/// on the split's left.
+/// The shown panel's inner edge in the split's coordinates, its width.
 fn inner_edge(split: &adw::OverlaySplitView) -> Option<(f64, f64, bool)> {
     if !split.shows_sidebar() {
         return None;
@@ -122,16 +111,14 @@ fn inner_edge(split: &adw::OverlaySplitView) -> Option<(f64, f64, bool)> {
     Some((if on_left { x + width } else { x }, width, on_left))
 }
 
-/// Where a press at `x` would start a drag: the panel's width and side, or `None`.
+/// Where a press at `x` would start a drag.
 fn grab_at(split: &adw::OverlaySplitView, x: f64) -> Option<(f64, bool)> {
     let (edge, width, on_left) = inner_edge(split)?;
     let end_is_right = split.direction() != gtk4::TextDirection::Rtl;
     in_band(x, edge, end_is_right).then_some((width, on_left))
 }
 
-/// Lets the user size `split`'s panel by dragging its inner edge. `width` gives the panel's
-/// current range (read at each drag, so a change elsewhere is seen), `page_min` is what a drag
-/// leaves for the page, and `done` gets the final width when the drag ends.
+/// Lets the user size `split`'s panel by dragging its inner edge.
 pub(super) fn make_resizable(
     split: &adw::OverlaySplitView,
     width: impl Fn() -> PanelWidth + 'static,

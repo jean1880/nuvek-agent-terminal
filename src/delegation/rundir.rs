@@ -5,9 +5,7 @@ use super::seam::RuntimeDir;
 
 const NAME: &str = "agent-terminal";
 
-/// `$XDG_RUNTIME_DIR/agent-terminal`, created `0700` if absent, then proven by `lstat`: a
-/// directory, not a symlink, owned by this uid, mode `0700`. There is no `/tmp` fallback: an
-/// unset or relative `$XDG_RUNTIME_DIR` is refused. Blocking: run off the main thread.
+/// Returns the verified runtime folder.
 pub(crate) fn verified() -> Result<RuntimeDir, String> {
     let base = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
@@ -18,7 +16,7 @@ pub(crate) fn verified() -> Result<RuntimeDir, String> {
 
 pub(super) use agent_kit::fsutil::effective_uid;
 
-/// [`verified`] under `base`, for the owner `uid`.
+/// Verifies the runtime folder under `base` for the owner `uid`.
 pub(super) fn verified_in(base: &Path, uid: u32) -> Result<RuntimeDir, String> {
     let dir = base.join(NAME);
     match std::fs::DirBuilder::new().mode(0o700).create(&dir) {
@@ -30,8 +28,7 @@ pub(super) fn verified_in(base: &Path, uid: u32) -> Result<RuntimeDir, String> {
     Ok(RuntimeDir::from_verified(dir))
 }
 
-/// The `lstat` proof, used again before every overlay write: a real directory (never a symlink),
-/// owned by `uid`, mode exactly `0700`.
+/// The `lstat` proof, used again before every overlay write.
 pub(super) fn check(dir: &Path, uid: u32) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(dir)
         .map_err(|e| format!("cannot inspect {}: {e}", dir.display()))?;

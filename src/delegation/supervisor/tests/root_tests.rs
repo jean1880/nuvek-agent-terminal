@@ -4,9 +4,7 @@ use agent_core::event::{Envelope, Event};
 
 type Seen = Rc<RefCell<Vec<Envelope>>>;
 
-/// The root's fake Claude, in its own directory (the child's writes the shared one): it takes
-/// the handshake, ends Claude's prompt-less init turn, then logs every line it is sent and
-/// completes a turn for each prompt.
+/// The root's fake Claude, in its own directory.
 pub(super) struct Root {
     dir: PathBuf,
     pub(super) session: Rc<ChatSession>,
@@ -122,8 +120,7 @@ fn worker_of(receipt: &Value) -> WorkerId {
     WorkerId::parse(receipt["worker_id"].as_str().unwrap()).unwrap()
 }
 
-/// Long enough for anything the app would do on its own to have happened: what has not
-/// happened by then is not merely late.
+/// Long enough for anything the app would do on its own to have happened.
 pub(super) async fn settle() {
     glib::timeout_future(std::time::Duration::from_millis(1500)).await;
 }
@@ -138,8 +135,7 @@ async fn completed(sup: &Rc<Supervisor>, worker: &WorkerId) {
     .await;
 }
 
-/// A child's finished run and its report to an idle root reach the root's mailbox only: no
-/// turn is started, no notice posted. The root reads them when it asks.
+/// Checks that a child's finished run and its report to an idle root reach the root's mailbox.
 #[test]
 fn an_idle_root_is_never_prompted_by_its_childs_result_or_report() {
     in_context(async {
@@ -199,9 +195,7 @@ fn an_idle_root_is_never_prompted_by_its_childs_result_or_report() {
     });
 }
 
-/// The sidebar reads a root's count of messages it was not shown again when one of its workers'
-/// messages commits (a finished run's result, a sent report) and when a page shows the root its
-/// messages. The root's own message to a child, and a page with nothing new, ask for nothing.
+/// Checks that a root's unread count is read again when its workers' messages arrive or are shown.
 #[test]
 fn a_roots_unread_count_is_read_again_when_its_workers_messages_arrive_or_are_shown() {
     in_context(async {
@@ -262,10 +256,7 @@ fn a_roots_unread_count_is_read_again_when_its_workers_messages_arrive_or_are_sh
     });
 }
 
-/// A Claude child's startup check runs a turn of its own before its task is sent. The parent's
-/// page never shows that turn: its "turn completed" would name the task's run as completed, with
-/// no result, before the task even began, and a parent reading it would stop waiting. The turn
-/// stays in the child's own transcript.
+/// Checks that a Claude child's startup check runs a turn of its own before its task is sent.
 #[test]
 fn a_page_never_shows_the_startup_check_as_the_tasks_run_ending() {
     in_context(async {
@@ -316,8 +307,7 @@ fn a_page_never_shows_the_startup_check_as_the_tasks_run_ending() {
     });
 }
 
-/// An unattended (dangerous permissive) root lends its children Accept edits, so an overnight
-/// run can start workers that write inside their leases; leaving Bypass for Ask takes it back.
+/// Checks that an unattended root lends its children Accept edits.
 #[test]
 fn a_root_in_dangerous_permissive_mode_may_start_accept_edits_workers() {
     use agent_core::delegation::authority::permits;

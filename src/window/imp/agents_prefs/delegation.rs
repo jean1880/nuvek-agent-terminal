@@ -3,8 +3,7 @@ use agent_kit::delegation_config::{self, Action};
 use std::cell::Cell;
 use std::path::PathBuf;
 
-/// The master switch, each agent's switch and the registration row, so a change to one shows
-/// on the others. `quiet` is set while code moves a switch: its handler then does nothing.
+/// The master switch, each agent's switch and the registration row.
 pub(super) struct Switches {
     master: RefCell<Option<glib::WeakRef<adw::SwitchRow>>>,
     agents: RefCell<Vec<(Driver, glib::WeakRef<adw::SwitchRow>)>>,
@@ -31,7 +30,7 @@ impl Switches {
             .find(|(d, _)| *d == driver)
             .and_then(|(_, row)| row.upgrade())
     }
-    /// Registers `driver`'s own switch (built after the master one).
+    /// Registers `driver`'s own switch.
     pub(super) fn add_agent(&self, driver: Driver, row: &adw::SwitchRow) {
         self.agents.borrow_mut().push((driver, row.downgrade()));
     }
@@ -48,27 +47,23 @@ impl Switches {
             .find(|(i, _)| i == id)
             .and_then(|(_, row)| row.upgrade())
     }
-    /// Whether code is moving a switch right now (its handler should do nothing).
+    /// Whether code is moving a switch right now.
     pub(super) fn quiet(&self) -> bool {
         self.quiet.get()
     }
 }
 
-/// Something with its own "available for delegation" switch: one of the vendor agents (one
-/// profile each) or one Local server (any number, each its own profile).
+/// Something with its own "available for delegation" switch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Unit {
     Agent(Driver),
     Server(String),
 }
 
-/// One unit's state for the master switch: its name, whether it is switched off in Settings,
-/// and whether it is available for delegation.
+/// One unit's state for the master switch.
 pub(super) type UnitState = (String, bool, bool);
 
-/// The master switch's text, and whether it is on: on only when every enabled agent and every
-/// enabled Local server is available for delegation. Pure, so the mixed case is testable without
-/// GTK.
+/// Returns the master switch's text and whether it is on.
 pub(super) fn master_state(agents: &[UnitState]) -> (bool, String) {
     let enabled: Vec<_> = agents.iter().filter(|(_, disabled, _)| !disabled).collect();
     let on: Vec<&str> = enabled
@@ -103,8 +98,7 @@ pub(super) fn master_state(agents: &[UnitState]) -> (bool, String) {
 }
 
 impl AgentTerminalWindow {
-    /// The delegation state now of each vendor agent and of each Local server (per profile, as
-    /// the Local agent has any number): what the master switch counts.
+    /// The delegation state now of each vendor agent and of each Local server.
     fn delegation_units(&self) -> Vec<(Unit, UnitState)> {
         let mut out: Vec<(Unit, UnitState)> = Driver::ALL
             .into_iter()
@@ -137,9 +131,7 @@ impl AgentTerminalWindow {
             .collect()
     }
 
-    /// Makes the Local server `id` available for delegation or not: saved at once, its switch and
-    /// the master one put in step. A server stays refused as a delegation target until the
-    /// routes admit the Local agent; the switch records the choice either way.
+    /// Makes the Local server `id` available for delegation or not.
     pub(super) fn set_server_delegation(&self, id: &str, on: bool, switches: &Rc<Switches>) {
         self.edit_server(id, |p| p.available_for_delegation = on);
         let saved = self
@@ -153,10 +145,7 @@ impl AgentTerminalWindow {
         self.refresh_master_switch(switches);
     }
 
-    /// Puts the master switch and its text in step with the saved settings. The switch itself
-    /// moves on the next idle, never from inside a switch's own change: GObject holds a nested
-    /// change's notification until the outer one ends, so it would arrive after `quiet` was
-    /// cleared and be taken for the user's click (turning every agent back off).
+    /// Puts the master switch and its text in step with the saved settings.
     pub(super) fn refresh_master_switch(&self, switches: &Rc<Switches>) {
         let Some(master) = switches.master.borrow().as_ref().and_then(|m| m.upgrade()) else {
             return;
@@ -179,10 +168,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Makes `driver` available for delegation or not, as its own switch or the master one
-    /// asked. Claude and Codex save at once. Antigravity is saved on only once its
-    /// registration review is applied (or found ready); declined or failed, it stays off, and
-    /// turning it off offers Remove. Both switches end in step with what was saved.
+    /// Makes `driver` available for delegation or not.
     pub(super) fn set_agent_delegation(&self, driver: Driver, on: bool, switches: &Rc<Switches>) {
         let settle = {
             let (window, switches) = (self.obj().downgrade(), switches.clone());
@@ -258,8 +244,7 @@ impl AgentTerminalWindow {
         );
     }
 
-    /// "Agents can use each other as sub-agents": turns every enabled agent's delegation on or
-    /// off together (Antigravity through its review).
+    /// Builds the master delegation row.
     fn master_delegation_row(&self, switches: &Rc<Switches>) -> adw::SwitchRow {
         let row = adw::SwitchRow::builder()
             .title("Agents can use each other as sub-agents")
@@ -294,10 +279,7 @@ impl AgentTerminalWindow {
         row
     }
 
-    /// "Run worker commands without asking inside their sandbox": read when a worker is spawned
-    /// (`AppServices::sandboxed_commands`). Turned on, it applies to workers spawned afterwards;
-    /// turned off, it narrows running workers at once too (`withdraw_worker_sandboxes`), for good.
-    /// A security switch, so it is written at once.
+    /// Builds the worker sandbox row.
     fn worker_sandbox_row(&self) -> adw::SwitchRow {
         self.config_switch(
             "Run worker commands without asking inside their sandbox",
@@ -429,7 +411,7 @@ impl AgentTerminalWindow {
         self.review_delegation_registration(action, dialog, row, |_| {});
     }
 
-    /// The Test button: the strict registration check plus the headless bridge handshake.
+    /// Runs the delegation registration test.
     fn test_delegation_registration(&self, row: glib::WeakRef<adw::ActionRow>) {
         let profile = self.agent_profile_now(Driver::Agy);
         let profile_name = profile.name.clone();
@@ -465,8 +447,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Fills the registration row with the strict check's verdict, without the bridge
-    /// handshake (that starts a process; the Test button runs it).
+    /// Fills the registration row with the strict check's verdict.
     pub(super) fn check_delegation_registration(&self, row: glib::WeakRef<adw::ActionRow>) {
         let profile = self.agent_profile_now(Driver::Agy);
         let clear = self.config.borrow().clear_env.clone();
@@ -487,9 +468,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Previews `action` on the Antigravity profile's registration, listing any permission
-    /// repairs, and applies it only from its review dialog. `done` gets the outcome once:
-    /// `Ready` when nothing needed changing or the change was applied.
+    /// Previews `action` on the Antigravity profile's registration.
     pub(super) fn review_delegation_registration(
         &self,
         action: Action,
@@ -566,9 +545,7 @@ impl AgentTerminalWindow {
 
 use agent_kit::paths::tilde;
 
-/// The review of a registration plan: a Target | Change table, one row per file or folder in
-/// the order Apply changes them, then Cancel and Apply. The receiver gets `true` only for
-/// Apply; Cancel, Escape and closing the dialog all mean no.
+/// The review of a registration plan.
 fn review_dialog(
     plan: &delegation_config::Preview,
     profile_name: &str,
@@ -718,8 +695,7 @@ fn registration_status(preview: &Result<delegation_config::Preview, String>) -> 
     }
 }
 
-/// What a registration job works on: the Antigravity profile's verified home, the app's
-/// delegation state under it, this executable, and the profile's launch environment.
+/// What a registration job works on.
 struct RegistrationCtx {
     home: PathBuf,
     state: PathBuf,
@@ -727,9 +703,7 @@ struct RegistrationCtx {
     launch: crate::agent_proc::AgentEnv,
 }
 
-/// Resolves `profile`'s [`RegistrationCtx`], then runs `job` on it off the main thread. A
-/// context that cannot be resolved is an `Err` saying why; a job that panics, "Registration
-/// worker failed".
+/// Resolves `profile`'s [`RegistrationCtx`].
 async fn registration_job<T: Send + 'static>(
     profile: Profile,
     clear: Vec<String>,
@@ -856,8 +830,7 @@ mod tests {
         }
     }
 
-    /// Local servers count one by one, by name: one server left off keeps the master off and is
-    /// named, a switched-off server counts for nothing, and any number of servers can be added.
+    /// Checks that Local servers count one by one, by name.
     #[test]
     fn local_servers_count_per_profile_not_per_agent() {
         let vendors = [

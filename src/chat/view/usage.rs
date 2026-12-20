@@ -44,12 +44,12 @@ impl Severity {
     }
 }
 
-/// `43 %`, rounded, never above 100.
+/// Formats a used share as a rounded percentage.
 pub fn percent_text(used: f64) -> String {
     format!("{} %", (used.clamp(0.0, 1.0) * 100.0).round() as u32)
 }
 
-/// `Gemini Models · Weekly` or just `Weekly`.
+/// Returns a window's title.
 pub fn window_title(w: &QuotaWindow) -> String {
     match &w.group {
         Some(g) => format!("{g} · {}", w.label),
@@ -57,15 +57,13 @@ pub fn window_title(w: &QuotaWindow) -> String {
     }
 }
 
-/// `resets in 3 h 47 min`, when the window has a parseable reset time.
+/// Returns the reset time text of a window.
 pub fn resets_text(w: &QuotaWindow, now: i64) -> Option<String> {
     let at = parse_rfc3339(w.resets_at.as_deref()?)?;
     Some(resets_in_text(at - now))
 }
 
-/// The windows the compact meter shows: the most-used non-weekly window and the
-/// most-used weekly one (a per-model week such as "Weekly (Fable)" counts as weekly). Labels come
-/// from the adapters, which name every weekly window "Weekly…".
+/// The windows the compact meter shows.
 pub fn split_windows(windows: &[QuotaWindow]) -> (Option<&QuotaWindow>, Option<&QuotaWindow>) {
     let most = |weekly: bool| {
         windows
@@ -148,8 +146,7 @@ impl Drop for UsageIndicator {
 }
 
 impl UsageIndicator {
-    /// `filter`: show only this agent (the chat header follows the thread's agent); `None`
-    /// shows both. Repaints on every [`AccountStatus`] change.
+    /// Creates the usage meter for an optional agent filter.
     pub fn new(status: Rc<AccountStatus>, filter: Option<Driver>) -> Rc<Self> {
         super::load_style();
         let root = gtk4::MenuButton::new();
@@ -210,8 +207,7 @@ impl UsageIndicator {
         &self.root
     }
 
-    /// Lists the agents one under another rather than side by side (the sidebar, which is
-    /// narrow).
+    /// Lists the agents one under another.
     pub fn stack_agents(&self) {
         self.compact.set_orientation(gtk4::Orientation::Vertical);
         self.compact.set_spacing(4);
@@ -239,8 +235,7 @@ impl UsageIndicator {
         self.schedule_boundary(&shown, now_epoch());
     }
 
-    /// Replaces the pending boundary repaint with one at the next moment a shown reading
-    /// changes freshness (none when nothing will).
+    /// Replaces the pending boundary repaint with one at the next moment a shown reading.
     fn schedule_boundary(&self, shown: &[(Driver, Snapshot)], now: i64) {
         if let Some(old) = self.boundary.take() {
             old.remove();
@@ -294,19 +289,18 @@ impl UsageIndicator {
         }
     }
 
-    /// Calls `f` after every repaint, when the indicator may have changed size (a container
-    /// that fixes its own size, such as the chat header's, re-fits to it).
+    /// Calls `f` after every repaint, when the indicator may have changed size.
     pub fn connect_repainted(&self, f: impl Fn() + 'static) {
         self.on_repaint.borrow_mut().push(Box::new(f));
     }
 }
 
-/// How a snapshot's reading may be shown at `now` (see [`crate::freshness`]).
+/// How a snapshot's reading may be shown at `now`.
 pub fn reading_freshness(snap: &Snapshot, now: i64) -> Freshness {
     freshness(age_of(snap.read_at, now), ACCOUNT_TTL)
 }
 
-/// `14:32`, local time, for a reading taken at `at`.
+/// Formats a reading time as a local clock time.
 fn clock(at: i64) -> String {
     gtk4::glib::DateTime::from_unix_local(at)
         .and_then(|t| t.format("%H:%M"))
@@ -314,8 +308,7 @@ fn clock(at: i64) -> String {
         .unwrap_or_default()
 }
 
-/// The line saying when an agent's usage was read: `Updated 14:32` while Fresh, `Last read 14:32
-/// (38 min ago)` once Aging, and for Expired data that was once read, why it is not shown.
+/// The line saying when an agent's usage was read.
 pub fn reading_text(snap: &Snapshot, now: i64) -> Option<String> {
     let at = snap.read_at?;
     let age = age_of(Some(at), now).unwrap_or(0);
@@ -330,9 +323,7 @@ pub fn reading_text(snap: &Snapshot, now: i64) -> Option<String> {
     })
 }
 
-/// Whether the agent's usage is drawn loading: a probe of it runs and there is nothing to show
-/// (never read, no window, or too old to show). Old data that can still be shown stays shown
-/// while it refreshes; a signed-out agent says so instead.
+/// Whether the agent's usage is drawn loading.
 pub fn is_loading(snap: &Snapshot, now: i64) -> bool {
     snap.probing
         && !snap.signed_out
@@ -341,12 +332,12 @@ pub fn is_loading(snap: &Snapshot, now: i64) -> bool {
 
 const LOADING_TEXT: &str = "Checking…";
 
-/// The loading meter's tooltip.
+/// Returns the loading meter's tooltip.
 pub fn loading_tooltip(agent: &str) -> String {
     format!("{agent} · Checking usage…")
 }
 
-/// The "Unknown" meter's tooltip: always says why there is nothing to show.
+/// Returns the "Unknown" meter's tooltip.
 pub fn unknown_tooltip(agent: &str, read: Option<&str>) -> String {
     match read {
         Some(read) => format!("{agent} · {read}"),
@@ -354,7 +345,7 @@ pub fn unknown_tooltip(agent: &str, read: Option<&str>) -> String {
     }
 }
 
-/// The severity class a value is drawn with: an Aging reading never gets the healthy colour.
+/// The severity class a value is drawn.
 fn shown_class(used: f64, aging: bool) -> &'static str {
     match severity(used) {
         Severity::Normal if aging => "usage-stale",
@@ -362,8 +353,7 @@ fn shown_class(used: f64, aging: bool) -> &'static str {
     }
 }
 
-/// How many rows the loaded meter will draw: one per window kind the last reading had, else
-/// both, the usual shape.
+/// How many rows the loaded meter will draw.
 fn expected_rows(windows: &[QuotaWindow]) -> usize {
     match split_windows(windows) {
         (None, None) => 2,
@@ -371,8 +361,7 @@ fn expected_rows(windows: &[QuotaWindow]) -> usize {
     }
 }
 
-/// The loading text laid out as the loaded meter's rows (same spacing, same text style), so the
-/// meter keeps its height when the reading arrives: "Checking…" on the first, blank lines below.
+/// The loading text laid out as the loaded meter's rows.
 fn loading_rows(windows: &[QuotaWindow]) -> gtk4::Box {
     let rows = gtk4::Box::new(gtk4::Orientation::Vertical, 1);
     rows.set_valign(gtk4::Align::Center);
@@ -383,10 +372,7 @@ fn loading_rows(windows: &[QuotaWindow]) -> gtk4::Box {
     rows
 }
 
-/// Accent dot + one thin row per window kind, labelled by its length, with a bar and percentage.
-/// Only a Fresh reading is drawn as is; an Aging one is muted (never green) with when it was
-/// read; an Expired one is the could-not-read state ("Unknown"), unless a probe is fetching one,
-/// which draws the agent's dot spinning ([`is_loading`]).
+/// Accent dot + one thin row per window kind, labelled by its length.
 fn compact_form(driver: Driver, snap: &Snapshot, now: i64) -> gtk4::Box {
     let b = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
     b.add_css_class(accent_class(driver));
@@ -737,8 +723,7 @@ pub(crate) mod tests {
             .is_some_and(|t| t.starts_with("Could not read recently")));
     }
 
-    /// Loading is a probe fetching what is not there to show; shown data, a signed-out agent and
-    /// a probe that ended are never drawn loading.
+    /// Checks that loading is a probe fetching what is not there to show.
     #[test]
     fn only_a_probe_with_nothing_to_show_is_drawn_loading() {
         let now = 1_800_000_000;

@@ -7,8 +7,7 @@ use agent_core::provider::{
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BODY: u64 = 2 * 1024 * 1024;
 
-/// The model ids `provider` serves. `key` is the value of its key variable, sent as a bearer
-/// token when set; it never appears in an error. The error says what failed, for the user.
+/// Returns the model ids `provider` serves.
 pub fn fetch(
     provider: &ModelProvider,
     key: Option<&str>,
@@ -51,10 +50,7 @@ pub fn fetch(
 const MAX_DETAILED: usize = 50;
 const DETAIL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// [`fetch`], then what the server says of each model where it says it: Ollama's
-/// `POST /api/show` (its `capabilities`), LM Studio's `GET /api/v1/models` (`type`,
-/// `trained_for_tool_use`). Any other server, or a detail request that fails, leaves a model to
-/// its name ([`ModelInfo::by_name`]): the list itself never fails for want of details.
+/// Fetches the models and what the server says of each.
 pub fn fetch_info(
     provider: &ModelProvider,
     key: Option<&str>,
@@ -133,8 +129,7 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
 
-    /// Serves one request on a loopback port with `status` and `body`, and hands back the
-    /// request's head.
+    /// Serves one request on a loopback port with `status` and `body`.
     fn serve_once(status: &str, body: &str) -> (String, std::thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -209,8 +204,7 @@ mod tests {
         assert!(!err.contains("k-secret"));
     }
 
-    /// Serves `n` requests on a loopback port, each answered by `reply(head, body)` with a status
-    /// line and a JSON body.
+    /// Serves `n` requests on a loopback port.
     fn serve_many(
         n: usize,
         reply: fn(&str, &str) -> (&'static str, String),

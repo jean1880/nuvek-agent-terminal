@@ -18,9 +18,7 @@ pub const MAX_CHILD_MCP_TOOLS_PER_SERVER: usize = 64;
 pub const MAX_CHILD_MCP_TOTAL_TOOLS: usize = 128;
 pub const MAX_CHILD_MCP_TOOL_NAME_LEN: usize = 128;
 
-/// One explicit stdio MCP server and exact tool allowlist granted to a delegated Claude child.
-///
-/// Selected tools are operator-trusted and may carry external side effects even in plan mode.
+/// One explicit stdio MCP server and exact tool allowlist granted to a delegated.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChildMcpServer {
@@ -122,7 +120,7 @@ impl ChildMcpServer {
     }
 }
 
-/// Transport kind of an inherited Claude MCP server (for safe `Debug` without leaking secrets).
+/// Transport kind of an inherited Claude MCP server.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InheritedMcpTransport {
     Stdio,
@@ -130,11 +128,7 @@ pub enum InheritedMcpTransport {
     Sse,
 }
 
-/// One inherited MCP server definition copied from the user's Claude configuration
-/// (`~/.claude.json` or `.mcp.json`).
-///
-/// `Debug` intentionally omits `config` because stdio `env` and http/sse `headers` may hold
-/// credentials.
+/// One inherited MCP server definition copied from the user's Claude configuration.
 #[derive(Clone, PartialEq, Eq)]
 pub struct InheritedMcpServer {
     pub name: String,
@@ -151,9 +145,7 @@ impl std::fmt::Debug for InheritedMcpServer {
     }
 }
 
-/// The folder an inherited server starts in: its own `cwd`, else `folder` (the root thread's).
-/// A relative `cwd` is taken from `folder` too: the agent would take it from the worker's
-/// worktree, which the worker writes.
+/// The folder an inherited server starts.
 pub fn inherited_mcp_cwd(folder: &str, own: Option<&str>) -> String {
     match own.filter(|cwd| !cwd.is_empty()) {
         Some(cwd) if cwd.starts_with('/') => cwd.to_owned(),
@@ -164,8 +156,7 @@ pub fn inherited_mcp_cwd(folder: &str, own: Option<&str>) -> String {
 
 const ENV_PROGRAM: &str = "/usr/bin/env";
 
-/// The arguments of [`ENV_PROGRAM`] that run `command` in `cwd`; `None` when it cannot
-/// (`env` would read a name holding `=` as a variable).
+/// The arguments of [`ENV_PROGRAM`] that run `command` in `cwd`.
 fn chdir_args(cwd: &str, command: &str) -> Option<[String; 3]> {
     (!command.contains('=')).then(|| {
         [
@@ -181,11 +172,7 @@ fn shell_quoted(text: &str) -> String {
 }
 
 impl InheritedMcpServer {
-    /// Makes this Claude definition start in `folder` ([`inherited_mcp_cwd`]). Claude starts an
-    /// MCP process in the worker's folder, where `npx`, `uv run` or `python -m` would load what
-    /// the worker wrote, and its `--mcp-config` names no folder: a stdio command is run through
-    /// `env --chdir`, and a `headersHelper` shell command changes folder first. `false` when the
-    /// command cannot be run that way (`env` would read a name holding `=` as a variable).
+    /// Makes this Claude definition start in `folder`.
     pub fn start_in(&mut self, folder: &str) -> bool {
         let own = self.config.remove("cwd");
         let cwd = inherited_mcp_cwd(folder, own.as_ref().and_then(Value::as_str));
@@ -239,9 +226,6 @@ fn plain_str<'a>(obj: &'a Map<String, Value>, key: &str) -> Option<&'a str> {
 }
 
 /// Validates a single `mcpServers.<name>` entry from `~/.claude.json` or `.mcp.json`.
-///
-/// Only stdio and http/sse shapes that Claude accepts are kept; `agent_terminal` and
-/// invalid or unsupported shapes return `None`.
 pub fn parse_inherited_mcp_server(name: &str, value: &Value) -> Option<InheritedMcpServer> {
     if !is_valid_inherited_server_name(name) {
         return None;
@@ -298,9 +282,7 @@ pub fn parse_inherited_mcp_server(name: &str, value: &Value) -> Option<Inherited
     })
 }
 
-/// Extracts all accepted stdio/http/sse servers from a JSON `mcpServers` object and counts
-/// entries skipped because their name falls outside the ASCII allow-list (excluding the reserved
-/// `agent_terminal` / `agent-terminal` names, which are skipped quietly).
+/// Extracts all accepted stdio/http/sse servers from a JSON `mcpServers` object.
 pub fn parse_claude_mcp_servers_map(map: &Map<String, Value>) -> (Vec<InheritedMcpServer>, usize) {
     let mut servers = Vec::new();
     let mut skipped_invalid_names = 0usize;
@@ -327,8 +309,7 @@ fn normalize_project_key(path: &str) -> &str {
     }
 }
 
-/// User approval settings for repo-root `.mcp.json` servers from `~/.claude.json`
-/// (`projects["<abs path>"]`).
+/// User approval settings for repo-root `.mcp.json` servers from `~/.claude.json`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProjectMcpApproval {
     pub enable_all_project_mcp_servers: bool,
@@ -337,14 +318,14 @@ pub struct ProjectMcpApproval {
 }
 
 impl ProjectMcpApproval {
-    /// Whether `name` from the repository's `.mcp.json` is approved by the user for this project.
+    /// Whether `name` from the repository's `.mcp.json` is approved by the user for this.
     pub fn approves(&self, name: &str) -> bool {
         !self.disabled_mcpjson_servers.contains(name)
             && (self.enable_all_project_mcp_servers || self.enabled_mcpjson_servers.contains(name))
     }
 }
 
-/// Result of parsing `~/.claude.json` for inherited MCP servers and project `.mcp.json` approvals.
+/// Result of parsing `~/.claude.json` for inherited MCP servers and project.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParsedClaudeJsonMcp {
     pub user: Vec<InheritedMcpServer>,
@@ -363,13 +344,7 @@ fn extend_string_set(entry: &Value, key: &str, out: &mut BTreeSet<String>) {
     }
 }
 
-/// Extracts user-level and per-project `mcpServers` plus `.mcp.json` approval state from a parsed
-/// `~/.claude.json` document.
-///
-/// `project_folders` is checked in order (for example, `[repo_root, worker_dir]`); later entries
-/// override earlier ones on matching server names. The `.mcp.json` approval fields are taken only
-/// from entries matching `approval_folders` (the repository root, whose `.mcp.json` is the one
-/// read): a worker's own folder never vouches for the repository's file.
+/// Extracts user-level and per-project `mcpServers` plus `.mcp.json` approval state.
 pub fn parse_claude_json_mcp_servers(
     doc: &Value,
     project_folders: &[&str],
@@ -429,8 +404,7 @@ pub fn parse_claude_json_mcp_servers(
     out
 }
 
-/// Extracts user-approved `mcpServers` from a parsed repo-root `.mcp.json` document, skipping
-/// unapproved or disabled entries quietly and counting approved entries with unsupported names.
+/// Extracts user-approved `mcpServers` from a parsed repo-root `.mcp.json` document.
 pub fn parse_mcp_json_servers(
     doc: &Value,
     approval: &ProjectMcpApproval,
@@ -458,8 +432,7 @@ pub fn parse_mcp_json_servers(
     (servers, skipped_invalid_names)
 }
 
-/// Merges layers of inherited MCP servers in precedence order (later layers win on the same
-/// normalised server key, case-insensitively with `-` ≡ `_`, while preserving deterministic order).
+/// Merges layers of inherited MCP servers in precedence order.
 pub fn merge_inherited_mcp_servers(
     layers: impl IntoIterator<Item = Vec<InheritedMcpServer>>,
 ) -> Vec<InheritedMcpServer> {
@@ -475,8 +448,7 @@ pub fn merge_inherited_mcp_servers(
     by_key.into_values().collect()
 }
 
-/// Validated, immutable snapshot of extra child MCP server grants (explicit `child_mcp_servers`
-/// and inherited root servers) for one process generation.
+/// Validated, immutable snapshot of extra child MCP server grants for one process.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChildMcpGrants {
     servers: Vec<ChildMcpServer>,
@@ -512,9 +484,7 @@ impl ChildMcpGrants {
         })
     }
 
-    /// Adds inherited MCP servers from the root's Claude configuration. Explicit `child_mcp_servers`
-    /// grants take precedence over inherited servers with the same normalised name
-    /// (case-insensitive, `-` ≡ `_`), and `agent_terminal` is always skipped.
+    /// Adds inherited MCP servers from the root's Claude configuration.
     pub fn with_inherited(mut self, inherited: Vec<InheritedMcpServer>) -> Self {
         let explicit_keys: BTreeSet<String> = self
             .servers
@@ -535,9 +505,7 @@ impl ChildMcpGrants {
         self
     }
 
-    /// Makes every explicit grant start in `folder`, the root thread's, as an inherited server
-    /// does ([`InheritedMcpServer::start_in`]): Claude starts it in the worker's folder. How
-    /// many were left out, their command holding `=`.
+    /// Makes every explicit grant start in `folder`, the root thread's.
     pub fn start_explicit_in(&mut self, folder: &str) -> usize {
         let before = self.servers.len();
         self.servers.retain_mut(|server| {
@@ -582,7 +550,7 @@ impl ChildMcpGrants {
         self.inherited.iter().any(|s| s.name == name)
     }
 
-    /// Whether exact `(server, tool)` is explicitly allowed by this snapshot's `child_mcp_servers`.
+    /// Whether an exact tool name is explicitly allowed by this snapshot's `child_mcp_servers`.
     pub fn allows_tool(&self, server: &str, tool: &str) -> bool {
         self.servers
             .iter()
@@ -600,9 +568,7 @@ impl ChildMcpGrants {
     }
 }
 
-/// What a delegated Codex worker takes from the root user's Codex configuration, decided from
-/// one `config/read` result (`includeLayers: true`). Holds names only: no definition, `env` or
-/// header is kept.
+/// What a delegated Codex worker takes from the root user's Codex configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CodexChildMcp {
     pub grants: ChildMcpGrants,
@@ -625,8 +591,7 @@ const CODEX_DEFINITION_KEYS: &[&str] = &[
     "env_http_headers",
 ];
 
-/// Whether the effective definition says what the user's layers say, key for key. An absent
-/// key, `null`, `[]` and `{}` are the same nothing: Codex fills some in.
+/// Whether the effective definition says what the user's layers say, key for key.
 fn codex_definition_is_the_users(effective: &Value, user: &Value) -> bool {
     let said = |server: &Value, key: &str| {
         server.get(key).cloned().filter(|value| match value {
@@ -641,7 +606,7 @@ fn codex_definition_is_the_users(effective: &Value, user: &Value) -> bool {
         .all(|key| said(effective, key) == said(user, key))
 }
 
-/// Lays `under`, a lower layer's table, beneath `over`, as Codex merges layers.
+/// Lays `under`, a lower layer's table, beneath `over`.
 fn codex_merge_under(over: &mut Value, under: &Value) {
     if let (Value::Object(over), Value::Object(under)) = (over, under) {
         for (key, value) in under {
@@ -666,12 +631,7 @@ const CODEX_TRUSTED_LAYERS: &[&str] = &[
     "legacyManagedConfigTomlFromMdm",
 ];
 
-/// The `-c` value that has a Codex child load no project configuration: its folder `cwd` and
-/// every folder above it marked untrusted, so no `.codex/` there adds MCP servers, hooks, exec
-/// rules or sandbox settings, and `thread/start` records no trust in the user's file. Codex asks
-/// about each configuration folder by its own path first, so this also outweighs the trust the
-/// user's file gives the repository. Keys are JSON strings, which TOML reads as basic strings.
-/// `None` for a folder that is not absolute.
+/// The `-c` value that has a Codex child load no project configuration.
 pub fn codex_distrust_override(cwd: &str) -> Option<String> {
     let entries: Vec<String> = std::path::Path::new(cwd)
         .is_absolute()
@@ -686,11 +646,7 @@ pub const CODEX_BRIDGE_CONFIGURED: &str = "Not started: a Codex configuration la
      folder (such as .codex/config.toml) configures agent_terminal, the server that holds this \
      worker's delegation credential. Only your own config.toml may name it.";
 
-/// Whether the layers of a `config/read` result leave our own server alone. Codex merges layers
-/// key by key, so any other one naming it could add to what the launch sets: `env`
-/// (`LD_PRELOAD`), `env_vars`, `cwd` or tool filters on the process that holds the delegation
-/// credential. Only the user's own file and the launch's `-c` flags may name it, in any spelling.
-/// `None` when the result does not list its layers.
+/// Whether the layers of a `config/read` result leave our own server alone.
 pub fn codex_bridge_layers_ok(result: &Value) -> Option<bool> {
     let mut ok = true;
     for layer in result.get("layers")?.as_array()? {
@@ -710,12 +666,7 @@ pub fn codex_bridge_layers_ok(result: &Value) -> Option<bool> {
     Some(ok)
 }
 
-/// The inherited servers of a `config/read` result: those the user's own layer
-/// (`$CODEX_HOME/config.toml`) defines, enabled in the effective configuration, mentioned by no
-/// untrusted layer, and whose effective definition is the user's. Codex merges layers key by
-/// key, so a project table of the same name could replace the command of the user's server:
-/// such a server is left out whole. `None` when the result does not say where its servers come
-/// from.
+/// The inherited servers of a `config/read` result.
 pub fn codex_child_mcp(result: &Value, explicit: &ChildMcpGrants) -> Option<CodexChildMcp> {
     let config = result.get("config")?.as_object()?;
     let effective = match config.get("mcp_servers") {
@@ -803,9 +754,7 @@ pub fn codex_child_mcp(result: &Value, explicit: &ChildMcpGrants) -> Option<Code
     Some(out)
 }
 
-/// The approval policy of a sandboxed plan Codex worker that inherited MCP servers, in place of
-/// its `never`, under which Codex would refuse their calls itself: only MCP questions reach the
-/// app and everything else is still refused. Needs the `experimentalApi` capability.
+/// The approval policy of a sandboxed plan Codex worker that inherited MCP servers.
 pub fn codex_plan_mcp_approval() -> Value {
     json!({"granular": {
         "mcp_elicitations": true,
@@ -816,8 +765,7 @@ pub fn codex_plan_mcp_approval() -> Value {
     }})
 }
 
-/// What one process generation of a principal needs to reach the supervisor. `Debug` hides
-/// the token; there is deliberately no `Serialize`.
+/// What one process generation of a principal needs to reach the supervisor.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DelegationBinding {
     pub command: String,
@@ -828,10 +776,7 @@ pub struct DelegationBinding {
 
 pub const MAX_ENDPOINT_BYTES: usize = 107;
 
-/// What the Local runner needs to reach the supervisor itself: its own delegation client
-/// connects with it, so no bridge process (and no environment) ever holds the token. It travels
-/// only in the runner's startup frame (`Command::ConfigureLocal`, on stdin). `Debug` hides the
-/// token.
+/// What the Local runner needs to reach the supervisor itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalBridge {
@@ -898,7 +843,7 @@ pub const CLAUDE_CHILD_TOOLS_WRITE: &[&str] = &[
 const CLAUDE_OWN_TOOL_PREFIX: &str = "mcp__agent_terminal__";
 
 impl DelegationBinding {
-    /// `ENDPOINT`, `INSTANCE`, `CAP` (the secret) and `APP_PID`, in that order.
+    /// Returns the environment variables a bridge process needs.
     pub fn env(&self, app_pid: u32) -> [(&'static str, String); 4] {
         [
             (ENV_ENDPOINT, self.endpoint.clone()),
@@ -917,17 +862,12 @@ impl DelegationBinding {
         )
     }
 
-    /// The Claude `--mcp-config` overlay:
-    /// `{"mcpServers":{"agent_terminal":{"type":"stdio","command":…,"args":["--cross-agent-mcp"],"env":{…}}}}`.
-    /// The bridge reads `APP_PID` from this `env` (the provider's own env never has it), so
-    /// it takes the app pid like [`DelegationBinding::env`].
+    /// The Claude `--mcp-config` overlay.
     pub fn claude_overlay(&self, app_pid: u32) -> Value {
         self.claude_child_overlay(app_pid, &ChildMcpGrants::default())
     }
 
-    /// The Claude child `--mcp-config` overlay: `agent_terminal` (with the bridge `env`) plus
-    /// any validated explicit stdio servers and inherited root servers in `grants`. Extra and
-    /// inherited servers never receive the delegation capability token.
+    /// The Claude child `--mcp-config` overlay.
     pub fn claude_child_overlay(&self, app_pid: u32, grants: &ChildMcpGrants) -> Value {
         let mut servers = Map::new();
         servers.insert(
@@ -969,8 +909,7 @@ impl DelegationBinding {
         )]))
     }
 
-    /// The Codex `thread/start` / `thread/resume` config: exactly the dotted keys
-    /// `mcp_servers.agent_terminal.{command,args,env,default_tools_approval_mode,tool_timeout_sec}`.
+    /// The Codex `thread/start` / `thread/resume` config.
     pub fn codex_thread_config(&self, app_pid: u32) -> Map<String, Value> {
         let key = |field: &str| format!("mcp_servers.{SERVER_NAME}.{field}");
         let mut m = Map::new();
@@ -982,8 +921,7 @@ impl DelegationBinding {
         m
     }
 
-    /// A child: the above plus `mcp_servers.<name>.enabled = false` for every name in
-    /// `disable` (G-X1's first mechanism). Our own server is never disabled.
+    /// Returns the Codex configuration overrides for a child.
     pub fn codex_child_config(&self, app_pid: u32, disable: &[String]) -> Map<String, Value> {
         let mut m = self.codex_thread_config(app_pid);
         for name in disable.iter().filter(|n| n.as_str() != SERVER_NAME) {
@@ -993,8 +931,7 @@ impl DelegationBinding {
     }
 }
 
-/// A Claude child's `--tools`: a plan worker gets `Bash` only when it runs its commands in its
-/// read-only sandbox (`sandboxed`); a writing worker's list does not depend on it.
+/// Returns a Claude child's `--tools` list.
 fn child_tools(mode: TaskMode, sandboxed: bool) -> &'static [&'static str] {
     match mode {
         TaskMode::Plan if sandboxed => CLAUDE_CHILD_TOOLS_PLAN_SANDBOXED,
@@ -1003,7 +940,7 @@ fn child_tools(mode: TaskMode, sandboxed: bool) -> &'static [&'static str] {
     }
 }
 
-/// What `system/init` must contain of [`child_tools`]; the rest of it may be missing.
+/// What `system/init` must contain of [`child_tools`].
 fn child_core(mode: TaskMode, sandboxed: bool) -> &'static [&'static str] {
     match mode {
         TaskMode::Plan if sandboxed => CLAUDE_CHILD_TOOLS_PLAN_SANDBOXED,
@@ -1012,14 +949,7 @@ fn child_core(mode: TaskMode, sandboxed: bool) -> &'static [&'static str] {
     }
 }
 
-/// `--restricted --strict-mcp-config --permission-prompt-tool stdio --permission-mode default
-/// --mcp-config <overlay> [--settings <sandbox>] --tools <list>`. `--restricted` keeps the
-/// user's, project's and local settings files out (only managed settings and `--settings`
-/// apply), so no `sandbox.excludedCommands` of theirs can run a command outside the sandbox. A
-/// worker that runs its commands sandboxed ([`super::sandbox::sandboxed_commands`]) gets its
-/// sandbox in `--settings` ([`super::sandbox::claude_sandbox_settings`]); the session merges
-/// it with any other `--settings` of the profile into one (`provider::collapse_settings`). A
-/// plan worker's sandbox is read-only and cannot be left, and only with it does it get `Bash`.
+/// Returns the launch arguments of a Claude child.
 pub fn claude_child_args(
     mode: TaskMode,
     overlay_path: &str,
@@ -1047,9 +977,7 @@ pub fn claude_child_args(
     args
 }
 
-/// The `--tools` value of a Claude child that asks for every command (no sandbox): what a launch
-/// whose sandbox was withdrawn before its process started is given instead (a plan worker then
-/// has no `Bash`).
+/// The `--tools` value of a Claude child that asks for every command.
 pub fn claude_child_tools_unsandboxed(mode: TaskMode) -> String {
     child_tools(mode, false).join(",")
 }
@@ -1060,8 +988,7 @@ pub const ROOT_PROMPT: &str = "agent-terminal: other agents (Claude, Codex, Anti
      call cross_agent_capabilities and start the best fit (model tags, then lowest usage.load) \
      with cross_agent_spawn. Results come back to you.";
 
-/// A root Codex's developer instructions: the user's own (`developer_instructions` in its
-/// effective config, which the thread's would otherwise replace), then [`ROOT_PROMPT`].
+/// A root Codex's developer instructions.
 pub fn codex_root_instructions(own: Option<&str>) -> String {
     match own.map(str::trim).filter(|own| !own.is_empty()) {
         Some(own) => format!("{own}\n\n{ROOT_PROMPT}"),
@@ -1069,7 +996,7 @@ pub fn codex_root_instructions(own: Option<&str>) -> String {
     }
 }
 
-/// A root: `--mcp-config <overlay>` (no `--strict-mcp-config`), and [`ROOT_PROMPT`].
+/// Returns the launch arguments of a Claude root.
 pub fn claude_parent_args(overlay_path: &str) -> Vec<String> {
     vec![
         "--mcp-config".to_owned(),
@@ -1079,15 +1006,12 @@ pub fn claude_parent_args(overlay_path: &str) -> Vec<String> {
     ]
 }
 
-/// Claude asks `can_use_tool` for our server with `source: "dynamic"`: the host allows it and
-/// the supervisor is the gate.
+/// Claude asks `can_use_tool` for our server.
 pub fn is_own_bridge_call(server_name: &str, source: Option<&str>) -> bool {
     server_name == SERVER_NAME && source == Some("dynamic")
 }
 
-/// Claude child read-back: `system/init.tools` is the `--tools` list (its extras may be missing) plus our own
-/// `mcp__agent_terminal__*`, and `mcp_servers` exactly `[agent_terminal]`. `false` → stop
-/// the child before its first turn.
+/// Checks a Claude child's `system/init` against what it was launched with.
 pub fn claude_child_init_ok(
     mode: TaskMode,
     init_tools: &[String],
@@ -1102,14 +1026,7 @@ pub fn claude_child_init_ok(
     )
 }
 
-/// Claude child read-back with optional explicit child MCP grants: `system/init.tools` must
-/// contain the whole core of the list for `mode` (extras may be missing: a CLI drops a name it
-/// does not know) and no unexpected built-ins, plus only MCP tools
-/// from `agent_terminal` or an explicitly granted server (an allowed server may advertise all of
-/// its tools; exact callable tool filtering is enforced by host authority on `can_use_tool`).
-/// `init_mcp_servers` must match `{agent_terminal} ∪ grants` exactly, with no missing, extra,
-/// or duplicate entries. `sandboxed`: the child was launched to run its commands sandboxed (a
-/// plan worker's list then holds `Bash`, and must).
+/// Claude child read-back with optional explicit child MCP grants.
 pub fn claude_child_init_ok_with_grants(
     mode: TaskMode,
     sandboxed: bool,
@@ -1146,14 +1063,12 @@ pub fn claude_child_init_ok_with_grants(
     tools_ok && servers_ok
 }
 
-/// Codex child read-back: the started servers are exactly `[agent_terminal]`.
+/// Returns whether a Codex child started exactly the bridge server.
 pub fn codex_child_servers_ok(started: &[String]) -> bool {
     started.len() == 1 && started[0] == SERVER_NAME
 }
 
-/// `mcp-<app-pid>-<worker>-<gen>-<attempt>.json`. The attempt makes each launch's file its own:
-/// a launch that never started does not advance the generation, and the file of an abandoned
-/// attempt may still be on its way out when the next attempt writes.
+/// Returns the file name of a launch's MCP overlay.
 pub fn overlay_file_name(
     app_pid: u32,
     worker: &WorkerId,
@@ -1163,8 +1078,7 @@ pub fn overlay_file_name(
     format!("mcp-{app_pid}-{worker}-{}-{attempt}.json", generation.0)
 }
 
-/// The app pid of an overlay file name (this form, or the earlier one without an attempt), or
-/// `None` for any other name.
+/// The app pid of an overlay file name, or `None` for any other name.
 pub fn overlay_sweep_candidate(name: &str) -> Option<u32> {
     let rest = name.strip_prefix("mcp-")?.strip_suffix(".json")?;
     let (pid, rest) = rest.split_once('-')?;
@@ -1205,7 +1119,7 @@ mod tests {
         binding().token.expose_secret().to_owned()
     }
 
-    /// Where in `v` the token appears, as JSON pointer-ish paths.
+    /// Where in `v` the token appears.
     fn token_paths(v: &Value, path: &str, out: &mut Vec<String>) {
         match v {
             Value::String(s) if s.contains(&secret()) => out.push(path.to_owned()),
@@ -1364,8 +1278,7 @@ mod tests {
         assert!(!is_own_bridge_call("other", Some("dynamic")));
     }
 
-    /// A sandboxed worker's arguments carry exactly one `--settings`, its sandbox block (network
-    /// only when declared), still under `--restricted`; any other child carries none.
+    /// Checks that a sandboxed worker's arguments carry exactly one `--settings`.
     #[test]
     fn a_sandboxed_claude_child_gets_one_settings_with_its_sandbox() {
         use super::super::sandbox::SandboxedCommands;
@@ -1405,10 +1318,7 @@ mod tests {
         assert_eq!(settings[0]["sandbox"]["autoAllowBashIfSandboxed"], false);
     }
 
-    /// A writing worker is started with, and its init is checked against, the same list: the
-    /// web, background-shell and task-list tools in addition to the file and shell ones,
-    /// and `Task` (Claude's sub-agent tool, an optional extra), never `Agent`. A plan worker's
-    /// list holds no `Bash` without its sandbox.
+    /// Checks that a writing worker is started with the same tool list its init is checked against.
     #[test]
     fn a_writing_child_gets_the_full_tool_list_and_a_plan_child_does_not() {
         let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
@@ -1466,9 +1376,7 @@ mod tests {
         assert!(!plan.iter().any(|a| a == "--settings"));
     }
 
-    /// A plan worker that runs its commands sandboxed is started with `Bash` and its read-only
-    /// sandbox, and its read-back requires both `Bash` and nothing beyond the plan list; without
-    /// the sandbox it has no `Bash`, and one reported fails.
+    /// Checks that a sandboxed plan worker gets `Bash` only with its read-only sandbox.
     #[test]
     fn a_sandboxed_plan_worker_gets_bash_only_with_its_read_only_sandbox() {
         use super::super::sandbox::{claude_read_only_sandbox_settings, SandboxedCommands};
@@ -2040,7 +1948,7 @@ mod tests {
         );
     }
 
-    /// A layer defining `names` as `effective` (a `mcp_servers` table) has them.
+    /// A layer defining `names` as `effective` has them.
     fn layer(kind: &str, names: &[&str], effective: &Value) -> Value {
         let servers: Map<String, Value> = names
             .iter()
@@ -2132,8 +2040,7 @@ mod tests {
         }
     }
 
-    /// What a project wrote between Codex's reading of the layers and of the merged result, or
-    /// any layer the name rule passes over, shows as a definition that is not the user's.
+    /// Checks that what a project wrote between Codex's reading of the layers and of the merged.
     #[test]
     fn codex_leaves_out_a_server_whose_effective_definition_is_not_the_users() {
         let user = json!({"command": "/u", "args": ["a"], "env": {"K": "v"}, "cwd": "/c"});
@@ -2211,8 +2118,7 @@ mod tests {
         }
     }
 
-    /// The real `config/read` of codex-cli 0.161.0 over a user file and a project's: the
-    /// project adds `planted` and arguments to the user's `shared`.
+    /// Checks that the real `config/read` of codex-cli 0.161.0 over a user file and a project's.
     #[test]
     fn codex_inherits_from_a_recorded_layered_configuration() {
         let result = include_str!(

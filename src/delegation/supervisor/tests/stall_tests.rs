@@ -10,13 +10,13 @@ use serde_json::json;
 
 const STALL: Duration = Duration::from_secs(10);
 
-/// [`harness`] with its store behind a writer thread.
+/// Creates a harness with its store behind a writer thread.
 fn queued_harness(config: WriterConfig) -> (tempfile::TempDir, Rc<Supervisor>, WorkerId) {
     TEST_WRITER.with(|w| w.set(Some(config)));
     harness()
 }
 
-/// Holds the writer for `time`: everything queued after this waits behind it.
+/// Holds the writer for `time`.
 fn stall(sup: &Rc<Supervisor>, time: Duration) {
     sup.services
         .handle
@@ -29,8 +29,7 @@ fn stall(sup: &Rc<Supervisor>, time: Duration) {
         .expect("queued");
 }
 
-/// Waits out what a worker says on taking its task: a publication still on its way would be
-/// refused by a queue a test then fills. A held turn then says nothing more.
+/// Waits out what a worker says on taking its task.
 async fn answered(sup: &Rc<Supervisor>, worker: &WorkerId) {
     pump_until(|| sup.state.borrow().workers[worker].pending.is_none()).await;
     glib::timeout_future(Duration::from_secs(1)).await;
@@ -63,7 +62,7 @@ fn stored_epoch(sup: &Rc<Supervisor>, root: &WorkerId) -> u64 {
     row.authority_epoch as u64
 }
 
-/// Waits out every revocation: the stopped process's own exit starts one more.
+/// Waits out every revocation.
 async fn settled(sup: &Rc<Supervisor>, root: &WorkerId) {
     pump_until(|| !sup.state.borrow().roots[root].revoking).await;
 }
@@ -165,8 +164,7 @@ async fn one_holding(sup: &Rc<Supervisor>, root: &WorkerId) -> (WorkerId, RunId)
     (worker, run)
 }
 
-/// Waits for `worker`'s run to end, and checks the worker was not failed (its turn's own end
-/// may say `failed`).
+/// Waits for `worker`'s run to end, and checks the worker was not failed.
 async fn ended(sup: &Rc<Supervisor>, worker: &WorkerId) {
     pump_until(|| sup.state.borrow().workers[worker].run.is_none()).await;
     let state = sup.state.borrow();
@@ -222,8 +220,7 @@ fn a_slow_write_while_a_turn_is_published_ends_the_run() {
     });
 }
 
-/// A turn ends while a cancel's completion of the same run is on its way, the writes landing
-/// in either order: the run ends once, and the worker is not failed.
+/// A turn ends while a cancel's completion of the same run is on its way.
 fn cancel_races_completion(turn_first: bool) {
     in_context(async {
         let (_dir, sup, root) = queued_harness(WriterConfig::default());
@@ -310,7 +307,7 @@ fn a_cancel_whose_run_never_ends_stops_waiting_at_its_deadline() {
     });
 }
 
-/// Holds the writer until the returned sender is used or dropped: its barrier never answers.
+/// Holds the writer until the returned sender is used or dropped.
 fn wedge(sup: &Rc<Supervisor>) -> std::sync::mpsc::Sender<()> {
     let (release, held) = std::sync::mpsc::channel();
     sup.services
@@ -363,8 +360,7 @@ fn a_wait_on_a_wedged_store_returns_within_its_timeout() {
     });
 }
 
-/// An idle wait sleeps until something changes: its cancel ends it at once, and a message
-/// committed in its tree ends the next one at once, though its timeout is far off.
+/// Checks that an idle wait sleeps until something changes.
 #[test]
 fn an_idle_wait_ends_at_its_cancel_or_a_commit_not_its_timeout() {
     in_context(async {
@@ -442,7 +438,7 @@ fn an_idle_wait_ends_at_its_cancel_or_a_commit_not_its_timeout() {
     });
 }
 
-/// A queue so small a test can fill it, so that the next write is refused.
+/// A queue so small a test can fill it.
 fn small_queue() -> WriterConfig {
     WriterConfig {
         max_queued: 500,
@@ -450,7 +446,7 @@ fn small_queue() -> WriterConfig {
     }
 }
 
-/// Wedges the writer behind a full queue: writes are refused and nothing can be read back.
+/// Wedges the writer behind a full queue.
 fn wedge_full(sup: &Rc<Supervisor>) -> std::sync::mpsc::Sender<()> {
     let writer = sup.services.handle.writer().unwrap().clone();
     assert!(writer.flush(STALL));

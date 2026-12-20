@@ -66,7 +66,7 @@ impl ErrorCode {
         ErrorCode::Unknown,
     ];
 
-    /// Retry (with the same idempotency key) only for these.
+    /// Returns whether the code is retryable.
     pub fn retryable(self) -> bool {
         match self {
             ErrorCode::CapacityReached
@@ -139,8 +139,7 @@ impl fmt::Display for ErrorCode {
 
 pub const MAX_ERROR_MESSAGE_BYTES: usize = 1024;
 
-/// The error every tool returns. `message` must already be scrubbed;
-/// [`ToolError::new`] bounds it to [`MAX_ERROR_MESSAGE_BYTES`].
+/// The error every tool returns.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolError {
     pub code: ErrorCode,
@@ -152,8 +151,7 @@ pub struct ToolError {
 
 pub use crate::text::truncate_bytes;
 
-/// `details` within the contract bound: an object or null of at most
-/// `MAX_ERROR_DETAILS_BYTES` serialised.
+/// Returns whether `details` is within the contract bound.
 pub fn details_within_bound(details: &Value) -> bool {
     matches!(details, Value::Object(_) | Value::Null)
         && serde_json::to_string(details)
@@ -165,7 +163,7 @@ fn details_marker(reason: &str) -> Value {
 }
 
 impl ToolError {
-    /// `retryable` comes from the code.
+    /// Creates an error whose retryable flag comes from the code.
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
         let message: String = message.into();
         let message = truncate_bytes(&message, MAX_ERROR_MESSAGE_BYTES).to_owned();
@@ -177,10 +175,7 @@ impl ToolError {
         }
     }
 
-    /// Sets `details` (an object or null, at most
-    /// [`MAX_ERROR_DETAILS_BYTES`](super::wire::MAX_ERROR_DETAILS_BYTES) serialised). `null`
-    /// clears it. Anything else that breaks the contract is never sent: it is replaced whole
-    /// (never cut) by `{"reason": "details_invalid" | "details_too_large"}`.
+    /// Sets `details` on the error.
     pub fn with_details(mut self, details: Value) -> Self {
         self.details = match details {
             Value::Null => None,
@@ -191,9 +186,7 @@ impl ToolError {
         self
     }
 
-    /// Sets `details[key] = value`, making `details` an object if it was not one. If the
-    /// value would take `details` past its bound, it is left out whole and
-    /// `details.omitted` names the key instead.
+    /// Sets `details[key] = value`, making `details` an object if it was not one.
     pub fn with_detail(mut self, key: &str, value: impl Into<Value>) -> Self {
         let mut map = match self.details.take() {
             Some(Value::Object(map)) => map,
@@ -218,7 +211,7 @@ impl ToolError {
         self
     }
 
-    /// `invalid_argument` with `details.field` and `details.reason`.
+    /// Creates an `invalid_argument` error with a field and a reason.
     pub fn invalid(field: &str, reason: &str) -> Self {
         Self::new(
             ErrorCode::InvalidArgument,
@@ -241,8 +234,7 @@ impl std::error::Error for ToolError {}
 mod tests {
     use super::*;
 
-    /// `ALL` is hand-maintained: `next` has no wildcard, so a new variant fails to compile
-    /// until it is chained in, and the walk must then equal `ALL`.
+    /// Checks that `ALL` lists every code once, in order.
     #[test]
     fn all_lists_every_code_once_in_order() {
         use ErrorCode::*;

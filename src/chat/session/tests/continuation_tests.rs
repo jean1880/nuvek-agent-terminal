@@ -4,8 +4,7 @@ use crate::chat::session::ContinueOutcome;
 use crate::delegation::seam::SessionOptions;
 use agent_core::delegation::ProcessGeneration;
 
-/// Claude's protocol under another agent's name: a switch's "other agent" that is still a
-/// scripted Claude process.
+/// Claude's protocol under another agent's name.
 struct Relabelled {
     inner: agent_core::claude::ClaudeAdapter,
     driver: Driver,
@@ -64,13 +63,12 @@ struct Thread {
 }
 
 impl Thread {
-    /// A root thread on an answering Claude, whose switches start another answering Claude
-    /// under the asked agent's name, settled after its prompt-less first turn.
+    /// A root thread on an answering Claude.
     fn new(ctx: &glib::MainContext) -> Self {
         Self::on(ctx, super::answering_claude)
     }
 
-    /// [`Self::new`] whose first agent is `first` (run in the thread's folder).
+    /// Creates a session whose first agent is `first`.
     fn on(ctx: &glib::MainContext, first: fn(&Path) -> OpenSession) -> Self {
         let dir = tempfile::tempdir().expect("dir");
         let old = dir.path().join("old");
@@ -171,9 +169,7 @@ impl Thread {
     }
 }
 
-/// While the thread waits for its usage limit, a scheduled run waits (the limit would refuse
-/// that turn), yet the continuation the wait is for still starts; once that turn has completed
-/// the agent works again, and nothing holds a scheduled run any more.
+/// Checks that while the thread waits for its usage limit, a scheduled run waits.
 #[test]
 fn a_limit_wait_holds_scheduled_runs_but_never_the_continuation() {
     in_loop(|ctx| {
@@ -197,8 +193,7 @@ fn a_limit_wait_holds_scheduled_runs_but_never_the_continuation() {
     });
 }
 
-/// Stop ends the wait of a root no delegation supervisor knows: it never continues on its own
-/// until the user speaks to it again.
+/// Checks that Stop ends the wait of a root no delegation supervisor knows.
 #[test]
 fn a_root_the_user_stopped_never_continues_after_its_limit() {
     in_loop(|ctx| {
@@ -219,9 +214,7 @@ fn a_root_the_user_stopped_never_continues_after_its_limit() {
     });
 }
 
-/// The session and its window agree on when the agent works again
-/// ([`agent_core::limit_wait::limit_over`]): a turn that completes with nothing to show does not
-/// end the wait while the window still waits; an answer does.
+/// Checks that the session and its window agree on when the agent works again.
 #[test]
 fn a_turn_with_no_output_does_not_end_the_limit_wait() {
     in_loop(|ctx| {
@@ -247,8 +240,7 @@ fn a_turn_with_no_output_does_not_end_the_limit_wait() {
     });
 }
 
-/// A thread waiting for its usage limit that switches to another agent waits for nothing any
-/// more.
+/// Checks that a thread waiting for its usage limit that switches to another agent waits.
 #[test]
 fn a_switch_to_another_agent_ends_the_limit_wait() {
     in_loop(|ctx| {
@@ -274,8 +266,7 @@ fn a_switch_to_another_agent_ends_the_limit_wait() {
     });
 }
 
-/// A switch whose new agent cannot start rolls back to the agent the thread waits for: the
-/// session still waits for the limit, as the window does.
+/// Checks that a switch whose new agent cannot start rolls back to the agent the thread waits.
 #[test]
 fn a_switch_that_rolls_back_keeps_the_limit_wait() {
     in_loop(|ctx| {
@@ -319,10 +310,7 @@ fn a_switch_that_rolls_back_keeps_the_limit_wait() {
     });
 }
 
-/// Whose limit a process hits is the server it was launched on: Settings moving its profile off
-/// that server later changes nothing for that process: its next turn is not a move off the
-/// limit, and its wait does not start reading the vendor's usage windows. Only a new launch reads
-/// the profile again.
+/// Checks that whose limit a process hits is the server it was launched.
 #[test]
 fn the_server_a_process_was_launched_on_outlives_a_settings_change() {
     use agent_core::limit_wait::{AgentSource, LimitRecord};
@@ -383,9 +371,7 @@ fn the_server_a_process_was_launched_on_outlives_a_settings_change() {
     });
 }
 
-/// The turn the limit refused carried a handoff (the thread had just switched agent): the
-/// continuation carries it, through the same path as a user prompt (in flight, then spent once
-/// its turn answers), and is shown as the app's notice, never stored as the user's message.
+/// Checks that the turn the limit refused carried a handoff.
 #[test]
 fn the_continuation_after_a_limit_carries_and_spends_a_pending_handoff() {
     in_loop(|ctx| {
@@ -422,8 +408,7 @@ fn the_continuation_after_a_limit_carries_and_spends_a_pending_handoff() {
     });
 }
 
-/// "Continue in" another agent after the limit: the switch hands the thread over and the new
-/// agent is asked to continue at once, with the handoff, though no turn ran when it was asked.
+/// Checks that "Continue in" another agent after the limit.
 #[test]
 fn continue_in_another_agent_starts_a_continuation_there() {
     in_loop(|ctx| {
@@ -461,9 +446,7 @@ fn continue_in_another_agent_starts_a_continuation_there() {
     });
 }
 
-/// "Stop and Switch" stops the turn without marking the thread stopped by the user: a later limit
-/// wait still continues it. And the switch's continuation, the user's own request for the work to
-/// go on, ends a stop that held the root (a delegation root's supervisor holds it on that stop).
+/// Checks that "Stop and Switch" stops the turn.
 #[test]
 fn a_stop_for_a_switch_never_holds_the_thread_from_continuing() {
     in_loop(|ctx| {
@@ -489,9 +472,7 @@ fn a_stop_for_a_switch_never_holds_the_thread_from_continuing() {
     });
 }
 
-/// A "Continue in" that was not taken never continues a later switch: its question was
-/// cancelled, or the thread's own agent continued after its limit and completed, or the user
-/// wrote first (a message sent, queued or steered); and taking one back never takes a later one.
+/// Checks that a "Continue in" that was not taken.
 #[test]
 fn a_continue_in_not_taken_never_continues_a_later_switch() {
     in_loop(|ctx| {
@@ -549,9 +530,7 @@ fn a_continue_in_not_taken_never_continues_a_later_switch() {
     });
 }
 
-/// "Continue in" asked while the thread was stopped by its limit, confirmed only after its
-/// own agent continued after the limit and finished the work (the agy question stayed open
-/// meanwhile): nothing is armed, and the switch then continues nothing.
+/// Checks that "Continue in" asked while the thread was stopped by its limit.
 #[test]
 fn a_continue_in_confirmed_after_the_work_finished_continues_nothing() {
     in_loop(|ctx| {

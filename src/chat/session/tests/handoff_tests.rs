@@ -20,8 +20,7 @@ fn out_frames(fixture: &str) -> Vec<Value> {
         .collect()
 }
 
-/// `frames` fed through `adapter` and stored in a fresh thread, as a session stores them; then
-/// the handoff a switch would build from that thread.
+/// Feeds `frames` through `adapter` and builds the handoff.
 fn handoff_of(adapter: &mut dyn Adapter, frames: &[Value]) -> Handoff {
     let store = Store::open_in_memory().expect("store");
     let thread = fresh(&store, "/work/repo");
@@ -34,7 +33,7 @@ fn handoff_of(adapter: &mut dyn Adapter, frames: &[Value]) -> Handoff {
     build_handoff(&messages, "test thread")
 }
 
-/// The first frame of `kind` (its `type`) whose text contains `needle`, edited by `edit`.
+/// The first frame of `kind` whose text contains `needle`, edited by `edit`.
 fn edited(frames: &[Value], kind: &str, needle: &str, edit: impl FnOnce(&mut Value)) -> Value {
     let mut frame = frames
         .iter()
@@ -156,8 +155,7 @@ fn agy_commands_carry_their_command_line_with_or_without_output() {
     );
 }
 
-/// A fork, switched twice with history near the budget: what it inherited is carried exactly
-/// once each time, and the newest request is always there.
+/// Checks that a fork, switched twice with history near the budget.
 #[test]
 fn a_forks_inherited_context_survives_two_switches_once_with_the_newest_request() {
     let store = Store::open_in_memory().expect("store");
@@ -246,8 +244,7 @@ fn a_forks_inherited_context_survives_two_switches_once_with_the_newest_request(
     assert!(third.summary.contains(" bytes omitted …]"));
 }
 
-/// A credential the stored tool input only holds JSON-escaped, placed where the title's target
-/// is cut: decoding rebuilds it, and the title never shows it, not even a fragment of it.
+/// Checks that a credential the stored tool input only holds JSON-escaped.
 #[test]
 fn a_tool_title_never_shows_a_decoded_credential_even_where_it_is_cut() {
     let token = format!("gh{}_{}", "p", "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE3fG5");
@@ -301,8 +298,7 @@ fn a_tool_title_never_shows_a_decoded_credential_even_where_it_is_cut() {
     }
 }
 
-/// `inner` wrapped in `layers` JSON quoting layers: the classifier and the title each take
-/// layers off, and only the innermost one decodes the escaped credential.
+/// Wraps `inner` in `layers` JSON quoting layers.
 fn quoted(inner: &str, layers: usize) -> String {
     let mut out = format!("\"{inner}\"");
     for _ in 1..layers {
@@ -311,8 +307,7 @@ fn quoted(inner: &str, layers: usize) -> String {
     out
 }
 
-/// A credential behind many quoting layers (its first letter escaped innermost), and one in a
-/// nested `commandActions` value, at offsets around the title's cut: no fragment of it shows.
+/// Checks that a credential behind many quoting layers.
 #[test]
 fn a_tool_title_never_shows_a_credential_behind_layers_or_nested_values() {
     let token = format!("gh{}_{}", "p", "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE3fG5");

@@ -8,8 +8,8 @@ use std::path::Path;
 
 /// What ThisTab says for a worktree with no baseline yet.
 pub const NOTHING_RECORDED: &str = "Nothing recorded for this worktree yet";
-/// What LastTurn says for a worktree other than the thread's folder.
-pub const LAST_TURN_ELSEWHERE: &str = "Last turn is shown for this thread's folder only";
+/// What LastTurn says for a worktree with no snapshot from the start of the last turn.
+pub const NO_LAST_TURN: &str = "No snapshot was taken of this worktree when the last turn started";
 
 /// The repository whose worktree is at `toplevel`; `None` when it is gone or not one.
 fn repo_at(toplevel: &Path) -> Result<Option<RepoInfo>, String> {
@@ -36,22 +36,29 @@ pub fn take_worktree_baseline(toplevel: &Path) -> Result<Option<String>, String>
     fresh_snapshot(&repo, "worktree-base")
 }
 
-/// The diff of the worktree at `toplevel` for `base`, ThisTab starting at `baseline`, never offering Undo.
+/// The diff of the worktree at `toplevel` for `base`, ThisTab from `baseline` and LastTurn from `last_turn`, never offering Undo.
 pub fn worktree_diff(
     toplevel: &Path,
     base: DiffBase,
     baseline: Option<&str>,
+    last_turn: Option<&str>,
 ) -> Result<DiffOutcome, String> {
     let Some(repo) = repo_at(toplevel)? else {
         return Ok(DiffOutcome::NotRepo);
     };
-    let start = match base {
-        DiffBase::LastTurn => return Ok(DiffOutcome::Unavailable(LAST_TURN_ELSEWHERE.to_string())),
+    let (base, start) = match base {
+        DiffBase::LastTurn => match last_turn {
+            Some(rev) => (
+                DiffBase::ThisTab,
+                SessionStart::At(checked(rev)?.to_owned()),
+            ),
+            None => return Ok(DiffOutcome::Unavailable(NO_LAST_TURN.to_string())),
+        },
         DiffBase::ThisTab => match baseline {
-            Some(rev) => SessionStart::At(checked(rev)?.to_owned()),
+            Some(rev) => (base, SessionStart::At(checked(rev)?.to_owned())),
             None => return Ok(DiffOutcome::Unavailable(NOTHING_RECORDED.to_string())),
         },
-        DiffBase::Uncommitted | DiffBase::TargetBranch => SessionStart::NotStarted,
+        DiffBase::Uncommitted | DiffBase::TargetBranch => (base, SessionStart::NotStarted),
     };
     let mut outcome = diff_against(&repo, base, &start, &[], "worktree-diff")?;
     if let DiffOutcome::Ready(diff) = &mut outcome {
@@ -160,7 +167,7 @@ mod tests {
         let base = take_worktree_baseline(&wt).unwrap().unwrap();
         fs::write(wt.join("b.txt"), "after\n").unwrap();
         fs::write(wt.join("new.txt"), "fresh\n").unwrap();
-        let diff = ready(worktree_diff(&wt, DiffBase::ThisTab, Some(&base)).unwrap());
+        let diff = ready(worktree_diff(&wt, DiffBase::ThisTab, Some(&base), None).unwrap());
         assert_eq!(paths(&diff), vec!["b.txt", "new.txt"]);
         assert_eq!(diff.undo_to, None);
         assert_eq!(diff.to_checkpoint, None);
@@ -175,15 +182,36 @@ mod tests {
     fn no_baseline_and_last_turn_are_unavailable() {
         let Some(main) = repo() else { return };
         assert_eq!(
-            worktree_diff(main.path(), DiffBase::ThisTab, None).unwrap(),
+            worktree_diff(main.path(), DiffBase::ThisTab, None, None).unwrap(),
             DiffOutcome::Unavailable(NOTHING_RECORDED.to_string())
         );
         assert_eq!(
-            worktree_diff(main.path(), DiffBase::LastTurn, Some("abc")).unwrap(),
-            DiffOutcome::Unavailable(LAST_TURN_ELSEWHERE.to_string())
+            worktree_diff(main.path(), DiffBase::LastTurn, Some("abc"), None).unwrap(),
+            DiffOutcome::Unavailable(NO_LAST_TURN.to_string())
         );
-        assert!(worktree_diff(main.path(), DiffBase::ThisTab, Some("--output=x")).is_err());
+        assert!(worktree_diff(main.path(), DiffBase::ThisTab, Some("--output=x"), None).is_err());
         assert!(worktree_stat(main.path(), "-p").is_err());
+    }
+
+    #[test]
+    fn last_turn_diffs_from_the_latest_snapshot_and_leaves_user_state_alone() {
+        let Some(main) = repo() else { return };
+        let parent = tempfile::tempdir().unwrap();
+        let wt = linked(main.path(), parent.path(), "side");
+        fs::write(wt.join("a.txt"), "turn one\n").unwrap();
+        let first = take_worktree_baseline(&wt).unwrap().unwrap();
+        fs::write(wt.join("b.txt"), "turn one too\n").unwrap();
+        let second = take_worktree_baseline(&wt).unwrap().unwrap();
+        fs::write(wt.join("new.txt"), "turn two\n").unwrap();
+        let before = user_state(&wt);
+        let last = ready(worktree_diff(&wt, DiffBase::LastTurn, None, Some(&second)).unwrap());
+        assert_eq!(paths(&last), vec!["new.txt"]);
+        let both = ready(worktree_diff(&wt, DiffBase::LastTurn, None, Some(&first)).unwrap());
+        assert_eq!(paths(&both), vec!["b.txt", "new.txt"]);
+        assert_eq!(last.undo_to, None);
+        assert_eq!(last.to_checkpoint, None);
+        assert_eq!(user_state(&wt), before);
+        assert!(worktree_diff(&wt, DiffBase::LastTurn, None, Some("--output=x")).is_err());
     }
 
     #[test]
@@ -196,7 +224,7 @@ mod tests {
         for dir in [tmp.path(), gone.as_path()] {
             assert_eq!(take_worktree_baseline(dir).unwrap(), None);
             assert_eq!(
-                worktree_diff(dir, DiffBase::Uncommitted, None).unwrap(),
+                worktree_diff(dir, DiffBase::Uncommitted, None, None).unwrap(),
                 DiffOutcome::NotRepo
             );
             assert_eq!(worktree_stat(dir, "abc").unwrap(), None);
@@ -213,7 +241,7 @@ mod tests {
         fs::write(dir.join("later.txt"), "later\n").unwrap();
         let before_diff = user_state(dir);
         for base_kind in DiffBase::ALL {
-            worktree_diff(dir, base_kind, Some(&base)).unwrap();
+            worktree_diff(dir, base_kind, Some(&base), None).unwrap();
         }
         worktree_stat(dir, &base).unwrap().unwrap();
         assert_eq!(user_state(dir), before_diff, "a diff touched user state");
@@ -259,7 +287,7 @@ mod tests {
         fs::write(wt.join(".env"), "TOKEN=x\n").unwrap();
         fs::create_dir_all(wt.join("ignored")).unwrap();
         fs::write(wt.join("ignored/x.txt"), "x\n").unwrap();
-        let diff = ready(worktree_diff(&wt, DiffBase::ThisTab, Some(&base)).unwrap());
+        let diff = ready(worktree_diff(&wt, DiffBase::ThisTab, Some(&base), None).unwrap());
         assert_eq!(
             paths(&diff),
             vec!["a.txt", "committed.txt", "untracked.txt"]
@@ -284,7 +312,7 @@ mod tests {
             DiffBase::ThisTab,
         ] {
             let DiffOutcome::Unavailable(why) =
-                worktree_diff(main.path(), kind, Some(&base)).unwrap()
+                worktree_diff(main.path(), kind, Some(&base), None).unwrap()
             else {
                 panic!("{kind:?} gave a diff while git was busy");
             };
@@ -303,13 +331,13 @@ mod tests {
         fs::write(wt.join("a.txt"), "edited\n").unwrap();
         fs::write(wt.join("new.txt"), "new\n").unwrap();
         for kind in [DiffBase::Uncommitted, DiffBase::TargetBranch] {
-            let ours = ready(worktree_diff(&wt, kind, None).unwrap());
+            let ours = ready(worktree_diff(&wt, kind, None, None).unwrap());
             let tabs = ready(tab_diff(&wt, 1, kind, &SessionStart::BeforeFirstCheckpoint).unwrap());
             assert_eq!(ours.stats, tabs.stats, "{kind:?}");
             assert_eq!(ours.text, tabs.text, "{kind:?}");
             assert_eq!(ours.from, tabs.from, "{kind:?}");
         }
-        let target = ready(worktree_diff(&wt, DiffBase::TargetBranch, None).unwrap());
+        let target = ready(worktree_diff(&wt, DiffBase::TargetBranch, None, None).unwrap());
         assert_eq!(paths(&target), vec!["a.txt", "c.txt", "new.txt"]);
     }
 }

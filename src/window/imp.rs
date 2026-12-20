@@ -790,12 +790,13 @@ fn diff_others(
     others: Vec<(
         agent_core::session_worktrees::SessionWorktree,
         Option<String>,
+        Option<String>,
     )>,
     base: crate::diff::DiffBase,
 ) -> Vec<super::diff_panel::WorktreeSection> {
     others
         .into_iter()
-        .map(|(worktree, baseline)| {
+        .map(|(worktree, baseline, last_turn)| {
             let detail = worktree
                 .sources
                 .first()
@@ -805,7 +806,12 @@ fn diff_others(
             super::diff_panel::WorktreeSection {
                 title: agent_core::session_worktrees::label(&worktree, own),
                 detail,
-                outcome: agent_kit::git::worktree_diff(&worktree.path, base, baseline.as_deref()),
+                outcome: agent_kit::git::worktree_diff(
+                    &worktree.path,
+                    base,
+                    baseline.as_deref(),
+                    last_turn.as_deref(),
+                ),
                 path: worktree.path,
             }
         })
@@ -7469,7 +7475,8 @@ impl AgentTerminalWindow {
                 .into_iter()
                 .map(|(w, lease)| {
                     let start = lease.or_else(|| diffs.worktree_start(&w.path));
-                    (w, start)
+                    let last_turn = diffs.worktree_last_turn(&w.path);
+                    (w, start, last_turn)
                 })
                 .collect();
             let sections = if others.is_empty() {

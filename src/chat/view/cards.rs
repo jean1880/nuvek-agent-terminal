@@ -3514,6 +3514,43 @@ const NOTE_MAX_CHARS: i32 = 2000;
 const PREVIEW_IDLE: &str = "Move to an option to see its preview";
 const PREVIEW_NONE: &str = "This option has no preview";
 
+/// The most of a preview the card draws: past it the label would be costly to measure. The
+/// answer still gives the agent its whole preview back.
+const PREVIEW_MAX_LINES: usize = 200;
+const PREVIEW_MAX_CHARS: usize = 20_000;
+
+/// `preview` as the card draws it: at most `PREVIEW_MAX_LINES` lines and `PREVIEW_MAX_CHARS`
+/// characters, cut at a line where it can be, and saying so when it was cut.
+fn shown_preview(preview: &str) -> std::borrow::Cow<'_, str> {
+    let lines = preview.lines().count();
+    if lines <= PREVIEW_MAX_LINES && preview.chars().count() <= PREVIEW_MAX_CHARS {
+        return preview.into();
+    }
+    let mut kept = String::new();
+    let mut taken = 0;
+    for line in preview.lines().take(PREVIEW_MAX_LINES) {
+        let room = PREVIEW_MAX_CHARS.saturating_sub(kept.chars().count());
+        if line.chars().count() + 1 > room {
+            kept.extend(line.chars().take(room));
+            taken += 1;
+            break;
+        }
+        kept.push_str(line);
+        kept.push('\n');
+        taken += 1;
+    }
+    let rest = lines.saturating_sub(taken);
+    if !kept.ends_with('\n') {
+        kept.push('\n');
+    }
+    kept.push_str(&match rest {
+        0 => "… (the rest of this line is not shown)".to_owned(),
+        1 => "… (1 more line not shown)".to_owned(),
+        n => format!("… ({n} more lines not shown)"),
+    });
+    kept.into()
+}
+
 /// The area that shows the preview of the option the keyboard is on, else the chosen one's.
 /// Monospace and not wrapped, so a mockup keeps its columns: it scrolls instead. The text is the
 /// agent's: set as plain text, never as markup, so nothing in it can act as a link or style.
@@ -3530,7 +3567,6 @@ impl OptionPreview {
             .yalign(0.0)
             .use_markup(false)
             .selectable(false)
-            .accessible_role(gtk4::AccessibleRole::Presentation)
             .build();
         text.add_css_class("option-preview-text");
         let scroll = gtk4::ScrolledWindow::builder()
@@ -3552,12 +3588,16 @@ impl OptionPreview {
     fn show(&self, option: Option<&agent_core::event::QuestionOption>) {
         let (text, name, empty) = match option {
             Some(o) => match &o.preview {
-                Some(p) => (p.as_str(), format!("Preview of {}", o.label), false),
-                None => (PREVIEW_NONE, format!("Preview of {}: none", o.label), true),
+                Some(p) => (shown_preview(p), format!("Preview of {}", o.label), false),
+                None => (
+                    PREVIEW_NONE.into(),
+                    format!("Preview of {}: none", o.label),
+                    true,
+                ),
             },
-            None => (PREVIEW_IDLE, "Option preview".to_owned(), true),
+            None => (PREVIEW_IDLE.into(), "Option preview".to_owned(), true),
         };
-        self.text.set_text(text);
+        self.text.set_text(&text);
         if empty {
             self.text.add_css_class("empty");
         } else {
@@ -4526,6 +4566,27 @@ pub(crate) mod tests {
         gtk4::ScrolledWindow::builder().child(card).build()
     }
 
+    #[test]
+    fn a_preview_is_drawn_whole_up_to_its_cap_and_says_what_it_cut() {
+        let short = "a\nb\nc";
+        assert_eq!(shown_preview(short), short);
+
+        let long: String = (0..250).map(|i| format!("line {i}\n")).collect();
+        let shown = shown_preview(&long);
+        assert_eq!(shown.lines().count(), PREVIEW_MAX_LINES + 1);
+        assert!(shown.starts_with("line 0\n"));
+        assert!(shown.contains("line 199\n"));
+        assert!(shown.ends_with("… (50 more lines not shown)"), "{shown}");
+
+        let wide = "x".repeat(PREVIEW_MAX_CHARS + 10);
+        let shown = shown_preview(&wide);
+        assert!(shown.chars().count() < PREVIEW_MAX_CHARS + 60);
+        assert!(shown.ends_with("… (the rest of this line is not shown)"));
+
+        let one_more: String = (0..=PREVIEW_MAX_LINES).map(|i| format!("{i}\n")).collect();
+        assert!(shown_preview(&one_more).ends_with("… (1 more line not shown)"));
+    }
+
     fn preview_text(root: &gtk4::Widget) -> String {
         crate::testutil::find_all_by_class::<gtk4::Label>(root, "option-preview-text")
             .first()
@@ -4552,6 +4613,13 @@ pub(crate) mod tests {
         let root: gtk4::Widget = widget.root.clone().upcast();
         let toggles = toggles_of(&root);
         assert_eq!(toggles.len(), 5);
+        // A screen reader reads the preview itself, not only the region's name.
+        let text: gtk4::Label =
+            crate::testutil::find_all_by_class(&root, "option-preview-text").remove(0);
+        assert!(!matches!(
+            text.accessible_role(),
+            gtk4::AccessibleRole::Presentation | gtk4::AccessibleRole::None
+        ));
 
         // Only the question with a preview has a preview area.
         assert_eq!(

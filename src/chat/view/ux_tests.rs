@@ -1773,4 +1773,5 @@ fn native_question_options_read_as_radio_or_check_boxes() {
 
     assert_eq!(warnings.take(), Vec::<String>::new());
     window.destroy();
+    settle(&ctx);
 }

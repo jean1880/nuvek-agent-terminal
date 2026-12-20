@@ -1,19 +1,13 @@
-//! What the Running Agents window lists (`window/agents.rs`): every live thread and delegated
-//! worker, grouped by project folder, in a stable order, with the words for each state. No GTK.
-
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AgentState {
-    /// An approval, question or form only the user can answer.
     Waiting,
     Running,
     Starting,
     Stopping,
-    /// No turn of its own, but background work still runs.
     Background,
-    /// Its process is up with nothing to do.
     Idle,
 }
 
@@ -43,7 +37,6 @@ pub(crate) struct Agent {
     pub(crate) agent: String,
     pub(crate) model: Option<String>,
     pub(crate) state: AgentState,
-    /// When the current run started; `None` when nothing runs or it is not known.
     pub(crate) since: Option<Instant>,
 }
 
@@ -68,7 +61,6 @@ pub(crate) struct Worker {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Row {
     pub(crate) id: RowId,
-    /// 0 for a thread, 1 for a worker it started, and so on.
     pub(crate) depth: usize,
     pub(crate) agent: Agent,
 }

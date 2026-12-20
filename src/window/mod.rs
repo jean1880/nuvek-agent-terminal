@@ -1,5 +1,3 @@
-//! Main window implementation for Agent Terminal.
-
 mod agents;
 mod agents_model;
 pub(crate) use agents_model::{Agent, AgentState, Worker as LiveAgent};
@@ -17,10 +15,6 @@ use gtk4::glib;
 glib::wrapper! {
     /// The main application window for Agent Terminal.
     pub struct AgentTerminalWindow(ObjectSubclass<imp::AgentTerminalWindow>)
-        // gtk4::ApplicationWindow belongs in this chain: AdwApplicationWindow
-        // derives from it. Omitting it left the type without
-        // IsA<gtk4::ApplicationWindow>, which ApplicationWindowImpl and
-        // AdwApplicationWindowImpl both require.
         @extends adw::ApplicationWindow, gtk4::ApplicationWindow, gtk4::Window, gtk4::Widget,
         @implements gio::ActionGroup, gio::ActionMap, gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget, gtk4::Native, gtk4::Root, gtk4::ShortcutManager;
 }

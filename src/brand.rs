@@ -1,27 +1,10 @@
-//! The app's brand and motion: the agents' colours as the stylesheets name them, the shared
-//! timings, and the one reduced-motion check.
-//!
-//! The agents' colours (the app icon's three cursor dots) come from agent-core's
-//! `DriverInfo::accent_hex` and nowhere else: [`install`] defines them for every stylesheet as
-//! `@brand_claude`, `@brand_agy` and `@brand_codex`, and Rust drawing reads [`rgb`]. They are
-//! not themed: they say which agent it is, under every theme. A light window (only the desktop's
-//! own theme can be one) gets them darkened just enough to stay legible ([`rgb_on_light`]).
-//! [`dots`] is the icon's three dots as widgets, one of them lit by [`set_lead`] (or every agent
-//! at work, by [`set_working`]).
-//!
-//! CSS transitions and animations, and Stack/Revealer transitions, stop by themselves when the
-//! desktop turns animations off (`gtk-enable-animations`). Anything drawn on its own frame clock
-//! (the closing screen, the menu button) does not, and must ask [`animations_enabled`].
-
 use std::cell::RefCell;
 
 use adw::prelude::*;
 use agent_core::adapter::Driver;
 use gtk4::gdk;
 
-/// A small state change: a status icon replacing its spinner, a hover.
 pub const FAST_MS: u32 = 150;
-/// A page of a view giving way to another (splash to window, loading to content).
 pub const CROSSFADE_MS: u32 = 220;
 
 /// Whether the desktop wants animations (`gtk-enable-animations`). Without a display (tests)
@@ -46,7 +29,6 @@ pub fn rgb(driver: Driver) -> (f64, f64, f64) {
     (channel(0), channel(2), channel(4))
 }
 
-/// The least contrast an agent's colour keeps against the window (WCAG's minimum for graphics).
 const MIN_CONTRAST: f64 = 3.0;
 
 /// WCAG relative luminance of an sRGB colour.
@@ -67,9 +49,6 @@ fn contrast(a: (f64, f64, f64), b: (f64, f64, f64)) -> f64 {
     (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
 }
 
-/// The ground a light window's colours are measured against: a grey a step darker than white,
-/// since a light window is rarely pure white (the cream and tinted schemes, a card or a raised
-/// row) and a colour that reads on this reads on those too.
 const LIGHT_GROUND: (f64, f64, f64) = (0.9, 0.9, 0.9);
 
 /// `driver`'s colour for a light window: the accent darkened just enough to keep
@@ -182,17 +161,13 @@ pub fn drip(driver: Driver) -> gtk4::Overlay {
         .valign(gtk4::Align::Center)
         .build();
     overlay.add_css_class("brand-drip");
-    // The droplet on its loop: it rides a box turned about its centre.
     let orbit = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
     orbit.add_css_class("drip-orbit");
     orbit.set_halign(gtk4::Align::Center);
     orbit.set_valign(gtk4::Align::Start);
     orbit.append(&drop(None));
     overlay.add_overlay(&orbit);
-    // The same droplet falling: it takes over at the top as the loop's one goes out.
     overlay.add_overlay(&drop(Some("drip-fall")));
-    // The ripple where it lands: a ring in the agent's colour, squashed flat as water seen at an
-    // angle. Centred here; the stylesheet lowers it.
     let ripple = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     ripple.add_css_class("drip-ripple");
     ripple.add_css_class(&dot_class);
@@ -293,7 +268,6 @@ mod tests {
                 "{driver:?} needed no shade"
             );
             assert!(contrast(shade, white) >= MIN_CONTRAST, "{driver:?}");
-            // One step (1%) lighter would fall short: darkened only as far as needed.
             let keep = shade.0 / accent.0;
             let lighter = (
                 accent.0 * (keep + 0.01),
@@ -301,7 +275,6 @@ mod tests {
                 accent.2 * (keep + 0.01),
             );
             assert!(contrast(lighter, white) < MIN_CONTRAST, "{driver:?}");
-            // The same hue: every channel scaled alike.
             let ratio = shade.0 / accent.0;
             assert!((shade.2 / accent.2 - ratio).abs() < 1e-9, "{driver:?}");
             let line = format!("@define-color {} {};", colour_name(driver), hex(shade));

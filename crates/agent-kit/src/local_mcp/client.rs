@@ -1,4 +1,3 @@
-//! Session-owned stdio MCP discovery and serial, non-replayed requests.
 use super::process;
 
 use agent_core::adapter::Mode;
@@ -56,7 +55,6 @@ pub struct Discovery {
 }
 pub struct ServerDiscovery {
     pub id: String,
-    /// All discovered names for explicit Settings review, never execution authority.
     pub available_tools: Vec<String>,
     pub tools: Vec<Tool>,
     pub notices: Vec<String>,
@@ -156,7 +154,6 @@ impl Server {
                     notices
                         .push("An MCP tool was excluded because its schema exceeds 64 KiB.".into());
                 } else {
-                    // Fingerprint original metadata before masking changes any displayed field.
                     let content_revision = revision(&tool).map_err(str::to_owned)?;
                     let validator = match CompiledSchema::compile(&serde_json::Value::Object(
                         (*tool.input_schema).clone(),
@@ -173,8 +170,6 @@ impl Server {
                     };
                     let mut safe =
                         serde_json::to_value(&tool).map_err(|_| "Invalid MCP schema encoding.")?;
-                    // Exact credentials only: a field name (`api_key`, `max_tokens`) never
-                    // masks a schema, so the model sees what the validator compiled.
                     self.process.scrubber.metadata(&mut safe)?;
                     if self.process.scrubber.scrub_exact(&tool.name) != tool.name {
                         return Err("MCP tool identity contains sensitive text.".into());
@@ -360,8 +355,6 @@ async fn start(
         server.close().await;
         return Err(reason);
     }
-    // Do not reset stale here: a list-change notification during pagination must cause a
-    // fresh discovery at the next boundary, even if this turn already has a snapshot.
     Ok(server)
 }
 
@@ -450,8 +443,6 @@ impl Session {
         let thread = std::thread::Builder::new()
             .name("local-mcp".into())
             .spawn(move || {
-                // SDK diagnostic events can contain complete peer messages. No SDK tracing
-                // escapes this runtime; user diagnostics are constant errors and scrubbed tails.
                 tracing::subscriber::with_default(
                     tracing::subscriber::NoSubscriber::default(),
                     || {
@@ -574,7 +565,6 @@ impl Session {
     }
     pub fn shutdown(&mut self) {
         let _ = self.cancel.send(true);
-        // Startup concurrency is four, and cleanup runs concurrently for every process.
         if self.done.recv_timeout(Duration::from_secs(4)).is_ok() {
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
@@ -716,11 +706,7 @@ async fn worker(
                         }
                     };
                     match response {
-                        // The call ran: keep its result even when a key must be masked, or
-                        // the model would read a completed call as failed and run it again.
                         Ok(mut value) => {
-                            // Image data is held aside: masking would corrupt it, and it only
-                            // ever reaches the user (`scrub_outside_image_data`).
                             agent_core::local_mcp::scrub_outside_image_data(&mut value, |v| {
                                 server.process.scrubber.value_lossy(v)
                             });
@@ -783,8 +769,6 @@ async fn worker(
                             results.insert(index, result);
                         }
                     }
-                    // Apply session ceilings in configured priority order, independent of
-                    // which server happened to respond first.
                     for (index, result) in results {
                         match result {
                             Ok(mut server) => {

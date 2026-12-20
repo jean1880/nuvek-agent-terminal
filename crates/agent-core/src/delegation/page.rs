@@ -1,6 +1,3 @@
-//! Page cursors and page assembly by bytes (page rules, "Selection, then
-//! measurement").
-
 use serde_json::Value;
 
 use super::error::{ErrorCode, ToolError};
@@ -14,9 +11,7 @@ use crate::text::json_len;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageFilter {
     pub caller: WorkerId,
-    /// `read.target` or `list.target`.
     pub target: Option<WorkerId>,
-    /// `wait.workers` (order does not matter).
     pub workers: Vec<WorkerId>,
     pub mailbox: bool,
 }
@@ -66,7 +61,6 @@ pub fn encode_cursor(p: &CursorPayload) -> Cursor {
     let root = p.root.as_str().as_bytes();
     let mut buf = Vec::with_capacity(2 + root.len() + 32);
     buf.push(CURSOR_VERSION);
-    // A handle is at most 44 bytes.
     buf.push(root.len() as u8);
     buf.extend_from_slice(root);
     buf.extend_from_slice(&p.stream_epoch.to_be_bytes());
@@ -227,7 +221,6 @@ pub fn settle(
 pub struct PageUnit {
     pub seq: u64,
     pub kind: UnitKind,
-    /// The serialised `PageEvent` or `PageMessage`.
     pub value: Value,
 }
 
@@ -237,9 +230,7 @@ pub struct PageParts<'a> {
     pub snapshot: Option<&'a Value>,
     pub events: Vec<&'a Value>,
     pub messages: Vec<&'a Value>,
-    /// The seq `next_cursor` resumes after; `None` if no unit is in the page.
     pub last_seq: Option<u64>,
-    /// More units were available.
     pub truncated: bool,
 }
 
@@ -375,7 +366,6 @@ mod tests {
         assert_eq!(decode_cursor(&c, &f, 8), Err(ErrorCode::CursorExpired));
         let junk = Cursor::parse("not-a-cursor").expect("syntax");
         assert_eq!(decode_cursor(&junk, &f, 7), Err(ErrorCode::InvalidArgument));
-        // The longest handle still fits.
         let long = CursorPayload {
             root: WorkerId::parse(&format!("w_{}", "z".repeat(40))).expect("valid"),
             stream_epoch: u64::MAX,
@@ -452,7 +442,6 @@ mod tests {
         assert_eq!(a.page["snapshot"], snapshot);
         assert!(a.truncated);
         assert_eq!(a.last_seq, Some(2));
-        // The next page starts at the event after the message: nothing is skipped.
         let rest: Vec<PageUnit> = units.iter().filter(|u| u.seq > 2).cloned().collect();
         let b = assemble(
             env,
@@ -465,7 +454,6 @@ mod tests {
         )
         .expect("page");
         assert_eq!(seqs(&b.page), vec![3]);
-        // The snapshot counts first against max_bytes, but the first unit is always taken.
         let big = unit(9, UnitKind::Message, &"x".repeat(5_000));
         let c = assemble(
             env,
@@ -479,12 +467,10 @@ mod tests {
         .expect("page");
         assert_eq!(c.taken, 1);
         assert!(c.truncated);
-        // Everything fits: not truncated.
         let d = assemble(env, None, &units, 100, 65_536, OUTPUT_BUDGET, render).expect("page");
         assert_eq!(d.taken, 4);
         assert!(!d.truncated);
         assert_eq!(d.page["snapshot"], Value::Null);
-        // No units: an empty page.
         let e = assemble(
             env,
             Some(&snapshot),
@@ -544,7 +530,6 @@ mod tests {
         let snapshot = serde_json::to_value(fixtures::worst_summary('\u{1}')).expect("ser");
         let env = envelope(Some(&snapshot), Some(&ack));
         for c in ['a', '\u{1}', 'é'] {
-            // A first unit of about 100 KiB of JSON.
             let per = serde_json::to_string(&c.to_string()).expect("ser").len() - 2;
             let first = PageUnit {
                 seq: 1,
@@ -576,8 +561,6 @@ mod tests {
 
     #[test]
     fn conservative_reservation_still_advances() {
-        // The reservation assumes a 64 KiB ack and a 256-byte cursor; the real page has
-        // neither, so it stops earlier than what would fit, but always advances.
         let ack = serde_json::to_value(fixtures::worst_ack('\u{1}')).expect("ser");
         let env = envelope(None, Some(&ack));
         let units: Vec<PageUnit> = (1..=60)
@@ -594,7 +577,6 @@ mod tests {
         assert_eq!(a.last_seq, Some(a.taken as u64));
         let cost = transport_cost(&a.page);
         assert!(cost <= OUTPUT_BUDGET);
-        // One more unit would really have fitted: the stop was conservative.
         let refs: Vec<&Value> = units[..=a.taken].iter().map(|u| &u.value).collect();
         let real_next = render(&PageParts {
             snapshot: None,

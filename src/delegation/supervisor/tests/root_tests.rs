@@ -1,5 +1,3 @@
-//! A root's own session beside its sub-agents: the app never prompts it on their behalf.
-//! A child's result and messages wait in the mailbox until the root asks for them.
 use super::*;
 use crate::chat::ChatBackend;
 use agent_core::event::{Envelope, Event};
@@ -178,7 +176,6 @@ fn an_idle_root_is_never_prompted_by_its_childs_result_or_report() {
         assert_eq!(r.turns_ended(), turns);
         assert!(r.notices().is_empty(), "{:?}", r.notices());
         assert!(!r.session.status().running_turn);
-        // Both wait in the mailbox for the root to ask.
         let read = tool(
             &sup,
             ConnId(41),
@@ -218,7 +215,6 @@ fn a_roots_unread_count_is_read_again_when_its_workers_messages_arrive_or_are_sh
                 .unwrap(),
         );
         completed(&sup, &worker).await;
-        // The finished run's result is a message to the root.
         pump_until(|| told() > 0 && quiet(&sup)).await;
         let before = told();
         connect(&sup, &worker, ConnId(42)).await;
@@ -243,8 +239,6 @@ fn a_roots_unread_count_is_read_again_when_its_workers_messages_arrive_or_are_sh
         )
         .await;
         pump_until(|| told() > before && quiet(&sup)).await;
-        // The root's own message to its child is no message to the root: asked for nothing,
-        // since a send asks (synchronously) before it answers.
         let before = told();
         let down = send(
             Target::Worker(worker.clone()),
@@ -256,7 +250,6 @@ fn a_roots_unread_count_is_read_again_when_its_workers_messages_arrive_or_are_sh
             quiet(&sup) && told() == before,
             "the root's send to a child asked for a reload"
         );
-        // A page that shows the root its messages lowers its count.
         tool(
             &sup,
             ConnId(41),
@@ -303,7 +296,6 @@ fn a_page_never_shows_the_startup_check_as_the_tasks_run_ending() {
         let count = |s: &str| summaries.iter().filter(|x| *x == s).count();
         assert_eq!(count("turn started"), 1, "{page:#}");
         assert_eq!(count("turn completed"), 1, "{page:#}");
-        // That one end is the task's, and its result is on the same page.
         assert_eq!(page["messages"][0]["kind"], "report", "{page:#}");
         let thread = sup.state.borrow().workers[&worker]
             .row

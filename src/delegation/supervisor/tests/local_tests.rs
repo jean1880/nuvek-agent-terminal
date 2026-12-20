@@ -1,5 +1,3 @@
-//! The Local agent in delegation, end to end: the real runner (this build's binary) on a
-//! scripted loopback model server, reaching the supervisor through the real socket.
 use super::*;
 use crate::chat::ChatBackend;
 use agent_kit::test_support::ScriptedModel;
@@ -9,9 +7,6 @@ use serde_json::json;
 /// missing one fails, never skips.
 fn runner() -> PathBuf {
     let exe = std::env::current_exe().expect("test binary");
-    // Cargo <= 1.98 puts test binaries under `<profile>/deps/`; newer toolchains under
-    // `<profile>/build/<pkg>/<hash>/deps/`. Either way, the compiled app binary sits in an
-    // ancestor directory inside the target dir (`<profile>/agent-terminal`).
     let default = exe
         .parent()
         .and_then(std::path::Path::parent)
@@ -29,8 +24,6 @@ fn runner() -> PathBuf {
         "the app binary is not built: {} (make test builds it)",
         runner.display()
     );
-    // A runner older than its sources is not the code under test (`cargo test --bin` does not
-    // rebuild it). Its own test harness is no guide: cargo links the two in either order.
     let built = std::fs::metadata(&runner)
         .and_then(|m| m.modified())
         .expect("runner mtime");
@@ -113,7 +106,6 @@ fn a_local_token_from_another_process_is_refused() {
                 .expect_err("not its runner");
             assert_eq!(refused.code, ErrorCode::AuthenticationFailed, "{refused:?}");
         }
-        // Its runner speaking for itself, but naming another pid in its hello: refused too.
         let lying = sup
             .authenticate(
                 ConnId(83),
@@ -169,7 +161,6 @@ fn an_unobserved_local_call_is_denied() {
                 }
             }
         }
-        // Shown in its stream first, under that key and with those arguments: accepted.
         let call = keyed(3, Some("call-abcd1234-1"));
         let line = json!({"event": {"type": "item_started", "kind": "mcp_tool",
             "title": "cross_agent_capabilities",
@@ -312,7 +303,6 @@ fn a_local_child_runs_on_the_real_runner_and_reports_to_its_parent() {
             .await
             .expect("spawned");
         let worker = spawned(&receipt);
-        // The Local agent has no effort: ignored, said, never passed.
         assert!(
             receipt.to_string().contains("effort_not_supported"),
             "{receipt}"
@@ -335,7 +325,6 @@ fn a_local_child_runs_on_the_real_runner_and_reports_to_its_parent() {
                 .unwrap_or_default()
                 .to_owned()
         };
-        // The app's own reason reaches the model, never "the user declined".
         assert!(
             told(2).contains("cannot start their own sub-agents"),
             "{}",
@@ -346,7 +335,6 @@ fn a_local_child_runs_on_the_real_runner_and_reports_to_its_parent() {
             "the report was accepted: {}",
             told(3)
         );
-        // Its own runner's tools and none of a user's MCP servers; never more than its mode.
         let offered: Vec<String> = bodies[0]["tools"]
             .as_array()
             .unwrap()
@@ -356,7 +344,6 @@ fn a_local_child_runs_on_the_real_runner_and_reports_to_its_parent() {
         assert!(offered.contains(&"write_file".to_owned()));
         assert!(offered.contains(&"cross_agent_send".to_owned()));
         assert!(!offered.iter().any(|t| t.starts_with("mcp_")));
-        // Its result and its report reach the parent.
         connect(&sup, &root, ConnId(61)).await;
         let page = tool(
             &sup,
@@ -375,7 +362,6 @@ fn a_local_child_runs_on_the_real_runner_and_reports_to_its_parent() {
         .to_string();
         assert!(page.contains("done: notes written"), "{page}");
         assert!(page.contains("halfway there"), "{page}");
-        // The capability is in the runner's memory only.
         let pid = sup.state.borrow().workers[&worker]
             .token
             .as_ref()
@@ -394,9 +380,6 @@ fn a_local_child_runs_on_the_real_runner_and_reports_to_its_parent() {
 #[test]
 fn a_local_root_spawns_a_sub_agent_and_hears_its_result() {
     const ANSWER: &str = "The helper's own answer.";
-    // As a model following the tool docs: a wait returns on any new event, so a page may hold
-    // only the child's progress; it waits again after that page until the child's result is
-    // shown, then answers.
     let mut waits = 0;
     let model = ScriptedModel::start_with(move |body| {
         let last = body["messages"]
@@ -431,7 +414,6 @@ fn a_local_root_spawns_a_sub_agent_and_hears_its_result() {
     });
     in_context(async {
         let (dir, sup, _claude_root) = local_harness(&model);
-        // The scripted Claude child's answer.
         std::fs::write(dir.path().join("task-result"), ANSWER).unwrap();
         let work = dir.path().join("local-root");
         std::fs::create_dir(&work).unwrap();
@@ -487,7 +469,6 @@ fn a_local_root_spawns_a_sub_agent_and_hears_its_result() {
                 .unwrap_or_default()
                 .to_owned()
         };
-        // Spawned, waited at least once, and answered: its turn is over.
         pump_until(|| model.bodies().len() >= 3 && !session.status().running_turn).await;
         let bodies = model.bodies();
         assert!(
@@ -500,7 +481,6 @@ fn a_local_root_spawns_a_sub_agent_and_hears_its_result() {
             "the child's result: {}",
             told(bodies.last().unwrap())
         );
-        // The root's runner offered the delegation tools and was told it may use them.
         let system = bodies[0]["messages"][0]["content"].as_str().unwrap();
         assert!(system.contains("cross_agent_capabilities first"));
         let pid = {

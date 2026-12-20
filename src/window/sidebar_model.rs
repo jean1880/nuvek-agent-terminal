@@ -1,6 +1,3 @@
-//! The thread sidebar's pure logic: which rows show, grouped and ordered how, with which badge
-//! and relative time. No GTK, so it is tested without a display.
-
 use agent_core::adapter::{Driver, Mode};
 pub use agent_core::search_query::SearchQuery;
 pub use agent_core::thread_tag::TagColour;
@@ -8,9 +5,7 @@ pub use agent_core::thread_tag::TagColour;
 /// What a sidebar row opens.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum RowKey {
-    /// A chat thread in the store.
     Thread(String),
-    /// A 2.x terminal page, by its tab key.
     Terminal(u64),
 }
 
@@ -19,13 +14,9 @@ pub enum RowKey {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Badge {
     NeedsApproval,
-    /// The thread's work ended on an error ([`agent_core::thread_error::ErrorMark`]) and nothing
-    /// has run since: it stays up until a turn completes or the user dismisses it.
     Failed,
     RateLimited,
     Running,
-    /// The main agent is idle but background work (sub-agents, background commands) still runs:
-    /// the thread is not finished.
     Background,
     Unread,
 }
@@ -77,7 +68,6 @@ pub fn badge_for(
     .find_map(|(on, badge)| on.then_some(badge))
 }
 
-/// Most task names a tooltip lists, and the most characters of each.
 const TOOLTIP_TASKS: usize = 5;
 const TOOLTIP_TASK_CHARS: usize = 60;
 
@@ -135,7 +125,6 @@ impl ChildAsks {
         match request {
             Some(request) => {
                 self.asks.remove(&(worker.to_owned(), request.to_owned()));
-                // A request recorded without its id is withdrawn by any resolution.
                 self.asks.remove(&(worker.to_owned(), String::new()));
             }
             None => self.worker_ended(worker),
@@ -191,10 +180,7 @@ pub fn busy_reason(
 /// by [`thread_activity`] from state the window and session already hold; nothing decides on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadActivity {
-    /// The page is being built, or its agent is starting and has not reported its session yet:
-    /// the row spins.
     Starting,
-    /// The agent is up.
     Live,
 }
 
@@ -254,7 +240,6 @@ pub fn empty_sidebar_text(query: &SearchQuery) -> (&'static str, &'static str) {
     }
 }
 
-/// Most tag chips a sidebar row shows; the rest are counted (`+N`).
 pub const MAX_CHIPS: usize = 2;
 
 /// A tag as a row shows it: its name and its colour, if it has one.
@@ -352,24 +337,15 @@ pub fn chosen_tags<'a>(
     agent_core::thread_tag::tag_set(&all)
 }
 
-/// Most message hits the sidebar asks the index for.
 pub const MESSAGE_HITS: usize = 50;
-/// How long typing must pause before the message search runs (ms).
 pub const MESSAGE_SEARCH_DEBOUNCE_MS: u64 = 250;
-/// How often a search shown while threads are still being indexed runs again (ms), so what the
-/// index takes in meanwhile shows up.
 pub const MESSAGE_SEARCH_REFRESH_MS: u64 = 3_000;
 
 /// What the last message search found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MessageSearch {
-    /// The index could not be read (no full-text search in this SQLite, or the read failed):
-    /// never shown as "no match".
     Unavailable,
-    /// The thread list has not loaded yet, so no hit can be named: never "no match" either.
-    /// The search runs again once it has.
     Loading,
-    /// This many hits (0: no match).
     Found(usize),
 }
 
@@ -467,15 +443,11 @@ pub fn snippet_markup(snippet: &str) -> String {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MessageHitRow {
     pub thread: String,
-    /// The transcript item the hit is in: what opening it brings into view.
     pub item: String,
     pub title: String,
     pub folder: String,
-    /// `user`, `assistant` or `tool`.
     pub role: String,
-    /// When the item began (epoch milliseconds).
     pub at: i64,
-    /// With the match markers ([`snippet_markup`], [`snippet_plain`]).
     pub snippet: String,
     pub archived: bool,
 }
@@ -604,20 +576,15 @@ pub fn stop_heading(n: usize) -> String {
 /// What happened to a thread that may need the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Attention {
-    /// An approval or a question is waiting.
     Asked,
-    /// An approval ran out (agy denies after its deadline): the card is gone.
     Expired,
-    /// A turn finished.
     TurnDone,
 }
 
 /// How the window reacts to an [`Attention`] event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Reaction {
-    /// Leave the thread unread (a sidebar mark that outlives the event).
     pub unread: bool,
-    /// Raise a desktop notification.
     pub notify: bool,
 }
 
@@ -627,7 +594,6 @@ pub struct Reaction {
 pub fn react(event: Attention, shown: bool, focused: bool, notify_on_bell: bool) -> Reaction {
     let looking = shown && focused;
     match event {
-        // The glow covers a shown thread, so unread only marks what is out of view.
         Attention::Asked => Reaction {
             unread: !shown,
             notify: !looking,
@@ -656,37 +622,21 @@ pub enum ScheduleBadge {
 pub struct SidebarRow {
     pub key: RowKey,
     pub title: String,
-    /// The working directory; rows are grouped by it.
     pub folder: String,
-    /// Last activity, milliseconds since the epoch.
     pub updated_ms: i64,
-    /// `None`: a terminal page.
     pub driver: Option<Driver>,
     pub badge: Option<Badge>,
     pub schedule: Option<ScheduleBadge>,
-    /// Where an open thread's agent process is ([`thread_activity`]); `None` for the rest.
     pub activity: Option<ThreadActivity>,
-    /// What runs in the background (sub-agents, background commands), for the row's tooltip.
     pub background: Vec<String>,
-    /// Where the thread's page is open, if anywhere.
     pub open: OpenState,
-    /// Archived threads are hidden unless the sidebar's "Show Archived" toggle is on.
     pub archived: bool,
-    /// A pinned thread's place in the Pinned section (0 is first); `None` when not pinned.
     pub pin_rank: Option<i64>,
-    /// A terminal page on another machine; its `folder` is `alias:folder`.
     pub remote: bool,
-    /// The thread's tags, sorted, with their colours.
     pub tags: Vec<RowTag>,
-    /// Ask Several source; separate from the user's searchable tags.
     pub compare_source: Option<String>,
-    /// Files an open page's session has changed so far (0: none, or not known).
     pub changed_files: usize,
-    /// Why the thread is marked as having ended on an error
-    /// ([`agent_core::thread_error::ErrorMark::reason`]); `None` when it is not.
     pub error: Option<String>,
-    /// Messages from the thread's delegated workers that no read or wait of its agent has shown
-    /// it yet (0: none, or not a delegation root).
     pub unread_reports: u32,
 }
 
@@ -777,7 +727,6 @@ pub fn group_rows(
                 };
                 root = *parent;
             }
-            // Corrupt cycles never move a row away from its own folder.
             if rows[root].compare_source.as_ref().is_some_and(|id| {
                 positions
                     .get(&RowKey::Thread(id.clone()))
@@ -863,12 +812,8 @@ pub fn is_active(row: &SidebarRow) -> bool {
 /// The sidebar's three sections ([`sidebar_sections`]).
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SidebarSections {
-    /// The pinned threads, in the order the user gave them. A pinned thread is listed here only,
-    /// whatever its badge, and leaves its folder group.
     pub pinned: Vec<SidebarRow>,
-    /// The other active threads ([`is_active`]), most urgent first.
     pub active: Vec<SidebarRow>,
-    /// Every remaining thread, grouped by folder.
     pub groups: Vec<(String, Vec<SidebarRow>)>,
 }
 
@@ -904,7 +849,6 @@ pub fn sidebar_sections(
             (!rest.is_empty()).then_some((folder, rest))
         })
         .collect();
-    // A row that left a group may have been what put it on top.
     groups.sort_by_key(|(_, list)| {
         std::cmp::Reverse(list.iter().map(|r| r.updated_ms).max().unwrap_or(i64::MIN))
     });
@@ -917,21 +861,14 @@ pub fn sidebar_sections(
     }
 }
 
-/// How many threads an expanded folder group lists in the sidebar outside a search: its newest.
-/// The rest are reached through the group's "Show all" dialog, so a folder with a long history
-/// does not push every other folder out of reach.
 pub const FOLDER_ROWS_SHOWN: usize = 5;
 
 /// A folder group as the sidebar draws it: its header, and the rows under it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderGroup {
     pub folder: String,
-    /// The rows drawn under the header: when expanded, its [`FOLDER_ROWS_SHOWN`] newest (all of
-    /// them during a search), else only the shown row; the shown row is always among them.
     pub rows: Vec<SidebarRow>,
     pub expanded: bool,
-    /// Rows the group does not draw: behind the collapsed header, or past the expanded
-    /// group's cap (then listed by its "Show all" dialog).
     pub hidden: usize,
 }
 
@@ -1001,7 +938,6 @@ pub fn fold_groups(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidebarModel {
     pub pinned: Vec<SidebarRow>,
-    /// Pinned threads that are also active, counted in the active header.
     pub pinned_active: usize,
     pub active: Vec<SidebarRow>,
     pub groups: Vec<FolderGroup>,
@@ -1024,17 +960,9 @@ impl SidebarModel {
 /// How much of the list must be redrawn to go from the last model to the next.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Redraw {
-    /// The same rows in the same order: keep every widget (only the age labels, which follow the
-    /// clock, are brought up to date).
     InPlace,
-    /// The rows are the same but the shown row or the window focus changed: keep the widgets,
-    /// restyle the glow and the selection.
     Restyle,
-    /// The same rows in the same places, some showing something else: redraw those inside their
-    /// widgets.
     Update,
-    /// The rows' order or grouping (or the search) changed, or nothing is drawn yet: rebuild
-    /// the list.
     Rebuild,
 }
 
@@ -1181,9 +1109,6 @@ pub fn safe_handoff_target(
         .or_else(|| handoff_target(from, &usable).map(|d| (d, unasked(d))))
 }
 
-/// Whether `event` shows a rate-limited agent answering again, so its banner (and its
-/// "Continue in …") can go: the same test that ends a thread's limit wait, in the window and in
-/// its session.
 pub use agent_core::limit_wait::limit_over;
 
 /// The wait banner's title while a thread waits for `driver`'s usage limit to reset; `clock`:
@@ -1205,22 +1130,16 @@ pub fn continue_label(target: Driver, unasked: bool) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// The thread context menu
-// ---------------------------------------------------------------------------------------------
-
 /// What a thread-menu entry does. Encoded into one string target of the `win.thread-menu`
 /// action ([`ThreadAction::encode`]), so the menu holds data and no closures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreadAction {
-    /// A NEW thread on `driver` (same folder), seeded with this thread's handoff.
     ContinueIn {
         thread: String,
         driver: Driver,
         model: Option<String>,
         effort: Option<String>,
     },
-    /// This thread, in place, moved to `driver`/`model`/`effort` like the header's picker.
     SwitchTo {
         thread: String,
         driver: Driver,
@@ -1228,15 +1147,10 @@ pub enum ThreadAction {
         effort: Option<String>,
     },
     Fork(String),
-    /// Forks the thread into a new worktree made from a snapshot of its folder.
     ForkInWorktree(String),
-    /// Merges a worktree thread's branch back into its base branch.
     MergeWorktree(String),
-    /// Opens a window reading the thread beside a fork of it, its source or a sibling fork.
     CompareForks(String),
-    /// Reads this thread beside any other visible thread, without a fork baseline.
     CompareThreads(String),
-    /// Opens a window comparing a multi-agent Ask Several group for this thread.
     CompareGroup(String),
     Compact(String),
     Rename(String),
@@ -1244,26 +1158,18 @@ pub enum ThreadAction {
     Unarchive(String),
     Delete(String),
     OpenFolder(String),
-    /// Writes the thread to a file the user picks (Markdown or JSON).
     Export(String),
     ReviewEnvironment(String),
     CopyId(String),
-    /// Pins the thread at the end of the Pinned section.
     Pin(String),
     Unpin(String),
-    /// Moves a pinned thread up (negative) or down (positive) the Pinned section.
     PinMove(String, i8),
-    /// Opens the Tags dialog.
     EditTags(String),
-    /// Removes every tag of the thread (with Undo).
     ClearTags(String),
-    /// Opens schedules for this thread (create or manage).
     Schedules(String),
-    /// Clears the thread's error mark, so it goes back to its folder.
     DismissError(String),
 }
 
-/// Separates the fields of an encoded [`ThreadAction`] (never part of an id, model or effort).
 const SEP: char = '\u{1f}';
 
 impl ThreadAction {
@@ -1394,7 +1300,6 @@ pub enum MenuEntry {
         enabled: bool,
         entries: Vec<MenuEntry>,
     },
-    /// A group set off by a separator.
     Section(Vec<MenuEntry>),
 }
 
@@ -1410,30 +1315,17 @@ pub struct MenuAgent {
 pub struct ThreadMenuInput {
     pub thread: String,
     pub archived: bool,
-    /// The thread is pinned: it offers Unpin, Move Up and Move Down instead of Pin to Top.
     pub pinned: bool,
-    /// The thread has tags: it offers Clear Tags.
     pub tagged: bool,
-    /// The thread has at least one message to hand over ("Continue in a new thread with…" needs one).
     pub has_messages: bool,
-    /// The thread is a fork, or was forked, and the other thread still exists: it offers
-    /// Compare with Fork….
     pub forks: bool,
-    /// The thread belongs to (or launched) an Ask Several comparison group: it offers Compare Group….
     pub compare_group: bool,
-    /// Only enabled (and installed) agents appear.
     pub agents: Vec<MenuAgent>,
-    /// The thread's folder is on another machine: it keeps its agent (no switch or continuing in
-    /// another), and has no local folder to open or review. Fork and Compact keep the folder.
     pub remote: bool,
-    /// `Some(base)` when the thread lives in an isolated git worktree (`base` is the recorded
-    /// base branch name, if known); `None` for normal non-worktree threads.
     pub worktree_base: Option<Option<String>>,
-    /// The thread is marked as having ended on an error: it offers Dismiss Error.
     pub errored: bool,
 }
 
-/// The popover tooltip of a remote thread's menu: why its greyed entries are greyed.
 pub const REMOTE_MENU_NOTE: &str = "This thread is on another machine: it keeps its agent, and \
      has no folder here to open or review. Fork and Compact make a new thread in the same folder \
      there.";
@@ -1727,7 +1619,6 @@ mod tests {
         assert!(busy_reason(false, 1, false, false)
             .unwrap()
             .contains("1 background task will stop"));
-        // Delegated sub-agents at work, nothing else: the switch still asks, and says why.
         assert!(busy_reason(false, 0, true, false)
             .is_some_and(|why| why.contains("sub-agents' work will stop")));
     }
@@ -1786,16 +1677,13 @@ mod tests {
     #[test]
     fn a_threads_activity_follows_its_agent_process() {
         use ThreadActivity::{Live, Starting};
-        // (preparing, alive, starting) -> activity
         let table = [
             ((false, false, false), None),
             ((true, false, false), Some(Starting)),
             ((false, true, true), Some(Starting)),
             ((true, true, true), Some(Starting)),
             ((false, true, false), Some(Live)),
-            // The window is still applying what waited for the session: not up yet.
             ((true, true, false), Some(Starting)),
-            // An exited process: nothing to show.
             ((false, false, true), None),
         ];
         for ((preparing, alive, starting), want) in table {
@@ -1920,14 +1808,12 @@ mod tests {
             let next = model_of(next, Some("a"), true);
             assert_eq!(redraw_for(Some(&drawn), &next), Redraw::Update);
         }
-        // A row less, or a newer activity time that puts it first.
         let mut newer = rows.clone();
         newer[1].updated_ms += 60_000;
         for next in [rows[..1].to_vec(), newer] {
             let next = model_of(next, Some("a"), true);
             assert_eq!(redraw_for(Some(&drawn), &next), Redraw::Rebuild);
         }
-        // Activity that moves nothing is only the age label's.
         let mut touched = rows.clone();
         touched[0].updated_ms += 1;
         let next = model_of(touched, Some("a"), true);
@@ -1955,7 +1841,6 @@ mod tests {
     fn busy_means_running_or_waiting_and_the_heading_counts() {
         assert!(!is_busy(false, false, false));
         assert!(is_busy(true, false, false));
-        // Sub-agents or background commands still going: closing would cut them off.
         assert!(is_busy(false, true, false));
         assert!(is_busy(false, false, true));
         assert_eq!(stop_heading(1), "Stop 1 running thread and close?");
@@ -1965,13 +1850,11 @@ mod tests {
     #[test]
     fn a_request_is_announced_unless_you_are_looking_at_it() {
         let r = |shown, focused| react(Attention::Asked, shown, focused, false);
-        // Not gated on notify_on_bell (false here).
         assert_eq!((r(false, true).notify, r(false, true).unread), (true, true));
         assert_eq!(
             (r(false, false).notify, r(false, false).unread),
             (true, true)
         );
-        // Shown but the window is away: announced, no unread (the glow carries it).
         assert_eq!(
             (r(true, false).notify, r(true, false).unread),
             (true, false)
@@ -1994,7 +1877,6 @@ mod tests {
 
     #[test]
     fn a_finished_turn_is_unread_when_not_looked_at_and_notifies_only_by_setting() {
-        // A shown thread in an unfocused window keeps an unread mark.
         assert!(react(Attention::TurnDone, true, false, false).unread);
         assert!(!react(Attention::TurnDone, true, true, true).unread);
         assert!(!react(Attention::TurnDone, true, true, true).notify);
@@ -2072,13 +1954,10 @@ mod tests {
         let mut waiting = row("w", "/w", 1);
         waiting.badge = Some(Badge::NeedsApproval);
         let shown = |id: &str| RowKey::Thread(id.into());
-        // Another thread shown, or this one shown in an unfocused window: it glows.
         assert!(needs_attention(&waiting, Some(&shown("other")), true));
         assert!(needs_attention(&waiting, None, true));
         assert!(needs_attention(&waiting, Some(&shown("w")), false));
-        // In front of you: no glow (the approval card is right there).
         assert!(!needs_attention(&waiting, Some(&shown("w")), true));
-        // Other states never glow.
         let mut running = row("r", "/w", 1);
         running.badge = Some(Badge::Running);
         assert!(!needs_attention(&running, Some(&shown("other")), false));
@@ -2198,7 +2077,6 @@ mod tests {
             "five fit without one"
         );
 
-        // The dialog's filter reads the shown title, ignoring case.
         assert!(title_matches("Fix the Sidebar", ""));
         assert!(title_matches("Fix the Sidebar", "sidebar"));
         assert!(!title_matches("Fix the Sidebar", "dialog"));
@@ -2248,7 +2126,6 @@ mod tests {
         assert!(!is_active(&with(row("u", "/w", 1), Badge::Unread)));
         assert!(!is_active(&row("n", "/w", 1)));
 
-        // The search filters the active section too; nothing active: no section.
         let SidebarSections { active, groups, .. } =
             sidebar_sections(rows, &q("thread ask"), false);
         assert_eq!(active.iter().map(id).collect::<Vec<_>>(), ["ask"]);
@@ -2280,7 +2157,6 @@ mod tests {
             ids(group_rows(rows.clone(), &q(""), true)),
             ["a", "open", "old"]
         );
-        // The search still applies to what is shown.
         assert_eq!(ids(group_rows(rows, &q("thread old"), true)), ["old"]);
     }
 
@@ -2326,8 +2202,6 @@ mod tests {
         );
         assert!(group_rows(rows, &q("nothing"), false).is_empty());
     }
-
-    // ---- the thread menu ----
 
     fn model(driver: Driver, id: &str, efforts: &[&str]) -> agent_core::catalog::CatalogModel {
         agent_core::catalog::CatalogModel {
@@ -2507,7 +2381,6 @@ mod tests {
                 "Codex".to_owned(),
             ]
         );
-        // Plain labels: no emoji (a PopoverMenu submenu entry draws no icon).
         assert!(labels.iter().all(|l| l.is_ascii()));
         let all = items(&[submenu(&menu, "Continue in a new thread with…").clone()]);
         let claude: Vec<_> = all
@@ -2522,7 +2395,6 @@ mod tests {
                 )
             })
             .collect();
-        // Default model, the model's default effort and each effort.
         assert_eq!(claude.len(), 4);
         assert_eq!(claude[0].0, "Default model");
         assert!(matches!(
@@ -2536,16 +2408,12 @@ mod tests {
         assert!(claude.iter().any(|(l, a, _)| l == "high"
             && matches!(a, ThreadAction::ContinueIn { model: Some(m), effort: Some(e), .. }
                 if m == "opus" && e == "high")));
-        // agy folds the effort into the model id.
-        // (its first effort is the default when `medium` is not offered, and is marked as such)
         assert!(all.iter().any(|(l, a, _)| l == "low (default)"
             && matches!(a, ThreadAction::ContinueIn { driver: Driver::Agy, model: Some(m), effort: Some(e), .. }
                 if m == "gemini-pro-low" && e == "low")));
-        // A model with no efforts is a plain item.
         assert!(all.iter().any(|(l, a, _)| l == "GPT"
             && matches!(a, ThreadAction::ContinueIn { driver: Driver::Codex, model: Some(m), effort: None, .. }
                 if m == "gpt")));
-        // Switch uses the same agents with its own action.
         let switch = items(&[submenu(&menu, "Switch agent (stops the current turn)").clone()]);
         assert_eq!(switch.len(), all.len());
         assert!(switch
@@ -2574,7 +2442,6 @@ mod tests {
         let menu = thread_menu(&input(false, false));
         let cont = items(&[submenu(&menu, "Continue in a new thread with…").clone()]);
         assert!(!cont.is_empty() && cont.iter().all(|(_, _, on)| !on));
-        // Switching in place does not need a history.
         let switch = items(&[submenu(&menu, "Switch agent (stops the current turn)").clone()]);
         assert!(switch.iter().all(|(_, _, on)| *on));
 
@@ -2646,7 +2513,6 @@ mod tests {
                 "Copy thread id"
             ]
         );
-        // A worktree thread shows "Merge into <base>…" (or "Merge Back…") beside Fork.
         let section_labels = |input: &ThreadMenuInput| -> Vec<String> {
             match thread_menu(input).first() {
                 Some(MenuEntry::Section(items)) => items
@@ -2723,7 +2589,6 @@ mod tests {
         for a in actions {
             assert_eq!(ThreadAction::decode(&a.encode()), Some(a.clone()), "{a:?}");
         }
-        // Garbage and malformed targets decode to nothing, never to a wrong action.
         for bad in [
             "",
             "tags",
@@ -2785,7 +2650,6 @@ mod tests {
             ],
             "a pinned row leaves its folder, and the folders keep their own recency order"
         );
-        // Only pinned threads: their folders are gone.
         let only = sidebar_sections(vec![pinned_row("p", "/w", 1, 0)], &q(""), false);
         assert!(only.groups.is_empty() && only.active.is_empty());
     }
@@ -2823,7 +2687,6 @@ mod tests {
             ids_of(&sidebar_sections(rows.clone(), &q(""), true).pinned),
             ["old", "open"]
         );
-        // The search applies to the pinned rows too.
         assert_eq!(
             ids_of(&sidebar_sections(rows, &q("thread old"), true).pinned),
             ["old"]
@@ -2960,16 +2823,13 @@ mod tests {
         assert_eq!(found("#REVIEW"), ["both", "review"]);
         assert_eq!(found("#review #ops"), ["both"], "ANDed");
         assert!(found("#review #missing").is_empty());
-        // Tag terms and words together: both must hold.
         assert_eq!(found("#review thread r"), ["review"]);
         assert_eq!(
             found("#review one"),
             ["both"],
             "the folder still matches the words"
         );
-        // A lone # is a tag still being typed: it filters nothing.
         assert_eq!(found("#").len(), 4);
-        // The filter applies to the pinned and active sections too.
         let mut pinned = tagged("pinned", "/w", 9, &["ops"]);
         pinned.pin_rank = Some(0);
         let mut busy = tagged("busy", "/w", 8, &[]);
@@ -2992,7 +2852,6 @@ mod tests {
         assert_eq!(found("BLOCK"), ["a"], "a word matches inside a tag");
         assert_eq!(found("thread b"), ["b"], "titles still match");
         assert!(found("nothing").is_empty());
-        // A terminal page has no tags: a tag filter leaves it out.
         let mut term = row("t", "/w", 3);
         term.key = RowKey::Terminal(7);
         assert_eq!(group_rows(vec![term.clone()], &q(""), false).len(), 1);
@@ -3063,7 +2922,6 @@ mod tests {
                 },
             ]
         );
-        // A colour change is a different row: the sidebar redraws it.
         let mut a = tagged("t", "/w", 1, &["review"]);
         let b = a.clone();
         a.tags[0].colour = Some(TagColour::Danger);
@@ -3221,17 +3079,14 @@ mod tests {
             badge_for(true, true, false, true, true, true),
             Some(Badge::RateLimited)
         );
-        // A retry running shows as work; the error mark is still there underneath.
         assert_eq!(
             badge_for(true, true, false, false, true, true),
             Some(Badge::Running)
         );
-        // The main agent is done but sub-agents still run: not finished, and not "new" yet.
         assert_eq!(
             badge_for(false, true, false, false, true, true),
             Some(Badge::Background)
         );
-        // An error outranks a plain "new activity".
         assert_eq!(
             badge_for(false, false, false, false, true, true),
             Some(Badge::Failed)
@@ -3254,7 +3109,6 @@ mod tests {
             background_tooltip(&["a".into()]),
             "1 background task running: a"
         );
-        // Long names are cut (on a character, not a byte) and only the first few are listed.
         let long = "é".repeat(80);
         let tip = background_tooltip(&[long]);
         assert!(tip.ends_with('…') && tip.chars().count() < 100, "{tip}");
@@ -3266,7 +3120,6 @@ mod tests {
 
         assert!(!turn_finishes_thread(true));
         assert!(turn_finishes_thread(false));
-        // A held finish is released once the background work is gone and nothing runs.
         assert!(held_finish_due(true, false, false));
         assert!(!held_finish_due(true, true, false));
         assert!(!held_finish_due(true, false, true));
@@ -3305,7 +3158,6 @@ mod tests {
         asks.resolved("w1", Some("r1"));
         assert!(asks.any());
         asks.resolved("w1", Some("r2"));
-        // An id-less request is withdrawn by any resolution from that sub-agent.
         asks.resolved("w2", Some("x"));
         assert!(!asks.any());
         asks.requested("w1", Some("r1"));
@@ -3373,7 +3225,6 @@ mod tests {
         assert_eq!(stored_model(Some("opus")).as_deref(), Some("opus"));
         for d in Driver::ALL {
             assert_eq!(parse_driver(d.info().key), Some(d));
-            // Exhaustive: a new driver fails to compile until it is in Driver::ALL.
             match d {
                 Driver::Claude | Driver::Agy | Driver::Codex | Driver::Local => {}
             }
@@ -3428,7 +3279,6 @@ mod tests {
         ] {
             assert!(!limit_over(&still), "{still:?}");
         }
-        // A sub-agent still running from before the limit is not the agent answering.
         assert!(!limit_over(&Event::ItemStarted {
             kind: ItemKind::AssistantMessage,
             title: String::new(),
@@ -3445,14 +3295,11 @@ mod tests {
         let all = |_| true;
         assert_eq!(handoff_target(Claude, all), Some(Agy));
         assert_eq!(handoff_target(Agy, all), Some(Codex));
-        // A vendor out of quota can carry on on the user's own server.
         assert_eq!(handoff_target(Codex, all), Some(Local));
         assert_eq!(handoff_target(Local, all), Some(Claude));
         assert_eq!(handoff_target(Codex, |d| d != Local), Some(Claude));
-        // Skips an agent that is off or not installed, and wraps.
         assert_eq!(handoff_target(Claude, |d| d == Codex), Some(Codex));
         assert_eq!(handoff_target(Codex, |d| d == Agy), Some(Agy));
-        // Never itself, and nothing when it is the only one.
         assert_eq!(handoff_target(Claude, |d| d == Claude), None);
         assert_eq!(handoff_target(Agy, |_| false), None);
     }
@@ -3463,22 +3310,15 @@ mod tests {
     fn an_automatic_handoff_skips_an_agy_that_would_edit_unasked() {
         use Driver::{Agy, Claude, Codex};
         let all = |_| true;
-        // agy can ask (or the thread allows unasked edits): the plain cycle.
         assert_eq!(safe_handoff_target(Claude, all, false), Some((Agy, false)));
-        // agy cannot ask: skipped for the next usable agent.
         assert_eq!(safe_handoff_target(Claude, all, true), Some((Codex, false)));
-        // agy is the only other agent: offered, flagged.
         assert_eq!(
             safe_handoff_target(Claude, |d| matches!(d, Claude | Agy), true),
             Some((Agy, true))
         );
-        // Nothing usable at all.
         assert_eq!(safe_handoff_target(Claude, |d| d == Claude, true), None);
-        // Leaving agy is never affected.
         assert_eq!(safe_handoff_target(Agy, all, true), Some((Codex, false)));
         assert_eq!(continue_label(Codex, false), "Continue in Codex");
-        // Plan (read-only to the user) forbids unasked edits as much as Ask; only Accept edits
-        // allows them, and an unknown mode is treated as forbidding them.
         assert!(forbids_unasked_edits(Some(Mode::Ask)));
         assert!(forbids_unasked_edits(Some(Mode::Plan)));
         assert!(forbids_unasked_edits(None));

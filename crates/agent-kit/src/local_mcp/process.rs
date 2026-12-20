@@ -17,15 +17,11 @@ const STDERR_LINE_BYTES: usize = 128 * 1024;
 /// How a string is masked beyond the exact resolved credentials.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Rule {
-    /// Patterns, and a sensitive enclosing name masks its value whole (`redact_keyed`).
     Keyed,
-    /// Patterns, and a sensitive name masks only what looks secret (`redact_keyed_shown`).
     Shown,
-    /// Only the exact resolved credentials.
     Exact,
 }
 
-// No Debug implementations for resolved credentials or raw process data.
 #[derive(Clone, Default)]
 pub struct Scrubber(Vec<String>);
 impl Scrubber {
@@ -133,9 +129,6 @@ impl Scrubber {
                 );
                 match masked {
                     Ok(Some(masked)) => {
-                        // Check original source provenance, never the generated mask markers.
-                        // Every decoded string was scrubbed by the callback; credentials in
-                        // syntax or spanning tokens cannot be masked as JSON string values.
                         let residual = self.unmasked_json_secret(text, &masked.strings);
                         *text = if residual {
                             "[Sensitive JSON text withheld.]".into()
@@ -166,7 +159,6 @@ impl Scrubber {
                 for (key, mut value) in std::mem::take(values) {
                     let mut safe_key = key_mask(&key);
                     changed |= safe_key != key;
-                    // A sensitive ancestor remains authoritative through arrays and objects.
                     let enclosing = parent
                         .filter(|key| agent_core::redact::is_sensitive_name(key))
                         .unwrap_or(&key);
@@ -183,7 +175,6 @@ impl Scrubber {
                 let text = value.to_string();
                 if self.0.iter().any(|secret| secret == &text) {
                     *value = serde_json::Value::String("[REDACTED]".into());
-                    // Replacing a primitive with a string changes the approval's value type.
                     true
                 } else {
                     false
@@ -213,8 +204,6 @@ impl Scrubber {
                     let original = &text[span.clone()];
                     let decoded = serde_json::from_str::<String>(original);
                     let masked = serde_json::from_str::<String>(&self.scrub_exact(original));
-                    // A lexical match crossing JSON escapes/delimiters may not be a decoded
-                    // secret value. Refuse rather than leave that source spelling exposed.
                     if !matches!((decoded, masked), (Ok(decoded), Ok(masked)) if masked == self.scrub_exact(&decoded))
                     {
                         return true;
@@ -335,8 +324,6 @@ fn environment(
                     .ok_or("MCP environment reference is unset.")?
                     .clone();
                 secrets.push(value.clone());
-                // A multiline credential must also be hidden when stderr is drained by
-                // complete bounded lines. Mask every nonempty fragment as well as the whole.
                 secrets.extend(
                     value
                         .split(['\r', '\n'])
@@ -365,7 +352,6 @@ pub(super) struct Process {
 }
 impl Drop for Process {
     fn drop(&mut self) {
-        // EOF survives runner crashes and task cancellation; never kill the guardian first.
         self.lifetime.take();
         self.drain.abort();
     }
@@ -414,7 +400,6 @@ impl Process {
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .process_group(0);
-        // SAFETY: only async-signal-safe descriptor operations run between fork and exec.
         unsafe {
             command.pre_exec(move || {
                 if libc::dup2(lifetime_fd, LIFETIME_FD) < 0
@@ -492,8 +477,6 @@ impl Process {
 }
 
 fn retain_tail(tail: &Arc<Mutex<String>>, text: &str, scrubber: &Scrubber) {
-    // Complete bounded lines are scrubbed before retention. An overlong line is discarded
-    // whole, so a boundary cannot expose a credential fragment.
     let text = scrubber.scrub(text);
     if let Ok(mut tail) = tail.lock() {
         tail.push_str(&text);

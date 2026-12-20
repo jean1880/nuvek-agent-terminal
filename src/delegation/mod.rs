@@ -1,8 +1,3 @@
-//! The cross-agent delegation supervisor.
-//!
-//! One application-owned runtime drives authenticated tools, scoped child sessions and
-//! committed worker activity. It is shared by windows and never owned by an MCP process.
-
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -37,7 +32,6 @@ pub(crate) use supervisor::Supervisor;
 pub(crate) use workspace::WorktreeLease;
 
 thread_local! {
-    /// The app's one supervisor, on the GTK main thread. No window holds it strongly.
     static SUPERVISOR: RefCell<Option<Rc<Supervisor>>> = const { RefCell::new(None) };
 }
 
@@ -74,12 +68,10 @@ pub(crate) fn start(services: AppServices) {
 thread_local! {
     static STARTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FINISHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-    /// Those in [`ready`] while the startup runs.
     static AWAITING_START: RefCell<Vec<tokio::sync::oneshot::Sender<()>>> =
         const { RefCell::new(Vec::new()) };
 }
 
-/// How long [`ready`] waits for the startup to finish.
 const START_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// Waits for startup reconciliation and socket binding. A failed startup stays unavailable.

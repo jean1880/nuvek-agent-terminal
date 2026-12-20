@@ -1,14 +1,3 @@
-//! Session transition policy: what switching model, mode, workspace or agent mid-thread requires.
-//!
-//! Port of T3 Code (MIT, see `THIRD_PARTY.md`) `ProviderSessionTransitionPolicy.ts`
-//! (`decideProviderSessionTransition`), `ProviderSelectionTransition.ts` (the selection plan)
-//! and the planning step of `ProviderSwitchService.ts`. Pure decisions: nothing here spawns,
-//! restarts or hands off; the caller acts on the returned [`Transition`].
-//!
-//! Differences from T3: we have no provider instances or continuation keys (the [`Driver`] is
-//! the whole identity), so T3's instance/continuation checks collapse into a driver comparison,
-//! and T3's `runtimeMode` maps to our approval [`Mode`].
-
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::{Driver, Mode};
@@ -26,28 +15,19 @@ pub struct ModelSelection {
 /// How a same-driver selection change can be applied (T3 `ProviderSelectionTransitionPlan`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SelectionPlan {
-    /// The running process takes the new selection at the next turn (Claude `set_model`).
     ApplyOnNextTurn,
-    /// The process must be stopped and resumed with the new selection (agy).
     RestartSession,
-    /// The native session cannot carry over; start a new one and replay a handoff.
     CreateWithHandoff,
-    /// The change cannot be made; the reason is shown to the user.
     Reject(String),
 }
 
 /// What the caller must do to reach the target state (T3 `ProviderSessionTransition`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Transition {
-    /// The live session already satisfies the target.
     Reuse,
-    /// Apply the new selection to the live session (no restart).
     SwitchModelInSession,
-    /// Stop the process and resume the same native session with the new settings.
     RestartAndResume,
-    /// Start a fresh native session and carry history over with a handoff.
     CreateWithHandoff,
-    /// Refuse, with a reason fit to show the user.
     Reject(String),
 }
 
@@ -130,8 +110,6 @@ pub fn decide_transition(
         return match selection_plan {
             Some(SelectionPlan::ApplyOnNextTurn) => Transition::SwitchModelInSession,
             Some(SelectionPlan::RestartSession) => Transition::RestartAndResume,
-            // The first match already returned for these; refuse rather than guess if that
-            // ever changes.
             Some(SelectionPlan::CreateWithHandoff | SelectionPlan::Reject(_)) | None => {
                 Transition::Reject("The selection change was not classified.".to_owned())
             }
@@ -288,7 +266,6 @@ mod tests {
     fn a_claude_effort_change_needs_a_restart_but_a_model_change_alone_does_not() {
         let caps = Capabilities::claude();
         let base = selection(Driver::Claude, "sonnet", Some("medium"));
-        // Same effort, other model: in session.
         assert_eq!(
             plan_selection(
                 &caps,
@@ -297,7 +274,6 @@ mod tests {
             ),
             SelectionPlan::ApplyOnNextTurn
         );
-        // Effort-only change: a restart.
         assert_eq!(
             plan_selection(
                 &caps,
@@ -306,7 +282,6 @@ mod tests {
             ),
             SelectionPlan::RestartSession
         );
-        // Model and effort together: also a restart.
         assert_eq!(
             plan_selection(
                 &caps,
@@ -315,7 +290,6 @@ mod tests {
             ),
             SelectionPlan::RestartSession
         );
-        // And the decision follows the plan.
         let mut target = claude_state();
         target.selection = selection(Driver::Claude, "sonnet", Some("high"));
         assert_eq!(

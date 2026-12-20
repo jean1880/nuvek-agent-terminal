@@ -1,5 +1,3 @@
-//! A store writer that is slow is waited for, however long it takes; one that fails leaves
-//! the tree in a state that matches what was stored.
 use super::super::super::publish::RunEnd;
 use super::*;
 use agent_core::delegation::authority::RevocationEvent;
@@ -10,7 +8,6 @@ use agent_core::event::TurnState;
 use agent_kit::store_writer::WriterConfig;
 use serde_json::json;
 
-/// Longer than anything that once gave up on a write.
 const STALL: Duration = Duration::from_secs(10);
 
 /// [`harness`] with its store behind a writer thread.
@@ -143,7 +140,6 @@ fn a_revocation_whose_outcome_is_unknown_drops_every_capability() {
         let (_dir, sup, root) = queued_harness(WriterConfig::default());
         connect(&sup, &root, ConnId(51)).await;
         let (closed, survivor) = two_holding(&sup, &root).await;
-        // Nothing can be written, nor read back past the writer's barrier.
         sup.services.handle.writer().unwrap().shutdown(STALL);
         sup.revoke(&root, RevocationEvent::Close(closed.clone()))
             .await
@@ -376,7 +372,6 @@ fn an_idle_wait_ends_at_its_cancel_or_a_commit_not_its_timeout() {
         let conn = ConnId(72);
         connect(&sup, &root, conn).await;
         let (worker, _) = one_holding(&sup, &root).await;
-        // Everything so far read, so the waits below start with nothing to show.
         let mut cursor = None;
         for id in 1.. {
             let page = tool(
@@ -521,7 +516,6 @@ fn a_revocation_write_unanswered_for_long_drops_the_tree_and_still_settles() {
         pump_until(|| !holds_token(&sup, &root)).await;
         assert!(!holds_token(&sup, &survivor));
         assert!(sup.state.borrow().roots[&root].revoking, "still waited for");
-        // The stopped worker's own exit starts a revocation too, which may say so as well.
         let unsaved = || {
             TEST_REPORTS.with(|r| {
                 r.borrow()
@@ -709,7 +703,6 @@ fn long_wait_returns_at_once_when_workers_close_or_are_revoked() {
         let conn = ConnId(84);
         connect(&sup, &root, conn).await;
 
-        // Part 1: watched worker is closed.
         let r1 = sup
             .spawn_worker(&root, spawn_request("long-wait-close"))
             .await
@@ -749,14 +742,12 @@ fn long_wait_returns_at_once_when_workers_close_or_are_revoked() {
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(matches!(answer, CallOutcome::Ok(ref p) if p["timed_out"] == json!(false)));
 
-        // Part 2: sessionless watched worker is revoked without closing (RootStop).
         let r2 = sup
             .spawn_worker(&root, spawn_request("long-wait-revoke"))
             .await
             .unwrap();
         let w2 = spawned(&r2);
         pump_until(|| sup.state.borrow().workers[&w2].run.is_none()).await;
-        // Drop the worker's live session so revocation emits no SessionExited event.
         sup.state
             .borrow_mut()
             .workers
@@ -902,7 +893,6 @@ fn pending_wait_is_released_by_ipc_close_all() {
         })
         .await;
 
-        // Drain existing events on the socket so the long wait parks in `state.waits`.
         let mut cursor: Option<String> = None;
         for id in 1u64.. {
             let mut args = json!({"workers": [worker.as_str()], "timeout_ms": 0});

@@ -1,5 +1,3 @@
-//! Operations.
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -120,7 +118,6 @@ impl CanonicalRequest {
     }
 }
 
-/// The free-text fields `canonical_request` scrubs.
 const FREE_TEXT_FIELDS: [&str; 3] = ["name", "task", "text"];
 
 /// Builds the canonical request with `scrub` (the app passes `redact::redact`).
@@ -152,15 +149,11 @@ pub struct Resolution {
 pub struct StoredOperation {
     pub id: OperationId,
     pub kind: OperationKind,
-    /// The epoch it was accepted under.
     pub epoch: AuthorityEpoch,
     pub canonical: CanonicalRequest,
     pub resolution: Resolution,
-    /// The original success receipt, written once at acceptance.
     pub receipt: Option<Value>,
-    /// Current; updated separately from the receipt.
     pub dispatch: OperationState,
-    /// The scrubbed error of a `Failed` operation.
     pub error: Option<ToolError>,
 }
 
@@ -200,13 +193,9 @@ pub fn idempotency(
 /// What a replay returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplayOutcome {
-    /// The original receipt with `replayed: true` and `dispatch` = the current state.
     Receipt(Value),
-    /// The stored error with `details.operation_id` and `details.replayed: true`.
     Error(ToolError),
-    /// `delivery_unknown` with `details: {operation_id, receipt: <original receipt>}`.
     DeliveryUnknown(ToolError),
-    /// This instance is dispatching it: wait (bounded by the call timeout), then replay.
     WaitForDispatch,
 }
 
@@ -241,8 +230,6 @@ pub fn replay(op: &StoredOperation, dispatching_now: bool) -> ReplayOutcome {
         OperationState::DispatchReserved if dispatching_now => ReplayOutcome::WaitForDispatch,
         OperationState::DispatchReserved | OperationState::Unknown => {
             let receipt = op.receipt.clone().unwrap_or(Value::Null);
-            // Every receipt is at most MAX_RECEIPT_BYTES by construction, so {operation_id,
-            // receipt} fits the details bound and the original is never cut or omitted.
             debug_assert!(super::error::details_within_bound(&serde_json::json!({
                 "operation_id": op.id.as_str(),
                 "receipt": receipt,
@@ -354,8 +341,6 @@ mod tests {
             ),
             Ok(IdempotencyDecision::Conflict(op_id()))
         );
-        // Stored under an older epoch, the identical request replays it, with or without an
-        // expected epoch, stale or current.
         for expected in [None, Some(AuthorityEpoch(2)), Some(AuthorityEpoch(3))] {
             assert_eq!(
                 idempotency(
@@ -368,7 +353,6 @@ mod tests {
                 Ok(IdempotencyDecision::Replay(op_id())),
                 "{expected:?}"
             );
-            // A changed body under the same key is a conflict, whatever the epochs.
             assert_eq!(
                 idempotency(
                     Some(&op),
@@ -381,12 +365,10 @@ mod tests {
                 "{expected:?}"
             );
         }
-        // Another kind under the same key is a conflict too.
         assert_eq!(
             idempotency(Some(&op), OperationKind::Spawn, &same, None, current),
             Ok(IdempotencyDecision::Conflict(op_id()))
         );
-        // Only an unused key is refused for a stale expected epoch.
         assert_eq!(
             idempotency(
                 None,
@@ -459,8 +441,6 @@ mod tests {
         let c = canonical_request(&omitted, redact);
         assert_eq!(c, canonical_request(&explicit, redact));
         assert!(c.as_str().contains("\"HEAD\""));
-        // Scrubbed: two secrets that redact identically are the same request.
-        // Built at run time so no credential-shaped literal sits in the source.
         let secret = |c: &str| format!("key {}_{}WXYZ", "ghp", c.repeat(32));
         let s1 = req(
             ToolName::CrossAgentSend,
@@ -475,7 +455,6 @@ mod tests {
         let c1 = canonical_request(&s1, redact);
         assert_eq!(c1, canonical_request(&s2, redact));
         assert!(!c1.as_str().contains("aaaaaaaa"));
-        // Sorted keys.
         let idx = |k: &str| c.as_str().find(k).expect(k);
         assert!(idx("\"name\"") < idx("\"profile_id\""));
         assert!(idx("\"profile_id\"") < idx("\"task\""));
@@ -483,7 +462,6 @@ mod tests {
 
     #[test]
     fn replay_follows_the_contract_table() {
-        // accepted / submitted / confirmed: the original receipt, replayed, current dispatch.
         for state in [
             OperationState::Accepted,
             OperationState::Submitted,
@@ -500,12 +478,10 @@ mod tests {
             expected["dispatch"] = json!(state.as_str());
             assert_eq!(r, expected, "only replayed and dispatch change");
         }
-        // dispatch_reserved while this instance dispatches it: wait.
         assert_eq!(
             replay(&stored(OperationState::DispatchReserved), true),
             ReplayOutcome::WaitForDispatch
         );
-        // unknown, and a reservation found after a restart: delivery_unknown with the receipt.
         for (state, dispatching) in [
             (OperationState::Unknown, false),
             (OperationState::Unknown, true),
@@ -521,7 +497,6 @@ mod tests {
             assert_eq!(d["operation_id"], "op_aaaaaaaa");
             assert_eq!(Some(&d["receipt"]), op.receipt.as_ref());
         }
-        // failed: the stored error, with operation_id and replayed.
         let mut failed = stored(OperationState::Failed);
         failed.error = Some(ToolError::new(ErrorCode::StaleRun, "run ended"));
         let ReplayOutcome::Error(e) = replay(&failed, false) else {

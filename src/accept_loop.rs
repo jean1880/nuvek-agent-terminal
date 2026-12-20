@@ -1,5 +1,3 @@
-//! The accept loop shared by the app's two local socket servers.
-
 use std::rc::{Rc, Weak};
 use std::time::Duration;
 

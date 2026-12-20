@@ -1,16 +1,11 @@
-//! Scoped worker reducers and inspectors. Child envelopes never enter `Inner::model`.
-//! Native protocol request ids stay in a private lookup and only exact scoped actions leave it.
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::{Rc, Weak};
 
-/// What a worker's file link or Read button says when the worker's files are not reachable (a
-/// run replayed from history, with no workspace to resolve its paths in).
 const NO_WORKER_FILES: &str = "This worker's files are not available, so nothing is opened.";
 
 #[cfg(test)]
 thread_local! {
-    /// The last worker notice shown (tests).
     static LAST_WORKER_NOTICE: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
@@ -48,24 +43,17 @@ pub(super) struct Workers {
     pending: VecDeque<(ScopedEnvelope, bool)>,
     pending_bytes: usize,
     overflowed: bool,
-    /// The overflow notice is shown once per backlog, not once per dropped envelope.
     overflow_noticed: bool,
-    /// The sub-agents workers' own providers were just seen to start, by their card's id.
     begun: Vec<String>,
-    /// The run an open inspector shows, never dropped from under it.
     viewed: Option<Scope>,
 }
 
-/// Runs of each worker whose transcripts stay in memory besides the live ones. An older run's is
-/// dropped, and read back from the store when the inspector shows it.
 const KEPT_RUNS: usize = 4;
 
 struct Worker {
     summary: WorkerSummary,
     histories: Vec<History>,
     canonical_scope: Option<Scope>,
-    /// What its process of that generation last said runs in the background, whatever run it is
-    /// in by now, as it names them.
     background: (ProcessGeneration, Vec<BackgroundTask>),
 }
 
@@ -74,15 +62,11 @@ struct History {
     model: Transcript,
     identity: Option<agent_core::delegation::identity::Identity>,
     state: WorkerState,
-    /// native → opaque, plus opaque → native for answers and diff requests.
     requests: HashMap<String, String>,
     native_requests: HashMap<String, String>,
     items: HashMap<String, String>,
     native_items: HashMap<String, String>,
-    /// The items changed since the inspector last drew this history; only their rows are
-    /// updated.
     dirty: RefCell<HashSet<String>>,
-    /// The transcript was let go: what is still said of the run without it.
     dropped: Option<Dropped>,
 }
 
@@ -213,7 +197,6 @@ impl History {
             }
             _ => {}
         }
-        // Read back whole when it is next shown.
         if self.dropped.is_some() {
             return;
         }
@@ -286,7 +269,6 @@ impl Worker {
     fn settle_dead(&mut self) {
         let live = self.live_scope();
         let state = self.summary.state;
-        // A failed turn leaves a background worker's request answerable.
         let over = matches!(
             state,
             WorkerState::Closed | WorkerState::Stopped | WorkerState::Unknown
@@ -409,7 +391,6 @@ impl Workers {
             let readable = worker.summary.identity.as_ref().is_some_and(|identity| {
                 agent_core::caps::Capabilities::of(identity.driver).task_output
             });
-            // Only its latest run's sub-agents have cards ([`Self::nested`]).
             let latest = worker.histories.last();
             let latest = latest.filter(|history| history.scope.generation == *generation);
             let own = latest.map_or_else(Vec::new, |history| history.model.subagents());
@@ -538,7 +519,6 @@ impl Workers {
             history |= replayed;
             self.apply(&envelope, replayed);
         }
-        // History that waited for its worker to be listed missed the end of the replay.
         if history {
             self.finish_replay();
         }
@@ -571,8 +551,6 @@ impl Workers {
             let before = record.live_scope();
             record.canonical_scope = scope;
             let live = record.live_scope();
-            // Asked before every event, replayed ones included: history is settled only when
-            // the live run moves, never between two events of the same run.
             let moved = live != before;
             let keep: Vec<bool> = record
                 .histories
@@ -626,8 +604,6 @@ impl Workers {
         else {
             return;
         };
-        // A request is settled in the history that holds it, even when a later run of the same
-        // process is the one reporting that it was answered or expired.
         let holder = match (&scoped.envelope.event, scoped.envelope.request.as_deref()) {
             (
                 Event::ApprovalResolved { .. }
@@ -661,7 +637,6 @@ impl Workers {
         if !replayed {
             let history = &mut worker.histories[at];
             let named = super::model::begun(&scoped.envelope, driver);
-            // A call's id is the history's own for it; a listed worker's is its own already.
             let call = matches!(scoped.envelope.event, Event::ItemStarted { .. });
             for id in named {
                 let id = if call { history.item_id(&id) } else { id };
@@ -783,7 +758,6 @@ impl Subscriber {
         if envelope.scope.worker != envelope.scope.root {
             inner.note_image(&envelope.envelope);
             let at = (!replayed).then(super::activity_map::now_ms);
-            // A worker's ids are its own, and may come again in a later process or run.
             let scope = &envelope.scope;
             let run = format!(
                 "{}/{}",
@@ -838,7 +812,6 @@ pub(super) struct Inspector {
     history: gtk4::DropDown,
     scopes: RefCell<Vec<Scope>>,
     selected: RefCell<Option<Scope>>,
-    /// What the controls last showed. A click never retargets itself to a replacement run.
     action_scope: RefCell<Option<Scope>>,
     updating: Cell<bool>,
     follow_latest: Cell<bool>,
@@ -875,7 +848,6 @@ impl Inspector {
         entry.set_placeholder_text(Some("Send this worker a message"));
         entry.set_hexpand(true);
         let send = gtk4::Button::with_label("Send");
-        // Enter sends, as it does in the composer.
         let send_weak = send.downgrade();
         entry.connect_activate(move |_| {
             if let Some(send) = send_weak.upgrade() {
@@ -1041,7 +1013,6 @@ impl Inner {
                     .map(|request| (history.scope.clone(), request))
             })
             .collect();
-        // One attempt per request: one the worker could not take stays on the shelf.
         self.worker_auto_allowed
             .borrow_mut()
             .retain(|tried| pending.contains(tried));
@@ -1080,7 +1051,6 @@ impl Inner {
             self.transcript.focus_pending_card(id);
             return;
         };
-        // A queued jump must not land in a replacement process with the same local ids.
         if !self
             .delegation
             .borrow()
@@ -1113,7 +1083,6 @@ impl Inner {
         gtk4::glib::idle_add_local_once(move || {
             if let Some(inner) = weak.upgrade() {
                 inner.worker_flush_queued.set(false);
-                // A worker's run starting or ending changes the parent's status and dots too.
                 inner.refresh_status();
                 inner.refresh_subagents(&[]);
                 inner.refresh_worker_inspector();
@@ -1534,7 +1503,6 @@ impl Inner {
     /// are `owners`.
     fn show_worker_step(self: &Rc<Self>, scope: Scope, id: &str, mut owners: Vec<String>) -> bool {
         let worker = scope.worker.as_str();
-        // The gallery's dialog gives way, and so does another worker's inspector.
         if let Some(dialog) = self.images_dialog() {
             adw::prelude::AdwDialogExt::close(&dialog);
         }
@@ -1551,7 +1519,6 @@ impl Inner {
             return false;
         };
         inspector.follow_latest.set(false);
-        // As when the user picks another run: its steps are built afresh.
         if inspector.selected.replace(Some(scope.clone())).as_ref() != Some(&scope) {
             inspector.panel.reset_steps();
         }
@@ -1567,7 +1534,6 @@ impl Inner {
             let workers = self.delegation.borrow();
             let worker = workers.worker(worker_id)?;
             let live = worker.live_scope();
-            // The live run's history, or an earlier run's that still holds an open request.
             worker
                 .histories
                 .iter()
@@ -1634,7 +1600,6 @@ impl Inner {
             }
             _ => return,
         };
-        // Clone just the small local update discriminator before handing ownership away.
         let mark = match &action {
             WorkerAction::Approve { decision, .. } => Some(*decision),
             _ => None,
@@ -1676,7 +1641,6 @@ impl Inner {
             RowEvent::LoadDiff { id } => (id, None),
             RowEvent::OpenDiff { id } => (id, Some(false)),
             RowEvent::OpenEditor { id } => (id, Some(true)),
-            // A path the worker named is its own workspace's.
             RowEvent::OpenLocation { location } => {
                 match self.backend.worker_diff_source(scope) {
                     Some(source) => source.open_location(location, parent),
@@ -1839,7 +1803,6 @@ pub(crate) mod tests {
         assert_eq!(histories(&workers), expected);
         let worker = workers.worker("w_workerAA").expect("worker");
         assert_eq!(worker.summary().steps, 7, "dropped steps still count");
-        // Read back, it is the run it was; a later event for a dropped one waits in the store.
         let restored = worker.histories[0].restored(&a_run("0"), Driver::Codex);
         assert_eq!(restored.model.order().len(), 1);
         assert_eq!(restored.state, WorkerState::Completed);
@@ -1947,13 +1910,11 @@ pub(crate) mod tests {
         let mut second = summary("w_childtwo", "r_runother");
         second.parent_id = Some(WorkerId::parse("w_childone").expect("worker"));
         let mut first = summary("w_childone", "r_runfirst");
-        // Claude's are calls in its own steps; Codex's, calls it lists as workers of its own.
         first.identity = Some(Identity::new(
             Driver::Claude,
             ProfileId::parse("test").expect("profile"),
         ));
         workers.registry(&[first, second]);
-        // Whichever of the two a message is between is the one whose line it runs along.
         let [root, one, two] = ["w_rootroot", "w_childone", "w_childtwo"]
             .map(|id| WorkerId::parse(id).expect("worker"));
         assert_eq!(
@@ -1996,7 +1957,6 @@ pub(crate) mod tests {
         assert_eq!(nested[2].parent.as_deref(), Some("w_childtwo"));
         assert_ne!(nested[0].id, nested[2].id);
 
-        // A new run starts again with none.
         feed(
             &mut workers,
             &scope("w_childone", 1, "r_runsecond"),
@@ -2065,13 +2025,11 @@ pub(crate) mod tests {
         assert!(workers.tasks(|_| None).is_empty(), "no process, no task");
         assert!(workers.tasks(up(2)).is_empty(), "nor another process's");
 
-        // A sub-agent with a card of its own is not shown again as a task.
         let agent = BackgroundTaskKind::Agent;
         feed(&mut workers, &first, in_background(agent, Some("outer")));
         assert_eq!(workers.tasks(up(1)).len(), 1);
         feed(&mut workers, &first, in_background(shell, Some("call")));
 
-        // Its next run has not the sub-agent: the task stays, under the worker.
         feed(
             &mut workers,
             &scope("w_childone", 1, "r_runsecond"),
@@ -2080,7 +2038,6 @@ pub(crate) mod tests {
         let tasks = workers.tasks(up(1));
         assert_eq!(tasks[0].owner.as_deref(), Some("w_childone"));
 
-        // An older process says nothing of the newer one.
         feed(
             &mut workers,
             &scope("w_childone", 2, "r_runthird"),
@@ -2283,8 +2240,6 @@ pub(crate) mod tests {
             steps: steps.clone(),
         });
         let completed = Envelope::turn_completed(TurnState::Completed, None);
-        // The second history lost its end: it is settled all the same. The third arrives before
-        // its worker is listed.
         for (events, listed_first) in [
             (
                 vec![started.clone(), planned.clone(), completed.clone()],
@@ -2358,7 +2313,6 @@ pub(crate) mod tests {
         diff_scopes: RefCell<Vec<Scope>>,
         root_answers: Cell<u32>,
         mode: Cell<Mode>,
-        /// The generation of every worker's process, and what was asked of one.
         process: Cell<Option<ProcessGeneration>>,
         reads: RefCell<Vec<(String, String, crate::chat::ControlReply)>>,
     }
@@ -2523,7 +2477,6 @@ pub(crate) mod tests {
         window.set_default_size(1200, 800);
         window.set_content(Some(&page));
 
-        // Real stored images (in the test's own data folder), so the tiles draw their thumbnails.
         let store = crate::attachments::blob_store().expect("a data folder");
         let image = |colour: [u8; 4], origin| -> AttachmentRef {
             let pixels = colour.repeat(640 * 480);
@@ -2562,7 +2515,6 @@ pub(crate) mod tests {
                 });
             }
         }
-        // The same native id holds the same image in both runs.
         for scope in [&first, &second] {
             subscriber.replayed(&ScopedEnvelope {
                 scope: scope.clone(),
@@ -2648,8 +2600,6 @@ pub(crate) mod tests {
                 .filter(|w| w.has_css_class("gallery-context"))
                 .filter_map(|w| w.downcast::<gtk4::Button>().ok())
                 .collect();
-            // The grid recycles its tiles, so their order in the widget tree is not the page's:
-            // sort by where each is drawn, row by row.
             links.sort_by_key(|b| {
                 b.compute_point(&gallery, &gtk4::graphene::Point::new(0.0, 0.0))
                     .map_or((i32::MAX, i32::MAX), |p| (p.y() as i32, p.x() as i32))
@@ -2681,7 +2631,6 @@ pub(crate) mod tests {
             .panel
             .step_in_view(&id)));
         crate::testutil::capture_window(window.upcast_ref(), "thread-images-context");
-        // It stays there once everything settled, though the panel opened on its end.
         crate::testutil::settle(&ctx);
         assert!(inspector.panel.step_in_view(&id));
 
@@ -2694,7 +2643,6 @@ pub(crate) mod tests {
             .item_in_view("u")
             .0));
 
-        // Going on to another image drops the answer still on its way for the one before.
         shown[2].emit_clicked();
         shown[1].emit_clicked();
         crate::testutil::settle(&ctx);
@@ -2711,14 +2659,12 @@ pub(crate) mod tests {
             .stored_context()
             .is_none()));
 
-        // A new image of a worker has the shown gallery read again.
         subscriber.scoped(&ScopedEnvelope {
             scope: second,
             envelope: Envelope::new(Event::Attachments { refs: vec![gone] }).item("step1"),
         });
         assert!(crate::testutil::pump_until(&ctx, 5, || source.1.get() == 2));
 
-        // A sub-agent the worker's own provider started opens the worker at that sub-agent.
         let run = scope("w_workerAA", 2, "r_nestedRun");
         subscriber.scoped(&ScopedEnvelope {
             scope: run.clone(),
@@ -2780,8 +2726,6 @@ pub(crate) mod tests {
             .item("native-edit"),
         });
         inner.refresh_subagents(&[]);
-        // A worker's request holds up its parent as the parent's own would, and the worker's
-        // agent is lit beside the parent's.
         inner.refresh_status();
         assert_eq!(inner.thinking.shown().as_deref(), Some("Needs approval"));
         assert!(
@@ -2824,8 +2768,6 @@ pub(crate) mod tests {
             matches!(backend.actions.borrow().last(),Some(WorkerAction::Approve{scope,request,..}) if scope==&scope1&&request=="native-permission")
         );
         assert_eq!(backend.root_answers.get(), 0);
-        // A worker's edit is not the root's to review: its card in the inspector offers no
-        // comment, though the root's own transcript cards do.
         assert_eq!(inspector.panel.takes_comments(&item), Some(false));
         let edit_item = item.clone();
         inner.worker_row("w_workerAA", RowEvent::LoadDiff { id: item });
@@ -2833,7 +2775,6 @@ pub(crate) mod tests {
             backend.diff_scopes.borrow().as_slice(),
             std::slice::from_ref(&scope1)
         );
-        // A worker's file link asks for that worker's files; with none reachable it says so.
         LAST_WORKER_NOTICE.with(|last| *last.borrow_mut() = None);
         inner.worker_row(
             "w_workerAA",
@@ -2904,7 +2845,6 @@ pub(crate) mod tests {
             inner.model.borrow().order().is_empty(),
             "child rows never enter root transcript"
         );
-        // The parent's own turn is not running, but its worker's is: the parent waits on it.
         inner.refresh_status();
         assert_eq!(
             inner.thinking.shown().as_deref(),
@@ -2914,7 +2854,6 @@ pub(crate) mod tests {
             inner.thinking.dot_states(),
             ["lead", "dimmed", "working", "dimmed"]
         );
-        // Between runs a worker is idle: its agent dims, and nothing holds the parent.
         let mut idle = summary("w_workerAA", "r_secondRun");
         idle.run_id = None;
         idle.state = WorkerState::Waiting;
@@ -2987,7 +2926,6 @@ pub(crate) mod tests {
                 envelope: approval(request),
             });
         }
-        // Root and child request ids can collide. Root requests retain their existing route.
         view.apply(&approval("delegated-request-1"));
         assert!(inner.interruption_scope.borrow().is_none());
         assert_eq!(inner.interruption.shown().1, 4);
@@ -3003,7 +2941,6 @@ pub(crate) mod tests {
             ("First worker: Approval required: Bash".into(), 3)
         );
 
-        // The shelf answers without an inspector being open and advances to the next request.
         assert!(inner.worker_inspector.borrow().is_none());
         inner.interruption.allow_btn.emit_clicked();
         assert!(
@@ -3017,7 +2954,6 @@ pub(crate) mod tests {
             .clone()
             .expect("review opens worker");
         assert_eq!(*inspector.selected.borrow(), Some(first_scope.clone()));
-        // Even another worker's open inspector cannot redirect the shelf's response.
         assert!(inner.open_worker("w_workerBB"));
         assert!(inner.interruption.answer(Decision::Deny));
         assert!(
@@ -3032,8 +2968,6 @@ pub(crate) mod tests {
             "Second worker: Approval required: Bash"
         );
 
-        // An event can invalidate the displayed scope before its queued repaint. Reject a
-        // click in that interval even with a permissive backend, and never answer the root.
         second.run_id = Some(RunId::parse("r_secondRun").expect("run"));
         subscriber.registry("root-thread", &[first, second]);
         let actions = backend.actions.borrow().len();
@@ -3153,7 +3087,6 @@ pub(crate) mod tests {
         }
         view.apply(&approval("root-own", vec![Decision::Allow, Decision::Deny]));
 
-        // Outside Bypass every request waits for the user.
         inner.allow_worker_requests();
         assert!(backend.actions.borrow().is_empty());
 
@@ -3184,11 +3117,9 @@ pub(crate) mod tests {
             "the root's own card is its own"
         );
 
-        // Answered once: a later sweep does not send it again.
         inner.allow_worker_requests();
         assert_eq!(backend.actions.borrow().len(), 1);
 
-        // A request arriving while in Bypass is answered too.
         subscriber.scoped(&ScopedEnvelope {
             scope: live,
             envelope: approval("later", vec![Decision::Allow, Decision::Deny]),
@@ -3241,7 +3172,6 @@ pub(crate) mod tests {
                 envelope: approval(request),
             });
         }
-        // Run B starts in the same process; both requests are still open.
         let mut next = summary("w_workerAA", "r_secondRun");
         next.waiting_on_user = true;
         next.state = WorkerState::Waiting;
@@ -3251,7 +3181,6 @@ pub(crate) mod tests {
             scope: run_b.clone(),
             envelope: Envelope::new(Event::TurnStarted { model: None }),
         });
-        // The provider reports a answered in run B: only b stays pending, in run A's history.
         subscriber.scoped(&ScopedEnvelope {
             scope: run_b,
             envelope: Envelope::new(Event::ApprovalExpired).request("a"),
@@ -3272,7 +3201,6 @@ pub(crate) mod tests {
             (history.requests["a"].clone(), history.requests["b"].clone())
         };
         assert!(local_a != local_b);
-        // The user answers b from run A's card, opened in the worker's inspector.
         if by_user {
             assert!(inner.open_worker("w_workerAA"));
             let inspector = inner.worker_inspector.borrow().clone().expect("inspector");
@@ -3286,7 +3214,6 @@ pub(crate) mod tests {
                 },
             );
         } else {
-            // Dangerous permissive mode answers it too, once.
             backend.mode.set(Mode::Bypass);
             inner.allow_worker_requests();
         }
@@ -3313,12 +3240,10 @@ pub(crate) mod tests {
             })
             .request("native-1"),
         );
-        // The next run starts in the same process while the request is still open.
         let mut next = summary("w_workerAA", "r_secondRun");
         next.waiting_on_user = true;
         workers.registry(&[next]);
         assert_eq!(workers.needs_user(), Some(Activity::NeedsApproval));
-        // Once the worker no longer waits on the user, the old run's card is stale.
         workers.registry(&[summary("w_workerAA", "r_secondRun")]);
         assert_eq!(workers.needs_user(), None);
     }

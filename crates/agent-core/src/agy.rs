@@ -1,10 +1,3 @@
-//! Antigravity (`agy`) adapter: a pure state machine over `agy`'s own stream-json schema
-//! (`event` = `init` | `step_update` | `result`). Verified against agy 1.3.0 (see
-//! `tests/fixtures/README.md`).
-//!
-//! No process, file or socket I/O happens here. agy always runs with
-//! `--dangerously-skip-permissions`; `Approve` and `Answer` are unsupported.
-
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -24,8 +17,6 @@ use crate::event::{
 };
 use crate::text::{BoundedText, STREAM_COPY_BYTES};
 
-/// Read-only slash commands the CLI answers itself. Inside a stream-json session they fail and
-/// the process exits, so they are never forwarded: each runs as its own `agy -p /cmd` process.
 const SIDE_COMMANDS: &[&str] = &[
     "/model",
     "/usage",
@@ -39,20 +30,15 @@ const SIDE_COMMANDS: &[&str] = &[
     "/changelog",
 ];
 
-/// Source of the per-adapter item-id prefix used until the conversation id is known.
 static ADAPTER_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// The flag the adapter supplies for every process (see [`Adapter::argv`]).
 const SKIP_PERMISSIONS: &str = "--dangerously-skip-permissions";
 
 /// What a profile argument is to the adapter's launch decisions.
 #[derive(Debug, PartialEq, Eq)]
 enum ProfileArg {
-    /// Passed through.
     Keep,
-    /// Dropped on its own.
     Drop,
-    /// Dropped together with the argument after it (its value).
     DropWithValue,
 }
 
@@ -67,7 +53,6 @@ fn classify_profile_arg(arg: &str) -> ProfileArg {
         return ProfileArg::Keep;
     };
     if name == SKIP_PERMISSIONS.trim_start_matches('-').replace('-', "_") {
-        // A boolean flag: it never consumes the next argument.
         return ProfileArg::Drop;
     }
     if agy_guard::CONFIG_DIR_FLAGS.contains(&name.as_str()) {
@@ -97,7 +82,6 @@ fn profile_args(extra_args: &[String]) -> Vec<String> {
     kept
 }
 
-/// How agy's error on a step the PreToolUse hook refused begins: the step never ran.
 const HOOK_DENIAL: &str = "tool call denied by pre-tool hook";
 
 /// Whether a step's error is agy's own report that a hook refused it before it ran (then the
@@ -117,44 +101,27 @@ fn refused_before_running(error: Option<&Value>, output: Option<&Value>) -> bool
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SideKind {
-    /// `-p /cmd --output-format json`: stdout is a JSON document.
     Json,
-    /// `agy models`: plain TSV, `id<TAB>display`.
     Models,
-    /// `-p /usage --output-format json`: a JSON document whose buckets also become a
-    /// `QuotaUpdated`. agy reports no quota during a turn, so the HOST must request
-    /// `Control::Usage` after each agy `TurnCompleted` to keep the usage indicator current.
     Usage,
 }
 
 pub struct AgyAdapter {
     program: String,
     caps: Capabilities,
-    /// Native conversation id, learned from `init`; used to resume after a respawn.
     conversation: Option<String>,
     model: Option<String>,
     turn_open: bool,
-    /// A prompt was written and its turn has not opened yet. agy prints `init` as soon as it
-    /// starts, prompt or not, so `init` opens a turn only when one is waiting.
     prompt_pending: bool,
-    /// Ids of items started and not yet completed, in start order.
     open_items: Vec<String>,
-    /// Thinking item IDs that have already completed, preventing re-opening on redundant step updates.
     completed_thinks: HashSet<String>,
     side_seq: u64,
     side_kinds: HashMap<String, SideKind>,
-    /// An interrupt or respawn was requested, so the coming exit is expected.
     exit_expected: bool,
-    /// Item-id prefix used while the conversation id is unknown (unique per adapter).
     fallback_prefix: String,
-    /// Accumulated text of each open response item, flushed as a snapshot on completion.
     resp_text: HashMap<String, BoundedText>,
-    /// Context before the last model call: its input, without adding output or cache reads again.
     context_tokens: u64,
-    /// Latest model call's input this turn; result usage sums all calls in the recorded stream.
     step_input_tokens: Option<u64>,
-    /// The actions agy denied in its last turn ([`denied_name`]), until the next prompt: an
-    /// unexpected exit right after names them.
     last_denied: Vec<String>,
     outbox: Outbox,
 }
@@ -323,8 +290,6 @@ impl AgyAdapter {
             model: init.model,
             cwd: init.cwd,
         }));
-        // A prompt written with the spawn is already a turn; an idle spawn (a thread opened or
-        // switched to agy before anything was asked) is not, and must not show as working.
         if self.prompt_pending {
             self.ensure_turn(out);
         }
@@ -339,7 +304,6 @@ impl AgyAdapter {
                 self.step_input_tokens = Some(input);
             }
         }
-        // A missing index collapses onto 0; agy always sets it in practice.
         let index = step.step_index.unwrap_or(0);
         match step.step_type.as_str() {
             "user_input" => {
@@ -392,7 +356,6 @@ impl AgyAdapter {
                 .item(&id),
             );
         }
-        // A thinking-only response step has no text and never opened an item: nothing to close.
         if !self.open_items.contains(&id) {
             return;
         }
@@ -433,8 +396,6 @@ impl AgyAdapter {
             .or(info.name.clone())
             .unwrap_or_else(|| "tool".to_owned());
         let kind = tool_kind(&name);
-        // Stdout's parameters, else the transcript's record of the same call (decoded, so
-        // the card title reads `/etc/hostname`, not `"/etc/hostname"`).
         let mut params = info
             .parameters
             .clone()
@@ -448,8 +409,6 @@ impl AgyAdapter {
             })
             .or_else(|| info.parameters.clone());
         if let Some(p) = params.as_mut().and_then(Value::as_object_mut) {
-            // The step's own name, whatever the call's arguments claim (the transcript reads it). An MCP
-            // call keeps its argument: that names the MCP tool, which the card shows.
             if name != "call_mcp_tool" || !p.contains_key("tool_name") {
                 p.insert("tool_name".to_string(), Value::String(name.clone()));
             }
@@ -461,8 +420,6 @@ impl AgyAdapter {
         self.start_item_with(out, &id, kind, title, params);
         match step.state.as_str() {
             "DONE" => {
-                // An image read: stdout says nothing of it (no output), but the transcript
-                // names the copy agy gave its model (live, 2026-11-14), shown on this card.
                 if kind == ItemKind::FileRead {
                     for path in &step.transcript_media {
                         out.push(
@@ -503,9 +460,7 @@ impl AgyAdapter {
         if let Some(id) = &result.conversation_id {
             self.conversation = Some(id.clone());
         }
-        // Anything still open when the turn ends was cut short.
         self.close_all(out);
-        // Kept until the next prompt: an exit right after this turn is reported with them.
         self.last_denied = result.denied_actions.iter().map(denied_name).collect();
         if !self.last_denied.is_empty() {
             out.push(env(Event::Notice {
@@ -617,15 +572,10 @@ impl Adapter for AgyAdapter {
     fn encode(&mut self, command: Command) -> Result<Vec<Action>, AdapterError> {
         match command {
             Command::ConfigureLocal { .. } => Err(AdapterError::Unsupported("Local setup")),
-            // agy's stream input is text only: an image block ends the run with "stream input
-            // content block type "image" is not supported (only "text")" (live, 2026-11-02).
-            // Refused before anything is written, so the message is kept, never sent without them.
             Command::Prompt { attachments, .. } if !attachments.is_empty() => Err(
                 AdapterError::Unsupported("Antigravity can't take images (its input is text only)"),
             ),
             Command::Prompt { text, .. } => {
-                // The first token is matched case-insensitively after leading whitespace. Any
-                // other `/word` is forwarded as agent text (custom commands and skills).
                 let trimmed = text.trim();
                 let first = trimmed.split_whitespace().next().unwrap_or("");
                 if !self.prompt_starts_turn(&text) {
@@ -646,20 +596,13 @@ impl Adapter for AgyAdapter {
                 });
                 self.prompt_pending = true;
                 self.step_input_tokens = None;
-                // A new turn: the last one's denials no longer explain an exit.
                 self.last_denied.clear();
                 Ok(vec![Action::Write(vec![line.to_string()])])
             }
             Command::Interrupt => {
-                // SIGINT ends the process (caps.interrupt_keeps_process == false).
                 self.exit_expected = true;
                 Ok(vec![Action::Interrupt])
             }
-            // `agy --help` lists `--effort`, but `agy models` only offers ids with the effort
-            // baked in (`gemini-3.1-pro-high`) and a base id is not known to be accepted by
-            // `--model`, so the caller passes the composed id (`CatalogModel::model_id_for`) and
-            // `effort` is not sent separately. Upgrade path: pass `--effort` once a base id is
-            // verified to work.
             Command::SetModel { model, .. } => Ok(vec![self.respawn(Some(model), None)]),
             Command::SetMode { mode } => Ok(vec![self.respawn(None, Some(mode))]),
             Command::Approve { .. } | Command::Answer { .. } => Err(AdapterError::Unsupported(
@@ -712,8 +655,6 @@ impl Adapter for AgyAdapter {
                 };
                 Ok(vec![action])
             }
-            // agy runs a message written mid-turn as the next turn (probe, 2026-10-11): the host
-            // keeps its own queue for it (`Capabilities::live_input` is false).
             Command::Steer { .. } | Command::DelegatedSteer { .. } => Err(
                 AdapterError::Unsupported("agy cannot take a message while a turn runs"),
             ),
@@ -722,7 +663,6 @@ impl Adapter for AgyAdapter {
 
     fn feed(&mut self, line: &str) -> Vec<Envelope> {
         crate::adapter::map_json_frame(line.trim(), |raw| {
-            // A frame that is JSON but not agy's shape is Unknown, keeping the parsed JSON.
             let Ok(frame) = serde_json::from_value::<Frame>(raw.clone()) else {
                 return vec![env(Event::Unknown)];
             };
@@ -746,8 +686,6 @@ impl Adapter for AgyAdapter {
     fn feed_stderr(&mut self, line: &str) -> Vec<Envelope> {
         let line = line.trim();
         if let Some(rest) = line.strip_prefix("error:") {
-            // An interrupt is the user's own stop, not a failure: the turn ends `Interrupted`
-            // (result frame or exit), like the other agents', and no error card is raised.
             if rest.trim().eq_ignore_ascii_case("interrupted") {
                 return Vec::new();
             }
@@ -823,7 +761,6 @@ impl Adapter for AgyAdapter {
         self.step_input_tokens = None;
         self.close_all(&mut out);
         let expected = std::mem::take(&mut self.exit_expected);
-        // A prompt that never got its turn (agy died before `init`) failed all the same.
         let pending = std::mem::take(&mut self.prompt_pending);
         if std::mem::take(&mut self.turn_open) || pending {
             out.push(env(Event::TurnCompleted {
@@ -839,9 +776,6 @@ impl Adapter for AgyAdapter {
                 billing: None,
             }));
         }
-        // An unexpected exit right after a turn in which agy denied actions: say which, and that
-        // the conversation goes on. No cause is claimed: in the stored threads, denials came on
-        // turns that completed and agy kept running; this only puts the two facts together.
         let denied = std::mem::take(&mut self.last_denied);
         if !expected && !denied.is_empty() {
             out.push(env(Event::Notice {
@@ -877,8 +811,6 @@ fn thinking_text(id: &str, text: &str) -> Envelope {
 
 fn tool_kind(name: &str) -> ItemKind {
     match name {
-        // `manage_task` and `schedule` are watched with the commands: any of them may start or
-        // stop work, and a hooked status call must not hide an unhooked kill.
         "run_command" | "send_command_input" | "manage_task" | "schedule" => ItemKind::Command,
         "replace_file_content"
         | "multi_replace_file_content"
@@ -988,8 +920,6 @@ fn parse_side_json(stdout: &str) -> Value {
         .unwrap_or_else(|| Value::String(text.to_owned()))
 }
 
-// ---- native frame models: lenient, every field optional ----
-
 /// Reads an explicit JSON `null` as the type's default, so a frame carrying
 /// `"state": null` still parses (`#[serde(default)]` only covers a missing key).
 fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
@@ -1048,13 +978,8 @@ struct Step {
     tool_info: Option<ToolInfo>,
     #[serde(default)]
     usage: Option<AgyUsage>,
-    /// The step's tool calls as agy's transcript recorded them, args decoded (`{name, args}`):
-    /// put on the step by the session's transcript reader.
     #[serde(default)]
     transcript_calls: Vec<Value>,
-    /// The images agy handed its model for this step (its transcript's `media`, a copy it
-    /// wrote under the conversation's logs): put on the step by the session's transcript
-    /// reader, which keeps only files inside that folder.
     #[serde(default)]
     transcript_media: Vec<String>,
 }
@@ -1171,7 +1096,6 @@ mod tests {
             } => Some(usage.clone()),
             _ => None,
         });
-        // A count agy gave no number for stays unknown, never zero.
         assert_eq!(
             usage,
             Some(Some(Usage {
@@ -1237,7 +1161,6 @@ mod tests {
         assert!(text.ends_with("```\n"));
         let done = completed(&ev);
         assert!(done.iter().any(|(id, _)| id.ends_with(":resp-7")));
-        // user_input and thinking-only response steps produce no items.
         assert!(!ev.iter().any(|e| is_item(e, "resp-1")));
         let last = ev.last().expect("events");
         match &last.event {
@@ -1338,7 +1261,6 @@ mod tests {
             );
         }
 
-        // A thinking-only call still reports context; missing/zero step usage cannot erase it.
         for usage in [
             json!({"input_tokens": 500}),
             json!({"input_tokens": 0}),
@@ -1357,7 +1279,6 @@ mod tests {
             Event::UsageUpdated { used: 500, .. }
         ));
 
-        // A later result-only turn uses its own input, rather than the previous turn's step.
         a.feed(r#"{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":800,"output_tokens":100}}}"#);
         assert!(matches!(
             &context_usage(&mut a, "fallback").events[0].event,
@@ -1478,11 +1399,9 @@ mod tests {
                 .expect("the step completes")
         };
         assert_eq!(status(fixture_step.clone()), ItemStatus::Declined);
-        // The same report, but the tool ran: it left output.
         let mut ran = fixture_step.clone();
         ran["tool_info"]["output"] = json!("hook: pre-commit\nexit status 1");
         assert_eq!(status(ran), ItemStatus::Failed);
-        // An error that is only text, or of another type, is not agy's refusal report.
         let mut text_only = fixture_step.clone();
         text_only["tool_info"]["error"] =
             json!("tool call denied by pre-tool hook: printed by the tool itself");
@@ -1504,10 +1423,7 @@ mod tests {
             .collect();
         assert!(text.starts_with("Rivers are the vascular system"));
         let text_all = text;
-        // agy's own "error: interrupted" is the user's stop, never an error card ("Turn failed").
         assert!(!ev.iter().any(|e| matches!(&e.event, Event::Error { .. })));
-        // The open response is cut short (its whole text snapshotted first), then the turn is
-        // Interrupted.
         let n = ev.len();
         assert!(matches!(
             &ev[n - 3].event,
@@ -1537,7 +1453,6 @@ mod tests {
             matches!(&ev[0].event, Event::SessionStarted { model: Some(m), .. }
             if m == "gemini-3.1-pro-low")
         );
-        // system_message step is an unmapped frame, kept raw.
         assert!(ev
             .iter()
             .any(|e| matches!(e.event, Event::Unknown) && e.raw.is_some()));
@@ -1611,13 +1526,11 @@ mod tests {
         assert_eq!(name(json!({"tool_name": "Bash"})), "Bash");
         assert_eq!(name(json!({"name": "write_to_file"})), "write_to_file");
         assert_eq!(name(json!("run_command")), "run_command");
-        // The same word twice is said once; blanks do not count.
         assert_eq!(name(json!({"action": "x", "display_name": "x"})), "x");
         assert_eq!(
             name(json!({"action": "command", "display_name": " "})),
             "command"
         );
-        // Unknown: its JSON, rather than nothing.
         assert_eq!(name(json!({"what": 1})), r#"{"what":1}"#);
     }
 
@@ -1784,7 +1697,6 @@ mod tests {
             assert!(matches!(&r[0], Action::SideProcess { argv, .. }
                 if argv[..] == ["/usr/bin/agy", "-p", *cmd, "--output-format", "json"]));
         }
-        // Only the first token counts, and a path-like slash text is a normal prompt.
         let r = a
             .encode(Command::Prompt {
                 attachments: Vec::new(),
@@ -1803,7 +1715,6 @@ mod tests {
             vec![Action::Interrupt]
         );
         assert_eq!(
-            // The effort rides in the composed model id; the separate field is not sent.
             a.encode(Command::SetModel {
                 model: "x-high".into(),
                 effort: Some("high".into())
@@ -1903,7 +1814,6 @@ mod tests {
             if v[1]["id"] == "gemini-b" && v[0]["display"] == "Gemini A")
         );
 
-        // A real /usage document also yields a QuotaUpdated; the ControlResult stays first.
         a.encode(Command::Control {
             id: "q".into(),
             control: Control::Usage,
@@ -1928,8 +1838,6 @@ mod tests {
             if e == "boom")
         );
 
-        // A reading is never a refusal: an exhausted bucket, or a /usage that failed for quota,
-        // raises no RateLimited (the exhausted bucket is still in the QuotaUpdated).
         a.encode(Command::Control {
             id: "x".into(),
             control: Control::Usage,
@@ -1959,21 +1867,13 @@ mod tests {
         )
     }
 
-    /// `(profile args, what reaches agy)`. agy is a Go binary on the standard `flag` package
-    /// (its strings carry "flag provided but not defined", "bad flag syntax", "flag needs an
-    /// argument"): one or two dashes, `=value` or the next argument as the value of a string flag
-    /// (even one starting with `-`). Owned flags are dropped after `--` too: Go's `--` ends only
-    /// the FlagSet parsing it, and a subcommand's FlagSet parses what follows again, so a flag
-    /// there is not provably inert. Spellings with `-` and `_` swapped are dropped as well.
     const PROFILE_ARGS: &[(&[&str], &[&str])] = &[
-        // The skip flag: a boolean, so it never takes the next argument.
         (&["--dangerously-skip-permissions"], &[]),
         (&["--dangerously-skip-permissions=true"], &[]),
         (&["-dangerously-skip-permissions"], &[]),
         (&["-dangerously-skip-permissions=1"], &[]),
         (&["--dangerously_skip_permissions=true"], &[]),
         (&["--dangerously-skip-permissions", "kept"], &["kept"]),
-        // The config-dir flags, inline or with the next argument as their value.
         (&["--gemini_dir=/tmp/alt"], &[]),
         (&["--gemini_dir", "/tmp/alt"], &[]),
         (&["-gemini_dir=/tmp/alt"], &[]),
@@ -1984,9 +1884,7 @@ mod tests {
         (&["--app_data_dir", "/tmp/alt"], &[]),
         (&["-app-data-dir", "/tmp/alt"], &[]),
         (&["--app-data_dir=/tmp/alt"], &[]),
-        // Last: dropped alone, so it cannot take the adapter's own flags as its value.
         (&["--keep", "--gemini_dir"], &["--keep"]),
-        // After `--`: still dropped (see above); `--` itself and plain words are kept.
         (
             &["--", "models", "--gemini_dir=/tmp/alt", "word"],
             &["--", "models", "word"],
@@ -2000,7 +1898,6 @@ mod tests {
             ],
             &["--"],
         ),
-        // Everything the adapter does not own is passed through untouched.
         (
             &[
                 "--x",
@@ -2019,10 +1916,7 @@ mod tests {
                 "--sandbox=gemini_dir",
             ],
         ),
-        (
-            &["---gemini_dir=/tmp/alt"],
-            &["---gemini_dir=/tmp/alt"], // agy refuses it: "bad flag syntax"
-        ),
+        (&["---gemini_dir=/tmp/alt"], &["---gemini_dir=/tmp/alt"]),
     ];
 
     #[test]
@@ -2141,7 +2035,6 @@ mod tests {
         };
         assert_eq!(ids("11111111-aaaa"), vec!["11111111:step-2".to_owned()]);
         assert_ne!(ids("11111111-aaaa"), ids("22222222-bbbb"));
-        // Before any conversation id is known, two adapters still differ.
         let bare = |_: ()| {
             let mut a = AgyAdapter::default();
             a.feed(
@@ -2154,7 +2047,6 @@ mod tests {
 
     #[test]
     fn an_idle_spawn_prints_init_without_starting_a_turn() {
-        // Verified live: agy prints `init` straight after spawn, before any input.
         let mut a = AgyAdapter::default();
         let ev = a.feed(r#"{"event":"init","conversation_id":"c1","init":{}}"#);
         assert!(ev
@@ -2165,12 +2057,10 @@ mod tests {
                 .any(|e| matches!(e.event, Event::TurnStarted { .. })),
             "an idle agent must not show as working"
         );
-        // Stopping it then is no failed turn.
         let ev = a.on_exit(Some(0));
         assert!(!ev
             .iter()
             .any(|e| matches!(e.event, Event::TurnCompleted { .. })));
-        // The prompt's own `user_input` step opens the turn.
         let mut a = AgyAdapter::default();
         a.feed(r#"{"event":"init","conversation_id":"c1","init":{}}"#);
         a.encode(Command::Prompt {
@@ -2225,7 +2115,6 @@ mod tests {
                 ..
             }
         ));
-        // No open turn: no TurnCompleted.
         let mut a = AgyAdapter::default();
         assert_eq!(a.on_exit(Some(0)).len(), 1);
     }
@@ -2240,7 +2129,6 @@ mod tests {
         .unwrap();
         a.feed(r#"{"event":"init","conversation_id":"c1","init":{}}"#);
 
-        // Tool step with thinking
         let events = a.feed(r#"{"event":"step_update","conversation_id":"c1","step_update":{"step_type":"tool","step_index":1,"state":"DONE","thinking":"Let me inspect the file","tool_name":"view_file","tool_info":{"parameters":{"path":"src/lib.rs"},"output":"ok"}}}"#);
         assert!(events.iter().any(|e| matches!(
             &e.event,
@@ -2258,7 +2146,6 @@ mod tests {
             }
         )));
 
-        // Response step with thought
         let events = a.feed(r#"{"event":"step_update","conversation_id":"c1","step_update":{"step_type":"agent_response","step_index":2,"state":"DONE","thought":"Now explain what was found","text_delta":"The file looks good."}}"#);
         assert!(events.iter().any(|e| matches!(
             &e.event,
@@ -2461,7 +2348,6 @@ mod tests {
 
     #[test]
     fn agy_needs_no_handshake() {
-        // Nothing may be written before the first prompt: agy reads stdin as the user turn.
         assert!(AgyAdapter::default().handshake().is_empty());
     }
 
@@ -2512,21 +2398,18 @@ mod tests {
     #[test]
     fn a_tool_step_is_a_tool_whether_typed_or_only_named() {
         let mut a = turn_adapter();
-        // Typed "tool", named only in its info.
         let out = step_of(
             &mut a,
             json!({"step_type": "tool", "step_index": 1, "state": "ACTIVE",
                    "tool_info": {"name": "run_command", "parameters": {"CommandLine": "ls"}}}),
         );
         assert_eq!(started_items(&out), [(ItemKind::Command, "ls".to_owned())]);
-        // A step type this build does not know, but carrying a tool name, is still that tool.
         let out = step_of(
             &mut a,
             json!({"step_type": "tool_call_v2", "step_index": 2, "state": "ACTIVE",
                    "tool_name": "view_file", "tool_info": {"parameters": {"AbsolutePath": "/a"}}}),
         );
         assert_eq!(started_items(&out), [(ItemKind::FileRead, "/a".to_owned())]);
-        // Neither: unknown, never a made-up item.
         let out = step_of(&mut a, json!({"step_type": "telemetry", "step_index": 3}));
         assert!(started_items(&out).is_empty());
         assert!(out.iter().any(|e| matches!(e.event, Event::Unknown)));
@@ -2579,7 +2462,6 @@ mod tests {
                 })
                 .expect("an input")
         };
-        // Empty stdout parameters lose to the transcript's record of the call.
         let out = step_of(
             &mut a,
             json!({"step_type": "tool", "step_index": 1, "state": "ACTIVE",
@@ -2593,7 +2475,6 @@ mod tests {
             input["tool_name"], "view_file",
             "the tool is named in its input"
         );
-        // A tool_name the parameters already carry is kept, not overwritten.
         let out = step_of(
             &mut a,
             json!({"step_type": "tool", "step_index": 2, "state": "ACTIVE",

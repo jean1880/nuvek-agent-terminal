@@ -1,4 +1,3 @@
-//! Wait registrations belong to a connection and principal turn.
 use super::supervisor::Supervisor;
 use agent_core::delegation::WorkerId;
 use gtk4::glib;
@@ -41,7 +40,6 @@ impl Supervisor {
             }
         }
         let weak = self.weak.clone();
-        // On the supervisor's own context, as the registry's listing is.
         glib::MainContext::ref_thread_default().spawn_local_with_priority(
             glib::Priority::DEFAULT_IDLE,
             async move {

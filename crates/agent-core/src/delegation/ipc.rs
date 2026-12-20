@@ -1,6 +1,3 @@
-//! The bridge ↔ supervisor IPC: frames, a bounded decoder, and the server's
-//! pure protocol checks. The app owns the socket, the timers and the authentication.
-
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -16,34 +13,22 @@ use super::tools::ToolName;
 use super::API_VERSION;
 use crate::adapter::Driver;
 
-/// The largest frame body, in bytes.
 pub const MAX_FRAME: usize = 1 << 20;
-/// Bridge side: connect, hello and welcome within this of process start.
 pub const WELCOME_DEADLINE_MS: u64 = 2_000;
-/// Bridge side: the one reconnect's own deadline, counted from the detected loss.
 pub const RECONNECT_DEADLINE_MS: u64 = 2_000;
 
-/// The frame length prefix.
 const HEADER: usize = 4;
 
 /// One frame, tagged by `t`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "t", rename_all = "snake_case")]
 pub enum Frame {
-    /// Bridge → app, first frame.
     Hello(Hello),
-    /// App → bridge.
     Welcome(Welcome),
-    /// App → bridge, then close.
     Refused { error: ToolError },
-    /// Bridge → app.
     Call(Call),
-    /// App → bridge.
     Result(CallResult),
-    /// Bridge → app: the MCP client cancelled the call (releases a wait; never undoes a
-    /// mutation).
     Cancel { id: u64 },
-    /// App → bridge: the principal was revoked; then close.
     Revoked { error: ToolError },
 }
 
@@ -162,12 +147,9 @@ pub enum CallOutcome {
 /// Why a frame could not be encoded or decoded. After a decode error the connection closes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FrameError {
-    /// A zero length.
     Empty,
-    /// A length over [`MAX_FRAME`].
     TooLarge(u32),
     Utf8,
-    /// The JSON category and position only, never the input (it may hold the token).
     Json(String),
 }
 
@@ -219,7 +201,6 @@ pub fn encode_frame(frame: &Frame) -> Result<Vec<u8>, FrameError> {
 pub struct FrameDecoder {
     header: [u8; HEADER],
     header_len: usize,
-    /// The body length, once the header is complete and accepted.
     body_len: Option<usize>,
     body: Vec<u8>,
     poisoned: Option<FrameError>,
@@ -284,7 +265,6 @@ impl FrameDecoder {
                         if len as usize > MAX_FRAME {
                             return Err(self.poison(FrameError::TooLarge(len)));
                         }
-                        // Checked above: at most MAX_FRAME is reserved.
                         self.body = Vec::with_capacity(len as usize);
                         self.body_len = Some(len as usize);
                     }
@@ -340,11 +320,8 @@ pub enum ProtocolViolation {
 /// What the server does with an accepted frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FrameAction {
-    /// Check the hello (instance, token, peer) and answer welcome or refused.
     Authenticate,
-    /// Dispatch the call.
     Admit(u64),
-    /// Answer `capacity_reached` at once; the call is not queued.
     RejectCapacity(u64),
     CancelCall(u64),
 }
@@ -555,7 +532,6 @@ mod tests {
         assert_eq!(d.body.capacity(), 0, "no buffer grew");
         assert_eq!(d.next_frame(), None);
         assert!(d.push(b"{}").is_err(), "poisoned");
-        // The largest legal frame buffers at most 4 + MAX_FRAME.
         let mut d = FrameDecoder::new();
         let mut max = (MAX_FRAME as u32).to_be_bytes().to_vec();
         max.extend(std::iter::repeat_n(b' ', MAX_FRAME + 10));

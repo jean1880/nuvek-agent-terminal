@@ -1,16 +1,3 @@
-//! The attachment blob store: images normalised once, then kept by content address.
-//!
-//! Every image the app keeps goes through [`normalise`] first: its format is read from its
-//! content (PNG, JPEG, WebP or GIF, nothing else), it is decoded under hard limits so a
-//! decompression bomb fails cleanly, scaled down to [`MAX_EDGE`] on its long edge and encoded
-//! again as PNG (JPEG when the PNG would be too large). Encoding again drops every piece of
-//! metadata the original carried (EXIF and its GPS position, text chunks, colour profiles).
-//!
-//! [`BlobStore`] keeps the result as `<sha256>.<ext>` in a private folder (`0700`, files `0600`),
-//! written whole or not at all. Events only ever carry the [`AttachmentRef`]; the bytes are read
-//! back through [`BlobStore::read`], which checks them against the ref's id. [`BlobStore::sweep`]
-//! removes the blobs no event refers to any more.
-
 use std::collections::HashSet;
 use std::fmt;
 use std::io::{self, Cursor, Read, Write};
@@ -29,35 +16,22 @@ use sha2::{Digest, Sha256};
 
 use crate::fsutil::effective_uid;
 
-/// The largest input accepted, in bytes: a file or a paste over it is refused unread.
 pub const MAX_INPUT_BYTES: u64 = 20 * 1024 * 1024;
-/// The largest side an input may have, in pixels.
 pub const MAX_SIDE: u32 = 16_384;
-/// The most memory the decoder may take for one image.
 pub const MAX_DECODE_ALLOC: u64 = 512 * 1024 * 1024;
-/// The long edge a stored image is scaled down to.
 pub const MAX_EDGE: u32 = 2048;
-/// A PNG over this many bytes is stored as JPEG instead.
 pub const MAX_PNG_BYTES: usize = 3_932_160;
-/// The JPEG quality of that fallback.
 const JPEG_QUALITY: u8 = 85;
-/// The prefix and suffix of this module's temp files, the only other names [`BlobStore::sweep`]
-/// touches.
 const TEMP_PREFIX: &str = ".attach-";
 const TEMP_SUFFIX: &str = ".tmp";
 
 /// Why an image was not taken. Its text is shown to the user as is.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttachError {
-    /// Not a PNG, JPEG, WebP or GIF (by content, whatever its name says).
     NotAnImage,
-    /// Over [`MAX_INPUT_BYTES`].
     TooLarge,
-    /// Over [`MAX_SIDE`] pixels a side, or more than the decoder may allocate.
     TooLargeToOpen,
-    /// The decoder or the file failed.
     Unreadable(String),
-    /// The image was read but could not be saved.
     NotSaved(String),
 }
 
@@ -99,9 +73,6 @@ pub struct Normalised {
     pub bytes: Vec<u8>,
 }
 
-/// How many images may be decoded at once, process-wide. Each decode may hold up to
-/// [`MAX_DECODE_ALLOC`] while it runs; a burst (a turn's tool images, a drop of five files)
-/// waits its turn rather than holding many of those at once.
 const MAX_CONCURRENT_DECODES: usize = 2;
 
 static DECODES: (std::sync::Mutex<usize>, std::sync::Condvar) =
@@ -212,7 +183,6 @@ fn decode(input: &[u8], format: ImageFormat) -> Result<DynamicImage, AttachError
     limits.max_alloc = Some(MAX_DECODE_ALLOC);
     let mut reader = ImageReader::with_format(Cursor::new(input), format);
     reader.limits(limits);
-    // `into_decoder` checks the sides; the output buffer is checked here, before it is made.
     let mut decoder = reader.into_decoder()?;
     if decoder.total_bytes() > MAX_DECODE_ALLOC {
         return Err(AttachError::TooLargeToOpen);
@@ -264,7 +234,6 @@ fn fit(image: DynamicImage) -> DynamicImage {
 
 /// The stored bytes and their type: PNG when it fits [`MAX_PNG_BYTES`], else JPEG on white.
 fn encode(image: DynamicImage) -> Result<(Vec<u8>, &'static str), AttachError> {
-    // Eight bits a channel is all the store keeps; it also halves a 16-bit PNG.
     let image = match image {
         DynamicImage::ImageLuma8(_)
         | DynamicImage::ImageLumaA8(_)
@@ -341,9 +310,7 @@ fn is_own_temp(name: &str) -> bool {
 /// What [`BlobStore::sweep`] did.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SweepReport {
-    /// Blobs and stale temp files removed.
     pub removed: usize,
-    /// Blobs left: referenced, or too recent to judge.
     pub kept: usize,
 }
 
@@ -453,7 +420,6 @@ impl BlobStore {
             file.write_all(&n.bytes)?;
             file.sync_all()?;
             drop(file);
-            // The rename replaces the entry itself, never what a link there points at.
             std::fs::rename(&tmp, &target)
         })();
         if result.is_err() {
@@ -792,7 +758,6 @@ mod tests {
         };
         assert_eq!(sized(800, 400), (200, 100));
         assert_eq!(sized(60, 30), (60, 30));
-        // A long strip is held by its long side.
         assert_eq!(sized(2000, 100), (400, 20));
         assert_eq!(thumbnail(b"no", 100), Err(AttachError::NotAnImage));
     }
@@ -803,7 +768,6 @@ mod tests {
             normalise(b"hello, not an image", None, Origin::User),
             Err(AttachError::NotAnImage)
         );
-        // A format the store does not take, by content.
         assert_eq!(
             normalise(b"BM\0\0\0\0\0\0\0\0\0\0\0\0\0\0", None, Origin::User),
             Err(AttachError::NotAnImage)
@@ -817,7 +781,6 @@ mod tests {
             normalise(&png_claiming(MAX_SIDE + 1, 1), None, Origin::User),
             Err(AttachError::TooLargeToOpen)
         );
-        // Within the side limit, but its pixels would take more than the decoder may allocate.
         assert_eq!(
             normalise(&png_claiming(16_000, 16_000), None, Origin::User),
             Err(AttachError::TooLargeToOpen)
@@ -904,7 +867,6 @@ mod tests {
         let back = image::load_from_memory(&n.bytes).expect("decode");
         assert_eq!(back.dimensions(), (1600, 1600));
         assert!(!back.color().has_alpha());
-        // Transparent black on white is white.
         let clear = RgbaImage::from_pixel(1, 1, Rgba([0, 0, 0, 0]));
         assert_eq!(
             on_white(&DynamicImage::ImageRgba8(clear)).get_pixel(0, 0).0,
@@ -914,7 +876,6 @@ mod tests {
 
     #[test]
     fn metadata_does_not_survive() {
-        // PNG: a text chunk and an EXIF chunk after the header.
         let plain = png_of(40, 30);
         let mut tagged = plain[..33].to_vec();
         tagged.extend(chunk(
@@ -933,7 +894,6 @@ mod tests {
             );
         }
 
-        // JPEG: an APP1 EXIF segment after the start-of-image marker.
         let mut jpeg = Vec::new();
         RgbImage::from_pixel(16, 16, Rgb([10, 200, 30]))
             .write_with_encoder(JpegEncoder::new_with_quality(&mut jpeg, 90))
@@ -988,8 +948,6 @@ mod tests {
             .expect("ingest");
         let path = store.path_of(&n.meta).expect("path");
         assert_eq!(path, store.dir().join(format!("{}.png", n.meta.id)));
-        // Stored again (attached again), the blob counts as just used: the sweep's grace starts
-        // over, so an old image attached anew is never swept while its message is queued.
         let old = SystemTime::now() - Duration::from_secs(3 * 24 * 60 * 60);
         std::fs::File::options()
             .write(true)
@@ -1017,12 +975,10 @@ mod tests {
             .data_url()
             .starts_with("data:image/png;base64,iVBORw0KGgo"));
 
-        // A ref that is not a content address never becomes a path.
         let mut bad = n.meta.clone();
         bad.id = "../../etc/passwd".into();
         assert_eq!(store.path_of(&bad), None);
         assert!(store.read(&bad).is_err());
-        // Bytes that do not match their id are never stored.
         let mut forged = n;
         forged.bytes.push(0);
         assert!(store.put(&forged).is_err());
@@ -1090,7 +1046,6 @@ mod tests {
 
         let fifo = tmp.path().join("fifo.png");
         let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).expect("cstr");
-        // SAFETY: a valid NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         assert!(matches!(
             store.ingest_path(&fifo, Origin::User),
@@ -1146,7 +1101,6 @@ mod tests {
         keep.insert(id_of(referenced));
         keep.insert(id_of(&blobs[3]));
 
-        // Foreign names, an old link with a blob's name, a folder, a stale and a fresh temp.
         let dir = store.dir();
         let foreign = dir.join("notes.txt");
         std::fs::write(&foreign, b"x").expect("write");

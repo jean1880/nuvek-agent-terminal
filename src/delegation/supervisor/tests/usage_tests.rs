@@ -1,4 +1,3 @@
-//! A worker's token usage as `cross_agent_list` and `cross_agent_read` report it.
 use super::*;
 use crate::chat::ChatBackend;
 use serde_json::json;
@@ -90,16 +89,12 @@ fn a_workers_turns_are_summed_in_list_and_read() {
 
         let (listed, snapshot, events) = reported(&sup, ConnId(51), 2, &worker).await;
         assert_eq!(listed, snapshot);
-        // A page shows each run's turn, never a process's startup check; the usage counts every
-        // turn the worker spent on, the checks included.
         assert_eq!(events.len(), 2, "{events:#?}");
         let counted: Vec<&Value> = events
             .iter()
             .filter(|u| !u["input_tokens"].is_null())
             .collect();
         assert_eq!(counted.len(), 2, "{events:#?}");
-        // Claude's cost is the process's running total: a later turn in the same process costs
-        // only what it added to it (here nothing).
         let expected = |cost: Value| {
             json!({"input_tokens": 15, "cached_input_tokens": 5, "output_tokens": 3,
                    "reasoning_tokens": null, "cost_usd": cost})

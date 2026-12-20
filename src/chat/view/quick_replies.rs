@@ -1,9 +1,3 @@
-//! Quick-reply chips: the choices a Codex or agy reply ended with, offered under that reply.
-//!
-//! Not an interruption. The agent asked nothing through the protocol and waits for nothing, so
-//! the chips take no shelf, no sidebar state and no composer hint. A chip only fills the
-//! composer; the user reads it, edits it if they like, and presses Enter.
-
 use adw::prelude::*;
 
 use super::cards::{chip_flow, label, list_item, option_content, RowEvent, RowSink};
@@ -18,7 +12,6 @@ pub(super) fn row(options: &[String], sink: &RowSink) -> gtk4::Box {
     heading.set_halign(gtk4::Align::Start);
     root.append(&heading);
 
-    // Chips take the width of their text, not an equal share of the row.
     let flow = chip_flow(4);
     for text in options {
         let chip = gtk4::Button::new();

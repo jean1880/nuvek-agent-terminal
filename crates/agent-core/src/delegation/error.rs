@@ -1,5 +1,3 @@
-//! Error codes and the tool error object.
-
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -34,7 +32,6 @@ pub enum ErrorCode {
     DeliveryUnknown,
     TransportLost,
     InternalError,
-    /// A code from a newer build.
     #[serde(other)]
     Unknown,
 }
@@ -140,7 +137,6 @@ impl fmt::Display for ErrorCode {
     }
 }
 
-/// Longest `ToolError.message`, in bytes.
 pub const MAX_ERROR_MESSAGE_BYTES: usize = 1024;
 
 /// The error every tool returns. `message` must already be scrubbed;
@@ -209,8 +205,6 @@ impl ToolError {
                 Some(p) => map.insert(key.to_owned(), p),
                 None => map.remove(key),
             };
-            // Name the omitted key only if the marker itself fits; otherwise the previous
-            // object stays exactly as it was.
             let mut marked = map.clone();
             marked.insert(
                 "omitted".to_owned(),
@@ -324,7 +318,6 @@ mod tests {
     #[test]
     fn details_are_an_object_or_null_within_64_kib() {
         use crate::delegation::wire::MAX_ERROR_DETAILS_BYTES;
-        // `{"x":"…"}` is the payload plus 8 bytes.
         let sized = |n: usize| serde_json::json!({ "x": "a".repeat(n - 8) });
         let at = sized(MAX_ERROR_DETAILS_BYTES);
         assert_eq!(
@@ -347,7 +340,6 @@ mod tests {
         );
         let cleared = ToolError::new(ErrorCode::NotFound, "x").with_details(Value::Null);
         assert_eq!(cleared.details, None);
-        // with_detail: the key that would pass the bound is left out whole.
         let base = ToolError::new(ErrorCode::NotFound, "x").with_detail("operation_id", "op_1");
         let fits = base
             .clone()
@@ -359,8 +351,6 @@ mod tests {
         assert_eq!(d["omitted"], "big");
         assert_eq!(d["operation_id"], "op_1");
         assert!(details_within_bound(&d));
-        // A full object: neither the new key nor the marker fits, so it stays unchanged,
-        // whether the key is new or replaces an existing one.
         let full = sized(MAX_ERROR_DETAILS_BYTES);
         let base = ToolError::new(ErrorCode::NotFound, "x").with_details(full.clone());
         let inserted = base.clone().with_detail("big", "b");

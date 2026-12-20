@@ -1,4 +1,3 @@
-//! Real pipe/process lifecycle tests; no display, sockets or external model server.
 use agent_core::{
     adapter::Mode,
     local_mcp::{ApprovalPolicy, EnvironmentValue, McpServerConfig, McpToolPolicy},
@@ -261,8 +260,6 @@ fn pids(folder: &Path) -> Vec<i32> {
         .collect()
 }
 fn alive(pid: i32) -> bool {
-    // Linux can retain an adopted zombie until PID 1 reaps it; that process cannot run
-    // or hold a pipe, so it counts as dead for the process-group ownership assertion.
     std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
         stat.rsplit_once(") ")
             .is_some_and(|(_, rest)| !rest.starts_with('Z'))
@@ -398,7 +395,6 @@ fn discovered_schemas_reach_the_model_as_the_validator_compiled_them() {
         .is_ok());
     session.shutdown();
 
-    // A schema holding a configured credential is left out rather than shown changed.
     let mut config = config(folder.path(), "credential-schema");
     config.tools.push(McpToolPolicy {
         name: "leaky".into(),
@@ -683,7 +679,6 @@ fn guardian_preserves_a_protocol_frame_coalesced_with_private_setup() {
     }
     let mut guardian = command.spawn().unwrap();
     drop(read_end);
-    // One write, before reading any output: the guardian must consume exactly its setup.
     let frames =
         format!("{setup}\n{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\"}}\n");
     guardian
@@ -775,7 +770,6 @@ fn runner_stop_restarts_a_fresh_generation_and_stdin_eof_awaits_cleanup() {
         serde_json::to_string(&agent_core::adapter::Command::configure_local(context)).unwrap()
     )
     .unwrap();
-    // Merely configuring a session must not launch any MCP executable.
     std::thread::sleep(Duration::from_millis(50));
     assert!(pids(folder.path()).is_empty());
     writeln!(
@@ -1031,7 +1025,6 @@ fn local_mcp_real_stdio() {
         command.is_absolute() && command.is_file(),
         "LOCAL_MCP_TEST_COMMAND must be the absolute path of an installed server"
     );
-    // Declared before the model and the runner, so they are dropped after both have ended.
     let root = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let folder = root.path().canonicalize().unwrap();
@@ -1043,8 +1036,6 @@ fn local_mcp_real_stdio() {
         "id":"files","label":"Files","enabled":true,"required":true,
         "command":command.to_str().unwrap(),"args":[folder.to_str().unwrap()],
         "cwd":folder.to_str().unwrap(),"env":{},
-        // A tool override only narrows the server's policy: the server approves its reviewed
-        // allowlist, and the write is narrowed back to asking.
         "tools":[
             {"name":"read_text_file","read_only":true,"approval":"inherit"},
             {"name":"write_file","read_only":false,"approval":"ask"}
@@ -1063,11 +1054,9 @@ fn local_mcp_real_stdio() {
         serde_json::json!({"path": fixture.to_str().unwrap(), "content": replacement}),
     );
     let model = ScriptedModel::start(vec![
-        // Plan: the approved read-only read runs; the write is refused.
         ScriptedModel::calls(std::slice::from_ref(&read_call)),
         ScriptedModel::calls(std::slice::from_ref(&write_call)),
         ScriptedModel::answer(),
-        // Ask: the write waits for its card, then runs once approved.
         ScriptedModel::calls(std::slice::from_ref(&write_call)),
     ]);
     let run = LiveRunner::start(
@@ -1076,8 +1065,6 @@ fn local_mcp_real_stdio() {
         home.path(),
         agent_core::local_context::LocalLaunchContext {
             mcp_servers: vec![config],
-            // No instruction file of this machine reaches the run: the temporary home has
-            // none, and no ancestor of the temporary folder is discovered.
             instructions: agent_core::local_context::InstructionSettings {
                 discover_ancestors: false,
                 ..Default::default()
@@ -1283,10 +1270,8 @@ mod runner {
                         .unwrap()
                         .parse()
                         .unwrap();
-                    // SAFETY: PID belongs to our fixture process in the private test directory.
                     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
                     let until = Instant::now() + Duration::from_secs(2);
-                    // The guardian keeps its inherited output descriptor until group cleanup.
                     while (alive(pid) || alive(guardian)) && Instant::now() < until {
                         std::thread::sleep(Duration::from_millis(5));
                     }
@@ -1793,7 +1778,6 @@ mod runner {
             }
         };
         let pid = pids(folder.path())[0];
-        // SAFETY: this PID belongs to the fixture process recorded in our private directory.
         assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
         let events = run.turn();
         assert!(events
@@ -1883,8 +1867,6 @@ mod runner {
                     _ => None,
                 })
                 .expect("complete card");
-            // A built-in's card also names the target its path resolved to (the app judges it):
-            // here, the file named, in the folder.
             if tool == "write_file" {
                 let resolved = card
                     .as_object_mut()
@@ -1968,7 +1950,6 @@ mod runner {
         assert_eq!(calls(folder.path()).len(), 1);
         run.finish();
 
-        // A burst past the notification rate ends the connection, unreplayed.
         let folder = tempfile::tempdir().unwrap();
         let mut config = config(folder.path(), "notification-burst");
         config.call_timeout_secs = 20;
@@ -2374,8 +2355,6 @@ mod runner {
     fn result_images_reach_the_user_unmasked_and_the_model_reads_placeholders() {
         let folder = tempfile::tempdir().unwrap();
         let mut config = config(folder.path(), "image-result");
-        // The image data is exactly a resolved credential: masking it would corrupt the image,
-        // and it is shown only to the user, so it is held aside from masking.
         config.env.insert(
             "TOKEN".into(),
             EnvironmentValue::Reference {

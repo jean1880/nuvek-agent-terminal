@@ -1,12 +1,6 @@
-//! Hermetic git for test fixtures: a fixed identity, no signing, no hooks, `main` as the
-//! default branch, and neither the user's global nor the system config. Compiled only for
-//! tests (`cfg(test)`, or the `test-support` feature a dependent enables in its
-//! `[dev-dependencies]`), so the shipped binary never carries it.
-
 use std::path::Path;
 use std::process::{Command, Output};
 
-/// The `-c` options every fixture git call runs with.
 const HERMETIC: [&str; 10] = [
     "-c",
     "user.name=t",
@@ -214,7 +208,6 @@ pub struct FakeDelegation {
     pub calls: Arc<Mutex<Vec<agent_core::delegation::ipc::Call>>>,
     pub cancels: Arc<Mutex<Vec<u64>>>,
     revoke: Arc<AtomicBool>,
-    /// Set once a revoked connection is shut.
     revoked: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
@@ -229,7 +222,6 @@ pub fn peer_pid(stream: &std::os::unix::net::UnixStream) -> Option<u32> {
         gid: 0,
     };
     let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    // SAFETY: `cred` and `len` are valid for writes of the size passed.
     let r = unsafe {
         libc::getsockopt(
             stream.as_raw_fd(),

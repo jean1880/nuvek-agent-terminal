@@ -1,11 +1,3 @@
-//! A thread's unsent review: the comments its user wrote on diff lines in the diff panel, kept
-//! until they are sent or discarded (`review_drafts`).
-//!
-//! Every quoted line and every note is redacted when it is written, as every persisted text is,
-//! so a secret in a diff line never reaches the disk. The panel writes the whole draft list at
-//! once ([`Store::replace_review_drafts`]): on the single writer, in order, the last write is what
-//! stays, and no row id is ever needed by the app.
-
 use agent_core::review::Side;
 use rusqlite::params;
 
@@ -14,19 +6,13 @@ use super::{redact, Result, Store, StoreError};
 /// One unsent comment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewDraft {
-    /// Repository-relative, as the diff named it.
     pub path: String,
     pub side: Side,
-    /// 1-based, inclusive, on `side`.
     pub start_line: u32,
     pub end_line: u32,
-    /// The diff lines chosen, prefix kept. Redacted when written.
     pub quoted: Vec<String>,
-    /// What the user wrote. Redacted when written.
     pub note: String,
-    /// The diff base it was made on (`DiffBase::key`).
     pub diff_base: String,
-    /// Epoch milliseconds.
     pub created_at: i64,
 }
 
@@ -75,7 +61,6 @@ impl Store {
         let mut out = Vec::new();
         for row in rows {
             let (path, side, start, end, quoted, note, diff_base, created_at) = row?;
-            // The schema's checks keep these in range; a row that is not is skipped, not guessed.
             let (Some(side), Ok(start_line), Ok(end_line)) =
                 (Side::parse(&side), u32::try_from(start), u32::try_from(end))
             else {
@@ -179,7 +164,6 @@ mod tests {
         assert_eq!(back[1].quoted.len(), 2, "still two lines");
         assert_eq!(back[1].quoted[1], " x");
         assert_eq!((back[1].start_line, back[1].end_line), (3, 4));
-        // Nothing of the secret was written, in the quote or the note.
         let raw: String = s
             .conn
             .query_row(
@@ -196,7 +180,6 @@ mod tests {
             "what was kept is the redacted draft"
         );
 
-        // A second write replaces the list; an empty one deletes it.
         s.replace_review_drafts(&t, &[removed.clone()])
             .expect("write");
         assert_eq!(s.review_drafts(&t).expect("read"), vec![removed]);
@@ -250,7 +233,6 @@ mod tests {
             s.replace_review_drafts(&t, std::slice::from_ref(&one))
                 .expect("write");
             assert_eq!(s.review_drafts(&t).expect("read")[0].quoted, vec![blank]);
-            // And so it is still found in the diff it was made on.
             let chunk = format!("@@ -4 +4 @@\n{blank}\n");
             let found = crate::diff::anchor(&chunk, Side::New, 4, 4, &one.redacted().quoted);
             assert_eq!(found.located, agent_core::review::Located::Exact);

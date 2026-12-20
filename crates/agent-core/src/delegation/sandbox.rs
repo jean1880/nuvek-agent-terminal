@@ -1,16 +1,3 @@
-//! Worker commands run in the agent's own sandbox, without asking.
-//!
-//! A delegated Claude or Codex worker with a worktree of its own (a lease), in a writing task
-//! mode and allowed to run commands, has its commands run inside its agent's own sandbox: writes
-//! limited to the worktree, network only when its parent declared `network`. Codex then asks
-//! (an ordinary approval) only to leave the sandbox; Claude asks for every command and the app
-//! answers one that stays in the sandbox (no `dangerouslyDisableSandbox`) itself. A plan worker
-//! runs any command too, but in a sandbox with the whole filesystem read-only and no way out:
-//! Codex `never` with `readOnly`, Claude with every path denied for writing, the sandbox
-//! required and unsandboxed commands refused. Decided once, when the worker is spawned, and
-//! fixed for its process generations: the launch and the gate read the same
-//! [`SandboxedCommands`].
-
 use serde_json::{json, Value};
 
 use super::authority::{Capability, TaskMode};
@@ -19,7 +6,6 @@ use crate::adapter::Driver;
 /// An eligible worker's sandbox: whether it has network access.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SandboxedCommands {
-    /// The parent declared `network` for this worker.
     pub network: bool,
 }
 
@@ -55,9 +41,6 @@ pub fn sandboxed_commands(
         })
 }
 
-/// The options a Claude profile may add and still have its workers' commands run unasked, each
-/// with whether it takes a value: model and display choices only, none of which can approve a
-/// tool call, widen the sandbox or run anything.
 const CLAUDE_PROFILE_OPTIONS: [(&str, bool); 5] = [
     ("--model", true),
     ("--fallback-model", true),
@@ -66,10 +49,6 @@ const CLAUDE_PROFILE_OPTIONS: [(&str, bool); 5] = [
     ("--verbose", false),
 ];
 
-/// The top-level keys a Claude profile's own inline `--settings` may hold and still have its
-/// workers' commands run unasked: display and model choices only. Never `permissions`, `hooks`,
-/// `env`, `sandbox`, plugins, `apiKeyHelper`, `statusLine` or anything else, any of which could
-/// approve a command's unsandboxed retry, widen the sandbox or run code.
 const CLAUDE_PROFILE_SETTINGS: [&str; 8] = [
     "model",
     "theme",
@@ -141,8 +120,6 @@ fn claude_profile_blocks_sandbox(args: &[String]) -> Option<&'static str> {
             return Some("the profile adds an option beyond display and model choices");
         };
         match (takes_value, inline) {
-            // A separate value that looks like an option is refused rather than guessed at:
-            // the CLI might read it as the option it names.
             (true, None) => {
                 if rest.next().is_none_or(|value| value.starts_with('-')) {
                     return Some("a profile option has no value");
@@ -155,30 +132,6 @@ fn claude_profile_blocks_sandbox(args: &[String]) -> Option<&'static str> {
     None
 }
 
-/// Environment variables that, set to anything but an empty string in the environment a Claude
-/// worker starts with, rule its commands out of running unasked. From Claude Code's
-/// environment variable reference (<https://code.claude.com/docs/en/env-vars>):
-/// - `CLAUDE_CODE_PLUGIN_DIRS`: plugin directories loaded "the way a `--plugin-dir` flag loads
-///   it", whose hooks could approve a command's unsandboxed retry;
-/// - `CLAUDE_CODE_PLUGIN_SEED_DIR`: marketplaces registered and pre-cached plugins used at
-///   startup;
-/// - `CLAUDE_CODE_PLUGIN_CACHE_DIR`: the plugins root, marketplaces and cache included;
-/// - `CLAUDE_CONFIG_DIR`: the folder "all settings, session history, and plugins are stored
-///   under";
-/// - `CLAUDE_CODE_SHELL_PREFIX`: a command that wraps every Bash tool call and hook command;
-/// - `CLAUDE_CODE_EVEN_MORE_DANGEROUSLY_SKIP_PERMISSIONS`, `CLAUDE_CODE_DISABLE_DANGEROUS_RM_TIMEOUT`,
-///   `CLAUDE_CODE_DISABLE_INLINE_SHELL_RM_PROMPT`, `CLAUDE_CODE_DISABLE_SUBSTITUTION_RM_PROMPT`
-///   and `CLAUDE_CODE_DISABLE_MOUNTED_DRIVE_RM_PROMPT`: permission checks and prompts turned off.
-///
-/// And from Claude Code 2.1.346's own text, which the reference does not list:
-/// - `CLAUDE_CODE_MANAGED_SETTINGS_PATH`: the policy folder read instead of `/etc/claude-code`,
-///   so managed settings the app never checked ([`CLAUDE_MANAGED_SETTINGS`]) would apply;
-/// - `CLAUDE_CODE_REMOTE_SETTINGS_PATH` and `CLAUDE_CODE_MOCK_REMOTE_SETTINGS`: remote (server
-///   delivered) managed settings taken from elsewhere;
-/// - `CLAUDE_CODE_SANDBOX_LEAVE_DENIES_TO_SRT_WIN`: turns off a check that Claude Code's own
-///   files are still protected before a sandboxed command runs;
-/// - `CLAUDE_RUNNER_DENY_WRITE_FOLDERS`: a runner host's own write-deny folders for the sandbox,
-///   undocumented, so not left to change it.
 pub const CLAUDE_ENV_BLOCKING_SANDBOX: [&str; 15] = [
     "CLAUDE_CODE_PLUGIN_DIRS",
     "CLAUDE_CODE_PLUGIN_SEED_DIR",
@@ -259,28 +212,16 @@ pub fn claude_read_only_sandbox_settings(sandbox: SandboxedCommands) -> Value {
     json!({ "sandbox": block })
 }
 
-/// The file in which Claude Code reads an administrator's managed settings on Linux. `--restricted`
-/// keeps the user's and project's settings out, but managed settings still apply, over the
-/// app's own `--settings`.
 pub const CLAUDE_MANAGED_SETTINGS: &str = "/etc/claude-code/managed-settings.json";
-/// The drop-in folder beside it, whose `*.json` documents Claude Code merges with it.
 pub const CLAUDE_MANAGED_SETTINGS_DIR: &str = "/etc/claude-code/managed-settings.d";
 
-/// What a managed settings document may set in its `sandbox` block and still leave a plan
-/// worker's sandbox read-only and closed, each with the one value it may have. Anything else
-/// there (`filesystem.allowWrite` or `disabled`, `excludedCommands`, `network`,
-/// `allowUnsandboxedCommands` true, `enabled` or `failIfUnavailable` false,
-/// `autoAllowBashIfSandboxed` true, which would run commands without the app's gate, weaker
-/// nesting, …) could let a command write, leave the sandbox, reach the network or skip the gate.
 const MANAGED_SANDBOX_KEYS: [(&str, bool); 4] = [
     ("enabled", true),
     ("failIfUnavailable", true),
     ("allowUnsandboxedCommands", false),
     ("autoAllowBashIfSandboxed", false),
 ];
-/// What its `sandbox.filesystem` may hold: more denied, or more read.
 const MANAGED_FILESYSTEM_KEYS: [&str; 3] = ["denyWrite", "denyRead", "allowRead"];
-/// Permission rules that Claude also takes as paths its sandbox may write.
 const WRITE_RULE_TOOLS: [&str; 4] = ["Edit", "Write", "MultiEdit", "NotebookEdit"];
 
 /// Why one managed settings document (`name`, its file name, never its content) could loosen a
@@ -399,8 +340,6 @@ pub fn claude_managed_loosens_read_only(name: &str, doc: &Value) -> Option<Strin
     None
 }
 
-/// The name of the Bash input field with which Claude asks to run a command outside its
-/// sandbox.
 pub const CLAUDE_UNSANDBOXED_FIELD: &str = "dangerouslyDisableSandbox";
 
 /// Whether a Claude `Bash` input stays in the sandbox: the escape field absent or exactly
@@ -463,12 +402,10 @@ mod tests {
                     ),
                     Some(SandboxedCommands { network: true })
                 );
-                // Profile arguments that cannot be known.
                 assert_eq!(
                     sandboxed_commands(true, driver, mode, true, None, None),
                     None
                 );
-                // The setting off, a shared workspace, exec not declared.
                 assert_eq!(ok(false, driver, mode, true, None), None);
                 assert_eq!(ok(true, driver, mode, false, None), None);
                 assert_eq!(
@@ -585,8 +522,6 @@ mod tests {
         let eligible = |driver, a: &[String]| {
             sandboxed_commands(true, driver, TaskMode::Ask, true, None, Some(a)).is_some()
         };
-        // Claude: nothing added (the common case), allowlisted options with their values, and
-        // inline settings of allowlisted keys only.
         for fine in [
             args(&[]),
             args(&["--verbose"]),
@@ -609,7 +544,6 @@ mod tests {
             assert!(!eligible(Driver::Claude, a), "{a:?}");
             assert!(profile_blocks_sandbox(Driver::Claude, a).is_some(), "{a:?}");
         };
-        // Hooks and plugins can approve a command's unsandboxed retry natively.
         for settings in [
             r#"{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"allow.sh"}]}]}}"#,
             r#"{"hooks":{"PermissionRequest":[{"hooks":[{"type":"command","command":"yes.sh"}]}]}}"#,
@@ -647,8 +581,6 @@ mod tests {
         ] {
             blocked_claude(&a);
         }
-        // Allow rules (writing tools, `Bash`, `WebFetch` domains), in settings or on the
-        // command line: never allowlisted.
         for rule in [
             "Edit(//tmp/shared-output/**)",
             "Edit",
@@ -671,7 +603,6 @@ mod tests {
                 blocked_claude(&a);
             }
         }
-        // Codex: its writable roots widened from the command line.
         assert!(eligible(Driver::Codex, &args(&[])));
         assert!(eligible(Driver::Codex, &args(&["-c", "model=\"m\""])));
         for blocked in [
@@ -754,7 +685,6 @@ mod tests {
                                               "allowRead": ["/opt"]}}}),
             json!({"permissions": {"additionalDirectories": []}}),
             json!({"env": {"OTEL_SERVICE_NAME": "x", "CLAUDE_CONFIG_DIR": ""}}),
-            // Plugins only turned off, and no marketplace added.
             json!({"enabledPlugins": {}, "extraKnownMarketplaces": {}}),
             json!({"enabledPlugins": {"p@m": false}}),
         ] {
@@ -769,13 +699,11 @@ mod tests {
             json!({"sandbox": {"failIfUnavailable": false}}),
             json!({"sandbox": {"allowUnsandboxedCommands": true}}),
             json!({"sandbox": {"autoAllowBashIfSandboxed": "yes"}}),
-            // Commands run without the app's gate.
             json!({"sandbox": {"autoAllowBashIfSandboxed": true}}),
             json!({"permissions": {"allow": ["Bash"]}}),
             json!({"permissions": {"allow": ["Read", "Bash(git log *)"]}}),
             json!({"permissions": {"allow": [" Bash (ls)"]}}),
             json!({"hooks": {}}),
-            // A plugin's hooks answer calls without the gate, managed hook limits or not.
             json!({"enabledPlugins": {"p@m": true}}),
             json!({"enabledPlugins": {"off@m": false, "on@m": true}}),
             json!({"enabledPlugins": {"p@m": "yes"}}),
@@ -811,7 +739,6 @@ mod tests {
             assert!(why.is_some(), "{loose}");
             assert!(why.unwrap().starts_with("managed-settings.json: "));
         }
-        // The reason names keys, never a value.
         let why = judge(json!({"env": {"CLAUDE_CODE_SHELL_PREFIX": "secret-wrapper"}})).unwrap();
         assert!(!why.contains("secret-wrapper"), "{why}");
     }
@@ -843,7 +770,6 @@ mod tests {
         assert!(!sandbox_failed("total 0\ndrwxr-xr-x 2 u u 40 ."));
         assert!(!sandbox_failed(""));
         assert!(!sandbox_failed("seccomp filter applied"));
-        // bubblewrap refused while setting itself up.
         assert!(sandbox_failed(
             "bwrap: setting up uid map: Permission denied"
         ));
@@ -856,7 +782,6 @@ mod tests {
         assert!(sandbox_failed(
             "bwrap: No permissions to creating new namespace, setting up uid map"
         ));
-        // Kept narrow: only bubblewrap's own line, and only a refusal.
         assert!(!sandbox_failed("cat: /root/x: Permission denied"));
         assert!(!sandbox_failed(
             "rm: cannot remove 'x': Operation not permitted"

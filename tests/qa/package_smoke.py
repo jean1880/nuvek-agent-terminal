@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""Verify a trusted package's identity and prompt-less executable startup.
-
-This does not claim packaged widget/provider UX coverage. Native fixture tests
-run in the shared source gate; the shipped executable has no QA test entry point.
-"""
-
 import argparse
 import hashlib
 import json
@@ -44,7 +38,6 @@ def installed(directory, expected_commit, manifest_path):
     with tempfile.TemporaryDirectory(prefix="agent-terminal-package-") as temporary:
         home = Path(temporary)
         env = qa_env.isolated_env(home)
-        # Cargo homes are unnecessary for the installed app. No user homes remain.
         env.pop("CARGO_HOME")
         env.pop("RUSTUP_HOME")
         env["PATH"] = "/usr/bin:/bin"
@@ -61,7 +54,6 @@ def installed(directory, expected_commit, manifest_path):
             raise ValueError("installed executable bytes differ from the downloaded package")
         result = qa_env.run_logged([str(installed_binary), "--help"], artifacts / "startup.log", env, 30)
         output = (artifacts / "startup.log").read_text(errors="replace")
-        # The --help summary names the build; the startup log line reaches stderr only on a TTY.
         reported = re.findall(r"^Agent Terminal v(\S+)$", output, re.MULTILINE)
         result.update({"commit": expected_commit, "version": version, "reported_versions": reported, "installed_binary_sha256": installed_hash, "passed": False, "coverage": "package identity and startup; source-native UX is gated separately"})
         report = artifacts / "identity.json"
@@ -77,11 +69,10 @@ def installed(directory, expected_commit, manifest_path):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Verify a trusted package's identity and prompt-less executable startup.")
     parser.add_argument("action", choices=["verify-run", "installed"])
     parser.add_argument("path", type=Path)
     parser.add_argument("commit")
-    # The source commit's Cargo.toml, which need not be the checked-out one.
     parser.add_argument("--manifest", type=Path, default=qa_env.ROOT / "Cargo.toml")
     args = parser.parse_args()
     if not re.fullmatch(r"[0-9a-f]{40}", args.commit):

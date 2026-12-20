@@ -1,11 +1,3 @@
-//! Removing what agent-terminal put on this machine: its own folders, the entries it added to
-//! other tools' configuration, its checkpoint refs in the repositories its threads ran in, and
-//! the program itself. [`plan`] only looks; [`apply`] removes. Blocking I/O: run it off the main
-//! thread, and only once the app has stopped (its store writer would recreate what is deleted).
-//!
-//! Never touched: worktrees and branches (they hold the user's work), and agy's `hooks.json`,
-//! whose approval-hook entry the user pasted in themselves ([`Plan::notes`] says it is there).
-
 use std::collections::BTreeSet;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -14,62 +6,47 @@ use crate::delegation_config::{self, Removal};
 use crate::git::{self, QUERY_TIMEOUT_SECS, REF_ROOT};
 pub use crate::paths::tilde;
 
-/// The app's folder under each XDG base directory.
 pub const APP_DIR: &str = "agent-terminal";
-/// The pre-2.0 configuration folder, kept by the 2.0 migration.
 pub const LEGACY_CONFIG_DIR: &str = "antigravity-terminal";
-/// The application ID: the desktop entry and icon names.
 pub const APP_ID: &str = "ca.nuvek.AgentTerminal";
-/// The package name in every distribution's package.
 pub const PACKAGE: &str = "agent-terminal";
-/// The binary's name.
 pub const BINARY: &str = "agent-terminal";
-/// The agy registration's recovery folder, under a profile's home.
 const DELEGATION_STATE: &str = ".config/agent-terminal/delegation";
-/// How long a package manager has to say who owns the binary.
 const OWNER_TIMEOUT_SECS: u64 = 10;
 
 /// What the plan is made from. The caller reads the environment and the profiles; nothing here
 /// does, so tests never see the real home.
 #[derive(Debug, Clone, Default)]
 pub struct Inputs {
-    /// The user's home folder (absolute).
     pub home: PathBuf,
-    /// The values of `XDG_CONFIG_HOME`, `XDG_STATE_HOME`, `XDG_CACHE_HOME`, `XDG_DATA_HOME` and
-    /// `XDG_RUNTIME_DIR`, as the app sees them.
     pub xdg_config: Option<String>,
     pub xdg_state: Option<String>,
     pub xdg_cache: Option<String>,
     pub xdg_data: Option<String>,
     pub xdg_runtime: Option<String>,
-    /// The homes agy runs in (the user's, and any an agy profile sets): each may hold the
-    /// managed registration.
     pub agy_homes: Vec<PathBuf>,
-    /// The Codex homes the Codex profiles use: each may hold the exported rules file.
     pub codex_homes: Vec<PathBuf>,
-    /// Where the user's model tag file is (the setting's path, or the default beside the
-    /// configuration): the app writes it, and it may be outside the app's folders.
     pub user_tag_files: Vec<PathBuf>,
-    /// The running executable, to tell how the app was installed.
     pub exe: Option<PathBuf>,
-    /// The uid that must own every folder removed.
     pub uid: u32,
 }
 
 /// One thing the uninstall removes with the user's data.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Item {
-    /// One of the app's own folders, removed whole.
-    Folder { path: PathBuf, bytes: u64 },
-    /// The managed agy registration under this home: the `agent_terminal` MCP server and the
-    /// allow rules the app added, through the registration's own journalled Remove.
-    AgyRegistration { home: PathBuf },
-    /// The Codex rules file the app's export writes, whole.
-    CodexRules { file: PathBuf },
-    /// The user's model tag file, when it lies outside the app's folders, whole. Only a file
-    /// the app marked as its own (`user_tags_file::is_ours`).
-    UserTags { file: PathBuf },
-    /// Checkpoint refs (`refs/agent-terminal/*`) and the private index folder in a repository.
+    Folder {
+        path: PathBuf,
+        bytes: u64,
+    },
+    AgyRegistration {
+        home: PathBuf,
+    },
+    CodexRules {
+        file: PathBuf,
+    },
+    UserTags {
+        file: PathBuf,
+    },
     Checkpoints {
         toplevel: PathBuf,
         refs: Vec<String>,
@@ -104,11 +81,8 @@ impl Item {
 /// How the program itself is installed, and so how it is removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Install {
-    /// `make install`: these files under `~/.local`.
     Local { files: Vec<PathBuf> },
-    /// A distribution package.
     Package { manager: Manager, name: String },
-    /// Neither (a build run from its tree): the program is left where it is.
     Unmanaged { exe: PathBuf },
 }
 
@@ -124,11 +98,8 @@ pub enum Manager {
 /// How a removal command gets root.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Elevation {
-    /// Already root (a container).
     None,
-    /// `sudo`, asking on the terminal.
     Sudo,
-    /// `pkexec`, asking through polkit's dialog (no terminal).
     Pkexec,
 }
 
@@ -185,12 +156,8 @@ impl Install {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
     pub install: Install,
-    /// Removed only when the user chooses to remove their data.
     pub items: Vec<Item>,
-    /// Things left in place that the user may want to know about.
     pub notes: Vec<String>,
-    /// Another installed copy of the app that stays and uses the same configuration and data
-    /// (they are per user, not per copy). When set, keeping the data is the default answer.
     pub shared_with: Option<PathBuf>,
 }
 
@@ -272,7 +239,6 @@ pub fn candidate_folders(inputs: &Inputs) -> Vec<PathBuf> {
     {
         out.push(Path::new(runtime).join(APP_DIR));
     }
-    // An agy profile with a home of its own keeps its registration journal there.
     for agy in &inputs.agy_homes {
         let state = agy.join(DELEGATION_STATE);
         if !out.iter().any(|f| state.starts_with(f)) {
@@ -410,7 +376,6 @@ pub fn installed_path(exe: &Path) -> PathBuf {
 pub fn detect_install(exe: &Path, home: &Path) -> Install {
     let exe = &installed_path(exe);
     let local = home.join(".local/bin").join(BINARY);
-    // `current_exe` is fully resolved; the home may be reached through a link.
     let same = |a: &Path, b: &Path| {
         a == b
             || matches!(
@@ -431,7 +396,6 @@ pub fn detect_install(exe: &Path, home: &Path) -> Install {
             .filter(|o| o.status.success())
             .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
     };
-    // `exe` is absolute, so it cannot be taken for an option.
     if let Some(name) = owned(&["dpkg-query", "-S"]).and_then(|o| parse_dpkg_owner(&o)) {
         return Install::Package {
             manager: Manager::Apt,
@@ -586,8 +550,6 @@ pub fn plan(inputs: &Inputs) -> Plan {
         }
     }
 
-    // The user's tag file inside an app folder goes with it; one the user moved elsewhere is
-    // removed on its own, and only when the app's marker shows it wrote it.
     let folders = candidate_folders(inputs);
     for file in &inputs.user_tag_files {
         if folders.iter().any(|f| file.starts_with(f)) || items_have_tags(&items, file) {
@@ -625,7 +587,6 @@ pub fn plan(inputs: &Inputs) -> Plan {
                     else {
                         continue;
                     };
-                    // Refs live in the common git folder, shared by linked worktrees.
                     let refs = if seen_common.insert(common) {
                         refs
                     } else {
@@ -667,8 +628,6 @@ pub fn plan(inputs: &Inputs) -> Plan {
             exe: PathBuf::from(BINARY),
         },
     };
-    // The data is per user, not per copy: removing it with one copy removes the other's threads
-    // and settings too.
     let shared_with = other_copy(&install, &inputs.home, Path::exists);
     if let Some(other) = &shared_with {
         notes.push(format!(
@@ -707,7 +666,6 @@ pub fn apply(plan: &Plan, uid: u32, home: &Path) -> Report {
         let what = item.describe(home);
         match item {
             Item::AgyRegistration { home: agy } => {
-                // The registration checks its files against the resolved home.
                 let agy = std::fs::canonicalize(agy).unwrap_or_else(|_| agy.clone());
                 let state = agy.join(DELEGATION_STATE);
                 let result = match delegation_config::remove_owned(&agy, &state) {
@@ -725,7 +683,6 @@ pub fn apply(plan: &Plan, uid: u32, home: &Path) -> Report {
             }
             Item::UserTags { file } => {
                 let result = if crate::user_tags_file::is_ours(file) {
-                    // Its lock file goes with it.
                     remove_file(file)
                         .and_then(|()| remove_file(&crate::user_tags_file::lock_path(file)))
                 } else {
@@ -768,7 +725,6 @@ pub fn apply(plan: &Plan, uid: u32, home: &Path) -> Report {
                 std::fs::remove_dir_all(path)
                     .map_err(|e| format!("cannot remove {}: {e}", path.display()))
             });
-            // A profile home's `.config/agent-terminal` held only the registration journal.
             if result.is_ok() && path.ends_with("delegation") {
                 if let Some(parent) = path.parent() {
                     let _ = std::fs::remove_dir(parent);
@@ -832,7 +788,6 @@ fn delete_ref(toplevel: &Path, refname: &str) -> Result<(), String> {
     }
     let output = git::git_output(
         toplevel,
-        // `--no-deref`: a symbolic ref here must never take the branch it points at with it.
         ["update-ref", "--no-deref", "-d", "--", refname],
         &[],
         QUERY_TIMEOUT_SECS,
@@ -910,8 +865,6 @@ mod tests {
             );
             assert!(!folder.to_string_lossy().contains("editor"), "{folder:?}");
         }
-        // Config (two names), state, cache and data, each with its home default, and the runtime
-        // folder: nothing for the editor.
         assert_eq!(folders.len(), 11, "{folders:?}");
     }
 
@@ -969,13 +922,9 @@ mod tests {
         ] {
             assert!(folders.contains(&PathBuf::from(expected)), "{expected}");
         }
-        // The model servers' key files go with the runtime folder they live in.
         let keys = crate::provider_key::key_root(i.xdg_runtime.as_deref()).unwrap();
         assert!(folders.iter().any(|f| keys.starts_with(f)), "{keys:?}");
-        // A relative override is not followed: it would name another folder from each place
-        // the uninstall is run.
         assert!(!folders.iter().any(|f| f.starts_with("relative")));
-        // The user's own home's registration journal is inside ~/.config/agent-terminal already.
         assert!(!folders.contains(&PathBuf::from("/h/.config/agent-terminal/delegation")));
 
         i.agy_homes.push(PathBuf::from("/p"));
@@ -1085,7 +1034,6 @@ mod tests {
         fs::create_dir(&other).unwrap();
         assert!(removable_folder(&other, uid()).is_err());
 
-        // A link named like ours is never followed, even to a folder of ours.
         let elsewhere = tmp.path().join("real");
         fs::create_dir_all(elsewhere.join(APP_DIR)).unwrap();
         let link_parent = tmp.path().join("links");
@@ -1127,7 +1075,6 @@ mod tests {
         fs::write(&rules, format!("{}\n", agent_core::codex_rules::HEADER)).unwrap();
         let users = home.join(".codex/rules/default.rules");
         fs::write(&users, "# mine\n").unwrap();
-        // A hooks.json with the pasted entry is reported, never edited.
         fs::create_dir_all(home.join(".gemini/config")).unwrap();
         let hooks = home.join(".gemini/config/hooks.json");
         fs::write(&hooks, "{\"x\":\"agent-terminal --approval-hook\"}").unwrap();
@@ -1190,7 +1137,6 @@ mod tests {
         sh(&["commit", "-q", "-m", "one"]);
         let head = sh(&["rev-parse", "HEAD"]);
         sh(&["update-ref", "refs/agent-terminal/1/0001", &head]);
-        // A fork's baseline goes with the checkpoints.
         let fork = git::fork_ref("0f8fad5b-d9cb-469f-a165-70867728950e").unwrap();
         sh(&["update-ref", &fork, &head]);
         sh(&["update-ref", "refs/heads/agent-terminal/w_x", &head]);
@@ -1220,7 +1166,6 @@ mod tests {
         assert!(report.failed.is_empty(), "{:?}", report.failed);
         assert_eq!(sh(&["for-each-ref", "refs/agent-terminal"]), "");
         assert!(!git_dir.join(APP_DIR).exists());
-        // The user's branches, the sub-agent branch included, stay.
         assert!(!sh(&["for-each-ref", "refs/heads/agent-terminal/w_x"]).is_empty());
         assert!(!sh(&["for-each-ref", "refs/heads/main"]).is_empty());
     }
@@ -1302,7 +1247,6 @@ mod tests {
         ] {
             assert!(!is_app_instance(helper), "{helper:?}");
         }
-        // This test process is not the app, and is never counted anyway.
         assert_eq!(other_instances(u32::MAX), 0);
     }
 
@@ -1370,7 +1314,6 @@ mod tests {
         let state = home.join(DELEGATION_STATE);
         fs::create_dir_all(&state).unwrap();
         fs::write(state.join("delegation-registration.json"), "{}").unwrap();
-        // Unreadable agy configuration: the revert fails.
         fs::create_dir_all(home.join(".gemini/config")).unwrap();
         fs::write(home.join(".gemini/config/mcp_config.json"), "not json").unwrap();
         let plan = plan(&inputs(&home));

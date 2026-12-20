@@ -1,12 +1,3 @@
-//! The user's model tag file on disk (`model-tags.user.json` by default): the one file of tags
-//! only the app writes, so a tool that overwrites the shared tag file cannot lose a hand-made
-//! change. Reading and editing are [`agent_core::user_tags`]; this is the blocking I/O around it.
-//!
-//! A write is atomic and private (`0600`: temp file, `sync_all`, rename), refuses a file it could
-//! not read back (another version, not an object) rather than replace it, and stamps the file
-//! with [`MARKER`], which is how the uninstall knows the file is the app's when the user moved it
-//! outside the app's folder.
-
 use std::path::{Path, PathBuf};
 
 use agent_core::user_tags::{check_document, new_document};
@@ -14,11 +5,9 @@ use serde_json::Value;
 
 use crate::fsutil::ReadError;
 
-/// The key and value the app puts in every file it writes.
 pub const MARKER_KEY: &str = "generator";
 pub const MARKER: &str = "agent-terminal";
 
-/// A larger file is refused, here and in the app's cache: the one bound for a tag file.
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
 /// The file as a JSON document: an empty v1 one when there is no file; `Err` says why a file

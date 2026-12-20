@@ -1,21 +1,3 @@
-//! A thread's activity as a graph: what the main thread, its sub-agents and its workers did, in
-//! the order it happened, folded into phases and laid out as branches off the main line.
-//!
-//! Pure: the view feeds it the envelopes it already receives (the root thread's, and each
-//! worker's under its id) with the time it saw them, and draws [`Activity::rows`] and the
-//! summaries. It reads only stored, already-scrubbed text, so it adds no redaction path, and it
-//! never invents a target an agent did not report: such a step has none, which the summaries
-//! show as "not reported".
-//!
-//! - A [`Track`] is one line of work: the main thread, a provider's own sub-agent (its steps
-//!   are the items whose `parent` is the sub-agent's item), or a worker the thread delegated to.
-//! - A [`Step`] is one tool call, its target read with [`crate::tool_title::classify`], so every
-//!   agent's names read the same.
-//! - A [`Phase`] is a run of consecutive steps of one [`PhaseKind`] on one track. Thinking rides
-//!   with the next phase. A phase ends at every fork, join, reply and turn boundary.
-//! - [`Row`]s are what the Map draws, in order: turn headers, phases, replies, forks, joins,
-//!   ends, messages between workers and requests waiting for the user.
-
 use std::collections::{BTreeMap, HashMap};
 
 use serde_json::Value;
@@ -24,50 +6,34 @@ use crate::delegation::mailbox::Direction;
 use crate::event::{Envelope, Event, ItemKind, ItemStatus, StreamKind, TurnState, WorkerState};
 use crate::tool_title::{classify, edit_paths, ToolKind};
 
-/// Characters kept of a prompt, a reply's summary or a message.
 pub const TEXT_MAX: usize = 600;
-/// Characters kept of a track's last reply (what "Bring result into main thread" offers).
 pub const RESULT_MAX: usize = 24_000;
-/// Steps kept across the whole graph; past it, steps are counted and not kept.
 pub const STEPS_MAX: usize = 50_000;
-/// Rows kept; past it, rows are counted and not kept.
 pub const ROWS_MAX: usize = 20_000;
-/// Tracks kept (the main thread included).
 pub const TRACKS_MAX: usize = 512;
-/// Requests kept for the needs-you list; past it a request is not tracked.
 pub const NEEDS_MAX: usize = 2_000;
-/// Item ids remembered over all streams; past it a new item is folded without being kept.
 pub const ITEMS_MAX: usize = 200_000;
-/// What joins a run's scope to an item or request id it reuses across runs.
 const RUN_SEP: char = '\u{1f}';
 
 /// A track's index in [`Activity::tracks`]. The main thread is always 0.
 pub type TrackId = usize;
 
-/// The main thread's track.
 pub const MAIN: TrackId = 0;
 
 /// What a track is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackOrigin {
-    /// The thread itself.
     Main,
-    /// A provider's own sub-agent (Claude's `Task`, a Codex collaboration worker).
     Native,
-    /// A worker started through delegation (`cross_agent_spawn`).
     Supervised,
 }
 
 /// How a branch came back to the line that started it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JoinKind {
-    /// The parent waited for it (`cross_agent_wait`).
     Wait,
-    /// The parent read its result (`cross_agent_read`).
     Read,
-    /// Its result woke the parent (a turn with no prompt from the user).
     Wake,
-    /// A sub-agent call returned its result to the call.
     Returned,
 }
 
@@ -103,11 +69,8 @@ impl EndKind {
 /// What a branch is doing now, judged from what it reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackState {
-    /// Still working (or waiting to be told more).
     Running,
-    /// Finished and its result taken back.
     Joined(JoinKind),
-    /// Finished with a result nobody took back yet.
     Uncollected,
     Ended(EndKind),
 }
@@ -132,7 +95,6 @@ pub enum StepSort {
 }
 
 impl StepSort {
-    /// Every sort, in the order counts are shown.
     pub const ALL: [StepSort; 8] = [
         StepSort::Read,
         StepSort::Search,
@@ -200,19 +162,12 @@ impl StepSort {
 /// What a step acted on, as the agent reported it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
-    /// Files (an edit can name several).
     Files(Vec<String>),
-    /// A search: its pattern, as the title reads.
     Pattern(String),
     Command(String),
     Url(String),
-    Mcp {
-        server: String,
-        tool: String,
-    },
-    /// A sub-agent's task.
+    Mcp { server: String, tool: String },
     Agent(String),
-    /// Nothing reported.
     None,
 }
 
@@ -236,18 +191,13 @@ impl StepStatus {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Step {
     pub track: TrackId,
-    /// The item's id in its own stream (the root's, or the worker's).
     pub item: String,
     pub sort: StepSort,
-    /// The card's title (`Read src/lib.rs`).
     pub title: String,
     pub target: Target,
     pub status: StepStatus,
-    /// Milliseconds since the epoch, when the view saw it start and end (`None`: replayed
-    /// history, which has no times).
     pub started: Option<u64>,
     pub ended: Option<u64>,
-    /// The turn it ran in (main thread's turns; 0 before the first).
     pub turn: usize,
 }
 
@@ -256,9 +206,7 @@ pub struct Step {
 pub enum PhaseKind {
     Explored,
     Changed,
-    /// Shell commands (and tools of no known sort).
     Ran,
-    /// MCP tool calls: a phase of their own, so they never read as shell commands.
     Called,
     Delegated,
 }
@@ -280,9 +228,7 @@ impl PhaseKind {
 pub struct Phase {
     pub track: TrackId,
     pub kind: PhaseKind,
-    /// Indexes into [`Activity::steps`], in order.
     pub steps: Vec<usize>,
-    /// Reasoning blocks folded into it (thinking before its first step).
     pub thinking: usize,
 }
 
@@ -298,7 +244,6 @@ pub enum NeedKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Need {
     pub track: TrackId,
-    /// The request's id in its own stream.
     pub request: String,
     pub kind: NeedKind,
     pub title: String,
@@ -311,55 +256,46 @@ pub struct Need {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Track {
     pub origin: TrackOrigin,
-    /// `Main`, `S1`, `W1`, …
     pub label: String,
-    /// What it was asked to do or what it calls itself, when reported.
     pub name: Option<String>,
-    /// The agent it runs on (a worker's driver: `Codex`), when reported.
     pub agent: Option<String>,
-    /// The worker's id (supervised and provider workers) or the sub-agent call's item id.
     pub key: String,
     pub parent: Option<TrackId>,
     pub state: TrackState,
-    /// Its last reply: the result it would bring back. Capped at [`RESULT_MAX`].
     pub last_reply: Option<String>,
-    /// Its latest reported activity (a worker's `activity`), or its last step's title.
     pub activity: Option<String>,
-    /// Steps it ran.
     pub steps: usize,
     pub failures: usize,
-    /// Whether the main thread is explicitly waiting on it now.
     pub awaited: bool,
 }
 
 /// One row of the Map.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RowKind {
-    /// A turn of the main thread starts: the user's prompt, or none when the app or a worker
-    /// woke it.
     Turn {
         index: usize,
         prompt: Option<String>,
-        /// The turn's end, once it came.
         state: Option<TurnState>,
     },
-    /// Index into [`Activity::phases`].
     Phase(usize),
-    /// A reply (the main thread's or a branch's): a summary of its text.
-    Reply { text: String },
-    /// The track started `child`.
-    Fork { child: TrackId },
-    /// `child` came back to the track.
-    Join { child: TrackId, how: JoinKind },
-    /// The track ended without coming back.
-    End { how: EndKind },
-    /// A message between a worker and the thread that started it.
+    Reply {
+        text: String,
+    },
+    Fork {
+        child: TrackId,
+    },
+    Join {
+        child: TrackId,
+        how: JoinKind,
+    },
+    End {
+        how: EndKind,
+    },
     Message {
         from: TrackId,
         to: TrackId,
         text: String,
     },
-    /// Index into [`Activity::needs`].
     Need(usize),
 }
 
@@ -369,9 +305,7 @@ pub struct Row {
     pub track: TrackId,
     pub kind: RowKind,
     pub at: Option<u64>,
-    /// The main thread's turn it belongs to.
     pub turn: usize,
-    /// The revision that last changed what the row says, so a view redraws only those.
     pub changed: u64,
 }
 
@@ -379,26 +313,18 @@ pub struct Row {
 #[derive(Debug, Clone, Copy)]
 enum ItemRef {
     Step(usize),
-    /// A sub-agent call: its step and the track it started.
     Agent(usize, TrackId),
-    /// An assistant message: its reply row.
     Reply(usize),
-    /// The user's prompt: its turn row once sent (`None` while it is queued).
     Prompt(Option<usize>),
     Other,
 }
 
 #[derive(Debug, Default)]
 struct TrackFold {
-    /// The phase still taking steps.
     open_phase: Option<usize>,
-    /// Reasoning blocks waiting for the next phase.
     thinking: usize,
-    /// Items by their id in this track's stream.
     items: HashMap<String, ItemRef>,
-    /// Open requests by id, into `needs`.
     requests: HashMap<String, usize>,
-    /// A `cross_agent_wait` or `cross_agent_read` step's named workers, when it named any.
     collects: HashMap<usize, Vec<String>>,
 }
 
@@ -408,7 +334,6 @@ pub struct WorkerFacts<'a> {
     pub id: &'a str,
     pub parent: Option<&'a str>,
     pub name: &'a str,
-    /// The agent's display name.
     pub agent: Option<&'a str>,
     pub state: WorkerState,
     pub doing: Option<&'a str>,
@@ -435,30 +360,20 @@ pub struct Activity {
     pub phases: Vec<Phase>,
     pub needs: Vec<Need>,
     pub rows: Vec<Row>,
-    /// The main thread's turn now (0 before the first).
     pub turn: usize,
-    /// Steps not kept past [`STEPS_MAX`], and rows past [`ROWS_MAX`].
     pub dropped_steps: usize,
     pub dropped_rows: usize,
     folds: Vec<TrackFold>,
-    /// The main thread's prompt waiting for its turn to start.
     turn_open: bool,
-    /// Tracks by key: a worker's id or a sub-agent call's item id.
     by_key: HashMap<String, TrackId>,
     native_count: usize,
     worker_count: usize,
-    /// Bumped on every change, so a view redraws only when something moved.
     pub revision: u64,
-    /// Bumped on every change but a reply's streamed text, for views that draw no reply.
     pub shape: u64,
-    /// The revision that last renamed a track: every row naming it may then read differently.
     pub renamed: u64,
-    /// Item ids kept over all streams (bounded by [`ITEMS_MAX`]).
     items_kept: usize,
-    /// Each phase's and each request's row, when it was kept.
     phase_rows: Vec<Option<usize>>,
     need_rows: Vec<Option<usize>>,
-    /// The phase holding each step.
     step_phase: Vec<usize>,
 }
 
@@ -477,7 +392,6 @@ pub fn summary(text: &str, max: usize) -> String {
         for c in gap.into_iter().chain(word.chars()) {
             line.push(c);
             chars += 1;
-            // Nothing past the cut is read: a long reply costs no more than a short one.
             if chars > max {
                 let mut cut: String = line.chars().take(max.saturating_sub(1)).collect();
                 cut.push('…');
@@ -1015,7 +929,6 @@ impl Activity {
             return;
         }
         let n = self.needs.len();
-        // The id the request is answered by, without the run it was scoped to.
         let own = request
             .split_once(RUN_SEP)
             .map_or(request.as_str(), |(_, r)| r)
@@ -1048,7 +961,6 @@ impl Activity {
     ) {
         let Some(id) = env.item.clone() else { return };
         if kind == ItemKind::UserMessage {
-            // A queued prompt is started again, under the same id, when it is sent.
             let queued = title == "queued";
             let sent = matches!(
                 self.folds[stream].items.get(&id),
@@ -1216,7 +1128,6 @@ impl Activity {
                 *text = line;
             }
         }
-        // Past both bounds a delta changes nothing, so nothing is redrawn.
         if grew || shown {
             self.mark_row(row);
             self.touch_text();
@@ -1244,7 +1155,6 @@ impl Activity {
             }
             Some(ItemRef::Agent(s, child)) => {
                 self.finish_step(s, status, at);
-                // A sub-agent's result is what its call returned, when it said nothing else.
                 if let Some(out) = output.filter(|o| !o.trim().is_empty()) {
                     let last = &mut self.tracks[child].last_reply;
                     if last.as_ref().is_none_or(|r| r.trim().is_empty()) {
@@ -1360,7 +1270,6 @@ impl Activity {
             WorkerState::Starting | WorkerState::Running | WorkerState::Waiting
                 if now == TrackState::Uncollected || matches!(now, TrackState::Joined(_)) =>
             {
-                // Told more after it finished: it works again on the same branch.
                 self.tracks[t].state = TrackState::Running;
             }
             _ => {}
@@ -1368,7 +1277,6 @@ impl Activity {
     }
 
     fn user_prompt(&mut self, at: Option<u64>) -> Option<usize> {
-        // The prompt opens the turn; `TurnStarted` then finds it open.
         let row = self.new_turn(None, at);
         self.turn_open = true;
         row
@@ -1404,7 +1312,6 @@ impl Activity {
         if std::mem::take(&mut self.turn_open) {
             return;
         }
-        // A turn nobody prompted: a worker's news (or the app) woke it.
         self.new_turn(None, at);
         self.collect(MAIN, JoinKind::Wake, at);
     }
@@ -1412,8 +1319,6 @@ impl Activity {
     fn turn_completed(&mut self, stream: TrackId, state: TurnState, _at: Option<u64>) {
         self.close_phase(stream);
         if stream != MAIN {
-            // A worker's finished run waits to be collected, as the registry says once it
-            // catches up.
             let track = &mut self.tracks[stream];
             if state == TurnState::Completed
                 && track.origin == TrackOrigin::Supervised
@@ -1481,7 +1386,6 @@ impl Activity {
         if steps.len() == 1 {
             return Some(steps[0].title.clone());
         }
-        // MCP calls to one server: that server.
         let mut servers = steps.iter().map(|s| match &s.target {
             Target::Mcp { server, .. } if !server.is_empty() => Some(server.as_str()),
             _ => None,
@@ -1630,7 +1534,6 @@ impl FileUse {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderUse {
     pub folder: String,
-    /// File names in it, busiest first.
     pub files: Vec<(String, FileUse)>,
 }
 
@@ -1643,9 +1546,7 @@ impl FolderUse {
 /// The files a session touched.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Footprint {
-    /// Busiest first.
     pub folders: Vec<FolderUse>,
-    /// Reads and edits that named no file.
     pub unreported: usize,
 }
 
@@ -1672,15 +1573,10 @@ impl McpServerUse {
 /// it forks or joins.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Lanes {
-    /// The row's own lane.
     pub lane: usize,
-    /// Lanes with a branch running past this row (its own included when it continues).
     pub through: Vec<usize>,
-    /// A fork row: the lane its new branch starts in.
     pub fork_to: Option<usize>,
-    /// A join row: the lane the returning branch comes from.
     pub join_from: Option<usize>,
-    /// The track ends here (an end or a join's child).
     pub ends: bool,
 }
 
@@ -1689,7 +1585,6 @@ pub struct Lanes {
 pub struct Layout {
     pub rows: Vec<Lanes>,
     pub width: usize,
-    /// Each track's lane (the last one it had).
     pub track_lanes: Vec<Option<usize>>,
 }
 
@@ -1706,8 +1601,6 @@ fn layout(a: &Activity) -> Layout {
         let lane = match lane_of.get(row.track).copied().flatten() {
             Some(l) => l,
             None => {
-                // A track seen before its fork (a fork row dropped), or working again after it
-                // joined or ended: a lane free now.
                 let l = take_lane(&mut used);
                 if let Some(slot) = lane_of.get_mut(row.track) {
                     *slot = Some(l);

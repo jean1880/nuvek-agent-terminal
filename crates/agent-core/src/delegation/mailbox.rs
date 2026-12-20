@@ -1,6 +1,3 @@
-//! Messages between workers (`cross_agent_send` and ACKs,
-//! `this_run` delivery).
-
 use std::collections::VecDeque;
 
 use serde::{Deserialize, Serialize};
@@ -38,8 +35,6 @@ impl MessageKind {
 pub enum Direction {
     ParentToChild,
     ChildToParent,
-    /// Between two workers under the same root where neither is the other's parent
-    /// (siblings, cousins, or other relatives in the tree).
     Peer,
 }
 
@@ -101,8 +96,6 @@ pub enum DeliveryState {
     DispatchReserved,
     Submitted,
     ProviderConfirmed,
-    /// Consumed in a run other than the one targeted at acceptance (Claude best-effort
-    /// `this_run`). A delivery fact, never an error.
     Misdelivered,
     Failed,
     Cancelled,
@@ -174,25 +167,19 @@ pub fn delivery_step(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetRuntime {
     pub driver: Driver,
-    /// The adapter takes a message while a turn runs (`caps::Capabilities::live_input`).
     pub live_input: bool,
     pub active_run: Option<RunId>,
     pub process_alive: bool,
     pub closed: bool,
-    /// agy: a message was written and its `result` has not arrived; write only after it.
     pub awaiting_result: bool,
 }
 
 /// How a send is delivered.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeliveryPlan {
-    /// Codex strict: `turn/steer` pinned to the run.
     SteerNow(RunId),
-    /// Claude: a live user line. `Some` for best-effort `this_run`, `None` for `auto`.
     WriteLive { target: Option<RunId> },
-    /// No run is live: start a turn with it.
     StartTurn,
-    /// Deliver after the current run (or result) ends.
     QueueNextTurn,
 }
 
@@ -293,7 +280,6 @@ pub fn confirm_late_steer(from: DeliveryState) -> Result<DeliveryState, Lifecycl
     }
 }
 
-/// The most messages one run's result is split into.
 pub const MAX_RESULT_PARTS: usize = 8;
 
 /// A run's result as its parent's mailbox carries it: at most [`MAX_RESULT_PARTS`] messages,
@@ -301,7 +287,6 @@ pub const MAX_RESULT_PARTS: usize = 8;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResultParts {
     pub parts: Vec<String>,
-    /// Bytes of the (redacted) result that no part carries.
     pub omitted: usize,
 }
 
@@ -329,7 +314,6 @@ pub fn result_parts(text: &str, cap: usize, already_cut: usize) -> ResultParts {
             omitted: 0,
         };
     }
-    // The widest header and note, so the number of parts never changes what fits.
     let header = part_header(MAX_RESULT_PARTS, MAX_RESULT_PARTS).len();
     let note = omission_note(text.len().saturating_add(already_cut)).len();
     let mut chunks: Vec<&str> = Vec::new();
@@ -343,8 +327,6 @@ pub fn result_parts(text: &str, cap: usize, already_cut: usize) -> ResultParts {
         rest = &rest[take.len()..];
     }
     let mut omitted = rest.len().saturating_add(already_cut);
-    // Something is cut: the last part makes room for saying so. The parts stay a prefix of the
-    // text, so whatever the last one gives up is cut too.
     if omitted > 0 {
         while let Some(last) = chunks.pop() {
             let keep = crate::text::truncate_bytes(last, cap.saturating_sub(header + note));
@@ -369,7 +351,6 @@ pub fn result_parts(text: &str, cap: usize, already_cut: usize) -> ResultParts {
             last.push_str(&omission_note(omitted));
         }
     }
-    // A cap too small for a header and the note still bounds every part.
     for part in &mut parts {
         let end = crate::text::truncate_bytes(part, cap).len();
         part.truncate(end);
@@ -377,7 +358,6 @@ pub fn result_parts(text: &str, cap: usize, already_cut: usize) -> ResultParts {
     ResultParts { parts, omitted }
 }
 
-/// Most lines awaiting their echo; the oldest is dropped past it.
 pub const ECHO_QUEUE_CAP: usize = 256;
 
 /// 128-bit FNV-1a, for text comparison only (not a secret digest).
@@ -402,16 +382,18 @@ pub struct EchoQueue {
 /// What an echo means for the front of the queue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EchoMatch {
-    /// Target `None` (`auto`), or target == the echo's run.
-    Confirmed { message: MessageId, run: RunId },
+    Confirmed {
+        message: MessageId,
+        run: RunId,
+    },
     Misdelivered {
         message: MessageId,
         target: RunId,
         actual: RunId,
     },
-    /// Out of order or altered text: the front message's delivery becomes `unknown`.
-    Mismatch { message: MessageId },
-    /// Nothing was written.
+    Mismatch {
+        message: MessageId,
+    },
     Unexpected,
 }
 
@@ -569,8 +551,6 @@ mod tests {
             plan_delivery(&codex, Delivery::NextTurn, None),
             Ok(DeliveryPlan::QueueNextTurn)
         );
-        // The Local runner takes nothing into a running turn: it waits for the next, and a
-        // this_run message is refused.
         let local = target(Driver::Local, Some(run));
         assert_eq!(
             plan_delivery(&local, Delivery::ThisRun, None),
@@ -584,7 +564,6 @@ mod tests {
             plan_delivery(&target(Driver::Local, None), Delivery::Auto, None),
             Ok(DeliveryPlan::StartTurn)
         );
-        // No live run.
         let idle = target(Driver::Codex, None);
         assert_eq!(
             plan_delivery(&idle, Delivery::ThisRun, None),
@@ -604,19 +583,16 @@ mod tests {
             plan_delivery(&dead, Delivery::ThisRun, None),
             Err(ErrorCode::StaleRun)
         );
-        // A stale expected run.
         assert_eq!(
             plan_delivery(&codex, Delivery::ThisRun, Some(&r("bbbbbbbb"))),
             Err(ErrorCode::StaleRun)
         );
-        // A closed target.
         let mut closed = codex;
         closed.closed = true;
         assert_eq!(
             plan_delivery(&closed, Delivery::Auto, None),
             Err(ErrorCode::WorkerClosed)
         );
-        // agy that was written to and has no result yet queues.
         let mut waiting = target(Driver::Agy, None);
         waiting.awaiting_result = true;
         assert_eq!(
@@ -807,7 +783,6 @@ mod tests {
 
     #[test]
     fn resolve_direction_classifies_tree_relationships() {
-        // Direct parent -> child and root -> grandchild are both ParentToChild.
         assert_eq!(
             resolve_direction("w_root", None, "w_child", Some("w_root")),
             Some(Direction::ParentToChild)
@@ -816,7 +791,6 @@ mod tests {
             resolve_direction("w_root", None, "w_grand", Some("w_child")),
             Some(Direction::ParentToChild)
         );
-        // Direct child -> parent (root or non-root).
         assert_eq!(
             resolve_direction("w_child", Some("w_root"), "w_root", None),
             Some(Direction::ChildToParent)
@@ -825,7 +799,6 @@ mod tests {
             resolve_direction("w_grand", Some("w_child"), "w_child", Some("w_root")),
             Some(Direction::ChildToParent)
         );
-        // Siblings, cousins, and grandchild -> non-root grandparent are Peer.
         assert_eq!(
             resolve_direction("w_a", Some("w_root"), "w_b", Some("w_root")),
             Some(Direction::Peer)
@@ -838,7 +811,6 @@ mod tests {
             resolve_direction("w_g", Some("w_p"), "w_gp", Some("w_root")),
             Some(Direction::Peer)
         );
-        // Self and grandchild -> root are refused.
         assert_eq!(
             resolve_direction("w_a", Some("w_root"), "w_a", Some("w_root")),
             None

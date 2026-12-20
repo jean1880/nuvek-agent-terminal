@@ -1,6 +1,3 @@
-//! Delivery and completion: a refused steer that waits for the next turn, work abandoned by a
-//! restart, a revocation scoped to the subtree it names, one replay precedence, and a result
-//! stored as all of its parts or none.
 use super::*;
 use rusqlite::OptionalExtension;
 
@@ -107,14 +104,11 @@ fn a_refused_auto_steer_waits_for_the_next_turn_and_is_confirmed_in_the_run_it_r
     f.s.record_delegation_dispatch(&auto.operation, &DispatchFact::Submitted)
         .expect("submitted");
     assert_eq!(delivery(&f.s, &message).0, "submitted");
-    // No ordinary delivery fact takes it back: an echo, a confirmation or an unknown outcome
-    // all go through `record_delegation_delivery`, which refuses the step.
     assert!(f
         .s
         .record_delegation_delivery(&message, DeliveryState::QueuedNextTurn, None)
         .is_err());
     assert_eq!(delivery(&f.s, &message).0, "submitted");
-    // The refused steer's own path does.
     assert_eq!(
         f.s.requeue_refused_delegation_steer(&message)
             .expect("requeued"),
@@ -126,9 +120,7 @@ fn a_refused_auto_steer_waits_for_the_next_turn_and_is_confirmed_in_the_run_it_r
         "accepted again"
     );
     assert_eq!(delivery(&f.s, &message), ("queued_next_turn".into(), None));
-    // Only once: it is no longer submitted.
     assert!(f.s.requeue_refused_delegation_steer(&message).is_err());
-    // The next turn: the run that refused it ended, a new one takes it.
     f.s.end_delegation_run_if_open(first.as_str(), "completed", None, 1)
         .expect("ended");
     let next = RunId::from_suffix(&"c".repeat(24)).expect("run");
@@ -146,7 +138,6 @@ fn a_refused_auto_steer_waits_for_the_next_turn_and_is_confirmed_in_the_run_it_r
         updated_at: 2,
     })
     .expect("next run");
-    // Reserved anew, with every check, and submitted again.
     f.s.reserve_delegation_dispatch(&auto.operation)
         .expect("s")
         .expect("reserved again");
@@ -229,7 +220,7 @@ fn a_restart_fails_undispatched_work_for_a_child_and_leaves_a_childs_mailbox_alo
         .delegation_message(report_message.as_str())
         .expect("q")
         .expect("row");
-    drop(s); // the app dies with the instruction accepted and never reserved
+    drop(s);
     let s = open(&path);
     let rec = s.reconcile_delegation_after_restart().expect("reconcile");
     assert!(rec.operations.contains(&instruction.operation));
@@ -238,7 +229,6 @@ fn a_restart_fails_undispatched_work_for_a_child_and_leaves_a_childs_mailbox_alo
     let message = instruction.message.expect("m");
     assert_eq!(delivery(&s, &message).0, "failed");
     assert!(rec.messages.contains(&message));
-    // A retry of the instruction gets its failure, saying why; nothing is sent again.
     let again = accept(
         &s,
         &root.worker,
@@ -262,8 +252,6 @@ fn a_restart_fails_undispatched_work_for_a_child_and_leaves_a_childs_mailbox_alo
         e.details.as_ref().expect("details")["replayed"],
         json!(true)
     );
-    // The child's report is mailbox data: read and acknowledged, exactly as it was, its
-    // operation done since its acceptance.
     assert_eq!(op_state(&s, &report.operation), "confirmed");
     let after = s
         .delegation_message(report_message.as_str())
@@ -342,7 +330,6 @@ fn a_close_cancels_only_its_subtree_and_carries_the_siblings_work_to_the_new_epo
                 .expect("error");
         assert!(error.contains("its worker was closed"), "{error}");
     }
-    // The sibling's instruction is still queued, carried to the new epoch, and dispatches.
     assert!(!revoked.invalidated.contains(&to_sibling.operation));
     let m = to_sibling.message.clone().expect("m");
     assert_eq!(delivery(&f.s, &m).0, "queued");
@@ -350,7 +337,6 @@ fn a_close_cancels_only_its_subtree_and_carries_the_siblings_work_to_the_new_epo
         .expect("s")
         .expect("the sibling's work survives the close");
     assert_eq!(delivery(&f.s, &m).0, "dispatch_reserved");
-    // A worker's exit is scoped the same way, and says so.
     let late = new_op(send(
         &f.s,
         &f.root.worker,
@@ -379,7 +365,6 @@ fn a_close_cancels_only_its_subtree_and_carries_the_siblings_work_to_the_new_epo
     assert!(error.contains("its worker stopped"), "{error}");
     let m = survivor.message.clone().expect("m");
     assert_eq!(delivery(&f.s, &m).0, "queued");
-    // A stop still cancels across the whole tree.
     f.s.revoke_delegation(&f.root.worker, &RevocationEvent::RootStop)
         .expect("stop");
     assert_eq!(op_state(&f.s, &survivor.operation), "failed");
@@ -430,7 +415,6 @@ fn a_retry_gets_what_its_first_attempt_did_whatever_the_epoch() {
         )
     };
     let plan = || AcceptPlan::Spawn(spawn_plan());
-    // The identical request after the bump, its stale epoch and all: the stored receipt.
     for request in [
         spawn_req("k1", "review the parser"),
         with_epoch("k1", "review the parser", 0),
@@ -443,7 +427,6 @@ fn a_retry_gets_what_its_first_attempt_did_whatever_the_epoch() {
         assert_eq!(r["replayed"], json!(true));
         assert_eq!(r["dispatch"], json!("submitted"));
     }
-    // An operation the bump failed replays its failure; it never becomes a success.
     let failed = accept(
         &f.s,
         &f.root.worker,
@@ -459,7 +442,6 @@ fn a_retry_gets_what_its_first_attempt_did_whatever_the_epoch() {
         e.details.as_ref().expect("d")["operation_id"],
         json!(invalidated.operation.as_str())
     );
-    // A changed body under a used key is a conflict, whatever the epoch.
     let changed = accept(
         &f.s,
         &f.root.worker,
@@ -471,7 +453,6 @@ fn a_retry_gets_what_its_first_attempt_did_whatever_the_epoch() {
         changed.err().map(|e| e.code),
         Some(ErrorCode::IdempotencyConflict)
     );
-    // An unused key with a stale epoch is refused.
     let stale = accept(
         &f.s,
         &f.root.worker,
@@ -506,7 +487,6 @@ fn a_long_result_is_stored_as_every_part_together_and_reads_back_in_full() {
     let bodies = reports(&f.s, &child);
     assert_eq!(bodies, split.parts);
     assert!(bodies.iter().all(|b| b.len() <= MAX_RESULT_BYTES));
-    // The parent pages through its mailbox and gets every part, in order, whole.
     let mut read = Vec::new();
     let mut after = None;
     for _ in 0..16 {
@@ -547,7 +527,6 @@ fn a_completion_that_fails_part_way_leaves_no_part_and_no_end() {
     let f = fx();
     let op = spawn(&f.s, &f.root.worker, "k1");
     let (child, run) = (op.worker.expect("w"), op.run.expect("r"));
-    // The third report of this child cannot be stored.
     f.s.conn
         .execute_batch(&format!(
             "CREATE TEMP TRIGGER third_part BEFORE INSERT ON delegation_messages
@@ -798,7 +777,6 @@ fn a_carried_epoch_is_kept_only_for_current_work_and_dropped_whenever_it_leaves_
     )
     .expect("failed");
     assert_eq!(carried(&f.s, &failed.operation), None, "failed directly");
-    // Stale work is not carried again by a later revocation; covered work loses its carry.
     let stale_row =
         f.s.delegation_operation(revoked.operation.as_str())
             .expect("q")
@@ -825,7 +803,6 @@ fn a_carried_epoch_is_kept_only_for_current_work_and_dropped_whenever_it_leaves_
     .expect("exit");
     assert_eq!(op_state(&f.s, &current.operation), "failed");
     assert_eq!(carried(&f.s, &current.operation), None, "revoked");
-    // A restart abandons carried work for a child and drops its carry.
     let Fx {
         _dir,
         path,
@@ -851,7 +828,6 @@ fn a_carried_epoch_is_kept_only_for_current_work_and_dropped_whenever_it_leaves_
     s.reconcile_delegation_after_restart().expect("reconcile");
     assert_eq!(op_state(&s, &pending.operation), "failed");
     assert_eq!(carried(&s, &pending.operation), None, "restart");
-    // Deleting the thread drops what is left.
     let kept = new_op(send(
         &s,
         &root.worker,
@@ -994,7 +970,6 @@ fn an_unreadable_run_refuses_the_delete() {
     let run = child.run.expect("run");
     f.s.set_delegation_worker_state(worker.as_str(), "closed", None, 9)
         .expect("close");
-    // Still active, and unreadable: its last update is no time.
     f.s.conn
         .execute(
             "UPDATE delegation_runs SET updated_at = 'x' WHERE id = ?1",
@@ -1016,7 +991,6 @@ fn peer_send_store_lifecycle_and_revocation_on_either_side() {
     let b = spawn(&f.s, &f.root.worker, "k-b").worker.expect("b");
     let c = spawn(&f.s, &f.root.worker, "k-c").worker.expect("c");
 
-    // Self-send is refused NotFound.
     let self_err = accept(
         &f.s,
         &a,
@@ -1034,7 +1008,6 @@ fn peer_send_store_lifecycle_and_revocation_on_either_side() {
     .expect_err("self-send refused");
     assert_eq!(self_err.code, ErrorCode::NotFound);
 
-    // Sibling A -> B: accepted, dispatch_state = accepted, requeue works on steer refusal.
     let ab = send_with(&f.s, &a, &b, "auto", None, "peer-ab");
     let ab_msg = ab.message.clone().expect("m");
     assert_eq!(op_state(&f.s, &ab.operation), "accepted");
@@ -1048,13 +1021,11 @@ fn peer_send_store_lifecycle_and_revocation_on_either_side() {
     assert_eq!(op_state(&f.s, &ab.operation), "accepted");
     assert_eq!(delivery(&f.s, &ab_msg).0, "queued_next_turn");
 
-    // Closing the sender (A) cancels A -> B and fails its operation.
     f.s.revoke_delegation(&f.root.worker, &RevocationEvent::Close(a.clone()))
         .expect("close sender");
     assert_eq!(op_state(&f.s, &ab.operation), "failed");
     assert_eq!(delivery(&f.s, &ab_msg).0, "cancelled");
 
-    // Sibling C -> B: closing the recipient (B) cancels C -> B and fails its operation.
     let cb = send_with(&f.s, &c, &b, "next_turn", None, "peer-cb");
     let cb_msg = cb.message.clone().expect("m");
     f.s.revoke_delegation(&f.root.worker, &RevocationEvent::Close(b.clone()))
@@ -1081,7 +1052,6 @@ fn grandchild_to_non_root_grandparent_is_a_dispatched_delivery() {
         .expect("reserved");
     f.s.record_delegation_dispatch(&send.operation, &DispatchFact::Submitted)
         .expect("submitted");
-    // Exercises `is_dispatched_delivery` SQL directly on a grandchild -> grandparent row.
     f.s.requeue_refused_delegation_steer(&msg)
         .expect("grandchild -> grandparent steer requeued");
     assert_eq!(delivery(&f.s, &msg).0, "queued_next_turn");

@@ -1,4 +1,3 @@
-//! Native layout matrix using synthetic transcripts and observable frame conditions.
 use super::tests::StubBackend;
 use super::*;
 use crate::testutil::settle;
@@ -15,7 +14,6 @@ fn native_header_lifecycle_hints_survive_narrow_breakpoints() {
     let ctx = crate::testutil::native_init();
     for width in [360, 650, 950, 1100] {
         let header = header::Header::new();
-        // A Local thread names its server too: the widest chip there is.
         header.set_agent(
             Driver::Local,
             Some("Ollama (RTX 4080)"),
@@ -44,7 +42,6 @@ fn native_header_lifecycle_hints_survive_narrow_breakpoints() {
             window.width() <= width,
             "{activity:?} expanded the window at {width}px"
         );
-        // Ordinary work details still yield to narrow layouts.
         header.set_activity(&model::Activity::WaitingForWorkers {
             names: vec!["worker".into()],
         });
@@ -98,8 +95,6 @@ fn native_header_agent_chip_stays_pill_shaped() {
         "compact chip lost its pill aspect ratio: {base_compact:?}"
     );
 
-    // Deferred mode switch in compact mode wraps "Next turn: …" onto multiple lines; the agent
-    // chip must stay centred at its single-row height rather than ballooning into a circle.
     inner.header.set_pending_mode(Some(Mode::Bypass));
     let pending_compact = pill_bounds(420);
     assert!(
@@ -120,7 +115,6 @@ fn native_header_agent_chip_stays_pill_shaped() {
         "header strip failed to release deferred-mode height"
     );
 
-    // Zooming up and back to 1.0 must release the scaled header height as well.
     view.set_text_scale(1.6);
     let scaled = pill_bounds(1100);
     assert!(scaled.height() > base_h);
@@ -137,7 +131,6 @@ fn native_header_agent_chip_stays_pill_shaped() {
         "zoom reset left header strip bloated"
     );
 
-    // Embedded newlines in server/model names stay single-line.
     inner.header.set_agent(
         Driver::Local,
         Some("Ollama\nRTX 4080"),
@@ -198,9 +191,6 @@ fn native_ux_matrix() {
                 None,
             ));
         }
-        // Text that cannot be broken on its own must wrap or ellipsize, never widen the thread
-        // A switch divider with a 900-char model, a question with a 300-char
-        // option and chip, a plan with a 300-char step.
         history.extend([
             Envelope::new(Event::ModelChanged {
                 model: "first-model".into(),
@@ -333,8 +323,6 @@ fn native_ux_matrix() {
                 )
             );
         }
-        // 4.1: the header's status ("Waiting for approval") must not push its last item out of
-        // a narrow window; the spinner stays, the words go, and they go before the usage meter.
         inner
             .header
             .set_activity(&model::Activity::WaitingForWorkers {
@@ -369,17 +357,12 @@ fn native_ux_matrix() {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Pressing things
-// ---------------------------------------------------------------------------------------------
-
 /// A window of `width` px holding a demo-backed view that has replayed `history`.
 fn shown_view(
     width: i32,
     history: &[Envelope],
     ctx: &glib::MainContext,
 ) -> (gtk4::Window, ChatView) {
-    // The usage meter lists agents that are ready.
     for driver in [Driver::Claude, Driver::Codex] {
         crate::availability::AgentAvailability::shared().set(
             driver,
@@ -480,7 +463,6 @@ fn item_started(id: &str, kind: ItemKind, title: &str, input: serde_json::Value)
 fn native_click_matrix() {
     let ctx = crate::testutil::native_init();
 
-    // A tool card, a thought, a plan and a question, fresh in one thread.
     let tools = vec![
         item_started(
             "cmd",
@@ -503,7 +485,6 @@ fn native_click_matrix() {
             None,
         ),
     ];
-    // A plan and a running sub-agent: the header's counter and a row on the shelf.
     let mut working = vec![
         Envelope::new(Event::TurnStarted { model: None }),
         Envelope::new(Event::PlanUpdated {
@@ -549,7 +530,6 @@ fn native_click_matrix() {
             .reveals_child()
     };
 
-    // Tool card: the title text opens the card.
     let title: gtk4::Label = find_with_class(&view, "card-title");
     let header: gtk4::Button = ancestor(&title);
     press_reaches(&window, &title, &header).unwrap_or_else(|e| panic!("tool-card title: {e}"));
@@ -563,7 +543,6 @@ fn native_click_matrix() {
         "the card did not toggle"
     );
 
-    // "Thought process" opens the thought.
     let thought: gtk4::Label = find_with_class(&view, "reasoning-title");
     let toggle: gtk4::Button = ancestor(&thought);
     press_reaches(&window, &thought, &toggle).unwrap_or_else(|e| panic!("thought: {e}"));
@@ -579,7 +558,6 @@ fn native_click_matrix() {
 
     window.destroy();
 
-    // The plan card's title.
     let (window, view) = shown_view(1100, &working, &ctx);
     let inner = view.inner().expect("view");
     let plan: gtk4::Label = find_with_class(&inner.plan.revealer, "plan-title");
@@ -594,7 +572,6 @@ fn native_click_matrix() {
     plan_toggle.emit_clicked();
     assert_ne!(body.reveals_child(), before, "the plan did not toggle");
 
-    // The usage meter and the sub-agents counter open their popovers.
     for class in ["usage-text", "subagent-count"] {
         let text: gtk4::Label = find_with_class(&view, class);
         let menu: gtk4::MenuButton = ancestor(&text);
@@ -609,7 +586,6 @@ fn native_click_matrix() {
         settle(&ctx);
     }
 
-    // A card of the activity panel: the sub-agent's name opens it.
     inner.activity_panel.set_expanded(true);
     settle(&ctx);
     let session: gtk4::Box = find_with_class(inner.activity_panel.revealer(), "session-card");
@@ -627,7 +603,6 @@ fn native_click_matrix() {
     );
     window.destroy();
 
-    // A question option: the option's text chooses it.
     let (window, view) = shown_view(1100, &asking, &ctx);
     let option: gtk4::Label = find_with_class(&view, "option-label");
     let choice: gtk4::ToggleButton = ancestor(&option);
@@ -637,7 +612,6 @@ fn native_click_matrix() {
     assert!(choice.is_active(), "the option was not chosen");
     window.destroy();
 
-    // Allow and Deny on the shelf answer the approval; the model moves past Pending.
     let approval_state = |inner: &Inner| match &inner
         .model
         .borrow()
@@ -696,9 +670,6 @@ fn native_click_matrix() {
         window.destroy();
     }
 
-    // Deny and Allow on the shelf stay put from one request to the next, whatever else it
-    // offers: the menu of session grants, a Cancel in place of Deny, a permission request
-    // with no Allow and a wide Review button. A click aimed at one never lands on the other.
     let slots = |tool: &str, options: Vec<Decision>| {
         let input = if tool == super::permission::TOOL {
             serde_json::json!({
@@ -763,7 +734,6 @@ fn native_click_matrix() {
         );
     }
 
-    // Send answers sends the chosen answers.
     let (window, view) = shown_view(1100, &asking, &ctx);
     let inner = view.inner().expect("view");
     let option: gtk4::Label = find_with_class(&view, "option-label");
@@ -785,7 +755,6 @@ fn native_click_matrix() {
     );
     window.destroy();
 
-    // The composer's send button sends the draft; a code block's Copy button confirms.
     let code = vec![
         Envelope::item_started("answer", ItemKind::AssistantMessage, "", None, None),
         Envelope::snapshot(
@@ -824,9 +793,7 @@ fn native_click_matrix() {
     );
     window.destroy();
 
-    // The always-allow dialog's suggestions: the text of one fills the pattern field.
     let entry = gtk4::Entry::new();
-    // A read-only command: a runner gets no patterns to choose between.
     let flow = cards::suggestion_flow(&entry, "Bash", "git log --oneline").expect("flow");
     let holder = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
     holder.append(&entry);
@@ -842,7 +809,6 @@ fn native_click_matrix() {
         .filter_map(|w| w.downcast::<gtk4::Label>().ok())
         .collect();
     assert!(labels.len() >= 3, "{} suggestions", labels.len());
-    // One that is not the chosen one already.
     let (last, toggle) = labels
         .iter()
         .map(|l| (l, ancestor::<gtk4::ToggleButton>(l)))
@@ -864,7 +830,6 @@ fn native_click_matrix() {
 #[ignore = "native GTK layout; run alone in an isolated display"]
 fn native_toasts_clear_the_composer() {
     let ctx = crate::testutil::native_init();
-    // A plan, a running sub-agent and an open question: the shelves are all up.
     let mut history = vec![
         Envelope::new(Event::TurnStarted { model: None }),
         Envelope::new(Event::PlanUpdated {
@@ -1005,7 +970,6 @@ fn native_queue_stays_pinned_and_contained() {
             );
             assert!(bounds.height() > 10.0, "{id} has a body");
         }
-        // Queued prompts are text a person may want back: selectable, and not in a button.
         let queued: Vec<gtk4::Label> = crate::testutil::descendants(view.upcast_ref())
             .into_iter()
             .filter(|w| w.has_css_class("queued"))
@@ -1014,7 +978,6 @@ fn native_queue_stays_pinned_and_contained() {
             .collect();
         assert_eq!(queued.len(), 2, "two queued rows at {width}px");
         assert!(queued.iter().all(|l| l.is_selectable()));
-        // A new reply lands above the queue, not below it.
         view.apply(&Envelope::item_started(
             "late-reply",
             ItemKind::AssistantMessage,
@@ -1159,7 +1122,6 @@ fn native_quick_reply_chips_fill_the_composer_and_send_nothing() {
     assert!(chips().is_empty());
     assert_eq!(&*actions.borrow(), &["StopQuickReplies".to_owned()]);
 
-    // A new turn takes chips away without a click.
     offer("reply:a3");
     view.apply(&Envelope::new(Event::TurnStarted { model: None }));
     crate::testutil::settle(&ctx);
@@ -1222,7 +1184,6 @@ fn native_agent_cards_fit_and_take_the_keyboard() {
         }
         inner.activity_panel.set_expanded(true);
         settle(&ctx);
-        // One of each state a card can be in.
         {
             let model = inner.model.borrow();
             let mut agents = model.subagents();
@@ -1256,7 +1217,6 @@ fn native_agent_cards_fit_and_take_the_keyboard() {
         let states: Vec<String> = cards
             .iter()
             .map(|c| {
-                // Hidden, so not mapped, while the card works: its glow says it.
                 crate::testutil::find_by_class::<gtk4::Label>(c.upcast_ref(), "agent-card-state")
                     .expect("the state label")
                     .text()
@@ -1308,7 +1268,6 @@ fn native_agent_cards_fit_and_take_the_keyboard() {
             crate::config::ThemePair::default(),
         );
 
-        // c started by a, d by c: each under its starter, and the arrow keys follow the lines.
         {
             let model = inner.model.borrow();
             let mut agents = model.subagents();
@@ -1388,7 +1347,6 @@ fn native_a_message_runs_along_its_line_once_and_stops() {
     let (window, view) = shown_view(700, &[], &ctx);
     let inner = view.inner().expect("inner");
     let panel = inner.activity_panel.clone();
-    // Its finished card would leave after its beat, which this test is not about.
     panel.set_beat(std::time::Duration::from_secs(3600));
     let key = Key::Agent("a".to_owned());
     panel.set_expanded(true);
@@ -1404,7 +1362,6 @@ fn native_a_message_runs_along_its_line_once_and_stops() {
     });
     until("the frame clock runs on after the pulse", &over);
 
-    // Named again while it runs, and redrawn: not news.
     view.apply(&agent("a"));
     view.refresh_status();
     inner.refresh_subagents(&[]);
@@ -1419,7 +1376,6 @@ fn native_a_message_runs_along_its_line_once_and_stops() {
     assert_eq!(panel.pulses(), (both.to_vec(), true));
     until("a burst left something behind", &over);
 
-    // The end: one up, and the card says how for a moment.
     view.apply(&Envelope::item_completed(
         "a",
         agent_core::event::ItemStatus::Completed,
@@ -1435,7 +1391,6 @@ fn native_a_message_runs_along_its_line_once_and_stops() {
     until("it stayed outlined", &|| !card.has_css_class("ended-well"));
     until("the end's pulse stayed", &over);
 
-    // With nothing allowed to move: lit, no frame clock, and gone by itself.
     settings.set_gtk_enable_animations(false);
     panel.tell(News::Told("a".to_owned()));
     inner.refresh_subagents(&[]);
@@ -1444,7 +1399,6 @@ fn native_a_message_runs_along_its_line_once_and_stops() {
     crate::testutil::capture_window(&window, "activity-panel-lit");
     until("the line stayed lit", &over);
     settings.set_gtk_enable_animations(true);
-    // Turned off half-way: it stops moving at once, and the lit line goes by itself too.
     panel.tell(News::Told("a".to_owned()));
     inner.refresh_subagents(&[]);
     assert!(panel.pulses().1);
@@ -1456,7 +1410,6 @@ fn native_a_message_runs_along_its_line_once_and_stops() {
     until("the line stayed lit", &over);
     settings.set_gtk_enable_animations(true);
 
-    // An agent a command launches, known as one only once the command's input has come whole.
     let command = |text: &str| {
         Envelope::new(Event::ContentDelta {
             stream: StreamKind::ToolInput,
@@ -1485,7 +1438,6 @@ fn native_a_message_runs_along_its_line_once_and_stops() {
     });
     until("the end's pulse stayed", &over);
 
-    // Closed half-way: over at once, and nothing runs behind a closed panel.
     panel.tell(News::Told("a".to_owned()));
     inner.refresh_subagents(&[]);
     assert!(panel.pulses().1);
@@ -1496,7 +1448,6 @@ fn native_a_message_runs_along_its_line_once_and_stops() {
     assert!(over());
     window.destroy();
 
-    // A thread opened with one still running: shown, with nothing happening.
     let (window, view) = shown_view(700, &[agent("a")], &ctx);
     let inner = view.inner().expect("inner");
     inner.activity_panel.set_expanded(true);
@@ -1557,7 +1508,6 @@ fn native_a_dozen_cards_stay_readable_in_a_small_window() {
         }));
         settle(&ctx);
         crate::testutil::capture_window(&window, &format!("activity-panel-dozen-{width}-{height}"));
-        // The shortest window makes room for the open panel rather than lose the message box.
         assert_eq!(window.width(), before.0, "{at}: it grew wider");
         assert!(
             window.height() == before.1.max(400) || window.height() <= 400,
@@ -1598,7 +1548,6 @@ fn native_a_dozen_cards_stay_readable_in_a_small_window() {
         let least = if height < 400 { 40.0 } else { 80.0 };
         assert!(talk >= least, "{at}: the conversation is left {talk} px");
 
-        // In view: its middle at least, for a view shorter than a card.
         let seen = |card: &gtk4::Button| {
             let b = card.compute_bounds(&scroller).expect("bounds");
             let middle = b.y() + b.height() / 2.0;
@@ -1613,7 +1562,6 @@ fn native_a_dozen_cards_stay_readable_in_a_small_window() {
             card.grab_focus();
             until("the focused card stayed out of view", &|| seen(card));
         }
-        // The focus is in the panel: it stays where it is.
         let top = || scroller.vadjustment().set_value(0.0);
         top();
         show(Some(11));
@@ -1625,7 +1573,6 @@ fn native_a_dozen_cards_stay_readable_in_a_small_window() {
         until("the waiting card stayed out of view", &|| {
             seen(&cards[last])
         });
-        // The focus enters a card before the scroll it asked for happens: the focus wins.
         show(None);
         top();
         settle(&ctx);
@@ -1634,7 +1581,6 @@ fn native_a_dozen_cards_stay_readable_in_a_small_window() {
         settle(&ctx);
         assert!(seen(&cards[0]), "{at}: scrolled away from the focus");
         gtk4::prelude::GtkWindowExt::set_focus(&window, gtk4::Widget::NONE);
-        // Opened while one waits: there at once.
         panel.set_expanded(false);
         settle(&ctx);
         top();
@@ -1751,7 +1697,6 @@ fn native_question_options_read_as_radio_or_check_boxes() {
     assert!(!send.is_sensitive());
     let checked = |b: &gtk4::ToggleButton| shape(b, "checked");
 
-    // One choice: choosing another undoes the first.
     single[0].emit_clicked();
     assert!(single[0].is_active() && checked(&single[0]));
     single[1].emit_clicked();
@@ -1759,7 +1704,6 @@ fn native_question_options_read_as_radio_or_check_boxes() {
     assert!(!single[0].is_active() && !checked(&single[0]));
     assert!(!send.is_sensitive(), "the second question is unanswered");
 
-    // Any number: each one on its own.
     multi[0].emit_clicked();
     multi[2].emit_clicked();
     assert!(multi[0].is_active() && multi[2].is_active() && !multi[1].is_active());

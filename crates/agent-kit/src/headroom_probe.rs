@@ -1,15 +1,3 @@
-//! Runs a Local server's headroom probe ([`agent_core::headroom_probe`]): the configured command,
-//! exec'd directly (never through a shell), with a minimal environment, no input and a time
-//! limit, and its output read as one number.
-//!
-//! The probe runs in a process group of its own. What it prints is read as it comes, at most
-//! [`MAX_OUTPUT_BYTES`]: past that the group is killed and there is no reading. When the time
-//! limit passes, or once the probe has exited, the whole group is killed before the probe is
-//! reaped, so nothing it started outlives it and the group's id is never one reused by another
-//! process. Its standard error is discarded.
-//!
-//! Blocking: call it off the main thread.
-
 use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::os::unix::process::CommandExt;
@@ -18,8 +6,6 @@ use std::time::{Duration, Instant};
 
 use agent_core::headroom_probe::{reading, HeadroomProbe, MAX_OUTPUT_BYTES};
 
-/// The variables a probe inherits from the app; nothing else of the app's environment (no
-/// credential the app holds, no agent socket such as `SSH_AUTH_SOCK`) reaches it.
 const PASSED: [&str; 6] = [
     "HOME",
     "LANG",
@@ -28,8 +14,6 @@ const PASSED: [&str; 6] = [
     "XDG_RUNTIME_DIR",
     "USER",
 ];
-/// How long a probe that exited may keep its output open (a child it left behind) before the
-/// rest of its group is killed.
 const EXIT_GRACE: Duration = Duration::from_millis(200);
 
 /// The probe's reading, or `None` when there is none: a probe that is not valid, cannot start,
@@ -64,8 +48,6 @@ pub fn run(probe: &HeadroomProbe, path: Option<&str>) -> Option<f64> {
     let mut child = cmd.spawn().ok()?;
     let deadline = Instant::now() + Duration::from_secs(probe.timeout_s);
     let output = read_bounded(&mut child, deadline);
-    // The group goes before its leader is reaped: until then the leader's pid, and so the
-    // group's id, stays taken, so the kill can never reach another process's group.
     kill_group(&child);
     let status = child.wait().ok()?;
     let output = output?;
@@ -103,7 +85,6 @@ fn read_bounded(child: &mut Child, deadline: Instant) -> Option<Vec<u8>> {
             events: libc::POLLIN,
             revents: 0,
         };
-        // SAFETY: a valid pollfd; `fd` stays open while `stdout` (owned here) lives.
         let polled = unsafe { libc::poll(&mut ready, 1, 50) };
         if polled < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
@@ -130,9 +111,7 @@ fn read_bounded(child: &mut Child, deadline: Instant) -> Option<Vec<u8>> {
 
 /// Whether the probe has exited, leaving it unreaped (`WNOWAIT`).
 fn exited(child: &Child) -> Option<bool> {
-    // SAFETY: an all-zero siginfo_t is a valid value for waitid to fill.
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-    // SAFETY: the pid is this child's; WNOHANG never blocks, WNOWAIT reaps nothing.
     let r = unsafe {
         libc::waitid(
             libc::P_PID,
@@ -145,13 +124,11 @@ fn exited(child: &Child) -> Option<bool> {
         return (std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted)
             .then_some(false);
     }
-    // SAFETY: waitid filled `info`; si_pid is 0 when the child has not exited.
     Some(unsafe { info.si_pid() } != 0)
 }
 
 /// Kills the probe's whole group (it leads it: `process_group(0)`).
 fn kill_group(child: &Child) {
-    // SAFETY: killpg with the group this unreaped child leads; at worst it names no process.
     unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
 }
 
@@ -174,7 +151,6 @@ mod tests {
 
     #[test]
     fn its_arguments_reach_it_unparsed_by_any_shell() {
-        // `$HOME` and `;` are plain text to printf: no shell expands or splits them.
         assert_eq!(run(&probe(&["printf", "%s", "1;$HOME"], 5), None), None);
         assert_eq!(run(&probe(&["printf", "%s", "42"], 5), None), Some(42.0));
     }
@@ -208,7 +184,6 @@ mod tests {
             started.elapsed() < Duration::from_secs(5),
             "killed at the cap"
         );
-        // Just under the cap is still read.
         let fits = format!("printf '7\\n%0{}d' 0", MAX_OUTPUT_BYTES - 3);
         assert_eq!(run(&probe(&["sh", "-c", &fits], 5), None), Some(7.0));
     }
@@ -228,9 +203,7 @@ mod tests {
             .trim()
             .parse()
             .expect("a pid");
-        // Killed, then reaped by init: give it a moment to go.
         let gone = (0..50).any(|_| {
-            // SAFETY: signal 0 only checks whether the process exists.
             let alive = unsafe { libc::kill(pid, 0) } == 0
                 && !std::fs::read_to_string(format!("/proc/{pid}/stat"))
                     .is_ok_and(|s| s.split_whitespace().nth(2) == Some("Z"));
@@ -253,8 +226,6 @@ mod tests {
 
     #[test]
     fn it_never_sees_the_apps_other_variables() {
-        // The probe's whole environment: PATH, the passed names, and what `sh` adds itself
-        // (`PWD`, `SHLVL`, `_` at most).
         let count = run(&probe(&["sh", "-c", "env | wc -l"], 5), None).expect("a count");
         assert!(count <= (PASSED.len() + 1 + 3) as f64, "{count} variables");
     }

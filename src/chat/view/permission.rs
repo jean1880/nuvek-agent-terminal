@@ -1,15 +1,5 @@
-//! A Codex permission request as its card says it (pure: no GTK).
-//!
-//! The adapter hands the view a typed, display-ready input for an approval whose tool is
-//! [`TOOL`]: the working folder, the entries asked for (a path, a glob or a named place, each
-//! read, write or deny), network access, whether the grant may last the session, and a warning.
-//! This module turns that into the words on the card, the shelf's one line and the "Extra access"
-//! chip's list. It fails closed: anything it cannot read exactly makes the request
-//! unrenderable, which the card shows raw and lets the user only refuse.
-
 use serde_json::Value;
 
-/// The approval tool name a Codex permission request carries.
 pub const TOOL: &str = agent_core::codex::PERMISSIONS_TOOL;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,19 +13,13 @@ pub enum Access {
 pub enum Target {
     Path(String),
     Glob(String),
-    /// A named place (`project`, `temp`, `slash_tmp`, `root`, `minimal`), with the folder it
-    /// resolves to when the adapter knew it.
-    Special {
-        name: String,
-        path: Option<String>,
-    },
+    Special { name: String, path: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub access: Access,
     pub target: Target,
-    /// Where the target really is, when it reaches there through a symlink.
     pub resolved: Option<String>,
 }
 
@@ -55,13 +39,9 @@ pub struct Request {
     pub reason: Option<String>,
     pub entries: Vec<Entry>,
     pub network: Option<bool>,
-    /// "Allow for this session" may be offered.
     pub session_allowed: bool,
-    /// The adapter's own plain warning (a broad grant), if any.
     pub warning: Option<String>,
-    /// The adapter's own one-line summary, preferred for the shelf.
     pub summary: Option<String>,
-    /// The card can say all of it. False: show the raw request and offer only a refusal.
     pub renderable: bool,
 }
 
@@ -151,7 +131,6 @@ impl Request {
                 None => exact = false,
             }
         }
-        // A request that asks for nothing at all is not one the user can judge.
         exact &= !request.entries.is_empty() || request.network == Some(true);
         exact &= [
             Some(&request.cwd),
@@ -331,7 +310,6 @@ fn parse_entry(raw: &Value) -> Option<Entry> {
         }
         _ => return None,
     };
-    // A resolved location must be as readable as the target itself, or the entry is not exact.
     let resolved = match object.get("resolved") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if !s.is_empty() && plain(s) => Some(s.clone()),
@@ -454,7 +432,6 @@ pub(super) mod tests {
             let request = Request::parse(&input(entries.clone(), json!(null)));
             assert!(!request.renderable, "{entries}");
         }
-        // The adapter's own verdict stands too, and a missing one means no.
         let mut unrenderable = input(json!([path("read", "/a")]), json!(null));
         unrenderable["renderable"] = json!(false);
         assert!(!Request::parse(&unrenderable).renderable);
@@ -462,7 +439,6 @@ pub(super) mod tests {
         assert!(!Request::parse(&unrenderable).renderable);
         assert!(!Request::parse(&json!("not an object")).renderable);
         assert!(!Request::parse(&Value::Null).renderable);
-        // Asking for nothing is not a request the user can judge.
         assert!(!Request::parse(&input(json!([]), json!(null))).renderable);
     }
 
@@ -501,7 +477,6 @@ pub(super) mod tests {
             Request::parse(&data).one_line(),
             "Write to /w/link (a symlink)"
         );
-        // A resolved location or warning that is not plain text is not exact.
         data["entries"][0]["resolved"] = json!("/real/\u{202E}out");
         assert!(!Request::parse(&data).renderable);
         data["entries"][0]["resolved"] = json!(7);

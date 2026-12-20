@@ -1,23 +1,3 @@
-//! Comments on diff lines, gathered into one review for the thread's agent.
-//!
-//! A file's diff view takes a selection (or, by keyboard, the caret's line): "Comment" (or
-//! Ctrl+Alt+M) maps it to file lines (`agent_kit::diff::comment_span`) and opens a note editor.
-//! The comments are listed under their file's diff, their lines marked (a background and an
-//! indent, so not by colour alone), and counted in the review bar, whose "Send Review" composes
-//! them into one message (`agent_core::review::compose`: redacted, fenced, within the hand-off
-//! budget) that the window queues to the panel's own thread.
-//!
-//! Drafts belong to the thread, not the window: the window loads them from the store when the
-//! panel is bound to its thread, and every change hands the whole list back to be written
-//! (redacted) through the store writer. They are keyed by path, so they survive a refresh and a
-//! change of base; each diff shown re-anchors them (`agent_kit::diff::anchor`), and one whose
-//! lines are not found is kept and flagged "not in this diff". Comments made on the thread's
-//! file-change cards join the same list ([`Review::add_from_card`]).
-//!
-//! "Send Review" first has the window look for each new-side comment in its working file, off
-//! the main thread (`agent_kit::review_check`), the button spinning meanwhile; the message then
-//! names the lines where they are now, or says they moved, went, or could not be checked.
-
 use crate::diff::{Anchor, CommentSpan, DiffBase, Located, Side};
 use crate::review_popover::{chosen_rows, note_editor, refusal, selection_rect};
 use crate::theme::DiffColours;
@@ -32,18 +12,12 @@ use std::rc::Rc;
 
 pub(super) use crate::review_popover::KEYS_NAME;
 
-/// Tag of the lines a comment is on.
 pub(super) const TAG_COMMENTED: &str = "commented";
-/// How far a commented line is indented beyond the view's own margin: the mark that is not a
-/// colour.
 const COMMENTED_INDENT: i32 = 14;
-/// How opaque the commented lines' background is.
 const COMMENTED_ALPHA: f32 = 0.22;
 
-/// What the bar says, for as long as the panel lives, when the stored drafts could not be read.
 pub(super) const LOAD_FAILED: &str = "Saved comments could not be read; new ones are not saved";
 
-/// What "Comment" says while it cannot be pressed.
 pub(super) const SELECT_FIRST: &str = "Select lines in this file's diff to comment on them";
 
 /// Writes `thread`'s whole draft list (already redacted).
@@ -71,9 +45,6 @@ struct FileMarks {
     chunk: Rc<str>,
     view: glib::WeakRef<gtk4::TextView>,
     list: glib::WeakRef<gtk4::Box>,
-    /// The box holding both: what the file's popovers are parented to. A box lets go of any
-    /// child it still has when it goes (a text view would not, and a popover on one can outlive
-    /// it), and lays no popover out.
     column: glib::WeakRef<gtk4::Box>,
 }
 
@@ -81,29 +52,19 @@ struct FileMarks {
 /// every field is a reference, and widgets are held weakly (the panel's tree owns them).
 #[derive(Clone)]
 pub(super) struct Review {
-    /// The thread drafts belong to; `None`: a tab with no thread, and no commenting.
     thread: Rc<RefCell<Option<String>>>,
-    /// The stored drafts have been read (or there were none to read): until then nothing is
-    /// written, which would replace them.
     loaded: Rc<Cell<bool>>,
     entries: Rc<RefCell<Vec<Entry>>>,
     next_id: Rc<Cell<u64>>,
-    /// Each file's diff on show, by path.
     chunks: Rc<RefCell<HashMap<String, Rc<str>>>>,
-    /// The base of the diff on show.
     base: Rc<Cell<DiffBase>>,
     files: Rc<RefCell<Vec<FileMarks>>>,
-    /// Every row's Comment button, with its path.
     buttons: Rc<RefCell<Vec<RowButton>>>,
-    /// A line the bar shows until the next change: how the last send went.
     notice: Rc<RefCell<Option<String>>>,
     persist: Rc<RefCell<Option<PersistHandler>>>,
     send: Rc<RefCell<Option<SendHandler>>>,
     check: Rc<RefCell<Option<CheckHandler>>>,
-    /// The working files are being checked for a send: the button spins and nothing else sends.
     checking: Rc<Cell<bool>>,
-    /// The stored drafts could not be read: nothing is saved for the rest of the panel's life,
-    /// and the bar says so for as long.
     load_failed: Rc<Cell<bool>>,
     colours: Rc<RefCell<DiffColours>>,
     bar: glib::WeakRef<gtk4::Box>,
@@ -180,19 +141,15 @@ fn now_ms() -> i64 {
 
 /// The review bar's widgets.
 pub(super) struct Bar {
-    /// The whole region under the diff: the comments on files not in it, then the bar's row.
     pub(super) region: gtk4::Box,
-    /// Comments on files the diff on show does not list, each with Edit and Delete.
     pub(super) orphans: gtk4::Box,
     pub(super) status: gtk4::Label,
     pub(super) send: gtk4::Button,
-    /// The send button's face: its label, or a spinner while the files are checked.
     pub(super) send_face: gtk4::Stack,
     pub(super) spinner: gtk4::Spinner,
     pub(super) discard: gtk4::Button,
 }
 
-/// What the send button says while the working files are checked.
 pub(super) const CHECKING: &str = "Checking lines…";
 
 /// The review bar: the comments on files not in the diff, the count, "Send Review" and
@@ -346,8 +303,6 @@ impl Review {
     /// Takes the drafts the store holds for `thread`. Comments made before they arrived are
     /// kept with them, and the merged list is written back.
     pub(super) fn restore(&self, thread: &str, stored: Vec<ReviewDraft>) {
-        // After a failed read nothing is written for the panel's life, as the bar says, so a
-        // late answer is not taken either.
         if self.thread.borrow().as_deref() != Some(thread)
             || self.loaded.get()
             || self.load_failed.get()
@@ -584,9 +539,6 @@ impl Review {
             asks,
             Box::new(move |found| {
                 review.set_checking(false);
-                // By id: a comment deleted meanwhile is not sent, one added meanwhile stays for
-                // the next review (never sent unchecked), and an answer of the wrong length
-                // checks nothing.
                 let checks: HashMap<u64, Checked> = if found.len() == ids.len() {
                     ids.into_iter().zip(found).collect()
                 } else {
@@ -929,7 +881,6 @@ impl Review {
         });
         let review = self.clone();
         delete.connect_clicked(move |_| {
-            // After the click: the button goes with the list it is redrawn into.
             let review = review.clone();
             glib::idle_add_local_once(move || review.remove(id));
         });
@@ -1004,10 +955,7 @@ impl Review {
             column: column.downgrade(),
         });
 
-        // A caret, so lines can be chosen by keyboard (Shift+arrows) in the read-only view.
         view.set_cursor_visible(true);
-        // On only while the view is on screen (its row expanded) and has a selection: a popover
-        // needs a mapped parent.
         let sync = {
             let review = self.clone();
             let owned = path.to_owned();
@@ -1062,7 +1010,6 @@ impl Review {
                     .then(|| (Rc::clone(&f.chunk), f.view.upgrade(), f.column.upgrade()))
             })
             .and_then(|(c, v, b)| Some((c, v?, b?)))?;
-        // A collapsed row's view is off screen: nothing to anchor a popover to.
         if !view.is_mapped() {
             return None;
         }

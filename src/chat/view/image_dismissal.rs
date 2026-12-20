@@ -1,8 +1,3 @@
-//! The images a user took off a thread's Images page: how one is told from another in the store
-//! ([`key`]), which of a list are still shown ([`visible`]), and the smallest edits that turn
-//! the list a grid draws into a new one ([`splices`]), so a dismissal or a restore does not
-//! rebuild the page.
-
 use std::collections::HashSet;
 
 use super::model::ThreadImage;
@@ -154,7 +149,6 @@ mod tests {
             assert_eq!(found.len(), edits, "{old:?} -> {new:?}");
             assert_eq!(apply(&list(old), found), list(new), "{old:?} -> {new:?}");
         }
-        // A changed image under the same key is replaced.
         let (old, mut new) = (list(&[1]), list(&[1]));
         new[0].agent = Some("x".into());
         assert_eq!(apply(&old, splices(&old, &new)), new);

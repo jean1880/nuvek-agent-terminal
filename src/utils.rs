@@ -1,8 +1,4 @@
-//! Utility functions for Agent Terminal.
-
 use crate::config::Profile;
-// Pure session-store, path and process helpers live in `agent-kit`; the app
-// keeps reaching them through `crate::utils`.
 pub use agent_kit::exec::run_command;
 pub use agent_kit::paths::{expand_tilde, expand_tilde_with};
 pub use agent_kit::sessions::{
@@ -13,14 +9,6 @@ use std::collections::HashMap;
 use tracing::{debug, info, warn};
 
 thread_local! {
-    /// Which commands were found, keyed by command name.
-    ///
-    /// Resolution shells out — including `$SHELL -ic`, which sources the user's
-    /// rc file — so it can take seconds on a heavy interactive shell. Caching it
-    /// means a second window, or reopening Settings, never pays that cost again.
-    /// GTK confines the application to one thread, so a `thread_local` is
-    /// process-wide in practice; resolution itself runs on a worker thread and
-    /// only the result is recorded here, on the main thread.
     static COMMAND_CACHE: RefCell<HashMap<String, bool>> = RefCell::new(HashMap::new());
 }
 
@@ -50,8 +38,6 @@ pub fn clear_command_cache() {
     COMMAND_CACHE.with(|cache| cache.borrow_mut().clear());
 }
 
-/// How long sourcing the user's shell rc, or a profile's env file, may take
-/// before it is abandoned. Generous: a heavy rc (nvm, conda) takes seconds.
 pub const SHELL_PROBE_TIMEOUT_SECS: u64 = 15;
 
 /// The real command probe: `which`, then common install directories, then
@@ -122,10 +108,6 @@ impl SystemProbe {
     fn known_to_interactive_shell(&self, command: &str) -> Option<String> {
         let shell = self.shell.as_deref().unwrap_or("/bin/sh");
         let mut cmd = std::process::Command::new(shell);
-        // Single-quoted, so a name with a space or a `$` is looked up as
-        // written. Spliced rather than passed as "$1": fish takes extra -c
-        // arguments as $argv and has no $1, and single quotes mean the same
-        // thing in sh, bash, zsh and fish.
         cmd.args(["-ic", &format!("command -v {}", shell_quote(command))]);
         if let Some(path) = self.path.as_deref().filter(|p| !p.is_empty()) {
             cmd.env("PATH", path);
@@ -158,7 +140,6 @@ impl SystemProbe {
     pub fn locate(&self, command: &str) -> Option<String> {
         debug!("Resolving command {command}");
 
-        // A name that starts with `-` would be read as an option by `which` and the shell.
         if command.is_empty() || command.starts_with('-') {
             return None;
         }
@@ -220,8 +201,6 @@ where
     }
 
     profiles.iter().find(|p| available(&p.command)).or_else(|| {
-        // An agent the app runs itself (a Local server) has no command to find, but is still a
-        // way to work: last, since the active profile also opens terminal tabs, which it cannot.
         profiles.iter().find(|p| {
             !p.disabled
                 && crate::config::profile_driver(p)
@@ -255,21 +234,11 @@ pub fn load_env_file_for_profile(
 }
 
 fn load_env_file_inner(path: &str, clear_env: &[String]) -> Result<Vec<(String, String)>, String> {
-    // Expanded here: the path is passed to the shell quoted, so a leading `~`
-    // would otherwise be taken literally.
     let path = expand_tilde(path);
     let path = path.as_str();
 
-    // `env -0` so values containing newlines survive; `set -a` so assignments
-    // without an explicit `export` are still exported.
-    // Bounded, like the shell probe: the tab waits on this before spawning,
-    // so a file that blocks would leave it on its loading screen for good.
-    // `vars_os`: `vars` panics on a variable that is not valid Unicode.
     let inherited: std::collections::HashMap<std::ffi::OsString, std::ffi::OsString> =
         std::env::vars_os().collect();
-    // The inherited variables a `clear_env` pattern names are unset in the shell before the file
-    // runs, so one that is present afterwards was set by the file, even to its inherited value.
-    // Passed as positional arguments, never spliced into the script.
     let cleared: Vec<&str> = inherited
         .keys()
         .filter_map(|k| k.to_str())
@@ -295,13 +264,6 @@ fn load_env_file_inner(path: &str, clear_env: &[String]) -> Result<Vec<(String, 
         }
     };
 
-    // `env` dumps the WHOLE environment, most of which the subshell simply
-    // inherited from us. Returning all of it would append a hundred redundant
-    // entries to every session's environment block and, since these are logged,
-    // would name every variable the user happens to have set — secrets included.
-    // Only what the file actually added or changed is of any interest.
-    // Compared as raw bytes, never decoded lossily. A changed entry that is not valid UTF-8 can
-    // not be carried as a `String`, so it is dropped with a warning rather than altered.
     use std::os::unix::ffi::OsStrExt;
     let mut changed = Vec::new();
     for entry in output.stdout.split(|b| *b == 0).filter(|e| !e.is_empty()) {
@@ -313,7 +275,6 @@ fn load_env_file_inner(path: &str, clear_env: &[String]) -> Result<Vec<(String, 
             warn!("Env file {path} sets a variable whose name is not UTF-8; skipping it");
             continue;
         };
-        // Bookkeeping the shell itself rewrites; never meaningful here.
         const SHELL_NOISE: [&str; 4] = ["_", "SHLVL", "PWD", "OLDPWD"];
         if SHELL_NOISE.contains(&key) {
             continue;
@@ -333,11 +294,8 @@ fn load_env_file_inner(path: &str, clear_env: &[String]) -> Result<Vec<(String, 
     Ok(changed)
 }
 
-/// Marks the line carrying the shell's `PATH`, so whatever an rc prints first is skipped.
 const SHELL_PATH_MARKER: &str = "agent-terminal-path=";
 
-/// Only an answer is kept: a shell that timed out or said nothing is asked again next time (the
-/// agent scan re-runs on focus after a minute), so one slow login does not stick for the session.
 static SHELL_PATH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// The `PATH` the user's interactive shell builds, which is the one their agents and indicator
@@ -369,7 +327,6 @@ pub fn shell_path() -> Option<&'static str> {
         warn!("{shell} did not report a PATH; keeping the inherited one");
         return None;
     };
-    // Two first callers may both ask; the first answer stored wins.
     let path = SHELL_PATH.get_or_init(|| path);
     info!("Agents and indicators run with the shell's PATH: {path}");
     Some(path)
@@ -415,7 +372,6 @@ pub fn strip_env(env: &mut Vec<String>, patterns: &[String]) -> Vec<String> {
 
     let mut removed = Vec::new();
     env.retain(|entry| {
-        // An entry without '=' is malformed; leave it rather than guess.
         let Some((name, _)) = entry.split_once('=') else {
             return true;
         };
@@ -456,7 +412,6 @@ impl IndicatorState {
 /// Reads an indicator's source. Blocking — callers must run it off the main
 /// thread, for the same reason CLI resolution does.
 pub fn read_indicator(source: &crate::config::IndicatorSource) -> IndicatorState {
-    // The user's shell PATH, so a bare command their terminal finds is found here too.
     let search = shell_path()
         .map(str::to_owned)
         .or_else(|| std::env::var("PATH").ok())
@@ -583,16 +538,10 @@ pub fn resolve_working_directory(starting_dir: &str, home_dir: &str) -> String {
 /// [`resolve_new_thread_dir`]). Each is as configured or picked (`~` not yet expanded).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NewThreadDirs<'a> {
-    /// A folder the user picked for this thread (a folder picker, a worktree, a folder's row, a
-    /// fork of a thread in it). Never replaced: a missing one refuses the thread.
     pub explicit: Option<&'a str>,
-    /// The folder of a profile the user explicitly chose for this thread.
     pub chosen_profile: Option<&'a str>,
-    /// The folder of the page in view.
     pub current: Option<&'a str>,
-    /// The folder of the agent's own profile (Settings → Agents), when nothing more specific is.
     pub agent_profile: Option<&'a str>,
-    /// The configured starting directory; blank means home.
     pub starting: &'a str,
 }
 
@@ -612,8 +561,6 @@ pub enum NewThreadDirSource {
 pub struct NewThreadDir {
     pub dir: String,
     pub source: NewThreadDirSource,
-    /// The starting directory was set but is missing: the thread started in home instead, and
-    /// the user is told so.
     pub missing_start: Option<String>,
 }
 
@@ -627,10 +574,7 @@ pub fn resolve_new_thread_dir(
     home: &str,
     is_dir: impl Fn(&str) -> bool,
 ) -> Result<NewThreadDir, String> {
-    let expand = |d: &str| {
-        // Blank is no folder; anything else is taken as written (a name may end in a space).
-        (!d.trim().is_empty()).then(|| expand_tilde_with(d, home))
-    };
+    let expand = |d: &str| (!d.trim().is_empty()).then(|| expand_tilde_with(d, home));
     let found = |dir: String, source| NewThreadDir {
         dir,
         source,
@@ -728,14 +672,9 @@ pub fn tildify(path: &str, home: &str) -> String {
 /// How a session starts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Launch<'a> {
-    /// A new session, as the profile's plain argv.
     #[default]
     Fresh,
-    /// Resume an existing session. Excludes everything else: a resumed
-    /// session already has its ID and its conversation.
     Resume(&'a str),
-    /// A new session, optionally under an ID the terminal chose (only if the
-    /// profile can pin one) and with an initial prompt (only if it can take one).
     New {
         session_id: Option<&'a str>,
         prompt: Option<&'a str>,
@@ -807,21 +746,9 @@ pub fn startup_argv(profile: Option<&Profile>, launch: Launch<'_>) -> Option<Vec
 pub fn exec_command(argv: Option<&[String]>) -> Vec<String> {
     match argv {
         Some(argv) => {
-            // `exec` is critical: it replaces the wrapping interactive shell with the
-            // CLI so the CLI directly owns the controlling terminal (session leader).
-            // Without it, `zsh -ic "claude"` runs claude as a *child job* of the shell,
-            // and Claude Code comes up degraded — no status line, CLAUDE.md not loaded,
-            // settings/folder-trust not persisted.
-            //
-            // Nothing is emitted before the exec: banner or `clear` output written to
-            // the TTY at this point disrupts the CLI's initial terminal handshake.
-            // A profile's env_file contributes environment instead, merged into the
-            // spawn environment rather than sourced into the terminal.
             let argv: Vec<String> = argv.iter().map(|a| shell_quote(a)).collect();
             vec!["-ic".to_string(), format!("exec {}", argv.join(" "))]
         }
-        // The shell itself (`$0`, the program spawned), not `$SHELL`: that may be unset, and a
-        // bare `exec` returns at once, ending the session.
         None => vec!["-ic".to_string(), "exec \"$0\"".to_string()],
     }
 }
@@ -856,8 +783,6 @@ pub fn with_provider_args(profile: &Profile, model: Option<&str>) -> Result<Prof
         let mut args = provider
             .args(driver)
             .map_err(|why| format!("Cannot start on {label}: {why}."))?;
-        // The CLI is told its model: left to itself it starts on its own setting, which names
-        // a vendor model the server does not have.
         let model = model.filter(|m| !m.trim().is_empty()).ok_or_else(|| {
             format!(
                 "Cannot start on {label}: it has listed no model yet. Pick a Default Model for \
@@ -865,7 +790,6 @@ pub fn with_provider_args(profile: &Profile, model: Option<&str>) -> Result<Prof
             )
         })?;
         agent_core::provider::bind_thread_model_args(&mut args, Some(model));
-        // A `--settings` of the profile's own is merged under Claude's overlay, never dropped.
         profile.args = agent_core::provider::with_profile_settings(&profile.args, args)
             .map_err(|why| format!("Cannot start on {label}: {why}"))?;
         profile
@@ -892,7 +816,6 @@ pub fn terminal_env_file(
     }
 }
 
-/// The prefix of the private names a terminal tab's provider values reach its shell under.
 const PROVIDER_ENV_PREFIX: &str = "__AT_PROVIDER_";
 
 /// Whether `shell` (`$SHELL`, a path) runs `-c` text in POSIX syntax, where `unset` and
@@ -942,7 +865,6 @@ pub fn apply_provider_env(
         .launch(driver, key.as_deref())
         .map_err(|why| format!("Cannot start on {}: {why}.", provider.kind.label()))?;
     agent_core::provider::bind_thread_model(&mut launch.env, model);
-    // The key goes to the tab's key file, never into its shell or the CLI's environment.
     let key = launch
         .env
         .iter()
@@ -1018,13 +940,10 @@ mod tests {
             command[1].contains("model_providers.agent_terminal.base_url"),
             "{command:?}"
         );
-        // The CLI is told its model, also when resuming (Codex's `-m` precedes `resume`).
         assert!(command[1].contains("'-m' 'qwen3-coder'"), "{command:?}");
         let resumed = get_startup_command(Some(&codex), Launch::Resume("abc"));
         assert!(resumed[1].contains("'-m' 'qwen3-coder'"), "{resumed:?}");
-        // No model known: refused, never left to the CLI's own (vendor) setting.
         assert!(with_provider_args(&on(ProviderKind::Ollama, None), None).is_err());
-        // Claude's settings overlay names the tab's model.
         let claude = with_provider_args(
             &Profile {
                 command: "claude".into(),
@@ -1041,8 +960,6 @@ mod tests {
             "{overlay}"
         );
         assert!(!overlay.contains(agent_core::provider::THREAD_MODEL));
-        // With a key, its helper is left for the spawn to bind to the tab's key file: the
-        // command line names no key, and is not started until it is bound.
         let keyed = Profile {
             command: "claude".into(),
             driver: None,
@@ -1061,7 +978,6 @@ mod tests {
         assert!(!agent_core::provider::needs_key_file(&argv));
         let command = exec_command(Some(&argv));
         assert!(command[1].contains("cat -- "), "{command:?}");
-        // A `--settings` of the profile's own is merged into it, or refuses the tab.
         let own = |value: &str| Profile {
             command: "claude".into(),
             driver: None,
@@ -1093,13 +1009,10 @@ mod tests {
         let (prelude, key) =
             apply_provider_env(&provider, driver, Some("qwen3-coder"), "/bin/zsh", &mut env)
                 .unwrap();
-        // The key is handed back for the tab's key file: neither the shell nor the CLI gets it.
         assert_eq!(key.as_deref(), Some("gateway-key"));
         assert!(!env.iter().any(|e| e.contains("gateway-key")), "{env:?}");
-        // The values reach the shell under private names, copied into place after its rc ran.
         let private = |name: &str| format!("{PROVIDER_ENV_PREFIX}{name}");
         assert!(env.contains(&format!("{}=http://gw:4000", private("ANTHROPIC_BASE_URL"))));
-        // Claude's own model names are the tab's model, the shell's value gone.
         assert!(env.contains(&format!(
             "{}=qwen3-coder",
             private("ANTHROPIC_DEFAULT_HAIKU_MODEL")
@@ -1111,7 +1024,6 @@ mod tests {
             .iter()
             .any(|e| e.starts_with("ANTHROPIC_API_KEY=")
                 || e.starts_with("CLAUDE_CODE_OAUTH_TOKEN=")));
-        // The prelude names no value, the key least of all: only builtins and variable names.
         assert!(!prelude.contains("gateway-key") && !prelude.contains("http://gw"));
         assert!(prelude.starts_with("unset "), "{prelude}");
         assert!(
@@ -1124,12 +1036,10 @@ mod tests {
         assert!(!unknown
             .iter()
             .any(|e| e.contains(agent_core::provider::THREAD_MODEL)));
-        // A shell whose syntax the prelude is not written in is refused.
         let mut fish = vec!["ANTHROPIC_API_KEY=k".to_owned()];
         let why =
             apply_provider_env(&provider, driver, None, "/usr/bin/fish", &mut fish).unwrap_err();
         assert!(why.contains("fish"), "{why}");
-        // The key variable is not in the block: refused.
         let mut bare = vec!["HOME=/h".to_owned()];
         assert!(apply_provider_env(&provider, driver, None, "/bin/sh", &mut bare).is_err());
         assert!(with_provider_args(
@@ -1143,7 +1053,6 @@ mod tests {
             Some("m")
         )
         .is_err());
-        // A profile without a chat agent has nothing to run on a server.
         let shell = Profile {
             command: "bash".into(),
             driver: None,
@@ -1159,7 +1068,6 @@ mod tests {
         let failed = || load_env_file_checked("/nonexistent/env.sh");
         let why = terminal_env_file(failed(), true).unwrap_err();
         assert!(why.contains("environment file"), "{why}");
-        // Without a server the tab starts as before, without the file's variables.
         assert_eq!(terminal_env_file(failed(), false), Ok(Vec::new()));
     }
 
@@ -1197,7 +1105,6 @@ mod tests {
             let mut env = vec![
                 format!("HOME={}", home.path().display()),
                 format!("ZDOTDIR={}", home.path().display()),
-                // sh -i reads $ENV.
                 format!("ENV={}", home.path().join(".bashrc").display()),
                 "PATH=/usr/bin:/bin".to_owned(),
                 "GW_KEY=gateway-key".to_owned(),
@@ -1210,7 +1117,6 @@ mod tests {
                 &mut env,
             )
             .unwrap();
-            // The key is the tab's key file's, not the shell's.
             assert_eq!(key.as_deref(), Some("gateway-key"));
             let script = format!("{prelude}{}", command[1]);
             let out = std::process::Command::new(shell)
@@ -1223,7 +1129,6 @@ mod tests {
             let seen = String::from_utf8_lossy(&out.stdout);
             let has = |line: &str| seen.lines().any(|l| l == line);
             assert!(has("ANTHROPIC_BASE_URL=http://gw:4000"), "{shell}: {seen}");
-            // The key is nowhere in the CLI's environment, nor the variable it came from.
             assert!(!seen.contains("gateway-key"), "{shell}: {seen}");
             assert!(!seen.contains("GW_KEY="), "{shell}: {seen}");
             assert!(!seen.contains("ANTHROPIC_AUTH_TOKEN="), "{shell}: {seen}");
@@ -1231,13 +1136,11 @@ mod tests {
             assert!(!seen.contains("ANTHROPIC_API_KEY="), "{shell}: {seen}");
             assert!(!seen.contains("vendor"), "{shell}: {seen}");
             assert!(!seen.contains(PROVIDER_ENV_PREFIX), "{shell}: {seen}");
-            // Nothing but the command's own output: the prelude writes nothing.
             assert!(seen.lines().all(|l| l.contains('=')), "{shell}: {seen}");
             ran += 1;
         }
         assert!(ran > 0, "no POSIX shell to run");
 
-        // Codex is given its provider on the command line: nothing to put back, any shell.
         let mut env = vec!["GW_KEY=gateway-key".to_owned()];
         let prelude = apply_provider_env(
             &provider,
@@ -1358,12 +1261,10 @@ mod tests {
             shell_answer_path("/home/u/.nvm/bin/claude\n").as_deref(),
             Some("/home/u/.nvm/bin/claude")
         );
-        // An rc banner comes first; the answer is the last line.
         assert_eq!(
             shell_answer_path("Welcome back\n/usr/bin/agy\n").as_deref(),
             Some("/usr/bin/agy")
         );
-        // An alias is answered with its definition, a function with its bare name.
         assert_eq!(
             shell_answer_path("alias claude='npx claude --yolo'\n"),
             None
@@ -1495,7 +1396,6 @@ mod tests {
     fn paths_under_home_are_shortened() {
         assert_eq!(tildify("/home/u/git/x", "/home/u"), "~/git/x");
         assert_eq!(tildify("/home/u", "/home/u/"), "~");
-        // A sibling that merely shares the prefix is not under home.
         assert_eq!(tildify("/home/user2/x", "/home/u"), "/home/user2/x");
         assert_eq!(tildify("/srv/x", ""), "/srv/x");
     }
@@ -1516,8 +1416,6 @@ mod tests {
 
     #[test]
     fn resolve_falls_back_when_the_selected_command_is_missing() {
-        // Selecting a client you have not installed should still give you a
-        // working terminal rather than the welcome screen.
         let profiles = vec![profile("Claude", "claude"), profile("Gemini", "gemini")];
         let chosen = resolve_profile(&profiles, Some("Gemini"), only(&["claude"]));
         assert_eq!(chosen.map(|p| p.name.as_str()), Some("Claude"));
@@ -1532,7 +1430,6 @@ mod tests {
 
     #[test]
     fn resolve_without_a_preference_takes_the_first_installed() {
-        // List order is the preference order, as CliClient::Auto used to encode.
         let profiles = vec![
             profile("Claude", "claude"),
             profile("Agy", "agy"),
@@ -1566,8 +1463,6 @@ mod tests {
 
     #[test]
     fn startup_command_execs_the_profile_command() {
-        // exec so the CLI owns the TTY; without it the CLI runs as a child job
-        // and comes up degraded.
         let cmd = get_startup_command(Some(&profile("Claude", "claude")), Launch::Fresh);
         assert_eq!(cmd[0], "-ic");
         assert_eq!(cmd[1], "exec 'claude'");
@@ -1585,8 +1480,6 @@ mod tests {
 
     #[test]
     fn startup_command_quotes_arguments_against_the_wrapping_shell() {
-        // The command string is handed to `$SHELL -ic`, so an unquoted argument
-        // with a space would be re-split and one with a $ would be expanded.
         let mut p = profile("Claude", "claude");
         p.args = vec!["a b".to_string(), "$HOME".to_string(), "it's".to_string()];
         let rendered = get_startup_command(Some(&p), Launch::Fresh)[1].clone();
@@ -1612,7 +1505,6 @@ mod tests {
             return;
         }
         let cmd = get_startup_command(None, Launch::Fresh);
-        // The spawned shell is its own argv[0]; /bin/echo stands in for it so the exec shows.
         let out = std::process::Command::new("/bin/sh")
             .arg0("/bin/echo")
             .args(["-c", &cmd[1]])
@@ -1625,8 +1517,6 @@ mod tests {
 
     #[test]
     fn command_cache_records_negatives_as_well_as_hits() {
-        // A negative is the expensive case worth remembering: it costs a `which`,
-        // five path checks and an interactive shell to establish.
         clear_command_cache();
         assert_eq!(cached_command_available("claude"), None);
         cache_command_available("claude", false);
@@ -1642,7 +1532,6 @@ mod tests {
     fn env_file_contributes_exported_variables() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("env.sh");
-        // No `export` on the second one: `set -a` must still pick it up.
         std::fs::write(&path, "export FOO=bar\nBAZ=qux\n").unwrap();
 
         let env = load_env_file_checked(path.to_str().unwrap()).unwrap_or_default();
@@ -1659,9 +1548,6 @@ mod tests {
 
     #[test]
     fn env_file_returns_only_what_it_changed() {
-        // `env` prints the whole environment, nearly all of it inherited. Passing
-        // that through would append ~100 redundant entries per session and name
-        // every variable the user has set — secrets included — in the logs.
         let dir = tempdir().unwrap();
         let path = dir.path().join("env.sh");
         std::fs::write(&path, "export AGENT_TERMINAL_TEST_ONLY=yes\n").unwrap();
@@ -1670,7 +1556,6 @@ mod tests {
         let keys: Vec<&str> = env.iter().map(|(k, _)| k.as_str()).collect();
 
         assert!(keys.contains(&"AGENT_TERMINAL_TEST_ONLY"));
-        // PATH and HOME are inherited unchanged, so they must not come back.
         assert!(
             !keys.contains(&"PATH"),
             "inherited PATH leaked through: {keys:?}"
@@ -1684,8 +1569,6 @@ mod tests {
 
     #[test]
     fn env_file_can_override_an_inherited_value() {
-        // Overriding is the point of the feature, so a variable that exists but
-        // differs must still come through.
         let dir = tempdir().unwrap();
         let path = dir.path().join("env.sh");
         std::fs::write(&path, "export TERM=dumb-for-test\n").unwrap();
@@ -1701,18 +1584,14 @@ mod tests {
 
     #[test]
     fn env_file_export_equal_to_inherited_is_kept_for_a_cleared_key() {
-        // The session strips `clear_env` keys from the inherited block, then applies the file.
-        // A file that re-exports the inherited value of such a key must keep it.
         let dir = tempdir().unwrap();
         let path = dir.path().join("env.sh");
-        // The inherited value is written literally: the shell unsets cleared keys first.
         let home = std::env::var("HOME").unwrap();
         std::fs::write(&path, format!("export HOME='{home}'\n")).unwrap();
         let empty = dir.path().join("empty.sh");
         std::fs::write(&empty, "").unwrap();
         let path = path.to_str().unwrap();
 
-        // A file that exports nothing restores nothing, whatever the patterns clear.
         for pattern in ["HOME", "HO*"] {
             let none =
                 load_env_file_for_profile(empty.to_str().unwrap(), &[pattern.to_string()]).unwrap();
@@ -1736,19 +1615,16 @@ mod tests {
     #[test]
     fn env_file_survives_a_non_unicode_inherited_variable() {
         use std::os::unix::ffi::OsStrExt;
-        // Runs in a child process so the test process's own environment is untouched.
         if std::env::var_os("AT_TEST_NON_UNICODE_CHILD").is_some() {
             let dir = tempdir().unwrap();
             let path = dir.path().join("env.sh");
             std::fs::write(&path, "export AT_TEST_ADDED=1\n").unwrap();
             let env = load_env_file_checked(path.to_str().unwrap()).unwrap();
             assert!(env.iter().any(|(k, _)| k == "AT_TEST_ADDED"));
-            // The invalid value was inherited and untouched: not returned, not altered.
             assert!(
                 env.iter().all(|(k, _)| k != "AT_TEST_BAD_BYTES"),
                 "inherited non-UTF-8 value came back: {env:?}"
             );
-            // A value the file itself sets that is not UTF-8 is dropped, never altered.
             let bad = dir.path().join("bad.sh");
             std::fs::write(&bad, "export AT_TEST_FILE_BAD=\"$(printf 'a\\351')\"\n").unwrap();
             let env = load_env_file_checked(bad.to_str().unwrap()).unwrap();
@@ -1804,9 +1680,6 @@ mod tests {
 
     #[test]
     fn strip_env_removes_the_parent_session_markers() {
-        // The bug: a terminal launched from inside an agent session passed that
-        // session's identity to the CLI it spawned, which then treated itself as
-        // a nested child and turned off transcript saving.
         let mut env = vec![
             "PATH=/usr/bin".to_string(),
             "CLAUDE_CODE_CHILD_SESSION=1".to_string(),
@@ -1825,9 +1698,6 @@ mod tests {
 
     #[test]
     fn strip_env_leaves_settings_that_share_the_prefix() {
-        // Why the default list is specific rather than a CLAUDE_CODE_* sweep:
-        // authentication, provider selection and user preferences share that
-        // prefix, and silently dropping them would break a working setup.
         let mut env = vec![
             "CLAUDE_CODE_OAUTH_TOKEN=secret".to_string(),
             "CLAUDE_CODE_USE_BEDROCK=1".to_string(),
@@ -1852,7 +1722,6 @@ mod tests {
 
         assert_eq!(removed.len(), 2);
         assert!(env.contains(&"OTHER=keep".to_string()));
-        // The underscore is part of the prefix, so MYAPPLE is untouched.
         assert!(env.contains(&"MYAPPLE=keep".to_string()));
     }
 
@@ -1865,7 +1734,6 @@ mod tests {
 
     #[test]
     fn strip_env_leaves_malformed_entries_alone() {
-        // An entry with no '=' is not ours to interpret.
         let mut env = vec!["NOT_AN_ASSIGNMENT".to_string(), "A=1".to_string()];
         strip_env(&mut env, &["NOT_AN_ASSIGNMENT".to_string()]);
         assert_eq!(env.len(), 2);
@@ -1878,7 +1746,6 @@ mod tests {
             path: "~/definitely-not-a-real-report-xyz.txt".to_string(),
         });
         match state {
-            // The reported path proves the tilde was expanded before the read.
             IndicatorState::Unknown { reason } => assert!(reason.contains(&home), "{reason}"),
             other => panic!("expected unknown, got {other:?}"),
         }
@@ -1886,9 +1753,6 @@ mod tests {
 
     #[test]
     fn a_missing_indicator_file_is_unknown_not_ok() {
-        // The bug this whole feature exists to prevent: the predecessor read a
-        // path that no longer existed, treated the failure as "no drift", and
-        // rendered a green shield for a system it had never checked.
         let state = read_indicator(&crate::config::IndicatorSource::File {
             path: "/nonexistent/drift_report.txt".to_string(),
         });
@@ -1942,7 +1806,6 @@ mod tests {
         let tool = dir.path().join("my-probe");
         std::fs::write(&tool, "#!/bin/sh\n").unwrap();
         let search = dir.path().display().to_string();
-        // Not executable yet: spawning it would fail, so it does not count.
         assert!(!command_exists("my-probe", &search));
         std::fs::set_permissions(&tool, std::fs::Permissions::from_mode(0o755)).unwrap();
         assert!(command_exists("my-probe", &search));
@@ -1950,7 +1813,6 @@ mod tests {
         assert!(!command_exists("my-probe", "/nonexistent"));
         assert!(!command_exists("/nonexistent/my-probe", &search));
 
-        // Unknown, with the steps to set it up, never a bare "os error 2".
         let state = read_indicator(&crate::config::IndicatorSource::Command {
             argv: vec!["agent-terminal-no-such-probe".to_string()],
             timeout_secs: 5,
@@ -2027,8 +1889,6 @@ mod tests {
 
     #[test]
     fn a_hanging_indicator_command_times_out() {
-        // A configured command is arbitrary; without a bound it would hold a
-        // worker thread for the life of the process.
         let state = read_indicator(&crate::config::IndicatorSource::Command {
             argv: vec!["sleep".to_string(), "30".to_string()],
             timeout_secs: 1,
@@ -2041,9 +1901,6 @@ mod tests {
 
     #[test]
     fn a_background_job_holding_the_pipes_does_not_outlast_the_timeout() {
-        // What an rc's `foo &` does to a probe: the shell exits, the job keeps
-        // its stdout. The call must come back, with what was printed, shortly
-        // after the exit — not at the (here generous) overall timeout.
         let started = std::time::Instant::now();
         let mut cmd = std::process::Command::new("sh");
         cmd.args(["-c", "echo found; sleep 30 &"]);
@@ -2062,11 +1919,9 @@ mod tests {
         let dir = tempdir().unwrap();
         let home_dir = dir.path().to_str().unwrap().to_string();
 
-        // Empty and whitespace-only both mean "use home".
         assert_eq!(resolve_working_directory("", &home_dir), home_dir);
         assert_eq!(resolve_working_directory("  ", &home_dir), home_dir);
 
-        // A path that does not exist falls back rather than failing to spawn.
         assert_eq!(
             resolve_working_directory("/non/existent/path", &home_dir),
             home_dir
@@ -2087,7 +1942,6 @@ mod tests {
             sub_dir_str
         );
 
-        // A file is not somewhere a session can start.
         let file = dir.path().join("notes.txt");
         std::fs::write(&file, "x").unwrap();
         assert_eq!(
@@ -2095,7 +1949,6 @@ mod tests {
             home_dir
         );
 
-        // `~user` is someone else's home: not spliced onto ours.
         assert_eq!(expand_tilde_with("~projects", &home_dir), "~projects");
     }
 }

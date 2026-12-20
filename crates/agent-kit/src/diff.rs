@@ -1,42 +1,25 @@
-//! Pure logic for the diff panel: which two trees to compare, how to read
-//! `git diff --numstat -z`, how to colour each line of a unified diff, and how
-//! to cap a diff too large to show.
-//!
-//! Nothing here runs git; `crate::git` does, and the window renders.
-
 pub use agent_core::review::{Located, Side};
 
 /// What the panel compares against.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DiffBase {
-    /// HEAD against the working tree as it is now (untracked files included).
     #[default]
     Uncommitted,
-    /// Target branch (main/master) against the working tree as it is now.
     TargetBranch,
-    /// The tab's latest checkpoint against the one before it.
     LastTurn,
-    /// Where the tab's session started against the working tree now ([`SessionStart`]).
     ThisTab,
 }
 
 /// Where a tab's session starts, for [`DiffBase::ThisTab`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum SessionStart {
-    /// At this tree-ish: a chat thread's own baseline, the working tree as its first turn
-    /// started, before the agent changed anything. Work left uncommitted before the session is
-    /// not the session's, and no checkpoint (nor its pruning) moves it.
     At(String),
-    /// A chat thread whose first turn has not started: nothing to show yet.
     NotStarted,
-    /// Where the first checkpoint started (its parent, HEAD): a terminal page's first
-    /// checkpoint is taken after output, so it already holds the session's first changes.
     #[default]
     BeforeFirstCheckpoint,
 }
 
 impl DiffBase {
-    /// Dropdown order. Guarded by `all_lists_every_base_in_dropdown_order`.
     pub const ALL: [DiffBase; 4] = [
         DiffBase::Uncommitted,
         DiffBase::TargetBranch,
@@ -68,7 +51,6 @@ impl DiffBase {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckpointCommit {
     pub commit: String,
-    /// `None` for a checkpoint taken before the repository's first commit.
     pub parent: Option<String>,
 }
 
@@ -120,9 +102,7 @@ pub fn diff_range(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileStat {
     pub path: String,
-    /// Set for a rename or copy.
     pub old_path: Option<String>,
-    /// `None` for a binary file, which git counts as `-`.
     pub added: Option<u64>,
     pub deleted: Option<u64>,
 }
@@ -259,10 +239,7 @@ pub fn split_by_file(diff: &str) -> Vec<&str> {
 /// How a line of a unified diff is coloured.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LineKind {
-    /// `diff --git …`, where each file starts.
     File,
-    /// `index`, `---`, `+++`, mode and rename lines between a file header and
-    /// its first hunk.
     Meta,
     Hunk,
     Added,
@@ -411,7 +388,6 @@ pub fn new_line_at(chunk: &str, row: usize) -> Option<u32> {
     if refs[start].kind != LineKind::Hunk {
         return None;
     }
-    // The hunk runs from its `@@` row to just before the next hunk or file row.
     let end = refs[start + 1..]
         .iter()
         .position(is_edge)
@@ -436,9 +412,7 @@ pub fn first_hunk_line(diff: &str) -> Option<u32> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiffHunk {
     pub index: usize,
-    /// The `@@ -a,b +c,d @@ ...` header line (without trailing newline).
     pub header: String,
-    /// Raw hunk lines after the header (including trailing newlines if present).
     pub body: String,
     pub new_start: u32,
     pub new_count: u32,
@@ -526,25 +500,18 @@ pub fn build_hunk_patch(chunk: &str, selected: &[usize]) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommentSpan {
     pub side: Side,
-    /// 1-based, inclusive, on `side`.
     pub start: u32,
     pub end: u32,
-    /// The first and last row of the chunk the comment covers (both changed or context lines).
     pub rows: (usize, usize),
-    /// The changed and context lines in those rows, prefix kept, in order.
     pub quoted: Vec<String>,
 }
 
 /// Why rows of a diff cannot take a comment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpanRefusal {
-    /// Only file, meta or hunk header lines were chosen.
     NoLines,
-    /// More changed or context lines than one comment may quote.
     TooMany(usize),
-    /// A card's diff of several files: the lines chosen are in more than one.
     AcrossFiles,
-    /// The chosen lines are in a hunk with no line numbers (an agent's `@@ edit @@` fragment).
     Unnumbered,
 }
 
@@ -568,9 +535,7 @@ impl SpanRefusal {
 /// One file of a file-change card's diff: the path its header names and the rows it runs over.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardFile {
-    /// As the `+++ b/…` header names it (the `--- a/…` one for a deleted file), `a/`/`b/` off.
     pub path: String,
-    /// Its first row (its first header line) and the row after its last.
     pub rows: std::ops::Range<usize>,
 }
 
@@ -597,7 +562,6 @@ pub fn card_files(text: &str) -> Vec<CardFile> {
             .is_some_and(|r| r.old.is_some() || r.new.is_some())
     };
     let mut starts: Vec<usize> = Vec::new();
-    // Inside a `diff --git` header, before its first hunk: its `---`/`+++` start nothing.
     let mut in_git_header = false;
     for (i, line) in lines.iter().enumerate() {
         if line.starts_with("diff --git ") {
@@ -619,7 +583,6 @@ pub fn card_files(text: &str) -> Vec<CardFile> {
         .enumerate()
         .filter_map(|(n, &start)| {
             let end = starts.get(n + 1).copied().unwrap_or(lines.len());
-            // The header ends at the first hunk.
             let header = lines[start..end]
                 .iter()
                 .take_while(|l| !l.starts_with("@@"));
@@ -657,8 +620,6 @@ pub fn card_comment_span(
     let files = card_files(text);
     let refs = parse_hunks(text);
     let lines: Vec<&str> = text.lines().collect();
-    // Only the rows a comment can take decide which file is meant: changed or context rows of a
-    // file, below a hunk header of that file (so never the file's own `---`/`+++` rows).
     let mut commentable = vec![false; lines.len()];
     for file in &files {
         let mut in_hunk = false;
@@ -763,7 +724,6 @@ pub fn comment_span(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Anchor {
     pub located: Located,
-    /// Its span in this diff, unless it is [`Located::Gone`].
     pub span: Option<CommentSpan>,
 }
 
@@ -785,7 +745,6 @@ pub fn anchor(chunk: &str, side: Side, start: u32, end: u32, quoted: &[String]) 
     let content: Vec<usize> = (0..refs.len().min(lines.len()))
         .filter(|&i| is_content(&refs[i]))
         .collect();
-    // Each row redacted at most once, and only when its text is not already the quote's.
     let mut redacted: Vec<Option<String>> = vec![None; lines.len()];
     let mut same = |row: usize, want: &str| {
         let line = lines[row];
@@ -838,9 +797,7 @@ pub fn anchor(chunk: &str, side: Side, start: u32, end: u32, quoted: &[String]) 
     }
 }
 
-/// At most this much diff text is put in the panel.
 pub const MAX_DIFF_BYTES: usize = 1024 * 1024;
-/// At most this many lines of diff text are put in the panel.
 pub const MAX_DIFF_LINES: usize = 20_000;
 
 /// Cuts `diff` to the first `max_lines` lines and `max_bytes` bytes, never
@@ -1048,7 +1005,6 @@ mod tests {
 
     #[test]
     fn all_lists_every_base_in_dropdown_order() {
-        // Adding a variant must fail to compile here until ALL is updated.
         for (i, base) in DiffBase::ALL.iter().enumerate() {
             let expected = match base {
                 DiffBase::Uncommitted => 0,
@@ -1101,8 +1057,6 @@ mod tests {
 
     #[test]
     fn a_thread_session_starts_at_its_own_baseline_not_before_it() {
-        // Work left uncommitted before the session sits between HEAD and the baseline: a
-        // thread's "This session" leaves it out, a terminal page's keeps its first changes.
         let cps = [cp("c1", Some("head")), cp("c2", Some("c1"))];
         let range = |start: &SessionStart, cps: &[CheckpointCommit]| {
             diff_range(
@@ -1117,7 +1071,6 @@ mod tests {
         };
         let at = SessionStart::At("base".into());
         assert_eq!(range(&at, &cps), Ok(("base".into(), "now".into())));
-        // No checkpoint needed, and none (pruned or never taken) moves it.
         assert_eq!(range(&at, &[]), Ok(("base".into(), "now".into())));
         assert_eq!(
             range(&SessionStart::NotStarted, &cps),
@@ -1127,7 +1080,6 @@ mod tests {
             range(&SessionStart::BeforeFirstCheckpoint, &cps),
             Ok(("head".into(), "now".into()))
         );
-        // The start never moves the other bases.
         for base in [DiffBase::Uncommitted, DiffBase::LastTurn] {
             assert_eq!(
                 diff_range(base, &at, Some("head"), &cps, "now", "E", None),
@@ -1272,7 +1224,6 @@ mod tests {
         assert_eq!(truncate(diff, 100, 100), (diff, 0));
         assert_eq!(truncate(diff, 100, 2), ("a\nbb\n", 1));
         assert_eq!(truncate(diff, 6, 100), ("a\nbb\n", 1));
-        // A multi-byte line that does not fit is dropped whole, never split.
         let wide = "é\n日本語\n";
         assert_eq!(truncate(wide, 5, 100), ("é\n", 1));
     }
@@ -1445,7 +1396,6 @@ mod tests {
                 "{header}"
             );
         }
-        // Text before any hunk is not numbered either, and a good hunk after a bad one recovers.
         assert_eq!(
             parse_hunks(" a\n@@ -x @@\n b\n@@ -2 +2 @@\n c\n"),
             vec![
@@ -1468,27 +1418,20 @@ mod tests {
 
     #[test]
     fn new_line_at_maps_removed_header_and_out_of_range_rows() {
-        // Rows: 0 file, 1-3 meta, 4 hunk, 5 context, 6 removed, 7 removed, 8 added,
-        // 9 removed (last in its hunk), 10 hunk, 11 removed, 12 meta.
         let chunk = format!(
             "{HEAD}@@ -1,5 +1,3 @@\n a\n-b\n-c\n+D\n-e\n@@ -20,1 +18,0 @@\n-z\n\\ No newline at end of file\n"
         );
         assert_eq!(new_line_at(&chunk, 5), Some(1));
-        // A removed row takes the next new-side line.
         assert_eq!(new_line_at(&chunk, 6), Some(2));
         assert_eq!(new_line_at(&chunk, 7), Some(2));
         assert_eq!(new_line_at(&chunk, 8), Some(2));
-        // With none after it, the one before.
         assert_eq!(new_line_at(&chunk, 9), Some(2));
-        // Header, hunk and meta rows.
         assert_eq!(new_line_at(&chunk, 0), None);
         assert_eq!(new_line_at(&chunk, 2), None);
         assert_eq!(new_line_at(&chunk, 4), Some(1));
-        // A hunk with no new side has nothing to give.
         assert_eq!(new_line_at(&chunk, 10), None);
         assert_eq!(new_line_at(&chunk, 11), None);
         assert_eq!(new_line_at(&chunk, 12), None);
-        // Past the end.
         assert_eq!(new_line_at(&chunk, 13), None);
         assert_eq!(new_line_at("", 0), None);
     }
@@ -1540,7 +1483,6 @@ mod tests {
         assert_eq!(new_line_at("@@ -0,0 +4 @@\n+a\n stray\n", 2), Some(4));
     }
 
-    /// A file's diff: header rows 0-3, hunk row 4, then rows 5-9.
     const CHUNK: &str = "diff --git a/f.rs b/f.rs\nindex 1..2 100644\n--- a/f.rs\n+++ b/f.rs\n\
                          @@ -10,4 +10,3 @@\n keep\n-old one\n-old two\n+new one\n tail\n";
 
@@ -1550,7 +1492,6 @@ mod tests {
 
     #[test]
     fn a_comment_span_counts_on_the_new_side_unless_only_removed_lines_are_chosen() {
-        // Context, removed and added: the new side, from the context and added lines.
         let span = comment_span(CHUNK, 5, 8).expect("lines");
         assert_eq!((span.side, span.start, span.end), (Side::New, 10, 11));
         assert_eq!(span.rows, (5, 8));
@@ -1558,16 +1499,12 @@ mod tests {
             span.quoted,
             quoted(&[" keep", "-old one", "-old two", "+new one"])
         );
-        // Only removed lines: the old side.
         let span = comment_span(CHUNK, 6, 7).expect("lines");
         assert_eq!((span.side, span.start, span.end), (Side::Old, 11, 12));
-        // Rows given backwards are the same rows.
         assert_eq!(comment_span(CHUNK, 7, 6), comment_span(CHUNK, 6, 7));
-        // Header rows around the lines are left out of the span.
         let span = comment_span(CHUNK, 0, 5).expect("lines");
         assert_eq!((span.start, span.end, span.rows), (10, 10, (5, 5)));
         assert_eq!(span.quoted, quoted(&[" keep"]));
-        // A row past the end is ignored.
         assert_eq!(comment_span(CHUNK, 9, 400).map(|s| s.rows), Ok((9, 9)));
     }
 
@@ -1594,7 +1531,6 @@ mod tests {
         assert_eq!(here.located, Located::Exact);
         assert_eq!(here.span.as_ref().map(|s| s.rows), Some((6, 8)));
 
-        // Three lines inserted above: the same lines, found once, renumbered.
         let shifted = CHUNK.replace("@@ -10,4 +10,3 @@", "@@ -13,4 +13,3 @@");
         let moved = anchor(&shifted, span.side, span.start, span.end, &span.quoted);
         assert_eq!(moved.located, Located::Moved);
@@ -1604,7 +1540,6 @@ mod tests {
             (Side::New, 14, 14, (6, 8))
         );
 
-        // The lines changed: gone, with no span.
         let changed = CHUNK.replace("+new one", "+newer one");
         let gone = anchor(&changed, span.side, span.start, span.end, &span.quoted);
         assert_eq!(
@@ -1615,11 +1550,9 @@ mod tests {
             }
         );
 
-        // Found twice, and neither at its recorded lines: which was meant cannot be told.
         let twice = "@@ -1,2 +1,2 @@\n a\n+x\n@@ -20,2 +20,2 @@\n a\n+x\n";
         let q = quoted(&[" a", "+x"]);
         assert_eq!(anchor(twice, Side::New, 5, 6, &q).located, Located::Gone);
-        // Twice, but once at its recorded lines: that one.
         let at = anchor(twice, Side::New, 20, 21, &q);
         assert_eq!(at.located, Located::Exact);
         assert_eq!(at.span.map(|s| s.rows), Some((4, 5)));
@@ -1649,8 +1582,6 @@ mod tests {
         assert!(!keys.contains(agent_core::review::CARD_BASE));
     }
 
-    /// Two files as the app's differ writes a card's diff: headers, then hunks, one after the
-    /// other, no `diff --git` line.
     const CARD: &str = "--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n\
                         --- /dev/null\n+++ b/new.rs\n@@ -0,0 +1,2 @@\n+x\n+y\n";
 
@@ -1670,8 +1601,6 @@ mod tests {
                 },
             ]
         );
-        // A deleted file is named by its old header; `diff --git` headers start a file too, and
-        // their own `---`/`+++` lines start nothing more.
         let git = "diff --git a/old.rs b/old.rs\ndeleted file mode 100644\n--- a/old.rs\n\
                    +++ /dev/null\n@@ -1 +0,0 @@\n-gone\n";
         assert_eq!(
@@ -1681,7 +1610,6 @@ mod tests {
                 rows: 0..6
             }]
         );
-        // A removed line that reads `--- ` inside a hunk is a line, not a header.
         let inside = "--- a/x\n+++ b/x\n@@ -1,2 +1,0 @@\n--- y\n-+++ z\n";
         assert_eq!(card_files(inside).len(), 1);
         assert!(card_files("# a.rs: binary file, not shown\n").is_empty());
@@ -1702,7 +1630,6 @@ mod tests {
             (first.path.as_str(), first.span.side, first.span.start),
             ("src/a.rs", Side::Old, 2)
         );
-        // The next file's headers at the end of a selection do not count; its lines do.
         assert_eq!(
             card_comment_span(CARD, 5, 8).map(|s| s.span.rows),
             Ok((5, 6))
@@ -1713,7 +1640,6 @@ mod tests {
         );
         assert_eq!(card_comment_span(CARD, 0, 2), Err(SpanRefusal::NoLines));
         assert_eq!(card_comment_span("", 0, 0), Err(SpanRefusal::NoLines));
-        // The agent's own fragment has no numbers: refused, never guessed.
         let fragment = "--- a/x.rs\n+++ b/x.rs\n@@ edit @@\n-old\n+new\n";
         assert_eq!(
             card_comment_span(fragment, 3, 4),
@@ -1722,7 +1648,6 @@ mod tests {
         for refusal in [SpanRefusal::AcrossFiles, SpanRefusal::Unnumbered] {
             assert!(!refusal.reason().is_empty());
         }
-        // A comment made on a card is found again in the panel's diff of the same file.
         let panel = "diff --git a/new.rs b/new.rs\nnew file mode 100644\n--- /dev/null\n\
                      +++ b/new.rs\n@@ -0,0 +1,2 @@\n+x\n+y\n";
         let s = &second.span;

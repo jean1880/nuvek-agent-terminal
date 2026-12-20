@@ -1,7 +1,3 @@
-//! Every image of a thread and of the delegated workers it started ([`Store::thread_images`]):
-//! what its gallery lists. Read from the stored events, so nothing is missing because a view
-//! replays only the newest part of a long history.
-
 use std::collections::HashMap;
 
 use agent_core::attachment::{refs_in, refs_of, AttachmentRef};
@@ -11,19 +7,11 @@ use serde_json::Value;
 
 use super::{thread_dismissed_images_key, Result, Store, StoredEvent};
 
-/// The most events read on each side of an image, and the most bytes of them. The cards around its
-/// item, when they came earlier, have as many bytes again.
 const AROUND_EVENTS: usize = 300;
 const AROUND_BYTES: usize = 4 * 1024 * 1024;
-/// How many cards an item may sit in, one inside the other, and still be found its place.
 const AROUND_DEPTH: usize = 8;
-/// How much of its title an enclosing card too large to show whole keeps.
 const AROUND_TITLE: usize = 200;
 
-/// The link that says which run event `e` of worker `w` belongs to: its own, or for one stored
-/// without (streamed text, and images before they were linked) that of the thread's last linked
-/// event, as the inspector's replay places it. An image's own link is only its own: it may be
-/// stored once a later run began.
 const RUN_LINK: &str = "l.worker_id = w.id AND l.event_seq = (
      SELECT own.event_seq FROM delegation_event_links own
      JOIN events o ON o.seq = own.event_seq
@@ -32,7 +20,6 @@ const RUN_LINK: &str = "l.worker_id = w.id AND l.event_seq = (
             OR json_extract(o.envelope_json, '$.event.type') <> 'attachments')
      ORDER BY own.event_seq DESC LIMIT 1)";
 
-/// The most images a thread keeps dismissed; past it the oldest dismissals are forgotten.
 pub const MAX_DISMISSED_IMAGES: usize = 2000;
 
 /// The process and run of a worker an event belongs to. A worker's item ids are its own and may
@@ -46,7 +33,6 @@ pub struct ImageRun {
 /// Where an image's event is stored, for [`Store::events_around`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImagePlace {
-    /// The thread holding it: a worker's hidden one for a worker's image.
     pub thread: String,
     pub seq: i64,
 }
@@ -56,19 +42,15 @@ pub struct ImagePlace {
 pub struct ImageWorker {
     pub id: String,
     pub name: String,
-    /// `None` when nothing up to the event recorded one.
     pub run: Option<ImageRun>,
 }
 
 /// One image and the transcript item that holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredImage {
-    /// `None` when the thread's own agent or the user put it there.
     pub worker: Option<ImageWorker>,
-    /// The stored id of the item holding it, in the worker's own ids for a worker's image.
     pub item: Option<String>,
     pub image: AttachmentRef,
-    /// The driver key of the agent that was running, when the event recorded one.
     pub driver: Option<String>,
     pub place: ImagePlace,
 }
@@ -107,7 +89,6 @@ impl Store {
         let mut out: Vec<StoredImage> = Vec::new();
         while let Some(row) = rows.next()? {
             let json: String = row.get(4)?;
-            // As plain JSON: a row this build cannot decode still shows its images.
             let Ok(value) = serde_json::from_str::<Value>(&json) else {
                 continue;
             };
@@ -142,7 +123,6 @@ impl Store {
             for image in refs {
                 let key = (holder.clone(), run.clone(), item.clone(), image.id.clone());
                 if let Some(&at) = seen.get(&key) {
-                    // Where it was sent, not where it was queued.
                     out[at].place.seq = seq;
                     continue;
                 }
@@ -173,7 +153,6 @@ impl Store {
     ) -> Result<Vec<StoredEvent>> {
         let generation = run.map(|r| i64::try_from(r.generation).unwrap_or(i64::MAX));
         let run_id = run.and_then(|r| r.run.as_deref());
-        // `?3` NULL: any run.
         let of_run = format!(
             "(?3 IS NULL OR EXISTS (
              SELECT 1 FROM delegation_workers w
@@ -199,7 +178,6 @@ impl Store {
             while let Some(row) = rows.next()? {
                 let (seq, json): (i64, String) = (row.get(0)?, row.get(2)?);
                 bytes = bytes.saturating_add(json.len());
-                // The image's own event is always kept.
                 if bytes > AROUND_BYTES && seq != place.seq {
                     break;
                 }
@@ -220,7 +198,6 @@ impl Store {
             .find(|e| e.seq == place.seq)
             .and_then(|e| e.envelope.item.clone());
         out.extend(side(">", "ASC")?);
-        // The item may have started long before its image came, and so may the cards around it.
         let mut bytes = 0usize;
         for _ in 0..AROUND_DEPTH {
             let Some(item) = wanted.take() else { break };
@@ -264,7 +241,6 @@ impl Store {
             };
             let mut size = json.len();
             if bytes.saturating_add(size) > AROUND_BYTES {
-                // Too large to show whole: the card keeps its place and its name.
                 envelope.raw = None;
                 if let Event::ItemStarted { input, title, .. } = &mut envelope.event {
                     *input = None;
@@ -441,13 +417,10 @@ mod tests {
         };
         append(&root, &message(true));
         append(&kid, &shown("card", 'b'));
-        // The queued message is sent: started again, but the same image of the same item.
         append(&root, &message(false));
         append(&other, &shown("card", 'c'));
         append(&grandkid, &shown("card", 'd'));
-        // The same image in another item is another place to look at.
         append(&root, &shown("reply", 'b'));
-        // The word alone is not an image.
         append(
             &root,
             &Envelope::item_started("t", ItemKind::Command, "\"attachments\"", None, None),
@@ -476,7 +449,6 @@ mod tests {
         assert_eq!(found[1].driver.as_deref(), Some("codex"));
         assert_eq!(found[1].worker.as_ref().expect("worker").id, "w_kid");
         assert!(s.thread_images("gone").expect("none").is_empty());
-        // The queued message is listed where it was sent.
         let sent = s.events(&root, None, 10).expect("events")[1].0;
         assert_eq!(
             found[0].place,
@@ -671,14 +643,12 @@ mod tests {
         s.set_dismissed_images(&a, &keys).unwrap();
         assert_eq!(s.dismissed_images(&a).unwrap(), keys);
         assert!(s.dismissed_images(&b).unwrap().is_empty());
-        // Past the cap the oldest go.
         let many: Vec<String> = (0..MAX_DISMISSED_IMAGES + 3)
             .map(|i| i.to_string())
             .collect();
         s.set_dismissed_images(&b, &many).unwrap();
         let kept = s.dismissed_images(&b).unwrap();
         assert_eq!((kept.len(), kept[0].as_str()), (MAX_DISMISSED_IMAGES, "3"));
-        // Nothing left removes the value; a thread's deletion removes it too.
         s.set_dismissed_images(&b, &[]).unwrap();
         assert_eq!(s.meta(&thread_dismissed_images_key(&b)).unwrap(), None);
         s.delete_thread(&a).unwrap();

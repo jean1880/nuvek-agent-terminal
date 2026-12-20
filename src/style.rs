@@ -1,5 +1,3 @@
-//! Embedded style sheets, installed once per process, and the app's text scale.
-
 use std::cell::{Cell, RefCell};
 use std::thread::LocalKey;
 
@@ -26,12 +24,9 @@ pub fn install_once(flag: &'static LocalKey<Cell<bool>>, css: &str) {
     flag.with(|l| l.set(true));
 }
 
-/// The smallest and largest text scale (Settings → General → Appearance → Text Scale, and the
-/// zoom keys).
 pub const TEXT_SCALE_RANGE: (f64, f64) = (0.5, 3.0);
 
 thread_local! {
-    /// The one provider that scales the app's text, and the scale it holds.
     static TEXT_SCALE: RefCell<Option<(gtk4::CssProvider, f64)>> = const { RefCell::new(None) };
 }
 

@@ -1,38 +1,23 @@
-//! Antigravity's on-disk transcript, read for what its stdout omits.
-//!
-//! `agy --output-format stream-json` leaves out the raw thinking string; it writes it (each
-//! tool call's `args`, and the images it gave its model) to
-//! `~/.gemini/antigravity-cli/brain/<conv>/.system_generated/logs/transcript.jsonl`.
-//! Everything here is plain file I/O: callers run [`read_step`] on a worker thread
-//! (`gio::spawn_blocking`), never on the main thread. [`decode_args`] is pure.
-
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-/// How much of the transcript's tail is read: recent steps live there.
 const TAIL_BYTES: u64 = 65_536;
 
-/// The most images one step shows.
 const MAX_MEDIA: usize = 8;
 
 /// What the transcript holds for one step.
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct StepRecord {
-    /// The model's thinking text, trimmed; `None` when absent or blank.
     pub thinking: Option<String>,
-    /// The step's tool calls with their `args` already decoded ([`decode_args`]).
     pub calls: Vec<ToolCall>,
-    /// The images agy handed its model as the step's result: the copies it wrote in the
-    /// conversation's `logs/media` folder, and only those ([`read_step`] drops any other path).
     pub media: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolCall {
     pub name: String,
-    /// An object of the call's arguments with JSON-encoded string values decoded.
     pub args: Value,
 }
 
@@ -69,7 +54,6 @@ fn decode_value(value: &Value) -> Value {
 
 /// The transcript file for `conv_id` under `home`, newest layout first.
 fn transcript_path(home: &Path, conv_id: &str) -> Option<std::path::PathBuf> {
-    // The id comes from agy's output and is joined into a path: it must be one plain component.
     if conv_id.is_empty()
         || conv_id.contains(['/', '\\'])
         || conv_id.contains("..")
@@ -111,7 +95,6 @@ pub fn read_step(home: &Path, conv_id: &str, target_index: u64) -> StepRecord {
 /// conversation's own `logs/media`); anything else is refused. Pure.
 fn media_path(uri: &str, folder: &Path) -> Option<PathBuf> {
     let path = Path::new(uri.strip_prefix("file://")?);
-    // Percent-encoding is refused rather than decoded: agy names its copies plainly.
     if !path.is_absolute() || uri.contains('%') || path.parent()? != folder {
         return None;
     }
@@ -223,7 +206,6 @@ mod tests {
         assert_eq!(out["Lines"], json!([1, 2]));
         assert_eq!(out["Opts"], json!({"a": 1}));
         assert_eq!(out["Plain"], "no json here");
-        // A bare number stays the string it was: it cannot be told from text.
         assert_eq!(out["Count"], "42");
         assert_eq!(out["Flag"], true);
         assert_eq!(decode_args(&json!("x")), json!("x"));
@@ -258,7 +240,6 @@ mod tests {
         assert_eq!(record.calls[0].name, "read_file");
         assert_eq!(record.calls[0].args["Path"], "/home/user/work/shot.png");
         assert_eq!(media, [MEDIA]);
-        // The call's own step has no media: only a result's is taken.
         assert!(find_step(&text, 6).1.is_empty());
     }
 

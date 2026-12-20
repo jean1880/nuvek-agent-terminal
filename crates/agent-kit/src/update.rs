@@ -1,28 +1,15 @@
-//! "Check for Updates…": the newest published release on GitHub, compared with this build.
-//!
-//! The one outbound connection the app makes, and only when the user asks: a single HTTPS GET of
-//! `https://api.github.com/repos/<owner>/<repo>/releases/latest` (drafts and pre-releases are
-//! never "latest"), bounded by a timeout, with nothing sent but the request itself. Blocking: run
-//! it off the main thread. Parsing and the version comparison are pure and tested.
-
 use serde::Deserialize;
 use std::time::Duration;
 
-/// How long the whole check may take before it is reported as failed.
 const TIMEOUT: Duration = Duration::from_secs(15);
-/// The most of a reply read: a release's JSON is a few kilobytes.
 const MAX_BODY: u64 = 1024 * 1024;
 
 /// A published release.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release {
-    /// The tag, as published (`v3.3.1`).
     pub tag: String,
-    /// The release's title, else the tag.
     pub name: String,
-    /// The release notes (Markdown); may be empty.
     pub notes: String,
-    /// The release page, where the packages are downloaded from.
     pub url: String,
 }
 
@@ -195,10 +182,8 @@ mod tests {
         assert!(is_newer("3.3.0", "3.10.0"), "numbers, not text");
         assert!(!is_newer("3.3.0", "v3.3.0"));
         assert!(!is_newer("3.3.1", "v3.3.0"));
-        // A beta build is its base version.
         assert!(is_newer("3.3.0-beta.2", "v3.3.1"));
         assert!(!is_newer("3.4.0~beta", "v3.3.1"));
-        // Not a version: never offered.
         assert!(!is_newer("3.3.0", "nightly"));
         assert!(!is_newer("3.3.0", "v3.3"));
         assert!(!is_newer("garbage", "v3.3.1"));

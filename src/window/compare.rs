@@ -1,28 +1,3 @@
-//! The compare window: two to four transcripts side by side, lined up by turn
-//! ([`agent_core::compare::table`]). It is a window of its own, never a thread page, and it
-//! only reads: nothing in it starts a session or sends anything to an agent.
-//!
-//! It knows nothing of where its columns come from. A caller opens it ([`CompareWindow::new`]),
-//! starts a read with [`CompareWindow::begin`] (a spinner until the first answer), reads the
-//! store off the main thread and hands the result to [`CompareWindow::show`]; only the newest
-//! read draws. Refresh (the header's button) calls the caller back to read again.
-//!
-//! A caller with file changes to show starts a read of the Changes tab too
-//! ([`CompareWindow::begin_changes`], which shows the tab switcher) and hands each side's diff to
-//! [`CompareWindow::show_changes`]: a column per side (or one, standing for sides that share a
-//! folder, with a note saying what that means), the paths changed on every side, and each
-//! side's files laid out as the diff panel lays them out, read-only
-//! ([`super::diff_panel::read_only_files`]). The diffs are read off the main thread by the
-//! caller.
-//!
-//! Under the columns, a footer offers Keep This One on each column the caller marks
-//! ([`KeepState`]) and calls it back with the column ([`CompareWindow::connect_keep`]); what Keep
-//! does is the caller's. The window itself still changes nothing.
-//!
-//! What it shows is already scrubbed (the store scrubs every event and title); replies are
-//! markdown whose links open nothing but a plain web address, a column on another machine
-//! included ([`crate::chat::view::guard_links`]).
-
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -35,47 +10,35 @@ use super::Generation;
 /// One column as the window draws it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ColumnView {
-    /// The thread's title.
     pub(crate) heading: String,
-    /// The agent and model, or why there is nothing (the thread is gone).
     pub(crate) detail: String,
     pub(crate) entries: Vec<Entry>,
-    /// What the column's footer says or offers.
     pub(crate) keep: KeepState,
 }
 
 /// A column's footer: Keep This One, or what was decided.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum KeepState {
-    /// Nothing to offer or say.
     #[default]
     None,
-    /// Keep This One, which calls the caller back ([`CompareWindow::connect_keep`]).
     Offered,
-    /// This one was kept.
     Kept,
-    /// This one is archived.
     Archived,
 }
 
 /// What [`CompareWindow::show`] draws.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CompareContent {
-    /// Under the window's title: what is compared from where.
     pub(crate) subtitle: String,
     pub(crate) columns: Vec<ColumnView>,
-    /// Said in place of the rows when no column has anything.
     pub(crate) empty: String,
 }
 
 /// One column of the Changes tab: what changed in a thread's folder since its starting point.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ChangesState {
-    /// The folder is not in a git repository.
     NotRepo,
-    /// Why there is nothing to show (no starting point, git busy, the folder gone).
     Unavailable(String),
-    /// The diff from the starting point to the folder as it is now.
     Ready(crate::git::TabDiff),
 }
 
@@ -89,12 +52,8 @@ pub(crate) struct ChangesColumn {
 /// What [`CompareWindow::show_changes`] draws.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ChangesContent {
-    /// Said above the columns: what the diffs can and cannot tell (one folder shared).
     pub(crate) note: Option<String>,
-    /// True when the sides share one working folder, so overlapping paths are not "changed on
-    /// both sides".
     pub(crate) shared: bool,
-    /// One column per side, or a single one standing for several that are one and the same.
     pub(crate) columns: Vec<ChangesColumn>,
 }
 
@@ -133,7 +92,6 @@ struct Inner {
     window: adw::Window,
     title: adw::WindowTitle,
     stack: gtk4::Stack,
-    /// Switches between the Transcripts and Changes tabs; shown once a Changes read has begun.
     switcher: adw::ViewSwitcher,
     changes: gtk4::Stack,
     changes_generation: Generation,
@@ -141,8 +99,6 @@ struct Inner {
     generation: Generation,
     on_refresh: RefCell<Option<Refresh>>,
     on_keep: RefCell<Option<Keep>>,
-    /// The window's own hold on itself, so it lives (and Refresh works) with no caller keeping
-    /// it: let go once its `adw::Window` is destroyed (closed, or its parent gone).
     kept: RefCell<Option<CompareWindow>>,
 }
 
@@ -203,9 +159,7 @@ impl CompareWindow {
             .content(&toolbar)
             .build();
         window.add_css_class("compare-window");
-        // A dialog over the window closes on a press outside it, as Escape does.
         crate::dialogs::close_dialogs_on_outside_click(&window);
-        // The thread window closing takes this one with it.
         let watch = RefCell::new(Some(parent.connect_destroy(glib::clone!(
             #[weak]
             window,
@@ -231,8 +185,6 @@ impl CompareWindow {
             kept: RefCell::new(None),
         });
         *inner.kept.borrow_mut() = Some(Self(inner.clone()));
-        // Let go once it is closed (or destroyed with its parent). GTK holds the window
-        // through its own signal, so the last hold may go here.
         let release = {
             let weak = Rc::downgrade(&inner);
             move || {
@@ -507,8 +459,6 @@ fn keep_footer(
                     .css_classes(["compare-keep"])
                     .build();
                 let keep = keep.clone();
-                // Both columns' buttons go insensitive at once: one Keep at a time, until the
-                // caller reads the pair again.
                 button.connect_clicked(move |button| {
                     let mut sibling = button.parent().and_then(|grid| grid.first_child());
                     while let Some(widget) = sibling {
@@ -690,7 +640,6 @@ fn entry_widget(entry: &Entry) -> gtk4::Widget {
                 .selectable(true)
                 .css_classes(["compare-reply"])
                 .build();
-            // A path in a reply is no file to open from here.
             crate::chat::view::guard_links(&reply);
             reply.upcast()
         }
@@ -807,15 +756,12 @@ pub(crate) mod tests {
                 "{expected:?} in {texts:#?}"
             );
         }
-        // Turn 2 has only the left column; the right one says so, in the same row.
         let cells = crate::testutil::find_all_by_class::<gtk4::Box>(&root, "compare-cell");
         assert_eq!(cells.len(), 4, "two rows of two cells");
         let problems = crate::testutil::button_problems(&root, 24);
         assert!(problems.is_empty(), "{problems:#?}");
         let unlabelled = crate::testutil::icon_only_without_label(&root);
         assert!(unlabelled.is_empty(), "{unlabelled:#?}");
-        // The footer: Keep This One where offered, calling back with its column; what was
-        // decided elsewhere.
         assert!(crate::testutil::label_texts(&root)
             .iter()
             .any(|t| t == "Archived"));
@@ -830,7 +776,6 @@ pub(crate) mod tests {
         keeps[0].emit_clicked();
         assert_eq!(kept_column.get(), Some(0));
         assert!(!keeps[0].is_sensitive(), "one Keep at a time");
-        // Refresh asks the caller to read again, and waits for that read.
         let refresh = crate::testutil::find_all::<gtk4::Button>(&root)
             .into_iter()
             .find(|b| b.icon_name().as_deref() == Some("at-view-refresh-symbolic"))
@@ -844,7 +789,6 @@ pub(crate) mod tests {
         assert!(crate::testutil::label_texts(&root)
             .iter()
             .any(|t| t == "the store is busy"));
-        // Nothing in either column: the empty note, never a blank window.
         let empty = CompareContent {
             columns: content
                 .columns
@@ -867,7 +811,6 @@ pub(crate) mod tests {
             texts.iter().any(|t| t == "Nothing yet"),
             "each column's summary"
         );
-        // The Changes tab: hidden until a read of it begins, then only its newest read draws.
         let switcher =
             crate::testutil::find_first::<adw::ViewSwitcher>(&root).expect("the tab switcher");
         assert!(
@@ -946,7 +889,6 @@ pub(crate) mod tests {
         let buffer = view.buffer();
         let shown = buffer.text(&buffer.start_iter(), &buffer.end_iter(), false);
         assert!(shown.contains("+new"), "{shown}");
-        // Live theme switch recolours open read-only diff views.
         let before_added = buffer
             .tag_table()
             .lookup("added")
@@ -965,7 +907,6 @@ pub(crate) mod tests {
             crate::config::ThemePair::default(),
         );
 
-        // Two shared-folder columns never say "Changed on both sides".
         let shared_two = ChangesContent {
             note: Some("One folder.".into()),
             shared: true,
@@ -989,7 +930,6 @@ pub(crate) mod tests {
             "shared folder suppresses 'Changed on both sides'"
         );
 
-        // Both sides changed one path in separate folders: named once, above the columns.
         let both = ChangesContent {
             note: None,
             shared: false,
@@ -1020,7 +960,6 @@ pub(crate) mod tests {
         let unnamed = crate::testutil::icon_only_without_label(&root);
         assert!(unnamed.is_empty(), "{unnamed:#?}");
 
-        // Nobody else holds it: Refresh still reaches the caller while the window is open.
         let shown = window.window().clone();
         drop(window);
         assert!(
@@ -1033,7 +972,6 @@ pub(crate) mod tests {
             2,
             "Refresh works with no caller holding the window"
         );
-        // Closed, it lets go of itself.
         shown.close();
         assert!(
             crate::testutil::pump_until(&ctx, 10, || alive.upgrade().is_none()),

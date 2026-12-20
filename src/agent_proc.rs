@@ -1,14 +1,3 @@
-//! Transport for one agent process, on the GTK main loop (gio, no threads, no tokio).
-//!
-//! [`AgentProcess`] spawns the agent with `gio::SubprocessLauncher`, reads its stdout and stderr
-//! in chunks split into lines of a capped length inside `glib::spawn_future_local`, queues
-//! stdin writes in order, and reports the exit once both pipes have drained (so the last frames
-//! always reach the adapter before `SessionExited`). Nothing here blocks the main thread and
-//! nothing panics on an I/O error: a failure is logged and surfaces as an exit.
-//!
-//! Logging never includes argv, prompt or frame bodies (they may hold secrets); only the program's
-//! file name, the pid and the exit code.
-
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::OsStr;
@@ -22,44 +11,29 @@ use gtk4::glib;
 use tracing::{debug, info, warn};
 
 const IO_PRIORITY: glib::Priority = glib::Priority::DEFAULT;
-/// The most one read of an agent's pipe takes.
 const READ_CHUNK: usize = 64 * 1024;
 const SIGINT: i32 = 2;
 const SIGTERM: i32 = 15;
 const SIGKILL: i32 = 9;
-/// How long a process may ignore SIGTERM before it is killed.
 const TERM_GRACE: Duration = Duration::from_secs(3);
-/// After the process exits, how long a pipe held open by a grandchild may delay the exit report.
 const EXIT_DRAIN: Duration = Duration::from_secs(2);
-/// After a failed write to stdin, how long the process has to be seen exiting (which the exit
-/// report then says) before the failure is reported for a process that is still running.
 const WRITE_FAILURE_GRACE: Duration = Duration::from_secs(1);
-/// How long quitting the app waits for its agents to leave after SIGTERM.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
-/// The longest a stopped agent can take to be reported gone, by design: it ignores SIGTERM for
-/// the whole [`TERM_GRACE`] before SIGKILL, then its pipes take the whole [`EXIT_DRAIN`]. A test
-/// that waits for a stop must allow more than this, or the designed fallback reads as a hang.
 #[cfg(test)]
 pub(crate) const STOP_WORST_CASE: Duration =
     Duration::from_secs(TERM_GRACE.as_secs() + EXIT_DRAIN.as_secs());
 
 thread_local! {
-    /// Process groups of the agents not yet seen to exit, for [`terminate_all`].
     static LIVE: RefCell<Vec<i32>> = const { RefCell::new(Vec::new()) };
 }
 
 /// What to run.
 #[derive(Debug, Clone, Default)]
 pub struct SpawnSpec {
-    /// Program first. Looked up in `PATH` when it has no slash.
     pub argv: Vec<String>,
     pub cwd: Option<String>,
-    /// Added to the user's own environment (which is inherited), overriding on conflict.
     pub env: Vec<(String, String)>,
-    /// Removed from the inherited environment before `env` is applied (a launching agent
-    /// session's own markers, the config's `clear_env`).
     pub unset: Vec<String>,
-    /// A model server's key file the process reads ([`write_key_file`]): kept until it exits.
     pub key_file: KeyFileHold,
 }
 
@@ -72,19 +46,14 @@ type LongLineCallback = Rc<dyn Fn()>;
 /// ([`ExitWatch`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StopPhase {
-    /// Running, and nobody asked it to stop.
     Running,
-    /// Sent SIGTERM; waiting for it to leave on its own.
     Stopping,
-    /// It ignored SIGTERM past the grace (or the user would not wait): sent SIGKILL.
     Killing,
-    /// Gone (reaped).
     Exited,
 }
 
 struct Shared {
     subprocess: gio::Subprocess,
-    /// The process id, which is also its process group id (it is a session leader).
     pid: Option<i32>,
     stdin: Option<gio::OutputStream>,
     queue: RefCell<VecDeque<String>>,
@@ -92,21 +61,15 @@ struct Shared {
     stdin_dead: Cell<bool>,
     exited: Cell<bool>,
     readers_open: Cell<u8>,
-    /// The pipe readers, to cancel the ones still waiting when the exit drain is over.
     readers: RefCell<Vec<glib::JoinHandle<()>>>,
-    /// `Some` once the process has been reaped; the inner option is the exit code.
     exit_code: Cell<Option<Option<i32>>>,
     on_exit: RefCell<Option<ExitCallback>>,
     on_write_failure: RefCell<Option<WriteFailureCallback>>,
     on_long_line: RefCell<Option<LongLineCallback>>,
     name: String,
-    /// SIGTERM was sent ([`terminate`]).
     stopping: Cell<bool>,
-    /// SIGKILL was sent.
     killed: Cell<bool>,
-    /// Told of every phase change ([`ExitWatch::connect_phase`]); dropped once it has exited.
     watchers: RefCell<Vec<PhaseCallback>>,
-    /// The model server's key file this process reads: dropped (removed) when it exits.
     key_file: RefCell<KeyFileHold>,
 }
 
@@ -153,7 +116,6 @@ impl Shared {
     /// pid could be reused). Upgrade path: a cgroup (`systemd-run --user --scope`).
     fn signal(&self, signal: i32) {
         if let Some(pid) = self.pid {
-            // SAFETY: kill(2) with a negative pid signals that process group; no memory is touched.
             if unsafe { libc::kill(-pid, signal) } == 0 {
                 return;
             }
@@ -183,7 +145,6 @@ impl Shared {
 
 /// This process's id, read before forking for [`die_with_app`].
 fn app_pid() -> libc::pid_t {
-    // A pid fits pid_t (the kernel's own type); never 0 for a running process.
     libc::pid_t::try_from(std::process::id()).unwrap_or(0)
 }
 
@@ -197,10 +158,8 @@ fn app_pid() -> libc::pid_t {
 /// context), which lives as long as the app. Elsewhere this does nothing.
 fn die_with_app(parent: libc::pid_t) {
     #[cfg(target_os = "linux")]
-    // SAFETY: prctl, getppid and _exit are async-signal-safe and touch no shared memory.
     unsafe {
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong);
-        // The app died between the fork and here: no signal will come, so do not start.
         if libc::getppid() != parent {
             libc::_exit(1);
         }
@@ -240,12 +199,9 @@ impl AgentProcess {
         let Some(program) = spec.argv.first() else {
             return Err("empty command line".to_owned());
         };
-        // No argv, environment or folder can hold a NUL: gio would panic making a C string of
-        // it. Refused here, so a value an agent reported can never take the app down.
         if nul_in_spec(spec) {
             return Err("the command line holds a NUL character".to_owned());
         }
-        // A model server's key helper that was never bound to its key file: refused, never run.
         if agent_core::provider::needs_key_file(&spec.argv) {
             return Err("the model server's key was not prepared for this start".to_owned());
         }
@@ -260,12 +216,8 @@ impl AgentProcess {
         if let Some(cwd) = &spec.cwd {
             launcher.set_cwd(cwd);
         }
-        // Own session and process group, so the agent's tool children can be signalled with it
-        // (and a terminal Ctrl-C aimed at the app does not reach them). `setsid` is
-        // async-signal-safe, which is all the post-fork child may call.
         let parent = app_pid();
         launcher.set_child_setup(move || {
-            // SAFETY: setsid(2) takes no arguments and touches no memory.
             unsafe {
                 libc::setsid();
             }
@@ -426,7 +378,6 @@ impl Drop for AgentProcess {
 }
 
 fn terminate(shared: &Rc<Shared>) {
-    // Already gone, or already on its way out (a second terminate would arm a second timer).
     if shared.exited.get() || shared.stopping.get() || shared.killed.get() {
         return;
     }
@@ -455,7 +406,6 @@ fn terminate(shared: &Rc<Shared>) {
 pub fn terminate_all() {
     let groups = LIVE.with(|l| std::mem::take(&mut *l.borrow_mut()));
     let signal_group = |pid: i32, signal: i32| {
-        // SAFETY: kill(2) with a negative pid signals that process group; no memory is touched.
         unsafe { libc::kill(-pid, signal) };
     };
     let groups: Vec<i32> = groups
@@ -481,7 +431,6 @@ pub fn terminate_all() {
                 if state != 'Z' {
                     warn!(pid, "agent ignored SIGTERM on quit; killing it");
                 }
-                // Also takes any tool child still in the group with it.
                 signal_group(*pid, SIGKILL);
             }
         }
@@ -537,7 +486,6 @@ fn spawn_reader(
                         }
                     }
                 }
-                // One line per turn of the main loop, so a burst never holds it.
                 if !chunk.is_empty() {
                     glib::timeout_future_with_priority(IO_PRIORITY, Duration::ZERO).await;
                 }
@@ -566,7 +514,6 @@ fn spawn_waiter(shared: Rc<Shared>) {
             LIVE.with(|l| l.borrow_mut().retain(|p| *p != pid));
         }
         shared.exited.set(true);
-        // Its key file is read by it alone.
         drop(shared.key_file.take());
         shared.queue.borrow_mut().clear();
         shared.exit_code.set(Some(code));
@@ -574,10 +521,7 @@ fn spawn_waiter(shared: Rc<Shared>) {
         if shared.readers_open.get() == 0 {
             shared.finish();
         } else {
-            // A grandchild may still hold a pipe open; do not wait for it forever.
             glib::timeout_future(EXIT_DRAIN).await;
-            // What it writes from here on belongs to no one: stop reading it, before the exit
-            // is reported.
             for reader in shared.readers.take() {
                 reader.abort();
             }
@@ -628,7 +572,6 @@ fn report_write_failure(shared: Rc<Shared>, why: String) {
     });
 }
 
-/// How long `agy models` / `agy -p /usage` may take (shared by the catalogue and the usage probe).
 pub const AGY_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// The environment an agent's processes get beyond the user's own: what its profile adds (the env
@@ -641,8 +584,6 @@ pub struct AgentEnv {
     pub unset: Vec<String>,
 }
 
-/// Names the variables but never shows their values: an env file or a model provider puts keys
-/// here.
 impl std::fmt::Debug for AgentEnv {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AgentEnv")
@@ -747,8 +688,6 @@ pub async fn write_key_file_in(
 
 #[cfg(test)]
 thread_local! {
-    /// Where this test thread's key files go, instead of the real runtime directory: an `Err`
-    /// stands for an unusable one.
     pub static TEST_KEY_ROOT: RefCell<Option<Result<std::path::PathBuf, String>>> =
         const { RefCell::new(None) };
 }
@@ -767,7 +706,6 @@ fn key_root() -> Result<std::path::PathBuf, String> {
     )
 }
 
-/// This app instance's claims on key folders (one, but for tests), each holding its lock.
 static INSTANCES: std::sync::Mutex<
     Vec<(
         std::path::PathBuf,
@@ -867,15 +805,11 @@ pub async fn run_side(
 pub struct SideOutput {
     pub stdout: String,
     pub stderr: String,
-    /// It exited with status 0 (never after a timeout).
     pub ok: bool,
-    /// It was still running at the timeout, and was killed.
     pub timed_out: bool,
 }
 
-/// How long a killed side process's pipes may stay open (a helper it started holding them).
 const PIPE_GRACE: Duration = Duration::from_secs(1);
-/// The most of each stream a side process keeps; the rest is read and dropped.
 const SIDE_OUTPUT_CAP: usize = 1 << 20;
 
 /// [`run_side`] with both streams, read as they arrive: a process killed at `timeout` still
@@ -898,7 +832,6 @@ pub async fn run_side_full(
     let name = Path::new(program)
         .file_name()
         .map_or_else(|| program.clone(), |n| n.to_string_lossy().into_owned());
-    // Neither STDIN_PIPE nor STDIN_INHERIT: GIO gives the child /dev/null.
     let launcher = gio::SubprocessLauncher::new(
         gio::SubprocessFlags::STDOUT_PIPE | gio::SubprocessFlags::STDERR_PIPE,
     );
@@ -919,9 +852,6 @@ pub async fn run_side_full(
             };
         }
     };
-    // Both pipes drain at once (one left full would stall the child); each ends at EOF. What
-    // arrives goes straight into a shared buffer, so a pipe a helper holds open past the grace
-    // still yields what was printed before.
     let read = |pipe: Option<gio::InputStream>| {
         let buf = Rc::new(RefCell::new(Vec::new()));
         let sink = Rc::clone(&buf);
@@ -952,8 +882,6 @@ pub async fn run_side_full(
         warn!(program = %name, "side process timed out; killing it");
         subprocess.force_exit();
     }
-    // A reader still waiting after the grace is stopped (which cancels its read), not left to
-    // run for as long as the helper lives.
     let collect = |(mut handle, buf): (glib::JoinHandle<()>, Rc<RefCell<Vec<u8>>>)| async move {
         if glib::future_with_timeout(PIPE_GRACE, &mut handle)
             .await
@@ -1018,12 +946,10 @@ mod tests {
         }
         .launch(agent_core::adapter::Driver::Claude, Some("k-secret-1"))
         .unwrap();
-        // The process prints its environment, then waits for a line.
         let mut spec = sh("env; read l");
         spec.argv.extend(launch.args);
         spec.env = launch.env;
         spec.unset = launch.unset;
-        // An unbound helper never starts.
         in_loop(|_| assert!(AgentProcess::spawn(&spec, |_| {}, |_| {}, |_| {}).is_err()));
         let key = take_provider_key(&mut spec).expect("the launch carries the key");
         assert_eq!(key, "k-secret-1");
@@ -1044,7 +970,6 @@ mod tests {
             assert!(path.starts_with(&root));
             let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
-            // The overlay's helper prints the key from the file.
             let at = argv.iter().position(|a| a == "--settings").unwrap();
             let overlay: serde_json::Value = serde_json::from_str(&argv[at + 1]).unwrap();
             let helper = overlay["apiKeyHelper"].as_str().unwrap().to_owned();
@@ -1068,7 +993,6 @@ mod tests {
                 !env.contains("GW_KEY="),
                 "nor under the variable it was read from"
             );
-            // Gone once the process is, off the main thread.
             assert!(
                 pump_until(ctx, 10, || !path.exists()),
                 "the key file outlived it"
@@ -1090,7 +1014,6 @@ mod tests {
             assert_eq!(*out.borrow(), ["out:one", "out:two", "out:bye"]);
             assert_eq!(*err.borrow(), ["err:one", "err:two", "err:bye"]);
             assert!(!proc.is_alive());
-            // A write after the exit is dropped quietly.
             proc.write_line("late");
         });
     }
@@ -1115,7 +1038,6 @@ mod tests {
     #[test]
     fn nothing_is_read_after_the_exit_is_reported() {
         in_loop(|ctx| {
-            // The grandchild keeps the pipes open and writes once the drain window is over.
             let (_proc, out, err, exit) = start(&sh(
                 "(sleep 3; echo late; echo late >&2) & echo early; exit 0",
             ));
@@ -1147,8 +1069,6 @@ mod tests {
     #[test]
     fn interrupt_and_terminate_stop_the_process() {
         in_loop(|ctx| {
-            // A harness may start the tests with SIGINT ignored (inherited by every child);
-            // the interrupt half can only be observed when it is not.
             let sigint_ignored = std::fs::read_to_string("/proc/self/status")
                 .ok()
                 .and_then(|s| {
@@ -1161,7 +1081,6 @@ mod tests {
                 let (proc, _, _, exit) = start(&sh("exec sleep 30"));
                 proc.interrupt();
                 assert!(pump_until(ctx, 10, || exit.get().is_some()));
-                // Killed by a signal: no exit code.
                 assert_eq!(exit.get(), Some(None));
             }
 
@@ -1181,7 +1100,6 @@ mod tests {
     fn quitting_stops_every_agent_even_one_that_ignores_sigterm() {
         in_loop(|ctx| {
             let (polite, out, _, _) = start(&sh("echo $$; exec sleep 30"));
-            // SIGTERM ignored, inherited by its sleep too: only the SIGKILL ends it.
             let (stubborn, out2, _, _) =
                 start(&sh("trap '' TERM; echo $$; while :; do sleep 1; done"));
             assert!(pump_until(ctx, 10, || !out.borrow().is_empty()
@@ -1191,7 +1109,6 @@ mod tests {
                 .map(|o| o.borrow()[0].parse().expect("pid"))
                 .collect();
             let started = std::time::Instant::now();
-            // The main loop is not running here, as at shutdown.
             terminate_all();
             assert!(started.elapsed() < SHUTDOWN_GRACE + Duration::from_secs(1));
             for pid in pids {
@@ -1200,7 +1117,6 @@ mod tests {
                     "agent {pid} outlived quit"
                 );
             }
-            // Nothing is left to stop.
             assert!(LIVE.with(|l| l.borrow().is_empty()));
             drop((polite, stubborn));
         });
@@ -1220,7 +1136,6 @@ mod tests {
             let s = seen.clone();
             watch.connect_phase(move |p| s.borrow_mut().push(p));
             let started = std::time::Instant::now();
-            // As closing a thread does: the process is dropped, the watch sees it out.
             drop(proc);
             assert_eq!(watch.phase(), StopPhase::Stopping);
             assert!(pump_until(ctx, 10, || watch.phase() == StopPhase::Exited));
@@ -1233,7 +1148,6 @@ mod tests {
                 *seen.borrow(),
                 [StopPhase::Stopping, StopPhase::Killing, StopPhase::Exited]
             );
-            // Nothing is left alive, so quitting has nothing to wait for.
             assert_eq!(live_agents(), 0);
             let quit = std::time::Instant::now();
             terminate_all();
@@ -1253,7 +1167,6 @@ mod tests {
             assert_eq!(watch.phase(), StopPhase::Killing);
             assert!(pump_until(ctx, 10, || watch.phase() == StopPhase::Exited));
             assert!(started.elapsed() < TERM_GRACE, "{:?}", started.elapsed());
-            // Killing what is gone is a no-op, not a signal to a reused pid.
             watch.kill_now();
             assert_eq!(watch.phase(), StopPhase::Exited);
         });
@@ -1267,7 +1180,6 @@ mod tests {
             assert_eq!(live_agents(), 0, "an exited agent is not waited on");
             let started = std::time::Instant::now();
             terminate_all();
-            // Far below the grace it would otherwise poll for (a loaded CI runner is slow).
             assert!(started.elapsed() < Duration::from_millis(500));
             drop(proc);
         });
@@ -1276,7 +1188,6 @@ mod tests {
     #[test]
     fn terminate_takes_the_agents_tool_children_with_it() {
         in_loop(|ctx| {
-            // The "agent" starts a background child, reports its pid, and waits.
             let (proc, out, _, exit) = start(&sh("sleep 60 & echo $!; wait"));
             assert!(pump_until(ctx, 10, || !out.borrow().is_empty()));
             let child: i32 = out.borrow()[0].parse().expect("child pid");
@@ -1392,7 +1303,6 @@ mod tests {
             .trim()
             .parse()
             .expect("pid");
-        // The kill is asynchronous (SIGKILL, then the reaper): give it a moment.
         let mut gone = false;
         for _ in 0..50 {
             if is_gone(pid) {
@@ -1410,7 +1320,6 @@ mod tests {
             env: vec![("AT_SIDE_VAR".into(), "set".into())],
             unset: vec!["HOME".into()],
         };
-        // `read` returns at once only when stdin is closed or null.
         let (out, ok) = side(
             "read x; echo \"eof:$AT_SIDE_VAR:${HOME-unset}\"",
             env,

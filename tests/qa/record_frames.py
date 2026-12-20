@@ -1,37 +1,4 @@
 #!/usr/bin/env python3
-"""Record the raw structured-protocol frames of a real agent CLI into a JSONL file.
-
-Stdlib only, Python 3.11+. Durable tooling for refreshing tests/fixtures/real/*.
-
-  claude  `claude --input-format stream-json --output-format stream-json
-          --permission-prompt-tool stdio ...` (the argv agent-terminal uses)
-  codex   `codex app-server` JSON-RPC: initialize, initialized, thread/start,
-          then one turn/start per prompt
-
-Every raw line in both directions is written as one JSON object per line:
-  {"seq": N, "t": seconds, "dir": "in" | "out", "frame": {...}}
-`in` is to the agent (what the app sends), `out` is from the agent, the same
-convention as tests/support/scripted_codex.py. Text is masked (sk-..., ghp_...,
-AIza..., Bearer ..., IPv4; home, host and user names → ~, host, user) BEFORE it is written; hook frames are
-dropped and machine lists (skills, agents, plugins, MCP servers) emptied, so
-fixtures carry no trace of the recording machine. `rescrub <file>...` re-applies
-these rules to existing fixtures without running any agent. Each prompt is one real model turn;
-the run ends after the last turn. Run it ONLY inside a throwaway sandbox repo.
-
-Approval requests are answered from --decision, consumed in order (the last one
-repeats). Codex decisions are sent verbatim ("accept", "decline", "cancel",
-"acceptForSession", or a JSON object). A Codex MCP form (`mcpServer/elicitation/request`,
-which is also how Codex asks to approve an MCP tool call) takes the next decision as its
-action: "accept" (sent with empty content), "decline" or "cancel"; any other decision is
-sent as "decline". Claude decisions are
-allow | deny.
-
-Example (Codex, Ask mode, decline the first approval):
-  python3 tests/qa/record_frames.py codex --cwd /tmp/w0-sandbox \
-      --approval-policy untrusted --sandbox readOnly \
-      --prompt "Run ls -la" --decision decline --out /tmp/ask-ls.jsonl
-"""
-
 import argparse
 import getpass
 import json
@@ -53,18 +20,12 @@ MASKS = [
     (re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}"), lambda m: "user@example.com"),
 ]
 
-# Frames carrying the recording machine's state, not protocol: its hook output (session
-# context), its MCP servers' startup, its remote-control host.
 DROP_METHODS = ("hook/completed", "hook/started", "mcpServer/startupStatus/updated",
                 "remoteControl/status/changed")
 
-# Keys that describe the recording machine (its skills, agents, plugins, MCP
-# servers, memory), not the protocol. Kept as keys so the frame shape survives,
-# emptied so fixtures can ship in a public repo.
 ENV_KEYS = ("tools", "mcp_servers", "slash_commands", "commands", "agents", "skills",
             "plugins", "memory_paths", "output_style", "organization")
 
-# Machine identity, replaced longest-first: home path, host name, user name.
 IDENTITY = sorted([(str(Path.home()), "~"), (socket.gethostname(), "host"),
                    (getpass.getuser(), "user")], key=lambda p: -len(p[0]))
 
@@ -313,7 +274,7 @@ def run_codex(args, decisions):
                 elif method == "mcpServer/elicitation/request":
                     action = decisions.next("decline")
                     if action not in ("accept", "decline", "cancel"):
-                        action = "decline"  # a form takes no decision object or session scope
+                        action = "decline"
                     result = {"action": action}
                     if action == "accept":
                         result["content"] = {}
@@ -328,7 +289,7 @@ def run_codex(args, decisions):
 def main():
     if sys.argv[1:2] == ["rescrub"]:
         return rescrub(sys.argv[2:])
-    p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    p = argparse.ArgumentParser(description="Record the raw structured-protocol frames of a real agent CLI into a JSONL file.")
     p.add_argument("mode", choices=("claude", "codex"))
     p.add_argument("--cwd", required=True, help="sandbox repo; never a real project")
     p.add_argument("--out", required=True, help="JSONL path to write")

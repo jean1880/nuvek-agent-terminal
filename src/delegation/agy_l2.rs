@@ -1,9 +1,3 @@
-//! L2, the file-system part (the pure parts are `agent_core::delegation::
-//! agy_guard`). Blocking: run off the main thread.
-//!
-//! Every check fails closed: an entry that cannot be listed, a type that cannot be read, a
-//! dangling link or a limit reached withholds delegation just as a source found does.
-
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::os::unix::fs::MetadataExt;
@@ -29,7 +23,6 @@ type Discover<'a> = &'a dyn Fn(&Path) -> Result<Option<PathBuf>, String>;
 /// Where the walk may go. The app walks the real filesystem; tests bound it to a temp tree.
 struct Bounds<'a> {
     discover: Discover<'a>,
-    /// Tests only: the walk stops at this directory instead of `/`.
     stop_at: Option<&'a Path>,
 }
 
@@ -92,7 +85,6 @@ fn searched_directories(cwd: &Path, bounds: &Bounds<'_>) -> Result<Vec<PathBuf>,
     }
     let physical = std::fs::canonicalize(cwd).map_err(|_| L2Refusal::DiscoveryFailed)?;
     if physical != cwd {
-        // The caller promised a physical path; a link on the way means it is not one.
         return Err(L2Refusal::DiscoveryFailed);
     }
     let toplevel = (bounds.discover)(&physical)
@@ -148,11 +140,9 @@ fn scan_directory(dir: &Path, cwd: &Path, limits: &Limits) -> Result<(), L2Refus
     if !present(&agents, cwd)? {
         return Ok(());
     }
-    // Follow a linked `.agents`; a dangling one withholds.
     let meta =
         std::fs::metadata(&agents).map_err(|_| L2Refusal::Unreadable(shown(&agents, cwd)))?;
     if !meta.is_dir() {
-        // agy reads `.agents` as a directory; a plain file there declares nothing.
         return Ok(());
     }
     scan_tree(&agents, cwd, limits)
@@ -165,7 +155,6 @@ fn scan_tree(agents: &Path, cwd: &Path, limits: &Limits) -> Result<(), L2Refusal
     let unreadable = |p: &Path| L2Refusal::Unreadable(shown(p, cwd));
     let root_meta = std::fs::metadata(agents).map_err(|_| unreadable(agents))?;
     let mut seen: HashSet<(u64, u64)> = HashSet::from([(root_meta.dev(), root_meta.ino())]);
-    // (the path shown for findings, the path read, depth below `.agents`)
     let mut stack: Vec<(PathBuf, PathBuf, u32)> = vec![(agents.to_path_buf(), agents.into(), 0)];
     let mut entries: u32 = 0;
     while let Some((logical, real, depth)) = stack.pop() {
@@ -184,7 +173,6 @@ fn scan_tree(agents: &Path, cwd: &Path, limits: &Limits) -> Result<(), L2Refusal
             let kind = entry.file_type().map_err(|_| unreadable(&logical_child))?;
             let real_child = entry.path();
             let (is_dir, next_real) = if kind.is_symlink() {
-                // A dangling link, or one whose target cannot be read, withholds.
                 let meta =
                     std::fs::metadata(&real_child).map_err(|_| unreadable(&logical_child))?;
                 if meta.is_dir() {
@@ -202,7 +190,7 @@ fn scan_tree(agents: &Path, cwd: &Path, limits: &Limits) -> Result<(), L2Refusal
             }
             let meta = std::fs::metadata(&next_real).map_err(|_| unreadable(&logical_child))?;
             if !seen.insert((meta.dev(), meta.ino())) {
-                continue; // a cycle, or a directory reached twice: already scanned
+                continue;
             }
             if depth + 1 > limits.l2_scan_depth {
                 return Err(L2Refusal::ScanLimit);
@@ -221,9 +209,7 @@ mod tests {
 
     struct Tree {
         _tmp: tempfile::TempDir,
-        /// The canonical temp root: the walk's injected bound.
         root: PathBuf,
-        /// `<root>/a/b/c`, the launch's cwd.
         cwd: PathBuf,
         home: PathBuf,
     }
@@ -291,7 +277,6 @@ mod tests {
     #[test]
     fn a_non_git_walk_reaches_the_root_bound() {
         let t = Tree::new();
-        // Above the cwd, at the very top of the walk.
         t.touch(".agents/mcp_config.json");
         assert_eq!(
             t.scan(&t.input(), &Limits::default()),
@@ -342,7 +327,6 @@ mod tests {
         let t = Tree::new();
         let repo = t.root.join("a");
         agent_kit::test_support::git(&repo, &["init", "-q"]);
-        // Above the toplevel: not searched.
         t.touch(".agents/mcp_config.json");
         let real = |d: &Path| real_discover(d);
         let bounds = Bounds {
@@ -350,7 +334,6 @@ mod tests {
             stop_at: None,
         };
         assert_eq!(scan_with(&t.input(), &Limits::default(), &bounds), Ok(()));
-        // At the toplevel: searched.
         t.touch("a/.agents/plugins.txt");
         assert_eq!(
             scan_with(&t.input(), &Limits::default(), &bounds),
@@ -371,7 +354,6 @@ mod tests {
                 "{name}"
             );
         }
-        // `sidecars` as a directory, too.
         let t = Tree::new();
         fs::create_dir_all(t.cwd.join(".agents/sidecars")).expect("mkdir");
         assert_eq!(
@@ -406,7 +388,6 @@ mod tests {
         symlink(&agents, agents.join("x/loop")).expect("symlink");
         symlink(&agents, agents.join("self")).expect("symlink");
         assert_eq!(t.scan(&t.input(), &Limits::default()), Ok(()));
-        // A linked directory outside the tree is scanned through the link.
         let outside = t.root.join("elsewhere/plug");
         fs::create_dir_all(&outside).expect("mkdir");
         fs::write(outside.join("hooks.json"), b"{}").expect("write");
@@ -430,7 +411,7 @@ mod tests {
             Err(L2Refusal::Unreadable(".agents/gone".into()))
         );
         if running_as_root() {
-            return; // root reads a 000 directory
+            return;
         }
         let t = Tree::new();
         let locked = t.cwd.join(".agents/locked");
@@ -505,7 +486,6 @@ mod tests {
             t.scan(&none, &Limits::default()),
             Err(L2Refusal::HomeMismatch)
         );
-        // A link to the verified home is the same home.
         let link = t.root.join("home-link");
         symlink(&t.home, &link).expect("symlink");
         let mut linked = t.input();

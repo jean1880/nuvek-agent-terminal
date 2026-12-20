@@ -1,7 +1,3 @@
-//! Transcript row widgets: bubbles, markdown, reasoning, tool cards, approvals, questions and
-//! the inline dividers. Each row is built once from its [`Item`] and then updated in place, so
-//! a streaming message only touches the widgets of the blocks that changed.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -37,44 +33,32 @@ pub enum RowEvent {
     Answer {
         request: String,
         answers: Value,
-        /// `{question: {"preview"?, "notes"?}}` for the questions that have either; `None` otherwise.
         annotations: Option<Value>,
     },
-    /// A form card was submitted (`content` is what the form's check returned) or declined.
     Form {
         request: String,
         action: agent_core::form::FormAction,
         content: Option<Value>,
     },
-    /// A quick-reply chip was chosen: its text goes in the composer, nothing is sent.
     QuickReply {
         text: String,
     },
-    /// "Dismiss" on the quick-reply chips.
     DismissQuickReplies,
-    /// "Don't suggest these" on the quick-reply chips.
     StopQuickReplies,
-    /// A turn's changes row asked for the Changes panel.
     ShowChanges,
-    /// A file-change card was asked to show its diff.
     LoadDiff {
         id: String,
     },
-    /// A file-change card's "Open in ‹tool›".
     OpenDiff {
         id: String,
     },
-    /// A file-change card's "Open in ‹editor›".
     OpenEditor {
         id: String,
     },
-    /// A file a read's card or a reply's link named, to open in the editor at its line.
     OpenLocation {
         location: agent_kit::editor::Location,
     },
-    /// A comment written on a file-change card's diff, for the thread's review.
     ReviewComment(super::CardComment),
-    /// An image in item `item` was opened: the viewer shows it among the thread's images.
     OpenImage {
         item: String,
         image: agent_core::attachment::AttachmentRef,
@@ -94,7 +78,6 @@ fn image_opener(sink: &RowSink, item: &str) -> super::images::Open {
     })
 }
 
-/// Why a file-change card's diff takes no comment when it is the agent's own edit.
 pub const AGENT_EDIT_NO_COMMENTS: &str = "This is the agent's own account of its edit, not a diff \
      of the file: comment on the file in the Changes panel";
 
@@ -136,7 +119,6 @@ pub fn content_label(text: &str, classes: &[&str]) -> gtk4::Label {
 /// sub-agents. Built by [`collapsible`].
 pub struct Collapsible {
     pub card: gtk4::Box,
-    /// The header button and the body it opens: wired up already; kept for tests to drive.
     #[cfg_attr(not(test), allow(dead_code))]
     pub toggle: gtk4::Button,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -270,10 +252,6 @@ pub(super) fn mono(text: &str) -> gtk4::Label {
     l
 }
 
-// ---------------------------------------------------------------------------------------------
-// Markdown blocks
-// ---------------------------------------------------------------------------------------------
-
 /// Where a label's file links go: set once its row knows where to send them.
 pub(super) type LinkSink = Rc<RefCell<Option<Rc<dyn Fn(agent_kit::editor::Location)>>>>;
 
@@ -287,9 +265,6 @@ pub(super) fn route_file_links(label: &gtk4::Label, links: &LinkSink) {
     label.connect_activate_link(move |label, uri| {
         use agent_kit::editor::LinkAction;
         match agent_kit::editor::link_action(uri) {
-            // In a thread on another machine, a link the other machine wrote reaches this one's
-            // handler only when it is a plain web link (no `mailto:`, no `user@` authority, no
-            // hidden characters).
             LinkAction::System if !system_link_allowed(label, uri) => glib::Propagation::Stop,
             LinkAction::System => glib::Propagation::Proceed,
             LinkAction::Refuse => glib::Propagation::Stop,
@@ -404,7 +379,6 @@ impl BlockWidget {
                 },
                 Block::Code { lang: b, text },
             ) if a == b => {
-                // Code still streaming is added at the end, so only that is highlighted.
                 match text.strip_prefix(shown.as_str()) {
                     Some(more) => buffer.insert(&mut buffer.end_iter(), more),
                     None => buffer.set_text(text),
@@ -417,8 +391,6 @@ impl BlockWidget {
     }
 }
 
-/// GtkSourceView scheme ids tried in order, for a dark window and for a light one. Which are
-/// installed varies by system.
 const DARK_SCHEMES: [&str; 4] = ["Adwaita-dark", "oblivion", "cobalt", "classic-dark"];
 const LIGHT_SCHEMES: [&str; 4] = ["Adwaita", "classic", "kate", "tango"];
 
@@ -439,11 +411,8 @@ fn current_scheme() -> Option<sourceview5::StyleScheme> {
 }
 
 thread_local! {
-    /// Every source buffer that follows the palette, so a change of theme re-schemes the ones
-    /// already built. Weak: a closed thread's buffers drop out.
     static SOURCE_BUFFERS: RefCell<Vec<glib::WeakRef<sourceview5::Buffer>>> =
         const { RefCell::new(Vec::new()) };
-    /// Every markdown view, for the same reason.
     static MARKDOWN_VIEWS: RefCell<Vec<std::rc::Weak<MarkdownInner>>> =
         const { RefCell::new(Vec::new()) };
 }
@@ -479,11 +448,8 @@ fn prune_due(len: usize) -> bool {
 /// What a markdown view does about a palette change.
 #[derive(Debug, PartialEq, Eq)]
 enum Refresh {
-    /// Parsed under the colours in use, or nothing to parse.
     Current,
-    /// On screen: parse again now.
     Now,
-    /// Not on screen: stays stale until it is mapped.
     Later,
 }
 
@@ -620,12 +586,8 @@ pub struct MarkdownInner {
     root: gtk4::Box,
     blocks: RefCell<Vec<(Block, BlockWidget)>>,
     source: RefCell<String>,
-    /// Where a longer text may be parsed from: the blocks before it stand.
     resume: std::cell::Cell<Option<markdown::Resume>>,
-    /// The palette generation the blocks were last parsed under: Pango markup carries its
-    /// colours, so a newer palette makes them stale.
     generation: std::cell::Cell<u64>,
-    /// Where its file links go ([`route_file_links`]); nowhere until [`Self::send_links_to`].
     links: LinkSink,
 }
 
@@ -656,7 +618,6 @@ impl MarkdownView {
                 all.retain(|v| v.strong_count() > 0);
             }
         });
-        // A view hidden when the theme changed is parsed again as it comes on screen.
         let weak = std::rc::Rc::downgrade(&inner);
         inner.root.connect_map(move |_| {
             if let Some(view) = weak.upgrade() {
@@ -708,7 +669,6 @@ impl MarkdownInner {
         if *self.source.borrow() == text && self.generation.get() == generation {
             return;
         }
-        // Only text that goes on from the last, under the same colours, keeps its blocks.
         if self.generation.get() != generation || !text.starts_with(&*self.source.borrow()) {
             self.resume.set(None);
         }
@@ -747,7 +707,6 @@ impl MarkdownInner {
                 .take_while(|((old, _), new)| old == *new)
                 .count();
         let total = kept + tail.len();
-        // Update the remaining blocks in place where the kind still matches, else rebuild.
         let mut i = common;
         while i < total {
             let new = &tail[i - kept];
@@ -782,11 +741,6 @@ impl MarkdownInner {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Rows
-// ---------------------------------------------------------------------------------------------
-
-/// The most characters of a tool's title a row's accessible name keeps.
 const ROW_LABEL_TITLE: usize = 80;
 
 /// A transcript row's root: a list item of the transcript's list, which a screen reader steps
@@ -829,7 +783,6 @@ pub fn row_label(body: &Body) -> String {
         Body::Assistant { driver, .. } => driver.info().label.to_owned(),
         Body::Reasoning { .. } => "Reasoning".to_owned(),
         Body::Tool(tool) => {
-            // Agent-supplied: redacted and made one plain line, as announcements are.
             let title = agent_core::a11y_announce::plain(&tool.title, ROW_LABEL_TITLE);
             if title.is_empty() {
                 "Tool".to_owned()
@@ -863,12 +816,9 @@ pub fn row_busy(body: &Body) -> bool {
 pub enum Row {
     User {
         root: gtk4::Box,
-        /// The bubble: the images (when any) above the text.
         bubble: gtk4::Box,
-        /// Where the image group goes; rebuilt only when the refs change.
         images: gtk4::Box,
         shown: RefCell<Vec<String>>,
-        /// Opens one of them among the thread's images.
         open: super::images::Open,
         text: gtk4::Label,
         scheduled_badge: gtk4::Label,
@@ -877,7 +827,6 @@ pub enum Row {
         root: gtk4::Box,
         md: MarkdownView,
         caret: gtk4::Label,
-        /// The local images the reply named, under its text.
         images: gtk4::Box,
         shown: RefCell<Vec<String>>,
         open: super::images::Open,
@@ -885,7 +834,6 @@ pub enum Row {
     Reasoning(ReasoningRow),
     Tool(ToolCard),
     Static(gtk4::Widget),
-    /// An agent or model switch divider: its words change when the new agent names its model.
     Switch {
         root: gtk4::Widget,
         words: gtk4::Label,
@@ -894,8 +842,6 @@ pub enum Row {
     Question(QuestionCardWidget),
     Form(FormCardWidget),
     Plan {
-        /// The list item that holds the expander, which keeps its own role (a button that
-        /// expands).
         item: gtk4::Box,
         root: gtk4::Expander,
         steps: gtk4::Box,
@@ -1010,8 +956,6 @@ impl Row {
             Body::Plan { .. } => {
                 let holder = list_item(gtk4::Orientation::Vertical, 0);
                 let root = gtk4::Expander::new(None);
-                // The title wraps, so a long one ("Plan ended with unfinished steps") at a large
-                // text scale never sets the thread's minimum width.
                 let title = label("", &[]);
                 wrap_words(&title);
                 title.set_xalign(0.0);
@@ -1075,7 +1019,6 @@ impl Row {
             Self::Question(q) if q.submit.is_visible() && q.options.is_sensitive() => {
                 q.options.clone().upcast::<gtk4::Widget>()
             }
-            // The first field, else the first button: the user asked to be taken here.
             Self::Form(f) => return f.focus_first(),
             _ => return false,
         };
@@ -1107,7 +1050,6 @@ impl Row {
     }
 
     pub fn update(&self, item: &Item) {
-        // Named for a screen reader by its author or kind, and busy while it grows.
         let widget = self.widget();
         widget.update_property(&[gtk4::accessible::Property::Label(&row_label(&item.body))]);
         widget.update_state(&[gtk4::accessible::State::Busy(row_busy(&item.body))]);
@@ -1129,15 +1071,12 @@ impl Row {
                     attachments,
                 },
             ) => {
-                // The prompt a busy switch sent for the user is a marker, not their bubble; the
-                // tooltip keeps what the agent was told.
                 let continuation = super::model::is_switch_continuation(text);
                 l.set_text(if continuation {
                     CONTINUATION_MARKER
                 } else {
                     text
                 });
-                // An image alone is a whole message: no empty line under it.
                 l.set_visible(continuation || !text.trim().is_empty() || attachments.is_empty());
                 let ids: Vec<String> = attachments.iter().map(|r| r.id.clone()).collect();
                 if *shown.borrow() != ids {
@@ -1324,9 +1263,6 @@ pub fn compaction_text(manual: bool, before: u64, after: Option<u64>) -> String 
     }
 }
 
-/// The divider's text. Back on an agent the thread used before, it says the session is new (from
-/// a summary): the earlier session is not resumed, and "Continued in" read as if it were.
-/// What the transcript shows in place of [`crate::chat::SWITCH_CONTINUATION`].
 pub const CONTINUATION_MARKER: &str = "↻ Continuing the interrupted task after the switch";
 const SENT_FOR_YOU: &str = "Sent for you after the switch. The agent was told:";
 
@@ -1467,7 +1403,6 @@ fn divider_parts(text: &str, class: &str, driver: Option<Driver>) -> (gtk4::Widg
     if let Some(d) = driver {
         pill.append(&brand_image(d));
     }
-    // Wraps: a long model name must not set the transcript's minimum width.
     let words = content_label(text, &["divider-text"]);
     wrap_words(&words);
     words.set_justify(gtk4::Justification::Center);
@@ -1479,22 +1414,15 @@ fn divider_parts(text: &str, class: &str, driver: Option<Driver>) -> (gtk4::Widg
     (root.upcast(), words)
 }
 
-// ---------------------------------------------------------------------------------------------
-// Reasoning
-// ---------------------------------------------------------------------------------------------
-
 pub struct ReasoningRow {
     root: gtk4::Box,
     toggle: gtk4::Button,
     title: gtk4::Label,
     chevron: gtk4::Image,
     revealer: gtk4::Revealer,
-    /// The text, one wrapping label per paragraph (see [`Self::show_text`]).
     body: gtk4::Box,
     paragraphs: RefCell<Vec<gtk4::Label>>,
-    /// The markdown source each paragraph label shows, to re-render only what changed.
     sources: RefCell<Vec<String>>,
-    /// Where the paragraphs' file links go.
     links: LinkSink,
 }
 
@@ -1579,9 +1507,6 @@ impl ReasoningRow {
             self.body.append(&l);
             labels.push(l);
         }
-        // Each paragraph is markdown (Codex summaries bold their headings), rendered by the
-        // transcript's own renderer, which escapes every piece of source text. Only a paragraph
-        // whose source changed is parsed again.
         let mut sources = self.sources.borrow_mut();
         sources.resize(labels.len(), String::new());
         for ((l, source), part) in labels.iter().zip(sources.iter_mut()).zip(parts) {
@@ -1602,8 +1527,6 @@ impl ReasoningRow {
     fn update(&self, text: &str, view: &super::model::ReasoningView, expanded: bool) {
         use agent_core::event::ReasoningState;
         let text = text.trim();
-        // A block with no words yet takes no space at all, so it cannot make the transcript
-        // jump; the header's "Working…" already says the agent is busy.
         self.root.set_visible(view.visible);
         self.title.set_text(view.title);
         self.toggle.set_tooltip_text(view.hint);
@@ -1621,9 +1544,6 @@ impl ReasoningRow {
         }
         let expanded = expanded && view.expandable;
         self.chevron.set_visible(view.expandable);
-        // A collapsed card's text is not drawn, but a label in a closed revealer is still
-        // measured whenever it changes: streaming into it cost as much as into an open one. Its
-        // text is put in only while open (opening it updates the row, with all of it).
         if expanded {
             self.show_text(text);
         }
@@ -1658,22 +1578,13 @@ impl ReasoningRow {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Tool card
-// ---------------------------------------------------------------------------------------------
-
 pub struct ToolCard {
-    /// The card and, below it, the images the agent chose to show (`show_image`).
     outer: gtk4::Box,
     root: gtk4::Box,
-    /// Small thumbnails of a tool result's images, in the header (collapsed too).
     strip: gtk4::Box,
-    /// A tool result's images at full grid size, in the body.
     media: gtk4::Box,
-    /// The images the agent showed, below the card.
     shown: gtk4::Box,
     images_shown: RefCell<Vec<String>>,
-    /// Opens one of its images among the thread's images.
     open_image: super::images::Open,
     header: gtk4::Button,
     is_edit: Rc<Cell<bool>>,
@@ -1689,18 +1600,13 @@ pub struct ToolCard {
     revealer: gtk4::Revealer,
     input_box: Section,
     output_box: Section,
-    /// Kept for the tests that read its selection.
     #[cfg_attr(not(test), allow(dead_code))]
     error: gtk4::Label,
     error_box: Section,
     children: gtk4::Box,
     last_status: Cell<Option<ToolStatus>>,
-    /// What the header was last worked out from: reading a call's input again for every piece
-    /// of its output is waste.
     headed: Box<RefCell<Option<Headed>>>,
-    /// File-change cards only: "View diff" and "Open in ‹tool›", and the diff they reveal.
     diff: FileDiffUi,
-    /// Read cards only: "Open in ‹editor›" for the file the read named, at its line.
     read: ReadOpenUi,
 }
 
@@ -1710,7 +1616,6 @@ struct Headed {
     title: String,
     input: Option<serde_json::Value>,
     input_text: String,
-    /// Whether the call's input, as the body words it, has anything to show.
     has_input: bool,
 }
 
@@ -1719,7 +1624,6 @@ struct ReadOpenUi {
     bar: gtk4::Box,
     button: gtk4::Button,
     label: gtk4::Label,
-    /// The file and line the read named, as the card last showed it.
     at: Rc<RefCell<Option<agent_kit::editor::Location>>>,
 }
 
@@ -1808,12 +1712,10 @@ struct FileDiffUi {
     bar: gtk4::Box,
     toggle: gtk4::ToggleButton,
     details: gtk4::ToggleButton,
-    // Held so the widgets live as long as the card; read by the GTK checks.
     #[cfg_attr(not(test), allow(dead_code))]
     open: gtk4::Button,
     #[cfg_attr(not(test), allow(dead_code))]
     open_label: gtk4::Label,
-    /// "Open in ‹editor›", or "Open" with the system's handler when none is configured.
     #[cfg_attr(not(test), allow(dead_code))]
     editor: gtk4::Button,
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1821,10 +1723,7 @@ struct FileDiffUi {
     revealer: gtk4::Revealer,
     status: gtk4::Label,
     text: DiffText,
-    /// Where the card's events go: a comment written on its diff among them.
     sink: RowSink,
-    /// The repository root the diff on show names its files from (`None`: the agent's own
-    /// edit, which takes no comment).
     root: Rc<RefCell<Option<std::path::PathBuf>>>,
 }
 
@@ -1840,7 +1739,6 @@ fn refresh_diff_tool(open: &gtk4::Button, label: &gtk4::Label, toggle: &gtk4::To
             toggle.set_tooltip_text(Some("Show this file's diff"));
         }
         None => {
-            // The button is hidden, so the hint lives where the user is looking.
             toggle.set_tooltip_text(Some(&format!(
                 "Show this file's diff. {} to open it in an external viewer.",
                 diff_tool::NO_TOOL_HINT
@@ -1887,12 +1785,8 @@ fn status_class(s: ToolStatus) -> &'static str {
     }
 }
 
-/// Lines of tool input/output shown in a card.
 const MAX_CARD_LINES: usize = 40;
-/// Characters of it shown, whatever the lines: one line can be megabytes, and laying it out
-/// freezes the window.
 const MAX_CARD_CHARS: usize = 16_000;
-/// The same once "Show More" is pressed: still its end only, past this. Copy gives all of it.
 const MAX_EXPANDED_CHARS: usize = 256 * 1024;
 
 /// A titled block of tool text (input, output, error) with a Copy button that copies all of it,
@@ -1921,9 +1815,6 @@ impl Section {
         let copy = copy_button(&format!("Copy {}", title.to_lowercase()));
         head.append(&copy);
         root.append(&head);
-        // No nested scroller: its minimum height padded one-line outputs to three lines, and a
-        // scroller inside the transcript steals wheel events. Long text is cut by lines instead
-        // (`payload::cap_lines`).
         let frame = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         frame.add_css_class("mono-scroller");
         frame.append(body);
@@ -1959,7 +1850,6 @@ impl Section {
 
     /// Shows `text` (all of it to Copy), cut to the last lines unless the person asked for it all.
     fn set_text(&self, text: &str) {
-        // Unchanged text is not laid out again: a request stays as its output streams.
         if *self.full.borrow() == text {
             return;
         }
@@ -1999,7 +1889,6 @@ impl ToolCard {
         header.add_css_class("card-header");
         let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
         let status = gtk4::Stack::new();
-        // A finished step's icon fades in over its spinner rather than flicking.
         status.set_transition_type(gtk4::StackTransitionType::Crossfade);
         status.set_transition_duration(crate::brand::FAST_MS);
         let spinner = gtk4::Spinner::new();
@@ -2010,8 +1899,6 @@ impl ToolCard {
         let kind_icon = gtk4::Image::new();
         kind_icon.add_css_class("kind-icon");
         let title = label("", &["card-title"]);
-        // Codex command titles contain the whole command. An unconstrained title widens
-        // the viewport's content, placing right-aligned user bubbles outside the window.
         title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         title.set_max_width_chars(32);
         let summary = label("", &["card-summary"]);
@@ -2033,7 +1920,6 @@ impl ToolCard {
         header.set_child(Some(&head));
         root.append(&header);
 
-        // The diff bar sits under the header so it is there while the card is collapsed.
         let diff = Self::build_diff_ui(id, sink);
         root.append(&diff.bar);
         root.append(&diff.revealer);
@@ -2053,7 +1939,6 @@ impl ToolCard {
         wrapping(&error);
         error.set_selectable(true);
         let error_box = Section::new("Error", &error);
-        // The nested rows are list items: their container is the list that holds them.
         let children = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
             .spacing(8)
@@ -2200,8 +2085,6 @@ impl ToolCard {
         let bar = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
         bar.add_css_class("diff-bar");
         bar.set_visible(false);
-        // The file header is the primary changes disclosure. This toggle holds its state and
-        // loading signal; raw protocol details are a separate, explicitly named action.
         let toggle = gtk4::ToggleButton::with_label("Show changes");
         toggle.add_css_class("flat");
         toggle.add_css_class("diff-toggle");
@@ -2328,7 +2211,7 @@ impl ToolCard {
     pub fn show_diff(&self, reply: &DiffReply) {
         let ui = &self.diff;
         if !ui.toggle.is_active() {
-            return; // closed again before the answer arrived
+            return;
         }
         match reply {
             Ok(shown) if shown.text.trim().is_empty() && !shown.clipped => {
@@ -2510,8 +2393,6 @@ impl ToolCard {
             }
             self.root.add_css_class(status_class(tool.status));
             self.last_status.set(Some(tool.status));
-            // Live edits only: a card replayed from history is built already completed, so
-            // reopening a thread never loads a diff for every old edit.
             if is_edit
                 && prev == Some(ToolStatus::Running)
                 && tool.status == ToolStatus::Completed
@@ -2621,38 +2502,24 @@ impl ToolCard {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Approval card
-// ---------------------------------------------------------------------------------------------
-
 pub struct ApprovalCard {
     root: gtk4::Box,
     title: gtk4::Label,
     reason: gtk4::Label,
-    /// What is asked, as text, which the section also copies and can show whole.
     input_section: Section,
-    /// A file-edit request's proposed change, as a diff (instead of the tool-input JSON).
     diff: DiffText,
-    /// A plan to approve (Claude's ExitPlanMode), rendered as markdown.
     plan: MarkdownView,
-    /// The request's JSON, capped, one click away.
     raw: gtk4::Expander,
     raw_section: Section,
-    /// What "Always allow" would save, when it is offered.
     remembers: gtk4::Label,
-    /// A permission request's places, grouped, one per line (hidden for every other request).
     places: Rc<Places>,
-    /// A git or gh command's operation in words (hidden for every other request).
     git: GitSummary,
-    /// A permission request's warning, or why it can only be refused.
     warning: gtk4::Label,
-    /// What the permission buttons last (dim, under the request).
     note: gtk4::Label,
     buttons: gtk4::FlowBox,
     outcome: gtk4::Label,
     request: RefCell<String>,
     built_buttons: Cell<bool>,
-    /// The raw request was opened for the user once already (an unreadable permission request).
     raw_forced: Cell<bool>,
     sink: RowSink,
 }
@@ -2681,8 +2548,6 @@ pub(super) fn button_row() -> (gtk4::Box, gtk4::FlowBox) {
     let flow = chip_flow(8);
     flow.set_min_children_per_line(1);
     flow.set_activate_on_single_click(false);
-    // A plain spacer takes the free width, so the buttons sit at the end without the flow box
-    // itself being aligned (see `chip_flow`).
     let spacer = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
     spacer.set_hexpand(true);
     let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
@@ -2812,7 +2677,6 @@ pub fn decision_label(d: Decision) -> &'static str {
         Decision::AllowForSession => "Allow for session",
         Decision::AllowAlways => "Always allow",
         Decision::Deny => "Deny",
-        // Ends the whole turn (Codex `cancel`); Deny lets the agent see the refusal and go on.
         Decision::Cancel => "Stop turn",
     }
 }
@@ -2845,9 +2709,7 @@ fn decision_outcome(d: Decision) -> &'static str {
     }
 }
 
-/// Lines of an approval's input shown on the card itself; the rest is behind "Show Raw".
 const APPROVAL_VISIBLE_LINES: usize = 12;
-/// Characters of one line shown on the card itself; a longer line is cut, the rest in "Show Raw".
 const APPROVAL_LINE_CHARS: usize = 400;
 
 /// What an approval card shows of a request that is not a file edit or a plan, and whether that
@@ -2946,7 +2808,6 @@ impl ApprovalCard {
         col.append(&reason);
         head.append(&col);
         root.append(&head);
-        // A warning shown prominently, in words, never by colour alone.
         let warning = content_label("", &["approval-warning"]);
         wrapping(&warning);
         warning.set_visible(false);
@@ -3025,9 +2886,7 @@ impl ApprovalCard {
             return;
         };
         a.request.clone_into(&mut self.request.borrow_mut());
-        // A Codex permission request is read once, here: everything below follows it.
         let permission = (a.tool == permission::TOOL).then(|| permission::Request::parse(&a.input));
-        // A git or gh command is also said in words, above the command line itself.
         let git = permission
             .is_none()
             .then(|| git_card::reading(&a.tool, &a.input))
@@ -3037,7 +2896,6 @@ impl ApprovalCard {
             .title
             .clone()
             .filter(|t| !t.trim().is_empty())
-            // A permission request's title is shown only if it is plain text.
             .filter(|t| permission.is_none() || permission::plain(t))
             .or_else(|| permission.as_ref().map(permission::Request::title))
             .or_else(|| git.as_ref().map(|g| format!("Allow {}?", g.tool.name())))
@@ -3059,9 +2917,6 @@ impl ApprovalCard {
                 self.note.set_visible(false);
             }
         }
-        // A file edit is shown as the diff it proposes (computed from the request alone), a plan
-        // (Claude's ExitPlanMode) as markdown, a command as its bare command line and working
-        // directory, anything else as a few lines of its input. The JSON is one click away.
         let preview = agent_kit::editdiff::preview_from_input(&a.input);
         let plan = (a.tool == "ExitPlanMode")
             .then(|| a.input.get("plan").and_then(Value::as_str))
@@ -3071,7 +2926,6 @@ impl ApprovalCard {
             self.plan.set_markdown(plan);
             (String::new(), false)
         } else if permission.is_some() {
-            // Said by the places list above, not dumped as JSON.
             (String::new(), false)
         } else if preview.is_empty() {
             approval_input_text(&a.tool, &a.input)
@@ -3086,8 +2940,6 @@ impl ApprovalCard {
         self.plan.widget().set_visible(plan.is_some());
         self.input_section.set_visible(!input.is_empty());
         self.input_section.set_text(&input);
-        // No "Show Raw" only when the card already shows all of it, uncut (a bare command and its
-        // folder): whatever is cut is never approved unseen.
         let shown_whole = permission.is_none()
             && !cut
             && a.input.as_object().is_some_and(|o| {
@@ -3109,11 +2961,8 @@ impl ApprovalCard {
             _ if shown_whole => String::new(),
             v => serde_json::to_string_pretty(v).unwrap_or_default(),
         };
-        // The Raw section caps what it shows (Show More, Copy takes all of it).
         self.raw_section.set_text(&raw);
         self.raw.set_visible(!raw.is_empty());
-        // What cannot be summarized is shown as sent, open: the user can only refuse it, and
-        // refuses (or stops) knowing what it said.
         if pending
             && permission.as_ref().is_some_and(|p| !p.renderable)
             && !self.raw_forced.replace(true)
@@ -3145,7 +2994,6 @@ impl ApprovalCard {
 
         if !self.built_buttons.get() {
             self.built_buttons.set(true);
-            // Deny first, the safest default on the right.
             let mut order = a.options.clone();
             order.sort_by_key(|d| match d {
                 Decision::Cancel => 0,
@@ -3154,14 +3002,10 @@ impl ApprovalCard {
                 Decision::AllowForSession => 3,
                 Decision::Allow => 4,
             });
-            // A permission request offers only what its card can honestly show: nothing but a
-            // refusal when it cannot be read, and no session grant when it may not last one.
-            // Its grants are plain buttons: there is no rule to save, so no menu and no dialog.
             if let Some(request) = &permission {
                 order.retain(|d| match d {
                     Decision::Cancel | Decision::Deny => true,
                     Decision::Allow => request.renderable,
-                    // A broad grant (anything warned about) is for this turn only.
                     Decision::AllowForSession => {
                         request.renderable
                             && request.session_allowed
@@ -3171,8 +3015,6 @@ impl ApprovalCard {
                 });
             }
             let rule_menu = permission.is_none() && a.tool != agent_core::local_mcp::APPROVAL_TOOL;
-            // Allow is not the suggested button for a request warned about: a permission
-            // request's broad grant, or a git command that can lose work or rewrite history.
             let calm = permission.as_ref().is_none_or(|p| p.allow_is_calm())
                 && git.as_ref().is_none_or(|g| !g.destructive());
             let extra = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
@@ -3199,7 +3041,6 @@ impl ApprovalCard {
                 }
                 let sink = self.sink.clone();
                 let request = a.request.clone();
-                // Weak: the popover may hold this button, which would then keep it forever.
                 let popover = popover.downgrade();
                 if rule_menu && matches!(d, Decision::AllowAlways | Decision::AllowForSession) {
                     let tool = a.tool.clone();
@@ -3261,7 +3102,6 @@ impl ApprovalCard {
         for class in ["pending", "resolved", "expired", "denied"] {
             self.root.remove_css_class(class);
         }
-        // A refusal is never shown in the "allowed" green.
         if matches!(
             a.state,
             ApprovalState::Resolved(Decision::Deny | Decision::Cancel)
@@ -3295,8 +3135,6 @@ impl ApprovalCard {
         self.outcome.set_visible(!outcome.is_empty());
         self.buttons.set_sensitive(sensitive);
         set_row_visible(&self.buttons, show_buttons);
-        // While the choice is open, say what the remembering buttons keep: the gate wrote it
-        // (`tool_policy::card_note`), judged where the call runs.
         let remembering = a.options.contains(&Decision::AllowForSession)
             || a.options.contains(&Decision::AllowAlways);
         match a
@@ -3410,10 +3248,6 @@ impl ApprovalCard {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Question card
-// ---------------------------------------------------------------------------------------------
-
 /// What an option button holds: its label and, under it, a dim description. Shared by the
 /// question card and the quick-reply chips so both read alike. Wraps: a long option must not set
 /// the transcript's minimum width.
@@ -3433,8 +3267,6 @@ pub(super) fn option_content(text: &str, description: Option<&str>) -> gtk4::Box
     inner
 }
 
-/// The hint under a single-choice question and under a multiple-choice one. The two differ in
-/// words as well as in the mark on each option, so the kind never rests on colour or shape alone.
 pub(super) const CHOOSE_ONE: &str = "Choose one";
 pub(super) const CHOOSE_ANY: &str = "Choose any";
 
@@ -3507,15 +3339,11 @@ fn set_choice_checked(b: &gtk4::ToggleButton, indicator: &gtk4::Box) {
     })]);
 }
 
-/// The longest note a question takes, in characters.
 const NOTE_MAX_CHARS: i32 = 2000;
 
-/// What the preview area shows when no option is in view, and for an option that has none.
 const PREVIEW_IDLE: &str = "Move to an option to see its preview";
 const PREVIEW_NONE: &str = "This option has no preview";
 
-/// The most of a preview the card draws: past it the label would be costly to measure. The
-/// answer still gives the agent its whole preview back.
 const PREVIEW_MAX_LINES: usize = 200;
 const PREVIEW_MAX_CHARS: usize = 20_000;
 
@@ -3650,14 +3478,11 @@ impl QuestionCardWidget {
                 },
                 &["question-hint"],
             ));
-            // Only a question with a preview on some option has a preview area: one without
-            // looks as it always did.
             let preview = q
                 .options
                 .iter()
                 .any(|o| o.preview.is_some())
                 .then(OptionPreview::new);
-            // The option the keyboard is on; its preview shows, else the chosen one's.
             let focused: Rc<Cell<Option<usize>>> = Rc::new(Cell::new(None));
             let refresh: Rc<dyn Fn()> = {
                 let (preview, focused, selected, questions) = (
@@ -3766,7 +3591,6 @@ impl QuestionCardWidget {
                 "Note for: {}",
                 q.question
             ))]);
-            // Enter in the note sends the answers once they are complete.
             note.connect_activate(glib::clone!(
                 #[weak]
                 submit,
@@ -3784,7 +3608,6 @@ impl QuestionCardWidget {
 
         let footer = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let status = label("", &["approval-outcome"]);
-        // Beside the submit button, a long outcome wraps rather than widening the thread.
         wrap_words(&status);
         status.set_hexpand(true);
         footer.append(&status);
@@ -3942,7 +3765,6 @@ pub(crate) fn build_approval_suggestions(
         }
     }
 
-    // Never offer what the rule checks would refuse (a glob path, a runner's pattern, `*`).
     suggestions.retain(|s| {
         pattern_error(tool, &s.pattern, "", crate::always_allow::Scope::Session).is_none()
     });
@@ -3994,8 +3816,6 @@ pub(super) fn suggestion_flow(
         flow.insert(&b, -1);
     }
 
-    // Handlers hold the widgets weakly: the buttons and the entry each own the other's
-    // handler, so strong references would keep them all alive for good.
     let weak_buttons: Rc<Vec<(glib::WeakRef<gtk4::ToggleButton>, String)>> = Rc::new(
         toggle_buttons
             .iter()
@@ -4083,8 +3903,6 @@ fn confirm_approval_rule(
                 } else {
                     c.unwrap_or_default()
                 };
-                // Save is disabled while the pattern is invalid (inline validation), so an
-                // `Err` here is only a race; it never becomes a different rule: allow once.
                 let (decision, custom_rule) =
                     match crate::always_allow::Rule::new(workspace, t, pattern) {
                         Ok(rule) => (chosen.unwrap_or(decision), Some(rule)),
@@ -4103,9 +3921,7 @@ fn confirm_approval_rule(
                     custom_rule: None,
                 });
             }
-            _ => {
-                // Cancelled: leave pending.
-            }
+            _ => {}
         }
     });
 }
@@ -4148,7 +3964,6 @@ fn rule_dialog(
         .hexpand(true)
         .build();
     content_box.append(&entry);
-    // Inline validation: a pattern no rule can hold says why, and cannot be saved.
     let error = gtk4::Label::builder()
         .wrap(true)
         .xalign(0.0)
@@ -4251,7 +4066,6 @@ pub(super) fn pattern_error(
     } else {
         text
     };
-    // Judged as a global rule: the working directory is the request's, filled in when saved.
     crate::always_allow::Rule::new("*", tool, pattern)
         .and_then(|rule| rule.check(scope))
         .err()
@@ -4302,8 +4116,6 @@ pub(crate) mod tests {
                 "{refused}"
             );
             assert!(!system_link_allowed_for(Some(true), refused), "{refused}");
-            // A label in no thread's view (the compare window, whose column may be a thread on
-            // another machine) is held to the same rule.
             assert!(!system_link_allowed_for(None, refused), "{refused}");
         }
         assert!(system_link_allowed_for(
@@ -4361,8 +4173,6 @@ pub(crate) mod tests {
         let long = row_label(&tool(&"x".repeat(500), ToolStatus::Completed));
         assert_eq!(long.chars().count(), "Tool: ".len() + ROW_LABEL_TITLE);
         assert!(long.ends_with('…'), "{long}");
-        // A tool's title is the agent's: a secret is masked, and control, bidi and zero-width
-        // characters never reach the name, its lines and runs of spaces one space each.
         let key = "sk-ant-api03-ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnop0123456789";
         let named = row_label(&tool(
             &format!("curl -H {key}\n\n  --data\u{202e}x\u{200b}y\u{7}z"),
@@ -4378,7 +4188,6 @@ pub(crate) mod tests {
             }),
             "Error"
         );
-        // A plan by its title, as its expander shows it.
         let plan = |status, outcome| Body::Plan {
             steps: vec![agent_core::event::PlanStep {
                 text: "Build".into(),
@@ -4434,7 +4243,6 @@ pub(crate) mod tests {
             assert!(!DARK_SCHEMES.contains(&light), "{light} is in both lists");
         }
 
-        // With the schemes this system has installed (none, or no GTK here: nothing to check).
         if crate::testutil::gtk_init().is_err() {
             return;
         }
@@ -4450,7 +4258,6 @@ pub(crate) mod tests {
         }
     }
 
-    /// A widget that counts the times GTK measures it.
     mod counting {
         use gtk4::glib;
         use gtk4::subclass::prelude::*;
@@ -4515,7 +4322,6 @@ pub(crate) mod tests {
         assert!(!lazy.is_child_revealed() && !child.is_visible());
         assert_eq!(measured(&lazy, &child, 503), 0);
 
-        // With a transition, it stays shown until the close is over.
         let child: counting::Counter = glib::Object::new();
         let sliding = gtk4::Revealer::new();
         sliding.set_child(Some(&child));
@@ -4613,7 +4419,6 @@ pub(crate) mod tests {
         let root: gtk4::Widget = widget.root.clone().upcast();
         let toggles = toggles_of(&root);
         assert_eq!(toggles.len(), 5);
-        // A screen reader reads the preview itself, not only the region's name.
         let text: gtk4::Label =
             crate::testutil::find_all_by_class(&root, "option-preview-text").remove(0);
         assert!(!matches!(
@@ -4621,7 +4426,6 @@ pub(crate) mod tests {
             gtk4::AccessibleRole::Presentation | gtk4::AccessibleRole::None
         ));
 
-        // Only the question with a preview has a preview area.
         assert_eq!(
             crate::testutil::find_all_by_class::<gtk4::ScrolledWindow>(&root, "option-preview")
                 .len(),
@@ -4629,7 +4433,6 @@ pub(crate) mod tests {
         );
         assert_eq!(preview_text(&root), PREVIEW_IDLE);
 
-        // Moving the keyboard between options changes what is shown.
         toggles[0].grab_focus();
         crate::testutil::settle(&ctx);
         assert_eq!(preview_text(&root), "EPIC import\n  T-101  read the header");
@@ -4640,13 +4443,11 @@ pub(crate) mod tests {
         crate::testutil::settle(&ctx);
         assert_eq!(preview_text(&root), PREVIEW_NONE);
 
-        // With the keyboard elsewhere, the chosen option's preview stays.
         toggles[1].emit_clicked();
         toggles[3].grab_focus();
         crate::testutil::settle(&ctx);
         assert_eq!(preview_text(&root), "[1] T-301  remember the folder");
 
-        // It is a labelled region, and its text is plain: nothing in it is markup.
         let area: gtk4::ScrolledWindow =
             crate::testutil::find_all_by_class::<gtk4::ScrolledWindow>(&root, "option-preview")
                 .remove(0);
@@ -4687,7 +4488,6 @@ pub(crate) mod tests {
                 "{width}px: beside is {}",
                 beside.is_beside_now()
             );
-            // Never wider than the window, and below means under the options, not over them.
             let bounds = area.compute_bounds(&window).expect("bounds");
             assert!(
                 bounds.x() + bounds.width() <= width as f32 + 1.0,
@@ -4731,7 +4531,6 @@ pub(crate) mod tests {
             _ => panic!("no answer was sent"),
         };
 
-        // The chosen option has a preview, and the user wrote a note.
         toggles[0].emit_clicked();
         toggles[4].emit_clicked();
         notes[0].set_text("  short please ");
@@ -4749,7 +4548,6 @@ pub(crate) mod tests {
             }}))
         );
 
-        // No preview on the chosen options and no note: no annotations at all.
         notes[0].set_text("");
         toggles[2].emit_clicked();
         widget.submit.emit_clicked();
@@ -4841,7 +4639,6 @@ pub(crate) mod tests {
             "Copy gives all of it"
         );
 
-        // Input the body words as nothing offers no body to open.
         item.expanded = false;
         let Body::Tool(tool) = &mut item.body else {
             unreachable!()
@@ -4889,7 +4686,6 @@ pub(crate) mod tests {
             "settled blocks are kept"
         );
         assert!(streamed.resume.get().is_some_and(|r| r.blocks > 2));
-        // Text that does not go on from the last is parsed whole.
         streamed.set_markdown("Other.");
         assert_eq!(shown(&streamed), ["Other."]);
     }
@@ -4934,10 +4730,8 @@ pub(crate) mod tests {
         assert_eq!(card.output_box.more.label().as_deref(), Some("Show Less"));
         card.output_box.more.emit_clicked();
         assert_eq!(shown(&card), MAX_CARD_LINES + 1);
-        // Short text offers nothing more.
         assert!(!card.input_box.more.is_visible());
 
-        // Even expanded, a label never takes megabytes; Copy still does.
         let huge = "x".repeat(1024 * 1024);
         card.output_box.set_text(&huge);
         card.output_box.more.emit_clicked();
@@ -4948,7 +4742,6 @@ pub(crate) mod tests {
         assert_eq!(card.output_box.full.borrow().len(), huge.len());
         card.output_box.more.emit_clicked();
 
-        // The approval card's details, raw request and diff, and the error row.
         let approval = ApprovalCard::new(&sink);
         let missing = crate::testutil::blocks_without_copy(&approval.root.upcast());
         assert!(missing.is_empty(), "{missing:?}");
@@ -5215,7 +5008,6 @@ pub(crate) mod tests {
             assert_eq!(card.root.has_css_class("denied"), denied, "{outcome}");
             assert_eq!(card.outcome.text(), outcome);
         }
-        // A patch approval carries the change its item started with: shown as a diff.
         let edit = serde_json::json!({"itemId": "e", "changes": [
             {"path": "/w/fixture.txt", "kind": {"type": "update"},
              "diff": "@@ -1 +1 @@\n-hello world\n+hello there\n"}]});
@@ -5252,8 +5044,6 @@ pub(crate) mod tests {
         assert!(!entry.has_css_class("error"));
         entry.set_text("");
         assert_eq!(enabled(&dialog), (true, true), "empty means the prefill");
-        // Only what no rule can hold is refused inline. A runner's command and its pattern
-        // are the user's to keep, for the session or for good.
         entry.set_text("cargo test");
         assert_eq!(enabled(&dialog), (true, true));
         assert!(!entry.has_css_class("error"));
@@ -5267,7 +5057,6 @@ pub(crate) mod tests {
         assert!(pattern_error("write_to_file", "*.rs", "", Session).is_some());
         assert!(pattern_error("call_mcp_tool", "fs/read", "", Always).is_none());
         assert!(pattern_error("WebFetch", "x", "", Session).is_some());
-        // No suggestion the checks would refuse.
         for (tool, initial) in [
             ("write_to_file", "/w/src/a.rs"),
             ("command_execution", "cargo test --lib"),
@@ -5361,8 +5150,6 @@ pub(crate) mod tests {
             .ends_with("more lines in Show Raw"));
         assert!(card.raw_section.body.text().lines().count() <= MAX_CARD_LINES + 1);
 
-        // A command the card cuts (a 30-line heredoc, one 5000-character line) always keeps its
-        // whole text one click away, though it has only the keys a plain command has.
         let heredoc = format!(
             "cat > notes.txt <<'EOF'\n{}EOF",
             (1..=30).map(|i| format!("line {i}\n")).collect::<String>()
@@ -5388,7 +5175,6 @@ pub(crate) mod tests {
             let raw: Value = serde_json::from_str(&card.raw_section.full.borrow()).expect("raw");
             assert_eq!(raw["command"], command, "Show Raw holds the whole command");
         }
-        // A short plain command is shown whole: no raw needed.
         let (card, _) = codex_card(
             "Bash",
             serde_json::json!({ "command": "ls -la" }),
@@ -5439,8 +5225,6 @@ pub(crate) mod tests {
         );
         assert!(blocks.len() >= 2);
         drop(blocks);
-        // The plan's file links open in the editor; a remote file: URL and another app's scheme
-        // are stopped (handled, so GTK never passes them on) and open nothing.
         events.borrow_mut().clear();
         for href in [
             "src/plan.rs:7",
@@ -5516,8 +5300,6 @@ pub(crate) mod tests {
 
     #[test]
     fn approval_suggestions_for_shell_and_mcp() {
-        // A runner gets the same choices as any command: the user decides (a warning says what
-        // a pattern for it allows when it is kept).
         let s = build_approval_suggestions("run_command", "cargo test --workspace");
         let patterns: Vec<&str> = s.iter().map(|s| s.pattern.as_str()).collect();
         assert_eq!(
@@ -5526,7 +5308,6 @@ pub(crate) mod tests {
         );
         assert_eq!(s[0].description.as_deref(), Some("Exact command"));
 
-        // A read-only git command widens.
         let s = build_approval_suggestions("Bash", "git status");
         assert_eq!(s.len(), 3);
         assert_eq!(s[0].pattern, "git status");
@@ -5537,7 +5318,6 @@ pub(crate) mod tests {
         );
         assert_eq!(s[2].pattern, "git *");
 
-        // Single-word commands: exact, then the program with any arguments, whatever it is.
         let s = build_approval_suggestions("bash", "ls");
         assert_eq!(s.len(), 2);
         assert_eq!(s[0].pattern, "ls");
@@ -5547,7 +5327,6 @@ pub(crate) mod tests {
         assert_eq!(s[0].pattern, "htop");
         assert_eq!(s[1].pattern, "htop *");
 
-        // MCP tool
         let s = build_approval_suggestions("call_mcp_tool", "ansible/deploy_apply");
         assert_eq!(s.len(), 2);
         assert_eq!(s[0].pattern, "ansible/deploy_apply");
@@ -5558,7 +5337,6 @@ pub(crate) mod tests {
             Some("Permit all tools on 'ansible'")
         );
 
-        // Deduplication when the pattern already has its wildcard, a runner's included.
         let s = build_approval_suggestions("run_command", "rg *");
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].pattern, "rg *");
@@ -5566,13 +5344,11 @@ pub(crate) mod tests {
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].pattern, "cargo *");
 
-        // Empty pattern
         let s = build_approval_suggestions("run_command", "");
         assert!(s.is_empty());
     }
 
     fn chat_labels_are_selectable() {
-        // A plain label is inert; content opts in.
         let l = label("sample text", &["custom-class"]);
         assert!(!l.is_selectable());
         assert!(content_label("sample text", &[]).is_selectable());
@@ -5621,7 +5397,6 @@ pub(crate) mod tests {
         assert!(app.remembers.is_selectable());
         assert!(app.outcome.is_selectable());
 
-        // The card header is a button: its labels must not eat the click.
         let tc = ToolCard::new("t1", &sink);
         assert!(!tc.title.is_selectable());
         assert!(!tc.summary.is_selectable());
@@ -5658,7 +5433,6 @@ pub(crate) mod tests {
             "the demo script builds a full transcript: {rows}"
         );
 
-        // Content labels stay selectable (the widgets this walk must not strip).
         let mut selectable = 0;
         for item in items.iter().copied() {
             let row = Row::build(item, &sink);
@@ -5676,9 +5450,7 @@ pub(crate) mod tests {
             "content labels remain selectable: {selectable}"
         );
 
-        // The always-allow dialog's suggestions are toggle buttons around option labels.
         let entry = gtk4::Entry::new();
-        // A read-only command: a runner gets no patterns to choose between.
         let flow = suggestion_flow(&entry, "Bash", "git log --oneline").expect("suggestions");
         let toggles = crate::testutil::descendants(flow.upcast_ref())
             .iter()
@@ -5729,8 +5501,6 @@ pub(crate) mod tests {
         assert!(!raw_open, "a request it can say is not dumped open");
         assert!(!card.input_section.root.is_visible(), "no JSON dump");
 
-        // Every grant is a plain button: no hidden More menu, and Allow for this session is
-        // one click away, not a menu item.
         assert_eq!(
             card.button_labels(),
             [
@@ -5754,7 +5524,6 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(suggested, ["Allow for this turn"]);
 
-        // No rule: the dialog has nothing to prefill, and the session grant is sent straight.
         assert_eq!(
             crate::always_allow::dialog_prefill(permission::TOOL, &input),
             ""
@@ -5786,7 +5555,6 @@ pub(crate) mod tests {
             })
         ));
 
-        // The outcome lines say how long the grant lasts.
         for (decision, outcome) in [
             (Decision::Allow, "Allowed for this turn"),
             (Decision::AllowForSession, "Allowed for this Codex session"),
@@ -5805,11 +5573,9 @@ pub(crate) mod tests {
                 matches!(decision, Decision::Deny | Decision::Cancel)
             );
         }
-        // The command card's wording is untouched.
         assert_eq!(button_label("Bash", Decision::Allow), "Allow");
         assert_eq!(outcome_text("Bash", Decision::Allow), "Allowed once");
 
-        // A request that may not last the session offers no session button, even if listed.
         let turn_only = permission_input(
             serde_json::json!([entry("write", "/w/out")]),
             serde_json::json!(null),
@@ -5856,7 +5622,6 @@ pub(crate) mod tests {
             .full
             .borrow()
             .contains("\"kind\": \"mystery\""));
-        // The adapter's own refusal list is honoured too.
         let (card, _) = codex_card(
             permission::TOOL,
             unreadable,
@@ -5865,7 +5630,6 @@ pub(crate) mod tests {
         );
         assert_eq!(card.button_labels(), ["Stop turn", "Deny"]);
 
-        // The whole filesystem: a plain warning, Allow not suggested, Deny still first.
         let root = permission_input(
             serde_json::json!([{"access": "write", "target": {"kind": "special", "name": "root", "path": null}}]),
             serde_json::json!(null),
@@ -5887,7 +5651,6 @@ pub(crate) mod tests {
         );
         assert_eq!(card.button_labels()[1], "Deny");
 
-        // The adapter's own warning is shown as written.
         let mut warned = permission_input(
             serde_json::json!([entry("write", "/home/me")]),
             serde_json::json!(null),
@@ -5936,8 +5699,6 @@ pub(crate) mod tests {
             None,
         );
         let width = card.root.measure(gtk4::Orientation::Horizontal, -1).0;
-        // The buttons side by side, from each one's own natural width: a flow box's own
-        // natural width differs between GTK versions (CI's GTK reports one row's worth less).
         let mut in_a_row = 0;
         let mut child = card.buttons.first_child();
         while let Some(c) = child {

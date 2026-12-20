@@ -1,14 +1,3 @@
-//! Git plumbing for turn checkpoints: repo discovery, working-tree snapshots,
-//! and the hidden refs that record them.
-//!
-//! A snapshot is written through a private index file, never the user's, so
-//! taking one leaves the index, HEAD, the working tree and the stash exactly as
-//! they were. Checkpoints live under [`REF_ROOT`], which a default `git push`
-//! does not send.
-//!
-//! Everything here shells out to `git` and blocks: call it off the main thread.
-//! The parsers and filters are pure and unit-tested on their own.
-
 use crate::exec::{run_command, run_command_capped};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
@@ -24,38 +13,20 @@ pub use fork::{
     FORK_REF_ROOT,
 };
 
-/// Timeout for read-only queries.
 pub const QUERY_TIMEOUT_SECS: u64 = 5;
-/// Timeout for each step of a snapshot. `add -u` hashes every changed file.
 pub const SNAPSHOT_TIMEOUT_SECS: u64 = 10;
-/// Namespace for checkpoint refs: `refs/agent-terminal/<tab key>/<seq>`.
 pub const REF_ROOT: &str = "refs/agent-terminal";
-/// Untracked files larger than this are left out of a snapshot, so a stray
-/// build artefact that is not gitignored cannot bloat `.git/objects`.
 pub const MAX_UNTRACKED_BYTES: u64 = 5 * 1024 * 1024;
-/// At most this many untracked files are captured per snapshot.
 pub const MAX_UNTRACKED_FILES: usize = 2_000;
-/// Checkpoints kept per tab; the oldest go first.
 pub const MAX_CHECKPOINTS_PER_TAB: usize = 50;
-/// Checkpoints older than this are deleted, whichever tab made them.
-///
-/// Ceiling: a tab open for longer than this loses its own oldest checkpoints,
-/// and with them the "since this tab opened" base. Upgrade path: record live
-/// tab keys somewhere shared and spare them.
 pub const RETENTION: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 
 const AUTHOR_NAME: &str = "agent-terminal";
 const AUTHOR_EMAIL: &str = "agent-terminal@localhost";
-/// Up to 2,000 short paths per `update-index` call; a 64 KiB byte bound
-/// (including terminators and argv pointers) keeps long paths inside ARG_MAX.
 const UPDATE_INDEX_BATCH: usize = 2_000;
 const UPDATE_INDEX_BYTES: usize = 64 * 1024;
-/// Skipped paths listed in a checkpoint's commit message.
 const MAX_SKIPPED_IN_MESSAGE: usize = 50;
 
-/// Inherited variables that would point git at some other repository or
-/// index than the directory it is run in. A terminal launched from inside a
-/// git hook, for one, would carry them.
 const REDIRECTING_VARS: &[&str] = &[
     "GIT_DIR",
     "GIT_WORK_TREE",
@@ -66,12 +37,6 @@ const REDIRECTING_VARS: &[&str] = &[
     "GIT_NAMESPACE",
 ];
 
-/// Settings that make the private index a plain, self-contained file.
-///
-/// A split index would have git write shared-index files into the repository
-/// for it, and an fsmonitor or untracked cache would record tokens meant for
-/// the user's own index. Reading the real index (which may be split) still
-/// works with these off.
 const SNAPSHOT_CONFIG: &[&str] = &[
     "-c",
     "core.splitIndex=false",
@@ -91,9 +56,6 @@ where
     for var in REDIRECTING_VARS {
         cmd.env_remove(var);
     }
-    // No credential prompts, no optional index locks (so a refresh never
-    // races the agent's own git commands for index.lock), and stable
-    // messages to match on.
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("LC_ALL", "C");
@@ -107,7 +69,6 @@ where
 
 #[cfg(test)]
 thread_local! {
-    /// How many git processes this thread has started (tests bound what a step costs).
     pub(crate) static GIT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -212,15 +173,10 @@ pub fn git_installed() -> bool {
 /// A repository as seen from one directory inside it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoInfo {
-    /// Root of the working tree (of this linked worktree, if it is one).
     pub toplevel: PathBuf,
-    /// This worktree's git directory: `.git`, or `.git/worktrees/<name>`.
     pub git_dir: PathBuf,
-    /// This worktree's real index file.
     pub index: PathBuf,
-    /// `None` before the first commit.
     pub head: Option<String>,
-    /// `None` on a detached HEAD.
     pub branch: Option<String>,
 }
 
@@ -287,8 +243,6 @@ pub fn discover(dir: &Path) -> Result<Option<RepoInfo>, String> {
     )?;
     if !output.status.success() {
         let message = failure_message(&output.stderr);
-        // Also covers being inside `.git` itself, where there is no work tree
-        // to snapshot.
         if message.contains("not a git repository")
             || message.contains("must be run in a work tree")
         {
@@ -334,17 +288,11 @@ pub fn discover(dir: &Path) -> Result<Option<RepoInfo>, String> {
 /// Why an untracked path was left out of a snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkipReason {
-    /// Ignored now, though an older checkpoint may have captured it.
     IgnoredNow,
-    /// A repository of its own; adding it would create a gitlink.
     NestedRepo,
-    /// Its name marks it as likely to hold a secret.
     Secret,
-    /// Larger than [`MAX_UNTRACKED_BYTES`]; carries the size.
     TooLarge(u64),
-    /// Past [`MAX_UNTRACKED_FILES`].
     OverCount,
-    /// Gone, or not a regular file or symlink, by the time it was checked.
     Unreadable,
 }
 
@@ -480,8 +428,6 @@ pub struct Snapshot {
 /// What an attempt to snapshot produced.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SnapshotOutcome {
-    /// Someone holds `index.lock` — most likely the agent, mid-commit. Not an
-    /// error: the next trigger tries again.
     Busy,
     Taken(Snapshot),
 }
@@ -541,8 +487,6 @@ fn update_index_batches(paths: &[OsString]) -> impl Iterator<Item = &[OsString]>
         let mut bytes = 0;
         while end < paths.len() && end - start < UPDATE_INDEX_BATCH {
             let next = paths[end].len() + 1 + std::mem::size_of::<usize>();
-            // A single over-limit path must still reach git, which reports
-            // its error; ordinary filesystem paths are much smaller.
             if end > start && bytes + next > UPDATE_INDEX_BYTES {
                 break;
             }
@@ -583,17 +527,12 @@ pub fn snapshot_tree(repo: &RepoInfo, tag: &str) -> Result<SnapshotOutcome, Stri
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => return Err(format!("Could not reset the snapshot index: {err}")),
         }
-        // No HEAD: a missing index file is an empty one.
         if repo.head.is_some() {
             git_raw(dir, ["read-tree", "HEAD"], &env, SNAPSHOT_TIMEOUT_SECS)?;
         }
         Ok(())
     };
 
-    // Starting from a copy of the real index keeps its stat cache, so `add -u`
-    // only re-hashes what changed. The copy must keep the original's mtime —
-    // see keep_index_mtime (racy-clean). Git replaces the index by rename, so the
-    // copy is of one whole version or another.
     match std::fs::copy(&repo.index, &scratch.0) {
         Ok(_) => keep_index_mtime(&repo.index, &scratch.0)?,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => seed_from_head()?,
@@ -601,8 +540,6 @@ pub fn snapshot_tree(repo: &RepoInfo, tag: &str) -> Result<SnapshotOutcome, Stri
     }
 
     let add_tracked = || {
-        // The user's promise to git is not a promise to checkpoints. Clear
-        // assume-unchanged only on our copy; skip-worktree stays in force.
         let listing = git_raw(
             dir,
             SNAPSHOT_CONFIG
@@ -629,7 +566,6 @@ pub fn snapshot_tree(repo: &RepoInfo, tag: &str) -> Result<SnapshotOutcome, Stri
         git_raw(dir, args, &env, SNAPSHOT_TIMEOUT_SECS)
     };
     if let Err(first) = add_tracked() {
-        // An index the copy could not use: start over from HEAD, once.
         warn!(
             "Snapshot of {} failed ({first}); retrying from HEAD",
             dir.display()
@@ -655,9 +591,6 @@ pub fn snapshot_tree(repo: &RepoInfo, tag: &str) -> Result<SnapshotOutcome, Stri
             skipped.len()
         );
     }
-    // update-index, not `add`: it takes paths literally (a `*` in a name is
-    // not a glob), and with --remove a file deleted since the listing is
-    // skipped instead of failing the whole snapshot.
     for batch in update_index_batches(&kept) {
         let args = SNAPSHOT_CONFIG
             .iter()
@@ -701,10 +634,7 @@ pub struct RefEntry {
     pub refname: String,
     pub commit: String,
     pub tree: String,
-    /// Committer time, seconds since the epoch.
     pub time: u64,
-    /// The commit it was recorded on top of: the tab's previous checkpoint,
-    /// or HEAD for its first. `None` before the repository's first commit.
     pub parent: Option<String>,
 }
 
@@ -721,7 +651,6 @@ pub fn parse_ref_listing(stdout: &[u8]) -> Vec<RefEntry> {
             let commit = fields.next()?.to_string();
             let tree = fields.next()?.to_string();
             let time = fields.next()?.trim().parse().ok()?;
-            // Space-separated; a checkpoint has at most one.
             let parent = fields
                 .next()
                 .and_then(|p| p.split_whitespace().next())
@@ -845,9 +774,7 @@ pub struct Checkpoint {
 /// What [`take_checkpoint`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckpointOutcome {
-    /// The index was locked; try again at the next trigger.
     Busy,
-    /// Nothing changed since the tab's last checkpoint.
     Unchanged,
     Created(Checkpoint, Vec<Skipped>),
 }
@@ -941,15 +868,8 @@ fn take_checkpoint_capped(
     ))
 }
 
-/// Flags for every diff shown in the panel. A configured external diff or
-/// textconv filter could run anything, and slowly; the panel wants git's own
-/// output. Renames are detected so a move reads as one. Starts with the
-/// subcommand: these are `diff` options, not git's.
 const DIFF: &[&str] = &["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-M"];
 
-/// Above this many changed lines the diff text is not fetched at all, only
-/// its file list: a diff that size is not one to read in the panel. Memory is
-/// bounded apart from this, by [`capped_diff`].
 const MAX_FETCHED_DIFF_LINES: u64 = 200_000;
 
 /// The empty tree's id in this repository's hash (SHA-1 or SHA-256), the
@@ -971,19 +891,11 @@ pub fn empty_tree(repo: &RepoInfo) -> Result<String, String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabDiff {
     pub stats: Vec<crate::diff::FileStat>,
-    /// Capped; empty when the diff is too large to fetch.
     pub text: String,
-    /// Lines of diff text not shown.
     pub omitted_lines: usize,
-    /// Set when the text was not fetched because the diff is so large.
     pub too_large: bool,
-    /// What Undo would restore the working tree to: the diff's left side,
-    /// for the checkpoint bases only.
     pub undo_to: Option<String>,
-    /// The diff's left side: what an external tool's `{old}` is read from.
     pub from: String,
-    /// The right side when it is a checkpoint (the "last turn" base); `None` when it is the
-    /// working tree as it is now.
     pub to_checkpoint: Option<String>,
 }
 
@@ -991,7 +903,6 @@ pub struct TabDiff {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiffOutcome {
     NotRepo,
-    /// A reason this base has nothing to show yet.
     Unavailable(String),
     Ready(TabDiff),
 }
@@ -1181,12 +1092,6 @@ pub fn tab_diff(
     };
     let checkpoints = checkpoint_commits(&repo, key)?;
 
-    // A fresh snapshot stands in for "the working tree now". Its private
-    // index is unique to this call: refreshes can overlap (a base change
-    // while a checkpoint's refresh runs), and one finishing would otherwise
-    // delete the index from under the other, leaving it an empty index and a
-    // tree of untracked files only. Its objects are unreferenced and go at
-    // the user's next `git gc`.
     static DIFF_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let call = DIFF_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let current = if base == DiffBase::LastTurn {
@@ -1230,8 +1135,6 @@ pub fn tab_diff(
     };
 
     let mut diff = diff_trees(&repo, &from, &to)?;
-    // Undo goes back to the diff's left side. Not offered for Uncommitted or TargetBranch,
-    // where that would throw away unstaged or branch work.
     diff.undo_to =
         (base != DiffBase::Uncommitted && base != DiffBase::TargetBranch).then(|| from.clone());
     diff.to_checkpoint = (base == DiffBase::LastTurn).then(|| to.clone());
@@ -1270,7 +1173,6 @@ pub fn diff_trees(repo: &RepoInfo, from: &str, to: &str) -> Result<TabDiff, Stri
         crate::diff::MAX_DIFF_LINES,
     );
     if dropped > 0 {
-        // A capture cut inside a line has counted that line already.
         omitted_lines += dropped - usize::from(!raw.ends_with(b"\n"));
     }
     Ok(TabDiff {
@@ -1431,8 +1333,6 @@ mod tests {
 
     #[test]
     fn inherited_repository_redirects_are_stripped() {
-        // A terminal started from inside a git hook inherits these; honouring
-        // them would snapshot, or write refs into, some other repository.
         let cmd = command(Path::new("/"), ["status"], &[]);
         let envs: Vec<_> = cmd.get_envs().collect();
         for var in REDIRECTING_VARS {
@@ -1442,7 +1342,6 @@ mod tests {
             );
         }
         assert!(envs.contains(&(OsStr::new("GIT_OPTIONAL_LOCKS"), Some(OsStr::new("0")))));
-        // A caller's own GIT_INDEX_FILE is applied after the strip.
         let cmd = command(
             Path::new("/"),
             ["status"],
@@ -1552,7 +1451,6 @@ mod tests {
                 "refs/agent-terminal/1/0001".to_string(),
             ]
         );
-        // A ref both expired and over the cap is listed once.
         assert_eq!(refs_to_prune(&entries, 1, 2, 150).len(), 2);
     }
 
@@ -1573,7 +1471,6 @@ mod tests {
         );
     }
 
-    /// Tests against a real repository. Skipped when git is not installed.
     mod repo {
         use super::super::*;
         use std::fs;
@@ -1659,8 +1556,6 @@ mod tests {
                 vec![0u8; (MAX_UNTRACKED_BYTES + 1) as usize],
             )
             .unwrap();
-            // Names that break naive argument or pathspec handling: a glob
-            // character, a leading dash, and bytes that are not UTF-8.
             fs::write(dir.join("odd *name.txt"), "glob\n").unwrap();
             fs::write(dir.join("-dash.txt"), "dash\n").unwrap();
             fs::write(dir.join(OsStr::from_bytes(b"bad\xff.txt")), "bytes\n").unwrap();
@@ -1678,7 +1573,6 @@ mod tests {
             assert!(files.contains(&"newdir/ok.txt".to_string()), "{files:?}");
             assert!(files.contains(&"odd *name.txt".to_string()), "{files:?}");
             assert!(files.contains(&"-dash.txt".to_string()), "{files:?}");
-            // ls-tree quotes a non-UTF-8 name as an octal escape.
             assert!(files.iter().any(|f| f.contains("bad")), "{files:?}");
             assert!(!files.contains(&"gone.txt".to_string()), "{files:?}");
             assert!(!files.contains(&"newdir/.env".to_string()), "{files:?}");
@@ -1691,7 +1585,6 @@ mod tests {
             let reasons: Vec<_> = snap.skipped.iter().map(|s| &s.reason).collect();
             assert!(reasons.contains(&&SkipReason::Secret));
             assert!(reasons.iter().any(|r| matches!(r, SkipReason::TooLarge(_))));
-            // The private index is cleaned up.
             assert!(!repo.git_dir.join("agent-terminal/index-t").exists());
         }
 
@@ -1754,8 +1647,6 @@ mod tests {
                 err,
                 "This repository's path contains a line break, which checkpoints do not support"
             );
-            // A trailing newline creates an empty record. An external git
-            // directory keeps the other two paths free of line breaks.
             let dir = tmp.path().join("trailing\n");
             let git_dir = tmp.path().join("external-git");
             fs::create_dir(&dir).unwrap();
@@ -1897,7 +1788,6 @@ mod tests {
             fs::write(&repo.index, b"not an index").unwrap();
             let snap = taken(snapshot_tree(&repo, "t").unwrap());
             assert_eq!(blob(tmp.path(), &snap.tree, "a.txt"), "changed");
-            // The user's (broken) index is still theirs to fix.
             assert_eq!(fs::read(&repo.index).unwrap(), b"not an index");
         }
 
@@ -1944,7 +1834,6 @@ mod tests {
                 first.commit
             );
             assert!(create_ref(&repo, &first.refname, &second.commit).is_err());
-            // HEAD never moves.
             assert_eq!(sh(tmp.path(), &["rev-parse", "HEAD"]), head);
         }
 
@@ -1993,11 +1882,6 @@ mod tests {
 
         #[test]
         fn the_copied_index_keeps_the_real_index_time() {
-            // Without this, a same-size edit made just after a commit was
-            // missed by 29 snapshots in 150 (0 in 150 with it): the copy
-            // looked newer than every entry, which switched off git's
-            // racy-clean content check. The race itself is timing-dependent,
-            // so what is pinned here is the mechanism.
             let tmp = tempfile::tempdir().unwrap();
             let (original, copy) = (tmp.path().join("index"), tmp.path().join("copy"));
             fs::write(&original, "idx").unwrap();
@@ -2043,7 +1927,6 @@ mod tests {
                 .collect();
             for worker in workers {
                 for seen in worker.join().unwrap() {
-                    // A clobbered private index shows tracked files deleted.
                     assert_eq!(seen, "a.txt,new.txt");
                 }
             }
@@ -2113,8 +1996,6 @@ mod tests {
                 .unwrap(),
             );
             assert_eq!(paths(&tab), vec!["a.txt", "b.txt", "c.txt"]);
-            // A thread's session starts at its own baseline (here the first checkpoint's tree):
-            // a.txt, changed before it, is left out.
             let first = crate::diff::SessionStart::At(
                 checkpoint_commits(&repo, 5).unwrap()[0].commit.clone(),
             );
@@ -2127,14 +2008,11 @@ mod tests {
                 None,
                 "a session not started has no count"
             );
-            // A turn's changes are read from its baseline to the working tree now.
             let base = crate::filediff::latest_commit(&list_refs(&repo).unwrap(), 5).unwrap();
             fs::write(dir.join("d.txt"), "turn three\n").unwrap();
             let changed = changes_since(dir, &base).unwrap().unwrap();
             let names: Vec<_> = changed.iter().map(|s| s.path.as_str()).collect();
             assert_eq!(names, vec!["c.txt", "d.txt"]);
-            // Ended when the next began: only what lay between the two recorded states, never
-            // the working tree's later edits.
             let first = checkpoint_commits(&repo, 5).unwrap()[0].commit.clone();
             let between = changes_between(dir, &first, &base).unwrap().unwrap();
             let names: Vec<_> = between.iter().map(|s| s.path.as_str()).collect();
@@ -2143,7 +2021,6 @@ mod tests {
                 changes_between(dir, &base, &base).unwrap().unwrap(),
                 Vec::new()
             );
-            // Another tab's checkpoints are not this one's.
             assert!(matches!(
                 tab_diff(
                     dir,

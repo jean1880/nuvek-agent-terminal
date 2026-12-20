@@ -1,5 +1,3 @@
-//! Confirmation and target capture for the bundled environment review.
-
 use agent_core::adapter::Driver;
 
 use super::threads::NewThread;
@@ -79,8 +77,6 @@ impl AgentTerminalWindow {
                 );
                 return;
             }
-            // Explicit folder: profile defaults never redirect this review, and a folder gone
-            // since is refused rather than replaced (`resolve_new_thread_dir`).
             window.imp().create_chat_thread(NewThread {
                 prompt: Some(crate::environment_review::prompt(&dir)),
                 dir: Some(dir),
@@ -100,10 +96,6 @@ pub(super) mod tests {
     ) {
         let ctx = glib::MainContext::default();
         let imp = window.imp();
-        // Libadwaita 1.5 (the minimum, and CI's) ignores an answer given before the dialog's
-        // sheet has finished opening, which failed this check on CI only (reproduced in an
-        // Ubuntu 24.04 container). `trigger` settles after mapping; animations are off so
-        // opening and closing take no animated time.
         let settings = gtk4::Settings::default();
         let animated = settings.as_ref().map(|s| s.is_gtk_enable_animations());
         if let Some(s) = &settings {
@@ -115,15 +107,10 @@ pub(super) mod tests {
             Driver::Claude,
             crate::availability::Availability::Ready("/nonexistent/claude".into()),
         );
-        // The window rescans when it regains focus (a dialog closing gives it back) once the
-        // last scan is a minute old, and a test's scan finds every agent missing: count this as
-        // a fresh scan so the agent set here stays ready through the check, however long the
-        // window test ran before it.
         availability.mark_scan_started();
         let target = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
         let dir = target.path().to_string_lossy().into_owned();
-        // Titled: left blank, it would be discarded once the next thread is shown.
         let source = imp
             .create_chat_thread(NewThread {
                 dir: Some(dir.clone()),
@@ -145,9 +132,6 @@ pub(super) mod tests {
             ..NewThread::new(Driver::Claude)
         });
         let before = imp.tabs.borrow().len();
-        // Libadwaita 1.5 opens its embedded sheet on the second mapped frame. Merely
-        // appearing in visible_dialog() does not prove it has opened; closing an unmapped
-        // sheet can otherwise leave it registered forever in this construction test.
         window.present();
         assert!(crate::testutil::pump_until(&ctx, 5, || window.is_mapped()));
         let trigger = || {
@@ -167,15 +151,11 @@ pub(super) mod tests {
                 .downcast::<adw::AlertDialog>()
                 .unwrap();
             assert!(crate::testutil::pump_until(&ctx, 5, || dialog.is_mapped()));
-            // Let the sheet finish opening (a user never answers within its first frames).
             crate::testutil::settle(&ctx);
             dialog
         };
         let cancel = trigger();
         assert!(cancel.body().contains(&dir));
-        // Press the dialog's buttons as the user does. On libadwaita 1.5 a first programmatic
-        // `close()` returns true yet leaves an AlertDialog open (verified in an Ubuntu 24.04
-        // container), which is what made this check fail on CI only.
         let press = |dialog: &adw::AlertDialog, label: &str| {
             let button = crate::testutil::descendants(dialog.upcast_ref())
                 .into_iter()
@@ -184,8 +164,6 @@ pub(super) mod tests {
                 .unwrap_or_else(|| panic!("the confirmation has a {label:?} button"));
             button.emit_clicked();
         };
-        // A press that lands while a busy runner is still opening the sheet is ignored, as a
-        // user's would be; press again until the dialog goes (a user would click again too).
         assert!(crate::testutil::pump_until(&ctx, 10, || {
             if window.visible_dialog().is_none() {
                 return true;

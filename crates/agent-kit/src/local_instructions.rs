@@ -1,5 +1,3 @@
-//! Bounded, descriptor-checked instruction discovery. Call off the UI thread.
-
 use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::Read;
@@ -121,7 +119,6 @@ impl Discovery<'_> {
         {
             Ok(file) => file,
             Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => {
-                // A dangling projection is unreadable, rather than an absent optional file.
                 if std::fs::symlink_metadata(path).is_ok() {
                     return Err(problem(path, e));
                 }
@@ -289,21 +286,16 @@ mod tests {
             );
             return;
         }
-        // SAFETY: posix_openpt returns a new descriptor or -1; success is owned below.
         let master = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY | libc::O_CLOEXEC) };
         assert!(
             master >= 0,
             "cannot allocate test PTY: {}",
             std::io::Error::last_os_error()
         );
-        // SAFETY: master is a fresh descriptor transferred to one owner.
         let master = unsafe { OwnedFd::from_raw_fd(master) };
-        // SAFETY: both calls operate on the owned PTY master.
         assert_eq!(unsafe { libc::grantpt(master.as_raw_fd()) }, 0);
-        // SAFETY: the descriptor is still the open PTY master.
         assert_eq!(unsafe { libc::unlockpt(master.as_raw_fd()) }, 0);
         let mut name = [0u8; 256];
-        // SAFETY: the buffer has the stated length and the owned descriptor is a PTY master.
         assert_eq!(
             unsafe { libc::ptsname_r(master.as_raw_fd(), name.as_mut_ptr().cast(), name.len()) },
             0
@@ -314,7 +306,6 @@ mod tests {
             .unwrap();
         let mut child = std::process::Command::new(std::env::current_exe().unwrap());
         child.args(["--exact", "local_instructions::tests::opening_an_instruction_tty_never_acquires_a_controlling_terminal", "--nocapture"]).env(CHILD_TTY, name);
-        // SAFETY: setsid is async-signal-safe; the child only reads errno if it fails, then execs.
         unsafe {
             child.pre_exec(|| {
                 if libc::setsid() < 0 {
@@ -489,7 +480,6 @@ mod tests {
         );
         std::fs::remove_dir(&path).unwrap();
         let fifo = std::ffi::CString::new(path.as_os_str().as_encoded_bytes()).unwrap();
-        // SAFETY: the CString is live and names a disposable FIFO in this test's directory.
         assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
         assert!(
             discover(&settings, tmp.path(), &InstructionPaths::default())

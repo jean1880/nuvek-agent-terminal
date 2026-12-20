@@ -1,11 +1,3 @@
-//! Which chat agents can be used right now, as detected, one state per driver.
-//!
-//! The app scans for the agents on start (and again on a timer, on focus after a while, and when
-//! Settings change); everything that offers an agent (the New Thread menu, the default agent, the
-//! model picker, the thread menu, the usage indicator, the background probes) asks this one object
-//! and offers only what is [`Availability::Ready`]. Nothing is assumed: an agent not yet scanned
-//! is [`Availability::Detecting`], not usable.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -18,13 +10,9 @@ use crate::probe::{ListenerSet, ProbeTarget, ProbeTargets};
 /// How an agent stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Availability {
-    /// The scan has not answered yet.
     Detecting,
-    /// Found: the binary to run.
     Ready(String),
-    /// The scan found no binary.
     Missing,
-    /// Switched off in Settings (not scanned).
     Disabled,
 }
 
@@ -45,7 +33,6 @@ impl Availability {
     pub fn describe(&self, driver: Driver) -> String {
         match self {
             Self::Detecting => "Detecting…".to_owned(),
-            // Its program is this app: what matters is that its server answered.
             Self::Ready(_) if driver.is_built_in() => "Ready: its server lists models".to_owned(),
             Self::Ready(path) => format!(
                 "Ready: {}",
@@ -117,18 +104,14 @@ pub fn unavailable_banner(
     ))
 }
 
-/// Rescans older than this are redone when the window regains focus.
 pub const STALE_AFTER: Duration = Duration::from_secs(60);
 
 /// The app-wide availability of every driver.
 pub struct AgentAvailability {
     states: RefCell<Vec<(Driver, Availability)>>,
-    /// Per agent, how many results have been recorded ([`Self::scanned`]).
     scans: RefCell<Vec<(Driver, u64)>>,
     listeners: ListenerSet,
     last_scan: Cell<Option<Instant>>,
-    /// The Local agent's servers by profile id: whether each listed a chat model at the last
-    /// scan. One not here has not been scanned (or is switched off): not ready.
     servers: RefCell<Vec<(String, bool)>>,
 }
 
@@ -284,7 +267,6 @@ mod tests {
             Availability::Ready("/usr/bin/claude".into())
         );
         assert_eq!(classify(false, Some(None)), Availability::Missing);
-        // Off in Settings, whatever the scan says (or has not said yet).
         for scanned in [None, Some(None), Some(Some("/usr/bin/x"))] {
             assert_eq!(classify(true, scanned), Availability::Disabled);
         }
@@ -362,8 +344,6 @@ mod tests {
             0,
             "only that agent's counter moves"
         );
-        // A listener that reads the state (as every one does) sees the new result, and a
-        // listener notified on an unchanged result does not cause another one.
         let seen = Rc::new(RefCell::new(Vec::new()));
         let s = seen.clone();
         let reader = Rc::new(AgentAvailability::new());
@@ -417,7 +397,6 @@ mod tests {
     fn the_default_agent_is_chosen_among_ready_agents_only() {
         use crate::config::choose_default_agent;
         let a = AgentAvailability::new();
-        // Nothing scanned yet: nothing is guessed.
         assert_eq!(choose_default_agent(None, None, |d| a.is_ready(d)), None);
         assert!(a.any_detecting());
         a.set(Driver::Claude, Availability::Missing);
@@ -426,7 +405,6 @@ mod tests {
         assert_eq!(choose_default_agent(None, None, |d| a.is_ready(d)), None);
         a.set(Driver::Codex, Availability::Ready("/usr/bin/codex".into()));
         assert!(!a.any_detecting());
-        // Even an explicit choice that is not ready falls through to one that is.
         assert_eq!(
             choose_default_agent(Some(Driver::Claude), Some(Driver::Agy), |d| a.is_ready(d)),
             Some(Driver::Codex)

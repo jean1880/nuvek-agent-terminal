@@ -1,9 +1,3 @@
-//! `/proc` facts for the agy L3 peer check and the census.
-//!
-//! Blocking file reads: callers run them in `gio::spawn_blocking`, never on the main thread. The
-//! parsing (the ppid after the LAST `)`, the bridge argv) is `agy_guard`; this module only
-//! reads the files and applies those helpers.
-
 use std::io::Read;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -12,13 +6,8 @@ use agent_core::delegation::agy_guard::{is_bridge_cmdline, stat_ppid};
 
 use crate::delegation::seam::ProcFacts;
 
-/// The most of `/proc/<pid>/cmdline` read. A longer argv is never a bridge's (two short
-/// fields), so it is returned cut with a non-NUL sentinel field appended: a cut that happened to
-/// end right after `--cross-agent-mcp` can never pass as a bridge argv.
 const MAX_CMDLINE: usize = 64 * 1024;
-/// The most of `/proc/<pid>/stat` read (it is a few hundred bytes).
 const MAX_STAT: usize = 16 * 1024;
-/// The most of one `task/<tid>/children` file read.
 const MAX_CHILDREN: usize = 256 * 1024;
 
 /// Reads `/proc`. A pid that vanished between scan and read is `None` (skipped).
@@ -79,12 +68,10 @@ impl ProcFacts for ProcRoot {
         if over {
             return None;
         }
-        // `comm` is arbitrary bytes; the fields after it are ASCII, so a lossy decode keeps them.
         Some(String::from_utf8_lossy(&bytes).into_owned())
     }
 
     fn exe_id(&self, pid: u32) -> Option<(u64, u64)> {
-        // `metadata` follows the magic link to the executable the process runs.
         let meta = std::fs::metadata(self.pid_dir(pid).join("exe")).ok()?;
         Some((meta.dev(), meta.ino()))
     }
@@ -98,7 +85,6 @@ impl ProcFacts for ProcRoot {
     }
 
     fn children_of(&self, ppid: u32) -> Vec<u32> {
-        // The parent is gone: it has no children to count.
         let Ok(tasks) = std::fs::read_dir(self.pid_dir(ppid).join("task")) else {
             return Vec::new();
         };
@@ -109,14 +95,12 @@ impl ProcFacts for ProcRoot {
                 Some((bytes, false)) => {
                     out.extend(parse_children(&String::from_utf8_lossy(&bytes)))
                 }
-                // A thread that exited mid-scan has no children file any more.
                 None if task.path().exists() => supported = false,
                 None => {}
                 Some((_, true)) => supported = false,
             }
         }
         if !supported {
-            // A kernel without `CONFIG_PROC_CHILDREN`: scan every process's ppid instead.
             out = self.scan_by_ppid(ppid);
         }
         out.sort_unstable();
@@ -216,7 +200,6 @@ mod tests {
     #[test]
     fn an_oversized_cmdline_cut_after_the_bridge_flag_is_not_a_bridge() {
         let f = Fixture::new();
-        // argv[0] long enough that the cut lands exactly after `--cross-agent-mcp\0`.
         let tail = b"\0--cross-agent-mcp\0";
         let mut bytes = vec![b'a'; MAX_CMDLINE - tail.len()];
         bytes.extend_from_slice(tail);
@@ -317,14 +300,10 @@ mod tests {
     fn census_counts_only_bridge_argv_children_running_the_bridge() {
         let mut p = FakeProc::default();
         p.add(200, AGY, BRIDGE, b"agent-terminal\0--cross-agent-mcp\0");
-        // The app's own approval hook: same exe, same parent, never a bridge.
         p.add(201, AGY, BRIDGE, b"agent-terminal\0--approval-hook\0");
-        // Another executable with a bridge argv.
         p.add(202, AGY, (8, 1), b"agent-terminal\0--cross-agent-mcp");
-        // A grandchild bridge.
         p.add(203, 200, BRIDGE, b"agent-terminal\0--cross-agent-mcp");
         assert_eq!(census(&p, AGY, BRIDGE), vec![200]);
-        // A second bridge under the same agy is reported: the compromise case.
         p.add(204, AGY, BRIDGE, b"agent-terminal\0--cross-agent-mcp");
         assert_eq!(census(&p, AGY, BRIDGE), vec![200, 204]);
     }
@@ -334,9 +313,9 @@ mod tests {
         let mut p = FakeProc::default();
         p.add(200, AGY, BRIDGE, b"agent-terminal\0--cross-agent-mcp\0");
         p.add(205, AGY, BRIDGE, b"agent-terminal\0--cross-agent-mcp\0");
-        p.cmdline.remove(&205); // exited between the scan and the cmdline read
+        p.cmdline.remove(&205);
         p.add(206, AGY, BRIDGE, b"agent-terminal\0--cross-agent-mcp\0");
-        p.stat.insert(206, "206 (x) S 1 1 1".into()); // reparented to init since the scan
+        p.stat.insert(206, "206 (x) S 1 1 1".into());
         assert_eq!(census(&p, AGY, BRIDGE), vec![200]);
     }
 }

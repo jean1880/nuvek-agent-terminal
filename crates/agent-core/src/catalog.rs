@@ -1,38 +1,21 @@
-//! The model catalog: every model either agent offers, in one provider-neutral list.
-//!
-//! Claude reports its models in the `initialize` control response (`models[]`); agy prints them
-//! with `agy models` as `id<TAB>Display` lines. Both parsers are pure and tolerant: unknown
-//! shapes and garbage lines yield fewer entries, never an error. The picker groups the merged
-//! list with [`group_for_picker`].
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::adapter::Driver;
 
-/// The route label for third-party models that agy lists (`claude-*`, `gpt-*`).
 pub const VIA_ANTIGRAVITY: &str = "Antigravity";
 
 /// One selectable model.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CatalogModel {
-    /// The agent that serves it (the one `switch` must target).
     pub driver: Driver,
-    /// The value passed to `--model` / `set_model`.
     pub id: String,
     pub display: String,
     pub description: Option<String>,
-    /// Effort levels the model supports; empty when it has none.
     pub efforts: Vec<String>,
-    /// The effort the agent itself starts the model on (Codex reports one); `None` leaves the
-    /// choice to [`CatalogModel::default_effort`]'s own rule.
     #[serde(default)]
     pub default_effort: Option<String>,
-    /// Set when the model is reached through another vendor's route, e.g. `Antigravity` for a
-    /// `claude-*` model listed by agy.
     pub via: Option<String>,
-    /// Whether the model can call tools, when its server says (a Local server that reports
-    /// what its models can do); `None`: not said. What decisions read, never the description.
     #[serde(default)]
     pub tools: Option<bool>,
 }
@@ -92,8 +75,6 @@ pub fn parse_claude_initialize(response_json: &Value) -> Vec<CatalogModel> {
 /// the model starts on. The id is the `model` slug `turn/start` takes.
 pub fn parse_codex_models(result: &Value) -> Vec<CatalogModel> {
     let mut models = crate::codex::parse_codex_models(result);
-    // The server's default first (stable otherwise), so "the agent's default model" is the head
-    // of the list for [`suggest_replacement`].
     models.sort_by_key(|m| !m.is_default);
     models
         .into_iter()
@@ -114,7 +95,6 @@ pub fn parse_codex_models(result: &Value) -> Vec<CatalogModel> {
         .collect()
 }
 
-/// Effort levels from lowest to highest; the order dropdowns list them in.
 pub const EFFORT_ORDER: [&str; 5] = ["low", "medium", "high", "xhigh", "max"];
 
 fn effort_rank(effort: &str) -> usize {
@@ -251,10 +231,6 @@ pub fn parse_agy_models(tsv: &str) -> Vec<CatalogModel> {
     out
 }
 
-// ---------------------------------------------------------------------------------------------
-// Retired models: what a thread on a model the agent no longer offers can move to
-// ---------------------------------------------------------------------------------------------
-
 /// The numbers of a model id, in order (`claude-sonnet-5-5` is `[5, 5]`, `gemini-3.1-pro` is
 /// `[3, 1]`): newer versions compare greater.
 fn version_key(id: &str) -> Vec<u64> {
@@ -299,10 +275,8 @@ impl CatalogModel {
 /// Where a thread on a retired model should go.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Replacement {
-    /// The model value to hand to a switch (agy: the composed `<base>-<effort>` id).
     pub model: String,
     pub display: String,
-    /// The effort to keep or start on (`None` when the model has none).
     pub effort: Option<String>,
 }
 
@@ -321,7 +295,6 @@ pub fn suggest_replacement(
     let same_line = models
         .iter()
         .filter(|m| !family.is_empty() && family_of(&m.id) == family)
-        // An alias first, then the newest version.
         .max_by(|a, b| (a.is_alias(), version_key(&a.id)).cmp(&(b.is_alias(), version_key(&b.id))));
     let target = same_line
         .or_else(|| models.iter().find(|m| m.id == "default"))
@@ -340,10 +313,7 @@ pub fn suggest_replacement(
 /// What a thread's stored model amounts to against its agent's catalogue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModelNotice {
-    /// Nothing to say: the model is current, is the agent's own default, or the list is not
-    /// known well enough to tell.
     None,
-    /// The agent no longer offers `model`; `replacement` is where it should go.
     Retired {
         model: String,
         replacement: Option<Replacement>,
@@ -402,7 +372,6 @@ pub fn group_for_picker<'a>(
                 .iter()
                 .filter(|m| m.driver == d && matches(m))
                 .collect();
-            // Aliases (they follow the agent's newest model) before pinned versions.
             rows.sort_by_key(|m| !m.is_alias());
             (!rows.is_empty()).then_some((d, rows))
         })
@@ -432,13 +401,9 @@ fn row_matches(m: &CatalogModel, extra: &str, words: &[String]) -> bool {
 /// What is known of a picker group's model list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SourceState {
-    /// Listed: its models are the group's rows.
     Listed,
-    /// Not read yet (the first fetch has not answered).
     Pending,
-    /// The last read failed: the server did not answer, or refused.
     Unreachable,
-    /// It answered with no model the agent can chat with.
     NoChatModel,
 }
 
@@ -459,15 +424,10 @@ impl SourceState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceGroup {
     pub driver: Driver,
-    /// The profile (its id) the thread runs on when a row is chosen; `None`: the thread's own for
-    /// `driver`, whatever that is.
     pub profile: Option<String>,
-    /// The heading: the agent's name, or the server profile's.
     pub name: String,
-    /// Under the heading: which agent, of what kind of server, at what address.
     pub detail: Option<String>,
     pub state: SourceState,
-    /// The thread runs on this group's profile now: its current model is one of these rows.
     pub current: bool,
     pub models: Vec<CatalogModel>,
 }
@@ -505,7 +465,6 @@ pub fn filter_groups<'a>(
 ) -> Vec<(&'a SourceGroup, Vec<&'a CatalogModel>)> {
     let words = query_words(query);
     let mut order: Vec<&SourceGroup> = groups.iter().collect();
-    // Stable: the given order holds within each rank.
     order.sort_by_key(|g| (!g.current, Some(g.driver) != current));
     order
         .into_iter()
@@ -603,14 +562,12 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n";
         let flash = &m[0];
         assert_eq!(flash.display, "Gemini 3.8 Flash");
         assert_eq!(flash.driver, Driver::Agy);
-        // The TSV lists high, medium, low; the dropdown order is low < medium < high.
         assert_eq!(flash.efforts, ["low", "medium", "high"]);
         assert_eq!(m[1].efforts, ["low", "high"]);
         assert_eq!(m[1].display, "Gemini 3.1 Pro");
         assert_eq!(m[0].via, None);
         assert_eq!(m[2].via.as_deref(), Some("Antigravity"));
         assert_eq!(m[4].via.as_deref(), Some("Antigravity"));
-        // A single variant still gets its one effort.
         assert_eq!(m[4].efforts, ["medium"]);
         assert_eq!(m[4].display, "GPT-OSS 120B");
     }
@@ -624,7 +581,6 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n";
         assert_eq!(m[0].efforts, ["low", "xhigh", "max"]);
         assert_eq!(m[0].display, "M");
         assert_eq!((m[1].id.as_str(), m[1].efforts.len()), ("plain", 0));
-        // A display without the parenthetical is kept whole.
         assert_eq!(m[2].display, "Odd name");
     }
 
@@ -634,16 +590,12 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n";
         let (flash, pro, gpt) = (&agy[0], &agy[1], &agy[4]);
         assert_eq!(flash.model_id_for(Some("low")), "gemini-3.8-flash-low");
         assert_eq!(flash.model_id_for(None), "gemini-3.8-flash-medium");
-        // No medium: the first (lowest) effort is the default.
         assert_eq!(pro.default_effort(), Some("low"));
         assert_eq!(pro.model_id_for(None), "gemini-3.1-pro-low");
-        // An effort the model does not offer falls back to the default.
         assert_eq!(pro.model_id_for(Some("max")), "gemini-3.1-pro-low");
         assert_eq!(gpt.model_id_for(Some("high")), "gpt-oss-120b-medium");
-        // Claude's id never changes.
         let claude = parse_claude_initialize(&init_frame());
         assert_eq!(claude[3].model_id_for(Some("high")), "sonnet");
-        // No efforts at all: the id as listed.
         let bare = parse_agy_models("plain\tPlain\n");
         assert_eq!(bare[0].model_id_for(Some("high")), "plain");
         assert_eq!(bare[0].default_effort(), None);
@@ -749,16 +701,13 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n";
             m(Driver::Agy, "gemini-3.8-flash", &["low", "medium", "high"]),
             m(Driver::Agy, "gemini-4-pro", &["low", "high"]),
         ];
-        // gemini-2-pro -> the newest pro; its "high" is offered, so it is kept (and composed).
         let r = suggest_replacement(&agy, "gemini-2-pro-high", Some("high")).expect("a suggestion");
         assert_eq!(r.model, "gemini-4-pro-high");
         assert_eq!(r.effort.as_deref(), Some("high"));
-        // An effort the target lacks falls back to the target's default.
         let r =
             suggest_replacement(&agy, "gemini-2-pro-high", Some("xhigh")).expect("a suggestion");
         assert_eq!(r.effort.as_deref(), Some("low"));
         assert_eq!(r.model, "gemini-4-pro-low");
-        // A flash stays a flash.
         let r =
             suggest_replacement(&agy, "gemini-2.5-flash-medium", Some("medium")).expect("flash");
         assert_eq!(r.model, "gemini-3.8-flash-medium");
@@ -772,15 +721,12 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n";
             m(Driver::Claude, "claude-sonnet-5-5", &["low", "high"]),
             m(Driver::Claude, "sonnet", &["low", "high"]),
         ];
-        // A pinned retired sonnet goes to the alias, which tracks the newest from now on.
         let r = suggest_replacement(&claude, "claude-sonnet-4-1", Some("high")).expect("alias");
         assert_eq!(r.model, "sonnet");
         assert_eq!(r.effort.as_deref(), Some("high"));
-        // No family match: the agent's default model.
         let r = suggest_replacement(&claude, "claude-haiku-3", None).expect("default");
         assert_eq!(r.model, "default");
         assert_eq!(r.effort, None, "the default has no effort levels");
-        // No `default` row: the head of the list.
         let r = suggest_replacement(&claude[1..], "claude-haiku-3", None).expect("head");
         assert_eq!(r.model, "opus");
         assert!(suggest_replacement(&[], "x", None).is_none());
@@ -810,14 +756,11 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n";
             m(Driver::Claude, "sonnet", &[]),
         ];
         let notice = |fresh, stored| model_notice(&list, fresh, stored, None);
-        // Still loading, or only the cache: unknown, never "retired".
         assert_eq!(notice(false, Some("claude-opus-3")), ModelNotice::None);
         assert_eq!(model_notice(&[], true, Some("x"), None), ModelNotice::None);
-        // The agent's own default and listed models are fine.
         assert_eq!(notice(true, None), ModelNotice::None);
         assert_eq!(notice(true, Some("default")), ModelNotice::None);
         assert_eq!(notice(true, Some("sonnet")), ModelNotice::None);
-        // Gone from a fresh list: retired, with where to go.
         match notice(true, Some("claude-sonnet-3-7")) {
             ModelNotice::Retired { model, replacement } => {
                 assert_eq!(model, "claude-sonnet-3-7");
@@ -825,7 +768,6 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n";
             }
             other => panic!("{other:?}"),
         }
-        // An agy id at one of its efforts is the listed base model.
         let agy = vec![m(Driver::Agy, "gemini-3.1-pro", &["low", "high"])];
         assert_eq!(
             model_notice(&agy, true, Some("gemini-3.1-pro-high"), None),
@@ -857,7 +799,6 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n";
         assert_eq!(g[1].1.len(), 5);
         assert_eq!(g[1].1[0].id, "gemini-3.8-flash", "stable order");
 
-        // Case-insensitive across id, display and description; all words must match.
         let g = group_for_picker(&all, "SONNET", None);
         assert_eq!(g[0].1.len(), 1);
         assert_eq!(g[1].1.len(), 1);
@@ -876,17 +817,14 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n";
         let mut all = parse_agy_models(TSV);
         all.extend(parse_claude_initialize(&init_frame()));
 
-        // In an Antigravity thread, Agy models float to the top.
         let g = group_for_picker(&all, "", Some(Driver::Agy));
         assert_eq!(g[0].0, Driver::Agy);
         assert_eq!(g[1].0, Driver::Claude);
 
-        // In a Claude thread, Claude models float to the top.
         let g = group_for_picker(&all, "", Some(Driver::Claude));
         assert_eq!(g[0].0, Driver::Claude);
         assert_eq!(g[1].0, Driver::Agy);
 
-        // Without current, default order is preserved.
         let g = group_for_picker(&all, "", None);
         assert_eq!(g[0].0, Driver::Claude);
         assert_eq!(g[1].0, Driver::Agy);
@@ -917,7 +855,6 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n";
         groups.push(server("Laptop", false, SourceState::Unreachable, &[]));
         let g = filter_groups(&groups, "", Some(Driver::Local));
         let names: Vec<&str> = g.iter().map(|(g, _)| g.name.as_str()).collect();
-        // The thread's own server first, then its agent's other servers, then the rest.
         assert_eq!(names, ["NAS", "Desk", "Laptop", "Claude"]);
         assert_eq!(g[0].1.len(), 2);
         assert_eq!(
@@ -925,11 +862,9 @@ gpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n";
             1,
             "the same model on two servers is listed under each"
         );
-        // A server with nothing listed is still shown, to say why.
         assert!(g[2].1.is_empty());
         assert_eq!(g[2].0.state.note(), Some("Not reachable"));
 
-        // A server's name finds all its models; a search hides the empty groups.
         let g = filter_groups(&groups, "nas", Some(Driver::Local));
         assert_eq!(g.len(), 1);
         assert_eq!(g[0].0.name, "NAS");

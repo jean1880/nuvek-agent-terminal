@@ -1,28 +1,3 @@
-//! The pre-v4 upgrade preflight: the one way an existing store reaches schema 4.
-//!
-//! `Store::open` runs it before anything else touches an existing database file.
-//! The order is the one proven against a real pre-v4 database:
-//!
-//! 1. A missing file is a fresh install: no preflight, `Store::open` creates it as before.
-//! 2. `flock(<db>.upgrade-lock)`; open `READ_WRITE` without `CREATE`; read `sqlite_master` with no
-//!    write (no `CREATE TABLE IF NOT EXISTS`, no WAL switch).
-//! 3. `foreign_keys = OFF`, `BEGIN IMMEDIATE`, then the version is read again under the reservation.
-//! 4. A **separate** read-only connection backs the reserved, unmodified database up with one
-//!    bounded `Backup::step(-1)` that must return `Done` (never `run_to_completion`, which loops on
-//!    `Busy` forever). The copy is switched to `journal_mode=DELETE`, fsynced, and verified:
-//!    `integrity_check`, its schema version, the row counts of the pinned snapshot, `0600` in `0700`.
-//! 5. It is published with `hard_link` (never over an existing name).
-//! 6. The migration runs in the same reserved transaction, which also records
-//!    `meta('pre_v4_backup')`, so a concurrent opener (waiting on the lock) sees v4 and the record.
-//! 7. A failure before the commit leaves the schema untouched. A backup already published then is
-//!    an orphan: valid, and kept until a later upgrade commits.
-//! 8. Once an upgrade has committed, only the newest [`BACKUPS_KEPT`] intact backups of this
-//!    database stay. A failed attempt removes none.
-//!
-//! A v3 app instance still running is not excluded by SQLite (an idle writer holds no lock); the
-//! application's single instance is the real guard, and v4 is strictly additive so such a writer
-//! cannot corrupt it.
-
 use std::fs;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -36,23 +11,17 @@ use super::{migrate_locked, StoreError, BUSY_TIMEOUT, SCHEMA_VERSION};
 
 type Result<T> = std::result::Result<T, StoreError>;
 
-/// [`super::Store::meta`] key of the published pre-v4 backup (an absolute path).
 pub const PRE_V4_BACKUP_KEY: &str = "pre_v4_backup";
 
-/// Name of the private directory, beside the database, that holds pre-upgrade backups.
 pub const BACKUP_DIR: &str = "backups";
 
-/// Intact backups of one database that survive a successful upgrade.
 const BACKUPS_KEPT: usize = 2;
 
 /// What the preflight did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Outcome {
-    /// Nothing to upgrade: an empty file (a fresh install mid-creation), handed to `Store::open`.
     Fresh,
-    /// Already at this build's schema; the backup recorded when it was upgraded, if any.
     Current { backup: Option<String> },
-    /// Upgraded from `from` under the published, verified `backup`.
     Migrated { from: i64, backup: PathBuf },
 }
 
@@ -72,25 +41,18 @@ pub(crate) enum Fault {
 pub(crate) struct Hooks {
     #[cfg(test)]
     pub fault: Option<Fault>,
-    /// How long to hold the reservation before the backup (concurrency tests).
     #[cfg(test)]
     pub hold: std::time::Duration,
-    /// Records the durability-relevant steps in order (`sync parent`, `sync backups`, `migrate`).
     #[cfg(test)]
     pub trace: Option<std::sync::Arc<std::sync::Mutex<Vec<String>>>>,
-    /// How long to wait for the upgrade lock, instead of [`LOCK_WAIT`].
     #[cfg(test)]
     pub lock_wait: Option<std::time::Duration>,
-    /// Called with the database path under the reservation, before the backup source is opened.
     #[cfg(test)]
     pub before_backup: Option<fn(&Path)>,
-    /// Called with the backup directory just before publication.
     #[cfg(test)]
     pub before_publish: Option<fn(&Path)>,
-    /// Another fresh creator commits between the initial version and contents inspection.
     #[cfg(test)]
     pub after_initial_version: Option<fn(&Path)>,
-    /// `max_page_count` of the backup destination: a full disk.
     #[cfg(test)]
     pub backup_max_pages: Option<i64>,
 }
@@ -174,8 +136,6 @@ fn app_state_dir() -> Option<PathBuf> {
     fs::canonicalize(db.parent()?).ok()
 }
 
-/// Directories tests declare to be the app's own (unique temporary paths, so tests stay hermetic
-/// and never touch the real state directory).
 #[cfg(test)]
 static TEST_APP_DIRS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
@@ -246,8 +206,6 @@ pub(crate) fn trust_dir(dir: &Path) -> Result<()> {
             dir.display()
         )));
     }
-    // Group-writable by the user's own (primary, usually private) group is the umask-002 default
-    // and, in a same-UID threat model, not a foreign writer.
     let own_group = effective_gid().is_some_and(|gid| gid == meta.gid());
     let foreign_writers = meta.mode() & 0o002 != 0 || (meta.mode() & 0o020 != 0 && !own_group);
     if foreign_writers && !is_app_dir(dir) {
@@ -312,7 +270,6 @@ fn lock_path(db: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// How long an opener waits for the upgrade lock before it says the store is busy.
 const LOCK_WAIT: Duration = Duration::from_secs(30);
 
 /// Opens `db`'s upgrade lock file and locks it, `shared` to wait out an upgrader without
@@ -355,9 +312,6 @@ fn upgrade_lock(db: &Path, shared: bool, hooks: &Hooks) -> Result<fs::File> {
     }
 }
 
-/// The databases whose preflight succeeded in this process, by resolved path and file identity.
-/// The file is not held open, so its (device, inode) may be reused: harmless, since for a file at
-/// this build's schema [`run`] does no more than the check that replaces it.
 static PREFLIGHTED: Mutex<Vec<(PathBuf, FileId)>> = Mutex::new(Vec::new());
 
 /// [`run`], once per database and process: later opens only read the schema version, and run it
@@ -367,8 +321,6 @@ pub(crate) fn run_once(db: &Path, hooks: &Hooks) -> Result<()> {
     let key = (db.to_owned(), id_of_path(db, "the database")?);
     let done = PREFLIGHTED.lock().is_ok_and(|done| done.contains(&key));
     if done {
-        // Shared: an upgrade under way is waited for, and its version then read, so the store is
-        // never opened in the middle of one.
         let _lock = upgrade_lock(db, true, hooks)?;
         let conn = Connection::open_with_flags(
             db,
@@ -388,7 +340,6 @@ pub(crate) fn run_once(db: &Path, hooks: &Hooks) -> Result<()> {
     Ok(())
 }
 
-/// Test record of the preflights [`run`] started.
 #[cfg(test)]
 pub(crate) static RUNS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
@@ -507,7 +458,6 @@ fn backup_and_verify(
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
         )?;
         src.busy_timeout(BUSY_TIMEOUT)?;
-        // The source is the reserved file, not whatever the name points at now.
         expect_same(db, db_id, "the database")?;
         let mut dst = Connection::open(&tmp)?;
         #[cfg(test)]
@@ -516,7 +466,6 @@ fn backup_and_verify(
                 r.get(0)
             })?;
         }
-        // One read transaction pins the snapshot both the counts and the copy come from.
         src.execute_batch("BEGIN")?;
         let expected = counts(&src)?;
         {
@@ -532,7 +481,6 @@ fn backup_and_verify(
         }
         src.execute_batch("COMMIT")?;
         drop(src);
-        // A WAL source copies its WAL header bytes: make the copy a self-contained file.
         let mode: String = dst.query_row("PRAGMA journal_mode = DELETE", [], |r| r.get(0))?;
         if !mode.eq_ignore_ascii_case("delete") {
             return Err(StoreError::Upgrade(format!(
@@ -642,8 +590,6 @@ pub(crate) fn run(db: &Path, hooks: &Hooks) -> Result<Outcome> {
         runs.push(db.to_owned());
     }
     let lock = upgrade_lock(db, false, hooks)?;
-    // The lock is released when `lock` is dropped (closing the descriptor releases the flock).
-    // The database's identity, bound by a held descriptor: every later open must reach this file.
     let db_id = id_of_path(db, "the database")?;
     let held = fs::File::open(db).map_err(upgrade_err("open the database"))?;
     if FileId::of(&held.metadata()?) != db_id {
@@ -657,9 +603,6 @@ pub(crate) fn run(db: &Path, hooks: &Hooks) -> Result<Outcome> {
     )?;
     conn.busy_timeout(BUSY_TIMEOUT)?;
     expect_same(db, db_id, "the database")?;
-    // Fresh creators do not hold the preflight flock. Keep version and contents inspection
-    // in one snapshot so a creator committing between them cannot turn an empty database
-    // into apparent unknown data. A genuine unversioned database still refuses below.
     conn.execute_batch("BEGIN DEFERRED")?;
     let version = read_version(&conn)?;
     #[cfg(test)]
@@ -687,11 +630,7 @@ pub(crate) fn run(db: &Path, hooks: &Hooks) -> Result<Outcome> {
             backup: recorded_backup(&conn)?,
         });
     }
-    // Upgrade reservation re-reads the version under its write lock. Release this read
-    // snapshot first rather than trying to promote it after another writer committed.
     conn.execute_batch("ROLLBACK")?;
-    // A table rebuild (v3) must not fire `ON DELETE` actions, and the pragma is a no-op inside a
-    // transaction: off before the reservation. This connection is closed afterwards.
     conn.execute_batch("PRAGMA foreign_keys = OFF")?;
     conn.execute_batch("BEGIN IMMEDIATE")?;
     let result = reserved(&conn, db, db_id, hooks);
@@ -712,7 +651,6 @@ pub(crate) fn run(db: &Path, hooks: &Hooks) -> Result<Outcome> {
     };
     drop(conn);
     drop(held);
-    // Still under the lock: no other opener is publishing a backup meanwhile.
     if let Ok(Outcome::Migrated { backup, .. }) = &out {
         prune_backups(db, backup);
     }
@@ -780,7 +718,6 @@ fn prune_backups(db: &Path, verified: &Path) {
     let mut kept = 0;
     for path in published_backups(db) {
         if kept < BACKUPS_KEPT {
-            // A damaged one is not counted, and not removed: it is newer than one that is.
             if path == verified || is_intact(&path) {
                 kept += 1;
             }
@@ -800,7 +737,6 @@ fn prune_backups(db: &Path, verified: &Path) {
 
 /// The body of [`run`] under the reservation: recheck, back up, publish, migrate.
 fn reserved(conn: &Connection, db: &Path, db_id: FileId, hooks: &Hooks) -> Result<Outcome> {
-    // Another opener may have upgraded while this one waited for the lock.
     let version = read_version(conn)?;
     if version == SCHEMA_VERSION {
         return Ok(Outcome::Current {
@@ -840,17 +776,12 @@ fn reserved(conn: &Connection, db: &Path, db_id: FileId, hooks: &Hooks) -> Resul
     if let Some(swap) = hooks.before_publish {
         swap(&dir);
     }
-    // Publish only into the directory that was checked, never through a swapped-in one.
     let published_ok = expect_same(&dir, dir_id, "the backup directory")
         .and_then(|()| publish(&tmp, &published, hooks));
     if let Err(e) = published_ok {
         let _ = fs::remove_file(&tmp);
         return Err(e);
     }
-    // From here a failure leaves a valid, published orphan backup: kept until a later upgrade
-    // commits, after which only the newest [`BACKUPS_KEPT`] intact ones stay.
-    // Never migrate unless the backup's directory is still the checked one and the database is
-    // still the reserved file.
     expect_same(&dir, dir_id, "the backup directory")?;
     expect_same(db, db_id, "the database")?;
     hooks.note("migrate");
@@ -880,7 +811,6 @@ mod tests {
     use std::sync::{Arc, Barrier};
     use std::time::Duration;
 
-    /// Events every fixture holds.
     const EVENTS: i64 = 60;
 
     /// A real store at schema `version` (built by this build's own migration steps, stopped
@@ -905,7 +835,6 @@ mod tests {
             .expect("wal");
         conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL)")
             .expect("version table");
-        // As the real migration runs its steps: table rebuilds need foreign keys off.
         conn.execute_batch("PRAGMA foreign_keys = OFF")
             .expect("foreign keys off");
         conn.execute_batch("BEGIN IMMEDIATE").expect("begin");
@@ -920,7 +849,6 @@ mod tests {
         )
         .expect("rows");
         for i in 0..EVENTS {
-            // Each event names its own thread's provider thread (or none).
             let (thread, provider) = if i % 2 == 0 {
                 ("t1", "p1")
             } else {
@@ -1042,7 +970,6 @@ mod tests {
         assert_eq!(s.meta(PRE_V4_BACKUP_KEY).expect("meta"), None);
         assert!(!db.parent().expect("p").join(BACKUP_DIR).exists());
         drop(s);
-        // Reopening an existing v4 store takes the preflight's no-op path.
         assert_eq!(
             run(&db, &Hooks::default()).expect("preflight"),
             Outcome::Current { backup: None }
@@ -1085,7 +1012,6 @@ mod tests {
             let dir = tempfile::tempdir().expect("tmp");
             let db = db_in(&dir);
             fixture(&db, version);
-            // A loose backup directory left by someone else's umask is made private.
             let bdir = db.parent().expect("p").join(BACKUP_DIR);
             fs::create_dir(&bdir).expect("backups");
             fs::set_permissions(&bdir, fs::Permissions::from_mode(0o755)).expect("chmod");
@@ -1144,7 +1070,6 @@ mod tests {
         assert_preserved(&db);
 
         let after = objects(&read_only(&db));
-        // The indexes v12 drops or rebuilds.
         let changed = [
             "delegation_event_links_worker",
             "delegation_workers_driver",
@@ -1152,7 +1077,6 @@ mod tests {
         ];
         for object in before.iter().filter(|o| !changed.contains(&o.1.as_str())) {
             if object.1 == "threads" {
-                // The one change to a v10 object: the added column.
                 let sql = after
                     .iter()
                     .find(|o| o.1 == "threads")
@@ -1162,7 +1086,6 @@ mod tests {
                 continue;
             }
             if object.1 == "delegation_workers" {
-                // v13 loosens its depth check, and changes nothing else of it.
                 let loosened = object.2.as_deref().map(|sql| {
                     sql.replace(
                         "CHECK (depth BETWEEN 0 AND 2)",
@@ -1222,8 +1145,6 @@ mod tests {
                 .collect::<rusqlite::Result<_>>()
                 .expect("rows")
         };
-        // The v4 step alone: later steps rebuild v3 tables on purpose (v6 `provider_threads`, v8
-        // the reference table and linking), each checked by its own migration test.
         let before = objects(&read_only(&db));
         {
             let c = Connection::open(&db).expect("open");
@@ -1285,7 +1206,6 @@ mod tests {
                 assert!(done.is_empty(), "{fault:?}: nothing published");
                 None
             };
-            // A retry through the real open path migrates.
             assert_preserved(&db);
             let s = Store::open(&db).expect("open");
             let recorded = PathBuf::from(s.meta(PRE_V4_BACKUP_KEY).expect("m").expect("set"));
@@ -1327,7 +1247,6 @@ mod tests {
             put(".tmp-7-1.db", true),
         ];
 
-        // A failed attempt removes nothing.
         let failing = Hooks {
             fault: Some(Fault::BeforeCommit),
             ..Hooks::default()
@@ -1340,7 +1259,6 @@ mod tests {
 
         let s = Store::open(&db).expect("migrated");
         let recorded = PathBuf::from(s.meta(PRE_V4_BACKUP_KEY).expect("m").expect("set"));
-        // The new backup and the failed attempt's are the newest two.
         assert!(recorded.exists() && orphan.exists());
         assert_eq!(published_backups(&db), vec![recorded, orphan]);
         for path in [&oldest, &older, &previous, &damaged] {
@@ -1356,7 +1274,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmp");
         let db = db_in(&dir);
         fixture(&db, 3);
-        // Another connection commits rows that stay in the WAL, and stays open.
         let writer = Connection::open(&db).expect("writer");
         writer
             .pragma_update(None, "wal_autocheckpoint", 0)
@@ -1441,7 +1358,6 @@ mod tests {
             Err(StoreError::SchemaTooNew { found: 99, .. })
         ));
 
-        // The ordinary migration path refuses an older schema on its own.
         let conn = Connection::open_in_memory().expect("mem");
         conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL)")
             .expect("t");
@@ -1532,7 +1448,6 @@ mod tests {
                 assert!(out.status.success(), "child failed");
                 String::from_utf8_lossy(&out.stdout)
                     .lines()
-                    // libtest prints the test's name on the same line first.
                     .find_map(|l| {
                         l.split_once("PREFLIGHT-BACKUP=")
                             .map(|(_, path)| path.to_owned())
@@ -1671,7 +1586,6 @@ mod tests {
         );
         assert_eq!(mode(parent), 0o777, "never changed");
         assert_untouched(&db);
-        // Writable only by the user's own group (umask 002): accepted, and still never changed.
         fs::set_permissions(parent, fs::Permissions::from_mode(0o775)).expect("chmod");
         drop(Store::open(&db).expect("open"));
         assert_eq!(mode(parent), 0o775);
@@ -1775,7 +1689,6 @@ mod tests {
         let aside = db.parent().expect("p").join("backups.checked");
         let left: Vec<_> = fs::read_dir(aside).expect("dir").flatten().collect();
         assert!(left.is_empty(), "nothing published: {left:?}");
-        // A symlinked backups/ stays refused on the next open, never followed.
         assert!(matches!(Store::open(&db), Err(StoreError::Upgrade(_))));
     }
 
@@ -1821,7 +1734,7 @@ mod tests {
     #[test]
     fn a_read_only_store_directory_refuses_the_upgrade_untouched() {
         if effective_uid() == Some(0) {
-            return; // root writes through any mode
+            return;
         }
         let dir = tempfile::tempdir().expect("tmp");
         let db = db_in(&dir);

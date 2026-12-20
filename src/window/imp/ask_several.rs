@@ -1,10 +1,3 @@
-//! Ask Several Agents (`F7`): `/ask` and Composer's "Ask Several Agents…" menu item.
-//!
-//! Forks the current thread into 2 to 4 parallel participant threads running different (or the
-//! same) agents/models/profiles on the same prompt, starting each participant in the background
-//! without stealing focus, and opens a [`CompareWindow`] to read all answers and diffs side by
-//! side, keep the best one (with Undo), or return its redacted brief back to the source thread.
-
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -110,7 +103,6 @@ fn target_options(
             continue;
         }
         let models = catalog.models_for(spec.driver, spec.source.as_ref());
-        // Local model servers require a concrete model name when present in the catalogue.
         if !agent_core::provider::required(spec.driver) || models.is_empty() {
             out.push(TargetOption {
                 label: spec.name.clone(),
@@ -706,8 +698,6 @@ impl AgentTerminalWindow {
         let rows_cleanup = rows;
         let buffer_weak = buffer.downgrade();
         let collect_for_ask = collect_specs;
-        // Keep `add_row` and `revalidate` alive while the dialog is open, then clear row
-        // bookkeeping after reading selections (libadwaita emits `closed` before `response`).
         let keep_closures = (add_row, revalidate);
         self.ask(dialog, "ask", move |imp, go| {
             let _ = &keep_closures;
@@ -795,8 +785,6 @@ impl AgentTerminalWindow {
             };
             drop(obj_up);
 
-            // Plan and create any requested isolated worktrees sequentially so branch names do not
-            // collide. Return already-created worktrees on partial error so guards warn accurately.
             let wt_flags: Vec<(String, bool)> = choices
                 .iter()
                 .map(|c| (c.label.clone(), c.worktree))
@@ -858,7 +846,6 @@ impl AgentTerminalWindow {
                 }
             };
 
-            // Arm LeftBehind guards immediately for every created worktree before any further await.
             let mut guards: Vec<LeftBehind> = worktrees
                 .iter()
                 .map(|m| {
@@ -954,7 +941,6 @@ impl AgentTerminalWindow {
                 let mut spec = NewThreadSpec::new(&cwd, choice.driver);
                 spec.title = thread_title.clone();
                 spec.model = choice.model.clone();
-                // A shared checkout is answer-only. Isolated worktrees carry the safe mode.
                 let mode = if choice.worktree { settings.mode } else { Some(agent_core::adapter::Mode::Plan) };
                 spec.mode = mode;
                 spec.handoff = handoff_spec;
@@ -1365,8 +1351,6 @@ impl AgentTerminalWindow {
                 reread.now();
                 return;
             }
-            // Recheck the current identity immediately before queueing the write. The
-            // identity lock prevents a closed source from opening during either await.
             let reservation = if reservation.is_none() {
                 let current = super::threads::thread_owner(&group.source_thread)
                     .and_then(|w| w.imp().slot_of(&group.source_thread))
@@ -1401,8 +1385,6 @@ impl AgentTerminalWindow {
             let job = move |s: &agent_kit::store::Store| {
                 s.keep_compare_group_answer(&gid, &kept_id, source_seq, &events)
             };
-            // A Keep must use the actual receipt: releasing the source on a timeout could
-            // send its next prompt without the handoff that commits a moment later.
             drop(obj);
             let store = app_handle();
             let outcome = if let Some(writer) = store.writer() {
@@ -1414,8 +1396,6 @@ impl AgentTerminalWindow {
             } else {
                 store_job(job).await
             };
-            // The committed source/session state belongs to the source window, even when
-            // the window that initiated Keep disappeared while the writer was busy.
             if let Some(Ok(KeepGroupOutcome::Kept(done))) = &outcome {
                 if let Some(reservation) = &reservation {
                     reservation.adopt(handoff.clone(), &brief);
@@ -1514,8 +1494,6 @@ impl AgentTerminalWindow {
         let session = super::threads::thread_owner(&source)
             .and_then(|w| w.imp().slot_of(&source))
             .and_then(|s| s.get());
-        // A preparation may already hold an older history snapshot. Retain its source
-        // context rather than withdraw it only to have that snapshot restore it later.
         let reservation = session
             .as_ref()
             .filter(|_| !preparing)
@@ -1534,7 +1512,6 @@ impl AgentTerminalWindow {
                 gtk4::gio::spawn_blocking(move || receipt.recv().ok()).await.ok().flatten()
             } else { store_job(job).await };
             if !matches!(outcome, Some(Ok(_))) { keep.undone.set(false); }
-            // Withdrawal is receipt-dependent, not dependent on the initiating window.
             if matches!(outcome, Some(Ok(true))) {
                 if let Some(reserved) = &reservation { reserved.withdraw(&fence); }
                 if let Some(owner) = super::threads::thread_owner(&source) {
@@ -1701,7 +1678,6 @@ fn load_group_compare(window: &CompareWindow, group_id: String) {
                 empty: "None of the agents has replied yet.".to_owned(),
             },
         );
-        // Drop strong window handle before awaiting git work so closing the window releases it.
         drop(window);
 
         let changes = off_main("reading group file changes", move || {
@@ -1725,7 +1701,6 @@ fn load_group_compare(window: &CompareWindow, group_id: String) {
                 toplevels.push(top);
                 sides.push(c);
             }
-            // Shared if any two ready participants point at the same working tree.
             let mut seen = Vec::new();
             let mut shared = false;
             for top in toplevels.into_iter().flatten() {
@@ -1902,7 +1877,6 @@ pub(super) mod tests {
 
     #[test]
     fn prompt_preview_redacts_before_truncation() {
-        // Put a token starting before char 120 and spanning across char 120.
         let prefix = "x".repeat(110);
         let raw = format!("{prefix} ghp_1234567890abcdefghijklmnopqrstuvwx tail");
         let preview = redacted_prompt_preview(&raw);
@@ -2043,7 +2017,6 @@ pub(super) mod tests {
         assert!(open.grab_focus());
         let turn = Envelope::turn_completed(TurnState::Completed, None);
         store.append_event(one, None, &turn).unwrap();
-        // No change here says so: the poll finds it.
         assert!(pump_until(&ctx, 5, || said("One \u{b7} Done")));
         assert!(open.is_focus(), "the focused button is the same one");
         assert_eq!(button("Open"), Some(open.clone()));
@@ -2057,7 +2030,6 @@ pub(super) mod tests {
         let reads = strip.reads.get();
         assert!(!pump_until(&ctx, 3, || strip.reads.get() != reads));
 
-        // A change in the list is read at once, and only by a thread on screen.
         imp.refresh_sidebar();
         assert!(pump_until(&ctx, 5, || strip.reads.get() == reads + 1));
         preview.set_visible(false);
@@ -2202,7 +2174,6 @@ pub(super) mod tests {
         crate::testutil::settle(&ctx);
         crate::testutil::capture_window(&preview, "ask-several-source-strip");
 
-        // The window the strip's Keep opens refreshes and keeps like any other.
         find_button(view.upcast_ref(), "Keep")
             .expect("Keep")
             .emit_clicked();
@@ -2221,8 +2192,6 @@ pub(super) mod tests {
         assert_eq!(last_reply_text(&cols[0]), "Claude solution");
         assert_eq!(last_reply_text(&cols[1]), "Codex solution");
 
-        // No completed assistant output after the comparison point: the prompt alone is
-        // history, never an answer, and must not settle or archive anything.
         let mut empty = group.clone();
         empty.id = store.new_id().unwrap();
         for p in &mut empty.participants {
@@ -2378,7 +2347,6 @@ pub(super) mod tests {
         finish_old_build();
         preview.destroy();
 
-        // Clean up temporary test threads so callers inspecting store counts see no residue.
         store.delete_thread(&p1).expect("cleanup p1");
         store.delete_thread(&p2).expect("cleanup p2");
         store.delete_thread(&src).expect("cleanup src");

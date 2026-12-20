@@ -1,7 +1,3 @@
-//! Headless stdio MCP entry point. The app owns processes and authority; this bridge only
-//! translates the MCP lifecycle and typed tool calls to the local delegation socket.
-//!
-//! Nothing from the capability environment, incoming arguments or IPC frames is logged.
 #[path = "cross_agent_mcp/client.rs"]
 mod client;
 #[path = "cross_agent_mcp/stdio.rs"]
@@ -107,7 +103,6 @@ impl ServerHandler for Bridge {
             Err(error) => return Ok(error_result(error).into()),
         };
         let timeout_ms = agent_core::delegation::call_timeout_ms(&parsed);
-        // Correlation is provider-supplied metadata only, never inferred from the MCP id.
         let invocation = invocation_from_meta(&context.meta);
         let call = Call {
             id: self.client.next_id(),
@@ -144,7 +139,6 @@ impl ServerHandler for Bridge {
 }
 
 fn tool(name: ToolName) -> Tool {
-    // The shared parser validates what these schemas document.
     let input = name.input_schema().as_object().cloned().unwrap_or_default();
     let output = name
         .output_schema()
@@ -157,8 +151,6 @@ fn tool(name: ToolName) -> Tool {
 }
 
 fn error_result(error: ToolError) -> CallToolResult {
-    // Guard errors too: a corrupt or newer supervisor must not make this bridge emit an
-    // oversized result. The guard affects the response, never an accepted operation.
     let operation = error
         .details
         .as_ref()

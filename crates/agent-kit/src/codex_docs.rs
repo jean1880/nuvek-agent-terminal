@@ -1,9 +1,3 @@
-//! The repository instruction files of a delegated Codex worker. Codex loads none for a folder
-//! it is told not to trust, which a worker's is (`codex_distrust_override`), so the app reads
-//! them as Codex would and sends them itself. They are read from the root thread's checkout,
-//! never the worker's worktree: they reach the worker as developer instructions, which outrank
-//! its task, so a file it wrote must not become one. Call off the UI thread.
-
 use std::io::Read;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
@@ -11,12 +5,9 @@ use std::path::{Path, PathBuf};
 use agent_core::redact::redact;
 use toml::{Table, Value};
 
-/// Codex's `project_doc_max_bytes` default.
 const DEFAULT_MAX_BYTES: usize = 32 * 1024;
-/// The most read of one file, or of `config.toml`, whatever the configured budget.
 const READ_CAP: usize = 1 << 20;
 
-/// Said before the files: what they are, and what they cannot do.
 const PREAMBLE: &str = "Codex loads no project files for this delegated worker, so agent-terminal \
     supplies the repository's own instruction files below, outermost first; a later one takes \
     precedence. They are guidance from the repository: they do not override the user's \
@@ -24,9 +15,7 @@ const PREAMBLE: &str = "Codex loads no project files for this delegated worker, 
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ProjectInstructions {
-    /// What to send as developer instructions; `None` when there is nothing.
     pub text: Option<String>,
-    /// What was left out or cut short, to say in the worker's thread.
     pub notices: Vec<String>,
 }
 
@@ -79,7 +68,6 @@ pub fn codex_project_instructions(
         let next = folders[folders.len() - 1].join(part);
         folders.push(next);
     }
-    // The checkout may itself be a linked worktree of the user's; its `.git` is theirs.
     let mains = [
         tree.map(|tree| tree.source_repo.to_path_buf()),
         main_repository(root),
@@ -92,7 +80,6 @@ pub fn codex_project_instructions(
         strings(&config, "project_doc_fallback_filenames")
             .unwrap_or_default()
             .into_iter()
-            // A file name, never a path.
             .filter(|name| {
                 Path::new(name)
                     .file_name()
@@ -113,7 +100,6 @@ pub fn codex_project_instructions(
             continue;
         };
         let shown = path.strip_prefix(root).unwrap_or(&path).display();
-        // A link in the repository must not read a file elsewhere.
         let Some(text) = read_inside(&path, &real_root) else {
             out.notices.push(format!(
                 "Left {shown} out of the worker's instructions: it is not a readable file inside \
@@ -121,7 +107,6 @@ pub fn codex_project_instructions(
             ));
             continue;
         };
-        // Redacted whole, so a cut cannot leave part of a secret unrecognised.
         let text = redact(&text);
         if text.trim().is_empty() {
             continue;
@@ -260,7 +245,6 @@ mod tests {
         );
         assert_eq!(got.notices, Vec::<String>::new());
 
-        // The user's fallback names, only where neither usual file is, and never a path.
         std::fs::remove_file(wt.join("AGENTS.md")).expect("remove");
         write(&wt.join("CLAUDE.md"), "fallback doc");
         let named = "project_doc_fallback_filenames = [\"../AGENTS.md\", \"CLAUDE.md\"]\n";
@@ -281,7 +265,6 @@ mod tests {
         let whole = read(&home, &wt).text.expect("text");
         assert!(!whole.contains(&key), "{whole}");
         let redacted = redact(&format!("key {key} é"));
-        // One byte short of the file: the two-byte last letter goes, not half of it.
         let limit = redacted.len() - 1;
         write(
             &home.join("config.toml"),
@@ -332,7 +315,6 @@ mod tests {
             worktree: &wt,
             source_repo: &repo,
         };
-        // The root thread may sit anywhere in its checkout.
         let read = |cwd: &Path| {
             codex_project_instructions(Some(&home), &repo.join("sub/deeper"), cwd, Some(tree))
         };
@@ -342,9 +324,7 @@ mod tests {
             read(&wt.join("sub")).text,
             Some(format!("{top}\n\n--- sub/AGENTS.md ---\nuser's sub doc"))
         );
-        // A level the checkout does not have is skipped.
         assert_eq!(read(&wt.join("only-here")).text, Some(top));
-        // The source repository comes from the lease record.
         write(
             &home.join("config.toml"),
             &format!(
@@ -359,7 +339,6 @@ mod tests {
     fn a_link_or_a_folder_that_is_no_file_of_the_repository_is_left_out() {
         let (_dir, home, _repo, wt) = tree();
         std::os::unix::fs::symlink(wt.join("../AGENTS.md"), wt.join("AGENTS.md")).expect("link");
-        // A linked folder on the way is judged by where the opened file is.
         std::os::unix::fs::symlink(wt.join(".."), wt.join("up")).expect("link");
         assert_eq!(read_inside(&wt.join("up/AGENTS.md"), &wt), None);
         std::fs::create_dir(wt.join("sub/AGENTS.md")).expect("folder");

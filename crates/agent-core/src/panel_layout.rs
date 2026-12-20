@@ -1,13 +1,3 @@
-//! Where the activity panel above the composer puts its cards, and the lines that join them: this
-//! session at the top, and under it a card for each agent, each below the one that started it.
-//! Pure geometry, in pixels: the app draws the cards as widgets and only the lines by hand.
-//!
-//! What the session started is laid out as blocks, each an agent with everything under it, in
-//! rows. A block is a tree (a card over its children) while that fits across the panel, and else
-//! an outline: one column, each child indented under its starter. A line never runs behind a
-//! card: it follows the spaces between rows, and reaches a later row of blocks down a lane kept
-//! free at the panel's left edge.
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Point {
     pub x: f64,
@@ -39,30 +29,21 @@ impl Rect {
 /// The sizes a layout is made from.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Metrics {
-    /// The session's card.
     pub root_height: f64,
     pub card_height: f64,
-    /// The narrowest a card can be drawn at all: what an outline's indents leave its deepest.
     pub card_least: f64,
-    /// The narrowest a card may be before the row gives up a column.
     pub card_min: f64,
     pub card_max: f64,
-    /// Between two cards of a row, and between two of an outline.
     pub gap: f64,
-    /// Between two rows, where the lines run.
     pub level: f64,
-    /// The free lane at the left edge, kept only when there is more than one row of blocks.
     pub lane: f64,
-    /// How far an outline sets a child in from its starter, while there is room.
     pub indent: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layout {
     pub root: Rect,
-    /// One for each card, in the order given.
     pub cards: Vec<Rect>,
-    /// One for each card: the corners of its line, from its starter's card to its own.
     pub lines: Vec<Vec<Point>>,
     pub height: f64,
 }
@@ -118,7 +99,6 @@ impl Tree {
         };
         for (card, parent) in parents.iter().enumerate() {
             let parent = parent.filter(|p| *p < count);
-            // Following the links already accepted from the parent must not come back here.
             let circle = std::iter::successors(parent, |at| tree.parents[*at]).any(|at| at == card);
             match parent.filter(|_| !circle) {
                 Some(parent) => {
@@ -174,7 +154,6 @@ pub fn layout(width: f64, tree: &Tree, m: &Metrics) -> Layout {
     let wanted: usize = tree.tops.iter().map(|t| tree.leaves(*t)).sum();
     let columns_in = |room: f64| -> usize {
         let fit = ((room + m.gap) / (m.card_min + m.gap)).floor();
-        // `as` saturates, and a NaN is 0.
         (fit as usize).clamp(1, wanted.max(1))
     };
     let one_row = columns_in(width) >= wanted;
@@ -196,7 +175,6 @@ pub fn layout(width: f64, tree: &Tree, m: &Metrics) -> Layout {
         w: root_w,
         h: m.root_height,
     };
-    // Rows share their columns, so a short last row starts where the others do.
     let used = card_w * columns as f64 + m.gap * (columns - 1) as f64;
     let left = lane + (room - used) / 2.0;
     let nowhere = Rect {
@@ -290,8 +268,6 @@ impl Placing<'_> {
     fn outline(&mut self, card: usize, column: usize, y: f64) -> f64 {
         let spare = (self.card_w - self.m.card_least).max(0.0);
         let depth = self.tree.depth(card).max(1) as f64;
-        // However deep it goes, the deepest keeps the width a card needs, so a very long chain
-        // is set in less and less.
         let indent = self.m.indent.min(spare / depth);
         let x = self.left + (self.card_w + self.m.gap) * column as f64;
         let right = x + self.card_w;
@@ -343,9 +319,7 @@ fn corners(points: impl IntoIterator<Item = (f64, f64)>) -> Vec<Point> {
     points
 }
 
-/// How many pixels the arrow keys on the panel's resize handle move its height by.
 pub const RESIZE_STEP: i32 = 24;
-/// The room kept for the transcript above the open panel: a few lines of it.
 pub const TRANSCRIPT_LEAST: i32 = 96;
 
 /// The least and the most the open panel's scrolling cards may be tall, in pixels, in a thread view
@@ -407,7 +381,6 @@ mod tests {
     /// card.
     #[test]
     fn cards_and_lines_never_cross_at_any_size() {
-        // Every third card started by an earlier one, a chain four deep, a wide pair, and none.
         let shapes: [fn(usize) -> Option<usize>; 4] = [
             |i| (i % 3 != 0).then_some(i / 2),
             |i| (i % 5 != 0).then(|| i - 1),
@@ -489,7 +462,6 @@ mod tests {
         assert_eq!(l.cards[0].y, l.cards[1].y);
         assert_eq!(l.cards[0].w, M.card_max);
         assert_eq!(l.cards[0].x, 800.0 - l.cards[1].right());
-        // One card sits straight under the session: its line has no corner.
         let one = layout(800.0, &flat(1), &M);
         assert!(one.lines[0].iter().all(|p| p.x == 400.0));
         assert_eq!(layout(800.0, &flat(0), &M).height, M.root_height);
@@ -536,26 +508,22 @@ mod tests {
 
     #[test]
     fn the_open_panel_keeps_a_row_and_leaves_room_for_the_transcript() {
-        // 900 tall, 300 of composer and the rest, 80 of the panel's own, rows of 70.
         assert_eq!(
             height_limits(900, 300, 80, 70),
             (70, 900 - 300 - 80 - TRANSCRIPT_LEAST)
         );
-        // A view too small for the least still gets one row, never an inverted range.
         assert_eq!(height_limits(300, 280, 80, 70), (70, 70));
         assert_eq!(height_limits(0, 0, 0, 0), (1, 1));
         let limits = height_limits(900, 300, 80, 70);
         assert_eq!(clamp_height(10, limits), 70);
         assert_eq!(clamp_height(200, limits), 200);
         assert_eq!(clamp_height(5000, limits), limits.1);
-        // A window made smaller pulls a chosen height back inside.
         let smaller = height_limits(500, 300, 80, 70);
         assert_eq!(clamp_height(400, smaller), smaller.1);
     }
 
     #[test]
     fn focus_goes_to_a_neighbour_that_stays() {
-        // The one before it that stays, else the one after.
         assert_eq!(focus_after_removal(&[false, true, false], 1), Some(0));
         assert_eq!(focus_after_removal(&[true, true, false], 1), Some(2));
         assert_eq!(focus_after_removal(&[true, false, true], 2), Some(1));

@@ -1,4 +1,3 @@
-//! App-owned runtime. All mutable state belongs to the main context.
 use super::ipc::IpcServer;
 use super::seam::{
     BindingRequest, ChildStop, ConnId, DelegationHooks, PreparedBinding, Role, RuntimeDir,
@@ -32,13 +31,8 @@ pub(crate) trait RouteTable {
     fn admit(&self, q: &RouteQuery) -> RouteSpec;
 }
 
-/// How long preparing a root waits for a revocation of its tree to be committed.
 const PREPARE_REVOCATION_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
-/// The most delegated events held in memory at once: the replay gate's buffer, an inspector
-/// replay, a worker's unpublished events. Each says what happens past it.
 pub(super) const HISTORY_EVENTS: usize = 4096;
-/// The most serialised envelope bytes held with them. An envelope that cannot be measured
-/// counts as all of it.
 pub(super) const HISTORY_BYTES: usize = 4 * 1024 * 1024;
 
 /// The stored events of one run of a worker (`scope`'s generation and run), oldest first: what
@@ -77,7 +71,6 @@ pub(crate) fn run_events(
                     )
                 });
             let (at_generation, at_run) = own.unwrap_or_else(|| (generation, run.clone()));
-            // An image may be stored once a later run began: its run is its own.
             if !matches!(envelope.event, agent_core::event::Event::Attachments { .. }) {
                 generation = at_generation;
                 run.clone_from(&at_run);
@@ -105,7 +98,6 @@ pub(crate) fn run_events(
 /// numbers so events included in that snapshot are never delivered twice.
 struct ReplayGate {
     subscriber: Weak<dyn WorkerSubscriber>,
-    /// Each with the sequence its commit gave it; `None` when it was told without one.
     buffered: RefCell<Vec<(Option<i64>, agent_core::delegation::scope::ScopedEnvelope)>>,
     bytes: std::cell::Cell<usize>,
     overflow: std::cell::Cell<bool>,
@@ -166,25 +158,15 @@ mod tests {
         harness_with("claude")
     }
     thread_local! {
-        /// Catalog services for the next harness on this thread (default: none).
         static TEST_CATALOG: RefCell<Option<super::super::services::CatalogServices>> =
             const { RefCell::new(None) };
-        /// For the next harness on this thread: a `local` profile run by this runner binary on
-        /// this model server.
         static TEST_LOCAL: RefCell<Option<(PathBuf, String)>> = const { RefCell::new(None) };
-        /// For the next harness on this thread: a file store behind a writer thread, so a test
-        /// can delay or refuse its writes (default: one in memory, written in place).
         static TEST_WRITER: std::cell::Cell<Option<agent_kit::store_writer::WriterConfig>> =
             const { std::cell::Cell::new(None) };
-        /// What every harness on this thread reported, oldest first.
         static TEST_REPORTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-        /// For the next harness on this thread: what hears each committed worker event.
         static TEST_COMMITTED: RefCell<Option<CommittedHook>> = const { RefCell::new(None) };
-        /// How often any harness on this thread called `reports_changed`.
         pub(crate) static TEST_REPORTS_CHANGED: std::cell::Cell<u32> =
             const { std::cell::Cell::new(0) };
-        /// The "Run worker commands without asking" setting every harness on this thread reads
-        /// live (default off).
         static TEST_SANDBOX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
     type CommittedHook = Rc<dyn Fn(&agent_core::event::Event)>;
@@ -297,7 +279,6 @@ mod tests {
         TEST_CATALOG.with(|c| {
             *c.borrow_mut() = Some(super::super::services::CatalogServices {
                 refresh_usage: Rc::new(move |_: Duration| -> super::super::seam::LocalFuture<()> {
-                    // Revoke every live capability mid-call.
                     if let Some(sup) = slot.borrow().as_ref().and_then(|w| w.upgrade()) {
                         for w in sup.state.borrow_mut().workers.values_mut() {
                             if let Some(t) = w.token.as_mut() {
@@ -314,7 +295,6 @@ mod tests {
             let (_dir, sup, root) = harness();
             *sup_slot.borrow_mut() = Some(Rc::downgrade(&sup));
             connect(&sup, &root, ConnId(32)).await;
-            // Without refresh, the call is answered.
             assert!(matches!(
                 sup.call(ConnId(32), caps_call(1, false)).await,
                 agent_core::delegation::ipc::CallOutcome::Ok(_)
@@ -375,7 +355,6 @@ mod tests {
         }
         let cwd = dir.path().to_owned();
         let switch = cwd.clone();
-        // An `opted-out` file turns delegation off for the fixture profile until it is removed.
         let profiles = move || {
             let mut profiles = profiles.clone();
             if switch.join("opted-out").exists() {
@@ -398,8 +377,6 @@ mod tests {
                 if cwd.join("fail-resolve-after-first").exists() {
                     std::fs::write(cwd.join("unavailable"), "").unwrap();
                 }
-                // The `local` profile: the real runner on the test's model server, in a private
-                // home (its conversations go there).
                 if let Some((runner, base)) = local.as_ref().filter(|_| profile.id == "local") {
                     return Some(super::super::seam::ResolvedChild {
                         program: runner.to_string_lossy().into_owned(),
@@ -447,7 +424,6 @@ mod tests {
                             ("PATH".into(), "/usr/bin:/bin".into()),
                         ]
                         .into_iter()
-                        // A test has the profile load a plugin folder with this file.
                         .chain(cwd.join("plugin-dirs").exists().then(|| {
                             (
                                 "CLAUDE_CODE_PLUGIN_DIRS".into(),
@@ -459,7 +435,6 @@ mod tests {
                     default_model: Some("synthetic-model".into()),
                     default_effort: None,
                     source: None,
-                    // A test marks the profile free to run with this file.
                     free: cwd.join("free-profile").exists(),
                     local_context: None,
                 })
@@ -481,8 +456,6 @@ mod tests {
             reports_changed: Rc::new(|| {
                 TEST_REPORTS_CHANGED.with(|c| c.set(c.get() + 1));
             }),
-            // Workers ask for every command, as the fakes' startup frames expect, unless a test
-            // turns the setting on.
             sandboxed_commands: Rc::new(|| TEST_SANDBOX.with(std::cell::Cell::get)),
             catalog: TEST_CATALOG
                 .with(|c| c.borrow_mut().take())
@@ -624,7 +597,6 @@ mod tests {
     async fn tool(sup: &Rc<Supervisor>, conn: ConnId, id: u64, request: ToolRequest) -> Value {
         match sup.call(conn, call(id, request)).await {
             agent_core::delegation::ipc::CallOutcome::Ok(v) => {
-                // As the server says once the result is written to the connection.
                 sup.delivered(conn, id);
                 v
             }
@@ -881,7 +853,6 @@ mod tests {
             let worker = spawned(&sup.spawn_worker(&root, spawn_request("w")).await.unwrap());
             pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
             let mut spec = sup.state.borrow().child_specs[&worker].clone();
-            // A worker in a worktree of its own, which it writes; the root's folder is `dir`.
             let worktree = tempfile::tempdir().unwrap();
             std::fs::write(dir.path().join("AGENTS.md"), "the user's doc").unwrap();
             std::fs::write(worktree.path().join("AGENTS.override.md"), "planted").unwrap();
@@ -898,7 +869,6 @@ mod tests {
                     .clone()
             };
 
-            // A Claude worker loads its own.
             sup.load_project_instructions(&spec).await;
             assert_eq!(told(), None);
             spec.driver = Driver::Codex;
@@ -909,7 +879,6 @@ mod tests {
                 "{docs}"
             );
             assert!(!docs.contains("planted"), "{docs}");
-            // Gone from the checkout, gone from the next process.
             std::fs::remove_file(dir.path().join("AGENTS.md")).unwrap();
             sup.load_project_instructions(&spec).await;
             assert_eq!(told(), None);
@@ -1156,10 +1125,7 @@ mod tests {
                 .unwrap();
             assert_ne!(watch.phase(), crate::agent_proc::StopPhase::Exited);
             pump_until(|| watch.phase() == crate::agent_proc::StopPhase::Exited).await;
-            // The exit is observed in the same notification that reports it.
             assert!(sup.state.borrow().workers[&worker].generations.is_empty());
-            // The run ends only once its interrupted turn has committed, a store round trip
-            // that can land after the exit.
             pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
             stop(&sup).await;
         });
@@ -1263,14 +1229,12 @@ mod tests {
                 ));
                 path
             };
-            // Never spawned: the overlay goes and the token ends.
             let overlay = plant("abandoned.json");
             hooks.launch_abandoned(ProcessGeneration(9));
             pump_until(|| !overlay.exists()).await;
             assert!(sup.state.borrow().workers[&root].token.is_none());
             assert!(sup.state.borrow().workers[&root].pending_overlay.is_none());
 
-            // A token issued for another generation is not this launch's to end.
             let overlay = plant("other.json");
             hooks.launch_abandoned(ProcessGeneration(8));
             pump_until(|| !overlay.exists()).await;
@@ -1288,7 +1252,6 @@ mod tests {
             let (dir, sup, root) = harness();
             let profile = (sup.services.profiles)().remove(0);
             assert!(opted_in(&profile));
-            // Never configured: an opted-in agy root cannot be bound, and says why.
             let problem = sup.agy_root_problem(&profile, Driver::Agy).await.unwrap();
             assert!(problem.contains("registration"), "{problem}");
             assert_eq!(sup.agy_root_problem(&profile, Driver::Claude).await, None);
@@ -1318,7 +1281,6 @@ mod tests {
                 .get_mut(&root)
                 .unwrap()
                 .registration_off = true;
-            // Unbound: it launches, but is not offered for delegation and is never rebound.
             assert!(!sup.profile_available(&root));
             assert!(hooks.before_spawn(facts).await.is_ok());
             assert!(hooks.before_root_prompt());
@@ -1392,8 +1354,6 @@ mod tests {
                 sup.recheck_agy(&root).await.unwrap_err().code,
                 ErrorCode::WorkspaceUntrusted
             );
-            // The root's delegation fails, never its agent: its token ends, it is unbound, and
-            // its process keeps running.
             assert!(sup.state.borrow().workers[&root].token.is_none());
             assert!(sup.state.borrow().workers[&root].registration_off);
             assert!(
@@ -1645,10 +1605,8 @@ mod tests {
                 sup.state.borrow().workers[&worker].row.delegation_status,
                 "workspace_untrusted"
             );
-            // A failed child revokes its root's authority; read once that has settled.
             pump_until(|| !sup.state.borrow().roots[&root].revoking).await;
             connect(&sup, &root, ConnId(22)).await;
-            // The parent's unfiltered page names the child, not the parent, and says why.
             let start = Instant::now();
             let mut id = 2;
             let failure = loop {
@@ -1936,7 +1894,6 @@ mod tests {
     #[derive(Default)]
     struct Recorder {
         log: RefCell<Vec<Option<Vec<WorkerId>>>>,
-        /// How long the log was when the replay was said to be over.
         finished: std::cell::Cell<Option<usize>>,
     }
     impl WorkerSubscriber for Recorder {
@@ -2058,8 +2015,6 @@ mod tests {
                 .unwrap();
             let worker = spawned(&receipt);
             pump_until(|| sup.state.borrow().workers[&worker].row.state == "completed").await;
-            // As after a restart, before the thread's agent is prepared again: the in-memory
-            // registry knows no workers for this thread.
             let mapped = sup.state.borrow_mut().threads.remove(&thread).unwrap();
             assert!(sup.summaries(&thread).is_empty());
             let recorder = Rc::new(Recorder::default());
@@ -2148,8 +2103,6 @@ mod tests {
             let receipt = old.spawn_worker(&root, request.clone()).await.unwrap();
             let worker = spawned(&receipt);
             pump_until(|| old.state.borrow().workers[&worker].pending.is_none()).await;
-            // The restart reconciles an operation still being dispatched to `unknown`, so
-            // the crash is simulated only once the spawn is durably confirmed.
             let operation = receipt["operation_id"].as_str().unwrap().to_owned();
             pump_until(|| {
                 old.services
@@ -2308,12 +2261,10 @@ mod tests {
             assert!(glib::future_with_timeout(brief, waiting.as_mut())
                 .await
                 .is_err());
-            // Registered before the change, waited for after it.
             let registered = sup.changed(&root);
             sup.state_changed(&root);
             assert!(glib::future_with_timeout(brief, registered).await.is_ok());
 
-            // `wait_until` looks again on each change, and gives up at its deadline.
             let ready = Rc::new(std::cell::Cell::new(false));
             let looks = Rc::new(std::cell::Cell::new(0));
             let flip = {
@@ -2519,8 +2470,6 @@ mod tests {
             let (_dir, sup, root) = harness();
             let worker = spawned(&sup.spawn_worker(&root, spawn_request("w")).await.unwrap());
             pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
-            // Eligible as far as the setting goes (the harness's workspace is shared, so set by
-            // hand).
             {
                 let mut state = sup.state.borrow_mut();
                 let spec = state.child_specs.get_mut(&worker).unwrap();
@@ -2529,19 +2478,15 @@ mod tests {
             }
             let live = sup.sandbox_live(&worker);
             assert!(live());
-            // Off: at once.
             TEST_SANDBOX.with(|s| s.set(false));
             assert!(!live());
-            // On again (the switch's callback ran on the way off): still asks.
             super::super::authority::withdraw_worker_sandboxes();
             TEST_SANDBOX.with(|s| s.set(true));
             assert!(!live());
-            // Its next process asks for every command too.
             let mut spec = sup.state.borrow().child_specs[&worker].clone();
             sup.narrow_sandbox(&mut spec);
             assert_eq!(spec.sandboxed, None);
             assert_eq!(sup.state.borrow().child_specs[&worker].sandboxed, None);
-            // A worker spawned afterwards holds again.
             let later = spawned(
                 &sup.spawn_worker(&root, spawn_request("later"))
                     .await
@@ -2615,7 +2560,6 @@ mod tests {
                 serde_json::from_str::<serde_json::Value>(&row.launch_json).unwrap()["capabilities"]
                     .clone()
             };
-            // A root declared nothing: its child holds what it asked for, kept in its record.
             let mut request = spawn_request("networked");
             request.capabilities = Some(vec![Capability::Network]);
             let networked = spawned(&sup.spawn_worker(&root, request).await.unwrap());
@@ -2628,7 +2572,6 @@ mod tests {
             pump_until(|| sup.state.borrow().workers[&parent].run.is_none()).await;
             assert_eq!(stored(&parent), serde_json::json!([]));
 
-            // Its child inherits the limit when it declares none.
             let inherits = spawned(
                 &sup.spawn_worker(&parent, spawn_request("inherits"))
                     .await
@@ -2636,7 +2579,6 @@ mod tests {
             );
             assert_eq!(spec_caps(&inherits), Some(vec![]));
 
-            // Same mode and workspace, one capability more than its parent: refused.
             let mut wider = spawn_request("wider");
             wider.capabilities = Some(vec![Capability::Network]);
             let refused = sup.spawn_worker(&parent, wider).await.unwrap_err();
@@ -2647,7 +2589,6 @@ mod tests {
                 refused.message
             );
 
-            // Nothing declared anywhere stays undeclared.
             let open = spawned(
                 &sup.spawn_worker(&root, spawn_request("undeclared"))
                     .await
@@ -2677,7 +2618,6 @@ mod tests {
             let child = spawned(&receipt);
             let run = receipt["run_id"].as_str().unwrap().to_owned();
             pump_until(|| sup.state.borrow().workers[&child].pending.is_none()).await;
-            // Let the write reach the child, whose turn then never opens.
             pump_until(|| {
                 std::fs::read_to_string(dir.path().join("frames.ndjson"))
                     .is_ok_and(|log| log.contains("do the task"))
@@ -2748,7 +2688,6 @@ mod tests {
                 .unwrap()
                 .is_some_and(|r| !matches!(r.state.as_str(), "interrupted" | "failed")));
 
-            // App close: every thread's sub-agents end.
             let stops = sup.shutdown();
             for stop in stops {
                 assert!(super::super::capacity::wait_exit(&stop.watch).await);
@@ -2897,36 +2836,23 @@ mod tests {
                     "the sibling's credential moved to the new epoch"
                 );
             }
-            // Its calls are still its own: it can report to its parent.
             sup.send_worker(&survivor, report_to_parent("still here", "survivor-report"))
                 .await
                 .expect("the surviving sibling is not stale");
             stop(&sup).await;
         });
     }
-    /// A parent can tell a worker waiting on the user from one at work.
     mod awareness_tests;
-    /// Idle workers give their process slots back, losslessly.
     mod capacity_tests;
-    /// Delivery and completion across refusals, revocations, retries and long answers.
     mod delivery_tests;
-    /// The Local agent as a delegated child and as a parent, on the real runner.
     mod local_tests;
-    /// Peer (sibling and cousin) messaging under one root, mode ceilings and revocations.
     mod peer_tests;
-    /// A root's own session is never prompted on its sub-agents' behalf.
     mod root_tests;
-    /// Slow and failed writes of the store writer.
     mod stall_tests;
-    /// Worker status, run agreement, startup deadlines and paging errors (PR-E).
     mod status_tests;
-    /// A root's busy switch continues its task once, however the switch and its rebind interleave.
     mod switch_continuation_tests;
-    /// A worker's token usage in `list` and `read`.
     mod usage_tests;
 }
-/// How long a revocation's write goes unanswered before the tree's capabilities are dropped
-/// while it is still waited for.
 const REVOKE_WRITE_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 pub(crate) struct P1Routes;
 impl RouteTable for P1Routes {
@@ -2999,8 +2925,6 @@ impl TokenSlot {
 #[derive(Debug, Default)]
 pub(super) struct OpenRequests {
     open: std::collections::BTreeSet<(ProcessGeneration, String)>,
-    /// The state the last run left the worker in, restored when the last request settles with
-    /// no run open (a request held it at `waiting` meanwhile).
     pub outcome: Option<String>,
 }
 impl OpenRequests {
@@ -3015,7 +2939,6 @@ impl OpenRequests {
                 source: QuestionSource::Agent,
                 ..
             } => {
-                // A newer process asking means older ones are gone.
                 self.open.retain(|(g, _)| *g >= generation);
                 self.open.insert(key());
             }
@@ -3054,12 +2977,9 @@ pub(super) struct WorkerRt {
     pub generation: ProcessGeneration,
     pub rotating_generation: Option<ProcessGeneration>,
     pub preparing: bool,
-    /// An opted-in agy root started unbound because its managed registration was unusable:
-    /// treated as opted out (no staging, no rebind each turn) until it is next prepared.
     pub registration_off: bool,
     pub switch_revision: u64,
     pub switch_original: Option<(u64, Driver, String)>,
-    /// `registration_off` as it was before the pending switch, restored with `switch_original`.
     pub switch_registration_off: bool,
     pub session: Option<Rc<ChatSession>>,
     pub root_session: Weak<ChatSession>,
@@ -3074,23 +2994,13 @@ pub(super) struct WorkerRt {
     pub pending: Option<super::seam::DelegatedInput>,
     pub dispatching: bool,
     pub readback: super::readback::Readback,
-    /// The last run whose turn the agent was seen to open: the task-start watchdog's evidence,
-    /// per run (a worker's state is inherited from its previous run until the new turn opens).
     pub opened_run: Option<RunId>,
     pub cwd: PathBuf,
-    /// Requests put to the user and not yet settled; see [`OpenRequests`].
     pub open_requests: OpenRequests,
-    /// Active generation's validated child MCP grants (updated on generation bind; Claude only).
     pub child_mcp: Rc<RefCell<agent_core::delegation::launch::ChildMcpGrants>>,
-    /// Recent bridge refusal/loss notices posted for this worker, keyed by notice text to throttle
-    /// repeats (including alternating reasons) within the cooldown window.
     pub bridge_notices: HashMap<String, Instant>,
-    /// Redacted launch notices queued during off-thread binding preparation until the session
-    /// attaches or rebinds.
     pub pending_notices: Vec<String>,
-    /// The repository instructions its next Codex process is told.
     pub project_instructions: Option<String>,
-    /// The row's JSON columns as last parsed, for the registry's listings.
     pub parsed: RefCell<ParsedRow>,
 }
 /// A row's identity and workspace, parsed again only when their column changes.
@@ -3098,7 +3008,6 @@ pub(super) struct WorkerRt {
 pub(super) struct ParsedRow {
     identity: Option<(String, Option<agent_core::delegation::identity::Identity>)>,
     workspace: Option<(String, Option<agent_core::delegation::wire::WorkspaceInfo>)>,
-    /// How many times either column was parsed.
     #[cfg(test)]
     pub parses: usize,
 }
@@ -3140,73 +3049,43 @@ impl WorkerRt {
 }
 #[derive(Default)]
 pub(super) struct Runtime {
-    /// A test's own [`REVOKE_WRITE_WAIT`].
     #[cfg(test)]
     pub revoke_wait: Option<std::time::Duration>,
-    /// Calls in flight or with their result not yet written, and what a read's or wait's page
-    /// marks as shown once it is. A cancelled call or a closed connection has no entry.
     pub pages: HashMap<(ConnId, u64), Option<super::ops::PageMarks>>,
     pub roots: HashMap<WorkerId, RootRt>,
     pub threads: HashMap<String, WorkerId>,
     pub workers: HashMap<WorkerId, WorkerRt>,
-    /// When each open delegated run started, for its end's journal record (`run_log`). Taken
-    /// out by the first ending seen, so a run is recorded once however many ways it ends.
     pub run_started: HashMap<RunId, Instant>,
     pub connections: HashMap<ConnId, WorkerId>,
     pub dispatching: HashSet<OperationId>,
     pub waits: HashMap<(ConnId, u64), WorkerId>,
     pub subscribers: Vec<(String, Weak<dyn WorkerSubscriber>)>,
-    /// Told after any tree's registry changed ([`Supervisor::watch_registry`]).
     pub registry_watchers: Vec<Weak<dyn Fn()>>,
     pub shutting_down: bool,
-    /// `commit_revoke` futures not yet finished. Quitting waits for them before the store
-    /// writer closes, so the shutdown revocation is saved rather than refused.
     pub revokes_in_flight: usize,
     pub deferred: HashMap<WorkerId, std::collections::VecDeque<super::deferred::Delivery>>,
     pub controls: HashMap<String, super::deferred::Delivery>,
     pub child_specs: HashMap<WorkerId, super::child::ChildSpec>,
     pub preparations: HashMap<String, u64>,
-    /// How long a task handed to a child may wait for its turn to open before the worker is
-    /// failed as stalled; `None` is [`super::deferred::TASK_START_DEADLINE`] (tests shorten it).
     pub task_start_deadline: Option<std::time::Duration>,
-    /// The process generation each released tree's root had reached, by thread: a thread
-    /// opened again goes on from it.
     pub root_generations: HashMap<String, ProcessGeneration>,
-    /// A registry listing is owed to subscribers and its build is scheduled.
     pub registry_dirty: bool,
-    /// [`AppServices::reports_changed`] is owed and scheduled.
     pub reports_dirty: bool,
-    /// How many thread listings were built.
     #[cfg(test)]
     pub registry_builds: usize,
-    /// Per root, those waiting for its tree to change (`waits.rs`).
     pub changes: HashMap<WorkerId, super::waits::Waiters>,
-    /// Per worker, the newest epoch a revocation covering it was latched under: work that
-    /// captured that epoch or an older one is void (`Supervisor::epoch_for`), while a sibling's
-    /// revocation only moves its work on to the new epoch.
     pub fences: HashMap<WorkerId, AuthorityEpoch>,
-    /// How long a steer waits for its run's answer before it is taken as refused; `None` is
-    /// [`super::deferred::STEER_SETTLE`] (tests shorten it).
     pub steer_settle: Option<std::time::Duration>,
-    /// Steers whose answer was overdue, recorded `unknown`, by correlation tag: an answer that
-    /// still comes settles them (accepted: delivered; refused: requeued). The oldest gives way
-    /// past [`super::deferred::LATE_STEERS`].
     pub late_steers: std::collections::VecDeque<(String, super::deferred::Delivery)>,
-    /// Process slots admitted but not yet holding a process, by reservation, with the worker
-    /// each launches once known (see `capacity.rs`).
     pub launch_slots: HashMap<u64, Option<WorkerId>>,
     pub next_launch_slot: u64,
-    /// Workers a delivery is on its way to: never paused under it (see `capacity.rs`).
     pub delivery_holds: HashMap<WorkerId, u32>,
-    /// Test barriers: a held send's acceptance, a held launch's preparation.
     #[cfg(test)]
     pub hold_send_accept: Option<Rc<std::cell::Cell<bool>>>,
-    /// Test barrier: a held cancel's acceptance.
     #[cfg(test)]
     pub hold_cancel_accept: Option<Rc<std::cell::Cell<bool>>>,
     #[cfg(test)]
     pub hold_launch: Option<Rc<std::cell::Cell<bool>>>,
-    /// Test barrier: a spawn between its slot naming the worker and the worker's registration.
     #[cfg(test)]
     pub hold_before_insert: Option<Rc<std::cell::Cell<bool>>>,
 }
@@ -3251,11 +3130,8 @@ pub(super) fn opted_in(p: &Profile) -> bool {
 /// What [`Supervisor::prepare_root_switch`] made of a root's move to another profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RootSwitch {
-    /// The root may start: bound, or unbound as the caller asked.
     Ready,
-    /// The root may start, but unbound: its workspace withholds delegation (why).
     Unbound(String),
-    /// The switch was not prepared (why); the root keeps its previous profile.
     Failed(String),
 }
 
@@ -3386,7 +3262,6 @@ impl Supervisor {
         if same_policy {
             self.rotate_before_stop(&worker, session.process_generation());
         }
-        // The stop ends a running turn as an exit would: said first, so the switch continues it.
         session.note_switch_interrupts_turn();
         if let Some(watch) = session.rebind_stop() {
             if !super::capacity::wait_exit(&watch).await {
@@ -3457,8 +3332,6 @@ impl Supervisor {
         let outcome = match staged {
             _ if !current => RootSwitch::Failed(SUPERSEDED.into()),
             Ok(()) => RootSwitch::Ready,
-            // The workspace withholds delegation, not the agent: it starts unbound, as when its
-            // registration is unusable, rather than not at all.
             Err(e) if driver == Driver::Agy && e.code == ErrorCode::WorkspaceUntrusted => {
                 if let Some(w) = self.state.borrow_mut().workers.get_mut(&worker) {
                     w.registration_off = true;
@@ -3652,7 +3525,6 @@ impl Supervisor {
             *revision = revision.wrapping_add(1);
             *revision
         };
-        // An earlier preparation of this thread is now stale.
         let earlier = self.state.borrow().threads.get(thread).cloned();
         if let Some(root) = earlier {
             self.state_changed(&root);
@@ -3739,7 +3611,6 @@ impl Supervisor {
         if !self.preparation_current(thread, preparation) {
             return None;
         }
-        // Read before the runtime is rebuilt: a released tree's is kept by its thread.
         let generation = match self.state.borrow().workers.get(&id) {
             Some(w) => w.generation,
             None => self.root_generation_base(thread),
@@ -3856,9 +3727,6 @@ impl Supervisor {
         profile: &Profile,
         child_mcp: agent_core::delegation::launch::ChildMcpGrants,
     ) -> Result<(), ToolError> {
-        // Captured once; after each await it is re-read (`settled_epoch_for`): a sibling's close
-        // or exit moves it on, and only a revocation covering this worker fails the binding. One
-        // being committed as this starts is waited out the same way, never refused for itself.
         let mut epoch = {
             let before = {
                 let state = self.state.borrow();
@@ -4136,7 +4004,6 @@ impl Supervisor {
         }
         self.root_stop(thread);
         let stops = self.child_stops(thread);
-        // With nothing to revoke or to see exit, the tree is let go now.
         let root = self.state.borrow().threads.get(thread).cloned();
         if let Some(root) = root {
             self.release_closed(&root);
@@ -4249,7 +4116,6 @@ impl Supervisor {
             .borrow_mut()
             .subscribers
             .push((thread.into(), gate_weak.clone()));
-        // The new subscriber is listed to at once: its replay must find its workers.
         if let Some(sub) = sub.upgrade() {
             sub.registry(thread, &self.summaries(thread));
         }
@@ -4317,8 +4183,6 @@ impl Supervisor {
                                 });
                                 let (at_generation, at_run) =
                                     own.unwrap_or_else(|| (generation, run.clone()));
-                                // An image may be stored once a later run began: its run is its
-                                // own, never that of the events after it.
                                 if !matches!(
                                     envelope.event,
                                     agent_core::event::Event::Attachments { .. }
@@ -4347,8 +4211,6 @@ impl Supervisor {
                 })
                 .await;
             if let (Some(sub), Some(Ok((stored, history)))) = (sub.upgrade(), history) {
-                // A root not yet prepared in this process has no workers in memory, so its
-                // replayed history would reach a view that cannot place it: list them first.
                 if let Some((root, children)) = stored {
                     let mut workers = sup.summaries(&registered_thread);
                     let missing = children
@@ -4442,7 +4304,6 @@ impl Supervisor {
                 );
                 return;
             };
-            // A wake-up so a blocking iteration never outlives the deadline.
             let tick = glib::timeout_source_new(
                 left.min(std::time::Duration::from_millis(50)),
                 None,
@@ -4467,8 +4328,6 @@ impl Supervisor {
                 .map(|(id, w)| (id.clone(), w.row.parent(), w.row.task_mode_kind()))
                 .collect::<Vec<_>>();
             let effect = revocation(event, &tree);
-            // The workers the event covers: queued work and staged launches go only for them,
-            // and work they had in flight is fenced; the rest of the tree carries on.
             let covered: HashSet<WorkerId> = match &effect.scope {
                 RevocationScope::Root => tree.iter().map(|(id, _, _)| id.clone()).collect(),
                 RevocationScope::Subtree(w) => {
@@ -4533,7 +4392,6 @@ impl Supervisor {
                     if let Some(path) = w.staged.take().and_then(|b| b.overlay) {
                         overlays.push(path);
                     }
-                    // Bound to a launch whose process never started: no exit will remove it.
                     if let Some(path) = w.pending_overlay.take() {
                         overlays.push(path);
                     }
@@ -4557,8 +4415,6 @@ impl Supervisor {
                 }
             }
             state.waits.retain(|_, w| !effect.kill_tokens.contains(w));
-            // The store cancels queued messages whose recipient or sender was covered: their
-            // entries go too.
             state.deferred.retain(|worker, _| {
                 !effect.kill_tokens.contains(worker) && !(effect.bump && covered.contains(worker))
             });
@@ -4630,8 +4486,6 @@ impl Supervisor {
         let patience = self.state.borrow().revoke_wait.unwrap_or(REVOKE_WRITE_WAIT);
         let revoked = match glib::future_with_timeout(patience, write.as_mut()).await {
             Ok(answer) => answer,
-            // Still waited for, since the writer would commit it all the same; meanwhile
-            // nothing may act on authority that is being taken away.
             Err(_) => {
                 (self.services.report)(
                     "A delegation revocation is still not saved. Sub-agent access in this tree \
@@ -4661,12 +4515,6 @@ impl Supervisor {
                 r.revoking = false;
             }
         }
-        // The bump fences what was in flight under the old epoch; it revokes only the workers
-        // the event names (their tokens are already gone). Every other worker of the tree keeps
-        // its credential, now under the new epoch: closing one sibling must not leave the
-        // others stale, every call denied. A token from an older epoch stays stale.
-        // Their queued instructions and pending tasks move with them: the store carried their
-        // accepted operations to the new epoch, and what waits in memory is stamped to match.
         if let Some((before, after)) = moved {
             let Runtime {
                 workers,
@@ -4681,7 +4529,6 @@ impl Supervisor {
                 if let Some(token) = w.token.as_mut().filter(|t| t.epoch == before) {
                     token.epoch = after;
                 }
-                // A worker the revocation covered keeps its fence: what it had waiting is void.
                 if fences.get(id).is_some_and(|f| *f >= before) {
                     continue;
                 }
@@ -4842,7 +4689,6 @@ impl Supervisor {
             }
         }
         let weak = self.weak.clone();
-        // Ahead of the next redraw, after what is already due on the loop.
         glib::MainContext::ref_thread_default().spawn_local_with_priority(
             glib::Priority::HIGH_IDLE,
             async move {

@@ -1,13 +1,9 @@
-//! Read connections kept open for the app's worker threads ([`Store::with_pooled`]), so a read
-//! does not pay for an open each time and its prepared statements are used again.
-
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::{preflight, Result, Store, SCHEMA_VERSION};
 
-/// Most connections kept while nothing reads.
 const MAX_IDLE: usize = 4;
 
 /// A connection waiting for its next read, and the file it has open.
@@ -36,8 +32,6 @@ fn take(path: &Path, file: (u64, u64)) -> Option<Store> {
             let at = all.iter().position(|i| i.path == path)?;
             all.swap_remove(at)
         };
-        // A newer build may have upgraded the store since: then this one is closed, and the
-        // open that follows refuses it.
         if preflight::read_version(&idle.store.conn).is_ok_and(|v| v == SCHEMA_VERSION) {
             return Some(idle.store);
         }
@@ -56,14 +50,12 @@ impl Store {
             Some(store) => store,
             None => {
                 let store = Store::open(path)?;
-                // The open may have made the file.
                 found = found.or_else(|| identify(path));
                 store
             }
         };
         let out = job(&store);
         if let (Some((path, file)), true) = (found, store.conn.is_autocommit()) {
-            // As a close would: nothing a stream held waits for the next read.
             store.end_streams();
             if let Ok(mut all) = IDLE.lock() {
                 if all.len() < MAX_IDLE {
@@ -170,7 +162,6 @@ mod tests {
         let error = Store::open_with(&path, &hooks).err().expect("busy");
         assert!(error.is_busy(), "{error}");
         assert!(started.elapsed() >= wait, "it waited");
-        // Other readers do not exclude one another.
         lock.unlock().expect("upgrader done");
         lock.lock_shared().expect("another reader");
         drop(Store::open_with(&path, &hooks).expect("opens beside a reader"));

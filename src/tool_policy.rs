@@ -1,5 +1,3 @@
-//! Shared tool classification, path checks, approval-card wording and event masking.
-
 use std::cell::RefCell;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
@@ -16,11 +14,8 @@ pub type SessionRules = Rc<RefCell<crate::always_allow::AlwaysRules>>;
 pub enum ToolClass {
     ReadOnly,
     Edit,
-    /// Commands, network, MCP, subagents: always ask (or deny in plan mode).
     Exec,
-    /// Reads the state of agy's own background work and names no path: allowed in every mode.
     Status,
-    /// Not in the table: always ask.
     Unknown,
 }
 
@@ -172,7 +167,6 @@ fn contained(target: &Path, workspace: &Path) -> bool {
         }
         match std::fs::symlink_metadata(&current) {
             Ok(meta) if meta.file_type().is_symlink() => return false,
-            // A second hard link may name a file outside the workspace.
             Ok(meta) if meta.is_file() && meta.nlink() > 1 => return false,
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
@@ -216,7 +210,6 @@ fn sensitive_target(target: &Path, workspace: &Path, home: Option<&Path>) -> boo
     let Some(home) = home else {
         return false;
     };
-    // The workspace is `home` or above it; a project below `home` is not exposed to the dotfiles.
     let root = std::fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_owned());
     let real_home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_owned());
     if !(home.starts_with(workspace) || real_home.starts_with(&root)) {
@@ -240,7 +233,6 @@ pub(crate) fn sensitive_anywhere(target: &Path, home: Option<&Path>) -> bool {
         .is_some_and(|first| first.starts_with('.'))
 }
 
-/// Extra argument names the read tools use for the directory or file they look at.
 const READ_PATH_KEYS: [&str; 6] = [
     "DirectoryPath",
     "directory_path",
@@ -250,7 +242,6 @@ const READ_PATH_KEYS: [&str; 6] = [
     "Directory",
 ];
 
-/// Argument names whose value is a list of paths (`codebase_search` takes `TargetDirectories`).
 const READ_LIST_KEYS: [&str; 5] = [
     "TargetDirectories",
     "target_directories",
@@ -311,7 +302,6 @@ pub fn runtime_dir(xdg_runtime_dir: Option<&str>) -> Option<PathBuf> {
 pub(crate) fn masked_for_view(env: Envelope) -> Envelope {
     agent_kit::store::scrub_envelope(env.clone()).unwrap_or_else(|e| {
         tracing::warn!(error = %e, "could not mask an event");
-        // Fail closed: keep the shape and the buttons, drop everything free-form.
         let mut env = env;
         env.raw = None;
         match &mut env.event {
@@ -360,8 +350,6 @@ pub(crate) fn folder_auto_matchable(target: &Path, folder: &Path, home: Option<&
     let real = canonical_target(target);
     let judged =
         |path: &Path| !sensitive_target(path, folder, home) && !sensitive_anywhere(path, home);
-    // A component of the named path that sits inside the folder (its parent resolves there) and
-    // is a symlink; one that cannot be inspected counts as a link.
     let links_inside = || {
         target.ancestors().any(|part| {
             let Some(parent) = part.parent() else {
@@ -376,8 +364,6 @@ pub(crate) fn folder_auto_matchable(target: &Path, folder: &Path, home: Option<&
             }
         })
     };
-    // The folder itself must still be where it was: a granted folder replaced by a link would
-    // otherwise lend `contained` the link's target as its root.
     target.is_absolute()
         && !has_parent_dir(target)
         && std::fs::canonicalize(folder).is_ok_and(|resolved| resolved == folder)
@@ -584,9 +570,7 @@ mod tests {
         ] {
             assert!(!rememberable_command(refused), "{refused}");
         }
-        // Plain find is fine.
         assert!(rememberable_command("find . -name x"));
-        // send_command_input, subagents, network and unknown tools are no action a rule names.
         for tool in [
             "send_command_input",
             "start_subagent",
@@ -617,7 +601,6 @@ mod tests {
         let a = Rule::from_action(&edit(&real.join("a.rs")), &ctx).expect("rule a");
         assert!(a.matches(&edit(&real.join("a.rs")), &ctx));
         assert!(!a.matches(&edit(&real.join("b.rs")), &ctx));
-        // Relative (no cwd) and `..` paths are never remembered.
         assert!(Rule::from_action(&edit(Path::new("a.rs")), &ctx).is_err());
         assert!(Rule::from_action(&edit(&real.join("x/../a.rs")), &ctx).is_err());
     }

@@ -1,5 +1,3 @@
-//! A unit enum value by its serde name, the way the store and the wire spell it.
-
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use serde_json::Value;

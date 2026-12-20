@@ -1,36 +1,17 @@
-//! What the window shows while it starts: the animated app icon and name first, then, if the
-//! wait goes on, a skeleton of the UI that is coming.
-//!
-//! The skeletons copy the real layout's geometry (the split view's sidebar bounds, the sidebar's
-//! search row and thread rows, the thread header, the 860 px transcript column, the composer),
-//! so when the real widgets land they fill the shapes the user is already looking at instead
-//! of snapping in. Every animation is CSS, so it stops when GTK animations are switched off.
-
 use adw::prelude::*;
 use gtk4::{glib, Align, Box, Label, Orientation};
 use std::cell::Cell;
 
 const STYLE: &str = include_str!("loading.css");
 
-/// How long the splash is shown before a startup that is still waiting moves on to the skeleton:
-/// long enough for its intro (`loading.css`) to play out.
 pub(super) const SKELETON_AFTER_MS: u64 = 2200;
-/// The splash always plays this long (its intro, `loading.css`, settles by then), even when the
-/// window is ready sooner; the `skip_load_animation` setting drops it.
 pub(super) const SPLASH_MIN_MS: u64 = 2000;
-/// Every loading-to-loaded swap crossfades for this long.
 pub(super) const CROSSFADE_MS: u32 = crate::brand::CROSSFADE_MS;
 
-/// The app icon's size on the splash. Its cursor dots are laid over it in its own units.
 const ICON_PX: i32 = 128;
-/// The icon's three cursor dots (`assets/ca.nuvek.AgentTerminal.svg`): centre x, and the
-/// agent accent each one is drawn in. All sit at y = 66 with r = 5.5 on the 128 px canvas;
-/// `icons::tests` fails if the art moves them.
 const DOTS: [(i32, &str); 3] = [(64, "claude"), (80, "agy"), (96, "codex")];
 const DOT_CY: i32 = 66;
 const DOT_PX: i32 = 12;
-// The dots are laid out by their top-left corner, so they must be even-sized to centre exactly
-// on the art's, and they must fit inside the icon.
 const _: () = {
     assert!(DOT_PX % 2 == 0);
     assert!(DOT_CY - DOT_PX / 2 >= 0 && DOT_CY + DOT_PX / 2 <= ICON_PX);
@@ -147,7 +128,6 @@ pub(super) fn sidebar_rows() -> gtk4::Widget {
         .margin_end(6)
         .css_classes(["skeleton"])
         .build();
-    // (folder heading width, thread title widths)
     let groups: [(i32, &[i32]); 2] = [(96, &[132, 104, 150]), (120, &[118, 86])];
     let mut delay = 0u8;
     for (folder, titles) in groups {
@@ -217,8 +197,6 @@ pub(super) fn chat() -> gtk4::Widget {
         .margin_start(24)
         .margin_end(24)
         .build();
-    // A user's message (right), the agent's answer (ragged lines and a tool card), and the
-    // next message.
     column.append(&user_bubble(240, 0));
     for (short_by, delay) in [(40, 1), (110, 1), (70, 2), (260, 2)] {
         column.append(&text_line(11, short_by, delay));
@@ -361,7 +339,6 @@ pub(crate) fn demo() -> glib::ExitCode {
             .build();
         window.present();
 
-        // One run of the sequence; fresh widgets each time, so the entrance animations replay.
         let play = move |stack: &gtk4::Stack| {
             while let Some(child) = stack.first_child() {
                 stack.remove(&child);
@@ -394,7 +371,6 @@ pub(crate) fn demo() -> glib::ExitCode {
             ),
         );
     });
-    // GApplication must not see `--loading-demo` (it would reject an unknown option).
     let argv0 = std::env::args()
         .next()
         .unwrap_or_else(|| "agent-terminal".into());

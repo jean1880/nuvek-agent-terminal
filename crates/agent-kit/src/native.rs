@@ -1,17 +1,3 @@
-//! Sessions the agents saved themselves: listing them for the thread list, and reading one back as
-//! canonical envelopes so the chat view can show the old conversation. Blocking file I/O; call it
-//! off the main thread.
-//!
-//! Claude keeps `~/.claude/projects/<dir>/<session>.jsonl` (subagent transcripts live one level
-//! deeper, in `<session>/subagents/`, so a one-level listing never sees them). agy keeps only a
-//! prompt log, `~/.gemini/antigravity-cli/history.jsonl`; its replies sit in a protobuf store we do
-//! not parse, so an agy session imports as its prompts plus a notice.
-//!
-//! TODO(codex): Codex sessions (`~/.codex/sessions/**/rollout-*.jsonl`) are not listed. Their
-//! on-disk format is not documented anywhere this crate can check, Codex is not signed in on the
-//! development machine, and a guess would show wrong history. Upgrade path: record a real rollout
-//! file, scrub it into `agent-core/tests/fixtures/`, and add a `codex_transcript` importer.
-
 use std::io::{BufRead, Read};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -25,23 +11,17 @@ use crate::sessions::{
     validate_session_id, TranscriptFile, SUMMARY_WINDOW,
 };
 
-/// Longest Claude transcript read back. Larger files are refused rather than slowly imported.
 pub const MAX_TRANSCRIPT_BYTES: u64 = 200 * 1024 * 1024;
 
-/// Longest list title, in characters.
 const MAX_NATIVE_TITLE_CHARS: usize = 80;
 
 /// One session an agent saved on disk.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeSession {
     pub driver: Driver,
-    /// The id the agent resumes it by.
     pub native_id: String,
-    /// The recorded working directory, only if it still exists.
     pub cwd: Option<String>,
-    /// One line, at most 80 characters.
     pub title: Option<String>,
-    /// Last activity, epoch seconds.
     pub modified: i64,
 }
 
@@ -80,8 +60,6 @@ pub fn recent_native_sessions(home: &Path, limit: usize) -> Vec<NativeSession> {
 }
 
 fn claude_sessions(home: &Path, limit: usize) -> Vec<NativeSession> {
-    // Project directories only: Claude keeps no transcript directly in `projects/`. A missing or
-    // unreadable store lists nothing.
     let transcripts = transcript_files(&claude_projects(home), false).unwrap_or_default();
 
     let mut out = Vec::new();
@@ -131,8 +109,6 @@ fn agy_sessions(home: &Path, limit: usize) -> Vec<NativeSession> {
 
 /// What the head of a Claude transcript says about its content.
 struct HeadInfo {
-    /// A user or assistant record exists. When the head window is full and shows none, the file is
-    /// assumed to have one further in (a huge attachment can push it past the window).
     has_message: bool,
     first_prompt: Option<String>,
 }
@@ -181,7 +157,6 @@ fn head_info(path: &Path) -> HeadInfo {
             }),
             _ => None,
         };
-        // Tag-led text is a slash command, command output or a reminder, not something typed.
         if let Some(text) = text.filter(|t| {
             let t = t.trim_start();
             !t.starts_with('<') && !t.starts_with("[Request interrupted")
@@ -205,7 +180,6 @@ pub fn read_native_history(home: &Path, s: &NativeSession) -> Result<Vec<Envelop
         Driver::Claude => read_claude(home, id),
         Driver::Agy => read_agy(home, id),
         Driver::Codex => Err("Codex history cannot be imported yet".to_owned()),
-        // Its sessions are the app's own threads, already in the store.
         Driver::Local => Err("Local sessions are threads already".to_owned()),
     }
 }
@@ -293,7 +267,6 @@ mod tests {
         let cwd = tempdir().unwrap();
         let cwd_str = cwd.path().to_str().unwrap();
 
-        // Titled by the transcript's own ai-title.
         write(
             &claude_file(home.path(), "-w", "new-1"),
             &format!(
@@ -302,19 +275,16 @@ mod tests {
             ),
             10,
         );
-        // No title record: the first typed prompt (the command line before it is not a prompt).
         write(&claude_file(home.path(), "-w", "old-1"), &format!(
             "{{\"type\":\"user\",\"message\":{{\"content\":\"<command-name>/x</command-name>\"}}}}\n\
              {{\"type\":\"user\",\"message\":{{\"content\":[{{\"type\":\"text\",\"text\":\"{}\"}}]}}}}\n",
             "word ".repeat(40)
         ), 500);
-        // Housekeeping only: nothing to show.
         write(
             &claude_file(home.path(), "-w", "empty-1"),
             "{\"type\":\"file-history-snapshot\"}\n{\"type\":\"attachment\"}\n",
             1,
         );
-        // A subagent transcript sits two levels down and is never listed.
         write(
             &claude_projects(home.path())
                 .join("-w")
@@ -354,7 +324,6 @@ mod tests {
         write(&claude_file(home.path(), "-w", "c-1"), CONVERSATION, 0);
 
         let all = recent_native_sessions(home.path(), 10);
-        // The agy rows date from 1970, so Claude is newest.
         let order: Vec<(Driver, &str)> = all
             .iter()
             .map(|s| (s.driver, s.native_id.as_str()))
@@ -437,7 +406,6 @@ mod tests {
         s.native_id = "absent".to_owned();
         assert!(read_native_history(home.path(), &s).is_err());
 
-        // A sparse file one byte over the limit: refused from its size, never read.
         let big = claude_file(home.path(), "-w", "big");
         std::fs::create_dir_all(big.parent().unwrap()).unwrap();
         std::fs::File::create(&big)

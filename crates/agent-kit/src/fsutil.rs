@@ -1,5 +1,3 @@
-//! Small file helpers shared by the app's caches.
-
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
@@ -7,7 +5,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// The process's effective uid, the owner its private files and folders must have.
 pub fn effective_uid() -> u32 {
-    // SAFETY: geteuid has no preconditions and cannot fail.
     unsafe { libc::geteuid() }
 }
 
@@ -32,8 +29,6 @@ pub fn write_private_atomic_checked(
         .parent()
         .ok_or_else(|| std::io::Error::other("path has no parent directory"))?;
     std::fs::create_dir_all(dir)?;
-    // Unique per call, not just per process: two threads writing the same file must not share a
-    // temp file (one would rename the other's half-written bytes).
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let mut tmp_name = path.file_name().unwrap_or_default().to_os_string();
     tmp_name.push(format!(
@@ -57,9 +52,6 @@ pub fn write_private_atomic_checked(
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     } else {
-        // The rename lives in the directory entry; without this a crash can still lose it. Some
-        // filesystems refuse to sync a directory, and the file itself is already safe, so a
-        // failure here is not an error.
         let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());
     }
     result
@@ -169,7 +161,6 @@ impl FileLock {
             .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
             .open(path)?;
         use std::os::fd::AsRawFd;
-        // SAFETY: flock on a descriptor this struct owns.
         let status = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
         if status != 0 {
             return Err(std::io::Error::last_os_error());
@@ -194,7 +185,6 @@ mod tests {
         assert_eq!((text.as_str(), stamp.len()), ("12345678", 8));
         std::fs::write(&path, "123456789").expect("write");
         assert_eq!(read_bounded(&path, 8).unwrap_err(), ReadError::TooLarge);
-        // Grown after the check: the read itself is bounded.
         let (file, _) = open_regular(&path).expect("open");
         assert_eq!(read_limited(file, 4).unwrap_err(), ReadError::TooLarge);
         assert_eq!(
@@ -206,10 +196,8 @@ mod tests {
             read_bounded(&path, 8).unwrap_err(),
             ReadError::Io(_)
         ));
-        // A FIFO is refused without opening it for a peer.
         let fifo = dir.path().join("pipe");
         let c = std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).expect("cstr");
-        // SAFETY: a valid NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         assert_eq!(read_bounded(&fifo, 8).unwrap_err(), ReadError::NotRegular);
     }
@@ -220,7 +208,6 @@ mod tests {
         let path = dir.path().join("f.json");
         std::fs::write(&path, "aaaa").expect("write");
         let (_, first) = open_regular(&path).expect("open");
-        // Same length, same second: the change time and inode still move.
         let other = dir.path().join("g.json");
         std::fs::write(&other, "bbbb").expect("write");
         std::fs::rename(&other, &path).expect("rename");
@@ -305,7 +292,6 @@ mod tests {
         for h in handles {
             h.join().expect("join");
         }
-        // Whole, from one writer: a shared temp file would interleave digits.
         let text = std::fs::read_to_string(&path).expect("read");
         assert_eq!(text.len(), 4096);
         let first = text.chars().next().expect("non-empty");
@@ -340,7 +326,6 @@ mod tests {
     #[test]
     fn a_failed_write_cleans_up_after_itself() {
         let dir = tempfile::tempdir().expect("tmp");
-        // The target is a directory, so the rename fails.
         let target = dir.path().join("taken");
         std::fs::create_dir(&target).expect("dir");
         assert!(write_private_atomic(&target, b"x").is_err());

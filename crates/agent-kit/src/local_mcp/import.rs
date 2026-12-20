@@ -1,8 +1,3 @@
-//! One-shot import of explicitly selected Codex stdio definitions. No discovery or spawning.
-//!
-//! Raw TOML and credential literals never become part of an import preview. The caller reads
-//! only on an explicit import action, previews this result, then consumes selected rows.
-
 use agent_core::local_mcp::{ApprovalPolicy, EnvironmentValue, McpServerConfig, McpToolPolicy};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -148,7 +143,6 @@ impl ServerPreview {
                 },
             );
         }
-        // Public preview fields are presentation, never an authority to enable the candidate.
         self.candidate
             .validate()
             .map_err(|_| "Imported MCP definition did not pass configuration validation.")?;
@@ -243,8 +237,6 @@ pub fn parse_codex(text: &str) -> Result<ImportPreview, ImportError> {
     if servers.len() > 64 {
         return Err("The Codex configuration contains more than 64 MCP definitions.");
     }
-    // Parser-local only: catch opaque credentials copied into otherwise innocent fields.
-    // The one-MiB source cap bounds this scan; no literal is carried into the preview.
     let mut known_literals: Vec<&str> = servers
         .values()
         .filter_map(toml::Value::as_table)
@@ -503,7 +495,6 @@ fn parse_server(
             Vec::new(),
         ));
     }
-    // Codex starts a server with no `cwd` in the session's folder: the thread's, here.
     let cwd = match fields.get("cwd") {
         Some(v) => {
             let cwd = v.as_str().ok_or((INVALID, vec!["cwd".into()]))?;
@@ -579,7 +570,6 @@ fn parse_server(
                 || agent_core::redact::redact(value) != value
                 || contains_literal(value, known_literals)
             {
-                // The value is intentionally neither retained nor included in an error.
                 required_env_refs.push(name.clone());
             } else {
                 env.insert(name.clone(), EnvironmentValue::Literal(value.into()));
@@ -705,14 +695,12 @@ fn seconds(
     max: u64,
 ) -> Result<u64, ()> {
     let millis = millis.and_then(|m| fields.get(m));
-    // Codex refuses its whole file for a `_ms` that is not a whole number, even beside `_sec`.
     if millis.is_some_and(|v| v.as_integer().is_none_or(|v| v < 0)) {
         return Err(());
     }
     let value = match (fields.get(key), millis) {
         (Some(toml::Value::Integer(v)), _) => u64::try_from(*v).map_err(|_| ())?,
         (Some(toml::Value::Float(v)), _) if v.is_finite() && *v >= 0.0 => {
-            // Bounded before the cast, so it never saturates into range.
             if v.ceil() > max as f64 {
                 return Err(());
             }
@@ -874,7 +862,6 @@ tool_timeout_sec = 90
             .into_config(&BTreeMap::new())
             .unwrap();
         assert!(config.enabled);
-        // No `cwd`: the thread's folder at launch, as Codex uses its session's.
         assert_eq!(config.cwd, "$WORKSPACE");
         assert_eq!(
             only("[mcp_servers.docs]\ncommand='docs-server'\ncwd='/srv/docs'")
@@ -910,7 +897,6 @@ tool_timeout_sec = 90
             ("startup_timeout_sec = 0.2", (1, 60)),
             ("startup_timeout_ms = 2500", (3, 60)),
             ("startup_timeout_ms = 1000", (1, 60)),
-            // `_sec` wins over `_ms`, as in Codex.
             (
                 "startup_timeout_sec = 30\nstartup_timeout_ms = 2500",
                 (30, 60),

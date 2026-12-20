@@ -1,11 +1,3 @@
-//! Spending: turning a running cost total into the cost of one turn, and summing turns into the
-//! totals the Spending dialog shows.
-//!
-//! Three kinds of spend are kept apart and never added into one number: metered dollars (an
-//! API key, a model server), a plan's list price (what the same turn would have cost, not a
-//! charge), and a cost whose billing was not recorded. Agents that report no cost count tokens
-//! only: their cost is "not reported", never $0.
-
 use std::collections::HashMap;
 use std::fmt;
 
@@ -86,7 +78,6 @@ impl DayKey {
             month: month as u8,
             day: day as u8,
         };
-        // A day past the month's end comes back as another date.
         (Self::from_days(key.days()) == key).then_some(key)
     }
 
@@ -138,7 +129,6 @@ impl DayKey {
 
     /// The Monday of its week (weeks start on Monday, as ISO 8601 has them).
     pub fn week_start(self) -> Self {
-        // 1970-01-01 was a Thursday.
         let days = self.days();
         Self::from_days(days - (days + 3).rem_euclid(7))
     }
@@ -174,13 +164,9 @@ impl fmt::Display for DayKey {
 /// its history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Billing {
-    /// Real money: an API key or a metered model server.
     Metered,
-    /// A plan: the reported cost is the list price, not a charge.
     Plan,
-    /// A profile whose models cost nothing.
     Free,
-    /// Not recorded (turns stored before billing was).
     Unknown,
 }
 
@@ -211,15 +197,12 @@ impl Billing {
     }
 }
 
-/// Stored as its name ([`Billing::as_str`]).
 impl Serialize for Billing {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         s.serialize_str(self.as_str())
     }
 }
 
-/// Read leniently: a name a newer build wrote, or anything that is not a string, is
-/// [`Billing::Unknown`], so the turn it belongs to still reads.
 impl<'de> Deserialize<'de> for Billing {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let value = serde_json::Value::deserialize(d)?;
@@ -274,23 +257,15 @@ pub fn turn_billing(reported: Option<Billing>, free: bool, on_server: bool) -> O
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpendRow {
     pub day: DayKey,
-    /// The agent's key (`claude`, `codex`, …).
     pub driver: String,
-    /// The profile's id; empty for the agent's default.
     pub profile_id: String,
-    /// The model; `default` (or empty) for the agent's own default.
     pub model: String,
-    /// The thread's folder; a delegated worker's is its root thread's.
     pub folder: String,
     pub billing: Billing,
-    /// The turn was a delegated worker's, counted under its root thread.
     pub delegated: bool,
-    /// The cost of the turns that reported one (`cost_turns` of them).
     pub cost_usd: f64,
     pub cost_turns: u64,
     pub turns: u64,
-    /// Turns whose stored cost was a running total, not their own: counted for their tokens,
-    /// their cost withheld.
     pub withheld_turns: u64,
     pub tokens: Usage,
 }
@@ -300,7 +275,6 @@ pub struct SpendRow {
 pub struct Costs {
     pub metered: f64,
     pub list_price: f64,
-    /// A cost whose billing was not recorded: metered or list price, unknown which.
     pub reported: f64,
 }
 
@@ -347,15 +321,10 @@ impl Costs {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Total {
     pub costs: Costs,
-    /// The part of this total that came from delegated workers, summed the same way (so its
-    /// turns that reported no cost read as not reported); `None` when none did.
     pub delegated: Option<Box<Total>>,
     pub turns: u64,
-    /// Turns that reported a cost.
     pub cost_turns: u64,
-    /// Turns on a free profile.
     pub free_turns: u64,
-    /// Turns whose cost was withheld ([`SpendRow::withheld_turns`]).
     pub withheld_turns: u64,
     pub tokens: Usage,
 }
@@ -363,11 +332,8 @@ pub struct Total {
 /// What a [`Total`] shows as its amount: never a $0 for turns that reported no cost.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Amount {
-    /// No turns at all.
     Nothing,
-    /// Every turn was on a free profile.
     Free,
-    /// Turns, none of which reported a cost.
     NotReported,
     Cost(Costs),
 }
@@ -393,7 +359,6 @@ impl Total {
         };
         self.turns += row.turns;
         if row.billing == Billing::Free {
-            // What an agent reports of a free profile's turn prices nothing anyone pays.
             self.free_turns += row.turns;
         } else {
             self.costs.add(row.billing, usd);
@@ -487,16 +452,12 @@ pub fn format_tokens(n: u64) -> String {
 /// The time span the dialog sums over, and how it buckets it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Period {
-    /// The last 30 days, day by day.
     Day,
-    /// The last 12 weeks.
     Week,
-    /// The last 12 months.
     Month,
 }
 
 impl Period {
-    /// The selector's order: a dropdown or toggle index is a position in it.
     pub const ALL: [Period; 3] = [Period::Day, Period::Week, Period::Month];
 
     pub fn label(self) -> &'static str {
@@ -563,7 +524,6 @@ pub enum Group {
 }
 
 impl Group {
-    /// The selector's order: a dropdown index is a position in it.
     pub const ALL: [Group; 4] = [Group::Folder, Group::Agent, Group::Profile, Group::Model];
 
     pub fn label(self) -> &'static str {
@@ -592,12 +552,9 @@ impl Group {
 pub struct Report {
     pub period: Period,
     pub group: Group,
-    /// The first day summed.
     pub first: DayKey,
     pub total: Total,
-    /// By the chosen grouping: largest first.
     pub groups: Vec<(String, Total)>,
-    /// By period bucket, newest first; only buckets with turns.
     pub buckets: Vec<(DayKey, Total)>,
 }
 
@@ -659,20 +616,11 @@ pub fn bar_fractions<'a>(totals: impl IntoIterator<Item = &'a Total>) -> Vec<f64
         .collect()
 }
 
-// ---------------------------------------------------------------------------------------------
-// Budget warning: real money only (metered turns), never a plan's list price, never a cost
-// whose billing was not recorded, never extra usage (whose unit is not confirmed). Amounts are
-// summed and compared in whole micro-dollars, so a sum of cents never drifts past or short of
-// a threshold.
-// ---------------------------------------------------------------------------------------------
-
-/// Micro-dollars in a dollar.
 const MICROS: f64 = 1_000_000.0;
 
 /// `usd` in whole micro-dollars; a value that is not a positive finite number is none.
 pub fn to_micros(usd: f64) -> i64 {
     if usd.is_finite() && usd > 0.0 {
-        // At most a billion dollars a turn or a budget: well inside `i64`.
         (usd.min(1e12) * MICROS).round() as i64
     } else {
         0
@@ -687,9 +635,7 @@ pub fn from_micros(micros: i64) -> f64 {
 /// How far a period's spending has gone into its budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum BudgetLevel {
-    /// At or past four fifths (80 %) of it.
     Near,
-    /// At or past all of it.
     Over,
 }
 
@@ -972,8 +918,6 @@ mod report_tests {
 
     #[test]
     fn aggregate_buckets_by_day_week_month_in_a_fixed_offset() {
-        // 2026-11-01 04:30 UTC: past midnight in Toronto before the clocks go back (UTC-4), still
-        // the evening before after (UTC-5). The caller's day function decides; the sums follow.
         let at = 1_793_507_400_000;
         assert_eq!(DayKey::at_offset(at, -4 * 3600), day("2026-11-01"));
         assert_eq!(DayKey::at_offset(at, -5 * 3600), day("2026-10-31"));
@@ -1114,7 +1058,6 @@ mod report_tests {
         assert_eq!(delegated.turns, 1);
         assert_eq!(delegated.cost_turns, 1);
 
-        // A worker that reports tokens only is not reported, never $0, beside a priced one.
         let mut codex = row("2026-11-15", "codex", "/a", None, 1);
         codex.delegated = true;
         let r = report(&[codex.clone()], Period::Day, Group::Folder, today);
@@ -1242,7 +1185,6 @@ mod report_tests {
             warning_due(day, usd(50.0), &budget, Some(BudgetLevel::Over)),
             None
         );
-        // Straight past the budget: one warning, as over.
         assert_eq!(
             warning_due(day, usd(12.0), &budget, None).map(|w| w.level),
             Some(BudgetLevel::Over)
@@ -1302,7 +1244,6 @@ mod report_tests {
             warning.text(),
             "Spending today is $1.00, past your $1.00 warning"
         );
-        // Seven turns of $0.10 against $0.875 (not a binary fraction): $0.70 is exactly 80%.
         let seven: Vec<SpendRow> = (0..7).map(|_| metered(0.1)).collect();
         let odd = Budget {
             daily: Some(0.875),
@@ -1375,7 +1316,6 @@ mod report_tests {
             assert_eq!(serde_json::from_str::<Billing>(&json).expect("decode"), b);
         }
         assert_eq!(Billing::parse("invoice"), Billing::Unknown);
-        // A name a newer build wrote, or a value of another type, still reads.
         assert_eq!(
             serde_json::from_str::<Billing>("\"invoice\"").expect("decode"),
             Billing::Unknown
@@ -1388,7 +1328,6 @@ mod report_tests {
 
     #[test]
     fn plan_turns_are_list_price_not_metered() {
-        // What Claude says of itself.
         let key = claude_billing(Some("ANTHROPIC_API_KEY"), Some("firstParty"), Some("max"));
         assert_eq!(key, Some(Billing::Metered), "a key is metered, plan or not");
         assert_eq!(
@@ -1413,7 +1352,6 @@ mod report_tests {
         assert_eq!(claude_billing(None, None, None), None);
         assert_eq!(claude_billing(Some(" "), None, Some(" ")), None);
 
-        // Then the profile it ran on.
         assert_eq!(
             turn_billing(Some(Billing::Plan), true, true),
             Some(Billing::Free)
@@ -1430,7 +1368,6 @@ mod report_tests {
         );
         assert_eq!(turn_billing(None, false, false), None);
 
-        // The sums keep them apart, and a free turn's reported price is no spend.
         let today = day("2026-11-15");
         let mut plan = row("2026-11-15", "claude", "/a", Some(2.0), 1);
         plan.billing = Billing::Plan;

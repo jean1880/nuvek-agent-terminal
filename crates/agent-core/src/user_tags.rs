@@ -1,15 +1,3 @@
-//! The user's own model tags: the pure half of the file the app alone writes (the top layer over
-//! the shared tag file and the built-in tags, see [`crate::model_tags`]).
-//!
-//! The file is the same v1 contract as the shared tag file. The app edits it as JSON, entry by
-//! entry, so what it does not understand (a hand-added vocabulary, another field) survives a
-//! write. An entry the app writes names one model exactly (`match` is the id, no `*`), with the
-//! driver when the model belongs to one agent, so a Local model never catches a vendor model of the
-//! same name. Every value is checked here, before anything is written: a tier must be one of
-//! [`TIERS`], a tag must be in the vocabulary, and nothing may exceed the bounds the reader keeps.
-//!
-//! No I/O: the caller reads and writes the file.
-
 use std::collections::BTreeMap;
 
 use serde_json::{json, Map, Value};
@@ -20,7 +8,6 @@ use crate::model_tags::{
     VERSION,
 };
 
-/// The tiers an entry may name, least to most capable.
 pub const TIERS: [&str; 3] = ["fast", "standard", "deep"];
 
 /// What a user entry says about one model.
@@ -36,7 +23,6 @@ pub struct UserEntry {
 pub struct Edit {
     pub tier: Option<String>,
     pub tags: Option<Vec<String>>,
-    /// An empty text clears the note.
     pub best_for: Option<String>,
 }
 
@@ -392,7 +378,6 @@ mod tests {
         upsert(&mut doc, "m2", Some(Driver::Local), &entry("fast", &[])).expect("add 2");
         assert_eq!(models(&doc).len(), 3);
         assert_eq!(models(&doc)[0]["match"], "m2", "a new entry goes first");
-        // The driver is part of the identity.
         assert_eq!(
             find(&doc, "M1", Some(Driver::Local)).and_then(|e| e.tier),
             Some("fast".into())
@@ -402,7 +387,6 @@ mod tests {
             Some("deep".into())
         );
         assert_eq!(find(&doc, "m1", Some(Driver::Claude)), None);
-        // A replaced entry keeps a field the app does not know, and drops a cleared one.
         doc["models"][2]["future"] = json!(7);
         upsert(
             &mut doc,

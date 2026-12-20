@@ -1,6 +1,3 @@
-//! Window test fixtures: a registered application with a private config home, and a window
-//! whose shell is up. GTK and libadwaita are initialised by the caller, first.
-
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::ObjectSubclassIsExt;

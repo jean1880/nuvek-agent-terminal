@@ -1,23 +1,9 @@
-//! What a `git` or `gh` command line does, in words, for an approval card (pure: no I/O).
-//!
-//! [`describe`] reads an argv (already split by the app's fail-closed tokenizer, wrapper
-//! unwrapped) and names the operation: what kind it is, whether it stays in this repository or
-//! reaches a remote, the details worth reading (message, branch, remote, files) and any warning
-//! for an operation that loses work or rewrites history.
-//!
-//! It is a reading aid, never a gate: the card shows the command line as sent beneath it, and
-//! nothing here allows or refuses anything. Its ceilings are honest ones. An option it does not
-//! know marks the reading [`GitAction::uncertain`] (an unknown option may take the next word, so
-//! the positionals after it may be misread), and anything that is not plain text (a control,
-//! bidi or zero-width character) gives no reading at all.
-
 use crate::shell_words::basename;
 
 /// The program the command runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
     Git,
-    /// The GitHub CLI.
     Gh,
 }
 
@@ -33,7 +19,6 @@ impl Tool {
 /// The family of operation, for the card's icon and badge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// Reads only: status, log, diff, show, `gh pr view`.
     Inspect,
     Stage,
     Commit,
@@ -60,7 +45,6 @@ pub enum Kind {
     Release,
     Repo,
     Workflow,
-    /// `gh api`: a raw GitHub API call.
     Api,
     Other,
 }
@@ -68,12 +52,8 @@ pub enum Kind {
 /// Where the operation's effects land.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reach {
-    /// Changes nothing.
     ReadOnly,
-    /// Changes this repository (working tree, index, refs) and nothing beyond it.
     Local,
-    /// Talks to a remote and may change it (a push, a pull request, a release), or brings its
-    /// changes in.
     Remote,
 }
 
@@ -100,13 +80,10 @@ pub struct Detail {
 pub struct GitAction {
     pub tool: Tool,
     pub kind: Kind,
-    /// What it does, as a short sentence ("Push feat/x to origin").
     pub title: String,
     pub reach: Reach,
     pub details: Vec<Detail>,
-    /// What it can lose or rewrite, in words. Non-empty: Allow is not the suggested button.
     pub warnings: Vec<String>,
-    /// Options it did not recognise, so the details may be incomplete or misread.
     pub uncertain: bool,
 }
 
@@ -169,8 +146,6 @@ pub fn describe(argv: &[String]) -> Option<GitAction> {
     }
 }
 
-// ---- the command line ----
-
 /// Reads a whole command line as a `git` or `gh` command: [`split`] it, unwrap one plain shell
 /// wrapper (`bash -lc '…'`, as Codex sends every command), then [`describe`].
 pub fn describe_command(command: &str) -> Option<GitAction> {
@@ -186,8 +161,6 @@ pub fn describe_command(command: &str) -> Option<GitAction> {
     }
 }
 
-/// Characters that end a reading when they appear outside quotes: separators and pipes,
-/// substitution, escapes, redirection, subshells, braces, `~`, globs and line breaks.
 const UNQUOTED_SYNTAX: &[char] = &[
     ';', '&', '|', '`', '$', '\\', '<', '>', '(', ')', '{', '}', '~', '*', '?', '[', '\n', '\r',
 ];
@@ -2607,7 +2580,6 @@ mod tests {
             r"x\y",
             "an ordinary backslash stays"
         );
-        // Anything a shell could word differently, or that runs something else, is no reading.
         for bad in [
             "git status; rm -rf x",
             "git status && git push",
@@ -2646,8 +2618,6 @@ mod tests {
             a.title,
             "Commit the staged changes: “feat(ui): add \"Open a PR\"”"
         );
-        // An unquoted delimiter expands the body, and anything after the `)` but inside the
-        // quotes is still read.
         assert_eq!(split("git commit -m \"$(cat <<EOF\nx\nEOF\n)\""), None);
         assert_eq!(
             words("git commit -m \"$(cat <<'EOF'\nx\nEOF\n) tail\"")[3],
@@ -2676,7 +2646,6 @@ mod tests {
         assert!(describe(&["git".to_owned()]).is_none());
         assert!(describe(&["git".to_owned(), "-C".to_owned(), "/x".to_owned()]).is_none());
         assert!(describe(&["gh".to_owned(), "--version".to_owned()]).is_none());
-        // A bidi override could make the card say something the command does not.
         assert!(describe(&[
             "git".to_owned(),
             "commit".to_owned(),
@@ -2697,7 +2666,6 @@ mod tests {
         assert!(!a.destructive());
         assert!(!a.uncertain);
 
-        // `-am msg`: a cluster whose last short takes the next word.
         let a = read(&["git", "commit", "-am", "wip"]);
         assert_eq!(a.title, "Commit every tracked change: “wip”");
         let a = read(&["git", "commit", "-mattached"]);
@@ -2976,7 +2944,6 @@ mod tests {
         assert_eq!(detail(&a, "Files"), Some("a.rs, b.rs"));
         assert_eq!(a.kind, Kind::Restore);
         assert!(a.destructive());
-        // `-b` keeps its meaning: the second positional is a start point only.
         let a = read(&["git", "checkout", "-b", "n", "main"]);
         assert_eq!(a.kind, Kind::Switch);
         assert!(!a.destructive());
@@ -2995,7 +2962,6 @@ mod tests {
             assert_eq!(detail(&a, "Files"), Some(files), "{words:?}");
             assert!(a.destructive(), "{words:?}");
         }
-        // A bare word stays a revision, with the note that it might be a file.
         let a = read(&["git", "checkout", "main", "a.rs"]);
         assert_eq!(detail(&a, "Files"), Some("a.rs"));
         assert!(detail(&a, "Note").is_some());

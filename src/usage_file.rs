@@ -1,14 +1,3 @@
-//! `$XDG_CACHE_HOME/agent-terminal/usage.json`: each agent's plan-quota windows and the headroom
-//! they leave, for tools outside the app (contract v1). Rewritten when [`AccountStatus`] changes,
-//! off the main thread, atomically (`0600` temp file, `sync_all`, rename).
-//!
-//! Never the account: the file is built from the windows and timestamps alone, so no email or
-//! plan label can reach it.
-//!
-//! A Local server with a headroom probe is listed under `local`, keyed by its profile id: the
-//! headroom its last reading shows, the number and threshold, and when it was read. Neither the
-//! probe's command nor its output beyond that number is written.
-
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -22,11 +11,8 @@ use tracing::warn;
 use crate::account_status::{AccountStatus, Snapshot};
 use crate::freshness::{age_of, now_epoch, ACCOUNT_TTL};
 
-/// A reading older than this says nothing about headroom (contract v1: 2 × `ACCOUNT_TTL`).
 pub const HEADROOM_MAX_AGE: i64 = 2 * ACCOUNT_TTL;
-/// The file's format version.
 pub const VERSION: u32 = 1;
-/// Changes are written at most this often (probes report in bursts).
 const COALESCE: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The headroom `snap` shows at `now`.
@@ -50,9 +36,7 @@ pub struct WindowEntry {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AgentEntry {
     pub headroom: Headroom,
-    /// The fullest window's share used (0.0–1.0); null exactly when `headroom` is `unknown`.
     pub load: Option<f64>,
-    /// `None` (null): never read successfully in this run.
     pub read_at: Option<i64>,
     pub refresh_failed: bool,
     pub signed_out: bool,
@@ -62,18 +46,11 @@ pub struct AgentEntry {
 /// A Local server's headroom probe, as last read ([`crate::local_headroom`]).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LocalEntry {
-    /// `low` under the threshold, `ok` at or over it, `unknown` with no reading, one older
-    /// than [`HEADROOM_MAX_AGE`], or a latest attempt that failed (`probe_failed`).
     pub headroom: Headroom,
-    /// 0.0 while `ok`, 1.0 while `low`; null exactly when `headroom` is `unknown`.
     pub load: Option<f64>,
-    /// The last number the probe printed; null when it never gave one in this run.
     pub value: Option<f64>,
-    /// The threshold it is read against.
     pub low_below: f64,
-    /// When `value` was read; null when never.
     pub read_at: Option<i64>,
-    /// The last attempt gave no reading (failed, timed out or printed no number).
     pub probe_failed: bool,
 }
 
@@ -81,11 +58,7 @@ pub struct LocalEntry {
 pub struct UsageDocument {
     pub version: u32,
     pub written_at: i64,
-    /// Keyed by driver key (`claude`, `agy`, `codex`). An agent the app knows nothing about yet
-    /// (never read, not signed out, no failed probe) is left out.
     pub agents: std::collections::BTreeMap<String, AgentEntry>,
-    /// Keyed by Local server profile id: each enabled server with a headroom probe. Absent when
-    /// none has one.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub local: std::collections::BTreeMap<String, LocalEntry>,
 }
@@ -201,14 +174,11 @@ pub fn install() {
                 .collect()
         }),
     );
-    // The status is app-wide and lives as long as the process: so do these listeners. A change
-    // of what is shown, and every successful reading (which moves `read_at` without one).
     let status = AccountStatus::shared();
     let w = writer.clone();
     status.connect_changed(move || w.schedule());
     let w = writer.clone();
     status.connect_read(move || w.schedule());
-    // Every probe that ends, read or not.
     let w = writer.clone();
     crate::local_headroom::LocalHeadroom::shared().connect_changed(move || w.schedule());
     writer.schedule();
@@ -259,7 +229,6 @@ pub(crate) fn same_as_written(last: &Written, new: &Written) -> bool {
         })
 }
 
-/// A `read_at` that moved this much (seconds) is written even when nothing else changed.
 const READ_AT_STEP: i64 = 60;
 
 /// Writes the file, one write at a time: a change while a write runs is written once it ends,
@@ -271,7 +240,6 @@ pub(crate) struct Writer {
     local: LocalSource,
     scheduled: Cell<bool>,
     in_flight: Cell<bool>,
-    /// Asked to write while a write ran.
     dirty: Cell<bool>,
     last: RefCell<Option<(Written, WrittenLocal)>>,
 }
@@ -477,7 +445,6 @@ mod tests {
         let text = serde_json::to_string(&doc).expect("ser");
         assert!(!text.contains("probe-free") && !text.contains("secret-flag"));
 
-        // Rewritten when a server's reading changes, not when only read_at moved a little.
         let local = |value, read_at| {
             document(
                 &[],
@@ -596,7 +563,6 @@ mod tests {
                 w.flush().await;
                 d.set(d.get() + 1);
             });
-            // The first write is now in flight (its blocking job queued): change, flush again.
             assert!(pump_until(ctx, 5, || writer.in_flight.get()));
             source.borrow_mut()[0].1 = snap(0.9, Some(now_epoch()));
             let (w, d) = (writer.clone(), done.clone());
@@ -606,12 +572,9 @@ mod tests {
             });
             assert!(pump_until(ctx, 10, || done.get() == 2 && !writer.in_flight.get()));
             assert_eq!(written_used(&path), 0.9);
-            // Nothing new: not written again.
             std::fs::remove_file(&path).expect("rm");
             ctx.block_on(writer.flush());
             assert!(!path.exists());
-            // While a write is in flight, a flush only marks it to run again: it never starts a
-            // second, concurrent write.
             writer.in_flight.set(true);
             source.borrow_mut()[0].1 = snap(0.5, Some(now_epoch()));
             ctx.block_on(writer.flush());
@@ -625,7 +588,6 @@ mod tests {
     fn a_failed_write_is_retried() {
         use crate::testutil::in_loop;
         let dir = tempfile::tempdir().expect("tmp");
-        // The parent is a file: the write fails.
         let blocker = dir.path().join("cache");
         std::fs::write(&blocker, "").expect("file");
         let path = blocker.join("usage.json");

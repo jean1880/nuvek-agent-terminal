@@ -1,22 +1,3 @@
-//! Which threads a forked thread can be compared with, and from where: no GTK and no I/O.
-//!
-//! A fork records its source and the source's last stored event when it was made
-//! ([`ForkLink`]). That pairs it with its source, each fork of a thread with the thread, and
-//! forks of one source with each other ([`pairings`]). A fork of a fork pairs with its own
-//! source only, never with that source's source. Only ids and a sequence number are kept, so the
-//! link holds no text to redact.
-//!
-//! What a pairing compares ([`Pairing::sides`]): a fork's whole transcript (the context it
-//! inherited is not its own work, and is left out by the caller), and its source's transcript
-//! after the fork point. Files are compared against the fork's baseline
-//! ([`ForkLink::base_tree`]: a snapshot of the source's working tree taken when the fork was
-//! made; [`Pairing::bases`]), so each side's changes since the fork are told from what was
-//! there before it.
-//!
-//! Keep This One settles a pair: [`settle`] names the links that record which thread was kept
-//! over which ([`Kept`]), and [`Pairing::kept`] reads it back, so a settled pair is shown as
-//! such and not offered again.
-
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::compare::Side;
@@ -27,26 +8,16 @@ use crate::compare::Side;
 pub struct ForkLink {
     pub source_thread: String,
     pub fork_seq: i64,
-    /// The git tree of the source's working tree at the fork (tracked changes and untracked
-    /// files, less what checkpoints skip), kept alive by the fork's baseline ref. `None`: not a
-    /// repository, git was busy, or a link made before baselines were taken.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_tree: Option<String>,
-    /// The commit recording [`Self::base_tree`], which the baseline ref points at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_commit: Option<String>,
-    /// Which thread was kept over which, when the pair was settled with Keep This One. Read
-    /// leniently: anything but two distinct thread ids reads as none, never losing the link.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "lenient_kept"
     )]
     pub kept: Option<Kept>,
-    /// The paths a fork in its own worktree took from HEAD rather than from the source's folder
-    /// (secret-looking names, files hidden from git): its baseline holds HEAD's content there,
-    /// so neither side's changes are compared at them. Read leniently: anything but a list of
-    /// plain relative paths reads as none of them.
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
@@ -55,7 +26,6 @@ pub struct ForkLink {
     pub not_compared: Vec<String>,
 }
 
-/// Most paths a [`ForkLink::not_compared`] keeps (a larger list reads as none).
 const MAX_NOT_COMPARED: usize = 100_000;
 
 /// A stored [`ForkLink::not_compared`]: the strings of a list that are git-valid relative
@@ -87,7 +57,6 @@ pub struct Kept {
     pub over: String,
 }
 
-/// Most characters of a thread id a [`Kept`] reads (a thread id is a UUID).
 const MAX_KEPT_ID: usize = 128;
 
 /// A stored [`ForkLink::kept`]: `None` for anything that is not two distinct, non-empty ids.
@@ -135,7 +104,6 @@ impl ForkLink {
         if !(valid(&link.base_tree) && valid(&link.base_commit)) {
             link.base_tree = None;
             link.base_commit = None;
-            // Paths not compared against a baseline that is gone mean nothing.
             link.not_compared.clear();
         }
         Some(link)
@@ -143,7 +111,6 @@ impl ForkLink {
 
     /// The link as stored.
     pub fn to_json(&self) -> String {
-        // Plain strings and a number: serialising cannot fail.
         serde_json::to_string(self).unwrap_or_default()
     }
 }
@@ -151,11 +118,8 @@ impl ForkLink {
 /// What the other thread of a [`Pairing`] is to the thread it was found for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Relation {
-    /// The thread this one was forked from.
     Source,
-    /// A thread forked from this one.
     Fork,
-    /// Another fork of this thread's source.
     Sibling,
 }
 
@@ -173,10 +137,8 @@ impl Relation {
 /// A thread another can be compared with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pairing {
-    /// The other thread.
     pub other: String,
     pub relation: Relation,
-    /// Where the source's transcript starts to count (its fork point); 0 for two siblings.
     pub fork_seq: i64,
 }
 
@@ -207,9 +169,7 @@ impl Pairing {
     pub fn bases(&self, own: Option<&ForkLink>, other: Option<&ForkLink>) -> [Option<String>; 2] {
         let base = |link: Option<&ForkLink>| link.and_then(|l| l.base_tree.clone());
         match self.relation {
-            // This thread is the fork.
             Relation::Source => [base(own), base(own)],
-            // The other one is.
             Relation::Fork => [base(other), base(other)],
             Relation::Sibling => [base(own), base(other)],
         }
@@ -257,11 +217,8 @@ impl Pairing {
 /// Why [`settle`] wrote nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettleRefused {
-    /// The two are not a fork and its source, nor two forks of one thread (or are one thread).
     NotAPair,
-    /// The pair is settled already.
     Settled,
-    /// A link the pair would be recorded on already records another pair: never overwritten.
     LinkHoldsAnotherPair,
 }
 
@@ -585,7 +542,6 @@ mod tests {
             ])),
             [".env", "ok/x"]
         );
-        // With no baseline they mean nothing, and are dropped with it.
         let json = serde_json::json!({
             "source_thread": "src",
             "fork_seq": 3,
@@ -593,7 +549,6 @@ mod tests {
         })
         .to_string();
         assert!(ForkLink::parse(&json).unwrap().not_compared.is_empty());
-        // A fork and its source both leave out the fork's paths; siblings each their own.
         let p = |relation, other: &str| Pairing {
             other: other.to_owned(),
             relation,
@@ -615,7 +570,6 @@ mod tests {
     fn settling_records_the_pair_on_the_forks_link_and_reads_back_only_for_that_pair() {
         let fork = link("a", 10);
         let sibling = link("a", 20);
-        // A source kept over its fork, and a fork kept over its source: the fork's link.
         let s = settle("a", None, "b", Some(&fork)).expect("a pair");
         assert_eq!(s.len(), 1);
         assert_eq!(s[0].0, "b");
@@ -629,13 +583,11 @@ mod tests {
         assert_eq!(s[0].1.fork_seq, 10, "the rest of the link is kept");
         let s = settle("b", Some(&fork), "a", None).expect("a pair");
         assert_eq!(s.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(), ["b"]);
-        // Two siblings: both links.
         let s = settle("b", Some(&fork), "c", Some(&sibling)).expect("siblings");
         assert_eq!(
             s.iter().map(|(t, _)| t.as_str()).collect::<Vec<_>>(),
             ["b", "c"]
         );
-        // No pair, or one thread: nothing.
         let refused = |r| Err::<Vec<(String, ForkLink)>, _>(r);
         assert_eq!(
             settle("a", None, "x", None),
@@ -650,12 +602,10 @@ mod tests {
             refused(SettleRefused::NotAPair)
         );
 
-        // Read back from either side, for this pair only.
         let settled = settle("b", Some(&fork), "a", None)
             .expect("a pair")
             .remove(0)
             .1;
-        // Settled already, either way round: refused, the record left as it is.
         assert_eq!(
             settle("b", Some(&settled), "a", None),
             refused(SettleRefused::Settled)
@@ -664,8 +614,6 @@ mod tests {
             settle("a", None, "b", Some(&settled)),
             refused(SettleRefused::Settled)
         );
-        // A link that records another pair is never overwritten: the fork kept over its source
-        // cannot then be kept over a sibling, nor the sibling over it.
         assert_eq!(
             settle("b", Some(&settled), "c", Some(&sibling)),
             refused(SettleRefused::LinkHoldsAnotherPair)
@@ -693,7 +641,6 @@ mod tests {
             from_source.kept("a", None, Some(&settled)).as_deref(),
             Some("b")
         );
-        // The same link settled against a sibling says nothing of the source.
         let over_sibling = settle("b", Some(&fork), "c", Some(&sibling))
             .expect("siblings")
             .remove(0)
@@ -711,7 +658,6 @@ mod tests {
             Some("b")
         );
 
-        // Undone: only links that still record exactly that are cleared.
         let undone = unsettle("b", Some(&over_sibling), "c", Some(&sibling));
         assert_eq!(undone.len(), 1);
         assert_eq!(undone[0], ("b".to_owned(), fork));
@@ -741,14 +687,12 @@ mod tests {
             fork_seq: 10,
         };
         let shared = [Some(TREE.to_owned()), Some(TREE.to_owned())];
-        // Seen from the fork, then from its source.
         assert_eq!(p(Relation::Source, "a").bases(Some(&fork), None), shared);
         assert_eq!(p(Relation::Fork, "b").bases(None, Some(&fork)), shared);
         assert_eq!(
             p(Relation::Sibling, "c").bases(Some(&fork), Some(&sibling)),
             [Some(TREE.to_owned()), Some(other_tree)]
         );
-        // A link with no baseline (an earlier build's, or no repository) gives none.
         assert_eq!(
             p(Relation::Source, "a").bases(Some(&link("a", 10)), None),
             [None, None]
@@ -757,7 +701,6 @@ mod tests {
 
     #[test]
     fn pairs_siblings_and_parent_child_and_never_unrelated() {
-        // a ← b, a ← c, b ← d (a fork of a fork); x ← y is unrelated.
         let links = vec![
             ("b".to_owned(), link("a", 10)),
             ("c".to_owned(), link("a", 20)),
@@ -802,20 +745,17 @@ mod tests {
             ("b".to_owned(), link("a", 10)),
             ("c".to_owned(), link("a", 20)),
         ];
-        // The source deleted: the forks still pair with each other.
         let p = pairings("b", Some(&links[0].1), &links, |t| t != "a");
         assert_eq!(p.len(), 1);
         assert_eq!(
             (p[0].other.as_str(), p[0].relation),
             ("c", Relation::Sibling)
         );
-        // A fork deleted: its source no longer offers it.
         let p = pairings("a", None, &links, |t| t != "c");
         assert_eq!(
             p.iter().map(|p| p.other.as_str()).collect::<Vec<_>>(),
             ["b"]
         );
-        // A link naming the thread itself pairs nothing.
         let own = link("b", 1);
         assert!(pairings("b", Some(&own), &[("b".into(), own.clone())], |_| true).is_empty());
     }

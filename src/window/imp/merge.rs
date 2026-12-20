@@ -1,16 +1,3 @@
-//! "Merge into …" in a worktree tab's diff panel: the worktree's branch merged back into the
-//! branch it started from, in the main checkout, after a dialog that shows what was read and the
-//! exact command, in the directory it runs in.
-//!
-//! The reading and the merge are `agent_kit::merge`, run off the main thread. The window adds
-//! what only it knows: the tabs open, and the delegated sub-agents alive, in the base checkout
-//! and in this worktree. One in the base checkout that is working (or about to: starting, a
-//! prompt or a switch waiting) refuses the merge, since it would rewrite files under a running
-//! agent; an idle one is a warning. Anything else open in this worktree refuses it too: it could
-//! commit to the branch being merged. The branch and the worktree are never deleted: the success
-//! dialog says how to delete the branch, and closing the thread offers the usual clean-only
-//! removal of the worktree.
-
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use agent_core::commit_message::shown_command;
@@ -30,11 +17,8 @@ use crate::chat::ChatBackend;
 pub(super) struct Seen {
     pub title: String,
     pub dir: PathBuf,
-    /// The worktree its tab was opened in, if any.
     pub worktree: Option<PathBuf>,
     pub busy: bool,
-    /// A delegated sub-agent of this very thread: closing it is not the user's to do from here,
-    /// so idle in this worktree it is only a warning.
     pub own_child: bool,
 }
 
@@ -42,9 +26,6 @@ pub(super) struct Seen {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BaseTab {
     pub title: String,
-    /// It is working, or about to: a thread's turn, background work, a question, a start, a
-    /// prompt or a switch waiting; a terminal (a page or a thread's drawer) that has shown
-    /// output just now or runs a job of its own; a sub-agent running.
     pub busy: bool,
     pub own_child: bool,
 }
@@ -646,8 +627,6 @@ fn terminal_busy(tab: &super::TabState) -> bool {
 )]
 pub(super) fn foreground_job(fd: &impl std::os::fd::AsRawFd) -> bool {
     let fd = fd.as_raw_fd();
-    // SAFETY: both only read the terminal's process group and session; `fd` is open for the
-    // duration of the call (borrowed from its owner).
     let (group, session) = unsafe { (libc::tcgetpgrp(fd), libc::tcgetsid(fd)) };
     group > 0 && session > 0 && group != session
 }
@@ -731,8 +710,6 @@ impl AgentTerminalWindow {
                 if tab.remote.is_some() {
                     continue;
                 }
-                // A thread is busy while it holds its work; a terminal (a page, or a thread's
-                // drawer) while it has just shown output or runs a job of its own.
                 let busy = terminal_busy(tab) || tab.chat.as_ref().is_some_and(|c| c.holds_merge());
                 let is_own_panel = own.is_some_and(|p| tab.diff_panel.root == *p);
                 let is_own_thread = own_thread_arg
@@ -1117,7 +1094,6 @@ impl AgentTerminalWindow {
                 }
                 return;
             }
-            // Opening a previously closed thread builds its view and session asynchronously.
             let owner_w = owner.downgrade();
             for _ in 0..80 {
                 glib::timeout_future(std::time::Duration::from_millis(25)).await;
@@ -1174,8 +1150,6 @@ impl AgentTerminalWindow {
             MergeTarget::WorkerBranch { .. } => return,
         };
         panel.select_uncommitted();
-        // Shown as the Changes toggle shows it: beside the page, over it when narrow, or its own
-        // window brought up.
         owner.imp().show_changes(&page);
     }
 
@@ -1239,7 +1213,6 @@ impl AgentTerminalWindow {
             let done = {
                 let plan = plan.clone();
                 off_main("the merge", move || {
-                    // Refused before git runs at all: something started while the dialog was up.
                     let refused = click_refusal(&blockers(&plan, &seen, own_busy));
                     Ok(match refused {
                         Some(why) => Err(Err(why)),
@@ -1264,7 +1237,6 @@ impl AgentTerminalWindow {
                 }
                 After::Thread { .. } => parent.clone(),
             };
-            // `Err(Err(_))`: refused at the click; `Err(Ok(_))`: git's failure.
             let done: Result<Merged, Result<String, String>> =
                 done.unwrap_or_else(|why| Err(Ok(why)));
             match done {
@@ -1321,7 +1293,6 @@ impl AgentTerminalWindow {
             }
             let Some(obj) = obj.upgrade() else { return };
             let imp = obj.imp();
-            // Only a page still in this window: it may have been dragged to another meanwhile.
             if imp.with_page_tab(&page, |_| ()).is_none() {
                 return;
             }
@@ -1491,7 +1462,6 @@ pub(super) mod tests {
         assert!(idle.warnings[0].starts_with("Sub-agent w1 of this thread is idle"));
         let working = blockers(&f.plan, &[child(true)], false);
         assert!(working.refusals[0].starts_with("Sub-agent w1 of this thread is working"));
-        // Another tree's sub-agent there is no different from another tab.
         let other = blockers(
             &f.plan,
             &[seen("Sub-agent w2", &f.here, None, false)],
@@ -1502,12 +1472,9 @@ pub(super) mod tests {
 
     #[test]
     fn a_terminal_with_no_job_of_its_own_is_not_busy() {
-        // Not a terminal at all: unknown, which counts as no job.
         let file = tempfile::tempfile().unwrap();
         assert!(!foreground_job(&file));
-        // A terminal nobody's session controls: no job either.
         let (mut leader, mut follower) = (0, 0);
-        // SAFETY: openpty writes the two descriptors it opens; the rest are null (defaults).
         let opened = unsafe {
             libc::openpty(
                 &mut leader,
@@ -1518,7 +1485,6 @@ pub(super) mod tests {
             )
         };
         assert_eq!(opened, 0);
-        // SAFETY: openpty returned these two as open and owned by us.
         let (leader, follower) = unsafe {
             use std::os::fd::FromRawFd;
             (
@@ -1528,8 +1494,6 @@ pub(super) mod tests {
         };
         assert!(!foreground_job(&leader));
 
-        // A shell on it running a job in the foreground, as a terminal page's or drawer's
-        // would: busy while the job runs, idle once the shell has the terminal back.
         use std::os::unix::process::CommandExt;
         let stdio = || std::process::Stdio::from(follower.try_clone().unwrap());
         let mut shell = std::process::Command::new("sh");
@@ -1538,8 +1502,6 @@ pub(super) mod tests {
             .stdin(stdio())
             .stdout(stdio())
             .stderr(stdio());
-        // SAFETY: only async-signal-safe calls between fork and exec: a new session, and the
-        // terminal on stdin made its controlling terminal.
         unsafe {
             shell.pre_exec(|| {
                 if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY, 0) < 0 {
@@ -1555,9 +1517,7 @@ pub(super) mod tests {
             seen_busy = foreground_job(&leader);
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        // The whole session goes: the job's own group, then the shell.
         use std::os::fd::AsRawFd;
-        // SAFETY: reads the terminal's foreground group, then signals that group alone.
         unsafe {
             let job = libc::tcgetpgrp(leader.as_raw_fd());
             if job > 0 && job as u32 != child.id() {
@@ -1587,15 +1547,12 @@ pub(super) mod tests {
     #[test]
     fn the_click_checks_again_and_a_turn_started_meanwhile_refuses() {
         let f = folders();
-        // Idle when the dialog opened: a warning, and Merge is offered.
         let idle = [seen("Parser", &f.base, None, false)];
         assert_eq!(click_refusal(&blockers(&f.plan, &idle, false)), None);
-        // Working by the click: refused, saying nothing was merged.
         let working = [seen("Parser", &f.base, None, true)];
         let why = click_refusal(&blockers(&f.plan, &working, false)).unwrap();
         assert!(why.starts_with("“Parser” is working in"), "{why}");
         assert!(why.ends_with("Nothing was merged."), "{why}");
-        // And this thread having started a turn.
         assert!(click_refusal(&blockers(&f.plan, &[], true)).is_some());
     }
 
@@ -1646,7 +1603,6 @@ pub(super) mod tests {
             lines[2],
             "Your pre-merge-commit, post-merge hooks run, as at any git merge."
         );
-        // Exactly the list the merge runs.
         let steps = agent_kit::merge::commands(&p);
         assert_eq!(
             shown_steps(&p),
@@ -1656,7 +1612,6 @@ pub(super) mod tests {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
-        // The settings it runs with are shown with it, and the command is the argument list.
         assert!(shown_steps(&p)
             .starts_with("In /r/main:\nwith branch.main.mergeOptions (unset), merge.ff=false"));
         assert!(shown_steps(&p).ends_with(&shown_command(&steps[0].args)));
@@ -1721,7 +1676,6 @@ pub(super) mod tests {
             "a busy tab refuses"
         );
 
-        // The success dialog's delete command is its own selectable, monospace label.
         let done = merged_dialog(
             &p,
             &Merged {
@@ -1739,7 +1693,6 @@ pub(super) mod tests {
         assert!(command.has_css_class("monospace"));
         assert_eq!(command.text().as_str(), delete_branch_command(&p));
 
-        // Switching methods updates preview steps, button label, and blank-squash guard.
         let parts = merge_dialog_with(
             &p,
             &TabLines::default(),
@@ -1761,8 +1714,6 @@ pub(super) mod tests {
         assert!(parts.commands.text().as_str().contains("git rebase"));
         assert!(parts.dialog.is_response_enabled("merge"));
 
-        // Follow-up options: Ask Agent on predicted conflicts (clean worktree), Commit First on
-        // dirty worktree, and branch-only filtering hides Rebase.
         let mut conflicted = plan();
         conflicted.refusals = vec![Refusal::Conflicts(vec!["src/main.rs".into()])];
         let parts = merge_dialog_full(
@@ -1781,7 +1732,6 @@ pub(super) mod tests {
         assert!(prompt.contains("src/main.rs"));
         assert!(prompt.contains("git merge refs/heads/main"), "{prompt}");
 
-        // Tab blockers or other plan refusals suppress Ask Agent.
         let blocked_parts = merge_dialog_full(
             &conflicted,
             &busy,

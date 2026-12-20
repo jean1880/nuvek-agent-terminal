@@ -1,28 +1,9 @@
-//! Pure unified-diff text for file edits: a line differ, and readers that turn an agent's tool
-//! input (Claude `Edit`/`Write`/`MultiEdit`, agy `replace_file_content`/`write_to_file`, Codex
-//! `fileChange`) into the diff it proposes.
-//!
-//! Nothing here touches git, the disk or GTK. It serves two callers: the per-file "View diff"
-//! (the working file against the pre-turn checkpoint, both sides read by [`crate::filediff`]),
-//! and the fallback and approval preview, which are computed from the request alone.
-//!
-//! Ceiling: the differ is Myers' O(ND) with the edit distance capped at [`MAX_EDIT_DISTANCE`];
-//! a change past it is shown as one block replaced, which is correct but unrefined. Upgrade path:
-//! the `similar` crate's patience differ.
-//!
-//! The agy and Codex input shapes read here are the documented parameter names; an input in a
-//! shape nobody has seen yields no preview (callers then show the raw JSON), never a wrong one.
-
 use serde_json::Value;
 
-/// Lines of context around a change when diffing two whole files.
 const CONTEXT: usize = 3;
 
-/// Past this many differing lines the differ stops refining (memory is O(D²)).
 pub const MAX_EDIT_DISTANCE: usize = 1_000;
 
-/// At most this many bytes of either side are diffed: a bigger `Write` is shown cut, not read in
-/// full.
 pub const MAX_SIDE_BYTES: usize = 512 * 1024;
 
 const CLIPPED_TRAILER: &str =
@@ -32,11 +13,9 @@ const CLIPPED_TRAILER: &str =
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileEdit {
     pub path: String,
-    /// `--- a/…`, `+++ b/…`, then hunks.
     pub diff: String,
     pub added: usize,
     pub removed: usize,
-    /// At least one input side was cut to [`MAX_SIDE_BYTES`].
     pub clipped: bool,
 }
 
@@ -159,9 +138,7 @@ fn diff_ops(a: &[Line<'_>], b: &[Line<'_>]) -> Vec<Op> {
 /// How the hunk headers number lines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Numbering {
-    /// Real line numbers: both sides are whole files.
     Real,
-    /// A fragment of a file whose position is not known (an `old_string`): `@@ edit @@`.
     Fragment,
 }
 
@@ -195,8 +172,6 @@ struct Step<'a> {
 /// A unified diff of `old` → `new` (headers included) with its added/removed line counts.
 /// `old: None` is a new file. Equal inputs give a diff with headers and no hunks.
 pub fn unified(path: &str, old: Option<&str>, new: &str, numbering: Numbering) -> FileEdit {
-    // A fragment (`old_string`) rarely ends in a newline and says nothing about the file's own
-    // ending, so the marker would only be noise: both sides are given one.
     let terminated = |text: &str| {
         if numbering == Numbering::Fragment && !text.is_empty() && !text.ends_with('\n') {
             format!("{text}\n")
@@ -243,7 +218,6 @@ pub fn unified(path: &str, old: Option<&str>, new: &str, numbering: Numbering) -
     }
     out.push_str(&format!("+++ b/{p}\n"));
 
-    // A fragment is already its own context: it is shown whole, as one hunk.
     let context = match numbering {
         Numbering::Real => CONTEXT,
         Numbering::Fragment => usize::MAX,
@@ -315,10 +289,6 @@ pub fn unified(path: &str, old: Option<&str>, new: &str, numbering: Numbering) -
 pub fn file_diff(path: &str, old: Option<&str>, new: &str) -> FileEdit {
     unified(path, old, new, Numbering::Real)
 }
-
-// ---------------------------------------------------------------------------------------------
-// Reading an agent's tool input
-// ---------------------------------------------------------------------------------------------
 
 fn str_of<'a>(v: &'a Value, keys: &[&str]) -> Option<&'a str> {
     keys.iter().find_map(|k| v.get(*k).and_then(Value::as_str))
@@ -439,8 +409,6 @@ pub fn preview_from_input(input: &Value) -> Vec<FileEdit> {
     if let Some(pair) = pair_of(input) {
         return vec![fragments(path, &[pair])];
     }
-    // A whole-file write: what is written is shown as added (what it replaces is not known from
-    // the request alone; the per-file view compares against the checkpoint).
     if let Some(text) = str_of(
         input,
         &[
@@ -469,7 +437,6 @@ fn fragments(path: &str, pairs: &[(&str, &str)]) -> FileEdit {
     };
     for (old, new) in pairs {
         let part = unified(path, Some(old), new, Numbering::Fragment);
-        // Drop the part's two header lines; keep its hunk.
         let diff = if part.clipped {
             part.diff
                 .strip_suffix(CLIPPED_TRAILER)
@@ -531,7 +498,6 @@ fn hunk_counts(diff: &str) -> (usize, usize) {
                 old_left -= 1;
                 new_left -= 1;
             }
-            // The no-newline marker consumes no line on either side.
             Some(b'\\') => {}
             _ => {
                 old_left = 0;
@@ -584,7 +550,6 @@ fn codex_change(change: &Value) -> Option<FileEdit> {
             Some(edit)
         }
         _ if diff.is_empty() => None,
-        // Unknown shape: shown as it came.
         _ => Some(FileEdit {
             path: path.to_owned(),
             diff: format!("--- a/{p}\n+++ b/{p}\n{diff}\n"),
@@ -769,7 +734,6 @@ mod tests {
         let old = "keep\nx\ny\nz\nkeep2\n";
         let new = "keep\nz\nx\nkeep2\n";
         let d = file_diff("p", Some(old), new);
-        // y is removed; x and z swap order costs one more pair.
         assert!(d.removed <= 2 && d.added <= 1, "{}", d.diff);
         assert!(d.diff.contains(" keep\n") && d.diff.contains(" keep2\n"));
     }
@@ -860,7 +824,6 @@ mod tests {
             "--- /dev/null\n+++ b/b.rs\n@@ -0,0 +1,2 @@\n+x\n+y\n"
         );
         assert_eq!((edits[2].added, edits[2].removed), (0, 1));
-        // The same under a `changes` key (an approval's params).
         let wrapped = preview_from_input(&json!({"changes": [
             {"path": "a.rs", "kind": {"type": "update"}, "diff": "@@ -1 +1 @@\n-o\n+n\n"}
         ]}));

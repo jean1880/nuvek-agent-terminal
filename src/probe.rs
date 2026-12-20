@@ -1,7 +1,3 @@
-//! Small pieces the background probes share (Claude, Codex, agy): coalescing concurrent callers
-//! onto one process, what a Claude or Codex probe reads, and joining a fixed number of
-//! background tasks.
-
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::future::Future;
@@ -29,12 +25,7 @@ pub struct ProbeTarget {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProbeTargets {
     targets: Vec<(agent_core::adapter::Driver, ProbeTarget)>,
-    /// The model servers agents run on ([`agent_core::provider`]), with their keys: their model
-    /// list comes from the server, and their vendor's account is never probed.
     providers: Vec<(agent_core::adapter::Driver, ServerSource, ProviderKey)>,
-    /// The sources other profiles of an agent use, when not the agent's own: another model
-    /// server, or (`None`) the vendor while the agent's own profile is on a server. Their lists
-    /// are fetched with the agent's, so each thread's picker shows what its profile can run.
     other_sources: Vec<OtherSource>,
 }
 
@@ -44,7 +35,6 @@ pub struct ProbeTargets {
 #[derive(Debug, Clone, PartialEq)]
 pub struct OtherSource {
     pub driver: agent_core::adapter::Driver,
-    /// The model server; `None`: the vendor.
     pub source: Option<ServerSource>,
     pub key: ProviderKey,
     pub target: ProbeTarget,
@@ -237,9 +227,7 @@ pub struct ProbeReading {
     pub models: Vec<CatalogModel>,
     pub account: Option<Account>,
     pub windows: Vec<QuotaWindow>,
-    /// The plan's extra usage this month, when reported (Claude's `get_usage`).
     pub extra: Option<agent_core::event::ExtraUsage>,
-    /// No one is signed in (a fresh install, a login that was removed or expired).
     pub signed_out: bool,
 }
 
@@ -268,7 +256,6 @@ pub fn read_shared(
             });
         }
         Driver::Agy => done(Err("agy has no shared probe")),
-        // Its models come from its server's list, and it has no account to read.
         Driver::Local => done(Err("the Local agent has no shared probe")),
     }
 }
@@ -326,7 +313,6 @@ pub fn join_n(n: usize, all_done: impl Fn() + 'static) -> Rc<dyn Fn()> {
     })
 }
 
-/// Test plumbing for the Claude and Codex probes and their consumers.
 #[cfg(test)]
 pub(crate) mod fixtures {
     use std::io::Write;
@@ -458,7 +444,6 @@ mod tests {
         assert_eq!(starts, 1);
         assert_eq!(flight.finish(&7), None);
         assert_eq!(*got.borrow(), [(0, 7), (1, 7), (2, 7)]);
-        // Cleared: the next caller starts a new probe.
         assert!(flight.join(&target, |_| {}));
     }
 
@@ -487,7 +472,6 @@ mod tests {
         let mut starts = Vec::new();
         while let Some(t) = target {
             starts.push(t.clone());
-            // Fake runner: a target's program and environment determine its result.
             target = flight.finish(&format!("{}:{:?}", t.program, t.env.unset));
         }
         assert_eq!(starts, [a, b, c]);
@@ -574,7 +558,7 @@ mod tests {
         let s = set.clone();
         let b = set.add(move || {
             h.set(h.get() + 10);
-            s.remove(a); // from inside a notify
+            s.remove(a);
         });
         set.notify();
         assert_eq!(hits.get(), 11);
@@ -607,10 +591,8 @@ mod tests {
         assert_eq!(fired.get(), 0);
         done();
         assert_eq!(fired.get(), 1);
-        // Exactly once: a stray call past the last does not finish it again.
         done();
         assert_eq!(fired.get(), 1);
-        // More tasks than a byte holds: none finishes it early.
         let fired = Rc::new(Cell::new(0));
         let f = fired.clone();
         let done = join_n(300, move || f.set(f.get() + 1));

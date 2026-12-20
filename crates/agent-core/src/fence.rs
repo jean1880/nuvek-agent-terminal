@@ -1,6 +1,3 @@
-//! Markdown framing for text of unknown content: a code fence the text cannot close, and a
-//! block quote. Shared by everything that puts agent, terminal or file text into a document.
-
 /// `text` between two code fences, each longer than any run of backticks inside it.
 ///
 /// The guarantee: whatever `text` holds, it can never close its own fence early, because the
@@ -54,7 +51,6 @@ mod tests {
             let out = fenced(&text);
             let fence = "`".repeat(n + 1);
             assert_eq!(out, format!("{fence}\n{text}\n{fence}"));
-            // The outer fence is strictly longer than anything inside it.
             let body = &out[fence.len()..out.len() - fence.len()];
             assert!(longest_run(body) < fence.len());
         }

@@ -1,15 +1,3 @@
-//! Chat threads: the primary 3.0 surface.
-//!
-//! Layering (no cycles):
-//! - `agent_core` adapters translate one agent CLI ⇄ canonical [`Envelope`]s (pure);
-//! - [`crate::agent_proc`] runs the agent process on the GTK main loop (gio);
-//! - [`session::ChatSession`] owns one thread: adapter + process + store + switching/handoff,
-//!   and implements [`ChatBackend`];
-//! - [`view::ChatView`] renders a thread from [`Envelope`]s and calls [`ChatBackend`] for every
-//!   user action. It never touches a process, the store or an adapter directly.
-//!
-//! Both sides run on the GTK main thread, so the backend is shared as `Rc<dyn ChatBackend>`.
-
 use agent_core::adapter::{Control, Driver, Mode};
 use agent_core::event::{Decision, Envelope};
 
@@ -17,8 +5,6 @@ pub mod session;
 pub mod view;
 pub mod workspace_files;
 
-/// The prompt a confirmed busy switch sends for the user. Stored as a user message (it is part
-/// of the conversation), but the view shows it as a marker, never as words the user wrote.
 pub const SWITCH_CONTINUATION: &str = "Continue the unfinished task after the model switch. \
     Review the existing context and current workspace state, then proceed from where the \
     interrupted turn left off. Do not repeat completed actions. Any unanswered approval or \
@@ -255,9 +241,7 @@ pub type LifecycleListener = std::rc::Rc<dyn Fn(Lifecycle)>;
 /// and the sidebar's `ThreadActivity` are read from it; nothing decides on it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Lifecycle {
-    /// A process is running or starting.
     pub alive: bool,
-    /// The process is starting and has not answered yet.
     pub starting: bool,
 }
 
@@ -334,9 +318,7 @@ pub trait ModelSource {
 /// What a file-change card asks about: the transcript item and its tool input.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiffAsk {
-    /// The item's id, which names the turn it belongs to.
     pub item: String,
-    /// The tool input (`Value::Null` when the agent gave none yet).
     pub input: serde_json::Value,
 }
 
@@ -421,23 +403,14 @@ pub trait ImageSource {
 pub struct SessionStatus {
     pub driver: Driver,
     pub model: Option<String>,
-    /// Requested selection waiting for backend acceptance. `model` remains the last report.
     pub pending_model: Option<String>,
-    /// Reasoning effort of the session, when one was asked for.
     pub effort: Option<String>,
     pub mode: Mode,
     pub running_turn: bool,
     pub alive: bool,
     pub capabilities: agent_core::caps::Capabilities,
-    /// The agent's command catalogue, shared rather than copied: a status is read for every
-    /// streamed delta.
     pub commands: std::rc::Rc<[agent_core::event::AgentCommand]>,
-    /// Why this session takes no images although its agent can, when it cannot: Codex on
-    /// another machine, which reads an image from a path ([`agent_core::remote::takes_images`]).
-    /// `capabilities.image_input` is then false too.
     pub images_refused: Option<&'static str>,
-    /// The thread's agent runs on another machine: dangerous permissive mode is refused and
-    /// only web links open from its transcript.
     pub remote: bool,
 }
 

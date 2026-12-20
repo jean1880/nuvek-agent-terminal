@@ -1,10 +1,3 @@
-//! New Tab in Worktree: where a new worktree goes, whether a branch name will
-//! do, and the git calls that create and remove one.
-//!
-//! Nothing here is ever forced: a worktree is removed only when it is clean,
-//! with `git worktree remove` and no `--force`, and its branch is never
-//! deleted. The git calls block; run them off the main thread.
-
 use crate::git::{git_output, git_raw, QUERY_TIMEOUT_SECS};
 use std::path::{Path, PathBuf};
 
@@ -14,11 +7,7 @@ use std::path::{Path, PathBuf};
 pub struct WorktreeInfo {
     pub path: PathBuf,
     pub branch: String,
-    /// The main working tree, which owns the worktree.
     pub main_toplevel: PathBuf,
-    /// The branch the worktree was started from, which "Merge into …" merges back into. `None`
-    /// for a worktree started from a commit or a tag, or made before it was recorded: the main
-    /// checkout's branch is used then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base: Option<String>,
 }
@@ -61,8 +50,6 @@ pub fn precheck_name(name: &str, what: &str) -> Result<(), String> {
     if name.starts_with('-') {
         return Err(format!("A {what} cannot start with '-'"));
     }
-    // A name is shown in dialogs and commands: one that can hide or reorder text there is no
-    // name to show for what will run.
     if agent_core::text::has_control_or_bidi(name, &[]) {
         return Err(format!(
             "A {what} cannot hold control, direction or invisible characters"
@@ -81,9 +68,6 @@ pub fn main_toplevel(dir: &Path) -> Result<PathBuf, String> {
         QUERY_TIMEOUT_SECS,
     )?;
     let common = PathBuf::from(String::from_utf8_lossy(&out).trim());
-    // Only an ordinary `<tree>/.git` says where the main tree is. A
-    // submodule's (`.git/modules/x`), a separate or a bare git directory
-    // does not, and guessing would put worktrees inside another `.git`.
     if common.file_name() != Some(std::ffi::OsStr::new(".git")) {
         return Err(format!(
             "This repository keeps its git directory at {}, which New Tab in \
@@ -113,13 +97,9 @@ pub fn current_branch(dir: &Path) -> Option<String> {
 /// What a folder's HEAD is, as [`head_branch`] reads it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeadBranch {
-    /// The branch checked out (an unborn one included).
     Branch(String),
-    /// HEAD names a commit, not a branch.
     Detached,
-    /// The folder is in no repository.
     NotRepository,
-    /// git could not be asked, or gave no answer that says.
     Unknown,
 }
 
@@ -138,9 +118,7 @@ pub fn head_branch(dir: &Path) -> HeadBranch {
     let branch = String::from_utf8_lossy(&out.stdout).trim().to_string();
     match out.status.code() {
         Some(0) if !branch.is_empty() => HeadBranch::Branch(branch),
-        // `-q`: a HEAD that is not a symbolic ref exits 1, silently.
         Some(1) => HeadBranch::Detached,
-        // Outside any repository git dies with 128 ("not a git repository").
         Some(128) => HeadBranch::NotRepository,
         _ => HeadBranch::Unknown,
     }
@@ -248,9 +226,6 @@ pub fn add(main_toplevel: &Path, branch: &str, path: &Path, base: &str) -> Resul
         .map_err(with_prune_hint)
 }
 
-/// Creating or removing a worktree writes or deletes a whole tree and may run
-/// a checkout hook, far beyond a query's budget. Killing git part-way would
-/// leave a half-made worktree, so this is generous.
 const WORKTREE_TIMEOUT_SECS: u64 = 120;
 
 /// Adds what to do when git was stopped part-way, which can leave a
@@ -399,24 +374,15 @@ pub fn any_inside(dirs: &[PathBuf], root: &Path) -> bool {
 /// ([`add_fork`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForkPlan {
-    /// The main working tree of the source's repository.
     pub main_toplevel: PathBuf,
-    /// `fork/<slug>-<n>`, a branch that does not exist yet.
     pub branch: String,
-    /// Where the worktree goes ([`default_path`]), not there yet.
     pub path: PathBuf,
-    /// The branch the source has checked out, which "Merge into …" merges back into, and the
-    /// fork's branch starts from; `None` on a detached HEAD.
     pub base: Option<String>,
-    /// The commit the source's HEAD was at when planned: where the fork's branch starts.
     pub head: String,
-    /// The words of the branch name, and where worktrees go: for another name if this one is
-    /// taken before the fork is made.
     pub slug: String,
     pub root: Option<PathBuf>,
 }
 
-/// Most numbered names [`plan_fork`] tries before giving up.
 const MAX_FORK_NAMES: u32 = 99;
 
 /// The first `fork/<slug>-<n>` that names no branch and whose folder does not exist, and that
@@ -467,12 +433,8 @@ pub fn plan_fork(source: &Path, slug: &str, root: Option<&Path>) -> Result<ForkP
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForkWorktree {
     pub info: WorktreeInfo,
-    /// The snapshot of the source's folder laid into the worktree: the fork's baseline.
     pub baseline: crate::git::ForkBaseline,
-    /// The fork's folder: the worktree, or the same folder inside it the source was in.
     pub dir: PathBuf,
-    /// Paths that took HEAD's content rather than the snapshot's (secret-looking names, and
-    /// what the source's index hides from git).
     pub from_head: Vec<String>,
 }
 
@@ -529,8 +491,6 @@ pub fn add_fork(source: &Path, plan: &ForkPlan) -> Result<ForkWorktree, String> 
             return Err("The thread's folder is not in a git repository".to_owned())
         }
     };
-    // HEAD may have moved while the snapshot was taken: its work would then be another
-    // commit's, laid on top of the planned one.
     snapshot_of_plan(&baseline, plan)?;
     add(&plan.main_toplevel, &branch, &path, &plan.head)?;
     let laid = crate::git::lay_in_fork_worktree(source, &path, &baseline.tree).map_err(|e| {
@@ -540,14 +500,10 @@ pub fn add_fork(source: &Path, plan: &ForkPlan) -> Result<ForkWorktree, String> 
             path.display()
         )
     })?;
-    // The baseline is what was laid in, not the raw snapshot: the fork's changes are compared
-    // against what it started with, and its ref keeps no file that was not copied.
     let mut baseline = baseline;
     baseline.tree = laid.tree;
     baseline.commit = laid.commit;
     let from_head = laid.from_head;
-    // The fork works where the source did: the same folder inside the new worktree, when the
-    // snapshot has it.
     let inner = source
         .canonicalize()
         .ok()
@@ -650,7 +606,6 @@ mod tests {
 
     #[test]
     fn worktree_info_without_base_round_trips() {
-        // As stored before the base was recorded.
         let json = r#"{"path":"/r/wt","branch":"feat/x","main_toplevel":"/r/main"}"#;
         let info: WorktreeInfo = serde_json::from_str(json).unwrap();
         assert_eq!(info.base, None);
@@ -736,7 +691,6 @@ mod tests {
         assert_eq!(fork.dir, wt.join("sub"), "the folder the source was in");
         assert_eq!(fork.info.base.as_deref(), Some("main"));
         assert_eq!(is_registered(&fork.info), Ok(true));
-        // The branch is the source's HEAD: nothing the app made is on it.
         assert_eq!(sh(wt, &["rev-parse", "HEAD"]), head);
         assert_eq!(sh(wt, &["rev-list", &format!("{head}..HEAD")]), "");
         assert_eq!(
@@ -744,14 +698,12 @@ mod tests {
             "",
             "nothing staged"
         );
-        // The source's uncommitted work, as its working tree had it, uncommitted.
         let read = |p: &str| fs::read_to_string(wt.join(p)).ok();
         assert_eq!(read("a.txt").as_deref(), Some("staged then edited\n"));
         assert_eq!(read("sub/c.txt").as_deref(), Some("unstaged\n"));
         assert_eq!(read("new.txt").as_deref(), Some("untracked\n"));
         assert_eq!(read("b.txt").as_deref(), Some("b\n"), "never the stash");
         assert_eq!(read("gone.txt"), None, "a deletion is carried too");
-        // (The helper trims its output, so the first line loses its leading space.)
         let status = sh(wt, &["status", "--porcelain"]);
         for line in ["M a.txt", "M sub/c.txt", "D gone.txt", "?? new.txt"] {
             assert!(
@@ -759,8 +711,6 @@ mod tests {
                 "{line:?} in {status}"
             );
         }
-        // Never a secret-looking file, tracked or not, nor what the source hides from git, nor
-        // an ignored one: HEAD's content, or nothing where HEAD has none.
         assert_eq!(read(".env").as_deref(), Some("TOKEN=committed\n"));
         assert_eq!(read(".env.local"), None);
         assert!(fork.baseline.skipped.iter().any(|s| s.path == ".env.local"));
@@ -775,12 +725,10 @@ mod tests {
             [".env", "cert.pem", "deploy.key", "hidden.txt", "sparse.txt"]
         );
         assert!(!wt.join("build").exists());
-        // The baseline (for comparing changes) is recorded on top of the source's HEAD.
         assert_eq!(
             sh(wt, &["rev-parse", &format!("{}^", fork.baseline.commit)]),
             head
         );
-        // The fork's baseline ref goes under the app's namespace only.
         let thread = "0f8fad5b-d9cb-469f-a165-70867728950e";
         crate::git::keep_fork_baseline(&fork.dir, thread, &fork.baseline.commit).unwrap();
         let refs = sh(&main, &["for-each-ref", "--format=%(refname)"]);
@@ -789,8 +737,6 @@ mod tests {
             .filter(|r| !r.starts_with("refs/heads/") && *r != "refs/stash")
             .collect();
         assert_eq!(ours, [format!("refs/agent-terminal/fork/{thread}")]);
-        // The baseline is what was laid in: a fresh fork shows no change against it, and what
-        // its ref keeps holds HEAD's content where the fork took it, never the source's secret.
         match crate::git::fork_changes(wt, Some(&fork.baseline.tree), &fork.from_head).unwrap() {
             crate::git::ForkChanges::Ready { diff, .. } => assert!(
                 diff.stats.is_empty(),
@@ -817,9 +763,6 @@ mod tests {
             pinned_files.lines().any(|f| f == "new.txt"),
             "the work it did copy is there: {pinned_files}"
         );
-        // The source side, against that baseline: the files the fork took from HEAD differ
-        // from what the source still has, which says nothing about either side, so they are
-        // left out of its diff; a real change since the fork still shows.
         let side = |not_compared: &[String]| -> Vec<String> {
             match crate::git::fork_changes(&main, Some(&fork.baseline.tree), not_compared).unwrap()
             {
@@ -838,17 +781,13 @@ mod tests {
         fs::write(main.join("b.txt"), "after the fork\n").unwrap();
         assert_eq!(side(&fork.from_head), ["b.txt"]);
         fs::write(main.join("b.txt"), "b\n").unwrap();
-        // The next plan for the same title takes the next number.
         let next = plan_fork(&main, "Try the --other way", None).unwrap();
         assert_eq!(next.branch, "fork/try-the-other-way-2");
-        // The fork's worktree holds uncommitted work: its removal is never offered.
         assert!(removal_blocker(&fork.info).is_some_and(|why| why.contains("uncommitted")));
-        // A name taken since the plan: the next free one, once.
         sh(&main, &["branch", &next.branch]);
         let renamed = add_fork(&main, &next).unwrap();
         assert_eq!(renamed.info.branch, "fork/try-the-other-way-3");
         assert!(!next.path.exists());
-        // The source moved to another commit since the plan: refused, nothing made.
         let stale = plan_fork(&main, "Try the --other way", None).unwrap();
         sh(&main, &["commit", "-q", "--allow-empty", "-m", "moved"]);
         let err = add_fork(&main, &stale).unwrap_err();
@@ -1040,7 +979,6 @@ mod tests {
                 sh(&main, &["rev-parse", "HEAD"]),
                 sh(&main, &["symbolic-ref", "HEAD"]),
                 sh(&main, &["stash", "list"]),
-                // (Not `git status`, which may refresh the index itself.)
                 fs::read_to_string(main.join("a.txt")).unwrap(),
                 fs::read_to_string(main.join("sub/c.txt")).unwrap(),
                 main.join("gone.txt").exists(),
@@ -1066,8 +1004,6 @@ mod tests {
             "forking into a worktree touched the user's state"
         );
         assert_eq!(sh(&main, &["stash", "list"]).lines().count(), 1);
-        // Once the fork's work is committed (by the user, in the fork), removing it keeps the
-        // branch and still leaves the user's state alone.
         let wt = &fork.info.path;
         assert!(removal_blocker(&fork.info).is_some());
         sh(wt, &["add", "-A"]);
@@ -1081,7 +1017,6 @@ mod tests {
         let mut after = state();
         after.9 = before.9.clone();
         assert_eq!(after, before);
-        // A source not in a repository has no plan, nor one with no commit yet.
         let plain = tempfile::tempdir().unwrap();
         assert!(plan_fork(plain.path(), "x", None).is_err());
         sh(plain.path(), &["init", "-q"]);
@@ -1113,7 +1048,6 @@ mod tests {
             };
             let branch = sh(&main, &["symbolic-ref", "--short", "HEAD"]);
             assert_eq!(head_branch(&main), HeadBranch::Branch(branch));
-            // From a folder inside the repository too.
             fs::create_dir_all(main.join("sub")).unwrap();
             assert!(matches!(
                 head_branch(&main.join("sub")),
@@ -1121,11 +1055,9 @@ mod tests {
             ));
             sh(&main, &["checkout", "-q", "--detach"]);
             assert_eq!(head_branch(&main), HeadBranch::Detached);
-            // A plain folder: no repository (the temp root is outside any).
             let plain = tmp.path().join("plain");
             fs::create_dir_all(&plain).unwrap();
             assert_eq!(head_branch(&plain), HeadBranch::NotRepository);
-            // A folder that is not there cannot be asked.
             assert_eq!(head_branch(&tmp.path().join("gone")), HeadBranch::Unknown);
         }
 
@@ -1134,7 +1066,6 @@ mod tests {
             let Some((_tmp, main)) = new_repo() else {
                 return;
             };
-            // The main tree's canonical path, as git reports it.
             let main = main.canonicalize().unwrap();
             assert!(check_new_branch(&main, "feat/x").is_ok());
             assert!(check_new_branch(&main, "main").is_err(), "existing branch");
@@ -1163,7 +1094,6 @@ mod tests {
                 ..info.clone()
             };
             assert_eq!(is_registered(&other), Ok(false), "not on that branch");
-            // Seen from inside the worktree, the main tree is still found.
             assert_eq!(main_toplevel(&path).unwrap(), main);
             assert!(add(&main, "feat/y", &path, &base).is_err(), "path exists");
 
@@ -1173,8 +1103,6 @@ mod tests {
             assert!(path.exists());
 
             fs::remove_file(path.join("dirty.txt")).unwrap();
-            // Ignored files are not dirty to git, but removing the worktree
-            // would delete them, so they keep it.
             fs::create_dir_all(path.join("build")).unwrap();
             fs::write(path.join("build/out.bin"), "made here\n").unwrap();
             assert_eq!(is_clean(&path), Ok(false), "ignored files keep it");
@@ -1184,7 +1112,6 @@ mod tests {
             remove(&main, &path).unwrap();
             assert!(!path.exists());
             assert_eq!(is_registered(&info), Ok(false), "removed");
-            // The branch survives its worktree.
             assert!(check_new_branch(&main, "feat/x").is_err());
         }
 

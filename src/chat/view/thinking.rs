@@ -1,8 +1,3 @@
-//! The strip just above the composer that shows the agent is at work: the app icon's three
-//! cursor dots bouncing in turn (the startup splash's wave, see `window/loading.css`), every
-//! agent at work in the thread (its own and its sub-agents') lit, beside a short status. It slides in when a turn starts and out when the thread settles, so the
-//! composer moves smoothly rather than jumping.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
@@ -64,7 +59,6 @@ impl Drop for StripInner {
 
 pub struct ThinkingStrip {
     pub revealer: gtk4::Revealer,
-    /// The icon's dots, the agent at work lit and leading the wave (`brand::set_lead`).
     dots: gtk4::Box,
     inner: Rc<StripInner>,
 }
@@ -200,7 +194,6 @@ fn status_text(activity: &Activity, agent: &str, elapsed: Option<u64>) -> Option
             1 => "Waiting on 1 background task…".to_owned(),
             n => format!("Waiting on {n} background tasks…"),
         }),
-        // The agent's own start is the header's to say.
         Activity::Idle
         | Activity::Finished
         | Activity::Failed

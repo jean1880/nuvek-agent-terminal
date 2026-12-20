@@ -1,31 +1,16 @@
-//! The two questions the app asks another machine before a chat thread runs there, each one
-//! batch `ssh` ([`agent_core::remote::BATCH_OPTIONS`]) through the timeout runner: where the
-//! agent CLI is on a login shell's `PATH` (the probe), and what a typed folder is canonically
-//! (the folder check). Blocking: call them off the main thread. Asked only on a user action
-//! (making a thread there, opening one), never at startup.
-//!
-//! A probe that succeeded is kept for the life of the process, per machine and command, so
-//! reopening a thread asks nothing again; a failure is never kept, so fixing the machine and
-//! trying again works.
-
 use std::collections::HashMap;
 use std::sync::Mutex;
 
 use agent_core::remote::{self, BatchFailure, RemoteProbe};
 
-/// The most either question may take, `ssh`'s own connect timeout included.
 pub const TIMEOUT_SECS: u64 = 15;
 
-/// The most of each of stdout and stderr kept from either question.
 pub const MAX_OUTPUT: usize = 256 * 1024;
 
 /// Why a question to another machine got no answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RemoteError {
-    /// `ssh` itself failed: redacted, bounded, and whether a terminal page there would get past
-    /// it (a host key or a password to answer).
     Ssh(BatchFailure),
-    /// The machine answered, and the answer refuses the thread (csh, no CLI, no such folder).
     Refused(String),
 }
 
@@ -65,8 +50,6 @@ impl Ssh {
             .env_clear()
             .stdin(std::process::Stdio::null());
         command.envs(self.env.iter().filter_map(|entry| entry.split_once('=')));
-        // Its own process group, so a `ProxyCommand` it started dies with it on timeout, and
-        // at most `MAX_OUTPUT` of what the other machine prints is kept.
         let out =
             crate::exec::run_command_in_group_capped(command, "ssh", TIMEOUT_SECS, MAX_OUTPUT)
                 .map_err(|why| {
@@ -91,8 +74,6 @@ struct ProbeCache {
     epochs: HashMap<String, u64>,
 }
 
-/// Probes kept per (machine, command), with a per-alias epoch so an in-flight probe cannot write
-/// back after [`forget`].
 static PROBES: Mutex<Option<ProbeCache>> = Mutex::new(None);
 
 /// The kept probe of `cli` on `alias`, if one succeeded in this process.
@@ -217,7 +198,6 @@ mod tests {
         let ssh = fake_ssh(base.path(), &home, &bin);
         let alias = format!("box-{}", std::process::id());
 
-        // No `claude` on the login PATH yet: refused, and nothing kept.
         let missing = probe(&ssh, &alias, "claude").unwrap_err();
         assert!(missing.reason().contains("not found"), "{missing:?}");
         assert!(cached_probe(&alias, "claude").is_none());
@@ -234,13 +214,11 @@ mod tests {
         let dash = argv.iter().position(|a| *a == "--").unwrap();
         assert_eq!(argv[dash + 1], alias);
 
-        // Kept: the next probe asks nothing (the fake would now fail if asked).
         std::fs::remove_file(&cli).unwrap();
         assert_eq!(probe(&ssh, &alias, "claude").unwrap(), found);
         forget(&alias);
         assert!(cached_probe(&alias, "claude").is_none());
 
-        // The folder check gives the canonical path, and a missing folder fails.
         let canonical = std::fs::canonicalize(&work).unwrap();
         assert_eq!(
             check_folder(&ssh, &alias, "~/my 'src'", &found).unwrap(),

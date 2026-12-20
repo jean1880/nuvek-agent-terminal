@@ -1,74 +1,3 @@
-//! Publishing streamed text without ever publishing a secret [`redact`] would mask.
-//!
-//! A provider streams an item's text in deltas, and a credential can be split across any two
-//! of them: scrubbing each delta alone lets `ghp_abc` + `def…` through. [`StreamSanitiser`]
-//! keeps per-stream state and publishes only text whose redaction can no longer change, under
-//! the same rules as [`redact`] (it calls the same rule functions; no rule is copied here).
-//!
-//! # How
-//!
-//! [`redact`] masks PEM blocks over the whole text, then applies its per-line rules to each
-//! `\n`-separated line. The sanitiser runs the same two stages incrementally:
-//!
-//! 1. **PEM**: a small state machine finds `-----BEGIN ` / `-----END ` / `-----` exactly as
-//!    `redact` does, holding back only a trailing partial marker. Block contents are dropped as
-//!    they arrive (never buffered), so a huge key cannot overflow anything.
-//! 2. **Lines**: the PEM output is collected into the current line. A complete line is
-//!    published as `redact` would write it. Before the newline, a prefix of the line ending in a
-//!    blank (space or tab) is published once no rule's decision reaches its end (the open flag
-//!    of the crate-private `redact_line`): no token, value, quote, header or option argument is
-//!    still open there, and no `Basic`/`Token` is waiting on a later `authorization`. Text
-//!    appended after such a prefix cannot change how the prefix is redacted, so what was
-//!    published stays a prefix of the final redaction. The whole line is kept as context until
-//!    its newline.
-//!
-//! Input is consumed in pieces of at most [`PIECE_BYTES`], so however large one chunk is, the
-//! working copies are bounded by the piece size and the limits, not by the chunk.
-//!
-//! # The invariant
-//!
-//! For any input and any chunking, the concatenation of everything published is always a
-//! prefix of `redact(concat(input))`, and after [`StreamSanitiser::finish`] it is equal to it.
-//! Deliberate, conservative divergences, all of which withhold *more* than `redact`:
-//!
-//! - **Line overflow**: a line (published context plus uncertain bytes) that would not fit the
-//!   stream's budget (its per-stream bound, or what the aggregate bound leaves it) is cut: its
-//!   unpublished bytes and everything up to its newline are dropped and [`WITHHELD_NOTICE`] is
-//!   published in their place. No uncertain byte is ever flushed.
-//! - **Sealing**: if even the stream's few remaining bytes (a partial PEM marker, a partial
-//!   UTF-8 character) do not fit its budget, the stream is sealed: the notice is published and
-//!   everything until [`StreamSanitiser::finish`], [`StreamSanitiser::cancel`] or
-//!   [`StreamSanitiser::replace_snapshot`] is withheld.
-//! - **Too many streams**: a stream that needs state when [`Limits::max_streams`] streams
-//!   already hold some is refused the same way (notice, then withheld until finish, cancel or a
-//!   snapshot). Up to `max_streams` refused keys are remembered; past that the sanitiser is
-//!   saturated ([`StreamSanitiser::saturated`]): every stream without state is withheld for the
-//!   rest of its life, since a refused stream it could not remember must never resume without
-//!   its context. Saturation is noticed once; after that the withholding is silent. Streams
-//!   that already have state carry on.
-//! - **Cancel**: [`StreamSanitiser::cancel`] drops everything not yet published.
-//!
-//! Holding back is also conservative in timing only: a line with `Basic`/`Token` and no
-//! `authorization` yet is held to its newline, and `curl -u ` waits for its value word, though
-//! the latter could not change the prefix. Neither changes what is finally published.
-//!
-//! Byte input ([`StreamSanitiser::push_bytes`]) is decoded like `String::from_utf8_lossy` of
-//! the whole byte stream, holding an incomplete trailing character until its next bytes come.
-//!
-//! # Memory
-//!
-//! A stream's retained bytes are the *capacities* of its line, partial-marker and
-//! partial-character buffers; a line buffer grows only up to its budget, and one larger than
-//! [`KEEP_CAPACITY`] is freed at its newline. A stream with nothing pending is dropped, so a
-//! finished line costs no entry. Entries holding state are bounded by `max_streams`, and the
-//! refused-key set by `max_streams` too. A key is stored in a bounded encoding of at most
-//! about `3 × MAX_KEY_FIELD_BYTES` bytes, however long its fields, and compared by equality.
-//! Published text is the caller's output and is not
-//! bounded here.
-//!
-//! The detection limits are `redact`'s own: a credential with no recognisable shape, not
-//! assigned to a sensitive-looking name, gets through here exactly as it does there.
-
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher, RandomState};
 
@@ -77,38 +6,25 @@ use super::{redact_line, PEM_BEGIN, PEM_CLOSE, PEM_END, PEM_MASK};
 #[cfg(doc)]
 use super::redact;
 
-/// The default bound on one stream's retained bytes (its line, published context plus
-/// uncertain bytes, and a partial marker or character).
 pub const DEFAULT_PER_STREAM_BYTES: usize = 64 * 1024;
 
-/// The default bound on what all streams together retain.
 pub const DEFAULT_AGGREGATE_BYTES: usize = 4 * 1024 * 1024;
 
-/// The default bound on streams holding state at once.
 pub const DEFAULT_MAX_STREAMS: usize = 1024;
 
-/// Published in place of text the sanitiser had to drop rather than check.
 pub const WITHHELD_NOTICE: &str = "[withheld: text too long to check for secrets]";
 
-/// Input is consumed in pieces of at most this many bytes.
 pub const PIECE_BYTES: usize = 4096;
 
-/// A line buffer with more capacity than this is freed, not kept, when its line ends.
 pub const KEEP_CAPACITY: usize = 4096;
 
-/// Past this many bytes in a line, a prefix is judged again only once the line has grown by an
-/// eighth since the last judgement, so a long line costs amortised linear time, not quadratic.
 const JUDGE_EVERY_PUSH_UP_TO: usize = 4096;
 
 /// What the sanitiser may hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    /// Bytes one stream may retain: its current line (published context and uncertain bytes)
-    /// plus a partial PEM marker and a partial UTF-8 character, counted by capacity.
     pub per_stream_bytes: usize,
-    /// Bytes all streams together may retain.
     pub aggregate_bytes: usize,
-    /// Streams that may hold state at once.
     pub max_streams: usize,
 }
 
@@ -135,16 +51,9 @@ pub struct StreamKey {
 /// What one call made safe to show.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Published {
-    /// Text to append to what this stream has published. With [`Published::replace`], the
-    /// whole of what it has published instead.
     pub text: String,
-    /// `text` replaces everything published before (a snapshot replaced the deltas).
     pub replace: bool,
-    /// Bytes dropped rather than published: an overflowing line, a sealed or refused stream,
-    /// or a cancelled stream's uncertain tail.
     pub withheld_bytes: usize,
-    /// Text was withheld for want of room (overflow, sealing, refusal or saturation), and
-    /// [`WITHHELD_NOTICE`] marks the spot when it first happened.
     pub overflowed: bool,
 }
 
@@ -159,12 +68,9 @@ fn notice(p: &mut Published) {
 /// Where the PEM stage is.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum Pem {
-    /// Outside a block, looking for [`PEM_BEGIN`].
     #[default]
     Outside,
-    /// Inside a block, looking for [`PEM_END`].
     Block,
-    /// Past [`PEM_END`], looking for [`PEM_CLOSE`].
     BlockEnd,
 }
 
@@ -172,20 +78,13 @@ enum Pem {
 #[derive(Debug, Default)]
 struct Stream {
     pem: Pem,
-    /// A trailing partial marker the PEM stage cannot judge yet.
     pem_tail: String,
-    /// The current line of PEM output: published context, then uncertain bytes.
     line: String,
-    /// `line[..cut]` has been published, redacted, as `out_len` bytes.
     cut: usize,
     out_len: usize,
-    /// The furthest cut already judged.
     judged: usize,
-    /// The current line overflowed: drop everything up to its newline.
     discarding: bool,
-    /// Out of room: withhold everything until the stream ends.
     sealed: bool,
-    /// An incomplete UTF-8 character from [`StreamSanitiser::push_bytes`].
     carry: Vec<u8>,
 }
 
@@ -383,8 +282,6 @@ impl Stream {
                     "a published prefix changed: {published:?} vs {full:?}"
                 );
             }
-            // Everything in `full` is redacted, so even an (impossible) mismatch publishes
-            // nothing `redact` would not.
             p.text.push_str(full.get(self.out_len..).unwrap_or(&full));
         }
         self.reset_line();
@@ -408,7 +305,6 @@ impl Stream {
         self.judged = cut;
         let prefix = &self.line[..cut];
         let (out, open) = redact_line(prefix);
-        // A rule that kept the trailing blank left nothing open at it; checked, not assumed.
         let blank_kept = out.ends_with(&prefix[cut - 1..]);
         if open || !blank_kept || out.len() < self.out_len || !out.is_char_boundary(self.out_len) {
             return;
@@ -479,26 +375,15 @@ fn decode(mut carry: Vec<u8>, bytes: &[u8]) -> (String, Vec<u8>) {
 #[derive(Debug)]
 pub struct StreamSanitiser {
     streams: HashMap<BoundedKey, Stream>,
-    /// Streams refused for want of an entry: withheld until finished, cancelled or replaced.
     refused: HashSet<BoundedKey>,
-    /// A refused stream could not be remembered: every stream without state is withheld.
     saturated: bool,
-    /// Seeds for the digest of an over-long key field.
     seeds: (RandomState, RandomState),
     limits: Limits,
     retained: usize,
 }
 
-/// A key field up to this many bytes is stored as it is.
-///
-/// A longer one is stored as its first [`KEY_FIELD_PREFIX_BYTES`] bytes, its length, and a
-/// 128-bit digest of all its bytes (two SipHashes of the raw bytes under random seeds held by
-/// the sanitiser), so no stored key exceeds about three times this. Two distinct streams share
-/// state only if every field is equal under that encoding: for a long field, the same prefix,
-/// the same length and a collision of the seeded digest, which no caller can aim for.
 pub const MAX_KEY_FIELD_BYTES: usize = 256;
 
-/// The bytes of an over-long key field kept verbatim (see [`MAX_KEY_FIELD_BYTES`]).
 pub const KEY_FIELD_PREFIX_BYTES: usize = 192;
 
 /// One [`StreamKey`] field as stored.
@@ -598,7 +483,6 @@ impl StreamSanitiser {
         let existing = self.streams.remove(&key);
         let had = existing.is_some();
         if !had && self.saturated {
-            // Noticed once, when it saturated; from then on the withholding is silent.
             p.withheld_bytes += input_len;
             return;
         }
@@ -615,7 +499,6 @@ impl StreamSanitiser {
         }
         if !had && self.streams.len() >= self.limits.max_streams {
             p.withheld_bytes += stream.uncertain();
-            // The one notice for this key; saturating happens once, so its notice is once too.
             notice(p);
             if self.refused.len() < self.limits.max_streams {
                 self.refused.insert(key);
@@ -694,14 +577,13 @@ mod tests {
     use super::super::tests::fx;
     use super::*;
 
-    /// A fake key, not a credential.
     const PEM: &str =
-        "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAB3NzaC1yc2E\n-----END OPENSSH PRIVATE KEY-----"; // gitleaks:allow
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAB3NzaC1yc2E\n-----END OPENSSH PRIVATE KEY-----";
 
     /// Representative text for every rule family, and a fragment each must not leak. Fake
     /// values in real shapes; none is a live credential.
     fn fixtures() -> Vec<(String, &'static str)> {
-        let aws = "AKIAIOSFODNN7EXAMPLE"; // gitleaks:allow
+        let aws = "AKIAIOSFODNN7EXAMPLE";
         vec![
             (
                 concat!("export GH=ghp", "_abcdefghijklmnopqrstuvwxyz0123 and").into(),
@@ -787,10 +669,9 @@ mod tests {
         ]
     }
 
-    /// CRLF and malformed UTF-8 around PEM markers and rule delimiters, as raw bytes.
     const EXTRAS: &[&[u8]] = &[
         b"API_KEY=supersecretvalue1234\r\nnext line\r\n",
-        b"-----BEGIN RSA PRIVATE KEY-----\r\nMIIEsecretbody\r\n-----END RSA PRIVATE KEY-----\r\nafter\r\n", // gitleaks:allow
+        b"-----BEGIN RSA PRIVATE KEY-----\r\nMIIEsecretbody\r\n-----END RSA PRIVATE KEY-----\r\nafter\r\n",
         concat!(
             "Authorization: Bear",
             "er abcdefghijklmnop\r\nBas",
@@ -807,12 +688,6 @@ mod tests {
         b"Cookie: sid=\xff\xfeabcdef123456\r\nX-Api-Key:\t\xe6\x97k1234567890",
     ];
 
-    /// `redact` of each of `fixtures()` then `EXTRAS` (lossily decoded), produced by the
-    /// pre-refactor `redact.rs` (master at cf63cc31, compiled standalone) and frozen here: an
-    /// independent check that neither `redact` nor the sanitiser drifted. Some entries record
-    /// `redact`'s known limits as they stand (a `\r` kept inside a masked value, `Basic` on a
-    /// line without "authorization", a token cut by an invalid byte). Entries a later rule
-    /// changed on purpose say so beside them.
     const BASELINE: &[&str] = &[
         "export GH=****0123 and",
         "key ****efgh end",
@@ -834,12 +709,9 @@ mod tests {
         "API_KEY=****1234 next",
         "\"db_password\": \"****ter2\", \"x\": 1",
         "before [REDACTED PEM BLOCK] after\nnext",
-        // Since `name: value` runs to the line end, the whole PEM mask is the value: kept.
         "key: [REDACTED PEM BLOCK]",
         "[REDACTED PEM BLOCK]",
         "café TOKEN=****ééé€ ghp_ßßßßßßßßßßßß 日本語 password: ****dé!!",
-        // The first value is read as one shell word up to the next quote (`"…, "secret`) and
-        // masked inside a quote of its own; the next key's value is still masked.
         "{\"api_key\": \"****cret\"\":\"****aces",
         "API_KEY=****234\r\nnext line\r\n",
         "[REDACTED PEM BLOCK]\r\nafter\r\n",
@@ -848,7 +720,6 @@ mod tests {
         "\"api_key\":\"abc\r\ndefghijklmnop\"\r\n",
         "url https://user:pa\r\nss@host/x and https://u:****3456@h/\r\n",
         "pre \u{FFFD}[REDACTED PEM BLOCK]\u{FFFD} post",
-        // `name: value` runs to the line end: the rest of the line is the password.
         concat!("pass", "word: ****et99"),
         "****ijkl\u{FFFD}mnopqrstuvwxyz0123 and Bearer abc\u{FFFD}defghijklmn",
         "-----BEG\u{FFFD}IN KEY----- not a block; [REDACTED PEM BLOCK] tail",
@@ -924,7 +795,6 @@ mod tests {
                 *expected,
                 "{bytes:?}"
             );
-            // Every single byte split, through the byte path.
             for i in 0..=bytes.len() {
                 let mut s: StreamSanitiser = StreamSanitiser::default();
                 let mut out = s.push_bytes(&sk(0), &bytes[..i]).text;
@@ -934,7 +804,6 @@ mod tests {
                 out.push_str(&s.finish(&sk(0)).text);
                 assert_eq!(out, *expected, "split at {i}: {bytes:?}");
             }
-            // Byte by byte.
             let mut s: StreamSanitiser = StreamSanitiser::default();
             let mut out = String::new();
             for b in bytes {
@@ -997,12 +866,10 @@ mod tests {
                 "{\"%pw%\": \"abc\\\"defghijklmnop\", \"x\": 1}\n",
                 "defghij",
             ),
-            // A backslash is literal in single quotes; the next assignment is still found.
             (
                 "%PW%='abcdefgh\\' %TK%='hunter2hunter2' x\n",
                 "hunter2hunter2",
             ),
-            // A short flow-mapping value is not masked at all.
             ("{%pw%: 123, host: example.org}\n", "****"),
             ("{%pw%: hunter2hunter2, host: x}\n", "hunter2hunter2"),
             ("%pp%: 'it''s a very long %sc%' x\n", "very long"),
@@ -1022,7 +889,6 @@ mod tests {
             ("%cu% -u user:****abcdSUFFIX https://x\n", "SUFFIX"),
             ("%PW%=abcdefgh\"ijklmnop\" x\n", "ijklmnop"),
             ("echo \"API_%KY%=super%sc%value1234\" done\n", "super%sc%"),
-            // The prefix `name: abc, ` reads as code; the whole line does not.
             ("%pw%: abc, def ghi jkl\n", "def ghi"),
             ("let %ky%: &str = name;\n", "****"),
             ("fn f(%tk%: String) -> Result<(), E> {\n", "****"),
@@ -1057,7 +923,6 @@ mod tests {
                 "MIIE",
             ),
         ] {
-            // Written with markers, assembled here (see `redact::tests::fx`).
             let (text, leaked) = (fx(text), fx(leaked));
             let text = text.as_str();
             let expected = redact(text);
@@ -1220,13 +1085,11 @@ mod tests {
         );
         assert_eq!(s.push(&sk(0), "is a te").text, "is a ");
         assert_eq!(s.push(&sk(0), "st and ").text, "test and ");
-        // A token prefix holds back only from its word on.
         assert_eq!(s.push(&sk(0), "ghp_abcdefghijkl").text, "");
         assert_eq!(
             s.push(&sk(0), "mnopqrstuvwxyz0123 ok ").text,
             "****0123 ok "
         );
-        // "Token" waits: a later "authorization" on the line would mask the next word.
         assert_eq!(s.push(&sk(0), "Token abcdefgh12345678 ").text, "");
         assert_eq!(
             s.push(&sk(0), "is fine\nnext ").text,
@@ -1296,12 +1159,10 @@ mod tests {
         let p = s.replace_snapshot(&sk(0), "API_KEY=supersecretvalue1234 done and ");
         assert!(p.replace);
         assert_eq!(p.text, "API_KEY=****1234 done and ");
-        // Deltas after the snapshot continue it.
         let mut rest = s.push(&sk(0), "ghp_abcdefghijklmnop").text;
         rest.push_str(&s.finish(&sk(0)).text);
         assert_eq!(rest, "****mnop");
         assert_eq!(s.retained_bytes(), 0);
-        // A snapshot of a different text starts over from it.
         s.push(&sk(0), "Basic dXNlcjpodW50ZXIyaHVudGVy ");
         let p = s.replace_snapshot(&sk(0), "short\n");
         assert_eq!((p.text.as_str(), p.replace), ("short\n", true));
@@ -1317,7 +1178,6 @@ mod tests {
         assert_eq!(p.withheld_bytes, "ghp_abcdefghij".len());
         assert_eq!(out, "safe words then ");
         assert_eq!((s.retained_bytes(), s.open_streams()), (0, 0));
-        // A cancelled stream inside a PEM block, or an unknown one, publishes nothing.
         s.push(&sk(1), "x -----BEGIN KEY-----\nMIIE");
         assert_eq!(s.cancel(&sk(1)).text, "");
         assert_eq!(s.cancel(&sk(9)), Published::default());
@@ -1337,9 +1197,7 @@ mod tests {
             assert!(s.retained_bytes() <= 256);
         }
         assert!(overflowed);
-        // What was safe went out, then the notice; never the uncertain `Basic` value.
         assert_eq!(out, format!("{}{WITHHELD_NOTICE}", "word ".repeat(30)));
-        // The next line is checked normally.
         out.push_str(
             &s.push(
                 &sk(0),
@@ -1388,7 +1246,6 @@ mod tests {
         assert!(p.overflowed);
         assert_eq!((p.text.as_str(), p.withheld_bytes), (WITHHELD_NOTICE, 10));
         assert_eq!(s.retained_bytes(), 0);
-        // Sealed: nothing more is published, key bytes included, until the stream ends.
         let p = s.push(
             &sk(0),
             " RSA KEY-----\nMIIE\n-----END RSA KEY-----\nafter\n",
@@ -1401,7 +1258,6 @@ mod tests {
         assert_eq!((p.text.as_str(), p.withheld_bytes), (WITHHELD_NOTICE, 3));
         assert_eq!(s.retained_bytes(), 0);
         assert_eq!(s.finish(&sk(1)).text, "");
-        // A fresh stream with room is unaffected.
         let mut s: StreamSanitiser = StreamSanitiser::default();
         assert_eq!(s.push(&sk(0), "a -----BEGIN").text, "a ");
         assert!(s.retained_bytes() > 0);
@@ -1427,7 +1283,6 @@ mod tests {
     /// Regression: finished lines kept their buffers and every key kept an entry.
     #[test]
     fn idle_streams_release_their_entry_and_buffer() {
-        // Far more keys than `max_streams`: none is refused, none keeps an entry.
         let mut s: StreamSanitiser = StreamSanitiser::new(Limits {
             max_streams: 4,
             ..Limits::default()
@@ -1437,10 +1292,8 @@ mod tests {
             assert_eq!(s.push(&sk(k), &line).text, line);
             assert_eq!((s.retained_bytes(), s.open_streams()), (0, 0));
         }
-        // An empty push creates nothing.
         assert_eq!(s.push(&sk(5000), ""), Published::default());
         assert_eq!(s.open_streams(), 0);
-        // A long line's buffer is freed at its newline even while the stream stays open.
         s.push(&sk(1), &"y".repeat(60_000));
         assert!(s.retained_bytes() >= 60_000);
         s.push(&sk(1), "\n-----BEGIN");
@@ -1457,9 +1310,7 @@ mod tests {
         s.push(&sk(0), "ghp_abc");
         s.push(&sk(1), "ghp_def");
         assert_eq!(s.open_streams(), 2);
-        // A stream that needs no entry still flows.
         assert_eq!(s.push(&sk(2), "a whole line\n").text, "a whole line\n");
-        // One that would: its safe prefix goes out, its uncertain tail does not, ever.
         let p = s.push(&sk(2), "safe words then ghp_abcdefghijkl");
         assert!(p.overflowed);
         assert_eq!(p.text, format!("safe words then {WITHHELD_NOTICE}"));
@@ -1468,9 +1319,7 @@ mod tests {
         assert_eq!(p.text, "");
         assert!(p.withheld_bytes > 0);
         assert_eq!(s.finish(&sk(2)), Published::default());
-        // After finishing, the key starts fresh.
         assert_eq!(s.push(&sk(2), "new item\n").text, "new item\n");
-        // More refusals than can be remembered saturate: stateless streams are withheld.
         s.push(&sk(3), "token: ");
         s.push(&sk(4), "token: ");
         assert!(!s.saturated());
@@ -1478,7 +1327,6 @@ mod tests {
         assert!(s.saturated());
         let p = s.push(&sk(6), "a whole line\n");
         assert_eq!((p.text.as_str(), p.withheld_bytes), ("", 13));
-        // Streams with state carry on.
         let mut out = s.push(&sk(0), "defghijklmnopqrstuvwxyz0123\n").text;
         out.push_str(&s.finish(&sk(0)).text);
         assert_eq!(out, "****0123\n");
@@ -1496,7 +1344,6 @@ mod tests {
             item: "b".repeat(100_000_000),
             ..StreamKey::default()
         };
-        // A huge key that holds state, then one refused for want of an entry.
         s.push(&huge(), "ghp_abc");
         let mut other = huge();
         other.generation = 1;
@@ -1506,7 +1353,6 @@ mod tests {
         for key in stored {
             assert!(stored_bytes(key) <= 3 * MAX_KEY_FIELD_BYTES, "{key:?}");
         }
-        // Equal keys built afresh still find their streams.
         let p = s.push(&other, "ghijklmnopqrstuvwxyz0123\n");
         assert_eq!((p.text.as_str(), p.withheld_bytes), ("", 25));
         let mut out = s.push(&huge(), "defghijklmnopqrstuvwxyz0123\n").text;
@@ -1534,23 +1380,19 @@ mod tests {
             ..StreamKey::default()
         };
         let (a, b) = (long('a'), long('b'));
-        // 18 bytes: A's 10 leave B too little for a partial PEM marker, yet A's line fits.
         let mut s = StreamSanitiser::new(Limits {
             aggregate_bytes: 18,
             ..Limits::default()
         });
         assert_eq!(s.id(&a), s.id(&a.clone()));
         assert_ne!(s.id(&a), s.id(&b));
-        // A holds a pending sensitive name; B is sealed by the aggregate bound A fills.
         assert_eq!(s.push(&a, "password: ").text, "");
         let p = s.push(&b, "-----BEGIN");
         assert!(p.overflowed);
         assert_eq!(s.open_streams(), 2);
-        // Cancelling or finishing B leaves A's context intact, so its value is still masked.
         s.cancel(&b);
         assert_eq!(s.finish(&b), Published::default());
         assert_eq!(s.push(&a, "hunter22\n").text, "password: ****er22\n");
-        // And the reverse: a sealed A does not seal or silence B.
         let mut s = StreamSanitiser::new(Limits {
             per_stream_bytes: 4,
             ..Limits::default()
@@ -1558,7 +1400,6 @@ mod tests {
         assert!(s.push(&a, "-----BEGIN").overflowed);
         assert_eq!(s.push(&b, "ok\n").text, "ok\n");
         assert_eq!(s.push(&a, "more\n").text, "");
-        // Short fields that differ in any one place are distinct too.
         let base = sk(1);
         for other in [
             StreamKey {
@@ -1601,7 +1442,6 @@ mod tests {
     #[test]
     fn one_huge_chunk_is_consumed_in_bounded_pieces() {
         let mut s: StreamSanitiser = StreamSanitiser::default();
-        // 8 MiB of safe words with no newline: published up to the bound, then withheld.
         let huge = "word ".repeat(8 * 1024 * 1024 / 5);
         let p = s.push(&sk(0), &huge);
         assert!(p.overflowed);
@@ -1610,9 +1450,8 @@ mod tests {
         assert!(huge.starts_with(&p.text[..p.text.len() - WITHHELD_NOTICE.len()]));
         assert!(s.retained_bytes() <= DEFAULT_PER_STREAM_BYTES);
         assert_eq!(s.finish(&sk(0)).text, "");
-        // An 8 MiB PEM body in one push, and through the byte path.
         let pem = format!(
-            "k -----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----\nok\n", // gitleaks:allow
+            "k -----BEGIN RSA PRIVATE KEY-----\n{}\n-----END RSA PRIVATE KEY-----\nok\n",
             "A".repeat(8 * 1024 * 1024)
         );
         assert_eq!(s.push(&sk(0), &pem).text, "k [REDACTED PEM BLOCK]\nok\n");
@@ -1621,7 +1460,6 @@ mod tests {
             "k [REDACTED PEM BLOCK]\nok\n"
         );
         assert_eq!((s.retained_bytes(), s.open_streams()), (0, 0));
-        // Many short lines in one push are each published exactly.
         let lines = "API_KEY=supersecretvalue1234 é\n".repeat(100_000);
         let mut out = s.push(&sk(0), &lines).text;
         out.push_str(&s.finish(&sk(0)).text);

@@ -1,37 +1,3 @@
-//! The external diff tool: its configuration shape, the presets, and the argv template.
-//!
-//! A tool is a name and an argv template. Placeholders are substituted per ELEMENT of the argv,
-//! and the result is handed to the process as an argv: no shell ever sees it, so a path with
-//! spaces, quotes or `$(…)` in it is just a path.
-//!
-//! | Placeholder | Becomes |
-//! |---|---|
-//! | `{old}` | an absolute path: a temp file with the pre-turn content |
-//! | `{new}` | an absolute path: the working file |
-//! | `{path}` | the repo-relative path (`./name` when it would start with `-`) |
-//! | `{repo}` | the absolute repo root |
-//! | `{rev}` | the pre-turn checkpoint: a hex commit or tree id |
-//!
-//! `{{` and `}}` are literal braces; any other `{name}` is rejected when the tool is saved.
-//!
-//! # Leading `-`
-//!
-//! Choice: every value that could be read as an option is neutralised by construction rather
-//! than by inserting `--` (tools differ on whether `--` means anything). `{old}`, `{new}` and
-//! `{repo}` are absolute (they start with `/`), `{rev}` is hex, and a repo-relative `{path}` that
-//! starts with `-` is passed as `./-name`. The program (the first element) takes no placeholder,
-//! so repo content can never choose what runs. A template that wants `--` before a value (the
-//! `git difftool` preset has one) writes it itself.
-//!
-//! # The `git difftool` preset hands execution to git
-//!
-//! Our side stays argv-only, but `git difftool` then runs whatever `diff.tool` /
-//! `difftool.<tool>.cmd` says, from the user's config AND the repository's `.git/config`, through
-//! git's own shell. An agent that can write the repository can write that file, so this preset
-//! trusts the repo's git config; every other preset runs a fixed program on two paths. It also
-//! always compares `{rev}` with the working tree, and shows nothing for a file the turn created
-//! (untracked).
-
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -40,13 +6,10 @@ use serde::{Deserialize, Serialize};
 /// A configured external diff tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffTool {
-    /// What the buttons call it ("Open in Meld").
     pub name: String,
-    /// The program, then its arguments, with placeholders.
     pub argv: Vec<String>,
 }
 
-/// The placeholders, in documentation order.
 pub const PLACEHOLDERS: [&str; 5] = ["old", "new", "path", "repo", "rev"];
 
 /// A ready-made tool the Settings dropdown offers.
@@ -56,8 +19,6 @@ pub struct Preset {
     pub argv: &'static [&'static str],
 }
 
-/// The presets, in dropdown order (the dropdown adds "Custom" after them). Guarded by
-/// `presets_are_valid_and_found_by_argv`.
 pub const PRESETS: [Preset; 5] = [
     Preset {
         name: "Meld",
@@ -240,7 +201,6 @@ pub fn substitute(tool: &DiffTool, values: &Values) -> Result<Vec<OsString>, Str
     if !crate::filediff::is_object_id(&values.rev) {
         return Err("{rev} is not a commit or tree id".to_owned());
     }
-    // A repo-relative path that would read as an option is made explicit.
     let path = if values.path.starts_with('-') {
         format!("./{}", values.path)
     } else {
@@ -309,7 +269,6 @@ mod tests {
             OsString::from("/run/user/1000/agent-terminal/diff/1/a b.rs")
         );
         assert_eq!(argv[2], OsString::from("/home/me/my repo/src/a b.rs"));
-        // Mixed text and placeholders inside one element.
         let argv = substitute(
             &tool(&["tool", "--left={old}", "--title", "{path} @ {rev}"]),
             &values("src/a b.rs"),
@@ -369,9 +328,7 @@ mod tests {
     fn a_leading_dash_in_the_relative_path_is_made_explicit_and_the_rest_are_absolute() {
         let argv = substitute(&PRESETS[3].tool(), &values("-rf.txt")).expect("ok");
         assert_eq!(argv.last(), Some(&OsString::from("./-rf.txt")));
-        // `--` stays where the template put it.
         assert_eq!(argv[argv.len() - 2], OsString::from("--"));
-        // An absolute-path value that is not absolute, or a rev that is not hex, is refused.
         let bad = Values {
             new: "relative".into(),
             ..values("a")

@@ -1,6 +1,3 @@
-//! `cross_agent_capabilities`' models and usage, from the app's catalogue, tag file and account
-//! status. Pure: everything is passed in.
-
 use agent_core::adapter::Driver;
 use agent_core::catalog::CatalogModel;
 use agent_core::delegation::error::truncate_bytes;
@@ -15,9 +12,7 @@ use crate::account_status::Snapshot;
 use crate::freshness::age_of;
 use crate::usage_file::{headroom_of, load_of};
 
-/// Models listed per profile (the output schema's bound).
 pub(super) const MAX_MODELS: usize = 64;
-/// Efforts listed per model (the output schema's bound).
 const MAX_EFFORTS: usize = 8;
 
 /// One catalogue model as listed, with its tags when the tag file has an entry for it. A model
@@ -194,7 +189,6 @@ mod tests {
         let untagged = model_info(&model(Driver::Claude, "opus"), None, None).expect("ok");
         assert!(untagged.tags.is_empty(), "no tag file: listed, no tags");
         assert_eq!(untagged.effort_for, None);
-        // A policy, but a model with no effort: null, not an object of nulls.
         let mut bare = model(Driver::Agy, "claude-opus-5-5");
         bare.efforts.clear();
         let bare = model_info(&bare, Some(&tags), None).expect("ok");
@@ -254,7 +248,6 @@ mod tests {
         assert_eq!(metered.headroom, Headroom::Exhausted);
         assert!(profile_usage(Cost::Metered, None, None, now).is_none());
 
-        // A probed server reports its probe, free or not: busy is `low`, no reading `unknown`.
         let probed = |headroom, load| UsageInfo {
             headroom,
             load,
@@ -335,11 +328,9 @@ mod tests {
             launch(Some("gemini-4-argon"), Some("low")).as_deref(),
             Some("gemini-4-argon-low")
         );
-        // No effort, or one not offered: the model's own default effort.
         let default = argon.model_id_for(None);
         assert_eq!(launch(Some("gemini-4-argon"), None), Some(default.clone()));
         assert_eq!(launch(Some("gemini-4-argon"), Some("max")), Some(default));
-        // Already composed, effortless or unknown: as given.
         assert_eq!(
             launch(Some("gemini-4-argon-high"), Some("low")).as_deref(),
             Some("gemini-4-argon-high")

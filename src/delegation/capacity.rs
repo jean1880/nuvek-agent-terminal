@@ -1,7 +1,3 @@
-//! How many delegated workers run is never limited, and none is stopped for being idle.
-//!
-//! A launch counts as a process from the moment it is admitted ([`LaunchSlot`]) until it holds
-//! one (or fails), so what is reported running includes starts on their way.
 use super::supervisor::{Supervisor, WorkerRt};
 use crate::agent_proc::{ExitWatch, StopPhase};
 use agent_core::delegation::limits::Usage;
@@ -11,7 +7,6 @@ use std::collections::HashSet;
 use std::rc::Weak;
 use std::time::Duration;
 
-/// How long a stopping process has to exit before it is killed, and then to be reaped.
 const EXIT_GRACE: Duration = Duration::from_secs(5);
 const REAP_WAIT: Duration = Duration::from_secs(10);
 
@@ -144,13 +139,10 @@ impl Supervisor {
             let (alive, current) = w.session.as_ref().map_or((false, None), |s| {
                 (s.lifecycle().alive, Some(s.process_generation()))
             });
-            // Started, or admitted to start, with its process not spawned yet.
             let starting = alive && current.is_some_and(|g| !w.generations.contains_key(&g));
             let launching = u32::from(starting || bound.contains(id));
             u.live_processes += (w.generations.len() as u32).max(launching);
         }
-        // A slot naming a worker not registered yet (a spawn between its acceptance and the
-        // worker's registration) is still a launch on its way.
         u.live_processes += bound
             .iter()
             .filter(|w| !state.workers.contains_key(*w))
@@ -224,8 +216,6 @@ impl Supervisor {
             let queued = state.deferred.get(worker).is_some_and(|q| !q.is_empty())
                 || state.controls.values().any(|c| &c.worker == worker)
                 || state.delivery_holds.contains_key(worker)
-                // An overdue steer's late answer comes only from this process: a stop would
-                // end its correlation unanswered, and its delivery would stay unknown.
                 || state.late_steers.iter().any(|(_, e)| &e.worker == worker);
             if w.row.parent_id.is_none()
                 || matches!(w.row.state.as_str(), "closed" | "failed")

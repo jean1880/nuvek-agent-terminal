@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Bind package bytes and version to the source commit of a trusted CI run."""
-
 import argparse
 import hashlib
 import json
@@ -35,7 +33,7 @@ def verify(package, expected_commit, expected_version):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Bind package bytes and version to the source commit of a trusted CI run.")
     parser.add_argument("action", choices=["create", "verify"])
     parser.add_argument("directory", type=Path)
     parser.add_argument("--commit", default=os.environ.get("PACKAGE_SOURCE_COMMIT"))

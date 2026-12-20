@@ -1,9 +1,4 @@
 #!/usr/bin/env python3
-"""Drive `claude` in the app's stream-json mode, record all stdout frames.
-
-usage: python3 -I drive.py <scenario> <outdir> [config_dir|-]
-Scenarios are defined in SCEN below. Never prints env values.
-"""
 import json
 import os
 import subprocess
@@ -47,7 +42,6 @@ def control(subtype, rid, **kw):
 BASE = ["--output-format", "stream-json", "--verbose", "--input-format", "stream-json",
         "--permission-prompt-tool", "stdio", "--include-partial-messages"]
 
-# each scenario: dict(servers, extra, steps) ; steps: list of ("send", line) | ("wait_result", n) | ("sleep", s) | ("wait_for", substr, timeout) | ("kill_mcp",)
 HAIKU = ["--model", "haiku"]
 CALL = "Call the MCP tool mcp__{s}__echo with text 'hi'. Then reply with just the word done."
 
@@ -106,7 +100,6 @@ SCEN = {
 
 sc = SCEN[scenario]
 if sc.get("project_mcp"):
-    # project-scope .mcp.json in the throwaway work dir (NOT the real home)
     pdir = os.path.join(outdir, "proj")
     os.makedirs(pdir, exist_ok=True)
     json.dump({"mcpServers": sc["project_mcp"]}, open(os.path.join(pdir, ".mcp.json"), "w"))
@@ -152,7 +145,6 @@ def reader():
         with lock:
             frames.append(obj)
         out.write(json.dumps({"dir": "<-", "t": round(time.time() - t0, 2), "line": obj}) + "\n")
-        # permission requests
         if obj.get("type") == "control_request" and obj.get("request", {}).get("subtype") == "can_use_tool":
             rq = obj["request"]
             if sc.get("decide") == "deny_write_allow_rest":
@@ -189,7 +181,6 @@ def wait(pred, n, timeout):
     return False
 
 
-# initialize control handshake like the app
 wr(control("initialize", "init-1"))
 time.sleep(1.0)
 for step in sc["steps"]:

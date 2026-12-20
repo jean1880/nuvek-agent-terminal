@@ -1,23 +1,9 @@
-//! Sizing a side panel (the Threads sidebar, a page's Changes panel) by dragging its inner edge,
-//! and keeping it hidden through a resize once the user hid it.
-//!
-//! Both panels are `adw::OverlaySplitView` sidebars, which have no handle of their own. A drag
-//! gesture on the split view, in the capture phase, claims a press only in a thin band at the
-//! panel's inner edge (everything else goes on to the widget under the pointer).
-//!
-//! A panel keeps one width whatever the window's: the one it was dragged to, or its default
-//! (only a view narrower than that squeezes it, down to its minimum). A width that followed the
-//! window re-wrapped every row in the panel at each resize (every thread in the sidebar, the whole
-//! Changes panel), which made a maximize or restore stall; now a resize changes only the page.
-
 use std::cell::Cell;
 use std::rc::Rc;
 
 use adw::prelude::*;
 use gtk4::gdk;
 
-/// How far the grab band reaches into the side the panel's edge faces from, and past it. The
-/// band leans to the end side, away from where a scroll bar sits in the widget before the edge.
 const BAND_BEFORE: f64 = 2.0;
 const BAND_AFTER: f64 = 6.0;
 
@@ -152,7 +138,6 @@ pub(super) fn make_resizable(
     page_min: f64,
     done: impl Fn(u32) + 'static,
 ) {
-    // The panel's width and side when the drag began, and the width last applied.
     let start: Rc<Cell<Option<(f64, bool)>>> = Rc::default();
     let last: Rc<Cell<Option<f64>>> = Rc::default();
 
@@ -206,8 +191,6 @@ pub(super) fn make_resizable(
     });
     split.add_controller(drag);
 
-    // The resize cursor over the band. A widget under it with a cursor of its own (a terminal's
-    // text cursor) keeps that one; the drag works the same.
     let motion = gtk4::EventControllerMotion::new();
     motion.set_propagation_phase(gtk4::PropagationPhase::Capture);
     let over = Rc::new(Cell::new(false));

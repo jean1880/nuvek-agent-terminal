@@ -1,7 +1,3 @@
-//! A worker's reported status and run agree with what the supervisor can do with it: a lost
-//! bridge says why, a task that cannot be dispatched ends its run everywhere, a task that never
-//! starts is a stall with a reason, and paging errors name what went wrong without using up a
-//! key.
 use super::*;
 use agent_core::delegation::{Cursor, MessageId};
 
@@ -40,7 +36,6 @@ fn a_closed_bridge_says_why_persists_it_and_tells_the_registry() {
             .unwrap();
         let worker = spawned(&receipt);
         pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
-        // Claude reuses its token on reconnect; the others cannot, so their loss is a rebind.
         sup.state
             .borrow_mut()
             .workers
@@ -76,7 +71,6 @@ fn a_closed_bridge_says_why_persists_it_and_tells_the_registry() {
                 })
         })
         .await;
-        // The listing follows on the main loop's next pass.
         pump_until(|| recorder.log.borrow().len() > heard).await;
         let summary = sup
             .summaries(&thread)
@@ -107,7 +101,6 @@ fn an_agy_child_gets_its_task_once_its_process_has_started() {
             "the agy task was not delivered: {state} {error:?}"
         );
         assert!(sup.state.borrow().workers[&worker].readback.ready);
-        // agy runs in dangerous permissive mode only: no child approval socket is bound.
         assert!(
             !std::fs::read_dir(dir.path())
                 .unwrap()
@@ -137,7 +130,6 @@ fn a_failed_dispatch_ends_the_run_so_list_and_cancel_agree() {
                 .is_ok_and(|log| log.contains("startup check"))
         })
         .await;
-        // Delegation is switched off while the startup check runs: the task cannot be sent.
         std::fs::write(dir.path().join("opted-out"), "").unwrap();
         std::fs::remove_file(dir.path().join("hold-bootstrap")).unwrap();
         let (state, _) = settled_dispatch(&sup, receipt["operation_id"].as_str().unwrap()).await;
@@ -165,7 +157,6 @@ fn a_failed_dispatch_ends_the_run_so_list_and_cancel_agree() {
             entry["delegation"]["reason"].is_string(),
             "a worker that cannot proceed says why: {entry}"
         );
-        // Cancel agrees: the run it would have named is over, and says so.
         let stale = call_err(
             &sup,
             ConnId(42),
@@ -319,7 +310,6 @@ fn a_cursor_error_names_its_filter_and_a_refused_read_keeps_its_key() {
         assert_eq!(details["field"], "after");
         assert_eq!(details["issued_for"]["workers"][0], worker.as_str());
 
-        // The child reports to its parent, so the parent has something to acknowledge.
         connect(&sup, &worker, ConnId(45)).await;
         let report = tool(
             &sup,
@@ -344,7 +334,6 @@ fn a_cursor_error_names_its_filter_and_a_refused_read_keeps_its_key() {
         )
         .await;
         assert_eq!(bad.code, ErrorCode::InvalidArgument);
-        // The refusal applied nothing and recorded nothing under the key.
         let store = sup.services.handle.reader();
         assert!(store
             .delegation_message(message.as_str())
@@ -404,12 +393,10 @@ fn a_silent_follow_up_is_a_stall_whatever_its_predecessor_left() {
             let worker = spawned(&receipt);
             pump_until(|| sup.state.borrow().workers[&worker].row.state == "running").await;
             let first = sup.state.borrow().workers[&worker].run.clone().unwrap();
-            // A real interruption: the held turn ends interrupted, leaving `waiting`.
             sup.cancel_bound_run(&worker, &first, "Delegated run cancelled");
             pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
             assert_eq!(sup.state.borrow().workers[&worker].row.state, "waiting");
             if predecessor == "failed" {
-                // The fixture cannot fail a turn: leave the state a failed turn leaves.
                 sup.state
                     .borrow_mut()
                     .workers
@@ -458,10 +445,7 @@ fn a_cancel_between_taking_the_task_and_delivering_it_stays_a_cancel() {
         })
         .await;
         assert!(sup.state.borrow().workers[&worker].pending.is_some());
-        // No await between these: the delivery is scheduled with the task taken, and the cancel
-        // lands before it runs.
         {
-            // The startup check counts as passed, as it has when a task is taken for delivery.
             let mut state = sup.state.borrow_mut();
             let readback = &mut state.workers.get_mut(&worker).unwrap().readback;
             readback.ready = true;
@@ -509,8 +493,6 @@ fn a_cancel_between_taking_the_task_and_delivering_it_stays_a_cancel() {
                 w.row.delegation_reason
             );
         }
-        // It ended through the one completion: a terminal event linked to the run and the
-        // parent's report.
         connect(&sup, &root, ConnId(46)).await;
         let page = tool(
             &sup,
@@ -638,7 +620,6 @@ fn refused_bridge_and_lost_bridge_post_a_notice_to_the_worker_thread() {
             .clone()
             .expect("child backing thread");
 
-        // Connect once, then attempt a second hello with the same capability so it is refused.
         connect(&sup, &worker, ConnId(50)).await;
         let cap = sup.state.borrow().workers[&worker]
             .token
@@ -676,7 +657,6 @@ fn refused_bridge_and_lost_bridge_post_a_notice_to_the_worker_thread() {
         };
         pump_until(|| has_notice("Delegation bridge refused:")).await;
 
-        // Losing a non-Claude bridge marks `rebind_required` and posts a notice in the thread.
         sup.state
             .borrow_mut()
             .workers
@@ -749,7 +729,6 @@ fn repeated_bridge_refusals_are_throttled_to_one_notice() {
                 .count()
         };
         pump_until(|| count_refused() == 1).await;
-        // Let any queued durable writes flush, then confirm only one notice was persisted.
         glib::timeout_future(Duration::from_millis(200)).await;
         assert_eq!(count_refused(), 1, "repeated refusals must be throttled");
         stop(&sup).await;
@@ -763,7 +742,6 @@ fn lost_claude_bridge_posts_notice_only_when_reconnect_never_arrives() {
     in_context(async {
         let (_dir, sup, root) = harness();
 
-        // Worker A: Claude bridge disconnects and reconnects before the deadline -> no notice.
         let r_a = sup
             .spawn_worker(&root, spawn_request("claude-reconnected"))
             .await
@@ -779,7 +757,6 @@ fn lost_claude_bridge_posts_notice_only_when_reconnect_never_arrives() {
         sup.closed(ConnId(70));
         connect(&sup, &w_a, ConnId(71)).await;
 
-        // Worker B: Claude bridge disconnects and never reconnects -> notice after deadline.
         let r_b = sup
             .spawn_worker(&root, spawn_request("claude-lost"))
             .await

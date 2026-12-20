@@ -1,5 +1,3 @@
-//! Bounded newline framing before rmcp sees a message. The SDK's default stdio transport
-//! reads an unbounded line and can echo an unbounded request id, so neither is used here.
 use agent_kit::mcp_transport::FrameReader;
 pub(super) use agent_kit::mcp_transport::{bounded_ids, bounded_wire_ids};
 use std::collections::BTreeSet;
@@ -95,8 +93,6 @@ pub(super) struct Registration {
 impl Drop for Registration {
     fn drop(&mut self) {
         if let Ok(mut active) = self.registry.0.lock() {
-            // A response may finish before its handler's guard drops. Never remove a
-            // subsequently reused id's new cancellation entry.
             if active
                 .get(&self.id)
                 .and_then(|entry| entry.callback.as_ref())
@@ -108,8 +104,6 @@ impl Drop for Registration {
     }
 }
 
-/// Also bounds SDK handler tasks while the eager hello is pending. Four calls reach IPC;
-/// lifecycle and discovery requests share this modest bridge-only ceiling.
 const MAX_PENDING: usize = 16;
 
 pub(super) type BoundedStdio = BoundedTransport<tokio::io::Stdin, tokio::io::Stdout>;
@@ -126,7 +120,6 @@ pub(super) struct BoundedTransport<R, W> {
     pending: Arc<std::sync::Mutex<BTreeSet<String>>>,
     cancellations: CancellationRegistry,
     ended: bool,
-    /// Told when a reply could not be written, which ends a wait for the next request.
     broken: Arc<tokio::sync::Notify>,
 }
 
@@ -197,8 +190,6 @@ where
             {
                 if let Ok(mut pending) = pending.lock() {
                     pending.remove(&id);
-                    // SDK lifecycle/metadata validation can reject a tools/call before
-                    // call_tool creates its Registration guard. Replies own cleanup too.
                     cancellations.completed(&id);
                 }
             }
@@ -244,8 +235,6 @@ where
             let value: Value = match serde_json::from_slice(&line) {
                 Ok(value) => value,
                 Err(_) => {
-                    // Ignore malformed bytes, matching the SDK's stdio compatibility
-                    // behaviour. No parser error can disclose input text.
                     continue;
                 }
             };
@@ -273,14 +262,11 @@ where
                     .and_then(|id| serde_json::to_string(id).ok())
                 {
                     self.cancellations.cancel(&id);
-                    // Legacy SDK lifecycles may end cancelled requests without a reply.
                     if let Ok(mut pending) = self.pending.lock() {
                         pending.remove(&id);
                     }
                 }
             }
-            // A non-object `arguments` cannot reach rmcp's typed handler. Return the same
-            // schema error here instead of misclassifying it as an unknown JSON-RPC method.
             if value.get("method").and_then(Value::as_str) == Some("tools/call") {
                 if let Some(arguments) = value
                     .get("params")
@@ -357,7 +343,6 @@ where
                 };
                 let admitted = {
                     let Ok(mut pending) = self.pending.lock() else {
-                        // The pending set can no longer be trusted: stop taking requests.
                         self.ended = true;
                         return None;
                     };
@@ -459,7 +444,6 @@ mod tests {
                 })
                 .join();
                 let first = Transport::<RoleServer>::receive(&mut transport).await;
-                // A notification needs no pending entry, so only an ended transport refuses it.
                 let second = Transport::<RoleServer>::receive(&mut transport).await;
                 (first.is_some(), second.is_some())
             });
@@ -470,11 +454,8 @@ mod tests {
     fn a_reply_that_cannot_be_written_ends_the_transport() {
         let ping = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n";
         let replied_by_the_transport = [
-            // An unknown tool with arguments that are not an object.
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\",\"arguments\":3}}\n",
-            // A known tool with arguments that are not an object.
             "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"cross_agent_list\",\"arguments\":3}}\n",
-            // An id that is neither a string nor an integer.
             "{\"jsonrpc\":\"2.0\",\"id\":1.5,\"method\":\"ping\"}\n",
         ];
         for request in replied_by_the_transport {

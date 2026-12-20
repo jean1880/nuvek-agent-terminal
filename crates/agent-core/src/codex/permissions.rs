@@ -1,28 +1,3 @@
-//! Codex permission requests (`item/permissions/requestApproval`), read into a typed,
-//! display-ready model and the grant that model stands for.
-//!
-//! The view shows [`Parsed::input`]; the adapter answers Allow with [`Parsed::grant`], which is
-//! rebuilt from the same typed entries, never by echoing the request. So what is granted is
-//! exactly what was shown. Anything that cannot be typed exactly (an unknown special kind, an
-//! unknown access mode or field, a path or pattern with control, bidi or zero-width characters,
-//! a relative path with no usable `cwd`) makes the request unrenderable: it can only be denied.
-//!
-//! The `input` shape (the view lane renders it):
-//!
-//! ```json
-//! { "cwd": "<abs>", "reason": "…" | null, "renderable": true,
-//!   "entries": [ {"access": "read"|"write"|"deny",
-//!                 "target": {"kind": "path", "path": "<abs>"}
-//!                         | {"kind": "glob", "pattern": "<str>"}
-//!                         | {"kind": "special", "name": "project"|"temp"|"slash_tmp"|"root"|"minimal",
-//!                            "path": "<abs>" | null}} ],
-//!   "network": true | false | null, "session_allowed": true, "warning": null,
-//!   "requested": <the raw permissions object> }
-//! ```
-//!
-//! `session_allowed` and `warning` are the session's to narrow (it knows the home folder and the
-//! sensitive-path list); the adapter sets them to "allowed" and none for a renderable request.
-
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::{json, Map, Value};
@@ -30,13 +5,9 @@ use serde_json::{json, Map, Value};
 /// What a request is read into.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Parsed {
-    /// The card's title, composed from what is asked.
     pub title: String,
-    /// The display model (see the module docs).
     pub input: Value,
-    /// Every entry could be typed exactly.
     pub renderable: bool,
-    /// The `GrantedPermissionProfile` an Allow sends; `{}` when unrenderable.
     pub grant: Value,
 }
 
@@ -100,14 +71,11 @@ impl Special {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Target {
-    /// Absolute and lexically normal (relative paths resolved against `cwd`).
     Path(String),
     Glob(String),
     Special {
         kind: Special,
-        /// A `project_roots` subpath: relative, no `..` (checked).
         subpath: Option<String>,
-        /// Where it resolves, when known.
         path: Option<String>,
     },
 }
@@ -116,7 +84,6 @@ enum Target {
 struct Entry {
     access: Access,
     target: Target,
-    /// From the legacy `read` / `write` arrays: granted back in that form.
     legacy: bool,
 }
 
@@ -149,8 +116,6 @@ pub(super) fn parse(params: &Value, workspace: Option<&str>) -> Parsed {
         .map(Path::new)
         .filter(|w| w.is_absolute())
         .map(normal);
-    // Codex applies `project_roots` to its own project root. The app knows only the thread's
-    // folder, so it vouches for that root only when the request was made from it.
     let project = cwd.clone().filter(|c| Some(c) == workspace.as_ref());
     let typed = typed(&requested, cwd.as_deref(), project.as_deref()).filter(consistent);
     let cwd_text = cwd
@@ -195,11 +160,8 @@ pub(super) fn parse(params: &Value, workspace: Option<&str>) -> Parsed {
     }
 }
 
-/// More entries than this make a request unrenderable: no card lists them all usefully.
 pub(super) const MAX_ENTRIES: usize = 64;
-/// The longest title shown; longer ones end in an ellipsis.
 const MAX_TITLE: usize = 300;
-/// The longest summary said in a notice.
 const MAX_SUMMARY: usize = 600;
 
 /// Text that reads as what it is: not empty, and nothing [`crate::text::is_hidden`] (which could
@@ -248,7 +210,6 @@ fn normal(path: &Path) -> PathBuf {
 /// No target is both denied and asked for: which one Codex would honour is not something the
 /// card can show, so such a request is unrenderable.
 fn consistent(typed: &Typed) -> bool {
-    // Where a target lands: a path and a special place resolving to it are the same place.
     let place = |t: &Target| match t {
         Target::Path(p) => p.clone(),
         Target::Special { path: Some(p), .. } => p.clone(),
@@ -376,8 +337,6 @@ fn sandbox_entry(entry: &Value, cwd: Option<&Path>, project: Option<&Path>) -> O
                 return None;
             }
             let pattern = path.get("pattern")?.as_str()?;
-            // Only an absolute pattern with no `..` says by itself where it reaches: `~` is
-            // the shell's, a relative one depends on what Codex anchors it to.
             if !displayable(pattern)
                 || !pattern.starts_with('/')
                 || pattern.split('/').any(|segment| segment == "..")
@@ -408,7 +367,6 @@ fn special(value: &Map<String, Value>, project: Option<&Path>) -> Option<Target>
         "slash_tmp" => Special::SlashTmp,
         "root" => Special::Root,
         "minimal" => Special::Minimal,
-        // `unknown` carries a free path Codex itself could not name: never typeable.
         _ => return None,
     };
     let subpath = if kind == Special::Project {
@@ -420,8 +378,6 @@ fn special(value: &Map<String, Value>, project: Option<&Path>) -> Option<Target>
             Some(v) => {
                 let sub = v.as_str()?;
                 let p = Path::new(sub);
-                // A subpath is shown resolved inside the project; one that climbs out of it or
-                // names an absolute path would grant somewhere other than what is shown.
                 if !displayable(sub)
                     || p.is_absolute()
                     || sub.starts_with('~')
@@ -439,7 +395,6 @@ fn special(value: &Map<String, Value>, project: Option<&Path>) -> Option<Target>
         None
     };
     let path = match kind {
-        // No project root the app can vouch for: not typeable (see `parse`).
         Special::Project => {
             let root = project?;
             let full = match &subpath {
@@ -866,7 +821,6 @@ mod tests {
         let p = parse(&params);
         assert!(p.renderable);
         assert_eq!(p.input["entries"][0]["target"]["path"], "/work/repo/src");
-        // An absolute path needs no cwd at all.
         params["cwd"] = Value::Null;
         params["permissions"] = json!({"fileSystem": {"read": ["/srv/x/../y"]}});
         let p = parse(&params);
@@ -937,7 +891,6 @@ mod tests {
         let mut no_cwd = project(Value::Null);
         no_cwd["cwd"] = json!("relative");
         assert!(!super::parse(&no_cwd, Some("/work/repo")).renderable);
-        // A plain path needs no project root.
         assert!(
             super::parse(&req(json!({"fileSystem": {"read": ["/etc/hosts"]}})), None).renderable
         );

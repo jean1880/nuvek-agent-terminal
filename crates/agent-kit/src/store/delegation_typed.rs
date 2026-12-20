@@ -1,23 +1,3 @@
-//! The typed delegation store API and its transactional write protocol.
-//!
-//! Every method here is **one transaction** ([`Store::atomically`]): all of it is stored, or none
-//! of it. The control writes (accept, reserve, record, complete, revoke, ACK) are meant to run as
-//! durable control writes on the one store writer (`StoreWriter::delegation_*`, which use
-//! `durable_call`); publication and page reads run as ordinary writer calls (`call_result`).
-//! Nothing here is ever fire-and-forget: a seq, a cursor or a receipt is returned only after the
-//! transaction that holds it committed.
-//!
-//! Two error layers:
-//! - `Err(StoreError)`: the store could not do it, and nothing of it is stored (the transaction
-//!   rolled back). A durable write's `Durability` error whose text starts with "committed" is the
-//!   exception: see [`DurableOutcome`].
-//! - `Ok(Err(ToolError))` ([`Verdict`]): the request is refused under the contract. Whatever the
-//!   refusal itself records (an operation invalidated by a stale epoch, say) is committed.
-//!
-//! Recovery never re-executes anything: [`Store::reconcile_delegation_after_restart`] turns every
-//! reservation, submission and non-terminal run into `unknown`, and a replay of an `unknown`
-//! operation is `delivery_unknown`, never a second dispatch.
-
 use std::collections::{BTreeSet, HashSet};
 
 use agent_core::adapter::Driver;
@@ -67,28 +47,15 @@ use super::{Result, Store, StoreError};
 /// A contract refusal: committed as far as it records anything, and returned to the caller.
 pub type Verdict<T> = std::result::Result<T, ToolError>;
 
-/// Longest `PageEvent.summary`, in bytes.
 pub const MAX_EVENT_SUMMARY_BYTES: usize = 2 * 1024;
-/// Longest completion result carried into the parent's mailbox (a message's bound).
 pub const MAX_RESULT_BYTES: usize = 16 * 1024;
-/// [`Store::meta`] key set by a clean shutdown and consumed by the next reconciliation.
 pub const CLEAN_SHUTDOWN_KEY: &str = "delegation_clean_shutdown";
-
-// ---------------------------------------------------------------------------------------------
-// Durable outcomes
-// ---------------------------------------------------------------------------------------------
 
 /// What a durable control write's answer means for dispatch.
 #[derive(Debug)]
 pub enum DurableOutcome<T> {
-    /// Committed under `synchronous=FULL`: the caller may go on (dispatch, publish).
     Committed(T),
-    /// Not committed: nothing of it is stored. The tool call gets `persistence_failed` (retryable
-    /// with the same key) and nothing is dispatched.
     Refused(StoreError),
-    /// The rows **are** stored, but the durable switch back failed (or the answer was lost): the
-    /// operation is refused and is **never** dispatched by this call. Recovery and a same-key
-    /// replay see it by its stored state; nothing re-dispatches it.
     CommittedUnconfirmed(StoreError),
 }
 
@@ -101,7 +68,6 @@ impl<T> DurableOutcome<T> {
                 DurableOutcome::CommittedUnconfirmed(StoreError::Durability(why))
             }
             Ok(Err(e)) => DurableOutcome::Refused(e),
-            // No answer at all: whether it committed cannot be known, so assume it did.
             Err(_) => DurableOutcome::CommittedUnconfirmed(StoreError::WriterGone),
         }
     }
@@ -111,10 +77,6 @@ impl<T> DurableOutcome<T> {
         matches!(self, DurableOutcome::Committed(_))
     }
 }
-
-// ---------------------------------------------------------------------------------------------
-// Small helpers
-// ---------------------------------------------------------------------------------------------
 
 /// The serde (snake case) name of a unit enum value.
 fn name_of<T: Serialize>(v: &T) -> String {
@@ -202,28 +164,20 @@ pub fn stored_operation(row: &OperationRow) -> Result<StoredOperation> {
     })
 }
 
-// ---------------------------------------------------------------------------------------------
-// Request and result types
-// ---------------------------------------------------------------------------------------------
-
 /// A new root: the user's own session, made a delegation root.
 #[derive(Debug, Clone)]
 pub struct NewRoot {
-    /// The root's (visible) thread.
     pub thread: String,
     pub driver: Driver,
     pub profile_id: ProfileId,
     pub name: String,
-    /// Sanitised policy JSON: never a capability.
     pub policy_json: String,
 }
 
 /// A created root.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RootHandle {
-    /// `delegation_roots.id`.
     pub root: String,
-    /// The root's own worker (the principal of the user's session).
     pub worker: WorkerId,
 }
 
@@ -231,12 +185,9 @@ pub struct RootHandle {
 #[derive(Debug, Clone)]
 pub struct SpawnPlan {
     pub driver: Driver,
-    /// The requested identity (model/effort `launch_configured` or `unknown`).
     pub identity: Identity,
     pub workspace: WorkspaceInfo,
-    /// The safe launch snapshot (JSON): never tokens or an environment snapshot.
     pub launch_json: String,
-    /// The hidden backing thread's directory.
     pub cwd: String,
     pub state: SpawnState,
     pub process_generation: u64,
@@ -245,9 +196,7 @@ pub struct SpawnPlan {
 /// What a send records at acceptance (the plan from `mailbox::plan_delivery`).
 #[derive(Debug, Clone)]
 pub struct SendPlan {
-    /// `queued` or `queued_next_turn`.
     pub initial: DeliveryState,
-    /// The run this delivery is aimed at, frozen in the receipt.
     pub target_run: Option<RunId>,
 }
 
@@ -256,8 +205,6 @@ pub struct SendPlan {
 pub enum AcceptPlan {
     Spawn(Box<SpawnPlan>),
     Send(SendPlan),
-    /// `cancel`: the bound set is `Resolution::bound_runs`; an empty set is `idle` and is never
-    /// dispatched.
     Cancel,
     Close,
 }
@@ -265,16 +212,12 @@ pub enum AcceptPlan {
 /// One acceptance.
 #[derive(Debug, Clone)]
 pub struct Accept {
-    /// The authenticated caller (never from arguments).
     pub principal: WorkerId,
-    /// The parsed and validated request (`parse_request` + `validate`).
     pub request: ToolRequest,
-    /// What the request resolved to, fixed now and never recomputed.
     pub resolution: Resolution,
     pub plan: AcceptPlan,
     pub warnings: Vec<Warning>,
     pub limits: Limits,
-    /// Operations this app instance is dispatching right now (a replay of one waits).
     pub dispatching: HashSet<OperationId>,
 }
 
@@ -282,12 +225,10 @@ pub struct Accept {
 #[derive(Debug, Clone, PartialEq)]
 pub struct AcceptedOp {
     pub operation: OperationId,
-    /// The receipt exactly as stored (`receipt_json` is its serialisation).
     pub receipt: Value,
     pub worker: Option<WorkerId>,
     pub run: Option<RunId>,
     pub message: Option<MessageId>,
-    /// The audit event's seq (the message's unit for a send).
     pub seq: i64,
 }
 
@@ -295,7 +236,6 @@ pub struct AcceptedOp {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Accepted {
     New(AcceptedOp),
-    /// The key was already used for this very request: replay the stored outcome.
     Replay(ReplayOutcome),
 }
 
@@ -311,13 +251,9 @@ pub struct Reserved {
 /// An observed dispatch fact.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DispatchFact {
-    /// Written to the transport (never "consumed").
     Submitted,
-    /// The provider confirmed it.
     Confirmed,
-    /// It failed; the error is stored (scrubbed) and replayed.
     Failed(ToolError),
-    /// The outcome cannot be known.
     Unknown,
 }
 
@@ -325,11 +261,9 @@ pub enum DispatchFact {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkSpec {
     pub worker: WorkerId,
-    /// Canonical generation independently of `run`; 0 means unknown.
     pub process_generation: u64,
     pub run: Option<RunId>,
     pub category: EventCategory,
-    /// An attested invocation id, when the event comes from one.
     pub invocation: Option<String>,
 }
 
@@ -348,7 +282,6 @@ pub struct PublishEvent {
     pub thread: String,
     pub provider_thread: Option<String>,
     pub envelope: Envelope,
-    /// At least one; every worker of the same root.
     pub links: Vec<LinkSpec>,
     pub worker_states: Vec<(WorkerId, WorkerState, Option<String>)>,
     pub run_states: Vec<(RunId, RunState)>,
@@ -359,7 +292,6 @@ pub struct PublishEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Published {
     pub seq: i64,
-    /// `delegation_roots.id`.
     pub root: String,
     pub root_worker: WorkerId,
     pub stream_epoch: u64,
@@ -369,19 +301,12 @@ pub struct Published {
 #[derive(Debug, Clone)]
 pub struct Completion {
     pub run: RunId,
-    /// Terminal: `completed`, `interrupted` or `failed`.
     pub state: RunState,
     pub worker_state: WorkerState,
     pub reason: Option<String>,
     pub usage_json: Option<String>,
-    /// The result for the parent's mailbox, as `mailbox::result_parts` split it: one `report`
-    /// per part, in order (each scrubbed again and cut to [`MAX_RESULT_BYTES`]; at most
-    /// `MAX_RESULT_PARTS`). Empty sends no notification.
     pub result: Vec<String>,
-    /// A dispatch that failed with the run (a task cancelled before its turn opened): recorded
-    /// in the same transaction, after the run's end, so it never ends the run itself.
     pub dispatch_failure: Option<(OperationId, ToolError)>,
-    /// The terminal event and its links.
     pub event: PublishEvent,
 }
 
@@ -389,9 +314,7 @@ pub struct Completion {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Completed {
     pub event: Published,
-    /// The first part of the result (the one a wake names), if any.
     pub notification: Option<(MessageId, i64)>,
-    /// Every part of the result, in order: its message and that message's seq.
     pub parts: Vec<(MessageId, i64)>,
 }
 
@@ -399,15 +322,10 @@ pub struct Completed {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Revoked {
     pub authority_epoch: u64,
-    /// The tokens to kill, processes to stop and workers marked restricted.
     pub effect: RevocationEffect,
-    /// Not-yet-reserved operations failed with `stale_epoch`.
     pub invalidated: Vec<OperationId>,
-    /// Queued sends now `cancelled`.
     pub cancelled: Vec<MessageId>,
-    /// Workers now `closed` (a close).
     pub closed: Vec<WorkerId>,
-    /// The root's continuation reservation was released.
     pub continuation_released: bool,
 }
 
@@ -415,16 +333,12 @@ pub struct Revoked {
 #[derive(Debug, Clone)]
 pub struct PageQuery {
     pub root_worker: WorkerId,
-    /// What the cursor binds to.
     pub filter: PageFilter,
-    /// The workers whose events count (the caller resolves and authorises the subtree).
     pub scope: Vec<WorkerId>,
     pub after: Option<Cursor>,
     pub max_events: u32,
     pub max_bytes: u32,
-    /// The serialised `WorkerSummary`, always included and counted first.
     pub snapshot: Option<Value>,
-    /// The serialised ACK outcome (ACKs are applied before the page is built).
     pub ack: Option<Value>,
     pub budget: usize,
 }
@@ -435,9 +349,6 @@ pub struct PageOut {
     pub page: Value,
     pub last_seq: Option<u64>,
     pub truncated: bool,
-    /// Messages this page returns to their recipient for the first time (marked presented by
-    /// [`Store::read_and_present_delegation_page`]; left for the caller to mark by
-    /// [`Store::read_delegation_page`]).
     pub presented: Vec<MessageId>,
 }
 
@@ -445,14 +356,12 @@ pub struct PageOut {
 #[derive(Debug, Clone)]
 pub struct AckRequest {
     pub principal: WorkerId,
-    /// A `read` with `acknowledge`, its key and optional epoch.
     pub request: ToolRequest,
 }
 
 /// What an ACK came to.
 #[derive(Debug, Clone, PartialEq)]
 pub enum AckResult {
-    /// The `AckOutcome` object, exactly as stored.
     New(Value),
     Replay(ReplayOutcome),
 }
@@ -460,13 +369,11 @@ pub enum AckResult {
 /// What startup reconciliation changed. Nothing in it is ever retried automatically.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reconciled {
-    /// No clean-shutdown mark was found.
     pub abnormal: bool,
     pub runs: Vec<RunId>,
     pub workers: Vec<WorkerId>,
     pub operations: Vec<OperationId>,
     pub messages: Vec<MessageId>,
-    /// Roots whose stream epoch was advanced (abnormal restarts only).
     pub roots: Vec<String>,
 }
 
@@ -486,10 +393,6 @@ struct UnitLink {
     category: String,
     depth: i64,
 }
-
-// ---------------------------------------------------------------------------------------------
-// The store API
-// ---------------------------------------------------------------------------------------------
 
 impl Store {
     /// The operation `principal_worker` stored under an idempotency key for `kind`, across all
@@ -576,12 +479,9 @@ impl Store {
         out.iter().map(|s| worker_id(s)).collect()
     }
 
-    // ---- roots ----
-
     /// Creates a root and its root worker through the checked insert
     /// ([`Store::insert_delegation_root`]): the pair commits together or fails alone.
     pub fn create_delegation_root(&self, r: &NewRoot) -> Result<RootHandle> {
-        // A supervised child's hidden thread belongs to another root: it is never a root itself.
         if self.is_hidden_child_thread(&r.thread)? {
             return Err(StoreError::Failed(
                 "a child's hidden thread cannot be a delegation root".into(),
@@ -629,10 +529,6 @@ impl Store {
         self.insert_delegation_root(&row, &w)?;
         Ok(RootHandle { root, worker })
     }
-
-    // ---- capacity ----
-
-    // ---- the idempotency front ----
 
     fn idempotency_front(
         &self,
@@ -685,8 +581,6 @@ impl Store {
             Ok(IdempotencyDecision::New) => Ok(Front::New { kind, canonical }),
         }
     }
-
-    // ---- accept ----
 
     /// The persisted epoch, the capacity counters and
     /// idempotency are checked; then the operation (canonical scrubbed request, frozen
@@ -769,7 +663,6 @@ impl Store {
         };
         let receipt_json = serde_json::to_string(&effect.receipt)?;
         if receipt_json.len() > MAX_RECEIPT_BYTES {
-            // Returning Err rolls the whole acceptance back: nothing is half accepted.
             return Err(StoreError::Failed(
                 "a delegation receipt exceeds its bound".into(),
             ));
@@ -791,8 +684,6 @@ impl Store {
             created_at: now,
             updated_at: now,
         })?;
-        // A message references its operation (an immediate key, and frozen once written): it is
-        // inserted after the operation, with its event and links, in this same transaction.
         let mut seq = effect.seq;
         if let Some(pending) = &effect.message_row {
             let mut row = pending.row.clone();
@@ -800,7 +691,6 @@ impl Store {
             seq = self.insert_message_and_event(&row, pending.direction, pending.kind)?;
         }
         if effect.complete_now {
-            // Nothing to dispatch (an idle cancel): the operation is done at acceptance.
             self.step_operation(&op, OperationState::DispatchReserved, None, now)?;
             self.step_operation(&op, OperationState::Confirmed, None, now)?;
         }
@@ -825,7 +715,6 @@ impl Store {
         receipt: MutationReceipt,
         now: i64,
     ) -> Result<Verdict<Effect>> {
-        // A tree goes as deep as its agents take it, as far as a depth can be counted.
         let depth = principal.depth + 1;
         if depth > i64::from(u8::MAX) {
             return Ok(Err(ToolError::new(
@@ -837,7 +726,6 @@ impl Store {
         let worker = self.new_worker_id()?;
         let run = self.new_run_id()?;
         let thread = self.new_id()?;
-        // The backing thread has no provider yet: one is added when its process is prepared.
         self.create_thread_record(&super::ThreadRecord {
             title: Some(&req.name),
             at_ms: Some(now),
@@ -1043,8 +931,6 @@ impl Store {
                 kind: req.kind,
             }),
             seq: 0,
-            // A child's send to its parent is mailbox data, delivered once stored: nothing
-            // dispatches it, so its operation is done at acceptance (as an ACK is).
             complete_now: direction == Direction::ChildToParent,
         }))
     }
@@ -1061,7 +947,6 @@ impl Store {
         };
         let subtree = self.delegation_subtree(&worker_id(&principal.id)?)?;
         if row.id == principal.id || !subtree.contains(target) {
-            // The caller itself or one of its ancestors (or a sibling branch): never.
             let ancestor = self.is_ancestor(&row.id, &principal.id)?;
             if row.id == principal.id || ancestor {
                 return Ok(Err(ToolError::new(
@@ -1143,7 +1028,6 @@ impl Store {
             }
         }
         let bound = &a.resolution.bound_runs;
-        // The bound set may only name runs of the target's own subtree (same root).
         let subtree = self.delegation_subtree(target)?;
         for r in bound {
             let owner = self
@@ -1219,7 +1103,6 @@ impl Store {
         direction: Direction,
         kind: MessageKind,
     ) -> Result<i64> {
-        // The event first: the message row records its seq (its page unit), frozen at insert.
         let sender = self.worker_row(&worker_id(&row.sender_worker_id)?)?;
         let recipient = self.worker_row(&worker_id(&row.recipient_worker_id)?)?;
         let child = match direction {
@@ -1270,8 +1153,6 @@ impl Store {
         Ok(seq)
     }
 
-    // ---- operation state ----
-
     /// One operation transition, through `operation_step`.
     fn step_operation(
         &self,
@@ -1285,8 +1166,6 @@ impl Store {
             .ok_or_else(|| StoreError::NotFound(op.to_string()))?;
         let from: OperationState = parse_name("dispatch state", &row.dispatch_state)?;
         operation_step(from, to).map_err(|_| illegal("operation"))?;
-        // Every stored error is scrubbed whole (message and every string of its nested details):
-        // it is replayed to callers verbatim.
         let error_json = error
             .map(scrub_tool_error)
             .transpose()?
@@ -1374,8 +1253,6 @@ impl Store {
         self.step_operation(&op, OperationState::Failed, Some(&stored), now)?;
         let mut cancelled = Vec::new();
         for m in self.messages_of_operation(&row.id)? {
-            // Only a delivery that would drive a worker is cancelled; a child→parent entry is
-            // mailbox data and stays as it is.
             if !self.is_dispatched_delivery(&m)? {
                 continue;
             }
@@ -1408,8 +1285,6 @@ impl Store {
         }
         Ok(cancelled)
     }
-
-    // ---- reserve dispatch ----
 
     /// Reserves the dispatch of an accepted operation, after rechecking
     /// the persisted epoch and the target. A stale epoch or a closed target fails the operation
@@ -1445,8 +1320,6 @@ impl Store {
                 .is_some_and(|w| w.state == name_of(&WorkerState::Closed)),
             None => false,
         };
-        // Every kind but an acknowledgement names its target at acceptance: one with none now
-        // lost it to the worker's deletion (`ON DELETE SET NULL`), and is never dispatched.
         let target_gone = row.target_worker_id.is_none() && stored.kind != OperationKind::Ack;
         if target_gone || (target_closed && stored.kind != OperationKind::Close) {
             let e = ToolError::new(ErrorCode::WorkerClosed, "the worker is closed");
@@ -1469,8 +1342,6 @@ impl Store {
             message: messages.first().map(|m| message_id(m)).transpose()?,
         }))
     }
-
-    // ---- record facts ----
 
     /// [`Store::record_delegation_dispatch`], unless the operation's dispatch state already is
     /// the one `fact` leads to (`submitted`, `confirmed`, `unknown` or `failed`): a fact already
@@ -1519,7 +1390,6 @@ impl Store {
                 ),
                 DispatchFact::Confirmed => (OperationState::Confirmed, None, None),
                 DispatchFact::Failed(e) => {
-                    // Scrubbed whole when stored (`step_operation`).
                     let scrubbed = e.clone().with_detail("operation_id", op.as_str());
                     (
                         OperationState::Failed,
@@ -1582,7 +1452,6 @@ impl Store {
                 .ok_or_else(|| StoreError::NotFound(m.to_string()))?;
             let from: DeliveryState = parse_name("delivery state", &row.delivery_state)?;
             delivery_step(from, to).map_err(|_| illegal("delivery"))?;
-            // The observed run is a run of the message's recipient (hence of its root).
             if let Some(r) = recipient_run {
                 let root = s.root_row(&row.root_id)?;
                 s.check_run_of(r, Some(&worker_id(&row.recipient_worker_id)?), &root)?;
@@ -1595,14 +1464,11 @@ impl Store {
                     }
                 }
                 DeliveryState::ProviderConfirmed => {
-                    // An `auto` message promised no run: one its refused steer aimed at and
-                    // that it then reached on the next turn is delivered, not misdelivered.
                     let auto = row.delivery_policy == name_of(&Delivery::Auto);
                     match (row.target_run_id.as_deref(), observed) {
                         (Some(t), Some(o)) if t != o && !auto => {
                             return Err(illegal("confirmed in another run is misdelivered"));
                         }
-                        // A message pinned to a run is confirmed only in a run it names.
                         (Some(_), None) if !auto => {
                             return Err(illegal("a targeted message is confirmed in a run"));
                         }
@@ -1716,8 +1582,6 @@ impl Store {
         })
     }
 
-    // ---- complete ----
-
     /// The run's terminal state, the worker's state,
     /// the terminal event with its links, and the parent's mailbox notification (a `report`
     /// carrying the bounded, scrubbed result) with its own event and links.
@@ -1733,8 +1597,6 @@ impl Store {
             if from.is_terminal() {
                 return Err(illegal("the run already ended"));
             }
-            // Bind the run and its worker to the event's root before anything is written: the
-            // terminal event must be linked to the run's own worker.
             let worker = s.worker_row(&worker_id(&run.worker_id)?)?;
             let linked = c.event.links.iter().any(|l| l.worker.as_str() == worker.id);
             let same_root = match c.event.links.first() {
@@ -1746,7 +1608,6 @@ impl Store {
                     "a completion's event must belong to its run's worker and root".into(),
                 ));
             }
-            // The event (fully validated before it writes) goes first, then the run's end.
             let event = s.publish_in_txn(&c.event)?;
             let now = s.now();
             s.set_delegation_run_state(
@@ -1758,8 +1619,6 @@ impl Store {
                 now,
             )?;
             s.set_delegation_worker_state(&worker.id, &name_of(&c.worker_state), None, now)?;
-            // After the run's end: a failed dispatch recorded first would end the run itself.
-            // A dispatch that already settled another way (confirmed, say) is left as it is.
             if let Some((op, e)) = &c.dispatch_failure {
                 let settled = match s.delegation_operation(op.as_str())? {
                     Some(row) => {
@@ -1814,8 +1673,6 @@ impl Store {
         })
     }
 
-    // ---- revoke ----
-
     /// Bumps the root's authority epoch when the event revokes, releases the continuation
     /// reservation, marks out-of-ceiling workers `restricted` and closes a closed subtree. Within
     /// the event's scope (`RevocationEffect::scope`: the whole tree for a stop, a restriction or
@@ -1838,8 +1695,6 @@ impl Store {
             .filter(|r| r.root_worker_id == root_worker.as_str())
             .ok_or_else(|| StoreError::NotFound(root_worker.to_string()))?;
         let workers = self.delegation_workers_of_root(&root.id)?;
-        // Every target the event names must belong to this root, checked before any mutation:
-        // a foreign worker would otherwise be closed under another root's epoch bump.
         if let RevocationEvent::Close(w) | RevocationEvent::GenerationExited(w) = event {
             if !workers.iter().any(|r| r.id == w.as_str()) {
                 return Err(StoreError::Failed(format!(
@@ -1880,8 +1735,6 @@ impl Store {
             )?;
             out.authority_epoch += 1;
             out.continuation_released = root.continuation_reserved;
-            // What the event covers: the whole tree, or one worker's subtree. Work aimed
-            // outside a subtree is carried to the new epoch; work inside it fails with a reason.
             let covered: Option<Vec<String>> = match &effect.scope {
                 RevocationScope::Root => None,
                 RevocationScope::Subtree(w) => Some(
@@ -1933,17 +1786,9 @@ impl Store {
                     || row.kind == name_of(&OperationKind::Send))
                     && self.operation_epoch(row)? == root.authority_epoch
                 {
-                    // Current work for a child the event did not cover moves to the new epoch.
-                    // Its row's epoch is frozen at acceptance (a schema trigger): the epoch it now
-                    // holds is its carried epoch, and reserving its dispatch checks that one.
-                    // Work already stale stays stale; cancels and closes are reserved at
-                    // acceptance and never wait here.
                     self.set_delegation_carried_epoch(&row.id, i64_of(out.authority_epoch))?;
                 }
             }
-            // Queued deliveries to workers (parent→child or peer) of no operation go too, when
-            // the event covers either side; child→parent mailbox entries are data and stay as
-            // they are.
             let queued: Vec<(String, String, String)> = {
                 let mut stmt = self.conn.prepare(
                     "SELECT m.id, m.sender_worker_id, m.recipient_worker_id
@@ -2010,8 +1855,6 @@ impl Store {
         )?;
         Ok(())
     }
-
-    // ---- atomic event + link publication ----
 
     /// Appends one authoritative event with **all** of its links, worker and run state updates
     /// and native aliases in one transaction, and returns its seq only after that commits. A
@@ -2120,8 +1963,6 @@ impl Store {
                 "the event's thread is not this root's".into(),
             ));
         }
-        // Ownership, not just existence (foreign keys prove only that): everything the event
-        // names belongs to this root, checked before anything is written.
         if let Some(pt) = &e.provider_thread {
             if !self.provider_thread_in_root(pt, &root)? {
                 return Err(StoreError::Failed(
@@ -2206,7 +2047,6 @@ impl Store {
                 .filter(|r| r.root_worker_id == root_worker.as_str())
                 .ok_or_else(|| StoreError::NotFound(root_worker.to_string()))?;
             let now = s.now();
-            // Every link, event, run and alias is checked before anything is written.
             for (seq, l) in links {
                 if s.worker_row(&l.worker)?.root_id != root.id {
                     return Err(StoreError::Failed("a relink for another root".into()));
@@ -2256,8 +2096,6 @@ impl Store {
             Ok(u64_of(root.stream_epoch) + 1)
         })
     }
-
-    // ---- pages ----
 
     /// One read or wait page: units in committed seq order, one per seq (a
     /// message's seq is a message only), selected by agent_core's reservation and measured by its
@@ -2347,8 +2185,6 @@ impl Store {
         let mut json_sum = snapshot.as_ref().map_or(0, json_len);
         let mut transport_sum = 0usize;
         {
-            // Membership is decided in SQL, so every seq returned is a unit: the scope's links,
-            // plus (mailbox) the caller's incoming messages (`page_seqs`).
             let limit = i64::from(q.max_events).saturating_add(1);
             let seqs = self.page_seqs(
                 &root.id,
@@ -2369,7 +2205,6 @@ impl Store {
                 json_sum = json_sum.saturating_add(res.json);
                 transport_sum = transport_sum.saturating_add(res.transport);
                 units.push(unit);
-                // One unit past what the page can take is enough to know it is truncated.
                 if units.len() > q.max_events as usize
                     || json_sum > q.max_bytes as usize
                     || transport_sum > q.budget
@@ -2470,7 +2305,6 @@ impl Store {
             .prepare_cached("SELECT at, envelope_json FROM events WHERE seq = ?1")?
             .query_row(params![seq], |r| Ok((r.get(0)?, r.get(1)?)))?;
         let env: Envelope = serde_json::from_str(&json)?;
-        // The event's links with each worker's depth, in one query.
         let links = self
             .conn
             .prepare_cached(
@@ -2488,8 +2322,6 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        // An event is linked to its worker and every ancestor; the page names the deepest
-        // in scope (the worker it came from), never whichever ancestor id sorts first.
         let mut in_scope = None;
         let mut deepest = -1;
         for l in links
@@ -2562,8 +2394,6 @@ impl Store {
             value: serde_json::to_value(&event)?,
         }))
     }
-
-    // ---- mailbox ACK ----
 
     /// A durable ACK: idempotent on its key (a retry replays the stored outcome and
     /// never consumes newer messages). Each id is judged alone by `ack_eligible`: an invisible or
@@ -2673,14 +2503,10 @@ impl Store {
             created_at: now,
             updated_at: now,
         })?;
-        // Applied in this transaction: nothing is dispatched, so it is confirmed at once (and a
-        // later revocation never turns it into a failure).
         self.step_operation(&op, OperationState::DispatchReserved, None, now)?;
         self.step_operation(&op, OperationState::Confirmed, None, now)?;
         Ok(Ok(AckResult::New(receipt)))
     }
-
-    // ---- startup reconciliation ----
 
     /// Marks a clean shutdown (the last delegation write of a closing app).
     pub fn mark_delegation_clean_shutdown(&self) -> Result<()> {
@@ -2702,10 +2528,6 @@ impl Store {
                 abnormal,
                 ..Reconciled::default()
             };
-            // Work for a child that was accepted but never reserved died with the app that
-            // would have dispatched it: it fails, saying so, with its queued message and its
-            // reserved run. Nothing replays it. A child's send to its parent is complete once
-            // accepted (it is mailbox data) and stays as it is.
             let abandoned = ToolError::new(
                 ErrorCode::RuntimeUnavailable,
                 "the app restarted before this was delivered; it was not sent",
@@ -2794,8 +2616,6 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
     }
 
-    // ---- a child's native session ----
-
     /// Records a supervised child's native session id on its hidden backing thread's provider
     /// thread, so the native import (which skips a session some thread already holds) never
     /// lists the child's session as a visible thread. Returns the provider thread.
@@ -2833,8 +2653,6 @@ impl Store {
             Ok(pt)
         })
     }
-
-    // ---- deletion ----
 
     /// Closes and revokes what deleting `thread` would take away, so the delete can proceed:
     /// for a root thread a Root Stop (epoch bump) and every descendant closed; for a child's
@@ -2960,7 +2778,6 @@ impl Store {
             } else {
                 return Ok(Vec::new());
             };
-        // A lookup that fails refuses the delete: it never counts a worker as closed.
         let mut live: Vec<&WorkerId> = Vec::new();
         for w in workers
             .iter()
@@ -3000,9 +2817,6 @@ impl Store {
                               WHERE r.worker_id IN (SELECT value FROM json_each(?1)))",
             &[&w_json],
         )?;
-        // Messages go first, in one statement, with every reply that chains to them: `reply_to`
-        // does not cascade (a long chain would nest past SQLite's limit on foreign-key actions),
-        // and a reply left behind would refuse the delete.
         let o_json = serde_json::to_string(&ops)?;
         let mut messages: BTreeSet<String> = self
             .ids_with(
@@ -3043,7 +2857,6 @@ impl Store {
                 "DELETE FROM delegation_workers WHERE id IN (SELECT value FROM json_each(?1))",
                 params![w_json],
             )?;
-            // Membership left the stream: older cursors must resynchronise.
             self.conn.execute(
                 "UPDATE delegation_roots SET stream_epoch = stream_epoch + 1, updated_at = ?2
                  WHERE id = ?1",
@@ -3070,26 +2883,17 @@ struct Effect {
     target: Option<WorkerId>,
     worker: Option<WorkerId>,
     run: Option<RunId>,
-    /// A send's message, inserted once its operation exists.
     message_row: Option<PendingMessage>,
-    /// The audit event's seq (a send's is its message event's).
     seq: i64,
-    /// Nothing to dispatch: the operation completes at acceptance.
     complete_now: bool,
 }
 
-/// One scope worker's next link seqs: `?1` worker, `?2` last seq, `?3` root, `?4` the row limit.
-/// Walks `(worker_id, event_seq)` in order and stops at the limit, so its work never grows with
-/// the worker's older history.
 pub(super) const PAGE_SCOPE_SQL: &str = "SELECT event_seq FROM delegation_event_links
      INDEXED BY delegation_event_links_worker
      WHERE worker_id = ?1 AND event_seq > ?2 AND root_id = ?3
      ORDER BY event_seq
      LIMIT ?4";
 
-/// The caller's next incoming message seqs, by the same parameters: walks
-/// `delegation_messages_mailbox` (recipient, event_seq), so outgoing or unrelated history is never
-/// visited.
 const PAGE_MAILBOX_SQL: &str = "SELECT event_seq FROM delegation_messages
      INDEXED BY delegation_messages_mailbox
      WHERE recipient_worker_id = ?1 AND event_seq > ?2 AND root_id = ?3
@@ -3101,7 +2905,6 @@ const PAGE_MAILBOX_SQL: &str = "SELECT event_seq FROM delegation_messages
 fn scrub_tool_error(e: &ToolError) -> Result<ToolError> {
     let v = serde_json::to_value(e)?;
     let mut scrubbed: ToolError = serde_json::from_value(super::scrub_value(None, v))?;
-    // The code and retryable flag are ours, never secret: kept exactly.
     scrubbed.code = e.code;
     scrubbed.retryable = e.retryable;
     Ok(scrubbed)
@@ -3110,8 +2913,6 @@ fn scrub_tool_error(e: &ToolError) -> Result<ToolError> {
 /// A page event's summary and state: scrubbed, at most [`MAX_EVENT_SUMMARY_BYTES`], never a
 /// token stream.
 fn event_summary(env: &Envelope) -> (String, Option<StateRef>) {
-    // Activity, questions and forms are one line a reader skims; their detail (a command's
-    // whole output, say) is in the worker's own transcript, not on the page.
     let one_line = matches!(
         env.event,
         Event::ItemStarted { .. }
@@ -3199,7 +3000,6 @@ fn event_summary(env: &Envelope) -> (String, Option<StateRef>) {
             1 => ("showed an image".to_owned(), None),
             n => (format!("showed {n} images"), None),
         },
-        // Never a token stream: content is summarised by its item, not its deltas.
         Event::ContentDelta { .. } | Event::ContentSnapshot { .. } => ("activity".to_owned(), None),
         other => (super::event_kind(other), None),
     };
@@ -3212,7 +3012,6 @@ fn event_summary(env: &Envelope) -> (String, Option<StateRef>) {
     (summary, state)
 }
 
-/// The longest an activity, question or form summary on a page may be.
 const MAX_ACTIVITY_SUMMARY_BYTES: usize = 240;
 
 /// `text`'s first non-empty line, cut on a character boundary to `max` bytes with the cut (or
@@ -3258,12 +3057,9 @@ fn truncate_whole_marker(text: &str, max: usize) -> &str {
 
 #[cfg(test)]
 thread_local! {
-    /// Test hook: runs inside a publication, after its event row and before its links.
     static BEFORE_LINKS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         const { std::cell::RefCell::new(None) };
-    /// Test counter: candidate rows a page read examined.
     static PAGE_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Test counter: VM steps and full-scan steps of the page queries `page_seqs` ran.
     static PAGE_COST: std::cell::Cell<(i32, i32)> = const { std::cell::Cell::new((0, 0)) };
 }
 
@@ -3477,8 +3273,6 @@ mod tests {
             .dispatch_state
     }
 
-    // ---- idempotency ----
-
     #[test]
     fn the_same_key_and_request_replays_the_frozen_receipt_byte_for_byte() {
         let f = fx();
@@ -3492,7 +3286,6 @@ mod tests {
             serde_json::to_string(&first.receipt).expect("json")
         );
         assert_eq!(first.receipt["replayed"], json!(false));
-        // A retry: no second worker, the same receipt with only replayed/dispatch refreshed.
         let again = accept(
             &f.s,
             &f.root.worker,
@@ -3512,7 +3305,6 @@ mod tests {
                 .len(),
             2
         );
-        // The replay follows the stored dispatch state.
         let reserved =
             f.s.reserve_delegation_dispatch(&first.operation)
                 .expect("s")
@@ -3534,7 +3326,6 @@ mod tests {
             panic!("{again:?}")
         };
         assert_eq!(r["dispatch"], json!("submitted"));
-        // A failed operation replays its stored error.
         f.s.record_delegation_dispatch(
             &first.operation,
             &DispatchFact::Failed(ToolError::new(ErrorCode::ProviderUnavailable, "no codex")),
@@ -3574,7 +3365,6 @@ mod tests {
         f.s.reserve_delegation_dispatch(&first.operation)
             .expect("s")
             .expect("ok");
-        // Inside the caller's own unit, as the app runs it.
         let recorded = f.s.atomically(|s| {
             s.record_delegation_dispatch_once(&first.operation, &DispatchFact::Submitted)
         });
@@ -3622,8 +3412,6 @@ mod tests {
                 .len(),
             2
         );
-        // Two secrets that scrub alike are the same request.
-        // (The mask keeps the last 4 characters, so these share them.)
         let a = format!("use ghp_{}zzzz", "a".repeat(32));
         let b = format!("use ghp_{}zzzz", "b".repeat(32));
         let one = new_op(accept(
@@ -3653,7 +3441,6 @@ mod tests {
     fn a_stale_epoch_is_refused_before_the_lookup_and_an_old_key_is_never_rerun() {
         let f = fx();
         let first = spawn(&f.s, &f.root.worker, "k1");
-        // A fence that is not current is refused before anything is looked up.
         let fenced = req(
             ToolName::CrossAgentSpawn,
             json!({"profile_id": "codex-default", "name": "x", "task": "t", "task_mode": "plan",
@@ -3672,15 +3459,12 @@ mod tests {
             Some(ErrorCode::StaleEpoch),
             "{refused:?}"
         );
-        // A revocation bumps the epoch; the not-yet-reserved spawn is invalidated.
         let revoked =
             f.s.revoke_delegation(&f.root.worker, &RevocationEvent::RootStop)
                 .expect("revoke");
         assert_eq!(revoked.authority_epoch, 1);
         assert_eq!(revoked.invalidated, vec![first.operation.clone()]);
         assert_eq!(op_state(&f.s, &first.operation), "failed");
-        // The same identical request under the new epoch replays the failure the bump gave
-        // it, never a new run.
         let again = accept(
             &f.s,
             &f.root.worker,
@@ -3696,7 +3480,6 @@ mod tests {
             e.details.as_ref().expect("d")["operation_id"],
             json!(first.operation.as_str())
         );
-        // Reserving the invalidated operation is refused: it is not accepted any more.
         let reserve =
             f.s.reserve_delegation_dispatch(&first.operation)
                 .expect("s");
@@ -3716,7 +3499,6 @@ mod tests {
             "go",
             "s1",
         ));
-        // Bump the epoch behind the operation's back (as a racing revocation would).
         f.s.conn
             .execute(
                 "UPDATE delegation_roots SET authority_epoch = authority_epoch + 1 WHERE id = ?1",
@@ -3783,8 +3565,6 @@ mod tests {
         f.s.insert_delegation_message(&m).expect("a known policy");
     }
 
-    // ---- crashes: drop the store, reopen, reconcile ----
-
     #[test]
     fn a_crash_before_the_intent_commits_leaves_nothing_and_the_key_is_free() {
         let f = fx();
@@ -3797,7 +3577,7 @@ mod tests {
         } = f;
         s.conn.execute_batch("BEGIN IMMEDIATE").expect("begin");
         let _ = spawn(&s, &root.worker, "k1");
-        drop(s); // the process dies before COMMIT
+        drop(s);
         let s = open(&path);
         let rec = s.reconcile_delegation_after_restart().expect("reconcile");
         assert!(rec.abnormal);
@@ -3809,7 +3589,6 @@ mod tests {
             .delegation_operation_by_key(root.worker.as_str(), "spawn", "k1")
             .expect("q")
             .is_none());
-        // Nothing was dispatched, so the same key is simply new.
         let again = spawn(&s, &root.worker, "k1");
         assert_eq!(op_state(&s, &again.operation), "accepted");
     }
@@ -3834,7 +3613,6 @@ mod tests {
         assert_eq!(rec.operations, vec![op.operation.clone()]);
         assert_eq!(rec.runs, vec![op.run.clone().expect("run")]);
         assert_eq!(op_state(&s, &op.operation), "unknown");
-        // A retry with the same key is delivery_unknown carrying the original receipt.
         let again = accept(
             &s,
             &root.worker,
@@ -3848,7 +3626,6 @@ mod tests {
         assert_eq!(e.code, ErrorCode::DeliveryUnknown);
         assert!(!e.retryable);
         assert_eq!(e.details.as_ref().expect("d")["receipt"], op.receipt);
-        // It can never be reserved (dispatched) again.
         assert!(s
             .reserve_delegation_dispatch(&op.operation)
             .expect("s")
@@ -3907,7 +3684,6 @@ mod tests {
             .reserve_delegation_dispatch(&sent.operation)
             .expect("s")
             .is_err());
-        // No second message was ever written.
         let n: i64 = s
             .conn
             .query_row("SELECT COUNT(*) FROM delegation_messages", [], |r| r.get(0))
@@ -3939,7 +3715,7 @@ mod tests {
             .expect("s")
             .expect("page");
         assert_eq!(page.presented, vec![report.clone()]);
-        drop(s); // dies before the ACK
+        drop(s);
         let s = open(&path);
         s.reconcile_delegation_after_restart().expect("reconcile");
         let first = s
@@ -3953,7 +3729,6 @@ mod tests {
             panic!("{first:?}")
         };
         assert_eq!(outcome["acknowledged"], json!([report.as_str()]));
-        // A newer report arrives and is presented; the lost-answer retry consumes nothing new.
         let newer = new_op(send(&s, &child, "parent", "report", "more", "r2"))
             .message
             .expect("m");
@@ -4008,7 +3783,6 @@ mod tests {
             .expect("sub");
         s.advance_delegation_run(&run, RunState::Running, Some("turn-1"))
             .expect("running");
-        // The run ends in the provider, but the app dies before step 5 commits.
         s.conn.execute_batch("BEGIN IMMEDIATE").expect("begin");
         let child = op.worker.expect("w");
         let thread = s
@@ -4185,7 +3959,6 @@ mod tests {
                 .state,
             "completed"
         );
-        // A second completion of the same run is refused and changes nothing.
         let c2 = f.s.complete_delegation_run(&Completion {
             run,
             state: RunState::Failed,
@@ -4212,8 +3985,6 @@ mod tests {
         });
         assert!(c2.is_err());
     }
-
-    // ---- atomic visibility ----
 
     fn child_event(thread: &str, worker: &WorkerId, text: &str) -> PublishEvent {
         PublishEvent {
@@ -4247,7 +4018,6 @@ mod tests {
         let reader = open(&f.path);
         let other_writer = open(&f.path);
         let mid_reader = open(&f.path);
-        // The reader is up to date before the child event starts.
         let p0 = reader
             .read_delegation_page(&query(&f.root.worker, &f.root.worker, scope.clone(), None))
             .expect("s")
@@ -4255,8 +4025,6 @@ mod tests {
         let c0 = next_cursor(&p0.page);
         let before = seqs(&p0.page);
 
-        // The child's event row is written, and its link is delayed (the hook runs in between).
-        // Meanwhile another writer tries to publish a root event, and the reader reads.
         let (root_worker, root_thread, scope2, c0b) = (
             f.root.worker.clone(),
             f.root_thread.clone(),
@@ -4293,8 +4061,6 @@ mod tests {
         assert_eq!(next_cursor(&mid), c0, "the reader did not advance");
         assert!(e2.seq > e1.seq, "commit order is seq order");
 
-        // After both commits, the reader sees the child's event before the racing one, from the
-        // cursor it already held: nothing appeared behind it.
         let p1 = reader
             .read_delegation_page(&query(
                 &f.root.worker,
@@ -4308,8 +4074,6 @@ mod tests {
         let c1 = next_cursor(&p1.page);
         assert!(before.iter().all(|s| *s < u64_of(e1.seq)));
 
-        // A historical relink (a late alias of an old event) never inserts silently behind c1:
-        // it bumps the stream epoch, and c1 is expired.
         let epoch =
             f.s.relink_delegation_history(
                 &f.root.worker,
@@ -4339,7 +4103,6 @@ mod tests {
             expired.err().map(|e| e.code),
             Some(ErrorCode::CursorExpired)
         );
-        // Re-read with no cursor: the backfilled membership is there, once per seq.
         let fresh = reader
             .read_delegation_page(&query(&f.root.worker, &f.root.worker, scope, None))
             .expect("s")
@@ -4365,7 +4128,6 @@ mod tests {
         let page = s.read_delegation_page(&q).expect("s").expect("page");
         assert_eq!(seqs(&page.page), vec![u64_of(e.seq)]);
         let cursor = next_cursor(&page.page);
-        // Another filter: invalid_argument on `after`.
         let mut other = query(
             &root.worker,
             &root.worker,
@@ -4377,7 +4139,6 @@ mod tests {
         let err = r.expect_err("refused");
         assert_eq!(err.code, ErrorCode::InvalidArgument);
         assert_eq!(err.details.expect("d")["field"], json!("after"));
-        // A clean restart keeps the stream epoch; an abnormal one expires every cursor.
         s.mark_delegation_clean_shutdown().expect("mark");
         drop(s);
         let s = open(&path);
@@ -4400,8 +4161,6 @@ mod tests {
         assert_ne!(digest, [0; 16]);
     }
 
-    // ---- mailbox ----
-
     /// The root thread's unread count, as the sidebar's summary query reads it.
     fn unread_reports(s: &Store, thread: &str) -> u32 {
         s.list_threads(true)
@@ -4418,7 +4177,6 @@ mod tests {
         let first = spawn(&f.s, &f.root.worker, "k1").worker.expect("w");
         let second = spawn(&f.s, &f.root.worker, "k2").worker.expect("w");
         assert_eq!(unread_reports(&f.s, &f.root_thread), 0);
-        // Each report raises the count by one, with no read by the root.
         let one = new_op(send(&f.s, &first, "parent", "report", "one", "r1"))
             .message
             .expect("m");
@@ -4427,7 +4185,6 @@ mod tests {
             .message
             .expect("m");
         assert_eq!(unread_reports(&f.s, &f.root_thread), 2);
-        // The root's own message to a child, and a worker's to a peer, are not the root's.
         let _ = send(
             &f.s,
             &f.root.worker,
@@ -4438,7 +4195,6 @@ mod tests {
         );
         let _ = send(&f.s, &first, second.as_str(), "question", "ready?", "p1");
         assert_eq!(unread_reports(&f.s, &f.root_thread), 2);
-        // A worker reading its own mailbox shows the root nothing.
         f.s.read_and_present_delegation_page(&query(
             &f.root.worker,
             &first,
@@ -4448,7 +4204,6 @@ mod tests {
         .expect("s")
         .expect("page");
         assert_eq!(unread_reports(&f.s, &f.root_thread), 2);
-        // A page that shows the root its messages lowers the count to match.
         let page =
             f.s.read_and_present_delegation_page(&query(
                 &f.root.worker,
@@ -4460,7 +4215,6 @@ mod tests {
             .expect("page");
         assert!(page.presented.contains(&one) && page.presented.contains(&two));
         assert_eq!(unread_reports(&f.s, &f.root_thread), 0);
-        // Acknowledging what was shown changes nothing more; a new report raises it again.
         f.s.acknowledge_delegation_messages(&AckRequest {
             principal: f.root.worker.clone(),
             request: ack_req(&[&one, &two], "a1"),
@@ -4505,7 +4259,6 @@ mod tests {
         let other = f.s.create_thread("/w", Some("plain")).expect("thread");
         let child = spawn(&f.s, &f.root.worker, "k1").worker.expect("w");
         let _ = new_op(send(&f.s, &child, "parent", "report", "done", "r1"));
-        // Counted on the root's own row, and on no other.
         assert_eq!(unread_reports(&f.s, &f.root_thread), 1);
         assert_eq!(unread_reports(&f.s, &other), 0);
     }
@@ -4527,11 +4280,9 @@ mod tests {
             .expect("s")
             .expect("page");
         assert_eq!(page.presented, vec![shown.clone()]);
-        // Sent after the page: not presented yet.
         let unseen = new_op(send(&f.s, &child, "parent", "question", "two?", "r2"))
             .message
             .expect("m");
-        // A message to the child is not the root's to acknowledge.
         let to_child = new_op(send(
             &f.s,
             &f.root.worker,
@@ -4580,7 +4331,6 @@ mod tests {
                     .expect("row");
             assert_eq!(m.acknowledged_at.is_some(), acked, "{id}");
         }
-        // Acknowledging again (new key) is idempotent: listed as acknowledged.
         let again =
             f.s.acknowledge_delegation_messages(&AckRequest {
                 principal: f.root.worker.clone(),
@@ -4592,13 +4342,11 @@ mod tests {
             panic!("{again:?}")
         };
         assert_eq!(o["acknowledged"], json!([shown.as_str()]));
-        // A done ACK is confirmed at once, so a revocation never turns it into a failure.
         let ack_op = OperationId::parse(o["operation_id"].as_str().expect("id")).expect("op");
         assert_eq!(op_state(&f.s, &ack_op), "confirmed");
         f.s.revoke_delegation(&f.root.worker, &RevocationEvent::RootStop)
             .expect("revoke");
         assert_eq!(op_state(&f.s, &ack_op), "confirmed");
-        // Its key is not re-run under the new epoch: the retry gets the stored outcome.
         let replay =
             f.s.acknowledge_delegation_messages(&AckRequest {
                 principal: f.root.worker.clone(),
@@ -4634,7 +4382,6 @@ mod tests {
         let sent = new_op(sent);
         assert_eq!(sent.receipt["target_run_id"], json!(run.as_str()));
         let m = sent.message.clone().expect("m");
-        // Out of order: submitted before reserved is refused.
         assert!(f
             .s
             .record_delegation_delivery(&m, DeliveryState::Submitted, None)
@@ -4644,7 +4391,6 @@ mod tests {
             .expect("reserved");
         f.s.record_delegation_dispatch(&sent.operation, &DispatchFact::Submitted)
             .expect("sub");
-        // Confirmed in another run is misdelivered, not confirmed.
         f.s.advance_delegation_run(&run, RunState::Running, None)
             .expect("running");
         let later = f.s.new_run_id().expect("id");
@@ -4669,7 +4415,6 @@ mod tests {
             created_at: 1,
             updated_at: 1,
         };
-        // A run of another worker (the sender's) is never the recipient's run, and nothing moves.
         let senders = f.s.new_run_id().expect("id");
         f.s.insert_delegation_run(&later_row(&senders, &f.root.worker))
             .expect("the root's run");
@@ -4684,7 +4429,6 @@ mod tests {
                 .delivery_state,
             "submitted"
         );
-        // The child's next turn.
         f.s.advance_delegation_run(&run, RunState::Completed, None)
             .expect("the turn ended");
         f.s.insert_delegation_run(&later_row(&later, &child))
@@ -4694,7 +4438,6 @@ mod tests {
         let row = f.s.delegation_message(m.as_str()).expect("q").expect("row");
         assert_eq!(row.delivery_state, "misdelivered");
         assert_eq!(row.recipient_run_id.as_deref(), Some(later.as_str()));
-        // Terminal: nothing moves it again. The receipt stays frozen.
         assert!(f
             .s
             .record_delegation_delivery(&m, DeliveryState::Failed, None)
@@ -4719,13 +4462,10 @@ mod tests {
         assert_eq!(r["target_run_id"], json!(run.as_str()));
     }
 
-    // ---- pages ----
-
     #[test]
     fn a_worst_case_page_stays_within_the_budget_and_never_skips_a_seq() {
         let f = fx();
         let child = spawn(&f.s, &f.root.worker, "k1").worker.expect("w");
-        // 16 KiB messages of characters JSON escapes six-fold.
         let text = "\u{1}".repeat(16 * 1024);
         let mut sent = Vec::new();
         for i in 0..40 {
@@ -4771,7 +4511,6 @@ mod tests {
             assert!(pages < 100);
         }
         assert!(pages > 1, "the budget cut the stream into pages");
-        // Every message seq, once, in order (the spawn's audit event is an event unit).
         let messages: Vec<u64> = seen.iter().copied().filter(|s| sent.contains(s)).collect();
         assert_eq!(messages, sent);
         let mut sorted = seen.clone();
@@ -4818,8 +4557,6 @@ mod tests {
         assert_eq!(page["messages"][0]["text"], json!("go"));
     }
 
-    // ---- revocation, deletion, native import ----
-
     #[test]
     fn a_close_revokes_the_subtree_and_cancels_queued_sends() {
         let f = fx();
@@ -4845,7 +4582,6 @@ mod tests {
             "child→parent data stays"
         );
         assert!(r.effect.kill_tokens.contains(&child));
-        // Closed workers refuse sends; closing again is worker_closed.
         let s2 = send(
             &f.s,
             &f.root.worker,
@@ -4855,7 +4591,6 @@ mod tests {
             "s2",
         );
         assert_eq!(s2.err().map(|e| e.code), Some(ErrorCode::WorkerClosed));
-        // A child cannot close its ancestor.
         let up = accept(
             &f.s,
             &grandchild,
@@ -4895,7 +4630,6 @@ mod tests {
                 .expect("t");
         f.s.record_child_native_session(&grandchild, Driver::Codex, "gpt", "native-grand")
             .expect("native");
-        // Live descendants: both deletions are refused and nothing changes.
         assert!(f.s.delete_thread(&f.root_thread).is_err());
         assert!(f.s.delete_thread(&child_thread).is_err());
         assert_eq!(
@@ -4904,7 +4638,6 @@ mod tests {
                 .len(),
             3
         );
-        // Delete the child's subtree first.
         let r =
             f.s.close_and_revoke_for_delete(&child_thread)
                 .expect("s")
@@ -4935,7 +4668,6 @@ mod tests {
                 .len(),
             1
         );
-        // The root: no live descendant is left, so it deletes, with its root row.
         let other = spawn(&f.s, &f.root.worker, "k3").worker.expect("w");
         assert!(f.s.delete_thread(&f.root_thread).is_err());
         f.s.close_and_revoke_for_delete(&f.root_thread)
@@ -4970,13 +4702,11 @@ mod tests {
         let pt =
             f.s.record_child_native_session(&child, Driver::Codex, "gpt", "child-native")
                 .expect("native");
-        // Idempotent.
         assert_eq!(
             f.s.record_child_native_session(&child, Driver::Codex, "gpt", "child-native")
                 .expect("again"),
             pt
         );
-        // The import's own test: a session some thread holds is skipped (link_recent_sessions).
         assert_eq!(
             f.s.thread_with_native_id("codex", "child-native")
                 .expect("q"),
@@ -4990,7 +4720,6 @@ mod tests {
                 .map(|t| t.id)
                 .collect();
         assert_eq!(ids, vec![f.root_thread.clone()]);
-        // A root worker has no backing thread to hold one.
         assert!(f
             .s
             .record_child_native_session(&f.root.worker, Driver::Claude, "opus", "x")
@@ -5009,7 +4738,6 @@ mod tests {
                 .expect("row")
                 .backing_thread_id
                 .expect("t");
-        // Created through the one creation helper, without a provider: none until prepared.
         assert!(f.s.provider_threads(&backing).expect("q").is_empty());
         f.s.record_child_native_session(&child, Driver::Codex, "default", "child-native")
             .expect("native");
@@ -5110,7 +4838,6 @@ mod tests {
     fn a_deleted_root_keeps_its_workers_cost_under_its_folder() {
         use agent_core::event::{Envelope, Event, TurnState};
         let f = fx();
-        // No writer starts on this store: mark where trusted costs begin, as one would.
         f.s.ensure_spend_cost_marker().expect("marker");
         let child = spawn(&f.s, &f.root.worker, "k1").worker.expect("w");
         let backing =
@@ -5221,13 +4948,11 @@ mod tests {
             })
             .expect("store")
         };
-        // Many open runs under one root, every one still reserved.
         for i in 0..40 {
             new_op(try_spawn(&format!("wide{i}"), &f.root.worker))
                 .worker
                 .expect("spawned");
         }
-        // A chain deeper than any earlier cap.
         let mut parent = f.root.worker.clone();
         for depth in 1..=6 {
             parent = new_op(try_spawn(&format!("deep{depth}"), &parent))
@@ -5274,8 +4999,6 @@ mod tests {
             "{outcome:?}"
         );
         assert!(!outcome.may_dispatch());
-        // The rows are stored; a same-key retry replays it, and the operation is still only
-        // accepted (nothing dispatched it).
         let reader = open(&path);
         let row = reader
             .delegation_operation_by_key(root.worker.as_str(), "spawn", "k1")
@@ -5297,7 +5020,6 @@ mod tests {
             DurableOutcome::from_answer(replay),
             DurableOutcome::Committed(Ok(Accepted::Replay(_)))
         ));
-        // A refused switch to FULL: nothing stored.
         writer
             .call("inject", |s| s.fail_sync_switch_after(0))
             .recv()
@@ -5323,8 +5045,6 @@ mod tests {
             .is_none());
         let _ = writer.shutdown(Duration::from_secs(10));
     }
-
-    // ---- review round 1: cross-root ownership, scrubbed errors, bounded mailbox reads ----
 
     /// A second root in the same store, with one spawned child.
     fn second_root(s: &Store) -> (RootHandle, String, AcceptedOp) {
@@ -5360,7 +5080,6 @@ mod tests {
             let r = f.s.revoke_delegation(&f.root.worker, &event);
             assert!(r.is_err(), "{event:?}: {r:?}");
         }
-        // Nothing moved in either root.
         assert_eq!(epochs(&f.s, &f.root.root), (0, 0));
         assert_eq!(epochs(&f.s, &b.root), (0, 0));
         let w =
@@ -5369,7 +5088,6 @@ mod tests {
                 .expect("row");
         assert_eq!(w.state, "starting");
         assert_eq!(op_state(&f.s, &b_child.operation), "accepted");
-        // Its own root may close it.
         let r =
             f.s.revoke_delegation(&b.worker, &RevocationEvent::Close(foreign.clone()))
                 .expect("own root");
@@ -5443,8 +5161,6 @@ mod tests {
             None
         );
 
-        // Relink: a foreign alias, a foreign run or another root's event is refused, and the
-        // stream epoch does not move.
         let b_event =
             f.s.publish_delegation_event(&child_event(&b_thread, &b.worker, "b"))
                 .expect("b event");
@@ -5469,7 +5185,6 @@ mod tests {
         }
         assert_eq!(epochs(&f.s, &f.root.root).1, 0);
         assert!(f.s.delegation_event_links(b_event.seq).expect("q").len() == 1);
-        // The legitimate relink still works.
         f.s.relink_delegation_history(
             &f.root.worker,
             &[(a_event.seq, link(Some(a_run)))],
@@ -5531,7 +5246,6 @@ mod tests {
         let f = fx();
         let a = spawn(&f.s, &f.root.worker, "k1").worker.expect("w");
         let b = spawn(&f.s, &f.root.worker, "k2").worker.expect("w");
-        // A long history between the root and B that is none of A's business.
         for i in 0..300 {
             new_op(send(
                 &f.s,
@@ -5550,7 +5264,6 @@ mod tests {
         let rows = PAGE_ROWS.with(std::cell::Cell::get);
         assert!(rows <= 11, "examined {rows} rows");
         assert!(seqs(&page.page).len() <= 1, "only A's own spawn event");
-        // The root's own mailbox is still bounded by the page, not the history.
         let mut q = query(&f.root.worker, &f.root.worker, vec![], None);
         q.max_events = 10;
         PAGE_ROWS.with(|c| c.set(0));
@@ -5563,7 +5276,6 @@ mod tests {
             .expect("m")
             .iter()
             .all(|m| m["to"] == json!(f.root.worker.as_str())));
-        // Each source walks its index in seq order: no full scan, and no sort before the limit.
         for sql in [PAGE_SCOPE_SQL, PAGE_MAILBOX_SQL] {
             let mut stmt =
                 f.s.conn
@@ -5588,8 +5300,6 @@ mod tests {
         }
     }
 
-    // ---- review round 2: completion and delivery ownership, recipient-selective mailbox ----
-
     #[test]
     fn a_completion_never_ends_another_roots_run() {
         let f = fx();
@@ -5601,7 +5311,6 @@ mod tests {
             |sql: &str| -> i64 { f.s.conn.query_row(sql, [], |r| r.get(0)).expect("count") };
         let events = count("SELECT COUNT(*) FROM events");
         let messages = count("SELECT COUNT(*) FROM delegation_messages");
-        // B's run with an otherwise valid event of A (linked to A's child, in A's root thread).
         let completion = |run: RunId, links: Vec<LinkSpec>| Completion {
             run,
             state: RunState::Completed,
@@ -5631,7 +5340,6 @@ mod tests {
             .s
             .complete_delegation_run(&completion(b_run.clone(), vec![a_link]))
             .is_err());
-        // A's own run with an event that does not name A's worker is refused too.
         let root_link = LinkSpec {
             process_generation: 0,
             worker: f.root.worker.clone(),
@@ -5643,7 +5351,6 @@ mod tests {
             .s
             .complete_delegation_run(&completion(a.run.clone().expect("r"), vec![root_link]))
             .is_err());
-        // Both roots are left exactly as they were.
         assert_eq!(count("SELECT COUNT(*) FROM events"), events);
         assert_eq!(count("SELECT COUNT(*) FROM delegation_messages"), messages);
         assert_eq!(
@@ -5727,7 +5434,6 @@ mod tests {
             (row.delivery_state.as_str(), row.recipient_run_id),
             ("submitted", None)
         );
-        // The recipient's own run is accepted.
         f.s.record_delegation_delivery(&m, DeliveryState::ProviderConfirmed, a.run.as_ref())
             .expect("its own run");
     }
@@ -5783,7 +5489,6 @@ mod tests {
     fn a_mailbox_read_does_work_independent_of_outgoing_history() {
         let f = fx();
         let a = spawn(&f.s, &f.root.worker, "k1").worker.expect("w");
-        // A's history is outgoing only: it has sent reports, never received anything.
         for i in 0..10 {
             new_op(send(&f.s, &a, "parent", "report", "r", &format!("r{i}")));
         }
@@ -5797,12 +5502,10 @@ mod tests {
             large <= small + 8,
             "VM steps grew with outgoing history: {small} -> {large}"
         );
-        // The page itself is empty and cheap.
         let mut q = query(&f.root.worker, &a, vec![], None);
         q.max_events = 10;
         let page = f.s.read_delegation_page(&q).expect("s").expect("page");
         assert!(seqs(&page.page).is_empty());
-        // The root, the recipient of all 1010, still gets them through the same index.
         let (_, root_scans) = page_cost(&f.s, &f.root.root, &f.root.worker, &[], true, 101);
         assert_eq!(root_scans, 0);
         let mut q = query(&f.root.worker, &f.root.worker, vec![], None);
@@ -5841,7 +5544,6 @@ mod tests {
         }
         let ok = new_op(cancel("c3", vec![a.run.expect("r")]));
         assert_eq!(ok.receipt["state"], json!("stopping"));
-        // A child's hidden thread cannot be made a root.
         let hidden =
             f.s.delegation_worker(a_worker.as_str())
                 .expect("q")
@@ -5858,6 +5560,5 @@ mod tests {
         assert!(r.is_err());
     }
 
-    /// What a parent reads of a worker's activity, questions and forms.
     mod awareness_tests;
 }

@@ -1,19 +1,9 @@
 #!/usr/bin/env bash
-# Shared by the build-*.sh scripts (sourced, not run). Each runs as root in a clean container of
-# its distribution: the release workflow's jobs, or `docker run` locally.
-#
-#   SRC  the source tree (read-only is fine): default, the repository this file is in
-#   OUT  where the package lands: default $SRC/dist
-#
-# The tree is copied to a scratch directory first, so the checkout is never written to.
-
 set -euo pipefail
 
 SRC="${SRC:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 OUT="${OUT:-$SRC/dist}"
 WORK="$(mktemp -d /tmp/agent-terminal-build.XXXXXX)"
-# The scratch copy goes with the script, whether it succeeds or not (collect has copied the
-# package out by then).
 trap 'rm -rf "$WORK"' EXIT
 
 # The package version: the [package] version in Cargo.toml (its first `version =` line).
@@ -28,16 +18,12 @@ stage_source() {
     cd "$WORK"
 }
 
-# The rustup installer ensure_rust runs, pinned by version and checksum per architecture
-# (static.rust-lang.org/rustup/archive/<version>/<target>/rustup-init.sha256).
 RUSTUP_VERSION="1.29.2"
 declare -A RUSTUP_SHA256=(
     [x86_64]="5be191e8c70a5007074254cb74d78dbfdd25cd5a61c27de7b8e5410122ec24f4"
     [aarch64]="a9c168dbea81a84671c6b7a5c1795cb0eb699020110d107ddfca427bd797e697"
 )
 
-# A current stable Rust toolchain through rustup (distribution packages lag behind the crates'
-# minimum Rust), unless one is already on PATH. The installer runs only if its checksum matches.
 ensure_rust() {
     export PATH="$HOME/.cargo/bin:$PATH"
     if ! command -v cargo >/dev/null 2>&1; then

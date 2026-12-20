@@ -1,12 +1,3 @@
-//! Codex MCP forms (`mcpServer/elicitation/request`), read into a [`Form`] or into the reason
-//! the adapter declines them.
-//!
-//! `mode: "form"` maps the MCP 2025-11-25 `requestedSchema` to [`Form::Fields`]; `mode: "url"`
-//! with a link [`form::link_host`] accepts becomes [`Form::Link`]. Everything else, and every
-//! form that is too large, unusable or asks for a secret, is declined with a reason the notice
-//! says in full. A field whose kind is not known becomes [`FieldInput::Unknown`]: the form still
-//! renders, and cannot be submitted while that field is required.
-
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -14,22 +5,14 @@ use serde_json::{Map, Value};
 use super::permissions::{clip, visible};
 use crate::form::{self, ChoiceOption, FieldInput, Form, FormField, TextFormat};
 
-/// A form with more fields than this is declined.
 pub(super) const MAX_FIELDS: usize = 20;
-/// A choice with more options than this is declined.
 pub(super) const MAX_OPTIONS: usize = 50;
-/// A message longer than this (in characters) is declined.
 pub(super) const MAX_MESSAGE: usize = 4_000;
-/// A field name or choice value longer than this is declined (the answer carries it whole).
 const MAX_KEY: usize = 200;
-/// Titles and option labels are cut to this many characters for display.
 const MAX_LABEL: usize = 200;
-/// Descriptions are cut to this many characters for display.
 const MAX_DESCRIPTION: usize = 1_000;
-/// Server names are cut to this many characters.
 const MAX_SERVER: usize = 64;
 
-/// Why a form that asks for a secret is declined.
 const SECRET: &str =
     "asks for a password or other secret; agent-terminal never passes secrets to tool servers";
 
@@ -55,10 +38,10 @@ fn secret_format(format: &str) -> bool {
 /// What a request is read into.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Elicitation {
-    /// Show it.
-    Show { message: String, form: Form },
-    /// Decline it; `reason` reads after "The <server> tool server". `link` is a refused link,
-    /// for the notice to show as text.
+    Show {
+        message: String,
+        form: Form,
+    },
     Decline {
         reason: String,
         link: Option<String>,
@@ -129,11 +112,9 @@ pub(super) fn parse(params: &Value, order: Option<&[String]>) -> Elicitation {
     if schema.get("type").and_then(Value::as_str) != Some("object") {
         return decline("sent a form agent-terminal could not read");
     }
-    // Before any per-field work: a hostile frame may carry any number of properties.
     if properties.len() > MAX_FIELDS {
         return decline("sent a form with more fields than agent-terminal shows (20)");
     }
-    // A text format that is itself a secret (`"format": "password"`), whatever the field's name.
     if properties.values().any(|p| {
         p.get("format")
             .and_then(Value::as_str)
@@ -183,7 +164,6 @@ pub(super) fn parse(params: &Value, order: Option<&[String]>) -> Elicitation {
     ) {
         return decline("offers more choices in one field than agent-terminal shows (50)");
     }
-    // Names and choice values are what the answer carries, so they cannot be shortened.
     let too_long = |s: &String| s.chars().count() > MAX_KEY;
     if fields.iter().any(|f| {
         too_long(&f.name)

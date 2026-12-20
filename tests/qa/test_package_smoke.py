@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Reject unrelated/failed runs and modified package bytes before installation."""
-
 import importlib.util
 import json
 from pathlib import Path

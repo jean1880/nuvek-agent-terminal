@@ -1,20 +1,3 @@
-//! Per-file diffs against the checkpoint taken before a turn, and the temp files an external
-//! diff tool is given.
-//!
-//! The pre-turn baseline ([`TurnBase`]) is a commit (a checkpoint, kept under
-//! `refs/agent-terminal/`) or, when checkpoints are off, a bare tree that git keeps until its next
-//! `gc`. The old side of a file is read from it; the new side is the working file. Both are
-//! compared by [`crate::editdiff`], so a file created by the turn (untracked, so invisible to
-//! `git diff <rev>`) shows like any other.
-//!
-//! Every path is confined to the repository: no `..`, no symlinked directory on the way, and the
-//! file itself is never a symlink ([`resolve`]).
-//!
-//! Ceilings: a file git's snapshot skips (a secret-looking name, an untracked file over 5 MiB)
-//! has no old side and reads as new. The working file itself is opened without following a link,
-//! but its folders are checked before that, so one swapped for a link meanwhile is followed by a
-//! process that already owns the working tree.
-
 use std::ffi::OsStr;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
@@ -26,18 +9,14 @@ use crate::git::{
     CheckpointOutcome, RefEntry, SnapshotOutcome, QUERY_TIMEOUT_SECS,
 };
 
-/// Either side of a file bigger than this is not diffed.
 pub const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
-/// How long a temp file for an external tool is kept if the app does not get to remove it.
 pub const TEMP_MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// A pre-turn baseline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnBase {
-    /// The repository's working-tree root, canonical.
     pub toplevel: PathBuf,
-    /// A commit or tree id: hex.
     pub rev: String,
 }
 
@@ -66,7 +45,6 @@ pub fn take_turn_base(
         .toplevel
         .canonicalize()
         .map_err(|e| format!("Could not resolve the repository: {e}"))?;
-    // Git can be briefly busy (an `index.lock` held by the agent mid-commit): try a few times.
     for attempt in 0..4 {
         if attempt > 0 {
             std::thread::sleep(Duration::from_millis(200));
@@ -92,9 +70,7 @@ pub fn take_turn_base(
 /// A file inside the repository, resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoFile {
-    /// Relative to the repository root, plain components only.
     pub rel: PathBuf,
-    /// Absolute, under the canonical root.
     pub abs: PathBuf,
 }
 
@@ -107,7 +83,6 @@ pub fn resolve(toplevel: &Path, path: &str) -> Result<RepoFile, String> {
         .map_err(|e| format!("Could not resolve the repository: {e}"))?;
     let given = Path::new(path);
     let rel: PathBuf = if given.is_absolute() {
-        // The agent may name the path through the root as the user typed it or as it resolves.
         if let Ok(r) = given.strip_prefix(toplevel) {
             r.to_path_buf()
         } else if let Ok(r) = given.strip_prefix(&root) {
@@ -139,8 +114,6 @@ pub fn resolve(toplevel: &Path, path: &str) -> Result<RepoFile, String> {
     if std::fs::symlink_metadata(&abs).is_ok_and(|m| m.file_type().is_symlink()) {
         return Err("The file is a symlink".to_owned());
     }
-    // `abs` went through any in-repository directory alias; `rel` must name the same place, since
-    // git knows the file by its real path.
     let rel = abs
         .strip_prefix(&root)
         .map(Path::to_path_buf)
@@ -151,10 +124,8 @@ pub fn resolve(toplevel: &Path, path: &str) -> Result<RepoFile, String> {
 /// One side of a file's diff.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Side {
-    /// The path is not there on this side.
     Missing,
     Bytes(Vec<u8>),
-    /// Over [`MAX_FILE_BYTES`]: not read.
     TooLarge,
 }
 
@@ -178,7 +149,6 @@ pub fn file_at_rev(toplevel: &Path, rev: &str, rel: &Path) -> Result<Side, Strin
     if !is_object_id(rev) {
         return Err("Not a commit id".to_owned());
     }
-    // `ls-tree` answers for exactly this path (no pathspec magic: `--` and a literal).
     let listing = git_raw(
         toplevel,
         [
@@ -219,12 +189,8 @@ pub fn file_at_rev(toplevel: &Path, rev: &str, rel: &Path) -> Result<Side, Strin
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileDiff {
     Text(FileEdit),
-    /// Either side has a NUL byte.
     Binary,
-    /// The file is as it was before the turn.
     Unchanged,
-    /// Either side is over [`MAX_FILE_BYTES`], or too big for the built-in differ
-    /// ([`editdiff::MAX_SIDE_BYTES`]).
     TooLarge,
 }
 
@@ -279,7 +245,6 @@ pub fn read_working(file: &RepoFile) -> Result<Side, String> {
 fn read_capped(path: &Path, max: usize) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
-    // Only a regular file is ever opened: opening a FIFO with no writer would block.
     if !std::fs::metadata(path).ok()?.is_file() {
         return None;
     }
@@ -289,7 +254,6 @@ fn read_capped(path: &Path, max: usize) -> Option<Vec<u8>> {
             hook();
         }
     });
-    // `O_NONBLOCK` and a re-check of the opened handle close the swap between the two.
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
@@ -308,9 +272,6 @@ fn read_capped(path: &Path, max: usize) -> Option<Vec<u8>> {
 pub fn turn_file_diff(base: &TurnBase, file: &RepoFile) -> Result<FileDiff, String> {
     let old = file_at_rev(&base.toplevel, &base.rev, &file.rel)?;
     let new = read_working(file)?;
-    // The built-in differ only sees the first `MAX_SIDE_BYTES` of a side; a bigger file would be
-    // shown as a whole-looking diff of its head, so it is called too large here (the external
-    // tool still opens it, up to `MAX_FILE_BYTES`).
     let over = |s: &Side| {
         s.bytes()
             .is_some_and(|b| b.len() > editdiff::MAX_SIDE_BYTES)
@@ -334,35 +295,21 @@ pub fn turn_file_diff(base: &TurnBase, file: &RepoFile) -> Result<FileDiff, Stri
     )))
 }
 
-// ---------------------------------------------------------------------------------------------
-// What a file-change card shows
-// ---------------------------------------------------------------------------------------------
-
 /// Where a shown diff came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Origin {
-    /// The working files against the checkpoint taken before the turn.
     Checkpoint,
-    /// The edit as the agent described it (its own `old_string`/`new_string` or diff): no
-    /// checkpoint was available, or git could not answer.
     AgentEdit,
 }
 
 /// A diff ready for a card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Shown {
-    /// Capped at [`crate::diff::MAX_DIFF_BYTES`] / [`crate::diff::MAX_DIFF_LINES`].
     pub text: String,
     pub origin: Origin,
-    /// Lines left out by the cap.
     pub omitted_lines: usize,
-    /// At least one compared input side was cut by the built-in differ.
     pub clipped: bool,
-    /// The files the edit names, as the agent named them.
     pub files: Vec<String>,
-    /// The repository root (canonical) every file header of `text` names its file from, when
-    /// there is one: a diff against the turn's baseline, or against HEAD in one repository.
-    /// `None` for the agent's own edit, whose paths are as it named them.
     pub root: Option<PathBuf>,
 }
 
@@ -452,12 +399,10 @@ pub fn shown_for_item_in(
             } else if !files.is_empty() {
                 let mut fallback = String::new();
                 let mut clipped = false;
-                // The one repository every file was diffed in against its HEAD, if there is one.
                 let mut roots: Vec<Option<PathBuf>> = Vec::new();
                 for path in &files {
                     let full = resolve_file_path(path);
                     let mut file_handled = false;
-                    // `discover` runs git in the directory it is given, so ask from the folder.
                     let from = full.parent().unwrap_or(&full);
                     if let Some(repo) = crate::git::discover(from).ok().flatten() {
                         let full_str = full.to_string_lossy();
@@ -550,15 +495,9 @@ pub fn agent_edit_only(input: &serde_json::Value) -> Result<Shown, String> {
         omitted_lines,
         clipped: preview.iter().any(|edit| edit.clipped),
         files,
-        // No repository here: its paths are as the agent named them there, and no card review
-        // comment can be anchored to a file on this machine.
         root: None,
     })
 }
-
-// ---------------------------------------------------------------------------------------------
-// Temp files for an external tool
-// ---------------------------------------------------------------------------------------------
 
 /// Where temp files go: `$XDG_RUNTIME_DIR/agent-terminal/diff`. `None` without a runtime
 /// directory (there is no private place to put them, and `/tmp` is not one).
@@ -580,7 +519,6 @@ pub fn write_temp_old(root: &Path, name: &OsStr, content: &[u8]) -> std::io::Res
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
-    // The name is a plain file name: a path component, never a path.
     let name = Path::new(name)
         .file_name()
         .filter(|n| *n == name)
@@ -689,14 +627,12 @@ mod tests {
     fn a_turns_edits_diff_against_the_pre_turn_checkpoint_including_new_and_odd_files() {
         let Some(dir) = repo() else { return };
         let p = dir.path();
-        // The user already had an uncommitted change when the turn started.
         std::fs::write(p.join("a.txt"), "one\nTWO\nthree\n").expect("pre-turn edit");
         let base = take_turn_base(p, 4242, "test", true)
             .expect("base")
             .expect("repo");
         assert_eq!(base.rev.len(), 40, "a checkpoint commit");
 
-        // The turn: edits a tracked file, creates an untracked one, edits a spaced name, touches a binary.
         std::fs::write(p.join("a.txt"), "one\nTWO\nthree\nfour\n").expect("edit");
         std::fs::write(p.join("new.rs"), "fn main() {}\n").expect("new");
         std::fs::write(p.join("my file.txt"), "y\n").expect("spaced edit");
@@ -706,7 +642,6 @@ mod tests {
             let file = resolve(&base.toplevel, path).expect("resolve");
             turn_file_diff(&base, &file).expect("diff")
         };
-        // Against the PRE-TURN state (the user's TWO is context, not part of the turn).
         let FileDiff::Text(a) = diff("a.txt") else {
             panic!("text")
         };
@@ -714,19 +649,16 @@ mod tests {
         assert!(a.diff.contains("+four\n"), "{}", a.diff);
         assert!(!a.diff.contains("-two"), "{}", a.diff);
         assert_eq!((a.added, a.removed), (1, 0));
-        // A file the turn created is new, though git does not track it.
         let FileDiff::Text(n) = diff("new.rs") else {
             panic!("text")
         };
         assert!(n.diff.starts_with("--- /dev/null\n"), "{}", n.diff);
-        // An absolute path through the root resolves to the same file.
         let abs = base.toplevel.join("my file.txt");
         let FileDiff::Text(s) = diff(abs.to_str().expect("utf8")) else {
             panic!("text")
         };
         assert!(s.diff.contains("-x\n") && s.diff.contains("+y\n"));
         assert_eq!(diff("bin.dat"), FileDiff::Binary);
-        // A file the turn did not touch is unchanged.
         std::fs::write(p.join("quiet.txt"), "q\n").expect("quiet");
         let quiet_base = take_turn_base(p, 4242, "test", true)
             .expect("base")
@@ -736,7 +668,6 @@ mod tests {
             turn_file_diff(&quiet_base, &file).expect("diff"),
             FileDiff::Unchanged
         );
-        // Nothing changed since: the same checkpoint is the baseline again.
         let again = take_turn_base(p, 4242, "test", true)
             .expect("base")
             .expect("repo");
@@ -764,7 +695,6 @@ mod tests {
         let base = take_turn_base(p, 4243, "test", true)
             .expect("base")
             .expect("repo");
-        // Over the built-in differ's window, under the external tool's cap.
         let big = "line\n".repeat(editdiff::MAX_SIDE_BYTES / 5 + 10);
         assert!(big.len() as u64 <= MAX_FILE_BYTES);
         std::fs::write(p.join("a.txt"), big).expect("big");
@@ -813,11 +743,8 @@ mod tests {
         );
         assert!(shown.text.contains("-two\n+TWO\n"));
         assert_eq!(shown.omitted_lines, 0);
-        // Its headers name the file from the repository's root, which it says.
         assert_eq!(shown.root.as_deref(), Some(base.toplevel.as_path()));
 
-        // No baseline: the agent's own old/new strings, as an `@@ edit @@` fragment, whose
-        // paths are the agent's own: no root.
         let fallback = shown_for_item(None, &input).expect("fallback");
         assert_eq!(fallback.origin, Origin::AgentEdit);
         assert_eq!(fallback.root, None);
@@ -827,14 +754,12 @@ mod tests {
             fallback.text
         );
 
-        // A path outside the repository cannot be compared: the agent's edit is shown instead.
         let outside = json!({"file_path": "/etc/hostname", "old_string": "a", "new_string": "b"});
         assert_eq!(
             shown_for_item(Some(&base), &outside).expect("shown").origin,
             Origin::AgentEdit
         );
 
-        // A binary file says so; an untouched one says so.
         std::fs::write(p.join("bin.dat"), [7u8, 0]).expect("bin");
         let bin = json!({"file_path": "bin.dat", "content": "ignored"});
         assert!(shown_for_item(Some(&base), &bin)
@@ -847,7 +772,6 @@ mod tests {
             .text
             .contains("no changes since the turn"));
 
-        // Not an edit at all.
         assert!(shown_for_item(None, &json!({"command": "ls"})).is_err());
     }
 
@@ -857,7 +781,6 @@ mod tests {
         let Some(dir) = repo() else { return };
         let p = dir.path();
         std::fs::write(p.join("a.txt"), "one\nTWO\nthree\n").expect("edit");
-        // No baseline and no edit text: only the file's own path is known.
         let input = json!({"file_path": p.join("a.txt")});
         let shown = shown_for_item_in(None, &input, None).expect("shown");
         assert!(shown.text.contains("-two\n+TWO\n"), "{}", shown.text);
@@ -899,7 +822,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmp");
         let big = dir.path().join("big.bin");
         let f = std::fs::File::create(&big).expect("create");
-        // Sparse: no blocks are allocated on disk.
         f.set_len(1 << 40).expect("sparse");
         assert_eq!(read_capped(&big, editdiff::MAX_SIDE_BYTES), None);
         let small = dir.path().join("small.txt");
@@ -929,7 +851,6 @@ mod tests {
     }
 
     thread_local! {
-        /// Runs just before `read_capped` or `read_working` opens, to swap the path.
         pub(super) static BEFORE_OPEN: std::cell::RefCell<Option<Box<dyn Fn()>>> =
             const { std::cell::RefCell::new(None) };
     }
@@ -1115,7 +1036,6 @@ mod tests {
             resolve(&top, abs.to_str().expect("utf8")).expect("abs").abs,
             abs
         );
-        // A file that does not exist yet (or any more) is still a file of the repository.
         assert!(resolve(&top, "src/deleted.rs").is_ok());
         for bad in [
             "../x",
@@ -1144,14 +1064,11 @@ mod tests {
         assert_eq!(mode(&file), 0o600);
         assert_eq!(mode(file.parent().expect("dir")), 0o700);
         assert_eq!(mode(&root), 0o700);
-        // The same name twice does not collide.
         let second = write_temp_old(&root, OsStr::new("my file.rs"), b"").expect("again");
         assert_ne!(second, file);
-        // A path is not a file name.
         assert!(write_temp_old(&root, OsStr::new("../x"), b"").is_err());
         assert!(write_temp_old(&root, OsStr::new("a/b"), b"").is_err());
 
-        // Younger than a day: kept. Aged: removed.
         assert_eq!(sweep_temp(&root, TEMP_MAX_AGE), 0);
         let old = file.parent().expect("dir");
         let two_days = SystemTime::now() - Duration::from_secs(2 * 24 * 60 * 60);
@@ -1161,7 +1078,6 @@ mod tests {
             .expect("age");
         assert_eq!(sweep_temp(&root, TEMP_MAX_AGE), 1);
         assert!(!file.exists() && second.exists());
-        // At exit this process's own directories go; another instance's stay.
         let foreign = root.join("1-0");
         std::fs::create_dir(&foreign).expect("foreign");
         assert_eq!(remove_own_temp(&root), 1);
@@ -1192,7 +1108,6 @@ mod remote_tests {
         assert_eq!(shown.root, None, "no local repository is named");
         assert!(!shown.text.contains("LOCAL CONTENT"), "{}", shown.text);
         assert!(shown.text.contains("+b"), "{}", shown.text);
-        // No diff of its own: refused, the local file still unread.
         let bare = serde_json::json!({ "file_path": path });
         let refused = agent_edit_only(&bare).unwrap_err();
         assert!(refused.contains("another machine"), "{refused}");

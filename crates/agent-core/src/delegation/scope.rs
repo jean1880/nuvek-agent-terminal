@@ -1,5 +1,3 @@
-//! Which worker, generation and run an event belongs to, and its sanitiser key.
-
 use super::ids::{ProcessGeneration, RunId, WorkerId};
 use crate::event::{Envelope, StreamKind};
 use crate::redact::stream::StreamKey;
@@ -68,7 +66,6 @@ mod tests {
             }
         );
         assert_ne!(key, scope(4).stream_key("item-1", StreamKind::ToolOutput));
-        // The stream name is StreamKind's own serde name.
         for kind in [
             StreamKind::Assistant,
             StreamKind::Reasoning,

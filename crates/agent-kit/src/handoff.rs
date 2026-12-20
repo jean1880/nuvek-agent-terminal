@@ -1,14 +1,3 @@
-//! Handing a task from one CLI to another, and noticing when one runs out.
-//!
-//! When a CLI hits its quota mid-task it cannot summarize its own work, so the
-//! terminal writes the brief itself, from what is on disk: the session's
-//! transcript and the working tree. The receiving CLI starts with a prompt
-//! pointing at that file.
-//!
-//! Pure logic and blocking file I/O only — nothing here touches GTK, so all of
-//! it is unit-tested without a display. Callers run the blocking parts through
-//! `gio::spawn_blocking`.
-
 use crate::sessions::{find_transcript, read_agy_history, SessionFormat};
 use agent_core::fence::{fenced, quote};
 use agent_core::redact::redact;
@@ -16,39 +5,25 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use tracing::{debug, info, warn};
 
-/// Largest brief written, in characters. The receiving CLI reads it into its
-/// context, so a runaway transcript must not arrive as a runaway brief.
 const MAX_BRIEF_CHARS: usize = 12_000;
-/// How many of the latest user requests the brief quotes.
 const RECENT_PROMPTS: usize = 5;
 const MAX_PROMPT_CHARS: usize = 1_500;
 const MAX_REPLY_CHARS: usize = 3_000;
 const MAX_TOUCHED_FILES: usize = 30;
 const MAX_GIT_LINES: usize = 60;
 const GIT_TIMEOUT_SECS: u64 = 5;
-/// The first request is in a transcript's head, everything recent in its tail.
-/// Transcripts reach tens of MiB; the middle is never read.
 const HEAD_WINDOW: u64 = 256 * 1024;
 const TAIL_WINDOW: u64 = 2 * 1024 * 1024;
-/// Enough of a transcript's end to hold its last assistant record.
 const QUOTA_WINDOW: u64 = 64 * 1024;
-/// Claude tools that change the file named by their `input.file_path`.
 const WRITING_TOOLS: &[&str] = &["Edit", "MultiEdit", "Write"];
-/// Briefs older than this are pruned whenever a new one is written.
 const BRIEF_RETENTION: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 60 * 60);
-
-// ---------------------------------------------------------------------------
-// Reading what the source session did
-// ---------------------------------------------------------------------------
 
 /// What the brief says about the conversation itself.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Conversation {
     pub first_prompt: Option<String>,
-    /// The latest requests, oldest first, not repeating `first_prompt`.
     pub recent_prompts: Vec<String>,
     pub last_reply: Option<String>,
-    /// Files the session edited or wrote, most recent last, without repeats.
     pub touched_files: Vec<String>,
 }
 
@@ -78,8 +53,6 @@ fn user_prompt(record: &serde_json::Value) -> Option<String> {
     let content = record.pointer("/message/content")?;
     let text = match content {
         serde_json::Value::String(s) => s.clone(),
-        // An image the person sent stands as `[image]`: the brief is text, but it must not read
-        // as if nothing was shown.
         serde_json::Value::Array(blocks) => blocks
             .iter()
             .filter_map(|b| match b.get("type").and_then(|t| t.as_str()) {
@@ -106,7 +79,6 @@ pub fn read_jsonl_conversation(path: &Path) -> Conversation {
 
     let parse = |line: &str| serde_json::from_str::<serde_json::Value>(line).ok();
 
-    // `"type":"user"` narrows the head scan before any JSON is parsed.
     conversation.first_prompt = read_lines(&mut file, 0, HEAD_WINDOW)
         .iter()
         .filter(|line| line.contains("\"user\""))
@@ -122,7 +94,6 @@ pub fn read_jsonl_conversation(path: &Path) -> Conversation {
     {
         match record.get("type").and_then(|t| t.as_str()) {
             Some("user") => prompts.extend(user_prompt(&record)),
-            // An API error record is the terminal's quota signal, not a reply.
             Some("assistant") if record.get("error").is_none() => {
                 let Some(blocks) = record
                     .pointer("/message/content")
@@ -142,7 +113,6 @@ pub fn read_jsonl_conversation(path: &Path) -> Conversation {
                 for path in blocks
                     .iter()
                     .filter(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_use"))
-                    // Read carries a file_path too; only writes count.
                     .filter(|b| {
                         b.get("name")
                             .and_then(|n| n.as_str())
@@ -216,7 +186,6 @@ pub struct WorkingTree {
     pub status: Option<String>,
     pub diff_stat: Option<String>,
     pub recent_commits: Option<String>,
-    /// Why git said nothing, when it didn't: not a repository, not installed.
     pub note: Option<String>,
 }
 
@@ -257,10 +226,6 @@ pub fn read_working_tree(dir: &str) -> WorkingTree {
     }
 }
 
-// ---------------------------------------------------------------------------
-// The brief
-// ---------------------------------------------------------------------------
-
 /// Everything a brief is written from.
 #[derive(Debug, Default, Clone)]
 pub struct BriefInput {
@@ -271,7 +236,6 @@ pub struct BriefInput {
     pub written_at: String,
     pub conversation: Conversation,
     pub tree: WorkingTree,
-    /// The end of the source tab's screen, used when there is no transcript.
     pub screen_tail: Option<String>,
 }
 
@@ -426,17 +390,10 @@ pub fn write_brief(dir: &Path, stem: &str, content: &str) -> Result<PathBuf, Str
         .mode(0o700)
         .create(dir)
         .map_err(|err| format!("Could not create {}: {err}", dir.display()))?;
-    // An existing directory keeps whatever mode it had; tighten it.
     if let Err(err) = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)) {
         warn!("Could not restrict {}: {err}", dir.display());
     }
 
-    // Written complete under a name no other writer can pick (process and
-    // time), then published by hard-linking it to the final name. A link
-    // fails rather than replaces when the name is taken, so two hand-offs of
-    // the same pair in the same second — stems are per second — each claim
-    // their own file instead of one replacing the brief the other tab's
-    // prompt points at.
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
@@ -458,7 +415,6 @@ pub fn write_brief(dir: &Path, stem: &str, content: &str) -> Result<PathBuf, Str
         ));
     }
 
-    // Bounded so a directory that refuses every name cannot loop forever.
     const MAX_SAME_STEM: u32 = 100;
     let mut claimed = Err(format!("no free name for {stem} in {}", dir.display()));
     for n in 1..=MAX_SAME_STEM {
@@ -472,9 +428,6 @@ pub fn write_brief(dir: &Path, stem: &str, content: &str) -> Result<PathBuf, Str
                 break;
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            // A filesystem without hard links (some FUSE mounts) refuses the
-            // link outright. Fall back to check-then-rename: racy between two
-            // hand-offs in the same second, but a hand-off still works there.
             Err(err)
                 if matches!(
                     err.kind(),
@@ -508,7 +461,6 @@ fn prune_briefs(dir: &Path, older_than: std::time::Duration) {
     };
     let now = std::time::SystemTime::now();
     for path in entries.flatten().map(|e| e.path()) {
-        // Temp files too: one left by a crash mid-write would otherwise stay.
         if !matches!(
             path.extension().and_then(|e| e.to_str()),
             Some("md" | "tmp")
@@ -545,10 +497,6 @@ pub fn brief_stem(unix_secs: u64, from: &str, to: &str) -> String {
     };
     format!("{unix_secs}-{}-to-{}", safe(from), safe(to))
 }
-
-// ---------------------------------------------------------------------------
-// Quota detection
-// ---------------------------------------------------------------------------
 
 /// Whether a session can still make progress. Three states: a transcript
 /// that cannot be read, or has no reply yet, is `Unknown` — never `Available`.
@@ -589,9 +537,6 @@ pub fn transcript_quota_state(path: &Path) -> QuotaState {
     }
 }
 
-/// How many lines from the bottom of the screen are searched for a marker. A
-/// quota message sits just above the prompt; anything higher is history, and
-/// matching it would re-raise a banner the user already dismissed.
 const MARKER_LINES: usize = 12;
 
 /// The line near the bottom of `screen` containing one of `markers`
@@ -660,7 +605,6 @@ mod tests {
         let c = read_jsonl_conversation(&path);
         assert_eq!(c.first_prompt.as_deref(), Some("Add AGY support"));
         assert_eq!(c.recent_prompts, ["Now the tests"]);
-        // The quota error is not mistaken for the last reply.
         assert_eq!(c.last_reply.as_deref(), Some("Half done."));
         assert_eq!(c.touched_files, ["/p/src/b.rs", "/p/src/a.rs"]);
     }
@@ -780,8 +724,7 @@ mod tests {
             session_id: Some("s1".into()),
             written_at: "2026-09-27 10:00".into(),
             conversation: Conversation {
-                // A fake key, not a credential: redaction must remove it.
-                first_prompt: Some("Use API_KEY=abcdefgh12345678 to call it".into()), // gitleaks:allow
+                first_prompt: Some("Use API_KEY=abcdefgh12345678 to call it".into()),
                 last_reply: Some("x".repeat(50_000)),
                 ..Conversation::default()
             },
@@ -873,7 +816,6 @@ mod tests {
         };
         let brief = render_brief(&input);
         assert!(brief.contains("## End of Agy's screen"));
-        // A fence in the content cannot close the brief's own fence.
         assert!(brief.contains("````\n```\nlast output\n````"), "{brief}");
     }
 
@@ -888,11 +830,8 @@ mod tests {
         let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&path), 0o600);
         assert_eq!(mode(&dir), 0o700);
-        // No temp file is left behind.
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
 
-        // A second brief with the same stem gets its own file rather than
-        // replacing the first, which a running tab's prompt still names.
         let second = write_brief(&dir, "1-claude-to-agy", "again").unwrap();
         assert_ne!(second, path);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello");
@@ -954,7 +893,6 @@ mod tests {
             }
         );
 
-        // A successful reply after the error means the quota came back.
         let recovered = write_transcript(dir.path(), "b", &[LIMIT_RECORD, reply]);
         assert_eq!(transcript_quota_state(&recovered), QuotaState::Available);
 
@@ -977,7 +915,6 @@ mod tests {
 
         let old = format!("RESOURCE_EXHAUSTED\n{}", "line\n".repeat(MARKER_LINES));
         assert_eq!(screen_quota_line(&old, &markers), None);
-        // A blank marker must not match everything.
         assert_eq!(screen_quota_line("anything", &[" ".to_string()]), None);
     }
 

@@ -1,30 +1,17 @@
-//! The first-start walkthrough: a welcome, then the agents (which are installed, which to use,
-//! who is signed in, and which new threads start on).
-//!
-//! Offered once per process when no settings file existed at launch
-//! ([`crate::config::TerminalConfig::is_first_run`]), and from Settings → General → Setup at any
-//! time. Its rows are the Agents page's own, so they apply on change like every setting; closing
-//! it saves the settings, which is what makes the next start not a first one.
-
 use agent_core::adapter::Driver;
 
 use super::agents_prefs::APPROVAL_GROUP_HELP;
 use super::*;
 
 thread_local! {
-    /// Set once the walkthrough has been offered, so a second window does not offer it again.
     static SETUP_OFFERED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 thread_local! {
-    /// Set once a walkthrough has closed. Until then a first run holds back the startup update
-    /// check, which the walkthrough starts when it closes.
     static SETUP_FINISHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 thread_local! {
-    /// A walkthrough offered on a first run is open. Process-wide: a window opened meanwhile
-    /// loads the config a setup switch already saved, as a normal start.
     static FIRST_RUN_SETUP_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -35,7 +22,6 @@ pub(super) fn holds_update_check(window_is_first_run: bool) -> bool {
         || (window_is_first_run && !SETUP_FINISHED.with(std::cell::Cell::get))
 }
 
-/// The navigation tag of the agents page.
 const AGENTS_TAG: &str = "agents";
 
 impl AgentTerminalWindow {
@@ -65,7 +51,6 @@ impl AgentTerminalWindow {
             .build();
 
         let nav = adw::NavigationView::new();
-        // The agents page waits in the pool; the welcome is the root, shown first.
         nav.add(&self.setup_agents_page(&dialog));
         nav.replace(&[self.setup_welcome_page(&nav)]);
         dialog.set_child(Some(&nav));
@@ -75,23 +60,16 @@ impl AgentTerminalWindow {
             obj,
             move |_| {
                 let imp = obj.imp();
-                // Written even when nothing changed: the file existing is what ends "first run".
-                // At once, not debounced, so a failure can be said while the window is up.
                 if !imp.save_config_now() {
                     imp.show_toast(
                         "Your settings could not be saved. Setup will return next start.",
                     );
                 }
-                // A first run held back the startup update check until now; it reads the switch
-                // as set here. Only the dialog that took the hold releases it: another window's
-                // re-run closing meanwhile must not.
                 if holds_update_check {
                     FIRST_RUN_SETUP_OPEN.with(|f| f.set(false));
                     SETUP_FINISHED.with(|f| f.set(true));
                     imp.check_updates_on_startup();
                 }
-                // The welcome screen is up when no CLI was found; an agent switched on or set up
-                // meanwhile shows on a fresh check.
                 if imp.no_cli.get() {
                     imp.check_again();
                 }
@@ -129,8 +107,6 @@ impl AgentTerminalWindow {
         let toolbar = adw::ToolbarView::new();
         toolbar.add_top_bar(&adw::HeaderBar::new());
         toolbar.set_content(Some(&status));
-        // In a bar of its own, like "Done" on the next page: always on screen and clear of the
-        // dialog's edge, not scrolled out of a short dialog with the page.
         start.set_margin_top(12);
         start.set_margin_bottom(12);
         toolbar.add_bottom_bar(&start);
@@ -226,7 +202,6 @@ mod tests {
             crate::config::TerminalConfig::load().is_first_run(),
             "an empty config home is a first run"
         );
-        // `load` writes nothing, so the file is still absent.
         assert!(!crate::config::TerminalConfig::config_path().exists());
         let app = adw::Application::builder()
             .application_id("org.test.SetupCloses")

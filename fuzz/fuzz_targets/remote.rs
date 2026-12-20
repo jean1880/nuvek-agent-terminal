@@ -1,4 +1,3 @@
-//! What another machine sends back, and a stored thread folder: read, never a panic.
 #![no_main]
 
 use agent_core::remote::{parse_probe, ThreadFolder};

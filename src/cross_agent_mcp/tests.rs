@@ -161,7 +161,6 @@ fn oversized_ids_reply_with_null_and_do_not_reach_sdk() {
 fn hello_is_eager_and_calls_multiplex_without_reordering_results() {
     runtime().block_on(async {
         let (_temp, listener, client) = listening_client(Instant::now());
-        // No tools/list or call has happened: hello must already arrive.
         let mut socket = tokio::time::timeout(Duration::from_millis(500), accept(&listener))
             .await
             .expect("eager hello");
@@ -231,7 +230,6 @@ fn losing_a_call_never_replays_it_and_reconnects_only_once() {
         );
         let mut reconnected = accept(&listener).await;
         client.ready().await.expect("reconnected");
-        // The mutation was not resent on reconnect.
         assert!(tokio::time::timeout(
             Duration::from_millis(50),
             test_support::read(&mut reconnected)
@@ -355,8 +353,6 @@ fn sdk_rejections_before_handler_registration_do_not_leak_cancellations() {
         write_json(&mut write, json!({"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":meta}})).await;
         assert!(read_json(&mut read).await.get("result").is_some());
         for id in 2..130 {
-            // Valid typed input reaches the SDK; missing mandatory 2026 metadata is rejected
-            // there, before Bridge::call_tool can create its Registration drop guard.
             write_json(&mut write, json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":"cross_agent_capabilities","arguments":{}}})).await;
             let reply = read_json(&mut read).await;
             assert_eq!(reply["id"], id);
@@ -432,7 +428,6 @@ fn discover_metadata_and_cancellation_work_without_initialize() {
 fn final_guard_replaces_oversized_errors_and_successes() {
     let mut error =
         agent_core::delegation::ToolError::new(ErrorCode::ProviderUnavailable, "provider refused");
-    // Simulate a faulty/newer supervisor bypassing its own constructor's detail bound.
     error.details = Some(json!({"untrusted": "x".repeat(MAX_FRAME)}));
     let result = super::error_result(error);
     let output = serde_json::to_value(result).expect("json");

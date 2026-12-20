@@ -1,11 +1,8 @@
-//! The verified runtime directory.
-
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use super::seam::RuntimeDir;
 
-/// The directory's name under `$XDG_RUNTIME_DIR`.
 const NAME: &str = "agent-terminal";
 
 /// `$XDG_RUNTIME_DIR/agent-terminal`, created `0700` if absent, then proven by `lstat`: a
@@ -70,7 +67,6 @@ mod tests {
         assert_eq!(dir.path(), tmp.path().join(NAME));
         let meta = std::fs::symlink_metadata(dir.path()).expect("lstat");
         assert_eq!(meta.mode() & 0o7777, 0o700);
-        // An existing good directory is accepted as it is.
         assert_eq!(verified_in(tmp.path(), uid), Ok(dir));
     }
 
@@ -100,7 +96,6 @@ mod tests {
     #[test]
     fn refuses_a_wrong_owner() {
         let tmp = tempfile::tempdir().expect("tempdir");
-        // Tests cannot chown, so the expected owner is another uid instead.
         let other = effective_uid().wrapping_add(1);
         let err = verified_in(tmp.path(), other).expect_err("owner refused");
         assert!(err.contains("not owned"), "{err}");

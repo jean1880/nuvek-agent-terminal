@@ -1,10 +1,3 @@
-//! Preferences → Diff Tool: the external viewer the "Open in …" buttons launch.
-//!
-//! A preset dropdown (Meld, KDiff3, VS Code, git difftool, Beyond Compare, Custom) and an
-//! editable argv field. The field is validated as it is typed ([`agent_kit::difftool::validate`])
-//! and an invalid value is never persisted. Both apply on change. Presets whose program is not
-//! installed are marked (found off the main thread, absolute locations only).
-
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -13,7 +6,6 @@ use agent_kit::difftool::{self, DiffTool, PRESETS};
 use super::*;
 use crate::diff_tool::DiffTools;
 
-/// Dropdown rows: "None", every preset, then "Custom".
 const NONE_INDEX: u32 = 0;
 const CUSTOM_INDEX: u32 = PRESETS.len() as u32 + 1;
 

@@ -1,9 +1,3 @@
-//! Every application accelerator in one place, and a test that no two actions share one.
-//!
-//! All shortcuts are application accelerators bound to window actions, so they are caught
-//! before VTE sees the key press. Anything handled by a controller on the terminal widget stops
-//! working the moment focus moves, which is exactly when a user reaches for copy or zoom.
-
 use gtk4::prelude::*;
 
 /// An action and the accelerators that activate it.
@@ -45,17 +39,12 @@ const COMMON: &[Binding] = &[
     ("win.toggle-drawer", &["<Ctrl>grave", "<Primary>J"]),
     ("win.preferences", &["<Primary>comma"]),
     ("win.shortcuts", &["<Primary>question"]),
-    // Both the shifted and unshifted key, so Ctrl+= works on layouts where + needs Shift.
     (
         "win.zoom-in",
         &["<Primary>plus", "<Primary>equal", "<Primary>KP_Add"],
     ),
     ("win.zoom-out", &["<Primary>minus", "<Primary>KP_Subtract"]),
     ("win.zoom-reset", &["<Primary>0", "<Primary>KP_0"]),
-    // Region cycling: the sidebar, the transcript, the composer, the drawer and the diff panel,
-    // whichever are shown. Bare F6 and Shift+F6 are matched by the window itself
-    // (`window/imp/regions.rs`), which leaves them to a focused terminal, so a terminal program
-    // keeps them; these work from a terminal too.
     ("win.focus-next-region", &["<Primary>F6"]),
     ("win.focus-previous-region", &["<Primary><Shift>F6"]),
     ("win.next-tab", &["<Primary>Tab", "<Primary>Page_Down"]),
@@ -77,9 +66,6 @@ fn all() -> Vec<(String, Vec<String>)> {
             )
         })
         .collect();
-    // Alt+1..9 select a tab by position; Alt+9 means "last", as is conventional, rather than
-    // the ninth tab specifically. Ctrl+Alt+N opens a tab as the Nth configured profile, in the
-    // current tab's directory.
     for n in 1..=9i32 {
         let index = if n == 9 { -1 } else { n - 1 };
         all.push((
@@ -119,9 +105,7 @@ pub fn apply(app: &impl IsA<gtk4::Application>) {
 #[cfg(test)]
 struct HandBound {
     accel: &'static str,
-    /// When it is live: it only competes with an accelerator while this holds.
     context: &'static str,
-    /// Where it is matched.
     site: &'static str,
 }
 
@@ -241,12 +225,9 @@ const HAND_BOUND: &[HandBound] = &[
     ),
 ];
 
-/// A hand-matched key that is allowed to equal an application accelerator, with the reason
-/// the two can never be live together. Empty: none does today.
 #[cfg(test)]
 const ALLOWED_OVERLAPS: &[(&str, &str, &str)] = &[];
 
-/// A known clash between two application accelerators. Empty: none does today.
 #[cfg(test)]
 const KNOWN_DUPLICATES: &[(&str, &str)] = &[];
 

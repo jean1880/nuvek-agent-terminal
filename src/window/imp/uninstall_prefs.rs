@@ -1,8 +1,3 @@
-//! Settings → General → Uninstall: what an uninstall removes, the "Remove Configuration and
-//! Data" choice (on by default; off when another installed copy shares the data), and the
-//! confirmation. The work itself waits until every window
-//! has closed (`crate::uninstall::after_quit`), so no agent or store write outlives the data.
-
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use gtk4::glib;
@@ -120,8 +115,6 @@ impl AgentTerminalWindow {
                         remove_data = data.is_active(),
                         "uninstall: confirmed in Settings, closing every window"
                     );
-                    // The dialog above already said running threads stop: no second question
-                    // that could leave the request waiting for an unrelated quit.
                     obj.imp().for_each_window(|window| {
                         window.close_confirmed.set(true);
                         window.obj().close();

@@ -1,18 +1,3 @@
-//! A chat thread's diffs: the baseline taken before each turn, and the [`DiffSource`] the thread's
-//! file-change cards ask.
-//!
-//! At each turn's start the working tree is recorded (a checkpoint, or a bare tree when
-//! checkpoints are off) off the main thread. Every file-change item that starts in the turn is
-//! tied to that baseline, so "View diff" compares the working file against the state BEFORE the
-//! turn, not against the previous checkpoint or HEAD.
-//!
-//! Ceilings:
-//! - The baseline is taken when the turn's start event arrives, a moment after the prompt is
-//!   sent; an edit made inside that moment is part of the baseline. Upgrade path: take it before
-//!   the prompt is written, holding the send.
-//! - Baselines live in memory, per item. After a restart, earlier turns' cards show the agent's
-//!   own edit (labelled so) rather than a checkpoint diff.
-
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -27,7 +12,6 @@ use super::threads::{off_main, wait_until};
 use crate::chat::{DiffAsk, DiffReply, DiffSource};
 use crate::diff_tool::{self, DiffTools, NewSide, OpenRequest};
 
-/// How long a card waits for a baseline that is still being taken.
 const BASE_WAIT: Duration = Duration::from_secs(10);
 
 /// The path an "Open in tool" request carries: a relative one is the thread's, so it is joined to
@@ -38,8 +22,6 @@ fn path_to_open(dir: &str, path: &str) -> String {
     if p.is_absolute() {
         path.to_owned()
     } else {
-        // A relative `dir` is the process's: made absolute first, or the repository root would
-        // read the joined path as its own.
         let dir = Path::new(dir)
             .canonicalize()
             .or_else(|_| std::env::current_dir().map(|cwd| cwd.join(dir)))
@@ -52,7 +34,6 @@ fn path_to_open(dir: &str, path: &str) -> String {
 #[derive(Default)]
 struct BaseSlot {
     state: RefCell<BaseState>,
-    /// The next turn's slot, once that turn starts: its baseline is where this turn ended.
     next: RefCell<Option<Rc<BaseSlot>>>,
 }
 
@@ -78,7 +59,6 @@ enum BaseState {
     #[default]
     Pending,
     Ready(TurnBase),
-    /// Not a repository, or git could not record the state.
     Unavailable,
 }
 
@@ -100,20 +80,14 @@ type Toast = Rc<dyn Fn(&str)>;
 /// The diff plumbing of one thread.
 pub(super) struct ThreadDiffs {
     dir: String,
-    /// The tab key checkpoints are filed under.
     key: u64,
     label: String,
     bases: RefCell<HashMap<String, Rc<BaseSlot>>>,
     current: RefCell<Option<Rc<BaseSlot>>>,
-    /// The session's baseline: the first turn's that could be taken. Never a checkpoint, so
-    /// none taken, skipped or pruned moves it.
     session: RefCell<Option<Rc<BaseSlot>>>,
     in_turn: Cell<bool>,
     toast: Toast,
-    /// Itself, so the async halves of the [`DiffSource`] methods can keep it alive.
     me: std::rc::Weak<ThreadDiffs>,
-    /// The thread's folder is on another machine: no baseline is ever taken (so no checkpoint
-    /// ref is made), a card shows only the agent's own edit, and nothing opens a local file.
     remote: bool,
 }
 
@@ -161,8 +135,6 @@ impl ThreadDiffs {
         if let Some(previous) = self.current.replace(Some(slot.clone())) {
             *previous.next.borrow_mut() = Some(slot.clone());
         }
-        // The first baseline taken is the session's; one that could not be taken (no repository
-        // then) gives way to the next turn's.
         {
             let mut session = self.session.borrow_mut();
             if session
@@ -267,7 +239,6 @@ impl DiffSource for ThreadDiffs {
     }
 
     fn open_location(&self, location: agent_kit::editor::Location, parent: gtk4::Widget) {
-        // A path from an agent on another machine names a file there, never this machine's.
         if self.remote {
             (self.toast)(agent_core::remote::NOT_ON_REMOTE);
             return;
@@ -291,7 +262,6 @@ impl DiffSource for ThreadDiffs {
             (self.toast)(diff_tool::NO_TOOL_HINT);
             return;
         };
-        // A multi-file edit (Codex) opens its first file; the diff panel lists the rest.
         let path = agent_kit::editdiff::paths_from_input(&ask.input)
             .into_iter()
             .next()
@@ -314,7 +284,6 @@ impl DiffSource for ThreadDiffs {
                 return;
             };
             let name = tool.name.clone();
-            // Resolving `dir` touches the filesystem, so it runs on a worker.
             let path =
                 match off_main("resolving the path", move || Ok(path_to_open(&dir, &path))).await {
                     Ok(path) => path,
@@ -477,7 +446,6 @@ mod tests {
             Path::new(&got),
             cwd.canonicalize().expect("canon").join("a.rs")
         );
-        // A relative dir that does not exist still anchors at the working directory.
         let got = path_to_open("no/such/dir", "a.rs");
         assert_eq!(Path::new(&got), cwd.join("no/such/dir/a.rs"));
     }
@@ -503,7 +471,7 @@ mod tests {
         let slot = Rc::new(BaseSlot::default());
         *d.current.borrow_mut() = Some(slot.clone());
         d.in_turn.set(true);
-        d.item_started("edit"); // binds even while the baseline is pending
+        d.item_started("edit");
         *slot.state.borrow_mut() = BaseState::Ready(TurnBase {
             toplevel: "/r".into(),
             rev: "first".into(),
@@ -513,7 +481,7 @@ mod tests {
             toplevel: "/r".into(),
             rev: "second".into(),
         });
-        d.item_started("edit"); // re-announced metadata keeps its original turn
+        d.item_started("edit");
         assert_eq!(
             glib::MainContext::new()
                 .block_on(d.base_of("edit"))
@@ -526,7 +494,6 @@ mod tests {
     #[test]
     fn a_file_change_is_tied_to_the_turn_it_started_in_and_a_restart_inside_it_changes_nothing() {
         let d = diffs();
-        // Before any turn there is no baseline to bind to.
         d.item_started("early");
         assert_eq!(d.bound_items(), 0);
 
@@ -539,7 +506,6 @@ mod tests {
         let first = d.bases.borrow().get("first").cloned().expect("bound");
         assert_eq!(first.ready().map(|b| b.rev), Some("aaaa".to_owned()));
 
-        // A second turn gets its own baseline; the first item keeps the old one.
         d.set_ready_for_test(TurnBase {
             toplevel: "/r".into(),
             rev: "bbbb".into(),
@@ -566,7 +532,7 @@ mod tests {
             rev: "aaaa".into(),
         });
         let before = d.current.borrow().clone().expect("current");
-        d.turn_started(true); // already in a turn: ignored
+        d.turn_started(true);
         let after = d.current.borrow().clone().expect("current");
         assert!(Rc::ptr_eq(&before, &after));
         d.turn_ended();

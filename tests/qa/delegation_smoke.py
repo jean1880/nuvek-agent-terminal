@@ -1,5 +1,3 @@
-"""Prompt-less MCP smoke of a built or installed binary, without a display or credentials."""
-
 import argparse
 import json
 import os
@@ -16,7 +14,6 @@ def smoke(binary):
     """Exercise the real entry point and SDK; an unbound bridge must fail closed."""
     with tempfile.TemporaryDirectory(prefix="agent-terminal-mcp-smoke-") as temporary:
         env = qa_env.isolated_env(Path(temporary))
-        # No DISPLAY, WAYLAND_DISPLAY, session bus or delegation credential is inherited.
         process = subprocess.Popen(
             [str(Path(binary).resolve()), "--cross-agent-mcp"], env=env,
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -59,10 +56,8 @@ def smoke(binary):
             send({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
             listed = receive()
             names = [tool["name"] for tool in listed.get("result", {}).get("tools", [])]
-            # The degraded tools: the ones that need no delegation (DEGRADED_TOOLS).
             if listed.get("id") != 2 or names != ["cross_agent_capabilities", "show_image"]:
                 raise ValueError("unbound bridge advertised privileged tools")
-            # Each still reaches no runtime, so each is refused.
             for request_id, name, arguments in [
                 (3, "cross_agent_capabilities", {}),
                 (4, "show_image", {"images": [{"path": "chart.png"}]}),
@@ -93,7 +88,7 @@ def smoke(binary):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Prompt-less MCP smoke of a built or installed binary, without a display or credentials.")
     parser.add_argument("binary", type=Path)
     args = parser.parse_args()
     print(json.dumps(smoke(args.binary), sort_keys=True))

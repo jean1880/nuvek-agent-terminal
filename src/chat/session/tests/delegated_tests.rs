@@ -1,7 +1,3 @@
-//! The session seam with fake delegation hooks, a fake child
-//! gate and publisher, and real adapters over deterministic fake processes. Nothing reaches a
-//! provider or the network.
-
 use super::super::scripted_tests::{minimal_env, recorded_frames, scripted_codex};
 use super::*;
 use crate::agent_proc::{ExitWatch, StopPhase};
@@ -15,8 +11,6 @@ use agent_core::delegation::scope::Scope;
 use agent_core::delegation::{AuthorityEpoch, MessageId, OperationId, RunId, WorkerId};
 use serde_json::{json, Value};
 
-// ---- fakes ----
-
 type Judge = dyn Fn(&str, &Value) -> GateVerdict;
 
 /// A child gate whose verdicts the test sets; it logs every call, in order.
@@ -24,7 +18,6 @@ struct TestGate {
     verdict: Box<Judge>,
     rules: Cell<bool>,
     log: RefCell<Vec<String>>,
-    /// What `root_bypass` answers: the root thread is in dangerous permissive mode.
     root_bypass: Cell<bool>,
 }
 
@@ -83,7 +76,6 @@ struct TestPublish {
     published: RefCell<Vec<Envelope>>,
     persisted: RefCell<Vec<Envelope>>,
     cancelled: RefCell<Vec<u64>>,
-    /// The run the worker is in, and that of each event persisted in a run of its own.
     scope: RefCell<Option<Scope>>,
     placed: RefCell<Vec<(Scope, Envelope)>>,
 }
@@ -124,18 +116,14 @@ struct TestHooks {
     staged: RefCell<Option<(u64, LaunchBinding)>>,
     asked: RefCell<Vec<(Driver, u64)>>,
     started: RefCell<Vec<(u64, Option<i32>, ExitWatch)>>,
-    /// Each stopping generation, with its own watch's phase at that moment.
     stopping: RefCell<Vec<(u64, Option<StopPhase>)>>,
     lines: RefCell<Vec<String>>,
     observed: Cell<usize>,
     turns: RefCell<Vec<String>>,
     modes: RefCell<Vec<Mode>>,
-    /// What `suspending` answers, and each generation it was asked about.
     allow_suspend: Cell<bool>,
     suspend_asks: RefCell<Vec<u64>>,
-    /// Each generation whose binding was released without a process.
     abandoned: RefCell<Vec<u64>>,
-    /// How often the session said the user stopped the turn from inside it.
     root_stops: Cell<usize>,
 }
 
@@ -229,8 +217,6 @@ impl DelegationHooks for TestHooks {
         self.modes.borrow_mut().push(effective);
     }
 }
-
-// ---- helpers ----
 
 fn worker(suffix: &str) -> WorkerId {
     WorkerId::from_suffix(suffix).expect("worker id")
@@ -403,8 +389,6 @@ fn stdin_has(ctx: &glib::MainContext, dir: &Path, needle: &str) -> bool {
     pump_until(ctx, 10, || stdin_log(dir).contains(needle))
 }
 
-// ---- delivery ----
-
 /// A task starts a turn as a stored `DelegatedMessage` (never a `UserMessage`), labelled
 /// for the agent as coming from another agent, through the child's publication boundary
 /// (never `store.append_event`), and never through the session's own queue.
@@ -432,7 +416,6 @@ fn a_delegated_task_starts_a_labelled_turn_and_is_never_a_user_message_or_queued
             "{sent}"
         );
         assert!(sent.ends_with("\nReview the parser\nsuccess"), "{sent}");
-        // Stored through the publisher, as delegated data with no label in it.
         let persisted = child.publish.persisted.borrow();
         let message = persisted
             .iter()
@@ -452,7 +435,6 @@ fn a_delegated_task_starts_a_labelled_turn_and_is_never_a_user_message_or_queued
             }
         )));
         drop(persisted);
-        // The store itself was never written for the child's events.
         let stored = child
             .store
             .events(&child.thread, None, 1_000)
@@ -507,7 +489,6 @@ fn a_workers_image_belongs_to_the_run_it_came_in() {
             unreachable!()
         };
         drop(placed);
-        // The same for a `show_image` call whose file was still being read.
         assert_eq!(child.session.show_agent_images(from, refs), Ok(1));
         let placed = child.publish.placed.borrow();
         assert_eq!(placed[1].0, scope("run000001"));
@@ -565,7 +546,6 @@ fn a_codex_worker_whose_sandbox_is_withdrawn_asks_again_from_its_next_turn() {
             child.sent("turn/start")[0]["params"]["approvalPolicy"],
             "on-request"
         );
-        // Turned off mid-run: the next turn asks for every command.
         live.set(false);
         assert_eq!(
             child
@@ -574,7 +554,6 @@ fn a_codex_worker_whose_sandbox_is_withdrawn_asks_again_from_its_next_turn() {
             DelegatedOutcome::TurnStarted
         );
         assert!(pump_until(ctx, 10, || completed(2)));
-        // Its read-back was told once, before that turn was sent.
         assert_eq!(withdrawn.get(), 1);
         let starts = child.sent("turn/start");
         assert_eq!(starts.len(), 2, "{starts:?}");
@@ -583,7 +562,6 @@ fn a_codex_worker_whose_sandbox_is_withdrawn_asks_again_from_its_next_turn() {
             starts[1]["params"]["sandboxPolicy"]["type"],
             "workspaceWrite"
         );
-        // Holding again changes nothing for this worker.
         live.set(true);
         let mut third = instruction(DeliveryPlan::StartTurn, "third\nsuccess");
         third.tag = "third".into();
@@ -647,7 +625,6 @@ fn delegated_input_that_cannot_be_written_now_is_refused_and_never_queued() {
         assert!(pump_until(ctx, 10, || !child.session.status().running_turn));
         assert!(!child.session.interrupt_run(), "nothing left to interrupt");
 
-        // Unnamed, a session records no message with no recipient: it refuses.
         *child.session.inner.worker.borrow_mut() = None;
         assert_eq!(
             child.session.deliver_delegated(task("x")),
@@ -714,7 +691,6 @@ fn a_refused_strict_steer_starts_no_new_turn() {
                 error: Some(_)
             }
         ));
-        // Give a fallback every chance to show itself: none comes.
         assert!(!pump_until(ctx, 1, || child.sent("turn/start").len() > 1));
         assert_eq!(child.sent("turn/start").len(), 1, "no new turn");
         assert_eq!(child.sent("turn/steer").len(), 2);
@@ -725,8 +701,6 @@ fn a_refused_strict_steer_starts_no_new_turn() {
         child.session.shutdown(false);
     });
 }
-
-// ---- inherited authority before every auto-allow ----
 
 /// The gate judges first. A denial is answered at once even when an Always rule
 /// matches the call; with the gate deferring but forbidding rules, the rule neither applies
@@ -806,7 +780,6 @@ fn an_ask_only_card_offers_no_grant_and_is_never_auto_allowed() {
             offered(&seen, "r1"),
             vec![Decision::Allow, Decision::Deny, Decision::Cancel]
         );
-        // Asked to keep a rule anyway, it allows once and keeps nothing.
         session.respond_approval("r1", Decision::AllowForSession);
         assert_eq!(resolution(&seen, "r1"), Some(Decision::Allow));
         assert_eq!(session.inner.session_rules.borrow().rules.len(), 1);
@@ -852,7 +825,6 @@ done"#;
         assert!(!publish.persisted.borrow().iter().any(told));
         assert!(!session.status().running_turn, "no turn for it");
 
-        // Given up on: an error, and the answer that comes after all reaches nobody.
         assert!(ask("late"));
         let id = format!("ctl-{}", session.inner.ctl_seq.get());
         session.inner.give_up_control(&id);
@@ -1016,7 +988,7 @@ fn a_rule_is_rechecked_when_it_would_be_kept() {
         let (session, seen) = claude_child(ctx, tmp.path(), Mode::Ask, gate.clone());
         feed(&session, &can_use_tool("r1", "touch b.tmp"));
         assert!(offered(&seen, "r1").contains(&Decision::AllowForSession));
-        gate.rules.set(false); // the parent was restricted meanwhile
+        gate.rules.set(false);
         session.respond_approval("r1", Decision::AllowForSession);
         assert_eq!(resolution(&seen, "r1"), Some(Decision::Allow));
         assert!(session.inner.session_rules.borrow().rules.is_empty());
@@ -1144,8 +1116,6 @@ fn agy_final_launch_guard_holds_writes_and_records_only_actual_generation_facts(
                 };
                 assert!(stdin_has(ctx, tmp.path(), expected));
                 if outcome == 2 {
-                    // The rebound start's held writes never reach the replacement; the user's
-                    // message behind them does, once, encoded afresh, ahead of the newer one.
                     let stdin =
                         std::fs::read_to_string(tmp.path().join("stdin.log")).expect("input");
                     let held = "held during final launch check";
@@ -1235,8 +1205,6 @@ fn a_refused_launch_keeps_its_message_and_sends_it_first_next_time() {
         };
         assert!(kept_notice(), "the user is told the message was kept");
 
-        // The cause is fixed: the next message starts the agent, the kept one goes first, and
-        // the new one waits behind it (this agent never ends its turn).
         hooks.refuse_spawn.set(false);
         session.send_prompt("the next message");
         let stdin = tmp.path().join("stdin.log");
@@ -1311,7 +1279,6 @@ fn a_torn_down_start_keeps_its_message_and_a_user_stop_drops_it() {
         );
         assert!(!written().contains("sent after it"), "{:?}", written());
 
-        // The user's stop of a start still waiting drops what it held.
         let tmp = tempfile::tempdir().expect("tmp");
         let hooks = Rc::new(TestHooks::default());
         hooks.hold_spawn.set(true);
@@ -1510,7 +1477,6 @@ fn plan_denies_edit_exec_and_unknown_for_codex() {
                 gate.log.borrow().iter().any(|c| c.starts_with("judge ")),
                 "{scenario}"
             );
-            // The scripted server saw the decline and finished the turn.
             assert!(
                 pump_until(ctx, 10, || !child.session.status().running_turn),
                 "{scenario}: {:?}",
@@ -1520,8 +1486,6 @@ fn plan_denies_edit_exec_and_unknown_for_codex() {
         });
     }
 }
-
-// ---- modes ----
 
 #[test]
 fn a_child_never_leaves_its_task_mode_nor_enters_bypass() {
@@ -1562,7 +1526,6 @@ fn a_codex_ask_child_requests_workspace_write_and_reads_it_back() {
         let start = &child.sent("thread/start")[0];
         assert_eq!(start["params"]["approvalPolicy"], "untrusted");
         assert_eq!(start["params"]["sandbox"], "workspace-write");
-        // The fake server answers on its own time: wait for the reply rather than race it.
         let reply = || {
             child
                 .frames()
@@ -1586,8 +1549,6 @@ fn a_codex_ask_child_requests_workspace_write_and_reads_it_back() {
         child.session.shutdown(false);
     });
 }
-
-// ---- root isolation ----
 
 /// A child's turn, model change and usage reach its own sink and publisher only; the
 /// root session's state, sink and store are untouched.
@@ -1666,8 +1627,6 @@ fn a_child_turn_model_change_and_usage_never_touch_the_root() {
     });
 }
 
-// ---- generations, exit watches and rebinds ----
-
 /// One watch per generation, kept until that generation is seen to exit; `process_stopping`
 /// (the synthetic stop) runs once per generation, before the exit, and frees nothing; a rebind
 /// starts nothing until `rebind_start`, and the next generation asks for its own binding.
@@ -1703,7 +1662,6 @@ fn every_generation_keeps_its_exit_watch_until_it_has_exited() {
             "kept until it has exited"
         );
 
-        // While rebinding nothing starts: a prompt waits, a delegated input is refused.
         child.session.send_prompt("success");
         assert!(!child.session.status().alive);
         assert_eq!(child.session.inner.queued_prompts.borrow().len(), 1);
@@ -1712,7 +1670,6 @@ fn every_generation_keeps_its_exit_watch_until_it_has_exited() {
             DelegatedOutcome::Refused(agent_core::delegation::ErrorCode::RuntimeUnavailable)
         );
         assert_eq!(child.session.inner.queued_prompts.borrow().len(), 1);
-        // A second stop of the same generation reports nothing again.
         child.session.inner.stop_current();
         assert_eq!(hooks.stopping.borrow().len(), 1);
 
@@ -1724,12 +1681,10 @@ fn every_generation_keeps_its_exit_watch_until_it_has_exited() {
         assert_eq!(hooks.asked.borrow().last(), Some(&(Driver::Codex, 2)));
         assert_eq!(hooks.started.borrow().len(), 2);
         assert_eq!(child.session.exit_watches().len(), 1);
-        // The queued prompt went out on the new generation.
         assert!(pump_until(ctx, 10, || !child.sent("turn/start").is_empty()));
         assert!(pump_until(ctx, 10, || !child.session.status().running_turn));
         assert!(child.session.inner.queued_prompts.borrow().is_empty());
 
-        // Two generations alive at once are both returned (a rebind leftover).
         let old = child.session.exit_watch().expect("generation 2");
         child.session.inner.stop_current();
         child.session.inner.rebinding.set(false);
@@ -1845,7 +1800,6 @@ fn the_staged_binding_is_used_once_and_inherited_credentials_are_stripped() {
             args.trim_end().ends_with("--mcp-config /run/overlay.json"),
             "{args}"
         );
-        // A reopened principal starts above its persisted floor; generation 9 has no binding.
         let spec = session.launch_spec();
         assert!(!spec.argv.iter().any(|a| a == "--mcp-config"));
         assert!(!spec
@@ -1989,7 +1943,6 @@ fn an_approval_cards_stop_turn_tells_the_hooks_the_root_stopped() {
             Event::TurnCompleted { .. }
         ))));
 
-        // Claude's card.
         feed(&session, &can_use_tool("r1", "touch a"));
         session.respond_approval("r1", Decision::Deny);
         assert_eq!(resolution(&seen, "r1"), Some(Decision::Deny));
@@ -2113,27 +2066,23 @@ fn a_thread_continues_after_its_limit_only_when_idle_and_restarts_a_gone_agent()
         session.send_prompt("first");
         assert!(pump_until(ctx, 10, || idle(&session)));
 
-        // A running turn is never cut into.
         session.send_prompt("second");
         assert!(session.status().running_turn);
         assert_eq!(session.continue_after_limit(), ContinueOutcome::Busy);
         assert_eq!(notices(), 0);
         assert!(pump_until(ctx, 10, || idle(&session)));
 
-        // Idle: sent, with its notice.
         assert_eq!(session.continue_after_limit(), ContinueOutcome::Started);
         assert_eq!(notices(), 1);
         assert!(pump_until(ctx, 10, || continued() == 1));
         assert!(pump_until(ctx, 10, || idle(&session)));
 
-        // A process that is gone is started again for it.
         session.inner.stop_current();
         assert!(pump_until(ctx, 10, || !session.status().alive));
         assert_eq!(session.continue_after_limit(), ContinueOutcome::Started);
         assert!(pump_until(ctx, 10, || continued() == 2));
         assert!(pump_until(ctx, 10, || idle(&session)));
 
-        // A root the user stopped never continues on its own.
         session.inner.stopped_by_user.set(true);
         assert_eq!(session.continue_after_limit(), ContinueOutcome::Refused);
         assert_eq!(notices(), 2);
@@ -2152,7 +2101,6 @@ fn a_dropped_continuation_takes_back_only_its_own_kept_copy() {
         let store = Rc::new(Store::open_in_memory().expect("store"));
         let thread = fresh(&store, &dir.path().to_string_lossy());
         let (sink, _seen) = make_sink();
-        // Exits before its init, and the exit is not handled yet: a write goes nowhere.
         let open = scripted(dir.path(), "IFS= read -r handshake\nsleep 4 & exit 1");
         let session = ChatSession::with_env(
             Box::new(agent_core::claude::ClaudeAdapter::new()),

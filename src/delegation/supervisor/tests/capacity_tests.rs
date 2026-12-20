@@ -1,5 +1,3 @@
-//! How many workers run is never limited: every spawn starts its own process, and nothing is
-//! stopped to make room or for being idle.
 use super::*;
 use crate::chat::ChatBackend;
 
@@ -84,7 +82,6 @@ fn the_setting_turned_off_while_a_launch_is_prepared_starts_the_worker_asking() 
             let (sup, root) = (sup.clone(), root.clone());
             run_beside(async move { sup.spawn_worker(&root, request).await })
         };
-        // At the launch barrier, past its last check before it: eligible, and still sandboxed.
         pump_until(|| !sup.state.borrow().child_specs.is_empty()).await;
         glib::timeout_future(Duration::from_millis(50)).await;
         assert!(sup
@@ -94,7 +91,6 @@ fn the_setting_turned_off_while_a_launch_is_prepared_starts_the_worker_asking() 
             .values()
             .all(|spec| spec.sandboxed.is_some()));
         assert!(launches().is_empty());
-        // Turned off (the switch's callback with it) while the launch is held.
         TEST_SANDBOX.with(|s| s.set(false));
         crate::delegation::withdraw_worker_sandboxes();
         hold.set(false);
@@ -107,7 +103,6 @@ fn the_setting_turned_off_while_a_launch_is_prepared_starts_the_worker_asking() 
             w.row.state == "completed" && w.run.is_none() && !w.generations.is_empty()
         })
         .await;
-        // Started without its sandbox, read back so, and recorded so.
         assert_eq!(launches(), vec![false]);
         assert_eq!(sup.state.borrow().child_specs[&worker].sandboxed, None);
         stop(&sup).await;
@@ -144,14 +139,12 @@ fn a_plugin_folder_in_the_workers_environment_starts_it_asking() {
             assert_ne!(w.row.state, "failed", "{:?}", w.row.delegation_reason);
             w.row.state == "completed" && w.run.is_none() && !w.generations.is_empty()
         };
-        // Eligible at spawn; the plugin folder appears while its launch is prepared.
         let hold = Rc::new(std::cell::Cell::new(true));
         sup.state.borrow_mut().hold_launch = Some(hold.clone());
         let out = {
             let (sup, root, request) = (sup.clone(), root.clone(), request("env-at-launch"));
             run_beside(async move { sup.spawn_worker(&root, request).await })
         };
-        // At the launch barrier, past its last check before it: still sandboxed.
         pump_until(|| !sup.state.borrow().child_specs.is_empty()).await;
         glib::timeout_future(Duration::from_millis(50)).await;
         assert!(sup
@@ -167,7 +160,6 @@ fn a_plugin_folder_in_the_workers_environment_starts_it_asking() {
         pump_until(|| finished(&worker)).await;
         assert_eq!(launches(), vec![false]);
         assert_eq!(sup.state.borrow().child_specs[&worker].sandboxed, None);
-        // Named before the spawn: never eligible.
         sup.state.borrow_mut().hold_launch = None;
         let later = spawned(
             &sup.spawn_worker(&root, request("env-at-spawn"))
@@ -196,7 +188,6 @@ fn a_launch_waits_out_a_siblings_revocation_instead_of_failing() {
                     .await
             })
         };
-        // The launch about to be prepared.
         pump_until(|| {
             sup.state
                 .borrow()
@@ -205,9 +196,7 @@ fn a_launch_waits_out_a_siblings_revocation_instead_of_failing() {
                 .any(Option::is_some)
         })
         .await;
-        // Past its slot and settled epoch, it now waits at the launch barrier.
         glib::timeout_future(Duration::from_millis(30)).await;
-        // A sibling's close is latched and not yet committed as the launch is prepared.
         sup.state
             .borrow_mut()
             .roots
@@ -227,7 +216,6 @@ fn a_launch_waits_out_a_siblings_revocation_instead_of_failing() {
             !any_child_live(),
             "it waits while the revocation is committed"
         );
-        // Committed, covering neither the root nor the worker.
         sup.state
             .borrow_mut()
             .roots
@@ -284,7 +272,6 @@ fn managed_settings_that_could_loosen_it_rule_a_claude_plan_workers_commands_out
             sup.state.borrow().workers[&root].driver,
             agent_core::adapter::Driver::Claude
         );
-        // Harmless managed settings: eligible.
         std::fs::write(&file, r#"{"sandbox":{"enabled":true}}"#).unwrap();
         let first = spawned(
             &sup.spawn_worker(&root, spawn_request("managed-ok"))
@@ -295,7 +282,6 @@ fn managed_settings_that_could_loosen_it_rule_a_claude_plan_workers_commands_out
             sup.state.borrow().child_specs[&first].sandboxed,
             Some(SandboxedCommands { network: false })
         );
-        // A drop-in that turns the filesystem rules off: a new plan worker is ruled out.
         std::fs::create_dir(&dir_d).unwrap();
         std::fs::write(
             dir_d.join("50-loose.json"),
@@ -308,11 +294,9 @@ fn managed_settings_that_could_loosen_it_rule_a_claude_plan_workers_commands_out
                 .expect("spawn"),
         );
         assert_eq!(sup.state.borrow().child_specs[&second].sandboxed, None);
-        // The earlier worker's next process: narrowed by the same verdict.
         let mut spec = sup.state.borrow().child_specs[&first].clone();
         sup.narrow_sandbox(&mut spec);
         assert_eq!(spec.sandboxed, None);
-        // An unparseable document rules it out too.
         std::fs::write(dir_d.join("50-loose.json"), "{").unwrap();
         let third = spawned(
             &sup.spawn_worker(&root, spawn_request("managed-broken"))

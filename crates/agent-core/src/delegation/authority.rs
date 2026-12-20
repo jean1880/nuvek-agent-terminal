@@ -1,6 +1,3 @@
-//! Authority: task modes, the live mode ceiling, depth, workspace rules,
-//! Inherited authority and the revocation table.
-
 use serde::{Deserialize, Serialize};
 
 use super::error::ErrorCode;
@@ -54,11 +51,8 @@ impl TaskMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
-    /// Change files in its worktree.
     Edit,
-    /// Run shell commands.
     Exec,
-    /// Fetch or search the web.
     Network,
 }
 
@@ -250,7 +244,6 @@ pub struct InheritedAuthority {
     pub parent: Option<WorkerId>,
     pub epoch: AuthorityEpoch,
     pub policy_revision: u64,
-    /// The worker's effective mode, which is the ceiling for what it starts.
     pub mode_ceiling: Mode,
     pub depth: u8,
     pub workspace: WorkspaceScope,
@@ -312,16 +305,10 @@ impl InheritedAuthority {
 /// An event that may revoke credentials.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RevocationEvent {
-    /// The user stopped the root.
     RootStop,
-    /// The user narrowed the root's mode.
-    RootRestriction {
-        new_mode: Mode,
-    },
-    /// The user widened the root's mode: no bump.
+    RootRestriction { new_mode: Mode },
     RootWidening,
     Close(WorkerId),
-    /// The observed exit of a worker's process generation.
     GenerationExited(WorkerId),
     AppShutdown,
 }
@@ -352,16 +339,11 @@ pub enum RevocationScope {
 /// What a revocation does. The caller applies it (connections get `revoked`, then close).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevocationEffect {
-    /// Bump the root's authority epoch once.
     pub bump: bool,
     pub scope: RevocationScope,
-    /// Workers whose current token dies.
     pub kill_tokens: Vec<WorkerId>,
-    /// Workers whose runs are interrupted and processes stopped.
     pub stop_processes: Vec<WorkerId>,
-    /// Workers marked `restricted` (no automatic rebind; sends refused; still readable).
     pub mark_restricted: Vec<WorkerId>,
-    /// The root's own token stays valid.
     pub keep_root_token: bool,
 }
 
@@ -486,7 +468,6 @@ mod tests {
             assert!(c.fits(TaskMode::Ask) && c.fits(TaskMode::AcceptEdits));
             assert_eq!(serde_json::to_value(c).ok(), Some(c.as_str().into()));
         }
-        // A plan child can only be granted the network.
         assert_eq!(capabilities_allowed(TaskMode::Plan, &[Network]), Ok(()));
         assert_eq!(
             capabilities_allowed(TaskMode::Plan, &[Network, Exec]),
@@ -494,13 +475,11 @@ mod tests {
         );
         assert_eq!(capabilities_allowed(TaskMode::Ask, &[Edit, Exec]), Ok(()));
 
-        // A parent with no declaration passes on whatever the child asks for, or nothing.
         assert_eq!(inherit_capabilities(None, None, TaskMode::Ask), Ok(None));
         assert_eq!(
             inherit_capabilities(None, Some(vec![Exec]), TaskMode::Ask),
             Ok(Some(vec![Exec]))
         );
-        // A restricted parent's limits reach its child, cut to the child's mode.
         assert_eq!(
             inherit_capabilities(Some(&[Edit, Network]), None, TaskMode::Plan),
             Ok(Some(vec![Network]))
@@ -643,7 +622,6 @@ mod tests {
 
     #[test]
     fn delivery_allowed_applies_the_ceiling_to_every_parent_to_child_kind() {
-        // A Plan sender to an accept_edits child: refused for instruction and reply alike.
         for kind in [MessageKind::Instruction, MessageKind::Reply] {
             assert_eq!(
                 delivery_allowed(
@@ -676,8 +654,6 @@ mod tests {
                 assert_eq!(r, expected, "{dir:?} {kind:?}");
             }
         }
-        // Peer sends obey the sender's mode ceiling for every kind: a Plan worker cannot
-        // message a writing sibling, while a Plan→Plan peer send is allowed.
         for kind in kinds {
             assert_eq!(
                 delivery_allowed(Direction::Peer, kind, Mode::Plan, Some(TaskMode::Ask)),
@@ -715,7 +691,6 @@ mod tests {
                 "unknown recipient mode peer {kind:?}"
             );
         }
-        // A child→parent report is judged by kind only.
         assert_eq!(
             delivery_allowed(
                 Direction::ChildToParent,
@@ -725,7 +700,6 @@ mod tests {
             ),
             Ok(())
         );
-        // An unknown recipient mode is refused.
         assert_eq!(
             delivery_allowed(
                 Direction::ParentToChild,
@@ -740,7 +714,6 @@ mod tests {
     #[test]
     fn peer_instructions_cannot_launder_declared_capabilities() {
         use Capability::{Edit, Exec, Network};
-        // No-edit sender cannot instruct an edit-capable sibling.
         assert_eq!(
             peer_capabilities_allowed(
                 Direction::Peer,
@@ -763,7 +736,6 @@ mod tests {
             ),
             Err(ErrorCode::AuthorityDenied)
         );
-        // Non-instruction peer messages are judged by mode ceiling only.
         for kind in [
             MessageKind::Question,
             MessageKind::Report,
@@ -782,7 +754,6 @@ mod tests {
                 "{kind:?}"
             );
         }
-        // Sender covering recipient's effective capabilities is allowed.
         assert_eq!(
             peer_capabilities_allowed(
                 Direction::Peer,
@@ -805,8 +776,6 @@ mod tests {
             ),
             Ok(())
         );
-        // A plan sender with nothing declared has no network, so it cannot drive a plan
-        // sibling declared network; an undeclared plan sibling it may instruct.
         assert_eq!(
             peer_capabilities_allowed(
                 Direction::Peer,

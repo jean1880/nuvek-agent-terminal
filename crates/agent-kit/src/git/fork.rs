@@ -1,22 +1,3 @@
-//! A fork's baseline: the source's working tree when the fork was made, so each side of a
-//! comparison can show what it changed since then.
-//!
-//! [`take_fork_baseline`] snapshots the folder exactly as a turn checkpoint does
-//! ([`snapshot_tree`]: through a private index, skipping secret-looking, oversized and nested
-//! untracked files, never touching the user's index, HEAD, working tree or stash) and records
-//! the tree as a commit under the checkpoint identity. Once the fork's thread is stored,
-//! [`keep_fork_baseline`] points `refs/agent-terminal/fork/<thread>` at it, created with an
-//! empty old value so nothing is overwritten; until then the commit is only unreferenced, which
-//! git keeps for weeks. The ref is never pruned by age ([`super::refs_to_prune`]) and goes with
-//! its thread ([`drop_fork_baseline`]), or with every other `refs/agent-terminal/*` ref at
-//! uninstall.
-//!
-//! [`fork_changes`] is one side of a comparison: a fresh snapshot of the side's folder diffed
-//! against the baseline tree, tree to tree ([`super::diff_trees`]: git's own diff, no external
-//! diff or textconv driver, capped as the diff panel is).
-//!
-//! Everything here shells out to git and blocks: call it off the main thread.
-
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
@@ -31,16 +12,12 @@ use super::{
     MAX_SKIPPED_IN_MESSAGE, QUERY_TIMEOUT_SECS, REF_ROOT, SNAPSHOT_CONFIG, SNAPSHOT_TIMEOUT_SECS,
 };
 
-/// Laying a snapshot into a new worktree writes the whole tree: far beyond a query's budget.
 const LAY_IN_TIMEOUT_SECS: u64 = 120;
 
-/// Where fork baselines live: `refs/agent-terminal/fork/<thread>`, under [`REF_ROOT`].
 pub const FORK_REF_ROOT: &str = "refs/agent-terminal/fork";
 
-/// Most characters of a thread id a ref is named for (a thread id is a UUID).
 const MAX_THREAD_ID: usize = 64;
 
-/// Each snapshot's private index is its own: comparisons and forks may run at once.
 static SNAPSHOTS: AtomicU64 = AtomicU64::new(0);
 
 /// The baseline ref of fork thread `thread`; `None` for an id that could not safely name a ref
@@ -65,24 +42,17 @@ pub fn is_fork_ref(refname: &str) -> bool {
 /// A baseline taken at a fork ([`take_fork_baseline`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForkBaseline {
-    /// The working tree it was taken in, where its ref goes.
     pub toplevel: PathBuf,
     pub tree: String,
-    /// The commit recording `tree` (on top of HEAD, under the checkpoint identity).
     pub commit: String,
-    /// Untracked files left out, as a checkpoint leaves them out.
     pub skipped: Vec<Skipped>,
-    /// HEAD as read again once the snapshot was taken (`None` before the first commit): a
-    /// caller that needs the snapshot to be of one commit compares it with what it planned.
     pub head: Option<String>,
 }
 
 /// What [`take_fork_baseline`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BaselineOutcome {
-    /// The folder is not in a repository (or git is not installed).
     NotRepo,
-    /// The index was locked (most likely the agent, mid-commit): no baseline.
     Busy,
     Taken(ForkBaseline),
 }
@@ -191,7 +161,6 @@ pub fn drop_fork_baseline(dir: &Path, thread: &str, commit: &str) -> Result<bool
         }
     });
     if let Err(err) = delete_ref(&repo, &refname, Some(commit)) {
-        // Moved since it was read: not the fork's to delete any more.
         return match resolve(&repo, &refname)?.as_deref() {
             Some(now) if now == commit => Err(err),
             _ => Ok(false),
@@ -217,7 +186,6 @@ fn head_only_paths(source: &Path, worktree: &Path, tree: &str) -> Result<Vec<OsS
             paths.insert(path.to_vec());
         }
     }
-    // `ls-files -v`: a lowercase tag is assume-unchanged, `S` skip-worktree.
     let flagged = git_raw(
         source,
         SNAPSHOT_CONFIG
@@ -281,7 +249,6 @@ fn with_entries_from(
         &env,
         LAY_IN_TIMEOUT_SECS,
     )?;
-    // A mode of 0 removes the path; its object id must still be one of the right length.
     let removed = "0".repeat(tree.len());
     let mut input = Vec::new();
     for batch in super::update_index_batches(paths) {
@@ -340,12 +307,8 @@ fn is_separate_worktree(fork: &RepoInfo, worktree: &Path, source: &RepoInfo) -> 
 /// What [`lay_in_fork_worktree`] laid in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaidIn {
-    /// The tree laid in: the snapshot, with HEAD's content at the paths that take it.
     pub tree: String,
-    /// That tree recorded as a commit on top of HEAD (the checkpoint identity, on no branch):
-    /// the fork's baseline, which its ref keeps and its changes are compared against.
     pub commit: String,
-    /// The paths that took HEAD's content (or were left out where HEAD has none).
     pub from_head: Vec<String>,
 }
 
@@ -371,8 +334,6 @@ pub fn lay_in_fork_worktree(source: &Path, worktree: &Path, tree: &str) -> Resul
     let fork = discover(worktree)
         .map_err(not_copied)?
         .ok_or_else(|| not_copied("the new worktree is not a git working tree".to_owned()))?;
-    // Only a working tree of its own, at exactly that folder, is ever rewritten: never the
-    // user's checkout, nor a folder inside it.
     if !is_separate_worktree(&fork, worktree, &source) {
         return Err(not_copied(format!(
             "{} is not a worktree of its own (its working tree is {}), so nothing was written \
@@ -383,11 +344,9 @@ pub fn lay_in_fork_worktree(source: &Path, worktree: &Path, tree: &str) -> Resul
     }
     let head_only = head_only_paths(&source.toplevel, &fork.toplevel, tree).map_err(not_copied)?;
     let dir = fork.toplevel.as_path();
-    // The tree to lay in, made in a private index of the fork's own git directory.
     let laid = with_entries_from(&fork, tree, "HEAD", &head_only).map_err(not_copied)?;
     let commit = commit_tree(&fork, &laid, fork.head.as_deref(), &baseline_message(&[]))
         .map_err(not_copied)?;
-    // The working tree to the snapshot, then the index back to HEAD: the work is uncommitted.
     git_raw(
         dir,
         ["read-tree", "-u", "--reset", &laid],
@@ -414,16 +373,9 @@ pub fn lay_in_fork_worktree(source: &Path, worktree: &Path, tree: &str) -> Resul
 /// One side of a fork comparison ([`fork_changes`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForkChanges {
-    /// The folder is not in a repository (or git is not installed).
     NotRepo,
-    /// Why there is nothing to show.
     Unavailable(String),
-    /// The side's working tree now, against the baseline.
-    Ready {
-        /// The working tree the side is in: two sides in one are one folder's changes.
-        toplevel: PathBuf,
-        diff: TabDiff,
-    },
+    Ready { toplevel: PathBuf, diff: TabDiff },
 }
 
 /// What changed in the working tree `dir` is in since `base_tree` (a fork's baseline): a fresh
@@ -471,7 +423,6 @@ pub fn fork_changes(
             ))
         }
     };
-    // What the baseline holds at the paths not compared, on this side too: no difference there.
     let skipped: Vec<OsString> = not_compared.iter().map(OsString::from).collect();
     let now = with_entries_from(&repo, &now, base, &skipped)?;
     let diff = diff_trees(&repo, base, &now)?;
@@ -489,7 +440,6 @@ mod tests {
     use std::fs;
 
     thread_local! {
-        /// Runs between `drop_fork_baseline`'s check and its delete, to move the ref.
         pub(super) static BEFORE_DELETE: std::cell::RefCell<Option<Box<dyn Fn()>>> =
             const { std::cell::RefCell::new(None) };
     }
@@ -534,7 +484,6 @@ mod tests {
         let id = "0f8fad5b-d9cb-469f-a165-70867728950e";
         let name = fork_ref(id).expect("a uuid names a ref");
         assert_eq!(name, format!("refs/agent-terminal/fork/{id}"));
-        // Uninstall removes everything under the app's root.
         assert!(name.starts_with(&format!("{REF_ROOT}/")));
         assert!(is_fork_ref(&name));
         for bad in [
@@ -638,7 +587,6 @@ mod tests {
     fn fork_baseline_leaves_head_index_and_stash_alone() {
         let Some(tmp) = repo() else { return };
         let dir = tmp.path();
-        // Staged, unstaged and untracked work, and a stash entry of the user's.
         fs::write(dir.join("b.txt"), "stashed\n").unwrap();
         sh(dir, &["stash", "push", "-q", "-m", "mine"]);
         fs::write(dir.join("a.txt"), "staged\n").unwrap();
@@ -686,7 +634,6 @@ mod tests {
             "",
             "no ref before the fork's thread exists"
         );
-        // The private index is gone.
         let work = dir.join(".git/agent-terminal");
         assert!(fs::read_dir(&work).map_or(true, |mut d| d.next().is_none()));
 
@@ -699,21 +646,17 @@ mod tests {
         );
         let refname = fork_ref(thread).unwrap();
         assert_eq!(sh(dir, &["rev-parse", &refname]), baseline.commit);
-        // Created with an empty old value: a second fork's ref of that name is refused.
         fs::write(dir.join("other.txt"), "other\n").unwrap();
         let other = taken(take_fork_baseline(dir).unwrap());
         fs::remove_file(dir.join("other.txt")).unwrap();
         assert!(keep_fork_baseline(dir, thread, &other.commit).is_err());
         assert_eq!(sh(dir, &["rev-parse", &refname]), baseline.commit);
-        // HEAD and the branch never moved; the stash is the user's one entry.
         assert_eq!(sh(dir, &["rev-parse", "HEAD"]), head);
         assert_eq!(sh(dir, &["stash", "list"]).lines().count(), 1);
-        // It is a checkpoint-namespace ref that the checkpoint listing sees but never prunes.
         let listed = list_refs(&discover(dir).unwrap().unwrap()).unwrap();
         assert!(listed.iter().any(|e| e.refname == refname));
         assert!(refs_to_prune(&listed, 0, 0, u64::MAX).is_empty());
 
-        // Deleted with its thread, and only while it is still the fork's.
         assert!(!drop_fork_baseline(dir, thread, &other.commit).unwrap());
         assert_eq!(sh(dir, &["rev-parse", &refname]), baseline.commit);
         assert!(drop_fork_baseline(dir, thread, &baseline.commit).unwrap());
@@ -740,7 +683,6 @@ mod tests {
             );
             assert!(baseline.skipped.iter().any(|s| s.path == skipped_name));
         }
-        // And the diff since the fork never brings it in either.
         fs::write(dir.join("later.pem"), "pem\n").unwrap();
         let (_, diff) = ready(fork_changes(dir, Some(&baseline.tree), &[]).unwrap());
         assert!(diff.stats.is_empty(), "{:?}", paths(&diff));
@@ -771,7 +713,6 @@ mod tests {
         let dir = tmp.path();
         fs::write(dir.join("a.txt"), "before the fork\n").unwrap();
         let baseline = taken(take_fork_baseline(dir).unwrap());
-        // An external diff and a textconv driver that would leave a mark if they ran.
         let mark = dir.join(".git/driver-ran");
         let script = format!("touch '{}'; echo DRIVER", mark.display());
         sh(dir, &["config", "diff.external", &script]);
@@ -790,8 +731,6 @@ mod tests {
             "reading the changes touched the user's state"
         );
         assert_eq!(toplevel, discover(dir).unwrap().unwrap().toplevel);
-        // What was there at the fork (a.txt's first edit) is not counted; the commit made
-        // since is (its .gitattributes), being part of the tree now.
         assert_eq!(paths(&diff), [".gitattributes", "a.txt", "c.txt"]);
         assert!(diff.text.contains("-before the fork"), "{}", diff.text);
         assert!(diff.text.contains("+after the fork"), "{}", diff.text);
@@ -803,7 +742,6 @@ mod tests {
             (None, None)
         );
         assert!(!diff.too_large);
-        // A starting point that is not in the repository says so; none says why.
         let missing = "1".repeat(40);
         assert!(matches!(
             fork_changes(dir, Some(&missing), &[]).unwrap(),
@@ -847,7 +785,6 @@ mod tests {
             &["worktree", "add", "-q", "-b", "side", wt.to_str().unwrap()],
         );
         keep_fork_baseline(&wt, "abc-1", &baseline.commit).unwrap();
-        // Refs are shared: the main checkout sees the worktree's baseline.
         assert_eq!(
             sh(dir, &["rev-parse", &fork_ref("abc-1").unwrap()]),
             baseline.commit
@@ -858,7 +795,6 @@ mod tests {
         let (wt_top, side) = ready(fork_changes(&wt, Some(&baseline.tree), &[]).unwrap());
         assert_ne!(main_top, wt_top, "two folders, told apart");
         assert_eq!(paths(&main), ["main.txt"]);
-        // The worktree started at HEAD, without the main checkout's uncommitted edit.
         assert_eq!(paths(&side), ["a.txt", "side.txt"]);
         assert!(drop_fork_baseline(dir, "abc-1", &baseline.commit).unwrap());
         assert!(!drop_fork_baseline(&dir.join("missing"), "abc-1", &baseline.commit).unwrap());

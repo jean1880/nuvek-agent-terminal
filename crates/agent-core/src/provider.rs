@@ -1,30 +1,11 @@
-//! Running Claude or Codex on a local or self-hosted model server (Ollama, LM Studio, LiteLLM)
-//! instead of its vendor's own.
-//!
-//! Nothing here talks to a server: a [`ModelProvider`] is what a profile stores, [`ModelProvider::launch`]
-//! is what the agent process is started with, and [`parse_models`] reads the server's model list
-//! (`GET <base>/v1/models`, OpenAI's shape, which all three serve).
-//!
-//! - Claude: `ANTHROPIC_BASE_URL` at the server's root (its Anthropic-compatible
-//!   `/v1/messages`), and the key from an `apiKeyHelper` ([`KEY_FILE_HELPER`]). Ollama and LM
-//!   Studio ignore the key's value but Claude Code requires one, so each has its documented
-//!   placeholder.
-//! - Codex: a custom provider given with `-c`, since `app-server` takes no `--oss`. The ids
-//!   `openai`, `ollama` and `lmstudio` are reserved by Codex, so the app's has its own.
-//!
-//! An API key is never stored: the profile names the environment variable holding it.
-
 use serde::{Deserialize, Serialize};
 
 use crate::adapter::Driver;
 
-/// The Codex provider id the app defines (`model_providers.<id>`): not one Codex reserves.
 pub const CODEX_PROVIDER_ID: &str = "agent_terminal";
 
-/// The most models a server's list may contribute; the rest are dropped.
 pub const MAX_MODELS: usize = 500;
 
-/// The longest model id kept.
 const MAX_MODEL_ID: usize = 200;
 
 /// The kinds of server a profile can point at.
@@ -46,24 +27,17 @@ pub enum ProviderKind {
     Jan,
     #[serde(rename = "text_generation_webui")]
     TextGenWebUi,
-    /// Any other server with an OpenAI-compatible API: it has no default address.
     #[serde(rename = "openai_compatible")]
     OpenAiCompatible,
 }
 
 impl ProviderKind {
-    /// The kinds Claude and Codex can run on, in the order Settings lists them: each verified
-    /// with them (Anthropic-compatible `/v1/messages` for Claude, `/v1/responses` for Codex).
     pub const ALL: [ProviderKind; 3] = [
         ProviderKind::Ollama,
         ProviderKind::LmStudio,
         ProviderKind::LiteLlm,
     ];
 
-    /// The kinds the Local agent can run on, in the order Settings lists them: every server
-    /// that serves OpenAI-compatible `/v1/models` and streamed `/v1/chat/completions` with tool
-    /// calls (the Local agent's whole need), then any other such server. Guarded by
-    /// `local_lists_every_kind`.
     pub const LOCAL: [ProviderKind; 10] = [
         ProviderKind::Ollama,
         ProviderKind::LmStudio,
@@ -118,7 +92,6 @@ impl ProviderKind {
             ProviderKind::LmStudio => "http://localhost:1234",
             ProviderKind::LiteLlm => "http://localhost:4000",
             ProviderKind::Vllm => "http://localhost:8000",
-            // The port its documentation's examples use; a build may be started on another.
             ProviderKind::LlamaCpp => "http://localhost:8080",
             ProviderKind::SgLang => "http://localhost:30000",
             ProviderKind::LocalAi => "http://localhost:8080",
@@ -151,7 +124,6 @@ impl ProviderKind {
             ProviderKind::Ollama => "ollama",
             ProviderKind::LmStudio => "lmstudio",
             ProviderKind::LiteLlm => "litellm",
-            // Never offered for Claude; a value any of them ignores without a key set.
             _ => "local",
         }
     }
@@ -177,7 +149,6 @@ pub struct ProviderLaunch {
     pub unset: Vec<String>,
 }
 
-/// Names the variables but never shows their values: one is the API key.
 impl std::fmt::Debug for ProviderLaunch {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ProviderLaunch")
@@ -191,12 +162,6 @@ impl std::fmt::Debug for ProviderLaunch {
     }
 }
 
-/// Claude Code variables that would send its requests somewhere other than the provider, or
-/// authenticate it as someone else (its keys and tokens, the file descriptors and helpers that
-/// hand it one, an Anthropic profile and the federation variables, the third-party providers):
-/// removed from a provider launch, and blanked in its settings overlay. `ANTHROPIC_CUSTOM_HEADERS`
-/// goes with every request, so it may carry another account's credentials to the server. From
-/// Claude Code 2.1.309.
 const CLAUDE_UNSET: [&str; 28] = [
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
@@ -228,17 +193,8 @@ const CLAUDE_UNSET: [&str; 28] = [
     "CLAUDE_CODE_USE_MANTLE",
 ];
 
-/// Carries a provider launch's key from the launch to its spawn, and is never exported: the spawn
-/// takes it out of the environment, writes it to a private key file for that one process
-/// (`agent_kit::provider_key`) and binds the overlay's `apiKeyHelper` to read that file
-/// ([`bind_key_file_args`]). Every child Claude starts inherits its environment, so a key there
-/// would be one `env` away from the model. An inherited one is removed first. A helper in the
-/// overlay wins over a settings file's `apiKeyHelper` and `env` tokens, and over the process's
-/// (seen live with Claude Code 2.1.309), with the tokens blanked beside it.
 pub const CLAUDE_KEY_VAR: &str = "AGENT_TERMINAL_PROVIDER_KEY";
 
-/// Stands for the overlay's `apiKeyHelper` until the spawn binds it to the key file it wrote
-/// ([`bind_key_file_args`]); a command line still holding it is never started.
 pub const KEY_FILE_HELPER: &str = "\u{1}agent-terminal:key-file";
 
 /// The overlay's `apiKeyHelper` without a key configured: the server's placeholder, no secret.
@@ -282,16 +238,8 @@ pub fn needs_key_file(args: &[String]) -> bool {
     args.iter().any(|a| a.contains(marker))
 }
 
-/// Stands for the thread's model in a provider launch's environment until the spawn binds it
-/// ([`bind_thread_model`]); never exported itself (the control character keeps it from passing
-/// for a model id).
 pub const THREAD_MODEL: &str = "\u{1}agent-terminal:thread-model";
 
-/// What Claude Code picks a model through on its own: the session's model when no `--model` is
-/// given, the `opus`, `sonnet`, `haiku` and `fable` aliases (its background tasks among them,
-/// and the older small-fast-model name for them), its subagents and the auto-mode classifier.
-/// On a model server these would name Anthropic models the server does not have, so all of them
-/// name the thread's model; an inherited value is removed first, so none leaks through.
 pub const CLAUDE_MODEL_VARS: [&str; 9] = [
     "ANTHROPIC_MODEL",
     "ANTHROPIC_DEFAULT_MODEL",
@@ -532,7 +480,6 @@ pub fn normalize_base_url(text: &str) -> Result<String, String> {
     if authority.contains('@') {
         return Err("Leave credentials out of the address; name a key variable instead".to_owned());
     }
-    // `[v6]` or `[v6]:port`, else `host` or `host:port`.
     let (host, port) = match authority.strip_prefix('[') {
         Some(bracketed) => {
             let (inside, after) = bracketed
@@ -639,16 +586,12 @@ impl ModelProvider {
                 args,
                 env: [
                     ("ANTHROPIC_BASE_URL".to_owned(), base),
-                    // A per-request header that defeats a local server's prompt cache.
                     ("CLAUDE_CODE_ATTRIBUTION_HEADER".to_owned(), "0".to_owned()),
                 ]
                 .into_iter()
-                // The key goes to the spawn, which writes its key file: never exported.
                 .chain(key.map(|k| (CLAUDE_KEY_VAR.to_owned(), k.to_owned())))
                 .chain(CLAUDE_MODEL_VARS.map(|name| (name.to_owned(), THREAD_MODEL.to_owned())))
                 .collect(),
-                // The variable the key was read from goes too: Claude reads its key file, and
-                // what it starts would inherit the key under that name.
                 unset: CLAUDE_UNSET
                     .iter()
                     .chain(CLAUDE_MODEL_VARS.iter())
@@ -658,8 +601,6 @@ impl ModelProvider {
                     .map(str::to_owned)
                     .collect(),
             },
-            // agy never gets here: `args` refused it. The Local runner reads the key from the
-            // variable itself: only its name is on the command line.
             Driver::Codex | Driver::Agy | Driver::Local => ProviderLaunch {
                 args,
                 env: Vec::new(),
@@ -682,14 +623,6 @@ impl ModelProvider {
                     self.kind.label()
                 ))
             }
-            // Claude Code applies a settings file's `env` over its own environment, so a user's
-            // settings could send it to the vendor: a `--settings` overlay, which sits above every
-            // settings file but a managed one, pins what the launch sets. It holds no secret: its
-            // `apiKeyHelper` reads the key file the spawn writes ([`KEY_FILE_HELPER`], bound by
-            // [`bind_key_file_args`]), or prints the placeholder with no key configured, and every
-            // other credential is blanked, so a settings file's own helper or tokens never reach
-            // the server. `BASH_ENV` and `ENV` are blanked too: a settings file must not run code
-            // in the shell the helper runs in.
             Driver::Claude => {
                 let mut env = serde_json::Map::new();
                 env.insert("ANTHROPIC_BASE_URL".to_owned(), base.into());
@@ -724,7 +657,6 @@ impl ModelProvider {
                     ),
                     format!("model_providers.{id}.wire_api={}", toml_string("responses")),
                 ];
-                // Codex reads the key from this variable itself: only the name is passed.
                 if let Some(name) = key_env {
                     settings.push(format!(
                         "model_providers.{id}.env_key={}",
@@ -764,7 +696,6 @@ pub fn model_args(driver: Driver, model: &str) -> Vec<String> {
     match driver {
         Driver::Claude => vec!["--model".to_owned(), model.to_owned()],
         Driver::Codex => vec!["-m".to_owned(), model.to_owned()],
-        // agy has no provider; the Local agent never runs in a terminal tab.
         Driver::Agy | Driver::Local => Vec::new(),
     }
 }
@@ -783,7 +714,6 @@ pub fn first_chat_model<'a>(ids: impl IntoIterator<Item = &'a str>) -> Option<&'
 pub struct ModelInfo {
     pub id: String,
     pub chat: bool,
-    /// `None`: the server does not say.
     pub tools: Option<bool>,
 }
 
@@ -897,7 +827,6 @@ mod tests {
     #[test]
     fn local_lists_every_kind() {
         use ProviderKind::*;
-        // Exhaustive: a new kind fails to compile here until it is placed in LOCAL.
         let place = |kind: ProviderKind| match kind {
             Ollama => 0,
             LmStudio => 1,
@@ -920,7 +849,6 @@ mod tests {
                 url => assert_eq!(normalize_base_url(url).as_deref(), Ok(url)),
             }
         }
-        // Every kind Claude and Codex take is one the Local agent takes too.
         assert!(ProviderKind::ALL
             .iter()
             .all(|k| ProviderKind::LOCAL.contains(k)));
@@ -995,7 +923,6 @@ mod tests {
 
     #[test]
     fn native_model_details_say_what_chats_and_what_calls_tools() {
-        // Recorded from Ollama 0.40.13 (qwen3.5:9b), trimmed; and an embedding model.
         let qwen = r#"{"capabilities":["completion","vision","tools","thinking"],"details":{}}"#;
         assert_eq!(parse_ollama_show(qwen), Some((true, true)));
         let embed = r#"{"capabilities":["embedding"]}"#;
@@ -1091,15 +1018,12 @@ mod tests {
                 ("CLAUDE_CODE_ATTRIBUTION_HEADER".into(), "0".into()),
             ]
         );
-        // No key configured: nothing to carry, the placeholder is the helper's own.
         assert!(!launch.env.iter().any(|(k, _)| k == CLAUDE_KEY_VAR));
-        // Every model Claude Code would pick on its own is the thread's, bound at the spawn.
         for name in CLAUDE_MODEL_VARS {
             assert!(
                 launch.env.contains(&(name.into(), THREAD_MODEL.into())),
                 "{name}"
             );
-            // An inherited value is removed first, so with no model known none leaks through.
             assert!(launch.unset.iter().any(|u| u == name), "{name}");
         }
         for name in [
@@ -1107,15 +1031,12 @@ mod tests {
             "ANTHROPIC_AUTH_TOKEN",
             "CLAUDE_CODE_OAUTH_TOKEN",
             "CLAUDE_CODE_USE_BEDROCK",
-            // Headers sent with every request: they could carry another account's credentials.
             "ANTHROPIC_CUSTOM_HEADERS",
-            // An Anthropic profile and the federation variables supply a credential of their own.
             "ANTHROPIC_PROFILE",
             "ANTHROPIC_FEDERATION_RULE_ID",
             "ANTHROPIC_IDENTITY_TOKEN_FILE",
             "CLAUDE_CODE_API_KEY_FILE_DESCRIPTOR",
             "CLAUDE_CODE_USE_GATEWAY",
-            // Only the app sets the variable that carries the key: an inherited one goes first.
             CLAUDE_KEY_VAR,
         ] {
             assert!(launch.unset.iter().any(|u| u == name), "{name}");
@@ -1146,19 +1067,14 @@ mod tests {
 
     #[test]
     fn claudes_own_settings_cannot_move_it_off_the_server() {
-        // Claude Code applies a settings file's `env` over its process environment, and a
-        // `--settings` overlay over every settings file: the overlay pins what the launch sets.
         let p = at(ProviderKind::Ollama, "http://nas:11434", None);
         let launch = p.launch(Driver::Claude, None).unwrap();
         let env = overlay_env(&launch.args).expect("a settings overlay");
         assert_eq!(env["ANTHROPIC_BASE_URL"], "http://nas:11434");
         assert_eq!(env["CLAUDE_CODE_ATTRIBUTION_HEADER"], "0");
-        // The vendor's credentials and routing are blanked, whatever a settings file says, and
-        // so is what a settings file could run code in the helper's shell with.
         for name in CLAUDE_UNSET.iter().chain(&["BASH_ENV", "ENV"]) {
             assert_eq!(env[*name], "", "{name}");
         }
-        // No key configured: the one credential sent is the placeholder, with no file.
         assert_eq!(
             overlay_helper(&launch.args).as_deref(),
             Some("printf %s 'ollama'")
@@ -1169,8 +1085,6 @@ mod tests {
         }
         assert_eq!(p.args(Driver::Claude).unwrap(), launch.args);
 
-        // With a key, the key goes to the spawn, never the command line: the helper reads the
-        // key file the spawn writes, and a command line that is not bound to one never starts.
         let keyed = at(ProviderKind::LiteLlm, "https://gw.example", Some("GW_KEY"));
         let launch = keyed.launch(Driver::Claude, Some("secret-value")).unwrap();
         assert!(!launch.args.iter().any(|a| a.contains("secret-value")));
@@ -1193,10 +1107,8 @@ mod tests {
             overlay_helper(&bound).as_deref(),
             Some(r"cat -- '/run/u/agent-terminal/k'\''s.key'")
         );
-        // Nothing to bind in a command line without one.
         assert!(!bind_key_file_args(&mut bound, "/x"));
 
-        // The models are bound at the spawn, in the overlay as in the environment.
         let mut args = vec!["--settings".to_owned(), r#"{"theme":"dark"}"#.to_owned()];
         args.extend(launch.args.clone());
         bind_thread_model_args(&mut args, Some("qwen3-coder"));
@@ -1215,7 +1127,6 @@ mod tests {
         assert_eq!(env["ANTHROPIC_BASE_URL"], "https://gw.example");
         assert!(!unbound.iter().any(|a| a.contains(THREAD_MODEL)));
 
-        // Only a launch on a server has one.
         let codex = keyed.launch(Driver::Codex, Some("secret-value")).unwrap();
         assert!(overlay_env(&codex.args).is_none());
     }
@@ -1237,7 +1148,6 @@ mod tests {
             launch.args.clone(),
         )
         .unwrap();
-        // One `--settings`, the merged one: Claude Code reads only the last.
         assert_eq!(merged.iter().filter(|a| *a == "--settings").count(), 1);
         assert_eq!(merged[0], "--verbose");
         let value: serde_json::Value = serde_json::from_str(&merged[merged.len() - 1]).unwrap();
@@ -1248,8 +1158,6 @@ mod tests {
             "the overlay wins"
         );
         assert_eq!(value["env"]["ANTHROPIC_API_KEY"], "");
-        // The profile's own credential never survives the merge: the overlay's helper and blanks
-        // replace them.
         let keyed = with_profile_settings(
             &own(r#"{"apiKeyHelper":"echo profile-helper","env":{"ANTHROPIC_AUTH_TOKEN":"t","ANTHROPIC_API_KEY":"k"}}"#),
             launch.args.clone(),
@@ -1259,7 +1167,6 @@ mod tests {
         assert_eq!(value["apiKeyHelper"], "printf %s 'ollama'");
         assert_eq!(value["env"]["ANTHROPIC_AUTH_TOKEN"], "");
         assert_eq!(value["env"]["ANTHROPIC_API_KEY"], "");
-        // `--settings=<json>` is the same flag.
         let eq = with_profile_settings(
             &["--settings={\"theme\":\"light\"}".to_owned()],
             launch.args.clone(),
@@ -1268,7 +1175,6 @@ mod tests {
         assert_eq!(eq.len(), 2);
         assert!(eq[1].contains("\"theme\":\"light\""));
 
-        // What cannot be merged refuses the launch, saying why; it is never dropped.
         for bad in ["not json {", "[1,2]", "{\"env\": 3}"] {
             let why = with_profile_settings(&own(bad), launch.args.clone()).unwrap_err();
             assert!(why.contains("--settings"), "{bad}: {why}");
@@ -1278,7 +1184,6 @@ mod tests {
         assert!(why.contains("inline JSON"), "{why}");
         assert!(with_profile_settings(&["--settings".to_owned()], launch.args).is_err());
 
-        // No overlay (a vendor launch, Codex): the profile's arguments go through as they are.
         let codex = at(ProviderKind::Ollama, "http://nas:11434", None)
             .launch(Driver::Codex, None)
             .unwrap();
@@ -1311,7 +1216,6 @@ mod tests {
             ]
         );
         assert!(!launch.args.iter().any(|a| a.contains("secret-value")));
-        // The same arguments before the key is known; only `launch` checks that it is set.
         assert_eq!(p.args(Driver::Codex).unwrap(), launch.args);
         assert!(!p
             .args(Driver::Claude)
@@ -1356,12 +1260,10 @@ mod tests {
         assert!(env.iter().any(|(k, _)| k == "ANTHROPIC_BASE_URL"));
         bind_thread_model(&mut env, Some("  "));
         assert!(!env.iter().any(|(_, v)| v == THREAD_MODEL));
-        // Codex names its model on its own command line: nothing to bind.
         let codex = ModelProvider::new(ProviderKind::Ollama)
             .launch(Driver::Codex, None)
             .unwrap();
         assert!(codex.env.is_empty());
-        // Either launch is recognised as one on a model server; a vendor one is not.
         let claude = ModelProvider::new(ProviderKind::Ollama)
             .launch(Driver::Claude, None)
             .unwrap();
@@ -1450,7 +1352,6 @@ mod tests {
         let merged: serde_json::Value = serde_json::from_str(&out[at[0] + 1]).unwrap();
         assert_eq!(merged["apiKeyHelper"], "cat /run/k");
         assert_eq!(merged["env"]["A"], "1");
-        // The profile's sandbox, its excluded commands included, is gone.
         assert_eq!(merged["sandbox"], serde_json::json!({"enabled": true}));
 
         let one = s(&["claude", "--settings=/home/u/s.json", "--tools", "Bash"]);

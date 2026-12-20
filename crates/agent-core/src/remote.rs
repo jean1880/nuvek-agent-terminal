@@ -1,34 +1,9 @@
-//! Machines reached with the user's own `ssh`: the hosts listed in Settings, the folder on one,
-//! and the exact `ssh` command lines the app runs for them.
-//!
-//! The app never speaks the ssh protocol and installs nothing on the other machine. It starts
-//! the local `ssh` with an argv (never a local shell string), always with every kind of
-//! forwarding off, so nothing listens on this machine and nothing of it is reachable from the
-//! other one. The remote side gets one POSIX command line, `cd -- '<folder>' && exec <command>`,
-//! every piece of user data in it single-quoted: the remote login shell expands nothing the user
-//! typed, and writes nothing to the terminal before `exec`.
-
 use serde::{Deserialize, Serialize};
 
-/// The longest alias accepted, as a host name may be.
 pub const MAX_ALIAS_LEN: usize = 255;
-/// The longest label accepted.
 pub const MAX_LABEL_LEN: usize = 255;
-/// The longest remote folder accepted.
 pub const MAX_DIR_LEN: usize = 4096;
 
-/// Options every terminal page's `ssh` runs with, before `--` and the alias.
-///
-/// `-t` gives the remote command a terminal, as a terminal page needs. `BatchMode=no` lets ssh
-/// ask in that terminal: a page is interactive, and the user is looking at it when it opens, so a
-/// first connection's host-key question or a password prompt is answered there by the user, the
-/// same as in any terminal. (A process with no terminal, such as a chat thread's agent, must
-/// never wait on a prompt nobody can see, and runs with `BatchMode=yes` instead.)
-/// `ClearAllForwardings=yes` overrides any `LocalForward`, `RemoteForward` or `DynamicForward`
-/// in the user's ssh configuration, so the app opens no port on either side; agent, X11 and
-/// local-command execution are off for the same reason, and so is `Tunnel` (a tun device, which
-/// `ClearAllForwardings` does not cover). `RemoteCommand=none` keeps a configured remote command
-/// from replacing the one given here.
 pub const TTY_OPTIONS: &[&str] = &[
     "-t",
     "-o",
@@ -51,8 +26,6 @@ pub const TTY_OPTIONS: &[&str] = &[
     "RemoteCommand=none",
 ];
 
-/// Options of the reachability check in Settings: never a prompt (it has no terminal), a short
-/// connect timeout, and no forwarding of any kind.
 pub const CHECK_OPTIONS: &[&str] = &[
     "-T",
     "-o",
@@ -76,10 +49,7 @@ pub const CHECK_OPTIONS: &[&str] = &[
 /// A machine listed in Settings → General → Remote Machines.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteHost {
-    /// What `ssh` is given: a `Host` alias from the user's ssh configuration, a host name, or
-    /// `user@host`. Checked by [`validate_alias`].
     pub alias: String,
-    /// How the app names it; empty shows the alias.
     #[serde(default)]
     pub label: String,
 }
@@ -293,10 +263,6 @@ pub fn remote_link_allowed(uri: &str) -> bool {
     !authority.is_empty() && !authority.starts_with(':') && !authority.contains('@')
 }
 
-/// Options of every `ssh` that has no terminal: a chat thread's agent, the probe of the agent
-/// there and the folder check. `-T` asks for no terminal; `BatchMode=yes` makes ssh fail rather
-/// than wait on a host-key question or a password nobody can see (the user answers those in a
-/// terminal page instead); the forwarding options are [`TTY_OPTIONS`]'s, for the same reasons.
 pub const BATCH_OPTIONS: &[&str] = &[
     "-T",
     "-o",
@@ -319,10 +285,8 @@ pub const BATCH_OPTIONS: &[&str] = &[
     "RemoteCommand=none",
 ];
 
-/// What starts a thread's folder in the store when it is on another machine.
 pub const THREAD_SCHEME: &str = "ssh://";
 
-/// The longest `PATH` a probe may report.
 pub const MAX_PATH_LEN: usize = 8192;
 
 /// A folder on another machine as a thread keeps it: the listed alias and the folder's
@@ -456,8 +420,6 @@ pub fn approval_options(options: &mut Vec<crate::event::Decision>) {
     }
 }
 
-/// Why Codex on another machine takes no images: it is given an image as a file path, read
-/// there, and the image is a file on this machine.
 pub const CODEX_IMAGES_REFUSED: &str =
     "Codex on another machine can't take images: it reads an image from a file path, and the \
      image is on this machine.";
@@ -496,18 +458,8 @@ const PROBE_PATH: &str = "__agent_terminal_path=";
 const PROBE_CLI: &str = "__agent_terminal_cli=";
 const PROBE_QUOTE: &str = "__agent_terminal_quote=";
 
-/// The quoting canary's value: [`sh_quote`] of it is what the login shell itself parses first in
-/// the probe, so it comes back exactly only from a shell that reads that quoting as POSIX does.
-/// The `'` is closed, escaped and reopened (`'\''`); the `\\` stays two backslashes inside single
-/// quotes, where fish reads it as one (and `\'` as a quote that does not close).
 const QUOTE_CANARY: &str = r"a'b c\\d";
 
-/// The login shells a thread on another machine runs under, by name: POSIX shells only. The
-/// account's login shell parses the thread's command line (`cd -- '…' && exec …`), and the
-/// quoting that keeps every value literal ([`sh_quote`]) holds only for a POSIX shell: in fish,
-/// `\'` inside single quotes is an escaped quote, so a folder, path or argument could close the
-/// quote and run there. csh, tcsh, fish, nu, elvish, xonsh, pwsh and any shell not listed are
-/// refused.
 pub const POSIX_SHELLS: &[&str] = &["sh", "bash", "zsh", "ksh", "dash", "ash", "mksh", "yash"];
 
 /// Whether `shell` (a path, as `$SHELL` names it) is one of [`POSIX_SHELLS`].
@@ -707,7 +659,6 @@ pub struct BatchFailure {
 /// lines ssh itself writes ([`ssh_own_line`]); for any other exit, the command there failed and
 /// no terminal is offered.
 pub fn batch_failure(code: Option<i32>, stderr: &str) -> BatchFailure {
-    // Called for a failure: a zero exit with nothing to show still reads as one.
     let code = if code == Some(0) { Some(1) } else { code };
     if !ssh_failed(code) {
         let reason = match check_outcome(code, stderr) {
@@ -743,8 +694,6 @@ pub fn batch_failure(code: Option<i32>, stderr: &str) -> BatchFailure {
     }
 }
 
-/// The starts of the lines OpenSSH writes itself when it fails (lower case), beside those it
-/// prefixes with `ssh:`.
 const SSH_LINE_STARTS: &[&str] = &[
     "host key verification failed",
     "@@@@@@@@",
@@ -778,9 +727,6 @@ pub fn ssh_own_line(line: &str) -> bool {
     if lower.starts_with("no ") && lower.contains(" host key is known for ") {
         return true;
     }
-    // `<user>@<host>: Permission denied (publickey,password).`: the destination is one word with
-    // an `@`, and the parentheses hold only authentication method names (not, say, a program's
-    // `Permission denied (os error 13)`).
     if let Some((who, rest)) = line.split_once(": ") {
         let one_word = !who.is_empty() && !who.contains(char::is_whitespace);
         let methods = rest
@@ -796,7 +742,6 @@ pub fn ssh_own_line(line: &str) -> bool {
         {
             return true;
         }
-        // `/home/me/.ssh/config: line 3: Bad configuration option: x`, and its `terminating`.
         if one_word
             && (who.starts_with('/') || who.starts_with('~'))
             && rest
@@ -866,15 +811,11 @@ impl Subsystem {
 /// How a thread on another machine has a [`Subsystem`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Support {
-    /// As a local thread has it.
     Full,
-    /// Has it, differently: what differs.
     Degraded(&'static str),
-    /// Does not have it: why, as its control's tooltip says.
     Unavailable(&'static str),
 }
 
-/// What a control on a remote thread says when it is insensitive.
 pub const NOT_ON_REMOTE: &str = "Not available for a folder on another machine";
 
 /// How a thread on another machine has `part`.
@@ -917,10 +858,8 @@ pub fn support(part: Subsystem) -> Support {
     }
 }
 
-/// The longest link a remote page opens.
 pub const MAX_LINK_LEN: usize = 4096;
 
-/// What a remote page says when it refuses a link.
 pub const REMOTE_LINK_REFUSED: &str =
     "Links to files on another machine cannot open here; only web links can";
 
@@ -1012,7 +951,6 @@ mod tests {
         }
         assert!(validate_alias(&"a".repeat(MAX_ALIAS_LEN)).is_ok());
         assert!(validate_alias(&"a".repeat(MAX_ALIAS_LEN + 1)).is_err());
-        // The argv builders refuse what validation refuses.
         assert!(ssh_tty_argv("-oProxyCommand=x", "~", &[]).is_err());
         assert!(ssh_check_argv("box;id").is_err());
         assert!(RemoteHost::new("  box ", " Box ").is_ok_and(|h| h.alias == "box"));
@@ -1048,13 +986,11 @@ mod tests {
             ] {
                 assert!(joined.contains(&format!("-o {option}")), "{option}");
             }
-            // No forwarding or listening flag at all.
             for flag in [
                 "-L", "-R", "-D", "-A", "-X", "-Y", "-W", "-M", "-f", "-N", "-w", "-S", "-O",
             ] {
                 assert!(!argv.iter().any(|a| a == flag), "{flag}");
             }
-            // `--` comes right before the alias, so nothing after it is an option.
             let dash = argv.iter().position(|a| a == "--").unwrap();
             assert_eq!(argv[dash + 1], "box");
         }
@@ -1063,7 +999,6 @@ mod tests {
         assert!(check.iter().any(|a| a == "BatchMode=yes"));
         assert!(check.iter().any(|a| a == "ConnectTimeout=10"));
         assert_eq!(check.last().map(String::as_str), Some("true"));
-        // The remote command is a single argument, the last.
         assert_eq!(tty.len(), TTY_OPTIONS.len() + 4);
         assert_eq!(tty.last().unwrap(), r#"cd -- "$HOME" && exec "$SHELL" -l"#);
     }
@@ -1129,7 +1064,6 @@ mod tests {
         let out = run_in_sh(under_home.last().unwrap(), &home);
         assert_eq!(out, format!("{}\n{expected_args}", canonical.display()));
 
-        // A folder that does not exist runs nothing.
         let missing = ssh_tty_argv("box", "/nonexistent/agent-core", &command).unwrap();
         let status = std::process::Command::new("sh")
             .arg("-c")
@@ -1179,7 +1113,6 @@ mod tests {
         assert!(!why.contains("ghp_abc"), "{why}");
         assert!(!why.contains("abcdefghij"), "{why}");
         assert!(why.starts_with("proxy: "), "{why}");
-        // A whole secret on its own line is masked too.
         let RemoteCheck::Unreachable(why) = check_outcome(Some(255), &format!("auth {token}"))
         else {
             panic!("a failed check is unreachable");
@@ -1283,17 +1216,14 @@ mod tests {
                 .to_owned(),
         );
         assert_eq!(argv, expected);
-        // Never a terminal, never a prompt, never a forwarding flag.
         for flag in [
             "-t", "-tt", "-L", "-R", "-D", "-A", "-X", "-Y", "-W", "-M", "-f", "-N", "-w",
         ] {
             assert!(!argv.iter().any(|a| a == flag), "{flag}");
         }
         assert!(!argv.iter().any(|a| a == "BatchMode=no"));
-        // The probe and the folder check take the same options.
         let check = ssh_batch_argv("box", folder_command("~").unwrap()).unwrap();
         assert_eq!(check[..check.len() - 1], expected[..expected.len() - 1]);
-        // An alias ssh would read as an option is refused before any argv exists.
         assert!(RemoteFolder::new("-oProxyCommand=x", "/srv").is_err());
         assert!(ssh_batch_argv("-v", "true".into()).is_err());
     }
@@ -1314,7 +1244,6 @@ mod tests {
         let dir = base.join(tricky);
         std::fs::create_dir_all(&dir).unwrap();
         let canonical = std::fs::canonicalize(&dir).unwrap();
-        // A fake "cli" that prints where it runs, its PATH and its arguments.
         let cli = base.join("it's a cli");
         std::fs::write(
             &cli,
@@ -1351,7 +1280,6 @@ mod tests {
         );
         std::fs::remove_dir_all(&base).unwrap();
 
-        // A probe that reported something unusable never makes a command line.
         let mut bad = probe.clone();
         bad.cli = "claude".into();
         assert!(ssh_chat_argv(&folder, &bad, &[]).is_err());
@@ -1425,7 +1353,6 @@ mod tests {
             let why = parse_probe("claude", &reply(refused)).unwrap_err();
             assert!(why.contains("POSIX"), "{refused}: {why}");
         }
-        // A probe naming such a shell never makes a command line, however it was made.
         let folder = RemoteFolder::new("box", "/srv").unwrap();
         for shell in [
             "/usr/bin/fish",
@@ -1439,7 +1366,6 @@ mod tests {
             };
             assert!(ssh_chat_argv(&folder, &probe, &[]).is_err(), "{shell}");
         }
-        // The probe script itself stops for anything not listed (checked in a local sh).
         if std::process::Command::new("sh")
             .arg("-c")
             .arg("true")
@@ -1563,8 +1489,6 @@ mod tests {
         }
         let command = probe_command("claude").unwrap();
         assert!(!command.contains('!'));
-        // The login shell first prints the canary as `sh_quote` quotes it; then the script, inside
-        // whose outer single quotes there is no other single quote (csh reads it too).
         let canary = format!(
             "printf '%s\\n' {}; ",
             sh_quote(&format!("{PROBE_QUOTE}{QUOTE_CANARY}"))
@@ -1579,7 +1503,6 @@ mod tests {
             .and_then(|r| r.strip_suffix('\''))
             .unwrap();
         assert!(!inner.contains('\''));
-        // Run as a POSIX login shell would, with a fake `claude` on the login PATH.
         if std::process::Command::new("sh")
             .arg("-c")
             .arg("true")
@@ -1658,7 +1581,6 @@ mod tests {
                 "{other:?}"
             );
         }
-        // A real POSIX shell parsing the probe's first command prints the canary exactly.
         if std::process::Command::new("sh")
             .arg("-c")
             .arg("true")
@@ -1709,16 +1631,13 @@ mod tests {
     /// ssh failed, nor whether a terminal would help: only ssh's own lines do.
     #[test]
     fn a_batch_failure_reads_only_the_lines_ssh_writes_itself() {
-        // The remote CLI saying "Permission denied" and a fake key prompt, then exiting 255.
         let cli = "Error: /srv/app/.env: Permission denied (os error 13)\n\
                    claude: Permission denied\n\
                    Enter passphrase for key: host key verification failed\n";
         let failure = batch_failure(Some(255), cli);
         assert!(!failure.needs_terminal, "{failure:?}");
         assert_eq!(failure.reason, "ssh exited with status 255");
-        // The same text from a command that failed otherwise offers no terminal either.
         assert!(!batch_failure(Some(1), cli).needs_terminal);
-        // ssh's own line after the CLI's: it alone is the reason, and it is answered there.
         let mixed =
             format!("{cli}me@box: Permission denied (publickey,password).\nlast cli line\n");
         let failure = batch_failure(Some(255), &mixed);

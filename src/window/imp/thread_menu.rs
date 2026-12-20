@@ -1,15 +1,3 @@
-//! The thread sidebar's context menu (right-click, the Menu key, long press) and its actions:
-//! continue a thread in another agent, switch it in place, rename, archive, delete, open its
-//! folder, copy its id; plus the Delete key.
-//!
-//! The menu is data: [`thread_menu`] builds a model, [`to_gio_menu`] turns it into a `gio::Menu`
-//! whose items all activate one window action (`win.thread-menu`) with the encoded
-//! [`ThreadAction`] as their target. No closure captures a widget, and a disabled entry points at
-//! a disabled action (`win.thread-menu-off`), which GTK draws insensitive.
-//!
-//! Deleting removes the thread's rows from this app's store and nothing else: an agent's own
-//! session files are never touched.
-
 use std::rc::Rc;
 
 use agent_core::adapter::Driver;
@@ -26,9 +14,7 @@ use crate::window::sidebar_model::{
     thread_menu, MenuAgent, MenuEntry, RowKey, TagColour, ThreadAction, ThreadMenuInput,
 };
 
-/// The action every enabled menu item activates, with the encoded [`ThreadAction`] as target.
 const ACTION: &str = "win.thread-menu";
-/// The never-enabled twin that disabled items point at.
 const ACTION_OFF: &str = "win.thread-menu-off";
 
 /// A `gio::Menu` for `entries`: sections as sections, submenus as submenus, items as items. A
@@ -50,8 +36,6 @@ fn to_gio_menu(entries: &[MenuEntry]) -> gio::Menu {
                 );
                 menu.append_item(&item);
             }
-            // GTK's PopoverMenu draws no icon on a submenu entry (verified in the preview), so
-            // agent submenus are plain labels: the brand icons live in the widgets, not here.
             MenuEntry::Submenu {
                 label,
                 entries,
@@ -65,7 +49,6 @@ fn to_gio_menu(entries: &[MenuEntry]) -> gio::Menu {
                 ..
             } => {
                 let item = gio::MenuItem::new(Some(label), None);
-                // The disabled action takes a string; no choice is encoded, as none can be made.
                 item.set_action_and_target_value(Some(ACTION_OFF), Some(&"".to_variant()));
                 menu.append_item(&item);
             }
@@ -110,7 +93,6 @@ impl AgentTerminalWindow {
                 .and_then(|i| sidebar.keys.borrow().get(i).cloned().flatten())
         };
 
-        // Pointer: where the click landed, in the list's coordinates.
         let at_point = {
             let weak_sidebar = Rc::downgrade(sidebar);
             glib::clone!(
@@ -156,7 +138,6 @@ impl AgentTerminalWindow {
         });
         list.add_controller(long_press);
 
-        // Keyboard: the selected row.
         let keys = gtk4::EventControllerKey::new();
         let weak_sidebar = Rc::downgrade(sidebar);
         keys.connect_key_pressed(glib::clone!(
@@ -171,7 +152,6 @@ impl AgentTerminalWindow {
                 let menu_key = keyval == Key::Menu
                     || (keyval == Key::F10 && state.contains(gtk4::gdk::ModifierType::SHIFT_MASK));
                 let delete = matches!(keyval, Key::Delete | Key::KP_Delete);
-                // Alt+Shift+Up/Down moves a pinned row along the Pinned section.
                 let reorder = match keyval {
                     Key::Up => Some(-1i8),
                     Key::Down => Some(1),
@@ -195,7 +175,6 @@ impl AgentTerminalWindow {
                     return glib::Propagation::Proceed;
                 };
                 if let Some(delta) = reorder {
-                    // Only a pinned row moves; on any other the keys stay the list's own.
                     if !obj
                         .imp()
                         .summary_of(&thread)
@@ -235,7 +214,6 @@ impl AgentTerminalWindow {
         let Some(list) = self.sidebar.borrow().as_ref().map(|s| s.list.clone()) else {
             return;
         };
-        // Where to point, fixed now: the row may be gone by the time the menu opens.
         let rect = match at {
             Some((x, y)) => gtk4::gdk::Rectangle::new(x as i32, y as i32, 1, 1),
             None => match row.compute_bounds(&list) {
@@ -280,7 +258,7 @@ impl AgentTerminalWindow {
             let Some(obj) = obj.upgrade() else { return };
             let imp = obj.imp();
             let Some(summary) = imp.summary_of(&thread) else {
-                return; // deleted meanwhile
+                return;
             };
             let remote = agent_core::remote::is_remote_cwd(&summary.cwd);
             let input_thread = thread.clone();
@@ -311,7 +289,6 @@ impl AgentTerminalWindow {
             popover.set_halign(gtk4::Align::Start);
             popover.set_parent(&list);
             popover.set_pointing_to(Some(&rect));
-            // Unparented once closed (not inside the signal itself).
             popover.connect_closed(|popover| {
                 let popover = popover.clone();
                 glib::idle_add_local_once(move || popover.unparent());
@@ -322,8 +299,6 @@ impl AgentTerminalWindow {
 
     /// Carries out a menu choice.
     pub(super) fn run_thread_action(&self, action: ThreadAction) {
-        // A thread on another machine keeps its agent and has no folder here: what its menu
-        // greys out is refused with the reason whatever asked for it.
         let local_only = match &action {
             ThreadAction::ContinueIn { thread, .. }
             | ThreadAction::SwitchTo { thread, .. }
@@ -402,7 +377,6 @@ impl AgentTerminalWindow {
     pub(super) fn dismiss_thread_error(&self, thread: &str) {
         self.with_chat_mut(thread, |c| c.error = Default::default());
         let id = thread.to_owned();
-        // The writer reloads the list once it lands; the open row moves now.
         self.write_store("dismiss a thread's error", move |s| s.dismiss_error(&id));
         self.refresh_sidebar();
     }
@@ -432,8 +406,6 @@ impl AgentTerminalWindow {
         display_title(&title).to_owned()
     }
 
-    // ---- continue / switch ----
-
     /// A NEW thread in the same folder on `driver`/`model`/`effort`, whose first message carries a
     /// budgeted, redacted handoff of this thread (the same path Fork uses). This thread is left
     /// as it is.
@@ -448,8 +420,6 @@ impl AgentTerminalWindow {
             return;
         };
         let title = self.thread_title_of(&thread);
-        // The new thread keeps this one's mode; only a thread with no session yet falls back to
-        // the profile's.
         let mode = self
             .slot_of(&thread)
             .and_then(|s| s.get())
@@ -517,18 +487,13 @@ impl AgentTerminalWindow {
             self.switch_in_place_with(thread, driver, model, effort);
             return;
         }
-        // Mid-turn, ask first: the switch stops the turn.
         let id = thread.to_owned();
-        // Through the window's own switch, as the header's picker goes: a delegation root's record
-        // moves with it, so the supervisor never judges the new agent as the old one.
         self.when_not_busy(thread, move |imp| {
             if imp.slot_of(&id).and_then(|s| s.get()).is_some() {
                 imp.switch_agent_confirmed(&id, driver, model.clone(), effort.clone(), None);
             }
         });
     }
-
-    // ---- rename ----
 
     fn prompt_rename(&self, thread: &str) {
         let current = self.thread_title_of(thread);
@@ -572,8 +537,6 @@ impl AgentTerminalWindow {
         self.refresh_sidebar();
     }
 
-    // ---- pin ----
-
     /// Pins, unpins or moves a thread through the store writer, then says so with an Undo that
     /// puts it back (an unpinned thread returns to the place it had). Pinning never touches
     /// `updated_at`, so no folder is reordered by it.
@@ -588,7 +551,6 @@ impl AgentTerminalWindow {
             what,
             move |s| change.apply(s, &id),
             move |imp, outcome| match outcome {
-                // A move that changed nothing (already at that end) has nothing to say or undo.
                 Some(Ok(receipt)) if receipt.before == receipt.after && change.is_move() => {}
                 Some(Ok(receipt)) => {
                     let undo = change.undo(receipt);
@@ -615,8 +577,6 @@ impl AgentTerminalWindow {
         );
     }
 
-    // ---- tags ----
-
     /// Opens the Tags dialog for `thread` once its tags, every tag a thread holds and their
     /// colours are read, together and off the main thread. A thread gone meanwhile opens none.
     fn prompt_tags(&self, thread: &str) {
@@ -639,7 +599,7 @@ impl AgentTerminalWindow {
                     obj.imp()
                         .show_tags_dialog(thread, summary, &known, &colours);
                 }
-                Some(Ok(None)) => {} // deleted meanwhile
+                Some(Ok(None)) => {}
                 Some(Err(e)) => {
                     warn!("Cannot read the tags: {e}");
                     obj.imp().show_toast("Cannot read the tags");
@@ -695,7 +655,6 @@ impl AgentTerminalWindow {
             .build();
         content.append(&problem);
         let choices = colour_choices();
-        // Each row: its tag, its box, its colour dropdown and the colour it was opened with.
         let mut rows: Vec<(String, gtk4::CheckButton, gtk4::DropDown, u32)> = Vec::new();
         let list = gtk4::ListBox::builder()
             .selection_mode(gtk4::SelectionMode::None)
@@ -741,8 +700,6 @@ impl AgentTerminalWindow {
         }
         dialog.set_extra_child(Some(&content));
         let rows = Rc::new(rows);
-        // Weak widgets in `chosen` and `validate`: the entry and the boxes hold them in their
-        // handlers, and the dialog holds the entry and the boxes.
         let chosen = {
             let checks: Vec<_> = rows
                 .iter()
@@ -793,7 +750,6 @@ impl AgentTerminalWindow {
             if !save {
                 return;
             }
-            // Save is off while the tags would be refused; a refusal here is nothing to save.
             let Ok(tags) = chosen() else {
                 return;
             };
@@ -862,8 +818,6 @@ impl AgentTerminalWindow {
         );
     }
 
-    // ---- archive / delete ----
-
     /// Hides (or brings back) a thread. Archiving closes its page; the thread stays in the store
     /// and behind the sidebar's "Show Archived" toggle.
     pub(super) fn set_thread_archived(&self, thread: &str, archived: bool) {
@@ -875,8 +829,6 @@ impl AgentTerminalWindow {
             self.store_archived(thread, false, false);
             return;
         }
-        // Archiving ends a running turn and drops an unsent message like closing does: ask
-        // first, and do nothing if declined.
         let key = RowKey::Thread(thread.to_owned());
         if let Some(reasons) = self.row_close_reasons(&key) {
             let id = thread.to_owned();
@@ -892,8 +844,6 @@ impl AgentTerminalWindow {
         let key = RowKey::Thread(thread.to_owned());
         let stopped = self.row_is_busy(&key);
         self.store_archived(thread, true, stopped);
-        // Its page's detach discards nothing: a blank thread archived is never deleted, however
-        // the archive's write fares.
         self.close_row_without_discard(thread);
     }
 
@@ -955,8 +905,6 @@ impl AgentTerminalWindow {
     /// Closes the thread's page (ending its session) and removes it from the store.
     /// Says so once the writer has answered: "Thread deleted", or what failed.
     pub(super) fn delete_thread_now(&self, thread: &str) {
-        // An agent alive in any window (not suspended, not exited), or its live sub-agents:
-        // closing its page stops them, whatever the write does.
         let stopped = super::threads::thread_owner(thread)
             .and_then(|w| w.imp().slot_of(thread))
             .and_then(|slot| slot.get())
@@ -965,8 +913,6 @@ impl AgentTerminalWindow {
         self.close_row_without_discard(thread);
         let id = thread.to_owned();
         let thread_id = thread.to_owned();
-        // Already gone (deleted elsewhere meanwhile) is deleted too. A fork's baseline (its
-        // folder and commit, read before the thread goes) goes with it once it is deleted.
         self.write_store_then(
             "delete the thread",
             move |s| {
@@ -980,7 +926,6 @@ impl AgentTerminalWindow {
             move |imp, outcome| {
                 let outcome = outcome.map(|r| r.map_err(|e| e.to_string()));
                 if let Some(Ok(baseline)) = &outcome {
-                    // Its images go with it, once no other thread refers to them.
                     super::threads::sweep_images();
                     if let Some((dir, commit)) = baseline.clone() {
                         super::fork_compare::drop_fork_baseline(dir, thread_id.clone(), commit);
@@ -991,8 +936,6 @@ impl AgentTerminalWindow {
             },
         );
     }
-
-    // ---- export ----
 
     /// Asks what to export (format, reasoning, tool output), then where to save it. A thread that
     /// is gone is a no-op.
@@ -1074,13 +1017,12 @@ impl AgentTerminalWindow {
                 .save_future(Some(window.upcast_ref::<gtk4::Window>()))
                 .await
             else {
-                return; // Cancelled.
+                return;
             };
             let Some(path) = file.path() else {
                 window.imp().show_toast("That place can't be written to");
                 return;
             };
-            // Progress only when the work is slow.
             let done = Rc::new(std::cell::Cell::new(false));
             glib::timeout_add_local_once(std::time::Duration::from_millis(300), {
                 let (done, obj) = (done.clone(), obj.clone());
@@ -1103,8 +1045,6 @@ impl AgentTerminalWindow {
             }
         });
     }
-
-    // ---- folder ----
 
     fn open_thread_folder(&self, thread: &str) {
         let Some(summary) = self.summary_of(thread) else {
@@ -1172,10 +1112,7 @@ pub(in crate::window) type TagColours = Vec<(String, TagColour)>;
 /// The tag colours a tags write sets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::window) enum ColourWrite {
-    /// Each of these, as given (`None` clears it): the dropdowns the user changed.
     Set(Vec<(String, Option<TagColour>)>),
-    /// Each of these only where its tag has no colour when the write runs: an Undo puts back
-    /// what was lost, never over a colour chosen since.
     RestoreUnset(Vec<(String, TagColour)>),
 }
 
@@ -1219,12 +1156,8 @@ impl ColourWrite {
 /// What a pin action does to the Pinned section.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::window) enum PinChange {
-    /// Pins the thread: at the end of the Pinned section, or back at place `at` (an undo).
-    Pin {
-        at: Option<i64>,
-    },
+    Pin { at: Option<i64> },
     Unpin,
-    /// Up (negative) or down (positive) the Pinned section.
     Move(i8),
 }
 
@@ -1245,13 +1178,11 @@ impl PinChange {
         let rank = |store: &agent_kit::store::Store| -> agent_kit::store::Result<Option<i64>> {
             Ok(store.thread_summary(thread)?.and_then(|t| t.pin_rank))
         };
-        // Read on the writer, in order with the writes: never from the sidebar's cached list.
         let before = rank(store)?;
         match self {
             Self::Pin { at } => {
                 store.set_pinned(thread, true)?;
                 if let Some(want) = at {
-                    // From where the thread is now: it may have been pinned already.
                     if let Some(now) = rank(store)? {
                         store.move_pin(thread, want - now)?;
                     }
@@ -1324,7 +1255,6 @@ pub(super) mod tests {
         for id in &ids {
             store.set_pinned(id, true).expect("pin");
         }
-        // x was re-pinned meanwhile (it is first), and the undo wants it second.
         let receipt = PinChange::Pin { at: Some(1) }
             .apply(&store, &ids[0])
             .expect("apply");
@@ -1351,7 +1281,6 @@ pub(super) mod tests {
             ])
             .expect("colour");
 
-        // Clear Tags on a reads what it had in the same write.
         let (before, had) = ColourWrite::Set(Vec::new())
             .write_with_tags(&store, &a, &[])
             .expect("clear");
@@ -1363,11 +1292,9 @@ pub(super) mod tests {
                 ("review".to_owned(), TagColour::Warning)
             ]
         );
-        // Meanwhile another thread's dialog recolours review (b still holds it).
         store
             .set_tag_colours(&[("review", Some(TagColour::Danger))])
             .expect("recolour");
-        // The Undo puts back ops (which lost its colour) but never over review's new one.
         ColourWrite::RestoreUnset(had)
             .write_with_tags(&store, &a, &before)
             .expect("undo");
@@ -1376,7 +1303,6 @@ pub(super) mod tests {
         assert_eq!(colours.get("review"), Some(&TagColour::Danger));
         assert_eq!(store.thread_summary(&a).unwrap().unwrap().tags, before);
 
-        // A dialog's Save writes only the colours it changed.
         ColourWrite::Set(vec![("ops".into(), None)])
             .write_with_tags(&store, &b, &tags(&["review", "ops"]))
             .expect("save");
@@ -1445,7 +1371,6 @@ pub(super) mod tests {
             }],
         };
         let menu = to_gio_menu(&thread_menu(&input));
-        // Three sections, each a submenu-free group of items or submenus.
         let model: &gio::MenuModel = menu.upcast_ref();
         assert_eq!(model.n_items(), 3);
         let section = model
@@ -1478,7 +1403,6 @@ pub(super) mod tests {
                 "Copy thread id"
             ]
         );
-        // Nothing said yet: Export is greyed out; Open folder is not.
         let target = |i: i32| {
             links
                 .item_attribute_value(i, "action", None)
@@ -1486,8 +1410,6 @@ pub(super) mod tests {
         };
         assert_eq!(target(0).as_deref(), Some(ACTION));
         assert_eq!(target(1).as_deref(), Some(ACTION_OFF));
-        // With no messages "Continue in" is one greyed-out item, not a submenu to open; Switch
-        // still opens.
         let action_of = |model: &gio::MenuModel, index: i32| {
             model
                 .item_attribute_value(index, "action", None)
@@ -1501,7 +1423,6 @@ pub(super) mod tests {
             .item_attribute_value(0, "action", None)
             .and_then(|v| v.get::<String>());
         assert_eq!(action.as_deref(), Some(ACTION));
-        // The target decodes back to the action.
         let target = claude
             .item_attribute_value(0, "target", None)
             .and_then(|v| v.get::<String>())
@@ -1516,8 +1437,6 @@ pub(super) mod tests {
             })
         ));
 
-        // No agent ready: neither entry opens an empty submenu; both are greyed out, with
-        // their labels.
         let none = ThreadMenuInput {
             has_messages: true,
             agents: Vec::new(),
@@ -1542,9 +1461,7 @@ pub(super) mod tests {
             assert_eq!(action_of(&section, index).as_deref(), Some(ACTION_OFF));
         }
 
-        // Fork in Isolated Worktree… follows Fork thread, enabled once there is a message.
         assert_eq!(action_of(&section, 3).as_deref(), Some(ACTION));
-        // A fork (or a thread that was forked) offers Compare with Fork… beside the fork entries.
         let forked = ThreadMenuInput {
             forks: true,
             compare_group: true,
@@ -1589,11 +1506,9 @@ pub(super) mod tests {
         };
         let thread = open_thread();
 
-        // A thread nobody has named is "New thread" everywhere; an unknown one too.
         assert_eq!(imp.thread_title_of(&thread), "New thread");
         assert_eq!(imp.thread_title_of("no-such-thread"), "New thread");
 
-        // Rename: the store, the open page, its tab title and the sidebar row all follow.
         imp.rename_thread_to(&thread, "Fix the build");
         settle(&|| {
             app_store()
@@ -1617,13 +1532,11 @@ pub(super) mod tests {
                 .iter()
                 .any(|r| r.key == RowKey::Thread(thread.clone()) && r.title == "Fix the build")
         });
-        // While the page is open its own title wins over a stored one changed elsewhere.
         app_store()
             .rename_thread(&thread, "Changed elsewhere")
             .expect("rename");
         assert_eq!(imp.thread_title_of(&thread), "Fix the build");
 
-        // Copy id: exactly the id reaches the clipboard.
         imp.run_thread_action(ThreadAction::CopyId(thread.clone()));
         let copied = Rc::new(std::cell::RefCell::new(None));
         let sink = copied.clone();
@@ -1642,16 +1555,11 @@ pub(super) mod tests {
             Some(thread.as_str())
         );
 
-        // Export of a thread that is gone does nothing (no dialog, no error).
         imp.run_thread_action(ThreadAction::Export("no-such-thread".into()));
         for _ in 0..20 {
             ctx.iteration(false);
         }
 
-        // Continue in, before anything was said: there is nothing to hand over, so no thread
-        // is made. Judged by which threads are open, not how many pages: blank pages left by
-        // earlier checks close on their own schedule (after their session settles), so a count
-        // taken around them is a race.
         let open_threads = || -> std::collections::HashSet<String> {
             imp.tabs
                 .borrow()
@@ -1674,8 +1582,6 @@ pub(super) mod tests {
             "no handoff, no new thread"
         );
 
-        // With history it opens a NEW Codex thread in the same folder, titled after its
-        // source, and leaves the source alone.
         app_store()
             .append_user_message(&thread, None, "make the build pass")
             .expect("message");
@@ -1704,8 +1610,6 @@ pub(super) mod tests {
             "the source is unchanged"
         );
 
-        // The menu itself reflects the thread: with history, Continue in is offered enabled.
-        // Folders start collapsed: open the thread's by clicking its header, as a user would.
         let sidebar = imp.sidebar.borrow().clone().expect("sidebar");
         let row_index = || {
             sidebar
@@ -1729,7 +1633,6 @@ pub(super) mod tests {
         }
         let index = row_index().expect("the thread's row, once its folder is open");
         let row = sidebar.list.row_at_index(index as i32).expect("row");
-        // The menu offers only agents detected as ready; here Claude is, the others are not.
         let availability = crate::availability::AgentAvailability::shared();
         let before = availability.all();
         availability.set(
@@ -1743,7 +1646,6 @@ pub(super) mod tests {
             .as_ref()
             .map(|s| s.list.clone())
             .expect("list");
-        // The thread menu hangs off the list itself (rows' own popovers sit deeper).
         let popover = || {
             let mut child = list.first_child();
             while let Some(widget) = child {
@@ -1755,7 +1657,6 @@ pub(super) mod tests {
             None
         };
         settle(&|| popover().is_some());
-        // GIO does not bounds-check item indices: count before indexing.
         let link = |model: &gio::MenuModel, index: i32, kind: &str| {
             assert!(
                 index < model.n_items(),
@@ -1786,7 +1687,6 @@ pub(super) mod tests {
             p.popdown();
         }
 
-        // Archive: the page closes and the store marks it; Unarchive brings it back.
         imp.run_thread_action(ThreadAction::Archive(thread.clone()));
         assert!(chat_of(&thread).is_none(), "archiving closes the page");
         settle(&|| {
@@ -1804,13 +1704,9 @@ pub(super) mod tests {
                 .flatten()
                 .is_some_and(|s| !s.archived)
         });
-        // Closed, its title comes from the store.
         imp.reload_summaries();
         assert_eq!(imp.thread_title_of(&thread), "Changed elsewhere");
 
-        // Switch, for a thread that is not open: it is opened, and the switch waits for its
-        // session. A test scan marks every CLI Missing: model the startup interval where the
-        // source agent is still being detected, rather than a definitively missing agent.
         let own_before = availability.get(Driver::Claude);
         availability.set(Driver::Claude, Availability::Detecting);
         imp.run_thread_action(ThreadAction::SwitchTo {
@@ -1838,8 +1734,6 @@ pub(super) mod tests {
             Some((Driver::Codex, Some("gpt-5".into()), None)),
             "building the view while detecting must keep the parked switch"
         );
-        // The scan then finds the thread's own agent missing: the parked switch is not dropped
-        // (nor turned into a new thread), the thread itself moves to Codex.
         let threads_before = open_threads();
         availability.set(Driver::Claude, Availability::Missing);
         assert_eq!(
@@ -1870,12 +1764,10 @@ pub(super) mod tests {
         assert_eq!(active.native_id, None, "nothing of Claude's is resumed");
         availability.set(Driver::Claude, own_before);
 
-        // Delete: the page closes and the thread leaves the store, its history with it.
         imp.delete_thread_now(&thread);
         assert!(chat_of(&thread).is_none());
         settle(&|| app_store().thread_summary(&thread).ok().flatten().is_none());
         assert!(!app_store().has_messages(&thread).expect("read"));
-        // Actions on a thread that is gone do nothing (and do not panic).
         imp.run_thread_action(ThreadAction::OpenFolder(thread.clone()));
         imp.run_thread_action(ThreadAction::ReviewEnvironment(thread.clone()));
         imp.run_thread_action(ThreadAction::ContinueIn {

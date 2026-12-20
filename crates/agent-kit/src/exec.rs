@@ -1,5 +1,3 @@
-//! Running a child process with a wall-clock timeout.
-
 use tracing::debug;
 
 /// `run_capture` (in the app's `utils.rs`) for a command already built — for callers that also set
@@ -99,25 +97,12 @@ fn run_capped(
     let mut child = cmd
         .spawn()
         .map_err(|err| format!("Could not run {command}: {err}"))?;
-    // Written from a thread of its own, then closed: a command that stops reading (it failed,
-    // or it was killed on timeout) only ends the write, never blocks this one.
     if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
         std::thread::spawn(move || {
             let _ = stdin.write_all(&input);
         });
     }
 
-    // Each pipe is drained on its own thread into a shared buffer, and the
-    // thread says when it reached end-of-file. Waiting on that signal with a
-    // deadline — never joining the thread — is what keeps the timeout honest:
-    // a background job the command started (an rc's `foo &`) inherits the
-    // pipes and can hold them open long after the command itself exits.
-    // Ceiling: such a job is not killed, only no longer waited for.
-    //
-    // Once this function returns (by any path) `StopOnDrop` raises `stop`, and
-    // a drain that wakes up for more output drops its pipe and exits instead
-    // of buffering a surviving job's output without bound. The drain polls its
-    // pipe in 100 ms slices, so it sees `stop` even when the job never writes.
     struct StopOnDrop(Arc<AtomicBool>);
     impl Drop for StopOnDrop {
         fn drop(&mut self) {
@@ -126,7 +111,6 @@ fn run_capped(
     }
     let stop = Arc::new(AtomicBool::new(false));
     let _stop_on_return = StopOnDrop(Arc::clone(&stop));
-    // What was kept, and how many newlines there were in what was not.
     type Drained = (Arc<Mutex<(Vec<u8>, usize)>>, mpsc::Receiver<()>);
     let drain = |pipe: Option<(Box<dyn Read + Send>, i32)>| -> Drained {
         let buffer = Arc::new(Mutex::new((Vec::new(), 0)));
@@ -141,8 +125,6 @@ fn run_capped(
             if let Some((mut pipe, fd)) = pipe {
                 let mut chunk = [0u8; 8192];
                 loop {
-                    // Wait for output in short slices so a pipe a descendant
-                    // holds open without writing still sees `stop`.
                     if stop.load(Ordering::Relaxed) {
                         break;
                     }
@@ -151,8 +133,6 @@ fn run_capped(
                         events: libc::POLLIN,
                         revents: 0,
                     };
-                    // SAFETY: `pfd` is a valid, live pollfd and `fd` stays
-                    // open while `pipe` (owned by this thread) is alive.
                     let ready = unsafe { libc::poll(&mut pfd, 1, 100) };
                     if ready == 0 {
                         continue;
@@ -203,8 +183,6 @@ fn run_capped(
             Ok(None) if Instant::now() >= deadline => {
                 if group {
                     if let Ok(pgid) = libc::pid_t::try_from(child.id()) {
-                        // SAFETY: plain syscall. The leader is not reaped yet, so `pgid` is
-                        // still this command's group.
                         unsafe { libc::killpg(pgid, libc::SIGKILL) };
                     }
                 }
@@ -217,10 +195,6 @@ fn run_capped(
         }
     };
 
-    // The command has exited, so everything it wrote is already in the pipes;
-    // only a background job writes later. A short grace, shared by both pipes,
-    // lets the drains catch up. Waiting until the overall deadline instead
-    // would make a leaky rc cost the full timeout on every probe.
     const EXIT_GRACE: Duration = Duration::from_millis(500);
     let grace_end = Instant::now() + EXIT_GRACE;
     let collect = |(buffer, finished): Drained| -> (Vec<u8>, usize) {
@@ -246,8 +220,6 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::{Duration, Instant};
 
-    /// The command name that makes `run_command` count its drain threads, so
-    /// other tests running `run_command` in parallel never disturb the count.
     pub(super) const PROBE_NAME: &str = "exec-drain-probe";
     static LIVE_DRAINS: AtomicUsize = AtomicUsize::new(0);
 
@@ -288,7 +260,6 @@ mod tests {
     struct Holder(i32);
     impl Drop for Holder {
         fn drop(&mut self) {
-            // SAFETY: plain kill(2) on a pid this test started.
             unsafe { libc::kill(self.0, libc::SIGKILL) };
         }
     }
@@ -307,7 +278,6 @@ mod tests {
             .parse()
             .expect("the shell prints the holder's pid");
         let _holder = Holder(pid);
-        // SAFETY: signal 0 only checks that the process exists.
         assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "the holder is alive");
 
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -319,7 +289,6 @@ mod tests {
             0,
             "a drain thread is still blocked on the silent holder's pipe"
         );
-        // SAFETY: as above; the holder must still be alive here.
         assert_eq!(
             unsafe { libc::kill(pid, 0) },
             0,

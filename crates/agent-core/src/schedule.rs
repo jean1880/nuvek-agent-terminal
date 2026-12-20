@@ -1,26 +1,11 @@
-//! Pure scheduling math, validation and firing decisions for scheduled prompts (no GTK, no I/O).
-//!
-//! Covers one-shot, weekday-and-time, and interval rules across local-time DST transitions
-//! through [`LocalClock`], missed-run coalescing at app launch, and the invariants for
-//! unattended turns:
-//! - never in dangerous permissive mode (`Mode::Bypass`),
-//! - `agy` only in an isolated worktree,
-//! - never answering an approval,
-//! - capped at [`MAX_UNATTENDED_SCHEDULED_RUNS`] unattended runs between user messages.
-
 use crate::adapter::{Driver, Mode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-/// Maximum unattended runs for one schedule since the user last spoke, edited or resumed it.
 pub const MAX_UNATTENDED_SCHEDULED_RUNS: u32 = 10;
-/// Shortest allowed interval for repeating interval rules (60 minutes).
 pub const MIN_INTERVAL_SECS: i64 = 60 * 60;
-/// Grace window after `due` within which a busy/waiting thread defers instead of skipping (30 min).
 pub const FIRE_GRACE_SECS: i64 = 30 * 60;
-/// Most schedules started in a single scheduler tick across the whole app.
 pub const MAX_FIRES_PER_TICK: usize = 3;
-/// Key inside `ItemStarted.input` tagging a user message emitted by a scheduled run.
 pub const SCHEDULED_MARKER_KEY: &str = "scheduled";
 
 /// The three scheduling modes.
@@ -33,7 +18,6 @@ pub enum RuleKind {
 }
 
 impl RuleKind {
-    /// Every rule kind, guarded by [`tests::rule_kind_all_is_exhaustive`].
     pub const ALL: [RuleKind; 3] = [RuleKind::Once, RuleKind::Days, RuleKind::Interval];
 
     pub fn label(self) -> &'static str {
@@ -49,16 +33,18 @@ impl RuleKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Rule {
-    /// Run once at `at` (Unix epoch seconds).
-    Once { at: i64 },
-    /// Run on selected weekdays (`[Mon, Tue, Wed, Thu, Fri, Sat, Sun]`) at local `hour:minute`.
+    Once {
+        at: i64,
+    },
     Days {
         weekdays: [bool; 7],
         hour: u8,
         minute: u8,
     },
-    /// Run every `every_secs` seconds (>= [`MIN_INTERVAL_SECS`]) anchored at `anchor` (epoch secs).
-    Interval { every_secs: i64, anchor: i64 },
+    Interval {
+        every_secs: i64,
+        anchor: i64,
+    },
 }
 
 impl Rule {
@@ -132,7 +118,6 @@ pub enum MissedPolicy {
 }
 
 impl MissedPolicy {
-    /// Every missed-run policy, guarded by [`tests::missed_policy_all_is_exhaustive`].
     pub const ALL: [MissedPolicy; 2] = [MissedPolicy::Skip, MissedPolicy::RunOnce];
 
     pub fn as_str(self) -> &'static str {
@@ -186,8 +171,6 @@ pub enum LastOutcome {
 }
 
 impl LastOutcome {
-    /// Every outcome stored in `schedules.last_outcome`, guarded by
-    /// [`tests::last_outcome_all_is_exhaustive`].
     pub const ALL: [LastOutcome; 8] = [
         LastOutcome::Ran,
         LastOutcome::Missed,
@@ -243,8 +226,6 @@ pub enum PausedReason {
 }
 
 impl PausedReason {
-    /// Every pause reason stored in `schedules.paused_reason`, guarded by
-    /// [`tests::paused_reason_all_is_exhaustive`].
     pub const ALL: [PausedReason; 7] = [
         PausedReason::User,
         PausedReason::StoppedRun,
@@ -306,7 +287,6 @@ pub struct CivilDateTime {
     pub year: i32,
     pub month: u8,
     pub day: u8,
-    /// `0` = Monday .. `6` = Sunday.
     pub weekday_mon0: u8,
     pub hour: u8,
     pub minute: u8,
@@ -317,13 +297,8 @@ pub struct CivilDateTime {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolveLocal {
     Exact(i64),
-    /// Clocks sprang forward over this wall time; carries the first valid instant after the gap.
     SkippedSpringForward(i64),
-    /// Clocks fell back so the wall time occurs twice; carries both instants in order.
-    AmbiguousFallBack {
-        first: i64,
-        second: i64,
-    },
+    AmbiguousFallBack { first: i64, second: i64 },
     Invalid,
 }
 
@@ -435,7 +410,6 @@ pub fn next_due(rule: &Rule, after: i64, clock: &dyn LocalClock) -> Option<i64> 
             minute,
         } => {
             let start = clock.civil_at(after)?;
-            // Scan up to 8 days so a same-day time already passed wraps cleanly to next week.
             for days in (days_from_civil(start.year, start.month, start.day)..).take(8) {
                 let (y, m, d) = civil_from_days(days);
                 let wd = weekday_mon0_from_days(days) as usize;
@@ -661,7 +635,6 @@ pub fn parse_scheduled_input(input: &Value) -> Option<ScheduledMarker> {
         .filter(|m| !m.schedule.trim().is_empty())
 }
 
-// Howard Hinnant's proleptic Gregorian calendar conversions (days since 1970-01-01).
 fn days_from_civil(y: i32, m: u8, d: u8) -> i64 {
     let y = i64::from(y) - i64::from(m <= 2);
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -744,9 +717,7 @@ mod tests {
 
     impl LocalClock for DstClock {
         fn civil_at(&self, epoch: i64) -> Option<CivilDateTime> {
-            // Spring transition instant: 2026-03-08 02:00 EST = 2026-03-08 07:00 UTC.
             let spring = days_from_civil(2026, 3, 8) * 86_400 + 7 * 3600;
-            // Fall transition instant: 2026-11-01 02:00 EDT = 2026-11-01 06:00 UTC.
             let fall = days_from_civil(2026, 11, 1) * 86_400 + 6 * 3600;
             let offset = if epoch >= spring && epoch < fall {
                 -4 * 3600
@@ -875,7 +846,6 @@ mod tests {
             hour: 8,
             minute: 0,
         };
-        // Friday 2026-11-13 09:00 UTC -> next weekday is Monday 2026-11-16 08:00 UTC.
         let fri = days_from_civil(2026, 11, 13) * 86_400 + 9 * 3600;
         let mon = days_from_civil(2026, 11, 16) * 86_400 + 8 * 3600;
         assert_eq!(next_due(&rule, fri, &clock), Some(mon));
@@ -900,7 +870,6 @@ mod tests {
             hour: 1,
             minute: 30,
         };
-        // First 01:30 EDT = 05:30 UTC; asking after 05:30 UTC advances to next day (Nov 2).
         let first_occurrence = days_from_civil(2026, 11, 1) * 86_400 + 5 * 3600 + 30 * 60;
         let sat = days_from_civil(2026, 10, 31) * 86_400 + 12 * 3600;
         assert_eq!(next_due(&rule, sat, &DstClock), Some(first_occurrence));

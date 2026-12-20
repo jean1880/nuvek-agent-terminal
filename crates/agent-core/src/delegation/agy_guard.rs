@@ -1,23 +1,15 @@
-//! The pure parts of the agy capability-leak mitigation. The app does the I/O
-//! (directory scans, `/proc` reads, `SO_PEERCRED`) and passes the results in.
-
 use std::path::{Path, PathBuf};
 
 use super::tools::ToolName;
 use super::BRIDGE_ARG;
 
-/// Environment variables that redirect agy's configuration; set even to blank, they withhold
-/// delegation.
 pub const CONFIG_REDIRECT_VARS: [&str; 3] = [
     "ANTIGRAVITY_APP_DATA_DIR",
     "JETSKI_APP_DATA_DIR",
     "CASCADE_GLOBAL_CONFIG_OVERRIDE",
 ];
-/// Any variable with this prefix withholds delegation too (its effect is unverified).
 pub const REDIRECT_VAR_PREFIX: &str = "CASCADE_";
-/// agy flags that move its configuration directory (`-`/`_` alike, one or two dashes).
 pub const CONFIG_DIR_FLAGS: [&str; 2] = ["gemini_dir", "app_data_dir"];
-/// Names agy opened or probed in a workspace (`tests/fixtures/real/delegation/agy/d2-config-probes.txt`).
 pub const WORKSPACE_SOURCE_NAMES: [&str; 7] = [
     "mcp_config.json",
     "hooks.json",
@@ -27,9 +19,6 @@ pub const WORKSPACE_SOURCE_NAMES: [&str; 7] = [
     "plugins.json",
     "plugins.txt",
 ];
-/// The 8 exact `permissions.allow` rules a hookless agy needs for delegation, one per delegation
-/// tool in [`ToolName::ALL`] order. `show_image` is not among them: a registration made before it
-/// existed still delegates ([`IMAGE_ALLOW_RULE`]).
 pub const ALLOW_RULES: [&str; 8] = [
     "mcp(agent_terminal/cross_agent_capabilities)",
     "mcp(agent_terminal/cross_agent_spawn)",
@@ -41,12 +30,8 @@ pub const ALLOW_RULES: [&str; 8] = [
     "mcp(agent_terminal/cross_agent_close)",
 ];
 
-/// `show_image`'s rule: added by a registration, so a hookless agy may show images, but never
-/// required for delegation (without it, agy itself refuses the call).
 pub const IMAGE_ALLOW_RULE: &str = "mcp(agent_terminal/show_image)";
 
-/// Every rule a registration adds and may later remove: [`ALLOW_RULES`], then
-/// [`IMAGE_ALLOW_RULE`].
 pub const MANAGED_ALLOW_RULES: [&str; 9] = [
     ALLOW_RULES[0],
     ALLOW_RULES[1],
@@ -180,12 +165,8 @@ pub fn lineage_ok(parent_stat: &str, app_pid: &str) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HelloVerdict {
     Accept,
-    /// Fails L3 (not agy's direct child, or not a bridge): a notice only; the token stays
-    /// unconsumed.
     RefuseNoConsume,
-    /// The same pid after its earlier connection closed: a lost IPC → `rebind_required`.
     RefuseLostIpc,
-    /// A second bridge that passes L3 → revoke the generation.
     Compromise,
 }
 
@@ -204,8 +185,6 @@ pub fn hello_verdict(
     match token_consumed_by {
         None => HelloVerdict::Accept,
         Some(pid) if pid == peer_pid && !earlier_live => HelloVerdict::RefuseLostIpc,
-        // One live connection per token: the same peer saying hello again concurrently is
-        // refused without consequence.
         Some(pid) if pid == peer_pid => HelloVerdict::RefuseNoConsume,
         Some(_) => HelloVerdict::Compromise,
     }
@@ -227,7 +206,6 @@ mod tests {
 
     #[test]
     fn allow_rules_match_the_tools() {
-        // Every tool has its managed rule; only `show_image`'s is not required for delegation.
         let built: Vec<String> = ToolName::ALL.into_iter().map(allow_rule).collect();
         assert_eq!(built, MANAGED_ALLOW_RULES.to_vec());
         let required: Vec<String> = ToolName::ALL
@@ -362,7 +340,6 @@ mod tests {
         assert!(!census_ok(&[], 10));
         assert!(!census_ok(&[10, 11], 10));
         assert!(!census_ok(&[11], 10));
-        // Not agy's direct child, or not a bridge argv: refused, token unconsumed.
         assert_eq!(
             hello_verdict(false, true, true, None, 10, false),
             HelloVerdict::RefuseNoConsume

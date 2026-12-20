@@ -1,13 +1,3 @@
-//! What a comparison of threads reads: a fork's link to its source ([`Store::fork_link`]), the
-//! threads a thread can be compared with ([`Store::fork_pairings`]), the fork point taken with
-//! the transcript a fork carries ([`Store::transcript_at_fork`]) and each column's items
-//! ([`Store::compare_columns`]). All reads: the link is written with its thread by
-//! [`Store::create_thread_record`] and goes with it in [`Store::delete_thread`].
-//!
-//! The items are the stored, scrubbed rows folded as a hand-off reads them
-//! ([`super::TranscriptFold`], default options): no reasoning, no notices, and no inherited
-//! context, which a fork brought with it and did not do.
-
 use std::path::Path;
 
 use agent_core::compare::{Entry, Role, Side};
@@ -23,9 +13,7 @@ use super::{
 /// What [`Store::keep_fork`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeptFork {
-    /// The notice for the kept thread ("Kept over “…”").
     pub notice: String,
-    /// The worktree the archived thread was opened in, if it was.
     pub worktree: Option<crate::worktree::WorktreeInfo>,
 }
 
@@ -33,7 +21,6 @@ pub struct KeptFork {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeepOutcome {
     Kept(KeptFork),
-    /// Nothing was written, and why (said to the user).
     Refused(String),
 }
 
@@ -65,9 +52,7 @@ pub fn kept_notice(other_title: &str) -> String {
 /// One column of a comparison ([`Store::compare_columns`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompareColumn {
-    /// The thread's summary; `None` when it is gone.
     pub summary: Option<ThreadSummary>,
-    /// Its items after the side's point, oldest first.
     pub entries: Vec<Entry>,
 }
 
@@ -76,20 +61,14 @@ pub struct CompareColumn {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForkColumns {
     pub columns: Vec<CompareColumn>,
-    /// The baseline tree of each column, when the fork has one.
     pub bases: [Option<String>; 2],
-    /// The thread kept over the other, when the pair was settled with Keep This One.
     pub kept: Option<String>,
-    /// The paths each column's changes leave out ([`ForkLink::not_compared`]).
     pub not_compared: [Vec<String>; 2],
 }
 
-/// Every stored compare group, by the key's prefix as a range so the primary key serves it
-/// (`';'` is the character after `':'`).
 const COMPARE_GROUPS_SQL: &str =
     "SELECT value FROM meta WHERE key >= 'compare_group:' AND key < 'compare_group;'";
 
-/// [`COMPARE_GROUPS_SQL`], newest rows first, bounded.
 const COMPARE_SOURCES_SQL: &str = "SELECT value FROM meta
      WHERE key >= 'compare_group:' AND key < 'compare_group;'
      ORDER BY rowid DESC LIMIT 4096";
@@ -109,8 +88,6 @@ impl Store {
 
     /// Every readable fork link, by fork, in key order.
     pub fn fork_links(&self) -> Result<Vec<(String, ForkLink)>> {
-        // The prefix ends in ':', so every key that starts with it sorts below the same prefix
-        // ending in ';'.
         let upper = format!("{};", THREAD_FORK_PREFIX.trim_end_matches(':'));
         let mut stmt = self
             .conn
@@ -266,8 +243,6 @@ impl Store {
                     }),
                 )?;
             }
-            // Who else works in the worktree is asked afterwards, never in here: it resolves
-            // every thread's folder, and a hung mount would hold every store write behind it.
             let worktree = s.thread_attributes(other)?.worktree;
             Ok(KeepOutcome::Kept(KeptFork { notice, worktree }))
         })
@@ -898,7 +873,6 @@ mod tests {
         thread(&s, "src", None);
         thread(&s, "fork", Some(based.clone()));
         thread(&s, "old", None);
-        // What a build before baselines wrote.
         s.set_meta(
             &thread_fork_key("old"),
             r#"{"source_thread":"src","fork_seq":2}"#,
@@ -906,7 +880,6 @@ mod tests {
         .unwrap();
         assert_eq!(s.fork_link("fork").unwrap(), Some(based));
         assert_eq!(s.fork_link("old").unwrap(), Some(link("src", 2)));
-        // Seen from the source, the fork's baseline is both sides'; a sibling with none has none.
         let pairings = s.fork_pairings("src").unwrap();
         let fork = pairings.iter().find(|p| p.other == "fork").expect("fork");
         let read = s.fork_columns("src", fork).unwrap();
@@ -928,7 +901,6 @@ mod tests {
     fn the_link_lists_only_fork_keys() {
         let s = Store::open_in_memory().expect("store");
         thread(&s, "a", Some(link("src", 1)));
-        // Keys beside the prefix in sort order are not links.
         s.set_meta("thread_fork", "x").unwrap();
         s.set_meta("thread_fork;", "x").unwrap();
         s.set_meta("thread_forks:b", &link("src", 2).to_json())
@@ -986,7 +958,6 @@ mod tests {
             [("c".into(), Relation::Sibling)],
             "a source that is gone is not offered; the forks still pair"
         );
-        // Archived threads still pair; hidden ones never do.
         s.set_archived("c", true).unwrap();
         assert_eq!(relations("b").len(), 1);
     }
@@ -1066,17 +1037,14 @@ mod tests {
             KeepOutcome::Kept(k) => k,
             KeepOutcome::Refused(why) => panic!("refused: {why}"),
         };
-        // Two threads that are no pair: refused, and nothing is written.
         assert!(refused(s.keep_fork("src", "lone", true).unwrap()).contains("not a fork"));
         refused(s.keep_fork("src", "src", true).unwrap());
         assert!(s.keep_fork("src", "missing", true).is_err());
         assert!(!s.thread_summary("lone").unwrap().unwrap().archived);
         assert!(notices(&s, "src").is_empty());
 
-        // The fork's worktree holds the uncommitted work copied in: removal is not offered.
         assert!(removal_blocker(&info).is_some());
 
-        // Keep the source: the fork is archived, never deleted, and the pair records it.
         let kept = took(s.keep_fork("src", "fork", true).expect("kept"));
         let fork = s.thread_summary("fork").unwrap().expect("never deleted");
         assert!(fork.archived);
@@ -1095,7 +1063,6 @@ mod tests {
             })
         );
         assert_eq!(settled.base_commit, link.base_commit, "the rest stays");
-        // Seen from either side, the comparison knows who was kept.
         for (this, other) in [("src", "fork"), ("fork", "src")] {
             let pairing = s
                 .fork_pairings(this)
@@ -1109,8 +1076,6 @@ mod tests {
             );
         }
 
-        // Settled, or with one side archived: refused again inside the transaction, so a second
-        // click (or a second window) writes nothing more.
         assert!(refused(s.keep_fork("src", "fork", true).unwrap()).contains("archived"));
         assert!(refused(s.keep_fork("fork", "src", true).unwrap()).contains("archived"));
         s.set_archived("fork", false).unwrap();
@@ -1118,7 +1083,6 @@ mod tests {
         s.set_archived("fork", true).unwrap();
         assert_eq!(notices(&s, "src").len(), 1);
 
-        // Worked in, its worktree is never removed: git refuses too, and the branch stays.
         std::fs::write(info.path.join("fork-only.txt"), "unsaved\n").expect("write");
         assert!(removal_blocker(&info).is_some());
         assert!(remove(&main, &info.path).is_err(), "never forced");
@@ -1132,14 +1096,11 @@ mod tests {
             sh(&main, &["rev-parse", "main"])
         );
 
-        // Undo brings it back and clears the record; the notice stays in the history.
         s.undo_keep_fork("src", "fork").expect("undo");
         assert!(!s.thread_summary("fork").unwrap().unwrap().archived);
         assert_eq!(s.fork_link("fork").unwrap(), Some(link.clone()));
         assert_eq!(notices(&s, "src").len(), 1);
 
-        // Who else is in the archived one's worktree is named, archived or not, and a folder
-        // beside it is no one: a sibling fork kept over it, working in it, blocks its removal.
         assert_eq!(s.worktree_occupant(&info.path, "fork").unwrap(), None);
         placed(
             &s,
@@ -1163,7 +1124,6 @@ mod tests {
             Some("“Also here”"),
             "an archived thread in it still counts"
         );
-        // Through a link to the worktree, too.
         let alias = tmp.path().join("alias");
         std::os::unix::fs::symlink(&info.path, &alias).expect("link");
         let other_store = Store::open_in_memory().expect("store");
@@ -1209,7 +1169,6 @@ mod tests {
         exchange(&s, "src", 1, "before the fork", "earlier reply");
         let (_, fork_seq) = s.transcript_at_fork("src").unwrap();
         thread(&s, "fork", Some(link("src", fork_seq)));
-        // The fork's first events: its inherited context and a notice.
         s.append_event(
             "fork",
             None,
@@ -1236,7 +1195,6 @@ mod tests {
         let entries = [columns[0].entries.clone(), columns[1].entries.clone()];
         let table = agent_core::compare::table(&entries);
         assert_eq!(table.rows.len(), 1, "one turn each, side by side");
-        // A thread that is gone is an empty column, never an error.
         let gone = s
             .compare_columns(&[Side {
                 thread: "nope".into(),
@@ -1305,7 +1263,6 @@ mod tests {
                 .and_then(|g| g.kept_thread),
             Some("p2".to_owned())
         );
-        // Concurrent second keep is refused without mutating kept_thread or archiving p2.
         assert!(matches!(
             s.keep_compare_group("g1", "p1", "Other", true)
                 .expect("second"),

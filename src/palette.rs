@@ -1,30 +1,3 @@
-//! The app-wide colours, from the theme chosen in Settings.
-//!
-//! Every stylesheet (the brand chrome in `main.rs`, the chat view's, the loading screens') names
-//! its colours (`@at_bg`, `@at_fg_dim`, `@at_accent`…) instead of writing them out; this module
-//! defines those names for the selected [`ThemeChoice`] in one CSS provider, together with the
-//! libadwaita variables (`--window-bg-color`…) and the legacy named colours older libadwaita
-//! reads, and swaps it when the theme changes. So the theme restyles the whole window, not just
-//! the terminals.
-//!
-//! The app's own theme keeps its hand-tuned values exactly. Every other bundled theme derives the
-//! same tokens from its terminal palette: background, foreground, and its red, green, yellow,
-//! blue and magenta (the accent). The agents' brand colours (Claude, agy, Codex) are not themed:
-//! they identify the agent.
-//!
-//! [`ThemeChoice::System`] has no values of its own. Each name is an alias of a colour the
-//! desktop's GTK theme defines ([`SYSTEM_COLOURS`]), libadwaita's own colours are left alone and
-//! the colour scheme is not forced, so light or dark, the accent colour and any `gtk.css` all come
-//! through. What Rust code needs as values (terminal and diff colours, Pango markup) is read
-//! back from the resolved style, again whenever the desktop's style changes.
-//!
-//! [`ThemeChoice::Automatic`] has no values of its own either: it applies one member of the
-//! user's pair ([`ThemePair`]), the light scheme while the desktop prefers light and the dark
-//! one while it prefers dark, and swaps them when the desktop's preference changes, through the
-//! same watch as the system theme. It never forces libadwaita's colour scheme: each member has
-//! the desktop's polarity, so libadwaita already agrees and nothing feeds back. Every lookup by
-//! choice resolves it to the member in effect first ([`concrete`]).
-
 use std::cell::{Cell, RefCell};
 
 use gtk4::gdk;
@@ -33,11 +6,8 @@ use gtk4::prelude::*;
 use crate::config::{ThemeChoice, ThemePair};
 use crate::theme::Theme;
 
-/// WCAG AA for body text: what every text colour must reach on what it is drawn on.
 pub const MIN_TEXT_CONTRAST: f64 = 4.5;
 
-/// WCAG AA for what is not text but must be seen (1.4.11): a control's outline, the focus
-/// ring, a state colour (a bar's fill, a status dot) on what it is drawn on.
 pub const MIN_NON_TEXT_CONTRAST: f64 = 3.0;
 
 /// An opaque sRGB colour, components 0..=1.
@@ -134,32 +104,20 @@ impl Rgb {
 /// Every named colour the stylesheets use, by role.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Chrome {
-    /// The window and chat background.
     pub bg: Rgb,
-    /// Header bars, the sidebar, code blocks: a step darker.
     pub bg_deep: Rgb,
-    /// Wells a little below the background (diff and output panes).
     pub bg_sunken: Rgb,
-    /// Cards, popovers, the composer.
     pub surface: Rgb,
-    /// Hovered or nested surfaces.
     pub surface_raised: Rgb,
-    /// Fields and chips set into a surface.
     pub surface_strong: Rgb,
-    /// A surface tinted with the accent (selection, the user's own messages).
     pub accent_surface: Rgb,
     pub border: Rgb,
     pub border_strong: Rgb,
     pub border_hover: Rgb,
-    /// Titles and the text you type.
     pub fg_strong: Rgb,
-    /// Body text.
     pub fg: Rgb,
-    /// Secondary text (folder names, labels).
     pub fg_soft: Rgb,
-    /// Captions and hints.
     pub fg_dim: Rgb,
-    /// The faintest text (timestamps, placeholders).
     pub fg_faint: Rgb,
     pub accent: Rgb,
     pub accent_hover: Rgb,
@@ -169,20 +127,13 @@ pub struct Chrome {
     pub warning_soft: Rgb,
     pub danger: Rgb,
     pub danger_soft: Rgb,
-    /// Text on a danger background.
     pub danger_text: Rgb,
     pub danger_bg: Rgb,
     pub danger_border: Rgb,
-    /// Background work, links.
     pub info: Rgb,
-    /// The keyboard focus ring: opaque, and at [`MIN_NON_TEXT_CONTRAST`] on every surface.
     pub focus: Rgb,
 }
 
-/// The system theme: each name, as an expression of the desktop theme's named colours (the ones
-/// libadwaita documents, which a `gtk.css` theme redefines). Mixes and alphas only place a role
-/// between two of the desktop's colours; none brings a colour of its own. Same names, same
-/// order as [`Chrome::named`].
 pub const SYSTEM_COLOURS: [(&str, &str); 28] = [
     ("at_bg", "@window_bg_color"),
     ("at_bg_deep", "@headerbar_bg_color"),
@@ -201,15 +152,10 @@ pub const SYSTEM_COLOURS: [(&str, &str); 28] = [
         "mix(@window_bg_color, @accent_bg_color, 0.28)",
     ),
     ("at_border", "alpha(@window_fg_color, 0.15)"),
-    // A control's outline reaches 3:1 on Adwaita's light and dark windows
-    // (`a_system_themes_controls_are_seen_on_adwaita`).
     ("at_border_strong", "alpha(@window_fg_color, 0.55)"),
-    // Pointing at a control brightens its outline to the accent, opaque: 3:1 or more there too.
     ("at_border_hover", "@accent_color"),
     ("at_fg_strong", "@window_fg_color"),
     ("at_fg", "@window_fg_color"),
-    // Secondary text stays at 4.5:1 on Adwaita's light window, whose text is itself 80 % opaque
-    // (`a_system_themes_secondary_text_reads_on_adwaita`).
     ("at_fg_soft", "alpha(@window_fg_color, 0.9)"),
     ("at_fg_dim", "alpha(@window_fg_color, 0.8)"),
     ("at_fg_faint", "alpha(@window_fg_color, 0.72)"),
@@ -243,11 +189,6 @@ pub const SYSTEM_COLOURS: [(&str, &str); 28] = [
     ("at_focus", "@accent_color"),
 ];
 
-/// The colour of each kind of agent action (the Map's and the Activity tab's icons, dots and
-/// bars), by [`StepSort::index`]. Palette names like every other, kept beside
-/// [`Chrome::named`]: a bundled scheme defines them from its own state colours
-/// ([`Chrome::kind`]), the system theme as the same recipe over the desktop's
-/// ([`system_kind_value`]), and desktop high contrast as its text colour.
 pub const KIND_NAMES: [&str; 8] = [
     "at_kind_read",
     "at_kind_search",
@@ -259,28 +200,18 @@ pub const KIND_NAMES: [&str; 8] = [
     "at_kind_other",
 ];
 
-/// The activity panel's card colours, by [`CARD_KINDS`] (agent cards, background-task cards): the
-/// fill of a card, then the colour of its glow and outline while it runs. Palette names like
-/// every other: a bundled scheme defines them from its state colours ([`Chrome::glow`],
-/// [`Chrome::card_fill`]), the system theme from the desktop's ([`system_card_value`]), and
-/// desktop high contrast without a hue.
 pub const CARD_NAMES: [&str; 4] = [
     "at_card_agent",
     "at_card_task",
     "at_glow_agent",
     "at_glow_task",
 ];
-/// How many kinds of card there are: the first [`CARD_KINDS`] names are fills, the rest glows.
 pub const CARD_KINDS: usize = 2;
 
-/// Each kind of card's glow: tone `a` moved `t` of the way to tone `b`. Agents lean violet, a
-/// background task teal, apart from each other and from the waiting (yellow) and failed (red)
-/// outlines.
 const GLOW_RECIPES: [(Tone, Tone, f64); CARD_KINDS] = [
     (Tone::Info, Tone::Danger, 0.3),
     (Tone::Success, Tone::Info, 0.5),
 ];
-/// How much of its glow colour a card's fill takes (the rest is the strong surface).
 const CARD_TINT: f64 = 0.08;
 
 /// A card name's value under the system theme: the glow from [`GLOW_RECIPES`] over the desktop's
@@ -308,7 +239,6 @@ fn system_card_value(index: usize, high_contrast: bool) -> String {
     }
 }
 
-/// The style class that draws a widget's foreground (a symbolic icon) in its kind's colour.
 const KIND_CLASSES: [&str; 8] = [
     "kind-read",
     "kind-search",
@@ -330,9 +260,6 @@ enum Tone {
     Dim,
 }
 
-/// Each kind's colour, by [`StepSort::index`]: tone `a`, moved `t` of the way to tone `b`.
-/// Reads are the info blue, searches lean violet, edits orange, shell commands green, MCP calls
-/// yellow, web calls teal, sub-agents rose, and anything else the dim text.
 const KIND_RECIPES: [(Tone, Tone, f64); 8] = [
     (Tone::Info, Tone::Info, 0.0),
     (Tone::Info, Tone::Danger, 0.35),
@@ -380,7 +307,6 @@ pub fn kind_class(sort: agent_core::activity::StepSort) -> &'static str {
 pub fn kind_rgb(sort: agent_core::activity::StepSort) -> Rgb {
     let chrome = current();
     if HIGH_CONTRAST_OVERRIDE.with(Cell::get) {
-        // As the stylesheet draws it ([`system_kind_value`]): the text colour.
         return chrome.fg;
     }
     chrome.kind(sort.index())
@@ -395,11 +321,7 @@ pub fn kind_css() -> String {
         .collect()
 }
 
-/// How much of a tag's colour tints its chip's ground (the rest is the row beneath). The chip
-/// text contrast test decides it: low enough that the strong text colour still reads at AA on
-/// every scheme, on a plain, hovered, selected or glowing row.
 pub const TAG_CHIP_TINT: f64 = 0.12;
-/// How much of its colour a tinted chip's border takes.
 const TAG_CHIP_BORDER: f64 = 0.7;
 
 /// The sidebar's tag chips: their shape, a text colour of their own (`@at_fg_strong`, set on
@@ -449,9 +371,6 @@ pub fn tag_chip_css() -> String {
     css
 }
 
-/// The shadow under floating chrome (the interruption shelf). Translucent, so it stays apart
-/// from [`Chrome::named`] (opaque colours, read back by probes): a bundled palette draws a
-/// neutral black, the system theme libadwaita's own shade, so the desktop decides.
 pub const SHADOW_NAME: &str = "at_shadow";
 const PALETTE_SHADOW: &str = "rgba(0, 0, 0, 0.35)";
 const SYSTEM_SHADOW: &str = "@shade_color";
@@ -610,10 +529,8 @@ impl Chrome {
             }
         };
         self.border_strong = lift(self.border_strong, &grounds, MIN_NON_TEXT_CONTRAST);
-        // Pointing at a control brightens its outline: never less than the outline itself.
         let hover_floor = MIN_NON_TEXT_CONTRAST.max(self.border_strong.contrast(self.bg) + 0.5);
         self.border_hover = lift(self.border_hover, &grounds, hover_floor);
-        // The colours a bar fills with are seen in its trough too.
         let filled: Vec<Rgb> = grounds.iter().chain(&self.bar_troughs()).copied().collect();
         self.accent = lift(self.accent, &filled, MIN_NON_TEXT_CONTRAST);
         self.success = lift(self.success, &filled, MIN_NON_TEXT_CONTRAST);
@@ -909,7 +826,6 @@ impl Chrome {
             ));
         }
         css.push_str(&format!("@define-color {SHADOW_NAME} {PALETTE_SHADOW};\n"));
-        // libadwaita before 1.6 reads these names; 1.6 and later the variables below.
         let legacy = [
             ("accent_color", self.accent),
             ("accent_bg_color", self.accent),
@@ -955,26 +871,15 @@ impl Chrome {
 thread_local! {
     static PROVIDER: RefCell<Option<gtk4::CssProvider>> = const { RefCell::new(None) };
     static CURRENT: RefCell<Option<Chrome>> = const { RefCell::new(None) };
-    /// Whether the system theme is the one applied, so a desktop change re-resolves it.
     static SYSTEM_ACTIVE: Cell<bool> = const { Cell::new(false) };
-    /// The pair while Automatic is the one applied, so a desktop change picks its member again.
     static AUTOMATIC: Cell<Option<ThemePair>> = const { Cell::new(None) };
-    /// The user's choice stays intact while desktop high contrast temporarily takes precedence.
     static CONFIGURED: Cell<(ThemeChoice, ThemePair)> = const { Cell::new((ThemeChoice::AgentTerminal, ThemePair { dark: ThemeChoice::AgentTerminal, light: ThemeChoice::AgentTerminalLight })) };
     static HIGH_CONTRAST_OVERRIDE: Cell<bool> = const { Cell::new(false) };
-    /// The choice whose colours are in use: never Automatic, which is resolved to its member.
     static IN_EFFECT: Cell<ThemeChoice> = const { Cell::new(ThemeChoice::AgentTerminal) };
-    /// Whether the desktop's style is being watched (connected once per process).
     static WATCHING: Cell<bool> = const { Cell::new(false) };
-    /// Whether a re-resolve is queued: one desktop switch notifies several properties at once,
-    /// and they share one refresh.
     static REFRESH_PENDING: Cell<bool> = const { Cell::new(false) };
-    /// Recolours what holds colours as values (terminals, diff panels) after the system
-    /// theme re-resolved or Automatic changed member. Set by the app.
     static ON_SYSTEM_CHANGE: Cell<Option<fn()>> = const { Cell::new(None) };
-    /// Bumped each time the colours in use change.
     static GENERATION: Cell<u64> = const { Cell::new(0) };
-    /// What to run after the colours in use change (see [`on_change`]).
     static ON_CHANGE: RefCell<Vec<fn()>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -1015,7 +920,6 @@ pub fn concrete(choice: ThemeChoice) -> ThemeChoice {
     }
     match choice {
         ThemeChoice::Automatic => match in_effect() {
-            // Never stored, but a lookup must not resolve to itself.
             ThemeChoice::Automatic => ThemePair::default().dark,
             member => member,
         },
@@ -1205,8 +1109,6 @@ fn watch_system() {
         });
     };
     let style = adw::StyleManager::default();
-    // `accent-color` exists from libadwaita 1.6; on older ones it never notifies, and the
-    // accent never changes either.
     for property in ["dark", "accent-color", "high-contrast"] {
         style.connect_notify_local(Some(property), move |_, _| refresh());
     }
@@ -1301,9 +1203,6 @@ mod tests {
         }
     }
 
-    /// The sidebar colours libadwaita 1.5 and later read. Libadwaita's `.sidebar-pane` sets
-    /// its text to `sidebar_fg_color`, so a theme that leaves it undefined draws every widget
-    /// without a colour of its own in libadwaita's dark default.
     const LIBADWAITA_SIDEBAR_NAMES: [&str; 10] = [
         "sidebar_bg_color",
         "sidebar_fg_color",
@@ -1431,7 +1330,6 @@ mod tests {
         assert!(css.contains("@define-color at_bg #181425;"));
         assert!(css.contains("@define-color at_accent #b49bff;"));
         assert!(css.contains("@define-color at_fg_dim #918bbd;"));
-        // Applied, its faint text (3.45:1 as tuned) is lifted to AA; what already reads is kept.
         let applied = Chrome::for_choice(ThemeChoice::AgentTerminal).expect("bundled");
         assert_ne!(applied.fg_faint, Chrome::agent_terminal().fg_faint);
         assert_eq!(applied.bg, Chrome::agent_terminal().bg);
@@ -1482,7 +1380,7 @@ mod tests {
     fn every_palettes_controls_are_seen() {
         for choice in ThemeChoice::ALL {
             let Some(c) = Chrome::for_choice(choice) else {
-                continue; // the desktop's own colours: see the Adwaita test below
+                continue;
             };
             let grounds = [
                 ("bg", c.bg),
@@ -1552,7 +1450,6 @@ mod tests {
                     );
                 }
             }
-            // The sidebar footer (`.thread-sidebar`) and the usage popover (a surface).
             let sidebar = c.bg_deep.mix(c.bg, 0.35);
             assert_eq!(sidebar_trough, sidebar.mix(c.fg, 0.08));
             assert_eq!(popover_trough, c.surface.mix(c.fg, 0.08));
@@ -1602,7 +1499,6 @@ mod tests {
                 .map(|(_, v)| *v)
                 .expect("a system colour")
         };
-        // `@base` or `alpha(@base, a)`: how much of the named colour is drawn.
         let alpha_of = |value: &str, base: &str| -> f64 {
             if value == base {
                 return 1.0;
@@ -1688,9 +1584,8 @@ mod tests {
         use agent_core::thread_tag::TagColour;
         for choice in ThemeChoice::ALL {
             let Some(c) = Chrome::for_choice(choice) else {
-                continue; // the desktop's own colours: nothing bundled to measure
+                continue;
             };
-            // `.thread-sidebar`: mix(@at_bg_deep, @at_bg, 0.35).
             let sidebar = c.bg_deep.mix(c.bg, 0.35);
             let rows = [
                 ("plain", sidebar),
@@ -1713,7 +1608,6 @@ mod tests {
                 .collect();
             for (row, ground) in rows {
                 for (tag, tone) in &tints {
-                    // Hovered or pressed, a chip keeps this ground: only its border changes.
                     let chip = tone.map_or(ground, |t| ground.mix(t, TAG_CHIP_TINT));
                     let ratio = c.fg_strong.contrast(chip);
                     assert!(
@@ -1733,7 +1627,6 @@ mod tests {
         for colour in agent_core::thread_tag::TagColour::ALL {
             assert!(css.contains(&format!("button.tag-chip.tag-{} {{", colour.key())));
             assert!(css.contains(&format!("alpha(@at_{}, {TAG_CHIP_TINT})", colour.key())));
-            // Pointing or pressing keeps the tint, never the flat button's wash.
             let key = colour.key();
             assert!(css.contains(&format!(
                 "button.tag-chip.tag-{key}:checked {{\n            background-color: \
@@ -1832,7 +1725,6 @@ mod tests {
                     );
                 }
             }
-            // The last is "other", drawn in the dim text.
             let coloured: std::collections::HashSet<String> =
                 (0..KIND_NAMES.len() - 1).map(|i| c.kind(i).hex()).collect();
             assert_eq!(
@@ -1924,8 +1816,6 @@ mod tests {
     #[test]
     fn a_system_themes_cards_are_seen_and_read_on_adwaita() {
         let h = Rgb::from_hex;
-        // (accent, success, warning, error), the window and its accent background, and the text
-        // (Adwaita's own is 80 % opaque, its secondary 90 % of that).
         for (mode, tones, window, accent_bg, text) in [
             (
                 "light",
@@ -1978,7 +1868,6 @@ mod tests {
     #[test]
     fn a_system_themes_kinds_are_seen_on_adwaita() {
         let h = Rgb::from_hex;
-        // (accent, success, warning, error), and the grounds: window and header.
         for (mode, tones, grounds) in [
             (
                 "light",
@@ -2105,8 +1994,6 @@ mod tests {
             ),
         ];
         for (choice, expected) in golden {
-            // As tuned, before the non-text lift (`lifting_controls_changes_only_what_is_not_text`),
-            // and without the focus ring, which came later.
             let c = Chrome::tuned_for_choice(choice).expect("bundled");
             let got: Vec<String> = c
                 .named()
@@ -2208,7 +2095,6 @@ mod tests {
                 ratio >= MIN_TEXT_CONTRAST,
                 "{choice}: danger_text on danger_bg at {ratio:.2}:1"
             );
-            // The accent's own text (the window background) reads on an accent fill.
             let ratio = c.bg.contrast(c.accent);
             assert!(
                 ratio >= MIN_TEXT_CONTRAST,
@@ -2359,8 +2245,6 @@ mod tests {
         assert_eq!(concrete(ThemeChoice::Nord), ThemeChoice::System);
         assert_eq!(concrete(ThemeChoice::Automatic), ThemeChoice::System);
         assert_eq!(CONFIGURED.with(Cell::get), (ThemeChoice::Nord, pair));
-        // Newly created panes and settings reloads pass the saved choice. Both must still
-        // draw the effective high-contrast palette without rewriting that saved choice.
         let terminal = vte4::Terminal::new();
         crate::theme::Theme::apply(&terminal, ThemeChoice::Nord);
         assert_eq!(terminal.color_background_for_draw(), current().bg.to_rgba());
@@ -2441,7 +2325,6 @@ mod tests {
         let style = adw::StyleManager::default();
         let bg_of = |choice| Chrome::for_choice(choice).expect("bundled").bg;
 
-        // From a forced scheme, Automatic hands the colour scheme back to the desktop.
         apply(ThemeChoice::Dracula, pair);
         assert_eq!(style.color_scheme(), adw::ColorScheme::ForceDark);
         apply(ThemeChoice::Automatic, pair);
@@ -2455,7 +2338,6 @@ mod tests {
             Theme::diff_colours(member).background
         );
 
-        // The desktop turns dark, then light: each time the matching member, and a recolour.
         let before = RECOLOURED.with(Cell::get);
         let generation_before = generation();
         desktop_changed(true);
@@ -2468,15 +2350,12 @@ mod tests {
         assert_eq!(current().bg, bg_of(ThemeChoice::SolarizedLight));
         assert!(is_light());
         assert_eq!(RECOLOURED.with(Cell::get), before + 2);
-        // Never forced, whichever member is in effect.
         assert_eq!(style.color_scheme(), adw::ColorScheme::Default);
-        // The same preference again changes nothing.
         let generation_before = generation();
         desktop_changed(false);
         assert_eq!(generation(), generation_before);
         assert_eq!(RECOLOURED.with(Cell::get), before + 2);
 
-        // A bundled scheme ends it: the desktop's preference no longer moves the colours.
         apply(ThemeChoice::GruvboxDark, pair);
         assert_eq!(in_effect(), ThemeChoice::GruvboxDark);
         desktop_changed(false);

@@ -1,39 +1,21 @@
-//! A read-only unified diff: a `GtkSourceView` with the `diff` language, monospace, in a frame
-//! capped in height, with a line of notes under it (where the diff came from, whether it was cut).
-//!
-//! Used by the file-change cards ("View diff") and by file-edit approvals, so both show the same
-//! thing the same way. Line numbers are deliberately off: a diff's own line numbers are the
-//! numbers of the diff text, not of the file, and would mislead.
-//!
-//! A thread's own file-change cards also take review comments ([`DiffText::allow_comments`]):
-//! a "Comment" button in the header (and Ctrl+Alt+M in the view, on the selection or the caret's
-//! line) maps the selection to a file and its lines (`agent_kit::diff::card_comment_span`) and
-//! opens the note editor; the saved note goes to the thread's review. Approvals, and the cards
-//! of sub-agents in the inspector, never take one.
-
 use gtk4::glib;
 use gtk4::prelude::*;
 use sourceview5::prelude::*;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// The tallest the diff frame grows before it scrolls.
 const MAX_HEIGHT: i32 = 320;
 
 /// Takes a comment written on the diff: its file and lines, and the note.
 pub type CommentHandler = Rc<dyn Fn(agent_kit::diff::CardSpan, String)>;
 
-/// What "Comment" says while there is nothing selected to comment on.
 pub const SELECT_FIRST: &str = "Select lines of this diff to comment on them";
 
 /// A diff's comment state, shared with the handlers of its widgets.
 #[derive(Default)]
 struct Comments {
-    /// Set once the diff takes comments at all.
     handler: RefCell<Option<CommentHandler>>,
-    /// Why the diff on show takes none (`None`: it does).
     why_not: RefCell<Option<String>>,
-    /// The text on show, as its rows are counted.
     text: RefCell<Rc<str>>,
 }
 
@@ -77,7 +59,6 @@ impl DiffText {
         scroller.set_propagate_natural_height(true);
         scroller.set_max_content_height(MAX_HEIGHT);
         scroller.set_child(Some(&view));
-        // The same frame as a code block: a header with the name and Copy, over the text.
         let frame = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         frame.add_css_class("code-block");
         let header = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);

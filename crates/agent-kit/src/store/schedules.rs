@@ -1,9 +1,3 @@
-//! CRUD and run-state updates for scheduled prompts (`schedules` table, schema v11).
-//!
-//! Prompts are always redacted before touching SQLite, `Bypass` mode is refused both in Rust and
-//! by schema `CHECK`, and `agy` new-thread schedules require `worktree = 1`. Writes go through
-//! [`crate::store_writer::StoreHandle`] on the single writer thread; reads go through `store_job`.
-
 use agent_core::adapter::{Driver, Mode};
 use agent_core::schedule::{
     validate_ends, validate_prompt, validate_rule, validate_target, Ends, LastOutcome,

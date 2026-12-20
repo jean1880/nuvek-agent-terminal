@@ -1,15 +1,3 @@
-//! The Local agent: a model on a local or self-hosted server (Ollama, LM Studio, vLLM,
-//! llama.cpp, any OpenAI-compatible one). No CLI drives such a model through a conversation with
-//! tools, so the app runs the agent loop itself: `agent-terminal --local-agent` (agent-kit's
-//! `local_agent`) talks to the server's OpenAI-compatible `/v1/chat/completions` and works in the
-//! thread's folder with the tools below.
-//!
-//! The runner speaks this crate's canonical types on its pipes: every stdout line is an
-//! [`Envelope`], every stdin line a [`Command`]. [`LocalAdapter`] is therefore a codec plus the
-//! bookkeeping [`Adapter::on_exit`] needs. Also here, pure and shared with the runner: its
-//! arguments ([`RunnerArgs`]), its tools, the mode gate ([`gate`]), the request body
-//! ([`chat_request`]) and the streamed-reply reader ([`StreamReader`]).
-
 use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
@@ -20,10 +8,8 @@ use crate::attachment::AttachmentRef;
 use crate::caps::Capabilities;
 use crate::event::{Decision, Envelope, Event, ItemKind, ItemStatus, TurnState};
 
-/// The app's own flag that runs the Local agent instead of the window.
 pub const RUNNER_FLAG: &str = "--local-agent";
 
-/// The longest native session id the runner accepts: it names a file.
 const MAX_SESSION_ID: usize = 64;
 
 /// Whether `id` can name a Local session (and so a transcript file): `[A-Za-z0-9-]{1,64}`.
@@ -36,17 +22,12 @@ pub fn valid_session_id(id: &str) -> bool {
 /// other's inverse, so the adapter and the runner never disagree on a flag.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunnerArgs {
-    /// The server's base URL (`http://host:11434`), normalized.
     pub server: String,
-    /// The environment variable holding the server's API key, if it needs one. Only the name
-    /// is passed: the key never appears on a command line.
     pub key_env: Option<String>,
     pub cwd: String,
     pub model: Option<String>,
     pub mode: Mode,
-    /// Continue this session's conversation.
     pub resume: Option<String>,
-    /// Start a new session under this id.
     pub session_id: Option<String>,
 }
 
@@ -308,7 +289,6 @@ impl Tool {
             let valid = match field["type"].as_str() {
                 Some("string") => value.is_string(),
                 Some("boolean") => value.is_boolean(),
-                // These fields are read as u64 by the executor, including their bounds.
                 Some("integer") => value.as_u64().is_some(),
                 _ => false,
             };
@@ -329,19 +309,13 @@ pub fn tools_for(mode: Mode) -> Vec<Tool> {
         .collect()
 }
 
-/// The field of a Local approval card naming the target the runner resolved the call's path to
-/// and will act on (null for a link that names nothing). A delegated child's authority judges
-/// it as well as the path named; the runner refuses to act if the path leads elsewhere when it
-/// runs.
 pub const RESOLVED_PATH: &str = "resolved_path";
 
 /// What happens to a tool call before it runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Gate {
     Run,
-    /// Ask the user (an approval card).
     Ask,
-    /// Refused with this reason, which the model is told.
     Refuse(&'static str),
 }
 
@@ -376,7 +350,6 @@ pub fn gate(tool: Tool, mode: Mode, outside: bool) -> Gate {
 #[serde(deny_unknown_fields)]
 pub struct LocalChildPolicy {
     pub task_mode: crate::delegation::authority::TaskMode,
-    /// What the parent declared beyond reading; `None`: nothing declared, the mode decides.
     #[serde(default)]
     pub capabilities: Option<Vec<crate::delegation::authority::Capability>>,
 }
@@ -443,12 +416,9 @@ pub fn child_gate(tool: Tool, mode: Mode, outside: bool) -> Gate {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BridgeState {
-    /// No binding in the startup frame: this runner takes no part in delegation.
     Unbound,
     Connecting,
     Ready,
-    /// Refused, revoked or lost for good: only `cross_agent_capabilities` is offered, and it
-    /// says why.
     Degraded,
 }
 
@@ -478,10 +448,8 @@ pub fn delegation_schema(tool: crate::delegation::ToolName) -> Value {
     })
 }
 
-/// The protocol the runner and the app speak; the child read-back refuses another.
 pub const RUNNER_PROTOCOL: u32 = 1;
 
-/// The request id of a supervised child's policy echo (`Event::ControlResult`).
 pub const CHILD_POLICY_REQUEST: &str = "local-child-policy";
 
 /// What a supervised child's runner reports it applied, before its session starts.
@@ -491,7 +459,6 @@ pub struct ChildPolicyEcho {
     pub protocol: u32,
     pub supervised: bool,
     pub mode: Mode,
-    /// The built-ins it offers in that mode, sorted.
     pub tools: Vec<String>,
     pub mcp_servers: usize,
     pub bridge: BridgeState,
@@ -530,22 +497,12 @@ pub struct ChatMessage {
     pub content: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tool_calls: Vec<ToolCall>,
-    /// The call a `tool` message answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
-    /// The reasoning that led to an assistant message's tool calls, sent back with it while its
-    /// turn runs: some reasoning models' templates refuse, or go astray on, a tool-call turn
-    /// without it. Dropped once the turn ends ([`forget_reasoning`]), and never kept on disk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_content: Option<String>,
-    /// The images a user message carries, sent before its text. The transcript keeps each as
-    /// its ref and stored file's path, never its bytes ([`MessageImage::data_base64`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<MessageImage>,
-    /// A user message the runner itself adds inside a turn (its one nudge for an answer given
-    /// only as reasoning): it belongs to the current exchange, never starts one
-    /// ([`crate::local_context::exchange_starts`]), so planning keeps it with what it follows.
-    /// Never sent as a field nor kept on disk.
     #[serde(skip)]
     pub continues_exchange: bool,
 }
@@ -559,8 +516,6 @@ pub struct MessageImage {
     pub meta: AttachmentRef,
     #[serde(default)]
     pub path: String,
-    /// The stored bytes as base64. Never serialized: neither the transcript nor any event
-    /// carries them.
     #[serde(skip)]
     pub data_base64: Option<String>,
 }
@@ -582,11 +537,7 @@ pub fn forget_image_data(messages: &mut [ChatMessage]) {
 /// How a request carries a message's images.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ImageForm {
-    /// The bytes in hand as a data URL; an image without them as its placeholder text.
     Data,
-    /// For sizing: an image part whose URL is its placeholder, so the structure (and a
-    /// placeholder that may stand in) is counted while the data is counted apart
-    /// ([`image_data_url_len`]).
     Sizing,
 }
 
@@ -658,7 +609,6 @@ impl ChatMessage {
     }
 }
 
-/// The most an image is estimated to cost a request, in tokens.
 pub const MAX_IMAGE_TOKENS: usize = 1600;
 
 /// An image's estimated cost in tokens: `ceil(width × height / 750)`, at most
@@ -833,9 +783,7 @@ pub(crate) fn sized_request(
 pub enum StreamEvent {
     Text(String),
     Reasoning(String),
-    /// Prompt and completion tokens.
     Usage(Option<u64>, Option<u64>),
-    /// The server reported an error inside the stream.
     Error(String),
 }
 
@@ -843,10 +791,8 @@ pub enum StreamEvent {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Reply {
     pub text: String,
-    /// Its reasoning, from whichever field or `<think>` tags the server used.
     pub reasoning: String,
     pub tool_calls: Vec<ToolCall>,
-    /// The server's `finish_reason`, if it sent one.
     pub finish_reason: Option<String>,
 }
 
@@ -861,8 +807,6 @@ pub struct StreamReader {
     calls: Vec<PartialCall>,
     think: ThinkSplitter,
     done: bool,
-    /// Tool names offered besides the built-ins (this turn's MCP aliases): a fragment that
-    /// repeats one whole is a repeat, not more of the name.
     known_names: Vec<String>,
 }
 
@@ -961,7 +905,6 @@ impl StreamReader {
             .as_u64()
             .map(|i| i as usize)
             .unwrap_or(self.calls.len());
-        // A bound on what a model can make the runner hold.
         if index >= 64 {
             return;
         }
@@ -970,10 +913,6 @@ impl StreamReader {
         }
         let id = call["id"].as_str().filter(|s| !s.is_empty());
         let function = &call["function"];
-        // Some servers send the whole name again with every fragment. A fragment is that repeat
-        // only when the chunk carries the call's whole name: it equals the name so far and that
-        // is a whole offered name, or the chunk names the call's id again. Otherwise it is more
-        // of the name ("ab" then "ab" is "abab").
         let repeat = |slot: &PartialCall, name: &str| {
             !slot.name.is_empty()
                 && name == slot.name
@@ -990,7 +929,6 @@ impl StreamReader {
         }
         match &function["arguments"] {
             Value::String(fragment) => slot.arguments.push_str(fragment),
-            // A server that sends the arguments as an object.
             Value::Object(_) => slot.arguments = function["arguments"].to_string(),
             _ => {}
         }
@@ -1053,7 +991,6 @@ pub fn refuses_tools(error: &str) -> bool {
 #[derive(Debug, Default)]
 struct ThinkSplitter {
     inside: bool,
-    /// The end of the last piece, held back because it may be the start of a tag.
     held: String,
 }
 
@@ -1073,7 +1010,6 @@ impl ThinkSplitter {
                     self.inside = !self.inside;
                 }
                 None => {
-                    // Hold back the longest end of `text` that starts the tag.
                     let keep = (1..tag.len())
                         .rev()
                         .find(|n| {
@@ -1121,10 +1057,7 @@ pub struct LocalAdapter {
     pending: BTreeSet<String>,
     mcp_pending: std::collections::BTreeMap<String, crate::local_mcp::ApprovalStamp>,
     mcp_answered: BTreeSet<String>,
-    /// The binding staged for the next process ([`Adapter::bind_launch`]), taken by its
-    /// handshake: a process gets only its own generation's, once.
     bridge: Option<crate::delegation::launch::LocalBridge>,
-    /// Set for a supervised delegation child.
     child: Option<LocalChildPolicy>,
 }
 
@@ -1266,7 +1199,6 @@ impl Adapter for LocalAdapter {
     }
 
     fn supervise_as_child(&mut self) {
-        // A child adapter built without its policy is the most restricted child, never a root.
         if self.child.is_none() {
             self.child = Some(LocalChildPolicy::read_only());
         }
@@ -1377,7 +1309,6 @@ impl Adapter for LocalAdapter {
     fn on_exit(&mut self, code: Option<i32>) -> Vec<Envelope> {
         self.mcp_pending.clear();
         self.mcp_answered.clear();
-        // A binding staged for a process that never took it dies with this one.
         self.bridge = None;
         let mut out = Vec::new();
         for item in std::mem::take(&mut self.open_items) {
@@ -1410,7 +1341,6 @@ impl Adapter for LocalAdapter {
     }
 }
 
-/// The decisions a Local approval card offers.
 pub const APPROVAL_OPTIONS: [Decision; 3] =
     [Decision::Allow, Decision::AllowForSession, Decision::Deny];
 
@@ -1550,13 +1480,10 @@ mod tests {
             Some("/run/user/1000/agent-terminal/delegation-1.sock".to_owned())
         );
         assert_eq!(child, None);
-        // Taken: a second handshake (a respawn nobody staged) carries none.
         assert!(!adapter.handshake()[0].contains(&secret));
-        // An unbound launch clears whatever was staged before.
         adapter.bind_launch(&bound);
         adapter.bind_launch(&session());
         assert!(!adapter.handshake()[0].contains("bridge"));
-        // An exit drops a binding no process took.
         adapter.bind_launch(&bound);
         adapter.on_exit(Some(0));
         assert!(!adapter.handshake()[0].contains(&secret));
@@ -1576,7 +1503,6 @@ mod tests {
             _ => None,
         };
         assert_eq!(child(&adapter.handshake()[0]), Some(policy));
-        // Supervised without a policy: the most restricted one, never a root.
         let mut bare = LocalAdapter::new();
         bare.supervise_as_child();
         assert_eq!(
@@ -1652,7 +1578,6 @@ mod tests {
     fn delegation_tools_follow_the_bridge_and_carry_the_shared_schema() {
         use crate::delegation::ToolName;
         assert_eq!(delegation_tools(BridgeState::Ready), &ToolName::ALL);
-        // A bridge not yet (or no longer) able to delegate offers what degraded mode serves.
         let degraded = &crate::delegation::tools::DEGRADED_TOOLS;
         assert_eq!(delegation_tools(BridgeState::Degraded), degraded);
         assert_eq!(delegation_tools(BridgeState::Connecting), degraded);
@@ -1662,7 +1587,6 @@ mod tests {
             let schema = delegation_schema(tool);
             assert_eq!(schema["function"]["name"], tool.as_str());
             assert_eq!(schema["function"]["parameters"], tool.input_schema());
-            // Never a built-in's name, never an MCP alias.
             assert!(Tool::from_name(tool.as_str()).is_none());
             assert!(!tool.as_str().starts_with("mcp_"));
         }
@@ -1740,7 +1664,6 @@ mod tests {
                 session_id: Some("s-1".into()),
             }
         );
-        // A resume wins over a new id: only one is passed.
         let full = RunnerArgs {
             key_env: Some("LOCAL_KEY".into()),
             resume: Some("s-2".into()),
@@ -1785,7 +1708,6 @@ mod tests {
     #[test]
     fn the_gate_follows_the_mode() {
         use Tool::*;
-        // A read inside the folder runs; one past it asks in every mode, Plan included.
         for tool in [ReadFile, ListDir, Search] {
             for mode in [Mode::Ask, Mode::Plan, Mode::AcceptEdits] {
                 assert_eq!(gate(tool, mode, false), Gate::Run);
@@ -1802,7 +1724,6 @@ mod tests {
             "outside"
         );
         assert_eq!(gate(RunCommand, Mode::AcceptEdits, false), Gate::Ask);
-        // Every command asks: no answer is remembered by the runner.
         assert_eq!(gate(RunCommand, Mode::Ask, false), Gate::Ask);
         assert_eq!(gate(RunCommand, Mode::Bypass, true), Gate::Run);
         assert!(tools_for(Mode::Plan).iter().all(|t| !t.writes()));
@@ -1971,7 +1892,6 @@ mod tests {
         );
     }
 
-    /// Recorded from Ollama 0.40.13 (qwen3.5:4b, one tool), trimmed.
     const OLLAMA_STREAM: &str = r#"data: {"id":"chatcmpl-143","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"","reasoning":"The"},"finish_reason":null}]}
 
 data: {"id":"chatcmpl-143","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"","reasoning":" user"},"finish_reason":null}]}
@@ -2049,7 +1969,6 @@ data: [DONE]"#;
             reply.tool_calls[0].input(),
             Ok(json!({"file_path": "a.rs"}))
         );
-        // A name that is split, not repeated, is still put together.
         assert_eq!(reply.tool_calls[1].function.name, "list_dir");
     }
 
@@ -2057,13 +1976,10 @@ data: [DONE]"#;
     fn a_fragment_is_a_repeat_only_when_it_carries_a_whole_known_name_or_the_id_again() {
         let mut reader = StreamReader::with_known_names(["mcp_ab12"]);
         for line in [
-            // Split in two equal halves: not a known name, so it is put together.
             r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"ab"}}]}}]}"#,
             r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"ab","arguments":"{}"}}]}}]}"#,
-            // A registry alias of this turn, sent again whole.
             r#"data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"b","function":{"name":"mcp_ab12"}}]}}]}"#,
             r#"data: {"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"name":"mcp_ab12","arguments":"{}"}}]}}]}"#,
-            // An unknown name sent again with the call's id: a repeat too.
             r#"data: {"choices":[{"delta":{"tool_calls":[{"index":2,"id":"c","function":{"name":"other"}}]}}]}"#,
             r#"data: {"choices":[{"delta":{"tool_calls":[{"index":2,"id":"c","function":{"name":"other","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
             "data: [DONE]",
@@ -2101,7 +2017,6 @@ data: [DONE]"#;
             r#"data: {"choices":[{"delta":{"reasoning_content":"plan"}}]}"#,
             r#"data: {"choices":[{"delta":{"content":"<thi"}}]}"#,
             r#"data: {"choices":[{"delta":{"content":"nk>hm</th"}}]}"#,
-            // `<` may start a tag, so it waits for the next piece.
             r#"data: {"choices":[{"delta":{"content":"ink>Done <"}}]}"#,
             r#"data: {"choices":[{"delta":{"content":"b>!"}}]}"#,
             "data: [DONE]",

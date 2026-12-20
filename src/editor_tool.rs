@@ -1,15 +1,3 @@
-//! The external editor at run time: the one shared current editor (so every card and the diff
-//! panel follow Settings at once), and opening a file in it at a line.
-//!
-//! The editor is run as an argv, never through a shell ([`agent_kit::editor`]). Resolving the
-//! file, finding the program and starting it all run off the main thread. The file is resolved
-//! to its canonical path (every link followed) and must be a regular file that is not
-//! sensitive; a sensitive one is refused. One inside the thread's folder opens at once. One
-//! outside it opens only after the user confirms that exact file, asked on every open, and only
-//! if the path still resolves to it when the editor starts. With no editor configured the
-//! system's handler for the file is asked instead (`gtk::FileLauncher`), which cannot jump to a
-//! line. Logging names the editor, never a file's path.
-
 use std::cell::RefCell;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -70,10 +58,8 @@ pub fn open_label(tool: &EditorTool) -> String {
     format!("Open in {}", tool.name)
 }
 
-/// The button label with no editor configured.
 pub const DEFAULT_LABEL: &str = "Open";
 
-/// The tooltip a button shows when no editor is configured.
 pub const NO_EDITOR_HINT: &str =
     "Opens in the system's default app, which cannot jump to a line. Set an editor in Settings \
      for line jumps";
@@ -81,11 +67,8 @@ pub const NO_EDITOR_HINT: &str =
 /// One file to open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenRequest {
-    /// The thread's folder: a file inside it opens at once, one outside it only once confirmed.
     pub folder: PathBuf,
-    /// The file, absolute or relative to `folder`.
     pub path: String,
-    /// Where to put the cursor, when known.
     pub line: Option<u32>,
     pub column: Option<u32>,
 }
@@ -102,12 +85,9 @@ impl OpenRequest {
     }
 }
 
-/// Why a sensitive file is not opened.
 const SENSITIVE: &str = "That file holds configuration an agent's edits always ask about, so it \
                          is not opened from here";
 
-/// Why a file outside the folder was not opened: it was not confirmed, or it is no longer the
-/// file that was.
 const NOT_CONFIRMED: &str =
     "That file is outside this thread's folder and was not confirmed, so it is not opened";
 
@@ -163,7 +143,7 @@ pub fn prepare(
         dir: dir.clone().into_os_string(),
     };
     let mut argv = editor::substitute(tool, &values)?.into_iter();
-    argv.next(); // the program as written; the located path replaces it
+    argv.next();
     Ok(Prepared {
         program: PathBuf::from(program),
         args: argv.collect::<Vec<OsString>>(),
@@ -287,7 +267,6 @@ async fn open_default(req: OpenRequest, confirmed: Option<PathBuf>) -> Result<()
     let launcher = gtk4::FileLauncher::new(Some(&gio::File::for_path(&target.abs)));
     match launcher.launch_future(None::<&gtk4::Window>).await {
         Ok(()) => Ok(()),
-        // The user closed the chooser: nothing to report.
         Err(e) if e.matches(gtk4::DialogError::Dismissed) => Ok(()),
         Err(e) => Err(format!("Could not open the file: {}", e.message())),
     }
@@ -430,9 +409,7 @@ mod tests {
         let t = tool(&["nonesuch", "{file}"]);
         let err = prepare(&t, &request(&f, HOSTILE), None, |_| None).expect_err("missing");
         assert!(err.contains("not installed"), "{err}");
-        // A bare name is not a location.
         assert!(prepare(&t, &request(&f, HOSTILE), None, |c| Some(c.to_owned())).is_err());
-        // An invalid tool never reaches a process.
         assert!(prepare(
             &tool(&["recorder", "{nope}"]),
             &request(&f, HOSTILE),
@@ -481,8 +458,6 @@ mod tests {
         let recorder = f.recorder.clone();
         let locate = |_: &str| Some(recorder.clone());
 
-        // Never opened: missing, a folder, or sensitive, inside or out, confirmed or not (a link
-        // is judged where it leads).
         for (bad, confirmed) in [
             ("missing.txt", None),
             (".git", None),
@@ -498,8 +473,6 @@ mod tests {
                 "{bad}"
             );
         }
-        // Outside the folder: refused unconfirmed, or confirmed for another file; opened when
-        // the confirmed file is where the path leads, by its path or through a link.
         for path in [outside.to_str().expect("utf8"), "leaves", "../escape"] {
             assert!(
                 prepare(&t, &request(&f, path), None, locate).is_err(),
@@ -573,21 +546,18 @@ mod tests {
             ))
         };
 
-        // Inside: no question.
         open(HOSTILE, &|| {}).expect("inside opens");
         assert!(asked.borrow().is_empty());
         let logged = wait_for_log(&f.log).expect("the editor ran");
         std::fs::remove_file(&f.log).expect("reset");
         assert!(logged.ends_with(&format!("{HOSTILE}:42\n")), "{logged}");
 
-        // Outside, cancelled twice: asked both times, nothing opened, nothing to report.
         assert_eq!(open("leaves", &|| {}), Ok(()));
         assert_eq!(open("leaves", &|| {}), Ok(()));
         assert_eq!(*asked.borrow(), [outside.clone(), outside.clone()]);
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!f.log.exists(), "a cancelled question opens nothing");
 
-        // Outside, confirmed: asked again (no answer is remembered), and the named file opens.
         answer.set(true);
         open("leaves", &|| {}).expect("confirmed opens");
         assert_eq!(asked.borrow().len(), 3);
@@ -595,7 +565,6 @@ mod tests {
         std::fs::remove_file(&f.log).expect("reset");
         assert_eq!(logged, format!("{}:42\n", outside.display()));
 
-        // The link moved to another file while the question was up: nothing opens.
         let moved = || {
             std::fs::remove_file(&link).expect("unlink");
             std::os::unix::fs::symlink(&other, &link).expect("relink");
@@ -606,7 +575,6 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!f.log.exists(), "nothing was started");
 
-        // A sensitive file is refused before any question.
         std::fs::create_dir(elsewhere.path().join(".git")).expect("git");
         std::fs::write(elsewhere.path().join(".git/config"), "x").expect("config");
         let sensitive = elsewhere.path().join(".git/config");
@@ -617,8 +585,6 @@ mod tests {
         );
         assert_eq!(asked.borrow().len(), asked_before, "never asked");
 
-        // A link judged inside the folder (so never asked about) that leads outside by the time
-        // the editor starts opens nothing.
         let inner_link = f.work.path().join("inner");
         std::os::unix::fs::symlink(f.work.path().join(HOSTILE), &inner_link).expect("link");
         let asked_before = asked.borrow().len();
@@ -643,7 +609,6 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!f.log.exists(), "nothing was started");
 
-        // The question names where the path led, not the link.
         let (heading, body) = outside_question(&outside);
         assert_eq!(heading, "Open a File Outside This Folder?");
         assert!(body.starts_with(&outside.display().to_string()), "{body}");

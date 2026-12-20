@@ -1,7 +1,3 @@
-//! A switch that waits for the store writer before it reads the thread, and what happens when
-//! something overtakes it meanwhile: a stop, a reload, or the end of the turn it was to
-//! continue. Fake adapters over `cat`; a real store writer kept busy by a slow write.
-
 use super::*;
 use agent_kit::store_writer::StoreWriter;
 
@@ -10,9 +6,7 @@ struct Slow {
     writer: StoreWriter,
     session: Rc<ChatSession>,
     seen: Seen,
-    /// What the agent the thread started on was sent.
     log: Log,
-    /// What an agent the factory makes (the switch's new one) was sent.
     new_log: Log,
 }
 
@@ -89,9 +83,7 @@ impl Slow {
 /// How a switch still waiting for the writer is overtaken, in the tests below.
 #[derive(Debug, Clone, Copy)]
 enum Overtaken {
-    /// The toolbar's Stop.
     Stop,
-    /// An approval card's Stop turn.
     StopTurn,
 }
 
@@ -115,15 +107,12 @@ fn a_dropped_switch_holds_the_messages_written_for_its_new_agent_and_says_so() {
                 }
             }
             assert!(s.cancelled_notice(), "the user is told ({how:?})");
-            // Well past the writer's wait: the switch never happens, nothing is sent.
             assert!(
                 !pump_until(ctx, 2, || s.sent_anywhere("for Claude")),
                 "a message for Claude was sent ({how:?})"
             );
             assert_eq!(s.session.status().driver, Driver::Agy, "{how:?}");
             assert_eq!(s.session.inner.queued_prompts.borrow().len(), 1, "{how:?}");
-            // The user acts: the queue goes to the agent the thread is on, in order (the new
-            // message after the held one, behind its turn).
             s.session.send_prompt("and this");
             assert!(
                 pump_until(ctx, 5, || prompts(&s.log)
@@ -159,7 +148,6 @@ fn taking_the_held_message_back_ends_the_hold() {
         assert!(s.cancelled_notice());
         let taken = s.session.pop_queued_prompt().expect("held");
         assert_eq!(taken.1, "for Claude");
-        // The queue goes as usual again: the next message is sent, the one taken back is not.
         s.session.send_prompt("something else");
         assert!(pump_until(ctx, 5, || s.sent_anywhere("something else")));
         assert!(!pump_until(ctx, 1, || s.sent_anywhere("for Claude")));
@@ -196,7 +184,6 @@ fn a_busy_switch_whose_turn_ended_meanwhile_sends_no_continuation() {
                 }
             };
             assert!(pump_until(ctx, 5, switched), "no switch ({old:?})");
-            // Past any continuation the switch could still send.
             pump_until(ctx, 1, || false);
             assert!(
                 !s.sent_anywhere("Continue the unfinished task"),
@@ -277,7 +264,6 @@ fn a_stop_that_drops_a_switch_continuation_never_sends_what_it_carried() {
             ),
             "the hold is not said"
         );
-        // Claude to Claude: the agent is named once, never as both ends of the switch.
         assert!(
             has(&s.seen, |e| matches!(e, Event::Notice { text }
                 if text.contains("send the queue to the agent this thread runs now"))),
@@ -298,9 +284,7 @@ fn failed_notice(s: &Slow) -> bool {
 /// How a switch to another agent fails once it has waited.
 #[derive(Debug, Clone, Copy)]
 enum Failure {
-    /// The store writer never reads the thread (here: it is gone).
     Read,
-    /// The new agent cannot be made.
     Factory,
 }
 
@@ -349,7 +333,6 @@ fn a_stale_confirmation_never_releases_a_failed_switchs_messages() {
         let s = slow(Driver::Agy);
         s.session.send_prompt("the task");
         assert!(s.session.status().running_turn);
-        // Left by an earlier switch whose new agent never reported its start.
         s.session.inner.switch_confirming.set(Some(Driver::Codex));
         s.session
             .set_adapter_factory(Rc::new(|_, _| Err("Claude is not ready".into())));
@@ -498,8 +481,6 @@ fn a_switch_on_a_long_thread_never_holds_the_main_loop() {
         s.session.shutdown(false);
     });
 }
-
-// ---- the composer's own paths: steer_prompt and queue_prompt ----
 
 fn steered(log: &Log, needle: &str) -> bool {
     log.borrow()
@@ -654,7 +635,6 @@ fn held_messages_block_a_silent_close_and_a_steer_releases_them() {
         assert!(s.session.has_unsent_held(), "unsent while the switch waits");
         ChatBackend::interrupt(&*s.session);
         assert!(s.session.has_unsent_held(), "held after the cancel");
-        // The user writes again mid-turn: the hold ends, the steer goes live.
         ChatBackend::steer_prompt(&*s.session, "carry on");
         assert!(steered(&s.log, "carry on"));
         assert!(!s.session.has_unsent_held());
@@ -725,7 +705,6 @@ fn a_move_to_another_server_of_the_same_agent_is_a_new_process_on_it() {
         assert!(has(&s.seen, |e| matches!(e, Event::Notice { text }
             if text.starts_with("Switched to Claude on Gateway"))));
         assert_eq!(s.session.status().driver, Driver::Claude);
-        // A plain model change afterwards is the running process's own: nothing is launched.
         s.session.switch(Driver::Claude, Some("other".into()), None);
         pump_until(ctx, 1, || false);
         assert_eq!(asked.borrow().len(), 1);
@@ -791,7 +770,6 @@ fn a_move_whose_key_file_cannot_be_written_rolls_back_to_the_running_agent() {
             launch_of(FakeAdapter::boxed(d, &factory_log)).map(|mut launch| {
                 if let Some(p) = profile {
                     launch.profile = Some(p.to_owned());
-                    // What a keyed provider launch carries to its spawn.
                     launch.env.env.push((
                         agent_core::provider::CLAUDE_KEY_VAR.into(),
                         "k-secret".into(),

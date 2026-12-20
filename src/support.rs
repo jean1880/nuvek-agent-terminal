@@ -1,10 +1,5 @@
-//! Where to support the project. The menu's "Support Agent Terminal…" entry hands one of these
-//! fixed URLs to the browser on a user action; the app makes no request to them itself.
-
-/// The project's GitHub Sponsors page. `None` hides its entry in the UI.
 pub const GITHUB_SPONSORS: Option<&str> = None;
 
-/// The Ko-fi page. `None` hides its entry in the UI.
 pub const KO_FI: Option<&str> = Some("https://ko-fi.com/jean1880");
 
 /// The (label, url) pairs the UI offers, each only when it is set.

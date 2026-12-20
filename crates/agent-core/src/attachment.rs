@@ -1,20 +1,8 @@
-//! Attachments: images (for now) a user sends with a prompt, or an agent shows back.
-//!
-//! The event stream, the store and the view only ever carry an [`AttachmentRef`]: the content
-//! address of a normalised blob the app keeps on disk (`agent_kit::attachments`), never its bytes.
-//! The bytes travel only in a [`PromptAttachment`], from the app to an adapter, at the moment a
-//! prompt is written to the agent, and in the transient [`crate::event::Event::ToolImage`] from an
-//! adapter to the app, which stores them and replaces the event with refs before anything is
-//! persisted or shown.
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// The most images one message may carry.
 pub const MAX_PER_MESSAGE: usize = 5;
-/// The most images one agent item (a reply, a tool result, a `show_image` call) may show.
 pub const MAX_PER_ITEM: usize = 10;
-/// The most images a turn may show; past it the view says how many were left out.
 pub const MAX_PER_TURN: usize = 50;
 
 /// What an attachment is. Only images today; a new kind adds a variant and its mappings.
@@ -32,25 +20,20 @@ pub enum AttachmentKind {
 pub enum Origin {
     #[default]
     User,
-    /// The agent showed it (`show_image`, or an image in its reply).
     AgentShown,
-    /// A tool returned it to the agent (a file it read, a screenshot).
     ToolResult,
 }
 
 /// One stored attachment, by content address. What events, the store and the view carry.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AttachmentRef {
-    /// Lowercase hex SHA-256 of the stored (normalised) bytes.
     pub id: String,
     #[serde(default)]
     pub kind: AttachmentKind,
-    /// `image/png` or `image/jpeg`.
     pub mime: String,
     pub width: u32,
     pub height: u32,
     pub bytes: u64,
-    /// The original file name, redacted; `None` for a pasted image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default)]
@@ -131,7 +114,6 @@ pub fn markdown_image_paths(text: &str) -> Vec<String> {
         if in_fence {
             continue;
         }
-        // Code spans: only what lies outside backticks is read.
         for (i, part) in line.split('`').enumerate() {
             if i % 2 == 1 {
                 continue;
@@ -148,7 +130,6 @@ pub fn markdown_image_paths(text: &str) -> Vec<String> {
                 };
                 let inner = rest[..end].trim();
                 rest = &rest[end + 1..];
-                // `<path with spaces>`, or a path then an optional "title".
                 let src = match inner.strip_prefix('<') {
                     Some(angled) => angled.split('>').next().unwrap_or(""),
                     None => inner.split_whitespace().next().unwrap_or(""),

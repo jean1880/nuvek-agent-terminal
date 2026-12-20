@@ -1,12 +1,3 @@
-//! The model tag files, read off the main thread and cached until a file's modification time or
-//! size changes. Two files are read: the shared tag file (`TerminalConfig::model_tags_path`, by
-//! default `~/.config/agent-terminal/model-tags.json`, authored elsewhere) and the user's own
-//! (`TerminalConfig::user_model_tags_path`, by default `model-tags.user.json` beside it, written
-//! only by the app). Parsing is [`agent_core::model_tags::parse`]. The layers stack user over
-//! shared file over the built-in tags ([`agent_core::model_tags::built_in`]), so every install has
-//! tags: a missing file is not worth a word, and a refused one is never an error to the caller,
-//! only a reason (`status`) the layers below it apply alone.
-
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,8 +13,6 @@ use gtk4::gio;
 #[derive(Debug, Clone, Default)]
 pub struct TagsState {
     pub tags: Option<Arc<ModelTags>>,
-    /// Why a tag file is not in `tags` (the layers below it apply alone); `None` when each one
-    /// is, or there is none.
     pub status: Option<String>,
 }
 
@@ -45,7 +34,7 @@ impl Layer {
 
 /// One look at a file: `Unchanged` when its stamp is `known`.
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant)] // a short-lived value, matched at once
+#[allow(clippy::large_enum_variant)]
 pub enum Reading {
     Unchanged,
     Loaded(Option<Stamp>, Layer),
@@ -156,7 +145,6 @@ impl TagsCache {
         };
         let file_now = resolve(file_reading, cached_file, known.0);
         let user_now = resolve(user_reading, cached_user, known.1);
-        // Nothing moved (a file that is not there never has a stamp to match): the same parse.
         if let Some(c) = same {
             if c.file == file_now && c.user == user_now {
                 return c.state.clone();
@@ -297,7 +285,6 @@ mod tests {
             .as_deref()
             .is_some_and(|s| s.starts_with("user tag file refused: not valid JSON")));
 
-        // Both refused: both reasons, within the wire bound.
         std::fs::write(&file, "also not json").expect("write");
         let both = load_now(&file, &user).status.expect("status");
         assert!(both.contains("model tag file") && both.contains("; user tag file"));
@@ -317,14 +304,12 @@ mod tests {
             let second = ctx.block_on(cache.current(path.clone(), user.clone()));
             let (a, b) = (first.tags.expect("a"), second.tags.expect("b"));
             assert!(Arc::ptr_eq(&a, &b), "unchanged: the cached parse");
-            // Another size is another version, whatever the clock's granularity.
             std::fs::write(&path, V1.replace("writes code", "writes more code")).expect("write");
             let third = ctx.block_on(cache.current(path.clone(), user.clone()));
             assert_eq!(
                 third.tags.expect("c").vocabulary["code"],
                 "writes more code"
             );
-            // The user's file appearing is seen, and the shared file is not parsed again.
             std::fs::write(
                 &user,
                 r#"{"version": 1, "models": [{"match": "*opus*", "tier": "fast"}]}"#,
@@ -343,7 +328,6 @@ mod tests {
             let gone = ctx.block_on(cache.current(path.clone(), user.clone()));
             assert_eq!(gone.tags.as_deref(), Some(&built_in()));
             assert_eq!(gone.status, None);
-            // Another path is not the cached one's reading.
             std::fs::write(&path, V1).expect("write");
             let moved = ctx.block_on(cache.current(path.clone(), dir.path().join("other.json")));
             assert!(moved.tags.is_some());

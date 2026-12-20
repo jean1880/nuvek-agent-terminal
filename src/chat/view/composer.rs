@@ -1,21 +1,3 @@
-//! The composer: a GtkSourceView prompt with a typeahead popover.
-//!
-//! # Typeahead: a custom popover, not `GtkSourceCompletion`
-//!
-//! GtkSourceCompletion was the plan's first choice and was rejected after trying it on paper
-//! against what the composer needs:
-//! - its providers re-filter and re-sort proposals themselves, while ranking must be
-//!   `agent_core::commands` (T3's scoring, built-ins first, shadowing rules);
-//! - choosing a built-in must *run* it locally and never insert text, which fights the
-//!   proposal-activation model;
-//! - `@file` replies arrive asynchronously as `ControlResult` envelopes keyed by request id,
-//!   which needs the debounce and stale-reply cancellation done here anyway;
-//! - each provider and proposal is a GObject subclass, which is a lot of ceremony for a list.
-//!
-//! So the popover is a plain `gtk4::Popover` holding a `ListBox`, never taking focus from the
-//! text view, with all decisions (keys, insertion, stale replies) in the pure
-//! [`super::typeahead`] module.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -36,7 +18,6 @@ use super::typeahead::{apply_completion, Key, KeyOutcome, LatestRequest, Popup};
 /// Reads a thread's branch for a saved prompt's `{branch}`. Blocking: run off the main thread.
 pub type BranchReader = Box<dyn FnOnce() -> HeadBranch + Send + 'static>;
 
-/// Debounce for `@file` suggestions (a round trip to the agent CLI).
 const FILE_DEBOUNCE: Duration = Duration::from_millis(120);
 
 fn keys_pass_to_ime(preedit_active: bool, key: Key) -> bool {
@@ -220,7 +201,6 @@ pub trait ComposerHost {
 
 pub struct Composer {
     root: gtk4::Box,
-    /// The images staged with the next message.
     tray: Rc<super::tray::Tray>,
     attach: gtk4::Button,
     view: sourceview5::View,
@@ -239,20 +219,15 @@ pub struct Composer {
     files: Rc<RefCell<LatestRequest>>,
     file_timer: Rc<RefCell<Option<glib::SourceId>>>,
     history: RefCell<PromptHistory>,
-    /// Suppresses re-triggering while the composer itself edits the buffer.
     editing: Cell<bool>,
     preedit_active: Cell<bool>,
     host: RefCell<Option<std::rc::Weak<dyn ComposerHost>>>,
-    /// This composer, for work that finishes after an await (the branch lookup).
     me: RefCell<std::rc::Weak<Self>>,
-    /// Bumped by each saved prompt chosen: a branch answer for an earlier one is dropped.
     saved_seq: Cell<u64>,
 }
 
 impl Composer {
     pub fn new() -> Rc<Self> {
-        // The tray (hidden while empty) over the row: attach, the field, Send.
-        // A landmark: F6 cycles to it, and a screen reader can jump to it.
         let root = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
             .spacing(6)
@@ -275,8 +250,6 @@ impl Composer {
 
         let buffer = sourceview5::Buffer::new(None);
         buffer.set_highlight_matching_brackets(false);
-        // Without the app's dark scheme, GtkSourceView's default draws its caret dark on our
-        // dark background, so there is no visible cursor (the CSS caret-color backs this up).
         super::cards::apply_scheme(&buffer);
         let view = sourceview5::View::with_buffer(&buffer);
         view.set_wrap_mode(gtk4::WrapMode::WordChar);
@@ -302,7 +275,6 @@ impl Composer {
         scroller.set_min_content_height(24);
         scroller.set_child(Some(&view));
         scroller.set_hexpand(true);
-        // Clip to the field's rounded corners (its tint is drawn by the view, see style.css).
         scroller.set_overflow(gtk4::Overflow::Hidden);
         scroller.add_css_class("composer-field");
 
@@ -371,7 +343,6 @@ impl Composer {
         popover.set_has_arrow(false);
         popover.set_can_focus(false);
         popover.set_position(gtk4::PositionType::Top);
-        // Left edge on the trigger rather than centred on it.
         popover.set_halign(gtk4::Align::Start);
         popover.add_css_class("typeahead");
         popover.set_child(Some(&pop_scroller));
@@ -536,7 +507,6 @@ impl Composer {
 
     pub fn refresh_placeholder(&self) {
         if let Some(host) = self.host() {
-            // Only on a change: this runs after every batch of events.
             let text = if self.tray.is_empty() {
                 host.placeholder()
             } else {
@@ -665,7 +635,6 @@ impl Composer {
         });
 
         let weak = Rc::downgrade(self);
-        // Weak: the popover holds this button, so a strong capture would keep both forever.
         let popover = self.send_popover.downgrade();
         self.ask_several_btn.connect_clicked(move |_| {
             if let Some(popover) = popover.upgrade() {
@@ -703,13 +672,11 @@ impl Composer {
             }
         });
 
-        // Losing focus (clicking elsewhere) closes the popup.
         let focus = gtk4::EventControllerFocus::new();
         let weak = Rc::downgrade(self);
         focus.connect_leave(move |_| {
             if let Some(c) = weak.upgrade() {
                 reset_preedit(&c.preedit_active);
-                // Deferred: a click on a popup row moves focus before it activates.
                 let weak = Rc::downgrade(&c);
                 glib::timeout_add_local_once(Duration::from_millis(150), move || {
                     if let Some(c) = weak.upgrade() {
@@ -741,8 +708,6 @@ impl Composer {
             || state.contains(gdk::ModifierType::SUPER_MASK)
             || state.contains(gdk::ModifierType::ALT_MASK);
         let modified = shift || ctrl || meta;
-        // BackSpace with nothing before the caret steps into the tray: the next BackSpace
-        // removes the image focused there, so nothing goes by surprise.
         if !modified
             && keyval == gdk::Key::BackSpace
             && self.buffer.char_count() == 0
@@ -845,8 +810,6 @@ impl Composer {
             host.submit_input(input);
             return;
         }
-        // With images, the composer empties only once the host took them: refused, the text and
-        // images stay to be edited or sent elsewhere.
         if host.submit_input(input) {
             self.clear();
             self.tray.clear();
@@ -893,7 +856,7 @@ impl Composer {
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let Ok(files) = dialog.open_multiple_future(window.as_ref()).await else {
-                return; // Cancelled.
+                return;
             };
             let Some(composer) = weak.upgrade() else {
                 return;
@@ -937,7 +900,6 @@ impl Composer {
                         composer.add_image(crate::attachments::Source::File(path), what);
                     }
                 } else {
-                    // Not all images: paste what a text paste would have.
                     let text: Vec<String> = paths
                         .iter()
                         .map(|p| p.to_string_lossy().into_owned())
@@ -977,7 +939,6 @@ impl Composer {
     fn cursor_offset(&self) -> (String, usize) {
         let text = self.text();
         let iter = self.buffer.iter_at_mark(&self.buffer.get_insert());
-        // Char offset → byte offset.
         let chars = usize::try_from(iter.offset()).unwrap_or(0);
         let byte = text
             .char_indices()
@@ -1028,7 +989,6 @@ impl Composer {
                 self.show_entries(entries, &token);
             }
             TriggerKind::File => {
-                // Debounced: each keystroke restarts the timer and drops the in-flight reply.
                 self.files.borrow_mut().cancel();
                 self.cancel_file_timer();
                 let query = trigger.query;
@@ -1036,7 +996,6 @@ impl Composer {
                 let files = Rc::downgrade(&self.files);
                 let timer = Rc::downgrade(&self.file_timer);
                 let id = glib::timeout_add_local_once(FILE_DEBOUNCE, move || {
-                    // The source is spent: forget its id so nothing removes it twice.
                     if let Some(timer) = timer.upgrade() {
                         timer.borrow_mut().take();
                     }
@@ -1115,8 +1074,6 @@ impl Composer {
     }
 
     fn place_popover(&self) {
-        // A fixed 480 px popup overflowed small windows. Its labels can shrink (their complete
-        // text is still exposed accessibly); cap the list by the actual window allocation.
         let available = self
             .view
             .root()
@@ -1150,7 +1107,6 @@ impl Composer {
                     row.upcast_ref(),
                 )]);
             self.refresh_accessibility();
-            // Keep the selected row in view without moving focus off the text view.
             if let Some(bounds) = row.compute_bounds(&self.list) {
                 let adj = self.pop_scroller.vadjustment();
                 let (y, h) = (f64::from(bounds.y()), f64::from(bounds.height()));
@@ -1187,7 +1143,6 @@ impl Composer {
                 let builtin = builtins().iter().find(|b| b.name == item.name);
                 match builtin {
                     Some(b) if super::typeahead::runs_immediately(b) => {
-                        // Run locally; the typed trigger goes away.
                         let (new, cursor) = apply_completion(&text, trigger.range, "");
                         self.replace(&new, cursor);
                         if let Some(host) = self.host() {
@@ -1195,7 +1150,6 @@ impl Composer {
                         }
                     }
                     _ => {
-                        // Needs an argument: complete the name and let the user type it.
                         let (new, cursor) =
                             apply_completion(&text, trigger.range, &item.insert_text);
                         self.replace(&new, cursor);
@@ -1439,7 +1393,6 @@ pub(super) mod tests {
             window.set_child(Some(composer.widget()));
             window.present();
             crate::testutil::settle(ctx);
-            // As the view does: GtkTextView's own dispose never lets go of the typeahead.
             composer.dispose();
             assert_eq!(
                 Rc::strong_count(&composer),
@@ -1571,11 +1524,8 @@ pub(super) mod tests {
         running: Cell<bool>,
         interrupts: Cell<usize>,
         submitted: RefCell<Vec<String>>,
-        /// A saved prompt the typeahead offers: name and body.
         saved: RefCell<Option<(String, String)>>,
-        /// The draft and selection `expand_saved` was given.
         expanded_with: RefCell<Option<(String, Option<String>)>>,
-        /// Where the next `{branch}` answer comes from: the test sends it when it chooses.
         branch: RefCell<Option<std::sync::mpsc::Receiver<HeadBranch>>>,
     }
 
@@ -1658,12 +1608,10 @@ pub(super) mod tests {
         let host_trait: Rc<dyn ComposerHost> = host.clone();
         let composer = Composer::new();
         composer.set_host(Rc::downgrade(&host_trait));
-        // The popup is a popover: it needs a window to open in.
         let window = gtk4::Window::new();
         window.set_child(Some(composer.widget()));
         window.present();
 
-        // Typing `/rev` lists the saved prompt under its badge.
         composer.set_text("/rev @src/a.rs");
         let at = composer.buffer.iter_at_offset(4);
         composer.buffer.place_cursor(&at);
@@ -1675,7 +1623,6 @@ pub(super) mod tests {
         assert!(entry_description(&entries[index]).starts_with("Saved prompt /review"));
 
         composer.accept(index);
-        // The `/rev` token became the text; the rest of the draft stays and fed `{file}`.
         assert_eq!(
             composer.text(),
             "Review src/a.rs in /w on {branch}, then {selection} @src/a.rs"
@@ -1687,7 +1634,6 @@ pub(super) mod tests {
                 .map(|(d, _)| d.as_str()),
             Some(" @src/a.rs")
         );
-        // Nothing went to the agent, and the first placeholder to fill is selected.
         assert!(host.submitted.borrow().is_empty());
         assert_eq!(composer.selected_text().as_deref(), Some("{branch}"));
         composer.dispose();
@@ -1722,7 +1668,6 @@ pub(super) mod tests {
             composer.accept(index);
         };
 
-        // The typed `/rel` stays until the branch is read, then the answer fills it.
         let (send, answer) = std::sync::mpsc::channel();
         *host.branch.borrow_mut() = Some(answer);
         choose(&composer);
@@ -1731,8 +1676,6 @@ pub(super) mod tests {
             .expect("send");
         assert!(crate::testutil::pump_until(&ctx, 10, || composer.text() == "Notes for feat/x"));
 
-        // The prompt was chosen again while the first read was still out: the first answer,
-        // arriving late into the very same draft, is dropped; the second one fills it.
         let (first_send, first) = std::sync::mpsc::channel();
         *host.branch.borrow_mut() = Some(first);
         choose(&composer);
@@ -1752,7 +1695,6 @@ pub(super) mod tests {
             .expect("send");
         assert!(crate::testutil::pump_until(&ctx, 10, || composer.text() == "Notes for fresh"));
 
-        // The user typed meanwhile: the answer, arriving late, changes nothing.
         let (send, answer) = std::sync::mpsc::channel();
         *host.branch.borrow_mut() = Some(answer);
         choose(&composer);
@@ -1760,7 +1702,6 @@ pub(super) mod tests {
         send.send(HeadBranch::Branch("late".into())).expect("send");
         assert!(!crate::testutil::pump_until(&ctx, 1, || composer.text() != "something else"));
 
-        // A detached HEAD (or no repository): `{branch}` is left in place, selected to fill.
         let (send, answer) = std::sync::mpsc::channel();
         *host.branch.borrow_mut() = Some(answer);
         choose(&composer);

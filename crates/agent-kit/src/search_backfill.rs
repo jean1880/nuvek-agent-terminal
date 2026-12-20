@@ -1,12 +1,3 @@
-//! Indexes, once at start-up, every thread whose events the search index has not taken yet.
-//!
-//! It runs on a thread of its own and writes only through the store writer, one job at a time
-//! ([`Store::index_thread`] with [`INDEX_BUDGET`]): it waits for each job's answer before it
-//! queues the next, and while the writer has more than [`YIELD_AT`] writes waiting it waits
-//! first, so the app's own writes never queue behind it. The most recently updated threads go
-//! first. Nothing records that it ran: the watermarks are its progress, so a run cut short (the
-//! app quit) is taken up by the next from where it stopped.
-
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -14,9 +5,7 @@ use std::time::{Duration, Instant};
 use crate::store::{Store, INDEX_BUDGET};
 use crate::store_writer::StoreWriter;
 
-/// More writes than this waiting, and the backfill waits before it queues its next job.
 pub const YIELD_AT: usize = 64;
-/// How long it waits each time.
 const YIELD_FOR: Duration = Duration::from_millis(50);
 
 /// A running (or finished) backfill.
@@ -134,7 +123,6 @@ fn run(writer: &StoreWriter, backfill: &Backfill) {
                     tracing::warn!(thread, error = %e, "could not index a thread for search");
                     break;
                 }
-                // The writer is gone, refused the job (counted there) or it panicked.
                 Err(_) => return,
             }
         }
@@ -189,7 +177,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmp");
         let path = dir.path().join("threads.db");
         let threads: Vec<String> = {
-            // Written before any writer exists, as a store from an older build would be.
             let store = Store::open(&path).expect("open");
             (0..3)
                 .map(|n| {
@@ -219,7 +206,6 @@ mod tests {
         assert_eq!(found, want);
         assert_eq!(writer.failures().0, 0);
 
-        // A second run finds nothing to do.
         let again = spawn(writer.clone()).expect("spawn");
         wait_for(&again);
         assert_eq!(again.remaining(), 0);
@@ -277,8 +263,6 @@ mod tests {
         let writer = StoreWriter::spawn(&path).expect("writer");
         let release = hold(&writer);
         let backfill = spawn(writer.clone()).expect("spawn");
-        // Its first job (the list) is queued behind the held one; stopped meanwhile, it ends
-        // once that job is answered, before it queues another.
         let started = Instant::now();
         while writer.pending() < 2 {
             assert!(started.elapsed() < Duration::from_secs(10), "no list job");
@@ -342,7 +326,6 @@ mod tests {
                 reply(&store, &t, &format!("r{n}"), &format!("reply number{n}"));
             }
         }
-        // Four events a turn: more than one call's budget, by more than a batch.
         assert!(turns * 4 > INDEX_BUDGET + 1_000);
         let writer = StoreWriter::spawn(&path).expect("writer");
         writer.require_search_index();

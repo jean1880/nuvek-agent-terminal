@@ -1,23 +1,14 @@
-//! Keeping a dialog's scroller on its newest content while the user watches it live: a
-//! sub-agent's steps, a background task's output. It opens at the end and stays there as content
-//! arrives, until the user scrolls up; scrolling back down to the end picks the following up
-//! again. The thread's own transcript has its own, richer version (`transcript.rs`).
-
 use std::cell::Cell;
 use std::rc::Rc;
 
 use gtk4::glib;
 use gtk4::prelude::*;
 
-/// How close to the end (in pixels) still counts as at it.
 const SLOP: f64 = 4.0;
 
 struct Follow {
-    /// Following the end: the user has not scrolled up from it.
     stick: Cell<bool>,
-    /// The next value change is this module's own move, not the user's.
     own_move: Cell<bool>,
-    /// A move to the end waits for the layout in progress to finish.
     queued: Cell<bool>,
 }
 
@@ -38,11 +29,8 @@ pub fn follow_end(scroller: &gtk4::ScrolledWindow) {
         if watch.own_move.get() {
             return;
         }
-        // The user (or a clamp as content shrinks, which leaves it at the end anyway).
         watch.stick.set(at_end(adj));
     });
-    // Content grew or the dialog resized: back to the end once this layout is done, since moving
-    // the value in the middle of one is undone by it.
     let on_size = move |adj: &gtk4::Adjustment| {
         if !state.stick.get() || state.queued.replace(true) {
             return;

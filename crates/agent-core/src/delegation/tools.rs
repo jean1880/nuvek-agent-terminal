@@ -1,9 +1,3 @@
-//! The nine tools: names, descriptions and JSON Schemas. Eight delegate; `show_image` shows the
-//! user an image file and needs no delegation.
-//!
-//! The schemas describe what [`super::wire::parse_request`] enforces; rmcp does not validate
-//! `inputSchema`, so the parser is the check and these are the documentation the model sees.
-
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -29,18 +23,12 @@ pub enum ToolName {
     ShowImage,
 }
 
-/// What degraded mode serves: `show_image` needs no delegation to be healthy.
 pub const DEGRADED_TOOLS: [ToolName; 2] = [ToolName::CrossAgentCapabilities, ToolName::ShowImage];
 
-/// The most images one `show_image` call names.
 pub const MAX_SHOW_IMAGES: usize = 5;
-/// The longest `show_image` path, in bytes.
 pub const MAX_IMAGE_PATH_BYTES: usize = 4096;
-/// The longest `show_image` caption, in characters.
 pub const MAX_CAPTION_CHARS: usize = 500;
 
-/// Shown in Settings → Agents and as `capabilities.delegation_scope`'s
-/// explanation.
 pub const DELEGATION_SCOPE_TEXT: &str = "Mode limits apply to agents started through agent-terminal; how many run and how deep a tree goes are not limited. \
     A writing Claude child may use Claude's own sub-agent tool, whose tool calls are judged like the child's own; \
     a plan Claude child and agy children cannot start sub-agents, and no child may launch an agent CLI by shell command; a Codex child's native workers run \
@@ -517,7 +505,6 @@ fn nullable_enum_of<T: serde::Serialize>(items: &[T]) -> Value {
     json!({"type": ["string", "null"], "enum": values})
 }
 
-/// Every `WorkerState` wire name (the enum has no `ALL`).
 const WORKER_STATES: [&str; 9] = [
     "starting",
     "running",
@@ -875,7 +862,6 @@ mod tests {
             assert!(t.description().contains("agent-terminal"));
         }
         assert_eq!(ToolName::parse("cross_agent_nope"), None);
-        // Showing an image needs no delegation: degraded mode serves it too.
         assert_eq!(DEGRADED_TOOLS, [CrossAgentCapabilities, ShowImage]);
         let mutating: Vec<ToolName> = ToolName::ALL
             .into_iter()
@@ -1160,7 +1146,6 @@ mod tests {
     fn the_schemas_refuse_wrong_enums_and_missing_fields() {
         use crate::delegation::wire::fixtures;
         use crate::event::WorkerState;
-        // WORKER_STATES names every WorkerState once (WorkerState has no ALL).
         let decoded: Vec<WorkerState> = WORKER_STATES
             .iter()
             .map(|s| serde_json::from_value(json!(s)).expect("state"))
@@ -1198,7 +1183,6 @@ mod tests {
             m.remove("path");
         }
         assert!(validate(&schema, &page(no_path), "list").is_err());
-        // A StateRef's value follows its domain: "interrupted" is a run state only.
         let read = ToolName::CrossAgentRead.output_schema();
         let state_schema = &read["properties"]["events"]["items"]["properties"]["state"];
         assert!(validate(

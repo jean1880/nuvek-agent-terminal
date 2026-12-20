@@ -1,28 +1,3 @@
-//! Schema v11: the tables for pins and tags, search, schedules, spending and review drafts.
-//!
-//! The step is strictly additive: it adds one nullable column to `threads` and creates new tables
-//! and their indexes. It rebuilds no table and reads no event, so it costs the same on any store.
-//! Every table starts empty; each is filled by its own feature, which redacts the text it writes.
-//!
-//! - `threads.pin_rank` and `thread_tags`: a pinned thread's place, and a thread's tags. Tag
-//!   colours are not a table: a `meta` key holds them.
-//! - `search_items` and `search_state`: one row per transcript item's searchable text, and how
-//!   far each thread is indexed. The FTS5 table over `search_items` and its triggers are created
-//!   after open ([`super::Store::ensure_search_fts`]), never here: a build whose SQLite lacks FTS5
-//!   still opens the store.
-//! - `schedules`: scheduled prompts. A schedule targets an existing thread or a new thread in a
-//!   folder, never both; a new-thread target names its driver; an agy one runs in a worktree.
-//!   For an existing thread the agy rule is checked when the schedule fires, since the thread
-//!   can change agent after the schedule was made.
-//! - `spend_ledger`: per-day totals of deleted threads' turns, numbers and ids only. Live
-//!   threads are read from their events, through an index created after open
-//!   ([`super::Store::ensure_spend_index`]), since building it parses every stored event.
-//! - `review_drafts`: unsent comments on diff lines.
-//!
-//! Rows that belong to a thread go with it (`ON DELETE CASCADE`), and every foreign-key child
-//! column leads an index. An older build refuses the upgraded store (`SchemaTooNew`).
-
-/// The v11 migration step.
 pub(crate) const SCHEMA_V11: &str = "
 ALTER TABLE threads ADD COLUMN pin_rank INTEGER CHECK (pin_rank IS NULL OR pin_rank >= 0);
 CREATE TABLE thread_tags (
@@ -113,7 +88,6 @@ CREATE INDEX review_drafts_thread ON review_drafts(thread_id, path, start_line);
 INSERT INTO schema_version (version) VALUES (11);
 ";
 
-/// The tables v11 creates, each empty after the step.
 #[cfg(test)]
 pub(crate) const V11_TABLES: [&str; 6] = [
     "thread_tags",
@@ -124,18 +98,13 @@ pub(crate) const V11_TABLES: [&str; 6] = [
     "review_drafts",
 ];
 
-/// The FTS5 table over `search_items` ([`super::Store::ensure_search_fts`]).
 pub(crate) const SEARCH_FTS: &str = "search_fts";
-/// Its triggers, which keep it in step with `search_items`.
 pub(crate) const SEARCH_FTS_TRIGGERS: [&str; 3] = [
     "search_items_fts_insert",
     "search_items_fts_delete",
     "search_items_fts_update",
 ];
 
-/// The external-content FTS5 table over `search_items` and its three triggers, all
-/// `IF NOT EXISTS`; `{module}` is `fts5` (a test names a module that does not exist). The index
-/// is rebuilt from `search_items` at the end, so rows written while it was missing are found.
 pub(crate) const SEARCH_FTS_SQL: &str = "
 CREATE VIRTUAL TABLE IF NOT EXISTS search_fts USING {module}(
     text, content='search_items', content_rowid='id',
@@ -154,20 +123,12 @@ END;
 INSERT INTO search_fts (search_fts) VALUES ('rebuild');
 ";
 
-/// The partial index the spending history reads live threads' turns through
-/// ([`super::Store::ensure_spend_index`]). A query repeats the WHERE term with the literal
-/// `'turn_completed'`, so its plan uses the index whatever is bound.
 pub(crate) const SPEND_INDEX: &str = "events_turns";
 pub(crate) const SPEND_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS events_turns ON events(at)
      WHERE json_extract(envelope_json, '$.event.type') = 'turn_completed'";
 
-/// The partial indexes the thread list reads each thread's last turn outcome and process start
-/// or exit through ([`super::Store::ensure_outcome_index`]), for its error mark: one each, so
-/// neither search walks the other's rows. The turn one also serves the spending fold of a delete.
-/// A query repeats the WHERE term literally, so its plan uses the index.
 pub(crate) const TURN_END_INDEX: &str = "events_turn_ends";
 pub(crate) const SESSION_INDEX: &str = "events_sessions";
-/// The one index over both, which the two above replace.
 pub(crate) const OLD_OUTCOME_INDEX: &str = "events_outcomes";
 pub(crate) const OUTCOME_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS events_turn_ends
      ON events(thread_id, seq)
@@ -177,9 +138,6 @@ CREATE INDEX IF NOT EXISTS events_sessions
      WHERE json_extract(envelope_json, '$.event.type') IN ('session_started', 'session_exited');
 DROP INDEX IF EXISTS events_outcomes;";
 
-/// The partial index over the rows that may name an attachment
-/// ([`super::Store::ensure_attachment_index`]), so neither the blob sweep nor a thread's images
-/// read every event. A query repeats the WHERE term literally.
 pub(crate) const ATTACHMENT_INDEX: &str = "events_attachments";
 pub(crate) const ATTACHMENT_INDEX_SQL: &str = "CREATE INDEX IF NOT EXISTS events_attachments
      ON events(thread_id, seq) WHERE instr(envelope_json, '\"attachments\"') > 0";
@@ -324,7 +282,6 @@ mod tests {
         ] {
             assert!(has(&s, index), "{index}");
         }
-        // The after-open objects are not part of the migration.
         assert!(!has(&s, SEARCH_FTS));
         assert!(!has(&s, SPEND_INDEX));
     }
@@ -398,7 +355,6 @@ mod tests {
             };
             assert_eq!((left(&gone), left(&kept)), (0, 1), "{table}");
         }
-        // The cascade fired the delete trigger: the index no longer holds the text.
         assert_eq!((matches("needle"), matches("haystack")), (0, 1));
         s.conn
             .execute_batch("INSERT INTO search_fts (search_fts) VALUES ('integrity-check')")
@@ -460,7 +416,6 @@ mod tests {
             )
         };
         let thread = format!("'{t}'");
-        // Good rows first, so each refusal below is its check's and not a typo's.
         for sql in [
             schedule("ok1", &thread, "NULL", "NULL", "0, NULL, NULL"),
             schedule("ok2", "NULL", "'/w'", "'claude'", "0, 'ask', 'ran'"),
@@ -548,7 +503,6 @@ mod tests {
                  VALUES ('2026-11-17', 'claude', 'metered', -1)"
                 .into(),
         );
-        // A driver the reference table does not list is refused by its foreign key.
         assert!(s
             .conn
             .execute_batch(&schedule("b7", "NULL", "'/w'", "'gpt'", none))
@@ -578,7 +532,6 @@ mod tests {
         let t = s.create_thread("/w", None).expect("the store works on");
         fill(&s, &t, "written");
 
-        // Once FTS5 is there, the index is made and finds what was written meanwhile.
         s.simulate_missing_fts5(false);
         assert_eq!(s.ensure_search_fts().expect("fts"), SearchIndex::Ready);
         assert_eq!(
@@ -598,7 +551,6 @@ mod tests {
         other
             .execute_batch("BEGIN IMMEDIATE")
             .expect("the other connection takes the write lock");
-        // Any attempt at the lock now fails at once, rather than after the busy timeout.
         s.conn
             .busy_timeout(std::time::Duration::ZERO)
             .expect("no wait");
@@ -694,7 +646,6 @@ mod tests {
         .expect("a turn");
         s.append_event(&t, None, &Envelope::new(Event::Unknown))
             .expect("another event");
-        // The indexed term matches the real envelope's shape.
         assert_eq!(
             count(
                 &s,
@@ -725,9 +676,6 @@ mod tests {
             &[&0],
         );
         assert!(!other.contains("events_turns"), "{other}");
-        // With the type bound as a parameter, the index is not part of the statement's own plan:
-        // SQLite picks it only by planning again for each bound value, so the plan follows the
-        // value (another type, no index). Only the literal makes the index certain.
         let bound = |value: &str| {
             plan(
                 "SELECT at FROM events

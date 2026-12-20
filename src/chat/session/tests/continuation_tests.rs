@@ -1,8 +1,3 @@
-//! Turns nobody typed around a usage limit and a switch: a scheduled run waits while the thread
-//! waits for its limit, the continuation after the limit carries a pending handoff (as the app's
-//! notice, never the user's message), and "Continue in" another agent continues there. Real
-//! Claude adapters over scripted processes; nothing reaches a provider.
-
 use super::super::scripted_tests::minimal_env;
 use super::*;
 use crate::chat::session::ContinueOutcome;
@@ -60,9 +55,7 @@ impl Adapter for Relabelled {
 
 struct Thread {
     _dir: tempfile::TempDir,
-    /// Where the thread's first agent logs what it is sent.
     old: std::path::PathBuf,
-    /// Where an agent a switch starts logs what it is sent.
     new: std::path::PathBuf,
     store: Rc<Store>,
     thread: ThreadId,
@@ -199,7 +192,6 @@ fn a_limit_wait_holds_scheduled_runs_but_never_the_continuation() {
             .contains("Your usage limit has reset")));
         assert!(pump_until(ctx, 10, || t.idle()));
 
-        // The continuation's turn completed: the session no longer waits, whatever the window does.
         assert_eq!(t.session.scheduled_busy_reason(), None);
         t.session.shutdown(false);
     });
@@ -219,7 +211,6 @@ fn a_root_the_user_stopped_never_continues_after_its_limit() {
         assert_eq!(t.session.continue_after_limit(), ContinueOutcome::Refused);
         assert!(!t.sent_old().contains("Your usage limit has reset"));
 
-        // The user wrote again: a later limit continues the thread as before.
         t.session.send_prompt("again");
         assert!(pump_until(ctx, 10, || t.idle() && t.sent_old().contains("again")));
         t.session.set_limit_wait(true);
@@ -275,7 +266,6 @@ fn a_switch_to_another_agent_ends_the_limit_wait() {
             == Driver::Codex
             && t.idle()
             && t.session.inner.rollback.borrow().is_none()));
-        // The new agent's first prompt carries the handoff; the user sends it.
         t.session.send_prompt("go on");
         assert!(pump_until(ctx, 10, || t.idle()
             && t.session.inner.pending_handoff.borrow().is_none()));
@@ -383,13 +373,11 @@ fn the_server_a_process_was_launched_on_outlives_a_settings_change() {
         };
         assert!(record.observe(&source(), &refused));
 
-        // Settings move the profile off the server: the next launch would read that.
         t.session.set_adapter_factory(factory(None, &t.new));
         t.session.send_prompt("again");
         assert!(pump_until(ctx, 10, || t.idle() && t.sent_new().contains("again")));
         assert_eq!(t.session.launched_server(), Some(ollama));
         assert!(!record.moved_on(&source(), &Event::TurnStarted { model: None }));
-        // Nor does that process's wait start reading the vendor's usage windows.
         assert!(!source().has_vendor_quota());
         t.session.shutdown(false);
     });
@@ -461,7 +449,6 @@ fn continue_in_another_agent_starts_a_continuation_there() {
             1
         );
 
-        // An ordinary idle switch afterwards continues nothing.
         t.session.switch(Driver::Claude, None, None);
         assert!(pump_until(ctx, 10, || t.session.status().driver
             == Driver::Claude
@@ -512,14 +499,12 @@ fn a_continue_in_not_taken_never_continues_a_later_switch() {
         t.session.send_prompt("first");
         assert!(pump_until(ctx, 10, || t.idle()));
 
-        // Cancelled: taken back.
         assert!(t
             .session
             .continue_after_switch_to(Driver::Agy, t.session.work_epoch()));
         t.session.forget_continue_after_switch(None);
         assert_eq!(t.session.continue_after_switch_armed(), None);
 
-        // Only the one named is taken back.
         assert!(t
             .session
             .continue_after_switch_to(Driver::Agy, t.session.work_epoch()));
@@ -530,7 +515,6 @@ fn a_continue_in_not_taken_never_continues_a_later_switch() {
         t.session.forget_continue_after_switch(earlier);
         assert!(t.session.continue_after_switch_armed().is_some());
 
-        // The user writes first, however the message goes.
         t.session.queue_prompt("queued");
         assert_eq!(t.session.continue_after_switch_armed(), None);
         assert!(t
@@ -538,12 +522,10 @@ fn a_continue_in_not_taken_never_continues_a_later_switch() {
             .continue_after_switch_to(Driver::Agy, t.session.work_epoch()));
         t.session.steer_prompt("steered");
         assert_eq!(t.session.continue_after_switch_armed(), None);
-        // The queued message goes first, then this one.
         assert!(pump_until(ctx, 10, || t.idle()
             && t.sent_old().contains("queued")
             && t.sent_old().contains("steered")));
 
-        // Left waiting, then the thread's own agent continues after its limit and completes.
         assert!(t
             .session
             .continue_after_switch_to(Driver::Agy, t.session.work_epoch()));
@@ -552,13 +534,11 @@ fn a_continue_in_not_taken_never_continues_a_later_switch() {
         assert!(pump_until(ctx, 10, || t.idle()
             && t.sent_old().contains("Your usage limit has reset")));
 
-        // A later idle switch continues nothing.
         t.session.switch(Driver::Agy, None, None);
         assert!(pump_until(ctx, 10, || t.session.status().driver
             == Driver::Agy
             && t.session.status().alive
             && !t.session.inner.switch_reading.get()));
-        // Long enough for a continuation to have gone, had one been owed.
         let start = std::time::Instant::now();
         while start.elapsed() < Duration::from_millis(300) {
             ctx.iteration(false);
@@ -578,16 +558,13 @@ fn a_continue_in_confirmed_after_the_work_finished_continues_nothing() {
         let t = Thread::new(ctx);
         t.session.send_prompt("first");
         assert!(pump_until(ctx, 10, || t.idle()));
-        // The question opens: the work as it stands now is what would be continued.
         let asked = t.session.work_epoch();
 
-        // Meanwhile the limit resets and the thread's own agent finishes the work.
         t.session.set_limit_wait(true);
         assert_eq!(t.session.continue_after_limit(), ContinueOutcome::Started);
         assert!(pump_until(ctx, 10, || t.idle()
             && t.sent_old().contains("Your usage limit has reset")));
 
-        // "Continue Anyway": nothing is owed any more.
         assert!(!t.session.continue_after_switch_to(Driver::Agy, asked));
         assert_eq!(t.session.continue_after_switch_armed(), None);
         t.session.switch(Driver::Agy, None, None);

@@ -1,12 +1,3 @@
-//! The adapter contract: a pure, sans-I/O translator between one agent CLI and the canonical
-//! [`Event`](crate::event::Event) stream.
-//!
-//! An adapter never spawns a process, reads a file or touches the network. The app's transport
-//! (`src/agent_proc.rs`, gio) owns the process: it calls [`Adapter::argv`] to spawn, writes the
-//! lines [`Adapter::encode`] returns, feeds every stdout/stderr line to [`Adapter::feed`] /
-//! [`Adapter::feed_stderr`], and reports the exit through [`Adapter::on_exit`]. Replay tests feed
-//! recorded fixture lines straight into `feed`.
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -20,9 +11,6 @@ pub enum Driver {
     Claude,
     Agy,
     Codex,
-    /// A model on a local or self-hosted server (Ollama, LM Studio, vLLM, llama.cpp, LocalAI,
-    /// LiteLLM, any OpenAI-compatible one), driven by the app's own agent loop
-    /// (`agent-terminal --local-agent`, [`crate::local_agent`]) rather than a vendor's CLI.
     Local,
 }
 
@@ -32,32 +20,17 @@ pub enum Driver {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DriverInfo {
     pub driver: Driver,
-    /// Stable id: the store's `provider_threads.driver`, menu action targets, config.
     pub key: &'static str,
-    /// Short name for menus, rows and the composer hint (`Antigravity`).
     pub label: &'static str,
-    /// Name with the command where it helps (`Antigravity (agy)`).
     pub long_label: &'static str,
-    /// The CSS class carrying the agent's accent colour.
     pub accent_class: &'static str,
-    /// The accent colour, `#rrggbb` (the CSS classes use the same values).
     pub accent_hex: &'static str,
-    /// The bundled symbolic icon name of the agent's brand mark (`assets/icons`). Codex's mark
-    /// honours a user override in the app (`icons::driver_icon`).
     pub brand_icon: &'static str,
-    /// The command a fresh profile runs and detection looks for.
     pub default_command: &'static str,
-    /// The name of the profile created for it.
     pub profile_name: &'static str,
-    /// What to tell the user when the binary is missing.
     pub install_hint: &'static str,
-    /// Where to get it: the page a not-installed row links to (the README's "Get it" column).
     pub install_url: &'static str,
-    /// Arguments after the agent's command that sign in, run in a terminal tab: an installed
-    /// agent nobody has signed in to (setup skipped, or the login expired) cannot run a turn.
-    /// Empty: the bare command starts its own sign-in on a fresh install.
     pub sign_in_args: &'static [&'static str],
-    /// What signing in means for it, for the banner and Settings.
     pub sign_in_hint: &'static str,
 }
 
@@ -115,8 +88,6 @@ const REGISTRY: [DriverInfo; 4] = [
         accent_class: "accent-local",
         accent_hex: "#c9a0f0",
         brand_icon: "agent-local-symbolic",
-        // Names the profile, never a binary on PATH: the app runs this agent itself
-        // ([`Driver::is_built_in`]), and it is ready when its server lists models.
         default_command: "agent-terminal-local",
         profile_name: "Local",
         install_hint: "Start a model server (Ollama, LM Studio, vLLM, llama.cpp…) and set its address in Settings → Agents → Local Model Server.",
@@ -127,7 +98,6 @@ const REGISTRY: [DriverInfo; 4] = [
 ];
 
 impl Driver {
-    /// Every driver, in the order menus and handoffs offer them.
     pub const ALL: [Driver; 4] = [Driver::Claude, Driver::Agy, Driver::Codex, Driver::Local];
 
     /// The driver's description. Exhaustive: a new variant fails to compile here until it has one.
@@ -157,18 +127,10 @@ impl Driver {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
-    /// Ask before edits and commands (Claude `default`).
     #[default]
     Ask,
-    /// Edits allowed, commands ask (Claude `acceptEdits`).
     AcceptEdits,
-    /// Read-only planning (Claude `plan`).
     Plan,
-    /// Dangerous permissive mode: every request is approved without asking (Claude
-    /// `bypassPermissions`; Codex `never` + `dangerFullAccess`); a delegated worker's approvals are answered Allow on its behalf,
-    /// though the worker never runs in it. Session-only: never stored as a choice or a default,
-    /// and a new process (reopen, fork, agent switch) never starts in it
-    /// ([`Mode::session_safe`]).
     Bypass,
 }
 
@@ -289,33 +251,22 @@ mod open_session_tests {
 /// Everything needed to start (or restart) an agent process for one provider thread.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct OpenSession {
-    /// Absolute path of the binary to run (resolved by the app from the profile).
     pub program: String,
-    /// Extra profile arguments, appended before the adapter's own.
     #[serde(default)]
     pub extra_args: Vec<String>,
     pub cwd: String,
     #[serde(default)]
     pub model: Option<String>,
-    /// Reasoning effort for the whole session (Claude `--effort`). agy folds effort into its
-    /// model id (`gemini-3.1-pro-high`), so its adapter ignores this.
     #[serde(default)]
     pub effort: Option<String>,
     #[serde(default)]
     pub mode: Mode,
-    /// Native id to resume (Claude `--resume=`, agy `--conversation`).
     #[serde(default)]
     pub resume: Option<String>,
-    /// Native id to create with (Claude `--session-id=`); agy assigns its own.
     #[serde(default)]
     pub new_session_id: Option<String>,
-    /// agy only: no approval hook gates this process, and it runs in dangerous permissive mode
-    /// anyway, said so in the thread (the app's "forced" state), rather than not at all or in a
-    /// mode that cannot run commands.
     #[serde(default)]
     pub forced_permissive: bool,
-    /// The cross-agent delegation binding for this process generation, set by the app per
-    /// spawn. Holds the capability token, so it is never serialised.
     #[serde(skip)]
     pub delegation: Option<crate::delegation::launch::DelegationBinding>,
 }
@@ -324,44 +275,29 @@ pub struct OpenSession {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Command {
-    /// Internal Local startup handshake, acknowledged by SessionStarted after validation. The
-    /// only frame that carries the delegation capability (`bridge`), and only for the
-    /// generation the supervisor staged it for.
     ConfigureLocal {
         context: Box<crate::local_context::LocalLaunchContext>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         bridge: Option<Box<crate::delegation::launch::LocalBridge>>,
-        /// Present only for a supervised delegation child.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         child: Option<crate::local_agent::LocalChildPolicy>,
     },
-    /// A user message. `attachments` go with it natively ([`crate::caps::Capabilities::
-    /// image_input`]); an adapter that cannot carry them refuses the whole command
-    /// ([`AdapterError::Unsupported`]), never sends the text alone.
     Prompt {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<crate::attachment::PromptAttachment>,
     },
-    /// A user message for the turn that is running ([`crate::caps::Capabilities::live_input`]):
-    /// Claude folds it into the turn (verified 2026-10-11), Codex takes it through
-    /// `turn/steer`. An adapter that cannot refuses it; the host then queues it as before.
     Steer {
         text: String,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         attachments: Vec<crate::attachment::PromptAttachment>,
     },
-    /// A delegated message for the running turn `turn` (the native turn id), with no fallback:
-    /// the outcome arrives as `Event::ControlResult` with `request == tag` (`ok` when the agent
-    /// took it, `error` when it refused it). A refusal never starts a turn. Codex only
-    /// (`turn/steer`, strict `this_run`); every other adapter refuses it.
     DelegatedSteer {
         text: String,
         turn: String,
         tag: String,
     },
     Interrupt,
-    /// Answer an approval the adapter raised itself (Claude `can_use_tool`).
     Approve {
         request: String,
         decision: Decision,
@@ -370,29 +306,18 @@ pub enum Command {
         #[serde(default)]
         message: Option<String>,
     },
-    /// Answer structured questions (Claude AskUserQuestion via `can_use_tool`).
-    ///
-    /// `annotations` is `{question text: {"preview"?: text, "notes"?: text}}` for the questions
-    /// whose chosen option had a preview or that the user wrote a note for, and `None` when
-    /// there is none. Only Claude sends it on; the other adapters ignore it. Absent in a
-    /// serialised command from an earlier build, which reads as `None`.
     Answer {
         request: String,
         answers: Value,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         annotations: Option<Value>,
     },
-    /// Answer a form ([`crate::event::Event::FormRequested`]). `content` is the filled-in
-    /// fields for an accepted field form, and `None` otherwise. The adapter sends only what
-    /// [`crate::form::answer`] returns for it, and refuses content that fails.
     SubmitForm {
         request: String,
         action: crate::form::FormAction,
         #[serde(default)]
         content: Option<Value>,
     },
-    /// `effort: None` leaves the effort as it is. Claude has no in-session effort control, so
-    /// an effort different from the session's is a respawn; agy's effort is part of `model`.
     SetModel {
         model: String,
         #[serde(default)]
@@ -401,7 +326,6 @@ pub enum Command {
     SetMode {
         mode: Mode,
     },
-    /// A control request; the reply arrives as `Event::ControlResult` with `request == id`.
     Control {
         id: String,
         control: Control,
@@ -439,40 +363,26 @@ impl Command {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Control {
     McpStatus,
-    McpToggle {
-        server: String,
-        enabled: bool,
-    },
-    McpReconnect {
-        server: String,
-    },
+    McpToggle { server: String, enabled: bool },
+    McpReconnect { server: String },
     GetSettings,
     ListModels,
-    FileSuggestions {
-        query: String,
-    },
+    FileSuggestions { query: String },
     ContextUsage,
     Usage,
-    /// The end of one background shell task's output (Claude `get_task_output`: at most the
-    /// last 8 KiB, with `total_bytes` and `truncated`).
-    TaskOutput {
-        task_id: String,
-    },
+    TaskOutput { task_id: String },
 }
 
 /// How the transport must carry out an encoded command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Action {
-    /// Write these lines (each without a trailing newline) to the agent's stdin.
     Write(Vec<String>),
-    /// Send SIGINT to the agent process.
     Interrupt,
-    /// Stop this process and start a new one with the given session (model switch, resume).
     Respawn(OpenSessionDelta),
-    /// Run a separate one-shot process (agy `-p /model --output-format json`); its stdout goes
-    /// to [`Adapter::feed_side`] with the same request id.
-    SideProcess { id: String, argv: Vec<String> },
-    /// Call [`Adapter::on_timeout`] after this delay, only on this process's adapter.
+    SideProcess {
+        id: String,
+        argv: Vec<String>,
+    },
     WakeAfter {
         id: String,
         after: std::time::Duration,
@@ -498,15 +408,12 @@ pub struct OpenSessionDelta {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub mode: Option<Mode>,
-    /// Always set by the adapter to the current native id so history carries over.
     pub resume: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AdapterError {
-    /// The agent cannot do this; the caller follows `decide_transition` (restart or handoff).
     Unsupported(&'static str),
-    /// The command is invalid in the current state (e.g. answering an expired request).
     Invalid(String),
 }
 
@@ -723,7 +630,6 @@ mod tests {
 
     #[test]
     fn every_driver_is_listed_and_described_once() {
-        // Exhaustive: adding a variant fails to compile here until ALL and the registry have it.
         for d in Driver::ALL {
             match d {
                 Driver::Claude | Driver::Agy | Driver::Codex | Driver::Local => {}
@@ -737,7 +643,6 @@ mod tests {
                 info.brand_icon.starts_with("agent-") && info.brand_icon.ends_with("-symbolic")
             );
             assert!(info.accent_hex.starts_with('#') && info.accent_hex.len() == 7);
-            // The capability table covers it too.
             let _ = Capabilities::of(d);
         }
         let keys: std::collections::HashSet<_> = Driver::ALL.iter().map(|d| d.info().key).collect();

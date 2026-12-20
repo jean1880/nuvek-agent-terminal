@@ -1,17 +1,3 @@
-//! Bundled icons.
-//!
-//! Every icon the app draws ships inside the binary as a GResource (compiled by `build.rs`
-//! from `assets/icons/`), so rendering never depends on the system icon theme or its cache.
-//! Bundled copies of system icons carry an `at-` prefix so the resource wins with no name
-//! conflict; Adwaita stays the theme and remains the fallback for anything not bundled.
-//! `tests/icons.rs` fails if a `"…-symbolic"` literal in `src/` has no file.
-//!
-//! Small icons (buttons, rows, cards, up to 32 px) go through the normal GTK icon path. GTK 4.22
-//! renders a symbolic icon at 48 px and above as a blocky upscale of a 16 px raster, so large
-//! "hero" icons (status pages) are rasterised from the SVG at the exact device size instead:
-//! see [`hero_paintable`].
-
-// `tests/icons.rs` compiles this module on its own, where most of it goes unused.
 #![cfg_attr(test, allow(dead_code))]
 
 use std::cell::{Cell, RefCell};
@@ -22,21 +8,13 @@ use gtk4::prelude::*;
 use gtk4::{gdk, gdk_pixbuf, gio, glib};
 use tracing::{debug, warn};
 
-/// Resource prefix the icon files are bundled under (`scalable/<context>/<name>.svg`).
 pub const RESOURCE_PATH: &str = "/ca/nuvek/AgentTerminal/icons";
 
-/// The full-colour app icon, bundled as a resource for hero use (see `build.rs`).
 pub const APP_ART: &str = "/ca/nuvek/AgentTerminal/art/ca.nuvek.AgentTerminal.svg";
-/// [`APP_ART`] without its three cursor dots, which the startup splash draws (and animates) as
-/// widgets of their own.
 pub const APP_ART_BARE: &str = "/ca/nuvek/AgentTerminal/art/ca.nuvek.AgentTerminal.svg#bare";
-/// Marks a hero source as [`APP_ART`]-style art with its cursor dots removed.
 const BARE_SUFFIX: &str = "#bare";
 
 thread_local! {
-    /// The colour symbolic heroes are drawn in: the theme's body text, set by
-    /// [`set_hero_tint`] whenever a theme is applied. (This file is also built alone by the icon
-    /// test, so it cannot read the palette itself.)
     static HERO_TINT: RefCell<String> = RefCell::new("#c8c8ff".to_owned());
 }
 
@@ -45,11 +23,8 @@ pub fn set_hero_tint(hex: String) {
     HERO_TINT.with(|tint| *tint.borrow_mut() = hex);
 }
 
-/// The fill the bundled symbolic SVGs are authored with, replaced by [`HERO_TINT`].
 const SVG_INK: &str = "#2e3436";
 
-// The brand marks reach the app through `Driver::info().brand_icon`; these names are the
-// icon test's.
 #[cfg(test)]
 pub const CLAUDE_ICON: &str = "agent-claude-symbolic";
 #[cfg(test)]
@@ -62,7 +37,6 @@ pub const MCP_ICON: &str = "agent-mcp-symbolic";
 pub const SUBAGENT_ICON: &str = "agent-subagent-symbolic";
 #[cfg(test)]
 pub const APP_ICON: &str = "ca.nuvek.AgentTerminal-symbolic";
-/// [`APP_ART`] by icon name, for widgets that take a name at a large size (About).
 pub const APP_ICON_COLOUR: &str = "ca.nuvek.AgentTerminal";
 pub const COMPACT_ICON: &str = "agent-compact-symbolic";
 pub const WORKTREE_ICON: &str = "agent-worktree-symbolic";
@@ -71,14 +45,9 @@ pub const EXTERNAL_ICON: &str = "agent-external-symbolic";
 pub const PULL_REQUEST_ICON: &str = "agent-pull-request-symbolic";
 pub const POP_OUT_ICON: &str = "agent-pop-out-symbolic";
 pub const GIT_ICON: &str = "agent-git-symbolic";
-/// The Changes panel's toggle: the mirror of the Threads sidebar's `at-sidebar-show-symbolic`.
 pub const CHANGES_PANEL_ICON: &str = "at-sidebar-show-right-symbolic";
 pub const PIN_ICON: &str = "agent-pin-symbolic";
 
-/// The icons this app owns (brand marks and original glyphs). Code takes these names from
-/// the constants above; the test proves each has a file. Every other name is a plain literal
-/// at its use site (`at-…` copies of Adwaita glyphs), covered by the source scan in
-/// `tests/icons.rs`.
 #[cfg(test)]
 pub const ICONS: &[&str] = &[
     COMPACT_ICON,
@@ -221,7 +190,6 @@ fn without_cursor_dots(svg: &str) -> String {
         match rest[start..].find("/>") {
             Some(end) => rest = &rest[start + end + 2..],
             None => {
-                // Malformed: keep the remainder as authored rather than cut it.
                 rest = &rest[start..];
                 break;
             }
@@ -300,7 +268,6 @@ mod tests {
             "the icon has three cursor dots"
         );
         use agent_core::adapter::Driver;
-        // In slot order, the agents' own colours (agent-core is their one source).
         let accent = |driver: Driver| driver.info().accent_hex;
         for (cx, fill) in [
             (64, accent(Driver::Claude)),

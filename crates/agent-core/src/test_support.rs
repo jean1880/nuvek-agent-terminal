@@ -1,14 +1,9 @@
-//! Decoding the recorded fixtures (`{"dir": "out" | "in" | "err", "frame": …}` per line) the
-//! adapter tests replay. Each provider's replay driver stays with its tests.
-
 use serde_json::Value;
 
 /// What a line that is not JSON does.
 #[derive(Clone, Copy)]
 pub(crate) enum Malformed {
-    /// Fails the test: the fixture is meant to be all records. Blank lines are skipped.
     Panic,
-    /// Is left out, as a blank line is.
     Skip,
 }
 

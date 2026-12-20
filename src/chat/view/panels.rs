@@ -1,7 +1,3 @@
-//! Native panels behind the built-in commands: model picker, MCP servers, settings, usage and
-//! context. Each is an `adw::Dialog` (libadwaita 1.5) that asks the backend through
-//! [`ChatBackend::control`] and fills in when the matching `ControlResult` arrives.
-
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -35,8 +31,6 @@ fn control_timeout(driver: agent_core::adapter::Driver, control: &Control) -> u6
 pub struct Requests {
     pending: RefCell<HashMap<String, Reply>>,
     timeouts: RefCell<HashMap<String, glib::JoinHandle<()>>>,
-    /// Replies that arrived before their callback was registered (a backend answering
-    /// synchronously from inside `control`).
     early: RefCell<HashMap<String, Result<Value, String>>>,
 }
 
@@ -47,7 +41,6 @@ impl Requests {
         control: Control,
         reply: impl FnOnce(Result<Value, String>) + 'static,
     ) -> String {
-        // Local startup is configurable up to 300 seconds, plus bounded group cleanup.
         let seconds = control_timeout(backend.status().driver, &control);
         let id = backend.control(control);
         let early = self.early.borrow_mut().remove(&id);
@@ -98,7 +91,6 @@ impl Requests {
                 true
             }
             None => {
-                // Keep a bounded number of unclaimed replies for the synchronous case.
                 let mut early = self.early.borrow_mut();
                 if early.len() > 32 {
                     early.clear();
@@ -131,10 +123,7 @@ pub struct PanelCtx {
     pub backend: Rc<dyn ChatBackend>,
     pub requests: Rc<Requests>,
     pub parent: gtk4::Widget,
-    /// Where the model picker gets both agents' lists (`None`: ask the backend).
     pub models: Option<Rc<dyn ModelSource>>,
-    /// The open picker's refresh hook, called when the source changes. The view connects to the
-    /// source once and forwards here, so closed pickers leave nothing behind.
     pub model_listener: ModelListener,
 }
 
@@ -156,7 +145,6 @@ fn dialog(title: &str, width: i32, height: i32) -> (adw::Dialog, gtk4::Stack) {
     spinner.set_halign(gtk4::Align::Center);
     spinner.set_valign(gtk4::Align::Center);
     stack.add_named(&spinner, Some("loading"));
-    // Every panel can toast; `toasts` finds the overlay from the stack.
     let overlay = adw::ToastOverlay::new();
     overlay.set_child(Some(&stack));
     toolbar.set_content(Some(&overlay));
@@ -204,8 +192,6 @@ pub(super) fn popover_list(max_height: i32) -> (gtk4::ListBox, gtk4::Popover) {
     let scroller = gtk4::ScrolledWindow::new();
     scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
     scroller.set_propagate_natural_height(true);
-    // Its natural width, not its minimum: the popover is sized from the scroller, and the
-    // minimum gave every name one character per line.
     scroller.set_propagate_natural_width(true);
     scroller.set_max_content_height(max_height);
     scroller.set_child(Some(&list));
@@ -249,10 +235,6 @@ pub(super) fn padded(child: &impl IsA<gtk4::Widget>) -> gtk4::Box {
     b.append(child);
     b
 }
-
-// ---------------------------------------------------------------------------------------------
-// Model picker
-// ---------------------------------------------------------------------------------------------
 
 /// The group heading for an agent's models.
 /// The fallback list, when there is no [`ModelSource`]: the backend's own `ListModels` answer,
@@ -313,9 +295,7 @@ fn choice(
             let send = touched || status.effort.is_some();
             (m.id.clone(), effort.filter(|_| send).map(str::to_owned))
         }
-        // The effort rides on every turn, so sending it never restarts anything.
         Driver::Codex => (m.id.clone(), effort.map(str::to_owned)),
-        // A model server's models carry no effort.
         Driver::Local => (m.id.clone(), None),
     }
 }
@@ -411,11 +391,10 @@ fn model_list(
         }));
         return page.upcast();
     }
-    let status = Rc::new(status.clone()); // shared by every row's handlers
+    let status = Rc::new(status.clone());
     let column = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     for (group, rows) in shown {
         column.append(&group_heading(group));
-        // Nothing listed: the heading said why, and there is nothing to move to.
         if rows.is_empty() {
             continue;
         }
@@ -426,7 +405,6 @@ fn model_list(
             note.set_margin_end(6);
             column.append(&note);
         }
-        // Another profile than the thread's own: a pick moves the thread to it.
         let target = group
             .profile
             .clone()
@@ -442,7 +420,6 @@ fn model_list(
             row.set_title(&m.display);
             row.set_subtitle(&picker_subtitle(m));
             row.set_activatable(true);
-            // The heading already names a server's kind: `via Ollama` on each row says nothing.
             if let Some(via) = m.via.as_ref().filter(|via| {
                 !group
                     .detail
@@ -453,12 +430,9 @@ fn model_list(
                 tag.set_valign(gtk4::Align::Center);
                 row.add_suffix(&tag);
             }
-            // The effort shown on the row; `touched` once the user has picked one here.
             let initial = initial_effort(m, group, &status);
             let effort: Rc<RefCell<Option<String>>> = Rc::new(RefCell::new(initial.clone()));
             let touched = Rc::new(Cell::new(false));
-            // A changed effort is staged, and says so: Apply commits it, as choosing the row
-            // does. Without it, a new effort on the current model is lost to Escape unseen.
             let apply = gtk4::Button::with_label("Apply");
             apply.add_css_class("suggested-action");
             apply.add_css_class("effort-apply");
@@ -478,8 +452,6 @@ fn model_list(
                     .as_deref()
                     .and_then(|e| m.efforts.iter().position(|x| x == e));
                 dropdown.set_selected(at.and_then(|i| u32::try_from(i).ok()).unwrap_or(0));
-                // Stage the effort until the row is chosen; browsing another model must not
-                // hand the thread to it before the user activates the row.
                 dropdown.connect_selected_notify({
                     let (m, effort, touched) = (m.clone(), effort.clone(), touched.clone());
                     let apply = apply.downgrade();
@@ -489,7 +461,6 @@ fn model_list(
                         if *effort.borrow() == chosen {
                             return;
                         }
-                        // On the current model, its own effort again is nothing to apply.
                         let offer = !current || chosen != initial;
                         *effort.borrow_mut() = chosen;
                         touched.set(true);
@@ -570,7 +541,6 @@ fn picker_footer(source: &Rc<dyn ModelSource>, picker: &adw::Dialog) -> Option<g
             text.set_text(&crate::freshness::picker_footer(status, now));
             let fresh = !status.failed
                 && freshness(age_of(status.read_at, now), MODEL_TTL) == Freshness::Fresh;
-            // "Refreshing…" keeps the state's look: an Expired or failed list stays muted.
             if fresh {
                 text.remove_css_class("stale");
             } else {
@@ -715,8 +685,6 @@ pub fn model_picker(ctx: &PanelCtx) {
     search.set_margin_end(18);
     let outer = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
     outer.append(&search);
-    // How a choice is made: nothing in a list of rows says a click commits. Efforts are only
-    // spoken of where the thread's agent has them (a model server's models have none).
     let hint = wrapped_text(
         picker_hint(status.driver),
         &["dim-label", "model-picker-hint"],
@@ -724,14 +692,12 @@ pub fn model_picker(ctx: &PanelCtx) {
     hint.set_margin_start(18);
     hint.set_margin_end(18);
     outer.append(&hint);
-    // The stack moves from the toast overlay into `outer`, under the search entry.
     if let Some(overlay) = toasts(&stack) {
         overlay.set_child(None::<&gtk4::Widget>);
         outer.append(&stack);
         overlay.set_child(Some(&outer));
     }
     stack.set_vexpand(true);
-    // A search entry keeps Escape for itself (`stop-search`); in a dialog it means close.
     search.connect_stop_search(glib::clone!(
         #[weak]
         d,
@@ -744,7 +710,6 @@ pub fn model_picker(ctx: &PanelCtx) {
     let pick: Pick = {
         let backend = ctx.backend.clone();
         let d = d.downgrade();
-        // A pick on another profile moves the thread there; on its own, it switches as before.
         let go = {
             let backend = backend.clone();
             Rc::new(
@@ -758,7 +723,6 @@ pub fn model_picker(ctx: &PanelCtx) {
         };
         Rc::new(move |driver, target, id, effort, unchanged| {
             let status = backend.status();
-            // The thread already runs this: nothing to switch, and nothing to interrupt.
             if unchanged {
                 if let Some(d) = d.upgrade() {
                     d.close();
@@ -772,7 +736,6 @@ pub fn model_picker(ctx: &PanelCtx) {
                 }
                 return;
             }
-            // Mid-turn, a switch stops the turn (and any approval or question in it): ask first.
             let Some(picker) = d.upgrade() else { return };
             let caveats = backend.switch_caveats(driver);
             let server = target.as_ref().map(|t| t.name.clone());
@@ -829,9 +792,6 @@ pub fn model_picker(ctx: &PanelCtx) {
             };
             *groups.borrow_mut() = read();
             render();
-            // Keep the list live while the picker is open; the view owns the single connection
-            // to the source and forwards to whoever is registered here. An unchanged list is
-            // not rebuilt, so a background refresh keeps the scroll position.
             let live = {
                 let (groups, render) = (groups, render.clone());
                 Rc::new(move || {
@@ -845,8 +805,6 @@ pub fn model_picker(ctx: &PanelCtx) {
             if let Some(footer) = picker_footer(source, &d) {
                 outer.append(&footer);
             }
-            // A group's state (checking, not reachable, no chat model) can change with no change
-            // to any list: the fetch's end says so, and the groups are read again then too.
             if let Some(id) = source.connect_status_changed(Box::new({
                 let live = live.clone();
                 move || live()
@@ -854,8 +812,6 @@ pub fn model_picker(ctx: &PanelCtx) {
                 let source = source.clone();
                 d.connect_closed(move |_| source.disconnect_status(id));
             }
-            // Lists older than the picker's age are fetched in the background; the cached ones
-            // are already shown.
             source.clone().refresh_lists(false);
             *ctx.model_listener.borrow_mut() = Some(live);
             let slot = ctx.model_listener.clone();
@@ -890,10 +846,6 @@ pub fn model_picker(ctx: &PanelCtx) {
     d.present(Some(&ctx.parent));
     search.grab_focus();
 }
-
-// ---------------------------------------------------------------------------------------------
-// MCP servers
-// ---------------------------------------------------------------------------------------------
 
 pub fn mcp_panel(ctx: &PanelCtx) {
     let (d, stack) = dialog("MCP servers", 520, 520);
@@ -948,7 +900,6 @@ fn load_mcp(ctx: &PanelCtx, stack: &gtk4::Stack) {
                         "●",
                         &["mcp-dot", &format!("mcp-{}", mcp_status_class(&s.status))],
                     );
-                    // The subtitle says the status in words; the dot is only its colour.
                     dot.update_state(&[gtk4::accessible::State::Hidden(true)]);
                     row.add_prefix(&dot);
 
@@ -956,7 +907,6 @@ fn load_mcp(ctx: &PanelCtx, stack: &gtk4::Stack) {
                     reconnect.add_css_class("flat");
                     reconnect.set_valign(gtk4::Align::Center);
                     reconnect.set_tooltip_text(Some("Reconnect"));
-                    // Every row has one: the name says which server.
                     reconnect.update_property(&[gtk4::accessible::Property::Label(&format!(
                         "Reconnect {}",
                         s.name
@@ -983,7 +933,6 @@ fn load_mcp(ctx: &PanelCtx, stack: &gtk4::Stack) {
                                     server: name.clone(),
                                 },
                                 move |result| {
-                                    // A fast answer still shows the spinner long enough to see.
                                     glib::spawn_future_local(async move {
                                         let left =
                                             RECONNECT_MIN_SPIN.saturating_sub(started.elapsed());
@@ -1044,7 +993,6 @@ fn load_mcp(ctx: &PanelCtx, stack: &gtk4::Stack) {
     );
 }
 
-/// The least time a reconnect's spinner stays up, so a quick answer is still seen to happen.
 const RECONNECT_MIN_SPIN: std::time::Duration = std::time::Duration::from_millis(700);
 
 /// The row while its reconnect is in flight: a spinner in place of the button's icon, a pulsing
@@ -1072,7 +1020,6 @@ fn reconnect_message(server: &str, result: &Result<Value, String>) -> String {
 
 fn reconnect_toast(server: &str, result: &Result<Value, String>) -> adw::Toast {
     let toast = adw::Toast::new(&reconnect_message(server, result));
-    // Server names and errors are not markup.
     toast.set_use_markup(false);
     toast
 }
@@ -1086,10 +1033,6 @@ fn mcp_status_class(status: &str) -> &'static str {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Settings / usage / context
-// ---------------------------------------------------------------------------------------------
-
 /// A read-only key/value view of a JSON document, grouped by top-level key.
 fn json_page(v: &Value, note: Option<&str>) -> gtk4::Widget {
     let page = adw::PreferencesPage::new();
@@ -1100,7 +1043,6 @@ fn json_page(v: &Value, note: Option<&str>) -> gtk4::Widget {
     }
     let mut groups: Vec<(String, adw::PreferencesGroup)> = Vec::new();
     for (path, value) in payload::flatten(v, 240) {
-        // Top-level scalars share one "General" group rather than a group each.
         let nested = path.contains(['.', '[']);
         let top = if nested {
             path.split(['.', '[']).next().unwrap_or(&path).to_owned()
@@ -1493,7 +1435,6 @@ pub(crate) mod tests {
             "Apply commits as the row does"
         );
 
-        // On the current model, Apply shows only while the effort differs from its own.
         let picks = Rc::new(RefCell::new(Vec::new()));
         let picked = picks.clone();
         let pick: Pick = Rc::new(move |driver, _target, model, effort, unchanged| {
@@ -1700,8 +1641,6 @@ pub(crate) mod tests {
         );
         let rows = crate::testutil::find_all::<adw::ActionRow>(list.upcast_ref());
         assert_eq!(rows.len(), 3, "each server's own models, under it");
-        // The same model on another server is not the thread's current one: choosing it moves
-        // the thread there.
         rows[0].emit_by_name::<()>("activated", &[]);
         rows[1].emit_by_name::<()>("activated", &[]);
         assert_eq!(
@@ -1754,7 +1693,6 @@ pub(crate) mod tests {
             initial_effort(&flash, &own(&flash), &on_high).as_deref(),
             Some("high")
         );
-        // Another row starts on the model's default (medium).
         let pro = model(Driver::Agy, "gemini-3.1-pro", &["low", "high"]);
         assert!(!is_current(&pro, &own(&pro), &on_high));
         assert_eq!(
@@ -1781,17 +1719,14 @@ pub(crate) mod tests {
     fn a_claude_row_sends_effort_only_when_it_matters() {
         let sonnet = model(Driver::Claude, "sonnet", &["low", "medium", "high"]);
         let mut st = status(Driver::Claude, Some("opus"));
-        // The thread has no effort and the user did not touch the dropdown: model only.
         assert_eq!(
             choice(&sonnet, Some("medium"), false, &st),
             ("sonnet".to_owned(), None)
         );
-        // The user picked one: send it.
         assert_eq!(
             choice(&sonnet, Some("high"), true, &st),
             ("sonnet".to_owned(), Some("high".to_owned()))
         );
-        // The thread has an effort: rows start on it, and it is sent (unchanged = in session).
         st.effort = Some("high".into());
         let opus = model(Driver::Claude, "opus", &["low", "high"]);
         assert_eq!(
@@ -1813,7 +1748,7 @@ pub(crate) mod tests {
                 {"window": "5h", "remaining_fraction": 1.0}
             ]}
         ]}}});
-        let now = 1_791_590_400; // 2026-10-10T00:00:00Z
+        let now = 1_791_590_400;
         let rows = usage_rows(&doc, now);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].0, "Gemini Models");
@@ -1824,7 +1759,6 @@ pub(crate) mod tests {
             rows[0].2
         );
         assert_eq!(rows[1].2, "0 % used");
-        // Not agy's shape: no rows, so the panel shows the document as it is.
         assert!(usage_rows(&serde_json::json!({"windows": []}), now).is_empty());
     }
 
@@ -1881,9 +1815,6 @@ pub(crate) mod tests {
         let search = crate::testutil::find_first::<gtk4::SearchEntry>(picker.upcast_ref())
             .expect("a search field");
         let context = glib::MainContext::default();
-        // Libadwaita 1.5 ignores a close that lands while the sheet is still opening (CI's
-        // Ubuntu 24.04; a user never presses Escape that soon), so let it open first, and press
-        // again as a user would if one is still swallowed.
         assert!(crate::testutil::pump_until(&context, 5, || picker.is_mapped()));
         crate::testutil::settle(&context);
         assert!(
@@ -1891,7 +1822,6 @@ pub(crate) mod tests {
                 if closed.get() {
                     return true;
                 }
-                // What GTK's Escape binding on a search entry does.
                 search.emit_by_name::<()>("stop-search", &[]);
                 crate::testutil::pump_until(&context, 1, || closed.get())
             }),

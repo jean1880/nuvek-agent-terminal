@@ -1,9 +1,3 @@
-//! The composer's attachment tray: the images staged with the next message, above the field.
-//!
-//! An image is taken in off the main thread (`crate::attachments::stage`), shown as a spinner tile
-//! meanwhile, then as a thumbnail with a remove button. The tray is hidden when empty. A failure
-//! goes to the host as a toast naming the image; nothing is dropped silently.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -15,7 +9,6 @@ use super::cards::label;
 use crate::attachments::Source;
 use crate::chat::PromptImage;
 
-/// A tile's side in the tray.
 const TILE: i32 = 56;
 
 /// Called when the tray's contents change.
@@ -36,9 +29,7 @@ pub struct Tray {
     hint: gtk4::Label,
     entries: RefCell<Vec<Entry>>,
     next: Cell<u64>,
-    /// Told when the tray's contents change (the composer refreshes its placeholder and Send).
     changed: RefCell<Option<Changed>>,
-    /// Told a sentence the user should see (a toast).
     notify: RefCell<Option<Notify>>,
 }
 
@@ -195,7 +186,6 @@ impl Tray {
                 return;
             };
             let at = tray.entries.borrow().iter().position(|e| e.key == key);
-            // Removed while it was being prepared: nothing to fill in.
             let Some(at) = at else {
                 return;
             };
@@ -247,7 +237,6 @@ impl Tray {
             None,
         );
         tile.add_css_class("tray-tile");
-        // The viewer opens on every staged image, starting at this one.
         let remove = gtk4::Button::from_icon_name("at-window-close-symbolic");
         remove.add_css_class("circular");
         remove.add_css_class("osd");

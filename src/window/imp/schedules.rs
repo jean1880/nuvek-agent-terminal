@@ -1,5 +1,3 @@
-//! UI, dialogs, and background 60-second tick scheduler for scheduled & repeating prompts (F6).
-
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -48,7 +46,6 @@ thread_local! {
 #[derive(Debug, Clone)]
 pub(super) struct PendingScheduled {
     pub schedule_id: String,
-    /// Revision checked again after asynchronous target preparation, before automatic delivery.
     pub revision: i64,
     pub due: i64,
     pub prompt: String,
@@ -846,8 +843,6 @@ pub(super) fn dispatch_on_session(
             clear_in_flight(&pending.schedule_id);
             return;
         };
-        // This is the common boundary for ready sessions and pending prompts drained after
-        // asynchronous folder/worktree/session startup. Never rely on the earlier tick check.
         if !pending.manual && !automatic_delivery_allowed(&window, &pending).await {
             clear_in_flight(&pending.schedule_id);
             window.imp().refresh_schedule_status();
@@ -890,8 +885,6 @@ async fn automatic_delivery_allowed(
         .await;
     match result {
         Some(Ok((false, Some(record), _))) => {
-            // No await or callback between this final check and send_scheduled. A pause,
-            // deletion or edit made while the target was starting cancels the old delivery.
             window.imp().config.borrow().schedules_enabled
                 && record.paused_reason.is_none()
                 && record.prompt == pending.prompt
@@ -1170,8 +1163,6 @@ impl super::AgentTerminalWindow {
                         })
                         .collect()
                 });
-                // Clone the views and thread ids, then release the registry before any GTK
-                // setter or action can call back into the window and borrow its tabs again.
                 let views = imp
                     .tabs
                     .borrow()
@@ -1747,7 +1738,6 @@ impl super::AgentTerminalWindow {
 
         let page = adw::PreferencesPage::new();
 
-        // Prompt group
         let prompt_group = adw::PreferencesGroup::builder().title("Prompt").build();
         let buffer = gtk4::TextBuffer::new(None);
         buffer.set_text(&seed.initial_prompt);
@@ -1785,7 +1775,6 @@ impl super::AgentTerminalWindow {
         prompt_group.add(&error_label);
         page.add(&prompt_group);
 
-        // Target group
         let target_group = adw::PreferencesGroup::builder()
             .title("Target")
             .description(
@@ -1974,7 +1963,6 @@ impl super::AgentTerminalWindow {
         let sync_t = sync_target_fields;
         target_row.connect_selected_notify(move |_| sync_t());
 
-        // When group
         let when_group = adw::PreferencesGroup::builder().title("Schedule").build();
         let kind_list = gtk4::StringList::new(&[
             RuleKind::Once.label(),
@@ -2183,7 +2171,6 @@ impl super::AgentTerminalWindow {
         toolbar.set_content(Some(&page));
         dialog.set_child(Some(&toolbar));
 
-        // Live secret preview notice
         let sw = secret_warn;
         buffer.connect_changed(move |buf| {
             let text = buf.text(&buf.start_iter(), &buf.end_iter(), false);
@@ -2600,8 +2587,6 @@ impl super::AgentTerminalWindow {
                         present_message_over(&dlg, "Could Not Save Schedule", &e.to_string());
                     }
                     None => {
-                        // Keep Save disabled: `write_job` may still be queued and commit later,
-                        // so allowing an immediate retry could insert a duplicate schedule.
                         present_message_over(
                             &dlg,
                             "Store Timed Out",
@@ -2797,8 +2782,6 @@ pub(super) mod tests {
             ctx.block_on(automatic_delivery_allowed(&window, &pending)),
             "initial tick allowed it"
         );
-        // Startup happened between the initial tick and this pending prompt being drained.
-        // Another turn now crosses the warning threshold before actual delivery.
         let provider = store.provider_threads(&thread).expect("providers")[0]
             .id
             .clone();
@@ -2936,9 +2919,6 @@ pub(super) mod tests {
             profile.disabled = true;
             profile.command = "/nonexistent/schedule-test-agent".into();
         }
-        // Start-up detection ends on its own: where no agent is installed it puts up the welcome
-        // page, which would hide the thread and take its focus mid-test. Let it end first, so
-        // the shell below replaces it.
         assert!(pump_until(&ctx, 20, || !imp.detecting.get()));
         imp.finish_shell(None);
         imp.reveal_shell();
@@ -3062,9 +3042,6 @@ pub(super) mod tests {
                 current, control,
                 "{title} is reused on an unchanged refresh"
             );
-            // The window's focus widget, which is what a refresh could move. Not `has_focus`:
-            // that also needs the window to hold the display's input focus, which on a display
-            // with no window manager follows the pointer, whatever the app does.
             let holder = gtk4::prelude::GtkWindowExt::focus(&window)
                 .map_or_else(|| "nothing".to_owned(), |w| w.type_().name().to_owned());
             assert!(
@@ -3093,8 +3070,6 @@ pub(super) mod tests {
                 .paused_reason,
             Some(PausedReason::Budget)
         );
-        // The manual dispatcher bypasses the budget gate but retains the pause. A disabled
-        // agent may refuse the attempt; it must never be rejected by the budget gate itself.
         let record = store.get_schedule(&ids[0]).expect("read").expect("record");
         assert_eq!(record.paused_reason, Some(PausedReason::Budget));
         let run_now = crate::testutil::find_all::<gtk4::Button>(views[0].upcast_ref())
@@ -3129,7 +3104,6 @@ pub(super) mod tests {
             .borrow()
             .as_ref()
             .is_some_and(|b| !b.contains_key(&threads[0]))));
-        // Unknown and known-empty are distinct cache states in the drawn sidebar model.
         *imp.schedule_badges.borrow_mut() = None;
         assert!(imp.sidebar_rows().iter().filter(|r| matches!(&r.key, crate::window::sidebar_model::RowKey::Thread(t) if threads.contains(t))).all(|r| r.schedule == Some(ScheduleBadge::Unknown)));
         window.destroy();

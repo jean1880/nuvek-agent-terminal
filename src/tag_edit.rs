@@ -1,8 +1,3 @@
-//! Editing the user's model tags, shared by Settings → Agents → Model Tags and the headless
-//! `agent-terminal tags` command: what a model's effective tags are, and the two writes (set an
-//! entry, reset it) that go to the user's file and nowhere else. Blocking file I/O: callers run it
-//! off the main thread. Validation is [`agent_core::user_tags`]; nothing invalid is written.
-
 use std::path::Path;
 
 use agent_core::adapter::Driver;
@@ -34,7 +29,6 @@ pub struct Effective {
     pub tags: Vec<String>,
     pub best_for: Option<String>,
     pub source: TagSource,
-    /// The entry is for one profile only.
     pub scoped: bool,
 }
 
@@ -73,9 +67,6 @@ pub fn set(
             .unwrap_or_default();
         let mut vocabulary = tags.vocabulary.clone();
         vocabulary.extend(user_tags::defined_vocabulary(doc));
-        // Tags inherited from a lower layer are carried through as they are, even when the
-        // vocabulary does not name them: an edit of the tier must not fail on a tag the user did
-        // not touch. Tags the edit names are checked.
         if edit.tags.is_none() {
             vocabulary.extend(current.tags.iter().map(|t| (t.clone(), String::new())));
         }
@@ -164,7 +155,6 @@ mod tests {
         .expect("set");
         assert_eq!(written.tier.as_deref(), Some("standard"));
         assert_eq!(written.tags, built.tags, "the tags below it are kept");
-        // Read back through the layers: the user's entry is found first.
         let user = parse(&std::fs::read_to_string(&path).expect("read"))
             .expect("v1")
             .tagged(TagSource::User);
@@ -174,7 +164,6 @@ mod tests {
             (now.source, now.tier.as_deref()),
             (TagSource::User, Some("standard"))
         );
-        // Reset: the built-in tags apply again.
         assert_eq!(reset(&path, haiku), Ok(true));
         assert_eq!(reset(&path, haiku), Ok(false));
         let after = parse(&std::fs::read_to_string(&path).expect("read"))
@@ -242,14 +231,12 @@ mod tests {
             }
         )
         .is_none());
-        // Moving to where it already is changes nothing (and never deletes the entry).
         assert_eq!(
             rescope(&path, &tags(), local("m", None), local("m", None)),
             Ok(false)
         );
         let doc = agent_kit::user_tags_file::load(&path).expect("load");
         assert!(user_tags::find(&doc, "m", Some(Driver::Local)).is_some());
-        // A refused move (a bad profile id) leaves the entry where it was.
         let long = "p".repeat(65);
         assert!(rescope(&path, &tags(), local("m", None), local("m", Some(&long))).is_err());
         let doc = agent_kit::user_tags_file::load(&path).expect("load");

@@ -1,5 +1,3 @@
-//! Pages a parent reads: an activity line is one short line, and a question or a form the user
-//! has to answer says so.
 use super::*;
 use agent_core::event::{ItemStatus, Question};
 

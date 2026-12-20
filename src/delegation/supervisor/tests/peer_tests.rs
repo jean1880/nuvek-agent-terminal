@@ -1,7 +1,3 @@
-//! Peer messaging between workers under one root: siblings, cousins, cross-root refusal,
-//! mode-ceiling enforcement, activity-panel `spoke` pulse, the root never prompted for a
-//! peer message, and late/missing/orphaned failure cases (recipient closes while queued,
-//! sender revoked before delivery).
 use super::root_tests::{root_session, settle};
 use super::*;
 use agent_core::delegation::mailbox::MessageKind;
@@ -119,7 +115,6 @@ fn peer_send_works_for_siblings_and_cousins_and_refuses_self_and_other_root() {
         let cousin_a = spawn_idle(&sup, &sib_a, plan_spawn("cousin-a", "ca", "work")).await;
         let cousin_b = spawn_idle(&sup, &sib_b, plan_spawn("cousin-b", "cb", "work")).await;
 
-        // Sibling -> sibling.
         let receipt = sup
             .send_worker(
                 &sib_a,
@@ -138,7 +133,6 @@ fn peer_send_works_for_siblings_and_cousins_and_refuses_self_and_other_root() {
         pump_until(|| dispatch(&sup, &op) == "confirmed").await;
         assert_eq!(message(&sup, &msg_id).delivery_state, "provider_confirmed");
 
-        // Cousin -> cousin (both Plan, different parents, same root).
         let receipt = sup
             .send_worker(
                 &cousin_a,
@@ -155,7 +149,6 @@ fn peer_send_works_for_siblings_and_cousins_and_refuses_self_and_other_root() {
         let op = receipt["operation_id"].as_str().unwrap().to_owned();
         pump_until(|| dispatch(&sup, &op) == "confirmed").await;
 
-        // Sending to self -> NotFound.
         let self_err = sup
             .send_worker(
                 &sib_a,
@@ -171,7 +164,6 @@ fn peer_send_works_for_siblings_and_cousins_and_refuses_self_and_other_root() {
             .expect_err("self-send refused");
         assert_eq!(self_err.code, ErrorCode::NotFound);
 
-        // Non-direct-child sending directly to the root -> NotFound.
         let root_err = sup
             .send_worker(
                 &cousin_a,
@@ -187,7 +179,6 @@ fn peer_send_works_for_siblings_and_cousins_and_refuses_self_and_other_root() {
             .expect_err("grandchild -> root refused");
         assert_eq!(root_err.code, ErrorCode::NotFound);
 
-        // Sending to a worker under another root -> NotFound.
         let (_, root_b) = insert_root(&sup, dir.path(), "other root", "other", None);
         let other_worker = spawn_idle(&sup, &root_b, plan_spawn("other-w", "ow", "work")).await;
         let cross_err = sup
@@ -220,7 +211,6 @@ fn peer_send_enforces_sender_mode_ceiling() {
         let planner_b = spawn_idle(&sup, &root, plan_spawn("planner-b", "pb", "work")).await;
         let writer = spawn_idle(&sup, &root, ask_spawn("writer", "wr", "work")).await;
 
-        // Plan -> Ask (writing sibling): refused AuthorityDenied for every kind.
         for (i, kind) in [
             MessageKind::Instruction,
             MessageKind::Question,
@@ -246,7 +236,6 @@ fn peer_send_enforces_sender_mode_ceiling() {
             assert_eq!(err.code, ErrorCode::AuthorityDenied, "{kind:?}");
         }
 
-        // Plan -> Plan: allowed.
         let r1 = sup
             .send_worker(
                 &planner_a,
@@ -263,7 +252,6 @@ fn peer_send_enforces_sender_mode_ceiling() {
         let op1 = r1["operation_id"].as_str().unwrap().to_owned();
         pump_until(|| dispatch(&sup, &op1) == "confirmed").await;
 
-        // Ask -> Plan: allowed.
         let r2 = sup
             .send_worker(
                 &writer,
@@ -318,7 +306,6 @@ fn peer_send_notifies_spoke_and_never_prompts_the_root() {
         let op = receipt["operation_id"].as_str().unwrap().to_owned();
         pump_until(|| dispatch(&sup, &op) == "confirmed").await;
 
-        // `WorkerSubscriber::spoke` saw (sib_a, sib_b).
         assert!(
             seen_spoke
                 .borrow()
@@ -327,7 +314,6 @@ fn peer_send_notifies_spoke_and_never_prompts_the_root() {
             seen_spoke.borrow()
         );
 
-        // The root is not prompted with it.
         settle().await;
         assert!(
             !r.prompts().contains("coordinated update"),
@@ -366,7 +352,6 @@ fn peer_send_fails_when_recipient_closes_while_queued() {
         let msg_id = receipt["message_id"].as_str().unwrap().to_owned();
         assert_eq!(sup.state.borrow().deferred[&sib_b].len(), 1);
 
-        // Recipient closes while the message is queued.
         sup.close_worker_call(&root, close_req(&sib_b, "close-b"))
             .await
             .unwrap();
@@ -423,7 +408,6 @@ fn peer_send_fails_when_sender_revoked_before_delivery() {
         let op_cb = r_cb["operation_id"].as_str().unwrap().to_owned();
         assert_eq!(sup.state.borrow().deferred[&sib_b].len(), 2);
 
-        // Sender A is closed before delivery.
         sup.close_worker_call(&root, close_req(&sib_a, "close-a"))
             .await
             .unwrap();
@@ -433,7 +417,6 @@ fn peer_send_fails_when_sender_revoked_before_delivery() {
         assert_eq!(message(&sup, &msg_ab).delivery_state, "cancelled");
         assert_eq!(sup.state.borrow().deferred[&sib_b].len(), 1);
 
-        // Cancel B's holding run so B drains its deferred queue: only C's message delivers.
         let run_b = sup.state.borrow().workers[&sib_b].run.clone();
         sup.cancel_worker_call(
             &root,
@@ -463,8 +446,6 @@ fn root_can_instruct_grandchild() {
         let child = spawn_idle(&sup, &root, plan_spawn("child", "rg-c", "work")).await;
         let grand = spawn_idle(&sup, &child, plan_spawn("grand", "rg-g", "work")).await;
 
-        // Root -> grandchild with `report` is refused InvalidArgument (ParentToChild only allows
-        // instruction/reply).
         let bad = sup
             .send_worker(
                 &root,
@@ -480,7 +461,6 @@ fn root_can_instruct_grandchild() {
             .expect_err("root -> grandchild report refused");
         assert_eq!(bad.code, ErrorCode::InvalidArgument);
 
-        // Root -> grandchild with `instruction` succeeds.
         let ok = sup
             .send_worker(
                 &root,
@@ -520,10 +500,8 @@ fn peer_instruction_enforces_declared_capabilities_at_acceptance_and_dispatch() 
         net2_req.capabilities = Some(vec![Capability::Network]);
         let net_peer = spawn_idle(&sup, &root, net2_req).await;
 
-        // Default Ask worker (no declared capabilities -> effective [Edit, Exec, Network]).
         let can_edit = spawn_idle(&sup, &root, ask_spawn("can-edit", "cap-edit", "work")).await;
 
-        // Acceptance: net_only -> can_edit instruction is refused AuthorityDenied.
         let denied = sup
             .send_worker(
                 &net_only,
@@ -539,7 +517,6 @@ fn peer_instruction_enforces_declared_capabilities_at_acceptance_and_dispatch() 
             .expect_err("cannot launder edit capability via peer instruction");
         assert_eq!(denied.code, ErrorCode::AuthorityDenied);
 
-        // Acceptance: net_only -> can_edit question is allowed (mode ceiling only).
         let q = sup
             .send_worker(
                 &net_only,
@@ -556,7 +533,6 @@ fn peer_instruction_enforces_declared_capabilities_at_acceptance_and_dispatch() 
         let q_op = q["operation_id"].as_str().unwrap().to_owned();
         pump_until(|| dispatch(&sup, &q_op) == "confirmed").await;
 
-        // Acceptance: net_only -> net_peer instruction is allowed (capabilities covered).
         let ok = sup
             .send_worker(
                 &net_only,
@@ -573,7 +549,6 @@ fn peer_instruction_enforces_declared_capabilities_at_acceptance_and_dispatch() 
         let ok_op = ok["operation_id"].as_str().unwrap().to_owned();
         pump_until(|| dispatch(&sup, &ok_op) == "confirmed").await;
 
-        // Dispatch-time check: dispatch_check also refuses net_only -> can_edit Peer Instruction.
         let epoch = sup.epoch(&net_only).unwrap();
         let peer_inst = crate::delegation::seam::InputSource::Message {
             id: agent_core::delegation::MessageId::from_suffix(&"c".repeat(32)).unwrap(),
@@ -616,7 +591,6 @@ fn non_root_parent_sees_peer_message_to_its_child_on_read() {
         let op = receipt["operation_id"].as_str().unwrap().to_owned();
         pump_until(|| dispatch(&sup, &op) == "confirmed").await;
 
-        // Non-root parent sib_b reads cousin_b's page and sees cousin_a's message.
         connect(&sup, &sib_b, ConnId(72)).await;
         let page = tool(
             &sup,
@@ -671,7 +645,6 @@ fn closed_recipient_is_refused_and_a_delivered_message_survives_sender_close() {
         settled(&sup, &root).await;
         assert_eq!(dispatch(&sup, &op), "confirmed");
 
-        // Sending to a closed recipient (sib_a) from sib_c is refused WorkerClosed.
         let closed_err = sup
             .send_worker(
                 &sib_c,

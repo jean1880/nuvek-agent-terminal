@@ -1,9 +1,3 @@
-//! The delegation capability token and the app-instance nonce.
-//!
-//! The app draws the random bytes; these types only encode, parse and compare them. The token
-//! is a secret: [`CapabilityToken::expose_secret`] is its only accessor, its `Debug` prints
-//! `atdc_****`, and it has no `Display`.
-
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -90,9 +84,7 @@ pub struct CapabilityToken(String);
 
 impl CapabilityToken {
     pub const PREFIX: &'static str = "atdc_";
-    /// Base64url characters after the prefix.
     pub const SECRET_CHARS: usize = 43;
-    /// Total length.
     pub const LEN: usize = Self::PREFIX.len() + Self::SECRET_CHARS;
 
     pub fn from_random(bytes: [u8; 32]) -> Self {
@@ -153,7 +145,6 @@ impl Serialize for CapabilityToken {
 impl<'de> Deserialize<'de> for CapabilityToken {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let s = String::deserialize(d)?;
-        // Never echo the value in the error.
         CapabilityToken::parse(&s)
             .map_err(|e| serde::de::Error::custom(format!("invalid capability token: {e}")))
     }
@@ -242,7 +233,6 @@ mod tests {
         assert_eq!(b64url_encode(b"\xfb\xff"), "-_8");
         assert_eq!(b64url_decode("a"), None);
         assert_eq!(b64url_decode("ab+c"), None);
-        // Non-canonical trailing bits.
         assert_eq!(b64url_decode("-_9"), None);
     }
 

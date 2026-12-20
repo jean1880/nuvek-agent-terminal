@@ -1,10 +1,3 @@
-//! Settings → Agents → Local Model Servers: the Local agent's servers, as many as the user adds.
-//!
-//! Each server is a profile of the Local agent (`Driver::Local`) with its own model server, name,
-//! defaults and on/off switch; a thread opened on one keeps it. Every row applies as it is made
-//! and edits that server's profile by id. "Models on the Server" reads the server's model list
-//! (one GET, off the main thread) and says what it found.
-
 use super::*;
 use agent_core::headroom_probe;
 
@@ -168,8 +161,6 @@ impl AgentTerminalWindow {
             .header_suffix(&add)
             .build();
         let rows: Rc<RefCell<Vec<gtk4::Widget>>> = Rc::default();
-        // Rebuilt whole after an add or a removal: the list is short, and each row's closures
-        // hold only its server's id.
         let rebuild: Rc<RefCell<Option<Refill>>> = Rc::default();
         let fill: Rc<dyn Fn()> = Rc::new(glib::clone!(
             #[weak]
@@ -232,7 +223,6 @@ impl AgentTerminalWindow {
                 imp.refresh_profile_selection();
                 imp.refresh_agent_data(super::super::threads::Probes::Force);
                 fill();
-                // A new server is not yet available to other agents: the master switch says so.
                 imp.refresh_master_switch(&switches);
             }
         ));
@@ -278,7 +268,6 @@ impl AgentTerminalWindow {
             }
         ));
 
-        // The models the last scan found, for the Default Model row.
         let models: Rc<RefCell<Vec<String>>> = Rc::default();
         let model_row = adw::ComboRow::builder()
             .title("Default Model")
@@ -300,7 +289,6 @@ impl AgentTerminalWindow {
                 let saved = obj.imp().server_now(&id).and_then(|p| p.default_model);
                 let mut labels = vec!["The server's first chat model".to_owned()];
                 labels.extend(models.borrow().iter().cloned());
-                // A saved model the server no longer lists stays visible, marked.
                 if let Some(saved) = saved.as_ref().filter(|s| !models.borrow().contains(s)) {
                     labels.push(format!("{saved} (not listed)"));
                 }
@@ -337,7 +325,6 @@ impl AgentTerminalWindow {
                 }
                 let at = r.selected() as usize;
                 let listed = models.borrow().len();
-                // The last entry past the list is the saved, unlisted model: unchanged.
                 if at > listed {
                     return;
                 }
@@ -422,7 +409,6 @@ impl AgentTerminalWindow {
             move |_| scan()
         });
 
-        // Name: unique, so menus and the default profile can tell servers apart.
         let (name, name_error) = validated_entry("Name", SERVER_NAME_HELP, &server.name);
         let timer = self.agent_edit_timer(dialog);
         let name_id = id.clone();
@@ -459,8 +445,6 @@ impl AgentTerminalWindow {
         row.add_row(&name);
         row.add_row(&name_error);
 
-        // Cost: "free" means no cost per token, so other agents prefer this server's models when
-        // they fit a task. Unset follows the server's type, so a type change moves the switch.
         let free_row = adw::SwitchRow::builder()
             .title("Free to Run")
             .subtitle(FREE_TO_RUN_HELP)
@@ -499,7 +483,6 @@ impl AgentTerminalWindow {
             move |imp, kind| {
                 let Some(kind) = kind else { return };
                 imp.edit_server(&kind_id, |p| {
-                    // What was typed stays, so trying another type keeps the address.
                     let current = crate::config::profile_provider(p, Driver::Local)
                         .unwrap_or_else(|| ModelProvider::new(kind));
                     p.provider = Some(ModelProvider { kind, ..current });
@@ -633,7 +616,6 @@ impl AgentTerminalWindow {
         row.add_row(&mode_row);
         row.add_row(&free_row);
 
-        // This server alone: each Local server is its own profile and opts in on its own.
         let delegation_row = adw::SwitchRow::builder()
             .title("Available to Other Agents")
             .subtitle(SERVER_DELEGATION_HELP)
@@ -658,7 +640,6 @@ impl AgentTerminalWindow {
         row.add_row(&delegation_row);
         self.headroom_probe_rows(server, dialog, &row);
 
-        // A row with a button (libadwaita 1.5 has no button row).
         let remove_row = adw::ActionRow::builder()
             .title("Remove Server")
             .subtitle("Its threads stay")
@@ -746,8 +727,6 @@ impl AgentTerminalWindow {
             LOW_BELOW_HELP,
             &saved.map_or_else(String::new, |p| p.low_below.to_string()),
         );
-        // One decision for both rows: the command's text and the threshold's, against what is
-        // saved now.
         let decide = |imp: &AgentTerminalWindow, id: &str, command: &str, low: &str, commit| {
             let saved = imp.server_now(id).and_then(|p| p.headroom_probe);
             crate::config::field_change(
@@ -756,7 +735,6 @@ impl AgentTerminalWindow {
                 commit,
             )
         };
-        // A commit of one row settles the other's complaint too.
         let settled = |entry: &glib::WeakRef<adw::EntryRow>,
                        feedback: &glib::WeakRef<adw::ActionRow>,
                        help: &str| {

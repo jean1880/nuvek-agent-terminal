@@ -1,10 +1,3 @@
-//! A session's typed delegated-input API.
-//!
-//! Delegated input is never a user prompt: it is stored as `Event::DelegatedMessage` (never a
-//! `UserMessage`), labelled for the agent as data from another agent, and never enters the
-//! session's own queue (`queued_prompts`). A delivery that cannot be written now is refused, and
-//! the supervisor, which owns every deferred delivery, decides what happens to it.
-
 use std::rc::Rc;
 
 use agent_core::adapter::{Adapter, Command, Control, Driver, Mode, OpenSession};
@@ -62,11 +55,7 @@ fn message_id(input: &DelegatedInput) -> Option<MessageId> {
 /// Why a turn nobody typed would start ([`Inner::turn_blocker`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum TurnPurpose {
-    /// The thread continuing once its usage limit reset: the one turn the limit wait is for. It
-    /// carries a pending handoff itself, and starts a process that exited meanwhile again.
     LimitContinue,
-    /// A scheduled or repeating prompt firing: like `LimitContinue`, it restarts a process that
-    /// exited and carries any pending handoff itself, though it waits while `limit_waiting` holds.
     Scheduled,
 }
 
@@ -85,7 +74,7 @@ impl ChatSession {
     }
 
     /// [`ChatSession::with_env`] with delegation hooks and, for a supervised child, its policy.
-    #[allow(clippy::too_many_arguments)] // `with_env`'s seven, plus the options
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn with_options(
         adapter: Box<dyn Adapter>,
         open: OpenSession,
@@ -101,7 +90,7 @@ impl ChatSession {
     /// Names the worker this session is (a root principal or a supervised child): the
     /// recipient recorded on every delegated message it is given. Until it is named,
     /// [`Self::deliver_delegated`] refuses rather than record a message with no recipient.
-    #[cfg_attr(not(test), allow(dead_code))] // the supervisor names its sessions
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn set_delegation_worker(&self, worker: WorkerId) {
         *self.inner.worker.borrow_mut() = Some(worker);
     }
@@ -143,7 +132,6 @@ impl ChatSession {
     /// until [`Self::rebind_start`].
     pub(crate) fn rebind_stop(&self) -> Option<ExitWatch> {
         self.inner.rebinding.set(true);
-        // A continuation still owed waits for this rebind's end, never an earlier one's.
         if let Some(owed) = self.inner.switch_continuation.borrow_mut().as_mut() {
             owed.ready = false;
         }
@@ -262,7 +250,6 @@ impl Inner {
 
     fn deliver_delegated(self: &Rc<Self>, input: DelegatedInput) -> DelegatedOutcome {
         let driver = self.adapter.borrow().driver();
-        // Only what the session can write now; the supervisor owns every other plan.
         let fits = match &input.plan {
             DeliveryPlan::StartTurn => true,
             DeliveryPlan::WriteLive { .. } => {
@@ -280,7 +267,6 @@ impl Inner {
             let state = self.state.borrow();
             (state.alive, state.running_turn)
         };
-        // An unstaged restart would run without a token: a stopped worker is rebound first.
         if self.rebinding.get() || self.stopping.get() || !alive || self.starting.borrow().is_some()
         {
             return DelegatedOutcome::Refused(ErrorCode::RuntimeUnavailable);
@@ -289,12 +275,9 @@ impl Inner {
             input.plan,
             DeliveryPlan::WriteLive { .. } | DeliveryPlan::SteerNow(_)
         );
-        // A turn must be running for a live write and must not be for a new one.
         if live != running {
             return DelegatedOutcome::Refused(ErrorCode::StaleRun);
         }
-        // A submitted turn is already busy, even before the provider's turn/started frame.
-        // Refuse a second start rather than let the adapter turn it into an implicit queue.
         if !live && self.prompt_in_flight.get() {
             return DelegatedOutcome::Refused(ErrorCode::StaleRun);
         }
@@ -348,7 +331,6 @@ impl Inner {
                     DelegatedOutcome::Refused(ErrorCode::InternalError)
                 }
             }
-            // The item path of `steer_prompt`, without its queue fallback.
             DeliveryPlan::WriteLive { .. } => {
                 if self.command(Command::Steer {
                     attachments: Vec::new(),
@@ -389,7 +371,6 @@ impl Inner {
             reason.to_owned()
         };
         if self.adapter.borrow().driver() == Driver::Agy {
-            // agy runs forced and has no tool approval cards.
             self.open_approvals.borrow_mut().clear();
             return;
         }

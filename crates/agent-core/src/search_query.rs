@@ -1,30 +1,10 @@
-//! What the user types into the sidebar's search: plain words, and `#tag` words.
-//!
-//! [`SearchQuery::parse`] is the one grammar. Words are split at whitespace (and NUL). A word
-//! that starts with `#` is a tag term: it matches a thread holding that tag (lowercased, every
-//! leading `#` dropped, as tags are stored: [`crate::thread_tag`]), and several are ANDed. A lone
-//! `#` is a tag still being typed and means nothing yet. Every other word is plain text, matched
-//! on titles, folders and tags in the sidebar and searched for in messages.
-//!
-//! [`compile`] makes the plain words (never a tag term) into an FTS5 query that cannot fail to
-//! parse. Each word becomes a quoted phrase (a `"` in it doubled), so FTS5 syntax typed by the
-//! user (`AND`, `OR`, `NOT`, `NEAR`, `*`, `^`, `-`, parentheses, a `column:` filter) is only text.
-//! The phrases are joined by spaces, which FTS5 reads as AND, and the last one is a prefix, so a
-//! word still being typed matches. A word with no letter or digit in it is dropped: the tokenizer
-//! would find nothing in it to look for. A NUL separates words like a space: FTS5's query parser
-//! stops at one, so a NUL inside a phrase would leave it unterminated.
-
-/// Most words a query keeps; the rest are ignored.
 pub const MAX_TERMS: usize = 16;
-/// Most characters a word keeps; the rest are ignored.
 pub const MAX_TERM_CHARS: usize = 64;
 
 /// A parsed search: its plain words, in order, and its tag terms.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SearchQuery {
-    /// The plain words, as typed.
     pub words: Vec<String>,
-    /// The tag terms, lowercased and without their `#`, each once, in order.
     pub tags: Vec<String>,
 }
 
@@ -136,7 +116,6 @@ mod tests {
             "a lone # means nothing yet"
         );
         assert!(SearchQuery::parse("").is_empty());
-        // A `#` inside a word is text.
         assert_eq!(SearchQuery::parse("c# issue#4").words, ["c#", "issue#4"]);
     }
 

@@ -1,6 +1,3 @@
-//! Child read-back. The launch mapping and checker share the Codex policy extraction
-//! and comparison helpers.
-
 use agent_core::adapter::Driver;
 use agent_core::delegation::authority::TaskMode;
 use agent_core::delegation::launch::{
@@ -23,25 +20,13 @@ pub(super) struct Readback {
     pub(super) failed: bool,
     policy: bool,
     server: bool,
-    /// What a Local child's parent declared beyond reading (its read-back compares the policy
-    /// the runner reports applying).
     capabilities: Option<Vec<agent_core::delegation::authority::Capability>>,
-    /// Snapshot of explicit child MCP server grants for this Claude generation, or the servers
-    /// this Codex generation inherited.
     child_mcp: ChildMcpGrants,
-    /// This Codex generation takes the user's MCP servers ([`Readback::with_shared_mcp`]).
     shared_mcp: bool,
-    /// `child_mcp` was just read from Codex's configuration, for the gate to take.
     mcp_read: bool,
-    /// Why the launch was refused, for the worker's own thread.
     note: Option<&'static str>,
-    /// The worker runs its commands in its agent's sandbox without asking: Codex must read
-    /// back `on-request` (a plan worker `never` with `readOnly`), Claude must report its sandbox
-    /// on (a plan worker's tools then hold `Bash`).
     sandboxed: bool,
-    /// Its parent declared `network` (a Codex read-back reporting network otherwise fails).
     sandbox_network: bool,
-    /// A sandboxed Codex plan worker's turns, each checked against the policy it was sent.
     plan_turns: PlanTurns,
 }
 
@@ -52,14 +37,9 @@ pub(super) struct Readback {
 /// starts.
 #[derive(Default)]
 struct PlanTurns {
-    /// The session withdrew its sandbox: turns sent from then on are `untrusted`, no network.
     withdrawn: bool,
-    /// It was withdrawn while no turn was running, so the next turn may have been sent just
-    /// before (`never`) or just after (`untrusted`): either holds for that one turn.
     transition: bool,
-    /// A turn has started and not yet completed.
     running: bool,
-    /// The policy Codex last reported in effect: `(approvalPolicy, networkAccess)`.
     effective: Option<(String, bool)>,
 }
 pub(super) enum Step {
@@ -240,8 +220,6 @@ impl Readback {
                             "Claude startup tools or MCP servers differ from the child policy",
                         );
                     }
-                    // Its commands are allowed unasked only because they run in the sandbox: a
-                    // Claude that does not report it on never takes the task.
                     if self.sandboxed
                         && v.get("sandbox_enabled").and_then(Value::as_bool) != Some(true)
                     {
@@ -271,8 +249,6 @@ impl Readback {
                     self.note = Some(CODEX_BRIDGE_CONFIGURED);
                     return self.stop(ErrorCode::RouteUnverified, CODEX_BRIDGE_CONFIGURED);
                 }
-                // The same decision the adapter takes from the same frame, so the gate and
-                // this check expect exactly the servers the launch leaves enabled.
                 if let Some(result) = v
                     .get("result")
                     .filter(|r| self.shared_mcp && r.get("layers").is_some())
@@ -282,8 +258,6 @@ impl Readback {
                         self.mcp_read = true;
                     }
                 }
-                // A sandboxed plan worker's turns carry its network, which its thread cannot:
-                // the policy in effect when each turn starts must be the one it was sent.
                 if self.sandboxed && self.mode == Some(TaskMode::Plan) {
                     match v.get("method").and_then(Value::as_str) {
                         Some("thread/settings/updated") => {
@@ -342,7 +316,6 @@ impl Readback {
                             "an MCP server the worker was not given started",
                         );
                     }
-                    // An inherited server may be slow or fail; only our own is waited for.
                     self.server |=
                         own && params.get("status").and_then(Value::as_str) == Some("ready");
                 }
@@ -365,14 +338,6 @@ impl Readback {
                         },
                         result,
                     );
-                    // A sandboxed worker's commands run unasked only inside its sandbox, so the
-                    // sandbox read back must be exactly the one asked for: its network what the
-                    // parent declared (a boolean, never missing), and no folder writable beside
-                    // the worktree. Codex reports both on a `workspaceWrite` sandbox (recorded in
-                    // tests/fixtures/real/delegation/codex). A plan worker's `readOnly` thread
-                    // reports its network, never on unless declared (its turns carry the
-                    // declared network: a thread has no setting for a read-only one), and no
-                    // writable folder at all.
                     if self.sandboxed && mode == TaskMode::Plan {
                         let effective = codex_plan_effective(
                             &self.plan_approval(),
@@ -412,8 +377,6 @@ impl Readback {
                     return Step::Task;
                 }
             }
-            // The runner reports the policy it applied (its built-ins for the mode, no user MCP
-            // server, its own delegation client connected) before its session starts.
             Some(Driver::Local) if !self.ready => {
                 use agent_core::event::{Envelope, Event};
                 use agent_core::local_agent::{
@@ -522,9 +485,7 @@ fn contains_tool(v: &Value) -> bool {
 /// What a Codex child's `thread/start` or `thread/resume` result must read back as.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CodexRequested {
-    /// `approvalPolicy`, as sent.
     pub approval_policy: Value,
-    /// The sandbox policy's `type` (`readOnly`, `workspaceWrite`), as sent.
     pub sandbox_type: String,
 }
 
@@ -590,7 +551,6 @@ mod tests {
         let requested = codex_requested(&agent_core::codex::mode_policy(Mode::Plan)).unwrap();
         assert_eq!(requested.approval_policy, "never");
         assert_eq!(requested.sandbox_type, "readOnly");
-        // The shape recorded in tests/fixtures/real/delegation/codex/d6-sandbox-policy.
         let result = json!({"approvalPolicy": "never",
                             "sandbox": {"type": "readOnly", "networkAccess": false}});
         assert!(codex_policy_read_back(&requested, &result));
@@ -654,7 +614,6 @@ mod tests {
     #[test]
     fn a_sandboxed_codex_child_reads_back_on_request() {
         use agent_core::delegation::sandbox::SandboxedCommands;
-        // The shape Codex reports (tests/fixtures/real/delegation/codex).
         let result = |policy: &str, network: bool| {
             json!({"result":{"thread":{"id":"t"},"approvalPolicy":policy,
                    "sandbox":{"type":"workspaceWrite","writableRoots":[],"networkAccess":network,
@@ -676,14 +635,12 @@ mod tests {
         let mut net = sandboxed(true);
         assert!(matches!(net.line(&result("on-request", true)), Step::Wait));
         assert!(net.policy);
-        // Not eligible: untrusted, as before.
         let mut plain = Readback::child(Driver::Codex, TaskMode::Ask).with_sandboxed(None);
         assert!(matches!(
             plain.line(&result("untrusted", false)),
             Step::Wait
         ));
         assert!(plain.policy);
-        // Mismatches stop it.
         for (mut guard, line) in [
             (sandboxed(false), result("untrusted", false)),
             (sandboxed(false), result("on-request", true)),
@@ -724,7 +681,6 @@ mod tests {
     #[test]
     fn a_sandboxed_codex_plan_child_reads_back_never_and_read_only() {
         use agent_core::delegation::sandbox::SandboxedCommands;
-        // The shape Codex reports (tests/fixtures/real/delegation/codex/d6-sandbox-policy).
         let result = |policy: &str, sandbox: Value| json!({"result":{"thread":{"id":"t"},"approvalPolicy":policy,"sandbox":sandbox}});
         let read_only = |network: bool| json!({"type":"readOnly","networkAccess":network});
         let plan = |sandbox: Option<SandboxedCommands>| {
@@ -741,7 +697,6 @@ mod tests {
             assert!(guard.policy, "{line}");
         }
         for (mut guard, line) in [
-            // Network it was not given, or not reported.
             (sandboxed(false), result("never", read_only(true))),
             (
                 sandboxed(false),
@@ -751,7 +706,6 @@ mod tests {
                 sandboxed(false),
                 result("never", json!({"type":"readOnly","networkAccess":"false"})),
             ),
-            // A writable folder, or a writable sandbox.
             (
                 sandboxed(false),
                 result(
@@ -766,7 +720,6 @@ mod tests {
                     json!({"type":"workspaceWrite","networkAccess":false}),
                 ),
             ),
-            // The wrong approval either way.
             (sandboxed(false), result("on-request", read_only(false))),
             (sandboxed(false), result("untrusted", read_only(false))),
             (plan(None), result("never", read_only(false))),
@@ -816,23 +769,18 @@ mod tests {
             assert!(!guard.ready);
         };
 
-        // No network: the thread's policy is the turn's, so no report is needed, and a report
-        // of it is fine too.
         let mut g = running(false);
         ok(&mut g, &turn_started);
         ok(&mut g, &turn_done);
         ok(&mut g, &settings("never", ro(false)));
         ok(&mut g, &turn_started);
-        // Declared network: the first turn must report it before it starts.
         let mut g = running(true);
         ok(&mut g, &settings("never", ro(true)));
         ok(&mut g, &turn_started);
         let mut g = running(true);
         fails(&mut g, &turn_started);
-        // Network it was not sent, or not given what it was.
         fails(&mut running(false), &settings("never", ro(true)));
         fails(&mut running(true), &settings("never", ro(false)));
-        // Not read-only, a writable folder, no network reported, another approval, nothing.
         for policy in [
             json!({"type":"workspaceWrite","writableRoots":[],"networkAccess":false}),
             json!({"type":"readOnly","networkAccess":false,"writableRoots":["/x"]}),
@@ -847,8 +795,6 @@ mod tests {
             &json!({"method":"thread/settings/updated","params":{"threadId":"t"}}),
         );
 
-        // Withdrawn while a turn runs: that turn keeps its policy; the next one was sent
-        // `untrusted`, and must report it.
         let mut g = running(true);
         ok(&mut g, &settings("never", ro(true)));
         ok(&mut g, &turn_started);
@@ -856,7 +802,6 @@ mod tests {
         ok(&mut g, &turn_done);
         ok(&mut g, &settings("untrusted", ro(false)));
         ok(&mut g, &turn_started);
-        // …reporting `never` instead fails, as does no report at all.
         let mut g = running(false);
         ok(&mut g, &turn_started);
         g.sandbox_withdrawn();
@@ -868,8 +813,6 @@ mod tests {
         g.sandbox_withdrawn();
         ok(&mut g, &turn_done);
         fails(&mut g, &turn_started);
-        // Withdrawn while idle: the turn already on its way may carry either; the one after
-        // must be `untrusted`.
         let mut g = running(false);
         g.sandbox_withdrawn();
         ok(&mut g, &turn_started);
@@ -882,8 +825,6 @@ mod tests {
         ok(&mut g, &turn_done);
         ok(&mut g, &turn_started);
 
-        // Resumed in a new process (observed live): the resumed thread reports no network, and
-        // the next turn, sent the declared network again, reports it before it starts.
         let resumed = json!({"result":{"thread":{"id":"t"},"approvalPolicy":"never",
                                        "sandbox":{"type":"readOnly","networkAccess":false}}});
         let mut g = Readback::child(Driver::Codex, TaskMode::Plan)
@@ -894,7 +835,6 @@ mod tests {
         ok(&mut g, &turn_started);
         ok(&mut g, &turn_done);
 
-        // Not sandboxed: not this check's to judge.
         let mut plain = Readback::child(Driver::Codex, TaskMode::Plan);
         assert!(matches!(
             plain.line(&settings("on-request", ro(true))),
@@ -938,7 +878,6 @@ mod tests {
             let mut bad = sandboxed();
             assert!(matches!(bad.line(&line), Step::Stop(_)), "{line}");
         }
-        // Withdrawn before it started: read back as asking, so `Bash` fails.
         let mut dropped = sandboxed();
         dropped.drop_sandbox();
         assert!(matches!(
@@ -981,7 +920,6 @@ mod tests {
             );
             assert!(!off.ready);
         }
-        // One that asks for every command does not care.
         let mut plain = Readback::child(Driver::Claude, TaskMode::AcceptEdits);
         assert!(matches!(plain.line(&init(None)), Step::Wait));
     }
@@ -1052,7 +990,6 @@ mod tests {
             assert!(matches!(g.line(&started), Step::Wait), "stays stopped");
             assert!(!g.ready);
         }
-        // Started with no report, or refused: stopped.
         let mut silent = guard();
         assert!(matches!(silent.line(&started), Step::Stop(_)));
         let mut refused = guard();
@@ -1099,7 +1036,6 @@ mod tests {
         tools.push("mcp__discussion__list_topics".into());
         tools.push("mcp__discussion__unapproved_tool".into());
 
-        // Exact expected server set passes.
         let mut ok = Readback::child(Driver::Claude, TaskMode::Plan).with_child_mcp(grants.clone());
         let init_ok = json!({
             "type": "system",
@@ -1112,7 +1048,6 @@ mod tests {
         assert!(matches!(ok.ended(TurnState::Completed), Step::Task));
         assert!(ok.ready);
 
-        // Missing configured server is rejected.
         let mut missing =
             Readback::child(Driver::Claude, TaskMode::Plan).with_child_mcp(grants.clone());
         let init_missing = json!({
@@ -1124,7 +1059,6 @@ mod tests {
         assert!(matches!(missing.line(&init_missing), Step::Stop(_)));
         assert!(!missing.ready);
 
-        // Extra unconfigured server is rejected.
         let mut extra = Readback::child(Driver::Claude, TaskMode::Plan).with_child_mcp(grants);
         let init_extra = json!({
             "type": "system",
@@ -1173,7 +1107,6 @@ mod tests {
         assert!(matches!(ok.ended(TurnState::Completed), Step::Task));
         assert!(ok.ready);
 
-        // Missing inherited server fails read-back.
         let mut missing = Readback::child(Driver::Claude, TaskMode::Plan);
         missing.set_child_mcp(grants);
         let init_missing = json!({
@@ -1227,14 +1160,12 @@ mod tests {
         assert!(!inherited.has_inherited_server("planted"));
         assert_eq!(guard.take_inherited_mcp(), None);
 
-        // Its plan policy asks about MCP calls; `never` would not be what was requested.
         let thread = recorded(
             include_str!(
                 "../../tests/fixtures/real/delegation/codex/d9-plan-mcp-approval.app-server.jsonl"
             ),
             "thread",
         );
-        // An inherited server, ready or failed, neither stands for ours nor stops the worker.
         assert!(matches!(guard.line(&thread), Step::Wait));
         assert!(matches!(guard.line(&started("fake", "ready")), Step::Wait));
         assert!(matches!(guard.line(&started("fake", "failed")), Step::Wait));

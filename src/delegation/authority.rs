@@ -1,10 +1,3 @@
-//! Inherited authority for supervised children.
-//!
-//! `judge` runs before every auto-allow path (Bypass, Accept edits, session and Always rules), and
-//! `rule_may_apply` filters which remembered rules may match in a child at all. Both read the
-//! supervisor's live view on every call, so a revocation or a parent restriction takes effect at
-//! the next judgement.
-
 use std::path::{Path, PathBuf};
 
 use agent_core::adapter::Driver;
@@ -21,11 +14,8 @@ use crate::tool_policy::{
     read_auto_matchable, sole_str, ToolClass,
 };
 
-/// Argument names agy's MCP tools name their server by (as `always_allow::Action::of`), each
-/// matched without regard to case.
 pub(crate) const AGY_SERVER_KEYS: [&str; 3] = ["ServerName", "server_name", "server"];
 
-/// Argument names agy's `call_mcp_tool` names its tool by, matched as [`AGY_SERVER_KEYS`] are.
 const AGY_TOOL_KEYS: [&str; 2] = ["ToolName", "tool_name"];
 
 /// Our own `show_image`: it only reads an image file in the agent's folder for the user to see
@@ -95,11 +85,8 @@ pub(crate) fn effect(driver: Driver, tool: &str, input: &Value) -> Effect {
     match driver {
         Driver::Claude => match tool {
             "Read" | "Glob" | "Grep" | "LS" | "AskUserQuestion" => Effect::Read,
-            // Todo bookkeeping: `TodoWrite` is the older name of the `Task*` list tools.
             "TodoWrite" | "TaskCreate" | "TaskGet" | "TaskList" | "TaskUpdate" => Effect::Read,
             "Edit" | "Write" | "MultiEdit" | "NotebookEdit" => Effect::Edit,
-            // `Monitor` runs a shell command; `BashOutput`, `KillShell` and `TaskStop` read or
-            // end a background one.
             "Bash" | "BashOutput" | "KillShell" | "Monitor" | "TaskStop" => Effect::Exec,
             "WebFetch" | "WebSearch" => Effect::Network,
             "Task" | "Agent" => Effect::Delegate,
@@ -112,14 +99,12 @@ pub(crate) fn effect(driver: Driver, tool: &str, input: &Value) -> Effect {
             t => mcp_prefixed(t).unwrap_or(Effect::Unknown),
         },
         Driver::Agy => match tool {
-            // Before `classify`, which files these under Exec.
             "run_command" | "send_command_input" => Effect::Exec,
             "read_url_content" | "search_web" => Effect::Network,
             "start_subagent" | "invoke_subagent" | "define_subagent" | "manage_subagents"
             | "send_message" | "browser_subagent" => Effect::Delegate,
             "notebook_execution" | "delete_knowledge" | "generate_image" | "run_workflow"
             | "manage_inbox" => Effect::Exec,
-            // Resources are an MCP server's too: before `classify`, which files these as reads.
             "call_mcp_tool" | "list_resources" | "read_resource" => agy_mcp(input),
             "manage_task" => match classify_call(tool, input) {
                 ToolClass::Status => Effect::Read,
@@ -132,11 +117,9 @@ pub(crate) fn effect(driver: Driver, tool: &str, input: &Value) -> Effect {
             },
         },
         Driver::Local if tool == agent_core::local_mcp::APPROVAL_TOOL => Effect::Mcp { own: false },
-        // Our `show_image`, by the bare name the runner gives its own tools: a read.
         Driver::Local if tool == agent_core::delegation::ToolName::ShowImage.as_str() => {
             Effect::Read
         }
-        // The runner's own delegation tools (never carded; if one were, it is ours).
         Driver::Local if agent_core::delegation::ToolName::parse(tool).is_some() => {
             Effect::Mcp { own: true }
         }
@@ -156,8 +139,6 @@ fn edit_paths<'a>(driver: Driver, tool: &str, input: &'a Value) -> Vec<&'a str> 
             .iter()
             .filter_map(|k| input.get(*k).and_then(Value::as_str))
             .collect(),
-        // The path named and the target the runner resolved it to and will write: both must be
-        // inside the lease. Without the resolved target nothing is checkable (it asks).
         Driver::Local => match (
             input.get("file_path").and_then(Value::as_str),
             input
@@ -170,7 +151,6 @@ fn edit_paths<'a>(driver: Driver, tool: &str, input: &'a Value) -> Vec<&'a str> 
         Driver::Codex if tool == "file_change" => {
             crate::always_allow::codex_change_targets(input).unwrap_or_default()
         }
-        // A permissions request names no single file: it always asks.
         Driver::Codex => Vec::new(),
         Driver::Agy => edit_targets(input).unwrap_or_default(),
     }
@@ -198,8 +178,6 @@ fn canonically_inside(target: &Path, root: &Path) -> bool {
     }
 }
 
-/// Set once a command shows that Claude's command sandbox cannot run on this system (a host
-/// property, so for the rest of the app's process): Claude workers' commands ask again.
 static CLAUDE_SANDBOX_BROKEN: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -213,10 +191,6 @@ pub(crate) fn mark_claude_sandbox_broken() -> bool {
     !CLAUDE_SANDBOX_BROKEN.swap(true, std::sync::atomic::Ordering::Relaxed)
 }
 
-/// How many times the user has turned "Run worker commands without asking inside their
-/// sandbox" off in this app process. A worker spawned under one count keeps its sandboxed
-/// commands only while the count is unchanged, so turning the setting off narrows every running
-/// worker at once, and turning it on again reaches only workers spawned afterwards.
 static SANDBOX_WITHDRAWALS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The current [`SANDBOX_WITHDRAWALS`] count, recorded by each worker at spawn.
@@ -406,7 +380,6 @@ impl ChildAuthority {
             return GateVerdict::Deny { reason };
         }
         let effect = effect(self.params.driver, tool, input);
-        // A shell command that launches an agent CLI is a nested sub-agent by another route.
         if effect == Effect::Exec
             && agent_core::agent_command::from_tool_input(tool, input).is_some()
         {
@@ -415,14 +388,6 @@ impl ChildAuthority {
             };
         }
         match effect {
-            // Claude's own sub-agent tool is the one exception, for a writing worker only. The
-            // sub-agent's tool calls come back as `can_use_tool` requests on the worker's own
-            // stream (tied to it by `agent_id`), so each is judged below like the worker's own.
-            //
-            // Claude 2.1.346's tool takes no permission mode and ignores one that is passed (a
-            // sub-agent's writes still asked), but the call itself is never put to this gate, so a
-            // CLI that honoured one would let a sub-agent past it. A call that names one is
-            // refused.
             Effect::Delegate
                 if self.params.driver == Driver::Claude
                     && self.params.task_mode.writes()
@@ -432,12 +397,6 @@ impl ChildAuthority {
                     reason: "a sub-agent cannot be given a permission mode".to_owned(),
                 }
             }
-            //
-            // `isolation` (`worktree`, `remote`) is refused too. Under `--restricted` in an
-            // untrusted folder Claude refuses both ("No worktree made: --restricted needs a
-            // trusted folder"), but that is the folder's trust, not the value's: a remote
-            // sub-agent would run where none of its calls reach this gate, and a worktree one
-            // would work outside the lease.
             Effect::Delegate
                 if self.params.driver == Driver::Claude
                     && self.params.task_mode.writes()
@@ -458,8 +417,6 @@ impl ChildAuthority {
                 if let Some((server, name)) = parse_mcp_tool(tool) {
                     let explicit = self.allows_child_mcp(server, name);
                     if explicit || self.has_inherited_child_mcp(server) {
-                        // An explicit grant is the operator's trust, plan workers included; an
-                        // inherited server needs what it was inherited on.
                         let networked = if explicit {
                             self.params.capabilities.is_none() || self.allows(Capability::Network)
                         } else {
@@ -480,13 +437,9 @@ impl ChildAuthority {
             }
             _ => {}
         }
-        // A plan worker can never be declared `exec`: its commands are reads in a read-only
-        // sandbox, or refused.
         if self.params.task_mode == TaskMode::Plan && effect == Effect::Exec {
             return self.judge_plan_command(tool, input);
         }
-        // A limit the parent declared is its intent: refused, never asked, so no rule and no
-        // dangerous permissive mode can approve past it.
         if let Some(missing) = self.undeclared(effect) {
             return GateVerdict::Deny {
                 reason: format!(
@@ -500,7 +453,6 @@ impl ChildAuthority {
                 ),
             };
         }
-        // `Monitor`'s `ws` form opens a WebSocket itself (no shell, no sandbox): network too.
         if self.params.driver == Driver::Claude
             && tool == "Monitor"
             && input.get("ws").is_some_and(|ws| !ws.is_null())
@@ -514,7 +466,6 @@ impl ChildAuthority {
         if self.params.task_mode == TaskMode::Plan {
             return match effect {
                 Effect::Read | Effect::Mcp { own: true } => GateVerdict::Defer,
-                // Read-only is the parent's intent unless it declared the network.
                 Effect::Network if self.params.capabilities.is_some() => GateVerdict::AskOnly {
                     reason: "network access from a plan agent".to_owned(),
                 },
@@ -546,7 +497,6 @@ impl ApprovalGate for ChildAuthority {
     }
     fn judge(&self, tool: &str, input: &Value, cwd: Option<&str>) -> GateVerdict {
         let verdict = self.decide(tool, input, cwd);
-        // The tool name and the reason only: the input may carry file contents or commands.
         match &verdict {
             GateVerdict::Deny { reason } => tracing::info!(
                 driver = ?self.params.driver, tool, reason = reason.as_str(),
@@ -575,8 +525,6 @@ impl ApprovalGate for ChildAuthority {
                 let Some(worktree) = self.worktree() else {
                     return false;
                 };
-                // A plan child, or one a restricted parent no longer allows to write, never gets
-                // a rule-allowed edit.
                 let task = self.params.task_mode;
                 if !task.writes()
                     || !permits(live.parent_mode, task)
@@ -587,8 +535,6 @@ impl ApprovalGate for ChildAuthority {
                 let abs = absolute(path, cwd, &worktree);
                 self.edit_matchable(&abs, &worktree)
             }
-            // The user's shell rules reach a writing child its parent let run commands (`judge`
-            // has already refused a command that starts an agent).
             Action::Shell { .. } => {
                 let task = self.params.task_mode;
                 task.writes() && permits(live.parent_mode, task) && self.allows(Capability::Exec)
@@ -598,9 +544,6 @@ impl ApprovalGate for ChildAuthority {
                 let abs = absolute(path, cwd, &root);
                 read_auto_matchable(&abs, &root, self.home()) && canonically_inside(&abs, &root)
             }
-            // Explicit Claude child MCP grants (within declared network capability) may match
-            // saved/session rules in any task mode; inherited MCP servers match rules only for
-            // writing workers (plan workers always ask and never auto-allow).
             Action::Mcp { server, tool } => {
                 let allowed = self.allows_child_mcp(server, tool)
                     || (self.params.task_mode.writes() && self.has_inherited_child_mcp(server));
@@ -704,7 +647,6 @@ mod tests {
             ("find_by_name", Effect::Read),
             ("codebase_search", Effect::Read),
             ("view_code_item", Effect::Read),
-            // No server named: not ours.
             ("read_resource", Effect::Mcp { own: false }),
             ("list_resources", Effect::Mcp { own: false }),
             ("replace_file_content", Effect::Edit),
@@ -736,7 +678,6 @@ mod tests {
             json!({}),
             json!({"ServerName": "agent_terminal", "server": "github"}),
             json!({"ServerName": 7}),
-            // agy matches names without regard to case and the last one wins.
             json!({"ServerName": "agent_terminal", "serverName": "github"}),
             json!({"servername": "github"}),
             json!({"SERVER_NAME": "github", "ServerName": "agent_terminal"}),
@@ -758,18 +699,13 @@ mod tests {
         }
     }
 
-    // ---- the gate ----------------------------------------------------------------------------
-
     struct Fixture {
         _tmp: tempfile::TempDir,
         worktree: PathBuf,
         source: PathBuf,
         live: Rc<Cell<LiveAuthority>>,
-        /// What the next gate is built with (`None`: commands ask, as by default).
         sandboxed: Cell<Option<agent_core::delegation::sandbox::SandboxedCommands>>,
-        /// This fixture's stand-in for the process-wide broken-sandbox flag.
         broken: Rc<Cell<bool>>,
-        /// Whether the worker's sandboxed commands still hold (the setting not turned off).
         sandbox_live: Rc<Cell<bool>>,
     }
 
@@ -1101,7 +1037,6 @@ mod tests {
                 }
             }
         }
-        // A parent that did not allow edits refuses them outright, whatever the path.
         let reads_only = f.gate_with(Driver::Agy, TaskMode::AcceptEdits, Some(vec![]));
         assert!(is_deny(&reads_only.judge(
             "edit_file",
@@ -1164,7 +1099,6 @@ mod tests {
                 }
             }
         }
-        // The recorded frame as the adapter reads it, judged under each narrowing.
         let mut with_path = frame.clone();
         with_path["request"]["input"]["file_path"] = json!(f.inside());
         let mut adapter = agent_core::claude::ClaudeAdapter::new();
@@ -1173,7 +1107,6 @@ mod tests {
         else {
             panic!("{out:?}");
         };
-        // Declared capabilities without `edit`: refused, not asked.
         let exec_only = f.gate_with(
             Driver::Claude,
             TaskMode::AcceptEdits,
@@ -1182,7 +1115,6 @@ mod tests {
         assert!(is_deny(&exec_only.judge(tool, input, None)));
         let gate = f.gate(Driver::Claude, TaskMode::AcceptEdits);
         assert_eq!(gate.judge(tool, input, None), GateVerdict::Defer);
-        // The parent narrowed to Plan, or the authority revoked: nothing runs, edit or sub-agent.
         for live in [
             fixed_live(true, false, Mode::Plan),
             fixed_live(false, false, Mode::AcceptEdits),
@@ -1195,9 +1127,6 @@ mod tests {
         }
         f.live.set(fixed_live(true, false, Mode::AcceptEdits));
 
-        // The call that starts a sub-agent names no permission mode in 2.1.346's schema, and a
-        // field that does is ignored there (the sub-agent's write still asked, see the recorded
-        // frame above); the gate refuses it anyway, whatever it is called.
         const CALL: &str =
             include_str!("../../tests/fixtures/real/claude/subagent-agent-call-with-mode.json");
         let call: Value = serde_json::from_str(CALL).expect("fixture");
@@ -1219,8 +1148,6 @@ mod tests {
             }
         }
 
-        // `isolation` (the recorded call: Claude refused it under `--restricted` in an untrusted
-        // folder) is refused whatever its value, for `Task` and `Agent` alike.
         const ISOLATION: &str = include_str!(
             "../../tests/fixtures/real/claude/subagent-agent-call-with-isolation.json"
         );
@@ -1241,7 +1168,6 @@ mod tests {
             assert_eq!(gate.judge(agent_tool, &plain, None), GateVerdict::Defer);
         }
 
-        // A plan worker never gets as far: a sub-agent of its own is refused, and so is its edit.
         let plan = f.gate(Driver::Claude, TaskMode::Plan);
         assert!(is_deny(&plan.judge("Task", &json!({}), None)));
         assert!(is_deny(&plan.judge(
@@ -1269,7 +1195,6 @@ mod tests {
                 assert_eq!(effect(driver, tool, &input), eff, "{driver:?} {tool}");
                 let v = gate.judge(tool, &input, None);
                 match eff {
-                    // Read-only is the parent's intent: the network too, unless declared.
                     Effect::Edit | Effect::Exec | Effect::Unknown | Effect::Network => {
                         assert!(is_deny(&v), "{driver:?} {tool}: {v:?}")
                     }
@@ -1299,7 +1224,6 @@ mod tests {
                     json!({"ServerName": "agent_terminal", "ToolName": "show_image",
                            "Arguments": input}),
                 ),
-                // The Local runner names its own tools bare.
                 Driver::Local => ("show_image", input.clone()),
                 _ => ("mcp__agent_terminal__show_image", input.clone()),
             }
@@ -1318,7 +1242,6 @@ mod tests {
                 }
             }
         }
-        // Another server's tool of the same name is not ours.
         assert_eq!(
             effect(Driver::Claude, "mcp__other__show_image", &json!({})),
             Effect::Mcp { own: false }
@@ -1331,7 +1254,6 @@ mod tests {
             ),
             Effect::Mcp { own: false }
         );
-        // Our other tools stay our own MCP.
         assert_eq!(
             effect(
                 Driver::Agy,
@@ -1360,7 +1282,6 @@ mod tests {
     fn a_local_childs_tools_and_declared_limits() {
         let f = Fixture::new();
         for tool in agent_core::delegation::ToolName::ALL {
-            // `show_image` only reads an image for the user: a read, as for every driver.
             let want = if tool == agent_core::delegation::ToolName::ShowImage {
                 Effect::Read
             } else {
@@ -1399,8 +1320,6 @@ mod tests {
             &card(f.outside(), Some(f.outside())),
             None
         )));
-        // The path named is inside, but the runner resolved it (a link) outside: the target it
-        // will write is what counts. Without the runner's resolved target, nothing is checkable.
         assert!(is_ask_only(&edits.judge(
             "write_file",
             &card(f.inside(), Some(f.outside())),
@@ -1457,7 +1376,6 @@ mod tests {
         };
         let edit = Action::Edit { path: file.clone() };
         for driver in DRIVERS {
-            // Edits only: commands, the network and unknown tools are refused outright.
             let edits = f.gate_with(driver, TaskMode::AcceptEdits, Some(vec![Capability::Edit]));
             for (eff, tool, input) in calls(driver, &file) {
                 let v = edits.judge(tool, &input, None);
@@ -1472,7 +1390,6 @@ mod tests {
             assert!(edits.rule_may_apply(&edit, None));
             assert!(!edits.rule_may_apply(&shell, None));
 
-            // Commands only: no edit, by hand or by rule; shell rules apply.
             let exec = f.gate_with(driver, TaskMode::Ask, Some(vec![Capability::Exec]));
             for (eff, tool, input) in calls(driver, &file) {
                 let v = exec.judge(tool, &input, None);
@@ -1486,11 +1403,9 @@ mod tests {
             assert!(!exec.rule_may_apply(&edit, None));
             assert!(exec.rule_may_apply(&shell, None));
 
-            // An empty declaration: reading and messaging the parent, nothing else.
             let none = f.gate_with(driver, TaskMode::Ask, Some(vec![]));
             assert!(!none.rule_may_apply(&edit, None) && !none.rule_may_apply(&shell, None));
 
-            // A plan child the parent let reach the network is asked; never given commands.
             let plan = f.gate_with(driver, TaskMode::Plan, Some(vec![Capability::Network]));
             for (eff, tool, input) in calls(driver, &file) {
                 let v = plan.judge(tool, &input, None);
@@ -1502,7 +1417,6 @@ mod tests {
             }
             assert!(!f.gate(driver, TaskMode::Plan).rule_may_apply(&shell, None));
         }
-        // A parent dropping to Plan takes the shell rules away again.
         let gate = f.gate(Driver::Claude, TaskMode::Ask);
         f.live.set(fixed_live(true, false, Mode::Plan));
         assert!(!gate.rule_may_apply(&shell, None));
@@ -1513,7 +1427,6 @@ mod tests {
         let f = Fixture::new();
         for mode in TaskMode::ALL {
             let claude = f.gate(Driver::Claude, mode);
-            // Claude's own sub-agent tool is for a writing worker only.
             for tool in ["Task", "Agent"] {
                 let v = claude.judge(tool, &json!({}), None);
                 if mode.writes() {
@@ -1586,7 +1499,6 @@ mod tests {
                 }
             }
         }
-        // Codex also sends its command as an argv.
         let gate = f.gate(Driver::Codex, TaskMode::AcceptEdits);
         let argv = json!({"command": ["bash", "-lc", "codex exec x"]});
         assert!(is_deny(&gate.judge("command_execution", &argv, None)));
@@ -1651,19 +1563,14 @@ mod tests {
         let gate = f.gate(Driver::Claude, TaskMode::AcceptEdits);
         assert_eq!(gate.judge("Edit", &edit, None), GateVerdict::Defer);
         assert!(gate.rule_may_apply(&Action::Edit { path: file.clone() }, None));
-        // The parent drops to Ask: an accept_edits child is outside its ceiling now.
         f.live.set(fixed_live(true, false, Mode::Ask));
         assert!(is_deny(&gate.judge("Edit", &edit, None)));
         assert!(!gate.rule_may_apply(&Action::Edit { path: file.clone() }, None));
-        // An unattended Bypass parent lends Accept edits: the child edits inside its lease again,
-        // still through its own gate (never Bypass itself).
         f.live.set(fixed_live(true, false, Mode::Bypass));
         assert_eq!(gate.judge("Edit", &edit, None), GateVerdict::Defer);
         assert!(gate.rule_may_apply(&Action::Edit { path: file.clone() }, None));
-        // Back to Ask: outside the ceiling once more.
         f.live.set(fixed_live(true, false, Mode::Ask));
         assert!(is_deny(&gate.judge("Edit", &edit, None)));
-        // An ask child stays inside Ask's ceiling, but not Plan's.
         let ask = f.gate(Driver::Claude, TaskMode::Ask);
         assert_eq!(ask.judge("Edit", &edit, None), GateVerdict::Defer);
         f.live.set(fixed_live(true, false, Mode::Plan));
@@ -1672,7 +1579,6 @@ mod tests {
             &json!({"file_path": file}),
             None
         )));
-        // A plan child stays inside every ceiling.
         let plan = f.gate(Driver::Claude, TaskMode::Plan);
         assert_eq!(
             plan.judge("Read", &json!({"file_path": file}), None),
@@ -1697,7 +1603,6 @@ mod tests {
             &json!({"file_path": sensitive}),
             None
         )));
-        // A relative path resolves against the call's cwd.
         let wt = f.worktree.to_string_lossy().into_owned();
         assert_eq!(
             gate.judge("Edit", &json!({"file_path": "lib/a.rs"}), Some(&wt)),
@@ -1708,7 +1613,6 @@ mod tests {
             &json!({"file_path": "../src/b.rs"}),
             Some(&wt)
         )));
-        // Codex: every target of a patch, a rename's destination included.
         let codex = f.gate(Driver::Codex, TaskMode::AcceptEdits);
         let rename = json!({"changes": [{"path": f.inside(), "kind": {"move_path": f.outside()}}]});
         assert!(is_ask_only(&codex.judge("file_change", &rename, None)));
@@ -1717,7 +1621,6 @@ mod tests {
             &json!({}),
             None
         )));
-        // agy: every target key is judged.
         let agy = f.gate(Driver::Agy, TaskMode::AcceptEdits);
         let two = json!({"TargetFile": f.inside(), "path": f.outside()});
         assert!(is_ask_only(&agy.judge("write_to_file", &two, None)));
@@ -1729,13 +1632,10 @@ mod tests {
         let f = Fixture::new();
         for driver in DRIVERS {
             let gate = f.gate(driver, TaskMode::AcceptEdits);
-            // Inside the lease: yes.
             assert!(gate.rule_may_apply(&Action::Edit { path: f.inside() }, None));
             assert!(gate.rule_may_apply(&Action::Read { path: f.inside() }, None));
-            // The source tree: no.
             assert!(!gate.rule_may_apply(&Action::Edit { path: f.outside() }, None));
             assert!(!gate.rule_may_apply(&Action::Read { path: f.outside() }, None));
-            // The user's shell rules reach a writing child; MCP rules never.
             assert!(gate.rule_may_apply(
                 &Action::Shell {
                     command: "ls".into()
@@ -1756,7 +1656,6 @@ mod tests {
     fn rule_may_apply_refuses_a_symlink_escape_and_sensitive_files() {
         let f = Fixture::new();
         let gate = f.gate(Driver::Claude, TaskMode::AcceptEdits);
-        // A directory link inside the worktree that points at the source tree.
         let link = f.worktree.join("escape");
         std::os::unix::fs::symlink(&f.source, &link).expect("symlink");
         let through = link.join("b.rs").to_string_lossy().into_owned();
@@ -1777,12 +1676,10 @@ mod tests {
             &json!({"file_path": through}),
             None
         )));
-        // A file link inside the worktree, too.
         let file_link = f.worktree.join("lib/b.rs");
         std::os::unix::fs::symlink(f.source.join("b.rs"), &file_link).expect("symlink");
         let p = file_link.to_string_lossy().into_owned();
         assert!(!gate.rule_may_apply(&Action::Edit { path: p }, None));
-        // Sensitive files inside the lease: no edit rule.
         for rel in [
             ".git/config",
             ".claude/settings.json",
@@ -1795,7 +1692,6 @@ mod tests {
                 "{rel}"
             );
         }
-        // A secret-looking file: no read rule.
         let env = f.worktree.join(".env").to_string_lossy().into_owned();
         assert!(!gate.rule_may_apply(&Action::Read { path: env }, None));
     }
@@ -1895,7 +1791,6 @@ mod tests {
         }])
         .expect("grants");
 
-        // Empty grants preserve old deny behavior.
         let empty = f.gate_with(
             Driver::Claude,
             TaskMode::Plan,
@@ -1914,8 +1809,6 @@ mod tests {
             None
         ));
 
-        // Plan mode with explicit Network capability: allowed tools defer and rules may apply;
-        // unknown tools on the same server, unrelated servers, shell, edit, delegate stay denied.
         let plan_net = f.gate_with_mcp(
             Driver::Claude,
             TaskMode::Plan,
@@ -1969,7 +1862,6 @@ mod tests {
         )));
         assert!(is_deny(&plan_net.judge("Task", &json!({}), None)));
 
-        // Plan mode with unrestricted capabilities (None): allowed tools still defer.
         let plan_unrestricted =
             f.gate_with_mcp(Driver::Claude, TaskMode::Plan, None, grants.clone());
         assert_eq!(
@@ -1977,7 +1869,6 @@ mod tests {
             GateVerdict::Defer
         );
 
-        // Declared no-network denies even explicitly granted MCP tools.
         let no_net = f.gate_with_mcp(Driver::Claude, TaskMode::Plan, Some(vec![]), grants.clone());
         assert!(is_deny(&no_net.judge(
             "mcp__discussion__list_topics",
@@ -1992,7 +1883,6 @@ mod tests {
             None
         ));
 
-        // Write mode with Edit-only (no Network) denies granted MCP tools.
         let edit_only = f.gate_with_mcp(
             Driver::Claude,
             TaskMode::AcceptEdits,
@@ -2005,7 +1895,6 @@ mod tests {
             None
         )));
 
-        // Revocation / bootstrap / parent ceiling still run first and deny.
         f.live.set(fixed_live(false, false, Mode::AcceptEdits));
         assert!(is_deny(&plan_net.judge(
             "mcp__discussion__list_topics",
@@ -2020,7 +1909,6 @@ mod tests {
         )));
         f.live.set(fixed_live(true, false, Mode::AcceptEdits));
 
-        // Non-Claude drivers are unaffected even if grants are populated.
         for driver in [Driver::Codex, Driver::Agy, Driver::Local] {
             let other = f.gate_with_mcp(
                 driver,
@@ -2064,28 +1952,23 @@ mod tests {
             assert!(is_allow(&gate.judge("Bash", &ls, None)), "{mode:?}");
             let declared = f.gate_with(Driver::Claude, mode, Some(vec![Capability::Exec]));
             assert!(is_allow(&declared.judge("Bash", &ls, None)), "{mode:?}");
-            // Asking to run outside the sandbox: the card, as before.
             for escape in [json!(true), json!("true")] {
                 let out = json!({"command": "ls", "dangerouslyDisableSandbox": escape});
                 assert_eq!(gate.judge("Bash", &out, None), GateVerdict::Defer);
             }
             let stays = json!({"command": "ls", "dangerouslyDisableSandbox": false});
             assert!(is_allow(&gate.judge("Bash", &stays, None)));
-            // The background-shell tools start nothing: allowed under the same conditions.
             let shell = json!({"bash_id": "bash_1"});
             let declared_edit = f.gate_with(Driver::Claude, mode, Some(vec![Capability::Edit]));
             for tool in ["BashOutput", "KillShell", "TaskStop"] {
                 assert!(is_allow(&gate.judge(tool, &shell, None)), "{tool}");
                 assert!(is_deny(&declared_edit.judge(tool, &shell, None)), "{tool}");
             }
-            // `Monitor` is not covered by the sandbox (its `ws` form opens a socket itself): it
-            // always asks, and a nested agent launch through it is refused.
             assert_eq!(
                 gate.judge("Monitor", &ls, None),
                 GateVerdict::Defer,
                 "{mode:?}"
             );
-            // The `ws` form needs `network` when capabilities are declared.
             let ws = json!({"ws": {"url": "wss://example.com/s"}, "description": "d", "timeout_ms": 1000});
             assert_eq!(gate.judge("Monitor", &ws, None), GateVerdict::Defer);
             let exec_only = f.gate_with(Driver::Claude, mode, Some(vec![Capability::Exec]));
@@ -2102,10 +1985,8 @@ mod tests {
                 None
             )));
             assert!(is_deny(&declared_edit.judge("Monitor", &ls, None)));
-            // A command that launches an agent CLI is refused, sandbox or not.
             let nested = json!({"command": "claude -p 'do it'"});
             assert!(is_deny(&gate.judge("Bash", &nested, None)));
-            // No rule is ever offered for it beyond what the user's own rules allow.
             assert!(gate.rule_may_apply(
                 &Action::Shell {
                     command: "ls".into()
@@ -2113,41 +1994,33 @@ mod tests {
                 None
             ));
         }
-        // Exec not declared: refused, as before.
         let edit_only = f.gate_with(
             Driver::Claude,
             TaskMode::AcceptEdits,
             Some(vec![Capability::Edit]),
         );
         assert!(is_deny(&edit_only.judge("Bash", &ls, None)));
-        // Plan: its own read-only sandbox
-        // (`a_plan_worker_runs_any_command_only_inside_its_read_only_sandbox`).
         assert!(is_allow(
             &f.gate(Driver::Claude, TaskMode::Plan)
                 .judge("Bash", &ls, None)
         ));
-        // Authority revoked: refused.
         let gate = f.gate(Driver::Claude, TaskMode::AcceptEdits);
         f.live.set(fixed_live(false, false, Mode::AcceptEdits));
         assert!(is_deny(&gate.judge("Bash", &ls, None)));
         f.live.set(fixed_live(true, false, Mode::AcceptEdits));
         assert!(is_allow(&gate.judge("Bash", &ls, None)));
-        // The sandbox found broken on this system: every command asks again.
         f.broken.set(true);
         assert_eq!(gate.judge("Bash", &ls, None), GateVerdict::Defer);
         f.broken.set(false);
-        // The setting turned off while the worker runs: its very next command asks.
         f.sandbox_live.set(false);
         assert_eq!(gate.judge("Bash", &ls, None), GateVerdict::Defer);
         f.sandbox_live.set(true);
         assert!(is_allow(&gate.judge("Bash", &ls, None)));
-        // Codex runs its own sandbox: its approvals are the escalations, which still ask.
         let codex = f.gate(Driver::Codex, TaskMode::AcceptEdits);
         assert_eq!(
             codex.judge("command_execution", &ls, None),
             GateVerdict::Defer
         );
-        // The setting off (not eligible at spawn): the card, as before.
         f.sandboxed.set(None);
         assert_eq!(
             f.gate(Driver::Claude, TaskMode::AcceptEdits)
@@ -2155,7 +2028,6 @@ mod tests {
             GateVerdict::Defer
         );
 
-        // A shared workspace never runs a command unasked, whatever it was given.
         let live = f.live.clone();
         let shared = ChildAuthority::new(AuthorityParams {
             inherited: InheritedAuthority {
@@ -2199,7 +2071,6 @@ mod tests {
             json!({"command": "git log --oneline"}),
             json!({"command": "git diff HEAD~1"}),
             json!({"command": "rg TODO"}),
-            // Writes are the sandbox's to fail, not the gate's to judge.
             json!({"command": "git commit -am x"}),
             json!({"command": "touch x"}),
             json!({"command": "cargo build"}),
@@ -2214,7 +2085,6 @@ mod tests {
                     "{declared:?} {input}"
                 );
             }
-            // Never a rule.
             assert!(!gate.rule_may_apply(
                 &Action::Shell {
                     command: "git log".into()
@@ -2223,28 +2093,23 @@ mod tests {
             ));
         }
         let ls = json!({"command": "ls"});
-        // Asking to leave the sandbox: refused, never asked.
         for escape in [json!(true), json!("true"), json!(1), json!(null)] {
             let out = json!({"command": "ls", "dangerouslyDisableSandbox": escape});
             assert!(is_deny(&plan.judge("Bash", &out, None)), "{escape}");
         }
-        // A nested agent launch: refused.
         assert!(is_deny(&plan.judge(
             "Bash",
             &json!({"command": "codex exec x"}),
             None
         )));
-        // No other command tool, sandbox or not.
         for tool in ["Monitor", "BashOutput", "KillShell", "TaskStop"] {
             assert!(is_deny(&plan.judge(tool, &ls, None)), "{tool}");
         }
-        // Editing tools stay refused.
         assert!(is_deny(&plan.judge(
             "Write",
             &json!({"file_path": f.inside()}),
             None
         )));
-        // Network follows the declaration exactly as for other plan tools.
         let fetch = json!({"url": "https://example.com"});
         assert!(is_deny(&plan.judge("WebFetch", &fetch, None)));
         let net = f.gate_with(
@@ -2253,27 +2118,21 @@ mod tests {
             Some(vec![Capability::Network]),
         );
         assert!(is_ask_only(&net.judge("WebFetch", &fetch, None)));
-        // The sandbox found broken on this system: refused, never run unsandboxed or asked.
         f.broken.set(true);
         assert!(is_deny(&plan.judge("Bash", &ls, None)));
         f.broken.set(false);
         assert!(is_allow(&plan.judge("Bash", &ls, None)));
-        // The setting turned off since spawn: refused at once.
         f.sandbox_live.set(false);
         assert!(is_deny(&plan.judge("Bash", &ls, None)));
         f.sandbox_live.set(true);
-        // Authority revoked: refused.
         f.live.set(fixed_live(false, false, Mode::Plan));
         assert!(is_deny(&plan.judge("Bash", &ls, None)));
         f.live.set(fixed_live(true, false, Mode::Plan));
-        // Codex runs its read-only sandbox itself (`never`): nothing reaches the gate, and
-        // anything that did is refused.
         assert!(is_deny(&f.gate(Driver::Codex, TaskMode::Plan).judge(
             "command_execution",
             &ls,
             None
         )));
-        // The setting off at spawn: refused, as before.
         f.sandboxed.set(None);
         for driver in [Driver::Claude, Driver::Codex] {
             let gate = f.gate(driver, TaskMode::Plan);
@@ -2327,7 +2186,6 @@ mod tests {
             tool: "write_note".into(),
         };
 
-        // Writing workers: Defer + rules may apply (same as explicit child_mcp_servers).
         for mode in [TaskMode::Ask, TaskMode::AcceptEdits] {
             for caps in [None, Some(vec![Capability::Network])] {
                 let gate = f.gate_with_mcp(Driver::Claude, mode, caps, grants.clone());
@@ -2336,13 +2194,10 @@ mod tests {
                     GateVerdict::Defer
                 );
                 assert!(gate.rule_may_apply(&action, None));
-                // Unlisted server stays denied.
                 assert!(is_deny(&gate.judge("mcp__other__ping", &json!({}), None)));
             }
         }
 
-        // Plan workers: Defer (user is asked) with the network declared, never auto-allowed by
-        // rules; with nothing declared they have no network.
         let declared = Some(vec![Capability::Network]);
         let gate = f.gate_with_mcp(Driver::Claude, TaskMode::Plan, declared, grants.clone());
         assert_eq!(
@@ -2358,7 +2213,6 @@ mod tests {
         )));
         assert!(!gate.rule_may_apply(&action, None));
 
-        // Declared capabilities without `network`: refused in every mode.
         for (mode, caps) in [
             (TaskMode::Ask, vec![Capability::Edit, Capability::Exec]),
             (TaskMode::AcceptEdits, vec![Capability::Edit]),
@@ -2373,7 +2227,6 @@ mod tests {
             assert!(!gate.rule_may_apply(&action, None));
         }
 
-        // Codex decides exactly as Claude does, on the names its approvals carry.
         for mode in TaskMode::ALL {
             let declared = (!mode.writes()).then(|| vec![Capability::Network]);
             let gate = f.gate_with_mcp(Driver::Codex, mode, declared, grants.clone());
@@ -2392,7 +2245,6 @@ mod tests {
             assert!(!offline.rule_may_apply(&action, None));
         }
 
-        // The other drivers never use inherited MCP servers.
         for driver in [Driver::Agy, Driver::Local] {
             let gate = f.gate_with_mcp(driver, TaskMode::Ask, None, grants.clone());
             let tool = match driver {

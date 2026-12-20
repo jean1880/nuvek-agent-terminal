@@ -1,9 +1,3 @@
-//! Handles and small identifiers of the delegation contract.
-//!
-//! Handles are opaque ASCII, `^[a-z]{1,3}_[A-Za-z0-9]{8,40}$`, each with its own prefix. The app
-//! supplies the random suffix ([`WorkerId::from_suffix`] and friends); nothing here draws
-//! randomness. Handles are not secrets, so their `Debug` prints the value.
-
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
@@ -11,13 +5,9 @@ use serde::{Deserialize, Serialize};
 /// Why a handle or identifier was refused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IdError {
-    /// The value is empty, or a handle's suffix is shorter than its minimum.
     Empty,
-    /// Longer than its bound.
     TooLong,
-    /// A handle without its prefix (or a token without `atdc_`).
     BadPrefix,
-    /// A character outside the allowed set.
     BadChar,
 }
 
@@ -34,7 +24,6 @@ impl fmt::Display for IdError {
 
 impl std::error::Error for IdError {}
 
-/// Shortest and longest handle suffix.
 pub const HANDLE_SUFFIX_MIN: usize = 8;
 pub const HANDLE_SUFFIX_MAX: usize = 40;
 
@@ -116,32 +105,13 @@ macro_rules! handle {
     };
 }
 
-handle!(
-    /// A worker: a root session or a supervised child (`w_…`).
-    WorkerId,
-    "w_"
-);
-handle!(
-    /// One run (turn) of a worker (`r_…`).
-    RunId,
-    "r_"
-);
-handle!(
-    /// One mailbox message (`m_…`).
-    MessageId,
-    "m_"
-);
-handle!(
-    /// One accepted mutation (`op_…`).
-    OperationId,
-    "op_"
-);
+handle!(WorkerId, "w_");
+handle!(RunId, "r_");
+handle!(MessageId, "m_");
+handle!(OperationId, "op_");
 
-/// Longest cursor, in bytes.
 pub const MAX_CURSOR_BYTES: usize = 256;
-/// Longest idempotency key.
 pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 128;
-/// Longest profile id.
 pub const MAX_PROFILE_ID_BYTES: usize = 64;
 
 fn bounded(s: &str, max: usize, ok: impl Fn(u8) -> bool) -> Result<(), IdError> {
@@ -157,11 +127,8 @@ fn bounded(s: &str, max: usize, ok: impl Fn(u8) -> bool) -> Result<(), IdError> 
     Ok(())
 }
 
-checked_string!(
-    /// An opaque page cursor, 1..=256 bytes. Its content is checked by `page::decode_cursor`.
-    Cursor,
-    |s| bounded(s, MAX_CURSOR_BYTES, |b| (0x21..0x7f).contains(&b))
-);
+checked_string!(Cursor, |s| bounded(s, MAX_CURSOR_BYTES, |b| (0x21..0x7f)
+    .contains(&b)));
 impl Cursor {
     /// A cursor `page::encode_cursor` built: base64url, well under 256 bytes.
     pub(crate) fn from_encoded(s: String) -> Self {
@@ -169,19 +136,15 @@ impl Cursor {
     }
 }
 
-checked_string!(
-    /// `^[A-Za-z0-9._:-]{1,128}$`.
-    IdempotencyKey,
-    |s| bounded(s, MAX_IDEMPOTENCY_KEY_BYTES, |b| b.is_ascii_alphanumeric()
-        || matches!(b, b'.' | b'_' | b':' | b'-'))
-);
-checked_string!(
-    /// `^[a-z0-9-]{1,64}$`.
-    ProfileId,
-    |s| bounded(s, MAX_PROFILE_ID_BYTES, |b| b.is_ascii_lowercase()
-        || b.is_ascii_digit()
-        || b == b'-')
-);
+checked_string!(IdempotencyKey, |s| bounded(
+    s,
+    MAX_IDEMPOTENCY_KEY_BYTES,
+    |b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-')
+));
+checked_string!(ProfileId, |s| bounded(s, MAX_PROFILE_ID_BYTES, |b| b
+    .is_ascii_lowercase()
+    || b.is_ascii_digit()
+    || b == b'-'));
 
 /// A root tree's authority epoch. Every revocation bumps it once.
 #[derive(

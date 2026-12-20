@@ -1,13 +1,3 @@
-//! Every image of a thread and of the workers it delegated to, as one list: what the Images page
-//! and dialog draw ([`super::image_gallery`]), what the viewer steps through, and the way from an
-//! image to where it sits in the conversation.
-//!
-//! The list comes from the store through the window's [`ImageSource`], since the view replays
-//! only the newest part of a long history (and less of a worker's). It is read when a gallery is
-//! shown or an image opened, and again only once an event brought a new image. A view with no
-//! source (a demo, a test) lists what its own transcript holds. An image in a part of the history
-//! the view does not hold has the stored conversation around it opened in a dialog, read only.
-
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 use std::time::Duration;
@@ -29,34 +19,23 @@ use super::subagents::SubagentPanel;
 use super::{ChatView, Inner, ViewAction};
 use crate::chat::ImageSource;
 
-/// How long new images gather before the shown gallery reads again.
 const GATHER: Duration = Duration::from_millis(300);
-/// How long opening an image waits for the whole list before showing what the view holds.
 const OPEN_WAIT: Duration = Duration::from_millis(600);
 
-/// The stored part's own id in its panel.
 const CONTEXT_ID: &str = "stored-context";
 
 #[derive(Default)]
 pub(super) struct ThreadImages {
     source: RefCell<Option<Rc<dyn ImageSource>>>,
-    /// The last list read, and how many image events had come when its read began.
     list: RefCell<Option<(u64, Rc<[ThreadImage]>)>>,
-    /// The images taken off the page, oldest dismissal first, as [`image_dismissal::key`] makes
-    /// them; read with the first list, then kept here and saved on each change.
     dismissed: RefCell<Vec<String>>,
     dismissed_read: Cell<bool>,
-    /// Image events so far.
     events: Cell<u64>,
     queued: Cell<bool>,
-    /// The Images page, kept for the panel it is put in.
     page: RefCell<Option<Rc<ImageGallery>>>,
-    /// Every gallery there is: the page and an open dialog's.
     galleries: RefCell<Vec<Weak<ImageGallery>>>,
     dialog: glib::WeakRef<adw::Dialog>,
-    /// Times the way to an image was asked for: a slow answer to an earlier one is dropped.
     asked: Cell<u64>,
-    /// The stored conversation around an image, while its dialog is open.
     context: RefCell<Option<Rc<StoredContext>>>,
 }
 
@@ -169,7 +148,6 @@ impl ChatView {
         let gallery = inner.new_gallery();
         let dialog = super::panels::follow_dialog("Images", 760, 640, &gallery.root);
         inner.images.dialog.set(Some(&dialog));
-        // The dialog holds its gallery until it closes.
         let held = RefCell::new(Some(gallery));
         adw::prelude::AdwDialogExt::connect_closed(&dialog, move |_| {
             held.borrow_mut().take();
@@ -214,7 +192,6 @@ impl Inner {
             .borrow_mut()
             .push(Rc::downgrade(&gallery));
         let weak = Rc::downgrade(self);
-        // Whatever came while it was hidden is caught up with when it is shown.
         gallery.root.connect_map(move |_| {
             if let Some(inner) = weak.upgrade() {
                 inner.refresh_galleries();
@@ -295,7 +272,6 @@ impl Inner {
     }
 
     fn save_dismissed(self: &Rc<Self>) {
-        // What is held now is newer than anything a read still under way brings back.
         self.images.dismissed_read.set(true);
         let keys = self.images.dismissed.borrow().clone();
         if let Some(source) = self.images.source.borrow().clone() {
@@ -318,8 +294,6 @@ impl Inner {
         let stored = source.read().await?;
         if !self.images.dismissed_read.get() {
             let kept = source.dismissed().await?;
-            // A change made while it was read (`save_dismissed` sets the flag) is newer than
-            // what was stored.
             if !self.images.dismissed_read.replace(true) {
                 *self.images.dismissed.borrow_mut() = kept;
             }
@@ -328,7 +302,6 @@ impl Inner {
             let model = self.model.borrow();
             stored.into_iter().map(|s| listed(s, &model)).collect()
         };
-        // Reads overlap: one that began earlier never replaces a later one's list.
         let mut kept = self.images.list.borrow_mut();
         match kept.as_ref() {
             Some((events, newer)) if *events > began => Ok(newer.clone()),
@@ -428,7 +401,6 @@ impl Inner {
             self.show_stored_context(t);
             return;
         }
-        // Whatever covers the conversation gives way to it.
         let covers = [
             self.images_dialog(),
             self.worker_dialog(),
@@ -456,7 +428,6 @@ impl Inner {
         glib::spawn_future_local(async move {
             let read = source.around(&place, t.run.as_ref()).await;
             let Some(inner) = weak.upgrade() else { return };
-            // The user has gone to another image since.
             if inner.images.asked.get() != asked {
                 return;
             }
@@ -472,7 +443,6 @@ impl Inner {
     fn present_stored_context(self: &Rc<Self>, t: ThreadImage, events: Vec<StoredEvent>) {
         let Some(item) = t.item.clone() else { return };
         let mut model = Transcript::new();
-        // An event that names no agent is the one's before it.
         let mut driver = events
             .iter()
             .find_map(|e| e.driver.as_deref().and_then(Driver::from_key))
@@ -491,7 +461,6 @@ impl Inner {
             self.worker_notice("The conversation around this image is not available.");
             return;
         }
-        // History: nothing in it runs or can be answered.
         model.settle_stale();
         model.mark_replayed();
         let mut owners = model.open_around(&item);

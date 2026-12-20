@@ -1,9 +1,3 @@
-//! Invocation keys and attestation.
-//!
-//! A bridge call is attested when its key matches an unconsumed call to `agent_terminal` seen
-//! in the principal's own provider stream, with the same tool and the same attestation
-//! arguments. Attestation never grants authority: the caller only denies on `Unattested`.
-
 use std::collections::VecDeque;
 use std::fmt;
 
@@ -16,30 +10,28 @@ use super::tools::ToolName;
 use super::wire::{canonical_json, parse_request};
 use crate::adapter::Driver;
 
-/// Longest invocation key field, in bytes.
 pub const MAX_KEY_FIELD_BYTES: usize = 256;
 
 /// How a provider identifies one tool call (copied from `_meta`, nothing else).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "provider", rename_all = "snake_case")]
 pub enum InvocationKey {
-    /// `_meta["claudecode/toolUseId"]` = the stream's `tool_use.id`.
-    Claude { tool_use_id: String },
-    /// `(_meta.threadId, _meta.callId)` = the `mcpToolCall` item.
-    Codex { thread_id: String, call_id: String },
-    /// `_meta["antigravity.google/conversation_id"]` and the `<n>` of `progressToken`
-    /// `"<uuid>:<n>"` = `step_update.step_index`.
+    Claude {
+        tool_use_id: String,
+    },
+    Codex {
+        thread_id: String,
+        call_id: String,
+    },
     Agy {
         conversation_id: String,
         step_index: u64,
     },
-    /// The Local runner's own item id for the call (`call-<generation>-<n>`), minted by the
-    /// runner, never by the model, and sent by its own delegation client in `Call.invocation`.
-    /// Never read from `_meta`: an MCP bridge cannot produce one.
-    Local { item_id: String },
+    Local {
+        item_id: String,
+    },
 }
 
-/// The longest item id a Local key may carry (the runner's are about 20 bytes).
 pub const MAX_LOCAL_ITEM_ID: usize = 64;
 
 impl InvocationKey {
@@ -115,7 +107,6 @@ pub fn item_id(key: &InvocationKey) -> String {
             let prefix: String = conversation_id.chars().take(8).collect();
             format!("{prefix}:step-{step_index}")
         }
-        // The runner's own id for the call's item.
         InvocationKey::Local { item_id } => item_id.clone(),
     }
 }
@@ -141,7 +132,6 @@ pub fn is_show_image_item(
         keys.iter()
             .find_map(|k| input.get(*k).and_then(Value::as_str))
     };
-    // agy's `call_mcp_tool`, and the Local runner's delegation call (`server`, `tool`).
     field(&["ServerName", "server_name", "serverName", "server"]) == Some(server)
         && field(&["ToolName", "tool_name", "toolName", "tool"]) == Some(name)
 }
@@ -451,7 +441,6 @@ mod tests {
                 call_id: "exec-c520e370-5e14-491f-82f2-1dee3b60ab00".into()
             })
         );
-        // x-codex-turn-metadata (git remote, HEAD) never reaches the key.
         let json = serde_json::to_string(&codex).expect("ser");
         assert!(!json.contains("associated_remote_urls"));
         assert!(!json.contains("gpt-5.6-luna"));
@@ -555,7 +544,6 @@ mod tests {
         let read_bridge = json!({"idempotency_key": "k", "max_bytes": 65536, "max_events": 100,
                                  "acknowledge": ["m_aaaaaaaa"], "after": "c1"});
         let from_stream = args(ToolName::CrossAgentRead, &read_stream);
-        // The stream may carry the arguments as a JSON string.
         let as_string = Value::String(read_stream.to_string());
         assert_eq!(args(ToolName::CrossAgentRead, &as_string), from_stream);
         assert_eq!(args(ToolName::CrossAgentRead, &read_bridge), from_stream);
@@ -587,8 +575,6 @@ mod tests {
             &send_args(json!({"expected_authority_epoch": 4})),
         );
         assert_ne!(with_epoch, other_epoch);
-        // Two secrets that redact scrubs to the same text still differ.
-        // Built at run time so no credential-shaped literal sits in the source.
         let s1 = format!(
             "token {}{}WXYZ end",
             "ghp",
@@ -606,7 +592,6 @@ mod tests {
         let dbg = format!("{a1:?}");
         assert!(!dbg.contains("ghp_"));
         assert!(!dbg.contains("token"));
-        // An invalid call cannot be attested.
         assert!(attestation_arguments(
             ToolName::CrossAgentSend,
             &json!({"text": "x"}),
@@ -654,7 +639,6 @@ mod tests {
             Attestation::Unattested,
             "consumed"
         );
-        // Eviction: the oldest is dropped past the cap.
         let mut o = ObservedCalls::new([3; 16], 2);
         let k = |n: u64| InvocationKey::Agy {
             conversation_id: "c".into(),
@@ -672,7 +656,6 @@ mod tests {
             o.attest(Some(&k(2)), ToolName::CrossAgentList, &a),
             Attestation::Attested
         );
-        // A different salt gives a different digest of the same arguments.
         let o1 = ObservedCalls::new([1; 16], 1);
         let o2 = ObservedCalls::new([2; 16], 1);
         assert_ne!(o1.digest(&a), o2.digest(&a));
@@ -690,8 +673,6 @@ mod tests {
             (1, [0xfd, 0x67, 0xdc, 0x93, 0xc5, 0x39, 0xf8, 0x74]),
             (2, [0x5a, 0x4f, 0xa9, 0xd9, 0x09, 0x80, 0x6c, 0x0d]),
             (3, [0x2d, 0x7e, 0xfb, 0xd7, 0x96, 0x66, 0x67, 0x85]),
-            // The paper prints this one as the u64 0xa129ca6149be45e5; vectors.h holds its
-            // little-endian bytes.
             (15, [0xe5, 0x45, 0xbe, 0x49, 0x61, 0xca, 0x29, 0xa1]),
             (63, [0x72, 0x45, 0x06, 0xeb, 0x4c, 0x32, 0x8a, 0x95]),
         ];
@@ -760,7 +741,6 @@ mod tests {
             ("ServerName", "ToolName"),
             ("server_name", "tool_name"),
             ("serverName", "toolName"),
-            // The Local runner's own delegation call.
             ("server", "tool"),
         ] {
             let input = json!({server: "agent_terminal", tool: "show_image"});
@@ -788,18 +768,15 @@ mod tests {
         ));
 
         let open = vec!["a".to_owned(), "b".to_owned()];
-        // The keyed item, when it is open.
         assert_eq!(
             show_image_item(Some("a".into()), &open),
             Some("a".to_owned())
         );
-        // Fallback: a key naming no open call, or no key, takes the newest open call.
         assert_eq!(
             show_image_item(Some("zz:step-9".into()), &open),
             Some("b".to_owned())
         );
         assert_eq!(show_image_item(None, &open), Some("b".to_owned()));
-        // Nothing open: the keyed id as it is, else nowhere.
         assert_eq!(show_image_item(Some("x".into()), &[]), Some("x".to_owned()));
         assert_eq!(show_image_item(None, &[]), None);
     }

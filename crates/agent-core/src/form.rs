@@ -1,12 +1,3 @@
-//! Forms an agent's tool server asks the user to fill in (MCP elicitation), and the checks an
-//! answer must pass before it is sent.
-//!
-//! A [`Form`] is either typed fields (MCP `requestedSchema`: text, number, true/false and choice
-//! fields) or a link the user is asked to open. An adapter builds one only if [`check_form`]
-//! accepts it. The view renders it and the adapter answers it with
-//! [`crate::adapter::Command::SubmitForm`]; both judge an answer with [`answer`], so the card
-//! never offers Submit for content the adapter would refuse to send.
-
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -14,12 +5,12 @@ use serde_json::{Map, Value};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Form {
-    /// Typed fields, in the order the server listed them.
-    Fields { fields: Vec<FormField> },
-    /// Open `url` (it passed [`openable_link`]) and say when done.
-    Link { url: String },
-    /// A form kind from a newer build, read from stored history: shown as expired, never
-    /// answered.
+    Fields {
+        fields: Vec<FormField>,
+    },
+    Link {
+        url: String,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -27,7 +18,6 @@ pub enum Form {
 /// One field of a [`Form::Fields`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FormField {
-    /// The key the answer uses.
     pub name: String,
     #[serde(default)]
     pub title: Option<String>,
@@ -74,7 +64,6 @@ impl FormField {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FieldInput {
-    /// A string; lengths count characters, not bytes.
     Text {
         #[serde(default)]
         format: Option<TextFormat>,
@@ -85,9 +74,7 @@ pub enum FieldInput {
         #[serde(default)]
         default: Option<String>,
     },
-    /// A number (a JSON number answer).
     Number {
-        /// Whole numbers only (`"type": "integer"`).
         #[serde(default)]
         integer: bool,
         #[serde(default)]
@@ -97,27 +84,21 @@ pub enum FieldInput {
         #[serde(default)]
         default: Option<f64>,
     },
-    /// Yes or no (a JSON boolean answer).
     Boolean {
         #[serde(default)]
         default: Option<bool>,
     },
-    /// One or several of a fixed list of values.
     Choice {
-        /// Never empty, values unique ([`check_form`]).
         options: Vec<ChoiceOption>,
-        /// Several may be picked (an array answer); otherwise exactly one (a string answer).
         #[serde(default)]
         multi: bool,
         #[serde(default)]
         min_items: Option<u64>,
         #[serde(default)]
         max_items: Option<u64>,
-        /// The values picked at first. A single choice uses only the first.
         #[serde(default)]
         default: Vec<String>,
     },
-    /// A field kind from a newer build: a form holding one cannot be answered.
     #[serde(other)]
     Unknown,
 }
@@ -125,9 +106,7 @@ pub enum FieldInput {
 /// One option of a [`FieldInput::Choice`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChoiceOption {
-    /// What the answer carries.
     pub value: String,
-    /// What the user sees.
     pub label: String,
 }
 
@@ -147,18 +126,14 @@ pub enum TextFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FormAction {
-    /// Submit the content (for a link: the user says they are done).
     Accept,
-    /// Refuse to give it; the agent carries on without it.
     Decline,
-    /// Dismiss it and stop the turn.
     Cancel,
 }
 
 /// One field's problem with an answer, worded for the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldError {
-    /// The field it concerns; empty when the answer as a whole is wrong (not an object).
     pub name: String,
     pub message: String,
 }
@@ -428,8 +403,6 @@ pub fn link_host(url: &str) -> Option<String> {
         return None;
     }
     let host = match authority.strip_prefix('[') {
-        // An IPv6 literal keeps its brackets; its colons are not a port. It must close, hold
-        // only hex digits, `:` and `.` (an embedded IPv4), and be followed by nothing or a port.
         Some(v6) => {
             let (address, after) = v6.split_once(']')?;
             let port_ok = after.is_empty()
@@ -503,7 +476,6 @@ pub fn link_concern(url: &str) -> Option<&'static str> {
 /// so it slips past (another language, look-alike letters). The form card therefore also tells
 /// the user, on every form with a text field, that agent-terminal never needs a secret there.
 pub fn asks_for_secret(field: &FormField) -> bool {
-    /// Single words, compared after a plural `s` is dropped.
     const SECRET: &[&str] = &[
         "password",
         "passwd",
@@ -530,7 +502,6 @@ pub fn asks_for_secret(field: &FormField) -> bool {
         "authkey",
         "signingkey",
     ];
-    /// Two or three words read together.
     const PHRASES: &[&str] = &[
         "apikey",
         "accesskey",
@@ -566,7 +537,6 @@ pub fn asks_for_secret(field: &FormField) -> bool {
         for (i, &c) in chars.iter().enumerate() {
             let prev = i.checked_sub(1).map(|p| chars[p]);
             let next = chars.get(i + 1).copied();
-            // camelCase, and the end of an acronym: `OTPCode` is OTP + Code.
             let boundary = !c.is_alphanumeric()
                 || (c.is_uppercase()
                     && (prev.is_some_and(char::is_lowercase)
@@ -584,7 +554,6 @@ pub fn asks_for_secret(field: &FormField) -> bool {
         }
     }
     let singular = |w: &str| -> String {
-        // `passwords` is `password`; `access` and `pass` keep their `ss`.
         match w.strip_suffix('s') {
             Some(stem) if stem.chars().count() >= 3 && !stem.ends_with('s') => stem.to_owned(),
             _ => w.to_owned(),

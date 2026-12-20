@@ -1,6 +1,3 @@
-//! Recovery through a real, deterministic app-server process and a private SQLite store.
-//! The fixture never invokes a provider, tool, shell command or network service.
-
 use super::*;
 use crate::chat::view::model::{Activity, Body, PendingInterruption, Transcript};
 use crate::testutil::{in_loop, open_session, pump_until};
@@ -170,7 +167,6 @@ pub(super) fn recorded_frames(dir: &Path) -> Vec<Value> {
 /// A private environment for a fake process: no inherited variable reaches it.
 pub(super) fn minimal_env(dir: &Path) -> LaunchEnv {
     LaunchEnv {
-        // Enumerate names only; never read or copy any inherited credentials into the child.
         unset: std::env::vars_os()
             .map(|(key, _)| key.to_string_lossy().into_owned())
             .collect(),
@@ -188,7 +184,6 @@ fn scripted_reconnect_reused_typed_ids_are_answerable_and_history_is_inert() {
         let fixture = Fixture::new();
         let mut session = fixture.session();
         let mut requests = Vec::new();
-        // Resolve 0..3, reconnect twice, then reopen the stored thread and use string 0..3.
         for round in 0..4 {
             if round == 3 {
                 session.shutdown(false);
@@ -227,7 +222,6 @@ fn scripted_reconnect_reused_typed_ids_are_answerable_and_history_is_inert() {
                     "duplicates add no card"
                 );
                 assert!(session.status().running_turn);
-                // Old answers must never satisfy the new request, even on a reused RPC ID.
                 if let Some(old) = requests.first() {
                     let replies_before = fixture
                         .incoming()
@@ -313,7 +307,6 @@ fn scripted_pending_cancel_question_and_retry_do_not_accept_stale_answers() {
         assert_eq!(fixture.model.borrow().activity(true), Activity::NeedsAnswer);
         session.respond_approval(&old, Decision::Allow);
         assert_eq!(fixture.pending().as_deref(), Some(question.as_str()));
-        // The view marks a submitted question before calling its backend (ChatView::act).
         fixture.model.borrow_mut().mark_questions_sent(&question);
         session.answer_questions(&question, json!({"Continue?": "Yes"}), None);
         fixture.wait_finished(ctx);
@@ -451,8 +444,6 @@ fn scripted_busy_model_switch_resumes_with_the_selected_model_and_continues_once
         fixture.prompt(&session, "pending");
         let old_request = fixture.wait_pending(ctx);
         let old_generation = session.inner.generation.get();
-        // A resume response may describe the previous thread's default. The next turn must
-        // still explicitly use the new choice rather than restoring that old default.
         std::fs::write(fixture.dir.path().join("startup-model"), "synthetic-model")
             .expect("reported startup model");
         session.switch(
@@ -550,7 +541,6 @@ fn scripted_spawn_failure_reports_an_error_and_retry_keeps_the_user_history() {
             .any(|e| matches!(e.event, Event::Error { .. })));
         fixture.prompt(&session, "success");
         assert!(!session.status().alive);
-        // Repairing the configured executable is the same input the profile editor changes.
         *session.inner.open.borrow_mut() = fixture.open();
         session.reload_session();
         fixture.wait_finished(ctx);
@@ -683,7 +673,6 @@ fn a_failed_busy_switch_to_another_profile_sends_nothing_into_the_old_turn() {
                 .iter()
                 .any(|e| matches!(&e.event, Event::Error { message } if message.contains("is off")))
         });
-        // Whatever a continuation would have written has had its chance.
         let until = std::time::Instant::now() + Duration::from_millis(200);
         pump_until(ctx, 1, || std::time::Instant::now() > until);
         assert_eq!(session.status().driver, Driver::Codex);
@@ -797,7 +786,6 @@ fn scripted_an_accepted_answer_moves_the_question_card_to_answered() {
         let question = fixture.wait_pending(ctx);
         fixture.model.borrow_mut().mark_questions_sent(&question);
         assert_eq!(state(&question), Some(QuestionState::Sent));
-        // An answer the adapter refuses (no such question) resolves nothing.
         session.answer_questions("no-such-question", json!({"Continue?": "Yes"}), None);
         assert_eq!(state(&question), Some(QuestionState::Sent));
         session.answer_questions(&question, json!({"Continue?": "Yes"}), None);
@@ -862,7 +850,6 @@ fn scripted_a_message_mid_turn_steers_the_running_codex_turn() {
             "shown as sent, not queued"
         );
 
-        // A slash command mid-turn keeps waiting for the turn to end.
         session.steer_prompt("/review");
         assert_eq!(
             user_rows(&fixture).last(),
@@ -933,8 +920,6 @@ fn scripted_a_turn_with_an_item_confirms_the_new_codex_thread() {
     });
 }
 
-// ---- Codex permission requests and forms ----
-
 /// The latest Codex permission card the view received: request, options and input.
 fn permission_card(seen: &RefCell<Vec<Envelope>>) -> Option<(String, Vec<Decision>, Value)> {
     seen.borrow().iter().rev().find_map(|e| match &e.event {
@@ -999,7 +984,6 @@ fn scripted_a_sensitive_permission_request_never_offers_or_sends_a_session_grant
                 input["warning"].as_str().is_some_and(|w| w.contains(says)),
                 "{input}"
             );
-            // Refused at answer time too, whatever the card offered: nothing is written.
             for refused in [Decision::AllowForSession, Decision::AllowAlways] {
                 session.respond_approval(&request, refused);
                 assert!(fixture.results().is_empty(), "{refused:?} sent nothing");
@@ -1042,15 +1026,12 @@ fn dangerous_permissive_mode_grants_codex_permissions_as_shown() {
         );
         fixture.wait_finished(ctx);
         let real = std::fs::canonicalize(outside.path()).expect("real");
-        // Granted as the checked card would have shown it (where the link really leads)...
         assert_eq!(
             fixture.results(),
             [json!({"scope": "turn", "permissions": {
                 "fileSystem": {"write": [real]}, "network": {"enabled": true}
             }})]
         );
-        // ...before it was shown: nothing about the request reached the thread, so nothing was
-        // drawn, notified or announced.
         assert!(fixture.seen.borrow().iter().all(|e| !matches!(
             e.event,
             Event::ApprovalRequested { .. } | Event::ApprovalResolved { .. }
@@ -1163,7 +1144,6 @@ fn dangerous_permissive_mode_checks_sensitive_and_unrenderable_permissions() {
             session.set_mode(Mode::Bypass);
             fixture.prompt(&session, &format!("permissions:{permissions}"));
             fixture.wait_finished(ctx);
-            // Allowed for the turn only, before any card was shown.
             assert!(permission_card(&fixture.seen).is_none());
             assert_eq!(fixture.results()[0]["scope"], "turn");
             fixture.no_rules(&session);
@@ -1233,7 +1213,6 @@ fn scripted_a_session_grant_is_announced_and_outlives_a_mode_change_until_restar
             1,
             "no change, no notice"
         );
-        // A new app-server process holds no grant.
         session.reload_session();
         session.set_mode(Mode::Ask);
         assert_eq!(notices(&fixture.seen, "still applies"), 1);
@@ -1280,7 +1259,6 @@ fn scripted_forms_answer_through_the_adapter_and_a_link_with_a_secret_is_decline
                 .count()
         };
 
-        // A link whose masking would change it is never shown: declined with a notice.
         let token = format!("ghp_{}", "a1B2c3D4e5".repeat(4));
         let fixture = Fixture::new();
         let session = fixture.session();
@@ -1306,7 +1284,6 @@ fn scripted_forms_answer_through_the_adapter_and_a_link_with_a_secret_is_decline
                 .contains(&token)));
         session.shutdown(false);
 
-        // A plain link: Done sends accept, and only the session resolves the card, once.
         let fixture = Fixture::new();
         let session = fixture.session();
         fixture.prompt(
@@ -1322,7 +1299,6 @@ fn scripted_forms_answer_through_the_adapter_and_a_link_with_a_secret_is_decline
         assert_eq!(resolved(&fixture), 1);
         session.shutdown(false);
 
-        // A field form: an answer the form refuses is not sent and leaves the card open.
         let fixture = Fixture::new();
         let session = fixture.session();
         fixture.prompt(
@@ -1372,7 +1348,6 @@ fn scripted_a_symlinked_target_is_shown_resolved_and_never_session_granted() {
         assert!(fixture.results().is_empty());
         session.respond_approval(&request, Decision::Allow);
         fixture.wait_finished(ctx);
-        // The grant names the place by where it really leads, as the card showed it.
         assert_eq!(
             fixture.results(),
             [json!({"scope": "turn", "permissions": {"fileSystem": {"write": [real]}}})]
@@ -1412,7 +1387,6 @@ fn settle(ctx: &glib::MainContext) {
 #[test]
 fn scripted_a_held_permission_card_never_outlives_its_request() {
     in_loop(|ctx| {
-        // Resolved by the agent while held.
         let fixture = Fixture::new();
         let session = fixture.session();
         fixture.prompt(&session, "pending");
@@ -1431,7 +1405,6 @@ fn scripted_a_held_permission_card_never_outlives_its_request() {
         assert!(session.inner.held_permissions.borrow().is_empty());
         session.shutdown(false);
 
-        // The process ends while held.
         let fixture = Fixture::new();
         let session = fixture.session();
         fixture.prompt(&session, "pending");
@@ -1448,7 +1421,6 @@ fn scripted_a_held_permission_card_never_outlives_its_request() {
             "the process ended while held"
         );
 
-        // The same request twice while held: one card.
         let fixture = Fixture::new();
         let session = fixture.session();
         fixture.prompt(&session, "pending");

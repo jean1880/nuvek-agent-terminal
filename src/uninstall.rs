@@ -1,14 +1,3 @@
-//! Uninstalling: `agent-terminal --uninstall`, and Settings → General → Uninstall.
-//!
-//! Both ask whether to remove the user's configuration and data too (yes by default), then
-//! remove the program the way it was installed. What is removed, and what never is, is
-//! `agent_kit::uninstall`'s; this module gathers its inputs (the environment and every agy and
-//! Codex profile's home) and talks to the user.
-//!
-//! The data goes only while the app is stopped: the CLI refuses while an instance runs, and
-//! Settings records the request ([`request`]), closes every window (agents stop, the store
-//! writer flushes) and [`after_quit`] does the work once `app.run()` has returned.
-
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -19,7 +8,6 @@ use agent_kit::uninstall::{self, Elevation, Install, Plan, Report};
 use gtk4::{gio, glib};
 use tracing::{info, warn};
 
-/// What Settings asked for: `Some(remove_data)` once the user confirmed.
 static REQUEST: Mutex<Option<bool>> = Mutex::new(None);
 
 const USAGE: &str = "\
@@ -95,7 +83,6 @@ pub fn cli(args: &[String]) -> glib::ExitCode {
     let remove_data = match answer {
         Some(answer) => answer,
         None if std::io::stdin().is_terminal() => {
-            // Another copy that stays shares the data: Enter keeps it.
             let shared = plan.shared_with.is_some();
             let question = if shared {
                 "Also remove your configuration and data? [y/N] "
@@ -403,7 +390,6 @@ mod tests {
     fn sudo_pkexec_and_a_foreign_home_are_refused() {
         assert!(refusal(1000, false, Some(1000)).is_none());
         assert!(refusal(1000, false, None).is_none());
-        // Root itself (a container, a root login) uninstalls its own copy.
         assert!(refusal(0, false, Some(0)).is_none());
         assert!(refusal(0, true, Some(0)).is_some());
         assert!(refusal(0, false, Some(1000)).is_some());

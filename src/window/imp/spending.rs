@@ -1,12 +1,3 @@
-//! Spending…: what the agents' completed turns cost, from the store, by day, week or month and
-//! grouped by folder, agent, profile or model.
-//!
-//! Everything is read off the main thread: the spending index is made through the store writer
-//! on first use ([`agent_kit::store::Store::ensure_spend_index`]), then the turns are read and
-//! every period's and grouping's totals are summed in one `store_job`. The dialog only shows
-//! them. Kinds of spend are never added into one number, and a turn that reported no cost is
-//! "not reported", never $0. Deleted threads still count (their turns are kept in the ledger).
-
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -26,15 +17,11 @@ use crate::account_status::AccountStatus;
 use crate::config::TerminalConfig;
 
 const DAY_MS: i64 = 86_400_000;
-/// How far back the dialog reads: every period starts within this (twelve months at most 366
-/// days before today, plus the month's own start).
 const READ_BACK_DAYS: i64 = 400;
 
 /// Every period's and grouping's report, read in one job.
 pub(super) struct Loaded {
-    /// `Period::ALL` × `Group::ALL`, in that order ([`Loaded::report`]).
     reports: Vec<Report>,
-    /// Real money spent today and this month (metered turns, micro-dollars), for the banner.
     real_today: i64,
     real_month: i64,
 }
@@ -105,7 +92,6 @@ impl Names {
     pub(super) fn label(&self, group: Group, key: &str) -> String {
         match group {
             Group::Folder if key.is_empty() => "No folder".to_owned(),
-            // A folder on another machine is named as its threads are: `alias:/path`.
             Group::Folder if agent_core::remote::is_remote_cwd(key) => {
                 crate::window::imp::threads::thread_folder_label(key).0
             }
@@ -401,9 +387,7 @@ pub(super) fn budget_text(amount: Option<f64>) -> String {
 }
 
 thread_local! {
-    /// A budget check is running; a second one asked for meanwhile runs once it ends.
     static BUDGET_CHECK: Cell<(bool, bool)> = const { Cell::new((false, false)) };
-    /// Warnings raised while no window was open, held until a window can toast them.
     static PENDING_WARNINGS: std::cell::RefCell<Vec<spend::BudgetWarning>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -637,8 +621,6 @@ impl AgentTerminalWindow {
                 })
             })
             .await;
-            // The window that asked while it is still open (still the application's), else
-            // another open one.
             let asked = weak.upgrade();
             let shown = match asked {
                 Some(w) if w.application().is_some() => Some(w),
@@ -708,8 +690,6 @@ impl AgentTerminalWindow {
             #[weak]
             stack,
             async move {
-                // Made once, through the writer; a failure leaves the read slower, never wrong.
-                // The cost marker again too, in case the writer could not record it at start.
                 let prepared = write_job("make the spending index", |s| {
                     s.ensure_spend_index()?;
                     if let Err(e) = s.ensure_spend_cost_marker() {
@@ -900,7 +880,6 @@ pub(super) mod tests {
         assert!(n.last().is_some_and(|l| l.contains("list price")));
         assert_eq!(notes(&report(&[])).len(), 1);
 
-        // Sub-agents that report tokens only are not reported, never $0.00.
         let r = report(&[row("codex", None, true), row("agy", None, true)]);
         let n = notes(&r);
         assert!(n[0].contains(": Not reported (2 turns)"), "{n:?}");
@@ -943,7 +922,6 @@ pub(super) mod tests {
         };
         assert_eq!(names.label(Group::Folder, "/home/u/src"), "~/src");
         assert_eq!(names.label(Group::Folder, ""), "No folder");
-        // A folder on another machine, never shown as its stored `ssh://` value.
         assert_eq!(
             names.label(Group::Folder, "ssh://box/home/u/src"),
             "box:/home/u/src"
@@ -1002,7 +980,6 @@ pub(super) mod tests {
             budget_banner(&budget, usd(8.0), usd(10.0)).as_deref(),
             Some("Spending today is $8.00, near your $10.00 warning")
         );
-        // A month past its amount outranks a day only near.
         assert_eq!(
             budget_banner(&budget, usd(8.0), usd(105.0)).as_deref(),
             Some("Spending this month is $105.00, past your $100.00 warning")
@@ -1080,7 +1057,6 @@ pub(super) mod tests {
         );
         commit(monthly, "");
         assert_eq!(saved(), (Some(12.5), None), "blank is no warning");
-        // Leaving the field commits it as Enter does.
         monthly.set_text("75");
         crate::testutil::settle(&ctx);
         assert_eq!(saved().1, None, "typing saves nothing");
@@ -1146,7 +1122,6 @@ pub(super) mod tests {
             });
             store.append_event(&thread, Some(&pt), &env).expect("turn");
         };
-        // Whatever today already spent, the amount is set so this turn reaches 90% of it.
         let spent_before = load(&store, now_ms()).map(|l| l.real_today).unwrap_or(0);
         turn(9.0, Billing::Metered);
         turn(500.0, Billing::Plan);
@@ -1176,8 +1151,6 @@ pub(super) mod tests {
         crate::testutil::settle(&ctx);
         assert_eq!(warned(), shown + 1, "a level is warned of once a period");
 
-        // A warning raised while no window is open is kept (deduplicated per period and level) and
-        // toasted once when a window opens.
         let older = spend::BudgetWarning {
             period: spend::BudgetPeriod::Day,
             level: spend::BudgetLevel::Over,
@@ -1270,7 +1243,6 @@ pub(super) mod tests {
             assert!(shown, "the report is shown");
             dialog
         };
-        // A row's name and amount, by its name: other tests' threads may share the store.
         let amount = |dialog: &adw::Dialog, name: &str| -> Option<String> {
             let of = |row: &gtk4::ListBoxRow, class: &str| {
                 crate::testutil::find_by_class::<gtk4::Label>(row.upcast_ref(), class)

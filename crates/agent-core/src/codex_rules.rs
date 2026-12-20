@@ -1,35 +1,6 @@
-//! Codex's command rules (`<codex_home>/rules/*.rules`): a fail-closed reader for the one
-//! Starlark shape agent-terminal understands, and the writer for the file its export owns.
-//!
-//! Codex rules are Starlark calls, `prefix_rule(pattern=[...], decision="allow", ...)`, where a
-//! pattern position may be a list of alternatives and a match is always a prefix match. The
-//! reader understands exactly that: string literals (either quote, standard escapes), lists of
-//! strings, keyword arguments in any order (the pattern may also come first, positionally), and
-//! comments, plus `host_executable(name=..., paths=[...])`. A rule's inline `match` and
-//! `not_match` examples are checked under prefix semantics, as Codex checks them when it loads
-//! the file. Anything more (a variable, concatenation, another call, a raw or triple-quoted
-//! string as a value, an unknown keyword) makes that call unreadable. A file the reader cannot
-//! vouch for as a whole (an unterminated string, unbalanced brackets, an escape outside the
-//! standard set, a character outside strings that is not Starlark, or one that could rebind
-//! `prefix_rule`) is broken: nothing in it is used. This is conservative: Codex keeps an unknown
-//! escape such as `\q` literally, the reader does not take the file. The reader parses text; it
-//! never evaluates anything.
-//!
-//! Codex discards its whole rules policy when any file fails to load, so the caller treats an
-//! unreadable call, an unread statement or a broken file as a reason to import nothing.
-//!
-//! The writer emits only printable-ASCII tokens through a dedicated escaper: an escape Starlark
-//! rejects (`{:?}` writes `\u{…}`) would make Codex refuse every rule, the user's own included.
-//! Every exported program is pinned with `host_executable`, so a program of the same name
-//! elsewhere (a model-written `./cat`) never matches when Codex resolves host executables.
-
-/// The one file export writes, beside the user's own rules.
 pub const EXPORT_FILE: &str = "agent-terminal.rules";
-/// The first line of [`EXPORT_FILE`].
 pub const HEADER: &str = "# Written by agent-terminal. Edits here are replaced on the next export.";
-/// The justification every exported rule carries.
 pub const JUSTIFICATION: &str = "agent-terminal";
-/// The most patterns one rule's alternatives may expand to; a rule beyond it is skipped.
 pub const MAX_COMBINATIONS: usize = 16;
 
 /// What a Codex rule decides for a command it matches.
@@ -57,17 +28,10 @@ pub struct HostExecutable {
 /// What a rules file holds, as far as the reader understands it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Parsed {
-    /// The rules read in full.
     pub rules: Vec<PrefixRule>,
-    /// The `host_executable` calls read in full.
     pub hosts: Vec<HostExecutable>,
-    /// `prefix_rule` calls that use more than the subset (or expand past
-    /// [`MAX_COMBINATIONS`]), skipped.
     pub unreadable: usize,
-    /// Other top-level statements, skipped.
     pub other: usize,
-    /// The file cannot be read as a whole: `rules` is empty and `unreadable` counts its
-    /// `prefix_rule` mentions (at least one).
     pub broken: bool,
 }
 
@@ -147,19 +111,15 @@ pub fn render(rules: &[Vec<String>], hosts: &[HostExecutable]) -> Option<String>
     Some(out)
 }
 
-// ---- the lexer ----
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Tok {
     Ident(String),
     Str(String),
-    /// A raw, bytes or triple-quoted string: valid Starlark, never a value the reader takes.
     OtherStr,
     Open(char),
     Close(char),
     Comma,
     Eq,
-    /// Any other operator character.
     Op,
 }
 
@@ -244,7 +204,6 @@ fn statements(text: &str) -> Option<Vec<Statement>> {
             ';' if stack.is_empty() => {
                 i += 1;
                 flush(&mut current, current_col0, &mut out);
-                // What follows on this line is a statement that does not start a line.
                 continue;
             }
             c if c.is_ascii_alphanumeric() || c == '_' => {
@@ -362,8 +321,6 @@ fn escape_at(chars: &[char], i: usize) -> Option<(Option<char>, usize)> {
     Some((Some(simple), i + 1))
 }
 
-// ---- the parser ----
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Value {
     Str(String),
@@ -396,8 +353,6 @@ pub fn parse(text: &str) -> Parsed {
                 None => parsed.unreadable += 1,
             },
             _ => {
-                // Anything else that names either call could rebind it, or call it where the
-                // reader cannot see whether it runs (an indented block, a condition).
                 let mentions = toks.iter().any(|t| {
                     matches!(t, Tok::Ident(n) | Tok::Str(n)
                         if n == PREFIX_RULE || n == HOST_EXECUTABLE)
@@ -449,7 +404,6 @@ fn arguments(toks: &[Tok], keywords: &[&str], positional: &[&str]) -> Option<Vec
             _ => return None,
         }
     }
-    // Nothing may follow the call (`prefix_rule(...) if x else y`, a chained call).
     (i == toks.len()).then_some(args)
 }
 
@@ -487,7 +441,6 @@ fn prefix_rule(toks: &[Tok]) -> Option<PrefixRule> {
         }
     }
     let patterns = expand(&pattern?)?;
-    // Codex refuses the file when an example does not hold; the reader refuses the call.
     let matched = |example: &Vec<String>| patterns.iter().any(|p| example.starts_with(p));
     if !matches.iter().all(matched) || not_matches.iter().any(matched) {
         return None;
@@ -697,13 +650,11 @@ prefix_rule(pattern=["head"], decision="prompt")
                 &["git", "show", "--stat"],
             ])]
         );
-        // 4 × 4 = 16 is the cap; 17 or more is skipped.
         let at_cap = r#"prefix_rule(pattern=[["a","b","c","d"], ["e","f","g","h"]])"#;
         assert_eq!(parse(at_cap).rules[0].patterns.len(), 16);
         let over = r#"prefix_rule(pattern=[["a","b","c","d","x"], ["e","f","g","h"]])"#;
         assert_eq!(parse(over).unreadable, 1);
         assert!(parse(over).rules.is_empty());
-        // A product that would overflow is refused without allocating it.
         let alts = format!("[{}]", vec!["\"a\""; 60].join(","));
         let huge = format!("prefix_rule(pattern=[{}])", vec![alts; 40].join(","));
         let parsed = parse(&huge);
@@ -742,15 +693,12 @@ prefix_rule(pattern=["head"], decision="prompt")
             "prefix_rule(pattern=[\"\u{202e}\"])",
             "prefix_rule(pattern=[\"\\U0000202E\"])",
             r#"prefix_rule(pattern=[1])"#,
-            // Examples Codex checks at load time, under prefix semantics.
             r#"prefix_rule(["cat"], not_match=["cat /etc/shadow"])"#,
             r#"prefix_rule(["cat"], match=["ls x"])"#,
             r#"prefix_rule(["cat"], match=[["cat"], ["ls"]])"#,
             r#"prefix_rule(["echo"], match=["echo \"a b\""])"#,
             r#"prefix_rule(["echo"], match=[""])"#,
-            // Unknown keywords end the call at once.
             r#"prefix_rule(["ls"], x1=[], x2=[])"#,
-            // host_executable as Codex would refuse it.
             r#"host_executable(name="cat", paths=["/usr/bin/ls"])"#,
             r#"host_executable(name="/usr/bin/cat", paths=["/usr/bin/cat"])"#,
             r#"host_executable(name="cat", paths=["cat"])"#,
@@ -762,7 +710,6 @@ prefix_rule(pattern=["head"], decision="prompt")
             let text = format!("{rule}\nprefix_rule(pattern=[\"ok\"])\n");
             let parsed = parse(&text);
             if parsed.broken {
-                // Unbalanced brackets make the whole file unreadable, which is stricter still.
                 assert!(parsed.rules.is_empty(), "{rule}");
                 continue;
             }
@@ -811,7 +758,6 @@ prefix_rule(pattern=["ls"], match=["ls -la", ["ls", "a b"]], not_match=["lsof"])
                 .collect::<Vec<_>>()
                 .join(", ")
         );
-        // The first unknown keyword ends the call, so the work stays linear.
         let parsed = parse(&many_args);
         assert_eq!((parsed.rules.len(), parsed.unreadable), (0, 1));
         for text in [
@@ -890,7 +836,6 @@ prefix_rule(pattern=["ls"], match=["ls -la", ["ls", "a b"]], not_match=["lsof"])
             "f = prefix_rule\nf([\"bash\"])",
             "h = host_executable\nprefix_rule([\"ls\"])",
             "  host_executable(name=\"ls\", paths=[\"/bin/ls\"])\nprefix_rule([\"ls\"])",
-            // After `;` a call may sit in a one-line block (`if x: a(); prefix_rule(…)`).
             "prefix_rule([\"ls\"]); prefix_rule([\"cat\"])",
             "if False: pass; prefix_rule([\"bash\"])",
             "x = \"\u{7}\"; prefix_rule([\"ls\"]) ; y = [\nprefix_rule([\"ls\"])",
@@ -917,7 +862,6 @@ y"])"#,
             vec![allow(&[&["a\"b", "c'd", "e\\f", "AAB", "it\"s", "xy"]])],
             "{parsed:?}"
         );
-        // Hostile input: huge, deeply nested, embedded NULs: no panic, nothing read.
         let deep = format!(
             "prefix_rule(pattern={}\"a\"{})",
             "[".repeat(5000),
@@ -952,7 +896,6 @@ y"])"#,
                 .map(String::as_str)
                 .collect::<Vec<_>>()])]
         );
-        // SEC-09: a space never goes into a word, imported or exported.
         assert!(!plain_token("a b"));
         assert!(!plain_token(" "));
         assert!(parse(r#"prefix_rule(pattern=["echo", "a b"])"#)

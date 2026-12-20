@@ -1,29 +1,21 @@
-//! The daily `PRAGMA quick_check` of the file store. It reports only: a damaged store is never
-//! moved, repaired or deleted.
-
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use super::{preflight, Result, BUSY_TIMEOUT};
 
-/// [`Store::meta`] key of when the check last ran (Unix seconds).
 pub const LAST_QUICK_CHECK_KEY: &str = "last_quick_check";
 
 const CHECK_EVERY_SECS: u64 = 24 * 60 * 60;
-/// Findings kept of a failed check: one damaged page can give a hundred.
 const FINDINGS_SHOWN: usize = 3;
 
 /// What [`daily_quick_check`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuickCheck {
-    /// It ran less than a day ago.
     NotDue,
     Sound,
     Damaged {
-        /// SQLite's first findings.
         found: String,
-        /// The newest pre-upgrade backup that passes the same check.
         backup: Option<PathBuf>,
     },
 }
@@ -72,7 +64,6 @@ pub fn daily_quick_check(path: &Path, now: u64) -> Result<QuickCheck> {
             .take(FINDINGS_SHOWN)
             .collect::<Vec<_>>()
             .join("; "),
-        // Damage SQLite cannot even walk is an error, not a row.
         Err(e) if e.is_corrupt() => e.to_string(),
         Err(e) => return Err(e),
     };
@@ -131,7 +122,6 @@ mod tests {
         let backup = backups.join("threads-v3-100-7-100.db");
         std::fs::copy(&path, &backup).expect("copy");
 
-        // A table of its own, so the store still opens; then its page is overwritten.
         let conn = rusqlite::Connection::open(&path).expect("open");
         conn.execute_batch("CREATE TABLE scratch (x); INSERT INTO scratch VALUES (zeroblob(100));")
             .expect("table");

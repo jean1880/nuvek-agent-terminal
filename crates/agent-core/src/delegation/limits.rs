@@ -1,8 +1,5 @@
-//! Resource limits and admission checks against them.
-
 use super::error::{ErrorCode, ToolError};
 
-/// Defaults the request normaliser fills.
 pub const DEFAULT_PAGE_EVENTS: u32 = 100;
 pub const DEFAULT_PAGE_BYTES: u32 = 64 * 1024;
 pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 10_000;
@@ -11,10 +8,6 @@ pub const DEFAULT_LIST_LIMIT: u32 = 50;
 /// Resource limits. Time values are milliseconds; sizes are bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
-    // How many workers run, how deep a tree goes and how many starts wait are never limited:
-    // only what one message, page or connection may hold is.
-    // IPC.
-    /// Unauthenticated connections; authenticated connections are not capped.
     pub ipc_preauth: u32,
     pub max_frame: u32,
     pub max_inflight: u32,
@@ -23,27 +16,21 @@ pub struct Limits {
     pub write_deadline_ms: u64,
     pub outbound_queue_frames: u32,
     pub outbound_queue_bytes: u32,
-    // Bridge.
     pub bridge_stdio_bytes: u32,
     pub welcome_deadline_ms: u64,
     pub reconnect_deadline_ms: u64,
-    // agy and attestation.
     pub agy_hello_window_ms: u64,
-    /// Observed calls kept per principal generation (oldest dropped first).
     pub observed_calls: u32,
     pub attestation_wait_ms: u64,
-    // Waits.
     pub waits_app: u32,
     pub waits_principal: u32,
     pub wait_timeout_default_ms: u64,
-    // Request sizes.
     pub max_task_bytes: u32,
     pub max_message_bytes: u32,
     pub max_name_chars: u32,
     pub max_model_bytes: u32,
     pub max_effort_bytes: u32,
     pub max_base_bytes: u32,
-    // Pages.
     pub page_events_default: u32,
     pub page_events_max: u32,
     pub page_bytes_min: u32,
@@ -53,12 +40,9 @@ pub struct Limits {
     pub ack_batch_max: u32,
     pub list_page_default: u32,
     pub list_page_max: u32,
-    // Continuations.
     pub continuations_per_task: u8,
-    // L2 scan.
     pub l2_scan_depth: u32,
     pub l2_scan_entries: u32,
-    // Output bounds.
     pub output_budget: u32,
     pub max_request_id_bytes: u32,
     pub max_summary_bytes: u32,
@@ -66,7 +50,6 @@ pub struct Limits {
     pub max_error_details_bytes: u32,
     pub max_ack_bytes: u32,
     pub max_warnings: u32,
-    // Capabilities catalogue field caps.
     pub capabilities_profiles: u32,
     pub capabilities_models: u32,
     pub capabilities_efforts: u32,
@@ -129,7 +112,6 @@ impl Default for Limits {
 /// What is in use now, as the supervisor counts it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Usage {
-    /// Processes up, plus launches admitted and not yet holding one.
     pub live_processes: u32,
     pub waits_app: u32,
     pub waits_principal: u32,
@@ -191,7 +173,6 @@ mod tests {
         assert_eq!(l.reconnect_deadline_ms, 2_000);
         assert_eq!(WELCOME_DEADLINE_MS, 2_000);
         assert_eq!(RECONNECT_DEADLINE_MS, 2_000);
-        // Two constants, each its own deadline: the reconnect counts from the detected loss.
         let mut changed = l;
         changed.reconnect_deadline_ms = 3_000;
         assert_ne!(changed.welcome_deadline_ms, changed.reconnect_deadline_ms);

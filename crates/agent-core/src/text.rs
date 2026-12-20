@@ -1,6 +1,3 @@
-//! Characters a reader cannot see or that change what they see: the one check every card that
-//! shows agent- or server-supplied text (paths, server names, reply options) relies on.
-
 /// Whether `c` is invisible, reorders text, or is a control or unusual space: zero-width and
 /// joiner characters, bidi marks, embeddings and isolates, tag characters, variation selectors,
 /// Hangul fillers, the Braille blank, the soft hyphen, and every space but the plain one.
@@ -88,8 +85,6 @@ pub fn quote_matching_lines<'a>(
         .join("\n")
 }
 
-/// The most of one streamed item an adapter keeps a second copy of, to send it again whole.
-/// Far past any real reply; an item longer than this keeps only what was streamed.
 pub const STREAM_COPY_BYTES: usize = 4 * 1024 * 1024;
 
 /// A copy of streamed text that is either whole or gone: past its bound it is dropped, so a
@@ -162,7 +157,6 @@ mod tests {
         ] {
             assert!(is_hidden(c), "{:x}", c as u32);
         }
-        // An emoji's own presentation selector is part of what is seen.
         assert!(!is_hidden('\u{FE0F}'));
         for c in ['a', ' ', 'é', 'а', '日', '/', '~'] {
             assert!(!is_hidden(c), "{c}");
@@ -178,7 +172,6 @@ mod tests {
         assert!(!has_control_or_bidi("a\tb\n", &['\n', '\t']));
         assert!(has_control_or_bidi("a\u{202E}b", &['\n', '\t']));
         assert!(has_control_or_bidi("\u{E0041}", &[]));
-        // Wider hidden characters are not this check's business.
         assert!(!has_control_or_bidi("a\u{00A0}b\u{3164}", &[]));
     }
 

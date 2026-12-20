@@ -1,10 +1,3 @@
-//! Background tasks: what the activity panel's cards call them, and [`TaskOutputPanel`], a dialog
-//! that follows one shell task's output.
-//!
-//! The view fills the dialog by polling the agent (`Control::TaskOutput`) while it is open.
-//! The agent hands back only the end of the output (Claude: the last 8 KiB), so the panel says
-//! when it shows part of it.
-
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -41,12 +34,8 @@ pub struct TaskOutputPanel {
     status: gtk4::Label,
     note: gtk4::Label,
     buffer: gtk4::TextBuffer,
-    /// A read is out: the next poll waits for it. Every read is answered, at worst with an error
-    /// after a while, so there is never a second one whose answer an older one could undo.
     in_flight: Cell<bool>,
-    /// The task has left the list; one last read, then the poll stops.
     ended: Cell<bool>,
-    /// The worker whose task it is cannot be asked any more.
     lost: Cell<bool>,
     closed: Cell<bool>,
 }
@@ -62,7 +51,6 @@ impl TaskOutputPanel {
         let title = wrapped_text(&task_name(task), &["subagent-panel-title"]);
         title.set_selectable(true);
         let status = wrapped_text("Reading output…", &["dim-label"]);
-        // It may hold a read error worth copying.
         status.set_selectable(true);
         body.append(&title);
         body.append(&status);
@@ -79,7 +67,6 @@ impl TaskOutputPanel {
         view.set_right_margin(12);
         let scroller = scrolled(&view);
         scroller.add_css_class("code-block");
-        // Opens on the newest output and follows it live.
         super::follow::follow_end(&scroller);
         body.append(&scroller);
         let note = label("", &["dim-label", "caption"]);
@@ -164,15 +151,11 @@ impl TaskOutputPanel {
                     let (start, end) = self.buffer.bounds();
                     self.buffer.text(&start, &end, false).to_string()
                 };
-                // An ended task whose output file is gone reads as empty: keep what was shown.
                 if out.text.is_empty() && !shown.is_empty() {
                     self.status.set_text(state);
                     return;
                 }
                 let text = plain_text(&out.text);
-                // The scroller follows the end itself (`follow::follow_end`). New output is
-                // appended rather than the whole text replaced, which would empty the view for a
-                // moment and throw a reader who scrolled up back to the end.
                 if shown != text {
                     match text.strip_prefix(shown.as_str()) {
                         Some(added) => self.buffer.insert(&mut self.buffer.end_iter(), added),
@@ -237,7 +220,6 @@ pub fn plain_text(raw: &str) -> String {
             continue;
         }
         match chars.next() {
-            // CSI: parameters and intermediates, then one final byte in @..~.
             Some('[') => {
                 for c in chars.by_ref() {
                     if ('@'..='~').contains(&c) {
@@ -245,7 +227,6 @@ pub fn plain_text(raw: &str) -> String {
                     }
                 }
             }
-            // OSC (titles, hyperlinks): up to BEL or ST (ESC \).
             Some(']') => {
                 while let Some(c) = chars.next() {
                     if c == '\u{7}' {

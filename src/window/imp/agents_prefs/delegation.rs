@@ -1,9 +1,3 @@
-//! Managed registration is previewed on a worker and applied only by its explicit dialog.
-//!
-//! One master switch ("agents can use each other as sub-agents") drives every agent's own
-//! "Available for delegation" switch; those stay, as the per-agent opt-out. [`Switches`] keeps
-//! them in step.
-
 use super::*;
 use agent_kit::delegation_config::{self, Action};
 use std::cell::Cell;
@@ -14,17 +8,11 @@ use std::path::PathBuf;
 pub(super) struct Switches {
     master: RefCell<Option<glib::WeakRef<adw::SwitchRow>>>,
     agents: RefCell<Vec<(Driver, glib::WeakRef<adw::SwitchRow>)>>,
-    /// Each Local server's own switch, by profile id (the rows are rebuilt on an add or a
-    /// removal, so a dead one is dropped when the next is added).
     servers: RefCell<Vec<(String, glib::WeakRef<adw::SwitchRow>)>>,
     pub(super) registration_row: glib::WeakRef<adw::ActionRow>,
     dialog: glib::WeakRef<adw::PreferencesDialog>,
     quiet: Cell<bool>,
-    /// An Antigravity review is open: the master switch stays where the user put it until the
-    /// review ends, instead of flicking off while the registration is not yet saved.
     reviewing: Cell<bool>,
-    /// Antigravity was turned off while its review was open: the review's outcome is not saved,
-    /// and a registration it applied is offered for removal.
     withdrawn: Cell<bool>,
 }
 
@@ -212,7 +200,6 @@ impl AgentTerminalWindow {
             }
         };
         if driver == Driver::Agy && !on && switches.reviewing.get() {
-            // The open review decides nothing now: its end settles Antigravity off.
             switches.withdrawn.set(true);
             self.refresh_master_switch(switches);
             return;
@@ -292,8 +279,6 @@ impl AgentTerminalWindow {
                 let on = row.is_active();
                 let imp = obj.imp();
                 for (unit, (_, disabled, available)) in imp.delegation_units() {
-                    // Turning on skips disabled agents; turning off includes them, and an
-                    // Antigravity still in its review (not yet saved on).
                     let in_review = unit == Unit::Agent(Driver::Agy) && switches.reviewing.get();
                     if (on && disabled) || (available == on && !(in_review && !on)) {
                         continue;
@@ -579,7 +564,6 @@ impl AgentTerminalWindow {
     }
 }
 
-// `path` with the home folder written as `~`, for a narrow table column.
 use agent_kit::paths::tilde;
 
 /// The review of a registration plan: a Target | Change table, one row per file or folder in
@@ -646,7 +630,6 @@ fn review_dialog(
             .selectable(true)
             .css_classes(["monospace"])
             .build();
-        // A path broken across lines must not gain a hyphen that reads as part of its name.
         let no_hyphens = gtk4::pango::AttrList::new();
         no_hyphens.insert(gtk4::pango::AttrInt::new_insert_hyphens(false));
         target.set_attributes(Some(&no_hyphens));
@@ -720,11 +703,8 @@ fn review_dialog(
 
 /// How a registration review ended.
 pub(super) enum Review {
-    /// Nothing needed changing, or the reviewed change was applied.
     Ready,
-    /// The user declined the change (or the dialog went away).
     Cancelled,
-    /// The registration could not be checked or the change failed; the message says why.
     Failed(String),
 }
 
@@ -767,7 +747,6 @@ async fn registration_context(
 ) -> Result<RegistrationCtx, String> {
     let file = profile.env_file.clone();
     let patterns = clear.clone();
-    // With the patterns, as the agent's own launch reads it (`resolve_agent`).
     let env =
         gtk4::gio::spawn_blocking(move || match file.filter(|path| !path.trim().is_empty()) {
             Some(path) => crate::utils::load_env_file_for_profile(&path, &patterns),
@@ -809,7 +788,6 @@ mod tests {
 
     #[test]
     fn the_master_switch_is_on_only_when_every_enabled_agent_is() {
-        // (name, disabled, available)
         assert!(
             master_state(&[
                 u(CLAUDE, false, true),
@@ -826,7 +804,6 @@ mod tests {
             ])
             .0
         );
-        // A disabled agent neither holds it off nor counts for it.
         assert!(
             master_state(&[
                 u(CLAUDE, false, true),
@@ -835,7 +812,6 @@ mod tests {
             ])
             .0
         );
-        // Nothing enabled: nothing to turn on.
         assert!(
             !master_state(&[
                 u(CLAUDE, true, true),
@@ -904,11 +880,8 @@ mod tests {
             ),
             "{text}"
         );
-        // A server switched off in Settings neither holds the master off nor counts for it.
         assert!(with(&[u("Ollama", false, true), u("Spare", true, false)]).0);
-        // A newly added server is off: the master shows it as not yet included.
         assert!(!with(&[u("Ollama 2", false, false)]).0);
-        // Only servers, none on: nothing custom.
         let (on, text) = master_state(&[u("A", false, false), u("B", false, false)]);
         assert!(!on && !text.starts_with("Custom"), "{text}");
         let (on, _) = master_state(&[u("A", false, true), u("B", false, true)]);

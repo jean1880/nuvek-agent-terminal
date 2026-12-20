@@ -1,29 +1,13 @@
-//! Slash-command registry and typeahead ranking for the composer.
-//!
-//! Pure logic, no UI: trigger detection, the built-in command registry, merging of built-ins with
-//! the agent's own commands and skills, and ranking.
-//!
-//! The ranking is a port of T3 Code's `composerSlashCommandSearch.ts` and the scoring helpers in
-//! `searchRanking.ts` (MIT, see `THIRD_PARTY.md`). Differences: indices count characters rather than
-//! UTF-16 units, and built-in aliases are scored alongside the primary name.
-
 use std::ops::Range;
 
 use crate::caps::{Capabilities, Feature};
 use crate::event::{AgentCommand, AgentCommandKind};
 
-// ---------------------------------------------------------------------------------------------
-// Trigger detection
-// ---------------------------------------------------------------------------------------------
-
 /// What the user is completing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TriggerKind {
-    /// `/command`, only at the start of the prompt.
     Slash,
-    /// `@path`, anywhere at a word boundary.
     File,
-    /// `$skill`, anywhere at a word boundary.
     Skill,
 }
 
@@ -31,11 +15,8 @@ pub enum TriggerKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Trigger {
     pub kind: TriggerKind,
-    /// Text after the sigil, up to the cursor.
     pub query: String,
-    /// Byte range of the sigil plus query: what a completion replaces.
     pub range: Range<usize>,
-    /// Only whitespace precedes the trigger token.
     pub at_prompt_start: bool,
 }
 
@@ -74,10 +55,6 @@ pub fn detect_trigger(text: &str, cursor: usize) -> Option<Trigger> {
     })
 }
 
-// ---------------------------------------------------------------------------------------------
-// Built-in registry
-// ---------------------------------------------------------------------------------------------
-
 /// What the UI does when a built-in is chosen. Built-ins are handled locally and never sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinAction {
@@ -87,15 +64,10 @@ pub enum BuiltinAction {
     Compact,
     Handoff,
     Fork,
-    /// `/compare`: read this thread beside a fork of it (or its source) in a window.
     CompareForks,
-    /// `/images`: every image of the thread and its sub-agents.
     OpenImages,
-    /// `/ask`: ask 2–4 agents the same prompt side by side.
     AskSeveral,
-    /// `/schedule`: create or view scheduled/repeating prompts.
     Schedule,
-    /// `/mode plan|default|accept-edits`; the UI parses the argument.
     SetMode,
     OpenUsage,
     OpenContext,
@@ -273,9 +245,7 @@ pub fn builtins() -> &'static [Builtin] {
 /// Where `/fork` puts the fork, from what follows the command.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ForkPlace {
-    /// No option: in the source's folder, as `/fork` always has.
     Here,
-    /// `/fork worktree`: in a new worktree of its own, from a snapshot of the source's folder.
     Worktree,
 }
 
@@ -327,10 +297,6 @@ pub fn compact_text(caps: &Capabilities) -> Option<String> {
     })
 }
 
-// ---------------------------------------------------------------------------------------------
-// Completion items
-// ---------------------------------------------------------------------------------------------
-
 /// Source of a completion. The derived order is the ranking tie-break: built-in, agent, skill,
 /// saved prompt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -338,13 +304,10 @@ pub enum CompletionKind {
     Builtin,
     Agent,
     Skill,
-    /// One of the user's saved prompts ([`crate::saved_prompts`]): choosing it expands its text
-    /// into the draft, never sends it.
     Saved,
 }
 
 impl CompletionKind {
-    /// Every kind, in ranking order.
     pub const ALL: [CompletionKind; 4] = [
         CompletionKind::Builtin,
         CompletionKind::Agent,
@@ -366,11 +329,9 @@ impl CompletionKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompletionItem {
     pub kind: CompletionKind,
-    /// Bare name, without the sigil.
     pub name: String,
     pub description: String,
     pub hint: Option<String>,
-    /// Text that replaces the trigger range, sigil included, with a trailing space.
     pub insert_text: String,
 }
 
@@ -410,8 +371,6 @@ pub fn completion_items_with(
                 .filter(|b| b.available(driver_caps))
                 .collect();
             items.extend(shown.iter().map(|b| builtin_item(b)));
-            // Shadowing uses every built-in, so a hidden /mcp still masks the agent's /mcp: it
-            // would open a TUI that is not running.
             if trigger.at_prompt_start {
                 for cmd in agent {
                     let name = normalize_name(&cmd.name);
@@ -437,8 +396,6 @@ pub fn completion_items_with(
                     {
                         continue;
                     }
-                    // Pushed under the name it was compared by, so `Review` and `review` are
-                    // one row, and what it inserts follows.
                     items.push(CompletionItem {
                         insert_text: format!("/{name} "),
                         name,
@@ -488,10 +445,6 @@ fn agent_item(
         name,
     }
 }
-
-// ---------------------------------------------------------------------------------------------
-// Ranking (port of T3 Code searchRanking.ts / composerSlashCommandSearch.ts)
-// ---------------------------------------------------------------------------------------------
 
 const NAME_MARKERS: &[char] = &['-', '_', '/'];
 const DESCRIPTION_MARKERS: &[char] = &[' ', '-', '_', '/'];
@@ -578,9 +531,7 @@ fn score_query_match(value: &str, query: &str, bases: &Bases, markers: &[char]) 
     if let Some(base) = bases.boundary {
         let best = markers
             .iter()
-            .filter_map(|m| {
-                char_find(value, &format!("{m}{query}")).map(|i| i + 1) // marker is one char
-            })
+            .filter_map(|m| char_find(value, &format!("{m}{query}")).map(|i| i + 1))
             .min();
         if let Some(index) = best {
             return Some(base + u32::try_from(index * 2).unwrap_or(u32::MAX) + penalty);
@@ -671,8 +622,6 @@ mod tests {
         items.iter().map(|i| i.name.as_str()).collect()
     }
 
-    // --- triggers ---
-
     #[test]
     fn slash_at_prompt_start() {
         let t = detect_trigger("/mo", 3).expect("trigger");
@@ -718,7 +667,6 @@ mod tests {
         let t = detect_trigger("/model rest", 3).expect("trigger");
         assert_eq!(t.query, "mo");
         assert_eq!(t.range, 0..3);
-        // After a space the token is empty or plain text.
         assert!(detect_trigger("/model ", 7).is_none());
     }
 
@@ -729,10 +677,8 @@ mod tests {
         let t = detect_trigger(text, end).expect("trigger");
         assert_eq!(t.query, "café");
         assert_eq!(t.range, 7..end);
-        // Cursor inside the two-byte 'é' (byte 2) and past the end.
         assert!(detect_trigger(text, 2).is_none());
         assert!(detect_trigger(text, end + 1).is_none());
-        // Multibyte whitespace before the token.
         let t = detect_trigger("a\u{3000}$日本", "a\u{3000}$日本".len()).expect("trigger");
         assert_eq!(t.query, "日本");
         assert_eq!(t.range.start, 1 + '\u{3000}'.len_utf8());
@@ -746,8 +692,6 @@ mod tests {
         let bare = detect_trigger("/", 1).expect("bare slash");
         assert_eq!(bare.query, "");
     }
-
-    // --- registry ---
 
     #[test]
     fn registry_has_every_builtin() {
@@ -793,8 +737,6 @@ mod tests {
         caps.compact_command = Some("compress".to_owned());
         assert_eq!(compact_text(&caps).as_deref(), Some("/compress"));
     }
-
-    // --- merging ---
 
     #[test]
     fn terminal_only_and_side_commands_never_shown() {
@@ -915,14 +857,11 @@ mod tests {
         assert_eq!(r.hint.as_deref(), Some("<pr>"));
     }
 
-    // --- ranking ---
-
     #[test]
     fn score_tiers_match_t3() {
         let s = |v: &str, q: &str| score_query_match(v, q, &NAME_BASES, NAME_MARKERS);
         assert_eq!(s("model", "model"), Some(0));
         assert_eq!(s("model", "mo"), Some(2 + 3));
-        // Boundary: "-" at index 3, match at 4 -> 4 + 8 + penalty(8 - 3).
         assert_eq!(s("fix-bug", "bug"), Some(4 + 8 + 4));
         assert_eq!(s("remodel", "mod"), Some(6 + 4 + 4));
         assert_eq!(s("model", "mdl"), Some(100 + 6 + 2 + 2));
@@ -971,7 +910,6 @@ mod tests {
             completion(CompletionKind::Builtin, "aaa"),
             completion(CompletionKind::Agent, "aab"),
         ];
-        // "aa" is a prefix of "aaa" (penalty 1) and of "aab" (penalty 1): all tie.
         let ranked = rank(items, "aa", &[]);
         let order: Vec<(CompletionKind, &str)> =
             ranked.iter().map(|i| (i.kind, i.name.as_str())).collect();
@@ -997,7 +935,6 @@ mod tests {
             &slash("pull"),
         );
         assert_eq!(names(&items), ["review"]);
-        // Name score beats the description score when both match.
         let items = completion_items(builtins(), &[], &Capabilities::claude(), &slash("compact"));
         assert_eq!(names(&items), ["compact"]);
     }
@@ -1062,7 +999,6 @@ mod tests {
                 (CompletionKind::Saved, "tidy"),
             ]
         );
-        // Names differing only in case (or a leading slash) are one row, under the normal name.
         let mixed = [saved("Tidy"), saved("tidy"), saved("/TIDY"), saved("MODEL")];
         let items =
             completion_items_with(builtins(), &[], &mixed, &Capabilities::claude(), &slash(""));
@@ -1072,9 +1008,7 @@ mod tests {
             .map(|i| (i.name.as_str(), i.insert_text.as_str()))
             .collect();
         assert_eq!(tidy, [("tidy", "/tidy ")]);
-        // The built-in keeps its name: no saved row for /model.
         assert_eq!(names(&items).iter().filter(|n| **n == "model").count(), 1);
-        // On a tie, the agent's command comes before the saved prompt of the same name.
         let items = completion_items_with(
             builtins(),
             &agent,
@@ -1084,12 +1018,10 @@ mod tests {
         );
         let order: Vec<CompletionKind> = items.iter().map(|i| i.kind).collect();
         assert_eq!(order[..2], [CompletionKind::Agent, CompletionKind::Saved]);
-        // Not at the start of the prompt: no saved prompts.
         let mut t = slash("");
         t.at_prompt_start = false;
         let items = completion_items_with(builtins(), &[], &prompts, &Capabilities::claude(), &t);
         assert!(items.iter().all(|i| i.kind == CompletionKind::Builtin));
-        // `$` never lists them.
         let skill = Trigger {
             kind: TriggerKind::Skill,
             query: String::new(),
@@ -1104,7 +1036,6 @@ mod tests {
 
     #[test]
     fn every_completion_kind_has_a_badge() {
-        // Exhaustive: a new kind fails to compile here until it has a place in `ALL`.
         let index = |kind: CompletionKind| match kind {
             CompletionKind::Builtin => 0,
             CompletionKind::Agent => 1,

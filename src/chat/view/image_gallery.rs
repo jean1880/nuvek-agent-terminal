@@ -1,8 +1,3 @@
-//! A page of every image in a thread and its sub-agents, newest first: the Changes panel's Images
-//! page, and a dialog where there is no such panel. Each tile opens the viewer among them all,
-//! says who the image came from, and has a link to where it sits in the conversation. It only
-//! draws the list [`super::thread_images`] gives it.
-
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
@@ -18,19 +13,14 @@ use super::model::ThreadImage;
 
 /// What a tile asks for.
 pub enum Ask {
-    /// The viewer on this image, over the given widget.
     Open(gtk4::Widget),
-    /// The place in the conversation this image sits in.
     Context,
-    /// Take this image off the page.
     Dismiss,
-    /// Put it back (Undo of a dismissal).
     Restore,
 }
 
 pub type OnAsk = Rc<dyn Fn(Ask, &ThreadImage)>;
 
-/// A tile's side on the page.
 const TILE: i32 = 148;
 
 pub struct ImageGallery {
@@ -41,7 +31,6 @@ pub struct ImageGallery {
     count: gtk4::Label,
     restore: gtk4::Button,
     failed: adw::StatusPage,
-    /// What the grid holds, in the thread's order (the grid itself is newest first).
     all: RefCell<Vec<ThreadImage>>,
     ask: OnAsk,
 }
@@ -50,7 +39,6 @@ pub struct ImageGallery {
 #[derive(Debug, Clone, Copy)]
 pub struct OpenedFrom<'a> {
     pub worker: Option<&'a str>,
-    /// The worker's run, when known.
     pub run: Option<&'a ImageRun>,
     pub item: &'a str,
 }
@@ -124,7 +112,6 @@ impl ImageGallery {
             .margin_bottom(8)
             .build();
         grid.update_property(&[gtk4::accessible::Property::Label("Images in this thread")]);
-        // The scroller holds the grid itself: only then does it draw just the tiles on show.
         let scroller = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .vexpand(true)
@@ -185,7 +172,6 @@ impl ImageGallery {
             let Some(item) = obj.downcast_ref::<gtk4::ListItem>() else {
                 return;
             };
-            // The tile and its buttons take the focus and the keys; the item is only a place.
             item.set_activatable(false);
             let holder = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
             holder.set_halign(gtk4::Align::Center);
@@ -255,7 +241,6 @@ impl ImageGallery {
         self.restore.set_visible(dismissed > 0);
         self.restore
             .set_label(&format!("Show Dismissed ({dismissed})"));
-        // Everything put away is offered back, though nothing else is left to see.
         self.pages
             .set_visible_child_name(if all.is_empty() && dismissed == 0 {
                 "empty"
@@ -423,12 +408,9 @@ pub(crate) mod tests {
         };
         assert_eq!(at(None, "c", &e), Some(3));
         assert_eq!(at(None, "a", &e), Some(0));
-        // A worker's ids are its own: the same id there is another item.
         assert_eq!(at(Some("w"), "a", &e), Some(1));
-        // The item is gone: the conversation's first copy.
         assert_eq!(at(None, "gone", &e), Some(0));
         assert_eq!(at(Some("w"), "b", &"f".repeat(64)), None);
-        // The same id and image in two runs: the run it was opened from.
         let run = |generation| ImageRun {
             generation,
             run: None,
@@ -479,7 +461,6 @@ pub(crate) mod tests {
         assert_eq!(gallery.page(), "failed");
         gallery.refresh(&[], 0);
         assert_eq!(gallery.page(), "empty");
-        // Everything dismissed: nothing to see, but the way back.
         gallery.refresh(&[], 2);
         assert_eq!(gallery.page(), "images");
         assert_eq!(
@@ -513,7 +494,6 @@ pub(crate) mod tests {
             "tiles are drawn"
         );
         crate::testutil::settle(&ctx);
-        // The grid draws the tiles on show and a few around them, not all.
         assert!(
             tiles(&gallery) < 1000,
             "only the tiles on show are drawn: {} of 3000",
@@ -528,7 +508,6 @@ pub(crate) mod tests {
             grid.upcast_ref(),
             "Images in this thread"
         ));
-        // The newest is first, and a later one is put in front without rebuilding the rest.
         let item_at = |g: &ImageGallery, i: u32| {
             g.store
                 .item(i)
@@ -544,11 +523,9 @@ pub(crate) mod tests {
         gallery.refresh(&all, 0);
         assert_eq!(gallery.store.n_items(), 3001);
         assert_eq!(item_at(&gallery, 1), newest, "kept, not rebuilt");
-        // A failure keeps what is drawn and says so.
         gallery.fail("busy");
         assert_eq!(gallery.page(), "images");
         assert!(gallery.count.text().contains("busy"));
-        // The first tile's links.
         let first = crate::testutil::find_by_class::<gtk4::Button>(
             gallery.root.upcast_ref(),
             "gallery-context",
@@ -569,7 +546,6 @@ pub(crate) mod tests {
         first.emit_clicked();
         assert_eq!(*asked.borrow(), [("context", "new".to_owned())]);
         asked.borrow_mut().clear();
-        // Dismissing asks, and offers Undo; the page then lists one fewer.
         dismiss.emit_clicked();
         assert_eq!(*asked.borrow(), [("dismiss", "new".to_owned())]);
         let gone = all.pop().expect("newest");
@@ -582,7 +558,6 @@ pub(crate) mod tests {
             gallery.restore.label().as_deref(),
             Some("Show Dismissed (1)")
         );
-        // Restored, it goes back where it was.
         all.push(gone);
         gallery.refresh(&all, 0);
         assert_eq!(gallery.store.n_items(), 3001);

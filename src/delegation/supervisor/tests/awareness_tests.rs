@@ -1,5 +1,3 @@
-//! A worker that put a request to the user shows as waiting until the last one is settled; a
-//! stopped turn and an exited process take their requests with them, a failed turn does not.
 use super::*;
 use agent_core::event::{
     Decision, Envelope, Event, Question, QuestionSource, ResponseCapability, TurnState,
@@ -164,7 +162,6 @@ fn a_failed_turn_keeps_a_background_request() {
             "waiting",
             "waiting wins over the failed turn while the request is open"
         );
-        // Another turn starts before the request is answered: still waiting.
         {
             let mut state = sup.state.borrow_mut();
             let w = state.workers.get_mut(&worker).unwrap();
@@ -240,7 +237,6 @@ fn a_resolution_from_an_earlier_run_still_settles_its_request() {
         let run_a = sup.scope(&worker).expect("scope");
         sup.on_child_envelope(&worker, run_a.clone(), approval("a"), 1, false);
         assert_eq!(state_of(&sup, &worker), "waiting");
-        // A later run is reserved in the same process before the answer is committed.
         {
             let mut state = sup.state.borrow_mut();
             let w = state.workers.get_mut(&worker).unwrap();
@@ -280,7 +276,6 @@ fn a_request_of_an_earlier_process_does_not_make_a_new_one_wait() {
         let (_dir, sup, root) = harness();
         let worker = running_worker(&sup, &root, "rotation").await;
         feed(&sup, &worker, question("q1"));
-        // The process was replaced without its exit being seen.
         {
             let mut state = sup.state.borrow_mut();
             let w = state.workers.get_mut(&worker).unwrap();

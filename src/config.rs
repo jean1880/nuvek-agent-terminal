@@ -1,5 +1,3 @@
-// How a profile's `session_store` is laid out; defined with the readers in
-// `agent-kit` and re-exported so config and the app keep their old path.
 pub use agent_kit::difftool::DiffTool;
 pub use agent_kit::editor::EditorTool;
 pub use agent_kit::merge::MergeMethod;
@@ -31,9 +29,6 @@ impl std::fmt::Display for CliClient {
 }
 
 impl CliClient {
-    /// All choices in display order; the index matches the settings dropdown.
-    /// Built from this rather than a hand-written index match in both directions,
-    /// which is what let the dropdown and the enum drift apart.
     pub const ALL: [CliClient; 4] = [
         CliClient::Auto,
         CliClient::Gemini,
@@ -52,125 +47,54 @@ impl CliClient {
 pub struct Profile {
     #[serde(default)]
     pub local: agent_core::local_context::LocalProfileOptions,
-    /// Stable opaque identity, `^[a-z0-9-]{1,64}$` (see [`new_profile_id`]). Unlike `name` it
-    /// survives a rename and a reorder, so anything that must keep pointing at this profile
-    /// refers to it by id. Absent in older files: migration assigns one, once, and persists it.
-    /// This is configuration identity, not a secret or a token.
     #[serde(default)]
     pub id: String,
-    /// Shown in the settings dropdown and the new-tab menu. Also the key that
-    /// `default_profile` refers to, so it must be unique.
     pub name: String,
-    /// The command to exec. Resolved against PATH, common install directories,
-    /// and the user's interactive shell.
     pub command: String,
-    /// Extra arguments appended to the command.
     #[serde(default)]
     pub args: Vec<String>,
-    /// Where to root sessions for this profile. `None` falls back to the global
-    /// starting directory, which itself falls back to `$HOME`.
     #[serde(default)]
     pub dir: Option<String>,
-    /// A shell file sourced in a subshell whose exported environment is merged
-    /// into the session's. This is the only safe shape for the old
-    /// "startup script" idea: the file must contribute environment, never bytes
-    /// written to the TTY, because output before `exec` breaks the CLI's
-    /// terminal handshake.
     #[serde(default)]
     pub env_file: Option<String>,
-    /// Arguments that resume a specific session, appended after `args`, with
-    /// `{id}` standing for the session ID — `["--resume", "{id}"]` for Claude.
-    /// `None` or empty means this profile cannot resume a session.
     #[serde(default)]
     pub resume_args: Option<Vec<String>>,
-    /// Where this CLI keeps its session transcripts, as `<id>.jsonl` directly
-    /// inside it or one directory down. Used to find the directory a session
-    /// must be resumed from: a CLI that scopes sessions per project cannot see
-    /// one from anywhere else. Each record may carry a `cwd`; the first wins.
     #[serde(default)]
     pub session_store: Option<String>,
-    /// A JSON pointer (RFC 6901) to a session's title inside a transcript
-    /// record, e.g. `/aiTitle`. Used by the session browser; the latest match
-    /// wins, because a CLI may retitle a session as it goes. `None` lists
-    /// sessions by ID.
     #[serde(default)]
     pub session_title: Option<String>,
-    /// How `session_store` is laid out. See [`SessionFormat`].
     #[serde(default)]
     pub session_format: SessionFormat,
-    /// Arguments that start a *new* session under an ID the terminal chooses,
-    /// with `{id}` standing for it — `["--session-id", "{id}"]` for Claude.
-    /// Knowing the ID up front is what lets the terminal find the transcript of
-    /// a session it started, for quota detection and hand-off briefs.
     #[serde(default)]
     pub session_id_args: Option<Vec<String>>,
-    /// Arguments that start an interactive session with an initial prompt, with
-    /// `{prompt}` standing for it — `["{prompt}"]` for Claude. Used to hand a
-    /// task over from another profile. `None` or empty: cannot take a hand-off.
     #[serde(default)]
     pub prompt_args: Option<Vec<String>>,
-    /// Case-insensitive text that, seen near the bottom of the screen, means the
-    /// CLI has run out of quota. The fallback for a CLI whose transcript carries
-    /// no structured signal; Claude's is read from the transcript instead.
     #[serde(default)]
     pub limit_markers: Option<Vec<String>>,
-    /// 3.0 chat threads: the model a new thread on this agent starts with.
-    /// `None` leaves it to the CLI's own default. Set from Preferences → Agents.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_model: Option<String>,
-    /// 3.0 chat threads: the interaction mode a new thread starts in.
-    /// `None` means ask before edits and commands.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_mode: Option<agent_core::adapter::Mode>,
-    /// 3.0 chat threads: the reasoning effort a new thread asks for, where the
-    /// agent supports one. `None` leaves it to the CLI.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_effort: Option<String>,
-    /// Hides this agent from the new-thread choices. Stored as `disabled`, not
-    /// `enabled`, so a profile written by 2.x (which has neither) stays usable.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub disabled: bool,
-    /// Opt in to supervised cross-agent delegation, as a parent and as a child target.
-    /// Existing profiles remain unavailable until the user enables them in Settings.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub available_for_delegation: bool,
-    /// The chat agent this profile was made for, recorded by Preferences → Agents (and
-    /// [`new_agent_profile`]) so a command whose file name is not the agent's (a half-typed
-    /// name, `claude-nightly`) keeps the profile that agent's. `None` (hand-written and older
-    /// profiles): judged by the command's file name alone. See [`profile_driver`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub driver: Option<agent_core::adapter::Driver>,
-    /// 3.0 chat threads: the local or self-hosted model server (Ollama, LM Studio, LiteLLM) this
-    /// profile's Claude or Codex runs on instead of its vendor's. `None`: the vendor's own. A
-    /// provider that cannot be used refuses the start; it never falls back to the vendor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<agent_core::provider::ModelProvider>,
-    /// Whether the models on this profile's model server cost nothing per token, so other agents
-    /// should prefer them when they fit a task (`cross_agent_capabilities` reports it as `cost`).
-    /// `None` follows the server's kind ([`agent_core::provider::ProviderKind::free_by_default`]).
-    /// Only a profile with a server has a cost to set: a vendor's is always metered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub free_to_run: Option<bool>,
-    /// A Local server's headroom probe: a command printing one number (free GPU memory, say)
-    /// and the reading under which the server counts as busy, so delegation prefers another
-    /// agent meanwhile. `None`: no probe, and the server's headroom follows its cost alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub headroom_probe: Option<agent_core::headroom_probe::HeadroomProbe>,
-    /// Optional explicit stdio MCP server definitions and exact tool allowlists granted to
-    /// delegated Claude children launched from this profile. Empty by default.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub child_mcp_servers: Vec<agent_core::delegation::launch::ChildMcpServer>,
-    /// Whether delegated Claude and Codex workers launched from this profile inherit the user's
-    /// MCP servers: Claude's from `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json`) and
-    /// `.mcp.json`, Codex's from `$CODEX_HOME/config.toml`. On by default; turn off to give
-    /// delegated workers only `agent_terminal` (plus any explicit `child_mcp_servers`).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub share_mcp_with_workers: bool,
 }
 
-/// A blank profile with a fresh id, so the invariant holds for `..Profile::default()` too.
-/// (Serde's default for an absent `id` is the empty string, not this: migration relies on
-/// seeing it empty.)
 impl Default for Profile {
     fn default() -> Self {
         Profile {
@@ -275,8 +199,6 @@ pub fn new_agent_profile(driver: agent_core::adapter::Driver) -> Profile {
         ..Profile::default()
     };
     if agent_core::provider::required(driver) {
-        // A model server the user has not set up yet: off until switched on in Settings, so
-        // no menu offers it to someone without a server, and an Ollama on this machine first.
         profile.disabled = true;
         profile.provider = Some(agent_core::provider::ModelProvider::new(
             agent_core::provider::ProviderKind::Ollama,
@@ -378,7 +300,6 @@ pub fn agent_settings_model(
         agent_core::adapter::Driver::Claude => claude_settings_model(home),
         agent_core::adapter::Driver::Agy => agy_settings_model(home),
         agent_core::adapter::Driver::Codex => codex_settings_model(home),
-        // It has no settings file of its own: its model is the profile's or the server's.
         agent_core::adapter::Driver::Local => None,
     }
 }
@@ -640,9 +561,9 @@ fn default_profiles() -> Vec<Profile> {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 #[serde(tag = "type", rename_all = "lowercase")]
 pub enum IndicatorSource {
-    /// Non-empty file contents mean "warn"; the contents are the detail.
-    File { path: String },
-    /// A non-zero exit means "warn"; stdout is the detail.
+    File {
+        path: String,
+    },
     Command {
         argv: Vec<String>,
         #[serde(default = "default_indicator_timeout")]
@@ -658,14 +579,8 @@ fn default_indicator_timeout() -> u64 {
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum IndicatorAction {
-    /// Show the detail in a dialog.
     #[default]
     ShowOutput,
-    /// Show the detail, with an explicit button to type it into the session.
-    ///
-    /// Deliberately still a preview: this writes unreviewed content into a live
-    /// agent's stdin, which is tolerable for a source you hard-coded yourself and
-    /// not for one anybody can configure.
     SendToTerminal,
 }
 
@@ -680,7 +595,6 @@ pub struct Indicator {
     #[serde(alias = "name")]
     pub label: String,
     pub source: IndicatorSource,
-    /// How often to re-check. `None` checks once at startup.
     #[serde(default)]
     pub refresh_secs: Option<u64>,
     #[serde(default = "default_icon_ok", alias = "icon")]
@@ -703,18 +617,13 @@ fn default_icon_unknown() -> String {
     "at-dialog-question-symbolic".to_string()
 }
 
-/// Ceiling on header indicators, so a config edit cannot fill the header bar.
 pub const MAX_INDICATORS: usize = 5;
 
 /// The app's colours: the desktop's own, or one of the bundled palettes.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemeChoice {
-    /// No colours of its own: everything comes from the desktop's GTK theme (light or dark, its
-    /// accent, any `gtk.css`), and follows it when it changes. See `crate::palette`.
     System,
-    /// The app's own palette. Was named after Antigravity, the CLI the app first drove; the old
-    /// name still loads.
     #[default]
     #[serde(alias = "antigravity")]
     AgentTerminal,
@@ -729,18 +638,13 @@ pub enum ThemeChoice {
     GruvboxLight,
     OneLight,
     GithubLight,
-    /// No colours of its own: the light member of the pair (`theme_light`) while the desktop
-    /// prefers light, the dark one (`theme_dark`) while it prefers dark, switching when the
-    /// desktop does. Never forces libadwaita's colour scheme. See `crate::palette`.
     Automatic,
 }
 
 /// The two schemes [`ThemeChoice::Automatic`] switches between.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemePair {
-    /// A light scheme (`is_light() == Some(true)`).
     pub light: ThemeChoice,
-    /// A dark scheme (`is_light() == Some(false)`).
     pub dark: ThemeChoice,
 }
 
@@ -847,7 +751,6 @@ impl std::fmt::Display for ThemeChoice {
 }
 
 impl ThemeChoice {
-    /// All choices in display order; the index matches the settings dropdown.
     pub const ALL: [ThemeChoice; 14] = [
         ThemeChoice::System,
         ThemeChoice::AgentTerminal,
@@ -910,197 +813,86 @@ pub struct TerminalConfig {
     pub local_defaults: agent_core::local_context::LocalDefaults,
     pub scrollback_lines: u32,
     pub font_scale: f64,
-    /// Superseded by `profiles`/`default_profile` in 2.0. Still parsed so a 1.x
-    /// config keeps its chosen client across the upgrade; see [`Self::normalize`].
     pub cli_client: CliClient,
     pub starting_directory: String,
     #[serde(deserialize_with = "tolerant_theme")]
     pub theme: ThemeChoice,
-    /// The light member of the Automatic pair: always a light scheme.
     #[serde(deserialize_with = "tolerant_light_theme")]
     pub theme_light: ThemeChoice,
-    /// The dark member of the Automatic pair: always a dark scheme.
     #[serde(deserialize_with = "tolerant_dark_theme")]
     pub theme_dark: ThemeChoice,
-    /// The sessions offered in Settings and the new-tab menu.
     pub profiles: Vec<Profile>,
-    /// Which profile to launch. `None` means "use the first one whose command is
-    /// actually installed", the behaviour the old `CliClient::Auto` had.
     pub default_profile: Option<String>,
-    /// Pango font description for the terminal. Was a hard-coded constant while
-    /// the *scale* was configurable, which is an odd place to draw the line.
     pub font: String,
     pub cursor_shape: CursorShapeChoice,
     pub cursor_blink: bool,
-    /// Send a desktop notification when a background tab rings the bell — which
-    /// is how a CLI announces it has finished and wants attention.
     pub notify_on_bell: bool,
-    /// Send a desktop notification, with a hand-off button, when a session
-    /// runs out of quota. On by default, unlike the bell: it is rare, and it
-    /// means work has stopped.
     pub notify_on_quota: bool,
-    /// Allow scheduled and repeating prompts to run automatically while Agent Terminal is open.
     #[serde(default = "default_true")]
     pub schedules_enabled: bool,
-    /// Send a desktop notification when a scheduled prompt runs in a background tab.
     #[serde(default = "default_true")]
     pub notify_scheduled: bool,
-    /// Tell a screen reader, through the window's live regions, when a turn finishes or fails,
-    /// a thread asks for approval, or an error arrives (`agent_core::a11y_announce`). On by
-    /// default (an older config opts in): with no screen reader running nothing is heard.
     pub announce_events: bool,
-    /// Ask GitHub, in the background a few seconds after startup, whether a newer release is
-    /// out; one found marks the window menu. On by default (an older config opts in); off, the
-    /// app connects to nothing unless "Check for Updates…" is picked.
     pub check_updates_on_startup: bool,
-    /// A thread whose agent hit its usage limit continues on its own once the limit resets: its
-    /// process is started again if needed and the app asks it to carry on. On by default (an
-    /// older config opts in); a thread's "Don't continue" cancels one wait.
     pub continue_after_limit: bool,
-    /// When a thread offers to compact or continue in a new thread: the percentage of its
-    /// context used (60, 75 or 90; 0 never offers). Once per thread each time it crosses it;
-    /// the header's bar turns amber at the same point. 75 by default (an older config opts in).
     #[serde(
         serialize_with = "serialize_context_warning",
         deserialize_with = "tolerant_context_warning"
     )]
     pub context_warning: agent_core::context_meter::ContextWarning,
-    /// Warn (a toast, once a period and level) when the real money spent today or this month
-    /// reaches 80 % and then all of its warning amount: metered turns and a plan's extra usage
-    /// in US dollars, never a plan's list price. Off by default. Nothing is ever stopped.
     pub spend_warn_enabled: bool,
-    /// Today's warning amount in US dollars; `None` warns of nothing for the day.
     pub spend_warn_daily: Option<f64>,
-    /// This month's warning amount in US dollars; `None` warns of nothing for the month.
     pub spend_warn_monthly: Option<f64>,
-    /// Reopen the previous window's tabs on launch. Off by default: a restored
-    /// tab gets its directory and profile back but starts a fresh conversation,
-    /// so by default it only multiplies blank sessions.
     pub restore_session: bool,
-    /// Snapshot a tab's git working tree into a hidden ref when a turn ends,
-    /// so each turn can be diffed. On by default: a history only helps if it
-    /// was already being kept when something went wrong. See `crate::git`.
     pub checkpoints: bool,
-    /// Whether new tabs open with the diff panel showing. Set by toggling it.
     pub diff_panel_visible: bool,
-    /// Where New Tab in Worktree puts worktrees, as `<root>/<repo>/<branch>`.
-    /// Blank means a hidden sibling of the repository,
-    /// `<parent>/.<repo>.worktrees/<branch>`.
     pub worktree_root: String,
-    /// Default merge strategy used by "Merge into …" for worktree threads.
     #[serde(default)]
     pub default_merge_method: MergeMethod,
-    /// Header-bar status lights. Empty by default: this is an extension point,
-    /// not a feature every user wants.
     pub indicators: Vec<Indicator>,
-    /// Optional command executed when an agent turn ends (on output quiescence).
-    /// Executed asynchronously in the background. `{id}` expands to the session ID if known,
-    /// `{dir}` expands to the tab's working directory.
     #[serde(default)]
     pub turn_command: Option<Vec<String>>,
-    /// 3.0: the external diff tool the file-change cards' and the diff panel's "Open in …"
-    /// buttons launch. `None` (the default, and what 2.x and early 3.0 configs read as) hides
-    /// the buttons. See [`DiffTool`] for the argv template.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diff_tool: Option<DiffTool>,
-    /// The external editor the file-change cards' and the diff panel's "Open in …" buttons open
-    /// a file in, at a line. `None` (the default) opens the system's handler for the file, which
-    /// cannot jump to a line. See [`EditorTool`] for the argv template.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editor: Option<EditorTool>,
-    /// 3.0: a file-change card opens its diff as soon as the edit completes, instead of
-    /// waiting for "View diff". Off by default; cards replayed from history stay collapsed.
     pub diffs_expanded: bool,
-    /// Environment variables removed from a spawned session's environment.
-    /// A trailing `*` matches by prefix. See [`default_clear_env`].
     pub clear_env: Vec<String>,
-    /// 3.0: the agent new chat threads start on. `None` follows the default
-    /// profile when it is Claude or agy, else the first installed of the two.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_agent: Option<agent_core::adapter::Driver>,
-    /// 3.0: whether the thread sidebar is collapsed. Follows its toggle.
     pub sidebar_collapsed: bool,
-    /// The Threads sidebar's width in pixels, as last dragged. `None` sizes it to the window.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sidebar_width: Option<u32>,
-    /// The Changes panel's width in pixels, as last dragged. `None` sizes it to the page.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changes_width: Option<u32>,
-    /// Open the window as soon as it is ready, without the logo intro. Off by default: the
-    /// splash then plays in full (at least `loading::SPLASH_MIN_MS`) even when everything
-    /// loaded at once. On: a skeleton of the window shows only while it really is loading.
     pub skip_load_animation: bool,
-    /// Reopen the chat threads open at the last close, showing the one that was in view. Off
-    /// by default: the window starts with no thread open, the sidebar listing them all.
     pub reopen_last_thread: bool,
-    /// List the agents' own recent sessions (started in a terminal, or by another tool) as
-    /// threads in the sidebar, with a toast saying how many were added. On by default (an older
-    /// config opts in); off, the startup scan of the agents' session files does not run.
     #[serde(default = "default_true")]
     pub list_outside_sessions: bool,
-    /// Automatically approve tools matching pattern rules (wildcards/prefixes).
     #[serde(default = "default_true")]
     pub pattern_auto_approval: bool,
-    /// When adding an approval rule, prompt to confirm or loosen the pattern.
     #[serde(default = "default_true")]
     pub confirm_rule_modification: bool,
-    /// Offer quick replies under a Codex or agy reply that ends with a question and a short
-    /// list of choices (`agent_core::question_extract`). On by default; "Don't suggest these"
-    /// on the chips turns it off.
     #[serde(default = "default_true")]
     pub suggest_quick_replies: bool,
-    /// A delegated Claude or Codex worker in its own worktree, in a writing mode and allowed to
-    /// run commands, runs them in its agent's own sandbox without asking (limited to the
-    /// worktree; network only if its parent allowed it); a command that would leave the sandbox
-    /// still asks. Read when a worker is spawned, so a change applies to workers spawned after
-    /// it. On by default (an older config opts in); off, every worker command asks.
     #[serde(default = "default_true")]
     pub worker_sandboxed_commands: bool,
-    /// Extra files in `permissions.toml` form that "Import Agent Permissions" reads and "Export"
-    /// writes, beside the agents' own settings files. Empty by default: the app names no
-    /// project's layout. Paths are absolute or start with `~/`; see
-    /// [`parse_permission_sources`].
     pub permission_sources: Vec<String>,
-    /// The model tag file `cross_agent_capabilities` reads (what each model is good for; format in
-    /// `agent_core::model_tags`). `None` (the default, and what older configs read as) is
-    /// `<config dir>/model-tags.json`; a set path is absolute or starts with `~/`. A missing file
-    /// only means models carry no tags.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model_tags_path: Option<String>,
-    /// The user's own tag file, which only the app writes (Settings → Agents → Model Tags and
-    /// `agent-terminal tags`) and which goes over [`Self::model_tags_path`]'s file and the
-    /// built-in tags. `None` is `<config dir>/model-tags.user.json`; a set path is absolute or
-    /// starts with `~/`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub user_model_tags_path: Option<String>,
-    /// The machines New Terminal Thread on Another Machine offers, reached with the user's own
-    /// `ssh` (Settings → General → Remote Machines). Empty by default (and in older files).
     pub remote_hosts: Vec<agent_core::remote::RemoteHost>,
-    /// The user's saved prompts, offered after `/` in a thread's composer and expanded into the
-    /// draft (`agent_core::saved_prompts`). Empty by default (and in older files), and not
-    /// written while empty. Kept as the user wrote them: one that is not valid stays in the
-    /// file, only not offered.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub saved_prompts: Vec<agent_core::saved_prompts::SavedPrompt>,
-    /// Set when this process found no settings file at all (none from a pre-rename release
-    /// either): a first start, which offers the setup walkthrough. Not persisted.
     #[serde(skip)]
     first_run: std::cell::Cell<bool>,
-    /// The file as this process last read or wrote it, so a hand edit made in
-    /// between can be told apart from its own writes. Not persisted.
     #[serde(skip)]
     disk_stamp: std::cell::Cell<Option<DiskStamp>>,
-    /// Set while writing would destroy something the user has not got another
-    /// copy of: an unusable file that could not be copied aside, or a hand
-    /// edit in progress that does not parse yet. Cleared by loading a good
-    /// file. Not persisted.
     #[serde(skip)]
     save_blocked: std::cell::Cell<bool>,
-    /// The outside version a save was last refused over, so it is reported once. Not persisted.
     #[serde(skip)]
     refused_stamp: std::cell::Cell<Option<DiskStamp>>,
-    /// Set when [`Self::normalize`] gave a profile an id (a migration, or a repair), so the
-    /// loader persists the result once. Not persisted.
     #[serde(skip)]
     ids_assigned: std::cell::Cell<bool>,
 }
@@ -1128,11 +920,8 @@ pub fn parse_permission_sources(text: &str) -> Result<Vec<String>, String> {
 /// What a free-text settings row does with its text ([`field_change`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FieldChange<T> {
-    /// The text does not parse: show why. The saved value stays in use.
     Invalid(String),
-    /// Valid, and nothing is to be written now.
     Keep,
-    /// Valid and different from the saved value: write it.
     Persist(T),
 }
 
@@ -1195,22 +984,16 @@ fn disk_stamp(path: &Path) -> Option<DiskStamp> {
 
 /// What [`TerminalConfig::check_disk`] found.
 pub enum DiskChange {
-    /// The file is as this process last saw it (or is absent).
     Unchanged,
-    /// Changed elsewhere, and valid: the settings as they now stand.
     Updated(Box<TerminalConfig>),
-    /// Changed elsewhere, and unusable. Saving is suspended until it is fixed,
-    /// so an edit in progress is not overwritten; the text says so.
     Invalid(String),
 }
 
-/// Why the last load fell back to defaults, or a save was refused, for the UI to report once.
 #[cfg(not(test))]
 static LOAD_PROBLEM: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 #[cfg(test)]
 thread_local! {
-    // Parallel config fixtures must not open a modal in the unrelated GTK window test.
     static LOAD_PROBLEM: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
@@ -1262,8 +1045,6 @@ fn keep_copy(path: &Path, tag: &str) -> Option<PathBuf> {
             .find(|p| fs::read(p).is_ok_and(|kept| kept == content))
     });
     if let Some(existing) = existing {
-        // An older build wrote its copies with the umask (0644): narrow one before reusing it.
-        // A copy that cannot be narrowed is not reused; a fresh private one is written.
         if make_private(&existing) {
             return Some(existing);
         }
@@ -1273,8 +1054,6 @@ fn keep_copy(path: &Path, tag: &str) -> Option<PathBuf> {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
     let copy = path.with_file_name(format!("{prefix}{nanos}"));
-    // The config can hold tokens (profile env, indicator commands): the copy is as private as
-    // the file it keeps, never left to the umask.
     match agent_kit::fsutil::write_private_atomic(&copy, &content) {
         Ok(()) => Some(copy),
         Err(err) => {
@@ -1308,7 +1087,6 @@ fn make_private(path: &Path) -> bool {
     let Ok(meta) = file.metadata() else {
         return false;
     };
-    // A second link is another path to the same inode: its mode is not this copy's to change.
     if !meta.file_type().is_file()
         || meta.uid() != agent_kit::fsutil::effective_uid()
         || meta.nlink() != 1
@@ -1322,9 +1100,6 @@ fn make_private(path: &Path) -> bool {
 }
 
 thread_local! {
-    /// [`TerminalConfig::suggest_quick_replies`] as the running app has it, for the chat session
-    /// that decides whether to offer chips (it has no window to ask). The window keeps it in
-    /// step with its settings; on until told otherwise, so a test sees the default.
     static QUICK_REPLIES: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
 }
 
@@ -1375,7 +1150,6 @@ fn is_true(v: &bool) -> bool {
 /// own string table, and each identifies a session or connects to one.
 pub fn default_clear_env() -> Vec<String> {
     [
-        // "I am running inside an agent session", and which one.
         "CLAUDECODE",
         "CLAUDE_CODE_ENTRYPOINT",
         "CLAUDE_CODE_SESSION_ID",
@@ -1386,12 +1160,9 @@ pub fn default_clear_env() -> Vec<String> {
         "CLAUDE_CODE_REMOTE_SESSION_UUID",
         "CLAUDE_SESSION_ID",
         "CLAUDE_PID",
-        // Handles onto the parent session — a socket and its token. Inheriting
-        // these points the new session's IPC at the old session.
         "CLAUDE_CODE_MESSAGING_SOCKET",
         "CLAUDE_CODE_MESSAGING_TOKEN",
         "CLAUDE_CODE_SESSION_ACCESS_TOKEN",
-        // How the parent was started, and what it was doing.
         "CLAUDE_CODE_EXECPATH",
         "CLAUDE_CODE_PROCESS_WRAPPER",
         "CLAUDE_CODE_SPAWN_TIMESTAMP_MS",
@@ -1427,7 +1198,6 @@ impl std::fmt::Display for CursorShapeChoice {
 }
 
 impl CursorShapeChoice {
-    /// All choices in display order; the index matches the settings dropdown.
     pub const ALL: [CursorShapeChoice; 3] = [
         CursorShapeChoice::Block,
         CursorShapeChoice::Ibeam,
@@ -1501,7 +1271,6 @@ impl Default for TerminalConfig {
 /// One restored tab: which profile it ran and where.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct SessionTab {
-    /// `None` means the tab ran whatever auto-detection resolved.
     #[serde(default)]
     pub profile: Option<String>,
     pub dir: String,
@@ -1516,8 +1285,6 @@ pub struct SessionState {
 }
 
 impl SessionState {
-    /// Ceiling on restored tabs. A corrupt or hand-edited session file must not
-    /// be able to spawn an unbounded number of PTYs at launch.
     pub const MAX_TABS: usize = 20;
 
     fn path() -> PathBuf {
@@ -1614,7 +1381,6 @@ impl TerminalConfig {
     /// process-global state, the same way CLI detection takes its environment as
     /// parameters.
     fn config_home_from(xdg_config_home: Option<String>, home: Option<String>) -> PathBuf {
-        // An empty or relative value counts as unset, per the specification.
         if let Some(dir) = xdg_config_home.filter(|d| Path::new(d).is_absolute()) {
             return PathBuf::from(dir);
         }
@@ -1692,9 +1458,6 @@ impl TerminalConfig {
             return config;
         }
         if !path.exists() && legacy_path.exists() {
-            // Only a legacy file that actually parses is adopted. Writing
-            // defaults to the new path in its place would make fixing the old
-            // file afterwards pointless, since the new one wins from then on.
             match Self::read_config(legacy_path) {
                 Ok(Some(migrated)) => {
                     warn!(
@@ -1707,8 +1470,6 @@ impl TerminalConfig {
                 }
                 Ok(None) => {}
                 Err(problem) => {
-                    // Saving now would create the new file and end the chance
-                    // to adopt the old one, so nothing is saved this run.
                     report_load_problem(format!(
                         "Your previous settings at {} {problem}, so defaults are in use and \
                          nothing will be saved this session. Fix that file and relaunch to \
@@ -1735,11 +1496,8 @@ impl TerminalConfig {
             self.profiles = default_profiles();
         }
 
-        // A hand-edited text scale is held to the range the setting offers, as a zoom is: a
-        // scale of 0 would leave no readable text to fix it from.
         self.font_scale = crate::style::clamp_text_scale(self.font_scale);
 
-        // Migrate "Agy" profile name to "Antigravity" if "Antigravity" is not already defined.
         if !self.profiles.iter().any(|p| p.name == "Antigravity") {
             for profile in &mut self.profiles {
                 if profile.name == "Agy" {
@@ -1751,10 +1509,6 @@ impl TerminalConfig {
             }
         }
 
-        // Names are the key every menu and action looks a profile up by, so a
-        // second "Claude" would be unreachable. Renamed rather than dropped:
-        // the next save writes this list back, and dropping would delete it.
-        // A new name must not collide with one a later profile already has.
         let mut taken: std::collections::HashSet<String> =
             self.profiles.iter().map(|p| p.name.clone()).collect();
         let mut seen = std::collections::HashSet::new();
@@ -1775,9 +1529,6 @@ impl TerminalConfig {
 
         self.repair_profile_ids();
 
-        // Profiles saved by an older release lack whatever came after it —
-        // resume, the browser's title pointer, hand-off — so a persisted
-        // Claude or Agy profile would otherwise never gain them.
         for profile in &mut self.profiles {
             apply_known_settings(profile);
         }
@@ -1790,9 +1541,6 @@ impl TerminalConfig {
             }
         }
 
-        // A default_profile naming something that no longer exists would silently
-        // fall through to auto-detection; say so rather than leaving the user to
-        // wonder why their choice was ignored.
         if let Some(name) = &self.default_profile {
             if !self.profiles.iter().any(|p| &p.name == name) {
                 warn!("Configured default profile '{name}' does not exist; using auto-detection");
@@ -1800,8 +1548,6 @@ impl TerminalConfig {
             }
         }
 
-        // A saved prompt that is not valid stays in the file (it is the user's text) but is not
-        // offered; say which, once per load.
         let problems = agent_core::saved_prompts::problems(
             &self.saved_prompts,
             agent_core::commands::builtins(),
@@ -1816,8 +1562,6 @@ impl TerminalConfig {
             }
         }
 
-        // A hand-edited machine whose name could reach ssh as an option, or that is listed
-        // twice, is never offered.
         let mut aliases = std::collections::HashSet::new();
         self.remote_hosts.retain(|host| {
             if !host.is_valid() {
@@ -2051,7 +1795,6 @@ impl TerminalConfig {
     fn repair_profile_ids(&mut self) {
         let mut seen = std::collections::HashSet::new();
         for profile in &mut self.profiles {
-            // An empty id is a migration, not a fault: older files carry none.
             if !profile.id.is_empty() {
                 if !is_valid_profile_id(&profile.id) {
                     warn!(
@@ -2095,8 +1838,6 @@ impl TerminalConfig {
     /// command runs it. Preferences → Agents edits this profile.
     pub fn agent_profile_index(&self, driver: agent_core::adapter::Driver) -> Option<usize> {
         let runs = |p: &Profile| profile_driver(p) == Some(driver);
-        // The Local agent has a profile per server: its own is the first switched on, so one
-        // server switched off never hides the others.
         let on = |p: &Profile| runs(p) && !p.disabled && driver.is_built_in();
         self.profiles
             .iter()
@@ -2220,7 +1961,6 @@ impl TerminalConfig {
                     path.display(),
                     copy.display()
                 ));
-                // The copy is taken, so the first save may replace the file.
                 config.disk_stamp.set(stamp);
             }
             None => {
@@ -2266,8 +2006,6 @@ impl TerminalConfig {
     fn check_disk_at(&self, path: &Path) -> DiskChange {
         let current = disk_stamp(path);
         if current.is_none() {
-            // Deleted: nothing is left to protect, so saving may resume and
-            // will recreate the file from the settings in memory.
             self.save_blocked.set(false);
             self.disk_stamp.set(None);
             return DiskChange::Unchanged;
@@ -2283,7 +2021,6 @@ impl TerminalConfig {
             }
             Ok(None) => DiskChange::Unchanged,
             Err(problem) => {
-                // Remembered, so the same broken version is reported once.
                 self.disk_stamp.set(current);
                 self.save_blocked.set(true);
                 DiskChange::Invalid(format!(
@@ -2339,14 +2076,9 @@ impl TerminalConfig {
             }
         };
 
-        // The app reloads hand edits as they happen (check_disk), so reaching
-        // here with a changed file means one landed in the moment before this
-        // save. Replacing it would discard it; keep it beside the new one, and
-        // leave it alone when it cannot be kept.
         let on_disk = disk_stamp(path);
         if on_disk.is_some() && on_disk != self.disk_stamp.get() {
             let Some(copy) = keep_copy(path, "external") else {
-                // Said once for each outside version: every later save is refused too.
                 if self.refused_stamp.replace(on_disk) != on_disk {
                     report_load_problem(format!(
                         "Settings file {} was changed outside Agent Terminal and a copy of that \
@@ -2431,7 +2163,7 @@ mod tests {
         std::fs::write(&path, "edited by hand").unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
         if std::fs::read(&path).is_ok() {
-            return; // root reads it anyway, so the copy cannot be made to fail this way
+            return;
         }
         let _ = take_load_problem();
 
@@ -2442,8 +2174,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "edited by hand");
         assert!(take_load_problem().is_some_and(|p| p.contains("not saved")));
 
-        // The same outside version is refused again, without a second report; a new one is
-        // reported.
         let locked = std::fs::Permissions::from_mode(0o000);
         std::fs::set_permissions(&path, locked.clone()).unwrap();
         assert!(!cfg.save_to(&path));
@@ -2483,7 +2213,6 @@ mod tests {
     fn saved_prompts_round_trip_and_older_files_load_empty() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        // An older file, with no such key, loads with none; and none is not written.
         std::fs::write(&path, br#"{"theme":"dracula"}"#).unwrap();
         let cfg = TerminalConfig::load_from(&path);
         assert!(cfg.saved_prompts.is_empty());
@@ -2522,11 +2251,9 @@ mod tests {
             folder: folder.map(str::to_owned),
         };
         let mut cfg = TerminalConfig::default();
-        // An entry that is not valid, already in the file: kept through every edit.
         cfg.saved_prompts
             .push(prompt("model", "a built-in's name", None));
 
-        // Add: refused unless valid whole, trimmed, and given an id.
         assert!(cfg.add_saved_prompt(prompt("help", "x", None)).is_err());
         assert!(cfg
             .add_saved_prompt(prompt("review", " \n ", None))
@@ -2548,18 +2275,15 @@ mod tests {
 
         cfg.add_saved_prompt(prompt("tidy", "t", None)).unwrap();
 
-        // Rename: a duplicate for the same folder, or a built-in, is refused.
         assert!(cfg.set_saved_prompt_name(1, "TIDY").is_err());
         assert_eq!(cfg.saved_prompts[1].name, "review");
         assert!(cfg.set_saved_prompt_name(1, "new").is_err());
         assert_eq!(cfg.set_saved_prompt_name(1, "review"), Ok(false));
         assert_eq!(cfg.set_saved_prompt_name(2, "local"), Ok(true));
         assert_eq!(cfg.saved_prompts[2].name, "local");
-        // The text: blank refused, anything else kept exactly.
         assert!(cfg.set_saved_prompt_body(1, "   ").is_err());
         assert_eq!(cfg.set_saved_prompt_body(1, "  two\nlines "), Ok(true));
         assert_eq!(cfg.saved_prompts[1].body, "  two\nlines ");
-        // The folder: absolute, or `~/`, or blank; never where its name is taken.
         assert!(cfg.set_saved_prompt_folder(1, "rel/dir").is_err());
         assert_eq!(cfg.set_saved_prompt_folder(1, "~/work"), Ok(true));
         assert_eq!(cfg.saved_prompts[1].folder.as_deref(), Some("~/work"));
@@ -2568,24 +2292,20 @@ mod tests {
         cfg.add_saved_prompt(prompt("local", "global one", None))
             .unwrap();
         assert!(cfg.set_saved_prompt_folder(2, "").is_err(), "taken there");
-        // An index that went away.
         assert!(cfg.set_saved_prompt_name(99, "x").is_err());
 
-        // Duplicate: just after, a free name, a new id.
         let at = cfg.duplicate_saved_prompt(1).unwrap();
         assert_eq!(at, 2);
         assert_eq!(cfg.saved_prompts[2].name, "review-copy");
         assert_eq!(cfg.saved_prompts[2].body, cfg.saved_prompts[1].body);
         assert_ne!(cfg.saved_prompts[2].id, cfg.saved_prompts[1].id);
 
-        // Remove and undo: back exactly where and as it was, invalid or not.
         let removed = cfg.remove_saved_prompt(0).unwrap();
         assert_eq!(removed.name, "model");
         cfg.restore_saved_prompt(0, removed.clone()).unwrap();
         assert_eq!(cfg.saved_prompts[0], removed);
         assert!(cfg.remove_saved_prompt(99).is_none());
 
-        // An undo into a slot now taken: refused, and the prompt added meanwhile stays first.
         let at = cfg
             .saved_prompts
             .iter()
@@ -2598,7 +2318,6 @@ mod tests {
         let refused = cfg.restore_saved_prompt(0, tidy.clone());
         assert!(refused.is_err_and(|why| why.contains("already")));
         assert_eq!(cfg.saved_prompts, before, "a refused undo changes nothing");
-        // Nor past the cap.
         let mut full = TerminalConfig {
             saved_prompts: (0..agent_core::saved_prompts::MAX_PROMPTS)
                 .map(|i| prompt(&format!("p{i}"), "x", None))
@@ -2611,7 +2330,6 @@ mod tests {
             agent_core::saved_prompts::MAX_PROMPTS
         );
 
-        // The invalid entry survives a save and a load untouched.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         assert!(cfg.save_to(&path));
@@ -2625,7 +2343,6 @@ mod tests {
         assert!(TerminalConfig::default().remote_hosts.is_empty());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        // A file written before the field existed reads as no machines.
         std::fs::write(&path, br#"{"theme":"dracula"}"#).unwrap();
         assert!(TerminalConfig::load_from(&path).remote_hosts.is_empty());
 
@@ -2689,7 +2406,6 @@ mod tests {
         assert!(TerminalConfig::default().permission_sources.is_empty());
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        // A file written before the field existed reads as no sources.
         std::fs::write(&path, br#"{"theme":"dracula"}"#).unwrap();
         assert!(TerminalConfig::load_from(&path)
             .permission_sources
@@ -2753,7 +2469,6 @@ mod tests {
                     scan(&path, hits);
                 } else if path.extension().is_some_and(|e| e == "rs") {
                     let text = std::fs::read_to_string(&path).unwrap();
-                    // Everything from the test module on is test code.
                     let code = text.split("#[cfg(test)]\nmod ").next().unwrap_or("");
                     if code.contains(concat!("agent", "-config")) {
                         hits.push(path.display().to_string());
@@ -2780,10 +2495,6 @@ mod tests {
 
     #[test]
     fn all_lists_every_client_in_dropdown_order() {
-        // Same hazard as ThemeChoice::ALL: the client dropdown is built from this
-        // array and read back by index, so a variant missing from it mis-maps the
-        // picker. Exhaustive on purpose — a new variant must not compile until ALL
-        // is updated.
         fn expected_index(client: CliClient) -> usize {
             match client {
                 CliClient::Auto => 0,
@@ -2807,13 +2518,6 @@ mod tests {
 
     #[test]
     fn all_lists_every_theme_in_dropdown_order() {
-        // ALL is hand-maintained and the settings dropdown maps it by index in
-        // BOTH directions: position() to preselect, ALL.get(index) to read back.
-        // A variant missing from ALL therefore mis-maps the picker silently — you
-        // choose Nord and get Gruvbox, with no error anywhere.
-        //
-        // The match is exhaustive deliberately: adding a variant fails to compile
-        // here until ALL is updated to match.
         fn expected_index(theme: ThemeChoice) -> usize {
             match theme {
                 ThemeChoice::System => 0,
@@ -2907,8 +2611,6 @@ mod tests {
 
     #[test]
     fn theme_display_names_are_unique_and_non_empty() {
-        // The dropdown is built from these strings; duplicates or blanks would
-        // leave the user unable to tell two entries apart.
         let mut names: Vec<String> = ThemeChoice::ALL.iter().map(ToString::to_string).collect();
         assert!(names.iter().all(|n| !n.trim().is_empty()));
         names.sort();
@@ -2941,8 +2643,6 @@ mod tests {
 
         assert_eq!(TerminalConfig::load_from(&path).scrollback_lines, 900);
 
-        // The save goes via config.json.tmp and renames; a leftover temp file
-        // would mean the rename never happened.
         let leftovers: Vec<_> = std::fs::read_dir(dir.path())
             .unwrap()
             .filter_map(Result::ok)
@@ -2971,7 +2671,6 @@ mod tests {
             .expect("it exists");
         assert_eq!(loaded.theme, ThemeChoice::default());
         assert_eq!(loaded.scrollback_lines, 777);
-        // A non-string value is tolerated the same way.
         std::fs::write(&path, br#"{"theme":42,"scrollback_lines":778}"#).unwrap();
         let loaded = TerminalConfig::read_config(&path).unwrap().unwrap();
         assert_eq!(loaded.theme, ThemeChoice::default());
@@ -3084,9 +2783,6 @@ mod tests {
 
     #[test]
     fn partial_file_keeps_defaults_for_missing_fields() {
-        // Container-level #[serde(default)] must fall back to TerminalConfig's own
-        // defaults, not to each field type's default — otherwise a config written
-        // by an older build silently loses its scrollback to 0.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         std::fs::File::create(&path)
@@ -3136,8 +2832,6 @@ mod tests {
 
     #[test]
     fn config_home_prefers_xdg_over_home() {
-        // XDG_CONFIG_HOME was ignored entirely before this, so anyone who had
-        // relocated their config directory silently got a second one.
         assert_eq!(
             TerminalConfig::config_home_from(
                 Some("/xdg/config".to_string()),
@@ -3154,7 +2848,6 @@ mod tests {
             TerminalConfig::config_home_from(None, Some("/home/someone".to_string())),
             expected
         );
-        // The specification treats an empty value as unset.
         assert_eq!(
             TerminalConfig::config_home_from(
                 Some("   ".to_string()),
@@ -3223,8 +2916,6 @@ mod tests {
 
     #[test]
     fn a_session_file_cannot_spawn_unbounded_tabs() {
-        // A hand-edited or corrupt file must not be able to open hundreds of PTYs
-        // at launch.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("session.json");
         let state = SessionState {
@@ -3240,8 +2931,6 @@ mod tests {
 
         let loaded = SessionState::load_from(&path);
         assert_eq!(loaded.tabs.len(), SessionState::MAX_TABS);
-        // The recorded selection pointed past the truncation, so it must be
-        // brought back in range rather than left dangling.
         assert!(loaded.selected < loaded.tabs.len());
     }
 
@@ -3255,8 +2944,6 @@ mod tests {
 
     #[test]
     fn a_v1_config_keeps_its_pinned_client_as_a_profile() {
-        // Dropping cli_client on the floor would silently move a user who had
-        // pinned Claude back to auto-detection.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         std::fs::File::create(&path)
@@ -3267,11 +2954,8 @@ mod tests {
         let loaded = TerminalConfig::load_from(&path);
         assert_eq!(loaded.default_profile.as_deref(), Some("Claude"));
         assert_eq!(loaded.scrollback_lines, 700);
-        // And the default profile list is materialised for it.
         assert!(loaded.profiles.iter().any(|p| p.command == "claude"));
 
-        // The standalone Gemini CLI is no longer a default profile, so a 1.x Gemini pin falls
-        // back to auto-detection instead of naming a profile that does not exist.
         std::fs::write(&path, br#"{"cli_client":"gemini"}"#).unwrap();
         let loaded = TerminalConfig::load_from(&path);
         assert_eq!(loaded.default_profile, None);
@@ -3291,8 +2975,6 @@ mod tests {
 
     #[test]
     fn a_default_profile_naming_nothing_falls_back_to_auto() {
-        // Deleting a profile that default_profile pointed at must not leave the
-        // config referring to something that no longer exists.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         std::fs::File::create(&path)
@@ -3306,7 +2988,6 @@ mod tests {
 
     #[test]
     fn custom_profiles_round_trip() {
-        // The whole point of profiles: a new CLI is a config edit, not a rebuild.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         let cfg = TerminalConfig {
@@ -3339,8 +3020,6 @@ mod tests {
 
     #[test]
     fn an_empty_profile_list_is_repopulated() {
-        // An empty list would leave the app with nothing to launch and no way to
-        // recover through the UI.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         std::fs::File::create(&path)
@@ -3363,8 +3042,6 @@ mod tests {
 
     #[test]
     fn a_resume_era_profile_gains_only_the_title_pointer() {
-        // Saved by the release that added resume: store present, title absent.
-        // A profile pointed at its own store is not given Claude's title format.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         std::fs::File::create(&path)
@@ -3388,8 +3065,6 @@ mod tests {
 
     #[test]
     fn a_pre_resume_claude_profile_gains_resume_settings() {
-        // Every config saved before resume existed has a Claude profile with
-        // neither field; without the backfill it could never resume anything.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         std::fs::File::create(&path)
@@ -3407,15 +3082,12 @@ mod tests {
             loaded.profiles[0].session_title.as_deref(),
             Some("/aiTitle")
         );
-        // A CLI with no known convention is left alone rather than guessed at.
         assert!(!loaded.profiles[1].can_resume());
         assert!(!loaded.profiles[1].can_take_prompt());
     }
 
     #[test]
     fn quota_notifications_are_on_for_a_config_that_predates_them() {
-        // Unlike the bell, which a user may find noisy, a stalled session is
-        // worth interrupting for, so an older config opts in.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         std::fs::File::create(&path)
@@ -3447,7 +3119,6 @@ mod tests {
     fn the_model_tag_file_defaults_to_the_config_dir_and_round_trips_when_set() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        // A config from before the field loads, with the default.
         std::fs::File::create(&path)
             .unwrap()
             .write_all(br#"{"notify_on_bell":false}"#)
@@ -3475,7 +3146,6 @@ mod tests {
                 Path::new(&home).join("t.json")
             );
         }
-        // Unset is not written; a set path survives a save and load.
         let unset = serde_json::to_value(&loaded).unwrap();
         assert!(unset.get("model_tags_path").is_none());
         let mut set = loaded;
@@ -3559,17 +3229,14 @@ mod tests {
             &on(ProviderKind::Ollama, Some(false)),
             Driver::Local
         ));
-        // A vendor's own models are metered, even if the profile says otherwise.
         let vendor = Profile {
             free_to_run: Some(true),
             ..Profile::default()
         };
         assert!(!profile_is_free(&vendor, Driver::Claude));
         assert!(!profile_is_free(&Profile::default(), Driver::Codex));
-        // A Local profile with no server recorded runs on the default one here.
         assert!(profile_is_free(&Profile::default(), Driver::Local));
 
-        // The switch stores a choice only when it differs from what the kind says.
         let ollama = on(ProviderKind::Ollama, None);
         assert_eq!(free_to_run_choice(&ollama, Driver::Local, true), None);
         assert_eq!(
@@ -3583,7 +3250,6 @@ mod tests {
             Some(true)
         );
 
-        // A set value survives a save and load; a duplicate keeps it.
         let set = on(ProviderKind::LiteLlm, Some(true));
         let text = serde_json::to_string(&set).unwrap();
         assert!(text.contains(r#""free_to_run":true"#));
@@ -3689,7 +3355,6 @@ mod tests {
     #[test]
     fn share_mcp_with_workers_defaults_on_round_trips_off_and_survives_duplicate() {
         assert!(Profile::default().share_mcp_with_workers);
-        // An older profile without the field defaults to sharing MCP servers.
         let old: Profile =
             serde_json::from_str(r#"{"name": "Claude", "command": "claude"}"#).unwrap();
         assert!(old.share_mcp_with_workers);
@@ -3792,7 +3457,6 @@ mod tests {
             std::fs::write(&path, body).unwrap();
             TerminalConfig::load_from(&path)
         };
-        // An older config, with no such key, warns at 75%.
         assert_eq!(
             load(r#"{"notify_on_bell":false}"#).context_warning,
             ContextWarning::At75
@@ -3806,7 +3470,6 @@ mod tests {
             let config = load(&format!(r#"{{"context_warning":{stored}}}"#));
             assert_eq!(config.context_warning, chosen, "{stored}");
         }
-        // Anything else is refused for the default, and the rest of the file is kept.
         for bad in ["42", "100", "300", "-5", "7.5", "\"75\"", "null", "true"] {
             let config = load(&format!(
                 r#"{{"context_warning":{bad},"continue_after_limit":false}}"#
@@ -3814,7 +3477,6 @@ mod tests {
             assert_eq!(config.context_warning, ContextWarning::At75, "{bad}");
             assert!(!config.continue_after_limit, "{bad} reset the file");
         }
-        // Saved as the percentage, and read back the same.
         let config = TerminalConfig {
             context_warning: ContextWarning::At90,
             ..TerminalConfig::default()
@@ -3830,8 +3492,6 @@ mod tests {
 
     #[test]
     fn session_restore_is_off_unless_chosen() {
-        // A restored tab starts a fresh conversation, so restoring by default
-        // only opens extra blank sessions. An explicit choice still stands.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         std::fs::File::create(&path)
@@ -3849,7 +3509,6 @@ mod tests {
 
     #[test]
     fn checkpoints_are_on_unless_turned_off() {
-        // A config written before checkpoints existed gets them.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         std::fs::File::create(&path)
@@ -3888,7 +3547,6 @@ mod tests {
     fn a_config_from_before_the_diff_tool_loads_without_one_and_one_round_trips() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        // A 2.x / early-3.0 file: no `diff_tool` key at all.
         std::fs::File::create(&path)
             .unwrap()
             .write_all(br#"{"checkpoints":true,"theme":"dracula","default_agent":"claude"}"#)
@@ -3897,7 +3555,6 @@ mod tests {
         assert_eq!(old.diff_tool, None);
         assert!(old.checkpoints, "the rest of the file still loads");
 
-        // Saving a config without a tool writes no key (older builds read it unchanged).
         old.save_to(&path);
         assert!(!std::fs::read_to_string(&path)
             .unwrap()
@@ -3937,7 +3594,6 @@ mod tests {
         let back = TerminalConfig::load_from(&path);
         assert_eq!(back.editor, config.editor);
 
-        // A hand-written tool without `terminal` reads as a graphical one.
         std::fs::write(
             &path,
             br#"{"editor":{"name":"Zed","argv":["zed","{file}"]}}"#,
@@ -3977,7 +3633,6 @@ mod tests {
 
     #[test]
     fn a_pre_handoff_agy_profile_gains_resume_and_handoff_settings() {
-        // Saved before Agy could resume: nothing but name and command.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         std::fs::File::create(&path)
@@ -3993,7 +3648,6 @@ mod tests {
         assert_eq!(agy.session_format, SessionFormat::AgyHistory);
         assert_eq!(agy.session_title, None);
         assert!(agy.can_take_prompt());
-        // Not known to accept a fresh ID, so never asked to.
         assert!(!agy.can_pin_session_id());
     }
 
@@ -4071,12 +3725,9 @@ mod tests {
         assert_eq!(migrated.scrollback_lines, 4242);
         assert_eq!(migrated.theme, ThemeChoice::Nord);
 
-        // The settings must now exist under the new name...
         assert!(current.exists(), "migration did not write the new config");
         assert_eq!(TerminalConfig::load_from(&current).scrollback_lines, 4242);
 
-        // ...and the old file must survive, because rolling back to v1.x means
-        // reinstalling a differently-named package that reads only the old path.
         assert!(legacy.exists(), "migration must not delete the old config");
     }
 
@@ -4097,7 +3748,6 @@ mod tests {
         }
         .save_to(&current);
 
-        // Already migrated once: the new file wins from then on.
         assert_eq!(
             TerminalConfig::load_or_migrate(&current, &legacy).scrollback_lines,
             900
@@ -4148,8 +3798,6 @@ mod tests {
 
     #[test]
     fn a_retired_startup_script_key_is_ignored() {
-        // The setting is gone, but a config file written before still carries the key and
-        // must load with its other settings.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         std::fs::File::create(&path)
@@ -4264,7 +3912,6 @@ mod tests {
             original
         );
 
-        // The first save replaces the file without taking a second copy.
         loaded.save_to(&path);
         assert!(kept_copies(dir.path(), "external").is_empty());
     }
@@ -4314,7 +3961,6 @@ mod tests {
         config.save_to(&path);
         assert!(matches!(config.check_disk_at(&path), DiskChange::Unchanged));
 
-        // A valid edit comes back as the new settings.
         std::fs::write(&path, br#"{"scrollback_lines": 4321}"#).unwrap();
         let DiskChange::Updated(edited) = config.check_disk_at(&path) else {
             panic!("a valid edit must be picked up");
@@ -4322,7 +3968,6 @@ mod tests {
         assert_eq!(edited.scrollback_lines, 4321);
         assert!(matches!(edited.check_disk_at(&path), DiskChange::Unchanged));
 
-        // A half-done edit is reported once, and nothing is written over it.
         let broken = br#"{"scrollback_lines": 43"#;
         std::fs::write(&path, broken).unwrap();
         assert!(matches!(
@@ -4359,8 +4004,6 @@ mod tests {
         let first = config.agent_profile_slot(Driver::Claude);
         let id = config.profiles[first].id.clone();
         let count = config.profiles.len();
-        // Typing in Settings → Agents → Claude → Command: a half-typed name, a wrapper with
-        // another basename, then back to the plain name. Each debounced save edits the slot.
         for command in ["claud", "/opt/bin/claude-nightly", "claude"] {
             let slot = config.agent_profile_slot(Driver::Claude);
             assert_eq!(config.profiles[slot].id, id, "{command}: another profile");
@@ -4368,7 +4011,6 @@ mod tests {
         }
         assert_eq!(config.profiles.len(), count, "a duplicate Claude profile");
 
-        // A non-standard command survives a save and a load as Claude's.
         let slot = config.agent_profile_slot(Driver::Claude);
         config.profiles[slot].command = "/opt/bin/claude-nightly".into();
         config.save_to(&path);
@@ -4384,7 +4026,6 @@ mod tests {
             Some(&id)
         );
 
-        // A hand-written wrapper profile that names no agent still runs as a terminal only.
         let wrapper = Profile {
             command: "/opt/bin/claude-wrapper".into(),
             ..Profile::default()
@@ -4420,12 +4061,10 @@ mod tests {
     #[test]
     fn a_profiles_recorded_agent_round_trips_and_older_files_need_no_migration() {
         use agent_core::adapter::Driver;
-        // A file from before the field: judged by the command's name, exactly as before.
         let old: Profile =
             serde_json::from_str(r#"{"id":"p-1","name":"Claude","command":"claude"}"#).unwrap();
         assert_eq!(old.driver, None);
         assert_eq!(profile_driver(&old), Some(Driver::Claude));
-        // An unrecorded profile writes no field, so the file stays what an older build reads.
         assert!(!serde_json::to_string(&old).unwrap().contains("driver"));
 
         let recorded = Profile {
@@ -4439,7 +4078,6 @@ mod tests {
         assert_eq!(back, recorded);
         assert_eq!(profile_driver(&back), Some(Driver::Claude));
 
-        // A command that names another agent wins over the record: never the wrong adapter.
         let moved = Profile {
             command: "/usr/bin/codex".into(),
             ..recorded
@@ -4462,8 +4100,6 @@ mod tests {
                 Ok(text.split_whitespace().map(str::to_owned).collect())
             }
         };
-        // Typing `--model opus` into Extra Arguments: every keystroke is a valid draft, and
-        // none of them is written while the user types.
         for typed in ["-", "--m", "--model", "--model o", "--model opus"] {
             assert_eq!(
                 field_change(parse(typed), &saved, false),
@@ -4471,19 +4107,16 @@ mod tests {
                 "{typed:?} was saved while typing"
             );
         }
-        // Enter (or focus leaving, or the dialog closing) writes the finished value.
         assert_eq!(
             field_change(parse("--model opus"), &saved, true),
             FieldChange::Persist(vec!["--model".to_string(), "opus".to_string()])
         );
-        // An unfinished quote is reported while typing and on commit; the saved value stays.
         for commit in [false, true] {
             assert_eq!(
                 field_change(parse("--model 'op"), &saved, commit),
                 FieldChange::Invalid("Unfinished quote".into())
             );
         }
-        // Committing the value already in use writes nothing.
         assert_eq!(
             field_change(parse("--verbose"), &saved, true),
             FieldChange::Keep
@@ -4497,7 +4130,6 @@ mod tests {
         let path = dir.path().join("config.json");
         let broken = br#"{ "env": {"TOKEN": "s3cret"}, oops }"#;
         std::fs::write(&path, broken).unwrap();
-        // An identical copy an older build left world-readable.
         let old = dir.path().join("config.json.invalid-1");
         std::fs::write(&old, broken).unwrap();
         std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -4507,7 +4139,6 @@ mod tests {
         let mode = std::fs::metadata(&old).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600, "the old copy is {:o}", mode & 0o777);
 
-        // A symlink with the copy's name is never reused (nor its target's mode changed).
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         std::fs::write(&path, broken).unwrap();
@@ -4532,7 +4163,6 @@ mod tests {
         let path = dir.path().join("config.json");
         let broken = br#"{ "env": {"TOKEN": "s3cret"}, oops }"#;
         std::fs::write(&path, broken).unwrap();
-        // An identical 0644 backup that is also another path (st_nlink 2).
         let other = dir.path().join("someone-elses-file");
         std::fs::write(&other, broken).unwrap();
         std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -4553,8 +4183,6 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
-        // A 0600 config holding a token, broken by a hand edit, under a umask that would make a
-        // plain write 0644: the copy kept before defaults replace it must stay 0600.
         std::fs::write(&path, br#"{ "env": {"TOKEN": "s3cret"}, oops }"#).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
         TerminalConfig::load_from(&path);
@@ -4567,7 +4195,6 @@ mod tests {
             .mode();
         assert_eq!(mode & 0o777, 0o600, "kept copy is {:o}", mode & 0o777);
 
-        // The copy kept of an edit made behind a save's back, too.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         let config = TerminalConfig::default();
@@ -4601,7 +4228,6 @@ mod tests {
         let config = TerminalConfig::default();
         config.save_to(&path);
 
-        // A hand edit while the app runs; the sleep guarantees a new mtime.
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(&path, br#"{"scrollback_lines": 1234}"#).unwrap();
 
@@ -4612,7 +4238,6 @@ mod tests {
             .unwrap()
             .contains("1234"));
 
-        // Nothing changed since that save, so the next one keeps nothing more.
         config.save_to(&path);
         assert_eq!(kept_copies(dir.path(), "external").len(), 1);
     }
@@ -4620,7 +4245,6 @@ mod tests {
     #[test]
     fn a_2x_config_loads_into_3_0_with_the_agent_fields_defaulted() {
         use agent_core::adapter::{Driver, Mode};
-        // A config.json as 2.x wrote it: profiles with no 3.0 fields at all.
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         std::fs::write(
@@ -4673,7 +4297,6 @@ mod tests {
             "gemini has no adapter"
         );
 
-        // The 3.0 fields round-trip, and an untouched profile writes none of them.
         let mut config = config;
         config.default_agent = Some(Driver::Agy);
         config.sidebar_collapsed = true;
@@ -4708,7 +4331,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         assert!(TerminalConfig::default().suggest_quick_replies);
-        // An older file, with no such key, keeps the default.
         std::fs::write(&path, br#"{"scrollback_lines": 5000}"#).unwrap();
         let mut config = TerminalConfig::load_from(&path);
         assert!(config.suggest_quick_replies, "an older file suggests them");
@@ -4724,7 +4346,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         assert!(TerminalConfig::default().worker_sandboxed_commands);
-        // An older file, with no such key, keeps the default.
         std::fs::write(&path, br#"{"scrollback_lines": 5000}"#).unwrap();
         let mut config = TerminalConfig::load_from(&path);
         assert!(config.worker_sandboxed_commands, "an older file has it on");
@@ -4751,14 +4372,12 @@ mod tests {
         );
         assert_eq!(choose_default_agent(None, Some(Agy), all), Some(Agy));
         assert_eq!(choose_default_agent(None, None, all), Some(Claude));
-        // An unusable choice (disabled, or not installed) falls through.
         let only_agy = |d| d == Agy;
         assert_eq!(
             choose_default_agent(Some(Claude), None, only_agy),
             Some(Agy)
         );
         assert_eq!(choose_default_agent(None, None, |_| false), None);
-        // Codex is the last resort, and is picked when it is all that is usable.
         assert_eq!(
             choose_default_agent(None, None, |d| d == Driver::Codex),
             Some(Driver::Codex)
@@ -4787,7 +4406,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let home = dir.path();
 
-        // 1. Claude: ~/.claude/settings.json
         let claude_dir = home.join(".claude");
         std::fs::create_dir_all(&claude_dir).unwrap();
         std::fs::write(
@@ -4800,7 +4418,6 @@ mod tests {
             Some("claude-sonnet-4-6".to_string())
         );
 
-        // 2. Agy: ~/.gemini/antigravity-cli/settings.json with display label containing effort
         let agy_dir = home.join(".gemini/antigravity-cli");
         std::fs::create_dir_all(&agy_dir).unwrap();
         std::fs::write(
@@ -4813,7 +4430,6 @@ mod tests {
             Some("gemini-3.8-flash-high".to_string())
         );
 
-        // 3. Codex: ~/.codex/config.toml
         let codex_dir = home.join(".codex");
         std::fs::create_dir_all(&codex_dir).unwrap();
         std::fs::write(
@@ -4826,7 +4442,6 @@ mod tests {
             Some("gpt-5-codex".to_string())
         );
 
-        // 4. Codex fallback to models_cache.json when config.toml has no top-level model
         let dir2 = tempfile::tempdir().unwrap();
         let home2 = dir2.path();
         let codex_dir2 = home2.join(".codex");
@@ -4841,17 +4456,14 @@ mod tests {
             Some("gpt-6.1-sol".to_string())
         );
 
-        // 5. Profile::effective_default_model
         let mut claude_profile = Profile {
             command: "claude".into(),
             ..Profile::default()
         };
-        // Pulls from settings when profile has none
         assert_eq!(
             claude_profile.effective_default_model(Some(home)),
             Some("claude-sonnet-4-6".to_string())
         );
-        // Explicit profile setting overrides agent settings
         claude_profile.default_model = Some("opus".into());
         assert_eq!(
             claude_profile.effective_default_model(Some(home)),
@@ -4897,10 +4509,8 @@ mod tests {
         let first = TerminalConfig::load_from(&path);
         assert!(first.profiles.iter().all(|p| is_valid_profile_id(&p.id)));
         assert_ne!(first.profiles[0].id, first.profiles[1].id);
-        // Persisted at load: the file now carries the ids.
         let on_disk = std::fs::read_to_string(&path).unwrap();
         assert!(on_disk.contains(&first.profiles[0].id));
-        // A second load assigns nothing and does not rewrite the file.
         let second = TerminalConfig::load_from(&path);
         assert_eq!(ids(&first), ids(&second));
         assert!(!second.ids_assigned.get());
@@ -4941,7 +4551,6 @@ mod tests {
         let unique: std::collections::HashSet<_> = all.iter().collect();
         assert_eq!(unique.len(), 4);
         assert!(all.iter().all(|id| is_valid_profile_id(id)));
-        // Repaired on disk too, so the repair happens once.
         let again = TerminalConfig::load_from(&path);
         assert_eq!(ids(&again), all);
     }
@@ -4954,7 +4563,6 @@ mod tests {
         assert!(is_valid_profile_id(&copy.id));
         assert_eq!(copy.name, "Claude copy");
         assert_eq!(copy.command, original.command);
-        // The Preferences → Agents path (push a fresh agent profile) also never reuses one.
         assert_ne!(
             new_agent_profile(agent_core::adapter::Driver::Codex).id,
             new_agent_profile(agent_core::adapter::Driver::Codex).id
@@ -4993,7 +4601,6 @@ mod tests {
         assert_eq!(ids(&updated)[..known.len()], known[..]);
         let new_id = updated.profiles.last().unwrap().id.clone();
         assert!(is_valid_profile_id(&new_id));
-        // Saved: the file carries the id, and nothing flags the file as changed since.
         assert!(std::fs::read_to_string(&path).unwrap().contains(&new_id));
         assert!(matches!(
             updated.check_disk_at(&path),

@@ -1,13 +1,3 @@
-//! Images in a thread: one component draws them everywhere (the composer's tray, the user's
-//! bubble, an agent's shown images, a tool card, its header strip) and one viewer opens them.
-//!
-//! Every tile takes its final size from the ref's dimensions before its texture arrives (a
-//! skeleton until then), so nothing moves when it loads and the transcript's stick-to-bottom
-//! scrolling stays put. A blob that cannot be read shows "Image unavailable" with the reason,
-//! never an empty box. A tile draws a copy no larger than it shows
-//! (`crate::attachments::thumbnail`), loaded off the main thread; only the viewer, a drag and Copy
-//! Image read the whole image.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -20,11 +10,8 @@ use super::cards::label;
 /// Where a group is drawn, which sets its sizes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {
-    /// Inside the user's bubble.
     Bubble,
-    /// Below an agent's tool card (`show_image`) or in its reply.
     Agent,
-    /// Inside an expanded tool card.
     Card,
 }
 
@@ -102,11 +89,8 @@ pub type Jump = Rc<dyn Fn(usize)>;
 #[derive(Debug, Clone, PartialEq)]
 pub struct Viewed {
     pub image: AttachmentRef,
-    /// Who showed it, by name, for "from …".
     pub agent: Option<String>,
-    /// The sub-agent it came from, by name, when it was one.
     pub within: Option<String>,
-    /// Whether the viewer can go to where it sits.
     pub placed: bool,
 }
 
@@ -176,7 +160,6 @@ pub fn strip(refs: &[AttachmentRef], open: Option<&Open>) -> gtk4::Box {
 fn tile_edge(r: &AttachmentRef, size: (i32, i32), scale: i32) -> u32 {
     let (width, height) = (r.width.max(1), r.height.max(1));
     let (w, h) = (size.0.max(1).unsigned_abs(), size.1.max(1).unsigned_abs());
-    // The scale that makes the image cover the tile.
     let cover = (f64::from(w) / f64::from(width)).max(f64::from(h) / f64::from(height));
     let short = f64::from(width.min(height)) * cover;
     let long = f64::from(w.max(h)) / 4.0;
@@ -220,8 +203,6 @@ pub fn tile(
     picture.set_content_fit(fit);
     picture.set_can_shrink(true);
     picture.set_size_request(size.0, size.1);
-    // A picture asks for its image's own size; the size request is only a minimum. Two clamps
-    // hold it to the reserved box both ways, so a tile is the same size loading and loaded.
     let clamp = |orientation, max: i32, child: &gtk4::Widget| {
         let c = adw::Clamp::new();
         c.set_orientation(orientation);
@@ -241,8 +222,6 @@ pub fn tile(
         #[weak]
         picture,
         async move {
-            // Read here, not as the tile is made: the caller has attached it by now, and until
-            // then GTK answers with the first monitor's scale, not its window's.
             let edge = tile_edge(&wanted, size, frame.scale_factor());
             let loaded = crate::attachments::thumbnail(&wanted, edge).await;
             match loaded {
@@ -325,7 +304,6 @@ pub fn tile(
         #[upgrade_or]
         None,
         move |source, _, _| {
-            // Nothing drawn (still loading, or unavailable): nothing to drag.
             let shown = picture.paintable()?;
             source.set_icon(Some(&shown), 0, 0);
             Some(crate::attachments::drag_content(&dragged))
@@ -362,15 +340,11 @@ fn context_menu(
     popover.set_child(Some(&list));
     popover.set_parent(from);
     popover.set_pointing_to(Some(&gdk::Rectangle::new(at.0 as i32, at.1 as i32, 1, 1)));
-    // The tile can go while its menu is open (its card rebuilt as more images arrive): the
-    // menu closes with it rather than outlive it.
     let unmapped = from.connect_unmap(glib::clone!(
         #[weak]
         popover,
         move |_| {
             popover.popdown();
-            // At once: a tile removed by a rebuild is disposed in the same call, and must not
-            // still hold its menu then.
             if popover.parent().is_some() {
                 popover.unparent();
             }
@@ -384,7 +358,6 @@ fn context_menu(
             if let Some(id) = handler.borrow_mut().take() {
                 from.disconnect(id);
             }
-            // Unparented once closed: a popover must not outlive its menu.
             let p = p.clone();
             glib::idle_add_local_once(move || {
                 if p.parent().is_some() {
@@ -478,7 +451,7 @@ fn save_as(from: &impl IsA<gtk4::Widget>, r: &AttachmentRef) {
     let r = r.clone();
     glib::spawn_future_local(async move {
         let Ok(file) = dialog.save_future(window.as_ref()).await else {
-            return; // Cancelled.
+            return;
         };
         let Some(path) = file.path() else {
             toast(&from, "That place can't be written to");
@@ -642,8 +615,6 @@ pub fn open_viewer(
     let has_jump = jump.is_some();
     let show = {
         let (images, current, shown) = (images.clone(), current.clone(), shown.clone());
-        // Weak: the buttons hold `step`, which holds this; strong widgets here would be a cycle
-        // that keeps every viewer (and its texture) alive after it closes.
         let (title, picture, prev, next, counter, locate) = (
             title.downgrade(),
             picture.downgrade(),
@@ -689,7 +660,6 @@ pub fn open_viewer(
             let (picture, shown, current) = (picture.downgrade(), shown.clone(), current.clone());
             glib::spawn_future_local(async move {
                 let loaded = crate::attachments::texture(&r).await;
-                // A later image may have been chosen meanwhile, or the viewer closed.
                 let Some(picture) = picture.upgrade() else {
                     return;
                 };
@@ -858,7 +828,6 @@ mod tests {
         assert_eq!(fitted(1280, 720, (360.0, 270.0)), (360, 203));
         assert_eq!(fitted(720, 1280, (360.0, 270.0)), (152, 270));
         assert_eq!(fitted(100, 50, (360.0, 270.0)), (100, 50));
-        // A sliver still gets a clickable tile.
         assert_eq!(fitted(4000, 10, (360.0, 270.0)), (360, 24));
         assert_eq!(columns(2), 2);
         assert_eq!(columns(4), 2);
@@ -872,7 +841,6 @@ mod tests {
         assert_eq!(stepped(0, -1, 3), None);
         assert_eq!(stepped(1, isize::MIN, 3), Some(0));
         assert_eq!(stepped(1, isize::MAX, 3), Some(2));
-        // Already there: nothing to redraw.
         assert_eq!(stepped(2, isize::MAX, 3), None);
         assert_eq!(stepped(0, isize::MIN, 3), None);
         assert_eq!(stepped(0, 1, 0), None);
@@ -937,7 +905,6 @@ mod tests {
         let picture: gtk4::Picture =
             crate::testutil::find_first(tile.upcast_ref()).expect("picture");
         let shown = picture.paintable().expect("drawn");
-        // Covers 160 px at the display's own scale, and no more of the 2000 × 1500 stored.
         assert_eq!(tile.scale_factor(), 1, "the test display");
         assert_eq!(
             (shown.intrinsic_width(), shown.intrinsic_height()),
@@ -945,7 +912,6 @@ mod tests {
         );
         assert!(prepared(&tile).is_some(), "drags once drawn");
 
-        // A drag reads the image only when a drop asks, and gives the stored bytes.
         let content = crate::attachments::drag_content(&image);
         assert!(content.formats().contain_mime_type("image/png"));
         assert!(content.formats().contain_mime_type(&image.mime));

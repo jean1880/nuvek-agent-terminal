@@ -1,9 +1,3 @@
-//! A bounded, multiplexed client of the app's delegation socket: the stdio bridge's
-//! (`agent-terminal --cross-agent-mcp`) and the Local runner's own. A dropped request releases
-//! its supervisor wait via `CancelOnDrop`; it never retries a mutation after losing the
-//! transport.
-//!
-//! Nothing it holds (the capability above all) is logged or printed.
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,7 +22,6 @@ pub fn unavailable(reason: &str) -> ToolError {
     ToolError::new(ErrorCode::RuntimeUnavailable, reason)
 }
 
-// Deliberately no Debug: this holds the capability for the single reconnect.
 pub struct Config {
     endpoint: PathBuf,
     hello: Hello,
@@ -134,8 +127,6 @@ impl Client {
     }
 
     pub async fn call(&self, call: Call) -> Result<CallOutcome, ToolError> {
-        // Tokio timers cannot schedule arbitrarily far into the future; waits longer than a year
-        // rely on the supervisor's own timer and cancel-on-drop rather than a local timer.
         const MAX_CLIENT_TIMEOUT_MS: u64 = 365 * 24 * 3600 * 1000;
         let timeout_ms = call.timeout_ms;
         let run = async {
@@ -153,7 +144,6 @@ impl Client {
                 armed: true,
             };
             let outcome = result.await.map_err(|_| lost());
-            // Answered: there is nothing left to cancel.
             cancel.armed = false;
             outcome?
         };
@@ -185,8 +175,6 @@ impl Drop for CancelOnDrop {
         if !self.armed {
             return;
         }
-        // At most four calls are admitted; the bounded 16-entry queue has room for their
-        // cancellation notices even while a frame write is in progress.
         let _ = self.commands.try_send(Command::Cancel(self.id));
     }
 }
@@ -241,11 +229,8 @@ async fn actor(
             }
         };
         state.send_replace(State::Ready);
-        // Agy's capability is single use: spent by this hello, it can never
-        // authenticate again, so a reconnect would only present a used credential to be refused.
         let single_use = welcome.principal.driver == agent_core::adapter::Driver::Agy;
         let max_inflight = (welcome.limits.max_inflight as usize).min(MAX_INFLIGHT);
-        // Checked by `connect`: within MAX_FRAME.
         let max_frame = welcome.limits.max_frame as usize;
         let (mut reader, mut writer) = socket.into_split();
         let (incoming_tx, mut incoming) = mpsc::channel(1);
@@ -290,7 +275,6 @@ async fn actor(
                         if let Some(reply) = pending.remove(&result.id) {
                             let _ = reply.send(Ok(result.outcome));
                         } else {
-                            // A result for an unrecognised id is a protocol violation.
                             break;
                         }
                     }
@@ -321,8 +305,6 @@ async fn actor(
             )));
             return;
         }
-        // One reconnect, counted here only: the supervisor does not count them (it allows one
-        // live connection per token, and a Local one only from its runner's own process).
         if reconnect_used {
             state.send_replace(State::Degraded(unavailable(
                 "the delegation connection was lost after its one reconnect",
@@ -335,7 +317,6 @@ async fn actor(
     }
 }
 
-/// The length prefix of a frame.
 const LENGTH_BYTES: usize = 4;
 
 /// One frame of at most `max_frame` bytes: [`MAX_FRAME`] until the welcome names the limit.
@@ -380,7 +361,6 @@ pub struct Blocking {
 /// How a blocking call ended.
 pub enum Waited {
     Done(Result<CallOutcome, ToolError>),
-    /// `stop` said to stop first; the call was dropped, so the supervisor was told to cancel it.
     Stopped,
 }
 
@@ -474,7 +454,6 @@ impl Drop for Blocking {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
-        // The runtime's shutdown is bounded (200 ms), so this join is too.
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

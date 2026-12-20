@@ -1,18 +1,3 @@
-//! One short-lived Claude process that answers both the model catalog and the account/usage
-//! indicator.
-//!
-//! The probe spawns `claude --input-format stream-json`, sends `initialize` (models + account),
-//! then `get_usage` (plan windows), reads both replies and terminates the process. No prompt is
-//! ever sent, so no turn runs and nothing is billed. [`probe_shared`] coalesces concurrent
-//! callers onto ONE process. Nothing is logged but the outcome; frame bodies may hold the
-//! account email.
-//!
-//! The probe also runs `claude --version` beside it and remembers the answer per binary
-//! ([`known_version`]); a thread's session adds what its own `init` reports
-//! ([`note_version`]). That version gates `--thinking-display summarized`
-//! ([`thinking_display_allowed`]): the flag is hidden, so it is passed only to a Claude
-//! known to take it, and a binary that refused it once is not offered it again this run.
-
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -29,27 +14,19 @@ use crate::probe::{InFlight, ProbeReading, ProbeTarget};
 
 const INIT_ID: &str = "catalog-1";
 const USAGE_ID: &str = "catalog-usage";
-/// How long Claude may take to answer `initialize`.
 const INIT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long `get_usage` may take after that; its failure is not an error.
 const USAGE_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(50);
-/// How long `claude --version` may still take once the requests are answered (it started with
-/// them, so it is normally done by then).
 const VERSION_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ClaudeProbe {
-    /// What `initialize` and `get_usage` answered.
     pub reading: ProbeReading,
-    /// `claude --version`, when it answered with one.
     pub version: Option<String>,
 }
 
 thread_local! {
-    /// Binary → the Claude Code version it last reported (probe or a session's `init`).
     static VERSIONS: RefCell<HashMap<String, String>> = RefCell::new(HashMap::new());
-    /// Binaries that refused `--thinking-display` at start this run.
     static THINKING_REFUSED: RefCell<HashSet<String>> = RefCell::new(HashSet::new());
 }
 
@@ -120,7 +97,6 @@ pub async fn probe_claude(program: &str, env: &AgentEnv) -> ProbeResult {
     let init: Rc<RefCell<Option<Value>>> = Rc::default();
     let usage: Rc<RefCell<Option<Value>>> = Rc::default();
     let exited = Rc::new(Cell::new(false));
-    // The same environment a Claude thread runs in, so the account shown is the thread's.
     let spec = SpawnSpec {
         argv: argv(program),
         env: env.env.clone(),
@@ -144,7 +120,6 @@ pub async fn probe_claude(program: &str, env: &AgentEnv) -> ProbeResult {
         let exited = exited.clone();
         move |_| exited.set(true)
     };
-    // `claude --version`, side by side with the requests.
     let version: Rc<RefCell<Option<String>>> = Rc::default();
     let version_exited = Rc::new(Cell::new(false));
     let version_proc = {
@@ -185,7 +160,6 @@ pub async fn probe_claude(program: &str, env: &AgentEnv) -> ProbeResult {
         proc.write_line(&request(USAGE_ID, "get_usage"));
         wait(&usage, USAGE_TIMEOUT).await;
     }
-    // Dropping `proc` would terminate it too; do it explicitly so the intent is visible.
     proc.terminate();
     if let Some(version_proc) = version_proc {
         let mut waited = Duration::ZERO;
@@ -228,7 +202,6 @@ pub async fn probe_claude(program: &str, env: &AgentEnv) -> ProbeResult {
 }
 
 thread_local! {
-    /// The callers waiting for the probe that is running, if any.
     static IN_FLIGHT: InFlight<ProbeResult> = const { InFlight::new() };
 }
 
@@ -297,7 +270,6 @@ pub(crate) mod tests {
     #[test]
     fn a_missing_usage_reply_is_not_an_error() {
         let dir = tempfile::tempdir().unwrap();
-        // Answers initialize, then exits: get_usage never comes back.
         let body = format!("read line\necho '{INIT_REPLY}'\nread line\nexit 0");
         let p = run_probe(fake_claude(dir.path(), &body))
             .expect("probe")
@@ -309,7 +281,6 @@ pub(crate) mod tests {
     #[test]
     fn the_probe_runs_in_the_agents_environment() {
         let dir = tempfile::tempdir().unwrap();
-        // Answers only when the profile's variable is set and the cleared one is gone.
         let body = format!(
             "read line\n[ \"$AT_PROBE_ON\" = 1 ] && [ -z \"${{AT_PROBE_CLEARED+x}}\" ] && echo '{INIT_REPLY}'\nexit 0"
         );
@@ -345,7 +316,6 @@ pub(crate) mod tests {
     #[test]
     fn concurrent_callers_share_one_process() {
         let dir = tempfile::tempdir().unwrap();
-        // Counts its own launches in a file next to the script (not the `--version` runs).
         let count = dir.path().join("launches");
         let body = format!(
             "[ \"$1\" = --version ] && exit 0\necho x >> '{}'\n{}",
@@ -385,7 +355,6 @@ pub(crate) mod tests {
         assert!(!thinking_display_allowed("/old/claude"), "too old");
         note_version("/odd/claude", "no version here");
         assert_eq!(known_version("/odd/claude"), None);
-        // The fakes above print a frame for `--version`: no version, nothing remembered.
         let other = tempfile::tempdir().unwrap();
         let fake = fake_claude(other.path(), &answering());
         assert_eq!(run_probe(fake.clone()).expect("probe").version, None);

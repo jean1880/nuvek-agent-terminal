@@ -1,14 +1,8 @@
-//! The popovers a diff comment is written in, shared by the diff panel and the file-change
-//! cards: the note editor, the line that says why a selection takes no comment, and where a
-//! selection is. Each popover is parented to a box (never the text view, which would not let go
-//! of one it still holds when it goes) and let go of when it closes or that box is unmapped.
-
 use gtk4::glib;
 use gtk4::prelude::*;
 use std::cell::RefCell;
 use std::rc::Rc;
 
-/// The name of a comment's own key controllers (a diff view, the note editor).
 pub const KEYS_NAME: &str = "diff-review-keys";
 
 /// Whether a key press is Ctrl+Alt+M, the "comment on the selected lines" key.

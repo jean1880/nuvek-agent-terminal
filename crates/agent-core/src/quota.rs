@@ -1,10 +1,3 @@
-//! Account and plan-quota parsers for the usage indicator, plus the small time helpers it needs.
-//!
-//! Each agent reports usage differently (Claude: `unifiedWindows` on every turn and a richer
-//! `get_usage` on demand; agy: `/usage` buckets holding the REMAINING fraction), and the shapes
-//! drift between CLI versions, so every parser is lenient: unknown shapes yield fewer windows,
-//! never an error. All of them return the canonical [`QuotaWindow`] with `used` in 0.0-1.0.
-
 use serde_json::Value;
 
 use crate::event::{Account, ExtraUsage, QuotaWindow};
@@ -310,8 +303,6 @@ pub fn is_rate_limit_or_quota(text: &str) -> bool {
         || lower.contains("insufficient tokens")
         || lower.contains("capacity exceeded")
         || lower.contains("out of credits")
-        // Claude's own wording: "You've hit your session limit · resets 2:10pm", and the
-        // weekly and usage variants.
         || lower.contains("session limit")
         || lower.contains("weekly limit")
         || lower.contains("usage limit")
@@ -334,10 +325,6 @@ pub fn is_quota_exhausted(text: &str) -> bool {
         || lower.contains("usage limit")
         || lower.contains("hit your limit")
 }
-
-// ---------------------------------------------------------------------------------------------
-// Time helpers (no chrono: the UI needs only epoch seconds and an "in 3 h 47 min" phrase)
-// ---------------------------------------------------------------------------------------------
 
 /// Days since 1970-01-01 for a proleptic Gregorian date (Hinnant's algorithm).
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
@@ -388,7 +375,6 @@ pub fn parse_rfc3339(s: &str) -> Option<i64> {
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
-    // Split the time from its zone designator.
     let zone_at = rest.find(['Z', 'z', '+', '-']);
     let (time, zone) = match zone_at {
         Some(i) => rest.split_at(i),
@@ -421,7 +407,7 @@ pub fn resets_in_text(secs_left: i64) -> String {
     if secs_left <= 0 {
         return "resets now".to_owned();
     }
-    let mins = (secs_left + 59) / 60; // round up: never say "0 min"
+    let mins = (secs_left + 59) / 60;
     let (d, h, m) = (mins / 1440, mins % 1440 / 60, mins % 60);
     let body = match (d, h, m) {
         (0, 0, m) => format!("{m} min"),
@@ -448,7 +434,6 @@ mod tests {
             "You're out of credits",
         ] {
             assert!(is_quota_exhausted(spent), "{spent}");
-            // Every spent quota is also what the rate-limit banner shows.
             assert!(is_rate_limit_or_quota(spent), "{spent}");
         }
         for passing in [
@@ -502,7 +487,6 @@ mod tests {
         assert!(agy_signed_out(
             "Authentication required. Please visit the URL to log in:\n  https://accounts…"
         ));
-        // Its stdout once stopped while waiting for the login (captured live).
         assert!(agy_signed_out(
             r#"{"conversation_id":"","status":"ERROR","response":"","error":"authentication failed or timed out"}"#
         ));
@@ -540,11 +524,9 @@ mod tests {
         assert_eq!((w[1].label.as_str(), w[1].used), ("Weekly", 1.0));
         assert_eq!(w[1].resets_at, None);
 
-        // The notification shape is the same snapshot; a missing length falls back to the slot.
         let note = json!({"rateLimits": {"primary": {"usedPercent": 5}}});
         assert_eq!(codex_rate_limits(&note)[0].label, "Primary");
 
-        // Buckets win over the single view; the `codex` bucket has no group.
         let multi = json!({
             "rateLimits": {"primary": {"usedPercent": 1, "windowDurationMins": 300}},
             "rateLimitsByLimitId": {
@@ -628,7 +610,6 @@ mod tests {
         assert_eq!(a.label, "user@example.com");
         assert_eq!(a.plan.as_deref(), Some("Claude Pro"));
         assert_eq!(a.provider.as_deref(), Some("firstParty"));
-        // The inner payload alone works too; no account means None.
         assert_eq!(claude_account(&init["response"]["response"]), Some(a));
         assert_eq!(claude_account(&json!({"models": []})), None);
         assert_eq!(claude_account(&json!({"account": {}})), None);
@@ -651,7 +632,6 @@ mod tests {
 
     #[test]
     fn claude_extra_usage_is_read_in_major_units() {
-        // The recording's assistant frame: switched off, nothing spent, a CAD 40.00 cap.
         let extra = frames(CONTROLS)
             .find_map(|f| claude_extra_usage(&f))
             .expect("the recorded extra usage");
@@ -664,7 +644,6 @@ mod tests {
                 currency: Some("CAD".into()),
             }
         );
-        // A get_usage reply carries the same shape.
         let reply = json!({"response": {"subtype": "success", "response": {"rate_limits": {
             "extra_usage": {"is_enabled": true, "used_credits": 1234, "monthly_limit": null,
                             "currency": "usd"}}}}});
@@ -675,7 +654,6 @@ mod tests {
             (extra.limit, extra.currency.as_deref()),
             (None, Some("USD"))
         );
-        // An amount that cannot be read is no reading at all, never nothing spent.
         for bad in [
             json!({"rate_limits": {"extra_usage": {"is_enabled": true}}}),
             json!({"rate_limits": {"extra_usage": {"used_credits": -5}}}),

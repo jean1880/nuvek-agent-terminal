@@ -1,23 +1,3 @@
-//! Compare with Fork… (the thread menu), `/compare` and the fork toast's Compare: finds the
-//! threads a thread can be compared with (its source, its forks, its source's other forks:
-//! [`agent_core::fork_compare::pairings`]), asks which when there are several, and opens a
-//! [`CompareWindow`] on the pair: the transcripts, and each side's file changes since the fork's
-//! baseline. Every store read goes through `store_job` and every git call through `off_main`,
-//! off the main thread; nothing here writes the store or starts a session.
-//!
-//! A fork's baseline is taken here too ([`fork_baseline`], when Fork thread runs), its ref kept
-//! once the fork is stored ([`keep_fork_baseline`]) and dropped with the fork
-//! ([`drop_fork_baseline`]).
-//!
-//! Fork in Isolated Worktree (the thread menu, `/fork worktree`) plans the fork's worktree off
-//! the main thread, asks, then forks into it ([`AgentTerminalWindow::fork_in_worktree`]).
-//!
-//! Keep This One (each column's footer) settles a pair: after a confirmation it archives the
-//! other thread (never deleting it), records the choice in the pair's fork links and says so in
-//! the kept thread ([`Store::keep_fork`]); Undo reverses the first two. When the archived thread
-//! has a worktree that is clean and that no tab or listed thread is in, it offers the clean-only
-//! removal, which keeps the branch; otherwise it says why not. It merges nothing.
-
 use std::path::{Path, PathBuf};
 
 use agent_core::adapter::Driver;
@@ -33,7 +13,6 @@ use crate::window::compare::{
 };
 use crate::window::sidebar_model::{display_title, RowKey};
 
-/// Said above the file changes of two threads in one folder: what they can and cannot show.
 pub(super) const SHARED_FOLDER: &str = "Both threads work in the same folder, so their file \
      changes cannot be told apart: this is everything that changed there since the fork, by \
      either thread or by anyone else.";
@@ -42,7 +21,6 @@ pub(super) const SHARED_FOLDER: &str = "Both threads work in the same folder, so
 /// is not in a repository, git is busy or the snapshot fails (said in the log), and the fork
 /// then compares by transcript only.
 pub(super) async fn fork_baseline(dir: String) -> Option<ForkBaseline> {
-    // A folder on another machine has no working tree here: no baseline, never a local git.
     if agent_core::remote::is_remote_cwd(&dir) {
         return None;
     }
@@ -103,7 +81,6 @@ pub(super) fn stored_baseline(store: &Store, thread: &str) -> Option<(String, St
 /// Deletes deleted fork `thread`'s baseline ref in the repository of `dir`, off the main
 /// thread, while it still points at `commit`.
 pub(super) fn drop_fork_baseline(dir: String, thread: String, commit: String) {
-    // A fork on another machine took no baseline here: no local git is run for its folder.
     if agent_core::remote::is_remote_cwd(&dir) {
         return;
     }
@@ -128,7 +105,6 @@ fn read_changes(
 ) -> (Vec<ForkChanges>, bool) {
     let side = |dir: Option<&str>, base: Option<&str>, skip: &[String]| match dir {
         None => ForkChanges::Unavailable("This thread no longer exists".to_owned()),
-        // Its working tree is on another machine: never read here.
         Some(dir) if agent_core::remote::is_remote_cwd(dir) => {
             ForkChanges::Unavailable(agent_core::remote::NOT_ON_REMOTE.to_owned())
         }
@@ -395,7 +371,6 @@ impl AgentTerminalWindow {
         let obj = self.obj().downgrade();
         let thread = thread.to_owned();
         glib::MainContext::default().spawn_local(async move {
-            // The titles come with the pairings, read on the worker too: the picker names them.
             let found = store_job({
                 let thread = thread.clone();
                 move |store| -> agent_kit::store::Result<(String, Vec<(Pairing, String)>)> {
@@ -487,8 +462,6 @@ impl AgentTerminalWindow {
             else {
                 return;
             };
-            // Whatever comes of it (kept, refused, cancelled, a question declined or never
-            // asked), the window reads the pair again, which also gives its buttons back.
             let weak = window.downgrade();
             let (t, p) = (thread.clone(), pairing.clone());
             let reread = Reread::new(move || {
@@ -635,12 +608,9 @@ impl AgentTerminalWindow {
             move |s| s.keep_fork(&k, &o, write_notice),
             move |imp, outcome| match outcome {
                 Some(Ok(agent_kit::store::KeepOutcome::Kept(done))) => {
-                    // Its page's detach makes no worktree offer of its own: the one below,
-                    // which Undo takes back, is the only one.
                     imp.close_row_for_keep(&other);
                     match (&session, &view) {
                         (Some(session), _) => session.note(done.notice.clone()),
-                        // Stored already: an open view with no session shows it too.
                         (None, Some(view)) => {
                             view.sink()(&agent_core::event::Envelope::new(
                                 agent_core::event::Event::Notice {
@@ -750,7 +720,6 @@ impl AgentTerminalWindow {
             .unwrap_or_else(|| Err("the thread store could not be read".to_owned()));
             let Some(obj) = obj.upgrade() else { return };
             let imp = obj.imp();
-            // Undone meanwhile (or its Undo toast gone with the window): nothing is offered.
             let Some(keep) = keep.upgrade().filter(|k| !k.undone.get()) else {
                 return;
             };
@@ -856,19 +825,15 @@ pub(super) struct KeepDone {
     kept: String,
     other: String,
     undone: std::cell::Cell<bool>,
-    /// The Remove offer, once shown.
     removal: std::cell::RefCell<Option<adw::Toast>>,
 }
 
 #[cfg(test)]
 thread_local! {
-    /// The last Keep and its Undo toast, for the window test to drive.
     static LAST_KEEP: std::cell::RefCell<Option<(std::rc::Rc<KeepDone>, adw::Toast)>> =
         const { std::cell::RefCell::new(None) };
-    /// What the last Remove of a kept-over thread's worktree came to.
     static LAST_REMOVAL: std::cell::RefCell<Option<Option<Result<(), String>>>> =
         const { std::cell::RefCell::new(None) };
-    /// What the last generic Remove (a worktree tab closed) came to.
     static LAST_GENERIC_REMOVAL: std::cell::RefCell<Option<Result<(), String>>> =
         const { std::cell::RefCell::new(None) };
 }
@@ -963,7 +928,6 @@ pub(super) mod tests {
     use super::*;
 
     thread_local! {
-        /// How many times a closed worktree tab offered its worktree's removal.
         static GENERIC_OFFERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
@@ -1052,7 +1016,6 @@ pub(super) mod tests {
             crate::window::compare::changed_in_all(&content.columns),
             ["y.rs"]
         );
-        // A side with nothing to show says why, in its own column.
         let content = changes_content(
             &headings,
             vec![
@@ -1093,8 +1056,6 @@ pub(super) mod tests {
             crate::window::compare::changed_in_all(&content.columns).is_empty(),
             "a file is not 'changed on both sides' just because the folder is one"
         );
-        // Two siblings forked at different times from one folder: each against its own
-        // baseline, still saying the folder is one (`shared: true` suppresses "both sides").
         let content = changes_content(
             &headings,
             vec![ready("/w", "one", &["x.rs"]), ready("/w", "two", &["x.rs"])],
@@ -1235,12 +1196,10 @@ pub(super) mod tests {
             states(vec![column("a", false), column("b", true)], Some("a")),
             [KeepState::Kept, KeepState::Archived]
         );
-        // Undone and brought back by hand since: nothing left to settle is shown as offered.
         assert_eq!(
             states(vec![column("a", false), column("b", false)], Some("b")),
             [KeepState::None, KeepState::Kept]
         );
-        // One archived by hand, or gone: nothing to keep it over.
         assert_eq!(
             states(vec![column("a", false), column("b", true)], None),
             [KeepState::None, KeepState::Archived]
@@ -1334,7 +1293,6 @@ pub(super) mod tests {
             "a folder outside a repository has no baseline"
         );
 
-        // A compaction takes the same path and is linked to nothing.
         let known: std::collections::HashSet<String> =
             before.iter().cloned().chain([fork.clone()]).collect();
         imp.fork_thread(&source, Driver::Claude, Some(dir_s), true);
@@ -1363,7 +1321,6 @@ pub(super) mod tests {
             "a compaction is never offered for comparison"
         );
 
-        // Each side goes on its own way.
         store
             .append_user_message(&source, Some(&pt), "the source goes on")
             .expect("prompt");
@@ -1375,7 +1332,6 @@ pub(super) mod tests {
 
         let pairings = store.fork_pairings(&fork).expect("pairings");
         assert_eq!(pairings.len(), 1);
-        // Nothing holds the window but the window itself, as from the menu or the toast.
         imp.open_fork_compare(&fork, pairings[0].clone());
         let compare = gtk4::Window::list_toplevels()
             .into_iter()
@@ -1412,7 +1368,6 @@ pub(super) mod tests {
         );
         let problems = crate::testutil::button_problems(&root, 24);
         assert!(problems.is_empty(), "{problems:#?}");
-        // Refresh reads again and draws what came since.
         store
             .append_user_message(&fork, None, "a second try")
             .expect("prompt");
@@ -1432,8 +1387,6 @@ pub(super) mod tests {
         compare.close();
         assert!(crate::testutil::pump_until(&ctx, 10, || !compare.is_visible()));
 
-        // A compaction has no fork link, but the manual picker can compare its whole
-        // conversation with the source without offering a destructive Keep action.
         store
             .append_user_message(&compacted, None, "unlinked conversation")
             .expect("prompt");
@@ -1520,7 +1473,6 @@ pub(super) mod tests {
         compare.close();
         assert!(crate::testutil::pump_until(&ctx, 10, || !compare.is_visible()));
 
-        // Deleting the source leaves the fork's link; there is then nothing to compare it with.
         store.delete_thread(&source).expect("delete");
         assert!(store.fork_link(&fork).expect("read").is_some());
         assert!(store.fork_pairings(&fork).expect("pairings").is_empty());
@@ -1569,7 +1521,6 @@ pub(super) mod tests {
         std::fs::write(dir.join("b.txt"), "two\n").expect("write");
         git(dir, &["add", "."]).expect("add");
         git(dir, &["commit", "-qm", "first"]).expect("commit");
-        // Work in progress before the fork: staged, then edited again, and an untracked secret.
         std::fs::write(dir.join("a.txt"), "staged\n").expect("write");
         git(dir, &["add", "a.txt"]).expect("add");
         std::fs::write(dir.join("a.txt"), "before the fork\n").expect("write");
@@ -1645,7 +1596,6 @@ pub(super) mod tests {
             "a secret-looking untracked file is never captured"
         );
 
-        // After the fork, one file changes.
         std::fs::write(dir.join("b.txt"), "after the fork\n").expect("write");
         let pairings = store.fork_pairings(&fork).expect("pairings");
         imp.open_fork_compare(&fork, pairings[0].clone());
@@ -1688,7 +1638,6 @@ pub(super) mod tests {
         compare.close();
         assert!(crate::testutil::pump_until(&ctx, 10, || !compare.is_visible()));
 
-        // Deleting the fork removes its baseline ref; the source's folder is otherwise as it was.
         imp.delete_thread_now(&fork);
         assert!(
             crate::testutil::pump_until(&ctx, 20, || git(
@@ -1807,7 +1756,6 @@ pub(super) mod tests {
                 == Some(commit.as_str())
         }));
 
-        // Keep the source, through the compare window's button and its confirmation.
         assert!(
             imp.page_of_thread(&fork).is_some(),
             "the fork's page is open"
@@ -1838,7 +1786,6 @@ pub(super) mod tests {
             "Keep This One under both columns"
         );
         LAST_KEEP.with(|last| last.borrow_mut().take());
-        // The source is the first column.
         keeps()[0].emit_clicked();
         assert!(keeps().iter().all(|b| !b.is_sensitive()), "both disabled");
         let dialog = || {
@@ -1903,7 +1850,6 @@ pub(super) mod tests {
             .is_some(),
             "its branch too"
         );
-        // The settled pair is read again: Kept and Archived, no more buttons.
         assert!(
             crate::testutil::pump_until(&ctx, 20, || keeps().is_empty()
                 && crate::testutil::label_texts(&root)
@@ -1913,7 +1859,6 @@ pub(super) mod tests {
         );
         compare.close();
 
-        // Its worktree holds the fork's uncommitted work: no removal is offered.
         let (keep, undo) = LAST_KEEP
             .with(|last| last.borrow_mut().take())
             .expect("the Keep");
@@ -1922,7 +1867,6 @@ pub(super) mod tests {
             keep.removal.borrow().is_none(),
             "nothing offered for a dirty worktree"
         );
-        // Undo brings the fork back.
         undo.emit_by_name::<()>("button-clicked", &[]);
         assert!(crate::testutil::pump_until(&ctx, 10, || store
             .thread_summary(&fork)
@@ -1930,8 +1874,6 @@ pub(super) mod tests {
             .flatten()
             .is_some_and(|s| !s.archived)));
 
-        // A Keep whose stop question is never asked (one is open already) or is declined still
-        // reads the window again, so its buttons come back.
         assert!(
             imp.open_thread(&fork, true).is_some(),
             "the fork's tab, open again"
@@ -1980,9 +1922,6 @@ pub(super) mod tests {
             .flatten()
             .is_some_and(|s| s.archived));
 
-        // Committed in the fork, with its tab open, the worktree is clean: Keep closes the tab
-        // and offers its removal once, its own offer, which Undo takes back; the tab's close
-        // offers nothing of its own. A Remove from before the Undo then removes nothing.
         git(&info.path, &["add", "-A"]).expect("add");
         git(&info.path, &["commit", "-qm", "the fork's work"]).expect("commit");
         assert!(imp.page_of_thread(&fork).is_some(), "its tab is open");
@@ -2037,8 +1976,6 @@ pub(super) mod tests {
             "the restored thread's worktree survives"
         );
 
-        // Archived again: a third thread working in the worktree keeps it, archived or not,
-        // whichever Remove is clicked (the Keep's, or a closed tab's).
         store.set_archived(&fork, true).expect("archive");
         let inside = info.path.join("sub");
         std::fs::create_dir_all(&inside).expect("dir");
@@ -2062,7 +1999,6 @@ pub(super) mod tests {
             dismiss_dialog(&ctx, window.upcast_ref(), &dialog);
         }
         assert!(info.path.exists());
-        // A tab open in it through a link keeps it too.
         let alias = tmp.path().join("alias");
         std::os::unix::fs::symlink(&info.path, &alias).expect("link");
         store.delete_thread(&third).expect("delete");
@@ -2078,7 +2014,6 @@ pub(super) mod tests {
         let third = store
             .create_thread(&inside.to_string_lossy(), Some("Third"))
             .expect("third");
-        // One in a folder beside it is no one in it: the worktree goes, its branch stays.
         store.delete_thread(&third).expect("delete");
         std::fs::remove_dir(&inside).expect("rmdir");
         let beside = format!("{}-beside", info.path.display());
@@ -2102,8 +2037,6 @@ pub(super) mod tests {
             "the branch is never deleted"
         );
         store.delete_thread(&unrelated).expect("delete");
-        // Its worktree is gone, so its own folder is too: deleting the archived fork still
-        // drops its baseline ref, through the main checkout.
         assert!(!Path::new(&cwd).exists());
         imp.reload_summaries();
         imp.delete_thread_now(&fork);

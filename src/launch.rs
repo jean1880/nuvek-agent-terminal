@@ -1,6 +1,3 @@
-//! Starting an external program the user configured (the diff tool, the editor): an argv, never
-//! a shell, detached from the app. Logging names the tool, never a file's path or content.
-
 use std::ffi::OsString;
 use std::path::PathBuf;
 

@@ -1,5 +1,3 @@
-//! Read-only "Activity" summary widget for a chat thread, drawn from [`Activity`].
-
 use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::hash::Hash;
@@ -41,8 +39,6 @@ pub(super) struct ActivitySummary {
     table_empty: gtk4::Label,
     files_box: gtk4::Box,
     mcp_box: gtk4::Box,
-    // What each section shows, so a refresh touches only what changed and keeps the widgets (and
-    // with them the focus and what is expanded).
     strip_shown: Shown<usize, TurnStripEntry>,
     branches_shown: Shown<usize, Branch>,
     table_shown: Shown<(bool, usize), TableRow>,
@@ -117,7 +113,6 @@ impl ActivitySummary {
         content_box.append(&switcher);
         content_box.append(&stack);
 
-        // 1. Branches
         let branches_list = gtk4::ListBox::builder()
             .selection_mode(gtk4::SelectionMode::None)
             .css_classes(["boxed-list"])
@@ -125,7 +120,6 @@ impl ActivitySummary {
         branches_list.update_property(&[gtk4::accessible::Property::Label("Branches")]);
         stack.add_titled(&branches_list, Some("branches"), "Branches");
 
-        // 2. Timeline
         let timeline_box = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
             .spacing(6)
@@ -144,7 +138,6 @@ impl ActivitySummary {
         timeline_box.append(&timeline_area);
         stack.add_titled(&timeline_box, Some("timeline"), "Timeline");
 
-        // 3. Table
         let table_box = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
             .spacing(8)
@@ -185,14 +178,12 @@ impl ActivitySummary {
         table_box.append(&table_cap_label);
         stack.add_titled(&table_box, Some("table"), "Table");
 
-        // 4. Files
         let files_box = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
             .spacing(6)
             .build();
         stack.add_titled(&files_box, Some("files"), "Files");
 
-        // 5. MCP
         let mcp_box = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
             .spacing(8)
@@ -443,7 +434,6 @@ impl ActivitySummary {
         for (lane_idx, (sort, _count)) in layout.lanes.iter().enumerate() {
             let y = lane_idx as f64 * lane_h;
 
-            // Subtle separator between lanes.
             if lane_idx > 0 {
                 cr.set_source_rgba(
                     f64::from(fg.red()),
@@ -455,7 +445,6 @@ impl ActivitySummary {
                 let _ = cr.fill();
             }
 
-            // Lane label at left, after its sort's mark (the Map's dot shape and colour).
             let (r, g, b) = sort_colour(*sort);
             cr.set_source_rgb(r, g, b);
             draw_mark(cr, mark_of(Some(*sort)), 9.0, y + lane_h / 2.0, 4.0);
@@ -469,7 +458,6 @@ impl ActivitySummary {
             let _ = cr.show_text(sort_lane_label(*sort));
         }
 
-        // Draw ticks/bars.
         let bar_pad = 4.0;
         let bar_h = (lane_h - bar_pad * 2.0).max(4.0);
         for tick in &layout.ticks {
@@ -620,7 +608,6 @@ impl ActivitySummary {
                 .into_iter()
                 .map(Some)
                 .collect();
-        // With none, one line saying so.
         if groups.is_empty() {
             groups.push(None);
         }
@@ -888,11 +875,7 @@ enum FileKey {
 #[derive(PartialEq)]
 enum FileData {
     Empty,
-    /// The folder's heading and each file's line, as markup.
-    Folder {
-        title: String,
-        files: Vec<String>,
-    },
+    Folder { title: String, files: Vec<String> },
     More(usize),
     Unreported(usize),
 }
@@ -1043,10 +1026,6 @@ fn draw_strip_bar(
         x += w;
     }
 }
-
-// ---------------------------------------------------------------------------
-// Pure helpers (tested below without GTK)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TurnStripEntry {
@@ -1213,9 +1192,7 @@ fn timeline_accessible_label(lanes: &[(StepSort, usize)]) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TableRow {
-    /// A request's row, and its index among the steps or the requests.
     key: (bool, usize),
-    /// The step's sort; `None` for a request waiting on the user.
     sort: Option<StepSort>,
     track_label: String,
     title: String,
@@ -1717,13 +1694,11 @@ mod tests {
         assert_eq!(total, 1);
         assert_eq!(filtered[0].title, "Read src/lib.rs");
 
-        // Resolved need q2 must be excluded when failures_only is true.
         let (fails, total) = table_rows(&act, "", true);
         assert_eq!(total, 2);
         assert_eq!(fails[0].status, "Failed");
         assert_eq!(fails[1].status, "Waiting");
 
-        // Exercise the 500-row cap.
         let mut big = Activity::new();
         for i in 0..505 {
             big.apply_root(

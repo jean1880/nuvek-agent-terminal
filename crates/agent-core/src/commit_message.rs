@@ -1,25 +1,14 @@
-//! A commit the user writes in the diff panel: checking its message, the prompt that asks the
-//! thread's agent to draft one, and the command line the confirmation shows.
-//!
-//! Pure: the commit itself runs in `agent-kit`'s `commit`.
-
 use crate::remote::sh_quote;
 
-/// Past this many characters a subject line is flagged (never refused).
 pub const SUBJECT_LIMIT: usize = 72;
 
-/// At most this many paths are named in a draft prompt; the rest are counted.
 pub const PROMPT_PATHS: usize = 20;
 
 /// What the commit dialog says about a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MessageCheck {
-    /// Nothing but whitespace: git would refuse it, so Commit is off.
     pub empty: bool,
-    /// The subject's length in characters, when it is over [`SUBJECT_LIMIT`].
     pub long_subject: Option<usize>,
-    /// The message holds something [`crate::redact::redact`] would mask. It is committed as
-    /// typed, but only after a second confirmation.
     pub looks_secret: bool,
 }
 
@@ -114,11 +103,9 @@ mod tests {
         let long = "x".repeat(SUBJECT_LIMIT + 1);
         assert_eq!(check(&long).long_subject, Some(SUBJECT_LIMIT + 1));
         assert_eq!(check(&"x".repeat(SUBJECT_LIMIT)).long_subject, None);
-        // The subject is the first line that is not blank; the body may be long.
         let body = format!("\n\nShort\n\n{long}");
         assert_eq!(check(&body).long_subject, None);
         assert_eq!(subject(&body), "Short");
-        // Characters, not bytes.
         assert_eq!(check(&"é".repeat(SUBJECT_LIMIT)).long_subject, None);
 
         let secret = "Add config\n\nkey: ghp_abcdefghijklmnopqrstuvwxyz0123456789";

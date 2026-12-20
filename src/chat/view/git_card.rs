@@ -1,17 +1,9 @@
-//! The part of an approval card that says what a `git` or `gh` command does: the operation in
-//! words, where its effects land, the details worth reading, and a warning for one that can lose
-//! work or rewrite history.
-//!
-//! The reading is [`agent_core::git_command`]'s. It is a reading aid: the card still shows the
-//! command line as sent beneath it, and a reading the parser is unsure of says so.
-
 use adw::prelude::*;
 use agent_core::git_command::{self, GitAction, Kind, Reach, Tool};
 use serde_json::Value;
 
 use super::cards::{content_label, label, wrapping};
 
-/// Characters of a detail shown before it is cut (the command beneath has all of it).
 const DETAIL_CHARS: usize = 600;
 
 /// The reading of an approval for `tool` with `input`, when it is a shell command that runs git
@@ -100,7 +92,6 @@ impl GitSummary {
         details.add_css_class("git-details");
         root.append(&details);
 
-        // A warning in words and a tinted box, never by colour alone.
         let warning = content_label("", &["approval-warning"]);
         wrapping(&warning);
         warning.set_visible(false);

@@ -1,5 +1,3 @@
-//! Small readings of one shell word, shared by every command-line reader.
-
 /// The last `/`-separated part of `word`: the program a path names.
 pub fn basename(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)

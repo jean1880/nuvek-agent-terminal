@@ -1,11 +1,3 @@
-//! The usage indicator: per agent, an accent dot and two thin bars with their percentages, the
-//! non-weekly window and the weekly one, each the most used of its kind (amber from 75 %, red
-//! from 90 %); a popover lists the account and every window.
-//!
-//! It reads [`AccountStatus`] and repaints whenever that changes. One widget serves both the
-//! chat header (compact meter filtered to the current agent) and the sidebar footer. Both
-//! detail popovers show every available agent from the same shared snapshots.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -134,16 +126,10 @@ pub struct UsageIndicator {
     details: gtk4::Box,
     status: Rc<AccountStatus>,
     filter: Cell<Option<Driver>>,
-    /// The change listener, removed again when the indicator goes away.
     listener: Cell<Option<u64>>,
-    /// Likewise for availability: an agent that stops being ready leaves the indicator.
     availability_listener: Cell<Option<u64>>,
-    /// Run after each repaint (its size may have changed): see [`Self::connect_repainted`].
     on_repaint: RefCell<Vec<Box<dyn Fn()>>>,
-    /// The repaint due when a shown reading next changes freshness (Fresh to Aging, Aging to
-    /// Expired), so an unfocused window that probes nothing still stops looking healthy.
     boundary: RefCell<Option<gtk4::glib::SourceId>>,
-    /// This indicator, for the boundary timer to call back without keeping it alive.
     me: RefCell<std::rc::Weak<UsageIndicator>>,
 }
 
@@ -165,8 +151,6 @@ impl UsageIndicator {
     /// `filter`: show only this agent (the chat header follows the thread's agent); `None`
     /// shows both. Repaints on every [`AccountStatus`] change.
     pub fn new(status: Rc<AccountStatus>, filter: Option<Driver>) -> Rc<Self> {
-        // Its colours (by usage, and the signed-out tag) are in the chat stylesheet, which the
-        // sidebar's indicator is built before any chat view loads.
         super::load_style();
         let root = gtk4::MenuButton::new();
         root.add_css_class("flat");
@@ -213,7 +197,6 @@ impl UsageIndicator {
             }
         });
         this.listener.set(Some(id));
-        // "Resets in" ages while the popover is closed: rebuild it as it opens.
         let weak = Rc::downgrade(&this);
         popover.connect_show(move |_| {
             if let Some(this) = weak.upgrade() {
@@ -243,7 +226,6 @@ impl UsageIndicator {
 
     fn shown(&self) -> Vec<(Driver, Snapshot)> {
         let availability = AgentAvailability::shared();
-        // A model server the app runs has no plan or quota to show.
         Driver::ALL
             .into_iter()
             .filter(|d| availability.is_ready(*d) && !d.is_built_in())
@@ -261,7 +243,7 @@ impl UsageIndicator {
     /// changes freshness (none when nothing will).
     fn schedule_boundary(&self, shown: &[(Driver, Snapshot)], now: i64) {
         if let Some(old) = self.boundary.take() {
-            old.remove(); // still pending: a fired one clears itself first
+            old.remove();
         }
         let reads = shown
             .iter()
@@ -274,8 +256,6 @@ impl UsageIndicator {
         let weak = self.me.borrow().clone();
         let id = gtk4::glib::timeout_add_seconds_local_once(secs, move || {
             if let Some(this) = weak.upgrade() {
-                // This source is done: forget it without removing it, then repaint (which
-                // schedules the next boundary).
                 let _fired = this.boundary.take();
                 this.repaint();
             }
@@ -359,7 +339,6 @@ pub fn is_loading(snap: &Snapshot, now: i64) -> bool {
         && (snap.windows.is_empty() || reading_freshness(snap, now) == Freshness::Expired)
 }
 
-/// The loading meter's text.
 const LOADING_TEXT: &str = "Checking…";
 
 /// The loading meter's tooltip.
@@ -500,7 +479,6 @@ fn detail_form(driver: Driver, snap: &Snapshot, now: i64) -> gtk4::Box {
         l.set_halign(gtk4::Align::Start);
         section.append(&l);
     }
-    // Expired: the could-not-read state; values that old are not shown as current.
     let windows: &[QuotaWindow] = if state == Freshness::Expired {
         &[]
     } else {
@@ -544,7 +522,6 @@ fn detail_form(driver: Driver, snap: &Snapshot, now: i64) -> gtk4::Box {
         }
         section.append(&row);
     }
-    // A plan's extra usage, shown beside its windows while it is switched on.
     if let Some(text) = snap
         .extra
         .as_ref()
@@ -692,7 +669,6 @@ pub(crate) mod tests {
 
     #[test]
     fn the_meter_keeps_the_five_hour_and_weekly_windows_apart() {
-        // Claude's shape: a 5-hour window, the weekly one and a per-model week.
         let w = [
             named("5-hour", 0.56),
             named("Weekly", 0.18),
@@ -700,9 +676,7 @@ pub(crate) mod tests {
         ];
         let (short, weekly) = split_windows(&w);
         assert_eq!(short.map(|w| w.label.as_str()), Some("5-hour"));
-        // The busiest week is the one that bites first.
         assert_eq!(weekly.map(|w| w.label.as_str()), Some("Weekly (Fable)"));
-        // Only one kind known: the other is absent, not borrowed.
         let only_week = [named("Weekly", 0.3)];
         assert_eq!(split_windows(&only_week).0, None);
         assert!(split_windows(&only_week).1.is_some());
@@ -718,7 +692,6 @@ pub(crate) mod tests {
             refresh_failed: failed,
             ..Snapshot::default()
         };
-        // Fresh: healthy colour, "Updated HH:MM".
         assert_eq!(
             reading_freshness(&snap(Some(60), false), now),
             Freshness::Fresh
@@ -727,7 +700,6 @@ pub(crate) mod tests {
             reading_text(&snap(Some(60), false), now).is_some_and(|t| t.starts_with("Updated "))
         );
         assert_eq!(shown_class(0.1, false), "usage-ok");
-        // Aging (over 2×TTL): never green, and the line says how old.
         let aging = snap(Some(3 * ACCOUNT_TTL), true);
         assert_eq!(reading_freshness(&aging, now), Freshness::Aging);
         assert_eq!(shown_class(0.1, true), "usage-stale");
@@ -741,11 +713,9 @@ pub(crate) mod tests {
             text.starts_with("Last read ") && text.ends_with("(30 min ago); could not refresh"),
             "{text}"
         );
-        // Fresh but the last refresh failed: not shown as a clean "Updated".
         assert!(
             reading_text(&snap(Some(60), true), now).is_some_and(|t| t.starts_with("Last read "))
         );
-        // Expired (over 6×TTL) or never read: the could-not-read state.
         assert_eq!(
             reading_freshness(&snap(Some(7 * ACCOUNT_TTL), false), now),
             Freshness::Expired
@@ -755,7 +725,6 @@ pub(crate) mod tests {
             Freshness::Expired
         );
         assert_eq!(reading_text(&snap(None, false), now), None);
-        // Never read: the Unknown meter still says why.
         assert_eq!(
             unknown_tooltip("Codex", None),
             "Codex · No usage data could be read"
@@ -848,7 +817,6 @@ pub(crate) mod tests {
                 );
                 child = part.next_sibling();
             }
-            // One droplet: the loop's and the falling one hand over, never shown together.
             assert_eq!((orbits, falls, ripples), (1, 1, 1));
             let rows = form.last_child().expect("the rows");
             let text = rows
@@ -856,7 +824,6 @@ pub(crate) mod tests {
                 .and_downcast::<gtk4::Label>()
                 .expect("text");
             assert_eq!(text.text(), LOADING_TEXT);
-            // As tall as the meter it stands for: two rows, both window kinds.
             let loaded = compact_form(
                 driver,
                 &Snapshot {
@@ -875,7 +842,6 @@ pub(crate) mod tests {
         }
         assert_eq!(expected_rows(&[]), 2, "never read: the usual two");
         assert_eq!(expected_rows(&[named("Weekly", 0.1)]), 1, "as last read");
-        // The probe ended with nothing read: the could-not-read state.
         let form = compact_form(Driver::Claude, &Snapshot::default(), now_epoch());
         assert!(!form.has_css_class("usage-loading"));
     }

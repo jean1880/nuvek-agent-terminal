@@ -1,9 +1,3 @@
-//! A delegation root's busy switch, driven as the window drives it: the supervisor prepares the
-//! switch (its rebind stops the root, which ends the running turn as an exit would), the session
-//! switches, then the rebind ends. The interrupted task continues exactly once on the new
-//! process, whether the switch read the thread before the rebind ended (an in-memory store) or
-//! after (the store writer); a superseded switch never continues, and a turn that finished on
-//! its own is not redone.
 use super::*;
 use crate::chat::session::{AgentLaunch, SessionStore};
 use crate::chat::ChatBackend;
@@ -89,11 +83,7 @@ fn agent_script(dir: &std::path::Path) -> PathBuf {
 /// How the root's session stores its thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Storage {
-    /// The supervisor's in-memory store: the switch reads the thread at once, before the
-    /// rebind ends.
     Direct,
-    /// A file store behind a store writer kept busy: the switch reads the thread after the
-    /// rebind ended.
     Writer,
 }
 
@@ -102,9 +92,7 @@ struct Root {
     new: PathBuf,
     session: Rc<ChatSession>,
     thread: String,
-    /// The store writer, for [`Storage::Writer`].
     writer: Option<StoreWriter>,
-    /// The window's switch serial: a later pick overtakes an earlier one still preparing.
     serial: Rc<Cell<u64>>,
 }
 
@@ -173,8 +161,6 @@ impl Root {
             available_for_delegation: true,
             ..Default::default()
         };
-        // Unbound (as for an agy whose hook is not proven): no binding is staged, and the stop,
-        // switch and rebind run in the same order as a bound switch's.
         sup.prepare_root_switch(&self.thread, &profile, driver, false)
             .await
             .is_ready()
@@ -300,7 +286,6 @@ async fn busy_root(
         writer,
         serial: Rc::default(),
     };
-    // Claude's prompt-less first turn has ended: the next turn is the request's.
     pump_until(|| r.idle() && turns_ended.get() >= 1).await;
     r.hold(true);
     r.session.send_prompt("REQUEST: port the parser");
@@ -331,7 +316,6 @@ fn a_busy_root_switch_continues_once_whichever_finishes_first() {
                 settle().await;
                 let case = format!("{storage:?} to {driver:?}");
                 assert_eq!(r.continuations(), 1, "continued once ({case})");
-                // On the new process, with the handoff of the interrupted request.
                 let (dir_sent, launches) = if driver == Driver::Claude {
                     (Root::sent(&r.old), Root::launches(&r.old))
                 } else {
@@ -367,8 +351,6 @@ fn a_superseded_root_switch_never_continues() {
         let (dir, sup, root) = harness();
         let r = Rc::new(busy_root(&sup, dir.path(), &root, Storage::Direct).await);
         r.hold(false);
-        // A revocation still settling holds each switch after the root's exit, so the second
-        // pick comes while the first still prepares, however quickly the process exits.
         let revoking = |on: bool| {
             if let Some(root) = sup.state.borrow_mut().roots.get_mut(&root) {
                 root.revoking = on;
@@ -455,7 +437,6 @@ fn a_pick_after_a_busy_switch_ran_continues_the_task_on_the_later_choice() {
         r.switch_as_the_window_does(&sup, Driver::Claude, "second-choice")
             .await;
         pump_until(|| r.continuations() == 1).await;
-        // Long past the earlier read's end too: it never continues anything.
         glib::timeout_future(Duration::from_millis(900)).await;
         assert_eq!(r.continuations(), 1);
         let launches = Root::launches(&r.old);
@@ -486,7 +467,6 @@ fn an_overtaken_switch_finishing_during_the_next_rebind_leaves_the_task_to_it() 
         r.switch_as_the_window_does(&sup, Driver::Claude, "first-choice")
             .await;
         assert!(r.prepare(&sup, Driver::Claude).await);
-        // Long past the earlier read's end, with the later rebind still holding the root.
         glib::timeout_future(Duration::from_millis(700)).await;
         assert_eq!(r.continuations(), 0);
         assert!(

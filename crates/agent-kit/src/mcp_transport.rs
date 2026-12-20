@@ -1,4 +1,3 @@
-//! Bounded, cancellation-safe newline framing shared by stdio MCP endpoints.
 use agent_core::delegation::wire::request_id_ok;
 use serde_json::Value;
 use std::{io, sync::Arc, time::Duration};
@@ -73,7 +72,6 @@ pub async fn write_value<W: AsyncWrite + Unpin>(
     bytes.push(b'\n');
     tokio::time::timeout(timeout, async {
         let mut guard = writer.lock().await;
-        // Out of the slot until the whole line is out: only success puts it back.
         let mut writer = guard
             .take()
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
@@ -279,7 +277,6 @@ mod tests {
                     .unwrap();
                 assert_eq!(received, b"{\"a\"");
 
-                // An oversized value writes nothing, so the writer stays.
                 let (writer, _peer) = tokio::io::duplex(64);
                 let writer = Arc::new(Mutex::new(Some(writer)));
                 assert!(write_value(&writer, value, 4, timeout).await.is_err());

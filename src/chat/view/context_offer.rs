@@ -1,9 +1,3 @@
-//! The offer above the composer when a thread's context runs low: what is left, then Compact
-//! (the agent's own command, where it has one), Continue in a New Thread, and Dismiss. It only
-//! offers: nothing is sent until a button is pressed, and the press goes through the same path
-//! as the gauge's popover. It is never stored, so a reopened thread does not show it again;
-//! when it appears is [`agent_core::context_meter::WarnLatch`]'s to decide.
-
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -19,9 +13,7 @@ type PickHandler = Rc<dyn Fn(Option<MeterAction>)>;
 pub struct ContextOffer {
     pub revealer: gtk4::Revealer,
     text: gtk4::Label,
-    /// One button per offered action, in [`MeterAction::ALL`] order; Breakdown has none.
     buttons: Vec<(MeterAction, gtk4::Button)>,
-    /// Why the buttons are off, while they are.
     reason: gtk4::Label,
     #[cfg(test)]
     dismiss: gtk4::Button,
@@ -65,7 +57,6 @@ impl ContextOffer {
                 _ => "Continue in a New Thread",
             });
             button.add_css_class("pill");
-            // A narrow window wraps the words rather than widening the thread.
             if let Some(label) = button.child().and_downcast::<gtk4::Label>() {
                 label.set_wrap(true);
                 label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
@@ -108,8 +99,6 @@ impl ContextOffer {
             .child(&card)
             .visible(false)
             .build();
-        // A closed revealer still measures its child's width; once it has slid away it is
-        // hidden outright, so a note nobody sees never widens the thread.
         revealer.connect_child_revealed_notify(|r| {
             if !r.reveals_child() && !r.is_child_revealed() {
                 r.set_visible(false);

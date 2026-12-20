@@ -1,19 +1,3 @@
-//! Spending history: every completed turn's cost and tokens, read from the events of the
-//! threads still in the store and from `spend_ledger`, where a deleted thread's turns are kept.
-//!
-//! Live threads are read through `events_turns` ([`Store::ensure_spend_index`]); the query
-//! repeats that index's WHERE term with the literal `'turn_completed'`. A deleted thread's turns
-//! are folded into the ledger inside the delete itself ([`Store::delete_thread`]), so a total
-//! never drops when a thread goes, and a turn is never counted twice: once folded, its events
-//! are gone.
-//!
-//! Claude stored its process's running total as a turn's cost before it stored each turn's own.
-//! The two cannot be told apart in the events, so the store remembers where its trusted turns
-//! begin ([`SPEND_COST_FROM_KEY`], written once by the store writer when it first starts on a
-//! store, and by an in-memory store when it is made): a cost recorded before that is withheld
-//! (its turn counts tokens only, and in [`SpendRow::withheld_turns`]), never summed. Until the
-//! marker exists no cost is trusted.
-
 use std::collections::HashMap;
 
 use agent_core::delegation::wire::{TurnUsage, WorkerUsage};
@@ -26,8 +10,6 @@ use rusqlite::{params, OptionalExtension};
 
 use super::{Result, Store};
 
-/// [`Store::meta`] key: the highest event `seq` stored before this build's first start on the
-/// store. A turn's cost is trusted only above it.
 pub const SPEND_COST_FROM_KEY: &str = "spend_cost_from_seq";
 
 /// The turns the spending history counts.
@@ -44,7 +26,6 @@ pub fn local_day(at_ms: i64) -> DayKey {
     let Some(t) = libc::time_t::try_from(secs).ok() else {
         return DayKey::at_offset(at_ms, 0);
     };
-    // SAFETY: `tm` is plain data that `localtime_r` fills; both pointers are valid for the call.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     let filled = unsafe { !libc::localtime_r(&t, &mut tm).is_null() };
     if !filled {
@@ -56,8 +37,6 @@ pub fn local_day(at_ms: i64) -> DayKey {
     DayKey::new(tm.tm_year + 1900, month, day).unwrap_or_else(|| DayKey::at_offset(at_ms, 0))
 }
 
-/// One completed turn, attributed. `{filter}` narrows the events read; the type term stays a
-/// literal so the plan uses `events_turns`.
 const TURNS_SQL: &str = "
 SELECT e.seq, e.at, e.thread_id,
        COALESCE(pt.driver, apt.driver),
@@ -96,7 +75,6 @@ fn deleted_turns_sql() -> String {
     )
 }
 
-/// The turns of one thread, `?1`: what a delegated worker's usage sums.
 const THREAD_USAGE_SQL: &str = "
 SELECT e.seq,
        json_extract(e.envelope_json, '$.event.billing'),
@@ -182,8 +160,6 @@ fn count(value: Option<i64>) -> u64 {
     value.and_then(|v| u64::try_from(v).ok()).unwrap_or(0)
 }
 
-/// Removes the warned levels of past days and months: the key's prefix as a range, so the
-/// primary key serves it (`';'` is the character after `':'`).
 const FORGET_WARNINGS_SQL: &str = "DELETE FROM meta
      WHERE key >= 'spend_warned:' AND key < 'spend_warned;' AND key NOT IN (?1, ?2)";
 
@@ -330,7 +306,6 @@ impl Store {
                     cost_usd: r.get(7)?,
                     cost_turns: count(r.get(8)?),
                     turns: count(r.get(9)?),
-                    // The ledger keeps no count of them.
                     withheld_turns: 0,
                     tokens: Usage {
                         input_tokens: reported(r.get(10)?),
@@ -373,7 +348,6 @@ impl Store {
         }
         self.atomically(|s| {
             let today = day_of(now_ms);
-            // A month's first day is at most 31 days back; the sum keeps only its own days.
             let rows = s.spend_rows(now_ms - 32 * 86_400_000, day_of)?.rows;
             let keys: Vec<String> = BudgetPeriod::ALL
                 .iter()
@@ -561,7 +535,6 @@ mod tests {
     use super::*;
     use agent_core::event::{Envelope, Event, TurnState};
 
-    /// 2026-11-15 12:00 UTC.
     const NOON: i64 = 1_794_744_000_000;
     const DAY_MS: i64 = 86_400_000;
 
@@ -648,7 +621,6 @@ mod tests {
         }
         s.import_events(&old, Some(&pt), &envs).expect("import");
         assert_eq!(today(&s), 1);
-        // Those the source dated are counted on their own days; the others nowhere.
         assert_eq!(all(&s), 3);
         s.delete_thread(&old).expect("delete");
         assert_eq!(today(&s), 1);
@@ -700,7 +672,6 @@ mod tests {
         let (b, bpt) = thread(&s, "/b", "codex", "gpt-5");
         turn(&s, &a, &apt, Some(0.5), 10, NOON);
         turn(&s, &b, &bpt, None, 1000, NOON - DAY_MS);
-        // Before the window: not read.
         turn(&s, &a, &apt, Some(9.0), 10, NOON - 40 * DAY_MS);
         let data = s.spend_rows(NOON - 30 * DAY_MS, &utc).expect("rows");
         assert_eq!(withheld(&data), 0);
@@ -777,7 +748,6 @@ mod tests {
                 ("haiku".into(), Billing::Plan),
             ]
         );
-        // Deleted, they keep it in the ledger.
         s.delete_thread(&t).expect("delete");
         let mut kept: Vec<(String, Billing)> = s
             .spend_rows(0, &utc)
@@ -830,7 +800,6 @@ mod tests {
             s.ensure_spend_cost_marker().expect("marker");
             s.ensure_spend_index().expect("index");
             let (t, pt) = thread(&s, "/a", "claude", "opus");
-            // List price and unknown billing are never real money.
             billed(&s, &t, &pt, 500.0, Billing::Plan, NOON);
             billed(&s, &t, &pt, 500.0, Billing::Unknown, NOON);
             billed(&s, &t, &pt, 8.5, Billing::Metered, NOON);
@@ -845,7 +814,6 @@ mod tests {
                 .is_empty());
             (t, pt)
         };
-        // A new start of the app: nothing is warned of again.
         let s = Store::open(&path).expect("reopen");
         assert!(s
             .spend_budget_reached(NOON + 1, &utc, &budget)
@@ -857,20 +825,16 @@ mod tests {
         billed(&s, &t, &pt, 2.0, Billing::Metered, NOON + 2);
         let over = s.spend_budget_check(NOON + 2, &utc, &budget).expect("over");
         assert_eq!(levels(over), [(BudgetPeriod::Day, BudgetLevel::Over)]);
-        // The month reaches 80% of its own amount (10.5 + 70 of 100); the day, already over,
-        // says nothing more.
         billed(&s, &t, &pt, 70.0, Billing::Metered, NOON + 3);
         let month = s
             .spend_budget_check(NOON + 3, &utc, &budget)
             .expect("month");
         assert_eq!(levels(month), [(BudgetPeriod::Month, BudgetLevel::Near)]);
-        // The next day warns again, from its own spending, and the old day's key goes.
         let next = NOON + DAY_MS;
         billed(&s, &t, &pt, 9.0, Billing::Metered, next);
         let tomorrow = s.spend_budget_check(next, &utc, &budget).expect("next");
         assert_eq!(levels(tomorrow), [(BudgetPeriod::Day, BudgetLevel::Near)]);
         assert_eq!(s.meta("spend_warned:day:2026-11-15").expect("read"), None);
-        // With no budget, nothing is read or written.
         assert!(s
             .spend_budget_check(next, &utc, &Budget::default())
             .expect("none")
@@ -896,12 +860,10 @@ mod tests {
     #[test]
     fn costs_stored_before_the_marker_are_withheld_never_summed() {
         let s = store();
-        // A store from before per-turn costs: no marker yet.
         s.delete_meta(SPEND_COST_FROM_KEY).expect("unmark");
         let (t, pt) = thread(&s, "/a", "claude", "sonnet");
         turn(&s, &t, &pt, Some(0.0173), 1, NOON);
         turn(&s, &t, &pt, Some(0.0259), 1, NOON + 1);
-        // Until the marker is recorded, no cost is trusted.
         let data = s.spend_rows(NOON - DAY_MS, &utc).expect("rows");
         assert_eq!(withheld(&data), 2);
         assert_eq!(total_cost(&data), 0.0);
@@ -920,7 +882,6 @@ mod tests {
         assert_eq!(data.rows.iter().map(|r| r.cost_turns).sum::<u64>(), 1);
         assert!((total_cost(&data) - 0.03).abs() < 1e-12);
 
-        // An unreadable marker trusts no cost.
         s.set_meta(SPEND_COST_FROM_KEY, "garbage").expect("spoil");
         let data = s.spend_rows(NOON - DAY_MS, &utc).expect("rows");
         assert_eq!(withheld(&data), 3);
@@ -939,7 +900,6 @@ mod tests {
         turn(&s, &kept, &kpt, Some(2.0), 10, NOON);
         let before = s.spend_rows(NOON - 30 * DAY_MS, &utc).expect("rows");
 
-        // The fold uses the local day, as the reads of live turns do.
         s.delete_thread(&gone).expect("delete");
         let after = s.spend_rows(NOON - 30 * DAY_MS, &local_day).expect("rows");
         assert!((total_cost(&after) - total_cost(&before)).abs() < 1e-12);
@@ -958,7 +918,6 @@ mod tests {
                 .sum::<u64>()
         };
         assert_eq!(tokens(&after), tokens(&before));
-        // One ledger row per day and attribution, the profile kept from the thread's metadata.
         assert_eq!(ledger_rows(&s), 2);
         let folded: Vec<&SpendRow> = after
             .rows
@@ -974,7 +933,6 @@ mod tests {
         assert_eq!((noon_day.turns, noon_day.cost_turns), (2, 2));
         assert!((noon_day.cost_usd - 2.0).abs() < 1e-12);
 
-        // Deleting another thread with the same attribution adds to the same row.
         let (again, apt) = thread(&s, "/a", "claude", "opus");
         s.set_thread_profile(&again, Some("work")).expect("profile");
         turn(&s, &again, &apt, Some(0.5), 1, NOON + 2);
@@ -983,7 +941,6 @@ mod tests {
         let after = s.spend_rows(NOON - 30 * DAY_MS, &local_day).expect("rows");
         assert!((total_cost(&after) - 4.5).abs() < 1e-12);
 
-        // A ledger row is read from the window's first day.
         let late = s.spend_rows(NOON + DAY_MS, &local_day).expect("rows");
         assert!(late.rows.is_empty());
     }
@@ -1013,7 +970,6 @@ mod tests {
         assert!(s.between_spend_reads.borrow().is_none(), "the hook ran");
         assert_eq!(data.rows.len(), 1, "{:?}", data.rows);
         assert!((total_cost(&data) - 1.0).abs() < 1e-12);
-        // Read again, the turn is the ledger's alone.
         let data = s.spend_rows(NOON - DAY_MS, &local_day).expect("rows");
         assert_eq!(data.rows.len(), 1);
         assert!((total_cost(&data) - 1.0).abs() < 1e-12);
@@ -1029,7 +985,6 @@ mod tests {
         turn(&s, &t, &pt, Some(1.0), 1, NOON);
         let data = s.spend_rows(NOON - DAY_MS, &utc).expect("rows");
         assert_eq!((total_cost(&data), withheld(&data)), (0.0, 1));
-        // Nor does a delete fold one into the ledger.
         s.delete_thread(&t).expect("delete");
         let data = s.spend_rows(NOON - DAY_MS, &utc).expect("rows");
         assert_eq!(total_cost(&data), 0.0);
@@ -1067,7 +1022,6 @@ mod tests {
     fn worker_cost_rolls_up_to_its_root_thread() {
         let s = store();
         let (root, rpt) = thread(&s, "/project", "claude", "opus");
-        // A worker's hidden thread may sit in a worktree of its own: it counts under its root.
         let (backing, bpt) = thread(&s, "/elsewhere/worktree", "claude", "sonnet");
         delegation_tree(&s, &root, &backing);
         turn(&s, &root, &rpt, Some(1.0), 1, NOON);
@@ -1078,15 +1032,11 @@ mod tests {
         assert_eq!(worker.profile_id, "kidprof");
         assert_eq!(worker.model, "sonnet");
         assert_eq!(live.rows.iter().filter(|r| r.delegated).count(), 1);
-
-        // Deleting the tree keeps the worker's turns the same way:
-        // `delegation_typed::tests::a_deleted_root_keeps_its_workers_cost_under_its_folder`.
     }
 
     #[test]
     fn the_turn_query_reads_through_the_spend_index() {
         let s = store();
-        // Still the one by time, with the index over turn ends by thread beside it.
         s.ensure_outcome_index().expect("index");
         let plan: Vec<String> = s
             .conn
@@ -1195,7 +1145,6 @@ mod tests {
 
         let (s, t, pt, _) = worker("claude");
         for _ in 0..2 {
-            // A process each, as a resumed worker has.
             let mut a = agent_core::claude::ClaudeAdapter::new();
             assert_eq!(append_completed(&s, &t, &pt, claude(&mut a)), 1);
         }
@@ -1233,7 +1182,6 @@ mod tests {
                 ..WorkerUsage::default()
             }
         );
-        // The root has no backing thread, and an unknown worker nothing.
         assert_eq!(
             s.delegation_worker_usage("w_rootworker").expect("read"),
             None
@@ -1244,7 +1192,6 @@ mod tests {
     #[test]
     fn a_workers_cost_follows_the_spending_rules() {
         let (s, t, pt, _) = worker("claude");
-        // Stored before the marker: a running total.
         s.delete_meta(SPEND_COST_FROM_KEY).expect("unmark");
         billed(&s, &t, &pt, 100.0, Billing::Metered, NOON);
         assert_eq!(used(&s).total.cost_usd, None);
@@ -1255,7 +1202,6 @@ mod tests {
         billed(&s, &t, &pt, 0.5, Billing::Metered, NOON);
         let usage = used(&s);
         assert_eq!((usage.total.cost_usd, usage.turns), (Some(0.75), 4));
-        // List price is never added to real money.
         billed(&s, &t, &pt, 1.0, Billing::Plan, NOON);
         assert_eq!(used(&s).total.cost_usd, None);
     }
@@ -1266,7 +1212,6 @@ mod tests {
         turn(&s, &t, &pt, None, 7, NOON);
         assert_eq!(used(&s).total.input_tokens, Some(7));
         s.delete_thread(&root).expect("delete");
-        // The worker went with its thread, so nothing reports a partial sum for it.
         assert_eq!(
             s.delegation_worker_usage("w_kidworker").expect("read"),
             None

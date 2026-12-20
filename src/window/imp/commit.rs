@@ -1,10 +1,3 @@
-//! "Commit…" in a diff panel: the ticked files committed in one step through the user's own git,
-//! after a dialog that shows the branch, what stays staged, the message and the exact commands.
-//!
-//! The commit itself is `agent_kit::commit`, run off the main thread. Drafting a message is a
-//! prompt put in the thread's composer for the user to review and send: no side request, so no
-//! new process, credential or model ever sees the diff.
-
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use agent_core::commit_message::{self, MessageCheck};
@@ -17,7 +10,6 @@ use super::threads::{off_main, store_job};
 use super::{present_message_over, AgentTerminalWindow};
 use crate::window::diff_panel::{CommitAsk, DiffPanel};
 
-/// At most this many files are named in the dialog; the rest are counted.
 const LISTED_FILES: usize = 12;
 const REPLY_LIMIT: usize = 2_000;
 const EVENT_LIMIT: usize = 10_000;
@@ -60,8 +52,6 @@ fn draft_reply(
         if *seq <= user.first_seq {
             continue;
         }
-        // A message queued during another turn predates that turn's end. Its next reply may
-        // belong to an earlier queued message, so its turn cannot be identified safely here.
         if started.is_none()
             && completion.is_none()
             && matches!(env.event, Event::TurnCompleted { .. })
@@ -652,7 +642,6 @@ impl AgentTerminalWindow {
             let obj = obj.downgrade();
             parts.dialog.connect_response(None, move |_, response| {
                 let text = text_of(&message);
-                // Kept whatever the answer: a commit that works clears it.
                 panel.set_commit_draft(&text);
                 let Some(obj) = obj.upgrade() else { return };
                 match response {
@@ -1030,7 +1019,6 @@ pub(super) mod tests {
                 paths: paths.clone(),
                 expected: ctx(None, &[]).expected(),
             };
-            // Exactly the argument lists the commit runs, written as a shell would read them.
             assert_eq!(
                 shown.text(message),
                 format!(

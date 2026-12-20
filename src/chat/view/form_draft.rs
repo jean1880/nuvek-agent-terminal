@@ -1,9 +1,3 @@
-//! What the user has put into a form so far, and what that lets them do (pure: no GTK).
-//!
-//! A field the user has not touched and that has no default holds nothing (`Null`), so it is
-//! never sent as if it were an answer: a number is not `0`, a yes/no is not "no". The card
-//! judges the draft with [`form::answer`], the same check the adapter makes before sending.
-
 use agent_core::form::{self, FieldError, FieldInput, FormField};
 use serde_json::{Map, Value};
 
@@ -128,8 +122,6 @@ impl Draft {
                 .find(|f| f.name == name)
                 .map(FormField::label)
         };
-        // A required field of a kind this build cannot show is the one thing that is no use
-        // filling in: say so, instead of asking for what cannot be given.
         if let Some(field) = self
             .fields
             .iter()

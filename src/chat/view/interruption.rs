@@ -1,8 +1,3 @@
-//! The sticky interruption shelf docked above the composer.
-//!
-//! Reveals automatically when an approval or question is pending, even if the user
-//! has scrolled up or subsequent streaming output pushed the card out of view.
-
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -27,7 +22,6 @@ pub struct InterruptionShelf {
     pub(crate) more_popover: gtk4::Popover,
     pub(crate) jump_btn: gtk4::Button,
     active: Rc<RefCell<Option<PendingInterruption>>>,
-    /// "1 of 3": the shelf shows one of several things waiting, and says so.
     count: gtk4::Label,
     shown_count: std::cell::Cell<usize>,
     source: RefCell<Option<String>>,
@@ -36,7 +30,6 @@ pub struct InterruptionShelf {
 
 impl InterruptionShelf {
     pub fn new(sink: RowSink, jump: impl Fn(String) + 'static) -> Self {
-        // A group a screen reader names: the request waiting for an answer.
         let card = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Horizontal)
             .spacing(12)
@@ -57,8 +50,6 @@ impl InterruptionShelf {
         let title = label("", &["interruption-title"]);
         title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
-        // Always shown, even empty: a line that came and went would change the shelf's height
-        // and move its buttons up and down between requests.
         let preview = label("", &["interruption-preview"]);
         preview.set_ellipsize(gtk4::pango::EllipsizeMode::End);
 
@@ -69,9 +60,6 @@ impl InterruptionShelf {
         let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         actions.set_valign(gtk4::Align::Center);
 
-        // Deny and Stop turn share one width, so the label switching never moves Allow. Stop
-        // turn is the card's name for ending the whole turn: never a bare "Cancel", which
-        // reads as closing the shelf.
         let deny_text = gtk4::Stack::new();
         deny_text.set_hhomogeneous(true);
         let stop = decision_label(Decision::Cancel);
@@ -113,10 +101,6 @@ impl InterruptionShelf {
         let count = label("", &["interruption-count", "dim-label"]);
         count.set_valign(gtk4::Align::Center);
         count.set_visible(false);
-        // Deny, Allow and the menu sit last, at the shelf's right edge, each in a slot that
-        // keeps its space when its button is not offered: they never move between requests,
-        // so a click aimed at one never lands on another. Anything that changes width (the
-        // count, the jump button turning into a labelled pill) goes before them.
         actions.append(&count);
         actions.append(&jump_btn);
         actions.append(&slot(&deny_btn));
@@ -152,7 +136,6 @@ impl InterruptionShelf {
             let active = active.clone();
             let jump = Rc::new(jump);
             jump_btn.connect_clicked(move |_| {
-                // Copied out before jumping: scrolling to the card can update this shelf.
                 let item_id = active
                     .borrow()
                     .as_ref()
@@ -185,8 +168,6 @@ impl InterruptionShelf {
             source: RefCell::new(None),
             sink,
         };
-        // A hidden shelf still counts towards the window's minimum width: the slots take their
-        // room only while an approval is shown, not with nothing waiting.
         shelf.show_slots(false);
         shelf
     }
@@ -249,8 +230,6 @@ impl InterruptionShelf {
                 let prev = approval_preview(&tool, &input);
                 self.preview.set_text(&prev);
 
-                // A permission grant is a list of places: the shelf cuts lists, so it never
-                // offers a one-click Allow for one. It points at the card instead.
                 let permission = tool == permission::TOOL;
                 let has_allow = options.contains(&Decision::Allow) && !permission;
                 let has_deny =
@@ -269,7 +248,6 @@ impl InterruptionShelf {
                 self.deny_btn
                     .update_property(&[gtk4::accessible::Property::Label(deny)]);
 
-                // Clear previous extra options in the dropdown popover
                 while let Some(child) = self.more_box.first_child() {
                     self.more_box.remove(&child);
                 }
@@ -285,7 +263,6 @@ impl InterruptionShelf {
                     b.add_css_class("pill");
                     let sink = self.sink.clone();
                     let active = self.active.clone();
-                    // Weak: the popover holds this button.
                     let popover = self.more_popover.downgrade();
                     let decision = *d;
                     b.connect_clicked(move |_| {
@@ -324,7 +301,6 @@ impl InterruptionShelf {
                 } else {
                     "A tool server wants information"
                 });
-                // Whose words they are comes first: the server's, not the app's or the agent's.
                 let first = message.lines().map(str::trim).find(|l| !l.is_empty());
                 let preview = match first {
                     Some(line) => format!("{server}: {line}"),
@@ -424,11 +400,8 @@ impl InterruptionShelf {
 
     /// The jump button as the shelf's one suggested action, labelled with what it does.
     fn jump_as_action(&self, text: &str, tooltip: &str, accessible: &str) {
-        // The label alone: a button holds a label or an icon, and setting an (empty)
-        // icon after it replaced the text with nothing, a blank pill.
         self.jump_btn.set_icon_name("");
         self.jump_btn.set_label(text);
-        // Ellipsizes rather than widening the shelf at a large text scale.
         if let Some(text) = self.jump_btn.child().and_downcast::<gtk4::Label>() {
             text.set_ellipsize(gtk4::pango::EllipsizeMode::End);
         }
@@ -454,8 +427,6 @@ fn answer_active(
     sink: &RowSink,
     decision: Decision,
 ) -> bool {
-    // Copied out before the sink runs: answering resolves the approval at once, which updates
-    // the shelf (`update` replaces `active`) while still in here.
     let answer = match active.borrow().as_ref() {
         Some(PendingInterruption::Approval {
             request,
@@ -585,8 +556,6 @@ pub(crate) mod tests {
             Rc::new(move |event| {
                 if matches!(event, RowEvent::Approve { .. }) {
                     answered.set(true);
-                    // What the view does on an answer: the approval is resolved, so the
-                    // transcript has nothing pending and the shelf updates.
                     if let Some(shelf) = shelf.borrow().as_ref() {
                         shelf.update(&Transcript::new());
                     }
@@ -622,11 +591,8 @@ pub(crate) mod tests {
             built.active.borrow().is_none(),
             "the shelf followed the answer"
         );
-        // Break the test's own cycle (shelf → sink → shelf).
         shelf.borrow_mut().take();
 
-        // A pending question: the shelf's one button says what it does (it rendered as a blank
-        // pill when an empty icon was set over its label).
         let mut asked = Transcript::new();
         asked.apply(
             &Envelope::new(Event::QuestionRequested {
@@ -648,8 +614,6 @@ pub(crate) mod tests {
             Some("Answer in transcript ↓")
         );
 
-        // An approval with session and always allow: more_btn is visible, populated,
-        // and clicking an item issues the approval.
         let session_approved = Rc::new(Cell::new(false));
         let sink2: RowSink = {
             let session_approved = session_approved.clone();
@@ -775,14 +739,11 @@ pub(crate) mod tests {
             [Decision::Deny],
             "even a stray click on the hidden Allow grants nothing"
         );
-        // The keyboard follows the same rules: no Allow or session grant for a permission
-        // request (the key goes through), Deny still works.
         assert!(!shelf.answer(Decision::Allow));
         assert!(!shelf.answer(Decision::AllowForSession));
         assert!(shelf.answer(Decision::Deny));
         assert_eq!(*answered.borrow(), [Decision::Deny, Decision::Deny]);
 
-        // An ordinary approval keeps its Allow.
         let mut command = Transcript::new();
         command.apply(
             &Envelope::new(Event::ApprovalRequested {
@@ -800,13 +761,11 @@ pub(crate) mod tests {
         shelf.update(&command);
         assert!(placed(&shelf.allow_btn));
         assert!(shelf.jump_btn.icon_name().is_some());
-        // Keys: what the approval does not offer lets the key through; Allow answers it.
         assert!(!shelf.answer(Decision::AllowAlways), "not offered");
         assert!(!shelf.answer(Decision::Cancel), "not offered");
         assert!(shelf.answer(Decision::Allow));
         assert_eq!(answered.borrow().last(), Some(&Decision::Allow));
 
-        // Deny falls back to Stop turn where the approval offers no Deny, as the button does.
         let mut no_deny = Transcript::new();
         no_deny.apply(
             &Envelope::new(Event::ApprovalRequested {
@@ -824,12 +783,10 @@ pub(crate) mod tests {
         shelf.update(&no_deny);
         assert!(shelf.answer(Decision::Deny));
         assert_eq!(answered.borrow().last(), Some(&Decision::Cancel));
-        // Nothing pending: every key goes through.
         shelf.update(&Transcript::new());
         assert!(!shelf.answer(Decision::Allow));
         assert!(!shelf.answer(Decision::Deny));
 
-        // A form: whose words, and the way to the card.
         let mut form = Transcript::new();
         form.apply(
             &Envelope::new(Event::FormRequested {
@@ -868,7 +825,6 @@ pub(crate) mod tests {
             shelf.jump_btn.label().as_deref(),
             Some("Answer in transcript ↓")
         );
-        // Several waiting: the shelf shows the newest and says there are more.
         assert!(
             !shelf.count.is_visible(),
             "one thing waiting needs no count"

@@ -1,22 +1,3 @@
-//! The external editor: its configuration shape, the presets, the argv template, the grammar of
-//! a `path:line:column` location, and the confinement of the file to open.
-//!
-//! Like [`crate::difftool`], a tool is a name and an argv template. Placeholders are substituted
-//! per ELEMENT of the argv and the result is handed to a process as an argv: no shell ever sees
-//! it, so a path with spaces, quotes or `$(…)` in it is just a path. The program is fixed in the
-//! configuration, so repository content, agent text and link text never choose what runs.
-//!
-//! | Placeholder | Becomes |
-//! |---|---|
-//! | `{file}` | the absolute, canonical path of the file (required) |
-//! | `{line}` | the 1-based line; 1 when none is known |
-//! | `{column}` | the 1-based column; 1 when none is known |
-//! | `{dir}` | the absolute folder the file is opened from |
-//!
-//! `{{` and `}}` are literal braces; any other `{name}` is rejected when the tool is saved.
-//!
-//! `{file}` is absolute, so it never starts with `-` and can never be read as an option.
-
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -27,16 +8,12 @@ use crate::difftool::{pieces_with, Piece};
 /// A configured external editor.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EditorTool {
-    /// What the buttons call it ("Open in Zed").
     pub name: String,
-    /// The program, then its arguments, with placeholders.
     pub argv: Vec<String>,
-    /// Whether the editor runs in a terminal. Kept for a later slice; the UI never sets it.
     #[serde(default)]
     pub terminal: bool,
 }
 
-/// The placeholders, in documentation order.
 pub const PLACEHOLDERS: [&str; 4] = ["file", "line", "column", "dir"];
 
 /// A ready-made editor the Settings dropdown offers.
@@ -46,8 +23,6 @@ pub struct Preset {
     pub argv: &'static [&'static str],
 }
 
-/// The presets, in dropdown order (the dropdown adds "Custom" after them). Guarded by
-/// `presets_are_valid_and_found_by_argv`.
 pub const PRESETS: [Preset; 4] = [
     Preset {
         name: "VS Code",
@@ -171,11 +146,8 @@ pub fn substitute(tool: &EditorTool, values: &Values) -> Result<Vec<OsString>, S
     Ok(out)
 }
 
-/// The longest location text read.
 pub const MAX_LOCATION_BYTES: usize = 4096;
-/// Line numbers are clamped to this.
 pub const MAX_LINE: u32 = 10_000_000;
-/// Column numbers are clamped to this.
 pub const MAX_COLUMN: u32 = 100_000;
 
 /// A path with the line and column its text named.
@@ -283,8 +255,6 @@ pub fn file_link(href: &str) -> Option<Location> {
         return None;
     }
     if let Some(rest) = strip_scheme(href, "file") {
-        // `file:///p`, `file://localhost/p` (any case) or `file:/p`; any other host is another
-        // machine's file, and `file:p` is no path at all.
         let path = match rest.strip_prefix("//") {
             Some(after) => {
                 let (host, path) = after.split_at(after.find('/')?);
@@ -316,12 +286,8 @@ fn strip_scheme<'a>(text: &'a str, scheme: &str) -> Option<&'a str> {
 /// What a click on a link in the conversation does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LinkAction {
-    /// A file on this machine ([`file_link`]): opened in the editor, confined and confirmed.
     Open(Location),
-    /// A web or mail link: left to the system's handler for it.
     System,
-    /// Anything else (a `file:` URL that is not a local file, `resource:`, `ghelp:`, an anchor,
-    /// another app's scheme): opens nothing, so no other handler ever sees a local path.
     Refuse,
 }
 
@@ -390,12 +356,8 @@ pub fn read_location(input: &serde_json::Value) -> Option<Location> {
 /// The file to open, resolved and judged.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
-    /// The canonical absolute path (symlinks followed).
     pub abs: PathBuf,
-    /// Whether it is inside the canonical folder.
     pub inside: bool,
-    /// Whether a name on its way is one an edit or read always asks about
-    /// ([`agent_core::sensitive`]).
     pub sensitive: bool,
 }
 
@@ -418,8 +380,6 @@ pub fn resolve_target(folder: &Path, raw: &str) -> Result<Target, String> {
         return Err("That is not a regular file".to_owned());
     }
     let inside = abs.starts_with(&root);
-    // Inside, the folder's own place in the filesystem is no business of the list; outside,
-    // every component of the whole path counts.
     let seen = if inside {
         abs.strip_prefix(&root).unwrap_or(&abs)
     } else {
@@ -497,7 +457,6 @@ mod tests {
         let argv = substitute(&PRESETS[2].tool(), &values()).expect("ok");
         assert_eq!(argv.len(), 6);
         assert_eq!(argv[5], OsString::from("/home/me/my repo/src/a b.rs"));
-        // A zero line or column reads as 1.
         let v = Values {
             line: 0,
             column: 0,
@@ -519,7 +478,6 @@ mod tests {
             argv[2],
             OsString::from("/w/$(touch pwned);`x` && y|z\n'\".rs:42:7")
         );
-        // A relative file or dir is refused rather than read as an option.
         let bad = Values {
             file: "-rf".into(),
             ..values()
@@ -549,7 +507,6 @@ mod tests {
         ] {
             assert!(validate(&tool(bad)).is_err(), "{bad:?}");
         }
-        // The old tool's placeholders are not this one's.
         assert!(validate(&tool(&["ed", "{new}", "{file}"])).is_err());
         assert!(validate(&tool(&["ed", "{{literal}}", "{file}"])).is_ok());
         let mut nameless = tool(&["ed", "{file}"]);
@@ -583,14 +540,12 @@ mod tests {
             parse_location("  src/a.rs:5 "),
             loc("src/a.rs", Some(5), None)
         );
-        // Zero becomes 1; huge numbers are clamped.
         assert_eq!(parse_location("a.rs:0:0"), loc("a.rs", Some(1), Some(1)));
         assert_eq!(parse_location("a.rs#L0"), loc("a.rs", Some(1), None));
         assert_eq!(
             parse_location("a.rs:99999999999999999999:99999999999"),
             loc("a.rs", Some(MAX_LINE), Some(MAX_COLUMN))
         );
-        // A Windows drive is a drive, not a line; a path on one still takes a line.
         assert_eq!(parse_location("C:12"), loc("C:12", None, None));
         assert_eq!(
             parse_location("C:\\a\\b.rs"),
@@ -600,11 +555,9 @@ mod tests {
             parse_location("C:\\a\\b.rs:7"),
             loc("C:\\a\\b.rs", Some(7), None)
         );
-        // Not a number after the colon: all path.
         assert_eq!(parse_location("a.rs:x"), loc("a.rs:x", None, None));
         assert_eq!(parse_location("a.rs:12:x"), loc("a.rs:12:x", None, None));
         assert_eq!(parse_location("a.rs#Lx"), loc("a.rs#Lx", None, None));
-        // Nothing, no path, a control character, or too much text.
         for bad in ["", "   ", "a\n.rs:3", "a\0b"] {
             assert_eq!(parse_location(bad), None, "{bad:?}");
         }
@@ -657,7 +610,6 @@ mod tests {
 
     #[test]
     fn every_local_file_url_is_a_file_and_only_web_and_mail_links_reach_the_system() {
-        // The scheme and the host in any case, and the one-slash form, are this machine's files.
         for (href, path) in [
             ("FILE:///etc/passwd", "/etc/passwd"),
             ("File:///repo/.git/config", "/repo/.git/config"),
@@ -677,10 +629,8 @@ mod tests {
                 "{href}"
             );
         }
-        // A bare path is a file too, never the system's.
         assert!(matches!(link_action("/etc/passwd"), LinkAction::Open(_)));
         assert!(matches!(link_action("src/a.rs:3"), LinkAction::Open(_)));
-        // A file: URL that is not a local file, and every other scheme or anchor, opens nothing.
         for href in [
             "file://otherhost/etc/passwd",
             "FILE://otherhost/etc/passwd",
@@ -752,7 +702,6 @@ mod tests {
             read_location(&json!({"Path": "/w/a.rs", "start_line": 99_999_999_999u64})),
             at("/w/a.rs", Some(MAX_LINE), None)
         );
-        // A search's or a listing's `path` is where it looked, not a file to open.
         assert_eq!(read_location(&json!({"path": "src"})), None);
         assert_eq!(read_location(&json!({"pattern": "x", "path": "src"})), None);
         assert_eq!(read_location(&json!({"file_path": ""})), None);
@@ -782,14 +731,12 @@ mod tests {
         symlink(root.join("src/a b.rs"), root.join("stays")).expect("link");
         symlink(root.join(".git/hooks/pre-commit"), root.join("innocent")).expect("link");
 
-        // Inside: relative and absolute, spaces and all.
         let t = resolve_target(&root, "src/a b.rs").expect("inside");
         assert_eq!(t.abs, root.join("src/a b.rs"));
         assert!(t.inside && !t.sensitive);
         let t = resolve_target(&root, root.join("src/a b.rs").to_str().expect("utf8"))
             .expect("absolute");
         assert!(t.inside);
-        // `..` that comes back in is inside, one that leaves is outside.
         assert!(
             resolve_target(&root, "src/../src/a b.rs")
                 .expect("ok")
@@ -797,14 +744,12 @@ mod tests {
         );
         let t = resolve_target(&root, outside.to_str().expect("utf8")).expect("outside");
         assert!(!t.inside);
-        // A link that stays is inside and resolves to its target; one that leaves is outside.
         let t = resolve_target(&root, "stays").expect("stays");
         assert!(t.inside);
         assert_eq!(t.abs, root.join("src/a b.rs"));
         let t = resolve_target(&root, "leaves").expect("leaves");
         assert!(!t.inside);
         assert_eq!(t.abs, outside);
-        // Sensitive: by its own name, and by where an innocent-looking link leads.
         assert!(resolve_target(&root, "AGENTS.md").expect("ok").sensitive);
         assert!(
             resolve_target(&root, ".git/hooks/pre-commit")
@@ -813,7 +758,6 @@ mod tests {
         );
         let t = resolve_target(&root, "innocent").expect("ok");
         assert!(t.inside && t.sensitive);
-        // Missing, a directory, and junk are errors.
         assert!(resolve_target(&root, "nope.rs").is_err());
         assert!(resolve_target(&root, "src").is_err());
         assert!(resolve_target(&root, "").is_err());

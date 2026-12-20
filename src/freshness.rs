@@ -1,30 +1,8 @@
-//! How old a background reading is: when to read it again, and how to show it. GTK-free and
-//! clock-injected (every function takes `now`, in epoch seconds), so it is tested without a
-//! display or a real clock.
-//!
-//! Two questions, kept apart on purpose:
-//! - **Due** ([`is_due`]): may a probe run now? Answered against a TTL from the last attempt or
-//!   success, so a failing agent is not re-probed on every focus.
-//! - **Freshness** ([`freshness`]): may the value be shown as healthy? Answered from the last
-//!   *successful* read only. Fresh under 2×TTL, Aging up to 6×TTL, Expired beyond (or never read).
-//!   Only Fresh data may use healthy styling; Expired is the "could not read" state.
-//!
-//! Neither predicate says whether a model list was fetched in *this run*: argv decisions keep
-//! using [`crate::model_catalog::ModelCatalog::is_fresh`] for that.
-
 use agent_core::adapter::Driver;
 
-/// Account and usage: probed again when the last reading is this old (seconds). A live
-/// `QuotaUpdated` from a thread counts as a reading, so an agent in use is never probed.
 pub const ACCOUNT_TTL: i64 = 10 * 60;
-/// Model lists: fetched again in the background when this old.
 pub const MODEL_TTL: i64 = 60 * 60;
-/// Opening the model picker refreshes lists older than this (the list shows from cache at once).
-/// Also the retry floor for an agent whose list is empty, so a failing agent is not re-probed on
-/// every focus.
 pub const MODEL_PICKER_AGE: i64 = 15 * 60;
-/// A clock check that lands this close to a TTL already counts as due: the 10-minute timer would
-/// otherwise just miss a reading taken a few seconds after the previous tick, and wait 20.
 pub const DUE_SLACK: i64 = 60;
 
 /// One optional time (epoch seconds) per agent: a last read or a last attempt. Persisted as is
@@ -89,11 +67,8 @@ pub fn now_epoch() -> i64 {
 /// How a reading may be shown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Freshness {
-    /// Recent enough for normal (healthy) styling.
     Fresh,
-    /// Shown muted, with when it was read.
     Aging,
-    /// Too old (or never read): the could-not-read state.
     Expired,
 }
 
@@ -146,12 +121,8 @@ pub fn last_read_text(clock: &str, age: i64, failed: bool) -> String {
 /// What the model catalogue reports for the picker's footer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CatalogStatus {
-    /// A fetch is running now.
     pub refreshing: bool,
-    /// The last fetch of some shown agent failed.
     pub failed: bool,
-    /// The oldest successful read among the shown lists (`None`: one was never read, or was
-    /// read from a cache that carried no time).
     pub read_at: Option<i64>,
 }
 
@@ -203,7 +174,6 @@ mod tests {
         assert!(is_due(None, now, T), "never read");
         assert!(!is_due(Some(now), now, T));
         assert!(!is_due(Some(now - (T - DUE_SLACK) + 1), now, T));
-        // A timer tick a few seconds short of the TTL still counts.
         assert!(is_due(Some(now - (T - 3)), now, T));
         assert!(is_due(Some(now - T), now, T));
         assert!(is_due(Some(now + DUE_SLACK + 1), now, T), "future");
@@ -213,14 +183,11 @@ mod tests {
     #[test]
     fn the_next_repaint_is_the_nearest_freshness_boundary_ahead() {
         let now = 100_000;
-        // Read just now: it turns Aging at 2×TTL.
         assert_eq!(next_boundary([now], now, T), Some(now + 2 * T));
-        // Already Aging: the next change is Expired, just past 6×TTL.
         assert_eq!(
             next_boundary([now - 3 * T], now, T),
             Some(now - 3 * T + 6 * T + 1)
         );
-        // The nearest of several; long expired readings change no more.
         assert_eq!(
             next_boundary([now - 7 * T, now - T, now], now, T),
             Some(now + T)

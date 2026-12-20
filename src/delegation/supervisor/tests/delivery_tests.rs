@@ -1,7 +1,3 @@
-//! Delivery and completion through the supervisor: a refused steer delivered on the next turn,
-//! a sibling's close or exit that leaves the rest of the tree's work in place (queued, starting
-//! or in flight), retries answered from what their first attempt did, and a long answer that
-//! reaches the parent whole.
 use super::*;
 use agent_core::delegation::mailbox::MAX_RESULT_PARTS;
 use agent_core::delegation::MessageId;
@@ -110,7 +106,6 @@ fn a_refused_auto_steer_is_delivered_on_the_next_turn() {
             sup.state.borrow().controls.contains_key(&op),
             "written live, awaiting its outcome"
         );
-        // The run refuses it before anything else is heard of it.
         sup.delivery_control(&worker, &refusal(&op));
         pump_until(|| dispatch(&sup, &op) == "confirmed").await;
         let row = message(&sup, &id);
@@ -185,7 +180,6 @@ fn an_auto_send_whose_run_ends_during_its_acceptance_waits_for_the_next_turn() {
             });
         }
         pump_until(|| sup.state.borrow().delivery_holds.contains_key(&worker)).await;
-        // The run ends on its own while the send is accepted.
         let session = sup.state.borrow().workers[&worker].session().unwrap();
         assert!(session.interrupt_run());
         pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
@@ -264,7 +258,6 @@ fn a_cancel_accepted_during_a_siblings_revocation_still_cancels() {
             });
         }
         glib::timeout_future(Duration::from_millis(30)).await;
-        // A sibling's close is latched, not yet committed, as the acceptance ends.
         sup.state
             .borrow_mut()
             .roots
@@ -408,7 +401,6 @@ fn queued_and_starting_work_of_siblings_survives_a_close_and_a_failure_exit() {
             let queued_id = queued["message_id"].as_str().unwrap().to_owned();
             assert_eq!(sup.state.borrow().deferred[&busy].len(), 1);
             let lost = spawn_idle(&sup, &root, "lost").await;
-            // The next child is held at its startup check: its task waits to be delivered.
             std::fs::write(dir.path().join("hold-bootstrap"), "").unwrap();
             let starting = spawned(
                 &sup.spawn_worker(&root, spawn_request("starting"))
@@ -456,7 +448,6 @@ fn queued_and_starting_work_of_siblings_survives_a_close_and_a_failure_exit() {
                 .get_mut(&busy)
                 .unwrap()
                 .staged = None;
-            // The starting sibling gets its task and runs it.
             std::fs::remove_file(dir.path().join("hold-bootstrap")).unwrap();
             pump_until(|| {
                 let state = sup.state.borrow();
@@ -469,7 +460,6 @@ fn queued_and_starting_work_of_siblings_survives_a_close_and_a_failure_exit() {
                 w.row.state == "completed"
             })
             .await;
-            // The busy sibling's turn ends: its queued instruction is delivered.
             let run = sup.state.borrow().workers[&busy].run.clone().unwrap();
             sup.cancel_bound_run(&busy, &run, "Delegated run cancelled");
             pump_until(|| dispatch(&sup, &queued_op) == "confirmed").await;
@@ -671,7 +661,6 @@ fn a_sibling_closed_during_dispatch_leaves_the_delivery_going() {
         let (_dir, sup, root) = harness();
         let sibling = spawn_idle(&sup, &root, "dispatch-sibling").await;
         let worker = spawn_idle(&sup, &root, "dispatch-target").await;
-        // Its process stops: the next instruction starts it again before it is delivered.
         let session = sup.child_session(&worker).unwrap();
         session.shutdown(true);
         pump_until(|| sup.state.borrow().workers[&worker].generations.is_empty()).await;
@@ -786,7 +775,6 @@ fn a_long_answer_is_read_back_in_full_from_its_parts() {
         let (dir, sup, root) = harness();
         connect(&sup, &root, ConnId(72)).await;
         let cap = sup.limits.max_message_bytes as usize;
-        // Multi-byte characters throughout, so cuts fall inside them.
         let answer: String = "Résumé — 日本語 🦀 answer line.\n".repeat(cap * 3 / 40 + 20);
         assert!(answer.len() > cap * 3);
         std::fs::write(dir.path().join("task-result"), &answer).unwrap();
@@ -881,7 +869,6 @@ fn a_targets_own_exit_during_preparation_fails_the_delivery() {
             .await
             .unwrap();
         let op = receipt["operation_id"].as_str().unwrap().to_owned();
-        // Taken off the queue for its start; the target's own exit commits before it goes on.
         assert!(sup.state.borrow().workers[&worker].dispatching);
         sup.begin_revoke(&root, RevocationEvent::GenerationExited(worker.clone()));
         settled(&sup, &root).await;
@@ -1002,7 +989,6 @@ fn a_cancel_with_the_task_still_pending_keeps_its_completion() {
                         .is_some_and(|t| t.contains("Cancelled before its turn started"))),
             "the parent's report: {page:#}"
         );
-        // The child never got its task: it is stopped, after the end.
         pump_until(|| sup.state.borrow().workers[&worker].generations.is_empty()).await;
         {
             let state = sup.state.borrow();
@@ -1025,8 +1011,6 @@ async fn steer_in_flight(
 ) -> (WorkerId, RunId, String, String) {
     let worker = spawn_holding(sup, root, &format!("{key}-busy")).await;
     let run = sup.state.borrow().workers[&worker].run.clone().unwrap();
-    // Stored as `auto` (what a refusal requeues) but queued rather than written live: a
-    // worker that takes no live input queues it for the next turn.
     let mut request = instruction(&worker, "steer it", key);
     if policy == Delivery::Auto {
         request.delivery = Delivery::Auto;
@@ -1110,7 +1094,6 @@ fn a_steer_that_cannot_be_requeued_lets_the_next_entry_through() {
             steer_in_flight(&sup, &root, Delivery::Auto, "requeue-fails").await;
         sup.cancel_bound_run(&worker, &run, "Delegated run cancelled");
         pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
-        // An instruction queued behind it that nothing else drains.
         sup.state.borrow_mut().workers.get_mut(&worker).unwrap().run =
             Some(RunId::parse("r_heldBehind1").unwrap());
         let behind = sup
@@ -1119,7 +1102,6 @@ fn a_steer_that_cannot_be_requeued_lets_the_next_entry_through() {
             .unwrap();
         sup.state.borrow_mut().workers.get_mut(&worker).unwrap().run = None;
         assert_eq!(sup.state.borrow().deferred[&worker].len(), 1);
-        // Its message settled meanwhile, so the steer can no longer go back to the queue.
         sup.services
             .handle
             .reader()
@@ -1171,7 +1153,6 @@ async fn overdue_steer(
 ) -> (WorkerId, RunId, String, String) {
     sup.state.borrow_mut().steer_settle = Some(Duration::from_millis(100));
     let (worker, run, op, id) = steer_in_flight(sup, root, policy, "silent").await;
-    // The deadline is armed when the steer is sent; this one was planted.
     sup.arm_steer_settle(&worker, "silent-tag".into());
     pump_until(|| dispatch(sup, &op) == "unknown").await;
     assert_eq!(message(sup, &id).delivery_state, "unknown");
@@ -1186,7 +1167,6 @@ fn an_overdue_steer_is_unknown_and_a_late_acceptance_confirms_it_once() {
     in_context(async {
         let (dir, sup, root) = harness();
         let (worker, run, op, id) = overdue_steer(&sup, &root, Delivery::Auto).await;
-        // Its turn ends: nothing is redelivered on a guess.
         sup.cancel_bound_run(&worker, &run, "Delegated run cancelled");
         pump_until(|| sup.state.borrow().workers[&worker].run.is_none()).await;
         glib::timeout_future(Duration::from_millis(300)).await;
@@ -1215,7 +1195,6 @@ fn a_late_refusal_requeues_an_overdue_steer_once_under_a_new_correlation() {
         let (dir, sup, root) = harness();
         let (worker, run, op, id) = overdue_steer(&sup, &root, Delivery::Auto).await;
         sup.delivery_control(&worker, &refusal("silent-tag"));
-        // Its run is still busy: the new attempt waits for the next turn.
         pump_until(|| {
             sup.state
                 .borrow()
@@ -1228,7 +1207,6 @@ fn a_late_refusal_requeues_an_overdue_steer_once_under_a_new_correlation() {
         assert_ne!(tag, "silent-tag");
         assert_ne!(tag, op, "the new attempt has its own correlation");
         assert_eq!(dispatch(&sup, &op), "accepted");
-        // A second late answer for the old attempt settles nothing.
         sup.delivery_control(&worker, &refusal("silent-tag"));
         sup.delivery_control(&worker, &acceptance("silent-tag"));
         sup.cancel_bound_run(&worker, &run, "Delegated run cancelled");
@@ -1495,7 +1473,6 @@ fn items_released_at_the_turns_end_keep_their_order() {
                 publisher.persist("t", None, &out);
             }
         }
-        // The turn ends with both still open: the flush releases them, first item first.
         let end = Envelope::new(Event::TurnCompleted {
             state: agent_core::event::TurnState::Completed,
             usage: None,
@@ -1524,7 +1501,6 @@ fn a_snapshot_replaces_only_its_own_items_text() {
         take_result(&mut items),
         ("first, healed\n\nsecond item".into(), 0)
     );
-    // Past the limit, what is cut is counted.
     accumulate(&mut items, None, &"x".repeat(30), false, 20);
     assert_eq!(take_result(&mut items), ("x".repeat(20), 10));
 }

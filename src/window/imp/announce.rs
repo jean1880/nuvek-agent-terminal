@@ -1,13 +1,3 @@
-//! The window's live regions: what a screen reader is told when a thread needs the user.
-//!
-//! GTK 4.10 has no announcement call, so each window holds two off-screen labels whose text
-//! changes are what the screen reader reads: a status (polite) for finished and failed turns and
-//! errors, an alert for approvals, questions and forms. What to say is decided by
-//! [`agent_core::a11y_announce`]; what waits is bounded there ([`a11y_announce::Pending`]) and
-//! read as at most three items and a count of the rest. Alerts are shown at idle, on the main
-//! loop; polite texts after [`POLITE_DELAY`], so a burst (several threads finishing at once) is
-//! one update. Never stored: the text lives in the labels only.
-
 use std::cell::{Cell, RefCell};
 use std::time::Duration;
 
@@ -18,7 +8,6 @@ use gtk4::prelude::*;
 
 use super::AgentTerminalWindow;
 
-/// How long a polite announcement waits for others to join it.
 const POLITE_DELAY: Duration = Duration::from_millis(200);
 
 /// The two labels, and what waits to be shown in them.
@@ -27,7 +16,6 @@ pub(super) struct LiveRegions {
     status: RefCell<Option<gtk4::Label>>,
     alert: RefCell<Option<gtk4::Label>>,
     pending: RefCell<a11y_announce::Pending>,
-    /// A flush is queued: the polite one on its timer, the alert one at idle.
     polite_queued: Cell<bool>,
     alert_queued: Cell<bool>,
 }
@@ -143,7 +131,6 @@ impl AgentTerminalWindow {
         };
         queued.set(false);
         let text = self.live.pending.borrow_mut().take(urgency);
-        // Turned off, or the window began closing, while they waited: nothing is said.
         if !self.config.borrow().announce_events || self.is_closing() {
             self.live.pending.borrow_mut().clear();
             return;

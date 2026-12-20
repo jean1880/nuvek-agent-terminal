@@ -1,10 +1,3 @@
-//! Images in threads, on the app side: taking an image in (a file, a paste, an agent's tool
-//! result) off the main thread, and turning a stored one back into a texture for the view.
-//!
-//! The bytes live in `agent_kit::attachments::BlobStore` (content addressed, `0600`). Everything
-//! else carries an [`AttachmentRef`]. Decoding untrusted bytes is bounded there
-//! (`normalise`), and only its re-encoded output is ever shown.
-
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -43,9 +36,7 @@ impl Staged {
 
 /// What the user gave the composer.
 pub enum Source {
-    /// A file they picked or dropped.
     File(PathBuf),
-    /// A pasted or dropped image, encoded on the worker (never on the main thread).
     Texture(gdk::Texture),
 }
 
@@ -62,7 +53,6 @@ fn stage_blocking(source: Source) -> Result<Staged, String> {
         blob_store().ok_or_else(|| "There is no data folder to keep images in.".to_owned())?;
     let normalised = match source {
         Source::File(path) => store.ingest_path(&path, Origin::User),
-        // Its pixels as they are, never through an encoded file whose size would be capped.
         Source::Texture(texture) => {
             let (width, height, rgba) = texture_rgba(&texture);
             store.ingest_rgba(width, height, rgba, None, Origin::User)
@@ -141,10 +131,7 @@ struct TextureCache {
     pixels: usize,
 }
 
-/// What decoded images may hold in memory at once (RGBA): a long thread's images are decoded
-/// again when scrolled back to rather than all kept.
 const CACHE_BUDGET: usize = 64 * 1024 * 1024;
-/// The same for the tiles' small copies.
 const THUMB_BUDGET: usize = 48 * 1024 * 1024;
 
 fn pixel_bytes(texture: &gdk::Texture) -> usize {
@@ -198,7 +185,6 @@ fn stored_bytes(r: &AttachmentRef) -> Result<Vec<u8>, String> {
 type Loaded = Result<gdk::Texture, String>;
 
 thread_local! {
-    /// The loads being decoded now, by key, with everyone waiting for each.
     static LOADING: RefCell<HashMap<String, Vec<oneshot::Sender<Loaded>>>> = RefCell::default();
 }
 
@@ -228,7 +214,6 @@ async fn shared_load(
             }
             let waiting = LOADING.with(|loading| loading.borrow_mut().remove(&key));
             for one in waiting.into_iter().flatten() {
-                // Gone meanwhile: nothing to tell.
                 let _ = one.send(loaded.clone());
             }
         });
@@ -250,7 +235,6 @@ pub async fn thumbnail(r: &AttachmentRef, edge: u32) -> Result<gdk::Texture, Str
             let bytes = stored_bytes(&wanted)?;
             let (width, height, rgba) =
                 agent_kit::attachments::thumbnail(&bytes, edge).map_err(|e| e.to_string())?;
-            // Held by its edge, so it always fits; a wrong size is said, never a panic.
             let side = |v: u32| i32::try_from(v).map_err(|_| "The image is too large.".to_owned());
             let (w, h) = (side(width)?, side(height)?);
             Ok(gdk::MemoryTexture::new(
@@ -335,7 +319,6 @@ mod content {
             let image = self.image.borrow();
             if let Some(own) = image.as_ref().map(|r| r.mime.as_str()) {
                 if own != "image/png" {
-                    // First, as the one that costs nothing to give.
                     mimes.insert(0, own);
                 }
             }
@@ -489,7 +472,6 @@ mod tests {
                     assert_eq!(first.expect("first"), second.expect("second"));
                     assert_eq!(decodes.load(Ordering::SeqCst), 1);
 
-                    // The caller that started the decode goes before it answers.
                     let gone = glib::spawn_future_local(load(false));
                     let stays = glib::spawn_future_local(load(false));
                     glib::timeout_future(std::time::Duration::ZERO).await;

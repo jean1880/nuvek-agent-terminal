@@ -1,7 +1,3 @@
-//! The Local runner's side of delegation, on the real binary over its pipes: its capability
-//! arrives only in its startup frame, its own client connects from its own process, every call
-//! is shown under its own key before it is sent, and nothing it runs ever holds the capability.
-//! A loopback model and a stand-in delegation socket; no display, no network.
 use std::io::{BufRead, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -42,7 +38,6 @@ fn tree_text(dir: &Path) -> String {
 /// server's key was given) nor its memory, and neither can any other process of this user.
 #[test]
 fn a_command_cannot_read_the_runners_environment_or_memory() {
-    // SAFETY: geteuid has no preconditions.
     if unsafe { libc::geteuid() } == 0 {
         eprintln!("running as root, which reads any process's files; skipping");
         return;
@@ -116,7 +111,6 @@ fn a_command_cannot_read_the_runners_environment_or_memory() {
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .expect("the runner went quiet");
         if refused_here.is_none() && matches!(envelope.event, Event::SessionStarted { .. }) {
-            // This process (the same user) is refused too.
             refused_here = Some(
                 std::fs::read(format!("/proc/{pid}/environ"))
                     .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied),
@@ -215,7 +209,6 @@ fn the_runner_binds_delegation_only_through_its_startup_frame() {
     });
     let mut seen = Vec::new();
     let deadline = Instant::now() + Duration::from_secs(20);
-    // The runner stays up for the whole turn: its /proc files are read while it works.
     let mut scanned = None;
     loop {
         let (at, envelope) = events
@@ -238,18 +231,15 @@ fn the_runner_binds_delegation_only_through_its_startup_frame() {
             break;
         }
     }
-    // Closing stdin ends the runner.
     drop(input);
     let _ = child.wait();
     let _ = reader.join();
 
-    // Its own client connected from its own process, with the frame's capability.
     let hellos = fake.hellos();
     assert_eq!(hellos.len(), 1);
     assert_eq!(hellos[0].0.cap.expose_secret(), secret);
     assert_eq!(hellos[0].0.bridge.pid, pid);
     assert_eq!(hellos[0].1, Some(pid), "SO_PEERCRED: the runner itself");
-    // The call went out under the key of the item it showed first, with its arguments.
     let calls = fake.calls();
     assert_eq!(calls.len(), 1);
     let Some(InvocationKey::Local { item_id }) = calls[0].invocation.clone() else {
@@ -271,7 +261,6 @@ fn the_runner_binds_delegation_only_through_its_startup_frame() {
         }
         other => panic!("not the call's item: {other:?}"),
     }
-    // The capability is in no environment, argument, file or line.
     let (environ, cmdline) = scanned.expect("the command ran");
     for text in [&environ, &cmdline] {
         assert!(!text.contains(&secret));

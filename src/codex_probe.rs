@@ -1,12 +1,3 @@
-//! One short-lived `codex app-server` that answers the model catalogue and the account/usage
-//! indicator.
-//!
-//! The probe spawns `codex app-server`, sends `initialize`, the `initialized` notification, then
-//! `model/list`, `account/read` and `account/rateLimits/read`, reads the replies and terminates
-//! the process. It never sends `thread/start` or `turn/start`, so no thread exists, no turn runs
-//! and nothing is billed. [`probe_shared`] coalesces concurrent callers onto ONE process. Nothing
-//! is logged but the outcome; frame bodies may hold the account email.
-
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -25,9 +16,7 @@ const INIT_ID: u64 = 1;
 const MODELS_ID: u64 = 2;
 const ACCOUNT_ID: u64 = 3;
 const LIMITS_ID: u64 = 4;
-/// How long `app-server` may take to answer `initialize` and `model/list`.
 const MODELS_TIMEOUT: Duration = Duration::from_secs(15);
-/// How long the account and usage replies may take after that; their failure is not an error.
 const ACCOUNT_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(50);
 
@@ -77,7 +66,6 @@ fn response(frame: &Value) -> Option<(u64, Result<&Value, String>)> {
 pub async fn probe_codex(program: &str, env: &AgentEnv) -> ProbeResult {
     let replies: Rc<RefCell<HashMap<u64, Result<Value, String>>>> = Rc::default();
     let exited = Rc::new(Cell::new(false));
-    // The same environment a Codex thread runs in, so the account shown is the thread's.
     let spec = SpawnSpec {
         argv: argv(program),
         env: env.env.clone(),
@@ -117,7 +105,6 @@ pub async fn probe_codex(program: &str, env: &AgentEnv) -> ProbeResult {
         }
     };
     wait(&[INIT_ID], MODELS_TIMEOUT).await;
-    // An error reply to `initialize` is the answer: fail now, not after the timeout.
     let init_refused = matches!(replies.borrow().get(&INIT_ID), Some(Err(_)));
     if init_refused {
         proc.terminate();
@@ -131,7 +118,6 @@ pub async fn probe_codex(program: &str, env: &AgentEnv) -> ProbeResult {
         wait(&[MODELS_ID], MODELS_TIMEOUT).await;
         wait(&[ACCOUNT_ID, LIMITS_ID], ACCOUNT_TIMEOUT).await;
     }
-    // Dropping `proc` would terminate it too; do it explicitly so the intent is visible.
     proc.terminate();
 
     let mut replies = replies.borrow_mut();
@@ -157,7 +143,6 @@ pub async fn probe_codex(program: &str, env: &AgentEnv) -> ProbeResult {
 }
 
 thread_local! {
-    /// The callers waiting for the probe that is running, if any.
     static IN_FLIGHT: InFlight<ProbeResult> = const { InFlight::new() };
 }
 
@@ -228,7 +213,6 @@ mod tests {
         }
         assert!(log.contains("\"method\":\"initialized\""));
         assert!(log.contains("model/list"));
-        // `initialized` follows the initialize reply and precedes every other request.
         let pos = |needle: &str| log.find(needle).expect(needle);
         assert!(pos("\"initialize\"") < pos("\"initialized\""));
         assert!(pos("\"initialized\"") < pos("model/list"));
@@ -237,7 +221,6 @@ mod tests {
     #[test]
     fn a_missing_account_reply_is_not_an_error() {
         let dir = tempfile::tempdir().unwrap();
-        // Answers initialize and model/list only, then exits.
         let body = format!(
             "while read line; do\ncase \"$line\" in\n*'\"initialize\"'*) echo '{{\"id\":1,\"result\":{{}}}}';;\n*model/list*) echo '{MODELS}'; exit 0;;\nesac\ndone"
         );
@@ -249,7 +232,6 @@ mod tests {
     #[test]
     fn an_error_reply_to_initialize_fails_at_once_not_after_the_timeout() {
         let dir = tempfile::tempdir().unwrap();
-        // Answers initialize with an error and then stays alive: only the reply can end the wait.
         let body = "while read line; do\ncase \"$line\" in\n*'\"initialize\"'*) echo '{\"id\":1,\"error\":{\"code\":-1,\"message\":\"no\"}}';;\nesac\ndone";
         let started = std::time::Instant::now();
         assert_eq!(
@@ -300,7 +282,6 @@ mod tests {
         assert_eq!(response(&refused), Some((1, Err("no".to_owned()))));
         let note = json!({"method": "x", "id": 5, "params": {}});
         assert_eq!(response(&note), None, "a server request is not a response");
-        // An error reply is a reply (the wait ends), carrying its message.
         assert_eq!(
             response(&json!({"id": 5, "error": {"message": "no"}})),
             Some((5, Err("no".to_owned())))

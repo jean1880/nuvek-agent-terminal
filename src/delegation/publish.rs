@@ -1,4 +1,3 @@
-//! One sanitisation boundary feeds persistence, inspection and subscribers.
 use super::seam::ChildPublish;
 use super::supervisor::{Supervisor, HISTORY_BYTES, HISTORY_EVENTS};
 use agent_core::delegation::scope::{Scope, ScopedEnvelope};
@@ -37,7 +36,6 @@ struct PendingPublication {
     receipt: Receipt,
     bytes: usize,
     bootstrap: bool,
-    /// A run's terminal event, whose end the store may hold even when its write failed.
     terminal: bool,
 }
 
@@ -45,27 +43,20 @@ pub(super) struct Publisher {
     pub supervisor: Weak<Supervisor>,
     pub worker: WorkerId,
     sanitiser: RefCell<StreamSanitiser>,
-    /// Streams the sanitiser may hold text for, in the order each was first seen: a flush
-    /// releases them in that order.
     keys: RefCell<Vec<(StreamId, StreamKey)>>,
     pending: Rc<RefCell<VecDeque<PendingPublication>>>,
     pending_bytes: Rc<Cell<usize>>,
     publishing: Rc<Cell<bool>>,
-    /// The run's result so far: each assistant item's text, in the order the items began, at
-    /// most [`result_bound`] + [`RESULT_LOOKAHEAD`] bytes in all.
     result: RefCell<Vec<ResultItem>>,
     failed: Rc<Cell<bool>>,
 }
 
-/// Bytes kept past [`result_bound`] so the whole text is redacted before it is cut: a secret
-/// that straddles the bound is masked whole, never left half visible.
 pub(super) const RESULT_LOOKAHEAD: usize = 256;
 
 /// One assistant item's share of a run's result.
 pub(super) struct ResultItem {
     item: Option<String>,
     text: String,
-    /// Bytes of it past the bound, cut as they arrived.
     cut: usize,
 }
 
@@ -74,7 +65,6 @@ pub(super) struct ResultItem {
 /// One sanitiser stream: its generation, item and stream kind.
 type StreamId = (u64, String, String);
 
-/// The item name a stream with none goes under (the sanitiser's key and the flush use it).
 const UNIDENTIFIED: &str = "unidentified";
 
 /// Gives `item` its place in `items` if it has none yet.
@@ -169,17 +159,12 @@ impl Publisher {
         let Some(scope) = origin.cloned().or_else(|| sup.scope(&self.worker)) else {
             return;
         };
-        // Its task not yet handed over, or a new process's startup check still running (that
-        // check ends only once its turn's end is published): any turn is the check, never a
-        // run's.
         let bootstrap = sup
             .state
             .borrow()
             .workers
             .get(&self.worker)
             .is_some_and(|w| w.pending.is_some() || w.readback.bootstrap);
-        // The startup check's turn stays in the worker's own transcript: a page showing its end
-        // would tell the parent a run completed, with no result, before its input was even sent.
         let category = category(&env.event).filter(|_| !(bootstrap && in_turn(&env.event)));
         let Some(mut event) = sup.publication(&self.worker, env.clone(), category) else {
             return;
@@ -188,8 +173,6 @@ impl Publisher {
             link.run.clone_from(&scope.run);
             link.process_generation = scope.generation.0;
         }
-        // Each run's result starts with its turn: nothing of a run that ended another way (a
-        // cancel) is carried into the next.
         if matches!(env.event, Event::TurnStarted { .. }) {
             self.result.borrow_mut().clear();
         }
@@ -201,8 +184,6 @@ impl Publisher {
                     stream: StreamKind::Assistant,
                     text,
                 } => accumulate(&mut result, env.item.as_deref(), text, false, limit),
-                // A snapshot replaces its own item's text only (a heal of a split secret
-                // included), never another item's of the same turn.
                 Event::ContentSnapshot {
                     stream: StreamKind::Assistant,
                     text,
@@ -331,7 +312,6 @@ impl Publisher {
                 match result {
                     Ok(seq) => {
                         if next.terminal {
-                            // A run's end stores its result as messages to the parent.
                             sup.notify_run_reports(&worker);
                         }
                         sup.on_child_envelope(
@@ -343,7 +323,6 @@ impl Publisher {
                         );
                     }
                     Err(_) => {
-                        // A run's end the store holds all the same is no failure of it.
                         if let (Some(run), true) = (&next.scope.run, next.terminal) {
                             if sup.adopt_stored_end(&worker, run).await {
                                 continue;
@@ -430,7 +409,7 @@ impl ChildPublish for Publisher {
         if scope.generation != generation {
             return None;
         }
-        env.raw = None; // Raw provider frames may carry capabilities; they never leave this boundary.
+        env.raw = None;
         if let Event::ContentDelta { stream, text } | Event::ContentSnapshot { stream, text } =
             &env.event
         {
@@ -444,8 +423,6 @@ impl ChildPublish for Publisher {
                     keys.push((id, key.clone()));
                 }
             }
-            // The item's place in the result is where it first appeared, before the sanitiser
-            // holds any of its text back.
             if stream == StreamKind::Assistant {
                 note_item(&mut self.result.borrow_mut(), env.item.as_deref());
             }
@@ -484,8 +461,6 @@ impl ChildPublish for Publisher {
         } else if matches!(env.event, Event::ItemCompleted { .. }) {
             self.flush(generation, env.item.as_deref(), false);
         } else if matches!(env.event, Event::TurnCompleted { .. }) {
-            // What a stream still holds is released before the turn's end, even when no item
-            // completed it, so the result carries all of it.
             self.flush(generation, None, false);
         }
         agent_kit::store::scrub_envelope(env).ok()
@@ -512,7 +487,6 @@ fn is_steer(entry: &super::deferred::Delivery) -> bool {
     )
 }
 
-/// Room for what surrounds a streamed event's text and item when it is encoded.
 const STREAM_OVERHEAD: usize = 256;
 
 /// The bytes `env` takes encoded, without building the encoding: what the backlog and history
@@ -619,8 +593,6 @@ impl Supervisor {
             }
             current = node.row.parent();
         }
-        // Every publication needs a link; token deltas have no public-page category and use
-        // the ordinary backing transcript append below instead.
         Some(PublishEvent {
             thread: w.row.backing_thread_id.clone()?,
             provider_thread: None,
@@ -636,11 +608,9 @@ impl Supervisor {
         worker: &WorkerId,
         scope: Scope,
         env: Envelope,
-        // The event's sequence number.
         seq: i64,
         bootstrap: bool,
     ) {
-        // Committed: the window may act on it (a metered turn's cost) as it does for a thread's.
         (self.services.committed)(&env.event);
         let mut ended = false;
         {
@@ -650,8 +620,6 @@ impl Supervisor {
             };
             let before = w.row.state.clone();
             let current = w.row.state != "closed" && w.generation == scope.generation;
-            // Requests belong to a process generation, not to a run: a resolution captured
-            // under an earlier run still settles its request once a later run is current.
             if current {
                 w.open_requests.apply(scope.generation, &env);
                 if matches!(
@@ -664,14 +632,11 @@ impl Supervisor {
                         | Event::QuestionResolved { .. }
                         | Event::FormResolved { .. }
                 ) {
-                    // Waiting while anything is still put to the user; back to running only
-                    // once the last request is settled and a run is open.
                     if w.waiting_on_user() {
                         w.row.state = "waiting".into();
                     } else if w.run.is_some() {
                         w.row.state = "running".into();
                     } else if let Some(outcome) = w.open_requests.outcome.clone() {
-                        // No run is open: back to how the last run ended.
                         if w.row.state == "waiting" {
                             w.row.state = outcome;
                         }
@@ -685,7 +650,6 @@ impl Supervisor {
                     {
                         w.row.state = "running".into();
                         w.opened_run = scope.run.clone();
-                        // A background request still open keeps the worker waiting.
                         if w.waiting_on_user() {
                             w.row.state = "waiting".into();
                         }
@@ -720,7 +684,6 @@ impl Supervisor {
                         w.row.state = super::supervisor::enum_value(
                             &agent_core::delegation::lifecycle::worker_state_after(*state),
                         );
-                        // What the worker returns to once its last request settles.
                         w.open_requests.outcome = Some(w.row.state.clone());
                         if w.waiting_on_user() {
                             w.row.state = "waiting".into();
@@ -765,8 +728,6 @@ impl Supervisor {
             }
         }
         if ended {
-            // A steer's answer may still come after its turn ended: its correlation stays
-            // until that answer or its settle deadline (`arm_steer_settle`).
             self.state
                 .borrow_mut()
                 .controls
@@ -867,13 +828,10 @@ impl Supervisor {
         let stop_after = end.stop_after;
         let job = move |s: &agent_kit::store::Store| {
             let stored = s.delegation_worker(stored_worker.as_str())?;
-            // A turn that ended in flight got there first: its end stands, and only the
-            // dispatch that failed is still recorded.
             if s.delegation_run(completion.run.as_str())?
                 .is_some_and(|r| r.settled())
             {
                 if let Some((op, e)) = completion.dispatch_failure {
-                    // Refused for a dispatch that already settled another way.
                     let _ = s.record_delegation_dispatch_once(&op, &DispatchFact::Failed(e));
                 }
                 return Ok(Ended::Already(stored.map(|w| w.state)));
@@ -883,9 +841,6 @@ impl Supervisor {
             }
             s.complete_delegation_run(&completion).map(|_| Ended::Here)
         };
-        // Queued on the store writer now, not when a future first runs: anything the session
-        // publishes from here on (a turn ending in flight) is written after this end, and finds
-        // the run already settled rather than ending it first.
         let receipt = if let Some(writer) = self.services.handle.writer() {
             writer.durable_receipt("complete delegated run", job)
         } else {
@@ -944,7 +899,6 @@ impl Supervisor {
             })
             .await;
         let Some(Ok(stored)) = stored else {
-            // Not read, so not known: fail closed.
             let root = self
                 .state
                 .borrow()
@@ -986,9 +940,6 @@ impl Supervisor {
                 w.row.state = worker_state;
             }
         }
-        // Only the generation the ended run was on is stopped, and only while it has moved on
-        // to nothing else: no newer run, and no queued work, which its next delivery starts on
-        // a fresh generation of its own instead.
         let stop = stop_after.and_then(|generation| {
             let state = self.state.borrow();
             let w = state.workers.get(worker)?;
@@ -1002,32 +953,24 @@ impl Supervisor {
         }
         self.drain_deferred(worker);
         self.notify_registry();
-        // Its result parts, stored with its end, are messages to its parent.
         self.notify_run_reports(worker);
     }
 }
 
 /// What [`Supervisor::complete_run_with`]'s write did.
 enum Ended {
-    /// This write ended the run.
     Here,
-    /// The run had ended already; the worker's stored state.
     Already(Option<String>),
 }
 
 /// How [`Supervisor::complete_run_with`] ends a run beyond its state.
 #[derive(Default)]
 pub(super) struct RunEnd {
-    /// The run's terminal reason.
     pub reason: Option<String>,
-    /// The parent's report; `None` reports the worker's last activity, if any.
     pub result: Option<String>,
-    /// The dispatch that failed with the run.
     pub dispatch_failure: Option<(
         agent_core::delegation::OperationId,
         agent_core::delegation::ToolError,
     )>,
-    /// Stop the worker's session once the end committed, if it is still on this generation
-    /// with nothing newer to do: a child that never got its task.
     pub stop_after: Option<agent_core::delegation::ProcessGeneration>,
 }

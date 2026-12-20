@@ -1,5 +1,3 @@
-//! JSON text masking that preserves formatting and visits original field names.
-
 use serde_json::Value;
 use std::ops::Range;
 
@@ -7,7 +5,6 @@ pub struct MaskedJson {
     pub text: String,
     pub keys_changed: bool,
     pub spelling_changed: bool,
-    /// Original quoted token spans, in source order, for checking unmasked source text.
     pub strings: Vec<Range<usize>>,
 }
 
@@ -20,8 +17,6 @@ fn is_sequence(text: &str) -> Result<bool, &'static str> {
         let value = match value {
             Ok(value) => value,
             Err(error) => {
-                // serde_json exposes the recursion error through Display, not a typed accessor.
-                // A resource refusal must never turn encoded JSON into unstructured text.
                 if error.to_string().starts_with("recursion limit exceeded") {
                     return Err("JSON text exceeds its masking depth.");
                 }
@@ -125,7 +120,7 @@ pub fn mask_json(
                         self.blanks();
                         let key = self.string(None, true)?;
                         self.blanks();
-                        self.at += 1; // colon, verified by the JSON deserializer
+                        self.at += 1;
                         let enclosing = parent
                             .filter(|p| super::is_sensitive_name(p))
                             .unwrap_or(&key);

@@ -1,5 +1,3 @@
-//! Local instruction settings and an off-main-thread preview of the effective request policy.
-
 use super::*;
 use agent_core::local_context::{ContextBudget, LocalDefaults};
 
@@ -102,7 +100,6 @@ impl AgentTerminalWindow {
                 let mut value = saved.clone();
                 edit(&mut value, row.is_active());
                 if value == saved {
-                    // Nothing to save, or a revert's own notification.
                     return;
                 }
                 let outcome = imp.save_local_defaults(value);
@@ -166,8 +163,6 @@ impl AgentTerminalWindow {
     ) -> adw::PreferencesGroup {
         let saved = self.config.borrow().local_defaults.clone();
         let group = adw::PreferencesGroup::builder()
-            // No ampersand: a group title is Pango markup, and an escaped `&amp;` still fails the
-            // title check (`assert_titles_render`) on libadwaita 1.5.
             .title("Local Instructions and Tools")
             .description(SETTINGS_HELP)
             .build();

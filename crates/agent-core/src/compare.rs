@@ -1,24 +1,10 @@
-//! Two to four transcripts read side by side, with no GTK and no I/O: what the compare window
-//! draws. It knows nothing of how the transcripts came to be (two forks of one thread, or one
-//! prompt sent to several agents): each column is a list of [`Entry`]s, already sliced to the
-//! part worth comparing and already scrubbed by the store.
-//!
-//! Columns are lined up by turn ([`table`]): a turn is a prompt and everything up to the next
-//! one, so row *k* holds the *k*-th turn of every column. Entries before a column's first
-//! prompt (a turn that was still running where the comparison starts) make an [`RowKind::Earlier`]
-//! row of their own, first.
-
 use std::borrow::Cow;
 
 use crate::text::truncate_bytes;
 
-/// Fewest columns a comparison has.
 pub const MIN_COLUMNS: usize = 2;
-/// Most columns a comparison has.
 pub const MAX_COLUMNS: usize = 4;
-/// Most rows [`table`] lays out (the first ones); the rest are counted in [`Table::more`].
 pub const MAX_ROWS: usize = 100;
-/// Most bytes of one entry's text shown ([`clip`]).
 pub const MAX_ENTRY_BYTES: usize = 16 * 1024;
 
 /// One column of a comparison, as read from the store: a thread and the sequence number after
@@ -32,11 +18,8 @@ pub struct Side {
 /// What an [`Entry`] is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
-    /// The user's message: it starts a turn.
     Prompt,
-    /// The agent's reply text.
     Reply,
-    /// A tool call, by its title (`Run cargo test`, `Edit src/lib.rs`).
     Tool,
 }
 
@@ -57,11 +40,8 @@ impl Role {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub role: Role,
-    /// The message's text; for a tool, its title.
     pub text: String,
-    /// `open`, `completed`, `failed`, `declined` or `interrupted`.
     pub status: String,
-    /// The sequence number of the stored event the item began at.
     pub seq: i64,
 }
 
@@ -107,9 +87,7 @@ pub fn turns(entries: &[Entry]) -> (&[Entry], Vec<&[Entry]>) {
 /// What a [`Row`] holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowKind {
-    /// What came before the first prompt of a column.
     Earlier,
-    /// The turn of that number in every column, from 1.
     Turn(usize),
 }
 
@@ -134,7 +112,6 @@ pub struct Row<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Table<'a> {
     pub rows: Vec<Row<'a>>,
-    /// Rows past [`MAX_ROWS`], not laid out.
     pub more: usize,
 }
 
@@ -171,9 +148,7 @@ pub struct Totals {
     pub prompts: usize,
     pub replies: usize,
     pub tools: usize,
-    /// Tool calls that failed, were declined or were interrupted.
     pub failed_tools: usize,
-    /// Something is still running (an item not finished).
     pub running: bool,
 }
 

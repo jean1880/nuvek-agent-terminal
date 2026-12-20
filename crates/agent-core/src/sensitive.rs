@@ -1,10 +1,3 @@
-//! Names of files and folders that run code outside the agent, or steer the next agent run,
-//! wherever they appear below a folder: an edit of one always asks, and so does a read, since
-//! they are as likely to hold credentials as to be run. Lexical only: the callers resolve paths.
-
-/// Directory or file names that run code outside the agent when found anywhere below the
-/// workspace: git hooks and config (`.git`, also a worktree's `.git` file), direnv, editor task
-/// and launch configs, dev containers, hook managers, Cargo's `runner`/`build` config.
 pub const SENSITIVE_NAMES: &[&str] = &[
     ".git",
     ".envrc",
@@ -17,20 +10,16 @@ pub const SENSITIVE_NAMES: &[&str] = &[
     ".cargo",
     ".gitlab-ci.yml",
     ".circleci",
-    // Project-level agent config: hooks, permissions and MCP servers the next agent run obeys.
     ".claude",
     ".gemini",
     ".agents",
     ".mcp.json",
     ".codex",
-    // Other version control, editor and tool configs that run code.
     ".hg",
     ".zed",
     ".exrc",
     ".nvim.lua",
     "mise.toml",
-    // Agent instruction files: the next agent run follows what they say. Names are compared
-    // lowercased.
     "agents.md",
     "agents.override.md",
     "claude.md",

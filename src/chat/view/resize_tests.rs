@@ -1,12 +1,3 @@
-//! What a window resize costs a chat thread on the CPU: layout, and layout plus building the
-//! render nodes, at widths new to GTK's caches, by how many rows are materialised and how many
-//! other threads are open. `make bench T=resize_cost`.
-//!
-//! Measured 2026-10-17 (Xvfb): before a thread's rows have ever been laid out, a layout of 150 rows
-//! costs ~50 ms, all of it one-off style and shaping work. Once shown, a resize of 150 rows costs
-//! ~1–7 ms of layout and ~1 ms more for its render nodes. Hidden threads (each shown once first, as
-//! in the app) add nothing: `AdwTabView` lays out only the visible page.
-
 use super::tests::{native_init, pump_until, StubBackend};
 use super::*;
 use agent_core::event::{ItemKind, ItemStatus, StreamKind};
@@ -66,8 +57,6 @@ fn layout_cost(content: &gtk4::Widget, widths: &[i32]) -> f64 {
     started.elapsed().as_secs_f64() * 1000.0 / widths.len() as f64
 }
 
-/// Sweeps from one base before widths repeat. GTK caches only a few sizes per widget, so a width
-/// last used a whole cycle (160 layouts) ago is a miss again: any number of sweeps is fine.
 const SWEEPS: i32 = 16;
 
 thread_local! {
@@ -124,7 +113,6 @@ fn report(label: &str, content: &impl IsA<gtk4::Widget>) {
 fn resize_cost_of_long_threads() {
     use adw::prelude::AdwWindowExt;
     let ctx = native_init();
-    // The window of rows built and laid out at least once, as a thread the user has looked at.
     let shown = |view: &ChatView, n: usize| {
         let inner = view.inner().expect("inner");
         let want = n.min(transcript::WINDOW);
@@ -147,8 +135,6 @@ fn resize_cost_of_long_threads() {
         let rows = shown(&view, n);
         report(&format!("{n} items, {rows} rows"), &tabs);
         if n == 150 {
-            // Laid out at these widths' neighbours by now: GTK's style and Pango's shaping are
-            // cached, as during a drag. The baseline for the hidden threads below.
             report("150 rows, laid out before", &tabs);
             for hidden in 1..=3 {
                 let other = chat(150);
@@ -219,7 +205,6 @@ fn live_turns(start: usize, turns: usize, children: usize) -> Vec<Envelope> {
                 None,
                 None,
             ));
-            // Streamed in pieces, as a live reply is.
             for chunk in PARA.split_inclusive(". ") {
                 out.push(Envelope::delta(&id, StreamKind::Assistant, chunk));
             }
@@ -335,7 +320,6 @@ fn resize_cost_of_live_sessions() {
         window.set_content(Some(&tabs));
         window.present();
 
-        // Live: every envelope through `apply`, with an agent alive behind the view.
         let view = ChatView::new(StubBackend::new(Driver::Claude));
         let page = tabs.append(&view);
         tabs.set_selected_page(&page);
@@ -350,7 +334,6 @@ fn resize_cost_of_live_sessions() {
         );
         report(&format!("M={children:3} live, resize"), &tabs);
 
-        // Not following: a jump to an old card, 300 more items arrive, then back to the end.
         let old = {
             let model = inner.model.borrow();
             let order = model.order();
@@ -373,7 +356,6 @@ fn resize_cost_of_live_sessions() {
         tabs.close_page(&page);
         pump_for(&ctx, 200);
 
-        // Replay: the same envelopes as a thread opened from history.
         let replayed = ChatView::new(StubBackend::new(Driver::Claude));
         let started = Instant::now();
         replayed.replay(&envs);
@@ -473,7 +455,6 @@ fn idle_phases(ctx: &glib::MainContext, window: &gtk4::Window, ms: u64) -> (f64,
 fn idle_cost_of_open_threads() {
     use adw::prelude::AdwWindowExt;
     let ctx = native_init();
-    // 1 again last: a cost that stays is the run's (earlier windows), not the threads'.
     for threads in [1usize, 4, 8, 1] {
         let tabs = adw::TabView::new();
         let window = adw::Window::new();
@@ -499,7 +480,6 @@ fn idle_cost_of_open_threads() {
                 .map(|(_, inner)| inner.transcript.tick_count())
                 .sum()
         };
-        // (settles, moves) of the shown thread's transcript and of all the hidden ones.
         let settles = || {
             let of = |v: &[(ChatView, Rc<Inner>)]| {
                 v.iter().fold((0, 0), |(s, m), (_, inner)| {
@@ -544,7 +524,6 @@ fn idle_cost_of_open_threads() {
             "{threads} thread(s) open, 1 shown: idle {frames:5.1} frames/s, hidden ticks {ticks:6.1}/s, \
              main thread {cpu:5.1}% CPU | backdrop frame {backdrop:6.2} ms, refocus frame {focus:6.2} ms"
         );
-        // The same style change with the hidden threads' views invisible, not just unmapped.
         for (view, _) in &views[1..] {
             view.set_visible(false);
         }

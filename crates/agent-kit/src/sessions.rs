@@ -1,6 +1,3 @@
-//! Reading CLI session stores: validating IDs, locating transcripts and listing
-//! sessions. Blocking file I/O only; nothing here touches GTK.
-
 use crate::paths::expand_tilde;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -10,18 +7,11 @@ use tracing::{debug, warn};
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[serde(rename_all = "kebab-case")]
 pub enum SessionFormat {
-    /// A directory of `<id>.jsonl` transcripts, directly inside it or one
-    /// directory down, whose records may carry a `cwd` (Claude).
     #[default]
     Jsonl,
-    /// A single JSONL log, one row per prompt, carrying `conversationId`,
-    /// `workspace`, `display` and a millisecond `timestamp` (AGY's
-    /// `history.jsonl`).
     AgyHistory,
 }
 
-/// Longest session ID accepted. A UUID is 36; this leaves room for other CLIs'
-/// formats without letting an arbitrary blob into an argv or a filename.
 const MAX_SESSION_ID_LEN: usize = 128;
 
 /// Checks a session ID before it goes anywhere near an argv or a path.
@@ -102,8 +92,6 @@ pub fn find_transcript(store: &str, session_id: &str) -> Option<std::path::PathB
     let store = std::path::PathBuf::from(expand_tilde(store));
     let file_name = format!("{session_id}.jsonl");
 
-    // One level of subdirectories. Bounded on purpose: the store is user-named
-    // and a recursive walk of the wrong directory could be enormous.
     let candidates = std::iter::once(store.join(&file_name)).chain(
         std::fs::read_dir(&store)
             .into_iter()
@@ -161,11 +149,6 @@ pub fn list_sessions_in(
     }
 }
 
-/// How much of the end of AGY's `history.jsonl` is read. It is one log that
-/// only grows, so the tail holds the recent sessions; one row per prompt runs
-/// to a few hundred bytes, so this covers thousands of prompts. Ceiling: a
-/// session whose prompts all predate the window is not listed. Upgrade path:
-/// an index keyed by `conversationId`, kept by the terminal.
 const AGY_HISTORY_WINDOW: u64 = 4 * 1024 * 1024;
 
 /// Reads up to `bytes` bytes of `file` from `start`, lossily decoded (so one corrupt record
@@ -209,8 +192,6 @@ pub fn read_agy_history(path: &str) -> Result<Vec<AgyRow>, String> {
     let mut file =
         std::fs::File::open(&path).map_err(|err| format!("Could not read {path}: {err}"))?;
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    // As in summarize_session: start one byte early so the first piece is
-    // always a partial (or empty) line that is safe to drop.
     let start = len.saturating_sub(AGY_HISTORY_WINDOW + 1);
     let lines = read_line_window(&mut file, start, u64::MAX, start > 0)
         .map_err(|err| format!("Could not read {path}: {err}"))?;
@@ -247,8 +228,6 @@ pub fn read_agy_history(path: &str) -> Result<Vec<AgyRow>, String> {
 pub(crate) fn list_agy_sessions(path: &str) -> Result<Vec<SessionSummary>, String> {
     let rows = read_agy_history(path)?;
 
-    // Rows are oldest first, so the first row seen for an ID holds its
-    // opening prompt and each later one moves its last-active time on.
     let mut sessions: Vec<SessionSummary> = Vec::new();
     let mut index: HashMap<String, usize> = HashMap::new();
     for row in rows {
@@ -297,27 +276,15 @@ pub(crate) fn one_line_title(text: &str) -> Option<String> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionSummary {
     pub id: String,
-    /// The latest title the transcript records, if the profile declares where
-    /// titles live and this session has one.
     pub title: Option<String>,
-    /// The recorded working directory, only if it still exists.
     pub dir: Option<String>,
-    /// The transcript's modification time — when the session was last active.
     pub modified: std::time::SystemTime,
 }
 
-/// Newest sessions listed. Each costs up to two reads of [`SUMMARY_WINDOW`], so
-/// this bounds the scan to a few tens of MiB however large the store grows.
-/// Upgrade path if older sessions are wanted: page in more on scroll.
 pub const MAX_LISTED_SESSIONS: usize = 200;
 
-/// How much of a transcript's head, and of its tail, a summary reads. The
-/// working directory is in the first records; the latest title is near the
-/// end, since titles are re-recorded as a session goes. Transcripts reach
-/// several MiB, so neither end justifies reading the middle.
 pub(crate) const SUMMARY_WINDOW: u64 = 256 * 1024;
 
-/// Longest title shown; titles are one line in a list row.
 const MAX_TITLE_CHARS: usize = 120;
 
 /// Lists the sessions in a store, newest first.
@@ -347,9 +314,7 @@ pub fn list_sessions(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptFile {
     pub path: std::path::PathBuf,
-    /// The file stem, already a valid session ID.
     pub id: String,
-    /// When the session was last active.
     pub modified: std::time::SystemTime,
 }
 
@@ -405,8 +370,6 @@ pub(crate) fn summarize_session(
 ) -> SessionSummary {
     use std::io::{BufRead, Read};
 
-    // A cheap substring test before parsing: most lines are large tool output
-    // that mentions neither key, and parsing them all would dominate the scan.
     let title_key = title_pointer
         .and_then(|p| p.rsplit('/').next())
         .filter(|k| !k.is_empty())
@@ -431,10 +394,6 @@ pub(crate) fn summarize_session(
     };
     let len = file.metadata().map(|m| m.len()).unwrap_or(0);
 
-    // Split on raw bytes and decode each line lossily. `lines()` would stop at
-    // the first line that isn't valid UTF-8, so one corrupt record would hide
-    // every record after it. `map_while` still stops on a real I/O error,
-    // which would only repeat.
     let mut head_title = None;
     for line in std::io::BufReader::new((&mut file).take(SUMMARY_WINDOW))
         .split(b'\n')
@@ -451,12 +410,6 @@ pub(crate) fn summarize_session(
         }
     }
 
-    // The tail, when the head did not already cover the whole file. Reading
-    // starts one byte before the window, so the first piece `split` yields is
-    // always safe to drop: it is empty if the window starts on a line
-    // boundary, and a partial line otherwise. Starting exactly at the window
-    // would instead discard a complete first line whenever the boundary fell
-    // on a newline.
     let mut tail_title = None;
     let tail_start = len.saturating_sub(SUMMARY_WINDOW + 1);
     if len > SUMMARY_WINDOW {
@@ -532,7 +485,6 @@ mod tests {
 
     #[test]
     fn session_ids_that_could_escape_are_rejected() {
-        // The ID becomes both an argv element and a filename in the store.
         assert!(validate_session_id("../../etc/passwd").is_err());
         assert!(validate_session_id("a/b").is_err());
         assert!(validate_session_id("--dangerously-skip-permissions").is_err());
@@ -583,7 +535,6 @@ mod tests {
             sessions[0].dir.as_deref(),
             Some(dir.path().to_str().unwrap())
         );
-        // A workspace that no longer exists is not offered as a place to resume.
         assert_eq!(sessions[1].dir, None);
     }
 
@@ -633,7 +584,6 @@ mod tests {
         let project_dir = project.path().to_str().unwrap();
         let sub = store.path().join("-some-project");
         std::fs::create_dir_all(&sub).unwrap();
-        // The first record has no cwd, as Claude's leading summary lines don't.
         std::fs::write(
             sub.join("abc-123.jsonl"),
             format!(
@@ -654,8 +604,6 @@ mod tests {
         let store_path = store.path().to_str().unwrap();
         assert_eq!(find_session_dir(store_path, "missing"), None);
 
-        // A recorded directory that has since been deleted is no better than
-        // none: spawning there would fall back to $HOME and fail to resume.
         std::fs::write(
             store.path().join("gone.jsonl"),
             "{\"cwd\":\"/nonexistent/project/dir\"}\n",
@@ -687,7 +635,6 @@ mod tests {
         let sub = store.path().join("-proj");
         std::fs::create_dir_all(&sub).unwrap();
 
-        // Retitled part-way through: the later title must win.
         transcript(
             &sub,
             "new-1",
@@ -703,28 +650,23 @@ mod tests {
             "{\"cwd\":\"/nonexistent/gone\"}\n",
             5000,
         );
-        // Not a valid session ID, so not resumable, so not listed.
         transcript(&sub, "not.an.id", "{}\n", 1);
 
         let sessions = list_sessions(store.path().to_str().unwrap(), Some("/aiTitle")).unwrap();
         let ids: Vec<&str> = sessions.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, ["new-1", "old-1"]);
 
-        // Whitespace, newlines included, is collapsed onto one line.
         assert_eq!(
             sessions[0].title.as_deref(),
             Some("Final title second line")
         );
         assert_eq!(sessions[0].dir.as_deref(), Some(project_dir));
-        // A recorded directory that no longer exists is not offered.
         assert_eq!(sessions[1].title, None);
         assert_eq!(sessions[1].dir, None);
     }
 
     #[test]
     fn the_title_is_found_in_the_tail_of_a_large_transcript() {
-        // Only the two ends are read, so a title recorded near the end of a
-        // file much larger than the window must still be found there.
         let store = tempdir().unwrap();
         let filler = format!("{{\"blob\":\"{}\"}}\n", "x".repeat(1024));
         let body = format!(
@@ -740,8 +682,6 @@ mod tests {
 
     #[test]
     fn a_title_line_starting_exactly_at_the_tail_window_is_kept() {
-        // The tail window begins on a line boundary here, so its first line is
-        // complete. Always skipping the first line would drop the only title.
         let store = tempdir().unwrap();
         let head = format!("{{\"blob\":\"{}\"}}\n", "x".repeat(SUMMARY_WINDOW as usize));
         let prefix = "{\"aiTitle\":\"Edge\",\"pad\":\"";
@@ -778,7 +718,6 @@ mod tests {
 
     #[test]
     fn an_unreadable_store_is_an_error_not_an_empty_list() {
-        // The indicator lesson: failure to read must never pass for "nothing there".
         assert!(list_sessions("/nonexistent/store", Some("/aiTitle")).is_err());
     }
 }

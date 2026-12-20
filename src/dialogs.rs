@@ -1,6 +1,3 @@
-//! Two-answer questions, as the window asks them: a cancel and an accept response, Escape
-//! answering cancel.
-
 use adw::prelude::*;
 
 /// A question with a `cancel` and an `accept` response, each `(id, label)`. `look` styles the
@@ -148,7 +145,6 @@ mod tests {
             "a press in a popover of the dialog is not on the dimmed window"
         );
 
-        // What a press beside it does: close it, as Escape does.
         dialog.close();
         crate::testutil::settle(&ctx);
         assert_eq!(answer.borrow().as_deref(), Some("cancel"));
@@ -201,7 +197,7 @@ mod tests {
         crate::testutil::settle(&ctx);
         let focus = gtk4::prelude::GtkWindowExt::focus(&window).expect("dialog has initial focus");
         assert!(focus.is_ancestor(&dialog));
-        keyboard.tap(0xff1b, false); // Escape
+        keyboard.tap(0xff1b, false);
         crate::testutil::settle(&ctx);
         assert_eq!(answer.borrow().as_deref(), Some("cancel"));
         assert!(trigger.has_focus(), "focus returns to the trigger");

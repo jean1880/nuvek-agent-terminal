@@ -1,10 +1,3 @@
-//! The per-provider launch mapping: bridge env, the Claude overlay and
-//! arguments, the Codex thread config, and the child read-back checks.
-//!
-//! The token appears only under a server's `env`, never in argv, and a
-//! [`DelegationBinding`] is never serialised. The Local runner's [`LocalBridge`] is serialised
-//! once, into its startup frame on stdin, and nowhere else.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -16,21 +9,13 @@ use super::ids::{ProcessGeneration, WorkerId};
 use super::token::{CapabilityToken, InstanceNonce};
 use super::{BRIDGE_ARG, SERVER_NAME};
 
-/// Maximum number of extra stdio MCP servers a profile may grant to a delegated Claude child.
 pub const MAX_CHILD_MCP_SERVERS: usize = 8;
-/// Maximum byte length of a child MCP server name.
 pub const MAX_CHILD_MCP_SERVER_NAME_LEN: usize = 64;
-/// Maximum byte length of a child MCP server command.
 pub const MAX_CHILD_MCP_COMMAND_LEN: usize = 4096;
-/// Maximum argument count for one child MCP server.
 pub const MAX_CHILD_MCP_ARGS: usize = 64;
-/// Maximum combined byte length of arguments for one child MCP server.
 pub const MAX_CHILD_MCP_ARGS_BYTES: usize = 16 * 1024;
-/// Maximum allowed tool names per child MCP server.
 pub const MAX_CHILD_MCP_TOOLS_PER_SERVER: usize = 64;
-/// Maximum total allowed tool names across all child MCP servers on a profile.
 pub const MAX_CHILD_MCP_TOTAL_TOOLS: usize = 128;
-/// Maximum byte length of one allowed tool name.
 pub const MAX_CHILD_MCP_TOOL_NAME_LEN: usize = 128;
 
 /// One explicit stdio MCP server and exact tool allowlist granted to a delegated Claude child.
@@ -39,14 +24,10 @@ pub const MAX_CHILD_MCP_TOOL_NAME_LEN: usize = 128;
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ChildMcpServer {
-    /// Server name in Claude's `--mcp-config` (`mcpServers.<name>`) and `mcp__<name>__<tool>`.
     pub name: String,
-    /// Absolute executable path for stdio transport.
     pub command: String,
-    /// Optional command arguments.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
-    /// Exact tool names on this server callable by the child. Non-empty, no wildcards.
     pub tools: Vec<String>,
 }
 
@@ -156,11 +137,8 @@ pub enum InheritedMcpTransport {
 /// credentials.
 #[derive(Clone, PartialEq, Eq)]
 pub struct InheritedMcpServer {
-    /// Server name in Claude's `--mcp-config` (`mcpServers.<name>`) and `mcp__<name>__<tool>`.
     pub name: String,
-    /// Validated transport shape (`stdio`, `http`, or `sse`).
     pub transport: InheritedMcpTransport,
-    /// The validated JSON server definition, copied as-is into the overlay.
     pub config: Map<String, Value>,
 }
 
@@ -184,8 +162,6 @@ pub fn inherited_mcp_cwd(folder: &str, own: Option<&str>) -> String {
     }
 }
 
-/// The program that sets a Claude server's folder: absolute, so nothing is looked up in the
-/// worker's worktree.
 const ENV_PROGRAM: &str = "/usr/bin/env";
 
 /// The arguments of [`ENV_PROGRAM`] that run `command` in `cwd`; `None` when it cannot
@@ -629,22 +605,14 @@ impl ChildMcpGrants {
 /// header is kept.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CodexChildMcp {
-    /// The explicit grants plus the inherited servers.
     pub grants: ChildMcpGrants,
-    /// Each inherited server's configured per-tool tables, whose approval mode the launch
-    /// overrides.
     pub tools: BTreeMap<String, Vec<String>>,
-    /// Each inherited stdio server's configured `cwd`, `None` where it names none.
     pub cwd: BTreeMap<String, Option<String>>,
-    /// The user's servers left out because their names fall outside the allow-list.
     pub skipped_invalid_names: usize,
-    /// The user's servers left out because another layer of the folder also defines them.
     pub skipped_project: usize,
-    /// The user's servers left out because what Codex would run is not what their file says.
     pub skipped_changed: usize,
 }
 
-/// What of a server definition decides what runs, where, and what it is sent.
 const CODEX_DEFINITION_KEYS: &[&str] = &[
     "command",
     "args",
@@ -687,8 +655,6 @@ fn codex_merge_under(over: &mut Value, under: &Value) {
     }
 }
 
-/// The `config/read` layer types a worker cannot write. Every other type (`project`, and any
-/// this version does not know) is untrusted.
 const CODEX_TRUSTED_LAYERS: &[&str] = &[
     "user",
     "system",
@@ -716,7 +682,6 @@ pub fn codex_distrust_override(cwd: &str) -> Option<String> {
     Some(format!("projects={{{}}}", entries.join(",")))
 }
 
-/// Said in a worker's thread and to its parent when [`codex_bridge_layers_ok`] refuses it.
 pub const CODEX_BRIDGE_CONFIGURED: &str = "Not started: a Codex configuration layer of this \
      folder (such as .codex/config.toml) configures agent_terminal, the server that holds this \
      worker's delegation credential. Only your own config.toml may name it.";
@@ -758,7 +723,6 @@ pub fn codex_child_mcp(result: &Value, explicit: &ChildMcpGrants) -> Option<Code
         Some(Value::Object(servers)) => Some(servers),
         Some(_) => return None,
     };
-    // Each of the user's servers as their own layers have it, highest precedence first.
     let mut user = BTreeMap::<&str, Value>::new();
     let mut untrusted = BTreeSet::new();
     for layer in result.get("layers")?.as_array()? {
@@ -856,15 +820,12 @@ pub fn codex_plan_mcp_approval() -> Value {
 /// the token; there is deliberately no `Serialize`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DelegationBinding {
-    /// The absolute installed path of `agent-terminal`.
     pub command: String,
-    /// The absolute socket path.
     pub endpoint: String,
     pub instance: InstanceNonce,
     pub token: CapabilityToken,
 }
 
-/// The longest socket path a `sockaddr_un` holds (108 bytes with its NUL).
 pub const MAX_ENDPOINT_BYTES: usize = 107;
 
 /// What the Local runner needs to reach the supervisor itself: its own delegation client
@@ -874,7 +835,6 @@ pub const MAX_ENDPOINT_BYTES: usize = 107;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LocalBridge {
-    /// The absolute socket path.
     pub endpoint: String,
     pub instance: InstanceNonce,
     pub token: CapabilityToken,
@@ -901,20 +861,12 @@ impl LocalBridge {
     }
 }
 
-/// Codex's tool timeout for our server (1 hour), so long `cross_agent_wait` calls are not cut short.
 pub const CODEX_TOOL_TIMEOUT_SEC: u64 = 3600;
 
-/// Built-in Codex servers seen in every fixture; a child disables them.
 pub const CODEX_BUILTIN_SERVERS: &[&str] = &["codex_apps"];
 
-/// Claude child `--tools` for `plan`.
 pub const CLAUDE_CHILD_TOOLS_PLAN: &[&str] = &["Read", "Glob", "Grep"];
-/// Claude child `--tools` for a `plan` worker that runs its commands in its read-only sandbox
-/// ([`super::sandbox::claude_read_only_sandbox_settings`]): the plan list and `Bash`. All of it
-/// is its core.
 pub const CLAUDE_CHILD_TOOLS_PLAN_SANDBOXED: &[&str] = &["Read", "Glob", "Grep", "Bash"];
-/// The built-ins a writing Claude child must report in `system/init`: the read-back fails
-/// without any of them.
 pub const CLAUDE_CHILD_CORE_WRITE: &[&str] = &[
     "Read",
     "Glob",
@@ -924,12 +876,6 @@ pub const CLAUDE_CHILD_CORE_WRITE: &[&str] = &[
     "NotebookEdit",
     "Bash",
 ];
-/// Claude child `--tools` for `ask` and `accept_edits`: the core, then extras that a CLI version
-/// may not have (it drops a name it does not know, and renames others), so the read-back
-/// accepts their absence. `Task` is Claude's own sub-agent tool (`Agent` is its alias and never
-/// shows in `init.tools`, so `Agent` stays unexpected and fails the read-back should a CLI ever
-/// list it). A sub-agent's own tool calls reach the same gate as the worker's. The parent's
-/// declared capabilities bound what a call may do.
 pub const CLAUDE_CHILD_TOOLS_WRITE: &[&str] = &[
     "Read",
     "Glob",
@@ -949,7 +895,6 @@ pub const CLAUDE_CHILD_TOOLS_WRITE: &[&str] = &[
     "WebSearch",
 ];
 
-/// The prefix of our tools as Claude names them.
 const CLAUDE_OWN_TOOL_PREFIX: &str = "mcp__agent_terminal__";
 
 impl DelegationBinding {
@@ -1109,11 +1054,6 @@ pub fn claude_child_tools_unsandboxed(mode: TaskMode) -> String {
     child_tools(mode, false).join(",")
 }
 
-/// What a root agent is told about the other agents: appended to Claude's system prompt, added
-/// to Codex's developer instructions (agy has neither; its tool descriptions carry a line of
-/// it). An agent otherwise reaches for its built-in sub-agents first: it is never told the
-/// others exist, and their tools may be deferred until searched for. Kept short: it is in every
-/// turn's context.
 pub const ROOT_PROMPT: &str = "agent-terminal: other agents (Claude, Codex, Antigravity/Gemini, \
      other profiles of yours) can be your sub-agents through the agent_terminal MCP tools; load \
      them if deferred. Before using your built-in sub-agents for independent work or a review, \
@@ -1236,7 +1176,6 @@ pub fn overlay_sweep_candidate(name: &str) -> Option<u32> {
     if !number(last) {
         return None;
     }
-    // `<worker>-<gen>-<attempt>`, else the earlier `<worker>-<gen>`.
     let worker = match head.rsplit_once('-') {
         Some((worker, generation)) if number(generation) && WorkerId::parse(worker).is_ok() => {
             generation.parse::<u64>().ok()?;
@@ -1397,12 +1336,10 @@ mod tests {
                 ROOT_PROMPT.to_owned()
             ]
         );
-        // In every turn's context: it stays short, and names the tools it points to.
         assert!(ROOT_PROMPT.len() < 400, "{}", ROOT_PROMPT.len());
         for tool in ["cross_agent_capabilities", "cross_agent_spawn"] {
             assert!(ROOT_PROMPT.contains(tool), "{tool}");
         }
-        // A Codex root keeps the user's own developer instructions, ahead of the note.
         assert_eq!(codex_root_instructions(None), ROOT_PROMPT);
         assert_eq!(codex_root_instructions(Some("  ")), ROOT_PROMPT);
         assert_eq!(
@@ -1411,7 +1348,6 @@ mod tests {
         );
         for args in [plan, write] {
             assert!(!args.iter().any(|a| a.contains("atdc_")));
-            // `Agent` is never named; `Task` only in a writing worker's list.
             let list = args.iter().skip_while(|a| *a != "--tools").nth(1);
             if let Some(list) = list {
                 assert!(!list.split(',').any(|t| t == "Agent"));
@@ -1452,14 +1388,12 @@ mod tests {
                 assert_eq!(sandbox["autoAllowBashIfSandboxed"], false);
                 assert_eq!(sandbox["allowUnsandboxedCommands"], true);
                 assert_eq!(sandbox.get("network").is_some(), network);
-                // The tools list stays last.
                 assert!(args.last().is_some_and(|t| t.contains("Bash")));
             }
         }
         for mode in TaskMode::ALL {
             assert!(settings_of(&claude_child_args(mode, "/run/o.json", None)).is_empty());
         }
-        // A plan child's sandbox is read-only and cannot be left.
         let plan = claude_child_args(
             TaskMode::Plan,
             "/run/o.json",
@@ -1508,10 +1442,8 @@ mod tests {
                 .all(|t| CLAUDE_CHILD_TOOLS_WRITE.contains(t)));
             let init = s(&passed);
             assert!(claude_child_init_ok(mode, &init, &servers), "{mode:?}");
-            // A CLI that has none of the extras still passes.
             let core = s(CLAUDE_CHILD_CORE_WRITE);
             assert!(claude_child_init_ok(mode, &core, &servers), "{mode:?}");
-            // A core tool missing fails.
             for gone in CLAUDE_CHILD_CORE_WRITE {
                 let without: Vec<String> = init.iter().filter(|t| t != gone).cloned().collect();
                 assert!(
@@ -1519,7 +1451,6 @@ mod tests {
                     "{mode:?} {gone}"
                 );
             }
-            // A built-in outside the list fails, however it is named.
             for extra in ["Agent", "MultiEdit", "TodoWrite", "Skill"] {
                 let mut with = init.clone();
                 with.push(extra.to_owned());
@@ -1576,7 +1507,6 @@ mod tests {
             t.push(extra.into());
             assert!(!check(true, &t), "{extra}");
         }
-        // A writing worker's list does not depend on it.
         for mode in [TaskMode::Ask, TaskMode::AcceptEdits] {
             assert_eq!(child_tools(mode, true), child_tools(mode, false));
         }
@@ -1602,8 +1532,6 @@ mod tests {
             &tools,
             &s(&["agent_terminal", "other"])
         ));
-        // `--tools` names Claude's built-in tools only; every one of our own tools, `show_image`
-        // among them, reaches a child of any mode through the overlay's server.
         for mode in TaskMode::ALL {
             let mut own = s(child_tools(mode, false));
             own.push(format!(
@@ -1631,7 +1559,6 @@ mod tests {
         let name = overlay_file_name(4242, &w, ProcessGeneration(3), 17);
         assert_eq!(name, "mcp-4242-w_abcdefgh-3-17.json");
         assert_eq!(overlay_sweep_candidate(&name), Some(4242));
-        // An earlier version's name, without the attempt, is still swept.
         assert_eq!(
             overlay_sweep_candidate("mcp-4242-w_abcdefgh-3.json"),
             Some(4242)
@@ -1677,11 +1604,9 @@ mod tests {
         assert!(!valid.allows_tool("other-server", "list_topics"));
 
         for bad in [
-            // Reserved server name (exact, uppercase, hyphenated)
             vec![sample_server("agent_terminal", &["t1"])],
             vec![sample_server("AGENT-TERMINAL", &["t1"])],
             vec![sample_server("agent-terminal", &["t1"])],
-            // Duplicate server names (exact and case-insensitive)
             vec![
                 sample_server("board", &["t1"]),
                 sample_server("board", &["t2"]),
@@ -1690,7 +1615,6 @@ mod tests {
                 sample_server("Board", &["t1"]),
                 sample_server("board", &["t2"]),
             ],
-            // Invalid server names (empty, double underscore, bad chars, leading dash, too long)
             vec![sample_server("", &["t1"])],
             vec![sample_server("bad__name", &["t1"])],
             vec![sample_server("bad name", &["t1"])],
@@ -1699,7 +1623,6 @@ mod tests {
                 &"a".repeat(MAX_CHILD_MCP_SERVER_NAME_LEN + 1),
                 &["t1"],
             )],
-            // Empty / wildcard / duplicate / prefixed / invalid tool names
             vec![sample_server("board", &[])],
             vec![sample_server("board", &["*"])],
             vec![sample_server("board", &["board_*"])],
@@ -1707,7 +1630,6 @@ mod tests {
             vec![sample_server("board", &["mcp__board__t1"])],
             vec![sample_server("board", &[""])],
             vec![sample_server("board", &["bad tool"])],
-            // Invalid command / bridge arg / control chars
             vec![ChildMcpServer {
                 command: "./example-mcp".into(),
                 ..sample_server("board", &["t1"])
@@ -1743,13 +1665,11 @@ mod tests {
             );
         }
 
-        // Server count bound
         let too_many_servers: Vec<_> = (0..=MAX_CHILD_MCP_SERVERS)
             .map(|i| sample_server(&format!("srv-{i}"), &["t1"]))
             .collect();
         assert!(ChildMcpGrants::try_from_servers(too_many_servers).is_err());
 
-        // Total tool count bound
         let tools_40: Vec<String> = (0..40).map(|i| format!("tool_{i}")).collect();
         let too_many_total: Vec<_> = (0..4)
             .map(|i| ChildMcpServer {
@@ -1795,7 +1715,6 @@ mod tests {
             ChildMcpGrants::try_from_servers(vec![sample_server("discussion", &["list_topics"])])
                 .expect("valid");
 
-        // Configured server may advertise more tools than the allowlist; host authority filters.
         let mut tools = s(CLAUDE_CHILD_TOOLS_PLAN);
         tools.push("mcp__agent_terminal__cross_agent_read".into());
         tools.push("mcp__discussion__list_topics".into());
@@ -1808,7 +1727,6 @@ mod tests {
             &servers,
             &grants
         ));
-        // Order of mcp_servers does not matter.
         assert!(claude_child_init_ok_with_grants(
             TaskMode::Plan,
             false,
@@ -1817,7 +1735,6 @@ mod tests {
             &grants
         ));
 
-        // Missing configured server is refused.
         assert!(!claude_child_init_ok_with_grants(
             TaskMode::Plan,
             false,
@@ -1825,7 +1742,6 @@ mod tests {
             &s(&["agent_terminal"]),
             &grants
         ));
-        // Unexpected extra server is refused.
         assert!(!claude_child_init_ok_with_grants(
             TaskMode::Plan,
             false,
@@ -1833,7 +1749,6 @@ mod tests {
             &s(&["agent_terminal", "discussion", "rogue"]),
             &grants
         ));
-        // Duplicate server entry is refused.
         assert!(!claude_child_init_ok_with_grants(
             TaskMode::Plan,
             false,
@@ -1841,7 +1756,6 @@ mod tests {
             &s(&["agent_terminal", "discussion", "discussion"]),
             &grants
         ));
-        // Tool from an unconfigured server is refused.
         let mut rogue_tool = tools.clone();
         rogue_tool.push("mcp__rogue__ping".into());
         assert!(!claude_child_init_ok_with_grants(
@@ -1851,7 +1765,6 @@ mod tests {
             &servers,
             &grants
         ));
-        // Unexpected builtin (e.g. ToolSearch or Bash in plan mode) is refused.
         for extra in ["ToolSearch", "Bash", "Task"] {
             let mut bad_tools = tools.clone();
             bad_tools.push(extra.into());
@@ -1938,8 +1851,6 @@ mod tests {
         });
         let parsed = parse_claude_json_mcp_servers(&doc, &[], &[]);
         assert!(parsed.project.is_empty());
-        // 5 invalid names: agent.terminal, agent terminal, agent＿terminal, my.server, bad__double.
-        // Reserved agent_terminal / agent-terminal are skipped quietly without counting.
         assert_eq!(parsed.skipped_invalid_names, 5);
         let user = parsed.user;
         let names: Vec<&str> = user.iter().map(|s| s.name.as_str()).collect();
@@ -1952,11 +1863,9 @@ mod tests {
                 "stdio_implicit"
             ]
         );
-        // Debug must never leak env values or headers.
         let dbg = format!("{user:?}");
         assert!(!dbg.contains("super-secret-env-value"), "{dbg}");
         assert!(!dbg.contains("top-secret-header"), "{dbg}");
-        // Server definitions are copied as-is.
         let stdio = user.iter().find(|s| s.name == "stdio_implicit").unwrap();
         assert_eq!(stdio.transport, InheritedMcpTransport::Stdio);
         assert_eq!(stdio.config["env"]["API_KEY"], "super-secret-env-value");
@@ -1999,7 +1908,6 @@ mod tests {
         let grants = ChildMcpGrants::default().with_inherited(merged);
         assert_eq!(grants.server_count(), 4);
         assert!(!grants.has_server("agent_terminal"));
-        // Project entry overrides .mcp.json which overrides user entry.
         let shared = grants
             .inherited()
             .iter()
@@ -2021,7 +1929,6 @@ mod tests {
         assert_eq!(overlay["mcpServers"]["user_only"]["type"], "http");
         assert_eq!(overlay["mcpServers"]["project_only"]["type"], "sse");
 
-        // Read-back accepts exact server set and tools from inherited servers.
         let s = |a: &[&str]| a.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
         let mut tools = s(CLAUDE_CHILD_TOOLS_PLAN);
         tools.push("mcp__agent_terminal__cross_agent_read".into());
@@ -2041,7 +1948,6 @@ mod tests {
             &servers,
             &grants
         ));
-        // Missing one inherited server is refused.
         assert!(!claude_child_init_ok_with_grants(
             TaskMode::Plan,
             false,
@@ -2049,7 +1955,6 @@ mod tests {
             &s(&["agent_terminal", "repo_only", "shared", "user_only"]),
             &grants
         ));
-        // Extra server not in overlay is refused.
         assert!(!claude_child_init_ok_with_grants(
             TaskMode::Plan,
             false,
@@ -2103,7 +2008,6 @@ mod tests {
         assert_eq!(inherited_mcp_cwd("/root", Some("")), "/root");
         assert_eq!(inherited_mcp_cwd("/root", Some("/own")), "/own");
         assert_eq!(inherited_mcp_cwd("/root/", Some("sub")), "/root/sub");
-        // Codex expands no `~`: it is one more relative folder.
         assert_eq!(inherited_mcp_cwd("/root", Some("~/x")), "/root/~/x");
 
         let started = |config: Value| {

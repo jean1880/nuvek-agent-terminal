@@ -1,17 +1,3 @@
-//! What each model is good for, and how much of an agent's plan is left: the pure half of
-//! `cross_agent_capabilities`' `models[].tags` and `usage.headroom`.
-//!
-//! Every install has the [`built_in`] tags; a shared tag file (`model-tags.json`, contract v1),
-//! authored elsewhere and only read here, goes [`ModelTags::over`] them, and the user's own file
-//! (`model-tags.user.json`, the same contract, written only by the app: [`crate::user_tags`])
-//! goes over both. Each entry knows its [`TagSource`]. Reading
-//! is lenient: unknown fields are ignored, unknown tags kept, an entry that cannot match (no
-//! `match`, a driver this build does not know) skipped. Only a file that is not a v1 object with
-//! a `models` array is refused, and the caller then lists models with no tags and says why.
-//! Every string is bounded here, so a hand-edited file cannot blow the tool's output budget.
-//!
-//! No I/O and no clock: the caller reads the file and passes the reading's age.
-
 use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
@@ -22,31 +8,18 @@ use crate::catalog::CatalogModel;
 use crate::delegation::error::truncate_bytes;
 use crate::event::QuotaWindow;
 
-/// A window at or above this share used makes the agent's headroom `low`.
 pub const LOW: f64 = 0.80;
-/// A window at or above this share used makes the agent's headroom `exhausted`.
 pub const EXHAUSTED: f64 = 0.98;
 
-/// The only tag-file version this build reads.
 pub const VERSION: u64 = 1;
-/// Vocabulary entries kept (the rest are dropped).
 pub const MAX_VOCABULARY: usize = 32;
-/// A tag name, in bytes.
 pub const MAX_TAG_BYTES: usize = 32;
-/// A tag's meaning, in bytes.
 pub const MAX_MEANING_BYTES: usize = 256;
-/// Tags kept per entry.
 pub const MAX_TAGS: usize = 16;
-/// An entry's `best_for` note, in bytes.
 pub const MAX_BEST_FOR_BYTES: usize = 256;
-/// An entry's `tier`, in bytes.
 pub const MAX_TIER_BYTES: usize = 16;
-/// A `match` pattern, in bytes; a longer one is skipped rather than cut (a cut pattern would
-/// match something else).
 pub const MAX_MATCH_BYTES: usize = 128;
-/// An entry's `profile` id, in bytes (a profile id is at most 64).
 pub const MAX_PROFILE_BYTES: usize = 64;
-/// Entries kept, in file order.
 pub const MAX_ENTRIES: usize = 512;
 
 /// How much of an agent's plan is left.
@@ -134,7 +107,6 @@ pub fn load(windows: &[QuotaWindow], age_s: Option<i64>, max_age_s: i64) -> Opti
 /// same way (`gpt-6*-sol`). No other character is special.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pattern {
-    /// The lowercased pattern split on `*`: one piece means no wildcard.
     pieces: Vec<String>,
 }
 
@@ -163,7 +135,7 @@ impl Pattern {
             return false;
         };
         let Some((last, middle)) = rest.split_last() else {
-            return tail.is_empty(); // no `*`: exact
+            return tail.is_empty();
         };
         for piece in middle {
             match tail.find(piece.as_str()) {
@@ -179,12 +151,9 @@ impl Pattern {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TagSource {
-    /// The user's own tag file, written only by the app.
     User,
-    /// The shared tag file, authored elsewhere and only read here.
     #[default]
     File,
-    /// The tags every install carries.
     BuiltIn,
 }
 
@@ -201,14 +170,9 @@ impl TagSource {
 /// One `models[]` entry of the tag file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TagEntry {
-    /// Where the entry was read from; [`parse`] says `File`, [`ModelTags::tagged`] changes it.
     pub source: TagSource,
     pub pattern: Pattern,
-    /// `None`: any driver.
     pub driver: Option<Driver>,
-    /// The id of the one profile whose models this entry is for (the same model id can suit two
-    /// servers differently); `None`: every profile. The app writes it in the user's file only,
-    /// and it is read in any layer.
     pub profile: Option<String>,
     pub tier: Option<String>,
     pub tags: Vec<String>,
@@ -218,17 +182,12 @@ pub struct TagEntry {
 /// A read tag file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ModelTags {
-    /// Tag → what it means, for callers choosing a model.
     pub vocabulary: BTreeMap<String, String>,
-    /// In file order: the first match wins.
     pub entries: Vec<TagEntry>,
-    /// Which effort each tier should spawn with; `None` when the file has none (or no ladder).
     pub effort_policy: Option<EffortPolicy>,
 }
 
-/// Effort names kept in a ladder or the reserved list.
 pub const MAX_LADDER: usize = 16;
-/// An effort name, in bytes.
 pub const MAX_EFFORT_NAME_BYTES: usize = 32;
 
 /// The tag file's optional `effort_policy`: the effort scale from least to most, the effort each
@@ -362,8 +321,6 @@ fn entry(v: &Value) -> Option<TagEntry> {
         .filter(|p| !p.is_empty() && p.len() <= MAX_MATCH_BYTES)?;
     let driver = match v.get("driver") {
         None | Some(Value::Null) => None,
-        // A driver this build does not know can match nothing here: skip the entry, never widen
-        // it to every driver.
         Some(Value::String(d)) => Some(driver_of(d)?),
         Some(_) => return None,
     };
@@ -435,8 +392,6 @@ pub fn parse(json: &str) -> Result<ModelTags, String> {
     })
 }
 
-/// The tags every install starts with, so delegation can choose models with no tag file at all:
-/// the families each agent ships (by name pattern, so new versions match), and an effort policy.
 const BUILT_IN_JSON: &str = include_str!("model_tags_default.json");
 
 /// [`BUILT_IN_JSON`], read. Empty only if it failed to parse, which its test rules out.
@@ -668,7 +623,6 @@ mod tests {
         assert_eq!(at(&[]), Headroom::Unknown, "no window");
         assert_eq!(at(&[f64::NAN]), Headroom::Unknown, "nothing finite");
         assert_eq!(at(&[f64::NAN, 0.5]), Headroom::Ok);
-        // Grouped windows: an exhausted model group does not mark another available group exhausted.
         let grouped = [
             QuotaWindow {
                 group: Some("Gemini Models".into()),
@@ -700,7 +654,6 @@ mod tests {
         assert_eq!(load(&ws(&[0.3]), Some(-1), MAX_AGE), None, "negative age");
         assert_eq!(load(&ws(&[0.3]), Some(0), MAX_AGE), Some(0.3));
         assert_eq!(headroom(&ws(&[0.3]), Some(-5), MAX_AGE), Headroom::Unknown);
-        // Ranks agents where headroom cannot: both are `ok`.
         let (a, b) = (ws(&[0.10]), ws(&[0.60]));
         assert_eq!(
             headroom(&a, Some(0), MAX_AGE),
@@ -822,7 +775,6 @@ mod tests {
             Some(vec!["code".to_owned()])
         );
         assert!(tags.lookup_model(&model("default", None)).is_none());
-        // Only the alias: another model's description never decides its tags.
         assert!(tags
             .lookup_model(&model("mystery", Some("Opus-like")))
             .is_none());
@@ -854,42 +806,33 @@ mod tests {
 
     #[test]
     fn each_tier_gets_its_effort_clamped_to_what_the_model_offers() {
-        // Codex, whose default_effort is "low": every tier is offered as is.
         assert_eq!(
             tiers(&["low", "medium", "high", "xhigh"]),
             [some("low"), some("medium"), some("high")]
         );
-        // A Codex list that goes up to "ultra": reserved efforts are offered but never picked.
         assert_eq!(
             tiers(&["medium", "high", "xhigh", "max", "ultra"]),
             [some("medium"), some("medium"), some("high")],
             "no effort below low: the lowest offered, not a reserved one"
         );
-        // agy: low..high.
         assert_eq!(
             tiers(&["low", "medium", "high"]),
             [some("low"), some("medium"), some("high")]
         );
-        // gpt-oss: medium only.
         assert_eq!(
             tiers(&["medium"]),
             [some("medium"), some("medium"), some("medium")]
         );
-        // Nothing offered: nothing to pass.
         assert_eq!(tiers(&[]), [None, None, None]);
-        // Below the wanted step: the highest offered under it.
         assert_eq!(
             tiers(&["minimal", "low", "max"]),
             [some("low"), some("low"), some("low")]
         );
-        // Only reserved efforts: clamping never reaches for one.
         assert_eq!(tiers(&["xhigh", "max"]), [None, None, None]);
-        // Off the ladder: the model's own first (non-reserved) effort as the last resort.
         assert_eq!(
             tiers(&["turbo"]),
             [some("turbo"), some("turbo"), some("turbo")]
         );
-        // Case-insensitive, the model's spelling kept.
         assert_eq!(
             clamp_effort(&policy(), "HIGH", &efforts(&["High"])),
             some("High")

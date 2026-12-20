@@ -1,12 +1,3 @@
-//! Settings → Agents → Model Tags: every model of every enabled profile with the tier, tags and
-//! best-for note delegation sees, and where they come from. An edit writes an entry for that one
-//! model to the user's own tag file (never the shared one, which another tool may overwrite);
-//! Reset removes it. A Local server's model is tagged for that server alone unless "Apply to
-//! every server" is on, because one model can suit a large card and a small one differently.
-//!
-//! Every change applies as it is made; file I/O runs off the main thread, and a value that does
-//! not validate is refused where it is typed and never written.
-
 use std::cell::{Cell, RefCell};
 
 use agent_core::model_tags::{TagSource, MAX_BEST_FOR_BYTES};
@@ -96,9 +87,7 @@ struct ModelRow {
     driver: Driver,
     profile_id: String,
     every: Cell<bool>,
-    /// The "Apply to Every Server" switch of a Local row, to put back when a move is refused.
     every_switch: RefCell<Option<glib::WeakRef<adw::SwitchRow>>>,
-    /// Set while code moves a widget: its handler then does nothing.
     quiet: Cell<bool>,
     saved_best_for: RefCell<String>,
     row: glib::WeakRef<adw::ExpanderRow>,
@@ -163,7 +152,6 @@ impl ModelRow {
             return;
         };
         let (this, who) = (self.clone(), self.owned());
-        // The display is the server's own view of the model, whichever scope an edit writes.
         let seen = Owned {
             profile: Some(self.profile_id.clone()),
             ..who
@@ -243,8 +231,6 @@ impl ModelRow {
             match moved {
                 Ok(_) => {
                     this.every.set(every);
-                    // A toggle made while the move ran must not leave the switch on the old
-                    // state: it shows what the row now writes.
                     if let Some(switch) = this
                         .every_switch
                         .borrow()
@@ -337,8 +323,6 @@ impl AgentTerminalWindow {
                             group.add(&empty);
                             rows.borrow_mut().push(empty.upcast());
                         }
-                        // Every enabled profile is listed, one whose models are not known yet
-                        // included: it says so rather than being left out.
                         for (profile, models) in &listed {
                             for widget in obj
                                 .imp()
@@ -386,9 +370,6 @@ impl AgentTerminalWindow {
         _dialog: &adw::PreferencesDialog,
     ) -> Vec<gtk4::Widget> {
         let driver = crate::config::profile_driver(profile).unwrap_or(Driver::Claude);
-        // A plain header row, then the models as rows of the group itself: an expander inside an
-        // expander draws its arrow open while closed (libadwaita 1.5 styles every descendant by
-        // the outer one's state).
         let header = adw::ActionRow::builder()
             .title(&profile.name)
             .subtitle(profile_subtitle(driver.info().long_label, models.len()))
@@ -523,7 +504,6 @@ impl AgentTerminalWindow {
                         tier: Some((*t).to_owned()),
                         ..Edit::default()
                     }),
-                    // "No tier" is not a choice to write: Reset clears what you set.
                     None => state.reload(),
                 }
             }
@@ -665,7 +645,6 @@ mod tests {
         assert_eq!(best_for_problem(""), None);
         assert_eq!(best_for_problem(&"x".repeat(MAX_BEST_FOR_BYTES)), None);
         assert!(best_for_problem(&"x".repeat(MAX_BEST_FOR_BYTES + 1)).is_some());
-        // Surrounding space does not count: it is trimmed before it is saved.
         assert_eq!(
             best_for_problem(&format!("  {}  ", "x".repeat(MAX_BEST_FOR_BYTES))),
             None

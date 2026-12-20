@@ -1,5 +1,3 @@
-//! Session-layer tests for scheduled and repeating prompts (`src/chat/session/scheduled.rs`).
-
 use super::*;
 use agent_core::schedule::{parse_scheduled_input, Ends, MissedPolicy, Rule, Target};
 use agent_kit::store::{NewSchedule, ScheduleRunUpdate};
@@ -71,7 +69,6 @@ fn scheduled_prompt_dispatches_records_marker_and_does_not_call_user_spoke() {
                 > turns_before
         }));
 
-        // Scheduled marker emitted and stored on UserMessage ItemStarted.
         let marked_in_seen = seen.borrow().iter().any(|e| match &e.event {
             Event::ItemStarted {
                 kind: ItemKind::UserMessage,
@@ -97,7 +94,6 @@ fn scheduled_prompt_dispatches_records_marker_and_does_not_call_user_spoke() {
         });
         assert!(marked_in_store, "scheduled marker missing from store");
 
-        // Scheduled prompts do not reset unattended runs.
         assert_eq!(
             store
                 .get_schedule(&sid)
@@ -107,7 +103,6 @@ fn scheduled_prompt_dispatches_records_marker_and_does_not_call_user_spoke() {
             1
         );
 
-        // A real user prompt resets unattended runs.
         session.send_prompt("Hello human");
         assert_eq!(
             store
@@ -145,7 +140,6 @@ fn scheduled_prompt_refuses_bypass_stopped_and_non_worktree_agy() {
         ));
         session.inner.stopped_by_user.set(false);
 
-        // Hookless (forced-permissive) Agy refuses even inside a worktree.
         *session.inner.adapter.borrow_mut() = Box::new(AgyAdapter::new("agy"));
         assert!(matches!(
             session.send_scheduled("s1", 100, "Run", true),
@@ -200,7 +194,6 @@ fn scheduled_prompt_reports_busy_during_running_turn_or_limit_wait() {
         ));
         assert!(session.scheduled_busy_reason().is_some());
 
-        // Clicking Stop during the scheduled turn records stopped_schedules and sets stopped_by_user.
         session.interrupt();
         assert_eq!(session.take_stopped_schedules(), vec!["sched-1".to_owned()]);
         assert!(session.take_stopped_schedules().is_empty());
@@ -210,7 +203,6 @@ fn scheduled_prompt_reports_busy_during_running_turn_or_limit_wait() {
             ScheduledOutcome::Refused(_)
         ));
 
-        // Multiple Stops stay queued even if another schedule starts before polling.
         session.send_prompt("resume");
         assert!(pump_until(ctx, 10, || session.status().alive));
         session.inner.state.borrow_mut().running_turn = false;
@@ -291,7 +283,6 @@ fn scheduled_prompt_restarts_stopped_process_and_carries_pending_handoff() {
             session.send_scheduled("sched-resume", 500, "Continue check", false),
             ScheduledOutcome::Started
         );
-        // Wait for the resumed turn to become idle and spend the carried handoff.
         assert!(
             pump_until(ctx, 10, || {
                 let st = session.status();

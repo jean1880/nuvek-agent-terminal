@@ -1,20 +1,3 @@
-//! Search inside threads: the index of what was said, and the reads of it.
-//!
-//! The index holds, per transcript item, the text a search finds it by: a user message (with
-//! `[image: name]` for each image it carried), an agent's reply, or a tool's title (`Run cargo
-//! test`, `Edit src/lib.rs`). Never a tool's output, the model's reasoning, a notice, a `raw`
-//! frame or an image. Its text is read from stored rows only (already scrubbed), and redacted
-//! again whole before it is written: a secret split across two deltas is whole there.
-//!
-//! [`Store::index_thread`] is the only way in: live after a turn, a session's end and a user
-//! message, and for every thread not yet indexed at start-up (`search_backfill`). It reads the
-//! events after the thread's watermark (`search_state.indexed_seq`), folds them into items with
-//! the transcript fold, upserts them, and moves the watermark on. The watermark never passes an
-//! item that may still change, so the next pass reads it again from its start. Running it again
-//! changes nothing, and stopping part-way loses nothing.
-//!
-//! [`Store::search`] is a read: the app runs it off the main thread, after the writer's barrier.
-
 use std::collections::HashMap;
 
 use agent_core::event::Event;
@@ -25,27 +8,17 @@ use super::{
     NOT_HIDDEN_CHILD,
 };
 
-/// Events [`Store::index_thread`] reads in one call before it stops, once it has moved the
-/// watermark: what keeps one job on the writer short. A thread with more is finished by later
-/// calls ([`IndexProgress::more`]).
 pub const INDEX_BUDGET: usize = 5_000;
-/// Most bytes of an item's text the index keeps.
 pub const ITEM_CAP: usize = 32 * 1024;
-/// Events read per query.
 const BATCH: usize = 1_000;
 
-/// Where a match begins in [`SearchHit::snippet`]. A private-use character, taken out of indexed
-/// text, so it never appears there otherwise.
 pub const SNIPPET_OPEN: char = '\u{E000}';
-/// Where a match ends in [`SearchHit::snippet`].
 pub const SNIPPET_CLOSE: char = '\u{E001}';
 
 /// How far a call of [`Store::index_thread`] got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IndexProgress {
-    /// The thread's watermark after the call: every event up to it is indexed for good.
     pub indexed_seq: i64,
-    /// The call stopped at its budget with events still unread: call again.
     pub more: bool,
 }
 
@@ -54,16 +27,10 @@ pub struct IndexProgress {
 pub struct SearchHit {
     pub thread_id: ThreadId,
     pub item_id: String,
-    /// The sequence number of the item's first event.
     pub first_seq: i64,
-    /// `user`, `assistant` or `tool`.
     pub role: String,
-    /// When the item began (epoch milliseconds).
     pub at: i64,
-    /// A short piece of the item's text around the match, each matched word between
-    /// [`SNIPPET_OPEN`] and [`SNIPPET_CLOSE`].
     pub snippet: String,
-    /// FTS5's rank (bm25): lower is a better match.
     pub rank: f64,
     pub archived: bool,
 }
@@ -71,9 +38,7 @@ pub struct SearchHit {
 /// What [`Store::search`] found.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SearchResults {
-    /// The best matches first (none is no match).
     Hits(Vec<SearchHit>),
-    /// The full-text index does not exist (this SQLite has no FTS5): never "no match".
     Unavailable,
 }
 
@@ -84,7 +49,6 @@ fn searchable(item: &TranscriptItem) -> Option<(&'static str, &str)> {
     match (m.role.as_str(), m.kind.as_str()) {
         ("user", "user_message") => Some(("user", &m.text)),
         ("assistant", "assistant_message") => Some(("assistant", &m.text)),
-        // A tool by its title alone: its text is its output, never indexed.
         ("tool", kind) if kind != "unknown" => Some(("tool", &m.title)),
         _ => None,
     }
@@ -189,7 +153,6 @@ impl Store {
     /// It opens a transaction of its own for its writes, so it must not run inside another
     /// (on the store writer it becomes a savepoint).
     pub fn index_thread(&self, thread: &str, budget: usize) -> Result<IndexProgress> {
-        // A delegated worker's hidden backing thread is never searched, so never indexed.
         let exists: bool = self.conn.query_row(
             &format!(
                 "SELECT EXISTS (SELECT 1 FROM threads t WHERE t.id = ?1 AND {NOT_HIDDEN_CHILD})"
@@ -226,7 +189,6 @@ impl Store {
                 last_boundary = b.seq;
             }
             fold.feed(batch);
-            // Rows that did not decode still count as read.
             fold.after = last;
             if read >= budget && watermark(&fold, last_boundary) > start {
                 more = n == BATCH;
@@ -273,7 +235,6 @@ impl Store {
                 let stored: Option<i64> = known
                     .query_row(params![thread, id], |r| r.get(0))
                     .optional()?;
-                // Settled before this pass began: what came after its start was not read now.
                 if stored.is_some_and(|first| first <= start) {
                     continue;
                 }
@@ -330,14 +291,10 @@ impl Store {
         let Some(matching) = agent_core::search_query::compile(query) else {
             return Ok(SearchResults::Hits(Vec::new()));
         };
-        // `#tag` terms never reach the MATCH: they keep the hits of threads holding every one.
         let tags = agent_core::search_query::SearchQuery::parse(query).tags;
         if tags.len() > agent_core::thread_tag::MAX_TAGS {
-            return Ok(SearchResults::Hits(Vec::new())); // no thread holds that many
+            return Ok(SearchResults::Hits(Vec::new()));
         }
-        // Ranked and cut first: a snippet reads an item's whole text, so it is made only for
-        // the rows returned (`CROSS JOIN` keeps those as the outer loop). `?7 = 0` spares a
-        // query without tags the count per match.
         let sql = format!(
             "SELECT i.thread_id, i.item_id, i.first_seq, i.role, i.at,
                     snippet(search_fts, 0, ?2, ?3, '…', 16), best.rank, best.archived
@@ -596,8 +553,6 @@ mod tests {
     #[test]
     fn a_secret_split_across_deltas_is_never_indexed() {
         let s = store();
-        // Off, the fragments are stored as they came, so only the index's own redaction of the
-        // whole text stands between them and the index until the item completes.
         s.set_delta_gate(false);
         let t = s.create_thread("/w", None).expect("thread");
         let (a, b) = TOKEN.split_at(12);
@@ -610,7 +565,6 @@ mod tests {
                 delta("r1", StreamKind::Assistant, &format!("{b} keep it safe")),
             ],
         );
-        // Indexed open: the text is joined, so the secret is whole there, and masked.
         index_all(&s, &t);
         let check = |s: &Store| {
             for (_, _, _, _, text) in rows(s, &t) {
@@ -622,7 +576,6 @@ mod tests {
             assert_eq!(fts_matches(s, &b[..8]), 0);
         };
         check(&s);
-        // The item completes and its rows are healed: the next pass reads it again.
         append(&s, &t, [completed("r1", None), turn_end()]);
         index_all(&s, &t);
         check(&s);
@@ -634,7 +587,6 @@ mod tests {
     fn index_thread_is_idempotent_and_resumable() {
         let s = store();
         let t = s.create_thread("/w", None).expect("thread");
-        // Over two batches of events, so a small budget stops between them.
         for n in 0..400 {
             s.append_user_message(&t, None, &format!("question number{n}"))
                 .expect("message");
@@ -645,7 +597,6 @@ mod tests {
             );
             append(&s, &t, [turn_end()]);
         }
-        // A tiny budget: many calls, each stopping as soon as it has moved the watermark.
         let mut calls = 0;
         let mut last = 0;
         loop {
@@ -665,7 +616,6 @@ mod tests {
         let resumed = rows(&s, &t);
         assert_eq!(resumed.len(), 800);
 
-        // The same thread indexed from scratch in one call gives the same rows.
         s.conn
             .execute_batch("DELETE FROM search_items; DELETE FROM search_state;")
             .expect("reset");
@@ -673,7 +623,6 @@ mod tests {
         assert!(!index_all(&s, &t).more);
         assert_eq!(rows(&s, &t), resumed);
 
-        // Once more changes nothing, and writes nothing to the index.
         let changes = |s: &Store| -> i64 {
             s.conn
                 .query_row("SELECT total_changes()", [], |r| r.get(0))
@@ -756,7 +705,6 @@ mod tests {
         assert_eq!(fts_matches(&s, "haystackword"), 1);
         assert!(rows(&s, &gone).is_empty());
         integrity(&s);
-        // A thread that is gone indexes as nothing, without an error.
         assert!(!s.index_thread(&gone, INDEX_BUDGET).expect("no error").more);
         assert!(rows(&s, &gone).is_empty());
     }
@@ -786,7 +734,6 @@ mod tests {
             found[1].snippet
         );
         assert_eq!(found[0].role, "assistant");
-        // A prefix of the last word matches as it is being typed.
         assert_eq!(hits(&s, "gent").len(), 1);
 
         s.set_archived(&two, true).expect("archive");
@@ -797,7 +744,6 @@ mod tests {
         assert_eq!(visible[0].thread_id, one);
         let all = hits(&s, "rust");
         assert!(all.iter().any(|h| h.thread_id == two && h.archived));
-        // Nothing to look for is no hit, never an error.
         assert!(hits(&s, "  \"*  ").is_empty());
     }
 
@@ -828,8 +774,6 @@ mod tests {
             "ANDed"
         );
         assert!(threads("deploy #nothing").is_empty());
-        // `#review` is a filter, never a word: "review" alone finds the first thread's text,
-        // but a tag term on its own searches no message.
         assert_eq!(threads("review"), std::slice::from_ref(&one));
         assert!(threads("#review").is_empty());
         assert!(threads("#ops #review #a #b #c #d #e #f #g deploy").is_empty());
@@ -860,7 +804,6 @@ mod tests {
         let t = s.create_thread("/w", None).expect("thread");
         s.append_user_input(&t, None, "", &[image("diagram.png")])
             .expect("message");
-        // No turn has ended: only the message itself says it is whole.
         let progress = index_all(&s, &t);
         assert_eq!(progress.indexed_seq, max_seq(&s));
         assert!(s.search_pending().expect("pending").is_empty());
@@ -913,13 +856,11 @@ mod tests {
 
     #[test]
     fn a_secret_across_the_cap_is_masked_before_the_cut() {
-        // The token starts a few bytes before the cap: cut first, its head would survive whole.
         let text = format!("{} {TOKEN} after", "a".repeat(ITEM_CAP - 12));
         let kept = index_text(&text);
         assert!(kept.len() <= ITEM_CAP);
         assert!(!kept.contains("ghp_"), "{}", &kept[kept.len() - 20..]);
         assert!(!kept.contains(&TOKEN[..8]));
-        // And through the index itself.
         let s = store();
         let t = s.create_thread("/w", None).expect("thread");
         s.append_user_message(&t, None, &text).expect("message");
@@ -968,7 +909,6 @@ mod tests {
     fn a_limited_search_returns_the_first_of_the_whole_ranking() {
         let s = store();
         let t = s.create_thread("/w", None).expect("thread");
-        // 5,000 matches of differing rank, with ties.
         s.conn
             .execute(
                 "WITH RECURSIVE n(v) AS (SELECT 1 UNION ALL SELECT v + 1 FROM n WHERE v < 5000)
@@ -1001,7 +941,6 @@ mod tests {
         ));
         let t = s.create_thread("/w", None).expect("thread");
         append(&s, &t, reply("r", "words"));
-        // Indexing still works: the rows are there for when the index is made.
         index_all(&s, &t);
         assert_eq!(rows(&s, &t).len(), 1);
         assert_eq!(
@@ -1023,7 +962,6 @@ mod tests {
             "aZ09 \"*-^:()NEAROR AND NOT{}[],.;'\\/\t\u{e9}\u{6771}\u{2122}\u{E000}\u{301}_+\0"
                 .chars()
                 .collect();
-        // A small deterministic generator: the same strings every run.
         let mut state: u64 = 0x2545_f491_4f6c_dd1d;
         let mut next = || {
             state ^= state << 13;
@@ -1075,7 +1013,6 @@ mod tests {
 
     #[test]
     fn the_writer_indexes_after_a_turn_and_a_message_and_the_inline_store_in_place() {
-        // Queued: a file store and its writer.
         let dir = tempfile::tempdir().expect("tmp");
         let path = dir.path().join("threads.db");
         let reader = Rc::new(Store::open(&path).expect("reader"));

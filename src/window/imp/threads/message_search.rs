@@ -1,15 +1,3 @@
-//! Message search in the sidebar: with its toggle on, what the search entry holds is also looked
-//! for in what the threads said (`Store::search`), and the matches are listed under the thread
-//! rows, in an "In Messages" section of their own.
-//!
-//! The search runs [`MESSAGE_SEARCH_DEBOUNCE_MS`] after typing pauses, off the main thread
-//! (`store_job`), and only its newest run may draw: every change bumps a generation, and an
-//! answer for an older one is dropped. While the start-up backfill is still indexing threads the
-//! section says so, and searches again every [`MESSAGE_SEARCH_REFRESH_MS`]. An index that cannot
-//! be read is said to be unavailable, never "no match". Opening a hit opens (or shows) its
-//! thread and brings the matching item into view; one older than the history the thread replays
-//! is said to be so.
-
 use std::cell::{Cell, RefCell};
 
 use super::*;
@@ -19,31 +7,21 @@ use crate::window::sidebar_model::{
 };
 use agent_kit::store::SearchResults;
 
-/// The message-search toggle's icon (bundled).
 const MESSAGES_ICON: &str = "at-chat-message-new-symbolic";
-/// What the search entry says while messages are searched too, and while they are not.
 const PLACEHOLDER_MESSAGES: &str = "Search threads and messages";
 const PLACEHOLDER_THREADS: &str = "Search threads";
-/// What opening a hit says when its thread's view does not hold the item.
 pub(super) const OLDER_THAN_SHOWN: &str =
     "This message is older than what this thread shows, so it cannot be scrolled to";
 
 /// The widgets and state of the sidebar's "In Messages" section.
 pub(in crate::window::imp) struct MessageSearch {
-    /// In the search row, beside the entry: searches messages too while active.
     pub(super) toggle: gtk4::ToggleButton,
-    /// Under the thread rows; hidden while the toggle is off or nothing is typed.
     pub(super) section: gtk4::Box,
-    /// Why nothing is listed, or that the index is still being built.
     status: Label,
     list: gtk4::ListBox,
-    /// What `list` shows, in its order.
     rows: RefCell<Vec<MessageHitRow>>,
-    /// Bumped by every change of what to search for: only the newest search may draw.
     generation: Cell<u64>,
-    /// The search waiting for typing to pause (or the next refresh while indexing).
     timer: RefCell<Option<glib::SourceId>>,
-    /// A refresh while indexing was due with the sidebar hidden: it runs when it shows again.
     paused: Cell<bool>,
 }
 
@@ -239,7 +217,6 @@ fn hit_row(hit: &MessageHitRow, now: i64, home: &str) -> gtk4::ListBoxRow {
         .ellipsize(gtk4::pango::EllipsizeMode::End)
         .css_classes(["caption", "message-hit-snippet"])
         .build();
-    // The role is a fixed word; the snippet is escaped, only its match markers made markup.
     snippet.set_markup(&format!(
         "{}: {}",
         hit_role_label(&hit.role),
@@ -264,7 +241,6 @@ fn hit_row(hit: &MessageHitRow, now: i64, home: &str) -> gtk4::ListBoxRow {
 
 #[cfg(test)]
 thread_local! {
-    /// The last note [`jump_to_hit`] put over a transcript (tests).
     static LAST_NOTE: RefCell<Option<&'static str>> = const { RefCell::new(None) };
 }
 
@@ -295,7 +271,6 @@ impl AgentTerminalWindow {
             obj,
             move |_| obj.imp().message_search_changed()
         ));
-        // A refresh held while the sidebar was hidden runs once it shows again.
         search.section.connect_map(glib::clone!(
             #[weak]
             obj,
@@ -346,7 +321,6 @@ impl AgentTerminalWindow {
         } else {
             PLACEHOLDER_THREADS
         }));
-        // `#tag` terms filter the hits but are never searched for: words are needed.
         let words = SearchQuery::parse(&sidebar.search.text()).text();
         if !on || words.is_empty() {
             search.clear();
@@ -372,9 +346,7 @@ impl AgentTerminalWindow {
         let Some(sidebar) = self.sidebar.borrow().clone() else {
             return;
         };
-        // It fired: a once source removes itself, so there is nothing left to cancel.
         sidebar.messages.timer.borrow_mut().take();
-        // A closing window reads nothing more from the store.
         if self.is_closing() || sidebar.messages.generation.get() != generation {
             return;
         }
@@ -405,7 +377,6 @@ impl AgentTerminalWindow {
         }
         let threads = self.summaries.borrow().clone();
         let (found, rows) = match (found, threads) {
-            // Nothing could be named yet: the load runs the search again when it lands.
             (Some(Ok(SearchResults::Hits(_))), None) => (Found::Loading, Vec::new()),
             (Some(Ok(SearchResults::Hits(hits))), Some(threads)) => {
                 let rows = message_hit_rows(hits, &threads);
@@ -421,8 +392,6 @@ impl AgentTerminalWindow {
         let (backfilling, indexing) = backfill_activity();
         let home = env::var("HOME").unwrap_or_default();
         search.show(found, rows, indexing, sidebar_now(), &home);
-        // What the backfill indexes meanwhile (or once its delayed start fires) shows up without
-        // another keystroke; not while the sidebar is hidden, which resumes it when shown.
         if backfilling && matches!(found, Found::Found(_)) {
             if sidebar.root.is_mapped() {
                 self.arm_message_search(MESSAGE_SEARCH_REFRESH_MS);
@@ -458,8 +427,6 @@ impl AgentTerminalWindow {
             owner.present();
             return;
         }
-        // Only a thread in the loaded list: opening one that is not would read the store here,
-        // on the main thread, and a hit on a thread deleted since has nothing to open.
         let listed = self
             .summaries
             .borrow()
@@ -470,15 +437,12 @@ impl AgentTerminalWindow {
             self.message_search_changed();
             return;
         }
-        // Set before the page is shown: showing a built thread takes it in place of its move to
-        // the newest messages (`ensure_built`), and a build takes it once it has replayed.
         if let Some(page) = self.page_of_thread(thread) {
             self.with_page_chat_mut(&page, |chat| chat.pending_jump = Some(item.to_owned()));
         }
         let Some(page) = self.open_thread(thread, true) else {
             return;
         };
-        // In the narrow overlay mode, picking a hit is done with the sidebar, as picking a row.
         if let Some(split) = self.split_view.borrow().as_ref() {
             if split.is_collapsed() {
                 split.set_show_sidebar(false);
@@ -486,10 +450,7 @@ impl AgentTerminalWindow {
         }
         let leftover = self
             .with_page_chat_mut(&page, |chat| match &chat.view {
-                // Built, and showing it did not take the jump: made here, after anything
-                // showing the page queued.
                 Some(view) => chat.pending_jump.take().map(|item| (view.clone(), item)),
-                // Not built yet (a page made just now): its build takes it.
                 None => {
                     chat.pending_jump = Some(item.to_owned());
                     None
@@ -555,7 +516,6 @@ pub(in crate::window::imp) mod tests {
             seen.set(seen.get() + 1);
             glib::ControlFlow::Continue
         });
-        // Wakes the loop even when no frame comes (an unmapped widget).
         let wake = glib::timeout_add_local(std::time::Duration::from_millis(50), || {
             glib::ControlFlow::Continue
         });
@@ -612,13 +572,11 @@ pub(in crate::window::imp) mod tests {
         let sidebar = messages(window);
         let search = &sidebar.messages;
 
-        // Off: typing filters threads only, and the section stays hidden.
         sidebar.search.set_text("zebrafish");
         imp.message_search_changed();
         assert!(!search.section.is_visible());
         assert!(search.timer.borrow().is_none(), "nothing to run");
 
-        // On: debounced, then drawn.
         search.toggle.set_active(true);
         assert!(search.timer.borrow().is_some(), "waits for typing to pause");
         assert_eq!(
@@ -641,14 +599,11 @@ pub(in crate::window::imp) mod tests {
             .last_child()
             .and_then(|w| w.downcast::<Label>().ok())
             .expect("snippet label");
-        // Shown as the thread wrote it: its tags are text, not markup.
         assert!(snippet.text().contains("<b>rollout</b> & the zebrafish"));
         assert!(snippet.label().contains("&lt;b&gt;rollout&lt;/b&gt; &amp;"));
         assert!(snippet.label().contains("<b>zebrafish</b>"));
         assert!(!search.status.is_visible(), "hits say it all");
 
-        // A newer search drops the older answer.
-        // (Replacing the text empties it for a moment, which hides the section at once.)
         sidebar.search.set_text("nothingmatchesthis");
         let stale = search.generation.get();
         imp.message_search_changed();
@@ -673,7 +628,6 @@ pub(in crate::window::imp) mod tests {
         assert!(search.section.is_visible());
         assert!(search.rows.borrow().is_empty());
 
-        // Archived hits only with Show Archived.
         sidebar.search.set_text("zebrafish");
         imp.show_archived.set(true);
         imp.message_search_changed();
@@ -685,7 +639,6 @@ pub(in crate::window::imp) mod tests {
         imp.message_search_changed();
         pump_until("the archived hit left", || search.rows.borrow().len() == 1);
 
-        // An index that cannot be read is unavailable, never "no match".
         let current = search.generation.get();
         assert!(imp.message_search_landed(current, Some(Ok(SearchResults::Unavailable))));
         assert!(search.rows.borrow().is_empty());
@@ -694,7 +647,6 @@ pub(in crate::window::imp) mod tests {
         assert!(imp.message_search_landed(current, None));
         assert!(search.status.text().starts_with("Search is unavailable"));
 
-        // Opening a hit: the thread opens, and its build brings the item into view.
         imp.message_search_changed();
         pump_until("the hit is back", || search.rows.borrow().len() == 1);
         imp.open_message_hit(&thread, "r1");
@@ -712,7 +664,6 @@ pub(in crate::window::imp) mod tests {
             .with_page_chat(&page, |c| c.view.clone())
             .flatten()
             .expect("view");
-        // Waiting for its layout, or already placed.
         let target = view.pending_jump_id();
         assert!(
             target.is_none() || target.as_deref() == Some("r1"),
@@ -721,7 +672,6 @@ pub(in crate::window::imp) mod tests {
         assert!(view.show_item("r1"), "the view holds the hit's item");
         assert!(!view.show_item("not-in-this-thread"));
 
-        // Opened again, now built: the jump is made at once, after the page's own scroll.
         imp.open_message_hit(&thread, "r1");
         assert_eq!(
             imp.with_page_chat(&page, |c| c.pending_jump.clone()),
@@ -729,8 +679,6 @@ pub(in crate::window::imp) mod tests {
             "a built thread needs no pending jump"
         );
 
-        // Before the thread list has loaded, hits cannot be named: loading, never "no match";
-        // the load runs the search again.
         let saved = imp.summaries.borrow_mut().take();
         let current = search.generation.get();
         assert!(imp.message_search_landed(current, Some(Ok(SearchResults::Hits(Vec::new())))));
@@ -741,7 +689,6 @@ pub(in crate::window::imp) mod tests {
             search.rows.borrow().len() == 1
         });
 
-        // A thread deleted while its hit is listed: the reload takes the hit away.
         imp.close_row_now(&RowKey::Thread(thread.clone()));
         pump_until("the page closed", || imp.page_of_thread(&thread).is_none());
         store.delete_thread(&thread).expect("delete");
@@ -749,11 +696,9 @@ pub(in crate::window::imp) mod tests {
         pump_until("the deleted thread's hit left", || {
             search.rows.borrow().is_empty() && search.status.is_visible()
         });
-        // And its hit, had it stayed, opens nothing.
         imp.open_message_hit(&thread, "r1");
         assert!(imp.page_of_thread(&thread).is_none());
 
-        // Turning the toggle off hides the section.
         search.toggle.set_active(false);
         assert!(!search.section.is_visible());
         assert_eq!(
@@ -769,7 +714,6 @@ pub(in crate::window::imp) mod tests {
     /// the thread on that message, never at the bottom; early and recent hits alike, whether
     /// the thread was built by the open or already was. An item the view does not hold says so.
     pub(crate) fn hits_open_at_their_message(window: &crate::window::AgentTerminalWindow) {
-        // Three times the rows a transcript's first paint builds (30).
         const FIRST_PAINT: usize = 30;
         let imp = window.imp();
         let ctx = glib::MainContext::default();
@@ -811,8 +755,6 @@ pub(in crate::window::imp) mod tests {
                 };
                 view.pending_jump_id().is_none() && view.item_in_view(&item).0
             });
-            // More frames, with everything queued meanwhile run: nothing (a late move to the
-            // end) takes it away again.
             frames_until(window, 30, || false);
             while ctx.iteration(false) {}
             let view = imp
@@ -834,12 +776,8 @@ pub(in crate::window::imp) mod tests {
             imp.close_row_now(&RowKey::Thread(thread.clone()));
             pump_until("the page closed", || imp.page_of_thread(&thread).is_none());
         };
-        // Several replies below it, each taller than a line: at the bottom it would be off
-        // screen above.
         let recent = format!("r{}", replies - 8);
 
-        // Left for another thread while it builds: the jump waits, off screen, and showing the
-        // thread again shows the hit, not the newest messages.
         imp.open_message_hit(&thread, &recent);
         imp.open_thread(&other, true);
         pump_until("the hit's thread was built out of sight", || {
@@ -847,7 +785,6 @@ pub(in crate::window::imp) mod tests {
                 .and_then(|p| imp.with_page_chat(&p, |c| c.view.is_some()))
                 .unwrap_or(false)
         });
-        // Frames go by for the shown thread; nothing lays the hidden one out.
         frames_until(window, 30, || false);
         let view_of = || {
             imp.page_of_thread(&thread)
@@ -867,8 +804,6 @@ pub(in crate::window::imp) mod tests {
         );
         close();
 
-        // Built by the open: a recent hit (among the rows the first paint builds, which have
-        // no place yet when the jump is asked for), then an early one (outside them).
         imp.open_message_hit(&thread, &recent);
         assert!(
             !lands(&recent),
@@ -877,7 +812,6 @@ pub(in crate::window::imp) mod tests {
         close();
         imp.open_message_hit(&thread, "r2");
         assert!(!lands("r2"), "an early hit is not shown at the bottom");
-        // Already built: the recent one, then an early one again.
         imp.open_message_hit(&thread, &recent);
         assert!(!lands(&recent), "a recent hit on a built thread");
         imp.open_message_hit(&thread, "r5");
@@ -886,8 +820,6 @@ pub(in crate::window::imp) mod tests {
             "an early hit on a built thread is not at the bottom"
         );
 
-        // A jump asked of a built thread's view while its page is out of sight, with nothing
-        // pending on the page: showing the page keeps it, rather than moving to the end.
         imp.open_thread(&other, true);
         pump_until("the other thread is shown", || {
             imp.selected_row_key() == Some(RowKey::Thread(other.clone()))
@@ -901,14 +833,12 @@ pub(in crate::window::imp) mod tests {
         imp.open_thread(&thread, true);
         assert!(!lands("r2"), "showing the page kept the waiting jump");
 
-        // An item the view does not hold (older than it replays) is said to be so.
         LAST_NOTE.with(|n| n.borrow_mut().take());
         imp.open_message_hit(&thread, "not-replayed");
         pump_until("the note was shown", || {
             LAST_NOTE.with(|n| *n.borrow()) == Some(OLDER_THAN_SHOWN)
         });
 
-        // A thread no longer in the list is refused, never opened.
         imp.open_message_hit("deleted-thread", "r1");
         assert!(imp.page_of_thread("deleted-thread").is_none());
         close();

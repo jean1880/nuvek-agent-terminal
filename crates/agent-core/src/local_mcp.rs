@@ -1,5 +1,3 @@
-//! Configuration and authority for optional Local MCP tools. No transport or spawning.
-
 use crate::adapter::Mode;
 use crate::local_agent::{Gate, Tool};
 use serde::{Deserialize, Serialize};
@@ -19,7 +17,6 @@ pub const APPROVAL_OPTIONS: [crate::event::Decision; 4] = [
 pub fn revision(value: &impl Serialize) -> Result<String, &'static str> {
     use sha2::{Digest, Sha256};
     let bytes = serde_json::to_vec(value).map_err(|_| "Could not fingerprint MCP metadata.")?;
-    // Lowercase hex, byte by byte: the digest type stopped formatting itself as hex in sha2 0.11.
     Ok(Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))
@@ -324,23 +321,16 @@ pub struct ApprovalAnswer {
     pub edited_arguments: Option<Value>,
 }
 
-/// The most base64 one tool-result image may hold: the MCP transport's frame bound (1 MiB),
-/// which a whole result must fit in to arrive at all.
 pub const MAX_TOOL_IMAGE_BASE64: usize = 1024 * 1024;
 
-/// What the model reads where a tool-result image was shown to the user.
 pub const SHOWN_IMAGE: &str = "[image]";
 
 /// The images [`take_images`] took out of a tool result.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ResultImages {
-    /// Shown to the user, in order ([`crate::event::Event::ToolImage`]).
     pub images: Vec<crate::attachment::ToolImageSource>,
-    /// Past the per-item cap.
     pub too_many: usize,
-    /// Over [`MAX_TOOL_IMAGE_BASE64`].
     pub too_large: usize,
-    /// Not an image type, or its data not base64.
     pub unreadable: usize,
 }
 
@@ -606,8 +596,6 @@ impl McpServerConfig {
         {
             return Err(format!("Invalid MCP definition or bounds for {}.", self.id));
         }
-        // The delegation tools are the app's own, never a configured server: no definition may
-        // run the bridge or be shown under its name.
         let reserved = |name: &str| {
             let name = name.trim().to_ascii_lowercase().replace('-', "_");
             name == crate::delegation::SERVER_NAME
@@ -662,17 +650,9 @@ impl McpServerConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ToolIdentity {
-    Builtin {
-        name: String,
-    },
-    /// One of the app's own delegation tools (`cross_agent_*`): no server, no alias.
-    Delegation {
-        name: String,
-    },
-    Mcp {
-        server_id: String,
-        name: String,
-    },
+    Builtin { name: String },
+    Delegation { name: String },
+    Mcp { server_id: String, name: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -825,7 +805,6 @@ mod tests {
         s.command = "/usr/bin/agent-terminal".into();
         s.args = vec!["--cross-agent-mcp".into()];
         assert!(s.validate().is_err());
-        // Its executable alone is not refused: only the bridge role.
         s.args = vec!["--help".into()];
         assert!(s.validate().is_ok());
     }

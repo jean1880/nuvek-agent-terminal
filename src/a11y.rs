@@ -1,6 +1,3 @@
-//! Accessible names for the controls GTK and libadwaita build inside their own widgets, which
-//! the app cannot label where it builds them.
-
 use adw::prelude::*;
 
 /// Names the increase and decrease buttons inside `spin` after what it sets, such as

@@ -1,6 +1,3 @@
-//! The home folder in an agent's launch environment. Profile variables are applied after
-//! unsets, so even an empty profile `HOME` shadows the app's own value.
-
 use std::path::PathBuf;
 
 use crate::agent_proc::AgentEnv;
@@ -20,8 +17,6 @@ fn child_env_from_os(
     let inherited = inherited
         .into_iter()
         .filter_map(|(key, value)| {
-            // The child inherits the original bytes. A lossy HOME could prove a different folder;
-            // leave it unknown, while still retaining redirect-variable names and profile overrides.
             if key == "HOME" && value.to_str().is_none() {
                 return None;
             }
@@ -94,7 +89,6 @@ mod tests {
             };
             assert_eq!(resolve(&env, Some("/app".into())), None, "{value}");
         }
-        // Path components normalise interior '.', just as Codex's grant policy does.
         let env = AgentEnv {
             env: vec![("HOME".into(), "/app/./profile".into())],
             unset: vec![],

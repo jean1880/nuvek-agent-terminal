@@ -1,13 +1,3 @@
-//! The sub-agent explorer: a header button listing every sub-agent the thread started (nested ones
-//! included; running ones first) with its live status, and a dialog that shows one of them on its own: what it was
-//! asked, every step it took (the same cards as the transcript) and what it reported.
-//!
-//! Both update in place, like the transcript: the list rebuilds its rows only when the set of
-//! sub-agents changes and otherwise just sets their labels; the panel keeps one widget per step,
-//! adds the steps that are new and updates the ones that changed, so scrolling, selection and
-//! an expanded card survive a running sub-agent. Its cards send their events (expand, approve,
-//! load a diff) through the view's own row sink, exactly like the transcript's.
-
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
@@ -68,7 +58,6 @@ pub(super) fn identity_text(agent: &SubagentSummary) -> String {
             provenance_text(&delegation.model),
             provenance_text(&delegation.effort)
         ),
-        // The provider reports the model a native sub-agent runs on, never its effort.
         None => format!(
             "{provider} · native · model {} · effort {}",
             agent
@@ -89,7 +78,6 @@ fn requested_text(value: Option<&str>) -> String {
 }
 
 pub(super) fn set_brand(image: &gtk4::Image, driver: Option<agent_core::adapter::Driver>) {
-    // Existing brand CSS tints `.accent-dot` below the provider's enclosing box.
     let accent_owner = image.parent().unwrap_or_else(|| image.clone().upcast());
     image.add_css_class("accent-dot");
     for driver in agent_core::adapter::Driver::ALL {
@@ -176,8 +164,6 @@ impl ListRow {
         top.append(&brand);
         let name = label("", &["subagent-name"]);
         wrapping(&name);
-        // A wrapping label's minimum is one character: without a floor, a narrow list squeezed
-        // `senior-engineer` into a column of letters beside its status.
         name.set_width_chars(16);
         name.set_max_width_chars(30);
         top.append(&name);
@@ -186,7 +172,6 @@ impl ListRow {
         b.append(&top);
         let task = label("", &["subagent-task", "dim-label"]);
         task.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        // The list takes its rows' natural width: a long task must not widen it past this.
         task.set_max_width_chars(48);
         b.append(&task);
         let identity = label("", &["dim-label"]);
@@ -248,9 +233,7 @@ pub struct SubagentButton {
     count: gtk4::Label,
     list: gtk4::ListBox,
     popover: gtk4::Popover,
-    /// The ids behind the list's rows, in order, and their labels.
     rows: RefCell<Vec<(String, ListRow)>>,
-    /// Each row's group, in order: what the list's header function heads them with.
     groups: Rc<RefCell<Vec<&'static str>>>,
 }
 
@@ -359,7 +342,6 @@ impl SubagentButton {
             .update_property(&[gtk4::accessible::Property::Label(&format!(
                 "Workers: {counts}; show all workers"
             ))]);
-        // Before any row is added: the list's header function reads it.
         *self.groups.borrow_mut() = agents.iter().map(group).collect();
         let same = {
             let rows = self.rows.borrow();
@@ -397,7 +379,6 @@ impl SubagentButton {
         for ((_, labels), agent) in self.rows.borrow().iter().zip(agents) {
             labels.set(agent);
         }
-        // The headings follow the groups (a worker finishing moves to History in place).
         self.list.invalidate_headers();
     }
 
@@ -436,7 +417,6 @@ pub struct SubagentPanel {
     asked: gtk4::Box,
     asked_text: gtk4::Label,
     scroller: gtk4::ScrolledWindow,
-    /// Where the sub-agent's own steps go, in order.
     steps: gtk4::Box,
     empty: gtk4::Label,
     reported: gtk4::Box,
@@ -446,20 +426,12 @@ pub struct SubagentPanel {
     identity: gtk4::Label,
     controls: gtk4::Box,
     brand: gtk4::Image,
-    /// One row per step (nested steps included), built once and then updated.
     rows: RefCell<HashMap<String, Row>>,
-    /// Per list of steps (the sub-agent's, or a card's), keyed by its owner: the index of the
-    /// first step built, and the button that builds the earlier ones. A list builds its newest
-    /// [`CHILD_CAP`] steps when the panel first shows it; later steps are added as they come.
     earlier: RefCell<HashMap<String, (usize, gtk4::Button)>>,
-    /// Lists whose earlier steps the user asked for.
     uncapped: RefCell<HashSet<String>>,
-    /// The steps whose rows were updated in place (tests).
     #[cfg(test)]
     pub(super) updated: RefCell<Vec<String>>,
-    /// Lists synced at least once.
     seen: RefCell<HashSet<String>>,
-    /// Brings the panel up to date from its owner's model (see [`Self::set_refresher`]).
     refresher: RefCell<Option<Rc<dyn Fn()>>>,
     this: Weak<Self>,
 }
@@ -495,7 +467,6 @@ impl SubagentPanel {
         body.append(&error);
 
         let scroller = scrolled(&body);
-        // Opens on the sub-agent's latest step and follows it live.
         super::follow::follow_end(&scroller);
         let dialog = follow_dialog("", 760, 640, &scroller);
         Rc::new_cyclic(|this| Self {
@@ -565,7 +536,6 @@ impl SubagentPanel {
         let Body::Tool(tool) = &item.body else {
             return;
         };
-        // An agent launched from the shell was asked through its command line.
         let launched = super::model::shell_launch(tool).and_then(|launch| launch.task);
         let prompt = tool
             .input
@@ -627,9 +597,7 @@ impl SubagentPanel {
     /// False when the step is not built.
     pub(super) fn show_step(&self, id: &str) -> bool {
         const MARGIN: f64 = 12.0;
-        /// Frames in a row the step must already be in place.
         const SETTLED: u32 = 5;
-        /// Frames after which the panel is left as it is.
         const LIMIT: u32 = 180;
         let Some(row) = self.rows.borrow().get(id).map(Row::widget) else {
             return false;
@@ -972,8 +940,6 @@ pub(crate) mod tests {
                 .to_string()
         };
         assert_eq!(header(), "Active");
-        // In the list, so it is drawn: a header set on a row from outside the list's header
-        // function had no parent and showed as a blank gap.
         assert_eq!(
             first.header().and_then(|h| h.parent()).as_ref(),
             Some(button.list.upcast_ref::<gtk4::Widget>()),

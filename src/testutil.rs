@@ -1,5 +1,3 @@
-//! Test helpers for code that runs on the glib main loop. No display, no real HOME or XDG.
-
 use std::time::{Duration, Instant};
 
 use gtk4::glib;
@@ -26,7 +24,6 @@ pub fn capture_window(window: &gtk4::Window, name: &str) {
             .save_to_png(directory.join(format!("{name}.png")))
             .map_err(|error| error.to_string())
     };
-    // Artefacts aid diagnosis; capture errors must not replace the geometry assertion.
     if let Err(error) = capture() {
         eprintln!("Synthetic screenshot {name} unavailable: {error}");
     }
@@ -86,8 +83,6 @@ pub fn pump_until_dialog_open(ctx: &glib::MainContext, dialog: &adw::Dialog, sec
     if !pump_until(ctx, secs, || dialog.is_mapped()) {
         return false;
     }
-    // Added after the dialog's own (it adds one when mapped), and every frame runs them all, so
-    // this one's second frame is at least the dialog's second.
     let frames = Rc::new(Cell::new(0u32));
     let seen = Rc::clone(&frames);
     let tick = dialog.add_tick_callback(move |_, _| {
@@ -99,9 +94,6 @@ pub fn pump_until_dialog_open(ctx: &glib::MainContext, dialog: &adw::Dialog, sec
     open
 }
 
-/// The kept warnings: `Some` while a [`GtkWarningCapture`] is alive, `None` otherwise. The flag
-/// and the buffer are one value under one lock, so checking and appending cannot interleave
-/// with a guard starting, draining or dropping.
 static GTK_WARNINGS: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::new(None);
 
 /// Keeps GTK, Adwaita and GDK warnings and criticals (the layout ones: "Trying to measure ...
@@ -111,7 +103,6 @@ static GTK_WARNINGS: std::sync::Mutex<Option<Vec<String>>> = std::sync::Mutex::n
 /// unchanged and collects only while a guard is alive. Exclusive: the collection is
 /// process-wide, so starting a guard while another is alive panics (a test bug).
 pub struct GtkWarningCapture {
-    /// Only [`Self::start`] makes one.
     _private: (),
 }
 
@@ -197,7 +188,6 @@ pub fn overflowing_bins(root: &gtk4::Widget) -> Vec<String> {
             }
             if interruption {
                 if let Some(bounds) = widget.compute_bounds(&widget) {
-                    // 34 px: the minimum height for primary actions.
                     if bounds.width() < 34.0 || bounds.height() < 34.0 {
                         out.push(format!(
                             "permission target is {}×{}; needs 34×34",
@@ -406,8 +396,6 @@ pub fn has_accessible_label(widget: &gtk4::Widget, label: &str) -> bool {
         return false;
     };
     let accessible = widget.upcast_ref::<gtk4::Accessible>();
-    // SAFETY: `accessible` is a live GtkAccessible for the call, the property takes one
-    // NUL-terminated string, and a non-NULL result is a newly allocated message we free.
     unsafe {
         let message = gtk4::ffi::gtk_test_accessible_check_property(
             accessible.to_glib_none().0,
@@ -428,8 +416,6 @@ pub fn has_accessible_orientation(widget: &gtk4::Widget, orientation: gtk4::Orie
     use gtk4::glib::translate::{IntoGlib, ToGlibPtr};
     use gtk4::prelude::*;
     let accessible = widget.upcast_ref::<gtk4::Accessible>();
-    // SAFETY: `accessible` is a live GtkAccessible for the call, the property takes one
-    // GtkOrientation, and a non-NULL result is a newly allocated message we free.
     unsafe {
         let message = gtk4::ffi::gtk_test_accessible_check_property(
             accessible.to_glib_none().0,
@@ -450,8 +436,6 @@ pub fn has_accessible_value_now(widget: &gtk4::Widget, value: f64) -> bool {
     use gtk4::glib::translate::ToGlibPtr;
     use gtk4::prelude::*;
     let accessible = widget.upcast_ref::<gtk4::Accessible>();
-    // SAFETY: `accessible` is a live GtkAccessible for the call, the property takes one double,
-    // and a non-NULL result is a newly allocated message we free.
     unsafe {
         let message = gtk4::ffi::gtk_test_accessible_check_property(
             accessible.to_glib_none().0,
@@ -472,8 +456,6 @@ pub fn has_accessible_busy(widget: &gtk4::Widget, busy: bool) -> bool {
     use gtk4::glib::translate::ToGlibPtr;
     use gtk4::prelude::*;
     let accessible = widget.upcast_ref::<gtk4::Accessible>();
-    // SAFETY: `accessible` is a live GtkAccessible for the call, the busy state takes one
-    // gboolean, and a non-NULL result is a newly allocated message we free.
     unsafe {
         let message = gtk4::ffi::gtk_test_accessible_check_state(
             accessible.to_glib_none().0,
@@ -489,7 +471,6 @@ pub fn has_accessible_busy(widget: &gtk4::Widget, busy: bool) -> bool {
     }
 }
 
-/// The marker `make` sets (`DISPLAY_ENV`) for a run on its private Xvfb display and D-Bus session.
 pub const VIRTUAL_DISPLAY_MARKER: &str = "AGENT_TERMINAL_TEST_DISPLAY";
 
 /// Panics unless the test runs on the private display the make targets provide. A GTK test opens
@@ -759,7 +740,6 @@ pub fn icon_only_without_label(root: &gtk4::Widget) -> Vec<String> {
     out
 }
 
-/// The X keysyms [`XKeyboard::tap`] presses.
 pub mod keysym {
     pub const F6: u64 = 0xffc3;
     pub const SHIFT_L: u64 = 0xffe1;
@@ -788,7 +768,6 @@ pub struct XKeyboard {
         std::ffi::c_int,
         std::ffi::c_ulong,
     ) -> std::ffi::c_int,
-    /// The window, kept alive while its X window id is used.
     _window: gtk4::Window,
 }
 
@@ -840,8 +819,6 @@ impl XKeyboard {
         }
         let surface = NativeExt::surface(window).ok_or("the window is not realized")?;
         let (gtk, x11, xtst) = (c"libgtk-4.so.1", c"libX11.so.6", c"libXtst.so.6");
-        // SAFETY: each symbol is given the type its library declares; the display and surface
-        // are live X11 GDK objects, and this runs on the main thread that owns the connection.
         unsafe {
             let query: QueryExtension = symbol(xtst, c"XTestQueryExtension")?;
             let fake = symbol(xtst, c"XTestFakeKeyEvent")?;
@@ -872,10 +849,7 @@ impl XKeyboard {
     /// events: pump the main loop until what the key does is seen.
     pub fn tap(&self, keysym: u64, shift: bool) {
         use std::ffi::{c_uint, c_ulong};
-        // SAFETY: the pointers came from `open` for a display and window still alive (the
-        // window is held), and this runs on the main thread that owns the connection.
         unsafe {
-            // RevertToParent, CurrentTime.
             (self.set_focus)(self.xdisplay, self.xid, 2, 0);
             let code = |sym: u64| -> c_uint {
                 let code = (self.keycode)(self.xdisplay, sym as c_ulong);

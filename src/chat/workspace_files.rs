@@ -1,23 +1,10 @@
-//! The app's own file index for the composer's `@` popover.
-//!
-//! Claude answers `Control::FileSuggestions` itself; agy and Codex do not, so for them (and
-//! only them, `Capabilities::file_suggestions == false`) the app lists the thread's folder. The
-//! listing is blocking process and file I/O: callers run [`suggest`] on a worker thread
-//! (`gio::spawn_blocking`). [`rank`] is pure.
-
 use std::path::Path;
 
-/// What the popover can show: `payload::file_suggestions` keeps this many.
 pub const MAX_SUGGESTIONS: usize = 50;
-/// The walk fallback (no git) stops here, so a huge folder cannot stall the worker.
 const MAX_WALKED: usize = 20_000;
 const MAX_DEPTH: usize = 8;
-/// The most paths kept from git's listing, and the most of its output parsed. `git_raw` has
-/// already buffered the whole of stdout by then: this bounds the candidates kept (and so the
-/// memory the index holds and re-ranks), not what git prints.
 const MAX_LISTED: usize = 50_000;
 const MAX_LISTING_BYTES: usize = 8 * 1024 * 1024;
-/// Never descended into by the walk fallback; git's own listing already honours .gitignore.
 const SKIP_DIRS: &[&str] = &["node_modules", "target", "dist", "build", "__pycache__"];
 
 /// Every file under `root` (relative paths), tracked and untracked-but-not-ignored when `root`
@@ -38,7 +25,6 @@ pub fn list(root: &Path) -> Vec<String> {
         Ok(out) => parse_listing(&out),
         Err(_) => walk(root),
     };
-    // `ls-files --cached` still names a tracked file that was deleted from the working tree.
     files.retain(|f| {
         !crate::git::is_secret_path(Path::new(f)) && root.join(f).symlink_metadata().is_ok()
     });
@@ -72,7 +58,6 @@ fn walk(root: &Path) -> Vec<String> {
                 continue;
             };
             if kind.is_dir() {
-                // Hidden folders (.git, .cache, ...) and build output are not worth listing.
                 if depth < MAX_DEPTH
                     && !name.starts_with('.')
                     && !SKIP_DIRS.contains(&name.as_str())
@@ -110,7 +95,6 @@ pub fn rank(files: &[String], query: &str) -> Vec<String> {
 /// Lower is better; `None` is no match.
 fn score(path: &str, query: &str) -> Option<u32> {
     if query.is_empty() {
-        // Shallow files first.
         return Some(u32::try_from(path.matches('/').count()).unwrap_or(u32::MAX));
     }
     let lower = path.to_lowercase();
@@ -141,7 +125,6 @@ pub fn suggest(root: &Path, query: &str) -> Vec<String> {
     rank(&list(root), query)
 }
 
-/// How long a folder's file list is reused before git is asked again.
 pub const INDEX_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// One folder's file list and when it was taken.
@@ -187,7 +170,6 @@ mod tests {
             ["session.rs", "src/chat/session.rs", "docs/session-notes.md"]
         );
         assert_eq!(rank(&all, "SRC/M"), ["src/main.rs"]);
-        // Characters in order, anywhere.
         assert_eq!(rank(&all, "smr"), ["src/main.rs"]);
         assert!(rank(&all, "zzz").is_empty());
     }
@@ -198,8 +180,6 @@ mod tests {
             .flat_map(|i| format!("f{i}\0").into_bytes())
             .collect();
         assert_eq!(parse_listing(&many).len(), MAX_LISTED);
-        // 1000-byte paths: the byte cap, not the path cap, ends the listing, mid-way through
-        // the last path.
         let entry = [vec![b'a'; 1000], vec![0]].concat();
         let huge: Vec<u8> = entry
             .iter()

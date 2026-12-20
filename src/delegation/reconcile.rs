@@ -1,4 +1,3 @@
-//! Startup reconciliation never dispatches or signals an old pid.
 use super::services::AppServices;
 use super::supervisor::Supervisor;
 use agent_core::delegation::authority::WorkspaceScope;
@@ -38,7 +37,6 @@ impl Supervisor {
                     &w.root == root
                         && w.row.parent_id.is_some()
                         && w.session.is_none()
-                        // A closed worker never starts again.
                         && w.row.state != "closed"
                 })
                 .map(|(id, w)| (id.clone(), w.row.clone()))
@@ -96,9 +94,6 @@ impl Supervisor {
                     root: cwd.to_string_lossy().into_owned(),
                 });
             let capabilities = stored_capabilities(&launch);
-            // Restored in a new app process: decided again from the setting as it is now, and
-            // from the profile's own arguments and the environment it would start with, as they
-            // are now.
             let env = (self.services.resolve)(&profile).map(|r| r.env);
             let sandboxed = super::child::sandboxed_for(
                 (self.services.sandboxed_commands)(),

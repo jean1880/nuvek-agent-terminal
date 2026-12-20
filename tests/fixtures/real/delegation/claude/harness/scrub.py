@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
-"""Scrub recorded runs into tests/fixtures/real/delegation/claude/. usage: scrub.py <outroot> <destroot>"""
 import json
 import os
 import re
 import sys
 
 src, dst = sys.argv[1], sys.argv[2]
-MAP = {  # dest name -> source dir
+MAP = {
     "d1_basic": "d1_basic", "d1_precedence": "d1_precedence2", "d4_effort_low": "d4_effort", "d4_effort_max": "d4_effort_hi",
     "d4_badmodel": "d4_badmodel", "d4_badeffort": "d4_badeffort", "d5_busy_replay": "d5_replay", "d5_idle_a": "d5_idle_a",
     "d5_idle_b_resume": "d5_idle_b", "d6_plan": "d6_plan", "d6_ask_user_rules": "d6_outside", "d6_restricted": "d6_restricted",

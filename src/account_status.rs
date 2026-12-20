@@ -1,14 +1,3 @@
-//! Who each agent is signed in as and how much of its plan is used, app-wide.
-//!
-//! Fed two ways: [`AccountStatus::observe`] ingests the `QuotaUpdated` envelopes a thread's
-//! adapter emits (Claude: every turn; agy: after the host requests `Control::Usage` once a turn
-//! completes; Codex: `account/rateLimits/updated`), and [`AccountStatus::refresh`] probes the
-//! agents without a prompt so the indicator is filled before any thread has run (Claude through
-//! the shared [`crate::claude_probe`], Codex through [`crate::codex_probe`], agy through
-//! `-p /usage` plus its signed-in account file).
-//!
-//! The email address is shown in the UI only and is never logged.
-
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -31,21 +20,11 @@ use crate::probe::{join_n, ListenerSet, ProbeTargets};
 pub struct Snapshot {
     pub account: Option<Account>,
     pub windows: Vec<QuotaWindow>,
-    /// The plan's extra usage this month, when the agent reported it (Claude only).
     pub extra: Option<ExtraUsage>,
-    /// When a window was last updated (epoch seconds); `None` before the first update.
     pub updated_at: Option<i64>,
-    /// The agent says no one is signed in to it: installed, but its login was skipped or has
-    /// expired. Its turns fail and its usage cannot be read until the user signs in.
     pub signed_out: bool,
-    /// The last successful reading (epoch seconds): a probe that answered, or a live
-    /// `QuotaUpdated` from a thread. How it may be shown follows from this
-    /// ([`crate::freshness`]); `None` reads as Expired.
     pub read_at: Option<i64>,
-    /// The last probe failed (an error or a timeout): old data says it could not refresh.
     pub refresh_failed: bool,
-    /// A probe of this agent is running: with nothing to show yet, the indicator says it is
-    /// loading rather than that it could not read.
     pub probing: bool,
 }
 
@@ -62,9 +41,6 @@ pub fn merge(
     let mut changed = false;
     if let Some(account) = account {
         if snap.account.as_ref() != Some(&account) {
-            // Quota windows belong to the account that reported them: another account must not
-            // inherit the previous one's usage. A first account keeps what arrived before it.
-            // Identity is the label: a new plan or provider is the same account, updated.
             let other = snap
                 .account
                 .as_ref()
@@ -79,7 +55,6 @@ pub fn merge(
             snap.account = Some(account);
             changed = true;
         }
-        // An account the agent reports is someone signed in.
         if snap.signed_out {
             snap.signed_out = false;
             changed = true;
@@ -134,17 +109,10 @@ pub struct AccountStatus {
     codex: RefCell<Snapshot>,
     local: RefCell<Snapshot>,
     listeners: ListenerSet,
-    /// Told of every successful reading, changed or not (`read_at` moved): the usage file.
     read_listeners: ListenerSet,
     refreshing: Cell<bool>,
-    /// Each agent's last finished probe in this run (Claude, agy, Codex), successful or not: with
-    /// `read_at`, the due clock.
     tried_at: Cell<ReadAt>,
-    /// Agents the user asked to check again ([`Self::recheck`]): probed by the next refresh even
-    /// if signed out (agy is otherwise skipped then).
     forced: RefCell<Vec<Driver>>,
-    /// A refresh asked for while one ran: run again with these targets once it ends, so a
-    /// "Check again" is never dropped.
     queued: RefCell<Option<ProbeTargets>>,
 }
 
@@ -379,8 +347,6 @@ impl AccountStatus {
             return;
         }
         self.refreshing.set(true);
-        // `run` notifies as each probe starts: an agent whose reading has aged is redrawn muted
-        // while its probe runs, and one with nothing to show is drawn loading.
         self.run(targets, |d| due.contains(&d));
     }
 
@@ -409,7 +375,6 @@ impl AccountStatus {
         let mut waiting: Vec<Driver> = jobs.iter().map(|(d, _)| *d).collect();
         waiting.extend(in_flight);
         if !jobs.is_empty() {
-            // Not the clock's latch: a refresh started by the clock or the user keeps its own.
             self.spawn_probes(jobs, Rc::new(|| {}));
         }
         waiting
@@ -478,7 +443,6 @@ impl AccountStatus {
         Driver::ALL
             .into_iter()
             .filter(|d| self.probeable(*d) && wanted(*d) && !self.slot(*d).borrow().probing)
-            // An agent on a model server uses no vendor account: its vendor is never probed.
             .filter(|d| targets.provider(*d).is_none())
             .filter_map(|d| targets.get(d).map(|t| (d, t.clone())))
             .collect()
@@ -487,13 +451,12 @@ impl AccountStatus {
     /// Probes the agents with a target that `wanted` accepts; `refreshing` is already set.
     fn run(self: &Rc<Self>, targets: &ProbeTargets, wanted: impl Fn(Driver) -> bool) {
         let jobs = self.jobs(targets, wanted);
-        // Each probed agent's own check is answered by this refresh.
         self.forced
             .borrow_mut()
             .retain(|d| !jobs.iter().any(|(j, _)| j == d));
         if jobs.is_empty() {
             self.refreshing.set(false);
-            return; // nothing is ready: nothing is spawned
+            return;
         }
         let finish = {
             let me = self.clone();
@@ -514,7 +477,6 @@ impl AccountStatus {
         jobs: Vec<(Driver, crate::probe::ProbeTarget)>,
         finish: Rc<dyn Fn()>,
     ) {
-        // Every probed agent is loading until its probe ends; one repaint says so for all.
         for (driver, _) in &jobs {
             self.slot(*driver).borrow_mut().probing = true;
         }
@@ -538,7 +500,6 @@ impl AccountStatus {
                         done();
                     });
                 }
-                // A model server has no account or plan quota to read.
                 Driver::Local => {
                     me.probe_finished(driver, now_epoch());
                     done();
@@ -560,8 +521,6 @@ impl AccountStatus {
                         )
                         .await;
                         let (out, ok) = (side.stdout, side.ok);
-                        // Its login prompt (stderr), or the error it ends with (stdout): it
-                        // waits for a browser login, so this is usually a timeout.
                         if agy_signed_out(&side.stderr) || agy_signed_out(&out) {
                             warn!("agy is not signed in");
                             me.set_signed_out(Driver::Agy, true);
@@ -570,8 +529,6 @@ impl AccountStatus {
                             return;
                         }
                         if !ok {
-                            // Nothing was read: what is shown stays, says it could not refresh,
-                            // and the reading's clock does not restart.
                             warn!("agy /usage failed or timed out");
                             me.probe_failed(Driver::Agy);
                             me.probe_finished(Driver::Agy, now_epoch());
@@ -582,8 +539,6 @@ impl AccountStatus {
                             .map(|v| agy_usage(&v))
                             .unwrap_or_default();
                         me.set_signed_out(Driver::Agy, false);
-                        // A few hundred bytes of JSON, read off the main thread like all file I/O
-                        // here.
                         let account = match agy_accounts_path(&target.env) {
                             Some(path) => {
                                 gio::spawn_blocking(move || std::fs::read_to_string(path))
@@ -680,10 +635,8 @@ mod tests {
             vec![win(None, "5-hour", 0.9), win(None, "Weekly", 0.5)],
             1
         ));
-        // Same account: windows stay.
         assert!(!merge(&mut s, Some(acct("a")), vec![], 2));
         assert_eq!(s.windows.len(), 2);
-        // Another account reports only one window: the other must not survive.
         assert!(merge(
             &mut s,
             Some(acct("b")),
@@ -692,13 +645,11 @@ mod tests {
         ));
         assert_eq!(s.windows.len(), 1);
         assert_eq!(s.windows[0].used, 0.1);
-        // The same account with a new plan is an update: its windows stay.
         let mut upgraded = acct("b");
         upgraded.plan = Some("Max".into());
         assert!(merge(&mut s, Some(upgraded.clone()), vec![], 4));
         assert_eq!(s.account, Some(upgraded));
         assert_eq!(s.windows.len(), 1);
-        // Windows seen before any account was known are kept for the first account.
         let mut first = Snapshot::default();
         merge(&mut first, None, vec![win(None, "Weekly", 0.4)], 1);
         merge(&mut first, Some(acct("a")), vec![], 2);
@@ -714,7 +665,6 @@ mod tests {
             vec![win(None, "5-hour", 0.1), win(None, "Weekly", 0.4)],
             10
         ));
-        // A per-turn update changes one and leaves the scoped window from get_usage alone.
         assert!(merge(
             &mut s,
             None,
@@ -726,10 +676,8 @@ mod tests {
         assert_eq!(s.windows[0].used, 0.2);
         assert_eq!(s.windows[1].used, 0.4);
         assert_eq!(s.updated_at, Some(12));
-        // Identical update: no change reported, but the data is fresh.
         assert!(!merge(&mut s, None, vec![win(None, "5-hour", 0.2)], 13));
         assert_eq!(s.updated_at, Some(13));
-        // Same label in another group is a different window.
         assert!(merge(
             &mut s,
             None,
@@ -816,7 +764,6 @@ mod tests {
         assert!(!st.is_due(Driver::Claude, NOW + 60));
         assert!(!st.is_due(Driver::Claude, NOW + ACCOUNT_TTL - DUE_SLACK - 1));
         assert!(st.is_due(Driver::Claude, NOW + ACCOUNT_TTL));
-        // A turn's QuotaUpdated at NOW + 500 is a reading: not due at NOW + TTL any more.
         st.update_at(
             Driver::Claude,
             None,
@@ -824,7 +771,6 @@ mod tests {
             NOW + 500,
         );
         assert!(!st.is_due(Driver::Claude, NOW + ACCOUNT_TTL));
-        // And through `observe`, on the real clock.
         st.observe(
             Driver::Agy,
             &Envelope::new(Event::QuotaUpdated {
@@ -833,14 +779,11 @@ mod tests {
             }),
         );
         assert!(!st.is_due(Driver::Agy, now_epoch() + ACCOUNT_TTL - DUE_SLACK - 5));
-        // A failed attempt restarts the clock too (no retry on every focus) and is shown.
         st.mark_tried(Driver::Codex, NOW);
         st.probe_failed(Driver::Codex);
         assert!(!st.is_due(Driver::Codex, NOW + 60));
         assert!(st.snapshot(Driver::Codex).refresh_failed);
-        // A future reading (the clock moved back) is due.
         assert!(st.is_due(Driver::Claude, NOW - 3600));
-        // The user's "Check again" is due at once.
         st.recheck(Driver::Claude);
         assert!(st.is_due(Driver::Claude, NOW + 60));
     }
@@ -858,7 +801,6 @@ mod tests {
             freshness(age_of(snap.read_at, NOW + 3 * ACCOUNT_TTL), ACCOUNT_TTL),
             Freshness::Aging
         );
-        // The next success clears the failure.
         st.update_at(Driver::Claude, None, vec![], NOW + 4 * ACCOUNT_TTL);
         assert!(!st.snapshot(Driver::Claude).refresh_failed);
     }
@@ -905,12 +847,10 @@ mod tests {
         in_loop(|ctx| {
             let st = Rc::new(AccountStatus::new());
             st.set_signed_out(Driver::Agy, true);
-            // Long overdue, yet a clock never probes it (probing opens agy's browser login).
             st.refresh_if_due(&agy_only, NOW + 100 * ACCOUNT_TTL);
             assert!(!st.refreshing.get());
             pump_until(ctx, 1, || false);
             assert!(!mark.exists(), "a signed-out agy was probed by a clock");
-            // "Check again" does.
             st.recheck(Driver::Agy);
             st.refresh_if_due(&agy_only, NOW);
             assert!(st.refreshing.get());
@@ -972,7 +912,6 @@ mod tests {
         in_loop(|ctx| {
             let st = Rc::new(AccountStatus::new());
             let now = now_epoch();
-            // Read 30 s ago: under the floor, nothing spawns.
             st.update_at(
                 Driver::Claude,
                 None,
@@ -982,19 +921,15 @@ mod tests {
             assert!(st.refresh_if_older_than(&claude_only, 60, now).is_empty());
             pump_until(ctx, 1, || false);
             assert_eq!(starts(), 0);
-            // 61 s old: one probe (the fake fails).
             assert_eq!(
                 st.refresh_if_older_than(&claude_only, 60, now + 31),
                 vec![Driver::Claude]
             );
             assert!(pump_until(ctx, 30, || !st.snapshot(Driver::Claude).probing));
-            // One probe: it starts the fake twice (the requests and `--version`, side by side),
-            // and may answer before the second has written its mark.
             pump_until(ctx, 10, || starts() >= 2);
             let probed = starts();
             assert!(probed >= 1);
             assert!(st.snapshot(Driver::Claude).refresh_failed);
-            // The failed attempt restarts the floor: an immediate call spawns nothing.
             let again = now_epoch();
             assert!(st.refresh_if_older_than(&claude_only, 60, again).is_empty());
             pump_until(ctx, 1, || false);
@@ -1004,7 +939,6 @@ mod tests {
                 "a failing probe was restarted inside the floor"
             );
 
-            // A signed-out agy, long overdue: never probed this way, never marked for recheck.
             let agy_only = ProbeTargets::new(vec![(
                 Driver::Agy,
                 all.get(Driver::Agy).cloned().expect("agy target"),
@@ -1041,7 +975,6 @@ mod tests {
             ));
             assert!(!st.snapshot(Driver::Claude).probing, "waited for the probe");
             assert_eq!(st.listeners.len(), before);
-            // Nothing due: returns at once, nothing connected.
             ctx.block_on(st.refresh_and_wait(
                 &claude_only,
                 60,
@@ -1049,7 +982,6 @@ mod tests {
                 std::time::Duration::from_secs(30),
             ));
             assert_eq!(st.listeners.len(), before);
-            // A timeout shorter than the probe: the listener goes, the probe carries on.
             let slow_dir = tempfile::tempdir().unwrap();
             let slow = crate::probe::ProbeTarget {
                 program: crate::claude_probe::tests::fake_claude(slow_dir.path(), "sleep 5"),
@@ -1064,18 +996,14 @@ mod tests {
             ));
             assert_eq!(st2.listeners.len(), 0);
             assert!(st2.snapshot(Driver::Claude).probing, "left to finish");
-            // The caller goes away mid-wait (its future is dropped): the listener goes too.
             let slow_dir3 = tempfile::tempdir().unwrap();
             let slow3 = crate::probe::ProbeTarget {
                 program: crate::claude_probe::tests::fake_claude(slow_dir3.path(), "sleep 5"),
                 env: crate::agent_proc::AgentEnv::default(),
             };
             let st3 = Rc::new(AccountStatus::new());
-            // The wait's own timeout is long; the caller's is short, so its future is dropped
-            // mid-wait, listener connected.
             let seen = Rc::new(Cell::new(0usize));
             {
-                // Record the listener count while the wait is parked.
                 let (st3, seen) = (st3.clone(), seen.clone());
                 glib::spawn_future_local(async move {
                     glib::timeout_future(std::time::Duration::from_millis(20)).await;
@@ -1121,7 +1049,6 @@ mod tests {
         in_loop(|ctx| {
             let st = Rc::new(AccountStatus::new());
             let now = now_epoch();
-            // The clock probes Claude only (Codex was just read).
             st.update_at(
                 Driver::Codex,
                 None,
@@ -1131,8 +1058,6 @@ mod tests {
             st.mark_tried(Driver::Codex, now);
             st.refresh_if_due(&both, now);
             assert!(st.refreshing.get() && st.snapshot(Driver::Claude).probing);
-            // On demand, 61 s later: Codex is due and starts despite the clock's refresh;
-            // Claude, already being probed, is waited for, not probed again.
             let waiting = st.refresh_if_older_than(&both, 60, now + 61);
             assert!(waiting.contains(&Driver::Codex) && waiting.contains(&Driver::Claude));
             assert!(st.snapshot(Driver::Codex).probing, "started");

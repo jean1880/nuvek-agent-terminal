@@ -1,18 +1,3 @@
-//! A scripted fake backend for screenshots and manual review without real agents
-//! (`agent-terminal --chat-demo`).
-//!
-//! It replays a canned envelope script that covers every row type (streaming text, reasoning,
-//! tool cards including a failed and a declined one, subagent nesting, approvals, a question,
-//! the plan, compaction, a model switch, a provider switch, a notice and a turn error), echoes
-//! prompts, and answers every control with canned data.
-//!
-//! `AGENT_TERMINAL_DEMO_STRESS=<n>` preloads `n` mixed items first (a transcript stress test).
-//!
-//! `AGENT_TERMINAL_DEMO_THREADS=1` runs the full window on a throwaway in-memory thread store
-//! filled by [`seed_demo_threads`] instead of the real one, and lists none of the agents' own
-//! sessions: a sidebar fit for screenshots, with nothing of the user's in it. No thread starts
-//! an agent session (each plays this script); detection and the usage probes still run.
-
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::{Rc, Weak};
@@ -38,12 +23,10 @@ use crate::chat::{
 use agent_core::catalog::{parse_agy_models, CatalogModel};
 
 /// One script step.
-// A demo script holds a few dozen steps; boxing every envelope would buy nothing.
 #[allow(clippy::large_enum_variant)]
 enum Step {
     Emit(Envelope),
     Wait(u32),
-    /// The thread moves to another agent (what a handoff does to `status()`).
     SetDriver(Driver, Option<String>),
     SetRunning(bool),
 }
@@ -94,7 +77,6 @@ struct DemoDiffs;
 
 impl DiffSource for DemoDiffs {
     fn load(&self, ask: DiffAsk, done: Box<dyn FnOnce(DiffReply)>) {
-        // The fixture's proposed edit is sufficient; never read or alter a live checkout.
         done(agent_kit::filediff::shown_for_item(None, &ask.input));
     }
 
@@ -175,7 +157,6 @@ impl DemoModels {
                 Vec::new(),
             ),
         ];
-        // agy lists one id per effort; the catalog folds them into one row per model.
         models.extend(parse_agy_models(
             "gemini-3.8-flash-high\tGemini 3.8 Flash (High)\n\
              gemini-3.8-flash-medium\tGemini 3.8 Flash (Medium)\n\
@@ -576,7 +557,6 @@ impl ChatBackend for DemoBackend {
     }
 
     fn interrupt(&self) {
-        // Drop whatever the current turn still had queued, then close it as interrupted.
         let running = self.status.borrow().running_turn;
         if !running {
             return;
@@ -599,7 +579,6 @@ impl ChatBackend for DemoBackend {
         action: agent_core::form::FormAction,
         content: Option<Value>,
     ) -> bool {
-        // The demo never keeps what was typed: only the outcome comes back.
         let _ = content;
         self.push([
             Step::Wait(300),
@@ -689,10 +668,6 @@ impl ChatBackend for DemoBackend {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Script helpers
-// ---------------------------------------------------------------------------------------------
-
 fn started(
     id: &str,
     kind: ItemKind,
@@ -739,7 +714,6 @@ fn stream(id: &str, stream: StreamKind, text: &str, chunk: usize, ms: u32) -> Ve
     steps
 }
 
-// Script data: one positional call per card reads better than a builder here.
 #[allow(clippy::too_many_arguments)]
 fn tool(
     id: &str,
@@ -840,8 +814,6 @@ fn script() -> Vec<Step> {
         None,
         None,
     )));
-    // A completed Codex-style web-search card: its action is shown as the query, not an empty
-    // search glyph. The live adapter normalises action.queries into this shape.
     s.extend(tool(
         "t-web",
         ItemKind::WebSearch,
@@ -869,7 +841,6 @@ fn script() -> Vec<Step> {
             },
         ],
     })));
-    // A subagent with nested tool cards.
     s.push(Step::Emit(started(
         "task1",
         ItemKind::Subagent,
@@ -921,7 +892,6 @@ fn script() -> Vec<Step> {
             },
         ],
     })));
-    // An approval that the "user" answers.
     s.push(Step::Emit(
         Envelope::new(Event::ApprovalRequested {
             tool: "Edit".into(),
@@ -1039,7 +1009,6 @@ fn script() -> Vec<Step> {
         resets_at: Some("16:00".into()),
         detail: None,
     })));
-    // A question.
     s.push(Step::Emit(started(
         "u2",
         ItemKind::UserMessage,
@@ -1105,7 +1074,6 @@ fn script() -> Vec<Step> {
         .request("qq1"),
     ));
     s.push(Step::Wait(400));
-    // Provider switch to agy, a reply, then a failing turn and a pending approval.
     s.push(Step::SetDriver(
         Driver::Agy,
         Some("gemini-3.1-pro-high".into()),
@@ -1803,14 +1771,10 @@ pub fn run() -> glib::ExitCode {
         .build();
     app.connect_activate(|app| {
         crate::icons::register();
-        // The app's own colours (and dark scheme), as a window gets them, so the demo looks
-        // like the app it stands in for.
         crate::palette::apply(
             crate::config::ThemeChoice::default(),
             crate::config::ThemePair::default(),
         );
-        // Every agent installed, as the scripted threads assume: the usage indicator lists only
-        // ready agents, and would otherwise stay empty.
         for driver in Driver::ALL {
             crate::availability::AgentAvailability::shared().set(
                 driver,
@@ -1851,11 +1815,8 @@ pub fn run() -> glib::ExitCode {
         if stress > 0 {
             view.replay(&DemoBackend::stress_history(stress));
         }
-        // A short pause so the window is on screen (and a remote display attached) before the
-        // script streams.
         glib::timeout_add_local_once(Duration::from_millis(1500), move || backend.play_script());
     });
-    // GApplication must not see `--chat-demo` (it would reject an unknown option).
     let argv0 = std::env::args()
         .next()
         .unwrap_or_else(|| "agent-terminal".into());
@@ -1869,8 +1830,6 @@ pub fn demo_threads_requested() -> bool {
     std::env::var("AGENT_TERMINAL_DEMO_THREADS").is_ok_and(|v| !v.trim().is_empty())
 }
 
-/// The demo's threads: (agent, folder under the home folder, title, minutes ago), newest first.
-/// The first is the one the script's conversation fits (it starts on Claude).
 const DEMO_THREADS: [(Driver, &str, &str, i64); 7] = [
     (
         Driver::Claude,
@@ -1937,8 +1896,6 @@ pub fn seed_demo_threads(
 }
 
 thread_local! {
-    /// The demo backends playing into thread views, kept for the life of the process (a view
-    /// holds only their sink).
     static PLAYING: RefCell<Vec<Rc<DemoBackend>>> = const { RefCell::new(Vec::new()) };
 }
 

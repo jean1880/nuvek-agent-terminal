@@ -1,17 +1,3 @@
-//! One title grammar for every agent's tool cards.
-//!
-//! `Read <path>`, `Search <pattern>`, `Run <command>`, `Edit <path>`, `Create <path>`,
-//! `Fetch <url>` and `<server>/<tool>`, whichever agent ran the tool and whatever it named it.
-//! The raw argv or JSON is not part of the title: the card puts it under Details.
-//!
-//! Pure: [`classify`] works from what an `ItemStarted` carries (its kind, its title, which is the
-//! native tool name for Claude and the most telling parameter for agy, and its input), so stored
-//! history from any build gets the same titles. agy's transcript stores each argument as a
-//! JSON-encoded string with its quotes ([`decode_agy_args`]); [`classify`] reads such values
-//! decoded too. Codex runs every command as `/usr/bin/zsh -lc '…'`: [`wrapper_body_for_display`]
-//! takes the one strict wrapper shape apart for display, and [`from_command_actions`] reads
-//! Codex's `commandActions` once its adapter passes them in the item's input.
-
 use serde_json::{Map, Value};
 
 use crate::event::ItemKind;
@@ -25,10 +11,8 @@ pub enum ToolKind {
     Edit,
     Create,
     Fetch,
-    /// An MCP tool: the title is `<server>/<tool>`.
     Mcp,
     Subagent,
-    /// Anything else: the title is the tool's own name.
     Other,
 }
 
@@ -52,9 +36,7 @@ impl ToolKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolTitle {
     pub kind: ToolKind,
-    /// The verb (`Read`, `Run`, …), or `<server>/<tool>`, or the tool's own name.
     pub action: String,
-    /// One line, at most [`TARGET_MAX`] characters: a path, pattern, command or URL; may be empty.
     pub target: String,
 }
 
@@ -69,7 +51,6 @@ impl ToolTitle {
     }
 }
 
-/// Characters of a target shown before it is cut with `…`.
 pub const TARGET_MAX: usize = 140;
 
 const PATH_KEYS: &[&str] = &[
@@ -144,7 +125,6 @@ fn kind_of_item(kind: ItemKind, input: Option<&Value>) -> ToolKind {
 /// input, if any.
 pub fn classify(item: ItemKind, name: &str, input: Option<&Value>) -> ToolTitle {
     let input = input.filter(|v| !v.is_null());
-    // Codex's own reading of a shell command, when the adapter passes it on.
     if let Some(title) = input
         .and_then(|i| i.get("commandActions"))
         .and_then(from_command_actions)
@@ -195,10 +175,7 @@ pub fn classify(item: ItemKind, name: &str, input: Option<&Value>) -> ToolTitle 
         }
         ToolKind::Mcp => {
             let action = mcp_name(&native, args);
-            // The app's own image tool reads as what it does, naming the files it shows (the
-            // images themselves are drawn under the card).
             if action == "agent_terminal/show_image" {
-                // Claude and Codex put the images at the top; the Local runner under `arguments`.
                 let names: Vec<String> = args
                     .get("images")
                     .or_else(|| args.get("arguments").and_then(|a| a.get("images")))
@@ -377,8 +354,6 @@ pub fn wrapper_body_for_display(command: &str) -> Option<String> {
 /// backtick and newline, `\` outside quotes escaping the next character. `None` for unbalanced
 /// quotes or any unquoted operator, substitution or redirection (then the line is not one
 /// simple command).
-// Not the app's `always_allow::simple_command_tokens`: that one refuses shell syntax even inside
-// quotes (a rule is made from its result), while a title keeps a quoted `ls; id` body as typed.
 fn shell_words(line: &str) -> Option<Vec<String>> {
     let mut words = Vec::new();
     let mut word = String::new();
@@ -572,7 +547,6 @@ mod tests {
             ),
             "Run touch x.tmp"
         );
-        // The rest of Claude's tools, as its adapter starts them (title = tool name).
         let cases = [
             (
                 ItemKind::FileRead,
@@ -685,7 +659,6 @@ mod tests {
         let decoded = decode_agy_args(args);
         assert_eq!(decoded["AbsolutePath"], "/etc/hostname");
         assert_eq!(decoded["toolSummary"], "View /etc/hostname");
-        // Titled the same whether the reader decoded them or not.
         let name = call["name"].as_str().unwrap();
         assert_eq!(
             title(ItemKind::FileRead, name, decoded),
@@ -773,10 +746,8 @@ mod tests {
             .expect("W0 commandExecution item");
         let command = item["command"].as_str().expect("command");
         assert_eq!(command, "/usr/bin/zsh -lc 'ls -la'");
-        // As codex.rs starts it today (title = command, input = {command, cwd}).
         let input = json!({"command": command, "cwd": item["cwd"]});
         assert_eq!(title(ItemKind::Command, command, input), "Run ls -la");
-        // With its commandActions passed on (the Codex hook point).
         assert_eq!(
             from_command_actions(&item["commandActions"]),
             None,
@@ -816,7 +787,6 @@ mod tests {
             title(ItemKind::FileChange, &path, changes.clone()),
             format!("Edit {path}")
         );
-        // The same patch as a new file is a Create; mixed with an update it stays an Edit.
         let mut created = changes.clone();
         created[0]["kind"] = json!({"type": "add"});
         assert_eq!(
@@ -853,7 +823,6 @@ mod tests {
             title(ItemKind::McpTool, "example.list_items", json!({})),
             "example/list_items"
         );
-        // The app's image tool, as Claude and Codex name it.
         let images = json!({"images": [{"path": "/w/out/latency.png"}, {"path": "b.png"}]});
         for name in [
             "mcp__agent_terminal__show_image",
@@ -865,7 +834,6 @@ mod tests {
                 "{name}"
             );
         }
-        // The Local runner's delegation call: the tool by name, its images under `arguments`.
         assert_eq!(
             title(
                 ItemKind::McpTool,
@@ -918,8 +886,6 @@ mod tests {
         assert!(t.target.ends_with('…'));
         let t = classify(ItemKind::Command, "Bash", Some(&json!({"command": "a\nb"})));
         assert_eq!(t.target, "a…");
-        // A leading blank line is not the command: "\nls\n" titles `Run ls`; with more after it,
-        // the cut is still marked.
         let t = classify(
             ItemKind::Command,
             "Bash",
@@ -932,7 +898,6 @@ mod tests {
             Some(&json!({"command": "\nls\nx"})),
         );
         assert_eq!(t.text(), "Run ls…");
-        // No input at all: the verb alone, never a bare tool name as a target.
         assert_eq!(classify(ItemKind::Command, "Bash", None).text(), "Run");
         assert_eq!(classify(ItemKind::FileRead, "Read", None).text(), "Read");
         assert_eq!(classify(ItemKind::Tool, "", None).text(), "Tool");

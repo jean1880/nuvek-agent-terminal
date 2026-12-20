@@ -1,4 +1,3 @@
-"""Deterministic Claude stream-json process for delegation tests; no tools or network."""
 import json
 from pathlib import Path
 import sys
@@ -24,7 +23,6 @@ def sandbox_settings():
 
 
 sandbox = sandbox_settings()
-# One line per process: whether it was started with its command sandbox on.
 with (root / "launches.ndjson").open("a") as launches:
     launches.write(json.dumps({"sandbox": sandbox}) + "\n")
 
@@ -62,7 +60,6 @@ for line in sys.stdin:
         text = frame.get("message", {}).get("content", "")
         bootstrap = "startup check" in text
         if not bootstrap and (root / "silent-task").exists():
-            # The task was written but its turn never opens: a stop now finds no turn to end.
             continue
         init_tools = tools + (["Agent"] if (root / "bad-init").exists() else [])
         emit({"type": "system", "subtype": "init", "session_id": "synthetic-session",
@@ -78,19 +75,15 @@ for line in sys.stdin:
             answer = {"type": "assistant", "message": {"id": f"a-{turn}", "role": "assistant",
                       "model": model, "content": [{"type": "text",
                       "text": "OK" if bootstrap else result_text()}]}}
-            # A test's own answer is a frame of its own, so the task's text is not taken for
-            # the startup check's.
             if (root / "task-result").exists():
                 answer["uuid"] = f"u-{turn}"
             emit(answer)
-        # A test holds the startup check open to change the world before the task is sent.
         while bootstrap and (root / "hold-bootstrap").exists():
             time.sleep(0.01)
         if "hold" not in text or bootstrap:
             done = {"type": "result", "subtype": "success", "is_error": False,
                     "session_id": "synthetic-session",
                     "result": "OK" if bootstrap else result_text()}
-            # A test's own `usage` (and cost) for each of the task's turns.
             if not bootstrap and (root / "turn-usage").exists():
                 done.update(json.loads((root / "turn-usage").read_text()))
             emit(done)

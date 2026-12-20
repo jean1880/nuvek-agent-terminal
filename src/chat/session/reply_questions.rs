@@ -1,14 +1,3 @@
-//! Quick replies: a question with choices at the end of a finished Codex or agy reply.
-//!
-//! The session watches each turn's events ([`ReplyTurn::observe`]) and, when the turn completes,
-//! asks [`agent_core::question_extract`] whether the last assistant message ends in one
-//! ([`Inner::offer_reply_question`]). An offer is `QuestionRequested { source: Reply }` with the
-//! request id `reply:<assistant item id>`. It is delivered to the view but never stored: the
-//! store has no copy to replay, so a reopened thread never shows chips again.
-//!
-//! One debug line per decision, naming the reason and counts only. A reply may hold a secret, so
-//! its text is never logged.
-
 use std::collections::HashSet;
 
 use agent_core::adapter::Driver;
@@ -24,16 +13,10 @@ use super::Inner;
 /// What one turn said, as far as the reply question needs it.
 #[derive(Default)]
 pub(super) struct ReplyTurn {
-    /// The last assistant message of the turn, and its text so far.
     item: Option<String>,
-    /// Kept only up to what is ever parsed ([`question_extract::MAX_REPLY_BYTES`]).
     text: BoundedText,
-    /// Nothing but reasoning followed that message: it is the end of the reply, not a remark
-    /// before a tool call.
     last_is_reply: bool,
-    /// The agent asked through its own question tool this turn.
     native_question: bool,
-    /// Sub-agent items: their messages are not the reply.
     nested: HashSet<String>,
 }
 
@@ -191,8 +174,6 @@ impl Inner {
             source: QuestionSource::Reply,
         })
         .request(format!("reply:{item}"));
-        // A chip puts its text in the composer: text the view had to mask is not what the
-        // agent said, so offer nothing rather than a changed option.
         if crate::tool_policy::masked_for_view(offer.clone()) != offer {
             debug!(chars, "quick replies not offered: an option held a secret");
             return;
@@ -203,7 +184,6 @@ impl Inner {
                 chars, "quick replies offered"
             );
         }
-        // Delivered, not stored: a reopened thread must not offer them again.
         self.deliver(&offer);
     }
 }
@@ -264,7 +244,6 @@ mod tests {
             true,
             false
         )));
-        // Reasoning after the message does not make it a remark.
         let t = turn(&[
             started(ItemKind::AssistantMessage, "a1"),
             text("a1", ASKS),
@@ -380,7 +359,6 @@ mod tests {
     }
 }
 
-/// The hook end to end: events through a live session to the view's sink and the store.
 #[cfg(test)]
 mod session_tests {
     use std::rc::Rc;

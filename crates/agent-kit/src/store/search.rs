@@ -42,8 +42,7 @@ pub enum SearchResults {
     Unavailable,
 }
 
-/// The role and text the index keeps of `item`; `None` for an item it never keeps (reasoning,
-/// a notice, the inherited context, an item whose start it did not see).
+/// Returns the role and text the index keeps of `item`, if any.
 fn searchable(item: &TranscriptItem) -> Option<(&'static str, &str)> {
     let m = &item.message;
     match (m.role.as_str(), m.kind.as_str()) {
@@ -54,8 +53,7 @@ fn searchable(item: &TranscriptItem) -> Option<(&'static str, &str)> {
     }
 }
 
-/// `text` as the index keeps it: redacted whole, without the snippet markers, cut to
-/// [`ITEM_CAP`] bytes at a character boundary.
+/// Returns `text` as the index keeps it.
 fn index_text(text: &str) -> String {
     let mut text: String = redact(text)
         .chars()
@@ -71,9 +69,7 @@ fn index_text(text: &str) -> String {
     text
 }
 
-/// Whether `item` may still change, so the watermark must not pass it: an item the index keeps,
-/// still open, with no turn's or session's end after its start. A user message never holds it:
-/// it is stored whole, in one write, and never completes.
+/// Returns whether `item` may still change.
 fn still_open(item: &TranscriptItem, last_boundary: i64) -> bool {
     let m = &item.message;
     m.status == "open"
@@ -91,7 +87,7 @@ fn is_boundary(event: &Event) -> bool {
 }
 
 impl Store {
-    /// The thread's index watermark (0 when it was never indexed).
+    /// Returns the thread's index watermark.
     fn indexed_seq(&self, thread: &str) -> Result<i64> {
         Ok(self
             .conn
@@ -104,9 +100,7 @@ impl Store {
             .unwrap_or(0))
     }
 
-    /// Up to [`BATCH`] events of `thread` after `after`, when each was stored going into `ats`,
-    /// with the last sequence number read and how many rows were. A row that no longer decodes
-    /// is left out (it holds no text the index could read).
+    /// Reads up to a batch of events of `thread` after `after`.
     fn index_batch(
         &self,
         thread: &str,
@@ -145,13 +139,7 @@ impl Store {
         Ok((out, last, read))
     }
 
-    /// Indexes `thread` for search from its watermark on, reading at most about `budget` events
-    /// once the watermark can move (see the module docs). Idempotent: an item already indexed
-    /// with the same text is not written again. A thread that is gone is no error: nothing is
-    /// indexed.
-    ///
-    /// It opens a transaction of its own for its writes, so it must not run inside another
-    /// (on the store writer it becomes a savepoint).
+    /// Indexes `thread` for search from its watermark on.
     pub fn index_thread(&self, thread: &str, budget: usize) -> Result<IndexProgress> {
         let exists: bool = self.conn.query_row(
             &format!(
@@ -258,10 +246,7 @@ impl Store {
         tx.commit()
     }
 
-    /// The threads with events the index has not taken for good yet, the most recently
-    /// updated first: what the start-up backfill indexes. A thread whose last item never
-    /// finished (its agent stopped mid-reply) stays here, so it is read again from that item.
-    /// A delegated worker's hidden backing thread is never listed.
+    /// Returns the threads with events the index has not taken for good yet.
     pub fn search_pending(&self) -> Result<Vec<ThreadId>> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT t.id FROM threads t
@@ -275,10 +260,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Finds `query` (what the user typed: [`agent_core::search_query::compile`]) in the indexed
-    /// items of every visible thread, archived ones only with `include_archived`, the best
-    /// `limit` first. Its `#tag` terms are never searched for: they keep only the threads that
-    /// hold every one of those tags. A read: it takes no lock, and runs on any connection.
+    /// Finds `query` in the indexed items of every visible thread.
     pub fn search(
         &self,
         query: &str,
@@ -399,7 +381,7 @@ mod tests {
         }
     }
 
-    /// A reply `item` saying `text`, complete.
+    /// Builds a complete reply item saying `text`.
     fn reply(item: &str, text: &str) -> Vec<Envelope> {
         vec![
             started(item, ItemKind::AssistantMessage, "", None),

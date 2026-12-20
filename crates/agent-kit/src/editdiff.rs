@@ -48,8 +48,7 @@ fn lines(text: &str) -> Vec<Line<'_>> {
         .collect()
 }
 
-/// Myers' diff of `a` against `b`: one op per line of the merged sequence. `None` when the edit
-/// distance passes `max_d`.
+/// Diffs two line sequences with Myers' algorithm, or returns `None` past `max_d`.
 fn myers(a: &[Line<'_>], b: &[Line<'_>], max_d: usize) -> Option<Vec<Op>> {
     let (n, m) = (a.len() as isize, b.len() as isize);
     let limit = (a.len() + b.len()).min(max_d) as isize;
@@ -113,8 +112,7 @@ fn backtrack(trace: &[Vec<isize>], n: isize, m: isize, last: isize, offset: isiz
     ops
 }
 
-/// The ops turning `a` into `b`: shared head and tail are peeled off first (most edits are small
-/// against a big file), the middle goes to Myers, and a middle past the cap is one replaced block.
+/// Returns the diff operations that turn `a` into `b`.
 fn diff_ops(a: &[Line<'_>], b: &[Line<'_>]) -> Vec<Op> {
     let head = a.iter().zip(b).take_while(|(x, y)| x == y).count();
     let tail = a[head..]
@@ -142,7 +140,7 @@ pub enum Numbering {
     Fragment,
 }
 
-/// `text` cut to at most [`MAX_SIDE_BYTES`] at a line boundary.
+/// Cuts `text` to the side limit at a line boundary.
 fn cut(text: &str) -> (&str, bool) {
     if text.len() <= MAX_SIDE_BYTES {
         return (text, false);
@@ -155,13 +153,12 @@ fn cut(text: &str) -> (&str, bool) {
     (kept, true)
 }
 
-/// The path as a diff header shows it: an absolute one loses its leading `/`, so `a/` and `b/`
-/// stay prefixes rather than making `a//w/…`.
+/// Returns a path as a diff header shows it.
 fn shown(path: &str) -> &str {
     path.trim_start_matches('/')
 }
 
-/// One merged line of a diff with where it sits on each side (0-based).
+/// One merged line of a diff with its position on each side.
 struct Step<'a> {
     op: Op,
     line: Line<'a>,
@@ -169,8 +166,7 @@ struct Step<'a> {
     new: usize,
 }
 
-/// A unified diff of `old` → `new` (headers included) with its added/removed line counts.
-/// `old: None` is a new file. Equal inputs give a diff with headers and no hunks.
+/// Builds a unified diff of `old` against `new` with its line counts.
 pub fn unified(path: &str, old: Option<&str>, new: &str, numbering: Numbering) -> FileEdit {
     let terminated = |text: &str| {
         if numbering == Numbering::Fragment && !text.is_empty() && !text.ends_with('\n') {
@@ -285,7 +281,7 @@ pub fn unified(path: &str, old: Option<&str>, new: &str, numbering: Numbering) -
     }
 }
 
-/// Whole-file diff of `old` (absent: the file is new) against `new`.
+/// Builds a whole-file diff of `old` against `new`.
 pub fn file_diff(path: &str, old: Option<&str>, new: &str) -> FileEdit {
     unified(path, old, new, Numbering::Real)
 }
@@ -372,15 +368,7 @@ fn pair_of(v: &Value) -> Option<(&str, &str)> {
     Some((old, new))
 }
 
-/// What the input proposes, one entry per file. Empty when the input is not a file edit this
-/// module understands.
-///
-/// | Input | Preview |
-/// |---|---|
-/// | `old_string`/`new_string`, `TargetContent`/`ReplacementContent` | the pair as one `@@ edit @@` hunk |
-/// | `edits` (MultiEdit), `ReplacementChunks` | one hunk per pair |
-/// | `content` with a path (Write), `CodeContent`, `new_source` | the whole text added |
-/// | a list of `{path, kind, diff}` (Codex `fileChange`), or `{changes: [...]}` | the diff as given |
+/// Returns the file edits a tool input proposes.
 pub fn preview_from_input(input: &Value) -> Vec<FileEdit> {
     let changes = match input {
         Value::Array(list) => Some(list.as_slice()),
@@ -460,7 +448,7 @@ fn fragments(path: &str, pairs: &[(&str, &str)]) -> FileEdit {
     merged
 }
 
-/// Counts only hunk bodies, so content resembling file headers is still a change.
+/// Counts the added and removed lines in hunk bodies.
 fn hunk_counts(diff: &str) -> (usize, usize) {
     let (mut old_left, mut new_left) = (0usize, 0usize);
     let (mut added, mut removed) = (0, 0);
@@ -508,9 +496,7 @@ fn hunk_counts(diff: &str) -> (usize, usize) {
     (added, removed)
 }
 
-/// One entry of Codex's `changes`: `{path, kind: {type}, diff}`. A `diff` with hunks is used as
-/// given; for an added or deleted file whose `diff` is the bare content, the whole text is shown
-/// as added or removed.
+/// Reads one entry of Codex's `changes` as a file edit.
 fn codex_change(change: &Value) -> Option<FileEdit> {
     let path = path_of(change)?;
     let p = shown(path);
@@ -560,8 +546,7 @@ fn codex_change(change: &Value) -> Option<FileEdit> {
     }
 }
 
-/// `diff` with a leading `+` removed from each line, when every non-empty line has one (an added
-/// file's diff body); otherwise unchanged.
+/// Removes the leading `+` from each line of an added file's diff body.
 fn strip_plus(diff: &str) -> String {
     strip_marker(diff, '+')
 }

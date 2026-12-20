@@ -79,8 +79,7 @@ impl MessageSearch {
         }
     }
 
-    /// A new search generation: the waiting search (if any) is cancelled, and any answer still
-    /// on its way for an older one will be dropped.
+    /// Starts a new search generation.
     fn next_generation(&self) -> u64 {
         if let Some(timer) = self.timer.borrow_mut().take() {
             timer.remove();
@@ -100,7 +99,7 @@ impl MessageSearch {
         self.section.set_visible(false);
     }
 
-    /// The (thread, item) of the hit row holding the keyboard focus, if one does.
+    /// Returns the thread and item of the hit row holding the focus.
     fn focused_hit(&self) -> Option<(String, String)> {
         let focus = self.list.root().and_then(|r| r.focus())?;
         let mut at = Some(focus);
@@ -115,9 +114,7 @@ impl MessageSearch {
         None
     }
 
-    /// Lists `rows` (what was `found`), with the status line for it. The same hits as shown
-    /// already (a refresh while indexing that found nothing new) keep their widgets; new ones
-    /// keep the keyboard focus on the hit that had it, when it is still listed.
+    /// Lists the rows of a search with their status line.
     fn show(&self, found: Found, rows: Vec<MessageHitRow>, indexing: usize, now: i64, home: &str) {
         let unchanged = self.list.is_visible() && *self.rows.borrow() == rows;
         if !unchanged {
@@ -149,16 +146,14 @@ impl MessageSearch {
         self.section.set_visible(true);
     }
 
-    /// The hit at `index` in the list, if any.
+    /// Returns the hit at `index`, if any.
     fn hit_at(&self, index: i32) -> Option<MessageHitRow> {
         let index = usize::try_from(index).ok()?;
         self.rows.borrow().get(index).cloned()
     }
 }
 
-/// The start-up backfill as the section reads it: whether it is still to come or running (its
-/// delayed start not yet fired, or not finished), and how many threads it has still to index
-/// (0 too while it is still listing them).
+/// Returns whether the start-up backfill is pending or running and how many threads remain.
 fn backfill_activity() -> (bool, usize) {
     let waiting = SEARCH_BACKFILL_TIMER.with(|t| t.borrow().is_some());
     SEARCH_BACKFILL.with(|b| match b.borrow().as_ref() {
@@ -167,8 +162,7 @@ fn backfill_activity() -> (bool, usize) {
     })
 }
 
-/// Searches the stored messages off the main thread. The writer may not have built the search
-/// index yet, so it is asked for first: the read's barrier then waits for it.
+/// Searches the stored messages off the main thread.
 pub(super) async fn find_messages(
     query: String,
     archived: bool,
@@ -179,8 +173,7 @@ pub(super) async fn find_messages(
     store_job(move |s| s.search(&query, MESSAGE_HITS, archived)).await
 }
 
-/// One hit's row: its thread's title, "Archived" when it is, its age, and who said what, the
-/// matched words emphasised. The thread's folder is its tooltip.
+/// Builds the row of one hit.
 fn hit_row(hit: &MessageHitRow, now: i64, home: &str) -> gtk4::ListBoxRow {
     let top = Box::builder()
         .orientation(Orientation::Horizontal)
@@ -244,8 +237,7 @@ thread_local! {
     static LAST_NOTE: RefCell<Option<&'static str>> = const { RefCell::new(None) };
 }
 
-/// Brings `item` into view in `view`, or says (over the transcript) that it is older than the
-/// history the thread shows.
+/// Brings an item into view, or says it is older than the shown history.
 pub(super) fn jump_to_hit(view: &ChatView, item: &str) {
     if view.show_item(item) {
         return;
@@ -263,7 +255,7 @@ pub(super) fn jump_to_hit(view: &ChatView, item: &str) {
 }
 
 impl AgentTerminalWindow {
-    /// Wires the section into the sidebar: a hit opens where it was said.
+    /// Wires the section into the sidebar.
     pub(super) fn connect_message_search(&self, search: &MessageSearch) {
         let obj = self.obj();
         search.toggle.connect_toggled(glib::clone!(
@@ -303,14 +295,12 @@ impl AgentTerminalWindow {
         ));
     }
 
-    /// What to search for changed (the entry, the toggle, Show Archived): the search runs again
-    /// once typing pauses, or the section goes away when there is nothing to search for.
+    /// Reacts to a change in what to search for.
     pub(super) fn message_search_changed(&self) {
         self.arm_message_search(MESSAGE_SEARCH_DEBOUNCE_MS);
     }
 
-    /// Starts a new search generation, run after `delay_ms`; with the toggle off or nothing
-    /// typed, hides the section instead.
+    /// Starts a new search generation to run after a delay.
     fn arm_message_search(&self, delay_ms: u64) -> Option<u64> {
         let sidebar = self.sidebar.borrow().clone()?;
         let search = &sidebar.messages;
@@ -340,8 +330,7 @@ impl AgentTerminalWindow {
         Some(generation)
     }
 
-    /// Runs search `generation` off the main thread, if it is still the newest; its answer is
-    /// drawn by [`Self::message_search_landed`].
+    /// Runs a search generation off the main thread if it is still the newest.
     fn run_message_search(&self, generation: u64) {
         let Some(sidebar) = self.sidebar.borrow().clone() else {
             return;
@@ -361,8 +350,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Draws what search `generation` found; false (nothing drawn) when a newer search has been
-    /// asked for since. `None` is a store read that was not made, shown as unavailable.
+    /// Draws what a search generation found.
     pub(super) fn message_search_landed(
         &self,
         generation: u64,
@@ -402,8 +390,7 @@ impl AgentTerminalWindow {
         true
     }
 
-    /// The thread list was loaded again (a thread made, renamed, archived or deleted): an
-    /// active search runs again, so its hits name what is there now.
+    /// Runs an active search again after the thread list is reloaded.
     pub(super) fn message_search_threads_changed(&self) {
         let active = self
             .sidebar
@@ -415,8 +402,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Opens (or shows) `thread` and brings its item `item` into view: at once when the thread
-    /// is built, else once its build has replayed it.
+    /// Opens a thread and brings an item into view.
     pub(super) fn open_message_hit(&self, thread: &str, item: &str) {
         if let Some(owner) = thread_owner(thread).filter(|w| w != &*self.obj()) {
             if owner.imp().is_closing() {
@@ -500,10 +486,7 @@ pub(in crate::window::imp) mod tests {
         }
     }
 
-    /// Runs the main loop until `done`, for at most `frames` frames of `widget`'s frame clock
-    /// (kept ticking meanwhile, so a slow display only makes it take longer, never cuts it
-    /// short); whether `done` came. Also bounded by a generous wall-clock limit, so a widget
-    /// that is never drawn cannot hang the test.
+    /// Runs the main loop until `done` or a frame limit.
     fn frames_until(
         widget: &impl IsA<gtk4::Widget>,
         frames: u32,
@@ -541,9 +524,7 @@ pub(in crate::window::imp) mod tests {
         );
     }
 
-    /// The whole path on the app's (in-memory) store: typing searches once typing pauses, a
-    /// newer search drops an older answer, hits are drawn as escaped text, archived hits follow
-    /// Show Archived, an unreadable index says so, and a hit opens its thread at the item.
+    /// Checks the whole message search path on the in-memory store.
     pub(crate) fn message_search_finds_and_opens_a_hit(
         window: &crate::window::AgentTerminalWindow,
     ) {
@@ -710,9 +691,7 @@ pub(in crate::window::imp) mod tests {
         imp.reload_summaries();
     }
 
-    /// On a shown window: a hit in a long thread (more items than the first paint builds) opens
-    /// the thread on that message, never at the bottom; early and recent hits alike, whether
-    /// the thread was built by the open or already was. An item the view does not hold says so.
+    /// Checks that hits open at their message in a long thread.
     pub(crate) fn hits_open_at_their_message(window: &crate::window::AgentTerminalWindow) {
         const FIRST_PAINT: usize = 30;
         let imp = window.imp();

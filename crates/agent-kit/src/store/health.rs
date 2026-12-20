@@ -20,23 +20,20 @@ pub enum QuickCheck {
     },
 }
 
-/// Never run, unreadable, a day old, or dated ahead of the clock.
+/// Returns whether a quick check is due.
 fn is_due(last: Option<&str>, now: u64) -> bool {
     last.and_then(|v| v.parse::<u64>().ok())
         .is_none_or(|last| last > now || now - last >= CHECK_EVERY_SECS)
 }
 
-/// `PRAGMA quick_check`: `["ok"]` for a sound database, else its findings.
+/// Runs `PRAGMA quick_check` and returns its findings.
 fn quick_check(conn: &Connection) -> Result<Vec<String>> {
     let mut stmt = conn.prepare("PRAGMA quick_check")?;
     let rows = stmt.query_map([], |r| r.get(0))?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
-/// Checks the store at `path` when a day has passed since the time under
-/// [`LAST_QUICK_CHECK_KEY`], which the caller records. Reads the whole database: run it off
-/// the main thread. Its connection is read-only: no upgrade, lock or permission change.
-/// `Err` when the check could not be made (the store is busy, say).
+/// Runs a quick check of the store when a day has passed since the last one.
 pub fn daily_quick_check(path: &Path, now: u64) -> Result<QuickCheck> {
     let findings = (|| -> Result<Option<Vec<String>>> {
         let conn = Connection::open_with_flags(

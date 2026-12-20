@@ -22,13 +22,10 @@ const HEADROOM_PROBE_HELP: &str = "Optional. A command that prints one number, s
 const LOW_BELOW_HELP: &str = "The probe's reading under which this server is busy, in the \
      probe's own unit, e.g. 4096";
 
-/// Fills the server list again (after an add or a removal). Weak: the list's rows hold it, and
-/// it holds the rows, so only the Add button keeps it alive.
+/// Refills the server list.
 type Refill = std::rc::Weak<dyn Fn()>;
 
-/// What "Models on the Server" says about a scan of `base` that found `models`: how many a
-/// thread can run on, which (marked when the server says one cannot call tools), and how many
-/// embedding models were left out. `Err` when there is none to chat with.
+/// Returns the "Models on the Server" summary of a scan.
 pub(super) fn scan_summary(
     base: &str,
     models: &[agent_core::provider::ModelInfo],
@@ -69,8 +66,7 @@ pub(super) fn scan_summary(
     Ok(text)
 }
 
-/// Reads `server`'s model list off the main thread, with the key its threads would use (its env
-/// file and the session's environment): the chat models, or why there are none.
+/// Reads a server's chat models off the main thread.
 async fn scan_server(server: Profile) -> Result<(String, Vec<String>), String> {
     let Some(provider) = crate::config::profile_provider(&server, Driver::Local) else {
         return Err("No server is set.".to_owned());
@@ -112,12 +108,12 @@ async fn scan_server(server: Profile) -> Result<(String, Vec<String>), String> {
 }
 
 impl AgentTerminalWindow {
-    /// The server profile `id`, as saved now (`None` once removed).
+    /// Returns the server profile `id` as saved now.
     fn server_now(&self, id: &str) -> Option<Profile> {
         self.config.borrow().profile_by_id(id).cloned()
     }
 
-    /// Applies `edit` to the server profile `id`, saves, and rescans: what is offered follows.
+    /// Applies `edit` to a server profile, saves and rescans.
     pub(super) fn edit_server(&self, id: &str, edit: impl FnOnce(&mut Profile)) {
         let changed = {
             let mut config = self.config.borrow_mut();
@@ -141,7 +137,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// The Local Model Servers group: one expandable row per server, and Add Server.
+    /// Builds the Local Model Servers group.
     pub(super) fn local_servers_group(
         &self,
         dialog: &adw::PreferencesDialog,
@@ -229,7 +225,7 @@ impl AgentTerminalWindow {
         group
     }
 
-    /// One server: its name, switch, type, address, key, models, defaults and Remove.
+    /// Builds one server's expandable row.
     fn server_row(
         &self,
         server: &Profile,
@@ -706,9 +702,7 @@ impl AgentTerminalWindow {
         row
     }
 
-    /// Headroom Probe and Low Below: a command printing one number, and the reading under which
-    /// the server counts as busy. Each row commits both (a probe needs the two), so either may be
-    /// typed first; until both are valid nothing is saved.
+    /// Builds the Headroom Probe and Low Below rows.
     fn headroom_probe_rows(
         &self,
         server: &Profile,

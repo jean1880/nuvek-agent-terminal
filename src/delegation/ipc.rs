@@ -21,7 +21,7 @@ use super::seam::{CallDispatcher, ConnId, RuntimeDir};
 
 const MAX_SOCKET_PATH: usize = 107;
 
-/// The app's delegation socket in `dir`: `delegation-<app_pid>.sock`.
+/// Returns the app's delegation socket path in `dir`.
 pub(crate) fn socket_path(dir: &RuntimeDir, app_pid: u32) -> PathBuf {
     dir.path().join(format!("delegation-{app_pid}.sock"))
 }
@@ -55,8 +55,7 @@ struct Found {
     uid: u32,
 }
 
-/// Only a socket (not a symlink) owned by `our_uid` is removed; anything else refuses the bind,
-/// since it is not ours to delete and cannot be a leftover of this app.
+/// Decides whether a leftover socket may be removed.
 fn leftover_verdict(found: Option<Found>, our_uid: u32) -> Result<Leftover, String> {
     let Some(f) = found else {
         return Ok(Leftover::Absent);
@@ -82,9 +81,7 @@ fn lstat(path: &Path) -> Result<Option<std::fs::Metadata>, String> {
 }
 
 impl IpcServer {
-    /// Binds `dir/delegation-<app_pid>.sock` (`0600` inside the `0700` runtime directory) and
-    /// starts accepting on the main context. A stale socket of ours is removed first; a symlink,
-    /// a non-socket or another user's socket at that path refuses the bind.
+    /// Binds the delegation socket and starts accepting connections.
     pub(crate) fn bind(
         dir: &RuntimeDir,
         app_pid: u32,
@@ -147,7 +144,7 @@ impl IpcServer {
         &self.path
     }
 
-    /// Sends `revoked` with `error`, flushes (at most the write deadline), then closes.
+    /// Revokes a connection with `error`, flushes it and closes it.
     pub(crate) fn revoke(&self, conn: ConnId, error: ToolError) {
         let found = self.conns.borrow().get(&conn).cloned();
         if let Some(c) = found {
@@ -155,8 +152,7 @@ impl IpcServer {
         }
     }
 
-    /// Stops accepting, removes the socket, and revokes every connection with `error` (each
-    /// flushes its `revoked` frame within the write deadline, then closes).
+    /// Stops accepting, removes the socket and revokes every connection.
     pub(crate) fn close_all(&self, error: ToolError) {
         self.shut.set(true);
         self.listener.close();
@@ -167,7 +163,7 @@ impl IpcServer {
         }
     }
 
-    /// (all connections, unauthenticated connections).
+    /// Returns the counts of all and unauthenticated connections.
     #[cfg(test)]
     pub(crate) fn counts(&self) -> (u32, u32) {
         let usage = self.usage();
@@ -190,7 +186,7 @@ impl IpcServer {
         ConnId(id)
     }
 
-    /// Removes the socket file, only if it is still the one this server made.
+    /// Removes the socket file if it is still the one this server made.
     fn unlink(&self) {
         if self.unlinked.replace(true) {
             return;
@@ -224,7 +220,7 @@ fn spawn_accept_loop(weak: Weak<IpcServer>, listener: gio::SocketListener) {
     });
 }
 
-/// Admits one accepted connection, or closes it at once if shutting down or past the pre-auth cap.
+/// Admits one accepted connection or closes it.
 fn accept(server: &Rc<IpcServer>, io: gio::SocketConnection) {
     if server.shut.get() {
         let peer = conn::peer_facts(&io);

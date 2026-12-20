@@ -18,9 +18,7 @@ pub struct SpendData {
     pub rows: Vec<SpendRow>,
 }
 
-/// The local calendar day of `at_ms` (epoch milliseconds), from the C library's local time (the
-/// same `TZ` and zone file the rest of the desktop uses). A time the library cannot convert
-/// falls back to its UTC day.
+/// Returns the local calendar day of a time in epoch milliseconds.
 pub fn local_day(at_ms: i64) -> DayKey {
     let secs = at_ms.div_euclid(1000);
     let Some(t) = libc::time_t::try_from(secs).ok() else {
@@ -62,12 +60,12 @@ WHERE json_extract(e.envelope_json, '$.event.type') = 'turn_completed' AND {filt
     AND +e.at > 0 -- 0: an imported turn of unknown time; `+` keeps it out of index choice
 ORDER BY e.at, e.seq";
 
-/// The live threads' turns from `?1` (epoch milliseconds) on.
+/// Builds the query for the live threads' turns.
 pub(crate) fn live_turns_sql() -> String {
     TURNS_SQL.replace("{filter}", "e.at >= ?1")
 }
 
-/// The turns of the threads named in `?1` (a JSON array), read through `events_turn_ends`.
+/// Builds the query for the turns of the threads being deleted.
 fn deleted_turns_sql() -> String {
     TURNS_SQL.replace(
         "{filter}",
@@ -86,8 +84,7 @@ SELECT e.seq,
 FROM events e
 WHERE e.thread_id = ?1 AND json_extract(e.envelope_json, '$.event.type') = 'turn_completed'";
 
-/// A stored turn's cost, when it may be shown or summed: a real amount, stored above `cost_from`
-/// (below it, a running total), and not a free profile's (which prices nothing anyone pays).
+/// Returns a stored turn's cost when it may be shown or summed.
 fn trusted_cost(cost: Option<f64>, billing: Billing, seq: i64, cost_from: i64) -> Option<f64> {
     cost.filter(|c| c.is_finite() && *c >= 0.0 && seq > cost_from && billing != Billing::Free)
 }
@@ -102,8 +99,7 @@ fn turn_usage_of(tokens: Usage, cost_usd: Option<f64>) -> TurnUsage {
     }
 }
 
-/// What one stored turn-completed event used, as delegation reports it. `cost_from` is
-/// [`Store::spend_cost_from`].
+/// Reads what one stored turn-completed event used.
 pub(super) fn turn_usage(
     seq: i64,
     usage: Option<&Usage>,
@@ -147,11 +143,10 @@ fn turn(r: &rusqlite::Row<'_>) -> rusqlite::Result<Turn> {
     })
 }
 
-/// A worker's backing thread as its delegation rows named it: its root thread's folder and its
-/// own profile. Read before a delete removes those rows.
+/// Maps a worker's backing thread to its root thread's folder and profile.
 type Delegated = HashMap<String, (String, String)>;
 
-/// A stored count; `None` when the turn gave none.
+/// Reads a stored count, if the turn gave one.
 fn reported(value: Option<i64>) -> Option<u64> {
     value.and_then(|v| u64::try_from(v).ok())
 }
@@ -164,9 +159,7 @@ const FORGET_WARNINGS_SQL: &str = "DELETE FROM meta
      WHERE key >= 'spend_warned:' AND key < 'spend_warned;' AND key NOT IN (?1, ?2)";
 
 impl Store {
-    /// Records where trusted turn costs begin ([`SPEND_COST_FROM_KEY`]), once: the store writer
-    /// calls it first thing, and the Spending dialog's first write again in case that failed.
-    /// When the key exists this is one read and takes no write lock.
+    /// Records where trusted turn costs begin, once.
     pub fn ensure_spend_cost_marker(&self) -> Result<()> {
         if self.meta(SPEND_COST_FROM_KEY)?.is_some() {
             return Ok(());
@@ -182,8 +175,7 @@ impl Store {
         tx.commit()
     }
 
-    /// The `seq` above which a turn's cost is trusted. With no key yet (the writer could not
-    /// record it) or an unreadable one, none is: a running total is never summed.
+    /// Returns the `seq` above which a turn's cost is trusted.
     pub(super) fn spend_cost_from(&self) -> Result<i64> {
         Ok(match self.meta(SPEND_COST_FROM_KEY)? {
             None => {
@@ -197,12 +189,7 @@ impl Store {
         })
     }
 
-    /// What `worker`'s completed turns used: every turn of its hidden backing thread, whatever
-    /// process ran it. `None` for a worker with no backing thread (or no such worker). Deleting
-    /// that thread removes the worker with it, in the transaction that folds these turns into
-    /// `spend_ledger`, so a worker that can be asked about still has all of them. A count sums
-    /// the turns that reported it. The cost sums the trusted ones and is `None` when there are
-    /// none, or when they are billed in different ways (kinds of spend are never added).
+    /// Returns what a worker's completed turns used.
     pub fn delegation_worker_usage(&self, worker: &str) -> Result<Option<WorkerUsage>> {
         let thread: Option<String> = self
             .conn
@@ -257,15 +244,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// Every completed turn from `since_ms` on, of the threads in the store and (from the day
-    /// `since_ms` falls on) of deleted ones, one [`SpendRow`] per live turn and per ledger row.
-    /// `day_of` names a time's local day ([`local_day`]; a test passes a fixed offset). A
-    /// delegated worker's turns are counted under its root thread's folder. A read only: make
-    /// sure of the index first ([`Store::ensure_spend_index`], a write, through the writer).
-    ///
-    /// The marker, the live turns and the ledger are read in one read transaction (one WAL
-    /// snapshot), so a delete committed meanwhile is seen whole or not at all: never both as
-    /// events and as its ledger rows.
+    /// Reads every completed turn from `since_ms` on as spend rows.
     pub fn spend_rows(&self, since_ms: i64, day_of: &dyn Fn(i64) -> DayKey) -> Result<SpendData> {
         let snapshot = self.scope(rusqlite::TransactionBehavior::Deferred)?;
         let data = self.spend_rows_in(since_ms, day_of)?;
@@ -329,13 +308,7 @@ impl Store {
         Ok(data)
     }
 
-    /// The budget warnings due as of `now_ms`, each given once a period: what today and this
-    /// month spent in real money (metered turns, deleted threads' included; never extra usage,
-    /// whose unit is not confirmed), against `budget`, above the level
-    /// already warned of in that period (kept in `meta` under [`BudgetPeriod::meta_key`], so a
-    /// restart does not warn again). The levels due are recorded in the same transaction that
-    /// read them, so two checks never both warn. Keys of past periods are removed. A write:
-    /// run it through the store writer.
+    /// Returns the budget warnings due as of `now_ms`.
     pub fn spend_budget_check(
         &self,
         now_ms: i64,
@@ -368,8 +341,7 @@ impl Store {
         })
     }
 
-    /// Current warning state, independent of the once-per-period notification latch. Schedules
-    /// must still see an exceeded warning after a restart or after a warning was delivered.
+    /// Returns the current budget warning state.
     pub fn spend_budget_reached(
         &self,
         now_ms: i64,
@@ -397,8 +369,7 @@ impl Store {
         }))
     }
 
-    /// The backing threads of the delegation tree `thread` belongs to, with their root thread's
-    /// folder and their own profile: read before a delete releases those rows.
+    /// Reads the backing threads of a thread's delegation tree before a delete.
     pub(super) fn spend_delegated_before_delete(&self, thread: &str) -> Result<Delegated> {
         let mut stmt = self.conn.prepare(
             "SELECT w.backing_thread_id, rt.cwd, w.profile_id
@@ -415,9 +386,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// Adds `threads`' completed turns to `spend_ledger`, by their own local day, inside the
-    /// caller's delete transaction (before their rows and per-thread metadata go). `delegated`
-    /// is what [`Store::spend_delegated_before_delete`] read.
+    /// Adds the deleted threads' completed turns to the spend ledger.
     pub(super) fn fold_spend_for_delete(
         &self,
         threads: &[&str],
@@ -479,8 +448,7 @@ impl Store {
     }
 }
 
-/// The row a turn counts as; `None` when it names no agent. `delegated`, for a fold, overrides
-/// the attribution the joins found (the delegation rows may be gone by then).
+/// Builds the spend row a turn counts as.
 fn spend_row(
     t: Turn,
     cost_from: i64,
@@ -716,8 +684,7 @@ mod tests {
         assert!(data.rows.iter().all(|r| r.billing == Billing::Unknown));
     }
 
-    /// A turn stamped with its model and billing is read with them (its own model over the
-    /// provider thread's current one); one stored before the stamp reads as unknown billing.
+    /// Checks that a stamped turn keeps its model and billing and an old one reads unknown.
     #[test]
     fn a_stamped_turn_keeps_its_model_and_billing_and_an_old_one_reads_unknown() {
         let s = store();
@@ -782,8 +749,7 @@ mod tests {
             .expect("date it");
     }
 
-    /// Each level is warned of once a period, across restarts of the store; only metered
-    /// turns count, and a new day warns again.
+    /// Checks that a budget level is warned of once a period across restarts.
     #[test]
     fn budget_warning_once_per_period_across_restarts() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -841,8 +807,7 @@ mod tests {
             .is_empty());
     }
 
-    /// The adapter stores each turn's own cost (the running total 0.0173, 0.0259, 0.0553 becomes
-    /// 0.0173, 0.0086, 0.0294): summing them gives the process's total once, never again.
+    /// Checks that per-turn costs sum to the process total once.
     #[test]
     fn per_turn_costs_sum_to_the_process_total_once() {
         let s = store();
@@ -855,8 +820,7 @@ mod tests {
         assert!((total_cost(&data) - 0.0553).abs() < 1e-9);
     }
 
-    /// Costs stored before the store first ran with per-turn costs were the process's running
-    /// total: their turns count tokens only, and are counted as withheld.
+    /// Checks that costs stored before the marker are withheld, never summed.
     #[test]
     fn costs_stored_before_the_marker_are_withheld_never_summed() {
         let s = store();
@@ -945,8 +909,7 @@ mod tests {
         assert!(late.rows.is_empty());
     }
 
-    /// A delete committed by another connection between the read of the live turns and the
-    /// read of the ledger is not seen by either: the reads share one snapshot.
+    /// Checks that a delete between the reads is never counted twice.
     #[test]
     fn a_delete_between_the_reads_is_never_counted_twice() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1079,8 +1042,7 @@ mod tests {
         assert_eq!(ledger_rows(&s), 1, "nothing was folded for it");
     }
 
-    /// A tree whose worker `w_kidworker` has run no turn: (store, its backing thread and provider
-    /// thread, the root thread).
+    /// Builds a store with a tree whose worker has run no turn.
     fn worker(driver: &str) -> (Store, String, String, String) {
         let s = store();
         s.ensure_outcome_index().expect("index");

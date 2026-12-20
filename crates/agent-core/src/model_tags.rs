@@ -43,10 +43,7 @@ impl Headroom {
     }
 }
 
-/// The headroom `windows` leave, read `age_s` seconds ago: `exhausted` when any window is at
-/// [`EXHAUSTED`] or more, `low` at [`LOW`] or more, else `ok`. `unknown` when there is no
-/// window, no age (never read, or a timestamp in the future), or the reading is older than
-/// `max_age_s`. Non-finite shares are ignored.
+/// Returns the headroom the quota windows leave.
 pub fn headroom(windows: &[QuotaWindow], age_s: Option<i64>, max_age_s: i64) -> Headroom {
     match load(windows, age_s, max_age_s) {
         None => Headroom::Unknown,
@@ -56,10 +53,7 @@ pub fn headroom(windows: &[QuotaWindow], age_s: Option<i64>, max_age_s: i64) -> 
     }
 }
 
-/// How loaded the agent's plan is, to rank agents by: the fullest window's share used (or, when
-/// windows carry distinct `group` buckets, the least-loaded group's fullest window bounded below by
-/// any ungrouped window), clamped to 0.0–1.0. `None` exactly when [`headroom`] is `unknown` (no
-/// finite window, no age, or a reading older than `max_age_s`).
+/// Returns how loaded the agent's plan is.
 pub fn load(windows: &[QuotaWindow], age_s: Option<i64>, max_age_s: i64) -> Option<f64> {
     match age_s {
         Some(age) if (0..=max_age_s).contains(&age) => {}
@@ -102,9 +96,7 @@ pub fn load(windows: &[QuotaWindow], age_s: Option<i64>, max_age_s: i64) -> Opti
         .map(|u| u.clamp(0.0, 1.0))
 }
 
-/// A `match` pattern: case-insensitive, `*` matches any run of characters (none included).
-/// Contract v1 names the forms `id`, `pre*`, `*suf` and `*infix*`; a `*` anywhere else works the
-/// same way (`gpt-6*-sol`). No other character is special.
+/// A case-insensitive model-name pattern with `*` wildcards.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pattern {
     pieces: Vec<String>,
@@ -121,7 +113,7 @@ impl Pattern {
         }
     }
 
-    /// The pattern as written, lowercased.
+    /// Returns the pattern as written, lowercased.
     pub fn text(&self) -> String {
         self.pieces.join("*")
     }
@@ -190,8 +182,7 @@ pub struct ModelTags {
 pub const MAX_LADDER: usize = 16;
 pub const MAX_EFFORT_NAME_BYTES: usize = 32;
 
-/// The tag file's optional `effort_policy`: the effort scale from least to most, the effort each
-/// tier should start on, and the efforts only chosen on purpose (they multiply quota burn).
+/// The tag file's optional effort policy.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffortPolicy {
     pub ladder: Vec<String>,
@@ -201,8 +192,7 @@ pub struct EffortPolicy {
     pub reserved: Vec<String>,
 }
 
-/// One model's effort per tier under the policy ([`effort_for`]); `None` when it has no efforts
-/// or the policy names none for that tier.
+/// One model's effort per tier.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EffortFor {
     pub fast: Option<String>,
@@ -210,10 +200,7 @@ pub struct EffortFor {
     pub deep: Option<String>,
 }
 
-/// `wanted` as `offered` allows it, among the offered efforts that are not reserved: `wanted`
-/// itself; else the highest one below it on the ladder; else the lowest one (by the ladder, then
-/// the model's own order for efforts off the ladder). `None` when nothing is offered, or only
-/// reserved efforts are: a reserved effort is never recommended, even when the policy names one.
+/// Clamps a wanted effort to one the model offers.
 pub fn clamp_effort(policy: &EffortPolicy, wanted: &str, offered: &[String]) -> Option<String> {
     let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
     let usable: Vec<&String> = offered
@@ -241,8 +228,7 @@ pub fn clamp_effort(policy: &EffortPolicy, wanted: &str, offered: &[String]) -> 
         .or_else(|| usable.first().map(|e| (*e).clone()))
 }
 
-/// The effort each tier should spawn `offered`'s model with under `policy`; `None` when no tier
-/// gets one (the model offers no effort, or none it may be given).
+/// Returns the effort each tier should spawn a model with.
 pub fn effort_for(policy: &EffortPolicy, offered: &[String]) -> Option<EffortFor> {
     let tier = |wanted: &Option<String>| {
         wanted
@@ -296,7 +282,7 @@ fn effort_policy(v: &Value) -> Option<EffortPolicy> {
     })
 }
 
-/// `s` cut to at most `max` bytes on a character boundary, owned.
+/// Cuts `s` to at most `max` bytes on a character boundary.
 fn cut(s: &str, max: usize) -> String {
     truncate_bytes(s, max).to_owned()
 }
@@ -350,8 +336,7 @@ fn entry(v: &Value) -> Option<TagEntry> {
     })
 }
 
-/// Reads a tag file. `Err` says why it was refused: not JSON, not an object, another version,
-/// or no `models` array.
+/// Parses a tag file.
 pub fn parse(json: &str) -> Result<ModelTags, String> {
     let v: Value = serde_json::from_str(json).map_err(|e| format!("not valid JSON: {e}"))?;
     if !v.is_object() {
@@ -394,7 +379,7 @@ pub fn parse(json: &str) -> Result<ModelTags, String> {
 
 const BUILT_IN_JSON: &str = include_str!("model_tags_default.json");
 
-/// [`BUILT_IN_JSON`], read. Empty only if it failed to parse, which its test rules out.
+/// Returns the built-in tags.
 pub fn built_in() -> ModelTags {
     parse(BUILT_IN_JSON)
         .unwrap_or_default()
@@ -402,7 +387,7 @@ pub fn built_in() -> ModelTags {
 }
 
 impl ModelTags {
-    /// These tags with every entry marked as read from `source`.
+    /// Marks every entry as read from `source`.
     pub fn tagged(mut self, source: TagSource) -> ModelTags {
         for e in &mut self.entries {
             e.source = source;
@@ -410,8 +395,7 @@ impl ModelTags {
         self
     }
 
-    /// These tags (a user's file) over `base` (the built-in ones): their entries are looked up
-    /// first, their vocabulary and effort policy win, and `base` fills in what they leave out.
+    /// Layers these tags over the built-in ones.
     pub fn over(self, base: ModelTags) -> ModelTags {
         let mut vocabulary = base.vocabulary;
         vocabulary.extend(self.vocabulary);
@@ -424,15 +408,12 @@ impl ModelTags {
         }
     }
 
-    /// The first entry, in file order, whose pattern matches `id` and whose driver (if any) is
-    /// `driver`.
+    /// Returns the first entry matching a driver and model id.
     pub fn lookup(&self, driver: Driver, id: &str) -> Option<&TagEntry> {
         self.lookup_for(driver, id, None)
     }
 
-    /// [`Self::lookup`] for a model of the profile `profile`. Layers rank user, file, built-in;
-    /// within a layer an entry scoped to this profile beats one with no profile. An entry scoped
-    /// to another profile never matches, and with no `profile` given only unscoped entries do.
+    /// Looks up an entry for a model of a given profile.
     pub fn lookup_for(&self, driver: Driver, id: &str, profile: Option<&str>) -> Option<&TagEntry> {
         let fits = |e: &&TagEntry| e.driver.is_none_or(|d| d == driver) && e.pattern.matches(id);
         [TagSource::User, TagSource::File, TagSource::BuiltIn]
@@ -454,13 +435,12 @@ impl ModelTags {
             })
     }
 
-    /// [`Self::lookup`] for a catalogue model. An alias with no entry of its own (Claude's
-    /// `default`) is looked up as the model its description names first ("Sonnet 5.5 · …").
+    /// Looks up an entry for a catalogue model.
     pub fn lookup_model(&self, model: &CatalogModel) -> Option<&TagEntry> {
         self.lookup_model_for(model, None)
     }
 
-    /// [`Self::lookup_model`] for a model listed by the profile `profile`.
+    /// Looks up an entry for a catalogue model of a given profile.
     pub fn lookup_model_for(
         &self,
         model: &CatalogModel,
@@ -483,8 +463,7 @@ impl ModelTags {
 mod tests {
     use super::*;
 
-    /// With no tag file, every agent's model families still carry a tier and tags, and there is
-    /// an effort policy: delegation can choose on any install.
+    /// Checks that the built-in tags cover every agent's families.
     #[test]
     fn the_built_in_tags_cover_every_agents_families() {
         let tags = parse(BUILT_IN_JSON).expect("the built-in tags parse");
@@ -506,8 +485,7 @@ mod tests {
         }
     }
 
-    /// A user's file goes over the built-in tags: its entries are found first and its
-    /// vocabulary wins, while what it leaves out still comes from the built-in ones.
+    /// Checks that a user's tags go over the built-in ones.
     #[test]
     fn a_users_tags_go_over_the_built_in_ones() {
         let user = parse(
@@ -527,8 +505,7 @@ mod tests {
         );
     }
 
-    /// The three layers: the user's entry is found first, then the shared file's, then the
-    /// built-in one, and each says where it came from. A `local` driver is accepted.
+    /// Checks that each entry reports the layer it came from.
     #[test]
     fn each_entry_reports_the_layer_it_came_from() {
         let layer = |json: &str, source| parse(json).expect("layer").tagged(source);
@@ -554,8 +531,7 @@ mod tests {
         assert_eq!(TagSource::BuiltIn.as_str(), "built_in");
     }
 
-    /// A profile-scoped entry beats an unscoped one of the same layer for its own profile only;
-    /// a layer above still beats a scoped entry below it.
+    /// Checks that a profile-scoped entry wins for its own profile within a layer.
     #[test]
     fn a_profile_scoped_entry_wins_for_its_profile_within_its_layer() {
         let layer = |json: &str, source| parse(json).expect("layer").tagged(source);
@@ -839,7 +815,7 @@ mod tests {
         );
     }
 
-    /// No effort for any tier is `None`, not an object of nulls.
+    /// Checks that a model with no eligible effort has no effort-for.
     #[test]
     fn a_model_with_no_eligible_effort_has_no_effort_for() {
         assert_eq!(effort_for(&policy(), &[]), None);
@@ -866,8 +842,7 @@ mod tests {
         );
     }
 
-    /// A reserved effort is never recommended, even when the policy names it for a tier and the
-    /// model offers it exactly.
+    /// Checks that a reserved effort is never recommended.
     #[test]
     fn a_reserved_effort_named_by_the_policy_is_still_never_recommended() {
         let greedy = EffortPolicy {

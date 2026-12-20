@@ -40,15 +40,14 @@ use crate::window::sidebar_model::{
 };
 use agent_core::limit_wait::{LimitRecord, LimitWait, Step, Window as LimitWindow};
 
-/// Removes every row of `list`, and only rows: an open thread menu is also the list's child, and
-/// `remove` refuses it, so walking `first_child` would never end.
+/// Removes every row of `list`.
 fn clear_rows(list: &gtk4::ListBox) {
     while let Some(row) = list.row_at_index(0) {
         list.remove(&row);
     }
 }
 
-/// An agent's quota windows as a usage-limit wait reads them, keyed by group and label.
+/// Returns an agent's quota windows keyed by group and label.
 fn limit_windows(windows: &[agent_core::event::QuotaWindow]) -> Vec<LimitWindow> {
     windows
         .iter()
@@ -60,9 +59,7 @@ fn limit_windows(windows: &[agent_core::event::QuotaWindow]) -> Vec<LimitWindow>
         .collect()
 }
 
-/// Whose usage limit a thread's events on `driver` come from: the agent, on the model server its
-/// running process was launched on ([`ChatSession::launched_server`]), never the server the live
-/// configuration now gives its profile. No session yet: the vendor's.
+/// Returns whose usage limit a thread's events on `driver` come from.
 fn limit_source(
     driver: Driver,
     session: Option<&ChatSession>,
@@ -73,8 +70,7 @@ fn limit_source(
     }
 }
 
-/// When the limit a refusal reports resets (epoch seconds), when it says: only a rate limit
-/// names a time.
+/// Returns when the limit a refusal reports resets.
 fn limit_reset_of(event: &Event) -> Option<i64> {
     match event {
         Event::RateLimited { resets_at, .. } => resets_at.as_deref().and_then(reset_epoch),
@@ -84,7 +80,7 @@ fn limit_reset_of(event: &Event) -> Option<i64> {
 
 const OPEN_THREADS_KEY: &str = "open_threads";
 
-/// A successful load still waits for the scan's answer; a failed load drops a parked switch.
+/// Returns whether a pending switch is kept after a load.
 fn keep_pending_switch(read_ok: bool, own: &Availability) -> bool {
     read_ok && matches!(own, Availability::Detecting)
 }
@@ -97,9 +93,7 @@ pub(super) enum SwitchRoute {
     Rebind,
 }
 
-/// [`SwitchRoute`] for a thread with or without a session, its page `building` or not, and its
-/// own agent `own`. A build in flight read the thread for its old agent, so a rebind waits for
-/// it (the build applies the parked switch when it finds the agent unavailable).
+/// Returns the switch route for a thread.
 pub(super) fn switch_route(has_session: bool, building: bool, own: &Availability) -> SwitchRoute {
     match (has_session, own) {
         (true, _) => SwitchRoute::Live,
@@ -109,12 +103,7 @@ pub(super) fn switch_route(has_session: bool, building: bool, own: &Availability
     }
 }
 
-/// Moves `thread`, which no session runs, from `from` to `target` in the store, in one
-/// transaction: a new provider thread for `target` with no native session and `model` (else the
-/// agent's default), made active, then the thread's budgeted, redacted handoff
-/// ([`build_handoff`]) and its notice ([`crate::chat::session::switched_handoff_events`]), for
-/// the new agent's session to re-arm. Another agent's native id or model is never carried.
-/// Returns the handoff (carrying nothing for a thread with no messages).
+/// Moves a thread that no session runs to another agent in the store.
 fn rebind_thread(
     store: &Store,
     thread: &str,
@@ -145,7 +134,7 @@ pub(super) fn scan_generation_for_test() -> u64 {
     SCAN_GENERATION.with(std::cell::Cell::get)
 }
 
-/// Resolve weak owners and discard expired entries rather than retaining a dead window.
+/// Resolves weak owners and discards expired entries.
 fn registry_owner<W, O>(
     registry: &mut HashMap<String, W>,
     thread: &str,
@@ -158,8 +147,7 @@ fn registry_owner<W, O>(
     owner
 }
 
-/// A thread's saved prompts, read from the settings at every look (so a hand edit of the file
-/// applies at once), and its diff panel's focused file.
+/// A thread's saved prompts and its diff panel's focused file.
 struct ThreadPrompts {
     thread: String,
 }
@@ -320,8 +308,7 @@ fn write_latest_layout(writes: &LayoutWrites, store: &Store) -> agent_kit::store
     Ok(())
 }
 
-/// The queued placeholder captures the newest value on the writer, so a close barrier always
-/// includes it. No main-loop completion callback or blocking waiter submits a later snapshot.
+/// Queues the open-thread layout on the writer.
 fn queue_open_layout(
     writer: &StoreWriter,
     writes: &LayoutWrites,
@@ -353,14 +340,7 @@ fn window_layout(
     (!closing || !any_live_window).then(|| serde_json::json!({"open": open, "selected": selected}))
 }
 
-/// Shows only the selected page's content. `AdwTabView` merely unmaps an unselected page, and
-/// GTK still restyles unmapped widgets on every window-wide change (focus in and out, a monitor
-/// or scale change while resizing); invisible ones it skips. Profiled on a resize: 74% of the
-/// main thread restyling every open thread's widgets. Measured on focus changes with 8 threads:
-/// 35 ms a frame, 16 ms with the hidden ones invisible (`idle_cost_of_open_threads`).
-///
-/// An invisible page also measures nothing, so the window's minimum size is the shown page's,
-/// not the largest of every open page's.
+/// Shows only the selected page's content.
 fn show_only_selected(view: &adw::TabView) {
     let selected = view.selected_page();
     for i in 0..view.n_pages() {
@@ -369,26 +349,16 @@ fn show_only_selected(view: &adw::TabView) {
     }
 }
 
-/// Each page's focused widget when it was last left, for [`wire_page_visibility`].
+/// Each page's focused widget when it was last left.
 type LastFocus = Rc<RefCell<Vec<(glib::WeakRef<adw::TabPage>, glib::WeakRef<gtk4::Widget>)>>>;
 
-/// Whether `widget` is `page`'s content or inside it.
+/// Returns whether `widget` is `page`'s content or inside it.
 fn in_page(widget: &gtk4::Widget, page: &adw::TabPage) -> bool {
     let child = page.child();
     widget == &child || widget.is_ancestor(&child)
 }
 
-/// Keeps only the selected page visible ([`show_only_selected`]): on selection, and on a page
-/// attached (new, or dragged in from another window, hidden there as an unselected page).
-///
-/// It also does what `AdwTabView` does for focus, which a hidden page defeats. `AdwTabView`
-/// moves focus into a newly selected page before it notifies the selection, while that page is
-/// still invisible, so the move fails; hiding the page left then drops its focus, and GTK moves
-/// it to the window's first focusable widget (a header button, the sidebar). So when focus was
-/// in the page left, it is remembered for that page, and the page shown gets back the widget it
-/// last had (or its first focusable one) once laid out. A page that refocuses itself on show (a
-/// thread's composer) is left alone, as is focus outside the pages (the sidebar a page was
-/// picked from).
+/// Keeps only the selected page visible.
 fn wire_page_visibility(tab_view: &adw::TabView) {
     tab_view.connect_page_attached(|view, _, _| show_only_selected(view));
     let memory = LastFocus::default();
@@ -438,7 +408,7 @@ fn wire_page_visibility(tab_view: &adw::TabView) {
     });
 }
 
-/// Both shapes are written so an older build can still reopen every thread.
+/// Builds the saved open-thread layout.
 fn saved_open_threads(
     windows: &[serde_json::Value],
     selected: Option<String>,
@@ -460,8 +430,7 @@ const REPLAY_LIMIT: usize = 50_000;
 const ACCOUNT_REFRESH: std::time::Duration = std::time::Duration::from_secs(600);
 pub(super) const SIDEBAR_COLLAPSE_SP: f64 = 720.0;
 
-/// The "stop and switch?" question: its heading and body, for a thread titled `title` moving to
-/// `driver` while work would be cut short.
+/// Builds the stop-and-switch question's heading and body.
 pub(super) fn switch_warning(title: &str, driver: Driver) -> (String, String) {
     let agent = driver.info().label;
     let subject = thread_subject(title);
@@ -475,22 +444,19 @@ pub(super) fn switch_warning(title: &str, driver: Driver) -> (String, String) {
     )
 }
 
-/// What closing a thread page would lose (the row's X, archive, the window): its running work
-/// ([`ChatTab::busy`]), its unsent draft, or both.
+/// What closing a thread page would lose.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct CloseReasons {
     pub(super) busy: bool,
     pub(super) draft: bool,
 }
 
-/// Why closing a thread must ask first; `None` when nothing would be lost. A draft is its own
-/// reason, beside `busy`, which stays about work alone.
+/// Returns why closing a thread must ask first, if anything.
 pub(super) fn close_reasons(busy: bool, draft: bool) -> Option<CloseReasons> {
     (busy || draft).then_some(CloseReasons { busy, draft })
 }
 
-/// Whether a thread has a message the user wrote that no agent got: the composer's draft, or
-/// messages held for a switch (`held`), which an empty composer does not show.
+/// Returns whether a thread has a message no agent got.
 fn unsent_message(draft: bool, held: bool) -> bool {
     draft || held
 }
@@ -504,8 +470,7 @@ fn thread_subject(title: &str) -> String {
     }
 }
 
-/// The question before closing (or archiving) one thread: its heading, body and the label of the
-/// destructive answer.
+/// Builds the question before closing or archiving one thread.
 pub(super) fn close_question(title: &str, reasons: CloseReasons) -> (String, String, &'static str) {
     let subject = thread_subject(title);
     match (reasons.busy, reasons.draft) {
@@ -534,8 +499,7 @@ pub(super) fn close_question(title: &str, reasons: CloseReasons) -> (String, Str
     }
 }
 
-/// The window-close question for the threads that would lose something, as (title, reasons):
-/// its heading, body and the label of the destructive answer. `None` when the list is empty.
+/// Builds the window-close question for threads that would lose something.
 pub(super) fn window_close_question(
     threads: &[(String, CloseReasons)],
 ) -> Option<(String, String, &'static str)> {
@@ -577,9 +541,7 @@ pub(super) fn window_close_question(
     })
 }
 
-/// What a discarded blank thread is recreated from (its toast's Undo), fixed when it was
-/// discarded: its agent, folder, profile, worktree, model, effort and mode (never dangerous
-/// permissive mode, which ends with its agent).
+/// What a discarded blank thread is recreated from.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct DiscardedThread {
     driver: Driver,
@@ -592,8 +554,7 @@ pub(super) struct DiscardedThread {
 }
 
 impl DiscardedThread {
-    /// The thread to create again: the same folder (refused if it is gone, never replaced) and
-    /// the same choices, through the ordinary creation path.
+    /// Returns the thread to create again.
     pub(super) fn new_thread(&self) -> NewThread {
         NewThread {
             dir: Some(self.dir.clone()),
@@ -616,10 +577,7 @@ pub(super) struct StoredChoices {
 }
 
 impl DiscardedThread {
-    /// Fills in from the store what the page could not say. `live`: the page had a session, so
-    /// its model is the session's (`None` meaning the agent's own) and is kept. Without one the
-    /// model is the stored one, and a profile, worktree or mode the page does not know yet (it
-    /// closed before it was built) is the stored one too.
+    /// Fills in from the store what the page could not say.
     pub(super) fn with_stored(mut self, stored: StoredChoices, live: bool) -> Self {
         if live {
             return self;
@@ -632,9 +590,7 @@ impl DiscardedThread {
     }
 }
 
-/// The [`DiscardedThread`] a blank thread page leaves: what its session runs with, else what
-/// the page knows; `true` with it when it had a session. What the page cannot say is read from
-/// the store as the thread is deleted ([`DiscardedThread::with_stored`]).
+/// Builds the discarded-thread record a blank page leaves.
 fn discarded_thread(tab: &TabState, chat: &ChatTab) -> (DiscardedThread, bool) {
     let session = chat.slot.get();
     let spec = DiscardedThread {
@@ -664,9 +620,7 @@ pub(super) enum WriteNotice {
 
 const STORE_LATE: &str = "the thread store did not answer in time (it may still be saved)";
 
-/// The notice for an archive (`archived`) or its undo, once written. `stopped`: archiving closed
-/// the thread mid-turn, which Undo cannot resume, so the toast says so (and Undo only brings the
-/// thread back into the list).
+/// Builds the notice for an archive or its undo.
 pub(super) fn archive_notice(
     archived: bool,
     stopped: bool,
@@ -707,8 +661,7 @@ pub(super) fn archive_notice(
     }
 }
 
-/// The notice for a delete, once written. `stopped`: the thread's page was open, so its agent
-/// was stopped before the write, whatever became of it.
+/// Builds the notice for a delete.
 pub(super) fn delete_notice(stopped: bool, outcome: Option<Result<(), String>>) -> WriteNotice {
     match outcome {
         Some(Ok(())) => WriteNotice::Toast {
@@ -731,9 +684,7 @@ pub(super) fn delete_notice(stopped: bool, outcome: Option<Result<(), String>>) 
     }
 }
 
-/// The folder a thread's sidebar row groups under, and whether it is on another machine: a
-/// remote thread's `alias:/path`, a local one's folder. A stored `ssh://` value that cannot be
-/// read is shown as stored, still as remote: it is never taken for a local folder.
+/// Returns a thread's sidebar folder label and whether it is remote.
 pub(super) fn thread_folder_label(cwd: &str) -> (String, bool) {
     match agent_core::remote::ThreadFolder::parse(cwd) {
         Ok(agent_core::remote::ThreadFolder::Remote(folder)) => (folder.title(), true),
@@ -742,8 +693,7 @@ pub(super) fn thread_folder_label(cwd: &str) -> (String, bool) {
     }
 }
 
-/// What a thread with no session yet says of itself: its agent's own capabilities, less what
-/// another machine takes away when `remote` (Codex's images: [`agent_core::remote::takes_images`]).
+/// Returns the status of a thread with no session yet.
 pub(super) fn unstarted_status(
     driver: Driver,
     model: Option<String>,
@@ -777,8 +727,7 @@ fn approval_notification_id(thread: &str) -> String {
     format!("approval-{thread}")
 }
 
-/// The desktop notification id for a thread whose turn finished (one per thread, so two
-/// threads finishing never collapse into a notification that opens only the last).
+/// Returns the desktop notification id for a finished turn.
 fn turn_notification_id(thread: &str) -> String {
     format!("turn-{thread}")
 }
@@ -811,8 +760,7 @@ impl ChatTab {
     pub(super) fn answer_source_blocked(&self) -> bool {
         self.holds_work()
     }
-    /// Whether closing this thread would cut work short. The one place the close question
-    /// (the row's X, archive, the window) decides; extend it for background work.
+    /// Returns whether closing this thread would cut work short.
     pub(super) fn busy(&self) -> bool {
         is_busy(
             self.running,
@@ -821,22 +769,17 @@ impl ChatTab {
         ) || crate::delegation::supervisor().is_some_and(|s| s.root_busy(&self.thread))
     }
 
-    /// Whether anything this thread's agent started still runs behind its turn: background
-    /// tasks, provider sub-agents (Codex workers) or, as `delegated` says, delegated workers
-    /// ([`Supervisor::root_busy`]).
+    /// Returns whether anything this thread's agent started still runs.
     pub(super) fn background_work(&self, delegated: bool) -> bool {
         !self.background.is_empty() || self.workers_active > 0 || delegated
     }
 
-    /// Whether the thread waits for the user: its own approval or question, or one a delegated
-    /// sub-agent raised.
+    /// Returns whether the thread waits for the user.
     pub(super) fn waiting_on_user(&self) -> bool {
         self.approval || self.child_asks.any()
     }
 
-    /// What closing this thread's page would lose: its work ([`Self::busy`]) or its unsent
-    /// draft, which includes messages held for a switch ([`ChatSession::has_unsent_held`]) or
-    /// waiting on a remote retry (`pending_prompt`). `None`: nothing, so no question is asked.
+    /// Returns what closing this thread's page would lose.
     pub(super) fn closing_loses(&self) -> Option<CloseReasons> {
         close_reasons(
             self.busy(),
@@ -850,10 +793,7 @@ impl ChatTab {
 }
 
 impl ChatTab {
-    /// The profile the thread runs on now: the one its running process was launched on by a move
-    /// that has not started yet, else the one it is bound to. What "this thread's" profile means
-    /// to the picker, a pick, a restart's preparation and a fork, so a pick made while a move is
-    /// still starting is judged against where the thread is going, not where it was.
+    /// Returns the profile the thread runs on now.
     pub(super) fn running_profile_id(&self) -> Option<String> {
         self.slot
             .get()
@@ -912,7 +852,7 @@ pub(super) struct ChatTab {
 }
 
 impl ChatTab {
-    /// The thread no longer waits for its usage limit: its scheduled runs may start again.
+    /// Ends the thread's usage-limit wait.
     fn end_limit_wait(&mut self) {
         self.limit_wait = None;
         self.wait_banner.set_revealed(false);
@@ -932,9 +872,7 @@ impl ChatTab {
         self.wait_banner.set_revealed(true);
     }
 
-    /// Whether the thread has work on hand: [`Self::busy`] (a turn, background work, a
-    /// question, delegated workers), or anything about to happen (a build or start, a close or
-    /// switch question on screen, something waiting to be sent or applied).
+    /// Returns whether the thread has work on hand.
     fn holds_work(&self) -> bool {
         self.busy()
             || self.finish_held
@@ -948,15 +886,12 @@ impl ChatTab {
             || self.rebinding
     }
 
-    /// Whether a merge into the checkout this thread works in must wait for it: anything that
-    /// holds work ([`Self::holds_work`]: work, a start, a prompt, handoff or switch
-    /// waiting), or its session starting.
+    /// Returns whether a merge into this thread's checkout must wait.
     pub(super) fn holds_merge(&self) -> bool {
         self.holds_work() || self.slot.get().is_some_and(|s| s.lifecycle().starting)
     }
 
-    /// Where this thread's agent process is, for its sidebar row ([`thread_activity`]): the page
-    /// being built or its session started count as starting.
+    /// Returns where this thread's agent process is, for its sidebar row.
     fn activity(&self) -> Option<ThreadActivity> {
         let life = self.slot.get().map(|s| s.lifecycle()).unwrap_or_default();
         thread_activity(self.building || self.starting, life.alive, life.starting)
@@ -971,8 +906,7 @@ impl ChatTab {
         }
     }
 
-    /// Nothing on the page the user would miss: no title, nothing waiting to be sent or applied,
-    /// no draft. The store has the last word ([`agent_kit::store::Store::delete_if_blank`]).
+    /// Returns whether the page holds nothing the user would miss.
     pub(super) fn looks_blank(&self) -> bool {
         self.title.is_empty()
             && self.title_item.is_none()
@@ -984,8 +918,7 @@ impl ChatTab {
     }
 }
 
-/// The view needs a backend at construction and the session needs the view's sink, so the view
-/// gets this slot, which forwards to the session once it is set.
+/// A slot that forwards the view's backend calls to the session once it is set.
 pub(super) struct SessionSlot {
     thread: Option<String>,
     switch_serial: Rc<std::cell::Cell<u64>>,
@@ -1002,9 +935,7 @@ pub(super) struct SessionSlot {
 }
 
 impl SessionSlot {
-    /// "Stop and Switch": the running turn is stopped as Stop stops it (sub-agents included), but
-    /// the thread is not marked stopped by the user: its work goes on in the new agent, and its
-    /// limit wait ends only once that agent is up.
+    /// Stops the running turn so the work can go on in another agent.
     pub(super) fn stop_for_switch(&self) {
         self.switch_serial
             .set(self.switch_serial.get().wrapping_add(1));
@@ -1025,8 +956,7 @@ impl SessionSlot {
         self.session.borrow().clone()
     }
 
-    /// The session's sink to whichever view the thread has: none while no view is built, which
-    /// the store makes good.
+    /// Forwards an envelope to the thread's view, if one is built.
     fn show(&self, envelope: &Envelope) {
         self.heard.set(self.heard.get().wrapping_add(1));
         let view = self.view.borrow().as_ref().and_then(|v| v.upgrade());
@@ -1035,7 +965,7 @@ impl SessionSlot {
         }
     }
 
-    /// Says `why` in the thread's view (shown, not stored): a choice it refused.
+    /// Says `why` in the thread's view without storing it.
     fn notify_refusal(&self, why: &str) {
         let view = self.view.borrow().as_ref().and_then(|v| v.upgrade());
         if let Some(view) = view {
@@ -1052,10 +982,7 @@ impl SessionSlot {
         }
     }
 
-    /// A message to a thread on another machine with no session: the user's asking to try its
-    /// start again ([`AgentTerminalWindow::retry_remote_with_message`], deferred until the view's
-    /// handlers return), the message kept to be sent once the agent is up. One with images is
-    /// not kept (the kept message is text), and the thread says so.
+    /// Retries a remote thread's start with the user's message.
     fn retry_remote(&self, input: &crate::chat::PromptInput) {
         let Some(thread) = self.thread.clone() else {
             return;
@@ -1100,7 +1027,7 @@ pub(super) enum RetryRemote {
     Refused,
 }
 
-/// Sends `text` to `session`, deferring when a delegated worker holds the root turn.
+/// Sends `text` to `session`.
 fn deliver_slot_prompt(thread: &str, session: &ChatSession, text: &str) {
     let deferred = crate::delegation::supervisor().is_some_and(|supervisor| {
         matches!(
@@ -1400,8 +1327,7 @@ fn carried_settings(
     }
 }
 
-/// [`carried_settings`] with what the live thread did not say taken from its store: the provider
-/// thread's model and the mode last chosen in its history.
+/// Returns the carried settings with the live thread's gaps filled from its store.
 pub(super) fn carried_with_stored(
     model: Option<String>,
     effort: Option<String>,
@@ -1420,7 +1346,7 @@ pub(super) fn carried_with_stored(
     )
 }
 
-/// A chat agent's binary and its profile's environment, resolved off the main thread.
+/// A chat agent's binary and its profile's environment.
 #[derive(Debug, Clone, Default)]
 pub(super) struct ResolvedAgent {
     pub(super) program: Option<String>,
@@ -1451,8 +1377,7 @@ thread_local! {
     static LAST_SESSION: RefCell<Option<LastSession>> = const { RefCell::new(None) };
 }
 
-/// A source identity, including a closed thread, cannot acquire a new session while a Keep
-/// or its Undo reads and commits. Live sessions additionally reserve prompt delivery.
+/// A reservation on a source thread while a Keep reads and commits.
 pub(super) struct AnswerSourceReservation {
     thread: String,
 }
@@ -1482,32 +1407,30 @@ impl Drop for AnswerSourceReservation {
 
 static SESSION_SCAN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Starts a scan of the agents' own sessions: its generation. Any earlier scan is superseded.
+/// Starts a scan of the agents' own sessions and returns its generation.
 fn begin_session_scan() -> u64 {
     SESSION_SCAN
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         .wrapping_add(1)
 }
 
-/// "Show Sessions Started Outside Agent Terminal" went off: no scan in flight may link.
+/// Cancels every session scan in flight.
 fn cancel_session_scans() {
     SESSION_SCAN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Whether the scan begun as `scan` may link its sessions now: the setting is still on
-/// (`enabled`) and no newer scan or cancellation came since.
+/// Returns whether the scan begun as `scan` may link its sessions now.
 fn session_scan_wanted(scan: u64, enabled: bool) -> bool {
     enabled && SESSION_SCAN.load(std::sync::atomic::Ordering::Relaxed) == scan
 }
 
-/// The open-thread layout the last session left, and how many of its threads still exist.
+/// The open-thread layout the last session left.
 struct LastSession {
     saved: String,
     count: usize,
 }
 
-/// How many threads of the stored layout `saved` could be reopened against the stored thread
-/// ids `known` (archived and deleted ones drop out): what the empty state's offer counts.
+/// Counts how many threads of a stored layout could be reopened.
 fn last_session_count(saved: Option<&str>, known: &[String]) -> usize {
     saved
         .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
@@ -1516,8 +1439,7 @@ fn last_session_count(saved: Option<&str>, known: &[String]) -> usize {
         })
 }
 
-/// The app's one thread store, opened on first use. A store that cannot be opened falls back
-/// to memory (threads then last for this run), and says so in the log.
+/// Returns the app's one thread store, opening it on first use.
 pub(super) fn app_store() -> Rc<Store> {
     match try_app_store() {
         Ok(store) => store,
@@ -1532,9 +1454,7 @@ pub(super) fn app_store() -> Rc<Store> {
 const IMAGE_SWEEP_DELAY_S: u32 = 30;
 const IMAGE_SWEEP_GRACE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
-/// Removes stored images no thread refers to any more (older than [`IMAGE_SWEEP_GRACE`]), off
-/// the main thread. Runs only against the file store (`STORE_PATH`): with none (the in-memory
-/// fallback, demo threads, tests) it does nothing, and a failed read of the refs removes nothing.
+/// Removes stored images no thread refers to any more.
 pub(super) fn sweep_images() {
     if STORE_PATH.with(|p| p.borrow().is_none()) {
         return;
@@ -1629,8 +1549,7 @@ fn finish_store_check(
 #[cfg_attr(test, allow(dead_code))]
 const SEARCH_BACKFILL_DELAY_S: u32 = 10;
 
-/// Indexes for search, on a thread of its own and through the store writer, every thread the
-/// index has not taken yet (`agent_kit::search_backfill`). Only with a file store and its writer.
+/// Starts indexing every thread the search index has not taken yet.
 #[cfg_attr(test, allow(dead_code))]
 fn start_search_backfill() {
     SEARCH_BACKFILL_TIMER.with(|t| t.borrow_mut().take());
@@ -1645,9 +1564,7 @@ fn start_search_backfill() {
 
 const SEARCH_BACKFILL_STOP_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Cancels the search backfill's delayed start and stops a running backfill, waiting for the
-/// job it has queued: called before the writer shuts down, so it never queues a job the closed
-/// writer would refuse.
+/// Stops the search backfill and its delayed start.
 fn stop_search_backfill() {
     if let Some(timer) = SEARCH_BACKFILL_TIMER.with(|t| t.borrow_mut().take()) {
         timer.remove();
@@ -1659,7 +1576,7 @@ fn stop_search_backfill() {
     }
 }
 
-/// [`app_store`], reporting the one failure it cannot recover from: no SQLite at all.
+/// Returns the app store or the error that stopped it opening.
 pub(super) fn try_app_store() -> Result<Rc<Store>, String> {
     if let Some(store) = STORE.with(|s| s.borrow().clone()) {
         return Ok(store);
@@ -1737,8 +1654,7 @@ fn set_store_notice(notice: StoreNotice) {
     WRITER_START_ERROR.with(|s| *s.borrow_mut() = Some(notice));
 }
 
-/// Opens the file store at `path`. When it cannot, the file is left exactly as it is and why is
-/// kept for the first window to say (`take_store_failure`).
+/// Opens the file store at `path`.
 fn open_file_store(path: &std::path::Path) -> Option<Store> {
     match Store::open(path) {
         Ok(store) => Some(store),
@@ -1753,7 +1669,7 @@ fn open_file_store(path: &std::path::Path) -> Option<Store> {
     }
 }
 
-/// What the user is told when the store at `path` could not be opened.
+/// Builds what the user is told when the store could not be opened.
 fn store_open_failure(path: &std::path::Path, error: &agent_kit::store::StoreError) -> String {
     let path = path.display();
     let why = if let agent_kit::store::StoreError::SchemaTooNew { found, supported } = error {
@@ -1774,20 +1690,18 @@ fn store_open_failure(path: &std::path::Path, error: &agent_kit::store::StoreErr
     )
 }
 
-/// Whether [`store_job`] really leaves the main thread (a file store); false for the in-memory
-/// fallback and under test, where it runs the job in place.
+/// Returns whether `store_job` leaves the main thread.
 fn store_is_async() -> bool {
     STORE_PATH.with(|p| p.borrow().is_some())
 }
 
-/// The store writer, when there is one (a file store).
+/// Returns the store writer, if there is one.
 pub(super) fn store_writer() -> Option<StoreWriter> {
     let _ = try_app_store();
     WRITER.with(|w| w.borrow().clone())
 }
 
-/// How the main thread reaches the store: writes queued to the writer and reads on the app's
-/// connection, or (memory only, tests, no writer) one store that runs writes in place.
+/// Returns the handle through which the main thread reaches the store.
 pub(super) fn app_handle() -> StoreHandle {
     let reader = app_store();
     match WRITER.with(|w| w.borrow().clone()) {
@@ -1796,7 +1710,7 @@ pub(super) fn app_handle() -> StoreHandle {
     }
 }
 
-/// Runs `job` off the main thread and returns its answer, or `panicked` if it panicked.
+/// Runs `job` off the main thread and returns its answer.
 pub(super) async fn blocking_or<T: Send + 'static>(
     job: impl FnOnce() -> T + Send + 'static,
     panicked: T,
@@ -1804,7 +1718,7 @@ pub(super) async fn blocking_or<T: Send + 'static>(
     gtk4::gio::spawn_blocking(job).await.unwrap_or(panicked)
 }
 
-/// [`blocking_or`] for a job that can fail: a panic is the error "`what` panicked".
+/// Runs a fallible `job` off the main thread.
 pub(super) async fn off_main<T: Send + 'static>(
     what: &'static str,
     job: impl FnOnce() -> Result<T, String> + Send + 'static,
@@ -1814,13 +1728,7 @@ pub(super) async fn off_main<T: Send + 'static>(
         .unwrap_or_else(|_| Err(format!("{what} panicked")))
 }
 
-/// Runs `job` against the thread store off the main thread, on a connection of its own (SQLite
-/// connections are not `Send`; WAL lets it run beside the main one), and returns its result.
-/// It first waits (on the worker) for every write queued before it to be committed, so it reads
-/// the app's own writes. For reading: a job that writes goes through [`write_job`].
-/// `None`: the writer did not catch up in time (nothing is read then), or the worker could not
-/// open the store or panicked; already logged. With no file store
-/// the job runs in place on the app's.
+/// Runs `job` against the thread store off the main thread.
 pub(super) async fn store_job<T: Send + 'static>(
     job: impl FnOnce(&Store) -> T + Send + 'static,
 ) -> Option<T> {
@@ -1850,11 +1758,7 @@ pub(super) async fn store_job<T: Send + 'static>(
     })
 }
 
-/// Runs `job` on the store writer, in order after every write queued before it, and returns
-/// its result once its batch is committed: for jobs that write (and may read their own writes
-/// back). A job that returns `Err` leaves nothing behind (its savepoint is rolled back) and the
-/// error comes back for the caller to show. `None`: the writer is gone, far behind, or the job
-/// panicked; already logged. Without a writer it runs as [`store_job`] does, atomically.
+/// Runs `job` on the store writer and returns its result once committed.
 pub(super) async fn write_job<T: Send + 'static>(
     what: &'static str,
     job: impl FnOnce(&Store) -> agent_kit::store::Result<T> + Send + 'static,
@@ -1862,9 +1766,7 @@ pub(super) async fn write_job<T: Send + 'static>(
     write_job_or_late(what, job, || {}).await
 }
 
-/// [`write_job`], and when it does not answer in time, `late` runs on the main thread once the
-/// writer does run it (however long that takes): what a caller does to show a write that lands
-/// late (reload the thread list), never relying on a guess at when it will.
+/// Runs `job` on the store writer and runs `late` if it answers late.
 pub(super) async fn write_job_or_late<T: Send + 'static>(
     what: &'static str,
     job: impl FnOnce(&Store) -> agent_kit::store::Result<T> + Send + 'static,
@@ -1906,9 +1808,7 @@ pub(super) async fn write_job_or_late<T: Send + 'static>(
     }
 }
 
-/// Shows (once per failure) that the store writer could not save something: a toast naming the
-/// last failure, which the journal has in full. Polled by every window; the first to see a new
-/// failure shows it.
+/// Shows a toast when the store writer could not save something.
 pub(super) fn take_store_failure() -> Option<StoreNotice> {
     if let Some(start) = WRITER_START_ERROR.with(|s| s.borrow_mut().take()) {
         return Some(start);
@@ -1925,13 +1825,12 @@ pub(super) fn take_store_failure() -> Option<StoreNotice> {
     })
 }
 
-/// Writes still queued for the store (0 with no writer).
+/// Returns the number of writes still queued for the store.
 pub(super) fn store_writes_pending() -> usize {
     WRITER.with(|w| w.borrow().as_ref().map_or(0, StoreWriter::pending))
 }
 
-/// Drains the store writer and closes its connection, waiting at most `wait` (the app is
-/// quitting: the windows are gone, so nothing is left on screen to freeze).
+/// Drains the store writer and closes its connection.
 pub(crate) fn close_store_writer(wait: std::time::Duration) {
     stop_search_backfill();
     let Some(writer) = WRITER.with(|w| w.borrow_mut().take()) else {
@@ -1958,8 +1857,7 @@ pub(crate) fn close_store_writer(wait: std::time::Duration) {
 
 static PANIC_WRITER: std::sync::OnceLock<StoreWriter> = std::sync::OnceLock::new();
 
-/// From the panic hook: give the store writer up to `wait` to commit what is queued before the
-/// process goes down. Not on the writer's own thread (it cannot answer itself).
+/// Gives the store writer time to commit what is queued when the process panics.
 pub(crate) fn flush_store_for_panic(wait: std::time::Duration) {
     if std::thread::current().name() == Some("store-writer") {
         return;
@@ -1969,11 +1867,7 @@ pub(crate) fn flush_store_for_panic(wait: std::time::Duration) {
     }
 }
 
-/// Stores a NEW thread in `cwd` on `driver`/`model`, with its provider thread active and `mode`
-/// recorded as the user's choice when one is carried over (a continued or forked thread keeps
-/// its source's mode rather than the profile's). Only the new thread is written: the source of
-/// a fork is never touched. All or nothing: the agent record failing fails the whole create.
-/// (The app queues [`record_new_thread_as`] to the store writer instead.)
+/// Stores a new thread with its provider thread active.
 #[cfg(test)]
 fn record_new_thread(
     store: &Store,
@@ -1997,14 +1891,13 @@ fn record_new_thread(
     Ok(ids.thread)
 }
 
-/// The ids a new thread and its provider thread are created under, made before the write is
-/// queued (so the page can open on the thread at once).
+/// The ids a new thread and its provider thread are created under.
 pub(super) struct NewThreadIds {
     pub(super) thread: String,
     pub(super) provider: String,
 }
 
-/// What a new chat thread is stored with ([`record_new_thread_as`]).
+/// What a new chat thread is stored with.
 pub(super) struct NewThreadSpec {
     pub(super) cwd: String,
     pub(super) title: Option<String>,
@@ -2029,7 +1922,7 @@ impl NewThreadSpec {
     }
 }
 
-/// What a thread made by `create_chat_thread` carries into its page once it is stored.
+/// What a created thread carries into its page once stored.
 pub(super) enum CreationNotice {
     New,
     Fork {
@@ -2051,11 +1944,7 @@ pub(super) struct CreatedThread {
     pub(super) mode: Option<Mode>,
 }
 
-/// Stores a NEW thread from `spec` under ids made beforehand (what the store writer runs): the
-/// thread, its provider thread made active, the mode carried over, the handoff it carries and the
-/// profile and worktree it was opened with, all through [`Store::create_thread_record`]. Only the
-/// new thread is written: the source of a fork is never touched. All or nothing: a thread
-/// without its agent would start a session on whatever the profile says, not on what was chosen.
+/// Stores a new thread from `spec` under ids made beforehand.
 pub(super) fn record_new_thread_as(
     store: &Store,
     ids: &NewThreadIds,
@@ -2082,8 +1971,7 @@ pub(super) fn record_new_thread_as(
     })
 }
 
-/// The profile a thread made from another (a fork, a continuation) is opened with: the
-/// source's while it stays on the source's agent, else the target agent's own (`None`).
+/// Returns the profile a thread made from another is opened with.
 fn carried_profile(
     source_driver: Option<Driver>,
     source_profile: Option<String>,
@@ -2092,8 +1980,7 @@ fn carried_profile(
     source_profile.filter(|_| source_driver == Some(target))
 }
 
-/// A closed source has no page attributes: its stored provider must identify the target agent
-/// before its profile can be inherited. Missing or foreign providers carry no profile.
+/// Returns the profile a closed source thread's stored provider carries.
 fn carried_stored_profile(loaded: &LoadedThread, target: Driver) -> Option<String> {
     carried_profile(
         loaded
@@ -2105,18 +1992,13 @@ fn carried_stored_profile(loaded: &LoadedThread, target: Driver) -> Option<Strin
     )
 }
 
-/// Whether a thread's profile ends with `event`, from its agent `driver`. `profile_runs` is the
-/// agent the thread's profile runs (`None`: no profile; `Some(None)`: one that is gone, which
-/// [`crate::config::TerminalConfig::thread_profile`] already passes over). Only another agent
-/// reporting its session started ends it: the events a switch emits before its agent starts do
-/// not, since a switch whose agent never starts rolls back to the old one, on its own profile.
+/// Returns whether a thread's profile ends with `event`.
 fn profile_outlived(profile_runs: Option<Option<Driver>>, driver: Driver, event: &Event) -> bool {
     matches!(event, Event::SessionStarted { .. })
         && matches!(profile_runs, Some(Some(runs)) if runs != driver)
 }
 
-/// The folders a new thread could start in, owned, so they can be checked off the main thread
-/// ([`crate::utils::resolve_new_thread_dir`]).
+/// The folders a new thread could start in.
 struct ThreadFolders {
     explicit: Option<String>,
     chosen_profile: Option<String>,
@@ -2142,13 +2024,10 @@ impl ThreadFolders {
     }
 }
 
-/// A new thread asked for while the agents were still being detected: made once the default
-/// agent is known ([`AgentTerminalWindow::new_chat_thread_with`]).
+/// A new thread asked for while the agents were still being detected.
 pub(super) type PendingNewThread = std::boxed::Box<dyn FnOnce(Driver) -> NewThread>;
 
-/// A thread to create (see [`AgentTerminalWindow::create_chat_thread`]). Its folder is
-/// [`crate::utils::resolve_new_thread_dir`]'s: `dir`, else the chosen profile's, else `here`,
-/// else the agent's profile's, else the starting directory.
+/// A thread to create.
 pub(super) struct NewThread {
     pub(super) notice: Option<CreationNotice>,
     pub(super) driver: Driver,
@@ -2166,15 +2045,12 @@ pub(super) struct NewThread {
     pub(super) left_behind: LeftBehind,
 }
 
-/// What was made for a new thread that stays if the thread never opens (a fork's worktree and
-/// branch). Every failure shown says it ([`Self::said`]), and a guard still armed when dropped
-/// logs it, so no path that ends early (the window closing, the folder refused, the store
-/// failing or answering late) loses it; [`Self::disarm`] once the thread opens.
+/// What a fork leaves behind when its thread never opens.
 #[derive(Default)]
 pub(super) struct LeftBehind(Option<String>);
 
 impl LeftBehind {
-    /// What a fork's worktree `info` leaves behind when no thread comes of it.
+    /// Returns what a fork's worktree leaves behind when no thread comes of it.
     pub(super) fn fork_worktree(info: &crate::worktree::WorktreeInfo) -> Self {
         Self(Some(format!(
             "The fork's worktree {} on branch {} was made and is left as it is; remove it with \
@@ -2231,8 +2107,7 @@ impl NewThread {
     }
 }
 
-/// `model` and `effort` as they should be started: unchanged unless the agent's list, fetched in
-/// this run, no longer has `model`, then its replacement (and the record of the move).
+/// Returns the model and effort a thread should start with.
 fn decide_live_model(
     models: &[agent_core::catalog::CatalogModel],
     fresh: bool,
@@ -2255,9 +2130,7 @@ fn decide_live_model(
     }
 }
 
-/// [`decide_live_model`] against the list of `source`, the model server (or, `None`, the vendor)
-/// the thread's profile runs `driver` on ([`profile_source`]): a thread is only ever judged by a
-/// list it can use.
+/// Decides the live model against the list of the thread's model source.
 pub(super) fn live_model(
     driver: Driver,
     source: Option<&crate::model_catalog::ServerSource>,
@@ -2273,7 +2146,7 @@ pub(super) fn live_model(
     )
 }
 
-/// The model server `profile` runs `driver` on (`None`: the vendor's own; agy never runs on one).
+/// Returns the model server a profile runs `driver` on, if any.
 pub(super) fn own_source(
     profile: &Profile,
     driver: Driver,
@@ -2285,9 +2158,7 @@ pub(super) fn own_source(
         .map(|provider| crate::model_catalog::ServerSource::new(provider, profile))
 }
 
-/// Why a thread or worker on a model server cannot start: it has no model (the profile names
-/// none and the server listed none yet). Claude or Codex left without one start on their own
-/// setting, which names a vendor model; so nothing starts.
+/// Returns why a thread or worker on a model server cannot start.
 pub(super) fn no_model_reason(source: &crate::model_catalog::ServerSource) -> String {
     format!(
         "Cannot start on {}: it has listed no model yet. Pick a Default Model for this profile, \
@@ -2296,10 +2167,7 @@ pub(super) fn no_model_reason(source: &crate::model_catalog::ServerSource) -> St
     )
 }
 
-/// The model a thread or worker on `profile` starts `driver` on when nothing else names one. On
-/// its vendor: the profile's default, else the CLI's own setting. On a model server: the
-/// profile's default, else the first chat model the server lists; never the CLI's own setting,
-/// which names a vendor model (`opus`) the server does not have.
+/// Returns the model a thread or worker on `profile` starts `driver` on.
 pub(super) fn start_model(profile: &Profile, driver: Driver) -> Option<String> {
     match launch_source(profile, driver) {
         None => profile.effective_default_model(None),
@@ -2315,9 +2183,7 @@ pub(super) fn start_model(profile: &Profile, driver: Driver) -> Option<String> {
     }
 }
 
-/// The sources other enabled profiles of each agent run it on than the agent's own profile
-/// (`agents`: each agent's own), once each, with a profile that uses it (whose environment holds
-/// the server's key): what the catalogue lists for those profiles' threads.
+/// Returns the model sources other enabled profiles run each agent on.
 fn other_profile_sources(
     agents: &[(Driver, Profile)],
     all: &[Profile],
@@ -2338,8 +2204,7 @@ fn other_profile_sources(
     out
 }
 
-/// The model server a thread opened with `profile_id` runs `driver` on; `None`: the vendor's
-/// own. agy never runs on one.
+/// Returns the model server a thread opened with `profile_id` runs `driver` on.
 pub(super) fn profile_source(
     config: &crate::config::TerminalConfig,
     profile_id: Option<&str>,
@@ -2348,9 +2213,7 @@ pub(super) fn profile_source(
     launch_source(&thread_profile_or_new(config, profile_id, driver), driver)
 }
 
-/// The model server a process started on `profile` runs `driver` on (`None`: the vendor's own):
-/// what [`profile_launch`] starts it with. A start judges its model by this, on the profile it
-/// launches with, never on the live configuration, which may have changed since.
+/// Returns the model server a process started on `profile` runs `driver` on.
 pub(super) fn launch_source(
     profile: &Profile,
     driver: Driver,
@@ -2358,9 +2221,7 @@ pub(super) fn launch_source(
     crate::model_catalog::ServerSource::of(profile, driver)
 }
 
-/// The model picker's one group for a thread on another machine running `current`: its own
-/// agent, on no profile (a pick changes the model on that agent, never moves it to a profile,
-/// another agent or a model server here).
+/// Builds the model picker's one group for a thread on another machine.
 pub(super) fn remote_picker_specs(current: Driver) -> Vec<crate::model_catalog::PickerSpec> {
     vec![crate::model_catalog::PickerSpec {
         driver: current,
@@ -2372,10 +2233,7 @@ pub(super) fn remote_picker_specs(current: Driver) -> Vec<crate::model_catalog::
     }]
 }
 
-/// The model picker's groups for a thread opened with `profile_id` that runs `current` now: for
-/// each agent, its vendor (the thread's own profile on it, else the first enabled one on it) and
-/// each enabled profile on a model server, every server its own group. The profile the thread
-/// runs on is always listed, even switched off since. The Local agent has servers only.
+/// Builds the model picker's groups for a thread.
 pub(super) fn picker_specs(
     config: &crate::config::TerminalConfig,
     profile_id: Option<&str>,
@@ -2454,8 +2312,7 @@ struct StartJob {
 
 pub(super) const REMOTE_KEEPS_AGENT: &str = crate::chat::session::REMOTE_SWITCH_REFUSED;
 
-/// What a thread on another machine's start needs: its agent, its machine and folder there, and
-/// its active provider thread (to resume).
+/// What a thread on another machine needs to start.
 struct RemoteStart {
     thread: String,
     driver: Driver,
@@ -2515,12 +2372,7 @@ fn load_provider(
         .find(|p| p.id == id))
 }
 
-/// Reads a thread for its page. A thread that points at an agent's own session but holds no
-/// events yet (a resumed session, or one listed from the agent's history) first gets that
-/// session's transcript imported, so the conversation shows. Runs on a store worker.
-///
-/// A store error fails the whole load: a thread read as empty with no provider would start a
-/// fresh session and re-point the thread at it, losing the one it had.
+/// Reads a thread for its page.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn load_thread(
     store: &Store,
@@ -2530,8 +2382,7 @@ pub(super) fn load_thread(
     load_thread_with(store, thread, home, None)
 }
 
-/// [`load_thread`], storing an import through the store `writer` when there is one (the
-/// history is read here, on the worker; only the insert runs on the writer).
+/// Reads a thread, storing an import through the store writer.
 fn load_thread_with(
     store: &Store,
     thread: &str,
@@ -2585,9 +2436,7 @@ fn load_thread_with(
 
 const RECENT_SESSIONS: usize = 20;
 
-/// Gives each recent native session a thread, unless one already holds it or the user deleted
-/// that thread. The thread is dated with the session's time and titled after it; its history is
-/// imported when it is first opened ([`load_thread`]). Returns the agent of each one added.
+/// Gives each recent native session a thread.
 fn link_recent_sessions(
     store: &Store,
     sessions: &[agent_kit::native::NativeSession],
@@ -2620,8 +2469,7 @@ fn link_recent_sessions(
     added
 }
 
-/// Imports `pt`'s native session into the store; whether anything was stored. A transcript that
-/// cannot be read leaves a notice instead (so it is not retried on every open).
+/// Imports a provider thread's native session history into the store.
 fn import_native_history(
     store: &Store,
     thread: &str,
@@ -2632,8 +2480,7 @@ fn import_native_history(
         .is_some_and(|(driver, envs)| store_imported(store, thread, &pt.id, driver, &envs))
 }
 
-/// `pt`'s native session history (read from the agent's own files): what
-/// [`import_native_history`] stores. `None`: nothing to import.
+/// Returns a provider thread's native session history.
 fn native_history_of(
     pt: &agent_kit::store::ProviderThread,
     home: &std::path::Path,
@@ -2661,7 +2508,7 @@ fn native_history_of(
     (!envs.is_empty()).then_some((driver, envs))
 }
 
-/// Stores an imported history; whether anything was stored.
+/// Stores an imported history and returns whether anything was stored.
 fn store_imported(
     store: &Store,
     thread: &str,
@@ -2681,7 +2528,7 @@ fn store_imported(
     }
 }
 
-/// Which background probes [`AgentTerminalWindow::refresh_agent_data`] runs after its scan.
+/// Which background probes a refresh runs after its scan.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Probes {
     IfDue,
@@ -2690,7 +2537,7 @@ pub(super) enum Probes {
 
 const CATALOG_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
 
-/// Polls `done` every `step` until it holds or `limit` passes; whether it held.
+/// Polls `done` every `step` until it holds or `limit` passes.
 pub(super) async fn wait_until(
     limit: std::time::Duration,
     step: std::time::Duration,
@@ -2706,12 +2553,7 @@ pub(super) async fn wait_until(
     true
 }
 
-/// Waits (at most [`CATALOG_WAIT`]) for `driver`'s model list to be fresh, or for its fetch to
-/// have failed: a failed probe (offline, signed out) must not cost every thread open 3 s. Only a
-/// fetch in this run settles it, never the cache's age: argv decisions use the same predicate.
-/// The one start-up fetch per ready agent makes the wait rare after the first seconds.
-/// `source` is the model server the thread's profile runs it on (`None`: the vendor): the list
-/// waited for is that one, which a profile on a server with no model of its own starts from.
+/// Waits for `driver`'s model list to be fresh or its fetch to have failed.
 async fn wait_for_fresh_catalog(
     driver: Driver,
     source: Option<crate::model_catalog::ServerSource>,
@@ -2727,7 +2569,7 @@ async fn wait_for_fresh_catalog(
     }
 }
 
-/// Waits at most `limit` for `catalog`'s fetch of `driver` in this run to settle; whether it did.
+/// Waits for the catalog's fetch of `driver` in this run to settle.
 #[cfg(test)]
 async fn wait_for_catalog(
     catalog: &ModelCatalog,
@@ -2737,7 +2579,7 @@ async fn wait_for_catalog(
     wait_for_catalog_source(catalog, driver, None, limit).await
 }
 
-/// Waits at most `limit` for the fetch in this run of the list a profile on `source` sees.
+/// Waits for the fetch of the list a profile on `source` sees.
 async fn wait_for_catalog_source(
     catalog: &ModelCatalog,
     driver: Driver,
@@ -2750,8 +2592,7 @@ async fn wait_for_catalog_source(
     .await
 }
 
-/// Everything [`AgentTerminalWindow::build_thread`] needs once the agent is resolved and the
-/// thread read.
+/// Everything needed to build a thread once its agent is resolved.
 struct BuildJob {
     thread: String,
     driver: Driver,
@@ -2762,7 +2603,7 @@ struct BuildJob {
     replayed: Replayed,
 }
 
-/// The saved open-thread ids that still exist (archived or deleted ones drop out), at most `max`.
+/// Returns the saved open-thread ids that still exist, at most `max`.
 fn restorable(saved: &serde_json::Value, known: &[String], max: usize) -> Vec<String> {
     let layouts = saved["windows"]
         .as_array()
@@ -2784,8 +2625,7 @@ fn restorable(saved: &serde_json::Value, known: &[String], max: usize) -> Vec<St
     open
 }
 
-/// The thread to bring into view: the saved selection when it is among those reopened, else the
-/// first of them.
+/// Returns the thread to bring into view after a restore.
 fn selected_to_restore(saved: &serde_json::Value, open: &[String]) -> Option<String> {
     saved["selected"]
         .as_str()
@@ -2801,10 +2641,7 @@ fn selected_to_restore(saved: &serde_json::Value, open: &[String]) -> Option<Str
         .map(str::to_owned)
 }
 
-/// The thread's history for the view, oldest first (read in batches): all of it, or for a very
-/// long thread its newest [`REPLAY_LIMIT`] events, cut to start at a turn so no step arrives
-/// without its start, behind a notice saying earlier messages are not shown. (Reading the oldest
-/// window showed a long thread's beginning and none of its recent turns.)
+/// Reads the thread's history for the view, oldest first.
 fn read_history(
     store: &Store,
     thread: &str,
@@ -2812,9 +2649,7 @@ fn read_history(
     read_history_within(store, thread, REPLAY_LIMIT)
 }
 
-/// [`read_history`] with its own limit. Each event comes with the agent that produced it (the
-/// provider thread it was stored under), so a thread that switched agents replays each reply
-/// under its own agent; `None` when the store does not know.
+/// Reads the thread's history within a limit.
 fn read_history_within(
     store: &Store,
     thread: &str,
@@ -2869,7 +2704,7 @@ fn read_history_within(
     Ok(history)
 }
 
-/// Tests never touch the real `~/.local/state`.
+/// Opens the thread store for the tests.
 #[cfg(test)]
 fn open_store() -> Result<Rc<Store>, String> {
     in_memory_store()
@@ -2887,14 +2722,13 @@ fn in_memory_store() -> Result<Rc<Store>, String> {
     Ok(Rc::new(store))
 }
 
-/// The cached resolution of `profile`'s command and env file, if done.
+/// Returns the cached resolution of a profile's command and env file, if done.
 pub(super) fn cached_agent(profile: &Profile) -> Option<ResolvedAgent> {
     let key = (profile.command.clone(), profile.env_file.clone());
     RESOLVED.with(|r| r.borrow().get(&key).cloned())
 }
 
-/// Resolves `profile`'s binary (the same probes as detection) and sources its env file, off
-/// the main thread. Cached per (command, env file).
+/// Resolves a profile's binary and sources its env file off the main thread.
 pub(super) async fn resolve_agent(profile: Profile) -> ResolvedAgent {
     if let Some(found) = cached_agent(&profile) {
         return found;
@@ -2943,8 +2777,7 @@ pub(super) async fn resolve_agent(profile: Profile) -> ResolvedAgent {
     resolved
 }
 
-/// Whether the Local server `server` lists a chat model, with the key its threads would use (its
-/// env file, less `clear`). A key variable named but unset is not ready.
+/// Returns whether the Local server `server` lists a chat model.
 pub(super) async fn scan_local_server(server: &Profile, driver: Driver, clear: &[String]) -> bool {
     let Some(provider) = crate::config::profile_provider(server, driver) else {
         return false;
@@ -2963,8 +2796,7 @@ pub(super) async fn scan_local_server(server: &Profile, driver: Driver, clear: &
     server_has_chat_model(&provider, key).await
 }
 
-/// Whether `provider` lists a model a conversation can run on (not only embedding models), read
-/// off the main thread. An unreachable server, or one listing none, is not ready: never assumed.
+/// Returns whether `provider` lists a model a conversation can run on.
 async fn server_has_chat_model(
     provider: &agent_core::provider::ModelProvider,
     key: Option<String>,
@@ -2988,12 +2820,7 @@ async fn server_has_chat_model(
     }
 }
 
-/// The profile a thread bound to `bound` is bound to by one event of its session, whose running
-/// process a switch launched on `launched` ([`ChatSession::launched_profile`]; `None`: the
-/// thread's own): that process's `SessionStarted` binds it (returned), once. The binding lives
-/// with the process, not beside it: a launch that is refused installs nothing and so changes
-/// nothing, a rollback installs the thread's own, and the outgoing agent's closing events are
-/// not a start. So no process ever binds the thread to a profile it was not started on.
+/// Returns the profile a thread is bound to after one session event.
 fn launched_binding(bound: Option<&str>, launched: Option<&str>, event: &Event) -> Option<String> {
     let starts = matches!(event, Event::SessionStarted { .. });
     launched
@@ -3001,8 +2828,7 @@ fn launched_binding(bound: Option<&str>, launched: Option<&str>, event: &Event) 
         .map(str::to_owned)
 }
 
-/// The Local server an action that names none runs on: the first switched on whose last scan
-/// found a chat model. `None` while none has.
+/// Returns the first Local server that is ready.
 pub(super) fn ready_local_server(config: &crate::config::TerminalConfig) -> Option<Profile> {
     let availability = AgentAvailability::shared();
     config
@@ -3012,8 +2838,7 @@ pub(super) fn ready_local_server(config: &crate::config::TerminalConfig) -> Opti
         .cloned()
 }
 
-/// `driver`'s own profile in `config`, or a bare one for an agent with none. For the Local
-/// agent, a server that is ready comes first: the first one switched on may be offline.
+/// Returns `driver`'s own profile, or a bare one.
 pub(super) fn agent_profile_or_new(
     config: &crate::config::TerminalConfig,
     driver: Driver,
@@ -3026,10 +2851,7 @@ pub(super) fn agent_profile_or_new(
         .unwrap_or_else(|| crate::config::new_agent_profile(driver))
 }
 
-/// The profile a thread opened with `profile_id` runs on `driver` with
-/// ([`crate::config::TerminalConfig::thread_profile`]), or a bare one for an agent with none. A
-/// thread keeps the Local server it was opened on, even offline; one with none of its own (a
-/// switch to Local) gets a ready one.
+/// Returns the profile a thread opened with `profile_id` runs `driver` with.
 pub(super) fn thread_profile_or_new(
     config: &crate::config::TerminalConfig,
     profile_id: Option<&str>,
@@ -3049,8 +2871,7 @@ pub(super) fn thread_profile_or_new(
         .unwrap_or_else(|| crate::config::new_agent_profile(driver))
 }
 
-/// The environment an agent process (or its hooks check) gets: `env` from its profile, with
-/// `clear` and the app's own variables removed ([`unset_list`]).
+/// Builds the environment an agent process gets.
 pub(super) fn agent_env(env: Vec<(String, String)>, clear: &[String]) -> AgentEnv {
     AgentEnv {
         env,
@@ -3058,10 +2879,7 @@ pub(super) fn agent_env(env: Vec<(String, String)>, clear: &[String]) -> AgentEn
     }
 }
 
-/// The arguments and environment an agent on `profile` starts with: the profile's own (`env` is
-/// its sourced env file, `clear` the configured `clear_env`), then its model provider's, which
-/// win over the env file. An `Err` refuses the start with the reason: a profile on a provider
-/// never falls back to its vendor's own models.
+/// Builds the arguments and environment an agent on `profile` starts with.
 pub(super) fn profile_launch(
     profile: &Profile,
     driver: Driver,
@@ -3092,8 +2910,7 @@ pub(super) fn profile_launch(
     Ok((args, agent))
 }
 
-/// What the app removes from an agent's environment: the configured `clear_env` (a launching
-/// agent session's markers) and any inherited approval socket, which only the app may set.
+/// Returns what the app removes from an agent's environment.
 pub(super) fn unset_list(patterns: &[String]) -> Vec<String> {
     let env: Vec<String> = std::env::vars_os()
         .map(|(k, v)| format!("{}={}", k.to_string_lossy(), v.to_string_lossy()))
@@ -3101,7 +2918,7 @@ pub(super) fn unset_list(patterns: &[String]) -> Vec<String> {
     unset_list_from(env, patterns)
 }
 
-/// [`unset_list`] of the environment `env` (`NAME=value` entries) in place of this process's.
+/// Returns the unset list of a given environment.
 fn unset_list_from(mut env: Vec<String>, patterns: &[String]) -> Vec<String> {
     let mut names = crate::utils::strip_env(&mut env, patterns);
     for own in agent_core::delegation::env::STRIP_ON_SPAWN {
@@ -3119,10 +2936,7 @@ fn now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Builds the adapter and environment for `driver` from the config, using
-/// the cached resolution (a switch cannot wait). An agent that is not Ready (missing, switched
-/// off, still being detected) or has no resolved binary is refused with the reason: nothing is
-/// ever spawned from a guessed command name.
+/// Builds the adapter and environment for `driver` from the config.
 fn agent_launch(
     driver: Driver,
     thread: &str,
@@ -3163,8 +2977,7 @@ fn agent_launch(
     })
 }
 
-/// What a thread's notice calls profile `id` of `driver` it moved to: the agent and the server
-/// (`Local Model Server on NAS`), or just the agent on its vendor.
+/// Returns what a thread's notice calls a profile it moved to.
 fn switch_label(config: &crate::config::TerminalConfig, id: &str, driver: Driver) -> String {
     let agent = driver.info().long_label;
     match config.profile_by_id(id) {
@@ -3175,8 +2988,7 @@ fn switch_label(config: &crate::config::TerminalConfig, id: &str, driver: Driver
     }
 }
 
-/// The profile `id` a switch named for `driver`, or why it cannot be used: it was removed,
-/// switched off, or runs another agent since the picker listed it.
+/// Returns the profile a switch named for `driver`, or why it cannot be used.
 fn requested_profile(
     config: &crate::config::TerminalConfig,
     id: &str,
@@ -3230,14 +3042,12 @@ fn agent_launch_with(
     })
 }
 
-/// The mode a thread's session starts in: the user's own choice in the thread first (a carried
-/// mode is recorded as one, see `create_chat_thread`), else the mode its history last ran in,
-/// else the profile's default, else Ask.
+/// Returns the mode a thread's session starts in.
 fn start_mode(chosen: Option<Mode>, replayed: Option<Mode>, profile_default: Option<Mode>) -> Mode {
     chosen.or(replayed).or(profile_default).unwrap_or_default()
 }
 
-/// Why `driver` cannot be started in `state`, as the thread says it.
+/// Returns why `driver` cannot be started in `state`.
 fn not_ready_reason(driver: Driver, state: &Availability) -> String {
     let why = match state {
         Availability::Disabled => "is switched off",
@@ -3294,7 +3104,7 @@ impl AgentTerminalWindow {
     }
 }
 
-/// The adapter for `driver`. Codex reports this app's version in `initialize`'s `clientInfo`.
+/// Builds the adapter for `driver`.
 fn make_adapter(driver: Driver, program: &str) -> std::boxed::Box<dyn Adapter> {
     match driver {
         Driver::Claude => std::boxed::Box::new(agent_core::claude::ClaudeAdapter::new()),
@@ -3306,7 +3116,7 @@ fn make_adapter(driver: Driver, program: &str) -> std::boxed::Box<dyn Adapter> {
     }
 }
 
-/// A row's widget and the label holding its age, kept to update them without a rebuild.
+/// A row's widget and the label holding its age.
 struct DrawnRow {
     row: gtk4::ListBoxRow,
     age: Label,
@@ -3366,14 +3176,13 @@ pub(super) struct Sidebar {
     _usage: Rc<UsageIndicator>,
 }
 
-/// The sidebar toggle's tooltip, and its accessible name: the same words without the F9 hint,
-/// which a screen reader would speak as part of the name. Both follow the counts it reports.
+/// Sets the sidebar toggle's tooltip and accessible name.
 fn set_toggle_words(toggle: &gtk4::ToggleButton, tooltip: &str) {
     toggle.set_tooltip_text(Some(tooltip));
     toggle.update_property(&[gtk4::accessible::Property::Label(&toggle_name(tooltip))]);
 }
 
-/// A sidebar toggle tooltip without its key hint (" (F9)" or " · F9").
+/// Returns a toggle tooltip without its key hint.
 fn toggle_name(tooltip: &str) -> String {
     tooltip.replace(" (F9)", "").replace(" · F9", "")
 }
@@ -3431,7 +3240,7 @@ fn describe_row(widget: &gtk4::ListBoxRow, row: &SidebarRow, now: i64) {
     ]);
 }
 
-/// Moves what `fresh` draws into `row` and puts the focus back on the button that had it.
+/// Moves what `fresh` draws into `row` and restores the focus.
 fn replace_row_contents(row: &gtk4::ListBoxRow, fresh: &gtk4::ListBoxRow) {
     let focused = row
         .root()
@@ -3490,8 +3299,7 @@ fn sidebar_focus_target(
 }
 
 impl AgentTerminalWindow {
-    /// Builds the chat-first shell into `container`: the sidebar beside the (tab-bar-less) tab
-    /// view, with an empty state when no page is open.
+    /// Builds the chat-first shell into `container`.
     pub(super) fn setup_shell(&self, container: &Box, tab_view: &adw::TabView) {
         let obj = self.obj();
         if let Err(e) = try_app_store() {
@@ -3675,23 +3483,14 @@ impl AgentTerminalWindow {
         );
     }
 
-    /// The usage reading a limit wait of `chat` reads: its vendor's, kept per agent
-    /// ([`AccountStatus`]). `None` when its process was launched with no vendor quota (on a model
-    /// server, the Local agent): another thread's reading of the vendor says nothing of it, so its
-    /// wait ends on its back-off alone. Settings moving the profile since change nothing for that
-    /// process.
+    /// Returns the usage reading a limit wait of `chat` reads.
     fn limit_snapshot(&self, chat: &ChatTab) -> Option<crate::account_status::Snapshot> {
         limit_source(chat.driver, chat.slot.get().as_deref())
             .has_vendor_quota()
             .then(|| AccountStatus::shared().snapshot(chat.driver))
     }
 
-    /// `thread`'s agent refused its work over its usage limit
-    /// ([`agent_core::limit_wait::limit_refused`]); `reset`: when it said the limit resets.
-    /// Unless Settings turned it off or the thread is a delegated worker, the thread waits for
-    /// the limit to be over and continues
-    /// ([`Self::continue_after_limits`]). A wait already running learns a later reset time from
-    /// another refusal only: a quota reading may name a window the thread does not use.
+    /// Arms a usage-limit wait for a thread whose agent refused its work.
     fn arm_limit_wait(&self, thread: &str, reset: Option<i64>) {
         if !self.config.borrow().continue_after_limit {
             return;
@@ -3742,7 +3541,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// "Don't Continue": `thread` stops waiting for its usage limit (until it hits it again).
+    /// Stops a thread waiting for its usage limit.
     pub(super) fn cancel_limit_wait(&self, thread: &str) {
         let mut tabs = self.tabs.borrow_mut();
         if let Some(chat) = tabs
@@ -3755,7 +3554,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Settings turned continuing after a usage limit off: no thread here waits any more.
+    /// Stops every thread waiting for a usage limit.
     pub(super) fn cancel_limit_waits(&self) {
         for chat in self
             .tabs
@@ -3767,10 +3566,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// The minute's check of the threads waiting for a usage limit: one whose limit is over
-    /// continues (its agent is started again if it is gone); one with no reset time asks for a
-    /// prompt-less usage reading now and then. A thread that cannot take the prompt now (a turn,
-    /// a prompt or an approval in the way) is tried again on the next minute.
+    /// Checks the threads waiting for a usage limit once a minute.
     pub(super) fn continue_after_limits(&self) {
         if !self.config.borrow().continue_after_limit || self.is_closing() {
             return;
@@ -3869,8 +3665,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// When the sidebar is collapsed or hidden, updates the toggle button's attention state
-    /// (pulsing amber glow for blocking approvals/questions, or unread accent for completed turns).
+    /// Updates the sidebar toggle's attention state while the sidebar is hidden.
     pub(super) fn update_sidebar_toggle_attention(&self) {
         let Some(toggle) = self.sidebar_toggle.borrow().clone() else {
             return;
@@ -4014,8 +3809,7 @@ impl AgentTerminalWindow {
         page.upcast()
     }
 
-    /// Shows the empty state's reopen offer while the last session left threads to reopen
-    /// ([`LAST_SESSION`]), and hides it otherwise.
+    /// Shows the empty state's reopen offer while threads can be reopened.
     fn update_reopen_offer(&self) {
         let Some(button) = self.reopen_button.borrow().clone() else {
             return;
@@ -4030,9 +3824,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// The empty state's "Reopen N threads from your last session": reopens the saved layout
-    /// (whatever "Reopen Last Thread" says) against the threads that still exist now, read off
-    /// the main thread. Offered once: the snapshot is spent.
+    /// Reopens the saved layout against the threads that still exist.
     fn reopen_last_session(&self) {
         let Some(last) = LAST_SESSION.with(|s| s.borrow_mut().take()) else {
             return;
@@ -4217,8 +4009,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// The rows the sidebar shows: every stored thread, with the live state of the open ones,
-    /// and the open terminal pages.
+    /// Returns the rows the sidebar shows.
     pub(super) fn sidebar_rows(&self) -> Vec<SidebarRow> {
         let summaries = self.summaries.borrow().clone().unwrap_or_default();
         let colours = self.tag_colours.borrow();
@@ -4339,9 +4130,7 @@ impl AgentTerminalWindow {
         rows
     }
 
-    /// The thread list changed in the store (a thread made, renamed, archived, deleted, or its
-    /// events moved it): load it again, off the main thread, and redraw when it lands. Bursts
-    /// coalesce into one more load. With no file store (memory, tests) it loads in place.
+    /// Reloads the thread list off the main thread and redraws when it lands.
     pub(super) fn reload_summaries(&self) {
         if !store_is_async() {
             let store = app_store();
@@ -4411,8 +4200,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Runs a store write on the store writer (in order with the threads' own writes), logs a
-    /// failure, then reloads the thread list.
+    /// Runs a store write on the writer, logs a failure, then reloads the thread list.
     pub(super) fn write_store(
         &self,
         what: &'static str,
@@ -4421,11 +4209,7 @@ impl AgentTerminalWindow {
         self.write_store_then(what, job, |_, _| {});
     }
 
-    /// [`Self::write_store`], then `answered` with the writer's receipt once it has one: what a
-    /// caller shows only once the write has landed (or failed). `None`: the writer is gone or
-    /// far behind (the write may still land; the list reloads if it does). A failure is logged
-    /// and the thread list reloaded before `answered` runs, which it does only while the window
-    /// is still there.
+    /// Runs a store write, then calls `answered` with the writer's receipt.
     pub(super) fn write_store_then<T: Send + 'static>(
         &self,
         what: &'static str,
@@ -4452,11 +4236,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// A stored thread's summary: from the loaded list, else (a thread made a moment ago) a
-    /// one-row read, after the store writer has committed what is queued (the thread's creation
-    /// may still be on its way).
-    /// Whether `thread`'s folder is on another machine (an unreadable `ssh://` one included), as
-    /// its open page or the cached list knows it.
+    /// Returns whether a stored thread is on another machine.
     pub(super) fn thread_is_remote(&self, thread: &str) -> bool {
         self.with_thread_tab(thread, |t| t.remote.is_some())
             .unwrap_or(false)
@@ -4466,10 +4246,7 @@ impl AgentTerminalWindow {
             })
     }
 
-    /// Refuses, with a toast saying why, a switch of `thread` to another agent or profile (or a
-    /// continuation in one) when the thread is on another machine: the probe found its own
-    /// agent's CLI there, and a profile's environment and model server are this machine's. True
-    /// when refused; nothing (no stop, no store write) has happened then.
+    /// Refuses a switch of a remote thread to another agent or profile.
     pub(super) fn refuse_remote_switch(&self, thread: &str) -> bool {
         if !self.thread_is_remote(thread) {
             return false;
@@ -4493,8 +4270,7 @@ impl AgentTerminalWindow {
         })
     }
 
-    /// Redraws the sidebar from what is loaded, with the live state of the open pages. Cheap: a
-    /// few dozen rows, rebuilt on state changes. Nothing loaded yet: asks for the load.
+    /// Redraws the sidebar from what is loaded.
     pub(super) fn refresh_sidebar(&self) {
         let started = std::time::Instant::now();
         self.redraw_sidebar();
@@ -4714,8 +4490,7 @@ impl AgentTerminalWindow {
         self.update_sidebar_toggle_attention();
     }
 
-    /// A folder group's header: a toggle that expands or collapses the group (with a count of
-    /// what a collapsed one hides) and a button that starts a new thread in the folder.
+    /// Builds a folder group's header.
     fn folder_header(
         &self,
         sidebar: &Rc<Sidebar>,
@@ -4851,10 +4626,7 @@ impl AgentTerminalWindow {
         header
     }
 
-    /// The cheap redraw: the rows are the ones on screen, so only what follows the clock or the
-    /// window changes, written onto the existing widgets. Nothing is removed or re-added, so
-    /// focus, the selection's scroll position, a press in progress, an open menu and a rename
-    /// all stay as they are.
+    /// Redraws the sidebar in place, updating existing widgets only.
     fn update_sidebar_in_place(
         &self,
         sidebar: &Sidebar,
@@ -4922,8 +4694,7 @@ impl AgentTerminalWindow {
         widget
     }
 
-    /// Redraws, inside their widgets, the rows that no longer show what the drawn model did: the
-    /// `ListBoxRow` stays, so the focus, the selection and the scroll position do.
+    /// Redraws the rows that no longer show what the drawn model did.
     fn update_changed_rows(&self, sidebar: &Sidebar, model: &SidebarModel, now: i64) {
         let drawn = sidebar.drawn.borrow();
         let Some(old) = drawn.as_ref() else { return };
@@ -5169,8 +4940,7 @@ impl AgentTerminalWindow {
         widget
     }
 
-    /// A row's chip for `tag`: its name, in its colour (a theme token's class, never a literal
-    /// colour), and a click that filters the sidebar by it.
+    /// Builds a row's chip for `tag`.
     fn tag_chip(&self, tag: &crate::window::sidebar_model::RowTag) -> Button {
         let mut classes = vec!["flat".to_owned(), "tag-chip".to_owned()];
         if let Some(colour) = tag.colour {
@@ -5196,9 +4966,7 @@ impl AgentTerminalWindow {
         chip
     }
 
-    /// Adds `#tag` to the sidebar's search ([`with_tag_term`]), which filters the list by it,
-    /// and moves the keyboard there, its cursor at the end: the chip pressed goes away with the
-    /// list's rebuild, and the search now holds the filter to read, change or clear.
+    /// Adds `#tag` to the sidebar's search.
     pub(super) fn filter_by_tag(&self, tag: &str) {
         let Some(sidebar) = self.sidebar.borrow().clone() else {
             return;
@@ -5212,7 +4980,7 @@ impl AgentTerminalWindow {
         sidebar.search.set_position(-1);
     }
 
-    /// Whether closing `key` would cut a turn short: a thread running or awaiting an answer.
+    /// Returns whether closing `key` would cut a turn short.
     pub(super) fn row_is_busy(&self, key: &RowKey) -> bool {
         let RowKey::Thread(id) = key else {
             return false;
@@ -5220,8 +4988,7 @@ impl AgentTerminalWindow {
         self.with_chat(id, ChatTab::busy).unwrap_or(false)
     }
 
-    /// What closing `key`'s page would lose ([`ChatTab::closing_loses`]); `None` for a terminal
-    /// page or a thread with nothing to lose.
+    /// Returns what closing `key`'s page would lose.
     pub(super) fn row_close_reasons(&self, key: &RowKey) -> Option<CloseReasons> {
         let RowKey::Thread(id) = key else {
             return None;
@@ -5229,10 +4996,7 @@ impl AgentTerminalWindow {
         self.with_chat(id, ChatTab::closing_loses).flatten()
     }
 
-    /// On a window close request: when any thread is busy or holds an unsent message, asks once
-    /// and returns true (the close is held back). "Stop and Close" lets the next close request
-    /// through, which stops every session; Cancel leaves the window open. False when nothing
-    /// would be lost.
+    /// Asks before a window close when any thread is busy or holds an unsent message.
     pub(super) fn confirm_close_busy(&self) -> bool {
         let threads: Vec<(String, CloseReasons)> = self
             .tabs
@@ -5266,9 +5030,7 @@ impl AgentTerminalWindow {
         true
     }
 
-    /// Runs `then` once the user agrees to lose what `reasons` says closing `thread` loses (its
-    /// running turn, its unsent message: closing or archiving ends its session and its page).
-    /// Cancelling does nothing.
+    /// Runs `then` once the user agrees to lose what closing `thread` loses.
     pub(super) fn confirm_stop_then(
         &self,
         thread: &str,
@@ -5301,16 +5063,13 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Whether changing this thread's agent would cut something short: a turn, an approval, a
-    /// background task, or any of its sub-agents, working or idle (every one ends).
+    /// Returns whether changing this thread's agent would cut something short.
     pub(super) fn switch_would_stop_work(&self, thread: &str) -> bool {
         self.row_is_busy(&RowKey::Thread(thread.to_owned()))
             || crate::delegation::supervisor().is_some_and(|s| s.root_has_live_children(thread))
     }
 
-    /// Moves `thread` to `driver`. When that would cut work short, asks first: Stop and Switch
-    /// interrupts the turn and ends every sub-agent of this thread (no other thread's), then
-    /// switches; Cancel changes nothing. With nothing running it switches at once.
+    /// Moves `thread` to `driver`, asking first when that would cut work short.
     pub(super) fn switch_agent_confirmed(
         &self,
         thread: &str,
@@ -5378,7 +5137,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Closes the row's page with no question (a thread being deleted was already confirmed).
+    /// Closes the row's page with no question.
     pub(super) fn close_row_now(&self, key: &RowKey) {
         if matches!(key, RowKey::Thread(_)) {
             self.for_each_window(|window| window.close_local_row_now(key));
@@ -5460,8 +5219,7 @@ impl AgentTerminalWindow {
         ));
     }
 
-    /// Another page (or none) came into view: the thread page that was shown, left blank, is
-    /// closed, and its page's detach discards it ([`Self::discard_if_blank`]).
+    /// Closes the shown thread page when it was left blank.
     fn leave_shown_thread(&self, now: Option<&adw::TabPage>) {
         let now_thread = now.and_then(|page| {
             self.with_page_tab(page, |t| t.chat.as_ref().map(|c| c.thread.clone()))
@@ -5489,7 +5247,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// The thread has a page in this window that [`ChatTab::looks_blank`] and runs nothing.
+    /// Returns whether the thread has a blank page in this window running nothing.
     fn thread_page_looks_blank(&self, thread: &str) -> bool {
         if self.is_closing() || self.restoring_threads.get() {
             return false;
@@ -5500,9 +5258,7 @@ impl AgentTerminalWindow {
         blank && !self.row_is_busy(&RowKey::Thread(thread.to_owned()))
     }
 
-    /// A thread page that looked blank was closed: deletes the thread if the store agrees it
-    /// holds nothing (checked behind every write already queued for it). Once it is deleted, a
-    /// toast offers Undo, which creates the thread again as it was (see [`DiscardedThread`]).
+    /// Deletes a thread whose blank page was closed if the store agrees it is empty.
     pub(super) fn discard_if_blank(&self, tab: &TabState) {
         let Some(chat) = tab.chat.as_ref() else {
             return;
@@ -5541,29 +5297,26 @@ impl AgentTerminalWindow {
         );
     }
 
-    /// Closes `thread`'s page, in whichever window has it, for a delete or an archive: that
-    /// write decides the thread's fate, so its page's detach discards nothing (a discard racing
-    /// an archive could delete the thread archived) and never offers to undo a discard.
+    /// Closes `thread`'s page for a delete or an archive.
     pub(super) fn close_row_without_discard(&self, thread: &str) {
         NO_DISCARD.with(|d| d.borrow_mut().insert(thread.to_owned()));
         self.close_row_now(&RowKey::Thread(thread.to_owned()));
         NO_DISCARD.with(|d| d.borrow_mut().remove(thread));
     }
 
-    /// [`Self::close_row_without_discard`] for a Keep This One: the detach makes no offer to
-    /// remove the thread's worktree either, so the Keep's own offer is the only one.
+    /// Closes `thread`'s page for a Keep This One.
     pub(super) fn close_row_for_keep(&self, thread: &str) {
         NO_WORKTREE_OFFER.with(|d| d.borrow_mut().insert(thread.to_owned()));
         self.close_row_without_discard(thread);
         NO_WORKTREE_OFFER.with(|d| d.borrow_mut().remove(thread));
     }
 
-    /// Whether the page of `thread`, detaching now, must not offer to remove its worktree.
+    /// Returns whether the page of `thread` must not offer to remove its worktree.
     pub(super) fn worktree_offer_suppressed(thread: &str) -> bool {
         NO_WORKTREE_OFFER.with(|d| d.borrow().contains(thread))
     }
 
-    /// The "Empty thread discarded" toast, whose Undo creates the thread again from `spec`.
+    /// Shows the discarded-thread toast with an Undo.
     fn offer_undo_discard(&self, spec: DiscardedThread) {
         self.action_toast(
             "Empty thread discarded",
@@ -5576,15 +5329,13 @@ impl AgentTerminalWindow {
         );
     }
 
-    /// Creates a discarded blank thread again, through the ordinary creation path: a folder that
-    /// is gone is refused there, and a failed write says so there.
+    /// Creates a discarded blank thread again.
     pub(super) fn undo_discard(&self, spec: &DiscardedThread) -> Option<adw::TabPage> {
         info!("Recreating a discarded blank thread");
         self.create_chat_thread(spec.new_thread())
     }
 
-    /// Shows the open pages, or the empty state when there are none. While the last session's
-    /// threads are still being reopened, nothing open yet keeps the loading skeleton.
+    /// Shows the open pages, or the empty state when there are none.
     fn settle_pages(&self) {
         let open = self
             .tab_view
@@ -5618,8 +5369,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// A page came into view: build a thread on first show, clear its unread state, and put
-    /// its title and folder in the header.
+    /// Handles a page coming into view.
     pub(super) fn page_shown(&self, page: &adw::TabPage) {
         self.refresh_schedule_status();
         let Some(info) = self.with_page_tab_mut(page, |tab| {
@@ -5681,7 +5431,7 @@ impl AgentTerminalWindow {
         self.ensure_built(page);
     }
 
-    /// Records the open threads (and the one in view) so the next launch reopens them.
+    /// Records the open threads and the one in view.
     pub(super) fn save_open_threads(&self) {
         if self.is_closing() {
             return;
@@ -5761,13 +5511,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Reopens the threads open when the app last closed (first window of a launch only, and
-    /// only with `reopen_last_thread`). Only the one in view is built now; the rest are built
-    /// when first shown.
-    ///
-    /// The stored list is read off the main thread, so the reopening lands a moment later. The
-    /// saved selection is then applied only when nothing else has been put in view meanwhile (a
-    /// resume the window was opened for).
+    /// Reopens the threads open when the app last closed.
     pub(super) fn restore_open_threads(&self) {
         if CHAT_RESTORED.with(|done| done.replace(true)) || try_app_store().is_err() {
             return;
@@ -5814,10 +5558,7 @@ impl AgentTerminalWindow {
             .count()
     }
 
-    /// Reopens the saved open-thread list `saved` against the stored `threads`. `before` is how
-    /// many thread pages were open when the restore began. `asked`: the user asked for it (the
-    /// empty state's offer), so "Reopen Last Thread" being off does not stop it. Whether any
-    /// thread was reopened.
+    /// Reopens the saved open-thread list against the stored threads.
     fn reopen_saved(
         &self,
         saved: Option<String>,
@@ -5857,11 +5598,7 @@ impl AgentTerminalWindow {
         true
     }
 
-    /// Lists the agents' own recent sessions (Claude Code and agy, newest [`RECENT_SESSIONS`])
-    /// as threads in the sidebar: once per run at startup, and when "Show Sessions Started
-    /// Outside Agent Terminal" is turned on. The scan reads only file metadata and the tail of
-    /// each transcript, off the main thread; a session's history is imported when opened. Any
-    /// added are announced with a toast. With the setting off, nothing is scanned.
+    /// Lists the agents' own recent sessions as threads in the sidebar.
     fn list_recent_sessions(&self) {
         if !self.config.borrow().list_outside_sessions {
             return;
@@ -5912,8 +5649,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Settings → General → Threads → "Show Sessions Started Outside Agent Terminal". Applies at once:
-    /// on, the scan runs now; off, it never runs (threads already listed stay).
+    /// Sets whether sessions started outside the app are listed.
     pub(super) fn set_list_outside_sessions(&self, on: bool) {
         if self.config.borrow().list_outside_sessions == on {
             return;
@@ -5970,8 +5706,7 @@ impl AgentTerminalWindow {
             .collect()
     }
 
-    /// Brings `thread`'s window and page forward, and with `worker` opens that sub-agent in the
-    /// thread's inspector.
+    /// Brings `thread`'s window and page forward, optionally opening a sub-agent.
     pub(in crate::window) fn show_agent(&self, thread: &str, worker: Option<&str>) {
         let Some(page) = self.open_thread(thread, true) else {
             return;
@@ -5998,8 +5733,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Shows the thread's page, adding it if it is not open. `select` brings it into view (and
-    /// so builds it).
+    /// Shows the thread's page, adding it if it is not open.
     pub(super) fn open_thread(&self, thread: &str, select: bool) -> Option<adw::TabPage> {
         if answer_source_reserved(thread) {
             self.show_toast(
@@ -6482,7 +6216,7 @@ impl AgentTerminalWindow {
         ));
     }
 
-    /// A thread's page whose store read failed: left unbuilt, so showing it again retries.
+    /// Handles a thread page whose store read failed.
     fn thread_load_failed(&self, page: &adw::TabPage) {
         let sched = self
             .with_page_chat_mut(page, |chat| {
@@ -6744,9 +6478,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Reserves the first asynchronous start before delegation preparation can yield. A switch
-    /// must wait for that start just as it waits for a pending retry, rather than replacing the
-    /// provider while the old start still owns its launch data.
+    /// Reserves the first asynchronous start of a session.
     fn prepare_session_start(
         &self,
         thread: &str,
@@ -6760,8 +6492,7 @@ impl AgentTerminalWindow {
         delegation::PendingStart::new(slot)
     }
 
-    /// A comparison invalidates this preparation's snapshot. Release only its page/driver's
-    /// spinner so release of the reservation can re-read and retry; never clear a replacement.
+    /// Releases a page's answer-preparation spinner after a comparison.
     fn release_answer_preparation(
         &self,
         page: &adw::TabPage,
@@ -6786,7 +6517,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Starts the session of a thread whose view is built, and applies what was waiting for it.
+    /// Starts the session of a thread whose view is built.
     fn start_session(&self, page: &adw::TabPage, job: StartJob) {
         if answer_source_reserved(&job.thread) {
             self.release_answer_preparation(page, &job.thread, job.driver, false);
@@ -7061,11 +6792,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// The user sent `prompt` to a built thread on another machine whose start failed (or has
-    /// not finished): it is kept to be sent once the agent there is up (after any message still
-    /// waiting, in one message), and the start is tried again unless one is already on its way.
-    /// If the session came up before this idle ran, returns [`RetryRemote::Ready`] so the message
-    /// goes straight to it instead of being dropped.
+    /// Keeps a message for a remote thread whose start failed and retries the start.
     pub(super) fn retry_remote_with_message(&self, thread: &str, prompt: String) -> RetryRemote {
         let Some(page) = self.page_of_thread(thread) else {
             return RetryRemote::Refused;
@@ -7098,9 +6825,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Starts a built thread on another machine again, the user having sent it a message after
-    /// its start failed: its provider thread is read again (to resume it), then the remote start
-    /// runs, which sends the kept message once the agent is up.
+    /// Starts a built remote thread again after the user sent it a message.
     fn retry_remote_start(&self, page: &adw::TabPage, thread: String, driver: Driver) {
         let Some(remote) = self.with_page_tab(page, |t| t.remote.clone()).flatten() else {
             return;
@@ -7132,17 +6857,14 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// What still connects to `alias` in any window, named for the user: a remote thread whose
-    /// agent is running, a remote thread's open terminal drawer, and every terminal page there.
-    /// Settings refuses to remove or rename a machine while this is not empty, so nothing keeps
-    /// running on a machine the list no longer names.
+    /// Lists what still connects to `alias` in any window.
     pub(super) fn remote_machine_in_use(&self, alias: &str) -> Vec<String> {
         let uses = RefCell::new(Vec::new());
         self.for_each_window(|window| uses.borrow_mut().extend(window.remote_uses_here(alias)));
         uses.into_inner()
     }
 
-    /// [`Self::remote_machine_in_use`] in this window only.
+    /// Lists what still connects to `alias` in this window.
     fn remote_uses_here(&self, alias: &str) -> Vec<String> {
         let mut uses = Vec::new();
         for tab in self.tabs.borrow().iter() {
@@ -7165,17 +6887,13 @@ impl AgentTerminalWindow {
         uses
     }
 
-    /// Whether `page` is a page on another machine (a remote thread or terminal page).
+    /// Returns whether `page` is on another machine.
     pub(super) fn page_is_remote(&self, page: &adw::TabPage) -> bool {
         self.with_page_tab(page, |t| t.remote.is_some())
             .unwrap_or(false)
     }
 
-    /// Starts a thread on another machine, the user having opened it: its machine must still be
-    /// listed and its agent Claude or Codex; the agent is then probed there off the main thread
-    /// (once a run per machine and agent) and its session started through `ssh`
-    /// ([`ChatSession::remote`]). A failure is said in the thread; one a terminal would get past
-    /// (a host key, a password) offers to open one there.
+    /// Starts a thread's session on another machine.
     fn start_remote_session(&self, page: &adw::TabPage, start: RemoteStart) {
         let Some((slot, view)) = self
             .with_page_chat(page, |c| Some((c.slot.clone(), c.view.clone()?)))
@@ -7375,10 +7093,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// `thread`'s session says its lifecycle changed (its agent answered, exited, paused or is
-    /// starting again), maybe with no event at all: its header, and its row if that now shows
-    /// another activity, are brought up to date. Deferred, since the session calls this from
-    /// inside itself.
+    /// Returns the listener that brings a thread's header and row up to date.
     fn lifecycle_listener(thread: &str) -> crate::chat::LifecycleListener {
         let thread = thread.to_owned();
         Rc::new(move |_| {
@@ -7399,8 +7114,7 @@ impl AgentTerminalWindow {
         })
     }
 
-    /// Whether `thread`'s agent activity ([`ChatTab::activity`]) differs from what its drawn
-    /// sidebar row shows. A row not drawn (folded away, filtered out) is never outdated.
+    /// Returns whether a thread's activity differs from what its sidebar row shows.
     fn activity_outdated(&self, thread: &str) -> bool {
         let now = self.with_chat(thread, ChatTab::activity).flatten();
         let Some(sidebar) = self.sidebar.borrow().clone() else {
@@ -7810,9 +7524,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Finishes a thread whose last turn ended while background work still ran, once that work
-    /// is gone and no turn followed: its unread mark and "Thread finished", as the turn's end
-    /// would have given. Re-checked here, after the event that scheduled it.
+    /// Finishes a thread whose last turn ended while background work still ran.
     fn release_held_finish(&self, thread: &str) {
         if crate::delegation::supervisor().is_some_and(|s| s.root_busy(thread)) {
             return;
@@ -7864,9 +7576,7 @@ impl AgentTerminalWindow {
         self.refresh_sidebar();
     }
 
-    /// Raises a desktop notification for a thread page under its own `id`; clicking it shows
-    /// that thread (`app.show-tab`). Unlike the terminal bell it is not a setting: the caller
-    /// has already decided it is wanted.
+    /// Raises a desktop notification for a thread page.
     fn notify_thread(&self, page: &adw::TabPage, id: &str, heading: &str) {
         let Some(app) = self.obj().application() else {
             return;
@@ -7883,9 +7593,7 @@ impl AgentTerminalWindow {
         app.send_notification(Some(id), &notification);
     }
 
-    /// Shows `toast` over the selected thread's transcript, so it never covers that thread's
-    /// shelves or composer; over the whole window when no thread is selected (empty state,
-    /// terminal page).
+    /// Shows `toast` over the selected thread's transcript.
     pub(super) fn add_toast(&self, toast: adw::Toast) {
         #[cfg(test)]
         self.test_toasts.borrow_mut().push(toast.clone());
@@ -7899,8 +7607,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Shows `title` (plain text, never markup) for `timeout` seconds with a `button` that runs
-    /// `on_click` on this window, held weakly.
+    /// Shows a toast with a button that runs `on_click`.
     pub(super) fn action_toast(
         &self,
         title: &str,
@@ -7912,8 +7619,7 @@ impl AgentTerminalWindow {
         self.held_action_toast(title, button, timeout, priority, on_click);
     }
 
-    /// [`Self::action_toast`], returning the toast, so the caller can dismiss it (shown or still
-    /// queued) once what it offers no longer holds.
+    /// Shows an action toast and returns it.
     pub(super) fn held_action_toast(
         &self,
         title: &str,
@@ -7939,8 +7645,7 @@ impl AgentTerminalWindow {
         toast
     }
 
-    /// Shows `title` (plain text) until the caller dismisses the returned toast: work that
-    /// takes a moment says it runs.
+    /// Shows `title` until the caller dismisses the returned toast.
     pub(super) fn progress_toast(&self, title: &str) -> adw::Toast {
         let toast = adw::Toast::builder()
             .title(title)
@@ -7951,9 +7656,7 @@ impl AgentTerminalWindow {
         toast
     }
 
-    /// Shows an interactive in-app toast when a thread needs attention and the user is away
-    /// from it. A thread has at most one such toast: a later ask while it is shown or queued
-    /// updates its count instead of stacking another.
+    /// Shows a toast when a thread needs attention and the user is away from it.
     pub(super) fn bump_thread_attention_toast(
         &self,
         page: &adw::TabPage,
@@ -8017,8 +7720,7 @@ impl AgentTerminalWindow {
         self.dismiss_attention_toast(thread);
     }
 
-    /// Withdraws a thread's approval and turn-done notifications and its attention toast: the
-    /// thread was looked at (or is gone), so everything that pointed at it is addressed.
+    /// Withdraws a thread's notifications and attention toast.
     pub(super) fn withdraw_thread_notifications(&self, thread: &str) {
         if let Some(app) = self.obj().application() {
             app.withdraw_notification(&approval_notification_id(thread));
@@ -8027,12 +7729,7 @@ impl AgentTerminalWindow {
         self.dismiss_attention_toast(thread);
     }
 
-    /// Ends every live thread session on purpose (the window is closing), so each thread's
-    /// stored history is closed out, and withdraws their notifications. Sessions are collected
-    /// first: their envelopes come back through `on_thread_envelope`, which borrows the tabs.
-    ///
-    /// Returns the agent processes still on their way out (SIGTERM sent, not yet exited), so the
-    /// window can wait for them instead of the app blocking on them at quit.
+    /// Ends every live thread session as the window closes.
     pub(super) fn shutdown_thread_sessions(&self) -> Vec<super::closing::StopTarget> {
         let (sessions, threads): (Vec<_>, Vec<_>) = self
             .tabs
@@ -8077,8 +7774,7 @@ impl AgentTerminalWindow {
         stopping
     }
 
-    /// The window regained focus: the shown thread is looked at, so its unread mark and its
-    /// notifications go.
+    /// Acknowledges the shown thread when the window regains focus.
     pub(super) fn acknowledge_shown_thread(&self) {
         let Some(RowKey::Thread(thread)) = self.selected_row_key() else {
             return;
@@ -8092,12 +7788,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Runs `f` on `thread`'s chat page, if it is open here. The registry stays borrowed while
-    /// `f` runs, so `f` returns owned data and calls nothing that can re-enter the window (a
-    /// setter that notifies, the session, GApplication): the caller does that afterwards.
-    /// Reads, off the main thread, what `thread`'s turn changed (from its baseline to the working
-    /// tree now) and records it in the thread ([`Event::TurnChanges`]). A turn with no baseline
-    /// (no repository, a folder on another machine) records nothing.
+    /// Records what a thread's turn changed in its working tree.
     fn record_turn_changes(&self, thread: &str) {
         let Some((turn, slot, after)) = self
             .with_chat(thread, |c| {
@@ -8170,6 +7861,7 @@ impl AgentTerminalWindow {
         });
     }
 
+    /// Runs `f` on `thread`'s chat page, if it is open here.
     pub(super) fn with_chat<R>(&self, thread: &str, f: impl FnOnce(&ChatTab) -> R) -> Option<R> {
         self.tabs
             .borrow()
@@ -8193,7 +7885,7 @@ impl AgentTerminalWindow {
             .map(f)
     }
 
-    /// A source built without a session still needs its committed answer when it starts.
+    /// Restores a committed answer for a source built without a session.
     pub(super) fn restore_saved_answer(
         &self,
         thread: &str,
@@ -8220,7 +7912,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Clear only the same still-unstarted answer on a page whose session has not started.
+    /// Clears a still-unstarted saved answer on a page with no session.
     pub(super) fn withdraw_saved_answer(&self, thread: &str, fence: &str) {
         if self.slot_of(thread).and_then(|s| s.get()).is_some() {
             return;
@@ -8245,7 +7937,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// [`Self::with_chat`] on the whole registry entry of `thread`'s page.
+    /// Runs `f` on the whole registry entry of `thread`'s page.
     pub(super) fn with_thread_tab<R>(
         &self,
         thread: &str,
@@ -8271,7 +7963,7 @@ impl AgentTerminalWindow {
             .map(f)
     }
 
-    /// [`Self::with_chat`] on `page`'s thread: `None` for a terminal page or a page not here.
+    /// Runs `f` on the chat of `page`'s thread.
     pub(super) fn with_page_chat<R>(
         &self,
         page: &adw::TabPage,
@@ -8299,15 +7991,13 @@ impl AgentTerminalWindow {
         self.with_chat(thread, |c| c.slot.clone())
     }
 
-    /// The selected page's thread session, when it is a chat page.
+    /// Returns the selected page's thread session slot, if it is a chat page.
     pub(super) fn current_slot(&self) -> Option<Rc<SessionSlot>> {
         let page = self.selected_page()?;
         self.with_page_chat(&page, |c| c.slot.clone())
     }
 
-    /// Whether handing `thread` to agy would let it edit files unasked: the thread forbids that
-    /// ([`forbids_unasked_edits`]: Ask or Plan; no session yet counts as forbidding) and agy's
-    /// forced dangerous permissive mode cannot ask before acting.
+    /// Returns whether handing `thread` to agy would let it edit files unasked.
     fn agy_cannot_ask_for(&self, thread: &str) -> bool {
         let wanted = self
             .slot_of(thread)
@@ -8316,11 +8006,7 @@ impl AgentTerminalWindow {
         forbids_unasked_edits(wanted)
     }
 
-    /// The banners' "Continue in" button and a bare `/handoff`: hand the thread to the next
-    /// usable agent, never silently to an agy that would edit unasked (see
-    /// [`safe_handoff_target`]): that one is confirmed first. While the thread is stopped by its
-    /// usage limit ([`Self::stopped_by_limit`]), the new agent then continues the work with the
-    /// handoff, as a busy switch does; otherwise the handoff waits for the user's next message.
+    /// Hands the thread to the next usable agent after a rate limit.
     fn continue_rate_limited(&self, thread: &str) {
         if self.refuse_remote_switch(thread) {
             return;
@@ -8344,20 +8030,13 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Whether `thread` is stopped by its usage limit: it waits for it, or a turn was refused over
-    /// it and the agent has not worked since ([`LimitRecord::stopped`]). The rate-limit banner
-    /// alone is not: a usage reading or a tool's 429 raises it too.
+    /// Returns whether `thread` is stopped by its usage limit.
     fn stopped_by_limit(&self, thread: &str) -> bool {
         self.with_chat(thread, |c| c.limit_wait.is_some() || c.limit.stopped())
             .unwrap_or(false)
     }
 
-    /// Switches `thread` to `target` in place; with `continue_since` (the session's work epoch
-    /// when the user asked), its new agent then continues the work
-    /// ([`ChatSession::continue_after_switch_to`]), only if the thread is still stopped by its
-    /// limit and its agent has not worked since (a question may have been open meanwhile).
-    /// Asked for this one switch only: a switch that does not reach the session (a question
-    /// cancelled, a preparation that failed) takes it back.
+    /// Switches `thread` to `target` and continues the work there.
     fn hand_over(&self, thread: &str, target: Driver, continue_since: Option<u64>) {
         if let Some(since) = continue_since.filter(|_| self.stopped_by_limit(thread)) {
             if let Some(session) = self.slot_of(thread).and_then(|s| s.get()) {
@@ -8372,10 +8051,7 @@ impl AgentTerminalWindow {
         self.switch_in_place_with(thread, target, None, None);
     }
 
-    /// Switches `thread` (open in this window) to `target`/`model`/`effort` in place, whatever
-    /// state it is in; never by forking it. A live session (stopped or suspended included)
-    /// switches itself. Without one, the switch waits for the session or build in flight
-    /// ([`switch_route`]), else the thread moves to `target` now ([`Self::rebind_unstarted`]).
+    /// Switches `thread` to `target`, `model` and `effort` in place.
     pub(super) fn switch_in_place_with(
         &self,
         thread: &str,
@@ -8418,11 +8094,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Moves `thread`, which no session runs and whose own agent will not start one, to
-    /// `target` in place: a new provider thread (no native session, `model` or the agent's
-    /// default: nothing of the old agent's is resumed) made active, with the thread's redacted,
-    /// budgeted handoff stored for the new agent ([`rebind_thread`]). Nothing builds or starts
-    /// the thread until that has landed (`rebinding`); then the page follows ([`Self::finish_rebind`]).
+    /// Moves a thread no session runs to another agent in place.
     fn rebind_unstarted(
         &self,
         thread: &str,
@@ -8454,9 +8126,7 @@ impl AgentTerminalWindow {
         );
     }
 
-    /// The page side of [`Self::rebind_unstarted`], once the writer has answered: on success the
-    /// page runs `target` (its session starts when that agent is Ready, with the stored handoff
-    /// armed); on failure it stays as it was, and says why.
+    /// Finishes an unstarted thread's move once the writer has answered.
     fn finish_rebind(
         &self,
         thread: &str,
@@ -8533,11 +8203,7 @@ impl AgentTerminalWindow {
         self.with_page_chat(&page, |c| c.thread.clone())
     }
 
-    /// Runs `then` (an in-place switch of `thread`) now, or, while the thread's turn runs, once
-    /// the user agrees to stop it: the switch stops the turn, and any approval or question in
-    /// it. Every in-place switch entry (a typed `/handoff`, the sidebar's "Switch this thread
-    /// to", the 2.x Continue In) comes through here, as the header picker asks for itself. The
-    /// switch stops the turn itself, so nothing is interrupted before `then` decides to switch.
+    /// Runs `then` now, or once the user agrees to stop the running turn.
     pub(super) fn when_not_busy(&self, thread: &str, then: impl Fn(&Self) + 'static) {
         if self.is_closing() {
             return;
@@ -8584,8 +8250,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Asks before handing `thread` to `target` (agy without its hook) while the thread forbids
-    /// unasked edits: it would apply edits on its own. One question at a time.
+    /// Asks before handing a thread to agy while it forbids unasked edits.
     fn confirm_unasked_switch(&self, thread: &str, target: Driver, continue_since: Option<u64>) {
         if self.unasked_prompt_open.replace(true) {
             return;
@@ -8708,10 +8373,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// A comment written on one of `thread`'s file-change cards joins the thread's review, the
-    /// one its diff panel lists and sends. The card's file is named, off the main thread, from
-    /// the thread's repository, or from the thread's folder when that folder holds repositories
-    /// without being one itself; a file outside both takes no comment, and the toast says so.
+    /// Adds a comment from a file-change card to the thread's review.
     fn add_card_comment(&self, thread: &str, comment: crate::chat::view::CardComment) {
         let Some((panel, folder)) = self
             .with_thread_tab(thread, |t| {
@@ -8754,10 +8416,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// A new thread on the same agent and folder, carrying a budgeted, redacted handoff of
-    /// this one, its mode and its model. The source thread is only read: its transcript comes
-    /// off the main thread, and the handoff travels with the NEW thread's own record
-    /// (`NewThread::handoff`), never through whichever page happens to be selected.
+    /// Starts a new thread on the same agent and folder with a handoff.
     fn new_from_thread(&self, thread: &str, driver: Driver, dir: Option<String>) {
         let live = self.thread_carry_settings(thread);
         let thread = thread.to_owned();
@@ -8825,9 +8484,7 @@ impl AgentTerminalWindow {
         );
     }
 
-    /// Fork in Isolated Worktree, once confirmed: as [`Self::fork_thread`], but the fork opens in
-    /// the new worktree `plan` names, made from a snapshot of the source's folder taken right
-    /// after the fork point is read (that snapshot is the fork's baseline too).
+    /// Forks a thread into a new isolated worktree.
     pub(super) fn fork_thread_into(
         &self,
         thread: &str,
@@ -8986,8 +8643,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// `/rewind`: undo the last turn's changes in the thread's folder, through the 2.x
-    /// checkpoint restore (confirmed, and itself undoable).
+    /// Undoes the last turn's changes in the thread's folder.
     fn rewind(&self, page: &adw::TabPage) {
         if self.page_is_remote(page) {
             self.show_toast(agent_core::remote::NOT_ON_REMOTE);
@@ -9030,8 +8686,7 @@ impl AgentTerminalWindow {
         ));
     }
 
-    /// Whether `driver` can take a thread: only when detection found it and it is enabled
-    /// ([`Availability::Ready`]). Nothing is assumed: an agent still being detected is not usable.
+    /// Returns whether `driver` can take a thread.
     pub(super) fn agent_usable(&self, driver: Driver) -> bool {
         AgentAvailability::shared().is_ready(driver)
     }
@@ -9048,9 +8703,7 @@ impl AgentTerminalWindow {
         crate::config::choose_default_agent(explicit, profile_driver, |d| self.agent_usable(d))
     }
 
-    /// Creates a thread in `dir` (a folder picked: refused if it is gone; `None`: see
-    /// [`crate::utils::resolve_new_thread_dir`]) on `driver` (the default agent when `None`),
-    /// opens and shows it. `prompt` is sent once it has started.
+    /// Creates a thread, opens and shows it.
     pub(super) fn new_chat_thread(
         &self,
         driver: Option<Driver>,
@@ -9064,8 +8717,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// A new thread from the page in view: in its folder, unless something more specific
-    /// applies ([`crate::utils::resolve_new_thread_dir`]).
+    /// Creates a thread from the page in view.
     pub(super) fn new_chat_thread_here(&self, driver: Option<Driver>) {
         let here = self.current_dir();
         self.new_chat_thread_with(driver, move |driver| NewThread {
@@ -9074,8 +8726,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Creates the thread `make` describes on `driver`, else on the default agent: while the
-    /// agents are still being detected, once they are.
+    /// Creates the thread `make` describes once the agents are detected.
     pub(super) fn new_chat_thread_with(
         &self,
         driver: Option<Driver>,
@@ -9098,13 +8749,12 @@ impl AgentTerminalWindow {
         self.create_chat_thread(make(driver));
     }
 
-    /// The profile a thread on `driver` runs with, given the id it was opened with
-    /// ([`crate::config::TerminalConfig::thread_profile`]); a bare one for an agent with none.
+    /// Returns the profile a thread on `driver` runs with.
     pub(super) fn thread_profile_for(&self, profile_id: Option<&str>, driver: Driver) -> Profile {
         thread_profile_or_new(&self.config.borrow(), profile_id, driver)
     }
 
-    /// The profile open thread `thread` runs on `driver` with.
+    /// Returns the profile an open thread runs on `driver` with.
     pub(super) fn thread_profile(&self, thread: &str, driver: Driver) -> Profile {
         let id = self
             .with_chat(thread, ChatTab::running_profile_id)
@@ -9112,8 +8762,7 @@ impl AgentTerminalWindow {
         self.thread_profile_for(id.as_deref(), driver)
     }
 
-    /// The folders a new thread on `driver` could start in: `dir` (picked), the folder of the
-    /// profile `profile_id` (chosen), `here` (the page in view's), then the configuration's.
+    /// Returns the folders a new thread on `driver` could start in.
     fn thread_folders(
         &self,
         driver: Driver,
@@ -9135,12 +8784,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Resolves `folders` off the main thread (it stats the disk, which can hang on a network
-    /// mount), says what it must (a picked folder gone, a missing starting directory), then runs
-    /// `then` with the folder, and returns `None`. Only a test without a store writer resolves in
-    /// place, so its page comes back at once: `then`'s result. A production store without a
-    /// writer (it failed to open or start) still resolves off the main thread. `note` (what
-    /// was made for the thread and stays: [`LeftBehind`]) is said with any refusal.
+    /// Resolves `folders` off the main thread and runs `then` with the folder.
     fn with_new_thread_dir<R: 'static>(
         &self,
         folders: ThreadFolders,
@@ -9173,9 +8817,7 @@ impl AgentTerminalWindow {
         None
     }
 
-    /// The folder a new thread starts in, once resolved: a picked folder that is gone is
-    /// refused with a dialog (saying `note` too), and a missing starting directory is said in a
-    /// toast.
+    /// Handles the folder a new thread starts in once resolved.
     fn use_new_thread_dir(
         &self,
         resolved: Result<crate::utils::NewThreadDir, String>,
@@ -9199,9 +8841,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Creates a thread, opens and shows it. Whatever `new` leaves unset comes from its profile
-    /// (the one chosen, else its agent's). Returns its page when it opens at once (a test with
-    /// no store writer); otherwise it opens once its folder is checked and it is stored.
+    /// Creates a thread from `new` and opens it.
     pub(super) fn create_chat_thread(&self, mut new: NewThread) -> Option<adw::TabPage> {
         if self.is_closing() {
             return None;
@@ -9255,9 +8895,7 @@ impl AgentTerminalWindow {
         })
     }
 
-    /// Stores a thread in `cwd` (resolved, or a remote thread's `ssh://` folder) and opens it
-    /// once stored. Returns its page when that is at once (memory-only store, tests). A thread on
-    /// another machine takes no profile, and so no profile model or model server.
+    /// Stores a thread in `cwd` and opens it once stored.
     pub(super) fn store_new_thread(&self, mut new: NewThread, cwd: String) -> Option<adw::TabPage> {
         if self.is_closing() {
             return None;
@@ -9388,8 +9026,7 @@ impl AgentTerminalWindow {
         None
     }
 
-    /// Opens and shows a thread just stored by [`Self::create_chat_thread`], with what it
-    /// carries for its first start. Returns its page.
+    /// Opens and shows a thread just stored.
     pub(super) fn open_created(
         &self,
         thread: &str,
@@ -9398,8 +9035,7 @@ impl AgentTerminalWindow {
         self.open_created_with(thread, created, true)
     }
 
-    /// Opens and starts a thread in the background without selecting its tab or showing individual
-    /// creation toasts (used when launching several parallel forks or scheduled turns).
+    /// Opens and starts a thread in the background without selecting its tab.
     pub(super) fn open_created_quiet(
         &self,
         thread: &str,
@@ -9495,9 +9131,7 @@ impl AgentTerminalWindow {
         Some(page)
     }
 
-    /// Opens `thread` without selecting its tab or stealing focus, and queues or runs `pending`
-    /// once its session is ready. Returns `false` if another window owns the thread and handled
-    /// it (`None`), or `Some(false)` when this window could not open the page.
+    /// Opens `thread` in the background and runs `pending` once its session is ready.
     pub(super) fn dispatch_scheduled_on_thread(
         &self,
         thread: &str,
@@ -9545,8 +9179,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Opens a newly created scheduled thread in the background without stealing focus and queues
-    /// `pending` for its first session start.
+    /// Opens a new scheduled thread in the background and queues `pending`.
     pub(super) fn open_scheduled_created(
         &self,
         thread: &str,
@@ -9578,10 +9211,7 @@ impl AgentTerminalWindow {
         Some(page)
     }
 
-    /// Resumes a native Claude or agy session as a chat thread: a new thread whose provider
-    /// thread carries that native id, opened once stored. A thread that already holds that
-    /// session is opened instead (never a duplicate), and a delegated worker's session is
-    /// refused. `dir` is the session's folder, passed over if it is gone.
+    /// Resumes a native Claude or agy session as a chat thread.
     pub(super) fn resume_as_thread(&self, driver: Driver, native_id: &str, dir: Option<String>) {
         let folders = self.thread_folders(driver, None, dir, None);
         let native = native_id.to_owned();
@@ -9596,8 +9226,7 @@ impl AgentTerminalWindow {
         );
     }
 
-    /// [`Self::resume_as_thread`] once its folder is known: checked and created in one unit on
-    /// the store writer ([`Store::create_native_thread`]).
+    /// Creates a thread for a native session once its folder is known.
     fn store_resumed_thread(&self, driver: Driver, native: String, cwd: String) {
         if self.is_closing() {
             return;
@@ -9776,9 +9405,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Resolves both chat agents and refreshes the model catalogue and the account status with
-    /// their binaries; checks again every ten minutes while the window is focused, probing only
-    /// what is due.
+    /// Refreshes the model catalogue and account status for the chat agents.
     fn watch_account_status(&self) {
         self.refresh_agent_data(Probes::IfDue);
         let obj = self.obj();
@@ -9805,16 +9432,7 @@ impl AgentTerminalWindow {
         );
     }
 
-    /// Scans for the agents and refreshes everything that depends on what is there: each
-    /// driver's [`Availability`] (the one source for every menu and picker), then the model
-    /// catalogue and the account status for the agents that turned out Ready. A switched-off
-    /// agent is known at once; the others keep their last state until the scan answers.
-    ///
-    /// The scan itself spawns no agent (cached resolutions, a stat per binary). With
-    /// [`Probes::IfDue`] the catalogue and the account status probe only what their clocks say
-    /// is due (an agent back from missing always is), so regaining focus with fresh data spawns
-    /// nothing; [`Probes::Force`] probes every ready agent (Settings changed it, or the user
-    /// asked to check again).
+    /// Scans for the agents and refreshes everything that depends on them.
     pub(super) fn refresh_agent_data(&self, probes: Probes) {
         if self.is_closing() {
             return;
@@ -9984,8 +9602,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Connects the window to [`AgentAvailability`] and re-scans when the window regains focus
-    /// and the last scan is over a minute old (a binary installed or removed meanwhile).
+    /// Re-scans the agents when the window regains focus after a minute.
     fn watch_availability(&self) {
         let obj = self.obj();
         AgentAvailability::shared().connect_changed(glib::clone!(
@@ -10009,7 +9626,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// An agent's availability changed (or a scan ended): everything that offers agents follows.
+    /// Updates everything that offers agents after an availability change.
     pub(super) fn on_availability_changed(&self) {
         self.fill_new_with_menu();
         self.fill_new_with_folder_menu();
@@ -10026,10 +9643,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Judges every built thread's model against its agent's CURRENT catalogue: one the agent no
-    /// longer offers gets a banner (with "Choose…") and, when there is a replacement, the session
-    /// is told to move to it before the next turn. A list that is only cached, or still loading,
-    /// is never grounds for calling a model retired.
+    /// Judges every built thread's model against its agent's current catalogue.
     pub(super) fn evaluate_models(&self) {
         let catalog = ModelCatalog::shared();
         let availability = AgentAvailability::shared();
@@ -10086,9 +9700,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Every open thread whose agent is installed and switched on, but has no one signed in,
-    /// says so, with the button to sign in (or, once a sign-in tab was opened, to check again).
-    /// Only the threads of that agent: an agent the user does not use never nags.
+    /// Shows a sign-in banner on open threads whose agent has no one signed in.
     pub(super) fn update_sign_in_banners(&self) {
         let (availability, accounts) = (AgentAvailability::shared(), AccountStatus::shared());
         self.sign_in_started
@@ -10121,16 +9733,14 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// The sign-in banner's button for `thread`'s agent: the first press opens a terminal tab
-    /// running the agent's sign-in; after that it checks again (the agent is probed afresh).
+    /// Handles the sign-in banner's button for a thread's agent.
     fn sign_in_from_thread(&self, thread: &str) {
         if let Some(driver) = self.slot_of(thread).map(|s| s.driver()) {
             self.sign_in_or_check(driver);
         }
     }
 
-    /// Opens a terminal tab running `driver`'s sign-in (its own command and environment file,
-    /// with the sign-in arguments), in the home folder.
+    /// Opens a terminal tab running `driver`'s sign-in.
     pub(super) fn sign_in(&self, driver: Driver) {
         let info = driver.info();
         let base = agent_profile_or_new(&self.config.borrow(), driver);
@@ -10148,15 +9758,14 @@ impl AgentTerminalWindow {
         self.update_sign_in_banners();
     }
 
-    /// Probes `driver` again (agy too, which a refresh otherwise skips while it is signed out).
-    /// The banner stays until the probe answers.
+    /// Probes `driver` again to check its sign-in.
     pub(super) fn check_sign_in(&self, driver: Driver) {
         AccountStatus::shared().recheck(driver);
         self.refresh_agent_data(Probes::Force);
         self.show_toast(&format!("Checking {}…", driver.info().label));
     }
 
-    /// Sign In, or Check Again once a sign-in tab was opened: the banner's and Settings' button.
+    /// Starts a sign-in, or checks it again once a tab was opened.
     pub(super) fn sign_in_or_check(&self, driver: Driver) {
         if self.sign_in_started.borrow().contains(&driver) {
             self.check_sign_in(driver);
@@ -10170,8 +9779,7 @@ impl AgentTerminalWindow {
         self.sign_in_started.borrow().contains(&driver)
     }
 
-    /// An open thread whose agent is missing or switched off says so, and offers to continue in
-    /// another agent; the banner goes away again when the agent is back.
+    /// Shows a banner on open threads whose agent is missing or switched off.
     fn update_unavailable_banners(&self) {
         let availability = AgentAvailability::shared();
         let mut rebinds = Vec::new();
@@ -10220,10 +9828,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Starts the session of every open thread that was built without one because its agent was
-    /// not Ready and now is. Each start re-resolves the agent and reads the hook verdict and the
-    /// provider thread off the main thread, then waits briefly for a fresh model list, exactly
-    /// like a first build.
+    /// Starts the session of every open thread built without one that can now start.
     fn start_pending_sessions(&self) {
         if self.is_closing() {
             return;
@@ -10336,10 +9941,7 @@ impl AgentTerminalWindow {
     }
 }
 
-/// Forgets resolutions that found nothing or whose binary is gone, so the next scan looks again
-/// (the shell probe is costly, so a binary that is still there is kept).
-/// Forgets every cached resolution: what an env file contributes depends on `clear_env`, so a
-/// change to it re-resolves every agent.
+/// Forgets cached agent resolutions.
 pub(super) fn forget_resolutions() {
     RESOLVED.with(|r| r.borrow_mut().clear());
 }
@@ -10355,9 +9957,7 @@ fn forget_stale_resolutions() {
     });
 }
 
-/// Whether an event waits on the user: an approval, or a question the agent asked. A question
-/// the app found in a reply ([`agent_core::event::QuestionSource::Reply`]) waits for nothing. A
-/// form waits only if the card can answer it (the same check the transcript makes).
+/// Returns whether an event waits on the user.
 fn is_interruption(event: &Event) -> bool {
     use agent_core::event::QuestionSource;
     match event {
@@ -10425,7 +10025,7 @@ pub(super) mod tests {
         assert!(newer.contains("v99"));
     }
 
-    /// Hold a real build snapshot across an Undo, then finish it after the lock is gone.
+    /// Holds a build snapshot across an Undo, then finishes it.
     pub(in crate::window) fn pause_answer_build(
         window: &crate::window::AgentTerminalWindow,
         source: &str,
@@ -10541,8 +10141,7 @@ pub(super) mod tests {
         store.delete_thread(&source).unwrap();
     }
 
-    /// A remote thread groups under `alias:/path`, a bad `ssh://` one is still remote (never a
-    /// local folder), and a local one keeps its folder.
+    /// Checks that thread folder labels never take a remote folder for a local one.
     #[test]
     fn a_thread_folder_label_never_takes_a_remote_folder_for_a_local_one() {
         assert_eq!(
@@ -10559,8 +10158,7 @@ pub(super) mod tests {
         );
     }
 
-    /// A remote thread restarts only its own agent, on no profile, with no socket, no profile
-    /// environment and no model server; another agent or profile is refused.
+    /// Checks that a remote thread keeps its agent and no profile.
     #[test]
     fn a_remote_thread_keeps_its_agent_and_no_profile() {
         let clear = vec!["CLAUDECODE".to_owned()];
@@ -10582,10 +10180,7 @@ pub(super) mod tests {
         assert!(remote_agent_launch(Driver::Local, Driver::Local, None, &clear).is_err());
     }
 
-    /// A thread on another machine whose start failed is not started again by its page being
-    /// shown (by the user or by the app): only the user's next message starts it again, and that
-    /// message is kept for the start. Its machine is never listed, so no start gets as far as
-    /// `ssh`.
+    /// Checks that a failed remote thread starts again only on a message.
     #[test]
     #[ignore = "needs a display; run alone in an isolated display"]
     fn a_failed_remote_thread_starts_again_only_on_a_message() {
@@ -10645,8 +10240,7 @@ pub(super) mod tests {
         crate::testutil::settle(&ctx);
     }
 
-    /// A send lands in the target thread's draft, labelled for its source and redacted, never
-    /// sent, and brings that thread into view; with no thread the actions stay disabled.
+    /// Checks that a send fills the target thread's draft and shows it.
     #[test]
     #[ignore = "needs a display; run alone in an isolated display"]
     fn a_send_fills_the_target_threads_draft_and_shows_it() {
@@ -10735,9 +10329,7 @@ pub(super) mod tests {
         crate::testutil::settle(&ctx);
     }
 
-    /// Terminal pages, on this machine and another, send through their actions to the thread
-    /// last shown, which comes into view with its composer focused; with no thread shown, or once
-    /// it is closed, the actions are disabled, say so, and open nothing.
+    /// Checks that terminal pages send to the thread last shown.
     #[test]
     #[ignore = "needs a display; run alone in an isolated display"]
     fn terminal_pages_send_to_the_thread_last_shown() {
@@ -10909,9 +10501,7 @@ pub(super) mod tests {
         crate::window::imp::SPAWN_TERMINAL_PAGES.with(|s| s.set(true));
     }
 
-    /// A switch's new process binds the thread to the profile it was launched on when it starts,
-    /// once; the outgoing agent's closing events never do, nor does a process started on the
-    /// thread's own profile (a rollback, the old agent started again after a refused move).
+    /// Checks that a process binds the thread to the profile it was launched on.
     #[test]
     fn a_process_binds_the_thread_to_the_profile_it_was_launched_on_when_it_starts() {
         let started = Event::SessionStarted {
@@ -10957,8 +10547,7 @@ pub(super) mod tests {
         );
     }
 
-    /// A switch names a profile by id: one removed, switched off or now running another agent
-    /// is refused with the reason, never launched as something else.
+    /// Checks that a requested profile must still run the agent.
     #[test]
     fn a_requested_profile_must_still_run_the_agent() {
         let mut config = crate::config::TerminalConfig::default();
@@ -10979,9 +10568,7 @@ pub(super) mod tests {
             .contains("switched off"));
     }
 
-    /// Every model server is its own picker group, named after its profile and saying where it
-    /// is; the thread's own is marked current, a switched-off server is left out, and an agent
-    /// with a vendor profile and a server profile gets both groups.
+    /// Checks that the picker lists every server as its own group.
     #[test]
     fn the_picker_lists_every_server_as_its_own_group() {
         use agent_core::provider::{ModelProvider, ProviderKind};
@@ -11070,9 +10657,7 @@ pub(super) mod tests {
             .any(|s| s.profile.as_deref() == Some(off.as_str()) && s.current));
     }
 
-    /// A profile on a model server starts with the server's arguments after its own and the
-    /// server's environment over its env file; one that cannot use it is refused, never started
-    /// on the vendor's models.
+    /// Checks that a profile on a model server starts on it or not at all.
     #[test]
     fn a_profile_on_a_model_server_starts_on_it_or_not_at_all() {
         use agent_core::provider::{ModelProvider, ProviderKind};
@@ -11164,8 +10749,7 @@ pub(super) mod tests {
         assert!(why.starts_with("Cannot start on Ollama"), "{why}");
     }
 
-    /// A profile on a model server with no model of its own starts on the server's first chat
-    /// model, never the CLI's own setting; one with a model keeps it; a vendor one is unchanged.
+    /// Checks that a profile on a server with no model starts on its first chat model.
     #[test]
     fn a_profile_on_a_server_with_no_model_starts_on_its_first_chat_model() {
         use agent_core::provider::{ModelProvider, ProviderKind};
@@ -11212,8 +10796,7 @@ pub(super) mod tests {
         );
     }
 
-    /// A start judges its model on the server of the profile it launches with: when Settings has
-    /// moved that profile since (or removed it), the live configuration names another source.
+    /// Checks that a start judges its model on the profile it launches with.
     #[test]
     fn a_start_judges_its_model_on_the_profile_it_launches_with() {
         use agent_core::provider::{ModelProvider, ProviderKind};
@@ -11241,9 +10824,7 @@ pub(super) mod tests {
         assert_eq!(launch_source(&snapshot, Driver::Agy), None);
     }
 
-    /// Each source another enabled profile runs an agent on, other than the agent's own, is
-    /// listed once with a profile that uses it; disabled profiles, agy's servers and the agent's
-    /// own source are not.
+    /// Checks that other profiles' sources are collected once.
     #[test]
     fn other_profiles_sources_are_collected_once() {
         use agent_core::provider::{ModelProvider, ProviderKind};
@@ -11307,15 +10888,14 @@ pub(super) mod tests {
         );
     }
 
-    /// A thread with no session yet is judged on its vendor; the Local agent never reads one.
+    /// Checks that a thread with no session is judged on its vendor.
     #[test]
     fn a_thread_with_no_session_is_judged_on_its_vendor() {
         assert!(limit_source(Driver::Claude, None).has_vendor_quota());
         assert!(!limit_source(Driver::Local, None).has_vendor_quota());
     }
 
-    /// A cloud profile and a local one of the same agent: each thread's source is its own
-    /// profile's (the agent's own for another agent it switches to), never agy's.
+    /// Checks that a thread's source is its own profile's.
     #[test]
     fn a_threads_source_is_its_own_profiles() {
         use agent_core::provider::{ModelProvider, ProviderKind};
@@ -11367,9 +10947,7 @@ pub(super) mod tests {
         assert!(kept.2.is_none());
     }
 
-    /// Only a turn that failed for quota starts a usage-limit wait. A rate limit (a tool's own
-    /// 429 on agy, a usage reading), a quota error or a quota reading at 100 % never does; a rate
-    /// limit only names the reset time.
+    /// Checks that only a turn refused for quota starts a limit wait.
     #[test]
     fn only_a_turn_refused_for_quota_starts_a_limit_wait() {
         use agent_core::event::{QuotaWindow, TurnState};
@@ -11410,8 +10988,7 @@ pub(super) mod tests {
         assert_eq!(limit_reset_of(&reading), None);
     }
 
-    /// The file store at a path, installed as the app's (reader, path and writer) for one test.
-    /// Dropping it takes all three out again, so a failing test leaves no store behind.
+    /// A file store installed as the app's for one test.
     struct InstalledStore {
         reader: Rc<Store>,
         writer: StoreWriter,
@@ -11867,8 +11444,7 @@ pub(super) mod tests {
         assert_eq!(read_layout(), before);
     }
 
-    /// Only the selected page's content is visible, so window-wide restyles (focus, a monitor
-    /// change while resizing) skip every other open thread; switching flips it.
+    /// Checks that only the selected page is visible.
     #[test]
     #[ignore = "needs a display; run alone in an isolated display"]
     fn only_the_selected_page_is_visible() {
@@ -11910,11 +11486,7 @@ pub(super) mod tests {
         crate::testutil::settle(&ctx);
     }
 
-    /// Focus follows a page switch into the page shown, and back to the widget a page had:
-    /// hiding the page left drops its focus, and GTK would move it to the window's first
-    /// focusable widget (here an entry outside the pages, standing in for the header and
-    /// sidebar). A terminal page has nothing else to put focus back (a thread refocuses its
-    /// composer itself).
+    /// Checks that focus follows a page switch into the shown page.
     #[test]
     #[ignore = "needs a display; run alone in an isolated display"]
     fn focus_follows_a_page_switch_into_the_shown_page() {
@@ -11970,9 +11542,7 @@ pub(super) mod tests {
         crate::testutil::settle(&ctx);
     }
 
-    /// A thread page not yet shown holds a still skeleton: an infinite pulse on a hidden page
-    /// made GTK walk the window's every style node each frame. Showing it starts the pulse
-    /// while it loads.
+    /// Checks that an unshown thread page keeps its skeleton still.
     #[test]
     #[ignore = "needs a display; run alone in an isolated display"]
     fn an_unshown_thread_page_keeps_its_skeleton_still() {
@@ -12071,8 +11641,7 @@ pub(super) mod tests {
         }
     }
 
-    /// The last session's reopen offer is app-wide: every window's empty state shows it, and
-    /// taking it in one window spends it in all of them.
+    /// Checks that the reopen offer shows in every window and is spent once.
     #[test]
     #[ignore = "needs a display; run alone in an isolated display"]
     fn the_reopen_offer_shows_in_every_window_and_is_spent_once() {
@@ -12444,10 +12013,7 @@ pub(super) mod tests {
         );
     }
 
-    /// A thread page drives a real agent process end to end: the deterministic Codex fixture
-    /// (`tests/support/scripted_codex.py`; no provider, tool or network). Its session starts,
-    /// a turn runs and finishes, an approval marks the thread busy and needing the user in the
-    /// sidebar, and Stop clears both. Run from the window walkthrough (GTK has one thread).
+    /// Checks that a thread page runs a real session end to end.
     pub(crate) fn a_thread_page_runs_a_real_session(window: &crate::window::AgentTerminalWindow) {
         use crate::chat::ChatBackend;
         use crate::testutil::pump_until;
@@ -12725,8 +12291,7 @@ pub(super) mod tests {
         }
     }
 
-    /// A row that changes what it shows is redrawn inside its widget: it keeps the keyboard
-    /// focus and takes its new accessible name, and no other row is touched.
+    /// Checks that a changed row is redrawn in its widget.
     pub(crate) fn a_changed_row_is_redrawn_in_its_widget(
         window: &crate::window::AgentTerminalWindow,
     ) {
@@ -12777,10 +12342,7 @@ pub(super) mod tests {
         assert!(!title(before[0].0.upcast_ref()));
     }
 
-    /// A refresh with the same rows, an aged clock, or only the focus changed keeps the row
-    /// widgets (and so focus, an open menu and a rename in them); only the age and the glow move.
-    /// A page closed while its history is being reduced drops the result, and the thread opens
-    /// whole the next time.
+    /// Checks that a thread closed while its history is reduced is not built.
     #[test]
     fn a_thread_closed_while_its_history_is_reduced_is_not_built() {
         use crate::testutil::{pump_until, settle};
@@ -12820,8 +12382,7 @@ pub(super) mod tests {
         window.destroy();
     }
 
-    /// An expanded folder with more threads than it lists draws a "Show all" row; its dialog
-    /// lists every thread of the folder, and picking one opens it and closes the dialog.
+    /// Checks that a folder's Show all dialog lists and opens every thread.
     #[test]
     fn a_folders_show_all_dialog_lists_and_opens_every_thread() {
         use crate::testutil::{find_all_by_class, pump_until, pump_until_dialog_open, settle};
@@ -12956,9 +12517,7 @@ pub(super) mod tests {
         imp.refresh_sidebar();
     }
 
-    /// Times `refresh_sidebar` over a realistic list (75 stored threads) for each trigger the
-    /// plan names: a repeat with nothing changed, the 60 s age tick, and a focus change.
-    /// Prints the numbers (`cargo test -- --nocapture`).
+    /// Times `refresh_sidebar` over a realistic thread list.
     pub(crate) fn sidebar_refresh_cost(window: &crate::window::AgentTerminalWindow) {
         use agent_kit::store::ThreadSummary;
         let imp = window.imp();
@@ -13002,8 +12561,7 @@ pub(super) mod tests {
         imp.refresh_sidebar();
     }
 
-    /// A delegation root with messages from its workers it was not shown carries a badge naming
-    /// the count in words; a root with none, and any other thread, carries none.
+    /// Checks that a root's unread reports badge is drawn.
     pub(crate) fn a_roots_unread_reports_badge_is_drawn(
         window: &crate::window::AgentTerminalWindow,
     ) {
@@ -13088,8 +12646,7 @@ pub(super) mod tests {
         window.set_visible(was_visible);
     }
 
-    /// A thread menu hangs off the sidebar list, so a rebuild while it is open must clear the
-    /// rows, return, and leave the menu where it was.
+    /// Checks that clearing rows ends and keeps an open menu.
     #[test]
     #[ignore = "needs a display; run alone: cargo test clear_rows -- --ignored"]
     fn clear_rows_ends_and_keeps_an_open_menu() {
@@ -13289,8 +12846,7 @@ pub(super) mod tests {
         assert!(names.iter().any(|n| n == "AGENT_TERMINAL_APPROVAL_SOCKET"));
     }
 
-    /// `clear_env` names what the given environment holds, never what the test process happened
-    /// to inherit: a launching session's marker is removed when present, and nothing absent is.
+    /// Checks that `unset_list_from` reads only the environment it is given.
     #[test]
     fn unset_list_from_reads_only_the_environment_it_is_given() {
         let clear = vec!["CLAUDECODE".to_owned(), "CODEX_*".to_owned()];
@@ -13360,9 +12916,7 @@ pub(super) mod tests {
         );
     }
 
-    /// A thread whose session has not started (its agent not ready, its start still waiting or
-    /// failed) would drop a prompt with an error: a review sent to it is refused before that,
-    /// through the real slot and view, and the diff panel keeps every comment.
+    /// Checks that a review to a thread with no session keeps its comments.
     #[test]
     #[ignore = "constructs GTK widgets; run on a private display"]
     fn a_review_to_a_thread_with_no_session_keeps_its_comments() {
@@ -13451,7 +13005,7 @@ pub(super) mod tests {
         }
     }
 
-    /// A catalogue holding only a recent cached Claude list (fetched a minute ago, last run).
+    /// Builds a catalogue holding only a recent cached Claude list.
     fn cached_catalog(dir: &std::path::Path) -> Rc<ModelCatalog> {
         let path = dir.join("models.json");
         let cache = serde_json::json!({
@@ -13462,7 +13016,7 @@ pub(super) mod tests {
         Rc::new(ModelCatalog::with_cache(Some(path)))
     }
 
-    /// A start from a list fetched in this run does not wait.
+    /// Checks that a start from a list fetched in this run does not wait.
     #[test]
     fn a_thread_started_after_this_runs_fetch_does_not_wait() {
         let dir = tempfile::tempdir().unwrap();
@@ -13474,9 +13028,7 @@ pub(super) mod tests {
         assert!(started.elapsed() < std::time::Duration::from_millis(50));
     }
 
-    /// A cached list, however recent, is neither a reason to skip the wait nor to port a model
-    /// in argv: the start waits (at most CATALOG_WAIT) for this run's fetch, which then ports a
-    /// retired model before it reaches argv.
+    /// Checks that a start from only a cached list waits, then ports.
     #[test]
     fn a_thread_started_from_only_a_cached_list_waits_then_ports_a_retired_model() {
         let dir = tempfile::tempdir().unwrap();
@@ -13523,9 +13075,7 @@ pub(super) mod tests {
         assert_eq!(ported.expect("recorded").model, "claude-sonnet-3-7");
     }
 
-    /// A switch's launch says whether the profile it was built from is free to run, which the
-    /// session stamps on its turns: a local server's kind is free, unless the profile says it
-    /// is not, and the vendor's own is metered.
+    /// Checks that a launch says whether its profile is free to run.
     #[test]
     fn a_launch_says_whether_its_profile_is_free_to_run() {
         use agent_core::provider::{ModelProvider, ProviderKind};
@@ -13638,8 +13188,7 @@ pub(super) mod tests {
         assert_eq!(selected_to_restore(&serde_json::json!({}), &[]), None);
     }
 
-    /// A scan still reading the agents' files when the setting goes off (or off and on again)
-    /// links nothing when it returns; only the newest scan, with the setting on, may.
+    /// Checks that a delayed session scan is dropped once the setting changes.
     #[test]
     fn a_delayed_session_scan_is_dropped_once_the_setting_changes() {
         let first = begin_session_scan();
@@ -13838,9 +13387,7 @@ pub(super) mod tests {
         assert!(main_store.thread_summary(&thread).expect("read").is_some());
     }
 
-    /// With a file store, the main thread's writes go to the store writer (none runs here),
-    /// and a store job queued right after them reads them back: it waits on the writer's
-    /// barrier before it reads on its own connection. A write job runs on the writer, in order.
+    /// Checks that main-thread writes are queued and store jobs read them back.
     #[test]
     fn main_thread_writes_are_queued_and_store_jobs_read_them_back() {
         use crate::testutil::{in_loop, pump_until};
@@ -13934,8 +13481,7 @@ pub(super) mod tests {
             .count()
     }
 
-    /// A fork's handoff, mode and profile are stored with the thread itself: a page closed
-    /// before its session ever started reopens owing the same handoff.
+    /// Checks that a new thread's handoff survives a page closed before its session.
     #[test]
     fn a_new_threads_handoff_survives_a_page_closed_before_its_session_starts() {
         let store = Store::open_in_memory().unwrap();
@@ -14095,10 +13641,7 @@ pub(super) mod tests {
         assert!(!profile_outlived(Some(None), Driver::Codex, &started));
     }
 
-    /// A thread on the second of two Claude profiles is switched to Codex, which fails before it
-    /// starts: the events the provisional switch emits keep the thread's profile, so the
-    /// roll back relaunches Claude with it (its program and arguments), not the default's. Only
-    /// a replacement that reports its session ends it.
+    /// Checks that a failed switch rolls back onto the thread's own profile.
     #[test]
     #[ignore = "needs a display; run alone in an isolated display"]
     fn a_failed_switch_rolls_back_onto_the_threads_own_profile() {
@@ -14217,9 +13760,7 @@ pub(super) mod tests {
         crate::testutil::settle(&ctx);
     }
 
-    /// Opens a Claude thread titled `title` in `dir` whose agent starts and stays silent (a
-    /// script in `dir` that sleeps), so only the events a test sends reach the window. Returns
-    /// its id; the thread is the window's current one.
+    /// Opens a quiet Claude thread in `dir` and returns its id.
     fn open_quiet_thread(imp: &AgentTerminalWindow, dir: &std::path::Path, title: &str) -> String {
         let agent = dir.join("quiet-agent");
         std::fs::write(&agent, "#!/bin/sh\nexec sleep 600\n").unwrap();
@@ -14259,10 +13800,7 @@ pub(super) mod tests {
         imp.current_thread().expect("its page")
     }
 
-    /// F6 and Shift+F6 move between the regions shown, in order, wrapping round; Tab goes
-    /// through them in the same order (sidebar, transcript, shelf, message box, drawer). An
-    /// approval that arrives while the message box has focus leaves it there. Each region is
-    /// a landmark with a role and a name.
+    /// Checks that F6 cycles regions and Tab follows their order.
     #[test]
     #[ignore = "needs a display; run alone in an isolated display"]
     fn f6_cycles_regions_and_tab_follows_their_order() {
@@ -14504,10 +14042,7 @@ pub(super) mod tests {
         crate::testutil::settle(&ctx);
     }
 
-    /// A real F6 key press, from the X server through every widget's handling, moves the focus
-    /// between regions from inside the thread's panes (each a `GtkPaned`, which binds F6
-    /// itself), and Shift+F6 back; in a terminal the key is the terminal program's: it reaches
-    /// the terminal, and the focus stays there.
+    /// Checks that a real F6 press moves regions and is left to a terminal.
     #[test]
     #[ignore = "needs a display; run alone in an isolated display"]
     #[cfg(feature = "terminal")]
@@ -14625,9 +14160,7 @@ pub(super) mod tests {
         crate::testutil::settle(&ctx);
     }
 
-    /// A thread's turn end reaches the window's polite live region, an approval its alert
-    /// region, both once the main loop is idle. The same words again are still a change a
-    /// screen reader sees, and with announcements off nothing changes.
+    /// Checks that the live region updates on a turn end.
     #[test]
     #[ignore = "needs a display; run alone in an isolated display"]
     fn live_region_updates_on_turn_end() {
@@ -14814,9 +14347,7 @@ pub(super) mod tests {
         crate::testutil::settle(&ctx);
     }
 
-    /// A turn that ends while background work still runs is finished once that work goes: the
-    /// thread is marked (unread, or read when looked at) and its sidebar row redrawn, with the
-    /// default settings too, where no desktop notification goes out for a finished turn.
+    /// Checks that a held finish redraws the sidebar without a notification.
     #[test]
     #[ignore = "needs a display; run alone in an isolated display"]
     fn a_held_finish_redraws_the_sidebar_without_a_notification() {
@@ -14869,9 +14400,7 @@ pub(super) mod tests {
         crate::testutil::settle(&ctx);
     }
 
-    /// A worktree thread made through the store writer keeps its worktree and profile: on its
-    /// page at once, and again when it is closed and reopened (read back with its history). A
-    /// second resume of one native session opens the thread that holds it.
+    /// Checks that a worktree thread keeps its worktree and profile.
     #[test]
     #[ignore = "needs a display; run alone in an isolated display"]
     fn a_worktree_thread_keeps_its_worktree_and_profile_through_the_writer_and_a_reopen() {
@@ -15211,9 +14740,7 @@ pub(super) mod tests {
         .collect()
     }
 
-    /// Pin, move and unpin go through the store writer, list the thread under Pinned, and each
-    /// toast's Undo puts things back (an unpinned thread to the place it had). `a` and `b` are
-    /// two stored threads that are not pinned.
+    /// Checks that pin, unpin and move round-trip through the writer.
     fn pin_unpin_round_trip_through_the_writer(
         imp: &AgentTerminalWindow,
         ctx: &glib::MainContext,
@@ -15270,8 +14797,7 @@ pub(super) mod tests {
             && pinned_ids(imp).is_empty()));
     }
 
-    /// Pinning, moving and unpinning leave every thread's time alone, so the folder groups keep
-    /// the order their newest threads give them.
+    /// Checks that pinning does not reorder folder groups.
     fn pinning_does_not_reorder_folder_groups(
         imp: &AgentTerminalWindow,
         ctx: &glib::MainContext,
@@ -15319,9 +14845,7 @@ pub(super) mod tests {
         assert_eq!(folders(), before_folders);
     }
 
-    /// Tags through the store writer and the Tags dialog: chips in their colour on the row, a
-    /// chip's click filtering the sidebar by `#tag`, Clear Tags with an Undo, and archiving
-    /// keeping them. `a` and `b` are two stored threads, neither tagged.
+    /// Checks that tags round-trip through the writer and the Tags dialog.
     fn tags_round_trip_through_the_writer(
         imp: &AgentTerminalWindow,
         ctx: &glib::MainContext,
@@ -15509,10 +15033,7 @@ pub(super) mod tests {
         assert!(pump_until(ctx, 10, || tags_of(a).is_empty() && tags_of(b).is_empty()));
     }
 
-    /// Through the store writer: an unsent message makes closing ask; a blank thread left is
-    /// discarded with a toast whose Undo makes it again as it was (two toasts at once each undo
-    /// their own); an archive's toast comes after the write and its Undo brings the thread back;
-    /// with the writer gone, an Undo and a delete say they failed.
+    /// Checks that close guards ask for drafts and discards and archives can be undone.
     #[test]
     #[ignore = "needs a display; run alone in an isolated display"]
     fn close_guards_ask_for_drafts_and_discards_and_archives_can_be_undone() {
@@ -15829,7 +15350,7 @@ pub(in crate::window) mod agent_test_support {
             .unwrap()
     }
 
-    /// What a turn's start or end does to the page, and the sidebar refresh that follows it.
+    /// Runs one turn's start or end on the page and the sidebar refresh.
     pub(in crate::window) fn run_turn(window: &AgentTerminalWindow, thread: &str, running: bool) {
         window.imp().with_chat_mut(thread, |c| {
             c.running = running;
@@ -15860,8 +15381,7 @@ mod attention_toast_tests {
         );
     }
 
-    /// A thread's asks make one toast, not a stack; its Switch shows the thread and takes the
-    /// toast down, and so does the thread's asks being answered.
+    /// Checks that attention toasts coalesce and clear when the thread is looked at.
     #[test]
     #[ignore = "presents windows; run on a private display"]
     fn attention_toasts_coalesce_and_clear_when_the_thread_is_looked_at() {

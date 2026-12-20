@@ -71,22 +71,19 @@ const PAGE_MIN_BESIDE_CHANGES: i32 = 400;
 const THREADS_WIDTH: PanelWidth = PanelWidth::new(240.0, 300.0, 480.0);
 const PAGE_MIN_BESIDE_THREADS: f64 = 360.0;
 
-/// Whether the Changes panel is laid over its page rather than beside it, in a window `width`
-/// pixels wide with the Threads sidebar beside the pages (`threads`, its width) or not: overlaid
-/// once the page would be left narrower than [`PAGE_MIN_BESIDE_CHANGES`].
+/// Returns whether the Changes panel is laid over its page rather than beside it.
 fn changes_overlaid(width: i32, threads: Option<PanelWidth>, changes: PanelWidth) -> bool {
     let total = f64::from(width);
     let threads = threads.map_or(0.0, |t| t.width_in(total));
     total - threads < changes.wanted() + f64::from(PAGE_MIN_BESIDE_CHANGES)
 }
 
-/// Whether `panel` is laid over its page (a collapsed split view) rather than docked beside it.
+/// Returns whether `panel` is laid over its page.
 fn panel_overlaid(panel: &DiffPanel) -> bool {
     panel.split().is_some_and(|s| s.is_collapsed())
 }
 
-/// A transcript path: the remembered one while its file is still there, else a fresh search
-/// (the file was moved, rotated or removed, so the old answer is not trusted).
+/// Returns the remembered transcript path while its file exists, else a fresh search.
 fn remembered_or_found(
     known: Option<std::path::PathBuf>,
     find: impl FnOnce() -> Option<std::path::PathBuf>,
@@ -94,10 +91,7 @@ fn remembered_or_found(
     known.filter(|path| path.is_file()).or_else(find)
 }
 
-/// Runs `update` once the window has been allocated at a new surface size: a resize, maximize,
-/// restore or fullscreen. A widget has no `width` property, so `notify::width` never fires; the
-/// surface's `layout` signal does, and the idle runs after the frame has allocated the window, so
-/// `update` reads the new `width()`.
+/// Runs `update` once the window has been allocated at a new surface size.
 fn on_window_resized(window: &gtk4::Window, update: impl Fn() + 'static) {
     let update = std::rc::Rc::new(update);
     let connect = move |window: &gtk4::Window| {
@@ -380,8 +374,7 @@ const SHORTCUTS_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
 </interface>
 "#;
 
-/// The startup update check, once per process whatever the number of windows: not started,
-/// running, or done (`Some`: a newer release than this build). GTK runs on one thread.
+/// The startup update check: not started, running or done.
 #[derive(Clone, Default)]
 enum StartupUpdate {
     #[default]
@@ -403,7 +396,7 @@ fn known_update() -> Option<agent_kit::update::Release> {
     })
 }
 
-/// The window menu's update entry: what the startup check found, else the plain check.
+/// Returns the window menu's update entry label.
 fn update_menu_label() -> String {
     match known_update() {
         Some(release) => format!("Download Update {}…", release.tag.trim_start_matches('v')),
@@ -413,10 +406,7 @@ fn update_menu_label() -> String {
 
 const STARTUP_UPDATE_DELAY_SECS: u32 = 5;
 
-/// Per-tab state, tracked explicitly so terminal/directory lookups never depend
-/// on walking the tab's widget hierarchy. `dir` is the directory the tab was
-/// launched in — a running Claude/agy session cannot re-root itself, so it stays
-/// valid for the tab's whole lifetime and drives "new tab in same directory".
+/// Per-tab state, tracked explicitly in the registry.
 struct TabState {
     page: adw::TabPage,
     terminal: Terminal,
@@ -451,8 +441,7 @@ struct TabState {
     remote: Option<RemoteTab>,
 }
 
-/// Where a terminal page on another machine runs: the alias `ssh` was given and the folder
-/// there, as typed (`~` allowed).
+/// Where a terminal page on another machine runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct RemoteTab {
     pub alias: String,
@@ -470,15 +459,12 @@ pub(super) const REMOTE_ICON: &str = "at-network-server-symbolic";
 
 const NOT_ON_REMOTE: &str = agent_core::remote::NOT_ON_REMOTE;
 
-/// Whether a terminal page takes checkpoints when its turn ends: checkpoints are on, and its
-/// folder is on this machine. A remote page's working tree is out of reach of the local git.
+/// Returns whether a terminal page takes checkpoints when its turn ends.
 fn takes_checkpoints(enabled: bool, remote: Option<&RemoteTab>) -> bool {
     enabled && remote.is_none()
 }
 
-/// `env` (`KEY=value` entries) without the variables only the app may give an agent: the
-/// delegation markers and credentials (`STRIP_ON_SPAWN`), the approval socket and the hook
-/// binary's path. What every `ssh` to another machine starts in.
+/// Returns `env` without the variables only the app may give an agent.
 pub(super) fn ssh_env_from(mut env: Vec<String>) -> Vec<String> {
     let own: Vec<&str> = agent_core::delegation::env::STRIP_ON_SPAWN
         .iter()
@@ -494,8 +480,7 @@ pub(super) fn ssh_env_from(mut env: Vec<String>) -> Vec<String> {
     env
 }
 
-/// Whether a page is saved for Reopen Terminal Tabs: a local terminal page. A remote page never
-/// is, so no `ssh` starts at launch without the user asking.
+/// Returns whether a page is saved for Reopen Terminal Tabs.
 fn restorable(tab: &TabState) -> bool {
     restorable_page(tab.chat.is_some(), tab.remote.as_ref())
 }
@@ -549,8 +534,6 @@ impl IndicatorKind {
     }
 }
 
-/// Whether a tab in `dir` has a repository to diff: `dir`'s, or for `thread`, outside one, the
-/// one the files its edits touched are in (as `refresh_diff` finds it). `None`: git failed.
 /// What the Changes button says for a session count.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ChangesButtonWords {
@@ -568,8 +551,7 @@ pub(super) fn count_badge(n: usize) -> String {
     }
 }
 
-/// The Threads toggle's badge while the sidebar is hidden: threads needing approval (`true`:
-/// drawn in the warning colour), else unread ones, else none. A shown sidebar lists them itself.
+/// Returns the Threads toggle's badge while the sidebar is hidden.
 pub(super) fn sidebar_badge(
     shown: bool,
     needs_attention: usize,
@@ -614,8 +596,7 @@ fn changes_button_words(stat: Option<crate::git::SessionStat>) -> ChangesButtonW
     }
 }
 
-/// Whether a new session count opens the docked panel: the session's first change, the panel
-/// not on show, and the user not having hidden it on this page.
+/// Returns whether a new session count opens the docked panel.
 fn opens_on_first_change(
     before: Option<crate::git::SessionStat>,
     now: crate::git::SessionStat,
@@ -626,9 +607,7 @@ fn opens_on_first_change(
     !had_changes && now.files > 0 && !shown && !hidden_by_user
 }
 
-/// Where a page's session starts: a thread's own baseline (its first turn's, taken before the
-/// agent changed anything); a terminal page's first checkpoint, taken after output, so from
-/// before it.
+/// Returns where a page's session starts.
 fn page_session_start(tab: &TabState) -> crate::diff::SessionStart {
     match tab.chat.as_ref() {
         Some(chat) => chat.diffs.session_start(),
@@ -651,9 +630,7 @@ async fn repo_present(dir: String, thread: Option<String>) -> Option<bool> {
     thread_enclosing_repo(tid).await.map(|repo| repo.is_some())
 }
 
-/// The repository the files `thread`'s edits touched are in, read from the store and
-/// discovered off the main thread. A store that does not answer gives no rows, so no
-/// repository; `None`: the discovery thread panicked.
+/// Finds the repository the files a thread's edits touched are in.
 async fn thread_enclosing_repo(thread: String) -> Option<Option<std::path::PathBuf>> {
     let envelopes = threads::store_job(move |s| s.events(&thread, None, 500))
         .await
@@ -667,10 +644,7 @@ async fn thread_enclosing_repo(thread: String) -> Option<Option<std::path::PathB
         .ok()
 }
 
-/// Where the external diff tool runs for a panel file: the top of `dir`'s repository, else of
-/// the file's, else `dir` itself. Blocking: run it off the main thread.
-/// Binds `panel`'s comments to its tab's `thread`, the first time reading the thread's saved
-/// ones off the main thread (nothing is written over them until that read has answered).
+/// Binds the panel's comments to its tab's thread.
 fn bind_review(panel: &DiffPanel, thread: &str) {
     if !panel.bind_review(thread) {
         return;
@@ -700,16 +674,14 @@ fn diff_tool_working_dir(dir: &str, file: &str) -> std::path::PathBuf {
     }
 }
 
-/// The main checkout of the repository `dir` is in, and the branch `dir` has checked out.
-/// Blocking: run it off the main thread.
+/// Returns the main checkout of `dir`'s repository and the branch checked out.
 fn worktree_repo(dir: &std::path::Path) -> Result<(std::path::PathBuf, Option<String>), String> {
     crate::worktree::main_toplevel(dir)
         .map(|main| (main, crate::worktree::current_branch(dir)))
         .map_err(|err| worktree_repo_problem(dir, &err))
 }
 
-/// What to say when `dir` cannot be used for a worktree: git's own "not a git repository"
-/// is reworded, and any other reason (a submodule, say) is passed on as it is.
+/// Returns what to say when `dir` cannot be used for a worktree.
 fn worktree_repo_problem(dir: &std::path::Path, err: &str) -> String {
     if err.contains("not a git repository") {
         format!("{} is not in a Git repository", dir.display())
@@ -734,14 +706,12 @@ fn show_worktree_repo(label: &Label, main: Option<&std::path::Path>) {
     }
 }
 
-/// Whether an evaluation is logged at info: the first one, and any change of
-/// state. A value-only change within one state is debug noise.
+/// Returns whether an evaluation is logged at info.
 fn indicator_log_at_info(previous: Option<IndicatorKind>, now: IndicatorKind) -> bool {
     previous != Some(now)
 }
 
-/// A tab's tooltip: the worktree branch it was opened on, if any, and its
-/// latest checkpoint, if any.
+/// Returns a tab's tooltip.
 fn tab_tooltip(branch: Option<&str>, checkpoint: Option<&str>) -> String {
     match (branch, checkpoint) {
         (Some(branch), Some(checkpoint)) => format!("⎇ {branch} · {checkpoint}"),
@@ -751,8 +721,7 @@ fn tab_tooltip(branch: Option<&str>, checkpoint: Option<&str>) -> String {
     }
 }
 
-/// What a checkpoint result shows: the toast a manual request gets, and the
-/// tab tooltip, which only a new checkpoint changes.
+/// What a checkpoint result shows.
 #[derive(Debug, PartialEq, Eq)]
 struct CheckpointReport {
     toast: String,
@@ -818,8 +787,7 @@ impl TabState {
         self.session_id.as_deref().or(self.pinned_id.as_deref())
     }
 
-    /// The repository this tab's diffs and branch come from: the one its session was found
-    /// to run in, else its own folder.
+    /// Returns the repository this tab's diffs and branch come from.
     fn repo_dir(&self) -> String {
         self.discovered_repo
             .clone()
@@ -828,10 +796,6 @@ impl TabState {
 }
 
 /// A request to open a tab resuming a session.
-///
-/// Queued when it arrives before the window has a tab view — a freshly created
-/// window is still resolving its profile off-thread when the command line that
-/// created it asks for the tab.
 #[derive(Debug, Clone)]
 pub struct ResumeRequest {
     pub session_id: String,
@@ -840,10 +804,6 @@ pub struct ResumeRequest {
 }
 
 /// Renders VTE's `child-exited` status as something a person can act on.
-///
-/// The signal carries the raw `waitpid` status, not an exit code — a CLI exiting
-/// 1 arrives here as 256 — so reporting it verbatim would put a meaningless
-/// number in front of the user.
 fn describe_exit(status: i32) -> String {
     use std::os::unix::process::ExitStatusExt;
 
@@ -863,10 +823,7 @@ fn exited_cleanly(status: i32) -> bool {
     std::process::ExitStatus::from_raw(status).code() == Some(0)
 }
 
-/// A session that exits non-zero used to take its tab — and, if it was the last
-/// tab, the whole window — with it, so a CLI that panicked left nothing on
-/// screen to read. This bar replaces that: the tab stays, the scrollback stays,
-/// and the exit is stated with a way to recover.
+/// Builds the bar shown when a session exits non-zero.
 fn build_exit_bar() -> (Box, Label, Button, Button) {
     let bar = Box::builder()
         .orientation(Orientation::Horizontal)
@@ -899,10 +856,7 @@ fn build_exit_bar() -> (Box, Label, Button, Button) {
     (bar, label, restart, close)
 }
 
-/// The font a terminal draws `spec` with: its first family that is installed, at its size. A
-/// spec may be a fallback chain ("JetBrains Mono, Fira Code, Monospace 11", the default), which
-/// terminals take as is but the font picker cannot show: it read "None". Generic names
-/// (Monospace) are fontconfig aliases rather than installed families, so the last resort.
+/// Returns the font a terminal draws `spec` with.
 fn installed_font(spec: &str, widget: &impl IsA<gtk4::Widget>) -> gtk4::pango::FontDescription {
     let mut desc = gtk4::pango::FontDescription::from_string(spec);
     let Some(families) = desc.family().map(|f| f.to_string()) else {
@@ -923,8 +877,7 @@ fn installed_font(spec: &str, widget: &impl IsA<gtk4::Widget>) -> gtk4::pango::F
     desc
 }
 
-/// The first of a comma-separated `families` list found in `installed` (lower-case names), else
-/// the list's last entry (a generic family such as Monospace), else "Monospace".
+/// Returns the first installed family of a comma-separated list.
 fn first_installed(families: &str, installed: &[String]) -> String {
     let names: Vec<&str> = families
         .split(',')
@@ -938,8 +891,7 @@ fn first_installed(families: &str, installed: &[String]) -> String {
         .map_or_else(|| "Monospace".to_owned(), |n| (*n).to_owned())
 }
 
-/// Removes `stack`'s `names` pages once the crossfade away from them has finished, so loading
-/// screens that are out of view stop animating and are freed.
+/// Removes `stack`'s `names` pages once the crossfade away from them has finished.
 fn drop_after_crossfade(stack: &Stack, names: Vec<&'static str>) {
     glib::timeout_add_local_once(
         std::time::Duration::from_millis(u64::from(loading::CROSSFADE_MS) + 50),
@@ -1021,9 +973,6 @@ fn build_loading_box() -> Box {
 }
 
 /// Applies the font and cursor settings to a terminal.
-///
-/// Split out so a settings change can re-apply to every open tab without
-/// rebuilding the rest of the terminal's configuration.
 fn apply_appearance(terminal: &Terminal, config: &crate::config::TerminalConfig) {
     let font_desc = gtk4::pango::FontDescription::from_string(&config.font);
     terminal.set_font(Some(&font_desc));
@@ -1060,10 +1009,6 @@ fn escape_for_search(text: &str) -> String {
 }
 
 /// Builds the search bar shown above a tab's terminal.
-///
-/// 10,000 lines of default scrollback had no way to search it — the most
-/// conspicuous gap against every other terminal, and worse here because an agent
-/// session generates far more output than a person typing commands.
 fn build_search_bar(terminal: &Terminal) -> (gtk4::SearchBar, gtk4::SearchEntry) {
     let entry = gtk4::SearchEntry::builder()
         .placeholder_text("Search scrollback")
@@ -1182,8 +1127,7 @@ fn build_search_bar(terminal: &Terminal) -> (gtk4::SearchBar, gtk4::SearchEntry)
 const AUTO_PROFILE_LABEL: &str = "Auto-detect";
 const AUTO_INDEX: u32 = 0;
 
-/// The three environment values CLI detection needs, read on the main thread so
-/// they can be moved to a worker.
+/// Reads the three environment values CLI detection needs.
 fn env_triplet() -> (Option<String>, Option<String>, Option<String>) {
     (
         env::var("PATH").ok(),
@@ -1192,12 +1136,7 @@ fn env_triplet() -> (Option<String>, Option<String>, Option<String>) {
     )
 }
 
-/// Resolves the CLI binary for `client` without blocking the main thread.
-///
-/// Detection runs `which`, stats a handful of paths, and finally `$SHELL -ic`,
-/// which sources the user's rc file — seconds on a heavy shell, during which the
-/// window previously could not even repaint. The result is cached process-wide,
-/// so a second window or a settings change never pays for it twice.
+/// Resolves the CLI binary for the active profile without blocking the main thread.
 async fn resolve_active_profile(
     profiles: Vec<crate::config::Profile>,
     preferred: Option<String>,
@@ -1251,10 +1190,7 @@ async fn resolve_active_profile(
     chosen
 }
 
-/// Starts `argv` in `terminal` with exactly the environment `env`. VTE adds the app's own
-/// environment under the one given unless told not to, which would bring back every variable
-/// removed from `env` (`clear_env`'s session markers, a model provider's vendor variables), so
-/// the block is passed as complete: `env` must hold everything the shell needs.
+/// Starts `argv` in `terminal` with exactly the environment `env`.
 fn spawn_with_exact_env(
     terminal: &Terminal,
     work_dir: &str,
@@ -1275,7 +1211,7 @@ fn spawn_with_exact_env(
     );
 }
 
-/// When `terminal` last changed on screen, kept from now on: `None` until it first does.
+/// Watches when `terminal` last changed on screen.
 fn watch_terminal_output(
     terminal: &Terminal,
 ) -> std::rc::Rc<std::cell::Cell<Option<std::time::Instant>>> {
@@ -1285,8 +1221,7 @@ fn watch_terminal_output(
     seen
 }
 
-/// Whether a job other than `terminal`'s shell holds it in the foreground
-/// ([`merge::foreground_job`] on its pty). A build without terminals has none.
+/// Returns whether a job other than the shell holds the terminal in the foreground.
 #[cfg(feature = "terminal")]
 fn terminal_runs_a_job(terminal: &Terminal) -> bool {
     terminal
@@ -1299,9 +1234,7 @@ fn terminal_runs_a_job(_terminal: &Terminal) -> bool {
     false
 }
 
-/// Switches `stack` off its loading screen as soon as `terminal` prints anything, then
-/// disconnects: the signal fires on every screen update for the life of the tab, and after the
-/// first one there is nothing left for it to do.
+/// Switches `stack` off its loading screen once `terminal` prints anything.
 fn reveal_on_first_output(terminal: &Terminal, stack: &Stack) {
     let reveal_handler: std::rc::Rc<RefCell<Option<glib::SignalHandlerId>>> =
         std::rc::Rc::new(RefCell::new(None));
@@ -1330,11 +1263,7 @@ fn reveal_on_first_output(terminal: &Terminal, stack: &Stack) {
     reveal_handler.replace(Some(handler_id));
 }
 
-/// The `ssh -t` argv of a terminal page or drawer on another machine
-/// ([`agent_core::remote::ssh_tty_argv`]), or why it cannot start: its machine must still be
-/// listed in Settings ([`agent_core::remote::listed`], read at every start), so a page opened
-/// from a toast, Reconnect, Restart or a thread's drawer never reaches a machine the user
-/// removed.
+/// Builds the `ssh -t` argv of a terminal page or drawer on another machine.
 fn remote_page_argv(
     hosts: &[agent_core::remote::RemoteHost],
     remote: &RemoteTab,
@@ -1343,8 +1272,7 @@ fn remote_page_argv(
     agent_core::remote::ssh_tty_argv(&remote.alias, &remote.dir, &[])
 }
 
-/// A terminal tab whose model provider refused it: nothing is spawned, and the tab (kept, with
-/// the reason written into it) and a dialog say why.
+/// Shows why a terminal tab's model provider refused it.
 fn refuse_terminal(
     parent: &super::AgentTerminalWindow,
     stack: &Stack,
@@ -1362,9 +1290,7 @@ fn present_message(parent: &super::AgentTerminalWindow, heading: &str, body: &st
     present_message_over(parent, heading, body);
 }
 
-/// A thread's subtitle: its folder, and the branch checked out when the repository's remote is
-/// on GitHub (`~/git/app · feat/x`), with a tooltip naming the repository. Anything else (not
-/// a repository, another host, a detached HEAD, git failing) is the folder alone.
+/// Returns a thread's subtitle.
 fn thread_subtitle(
     folder: &str,
     branch: Option<&Result<agent_kit::github::PrOutcome, String>>,
@@ -1385,7 +1311,7 @@ fn thread_subtitle(
     )
 }
 
-/// [`present_message`] over whichever window `parent` is in (a popped-out diff panel's, say).
+/// Presents a message over whichever window `parent` is in.
 fn present_message_over(parent: &impl IsA<gtk4::Widget>, heading: &str, body: &str) {
     let dialog = adw::AlertDialog::new(Some(heading), Some(body));
     dialog.add_response("close", "Close");
@@ -1394,8 +1320,7 @@ fn present_message_over(parent: &impl IsA<gtk4::Widget>, heading: &str, body: &s
     dialog.present(Some(parent));
 }
 
-/// Opens `uri` in the user's browser, from the window `parent` is in. A failure is shown, since
-/// the user asked for it. `what` names the page in the log ("the pull request page").
+/// Opens `uri` in the user's browser from the window `parent` is in.
 fn launch_uri(parent: &gtk4::Widget, uri: &str, what: &str) {
     let window = parent.root().and_downcast::<gtk4::Window>();
     let shown = parent.downgrade();
@@ -1433,9 +1358,7 @@ thread_local! {
     static CONFIG_MONITOR: RefCell<Option<gtk4::gio::FileMonitor>> = const { RefCell::new(None) };
 }
 
-/// The settings a process starts with. Tests start from defaults: loading
-/// would read — and could migrate into, or copy files beside — the real
-/// ~/.config of whoever runs them.
+/// Returns the settings a process starts with.
 #[cfg(not(test))]
 fn initial_config() -> crate::config::TerminalConfig {
     let config = crate::config::TerminalConfig::load();
@@ -1449,8 +1372,7 @@ fn initial_config() -> crate::config::TerminalConfig {
     crate::config::TerminalConfig::default()
 }
 
-/// After the desktop's style changed under the system theme or Automatic: every terminal and
-/// diff panel, in every window, takes the colours now in effect.
+/// Applies the desktop's colours to every terminal and diff panel in every window.
 fn recolour_for_system() {
     let Some(app) = gtk4::gio::Application::default().and_downcast::<gtk4::Application>() else {
         return;
@@ -1468,11 +1390,7 @@ fn recolour_for_system() {
     imp.recolour_diff_panels(theme);
 }
 
-/// The window a widget currently sits in.
-///
-/// Signal handlers on a tab's widgets look their window up through this
-/// rather than capturing it: a tab can be dragged into another window, and a
-/// captured one would keep answering for a tab it no longer holds.
+/// Returns the window a widget currently sits in.
 fn window_of(widget: &impl IsA<gtk4::Widget>) -> Option<super::AgentTerminalWindow> {
     widget
         .as_ref()
@@ -1481,11 +1399,6 @@ fn window_of(widget: &impl IsA<gtk4::Widget>) -> Option<super::AgentTerminalWind
 }
 
 /// Settings shared by every window.
-///
-/// Each window used to load its own copy and save the whole of it, so a change
-/// made in one window was reverted by the next save from any other — even a
-/// zoom. Hand edits to config.json are picked up as they happen; see
-/// [`AgentTerminalWindow::watch_config_file`].
 pub struct SharedConfig(std::rc::Rc<RefCell<crate::config::TerminalConfig>>);
 
 impl Default for SharedConfig {
@@ -1607,9 +1520,7 @@ impl ObjectImpl for AgentTerminalWindow {
 impl WidgetImpl for AgentTerminalWindow {}
 
 impl WindowImpl for AgentTerminalWindow {
-    /// Flushes any debounced config save before the window goes away, so a quick
-    /// zoom-then-quit does not lose the change it was still waiting to write. Agents still
-    /// leaving are waited for with the window up ([`closing`]), never by blocking at quit.
+    /// Flushes any debounced config save before the window goes away.
     fn close_request(&self) -> glib::Propagation {
         if self.close_done.get() {
             return self.parent_close_request();
@@ -1661,8 +1572,7 @@ impl AgentTerminalWindow {
         self.selected_page().is_some_and(|p| &p == page)
     }
 
-    /// Runs `f` on `page`'s registry entry, if it has one. The registry stays borrowed while
-    /// `f` runs, so `f` returns owned data and never calls back into the window.
+    /// Runs `f` on `page`'s registry entry, if it has one.
     fn with_page_tab<R>(&self, page: &adw::TabPage, f: impl FnOnce(&TabState) -> R) -> Option<R> {
         self.tabs.borrow().iter().find(|t| &t.page == page).map(f)
     }
@@ -1680,8 +1590,7 @@ impl AgentTerminalWindow {
             .map(f)
     }
 
-    /// Runs `f` on the registry entry whose diff panel is rooted at `root`, as
-    /// [`Self::with_page_tab`] does.
+    /// Runs `f` on the registry entry whose diff panel is rooted at `root`.
     fn tab_by_panel<R>(&self, root: &gtk4::Box, f: impl FnOnce(&TabState) -> R) -> Option<R> {
         self.tabs
             .borrow()
@@ -1690,9 +1599,7 @@ impl AgentTerminalWindow {
             .map(f)
     }
 
-    /// Asks `dialog` over this window, then runs `answered` with whether it was answered
-    /// `accept_id`, whichever the answer. The window is held while the question is open;
-    /// nothing is asked once it is gone.
+    /// Asks `dialog` over this window and runs `answered` with whether it was accepted.
     fn ask(
         &self,
         dialog: adw::AlertDialog,
@@ -1707,8 +1614,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Tells the user, once, that their settings file could not be used or written.
-    /// Deferred to idle so the dialog has a presented window to attach to.
+    /// Tells the user that their settings file could not be used or written.
     fn report_config_problem(&self) {
         let Some(problem) = crate::config::take_load_problem() else {
             return;
@@ -1721,8 +1627,7 @@ impl AgentTerminalWindow {
         ));
     }
 
-    /// Focusing the window acknowledges the bell of the tab in view, the same
-    /// way selecting a tab does.
+    /// Acknowledges the bell of the tab in view when the window is focused.
     fn watch_focus(&self) {
         self.obj().connect_is_active_notify(|window| {
             if !window.is_active() {
@@ -1735,15 +1640,13 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Clears `page`'s pending bell, and withdraws the bell notification once
-    /// no tab in any window is still waiting on it.
+    /// Clears `page`'s pending bell and withdraws the notification when none is waiting.
     fn acknowledge_bell(&self, page: &adw::TabPage) {
         self.with_page_tab_mut(page, |tab| tab.bell_pending = false);
         self.withdraw_bell_if_answered();
     }
 
-    /// Withdraws the shared bell notification unless some tab, in any window,
-    /// has rung and not been looked at.
+    /// Withdraws the shared bell notification unless some tab has an unseen bell.
     fn withdraw_bell_if_answered(&self) {
         let waiting = std::cell::Cell::new(false);
         self.for_each_window(|window| {
@@ -1760,16 +1663,6 @@ impl AgentTerminalWindow {
     }
 
     /// Watches config.json and applies hand edits as they are saved.
-    ///
-    /// Profiles and indicators have no settings UI, so editing the file while
-    /// the app runs is the ordinary way to change them. Without this the app
-    /// would keep its old copy and the next in-app save — a zoom — would
-    /// write it back over the edit. Installed once per process.
-    ///
-    /// Called from the application's `startup`, not from a window: a window
-    /// has no application yet while it is being constructed (GtkWindow's
-    /// `application` is not a construct property), so installing it there
-    /// silently never happened.
     pub fn watch_config_file(app: &adw::Application) {
         if CONFIG_MONITOR.with(|m| m.borrow().is_some()) {
             return;
@@ -1819,8 +1712,7 @@ impl AgentTerminalWindow {
         CONFIG_MONITOR.with(|m| *m.borrow_mut() = Some(monitor));
     }
 
-    /// Applies config.json as it now stands on disk, if something other than
-    /// this process changed it.
+    /// Applies config.json as it stands on disk if something else changed it.
     fn reload_config_from_disk(&self) {
         self.for_each_window(|window| window.flush_pending_save());
         let change = self.config.borrow().check_disk();
@@ -1920,8 +1812,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Applies a closure to every window of the application, this one included.
-    /// Settings are shared, so a change made in one window applies to all.
+    /// Applies a closure to every window of the application.
     fn for_each_window(&self, f: impl Fn(&Self)) {
         let Some(app) = self.obj().application() else {
             f(self);
@@ -1946,7 +1837,7 @@ impl AgentTerminalWindow {
             .flatten()
     }
 
-    /// Adds the window action `name`, which runs `f` (the window held weakly), and returns it.
+    /// Adds the window action `name`, which runs `f`, and returns it.
     fn add_win_action(&self, name: &str, f: impl Fn(&Self) + 'static) -> gtk4::gio::SimpleAction {
         let action = gtk4::gio::SimpleAction::new(name, None);
         let obj = self.obj();
@@ -1959,8 +1850,7 @@ impl AgentTerminalWindow {
         action
     }
 
-    /// Adds the window action `name`, targeted by a profile name, which runs `f` with that
-    /// profile. A missing name or an unknown profile is logged and does nothing.
+    /// Adds the window action `name`, targeted by a profile name.
     fn add_profile_action(
         &self,
         name: &'static str,
@@ -2330,12 +2220,6 @@ impl AgentTerminalWindow {
     }
 
     /// Adds the configured status indicators to the header bar.
-    ///
-    /// This replaces a single hard-coded Ansible-drift button whose source path
-    /// no longer existed. Because a missing file read as "no drift", it rendered
-    /// a green shield permanently — reporting a healthy system it had never
-    /// actually checked. Indicators are data now, and unreadable is its own
-    /// state rather than a synonym for fine.
     fn add_status_indicators(&self, header: &adw::HeaderBar) {
         let indicators = self.config.borrow().indicators.clone();
         if indicators.len() > crate::config::MAX_INDICATORS {
@@ -2583,8 +2467,7 @@ impl AgentTerminalWindow {
         self.detect_cli();
     }
 
-    /// What the window shows while it loads: the splash, or, with `skip_load_animation`, the
-    /// shell's skeleton straight away. With its name in the boot stack.
+    /// Returns what the window shows while it loads and its name in the boot stack.
     fn loading_page(&self) -> (gtk4::Widget, &'static str) {
         let config = self.config.borrow();
         if config.skip_load_animation {
@@ -2597,8 +2480,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// How long to wait, `elapsed` into loading, before revealing what loaded: the rest of the
-    /// splash's minimum, or nothing when the animation is skipped.
+    /// Returns how long to wait before revealing what loaded.
     fn splash_hold(&self, elapsed: std::time::Duration) -> std::time::Duration {
         if self.config.borrow().skip_load_animation {
             return std::time::Duration::ZERO;
@@ -2606,8 +2488,7 @@ impl AgentTerminalWindow {
         std::time::Duration::from_millis(loading::SPLASH_MIN_MS).saturating_sub(elapsed)
     }
 
-    /// Looks for the CLI (off the main thread) behind the splash, then shows the shell, or the
-    /// welcome screen when there is none, once the splash has had its minimum time.
+    /// Looks for the CLI behind the splash, then shows the shell or the welcome screen.
     fn detect_cli(&self) {
         let obj = self.obj();
         let Some(boot) = self.boot.borrow().clone() else {
@@ -2697,8 +2578,7 @@ impl AgentTerminalWindow {
         ));
     }
 
-    /// Crossfades the boot stack to `name` and, once the fade is over, removes the loading and
-    /// welcome pages it left (never the shell, which lives for the window).
+    /// Crossfades the boot stack to `name` and removes the pages it left.
     fn show_boot_page(&self, name: &str) {
         let Some(boot) = self.boot.borrow().clone() else {
             return;
@@ -2729,8 +2609,7 @@ impl AgentTerminalWindow {
         self.detect_cli();
     }
 
-    /// Shows the finished shell (after [`Self::finish_shell`], once the splash has had its time)
-    /// and brings its header controls and the window's actions back.
+    /// Shows the finished shell and brings back its header controls and actions.
     fn reveal_shell(&self) {
         for control in self.shell_controls.borrow().iter() {
             control.set_sensitive(true);
@@ -2742,9 +2621,7 @@ impl AgentTerminalWindow {
         self.check_updates_on_startup();
     }
 
-    /// Switches the window's actions (every shortcut and menu entry) off while the shell is
-    /// hidden behind the splash or the welcome screen, so none opens a thread nobody can see.
-    /// [`Self::finish_shell`] switches back on exactly those it switched off.
+    /// Switches the window's actions off while the shell is hidden.
     fn hold_actions(&self) {
         if self.shell_ready.get() {
             return;
@@ -2764,8 +2641,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Builds the chat shell into `container` (sidebar, pages, the threads left open) and starts
-    /// everything it loads. Its header controls wait for [`Self::finish_shell`].
+    /// Builds the chat shell into `container` and starts everything it loads.
     fn build_shell(&self, container: &Box) {
         let obj = self.obj();
         debug!("Initializing tabbed terminal UI");
@@ -2979,13 +2855,7 @@ impl AgentTerminalWindow {
         self.refresh_sidebar();
     }
 
-    /// Detection is done and found a CLI: the 2.x terminal pages come back (they need its
-    /// profile) and queued resumes open, still behind the splash ([`Self::reveal_shell`] shows
-    /// it). Once per window.
-    ///
-    /// A window opened *for* a resume shows that session rather than an extra blank tab beside
-    /// it. Restored tabs still come back: restoring is the user's standing preference, and the
-    /// resume is added to it.
+    /// Finishes the shell once detection is done.
     fn finish_shell(&self, profile: Option<&Profile>) {
         if self.tab_view.borrow().is_none() || self.shell_ready.replace(true) {
             return;
@@ -2998,10 +2868,7 @@ impl AgentTerminalWindow {
         self.refresh_sidebar();
     }
 
-    /// The narrowest windows (down to [`MIN_WINDOW`]): the sidebar overlaid, as below the collapse
-    /// breakpoint, and the drawer's toggle and "+" hidden so the header fits (both stay on their
-    /// shortcuts, New Thread in the menu too). Also where every resize places the Changes panel beside or over its page. Added after the collapse breakpoint, so it wins where
-    /// both match.
+    /// Adds the breakpoint for the narrowest windows.
     fn add_narrow_breakpoint(&self, panel_buttons: &[Button]) {
         let Some(split) = self.split_view.borrow().clone() else {
             return;
@@ -3040,8 +2907,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// (Re)fills "New Thread With" with the agents that are installed and enabled. Detection is
-    /// asynchronous, so this runs again when it finishes.
+    /// Fills the "New Thread With" menu with the installed and enabled agents.
     pub(super) fn fill_new_with_menu(&self) {
         let Some(with) = self.new_with_menu.borrow().clone() else {
             return;
@@ -3089,7 +2955,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// (Re)fills "New Thread in Existing Folder With" with the agents that are installed and enabled.
+    /// Fills the "New Thread in Existing Folder With" menu with the installed and enabled agents.
     pub(super) fn fill_new_with_folder_menu(&self) {
         let Some(with) = self.new_with_folder_menu.borrow().clone() else {
             return;
@@ -3191,8 +3057,7 @@ impl AgentTerminalWindow {
         menu
     }
 
-    /// "About Agent Terminal": name, version, licence and where to report a problem, all from
-    /// the package metadata.
+    /// Shows the About dialog.
     fn show_about(&self) {
         let developer = env!("CARGO_PKG_AUTHORS")
             .split(['<', ':'])
@@ -3212,9 +3077,7 @@ impl AgentTerminalWindow {
         about.present(Some(&*self.obj()));
     }
 
-    /// "Support Agent Terminal…": one link opens straight in the browser; several are offered in
-    /// a small chooser. The browser gets a fixed URL on this user action and the app makes no
-    /// request itself ([`crate::support`]). `UriLauncher` is asynchronous, so nothing blocks.
+    /// Shows the support links.
     fn show_support(&self) {
         let links = crate::support::links();
         let obj = self.obj();
@@ -3245,8 +3108,7 @@ impl AgentTerminalWindow {
         dialog.present(Some(&*obj));
     }
 
-    /// Shows what the startup check found, if it found a newer release: the yellow dot on the
-    /// menu button and "Download Update X…" in place of "Check for Updates…".
+    /// Shows what the startup check found when it found a newer release.
     fn show_known_update(&self) {
         let found = known_update().is_some();
         if let Some(dot) = self.update_dot.borrow().as_ref() {
@@ -3276,9 +3138,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// The startup update check (Settings → Check for Updates at Startup): once per process, a
-    /// few seconds after the first window's shell shows, off the main thread. A newer release
-    /// marks every window's menu; "up to date" and failures are only logged (nobody asked).
+    /// Runs the startup update check.
     fn check_updates_on_startup(&self) {
         if setup::holds_update_check(self.config.borrow().is_first_run()) {
             return;
@@ -3337,8 +3197,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// The "Check for Updates at Startup" switch, shared by Settings → General and setup. It
-    /// applies from the next start; on a first run setup's close starts the check if it is on.
+    /// Builds the "Check for Updates at Startup" switch.
     pub(super) fn update_check_row(&self) -> adw::SwitchRow {
         self.config_switch(
             "Check for Updates at Startup",
@@ -3350,9 +3209,7 @@ impl AgentTerminalWindow {
         )
     }
 
-    /// "Check for Updates…": asks GitHub for the newest release (off the main thread; the one
-    /// network request the app makes, and only when asked), then says what it found. `action`
-    /// is enabled again once the answer is shown.
+    /// Asks GitHub for the newest release and says what it found.
     fn check_for_updates(&self, action: gtk4::gio::SimpleAction) {
         let obj = self.obj().downgrade();
         let slug = agent_kit::update::github_slug(env!("CARGO_PKG_REPOSITORY"));
@@ -3389,8 +3246,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// The update check's answer: a newer release with its notes and a Download button that
-    /// opens the release page, "up to date", or what went wrong.
+    /// Shows the update check's answer.
     fn show_update_result(&self, result: Result<agent_kit::update::Release, String>) {
         let current = env!("CARGO_PKG_VERSION");
         let dialog = match result {
@@ -3467,19 +3323,17 @@ impl AgentTerminalWindow {
         dialog.present(Some(&*self.obj()));
     }
 
-    /// Opens a new tab rooted in the current tab's directory (fast path).
+    /// Opens a new tab rooted in the current tab's directory.
     fn new_tab(&self) {
         self.new_chat_thread_here(None);
     }
 
-    /// Prompts for a folder, then opens a new tab rooted there running `profile`,
-    /// or the active profile when `None`.
+    /// Prompts for a folder, then opens a new tab there running `profile`.
     fn new_tab_in_folder(&self, profile: Option<Profile>) {
         self.new_tab_in_folder_with(None, profile);
     }
 
-    /// Prompts for a folder, then opens a new tab rooted there running `driver`,
-    /// or the default agent when `None`.
+    /// Prompts for a folder, then opens a new tab there running `driver`.
     fn new_tab_in_folder_for_driver(&self, driver: Option<Driver>) {
         self.new_tab_in_folder_with(driver, None);
     }
@@ -3539,20 +3393,12 @@ impl AgentTerminalWindow {
         ));
     }
 
-    /// Builds a terminal, wraps it in a tab page, and spawns the CLI session.
-    ///
-    /// `dir_override` roots the tab in a specific directory; when `None` the
-    /// configured starting directory (falling back to `$HOME`) is used.
+    /// Builds a terminal, wraps it in a tab page and spawns the CLI session.
     fn add_terminal_tab(&self, profile: Option<&Profile>, dir_override: Option<&str>) {
         self.add_terminal_tab_launching(profile, dir_override, Launch::Fresh);
     }
 
-    /// [`Self::add_terminal_tab`], resuming a session or starting one with a
-    /// prompt as `launch` says.
-    ///
-    /// A new session on a profile that can pin its ID gets a fresh UUID, so the
-    /// tab knows its own transcript from the start — which quota detection and
-    /// the hand-off brief both depend on.
+    /// Adds a terminal tab that resumes a session or starts one with a prompt.
     fn add_terminal_tab_launching(
         &self,
         profile: Option<&Profile>,
@@ -3562,15 +3408,12 @@ impl AgentTerminalWindow {
         self.add_terminal_page(profile, dir_override, launch, None);
     }
 
-    /// A terminal page on another machine: the user's own `ssh -t` to `remote.alias`, in
-    /// `remote.dir` there, running the login shell. Only ever opened by the user (the dialog,
-    /// or Restart on such a page), never at startup: remote pages are not saved for restore.
+    /// Adds a terminal page on another machine.
     pub(super) fn add_remote_terminal_tab(&self, remote: RemoteTab) {
         self.add_terminal_page(None, None, Launch::Fresh, Some(remote));
     }
 
-    /// [`Self::add_terminal_tab_launching`], or with `remote` a page on another machine: no
-    /// profile, no provider, no checkpoints or diff panel, its title fixed to `alias:folder`.
+    /// Adds a terminal page, local or on another machine.
     fn add_terminal_page(
         &self,
         profile: Option<&Profile>,
@@ -3775,9 +3618,6 @@ impl AgentTerminalWindow {
     }
 
     /// Wires the terminal's title and exit signals to the tab and window.
-    ///
-    /// Each handler finds its window through [`window_of`] when it runs, not by
-    /// capture, so a tab dragged into another window reports to that one.
     fn wire_tab_signals(&self, terminal: &Terminal, page: &adw::TabPage) {
         terminal.connect_window_title_changed(glib::clone!(
             #[weak]
@@ -3866,11 +3706,7 @@ impl AgentTerminalWindow {
         ));
     }
 
-    /// Reopens the tabs from the previous window, if there are any.
-    ///
-    /// Returns whether anything was restored, so the caller can fall back to
-    /// opening a single default tab. `fallback` covers a recorded profile that no
-    /// longer resolves — a tab in the right directory is more useful than no tab.
+    /// Reopens the tabs from the previous window and returns whether any were restored.
     fn restore_previous_session(&self, fallback: Option<&Profile>) -> bool {
         if !self.config.borrow().restore_session {
             return false;
@@ -3971,11 +3807,7 @@ impl AgentTerminalWindow {
         crate::config::SessionState { tabs, selected }.save();
     }
 
-    /// Optionally raises a desktop notification for a background tab's bell.
-    ///
-    /// Off by default: a notification per bell is intrusive if the CLI uses it
-    /// for anything other than "I am finished". The in-window attention marker
-    /// always applies and costs nothing.
+    /// Raises a desktop notification for a background tab's bell.
     fn notify_bell(&self, page: &adw::TabPage) {
         if !self.config.borrow().notify_on_bell {
             return;
@@ -4049,9 +3881,6 @@ impl AgentTerminalWindow {
     }
 
     /// Replaces `page` with a fresh session rooted in the same directory.
-    ///
-    /// The user is recovering a specific tab and expects to land back where they
-    /// were. Opening before closing keeps the window from dropping to zero tabs.
     fn restart_tab(&self, page: &adw::TabPage) {
         let Some(tab_view) = self.tab_view.borrow().clone() else {
             return;
@@ -4092,10 +3921,7 @@ impl AgentTerminalWindow {
         tab_view.close_page(page);
     }
 
-    /// Opens a terminal's context menu, with the terminal focused (a right click does not
-    /// always move focus first) and the actions that depend on it brought up to date. The window
-    /// is the one the terminal is in now, found when the menu opens: its page may have been moved
-    /// to another window since it was made.
+    /// Opens a terminal's context menu.
     fn popup_terminal_menu(
         terminal: &Terminal,
         popover: &gtk4::PopoverMenu,
@@ -4109,9 +3935,6 @@ impl AgentTerminalWindow {
     }
 
     /// Attaches the right-click menu and the ctrl-click hyperlink handler.
-    ///
-    /// `drawer` is whether the terminal is a thread's drawer rather than a terminal page, and
-    /// `remote` whether it is a page on another machine.
     fn wire_input_controllers(&self, terminal: &Terminal, drawer: bool, remote: bool) {
         let menu = if remote {
             self.remote_terminal_menu()
@@ -4136,8 +3959,7 @@ impl AgentTerminalWindow {
         self.attach_terminal_menu(terminal, &menu, remote, &send);
     }
 
-    /// A remote page's menu: nothing that reads a local folder (checkpoints, changes, sessions
-    /// or a new page "in this folder").
+    /// Builds a remote page's menu.
     fn remote_terminal_menu(&self) -> gtk4::gio::Menu {
         let menu = gtk4::gio::Menu::new();
         menu.append(Some("New Thread"), Some("win.new-tab"));
@@ -4154,7 +3976,7 @@ impl AgentTerminalWindow {
         menu
     }
 
-    /// A local terminal page's (or drawer's) menu.
+    /// Builds a local terminal page's or drawer's menu.
     fn local_terminal_menu(&self) -> gtk4::gio::Menu {
         let menu = gtk4::gio::Menu::new();
         menu.append(Some("New Thread"), Some("win.new-tab"));
@@ -4186,9 +4008,7 @@ impl AgentTerminalWindow {
         menu
     }
 
-    /// Opens `menu` on a right click, the Menu key, Shift+F10 or a long press, and Ctrl+click
-    /// opens a hyperlink (on a `remote` page, only a web link:
-    /// [`agent_core::remote::remote_link_allowed`]).
+    /// Opens `menu` on a right click, the Menu key, Shift+F10 or a long press.
     fn attach_terminal_menu(
         &self,
         terminal: &Terminal,
@@ -4303,9 +4123,7 @@ impl AgentTerminalWindow {
         terminal.add_controller(link_click_gesture);
     }
 
-    /// Sets the text scale: the whole app's text (one stylesheet for every window, Settings
-    /// and dialogs included), every terminal's font and each thread header's breakpoints, live;
-    /// and queues a save.
+    /// Sets the text scale for the whole app and queues a save.
     pub(super) fn set_font_scale(&self, scale: f64) {
         let scale = crate::style::clamp_text_scale((scale * 10.0).round() / 10.0);
         debug!("Setting font scale: {}", scale);
@@ -4328,11 +4146,6 @@ impl AgentTerminalWindow {
     }
 
     /// Persists the config once changes have settled.
-    ///
-    /// Zoom shortcuts repeat many times a second while a key is held, and the
-    /// previous behaviour rewrote config.json on every one of them. Re-arming a
-    /// single timer coalesces a burst into one write; [`Self::flush_pending_save`]
-    /// covers the case where the window closes before it fires.
     fn schedule_config_save(&self) {
         const SAVE_DEBOUNCE: std::time::Duration = std::time::Duration::from_millis(500);
 
@@ -4357,7 +4170,7 @@ impl AgentTerminalWindow {
         self.pending_save.replace(Some(source));
     }
 
-    /// Gives every open thread view of this window the context warning setting, as it is made.
+    /// Gives every open thread view of this window the context warning setting.
     fn apply_context_warning(&self, warning: agent_core::context_meter::ContextWarning) {
         for tab in self.tabs.borrow().iter() {
             if let Some(view) = tab.chat.as_ref().and_then(|chat| chat.view.as_ref()) {
@@ -4366,7 +4179,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Turns quick replies on or off: the setting, the copy chat sessions read, and the file.
+    /// Turns quick replies on or off.
     fn set_quick_replies(&self, on: bool) {
         if self.config.borrow().suggest_quick_replies != on {
             self.config.borrow_mut().suggest_quick_replies = on;
@@ -4375,7 +4188,7 @@ impl AgentTerminalWindow {
         crate::config::mirror_quick_replies(on);
     }
 
-    /// Drops a queued save and writes now; whether the file was written.
+    /// Drops a queued save, writes now and returns whether the file was written.
     fn save_config_now(&self) -> bool {
         if let Some(pending) = self.pending_save.borrow_mut().take() {
             pending.remove();
@@ -4385,8 +4198,7 @@ impl AgentTerminalWindow {
         saved
     }
 
-    /// A settings switch over one config flag: starts at `get`, writes a change as `save` says,
-    /// then runs `then` with the new state (side effects, mirrors).
+    /// Builds a settings switch over one config flag.
     pub(super) fn config_switch(
         &self,
         title: &str,
@@ -4427,12 +4239,7 @@ impl AgentTerminalWindow {
         row
     }
 
-    /// A settings row whose entry names a folder (the starting directory, the worktree folder).
-    /// A path that does not exist is refused inline and never saved: one used to be accepted,
-    /// saved, and then silently swapped for $HOME at spawn time with only a log line, so the
-    /// user saw a tab in the wrong place and no explanation. The path is checked as it is
-    /// typed but saved only when committed (Enter, or focus leaving the entry), so a
-    /// half-typed path that happens to exist is never saved.
+    /// Builds a settings row whose entry names a folder.
     fn directory_row(
         &self,
         title: &str,
@@ -4660,9 +4467,7 @@ impl AgentTerminalWindow {
         ));
     }
 
-    /// The environment a terminal page's process gets before any profile adds to it: the app's
-    /// own, minus `clear_env`, with `TERM`/`COLORTERM` guaranteed. Passed whole to
-    /// [`spawn_with_exact_env`].
+    /// Returns the environment a terminal page's process gets before any profile adds to it.
     fn terminal_env(&self) -> Vec<String> {
         let mut env_strs: Vec<String> = glib::environ()
             .iter()
@@ -4688,19 +4493,12 @@ impl AgentTerminalWindow {
         env_strs
     }
 
-    /// The environment of every `ssh` the app starts for another machine (a remote page or
-    /// drawer, Check, a thread's probe and folder check): [`Self::terminal_env`] without what
-    /// only the app may hand an agent ([`ssh_env_from`]), so a `SendEnv` in the user's ssh
-    /// configuration can never carry an approval socket or a delegation credential there.
+    /// Returns the environment of every `ssh` the app starts for another machine.
     pub(super) fn ssh_env(&self) -> Vec<String> {
         ssh_env_from(self.terminal_env())
     }
 
-    /// Starts a remote page's `ssh -t` in `terminal`: the argv of
-    /// [`agent_core::remote::ssh_tty_argv`] with the local `ssh` resolved on `PATH` (off the
-    /// main thread), no shell around it, in [`Self::terminal_env`] exactly. No profile env file,
-    /// provider or key file: they would only shape the local `ssh`, and the other machine's
-    /// sshd drops most variables anyway. Nothing is written to the terminal before it.
+    /// Starts a remote page's `ssh -t` in `terminal`.
     fn spawn_remote_session(
         &self,
         terminal: &Terminal,
@@ -5395,11 +5193,6 @@ impl AgentTerminalWindow {
     }
 
     /// Re-resolves the selected profile for the tabs opened from now on.
-    ///
-    /// The open tabs keep running: replacing the active one used to end a live
-    /// conversation just because the default changed. Resolution can shell out,
-    /// so it takes the same off-thread path as startup rather than freezing the
-    /// window while the settings dialog is open.
     fn refresh_profile_selection(&self) {
         let obj = self.obj();
         let (profiles, preferred) = {
@@ -5424,9 +5217,7 @@ impl AgentTerminalWindow {
         ));
     }
 
-    /// Opens a new tab running `profile`, rooted in that profile's directory when
-    /// it names one, else in the current tab's — switching CLI mid-task should
-    /// not lose the project.
+    /// Opens a new tab running `profile`.
     fn new_tab_with_profile(&self, profile: &Profile) {
         info!("Opening a thread for profile '{}'", profile.name);
         match crate::config::profile_driver(profile) {
@@ -5445,10 +5236,6 @@ impl AgentTerminalWindow {
     }
 
     /// Opens a tab resuming a session, or queues it until the window can.
-    ///
-    /// The entry point for the command line and the Resume dialog. A new window
-    /// cannot resume until profile resolution finishes; the queue is drained
-    /// by [`Self::finish_shell`] (or reported by the welcome screen).
     pub fn request_resume(&self, request: ResumeRequest) {
         if self.shell_ready.get() {
             self.open_resume_tab(request);
@@ -5466,8 +5253,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// The profile to resume with: the active one if it can, otherwise the
-    /// first configured profile that can and is not known to be missing.
+    /// Returns the profile to resume with.
     fn resume_profile(&self) -> Option<Profile> {
         if let Some(active) = self.active_profile.borrow().as_ref() {
             if active.can_resume() {
@@ -5484,10 +5270,7 @@ impl AgentTerminalWindow {
             .cloned()
     }
 
-    /// The named profile if it can resume; with no name, [`Self::resume_profile`].
-    ///
-    /// A named profile that cannot resume yields `None` rather than a
-    /// substitute: handing its session ID to a different CLI would fail.
+    /// Returns the named profile if it can resume.
     fn resume_profile_named(&self, name: Option<&str>) -> Option<Profile> {
         match name {
             Some(name) => self
@@ -5502,11 +5285,6 @@ impl AgentTerminalWindow {
     }
 
     /// Opens a tab resuming `request.session_id`.
-    ///
-    /// Without an explicit directory, the profile's session store is searched
-    /// off the main thread for where the session was recorded. A CLI that scopes
-    /// sessions per project cannot find one from any other directory, and it
-    /// says so only inside the tab, so a failed lookup is reported here.
     fn open_resume_tab(&self, request: ResumeRequest) {
         self.resume_opened.set(true);
         let ResumeRequest {
@@ -5598,11 +5376,7 @@ impl AgentTerminalWindow {
         ));
     }
 
-    /// Lists the resumable sessions, newest first, and resumes the one picked.
-    ///
-    /// Falls back to [`Self::show_resume_id_dialog`] when the profile declares no
-    /// session store, since there is then nothing to list. The store is read off
-    /// the main thread; the dialog shows a spinner meanwhile.
+    /// Lists the resumable sessions and resumes the one picked.
     fn show_session_browser(&self, profile_name: Option<&str>) {
         let obj = self.obj();
         let Some(profile) = self.resume_profile_named(profile_name) else {
@@ -5835,15 +5609,7 @@ impl AgentTerminalWindow {
         ));
     }
 
-    /// Prompts for a session ID, then opens a tab resuming it with `profile`,
-    /// or the active profile when `None`.
-    ///
-    /// The profile is carried through from the session browser: an ID means
-    /// nothing to any CLI but the one that recorded it, so one pasted into
-    /// "Resume Agy Session" must go to Agy, not to whichever CLI is active.
-    ///
-    /// The Resume button stays disabled until the ID is valid, so a bad paste is
-    /// caught in the dialog rather than surfacing later as a failed tab.
+    /// Prompts for a session ID, then opens a tab resuming it.
     fn show_resume_id_dialog(&self, profile: Option<String>) {
         let obj = self.obj();
         let entry = gtk4::Entry::builder()
@@ -5911,11 +5677,7 @@ impl AgentTerminalWindow {
         entry.grab_focus();
     }
 
-    /// Builds a "… as <profile>" menu, one item per configured profile, each
-    /// activating `action` with the profile name.
-    ///
-    /// Rebuilt on demand rather than cached, so editing config.json and
-    /// reopening the window is enough to see a new profile.
+    /// Builds a menu with one item per configured profile.
     fn build_profile_menu(&self, action: &str, include: fn(&Profile) -> bool) -> gtk4::gio::Menu {
         let menu = gtk4::gio::Menu::new();
         for profile in self.config.borrow().profiles.iter().filter(|p| include(p)) {
@@ -5927,12 +5689,6 @@ impl AgentTerminalWindow {
     }
 
     /// Hands the current tab's task to `target_name` in a new tab.
-    ///
-    /// The source CLI is usually out of quota and cannot be asked for a
-    /// summary, so the brief is assembled here — transcript, working tree, or
-    /// failing both the screen — off the main thread, written privately, and
-    /// named in the new session's opening prompt. The source tab is left as it
-    /// is, so its session can be resumed once its quota resets.
     fn continue_in(&self, target_name: &str) {
         if self
             .selected_page()
@@ -6105,8 +5861,7 @@ impl AgentTerminalWindow {
         ));
     }
 
-    /// The profile a quota banner offers to continue in: the first other
-    /// profile that can take a hand-off and is not known to be missing.
+    /// Returns the profile a quota banner offers to continue in.
     fn handoff_target(&self, source: Option<&str>) -> Option<String> {
         self.config
             .borrow()
@@ -6120,7 +5875,7 @@ impl AgentTerminalWindow {
             .map(|p| p.name.clone())
     }
 
-    /// Checks every tab's quota every few seconds for the life of the window.
+    /// Checks every tab's quota every few seconds.
     fn start_quota_watch(&self) {
         const QUOTA_POLL_SECS: u32 = 10;
         let obj = self.obj();
@@ -6140,8 +5895,7 @@ impl AgentTerminalWindow {
         );
     }
 
-    /// Says, once, that the store cannot be used, or could not save something since the last
-    /// time it said so (the log has each failure in full; this is what the user sees of it).
+    /// Says that the store cannot be used or could not save something.
     fn report_store_failure(&self) {
         let Some(notice) = threads::take_store_failure() else {
             return;
@@ -6162,7 +5916,6 @@ impl AgentTerminalWindow {
     }
 
     /// Checks every couple of seconds for tabs whose output has gone quiet.
-    /// In-memory only: git runs just for a tab that is due.
     fn start_checkpoint_watch(&self) {
         const CHECKPOINT_POLL_SECS: u32 = 2;
         let obj = self.obj();
@@ -6181,8 +5934,7 @@ impl AgentTerminalWindow {
         );
     }
 
-    /// Checkpoints each tab that has shown output since its last attempt and
-    /// has been quiet for [`CHECKPOINT_QUIET`] since.
+    /// Checkpoints each tab that has shown output and then been quiet.
     fn poll_checkpoints(&self) {
         if !self.config.borrow().checkpoints {
             return;
@@ -6206,16 +5958,14 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Whether `page`'s bell or quiet output takes a checkpoint ([`takes_checkpoints`]).
+    /// Returns whether `page`'s bell or quiet output takes a checkpoint.
     fn page_takes_checkpoints(&self, page: &adw::TabPage) -> bool {
         let enabled = self.config.borrow().checkpoints;
         self.with_page_tab(page, |t| takes_checkpoints(enabled, t.remote.as_ref()))
             .unwrap_or(false)
     }
 
-    /// Snapshots `page`'s working tree off the main thread. `manual` reports
-    /// every outcome as a toast; an automatic attempt stays silent unless git
-    /// fails, which marks the tab.
+    /// Snapshots `page`'s working tree off the main thread.
     fn request_checkpoint(&self, page: &adw::TabPage, manual: bool) {
         let (dir, key, label) = {
             let mut tabs = self.tabs.borrow_mut();
@@ -6352,10 +6102,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// A page's `content` with its Changes panel at the end, shown or not: an
-    /// `adw::OverlaySplitView`, as the Threads sidebar is at the start, so the two panels size,
-    /// slide and lay themselves over the page the same way. Whether it is laid over the page is
-    /// [`changes_overlaid`]'s, kept current by [`Self::sync_diff_toggle`].
+    /// Wraps a page's content with its Changes panel at the end.
     fn changes_split(
         &self,
         content: &impl IsA<gtk4::Widget>,
@@ -6399,8 +6146,7 @@ impl AgentTerminalWindow {
         split
     }
 
-    /// Connects a new tab's diff panel: its refresh requests, pop-out, PR, commit, review,
-    /// editor and undo actions.
+    /// Connects a new tab's diff panel to its actions.
     fn wire_diff_panel(&self, panel: &DiffPanel) {
         let root = panel.root.clone();
         panel.connect_refresh(move || {
@@ -6565,9 +6311,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Ctrl+Shift+D: shows or hides the current tab's Changes panel, as F9 does the Threads
-    /// sidebar. Beside the page, the choice is kept for that page and becomes the default for new
-    /// ones; laid over a narrow page it is not a preference, so nothing is kept.
+    /// Shows or hides the current tab's Changes panel.
     fn toggle_diff_panel(&self) {
         let Some(page) = self.selected_page() else {
             return;
@@ -6599,8 +6343,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Shows `page`'s Changes panel (never hides it): beside the page, laid over it in a narrow
-    /// window, or its own window brought up when it is popped out.
+    /// Shows `page`'s Changes panel.
     pub(super) fn show_changes(&self, page: &adw::TabPage) {
         let Some((panel, remote)) =
             self.with_page_tab(page, |t| (t.diff_panel.clone(), t.remote.is_some()))
@@ -6712,8 +6455,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Reads, off the main thread, whether `page` has a repository to diff, and shows or hides
-    /// the Changes toggle to match. The last answer stays on show meanwhile.
+    /// Reads whether `page` has a repository to diff and shows or hides the Changes toggle.
     pub(super) fn refresh_repo_presence(&self, page: &adw::TabPage) {
         self.sync_diff_toggle();
         self.refresh_session_stat(page);
@@ -6737,9 +6479,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Keeps what was learnt of `page`'s repository (`None`: nothing, and the last answer
-    /// stands). A docked panel with nothing to diff is hidden, since its toggle goes too; it
-    /// comes back, if panels are shown by default, once a repository appears.
+    /// Keeps what was learnt of `page`'s repository.
     fn record_repo_presence(&self, page: &adw::TabPage, presence: Option<bool>) {
         let Some(present) = presence else {
             return;
@@ -6766,8 +6506,7 @@ impl AgentTerminalWindow {
         self.sync_diff_toggle();
     }
 
-    /// Shows the Changes toggle, and enables its action, while a page is on show. A folder
-    /// outside a repository keeps it: the panel says why it has nothing to show.
+    /// Shows the Changes toggle and enables its action while a page is on show.
     pub(super) fn sync_diff_toggle(&self) {
         let selected = self.selected_page();
         let usable = selected
@@ -6809,8 +6548,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Whether a page's Changes panel is laid over it in this window as it is now
-    /// ([`changes_overlaid`]); `None` before the window has a size.
+    /// Returns whether a page's Changes panel is laid over it in this window.
     fn changes_overlaid_now(&self) -> Option<bool> {
         let width = self.obj().width();
         if width <= 0 {
@@ -6844,8 +6582,7 @@ impl AgentTerminalWindow {
         CHANGES_WIDTH.with_dragged(self.config.borrow().changes_width)
     }
 
-    /// Keeps the width the Threads sidebar was dragged to, and places the Changes panel again
-    /// for the room left.
+    /// Keeps the width the Threads sidebar was dragged to.
     fn remember_threads_width(&self, width: u32) {
         if self.config.borrow().sidebar_width != Some(width) {
             self.config.borrow_mut().sidebar_width = Some(width);
@@ -6873,8 +6610,7 @@ impl AgentTerminalWindow {
         self.sync_diff_toggle();
     }
 
-    /// Shows the selected page's session count in the Changes button's name, and over it while
-    /// the panel is hidden (shown, its own header says it), as the Threads toggle's badge is.
+    /// Shows the selected page's session count in the Changes button.
     fn sync_diff_badge(&self) {
         let Some((stat, shown)) = self.selected_page().and_then(|page| {
             self.with_page_tab(&page, |t| (t.session_stat, t.diff_panel.is_shown()))
@@ -6900,8 +6636,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Counts, off the main thread, what `page`'s session has changed, then shows it: the badge,
-    /// the panel's session line, the sidebar marker, and the panel opening on a first change.
+    /// Counts what `page`'s session has changed and shows it.
     pub(super) fn refresh_session_stat(&self, page: &adw::TabPage) {
         let Some((dir, key, start, generation)) = self
             .with_page_tab_mut(page, |t| {
@@ -6977,8 +6712,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Reads `page`'s branch off the main thread and shows it in the subtitle, if `page` is a
-    /// thread still on show ([`thread_subtitle`]).
+    /// Reads `page`'s branch and shows it in the subtitle.
     pub(super) fn refresh_branch(&self, page: &adw::TabPage) {
         let Some(dir) = self
             .with_page_tab(page, |t| {
@@ -7001,8 +6735,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Puts `branch` (a read of `page`'s repository; `None`: not in one) in the subtitle while
-    /// `page` is the thread on show.
+    /// Puts `branch` in the subtitle while `page` is the thread on show.
     fn show_branch(
         &self,
         page: &adw::TabPage,
@@ -7025,8 +6758,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Whether `panel_root`'s page is on another machine, said in a toast when it is: its diff
-    /// panel reads and opens nothing of this machine's (a remote page's `dir` is `ssh://`).
+    /// Returns whether `panel_root`'s page is on another machine, saying so in a toast.
     fn refuse_remote_panel(&self, panel_root: &gtk4::Box) -> bool {
         let remote = self
             .tab_by_panel(panel_root, |t| t.remote.is_some())
@@ -7037,9 +6769,7 @@ impl AgentTerminalWindow {
         remote
     }
 
-    /// "Open a PR" in a diff panel: opens GitHub's compare page for the branch in the browser.
-    /// A branch whose commits are not all on its remote is pushed first (never forced), once the
-    /// user confirms it; one never pushed can only be pushed, since its page would be empty.
+    /// Opens GitHub's compare page for the branch in the browser.
     fn open_pull_request(&self, panel_root: &gtk4::Box, state: agent_kit::github::PrState) {
         if self.refuse_remote_panel(panel_root) {
             return;
@@ -7145,8 +6875,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Opens a diff-panel file in the external diff tool, off the main thread. A missing tool or
-    /// binary, or any failure, is a toast.
+    /// Opens a diff-panel file in the external diff tool.
     fn open_panel_file(&self, panel_root: &gtk4::Box, file: super::diff_panel::OpenFile) {
         if self.refuse_remote_panel(panel_root) {
             return;
@@ -7181,10 +6910,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Opens a diff-panel file in the editor (or the system's handler) at its line. The panel
-    /// names files from the repository's top; one outside the tab's own folder is asked about
-    /// first, over the panel (in whichever window it is in). Everything that touches the disk
-    /// runs off the main thread; a failure is a toast.
+    /// Opens a diff-panel file in the editor at its line.
     fn open_panel_file_in_editor(&self, panel_root: &gtk4::Box, file: super::diff_panel::EditFile) {
         if self.refuse_remote_panel(panel_root) {
             return;
@@ -7218,8 +6944,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Applies the configured theme (for Automatic, its member for the desktop's preference) to
-    /// the whole app, and every terminal and diff panel in every window.
+    /// Applies the configured theme to the whole app.
     fn apply_theme_everywhere(&self) {
         let (theme, pair) = {
             let config = self.config.borrow();
@@ -7247,9 +6972,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// New Thread in Isolated Git Worktree: finds, off the main thread, the repository the
-    /// current tab is in, then asks for the repository, the branch and its base. With no tab in
-    /// a repository the dialog opens with none chosen, so one can be picked first.
+    /// Opens the New Thread in Isolated Git Worktree flow.
     fn new_tab_in_worktree(&self, profile: Option<Profile>) {
         if !agent_kit::git::git_installed() {
             self.show_toast("Git is not installed on this system");
@@ -7273,9 +6996,7 @@ impl AgentTerminalWindow {
         ));
     }
 
-    /// Asks for the repository, the new branch and its base, checking them as they change.
-    /// `found` is the repository's main checkout and current branch, when one is known;
-    /// `start` is where the folder picker opens without one.
+    /// Asks for the repository, the new branch and its base.
     fn show_worktree_dialog(
         &self,
         found: Option<(std::path::PathBuf, Option<String>)>,
@@ -7574,11 +7295,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// When a worktree tab closes and leaves its worktree clean, offers to
-    /// remove it. Never offered for a worktree another open tab is still in
-    /// (folders compared with links resolved), or one with anything
-    /// uncommitted — that is simply kept. `thread` is the closing page's
-    /// thread, which its Remove does not count as working there.
+    /// Offers to remove a closed worktree tab's clean worktree.
     fn offer_worktree_removal(&self, info: crate::worktree::WorktreeInfo, thread: Option<String>) {
         let dirs = self.open_tab_dirs();
         let obj = self.obj();
@@ -7624,9 +7341,7 @@ impl AgentTerminalWindow {
         ));
     }
 
-    /// The folders of every open tab, in every window: what a removal checks, off the main
-    /// thread and with links resolved ([`crate::worktree::any_inside`]), in the same step as it
-    /// removes.
+    /// Returns the folders of every open tab in every window.
     fn open_tab_dirs(&self) -> Vec<std::path::PathBuf> {
         let dirs = std::cell::RefCell::new(Vec::new());
         self.for_each_window(|window| {
@@ -7642,8 +7357,7 @@ impl AgentTerminalWindow {
         dirs.into_inner()
     }
 
-    /// Removes a worktree the user asked to, keeping its branch. `thread` is the thread whose
-    /// page closed in it, not counted as working there.
+    /// Removes a worktree the user asked to, keeping its branch.
     fn remove_worktree(&self, info: crate::worktree::WorktreeInfo, thread: Option<String>) {
         let dirs = self.open_tab_dirs();
         let obj = self.obj();
@@ -7686,9 +7400,7 @@ impl AgentTerminalWindow {
         ));
     }
 
-    /// Undo: pins the working tree, shows what restoring `page`'s tree to
-    /// `target` would do, and does it only if confirmed. `to` finishes
-    /// "Puts … back to" in the confirmation.
+    /// Shows what restoring `page`'s tree to `target` would do and does it if confirmed.
     fn confirm_restore(&self, page: &adw::TabPage, target: String, to: &'static str) {
         if self.page_is_remote(page) {
             self.show_toast(NOT_ON_REMOTE);
@@ -7810,10 +7522,7 @@ impl AgentTerminalWindow {
         ));
     }
 
-    /// The page in view as "Send … to Thread" sees it: where the text comes from, the terminal
-    /// it is read from, and the thread it goes to (with a composer to take it). A thread page
-    /// sends its drawer to itself; a terminal page sends to the thread last shown in this
-    /// window. Found through the registry, never the widget tree.
+    /// Returns the page in view as "Send … to Thread" sees it.
     fn send_context(&self) -> Option<SendContext> {
         let page = self.selected_page()?;
         let tabs = self.tabs.borrow();
@@ -7865,9 +7574,7 @@ impl AgentTerminalWindow {
         (state, Some(ctx))
     }
 
-    /// Brings "Send Selection" and "Send Last Output" up to date for the terminal in view: each
-    /// action enabled only when it can run, and the menu's `send` section naming where they go
-    /// (the thread's title from a terminal page, or that a thread must be opened first).
+    /// Brings "Send Selection" and "Send Last Output" up to date.
     fn refresh_send_actions(&self, send: Option<&gtk4::gio::Menu>) {
         let obj = self.obj();
         for (name, what) in [
@@ -7897,9 +7604,7 @@ impl AgentTerminalWindow {
         send.append(Some(&labels[1]), Some("win.send-last-output"));
     }
 
-    /// Puts the terminal's selection, or its last command's output, in the target thread's
-    /// draft: cleaned, redacted, capped and fenced, with a label saying where it came from. From
-    /// a terminal page the thread is brought into view. The draft is never sent.
+    /// Puts the terminal's selection or last output in the target thread's draft.
     fn send_to_thread(&self, what: SendWhat) {
         let (state, ctx) = self.send_readiness(what);
         let (SendSelection::Ready, Some(ctx)) = (state, ctx) else {
@@ -7923,9 +7628,7 @@ impl AgentTerminalWindow {
         self.put_in_draft(&target, ctx.source, raw.as_deref(), fell_back);
     }
 
-    /// Formats `raw` (terminal text from `source`) and adds it to `target`'s draft, bringing the
-    /// thread into view first when it is not, then says what was added. "Nothing to send" when
-    /// it holds nothing but blanks.
+    /// Formats terminal text and adds it to `target`'s draft.
     fn put_in_draft(
         &self,
         target: &SendTarget,
@@ -7958,11 +7661,7 @@ impl AgentTerminalWindow {
         self.add_toast(adw::Toast::builder().title(text).use_markup(false).build());
     }
 
-    /// One quota check across all tabs.
-    ///
-    /// A tab whose session the terminal knows, on a profile with transcripts,
-    /// is read from its transcript — the structured signal. Otherwise a profile
-    /// with `limit_markers` has its screen searched, but only if it changed.
+    /// Runs one quota check across all tabs.
     fn poll_quota(&self) {
         let profiles = self.config.borrow().profiles.clone();
         let mut pages = Vec::new();
@@ -8057,9 +7756,6 @@ impl AgentTerminalWindow {
     }
 
     /// Shows or hides a tab's quota banner.
-    ///
-    /// `Unknown` changes nothing on screen: an unreadable transcript neither
-    /// proves nor disproves the limit, so it must not hide a banner that is up.
     fn apply_quota_state(&self, page: &adw::TabPage, state: QuotaState) {
         let target = {
             let tabs = self.tabs.borrow();
@@ -8128,11 +7824,6 @@ impl AgentTerminalWindow {
     }
 
     /// Raises the desktop notification for a tab out of quota.
-    ///
-    /// Clicking the body brings the tab forward; the button, when there is a
-    /// profile to hand off to, runs the same hand-off as the banner. Both go
-    /// through app actions keyed by the tab, since a notification outlives the
-    /// focus and selection it was sent under.
     fn send_quota_notification(&self, key: u64, who: &str, detail: &str, target: Option<&str>) {
         let Some(app) = self.obj().application() else {
             return;
@@ -8151,8 +7842,7 @@ impl AgentTerminalWindow {
         app.send_notification(Some(&Self::quota_notification_id(key)), &notification);
     }
 
-    /// Withdraws every notification raised for this window's tabs. The bell's
-    /// is shared by every window, so it goes only if no other is still waiting.
+    /// Withdraws every notification raised for this window's tabs.
     fn withdraw_notifications(&self) {
         for tab in self.tabs.borrow_mut().iter_mut() {
             tab.bell_pending = false;
@@ -8183,8 +7873,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Selects the tab with `key` and brings its window forward. `false` if
-    /// this window does not hold it.
+    /// Selects the tab with `key`, brings its window forward and returns whether it was found.
     pub fn show_tab(&self, key: u64) -> bool {
         let page = self
             .tabs
@@ -8211,9 +7900,7 @@ impl AgentTerminalWindow {
         true
     }
 
-    /// The session items shared by the new-tab dropdown and the context menu:
-    /// resume (with the active profile, or as a chosen one), and hand the
-    /// current tab's task to another CLI.
+    /// Builds the session items shared by the new-tab dropdown and the context menu.
     fn build_session_section(&self) -> gtk4::gio::Menu {
         let section = gtk4::gio::Menu::new();
         section.append(Some("Resume Session…"), Some("win.resume-session"));
@@ -8229,16 +7916,7 @@ impl AgentTerminalWindow {
     }
 }
 
-/// Up to `rows` rows of a terminal's buffer ending just above the cursor, as
-/// plain text — the live screen, not wherever the user has scrolled to.
-///
-/// The quota watcher calls this every few seconds on the main thread (VTE can
-/// only be read there), so it reads just those rows rather than the whole
-/// scrollback that [`screen_text`] copies. The cursor's own row is left out:
-/// in a line-based CLI it is where the user types, so a message that merely
-/// mentions "quota exceeded" does not raise a banner while it is written.
-/// Ceiling: a TUI that parks its cursor below an input box still has that box
-/// scanned, and a sent message echoed above the cursor can still match.
+/// Returns up to `rows` rows of a terminal's buffer ending above the cursor.
 fn text_above_cursor(terminal: &Terminal, rows: i64) -> Option<String> {
     let (_, cursor_row) = terminal.cursor_position();
     let end = cursor_row - 1;
@@ -8251,9 +7929,7 @@ fn text_above_cursor(terminal: &Terminal, rows: i64) -> Option<String> {
     text.map(|t| t.to_string())
 }
 
-/// A terminal's scrollback and screen as plain text, or `None` if VTE could
-/// not write it. Copies the whole scrollback: for on-demand use only (a
-/// hand-off brief), never on a timer — see [`text_above_cursor`].
+/// Returns a terminal's scrollback and screen as plain text.
 fn screen_text(terminal: &Terminal) -> Option<String> {
     let stream = gtk4::gio::MemoryOutputStream::new_resizable();
     if let Err(err) = terminal.write_contents_sync(
@@ -8268,17 +7944,12 @@ fn screen_text(terminal: &Terminal) -> Option<String> {
     Some(String::from_utf8_lossy(&stream.steal_as_bytes()).into_owned())
 }
 
-/// Where a "new tab as <profile>" tab is rooted: the profile's own directory
-/// wins, then the current tab's; `None` falls through to the starting directory.
+/// Returns where a "new tab as <profile>" tab is rooted.
 fn profile_tab_dir(profile_dir: Option<&str>, current_dir: Option<String>) -> Option<String> {
     profile_dir.map(str::to_string).or(current_dir)
 }
 
-/// Whether a configured starting directory can actually be used.
-///
-/// Blank is valid and means "$HOME"; `~` is expanded the same way
-/// [`resolve_working_directory`] expands it, so the dialog accepts exactly what
-/// the spawn path will accept.
+/// Returns whether a configured starting directory can be used.
 fn directory_is_usable(dir: &str) -> bool {
     let trimmed = dir.trim();
     if trimmed.is_empty() {
@@ -8288,7 +7959,7 @@ fn directory_is_usable(dir: &str) -> bool {
     std::path::Path::new(&crate::utils::expand_tilde_with(trimmed, &home)).is_dir()
 }
 
-/// What a folder row says about `dir` when it cannot be used, or `None` when it can.
+/// Returns what a folder row says about `dir` when it cannot be used.
 fn directory_problem(dir: &str) -> Option<String> {
     (!directory_is_usable(dir)).then(|| {
         format!(
@@ -8298,9 +7969,7 @@ fn directory_problem(dir: &str) -> Option<String> {
     })
 }
 
-/// Shows on a folder row whether its entry names a usable folder: the reason in the subtitle
-/// (escaped: the row's help is markup) and the entry's tooltip, and the entry marked invalid
-/// for assistive technology. Returns whether it is usable.
+/// Shows on a folder row whether its entry names a usable folder.
 fn check_directory_entry(entry: &gtk4::Entry, row: &adw::ActionRow, help: &str) -> bool {
     match directory_problem(&entry.text()) {
         Some(problem) => {
@@ -8363,9 +8032,7 @@ struct SendTab {
     built: bool,
 }
 
-/// The registry key of the thread a send from the page `selected` goes to: a thread page's own,
-/// a terminal page's the thread last shown (`last_chat`) while it is still open here. `None`
-/// when there is no composer to take it. Never a thread opened for the purpose.
+/// Returns the registry key of the thread a send from the selected page goes to.
 fn send_target_key(selected: u64, last_chat: Option<u64>, tabs: &[SendTab]) -> Option<u64> {
     let open = |key: u64| tabs.iter().find(|t| t.key == key && t.thread && t.built);
     let own = tabs.iter().find(|t| t.key == selected)?;
@@ -8375,8 +8042,7 @@ fn send_target_key(selected: u64, last_chat: Option<u64>, tabs: &[SendTab]) -> O
     open(last_chat?).map(|t| t.key)
 }
 
-/// The label a send's block goes under. Text from a page on another machine is that machine's,
-/// whatever kind of terminal shows it, so `remote` always wins.
+/// Returns the label a send's block goes under.
 fn send_source(from: SendFrom, remote: bool) -> agent_core::terminal_excerpt::Source {
     use agent_core::terminal_excerpt::Source;
     match (from, remote) {
@@ -8386,8 +8052,7 @@ fn send_source(from: SendFrom, remote: bool) -> agent_core::terminal_excerpt::So
     }
 }
 
-/// Whether "Send Selection to Thread" or "Send Last Output to Thread" can run for the terminal in
-/// view.
+/// Whether a send of the selection or last output can run for the terminal in view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SendSelection {
     Ready,
@@ -8396,8 +8061,7 @@ enum SendSelection {
     NoSelection,
 }
 
-/// What a send does, from facts read off the registry and the terminal. A drawer must have the
-/// keyboard (its thread's chat otherwise has it); a terminal page is the page's only content.
+/// Returns what a send does from the registry and the terminal.
 fn send_state(
     from: SendFrom,
     has_target: bool,
@@ -8418,11 +8082,7 @@ fn send_state(
 
 const SEND_MENU_TITLE_MAX: usize = 32;
 
-/// The two send entries of a terminal's menu: to "Thread" from a drawer, to the thread's title
-/// from a terminal page, and from a page with nowhere to send, a hint to open a thread first.
-/// A title's underscores are doubled, since a menu label reads one as a mnemonic, control
-/// characters become spaces, and bidirectional and zero-width characters are dropped, so a title
-/// cannot reorder or hide the rest of the label.
+/// Returns the two send entries of a terminal's menu.
 fn send_menu_labels(from: Option<SendFrom>, target_title: Option<&str>) -> [String; 2] {
     let to = match (from, target_title) {
         (Some(SendFrom::Page), Some(title)) => {
@@ -8453,9 +8113,7 @@ fn send_menu_labels(from: Option<SendFrom>, target_title: Option<&str>) -> [Stri
     ]
 }
 
-/// The last command's output in `terminal`, and whether no previous prompt was found (so it is
-/// the last rows instead). Reads at most [`agent_core::terminal_excerpt::LAST_OUTPUT_SCAN_ROWS`]
-/// rows above the cursor, on the main thread, as the quota watcher does.
+/// Returns the last command's output in `terminal` and whether no prompt was found.
 fn last_output_text(terminal: &Terminal) -> (String, bool) {
     use agent_core::terminal_excerpt::{last_output_range, LAST_OUTPUT_SCAN_ROWS};
     let (_, row) = terminal.cursor_position();
@@ -8480,15 +8138,7 @@ fn last_output_text(terminal: &Terminal) -> (String, bool) {
     (rows[found.range].join("\n"), found.fell_back)
 }
 
-/// The cursor row's text up to the cursor, as the terminal lays it out. The cursor column counts
-/// cells, not characters (a wide glyph takes two, a combining mark none, a tab up to eight), so
-/// the terminal is asked for the cells before it rather than the line being cut by a count.
-/// Empty with the cursor in the first column.
-///
-/// The range ends at the cursor's own column: VTE stops before it (an end column one less drops
-/// the cell just left of the cursor, which can be the prompt sign). Were the end included, the
-/// one more cell would be the cell under the cursor, blank at a prompt, and a prompt is cut at
-/// its sign anyway.
+/// Returns the cursor row's text up to the cursor.
 fn text_before_cursor(terminal: &Terminal) -> String {
     let (col, row) = terminal.cursor_position();
     if col <= 0 {
@@ -8499,8 +8149,7 @@ fn text_before_cursor(terminal: &Terminal) -> String {
         .unwrap_or_default()
 }
 
-/// The toast after a block went into `thread`'s draft: the lines, any masking and any cut, and
-/// when the last output was not found by its prompt, that these are the terminal's last lines.
+/// Builds the toast after a block went into a thread's draft.
 fn excerpt_toast(
     excerpt: &agent_core::terminal_excerpt::Excerpt,
     thread: &str,
@@ -8630,8 +8279,7 @@ mod tests {
         assert!(!opens_on_first_change(Some(stat(1)), stat(2), false, false));
     }
 
-    /// The shortcuts window shows the region keys as they are bound: the bare key, then the
-    /// accelerator spelled as the table spells it (`<Primary>`, the Command key on macOS).
+    /// Tests that the shortcuts window lists the region keys as bound.
     #[test]
     fn the_shortcuts_window_lists_the_region_keys_as_bound() {
         let escape = |a: &str| a.replace('<', "&lt;").replace('>', "&gt;");
@@ -8709,8 +8357,7 @@ mod tests {
         assert_eq!(send_source(SendFrom::Drawer, true), Source::RemotePage);
     }
 
-    /// The last output is read off the rows above the cursor of a real terminal, and says when
-    /// no prompt was found.
+    /// Tests that the last output is read above the cursor.
     #[test]
     #[ignore = "needs a display; run alone in an isolated display"]
     fn the_last_output_is_read_above_the_cursor() {
@@ -9028,8 +8675,7 @@ mod tests {
         assert_eq!((got, searched.get()), (Some(moved), 2));
     }
 
-    /// The font picker shows one installed family of a fallback chain, never the chain (which
-    /// it rendered as "None").
+    /// Tests that the font picker shows the first installed family.
     #[test]
     fn font_picker_shows_the_first_installed_family() {
         let installed = ["fira code".to_owned(), "dejavu sans mono".to_owned()];
@@ -9138,10 +8784,7 @@ mod tests {
         );
     }
 
-    /// The bell handler, the quiet-output poll and Checkpoint Now all ask `takes_checkpoints`
-    /// first: a remote page's working tree is never handed to the local git.
-    /// Every `ssh` to another machine starts without what only an agent may be given, whatever
-    /// the app itself inherited: a `SendEnv` there could otherwise forward it.
+    /// Tests that an ssh to another machine never inherits an agent's credentials.
     #[test]
     fn an_ssh_to_another_machine_never_inherits_an_agents_credentials() {
         let mut env = vec![
@@ -9158,9 +8801,7 @@ mod tests {
         );
     }
 
-    /// A terminal page or drawer on another machine (a toast's "Open a Terminal There", Reconnect,
-    /// Restart, a thread's drawer) builds its `ssh` only for a machine still listed in Settings:
-    /// one removed since is refused with the reason, before any process.
+    /// Tests that a remote page reaches only a listed machine.
     #[test]
     fn a_remote_page_reaches_only_a_listed_machine() {
         let page = RemoteTab {
@@ -9190,8 +8831,7 @@ mod tests {
         assert_eq!(remote.title(), "box:~/src");
     }
 
-    /// Reopen Terminal Tabs saves local terminal pages only: a remote page reopened at launch
-    /// would start ssh without the user asking.
+    /// Tests that a remote page is never saved for restore.
     #[test]
     fn a_remote_page_is_never_saved_for_restore() {
         let remote = RemoteTab {
@@ -9253,8 +8893,7 @@ mod tests {
         assert_eq!(profile_tab_dir(None, None), None);
     }
 
-    /// A terminal's child sees the environment block it was given and nothing else: a variable
-    /// the app has but the block leaves out (one `clear_env` removed) does not come back.
+    /// Tests that a terminal gets exactly the environment it is given.
     #[test]
     #[cfg(feature = "terminal")]
     fn a_terminal_gets_exactly_the_environment_it_is_given() {
@@ -9465,8 +9104,7 @@ mod tests {
     const LARGE_TEXT_MIN_WIDTH: i32 = 600;
     const LARGE_TEXT_MIN_HEIGHT: i32 = 400;
 
-    /// A message-search hit opens its thread scrolled to that message, on a shown window (a
-    /// jump is placed only once its row is laid out).
+    /// Tests that a message hit opens its thread at the message.
     #[test]
     #[ignore = "lays out a shown window; run on a private display"]
     fn a_message_hit_opens_its_thread_at_the_message() {
@@ -9490,10 +9128,7 @@ mod tests {
         window.destroy();
     }
 
-    /// Settings → Appearance: the Light Theme and Dark Theme rows show only while "Match
-    /// Desktop" is the theme, each offers only its polarity, and every pick applies at once (the
-    /// member for the desktop's preference is the one in effect, libadwaita's colour scheme is
-    /// left to the desktop) and is kept in the settings.
+    /// Tests that the automatic pair rows apply as they are picked.
     #[test]
     #[ignore = "opens Settings on a shown window; run on a private display"]
     fn the_automatic_pair_rows_apply_as_they_are_picked() {
@@ -9588,9 +9223,7 @@ mod tests {
         window.destroy();
     }
 
-    /// The merge preview over a shown window opens (under libadwaita 1.5 only on its second
-    /// frame, so this waits for it), and closing it, as Escape or a press outside does, answers
-    /// Cancel: nothing runs.
+    /// Tests that the merge preview opens and closing it cancels.
     #[test]
     #[ignore = "presents a dialog on a shown window; run on a private display"]
     fn the_merge_preview_opens_and_closing_it_cancels() {
@@ -9632,11 +9265,7 @@ mod tests {
         window.destroy();
     }
 
-    /// The window, with a thread open and full of history and the sidebar shown, fits itself at
-    /// every size from [`MIN_WINDOW`] up: in whichever layout the breakpoints pick, nothing
-    /// (header buttons, composer, transcript) is pushed out of view. Prints what holds it open
-    /// when it fails. Needs the brand CSS on a display, so it runs on a private one (an isolated Broadway or
-    /// Xvfb session) with the test binary and `small_window_fits --ignored --nocapture`.
+    /// Tests that the window fits at every size from the minimum up.
     #[test]
     #[ignore = "measures the real UI with the brand CSS; run on a private display"]
     fn small_window_fits() {
@@ -9904,8 +9533,7 @@ mod tests {
         assert!(failures.is_empty(), "{}", failures.join("; "));
     }
 
-    /// The text scale is the whole app's: the sidebar and the Settings dialog take it live, as
-    /// threads do, with no thread open; the zoom keys move it, and it is kept in the config.
+    /// Tests that the text scale reaches the sidebar and Settings.
     #[test]
     #[ignore = "presents the window and Settings; run on a private display"]
     fn the_text_scale_reaches_the_sidebar_and_settings() {
@@ -9979,11 +9607,7 @@ mod tests {
         window.destroy();
     }
 
-    /// Every button in the window is named for assistive technology and is a usable target:
-    /// the sidebar, header, thread (header, shelves, composer, transcript), the diff panel (beside
-    /// the thread and popped out), every popover's contents and the Settings dialog with all its
-    /// pages. An icon with no text carries an explicit accessible label (a tooltip is no name).
-    /// This is a gate: it has no allowlist.
+    /// Tests that every button in the window is named and sized.
     #[test]
     #[ignore = "presents the window and Settings; run on a private display"]
     fn every_button_in_the_window_is_named_and_sized() {
@@ -10231,8 +9855,7 @@ mod tests {
         assert!(problems.is_empty(), "button problems: {problems:#?}");
     }
 
-    /// The chat-first shell, without a main loop: nothing is resolved or spawned (the agent
-    /// commands point nowhere anyway), only the pages, the registry and the sidebar.
+    /// Builds the chat shell without a main loop for tests.
     fn chat_shell_opens_threads_and_lists_them(window: &super::super::AgentTerminalWindow) {
         use agent_core::adapter::Driver;
         let imp = window.imp();
@@ -10360,8 +9983,7 @@ mod tests {
         fork_compare::tests::a_worktree_left_behind_is_named_when_no_thread_opens(window);
     }
 
-    /// A folder outside any repository keeps its Changes toggle and shortcut: the panel opens
-    /// and says why it has nothing to show, rather than the toggle vanishing.
+    /// Tests that a folder outside any repository keeps its Changes toggle.
     fn changes_toggle_needs_a_repository(window: &super::super::AgentTerminalWindow) {
         let imp = window.imp();
         let plain = tempfile::tempdir().unwrap();

@@ -63,7 +63,7 @@ impl RouteBlocker {
         RouteBlocker::LocalChildSupervision,
     ];
 
-    /// The snake_case name reported in `route_blockers` (at most 64 bytes).
+    /// Returns the snake_case name of a blocker.
     pub fn as_str(self) -> &'static str {
         match self {
             RouteBlocker::ClaudeBashUnderRestricted => "claude_bash_under_restricted",
@@ -97,7 +97,7 @@ pub enum BlockerScope {
     WriterModes,
 }
 
-/// G-C1 is `WriterModes`; every other blocker `AllModes`.
+/// Returns which modes a blocker counts for.
 pub fn blocker_scope(b: RouteBlocker) -> BlockerScope {
     match b {
         RouteBlocker::ClaudeBashUnderRestricted => BlockerScope::WriterModes,
@@ -131,7 +131,7 @@ pub enum ChildBridge {
     WithoutBridge,
 }
 
-/// One route: `(parent driver, child driver, task_mode, child bridge)`.
+/// A query for one route between a parent and a child driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouteQuery {
     pub parent: Driver,
@@ -196,8 +196,7 @@ fn child_group(d: Driver, bridge: ChildBridge) -> &'static [RouteBlocker] {
     }
 }
 
-/// Reviewed evidence for an individual gate. A passing provider proof never clears a separate
-/// application/source-review gate. The recorded proofs are in `tests/fixtures/real/delegation/route-proof/`.
+/// Reviewed evidence for one route gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateEvidence {
     Passed,
@@ -205,8 +204,7 @@ pub enum GateEvidence {
     Unsupported,
 }
 
-/// This exhaustive table is the admission checkpoint: each remaining implementation gate must
-/// be reviewed explicitly rather than being cleared by an unrelated successful provider run.
+/// Returns the reviewed evidence for a route gate.
 pub fn gate_evidence(gate: RouteBlocker) -> GateEvidence {
     use GateEvidence::*;
     use RouteBlocker::*;
@@ -244,8 +242,7 @@ fn reviewed_bundle(q: &RouteQuery) -> bool {
     }
 }
 
-/// What a route allows but cannot supervise: admitted (the user chose it), and reported to the
-/// parent beside the route so it delegates knowing the limit.
+/// A limit of a route that is admitted but cannot be supervised.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteCaveat {
@@ -255,7 +252,7 @@ pub enum RouteCaveat {
 impl RouteCaveat {
     pub const ALL: [RouteCaveat; 1] = [RouteCaveat::CodexNativeWorkersUnsupervised];
 
-    /// The snake_case name reported in `route_caveats` (at most 64 bytes).
+    /// Returns the snake_case name of a caveat.
     pub fn as_str(self) -> &'static str {
         match self {
             RouteCaveat::CodexNativeWorkersUnsupervised => "codex_native_workers_unsupervised",
@@ -281,10 +278,7 @@ pub fn route_caveats(child: Driver) -> &'static [RouteCaveat] {
     }
 }
 
-/// Route admission: the parent group plus the child group (variant-specific for
-/// agy), mode-conditional blockers counted only for their modes, plus the evidence bundle.
-/// `child_bridge` is ignored for a non-agy child (it always has its bridge). A child's
-/// unsupervised behaviour is a caveat ([`route_caveats`]), never a blocker.
+/// Decides whether a route is admitted and what blocks it.
 pub fn admit_route(q: &RouteQuery) -> RouteSpec {
     let mut blockers: Vec<RouteBlocker> = Vec::new();
     let groups = parent_group(q.parent)
@@ -318,8 +312,7 @@ pub fn admit_route(q: &RouteQuery) -> RouteSpec {
     RouteSpec { status, blockers }
 }
 
-/// Picks an agy child's variant from the two admissions: with bridge if admitted and L2
-/// passed, else without bridge if admitted, else `None` (`route_unverified`).
+/// Picks an agy child's variant from its two admissions.
 pub fn choose_agy_variant(
     with_bridge: RouteStatus,
     without_bridge: RouteStatus,
@@ -534,8 +527,7 @@ impl DelegationCaps {
 mod tests {
     use super::*;
 
-    /// Adding a field to `DelegationCaps` stops this compiling until it is named here and set
-    /// for every driver.
+    /// Checks that every `DelegationCaps` field is named.
     #[test]
     fn every_delegation_caps_field_is_named() {
         for d in Driver::ALL {
@@ -639,9 +631,7 @@ mod tests {
         }
     }
 
-    /// What a route with the Local agent on either side waits for while its gates are pending:
-    /// the parent's gates when it is the parent, the child's (with supervision) when it is the
-    /// child, each once, then the unrecorded bundle when the child is Local.
+    /// Lists the gates a route with the Local agent waits for.
     fn local_pending(parent: Driver, child: Driver, bridge: ChildBridge) -> Vec<RouteBlocker> {
         use RouteBlocker::*;
         let mut out = Vec::new();
@@ -720,9 +710,7 @@ mod tests {
         assert_eq!(blocker_scope(EvidenceBundle), BlockerScope::AllModes);
     }
 
-    /// Every agent can be every agent's sub-agent, the Local one included once its gates
-    /// pass. Codex as a child carries its caveat, which never turns into a blocker; the Local
-    /// agent carries none.
+    /// Checks that every bridged agent pair is admitted and only Codex children carry a caveat.
     #[test]
     fn every_bridged_agent_pair_is_admitted_and_only_codex_children_carry_a_caveat() {
         for parent in Driver::ALL {

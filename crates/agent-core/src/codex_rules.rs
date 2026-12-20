@@ -11,14 +11,14 @@ pub enum Decision {
     Forbidden,
 }
 
-/// One `prefix_rule` call, its alternatives expanded: every pattern is a plain argv prefix.
+/// One `prefix_rule` call with its alternatives expanded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrefixRule {
     pub patterns: Vec<Vec<String>>,
     pub decision: Decision,
 }
 
-/// One `host_executable` call: the absolute paths a bare program name may resolve to.
+/// One `host_executable` call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostExecutable {
     pub name: String,
@@ -35,20 +35,17 @@ pub struct Parsed {
     pub broken: bool,
 }
 
-/// Whether `token` may appear in an exported (or imported) rule: non-empty, printable ASCII
-/// with no space (a word holding a space reads as two words to anyone checking the rule by
-/// eye, and agent-terminal never relies on one).
+/// Returns whether `token` may appear in an exported or imported rule.
 pub fn plain_token(token: &str) -> bool {
     !token.is_empty() && token.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
 
-/// Printable ASCII, spaces included (an example's words, which are never exported).
+/// Returns whether the text is printable ASCII, spaces included.
 fn printable(text: &str) -> bool {
     text.bytes().all(|b| (0x20..=0x7e).contains(&b))
 }
 
-/// `token` as a double-quoted Starlark string literal, or `None` when it is not a
-/// [`plain_token`] (nothing else is ever written).
+/// Quotes `token` as a Starlark string literal, or returns `None` when it is not plain.
 pub fn escape(token: &str) -> Option<String> {
     if !plain_token(token) {
         return None;
@@ -65,8 +62,7 @@ pub fn escape(token: &str) -> Option<String> {
     Some(out)
 }
 
-/// Whether `host` is one Codex accepts: a bare name, and absolute paths whose basename is that
-/// name, all plain tokens.
+/// Returns whether `host` is one Codex accepts.
 fn valid_host(host: &HostExecutable) -> bool {
     plain_token(&host.name)
         && !host.name.contains('/')
@@ -76,11 +72,7 @@ fn valid_host(host: &HostExecutable) -> bool {
         })
 }
 
-/// The whole of [`EXPORT_FILE`] for these argv prefixes: [`HEADER`], one
-/// `host_executable(name=..., paths=[...])` per pinned program, then one
-/// `prefix_rule(pattern=[...], decision="allow", justification="agent-terminal")` per rule. No
-/// rules gives the header alone (so removed rules stop applying). `None` when a rule is empty,
-/// holds a token [`escape`] refuses, or a host is not one Codex accepts.
+/// Renders the export file for these argv prefixes and pinned hosts.
 pub fn render(rules: &[Vec<String>], hosts: &[HostExecutable]) -> Option<String> {
     let mut out = format!("{HEADER}\n");
     for host in hosts {
@@ -126,8 +118,7 @@ enum Tok {
 /// One statement's tokens and whether it starts at column 0.
 type Statement = (Vec<Tok>, bool);
 
-/// The file's statements (split at newlines and `;` outside brackets), or `None` when Codex
-/// could not parse it either.
+/// Splits the file into statements, or returns `None` when it cannot be parsed.
 fn statements(text: &str) -> Option<Vec<Statement>> {
     let chars: Vec<char> = text.chars().collect();
     let mut out: Vec<Statement> = Vec::new();
@@ -239,9 +230,7 @@ fn statements(text: &str) -> Option<Vec<Statement>> {
     Some(out)
 }
 
-/// The string literal starting at `chars[start]` (a quote), and the index after it. `raw`: a
-/// raw or bytes string, scanned without decoding. A triple-quoted string is [`Tok::OtherStr`].
-/// `None` for an unterminated string or an escape Starlark rejects.
+/// Reads the string literal starting at `chars[start]` and the index after it.
 fn string(chars: &[char], start: usize, raw: bool) -> Option<(Tok, usize)> {
     let q = chars[start];
     let triple = chars.get(start + 1) == Some(&q) && chars.get(start + 2) == Some(&q);
@@ -277,8 +266,7 @@ fn string(chars: &[char], start: usize, raw: bool) -> Option<(Tok, usize)> {
     }
 }
 
-/// The escape after a backslash at `chars[i]`: its character (`None` for a line continuation)
-/// and the index after it. `None` for an escape Starlark rejects.
+/// Reads the escape after a backslash and the index after it.
 fn escape_at(chars: &[char], i: usize) -> Option<(Option<char>, usize)> {
     let c = *chars.get(i)?;
     let simple = match c {
@@ -367,10 +355,7 @@ pub fn parse(text: &str) -> Parsed {
 const PREFIX_RULE: &str = "prefix_rule";
 const HOST_EXECUTABLE: &str = "host_executable";
 
-/// A call's arguments (its tokens from the name on): keyword arguments named in `keywords`,
-/// each at most once, after positional ones that take the names in `positional` in order.
-/// `None` for anything else, an unknown keyword included (so a call has at most
-/// `keywords.len()` arguments), or for anything after the closing parenthesis.
+/// Reads a call's keyword and positional arguments.
 fn arguments(toks: &[Tok], keywords: &[&str], positional: &[&str]) -> Option<Vec<(String, Value)>> {
     let mut i = 2;
     let mut args: Vec<(String, Value)> = Vec::new();
@@ -404,8 +389,7 @@ fn arguments(toks: &[Tok], keywords: &[&str], positional: &[&str]) -> Option<Vec
     (i == toks.len()).then_some(args)
 }
 
-/// A `prefix_rule(...)` statement, or `None` when it uses more than the subset or one of its
-/// examples does not hold.
+/// Reads a `prefix_rule(...)` statement.
 fn prefix_rule(toks: &[Tok]) -> Option<PrefixRule> {
     let args = arguments(
         toks,
@@ -445,8 +429,7 @@ fn prefix_rule(toks: &[Tok]) -> Option<PrefixRule> {
     Some(PrefixRule { patterns, decision })
 }
 
-/// A rule's examples: lists of words, or strings of plain words split at spaces (a string
-/// that needs shell quoting to split is not one the reader can vouch for).
+/// Reads a rule's examples as lists of words.
 fn examples(value: Value) -> Option<Vec<Vec<String>>> {
     let Value::List(items) = value else {
         return None;
@@ -475,7 +458,7 @@ fn examples(value: Value) -> Option<Vec<Vec<String>>> {
         .collect()
 }
 
-/// A `host_executable(name, paths)` statement, or `None` unless Codex would accept it.
+/// Reads a `host_executable(name, paths)` statement.
 fn host_executable(toks: &[Tok]) -> Option<HostExecutable> {
     let args = arguments(toks, &["name", "paths"], &["name", "paths"])?;
     let mut name = None;
@@ -504,7 +487,7 @@ fn host_executable(toks: &[Tok]) -> Option<HostExecutable> {
     valid_host(&host).then_some(host)
 }
 
-/// The value starting at `toks[i]`: a string, or a list of values (lists nest at most twice).
+/// Reads the value starting at `toks[i]`: a string or a list.
 fn value(toks: &[Tok], mut i: usize, depth: usize) -> Option<(Value, usize)> {
     match toks.get(i)? {
         Tok::Str(s) => Some((Value::Str(s.clone()), i + 1)),

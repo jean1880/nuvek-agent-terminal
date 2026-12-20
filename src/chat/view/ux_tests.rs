@@ -6,8 +6,7 @@ use agent_core::event::{
     StreamKind,
 };
 
-/// Process lifecycle hints survive the breakpoints that hide ordinary work details, including
-/// a wide window's narrower content pane when its sidebar is open.
+/// Checks that lifecycle hints survive the narrow breakpoints.
 #[test]
 #[ignore = "native GTK layout; run alone in an isolated display"]
 fn native_header_lifecycle_hints_survive_narrow_breakpoints() {
@@ -54,9 +53,7 @@ fn native_header_lifecycle_hints_survive_narrow_breakpoints() {
     }
 }
 
-/// The agent/model pill keeps its single-line pill height across 2-line usage indicators,
-/// deferred mode switches (including in the narrow compact breakpoint where the pill hides its
-/// text labels), text-scale zoom resets, and multi-line server/model strings.
+/// Checks that the agent chip keeps its single-line pill shape.
 #[test]
 #[ignore = "native GTK layout; run alone in an isolated display"]
 fn native_header_agent_chip_stays_pill_shaped() {
@@ -383,9 +380,7 @@ fn shown_view(
     (window, view)
 }
 
-/// Where a press at the centre of `w` lands in `window`. A selectable label there would claim
-/// the press (a caret), so the press must pass through to `target`: the button, row or toggle
-/// that owns it. Returns what was hit when it is not.
+/// Returns what a press at the centre of a widget hits when it misses its target.
 fn press_reaches(
     window: &gtk4::Window,
     w: &impl IsA<gtk4::Widget>,
@@ -454,10 +449,7 @@ fn item_started(id: &str, kind: ItemKind, title: &str, input: serde_json::Value)
     Envelope::item_started(id, kind, title, Some(input), None)
 }
 
-/// Presses the visible text of every click target of the view and asserts its effect.
-/// A selectable label inside a button must not swallow the press.
-/// GTK has no way to inject a pointer event, so a press is a pick at the text's centre (which
-/// must pass through to the button) followed by the button's own activation.
+/// Presses every click target of the view and asserts its effect.
 #[test]
 #[ignore = "native GTK layout; run alone in an isolated display"]
 fn native_click_matrix() {
@@ -825,7 +817,7 @@ fn native_click_matrix() {
     dialog.destroy();
 }
 
-/// A toast covers the transcript, never the shelves or the composer.
+/// Checks that a toast clears the composer.
 #[test]
 #[ignore = "native GTK layout; run alone in an isolated display"]
 fn native_toasts_clear_the_composer() {
@@ -898,8 +890,7 @@ fn native_toasts_clear_the_composer() {
     }
 }
 
-/// The low-context offer fits the thread at its narrowest and widest, shown or not: it never
-/// widens the window, and its buttons stay inside it.
+/// Checks that the low-context offer fits at every width.
 #[test]
 #[ignore = "native GTK layout; run alone in an isolated display"]
 fn native_the_context_offer_fits_at_every_width() {
@@ -939,9 +930,7 @@ fn native_the_context_offer_fits_at_every_width() {
     }
 }
 
-/// The queue scene: prompts waiting behind a running
-/// turn stay pinned under the growing reply, can be selected for copying, and stay inside the
-/// viewport at every width.
+/// Checks that the queue stays pinned and inside the viewport.
 #[test]
 #[ignore = "native GTK layout; run alone in an isolated display"]
 fn native_queue_stays_pinned_and_contained() {
@@ -998,9 +987,7 @@ fn native_queue_stays_pinned_and_contained() {
     }
 }
 
-/// Quick-reply chips under a finished reply: a click puts the exact option in the composer, with
-/// the cursor after it and the focus there, and sends nothing; the chips are no interruption;
-/// Dismiss and "Don't suggest these" both take them away, the latter telling the window.
+/// Checks that quick-reply chips fill the composer and send nothing.
 #[test]
 #[ignore = "native GTK layout; run alone in an isolated display"]
 fn native_quick_reply_chips_fill_the_composer_and_send_nothing() {
@@ -1129,8 +1116,7 @@ fn native_quick_reply_chips_fill_the_composer_and_send_nothing() {
     window.destroy();
 }
 
-/// The activity panel at a narrow and a wide window: every card inside the panel and clear of the
-/// others, Tab goes through them in order, and each state is said in words.
+/// Checks that the activity panel's cards fit and take the keyboard.
 #[test]
 #[ignore = "native GTK layout; run alone in an isolated display"]
 fn native_agent_cards_fit_and_take_the_keyboard() {
@@ -1324,9 +1310,7 @@ fn native_agent_cards_fit_and_take_the_keyboard() {
     assert!(warnings.is_empty(), "{warnings:#?}");
 }
 
-/// What happens between a sub-agent and its starter runs once along their line, the way it went,
-/// and the frame clock stops after it; a burst is one pulse; a closed panel and a reopened
-/// thread show none; with animations off the line is lit instead, and nothing runs.
+/// Checks that a message runs along its line once and stops.
 #[test]
 #[ignore = "native GTK; run alone in an isolated display"]
 fn native_a_message_runs_along_its_line_once_and_stops() {
@@ -1459,10 +1443,7 @@ fn native_a_message_runs_along_its_line_once_and_stops() {
     settings.set_gtk_enable_animations(animations);
 }
 
-/// A dozen cards, one started by another, in the smallest windows and at the largest text: none
-/// is over another, the panel neither widens the window nor takes the conversation or pushes the
-/// message box out; the keyboard brings each card into view, and so does waiting on the user,
-/// unless the panel is in use.
+/// Checks that a dozen cards stay readable in a small window.
 #[test]
 #[ignore = "native GTK layout; run alone in an isolated display"]
 fn native_a_dozen_cards_stay_readable_in_a_small_window() {
@@ -1593,8 +1574,7 @@ fn native_a_dozen_cards_stay_readable_in_a_small_window() {
     }
 }
 
-/// A question card's options tell one choice from many by more than colour: a hint in words, a
-/// round mark against a square one, and a radio or check box role with its checked state.
+/// Builds question cards of each kind.
 fn kinds_of_question() -> Vec<Envelope> {
     let options = |labels: &[&str]| {
         labels
@@ -1628,8 +1608,7 @@ fn kinds_of_question() -> Vec<Envelope> {
     .request("kinds")]
 }
 
-/// A focused option's preview shows in the styled transcript, beside the options in a wide
-/// window and below them in a narrow one, with no GTK warning.
+/// Checks that a question's preview shows in the transcript at both widths.
 #[test]
 #[ignore = "native GTK layout; run alone in an isolated display"]
 fn native_a_question_preview_shows_in_the_transcript_at_both_widths() {

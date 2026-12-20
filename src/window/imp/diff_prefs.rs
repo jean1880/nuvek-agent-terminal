@@ -9,8 +9,7 @@ use crate::diff_tool::DiffTools;
 const NONE_INDEX: u32 = 0;
 const CUSTOM_INDEX: u32 = PRESETS.len() as u32 + 1;
 
-/// An argv as one editable line: a word is quoted only when it has to be (whitespace, quotes or
-/// a backslash), so `{old}` and `--diff` read as they are.
+/// Formats an argv as one editable line.
 pub(super) fn format_argv(argv: &[String]) -> String {
     argv.iter()
         .map(|a| {
@@ -28,7 +27,7 @@ pub(super) fn format_argv(argv: &[String]) -> String {
         .join(" ")
 }
 
-/// The argv a line holds, split as a shell would (quotes and backslashes, nothing is expanded).
+/// Parses a line into an argv, split as a shell would.
 pub(super) fn parse_argv(text: &str) -> Result<Vec<String>, String> {
     if text.trim().is_empty() {
         return Ok(Vec::new());
@@ -42,14 +41,12 @@ pub(super) fn parse_argv(text: &str) -> Result<Vec<String>, String> {
         .map_err(|e| e.message().to_owned())
 }
 
-/// The Command field's title while its text is wrong. Row titles are Pango markup, and `why`
-/// can quote what was typed (`&`, `<`, an unbalanced quote), so it is escaped.
+/// Returns the Command field's title for wrong text.
 fn command_error_title(why: &str) -> String {
     format!("Command — {}", gtk4::glib::markup_escape_text(why))
 }
 
-/// The tool a field's text describes: a preset when the argv is exactly one, else a custom tool
-/// named after its program. `Err` is the reason to show; `Ok(None)` is an empty field.
+/// Returns the tool a field's text describes.
 pub(super) fn tool_from_text(text: &str) -> Result<Option<DiffTool>, String> {
     let argv = parse_argv(text)?;
     if argv.is_empty() {
@@ -275,7 +272,7 @@ impl AgentTerminalWindow {
         ));
     }
 
-    /// Applies a validated tool (or none): the config, its save, and every card and panel row.
+    /// Applies a validated diff tool, or none.
     pub(super) fn set_diff_tool(&self, tool: Option<DiffTool>) {
         if self.config.borrow().diff_tool == tool {
             return;
@@ -285,7 +282,7 @@ impl AgentTerminalWindow {
         self.schedule_config_save();
     }
 
-    /// Settings → "Expand Diffs": applies to the next edit that completes, and is saved.
+    /// Sets whether diffs are expanded.
     pub(super) fn set_diffs_expanded(&self, on: bool) {
         if self.config.borrow().diffs_expanded == on {
             return;
@@ -300,8 +297,7 @@ impl AgentTerminalWindow {
 pub(super) mod tests {
     use super::*;
 
-    /// The Diff Tool group, driven as a user drives it: what is typed or chosen is what is
-    /// saved, and an invalid command is shown and never saved. Run from the window test.
+    /// Checks that the Diff Tool group saves only what is valid.
     pub(in crate::window) fn the_diff_tool_group_saves_only_what_is_valid(
         window: &crate::window::AgentTerminalWindow,
     ) {

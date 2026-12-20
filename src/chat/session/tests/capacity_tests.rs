@@ -32,8 +32,7 @@ impl ChildPublish for Pass {
     fn cancel_generation(&self, _generation: ProcessGeneration) {}
 }
 
-/// Hooks standing in for the supervisor: they consent to a rotation when told to, and count how
-/// often they were asked.
+/// Hooks standing in for the supervisor that count how often they were asked.
 #[derive(Default)]
 struct Consent {
     allow: Cell<bool>,
@@ -68,9 +67,7 @@ impl DelegationHooks for Consent {
     fn mode_changed(&self, _effective: Mode) {}
 }
 
-/// A delegation root's new Local settings never restart it under its live sub-agents: they
-/// wait (said once), and apply as a planned rotation once it has none. A delegated child keeps
-/// the settings it was spawned with.
+/// Checks that a delegation root's new Local settings wait for its sub-agents.
 #[test]
 fn a_delegation_roots_new_local_settings_wait_for_its_sub_agents() {
     in_loop(|_| {

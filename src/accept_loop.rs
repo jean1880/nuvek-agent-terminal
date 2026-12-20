@@ -5,11 +5,7 @@ use gtk4::gio::{self, prelude::*};
 use gtk4::glib;
 use tracing::{debug, warn};
 
-/// Accepts connections on `listener` until it is closed or cancelled, handing each to `on_conn`
-/// while the server `weak` points to is alive; once it is gone the connection goes to `on_gone`
-/// and the loop ends. A transient accept failure (a client that vanished mid-accept, fd pressure)
-/// is logged and retried after 100 ms, so the listener never goes deaf. `name` labels the log
-/// lines. The server is held weakly: the loop never keeps it alive.
+/// Accepts connections on `listener` and hands each to `on_conn` while the server is alive.
 pub fn spawn_accept_loop<S: 'static>(
     name: &'static str,
     weak: Weak<S>,

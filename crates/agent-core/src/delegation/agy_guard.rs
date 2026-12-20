@@ -77,8 +77,7 @@ impl std::fmt::Display for L2Refusal {
     }
 }
 
-/// How agy's Go flag parser reads `arg`: its name with `-` as `_`, and whether its value is
-/// inline (`=value`). One or two leading dashes; `None` for anything else, three dashes too.
+/// Parses an agy flag argument into its name and whether its value is inline.
 pub fn flag_name(arg: &str) -> Option<(String, bool)> {
     let body = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-'))?;
     if body.starts_with('-') {
@@ -91,8 +90,7 @@ pub fn flag_name(arg: &str) -> Option<(String, bool)> {
     Some((name.replace('-', "_"), inline_value))
 }
 
-/// The config-directory flag `arg` names, if any ([`CONFIG_DIR_FLAGS`] read by
-/// [`flag_name`]), and whether its value is inline rather than in the next argument.
+/// Returns the config-directory flag an argument names, if any.
 pub fn config_directory_flag(arg: &str) -> Option<(&'static str, bool)> {
     let (name, inline_value) = flag_name(arg)?;
     CONFIG_DIR_FLAGS
@@ -101,15 +99,14 @@ pub fn config_directory_flag(arg: &str) -> Option<(&'static str, bool)> {
         .map(|f| (f, inline_value))
 }
 
-/// The first config-directory flag in the final argv (after `--` too), as `--<name>`. Same
-/// classification as the agy adapter's (PR #44); defence in depth.
+/// Returns the first config-directory flag in the final argv.
 pub fn argv_redirect(argv: &[String]) -> Option<String> {
     argv.iter()
         .find_map(|a| config_directory_flag(a))
         .map(|(f, _)| format!("--{f}"))
 }
 
-/// The first redirecting variable name in the final environment; a name only.
+/// Returns the first redirecting variable name in the final environment.
 pub fn env_redirect(env: &[(String, String)]) -> Option<String> {
     env.iter()
         .map(|(name, _)| name)
@@ -119,9 +116,7 @@ pub fn env_redirect(env: &[(String, String)]) -> Option<String> {
         .cloned()
 }
 
-/// The directories L2 searches. Git: the physical cwd up to and including the toplevel.
-/// Non-git (`toplevel` is `None`), or a toplevel that is not an ancestor of the cwd: the cwd
-/// and every ancestor up to `/`. Pure path math on physical paths.
+/// Returns the directories the L2 scan searches.
 pub fn l2_directories(physical_cwd: &Path, toplevel: Option<&Path>) -> Vec<PathBuf> {
     let all: Vec<PathBuf> = physical_cwd.ancestors().map(Path::to_path_buf).collect();
     match toplevel {
@@ -133,8 +128,7 @@ pub fn l2_directories(physical_cwd: &Path, toplevel: Option<&Path>) -> Vec<PathB
     }
 }
 
-/// The ppid in `/proc/<pid>/stat`, parsed after the LAST `)` (comm may hold spaces and
-/// parentheses): the second field after it.
+/// Returns the parent pid read from a `/proc/<pid>/stat` line.
 pub fn stat_ppid(stat: &str) -> Option<u32> {
     let (_, after) = stat.rsplit_once(')')?;
     let mut fields = after.split_whitespace();
@@ -142,9 +136,7 @@ pub fn stat_ppid(stat: &str) -> Option<u32> {
     fields.next()?.parse().ok()
 }
 
-/// `/proc/<pid>/cmdline`: the NUL-separated argv after argv[0] is exactly
-/// `["--cross-agent-mcp"]` (a trailing NUL is optional). The approval hook
-/// (`--approval-hook`, same executable) is never a bridge.
+/// Returns whether a `/proc` cmdline is exactly the bridge's argv.
 pub fn is_bridge_cmdline(cmdline: &[u8]) -> bool {
     let trimmed = cmdline.strip_suffix(b"\0").unwrap_or(cmdline);
     let mut fields = trimmed.split(|b| *b == 0);
@@ -152,8 +144,7 @@ pub fn is_bridge_cmdline(cmdline: &[u8]) -> bool {
     argv0_ok && fields.next() == Some(BRIDGE_ARG.as_bytes()) && fields.next().is_none()
 }
 
-/// Lineage self-check, bridge side: the bridge's parent's ppid (from the parent's
-/// `stat`) equals `AGENT_TERMINAL_DELEGATION_APP_PID`.
+/// Checks that the bridge's parent pid matches the app pid.
 pub fn lineage_ok(parent_stat: &str, app_pid: &str) -> bool {
     match (stat_ppid(parent_stat), app_pid.trim().parse::<u32>()) {
         (Some(ppid), Ok(app)) => ppid == app,
@@ -190,8 +181,7 @@ pub fn hello_verdict(
     }
 }
 
-/// Census: exactly one live (direct child, exe match, bridge argv) process, and it is the
-/// connected peer.
+/// Checks that exactly one live bridge process exists and is the connected peer.
 pub fn census_ok(bridges: &[u32], peer_pid: u32) -> bool {
     bridges == [peer_pid]
 }

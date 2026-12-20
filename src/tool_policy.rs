@@ -19,8 +19,7 @@ pub enum ToolClass {
     Unknown,
 }
 
-/// The class of a tool by name alone. A tool whose class depends on its arguments
-/// (`manage_task`) takes its most restrictive class here; [`classify_call`] reads the arguments.
+/// Returns the class of a tool by name alone.
 pub fn classify(tool: &str) -> ToolClass {
     match tool {
         "view_file" | "read_file" | "list_dir" | "grep_search" | "find_by_name"
@@ -42,8 +41,7 @@ pub fn classify(tool: &str) -> ToolClass {
     }
 }
 
-/// An argument name as agy's JSON decoder compares it: without regard to case, where the two
-/// non-ASCII letters that fold onto ASCII ones (long s, Kelvin sign) count too.
+/// Returns an argument name folded as agy's JSON decoder compares it.
 fn folded(key: &str) -> String {
     key.chars()
         .map(|c| match c {
@@ -54,9 +52,7 @@ fn folded(key: &str) -> String {
         .collect()
 }
 
-/// Every value in `args` whose name is one of `names` in that sense. agy decodes arguments
-/// without regard to case and lets the last matching name win, so a call may carry several, and
-/// each of them must be judged.
+/// Returns every value in `args` whose name is one of `names`.
 fn matching_args<'a>(
     args: &'a Value,
     names: &'a [&'a str],
@@ -71,9 +67,7 @@ fn matching_args<'a>(
     })
 }
 
-/// The one text every argument in `args` named one of `names` (in [`matching_args`]' sense)
-/// carries: `None` when there is none, when one is not text or is blank, or when two disagree,
-/// since agy would act on whichever came last.
+/// Returns the one text every matching argument carries, if they agree.
 pub(crate) fn sole_str<'a>(args: &'a Value, names: &'a [&'a str]) -> Option<&'a str> {
     let mut found = None;
     for v in matching_args(args, names) {
@@ -86,9 +80,7 @@ pub(crate) fn sole_str<'a>(args: &'a Value, names: &'a [&'a str]) -> Option<&'a 
     found
 }
 
-/// Whether a `manage_task` call only asks for the state of a task: the arguments are an object
-/// with exactly one name that reads as `action`, spelt `Action`, whose value is exactly
-/// `status`, and no name but `TaskId` and `tool_name` besides. Anything else is a command.
+/// Returns whether a `manage_task` call only asks for a task's status.
 pub(crate) fn task_status_only(args: &Value) -> bool {
     let Some(object) = args.as_object() else {
         return false;
@@ -104,8 +96,7 @@ pub(crate) fn task_status_only(args: &Value) -> bool {
             .all(|k| matches!(k.as_str(), "Action" | "TaskId" | "tool_name"))
 }
 
-/// The class of one call: [`classify`], except that `manage_task` reading a task's status names
-/// no path and changes nothing.
+/// Returns the class of one call.
 pub fn classify_call(tool: &str, args: &Value) -> ToolClass {
     if tool == "manage_task" && task_status_only(args) {
         return ToolClass::Status;
@@ -126,8 +117,7 @@ pub const TARGET_KEYS: [&str; 10] = [
     "notebook_path",
 ];
 
-/// Every file an edit tool names, from the argument names agy uses (in any case). A payload with
-/// several of them is judged on all of them; `None` when any is not text (fails closed).
+/// Returns every file an edit tool names.
 pub fn edit_targets(args: &Value) -> Option<Vec<&str>> {
     matching_args(args, &TARGET_KEYS)
         .map(Value::as_str)
@@ -138,13 +128,7 @@ fn has_parent_dir(path: &Path) -> bool {
     path.components().any(|c| c == Component::ParentDir)
 }
 
-/// Whether `target` is inside `workspace` with no symlink on the way.
-///
-/// The target must be absolute and contain no `..` (a link followed by `..` escapes in ways a
-/// lexical check cannot see). Starting from the workspace root (itself resolved: the user may
-/// open a symlinked project path), every component below it that exists is looked at with
-/// `symlink_metadata`, and any symlink, including a dangling leaf, means "not inside". Components
-/// that do not exist yet are fine: that is a file about to be created.
+/// Returns whether `target` is inside `workspace` with no symlink on the way.
 fn contained(target: &Path, workspace: &Path) -> bool {
     if !target.is_absolute() || has_parent_dir(target) {
         return false;
@@ -176,8 +160,7 @@ fn contained(target: &Path, workspace: &Path) -> bool {
     true
 }
 
-/// `target` below `base`, as components, trying `base` as given and then resolved (the target
-/// may be named by either the user's path or the real one).
+/// Returns `target` below `base`, as components.
 fn relative_to(target: &Path, base: &Path) -> Option<PathBuf> {
     if let Ok(rel) = target.strip_prefix(base) {
         return Some(rel.to_owned());
@@ -195,14 +178,7 @@ fn names(rel: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Whether editing `target` (inside `workspace`) can run code outside the agent, so that
-/// `AcceptEdits` must still ask. Lexical, on top of [`contained`].
-///
-/// Sensitive: any path `agent_core::sensitive::names_sensitive` names; and,
-/// when the workspace is `home` or an ancestor of it, a top-level dotfile or anything under a
-/// top-level dot-directory of `home` (shell rc files, `~/.config` autostart and systemd user
-/// units, `~/.ssh`, `~/.gemini/config/hooks.json`, which is this gate's own wiring, `~/.claude`).
-/// Paths under `home` that do not start with a dot (`~/projects/x`) are ordinary.
+/// Returns whether editing `target` can run code outside the agent.
 fn sensitive_target(target: &Path, workspace: &Path, home: Option<&Path>) -> bool {
     if relative_to(target, workspace).is_some_and(|rel| names_sensitive(&names(&rel))) {
         return true;
@@ -220,10 +196,7 @@ fn sensitive_target(target: &Path, workspace: &Path, home: Option<&Path>) -> boo
         .is_some_and(|first| first.starts_with('.'))
 }
 
-/// Whether `target` (absolute) is one the sensitive list names wherever it is, not only inside a
-/// workspace: one `agent_core::sensitive::names_sensitive` names, or a top-level dotfile or
-/// dot-directory of `home`. For grants that reach outside the workspace (Codex permission
-/// requests), where [`sensitive_target`]'s workspace-relative view would miss them.
+/// Returns whether `target` is one the sensitive list names anywhere.
 pub(crate) fn sensitive_anywhere(target: &Path, home: Option<&Path>) -> bool {
     if names_sensitive(&names(target)) {
         return true;
@@ -250,8 +223,7 @@ const READ_LIST_KEYS: [&str; 5] = [
     "Directories",
 ];
 
-/// Every path a read call names, or `None` when any of them is not text we can judge: a present
-/// key whose value is not a string (or a list of strings) fails closed.
+/// Returns every path a read call names, or `None` when any cannot be judged.
 pub(crate) fn named_paths(args: &Value) -> Option<Vec<&str>> {
     let mut out = Vec::new();
     for v in matching_args(args, &TARGET_KEYS).chain(matching_args(args, &READ_PATH_KEYS)) {
@@ -265,7 +237,7 @@ pub(crate) fn named_paths(args: &Value) -> Option<Vec<&str>> {
     Some(out)
 }
 
-/// Resolves symlinks in the longest existing ancestor of an absolute, `..`-free path.
+/// Resolves symlinks in the longest existing ancestor of a path.
 fn resolve(path: &Path) -> PathBuf {
     let mut tail = Vec::new();
     let mut base = path;
@@ -285,20 +257,14 @@ fn resolve(path: &Path) -> PathBuf {
     }
 }
 
-/// `$XDG_RUNTIME_DIR/agent-terminal`; takes the value so tests never read the real environment.
-/// Empty and relative values are ignored, as the XDG spec requires.
+/// Returns the app's runtime directory.
 #[cfg(test)]
 pub fn runtime_dir(xdg_runtime_dir: Option<&str>) -> Option<PathBuf> {
     let base = xdg_runtime_dir.filter(|v| Path::new(v).is_absolute())?;
     Some(PathBuf::from(base).join("agent-terminal"))
 }
 
-/// An envelope with every secret masked, for the view: the same scrub the store applies before
-/// it persists (`scrub_envelope`: every string, `raw` included). The answer path keeps the
-/// unmasked call; only what is shown is scrubbed. Masking is idempotent.
-///
-/// It works on one envelope: streamed text passes [`agent_kit::store::LiveGate`] first, which
-/// catches a secret split across chunks.
+/// Returns an envelope with every secret masked, for the view.
 pub(crate) fn masked_for_view(env: Envelope) -> Envelope {
     agent_kit::store::scrub_envelope(env.clone()).unwrap_or_else(|e| {
         tracing::warn!(error = %e, "could not mask an event");
@@ -327,25 +293,12 @@ pub(crate) fn masked_for_view(env: Envelope) -> Envelope {
     })
 }
 
-/// Whether a call naming `target` may be matched by a path rule: [`contained`] in `workspace`
-/// (absolute, no `..`, no symlink or extra hard link on the way) and not a [`sensitive_target`].
-/// The rule engine's path check; the same one agy's Accept-edits policy uses.
+/// Returns whether a call naming `target` may be matched by a path rule.
 pub(crate) fn path_auto_matchable(target: &Path, workspace: &Path, home: Option<&Path>) -> bool {
     contained(target, workspace) && !sensitive_target(target, workspace, home)
 }
 
-/// Whether an edit of `target` (the path as the agent named it) may be matched by a session
-/// folder rule for `folder` (canonical). Both the path as named and the file it reaches
-/// ([`canonical_target`]) are judged, since the agent acts on the name (a symlinked `.claude`
-/// is still agent config) and the write lands on the target:
-/// - the named path is absolute with no `..`, and the target is [`contained`] in the folder (absolute, no `..`, no symlink or extra hard
-///   link below it), and neither is a [`sensitive_target`] relative to it or
-///   [`sensitive_anywhere`] (the folder may sit outside the workspace, so the workspace-relative
-///   view alone would miss a `.git` or `~/.config` above it);
-/// - no component of the named path that sits inside the folder is a symlink. A link above the
-///   folder (an alias of the workspace) is not one.
-///
-/// The folder grants ordinary files; git, hooks, agent config and instructions still ask.
+/// Returns whether an edit of `target` may be matched by a session folder rule.
 pub(crate) fn folder_auto_matchable(target: &Path, folder: &Path, home: Option<&Path>) -> bool {
     let real = canonical_target(target);
     let judged =
@@ -372,13 +325,7 @@ pub(crate) fn folder_auto_matchable(target: &Path, folder: &Path, home: Option<&
         && (real == target || (judged(target) && !links_inside()))
 }
 
-/// Whether a session read pattern may read `target` unasked: inside `workspace` ([`contained`]:
-/// no `..`, no symlink), and neither the path as named nor the file it reaches
-/// ([`canonical_target`]: a workspace may itself be a link) is named like a secret
-/// ([`agent_kit::git::is_secret_path`]), in a `.git` directory (its config can carry
-/// credentials in remote URLs), or a top-level dotfile or dot-directory of `home`. Unlike an
-/// edit, reading an agent instruction file or a tool config runs nothing, so
-/// [`sensitive_target`]'s list does not apply.
+/// Returns whether a session read pattern may read `target` unasked.
 pub(crate) fn read_auto_matchable(target: &Path, workspace: &Path, home: Option<&Path>) -> bool {
     let readable = |path: &Path| {
         !agent_kit::git::is_secret_path(path)
@@ -391,15 +338,12 @@ pub(crate) fn read_auto_matchable(target: &Path, workspace: &Path, home: Option<
     contained(target, workspace) && readable(target) && readable(&canonical_target(target))
 }
 
-/// `path` with symlinks resolved in its longest existing ancestor: how path rules are compared.
+/// Returns `path` with symlinks resolved in its longest existing ancestor.
 pub(crate) fn canonical_target(path: &Path) -> PathBuf {
     resolve(path)
 }
 
-/// What an approval card says under its buttons (its `remembers`, shown as is): what "Allow for
-/// session" keeps when that is wider than this call (a read's session pattern, only when this
-/// call itself is one it covers, as [`crate::always_allow::decide`] judges), and what "Always
-/// allow" saves. `None` when there is nothing to say.
+/// Returns the note an approval card shows under its buttons.
 pub(crate) fn card_note(
     action: &crate::always_allow::Action,
     ctx: &crate::always_allow::Context,
@@ -434,7 +378,7 @@ pub(crate) fn card_note(
     (!lines.is_empty()).then(|| lines.join("\n"))
 }
 
-/// What an approval card says "Always allow" keeps for `action`.
+/// Returns what an approval card says "Always allow" keeps.
 pub(crate) fn remembers_text(
     action: &crate::always_allow::Action,
     ctx: &crate::always_allow::Context,
@@ -463,9 +407,7 @@ pub(crate) fn remembers_text(
 mod tests {
     use super::*;
 
-    /// A folder rule judges the path as the agent named it and the file it reaches: a symlinked
-    /// `.claude` (or a link to a file) inside the folder still asks, while an alias of the
-    /// workspace above the folder does not.
+    /// Checks that a folder rule refuses a symlinked Claude settings file.
     #[test]
     fn a_folder_rule_refuses_a_symlinked_claude_settings_file() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -492,8 +434,7 @@ mod tests {
         }
     }
 
-    /// A read rule judges the file a path reaches too: a workspace that is a link into a home
-    /// dot-directory does not make that directory's files readable unasked.
+    /// Checks that a read rule judges the canonical target too.
     #[test]
     fn a_read_rule_judges_the_canonical_target_too() {
         let tmp = tempfile::tempdir().expect("tmp");

@@ -20,7 +20,7 @@ const MODELS_TIMEOUT: Duration = Duration::from_secs(15);
 const ACCOUNT_TIMEOUT: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(50);
 
-/// What the probe read; `signed_out` when `codex login` has not been run, or the login expired.
+/// What the probe read, or why it could not.
 pub type ProbeResult = Result<ProbeReading, &'static str>;
 
 fn argv(program: &str) -> Vec<String> {
@@ -43,8 +43,7 @@ fn initialize() -> String {
     )
 }
 
-/// A JSON-RPC response frame by id: its `result`, or its `error` (the reply, so a refusal ends a
-/// wait at once). `None` for requests and notifications.
+/// Reads a JSON-RPC response frame as its id and result or error.
 fn response(frame: &Value) -> Option<(u64, Result<&Value, String>)> {
     if frame.get("method").is_some() {
         return None;
@@ -146,8 +145,7 @@ thread_local! {
     static IN_FLIGHT: InFlight<ProbeResult> = const { InFlight::new() };
 }
 
-/// Runs [`probe_codex`], or joins the one already running; `done` gets the result on the main
-/// loop. The catalogue and the usage indicator both call this, so one refresh costs one process.
+/// Runs the Codex probe, or joins the one already running.
 pub fn probe_shared(program: &str, env: &AgentEnv, done: impl FnOnce(&ProbeResult) + 'static) {
     let target = ProbeTarget {
         program: program.to_owned(),
@@ -174,8 +172,7 @@ mod tests {
     use super::*;
     use crate::probe::fixtures::{fake_script, run_to_end, serve_concurrently};
 
-    /// A stand-in for `codex` (never the real one). `$D` is the folder it is in: the answering
-    /// body appends every request line it receives to `requests.log` there, and answers by id.
+    /// Writes a stand-in for `codex` and returns its path.
     fn fake_codex(dir: &Path, body: &str) -> String {
         fake_script(dir, "fake-codex", &format!("D=$(dirname \"$0\")\n{body}"))
     }

@@ -14,8 +14,7 @@ pub const BINARY: &str = "agent-terminal";
 const DELEGATION_STATE: &str = ".config/agent-terminal/delegation";
 const OWNER_TIMEOUT_SECS: u64 = 10;
 
-/// What the plan is made from. The caller reads the environment and the profiles; nothing here
-/// does, so tests never see the real home.
+/// What the uninstall plan is made from.
 #[derive(Debug, Clone, Default)]
 pub struct Inputs {
     pub home: PathBuf,
@@ -55,7 +54,7 @@ pub enum Item {
 }
 
 impl Item {
-    /// One line for a list, with `home` written as `~`.
+    /// Returns one line for a list, with `home` written as `~`.
     pub fn describe(&self, home: &Path) -> String {
         match self {
             Item::Folder { path, bytes } => {
@@ -78,7 +77,7 @@ impl Item {
     }
 }
 
-/// How the program itself is installed, and so how it is removed.
+/// How the program itself is installed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Install {
     Local { files: Vec<PathBuf> },
@@ -104,10 +103,7 @@ pub enum Elevation {
 }
 
 impl Install {
-    /// The command that removes the program, `None` when it is not a package (a local install is
-    /// removed file by file, an unmanaged one not at all). Non-interactive: the user has already
-    /// confirmed, and `pkexec` has no terminal to answer a prompt on. The name passed
-    /// [`valid_package`] (no leading `-`), so no `--` is needed, and not every manager takes one.
+    /// Returns the command that removes the program, if it is a package.
     pub fn removal_command(&self, elevation: Elevation) -> Option<Vec<String>> {
         let Install::Package { manager, name } = self else {
             return None;
@@ -128,7 +124,7 @@ impl Install {
         Some(argv)
     }
 
-    /// One line for the summary.
+    /// Returns one line for the summary.
     pub fn describe(&self, home: &Path) -> String {
         match self {
             Install::Local { .. } => format!(
@@ -161,8 +157,7 @@ pub struct Plan {
     pub shared_with: Option<PathBuf>,
 }
 
-/// The other copy that stays installed and shares the user's data: the package's binary when a
-/// `make install` copy is removed, and the reverse. `exists` is passed in so tests need neither.
+/// Returns the other copy of the program that stays installed.
 pub fn other_copy(
     install: &Install,
     home: &Path,
@@ -179,7 +174,7 @@ pub fn other_copy(
 }
 
 impl Plan {
-    /// The bytes the folders hold.
+    /// Returns the bytes the folders hold.
     pub fn bytes(&self) -> u64 {
         self.items
             .iter()
@@ -191,16 +186,14 @@ impl Plan {
     }
 }
 
-/// What [`apply`] did, item by item.
+/// What `apply` did, item by item.
 #[derive(Debug, Default)]
 pub struct Report {
     pub done: Vec<String>,
     pub failed: Vec<String>,
 }
 
-/// The base directory for one XDG variable: its value when absolute (relative and empty values
-/// are ignored, per the spec), else `home/<fallback>`. Both are returned when they differ, so data
-/// written under an override that is no longer set is found too.
+/// Returns the base directories for one XDG variable.
 fn bases(value: Option<&str>, home: &Path, fallback: &str) -> Vec<PathBuf> {
     let mut out = vec![];
     if let Some(v) = value.filter(|v| Path::new(v).is_absolute()) {
@@ -213,7 +206,7 @@ fn bases(value: Option<&str>, home: &Path, fallback: &str) -> Vec<PathBuf> {
     out
 }
 
-/// Every folder of the app's that could exist for these inputs, existing or not.
+/// Returns every app folder that could exist for these inputs.
 pub fn candidate_folders(inputs: &Inputs) -> Vec<PathBuf> {
     let home = inputs.home.as_path();
     let mut out = vec![];
@@ -250,8 +243,7 @@ pub fn candidate_folders(inputs: &Inputs) -> Vec<PathBuf> {
     out
 }
 
-/// Whether `path` may be removed whole: a real folder (never a link), owned by `uid`, named as
-/// one of the app's own. `Err` says why not.
+/// Checks that `path` may be removed whole.
 pub fn removable_folder(path: &Path, uid: u32) -> Result<(), String> {
     let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
     let parent_ours = path
@@ -278,7 +270,7 @@ pub fn removable_folder(path: &Path, uid: u32) -> Result<(), String> {
     Ok(())
 }
 
-/// The bytes under `path`, never following a link.
+/// Returns the bytes under `path`.
 fn folder_bytes(path: &Path) -> u64 {
     let Ok(entries) = std::fs::read_dir(path) else {
         return 0;
@@ -293,8 +285,7 @@ fn folder_bytes(path: &Path) -> u64 {
         .sum()
 }
 
-/// The thread store's file under these inputs (`<state>/agent-terminal/threads.db`), for each
-/// state base that has one.
+/// Returns the thread store files under these inputs.
 pub fn store_files(inputs: &Inputs) -> Vec<PathBuf> {
     bases(inputs.xdg_state.as_deref(), &inputs.home, ".local/state")
         .into_iter()
@@ -303,8 +294,7 @@ pub fn store_files(inputs: &Inputs) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The folders threads ran in, read from the store without changing it (read-only, no
-/// migration). `Err` when the store cannot be read.
+/// Reads the folders threads ran in from the store without changing it.
 pub fn thread_folders(store: &Path) -> Result<Vec<PathBuf>, String> {
     use rusqlite::{Connection, OpenFlags};
     let conn = Connection::open_with_flags(
@@ -321,7 +311,7 @@ pub fn thread_folders(store: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(rows.flatten().map(PathBuf::from).collect())
 }
 
-/// The checkpoint refs and private index folder in the repository `dir` is in, if it has any.
+/// Returns the checkpoint refs and index folder of the repository `dir` is in.
 fn checkpoints_in(dir: &Path) -> Option<(PathBuf, PathBuf, Item)> {
     let repo = git::discover(dir).ok().flatten()?;
     let common = git::git_raw(
@@ -362,8 +352,7 @@ fn checkpoints_in(dir: &Path) -> Option<(PathBuf, PathBuf, Item)> {
     ))
 }
 
-/// The running executable's path as a package manager knows it: Linux names a binary replaced
-/// while it ran (an upgrade) `<path> (deleted)`, which no manager owns.
+/// Returns the running executable's path as a package manager knows it.
 pub fn installed_path(exe: &Path) -> PathBuf {
     let text = exe.to_string_lossy();
     match text.strip_suffix(" (deleted)") {
@@ -419,8 +408,7 @@ pub fn detect_install(exe: &Path, home: &Path) -> Install {
     Install::Unmanaged { exe: exe.clone() }
 }
 
-/// Whether `cmdline` (`/proc/<pid>/cmdline`: NUL-separated) runs the app itself rather than one
-/// of its short-lived helpers (agy's approval hook, the MCP bridge) or another uninstall.
+/// Returns whether `cmdline` runs the app itself.
 pub fn is_app_instance(cmdline: &[u8]) -> bool {
     use std::os::unix::ffi::OsStrExt;
     let mut args = cmdline.split(|b| *b == 0).filter(|a| !a.is_empty());
@@ -438,9 +426,7 @@ pub fn is_app_instance(cmdline: &[u8]) -> bool {
     )
 }
 
-/// How many processes of `uid`, other than this one, run the app ([`is_app_instance`]). Finds an
-/// instance on another session bus (a desktop seen from an SSH or console login), which a D-Bus
-/// name check cannot. Reads `/proc`; 0 when it cannot.
+/// Returns how many other processes of `uid` run the app.
 pub fn other_instances(uid: u32) -> usize {
     let me = std::process::id().to_string();
     let Ok(entries) = std::fs::read_dir("/proc") else {
@@ -458,7 +444,7 @@ pub fn other_instances(uid: u32) -> usize {
         .count()
 }
 
-/// The files `make install` puts under `home`.
+/// Returns the files `make install` puts under `home`.
 pub fn local_files(home: &Path) -> Vec<PathBuf> {
     vec![
         home.join(".local/bin").join(BINARY),
@@ -469,8 +455,7 @@ pub fn local_files(home: &Path) -> Vec<PathBuf> {
     ]
 }
 
-/// The package in `dpkg-query -S` output (`name[:arch]: /path`, possibly `diversion by …`
-/// lines first).
+/// Parses the package name from `dpkg-query -S` output.
 pub fn parse_dpkg_owner(out: &str) -> Option<String> {
     out.lines()
         .filter(|l| !l.starts_with("diversion "))
@@ -491,7 +476,7 @@ fn first_word(out: &str) -> Option<String> {
         .filter(|p| valid_package(p))
 }
 
-/// A package name as the managers write them; anything else (an error message) is refused.
+/// Returns whether `name` is a valid package name.
 fn valid_package(name: &str) -> bool {
     !name.is_empty()
         && !name.starts_with('-')
@@ -505,8 +490,7 @@ fn on_path(program: &str) -> bool {
         .is_some_and(|path| std::env::split_paths(&path).any(|dir| dir.join(program).is_file()))
 }
 
-/// Looks at what is there. The repositories come from the thread store's folders, read before
-/// anything is removed.
+/// Builds the plan of what is there to remove.
 pub fn plan(inputs: &Inputs) -> Plan {
     let mut items = vec![];
     let mut notes = vec![];
@@ -650,11 +634,7 @@ fn items_have_tags(items: &[Item], file: &Path) -> bool {
         .any(|i| matches!(i, Item::UserTags { file: f } if f == file))
 }
 
-/// Removes the plan's items, in an order that keeps what a later step needs: registrations and
-/// rules first (their journal is in a folder removed last), then checkpoints, then folders.
-/// Every item is attempted; failures are reported, not fatal. A registration that could not be
-/// reverted keeps the folder holding its journal: without it, the entries could never again be
-/// told apart from the user's own.
+/// Removes the plan's items.
 pub fn apply(plan: &Plan, uid: u32, home: &Path) -> Report {
     let mut report = Report::default();
     let mut journals_kept: Vec<PathBuf> = vec![];
@@ -736,7 +716,7 @@ pub fn apply(plan: &Plan, uid: u32, home: &Path) -> Report {
     report
 }
 
-/// Removes the files of a `make install`, then refreshes the desktop's caches (best effort).
+/// Removes the files of a `make install` and refreshes the desktop's caches.
 pub fn remove_local(files: &[PathBuf], home: &Path) -> Report {
     let mut report = Report::default();
     for file in files {
@@ -769,7 +749,7 @@ pub fn remove_local(files: &[PathBuf], home: &Path) -> Report {
     report
 }
 
-/// Removes a file (never a folder; a link is removed, not followed). Gone already is success.
+/// Removes a file.
 fn remove_file(path: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(path) {
         Ok(m) if m.is_dir() => Err(format!("{} is a folder", path.display())),
@@ -781,7 +761,7 @@ fn remove_file(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Deletes one checkpoint ref. Only names under [`REF_ROOT`]; gone already is success.
+/// Deletes one checkpoint ref.
 fn delete_ref(toplevel: &Path, refname: &str) -> Result<(), String> {
     if !refname.starts_with(&format!("{REF_ROOT}/")) {
         return Err(format!("{refname} is not a checkpoint ref"));
@@ -799,8 +779,7 @@ fn delete_ref(toplevel: &Path, refname: &str) -> Result<(), String> {
     }
 }
 
-/// Removes `<git dir>/agent-terminal`, the checkpoints' private index folder, unless it is a
-/// link.
+/// Removes the checkpoints' private index folder.
 fn remove_scratch(dir: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(dir) {
         Ok(m) if m.is_dir() && !m.file_type().is_symlink() => std::fs::remove_dir_all(dir)
@@ -811,7 +790,7 @@ fn remove_scratch(dir: &Path) -> Result<(), String> {
     }
 }
 
-/// A byte count for people: `0 B`, `12 KB`, `1.6 GB`.
+/// Formats a byte count for people.
 pub fn human_size(bytes: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut value = bytes as f64;
@@ -846,8 +825,7 @@ mod tests {
         }
     }
 
-    /// The external editor keeps its setting in the configuration file and writes nothing else:
-    /// no folder of its own, so the uninstall's folder list is the one it was before.
+    /// Checks that the external editor adds no new folder.
     #[test]
     fn the_editor_adds_no_new_folder() {
         let mut i = inputs(Path::new("/h"));
@@ -868,8 +846,7 @@ mod tests {
         assert_eq!(folders.len(), 11, "{folders:?}");
     }
 
-    /// Saved prompts live in the configuration file, which goes with the configuration folder:
-    /// they add no folder or file of their own to remove.
+    /// Checks that saved prompts add no new folder.
     #[test]
     fn saved_prompts_add_no_new_folder() {
         let mut i = inputs(Path::new("/h"));
@@ -885,8 +862,7 @@ mod tests {
         );
     }
 
-    /// Pins, tags and tag colours live in the thread store, which goes with the state folder:
-    /// they add no folder or file of their own to remove.
+    /// Checks that pins and tags add no new folder.
     #[test]
     fn pins_and_tags_add_no_new_folder() {
         let mut i = inputs(Path::new("/h"));
@@ -933,8 +909,7 @@ mod tests {
         );
     }
 
-    /// The user's tag file: inside the app's folder it goes with it; moved elsewhere it is
-    /// removed on its own, and only when the app's marker shows the app wrote it.
+    /// Checks that the user's tag file is removed wherever it is, only if the app wrote it.
     #[test]
     fn the_users_tag_file_is_removed_wherever_it_is_but_only_if_the_app_wrote_it() {
         let tmp = tempfile::tempdir().unwrap();
@@ -974,9 +949,7 @@ mod tests {
         assert!(hand.exists(), "a file the app did not write stays");
     }
 
-    /// The v11 store and its after-open objects (the search index, the spending index) live in
-    /// the store's own file: they add nothing the candidate folders do not already cover, and
-    /// the uninstall removes all of it.
+    /// Checks that the v11 store's after-open objects stay inside the state folder.
     #[test]
     fn the_v11_store_and_its_after_open_objects_stay_inside_the_state_folder() {
         let tmp = tempfile::tempdir().unwrap();

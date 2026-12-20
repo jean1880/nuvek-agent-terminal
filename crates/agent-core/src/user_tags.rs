@@ -48,8 +48,7 @@ pub fn new_document() -> Value {
     json!({"version": VERSION, "models": []})
 }
 
-/// `doc` is a v1 object with a `models` array, else why not: the app never rewrites a file it
-/// cannot read back.
+/// Checks that `doc` is a v1 object with a `models` array.
 pub fn check_document(doc: &Value) -> Result<(), String> {
     if !doc.is_object() {
         return Err("not a JSON object".into());
@@ -65,7 +64,7 @@ pub fn check_document(doc: &Value) -> Result<(), String> {
     Ok(())
 }
 
-/// Why `tier` is not a tier.
+/// Returns why `tier` is not a tier.
 pub fn check_tier(tier: &str) -> Result<(), String> {
     if TIERS.contains(&tier) {
         Ok(())
@@ -77,8 +76,7 @@ pub fn check_tier(tier: &str) -> Result<(), String> {
     }
 }
 
-/// Why `entry` cannot be written: a tier that is not one of [`TIERS`], a tag outside `vocabulary`,
-/// a duplicate, or a value over the bounds the reader keeps.
+/// Returns why `entry` cannot be written.
 pub fn check_entry(entry: &UserEntry, vocabulary: &BTreeMap<String, String>) -> Result<(), String> {
     if let Some(tier) = &entry.tier {
         check_tier(tier)?;
@@ -125,9 +123,7 @@ pub fn check_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// What an entry is for besides the model id: one driver (or any) and one profile (or every
-/// one). Together with the id it is the entry's identity. A bare `Option<Driver>` converts to a
-/// scope for every profile.
+/// An entry's driver and profile scope.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Scope<'a> {
     pub driver: Option<Driver>,
@@ -175,7 +171,7 @@ fn models(doc: &Value) -> &[Value] {
         .map_or(&[], Vec::as_slice)
 }
 
-/// The entry of `doc` that names `id` exactly (for `driver`), as the app wrote or would read it.
+/// Finds the entry of `doc` that names `id`.
 pub fn find<'a>(doc: &Value, id: &str, scope: impl Into<Scope<'a>>) -> Option<UserEntry> {
     let scope = scope.into();
     let v = models(doc).iter().find(|e| same(e, id, scope))?;
@@ -200,9 +196,7 @@ pub fn find<'a>(doc: &Value, id: &str, scope: impl Into<Scope<'a>>) -> Option<Us
     })
 }
 
-/// Writes `entry` for `id` into `doc`, replacing the entry that names it, else adding one first
-/// (so it is found before any pattern). Fields of a replaced entry the app does not know stay.
-/// `Err` leaves `doc` as it was.
+/// Writes `entry` for `id` into `doc`, replacing any entry that names it.
 pub fn upsert<'a>(
     doc: &mut Value,
     id: &str,
@@ -255,7 +249,7 @@ pub fn upsert<'a>(
     Ok(())
 }
 
-/// Removes the entry that names `id` (for `driver`); whether there was one.
+/// Removes the entry that names `id` and returns whether there was one.
 pub fn remove<'a>(doc: &mut Value, id: &str, scope: impl Into<Scope<'a>>) -> bool {
     let scope = scope.into();
     let Some(list) = doc.get_mut("models").and_then(Value::as_array_mut) else {
@@ -266,7 +260,7 @@ pub fn remove<'a>(doc: &mut Value, id: &str, scope: impl Into<Scope<'a>>) -> boo
     list.len() != before
 }
 
-/// Every vocabulary tag the user file defines (the reader extends the shared vocabulary with it).
+/// Returns every vocabulary tag the user file defines.
 pub fn defined_vocabulary(doc: &Value) -> BTreeMap<String, String> {
     doc.get("vocabulary")
         .and_then(Value::as_object)
@@ -282,7 +276,7 @@ pub fn defined_vocabulary(doc: &Value) -> BTreeMap<String, String> {
         .collect()
 }
 
-/// Splits a comma-separated tag list: trimmed, empty pieces dropped. `""` is no tags.
+/// Splits a comma-separated tag list.
 pub fn split_tags(text: &str) -> Vec<String> {
     text.split(',')
         .map(str::trim)

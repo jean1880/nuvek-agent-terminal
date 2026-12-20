@@ -23,9 +23,7 @@ struct Wire {
     html_url: String,
 }
 
-/// `owner/repo` from a repository URL such as Cargo's `CARGO_PKG_REPOSITORY`
-/// (`https://github.com/jean1880/nuvek-agent-terminal`, `.git` and a trailing `/` allowed). `None` for
-/// anything that is not a GitHub repository.
+/// Returns `owner/repo` from a GitHub repository URL.
 pub fn github_slug(repository: &str) -> Option<String> {
     let rest = repository
         .trim()
@@ -59,8 +57,7 @@ pub fn parse_latest(json: &str) -> Result<Release, String> {
     })
 }
 
-/// `major.minor.patch` of a version or tag (`v3.3.1`, `3.3.0`, `3.4.0-beta.1` → its numbers);
-/// `None` when it is not one.
+/// Returns the major, minor and patch numbers of a version or tag.
 fn numbers(version: &str) -> Option<(u64, u64, u64)> {
     let v = version.trim().trim_start_matches('v');
     let core = v.split(['-', '+', '~']).next()?;
@@ -70,14 +67,12 @@ fn numbers(version: &str) -> Option<(u64, u64, u64)> {
     parts.next().is_none().then_some(triple)
 }
 
-/// Whether `latest` (a tag) is a newer version than `current` (this build's). Anything that is
-/// not a plain version on either side is never "newer": no update is offered on a guess.
+/// Returns whether `latest` is a newer version than `current`.
 pub fn is_newer(current: &str, latest: &str) -> bool {
     matches!((numbers(current), numbers(latest)), (Some(c), Some(l)) if l > c)
 }
 
-/// Fetches the newest release of `slug` (`owner/repo`). Blocking, bounded by [`TIMEOUT`]; the
-/// error says what failed, in words fit for the user.
+/// Fetches the newest release of `slug`.
 pub fn fetch_latest(slug: &str, user_agent: &str) -> Result<Release, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(TIMEOUT))
@@ -160,8 +155,7 @@ mod tests {
         assert!(parse_latest("not json").is_err());
     }
 
-    /// The real request, against GitHub (network; not run in CI):
-    /// `cargo test -p agent-kit update::tests::live -- --ignored`.
+    /// Fetches the latest release of this repository from GitHub.
     #[test]
     #[ignore = "network: queries api.github.com"]
     fn live_latest_release_of_this_repository() {

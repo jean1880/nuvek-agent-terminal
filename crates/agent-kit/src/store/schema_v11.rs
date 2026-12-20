@@ -620,8 +620,7 @@ mod tests {
         assert_eq!(names, 2);
     }
 
-    /// The control for the test above: making a missing object asks for the lock, so there the
-    /// lock was never asked for.
+    /// Checks that making a missing after-open object needs the lock.
     #[test]
     fn making_a_missing_after_open_object_needs_the_lock() {
         let dir = tempfile::tempdir().expect("tmp");

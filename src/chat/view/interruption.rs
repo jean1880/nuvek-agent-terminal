@@ -172,11 +172,7 @@ impl InterruptionShelf {
         shelf
     }
 
-    /// Answers the approval on show with `decision`, as its buttons would: a permission request
-    /// (a list of places) is never allowed from here, only denied or stopped, since the shelf
-    /// cuts its list. Deny falls back to Cancel where the approval offers no Deny, as the Deny
-    /// button does. False when no approval is pending or it does not offer `decision`: the
-    /// keyboard shortcut then lets its key through.
+    /// Answers the approval on show with `decision`.
     pub fn answer(&self, decision: Decision) -> bool {
         answer_active(&self.active, &self.sink, decision)
     }
@@ -367,10 +363,7 @@ impl InterruptionShelf {
         }
     }
 
-    /// The jump button as a small icon beside the approval's own buttons.
-    /// Whether the approval slots take their space. A question or a form answers nothing from
-    /// the shelf, so it gives the room to its title; an approval always has all three, so
-    /// Deny and Allow land in the same place for every approval.
+    /// Shows or hides the approval slots.
     fn show_slots(&self, shown: bool) {
         for button in [
             self.deny_btn.upcast_ref::<gtk4::Widget>(),
@@ -415,13 +408,7 @@ impl InterruptionShelf {
     }
 }
 
-/// A fixed place on the shelf for `button`: a stack of the button and an empty page, the same
-/// size, so a button that is not offered leaves its space empty rather than letting its
-/// neighbours slide into it. Shown or emptied with [`place`].
-/// Answers the approval in `active` with `decision` through `sink`: a permission request (a list
-/// of places) is never allowed from the shelf, only denied or stopped, since the shelf cuts its
-/// list, and Deny falls back to Cancel where the approval offers no Deny. False when no approval
-/// is pending or it does not offer `decision`.
+/// Builds a fixed place on the shelf for `button`.
 fn answer_active(
     active: &RefCell<Option<PendingInterruption>>,
     sink: &RowSink,
@@ -468,7 +455,7 @@ fn slot(button: &impl IsA<gtk4::Widget>) -> gtk4::Stack {
     stack
 }
 
-/// Shows `button` in its [`slot`], or leaves the slot empty (same size, nothing to click).
+/// Shows `button` in its slot or leaves the slot empty.
 fn place(button: &impl IsA<gtk4::Widget>, shown: bool) {
     if let Some(stack) = button.parent().and_downcast::<gtk4::Stack>() {
         stack.set_visible_child_name(if shown { "button" } else { "empty" });
@@ -486,8 +473,7 @@ pub(crate) fn placed(button: &impl IsA<gtk4::Widget>) -> bool {
         .is_some_and(|child| &child == button.upcast_ref())
 }
 
-/// The shelf's one line for a pending approval: the call's card title (`Run <command>`,
-/// `Edit <path>`, …), else the first file an edit names, else nothing.
+/// Returns the shelf's one line for a pending approval.
 fn approval_preview(tool: &str, input: &serde_json::Value) -> String {
     if tool == permission::TOOL {
         let request = permission::Request::parse(input);
@@ -514,7 +500,7 @@ pub(crate) mod tests {
     use agent_core::event::{Envelope, Event, ResponseCapability};
     use std::cell::Cell;
 
-    /// The approval line says what the call's card will: one title grammar for every agent.
+    /// Tests that the approval line matches the call's card title.
     #[test]
     fn approval_preview_is_the_cards_title() {
         let cases = [
@@ -544,10 +530,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Regression: answering from the shelf resolves the approval at once, which updates the
-    /// shelf again from inside its own button handler. That panicked (RefCell already borrowed)
-    /// in a callback that cannot unwind, and so aborted the app. Needs GTK (the window smoke test
-    /// runs it, through `chat::view::tests::ui_checks`).
+    /// Tests that answering from the shelf re-enters safely.
     pub(crate) fn answering_from_the_shelf_reenters_safely() {
         let shelf: Rc<RefCell<Option<Rc<InterruptionShelf>>>> = Rc::default();
         let answered = Rc::new(Cell::new(false));
@@ -664,7 +647,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// The shelf never grants a permission request unseen, and points at the form it cannot fill.
+    /// Tests that a permission request is summarised in one line.
     #[test]
     fn a_permission_request_is_summarized_in_one_line() {
         let input = serde_json::json!({
@@ -685,8 +668,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// GTK: the shelf for a permission request has no one-click Allow (and no menu with a
-    /// session grant); it offers Deny and a Review button. A form is a shelf entry too.
+    /// Tests that the shelf holds requests it must not grant unseen.
     pub(crate) fn the_shelf_holds_requests_it_must_not_grant_unseen() {
         let answered: Rc<RefCell<Vec<Decision>>> = Rc::default();
         let sink: RowSink = {

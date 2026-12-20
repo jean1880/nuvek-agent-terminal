@@ -16,10 +16,7 @@ const PASSED: [&str; 6] = [
 ];
 const EXIT_GRACE: Duration = Duration::from_millis(200);
 
-/// The probe's reading, or `None` when there is none: a probe that is not valid, cannot start,
-/// runs past its time limit, prints more than [`MAX_OUTPUT_BYTES`], exits unsuccessfully or
-/// prints no number. `path` is the `PATH` it runs with (the user's shell's, when known), else
-/// the app's own.
+/// Runs the probe and returns its reading, if any.
 pub fn run(probe: &HeadroomProbe, path: Option<&str>) -> Option<f64> {
     probe.validate().ok()?;
     let (program, args) = probe.argv.split_first()?;
@@ -54,8 +51,7 @@ pub fn run(probe: &HeadroomProbe, path: Option<&str>) -> Option<f64> {
     status.success().then(|| reading(&output)).flatten()
 }
 
-/// The probe's output, read until it closes and the probe exited, or `None` once it passed
-/// [`MAX_OUTPUT_BYTES`], the deadline came, or waiting failed. Leaves the probe unreaped.
+/// Reads the probe's output until it closes, within the cap and deadline.
 fn read_bounded(child: &mut Child, deadline: Instant) -> Option<Vec<u8>> {
     let mut stdout = child.stdout.take()?;
     let fd = stdout.as_raw_fd();
@@ -109,7 +105,7 @@ fn read_bounded(child: &mut Child, deadline: Instant) -> Option<Vec<u8>> {
     }
 }
 
-/// Whether the probe has exited, leaving it unreaped (`WNOWAIT`).
+/// Returns whether the probe has exited, leaving it unreaped.
 fn exited(child: &Child) -> Option<bool> {
     let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
     let r = unsafe {
@@ -127,7 +123,7 @@ fn exited(child: &Child) -> Option<bool> {
     Some(unsafe { info.si_pid() } != 0)
 }
 
-/// Kills the probe's whole group (it leads it: `process_group(0)`).
+/// Kills the probe's whole process group.
 fn kill_group(child: &Child) {
     unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
 }
@@ -174,8 +170,7 @@ mod tests {
         );
     }
 
-    /// A probe that floods its output is stopped at the cap: no reading, and it is killed long
-    /// before its time limit.
+    /// Checks that a flooding probe is cut off at the cap.
     #[test]
     fn a_flooding_probe_is_cut_off_at_the_cap() {
         let started = Instant::now();
@@ -188,8 +183,7 @@ mod tests {
         assert_eq!(run(&probe(&["sh", "-c", &fits], 5), None), Some(7.0));
     }
 
-    /// A probe's timeout ends its whole group: a child it started (here one that would sleep
-    /// a minute, holding the output open) does not survive it.
+    /// Checks that a timed-out probe leaves no child behind.
     #[test]
     fn a_timed_out_probe_leaves_no_child_behind() {
         let dir = tempfile::tempdir().unwrap();
@@ -215,7 +209,7 @@ mod tests {
         assert!(gone, "the probe's child {pid} outlived its timeout");
     }
 
-    /// Exiting promptly is not waiting on a child left holding the output: the group goes.
+    /// Checks that a probe that exits is not held open by its child.
     #[test]
     fn a_probe_that_exits_is_not_held_open_by_its_child() {
         let started = Instant::now();

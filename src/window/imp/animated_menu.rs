@@ -42,7 +42,7 @@ fn reduced_motion_finishes_an_active_menu_transition() {
     assert!(!animating.get());
 }
 
-/// Builds a menu button containing the animated hamburger/vertical-lines icon.
+/// Builds a menu button with the animated menu icon.
 pub fn build_animated_menu_button(menu_model: &impl IsA<gio::MenuModel>) -> gtk4::MenuButton {
     let drawing_area = gtk4::DrawingArea::new();
     drawing_area.set_content_width(16);
@@ -269,7 +269,7 @@ pub fn build_animated_menu_button(menu_model: &impl IsA<gio::MenuModel>) -> gtk4
         });
     }
 
-    /// Progress of one opening's alignment, driven by the popup surface's `layout` signal.
+    /// Progress of one opening's alignment.
     #[derive(Clone, Copy, PartialEq)]
     enum Align {
         Measure,
@@ -277,8 +277,7 @@ pub fn build_animated_menu_button(menu_model: &impl IsA<gio::MenuModel>) -> gtk4
         Done,
     }
 
-    /// Where the bottom of the title bar sits in the window's coordinates,
-    /// falling back to the bottom of the button itself if no header is found.
+    /// Returns the bottom of the title bar in window coordinates.
     fn target_top_in_window(btn: &gtk4::MenuButton) -> Option<i32> {
         let root = btn.root()?;
         if let Some(header) = btn
@@ -295,7 +294,7 @@ pub fn build_animated_menu_button(menu_model: &impl IsA<gio::MenuModel>) -> gtk4
             .map(|p| p.y().round() as i32)
     }
 
-    /// Where the popover's visible menu box starts, in its window's coordinates.
+    /// Returns where the popover's visible menu box starts in window coordinates.
     fn visible_pos_in_window(pop: &gtk4::Popover) -> Option<(i32, i32)> {
         let popup = pop.surface()?.downcast::<gtk4::gdk::Popup>().ok()?;
         let (pop_tx, pop_ty) = pop.surface_transform();

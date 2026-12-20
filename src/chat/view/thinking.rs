@@ -26,8 +26,7 @@ impl StripInner {
         self.started_at.set(None);
     }
 
-    /// The timer's second: the status again with the time it has run, or, once there is nothing
-    /// to say, the strip hidden and the timer ended.
+    /// Runs the timer's tick, updating the status or hiding the strip.
     fn tick(&self) -> glib::ControlFlow {
         let elapsed = self.started_at.get().map(|t| t.elapsed().as_secs());
         let text = status_text(
@@ -105,9 +104,7 @@ impl ThinkingStrip {
         }
     }
 
-    /// Follows the thread: shown while its turn runs or background work it waits on does,
-    /// hidden once it settles. `driver`: the thread's agent, whose dot leads; `sub_agents`: the
-    /// agents its running sub-agents are on (any route), whose dots are lit beside it.
+    /// Updates the strip to follow the thread's activity.
     pub fn set(&self, activity: &Activity, driver: Driver, sub_agents: &[Driver]) {
         let agent = driver.info().label;
         crate::brand::set_working(&self.dots, driver, sub_agents);
@@ -140,7 +137,7 @@ impl ThinkingStrip {
         }
     }
 
-    /// Whether the strip is shown, and what it says (tests).
+    /// Returns whether the strip is shown and what it says.
     #[cfg(test)]
     pub fn shown(&self) -> Option<String> {
         self.revealer
@@ -148,7 +145,7 @@ impl ThinkingStrip {
             .then(|| self.inner.label.text().to_string())
     }
 
-    /// Each dot's classes beyond its colour: `lead`, `working`, `dimmed` or none (tests).
+    /// Returns each dot's classes beyond its colour.
     #[cfg(test)]
     pub fn dot_states(&self) -> Vec<&'static str> {
         let mut states = Vec::new();
@@ -169,7 +166,7 @@ impl ThinkingStrip {
     }
 }
 
-/// What the strip says for `activity`; `None` hides it.
+/// Returns what the strip says for `activity`, or `None` to hide it.
 fn status_text(activity: &Activity, agent: &str, elapsed: Option<u64>) -> Option<String> {
     match activity {
         Activity::Working { background: 0 } => match elapsed.filter(|&s| s > 0) {

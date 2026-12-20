@@ -14,9 +14,7 @@ pub enum Driver {
     Local,
 }
 
-/// Everything the app knows about a driver that is not behaviour: its names, colour and the
-/// command it is detected by. The one place a new driver is described; menus, probes, labels and
-/// Preferences iterate [`Driver::ALL`] and read this.
+/// Static description of one agent driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DriverInfo {
     pub driver: Driver,
@@ -100,7 +98,7 @@ const REGISTRY: [DriverInfo; 4] = [
 impl Driver {
     pub const ALL: [Driver; 4] = [Driver::Claude, Driver::Agy, Driver::Codex, Driver::Local];
 
-    /// The driver's description. Exhaustive: a new variant fails to compile here until it has one.
+    /// Returns the driver's description.
     pub fn info(self) -> &'static DriverInfo {
         match self {
             Driver::Claude => &REGISTRY[0],
@@ -110,9 +108,7 @@ impl Driver {
         }
     }
 
-    /// Whether the app runs this agent itself (`agent-terminal --local-agent`) instead of
-    /// launching a CLI found on PATH: its program is the app's own binary, and it is ready when
-    /// its server lists models, not when a command is installed.
+    /// Returns whether the app runs this agent itself instead of a CLI.
     pub fn is_built_in(self) -> bool {
         matches!(self, Driver::Local)
     }
@@ -135,8 +131,7 @@ pub enum Mode {
 }
 
 impl Mode {
-    /// The mode a newly started process may begin in: [`Mode::Bypass`] is dropped to
-    /// [`Mode::Ask`], everything else is kept.
+    /// Returns the mode a newly started process may begin in.
     pub fn session_safe(self) -> Mode {
         match self {
             Mode::Bypass => Mode::Ask,
@@ -144,10 +139,7 @@ impl Mode {
         }
     }
 
-    /// The authority a session lends the agents it starts: [`Mode::Bypass`] lends
-    /// [`Mode::AcceptEdits`], so an unattended run's children can edit inside their worktree
-    /// leases without anyone there to approve them, while no child ever runs in Bypass itself.
-    /// Everything else is kept.
+    /// Returns the mode a session lends the agents it starts.
     pub fn delegation_safe(self) -> Mode {
         match self {
             Mode::Bypass => Mode::AcceptEdits,
@@ -389,7 +381,7 @@ pub enum Action {
     },
 }
 
-/// What an adapter has to say outside a call's return value (see [`Adapter::drain_outbox`]).
+/// Output an adapter produces outside a call's return value.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Outbox {
     pub actions: Vec<Action>,
@@ -437,35 +429,24 @@ pub trait Adapter {
     fn local_context(&self) -> Option<&crate::local_context::LocalLaunchContext> {
         None
     }
-    /// Full argv (program first) for this session.
+    /// Returns the full argv, program first, for this session.
     fn argv(&self, session: &OpenSession) -> Vec<String>;
-    /// The session about to be spawned, before [`Adapter::handshake`]: an adapter whose
-    /// handshake carries the generation's delegation binding (the Local runner) takes it here.
-    /// Called for every launch, with or without a binding, so a start the supervisor did not
-    /// stage carries none.
+    /// Receives the session about to be spawned, before the handshake.
     fn bind_launch(&mut self, _session: &OpenSession) {}
-    /// Lines to write as soon as the process starts (Claude `initialize`); may be empty.
+    /// Returns the lines to write as soon as the process starts.
     fn handshake(&mut self) -> Vec<String>;
-    /// Whether the running process answered [`Adapter::handshake`] with a reply this adapter
-    /// accepted (Claude's and Codex's successful `initialize` response, which may produce no
-    /// event at all). Reset by `handshake`. Presentation only: the host shows the agent as
-    /// starting until this, a `SessionStarted` or a turn. `false` for an adapter whose
-    /// handshake has no reply (agy, whose `init` frame reports the session).
+    /// Returns whether the running process answered the handshake with an accepted reply.
     fn handshake_answered(&self) -> bool {
         false
     }
-    /// Whether a prompt starts/queues work in the main session, including custom commands.
-    /// Local controls and side processes override this so the host can mark submitted turns
-    /// busy before the backend acknowledges them.
+    /// Returns whether a prompt starts or queues work in the main session.
     fn prompt_starts_turn(&self, _text: &str) -> bool {
         true
     }
-    /// Discard prompts waiting for backend startup when the host deliberately stops work.
-    /// A retry after a failed spawn can instead keep them by leaving this uncalled.
+    /// Discards prompts waiting for backend startup.
     fn discard_queued_prompts(&mut self) {}
     fn encode(&mut self, command: Command) -> Result<Vec<Action>, AdapterError>;
-    /// One stdout line → zero or more canonical events. Never panics on bad input: an
-    /// unparseable line becomes `Event::Unknown` with the text in `raw`.
+    /// Turns one stdout line into zero or more canonical events.
     fn feed(&mut self, line: &str) -> Vec<Envelope>;
     fn feed_stderr(&mut self, line: &str) -> Vec<Envelope>;
     /// Whole stdout of a finished [`Action::SideProcess`].
@@ -476,63 +457,40 @@ pub trait Adapter {
     }
     /// The process exited: close open items as interrupted, expire live approvals.
     fn on_exit(&mut self, code: Option<i32>) -> Vec<Envelope>;
-    /// Output the adapter produced on its own initiative: actions to carry out like
-    /// [`Adapter::encode`]'s, and events to dispatch like [`Adapter::feed`]'s. The transport
-    /// calls it after every `encode`, `feed` and `feed_side`, and empties it each time. Needed by
-    /// agents whose protocol is a two-way RPC (Codex: prompts queued until the thread exists,
-    /// replies to server requests the app does not handle, answers to controls the adapter can
-    /// give itself); Claude and agy have none.
+    /// Takes the output the adapter produced on its own initiative.
     fn drain_outbox(&mut self) -> Outbox {
         Outbox::default()
     }
-    /// Ids of the permission requests the agent is blocked on and the app has not answered.
-    /// Only Claude waits for the app indefinitely, so the host uses this to fail a request
-    /// closed at a deadline; the rest report none.
+    /// Returns the ids of permission requests the agent is blocked on.
     fn pending_request_ids(&self) -> Vec<String> {
         Vec::new()
     }
-    /// Whether the sandbox the running (or next) turn was sent lets the agent write the
-    /// workspace without asking. `None`: this adapter does not know (the host assumes it can).
+    /// Returns whether the sandbox lets the agent write the workspace without asking.
     fn workspace_writable(&self) -> Option<bool> {
         None
     }
-    /// The native id of the turn that is running, when the agent names its turns (Codex).
+    /// Returns the native id of the running turn, if the agent names its turns.
     fn active_turn(&self) -> Option<String> {
         None
     }
-    /// This adapter drives a supervised delegation child: it requests the child's policies
-    /// (Codex: [`crate::codex::child_mode_policy`]) instead of a root's. Set before the first
-    /// launch; the default ignores it.
+    /// Marks this adapter as driving a supervised delegation child.
     fn supervise_as_child(&mut self) {}
-    /// A supervised child runs its commands in its agent's own sandbox without asking (Codex:
-    /// `on-request`, [`crate::codex::child_mode_policy`]). Set with
-    /// [`Self::supervise_as_child`], before the first launch; the default ignores it (Claude's
-    /// sandbox is in its launch arguments).
+    /// Makes a supervised child run its commands in its agent's own sandbox.
     fn sandbox_child_commands(&mut self, _sandbox: crate::delegation::sandbox::SandboxedCommands) {}
-    /// Whether a supervised child takes the user's own MCP servers from its next launch on
-    /// (Codex, which decides them at launch from its own `config/read`): `Some` the root
-    /// thread's folder, where a server naming none starts. The default ignores it: Claude's are
-    /// in its launch overlay.
+    /// Makes a supervised child take the user's own MCP servers from its next launch.
     fn share_child_mcp(&mut self, _folder: Option<String>) {}
 
-    /// The repository instructions a supervised child's next process is told, where its CLI
-    /// will not load them itself (a Codex child's folder is untrusted).
+    /// Sets the repository instructions a supervised child's next process is told.
     fn set_project_instructions(&mut self, _text: Option<String>) {}
-    /// Takes back [`Self::sandbox_child_commands`] for good (the setting was turned off, or the
-    /// worker was narrowed): the next start or turn requests the ordinary child policy, which
-    /// asks for every command. The default ignores it.
+    /// Withdraws the child sandbox so the next start requests the ordinary child policy.
     fn withdraw_child_sandbox(&mut self) {}
-    /// The provider explicitly identifies this pending approval as our dynamically bound
-    /// bridge. The host must additionally prove that this generation received its binding.
+    /// Returns whether the provider identifies this pending approval as the bridge.
     fn is_own_bridge_approval(&self, _request: &str) -> bool {
         false
     }
 }
 
-/// One stdout line of a JSON-lines protocol as events: a blank line gives none, a line that is
-/// not JSON gives `Unknown` carrying the line as given, and a frame gives what `map` makes of it,
-/// with the parsed frame as `raw` on the first envelope only (one copy per line). A caller that
-/// trims its lines passes the trimmed line.
+/// Maps one line of a JSON-lines protocol to events.
 pub(crate) fn map_json_frame(
     line: &str,
     map: impl FnOnce(&Value) -> Vec<Envelope>,
@@ -550,14 +508,12 @@ pub(crate) fn map_json_frame(
     out
 }
 
-/// `v` and the `response` objects nested in it, outermost first, at most four levels: a control
-/// response given as the bare payload, the `{response: ..}` envelope or a whole recorded frame.
+/// Yields `v` and its nested `response` objects, outermost first.
 pub(crate) fn response_chain(v: &Value) -> impl Iterator<Item = &Value> {
     std::iter::successors(Some(v), |cur| cur.get("response")).take(4)
 }
 
-/// Opens item `id` unless it is already in `open_items`: records it there and emits its
-/// `ItemStarted` (no parent). For adapters whose items never nest.
+/// Opens item `id` unless it is already open, emitting its `ItemStarted`.
 pub(crate) fn start_open_item(
     open_items: &mut Vec<String>,
     out: &mut Vec<Envelope>,

@@ -65,7 +65,7 @@ impl Requests {
         id
     }
 
-    /// Ends only a request that is still waiting; a late timer never becomes an early reply.
+    /// Ends a request that is still waiting.
     #[cfg(test)]
     pub fn expire(&self, id: &str) {
         self.expire_after(id, 30);
@@ -183,8 +183,7 @@ pub(super) fn scrolled(child: &impl IsA<gtk4::Widget>) -> gtk4::ScrolledWindow {
     s
 }
 
-/// A popover listing rows (a `subagent-list`, nothing selected), as tall as its rows up to
-/// `max_height` and then scrolling. Returns the list to fill and the popover.
+/// Builds a scrolling popover list of rows, returning the list and the popover.
 pub(super) fn popover_list(max_height: i32) -> (gtk4::ListBox, gtk4::Popover) {
     let list = gtk4::ListBox::new();
     list.add_css_class("subagent-list");
@@ -200,8 +199,7 @@ pub(super) fn popover_list(max_height: i32) -> (gtk4::ListBox, gtk4::Popover) {
     (list, popover)
 }
 
-/// A dialog of `width` by `height` titled `title`, showing `content` under a header bar: what
-/// follows one sub-agent or task until closed.
+/// Builds a dialog that follows one sub-agent or task.
 pub(super) fn follow_dialog(
     title: &str,
     width: i32,
@@ -236,9 +234,7 @@ pub(super) fn padded(child: &impl IsA<gtk4::Widget>) -> gtk4::Box {
     b
 }
 
-/// The group heading for an agent's models.
-/// The fallback list, when there is no [`ModelSource`]: the backend's own `ListModels` answer,
-/// all attributed to the current agent.
+/// Returns the model groups for an agent from the backend's own list.
 fn catalog_from_payload(driver: Driver, entries: Vec<payload::ModelEntry>) -> Vec<CatalogModel> {
     entries
         .into_iter()
@@ -255,15 +251,14 @@ fn catalog_from_payload(driver: Driver, entries: Vec<payload::ModelEntry>) -> Ve
         .collect()
 }
 
-/// Whether `m` is the model the thread is on now (agy rows match at any of their efforts). Only a
-/// row of the group the thread runs on can be: the same model on another server is not it.
+/// Returns whether `m` is the model the thread is on now.
 fn is_current(m: &CatalogModel, group: &SourceGroup, status: &SessionStatus) -> bool {
     group.current
         && m.driver == status.driver
         && status.model.as_deref().is_some_and(|id| m.is_model(id))
 }
 
-/// The effort a row starts on: the thread's own when this is its model, else the model's default.
+/// Returns the effort a row starts on.
 fn initial_effort(m: &CatalogModel, group: &SourceGroup, status: &SessionStatus) -> Option<String> {
     let current = if !is_current(m, group, status) {
         None
@@ -278,10 +273,7 @@ fn initial_effort(m: &CatalogModel, group: &SourceGroup, status: &SessionStatus)
         .map(str::to_owned)
 }
 
-/// What choosing a row hands to `switch`: the model value and the effort. agy carries the effort
-/// in the id (`<base>-<effort>`). For Claude the effort is separate, and it is sent only when the
-/// user picked one on this row or the thread already has one; otherwise the row's default would
-/// needlessly restart a session that never had an effort.
+/// Returns the model value and effort that choosing a row hands to `switch`.
 fn choice(
     m: &CatalogModel,
     effort: Option<&str>,
@@ -300,23 +292,20 @@ fn choice(
     }
 }
 
-/// Another profile than the thread's own a pick runs on: its id, and its name for the dialogs.
+/// The other profile a pick runs on.
 #[derive(Clone)]
 struct Target {
     profile: String,
     name: String,
 }
 
-/// `pick(driver, target, model value, effort, unchanged)`: `target` when the row's group is
-/// another profile than the one the thread runs `driver` on; `unchanged` when the choice is what
-/// the thread already runs (the current model at its own effort), so there is nothing to switch.
+/// Callback for a model pick.
 type Pick = Rc<dyn Fn(Driver, Option<Target>, String, Option<String>, bool)>;
 
-/// What a switch to an agent would cost ([`crate::chat::ChatBackend::switch_caveats`]).
+/// Callback returning what a switch to an agent would cost.
 type Caveats<'a> = &'a dyn Fn(Driver) -> Vec<String>;
 
-/// What moving the thread to `group` costs, said under its heading: another agent's caveats
-/// (`caveats`), or for another profile of the thread's own agent, that it is a new session.
+/// Returns what moving the thread to `group` costs.
 fn group_caveats(group: &SourceGroup, status: &SessionStatus, caveats: Caveats) -> Vec<String> {
     if group.driver != status.driver {
         return caveats(group.driver);
@@ -331,8 +320,7 @@ fn group_caveats(group: &SourceGroup, status: &SessionStatus, caveats: Caveats) 
     )]
 }
 
-/// A group's heading: the agent's mark and the group's name, then what the source is (the agent,
-/// the server's kind and address) and, when it lists nothing, why.
+/// Builds a group's heading.
 fn group_heading(group: &SourceGroup) -> gtk4::Box {
     let heading = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
     heading.set_margin_top(6);
@@ -361,11 +349,7 @@ fn group_heading(group: &SourceGroup) -> gtk4::Box {
     heading
 }
 
-/// The grouped, filtered rows for `query`: one group per agent and source (a model server is its
-/// own group, its models under it). Every row has the same UX: the name and, when the model
-/// offers efforts, an effort dropdown. Effort is staged; activating the row calls `pick` with
-/// that choice and the group's profile. A group the thread is not on says first what moving to
-/// it costs.
+/// Builds the grouped, filtered model rows for `query`.
 fn model_list(
     groups: &[SourceGroup],
     query: &str,
@@ -499,11 +483,7 @@ fn model_list(
     column.upcast()
 }
 
-/// The picker's footer: how old the lists are (`Updated 3 h ago`, `Refreshing…`, `Could not
-/// refresh; …`) and a Refresh button. `None` for a source with no clock. Muted unless every shown
-/// list is Fresh. Follows the source until the picker closes.
-/// A picker row's subtitle: the model's id, then its description. The id is left out when it is
-/// the row's title already (a model server's models are named by their id).
+/// Returns a picker row's subtitle.
 fn picker_subtitle(m: &CatalogModel) -> String {
     let id = (m.id != m.display).then_some(m.id.as_str());
     match (id, m.description.as_deref()) {
@@ -514,6 +494,7 @@ fn picker_subtitle(m: &CatalogModel) -> String {
     }
 }
 
+/// Builds the picker's footer with the age of the lists and a Refresh button.
 fn picker_footer(source: &Rc<dyn ModelSource>, picker: &adw::Dialog) -> Option<gtk4::Box> {
     use crate::freshness::{age_of, freshness, Freshness, MODEL_TTL};
     source.status()?;
@@ -564,9 +545,7 @@ fn picker_footer(source: &Rc<dyn ModelSource>, picker: &adw::Dialog) -> Option<g
     Some(footer)
 }
 
-/// The busy-switch dialog's title, body and confirm label. The same agent keeps its own session
-/// (a model or effort change); another agent, or another profile of it (`server`: its name),
-/// continues from a summary, and says what else ends.
+/// Builds the busy-switch dialog's title, body and confirm label.
 fn busy_switch_text(
     from: Driver,
     to: Driver,
@@ -602,8 +581,7 @@ fn busy_switch_text(
     )
 }
 
-/// Asks before a switch that would stop `from`'s running turn (and any approval or question
-/// waiting in it); `then` runs only on the confirm response. Cancel is the default.
+/// Asks before a switch that would stop a running turn.
 fn confirm_busy_switch(
     parent: &adw::Dialog,
     from: Driver,
@@ -629,8 +607,7 @@ fn confirm_busy_switch(
     dialog.present(Some(parent));
 }
 
-/// The warning before dangerous permissive mode on `driver`; `then` runs only on "Approve
-/// Everything". Cancel is the default, and what Escape answers.
+/// Asks before dangerous permissive mode on `driver`.
 pub fn confirm_bypass(parent: &impl IsA<gtk4::Widget>, driver: Driver, then: impl Fn() + 'static) {
     let agent = driver.info().label;
     let sandbox = if driver == Driver::Codex {
@@ -671,9 +648,7 @@ fn picker_hint(driver: Driver) -> &'static str {
     }
 }
 
-/// The model picker: ONE searchable list of every model of both agents, so a thread can jump
-/// from an agy Gemini to a Claude model (or back) in a single click. Picking a row of the other
-/// agent is a handoff, which the backend's `switch` performs.
+/// Builds the model picker.
 pub fn model_picker(ctx: &PanelCtx) {
     let status = ctx.backend.status();
     let (d, stack) = dialog("Model and Agent", 520, 640);
@@ -995,8 +970,7 @@ fn load_mcp(ctx: &PanelCtx, stack: &gtk4::Stack) {
 
 const RECONNECT_MIN_SPIN: std::time::Duration = std::time::Duration::from_millis(700);
 
-/// The row while its reconnect is in flight: a spinner in place of the button's icon, a pulsing
-/// pending dot and a subtitle that says so. The list reload that follows draws it afresh.
+/// Shows a row while its reconnect is in flight.
 fn show_reconnecting(button: &gtk4::Button, row: &adw::ActionRow, dot: &gtk4::Label) {
     button.set_sensitive(false);
     let spinner = gtk4::Spinner::new();
@@ -1033,7 +1007,7 @@ fn mcp_status_class(status: &str) -> &'static str {
     }
 }
 
-/// A read-only key/value view of a JSON document, grouped by top-level key.
+/// Builds a read-only key/value view of a JSON document.
 fn json_page(v: &Value, note: Option<&str>) -> gtk4::Widget {
     let page = adw::PreferencesPage::new();
     if let Some(note) = note {
@@ -1106,9 +1080,7 @@ pub fn settings_panel(ctx: &PanelCtx) {
     d.present(Some(&ctx.parent));
 }
 
-/// Quota windows from agy's `/usage` document as `(group, title, detail)` rows, e.g.
-/// `("Gemini Models", "Weekly", "43 % used · resets in 3 h 47 min")`. Empty when the document
-/// is not agy's quota shape (the panel then shows it as the plain key/value page).
+/// Returns agy `/usage` quota windows as (group, title, detail) rows.
 fn usage_rows(v: &Value, now: i64) -> Vec<(String, String, String)> {
     agent_core::quota::agy_usage(v)
         .iter()
@@ -1579,7 +1551,7 @@ pub(crate) mod tests {
         groups_by_agent(std::slice::from_ref(m), Some(m.driver)).remove(0)
     }
 
-    /// A Local server's group, `current` when the thread runs on it.
+    /// Builds a Local server's model group.
     fn local_server(name: &str, current: bool, ids: &[&str]) -> SourceGroup {
         SourceGroup {
             driver: Driver::Local,
@@ -1782,8 +1754,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// A reconnect in flight shows itself on the row: a spinner, a pulsing pending dot and the
-    /// word, with the button off until the list reloads.
+    /// Checks that a reconnect in flight shows on its row.
     pub(crate) fn a_reconnect_in_flight_shows_on_its_row() {
         let button = gtk4::Button::from_icon_name("at-view-refresh-symbolic");
         let row = adw::ActionRow::new();
@@ -1800,8 +1771,7 @@ pub(crate) mod tests {
         assert_eq!(row.subtitle().as_deref(), Some("reconnecting…"));
     }
 
-    /// Escape in the model picker's search field closes the picker: a `SearchEntry` keeps the key
-    /// for its own `stop-search`, so the dialog never saw it.
+    /// Checks that Escape in the picker's search field closes the picker.
     pub(crate) fn escape_in_the_pickers_search_closes_it(ctx: &PanelCtx) {
         model_picker(ctx);
         let root = ctx.parent.root().expect("the view is in a window");

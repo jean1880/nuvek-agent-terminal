@@ -73,8 +73,7 @@ pub fn brand_icon(driver: Driver) -> &'static str {
     driver.info().brand_icon
 }
 
-/// The brand mark as a `gio::Icon`: Codex honours the user's override file ([`codex_icon`]),
-/// the others are the bundled themed icon.
+/// Returns the brand mark of a driver as an icon.
 pub fn driver_icon(driver: Driver) -> gio::Icon {
     match driver {
         Driver::Codex => codex_icon(),
@@ -82,11 +81,7 @@ pub fn driver_icon(driver: Driver) -> gio::Icon {
     }
 }
 
-/// The Codex mark: the user's own file if they dropped one at
-/// `$XDG_DATA_HOME/agent-terminal/brand/codex.svg`, else the bundled original monogram.
-///
-/// Ceiling: a file override is shown as-is (a `FileIcon`), not recoloured to the text colour
-/// as a symbolic themed icon is. Upgrade path: copy it into a private icon-theme dir.
+/// Returns the Codex mark.
 pub fn codex_icon() -> gio::Icon {
     let custom = glib::user_data_dir().join("agent-terminal/brand/codex.svg");
     if custom.is_file() {
@@ -96,9 +91,7 @@ pub fn codex_icon() -> gio::Icon {
     }
 }
 
-/// Registers the bundled icons with the default display's icon theme. Call once, after GTK
-/// is initialised. Returns whether the theme now has them; a failure is logged, not fatal,
-/// since the app still draws (with whatever the system theme resolves).
+/// Registers the bundled icons with the default display's icon theme.
 pub fn register() -> bool {
     if let Err(err) = gio::resources_register_include!("icons.gresource") {
         warn!("Could not register the bundled icon resource: {err}");
@@ -161,8 +154,7 @@ glib::wrapper! {
     pub struct HeroPaintable(ObjectSubclass<imp::HeroPaintable>) @implements gdk::Paintable;
 }
 
-/// The SVG for `source`: a resource path (full colour, as authored) or a bundled symbolic icon
-/// name (drawn in [`HERO_TINT`]).
+/// Returns the SVG for `source`.
 fn hero_svg(source: &str) -> Option<glib::Bytes> {
     let lookup = |path: &str| gio::resources_lookup_data(path, gio::ResourceLookupFlags::NONE).ok();
     if let Some(path) = source.strip_suffix(BARE_SUFFIX) {
@@ -180,8 +172,7 @@ fn hero_svg(source: &str) -> Option<glib::Bytes> {
     })
 }
 
-/// `svg` with every `<circle …/>` element removed: in the app icon those are exactly the three
-/// cursor dots (the guard test below holds it to that).
+/// Returns `svg` with every circle element removed.
 fn without_cursor_dots(svg: &str) -> String {
     let mut out = String::with_capacity(svg.len());
     let mut rest = svg;
@@ -222,9 +213,7 @@ impl HeroPaintable {
     }
 }
 
-/// A crisp paintable for a large icon (48 px and up). `source` is a resource path (the
-/// full-colour [`APP_ART`], say) or a bundled symbolic icon name. It is rasterised at
-/// `logical_px * widget.scale_factor()` and again whenever the widget's scale factor changes.
+/// Builds a crisp paintable for a large icon.
 pub fn hero_paintable(
     source: &str,
     logical_px: i32,
@@ -241,8 +230,7 @@ pub fn hero_paintable(
     hero.upcast()
 }
 
-/// Sets a status page's icon from a bundled symbolic name, drawn crisp at the page's icon size
-/// (128 px, or 64 px for a `compact` page). Call it after any `compact` class is added.
+/// Sets a status page's icon from a bundled symbolic name.
 pub fn set_status_icon(page: &adw::StatusPage, source: &str) {
     let px = if page.has_css_class("compact") {
         64
@@ -258,8 +246,7 @@ mod tests {
 
     const ART: &str = include_str!("../assets/ca.nuvek.AgentTerminal.svg");
 
-    /// The splash lays its dots over the bare art at the authored centres (see
-    /// `window::loading`): if the icon's cursor changes, so must the splash.
+    /// Tests that the bare art drops exactly the cursor dots.
     #[test]
     fn bare_art_drops_exactly_the_cursor_dots() {
         assert_eq!(

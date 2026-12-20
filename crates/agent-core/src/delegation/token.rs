@@ -6,7 +6,7 @@ use super::ids::IdError;
 
 const B64URL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-/// Unpadded base64url (RFC 4648 §5).
+/// Encodes bytes as unpadded base64url.
 pub(crate) fn b64url_encode(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
     for chunk in bytes.chunks(3) {
@@ -37,8 +37,7 @@ fn b64url_value(c: u8) -> Option<u32> {
     Some(u32::from(v))
 }
 
-/// Decodes unpadded base64url; `None` on any other character, an impossible length, or
-/// non-zero trailing bits (only the canonical encoding is accepted).
+/// Decodes unpadded base64url, or returns `None` if it is not canonical.
 pub(crate) fn b64url_decode(s: &str) -> Option<Vec<u8>> {
     let bytes = s.as_bytes();
     if bytes.len() % 4 == 1 {
@@ -62,9 +61,7 @@ pub(crate) fn b64url_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Equal-length comparison whose time depends only on the length. Best-effort constant time:
-/// the fold has no early exit, and `black_box` on the inputs and the accumulator keeps the
-/// optimiser from turning it into one, but Rust gives no hard timing guarantee.
+/// Compares two byte slices of equal length in near-constant time.
 fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     use core::hint::black_box;
     if a.len() != b.len() {
@@ -77,8 +74,7 @@ fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     black_box(diff) == 0
 }
 
-/// `atdc_` + base64url(32 random bytes), no padding: 48 characters. One per principal and
-/// process generation.
+/// A random delegation capability token for one principal and process generation.
 #[derive(Clone)]
 pub struct CapabilityToken(String);
 
@@ -110,13 +106,12 @@ impl CapabilityToken {
         }
     }
 
-    /// The token itself: only for the spawn environment and the constant-time check.
+    /// Returns the token itself.
     pub fn expose_secret(&self) -> &str {
         &self.0
     }
 
-    /// Constant time over equal-length input; a length mismatch is `false` at once (the
-    /// length is public).
+    /// Compares the token with a string in constant time over equal lengths.
     pub fn ct_eq(&self, other: &str) -> bool {
         ct_eq_bytes(self.0.as_bytes(), other.as_bytes())
     }
@@ -150,7 +145,7 @@ impl<'de> Deserialize<'de> for CapabilityToken {
     }
 }
 
-/// The 128-bit app-instance nonce: 32 lowercase hex characters. Not a secret, never stored.
+/// The 128-bit app-instance nonce as 32 lowercase hex characters.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct InstanceNonce(String);

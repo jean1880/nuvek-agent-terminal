@@ -18,7 +18,7 @@ const TIMELINE_LANE_HEIGHT: i32 = 22;
 const TIMELINE_LABEL_WIDTH: f64 = 84.0;
 const STRIP_BAR_HEIGHT: i32 = 10;
 
-/// Read-only summary of what a thread and its branches did.
+/// A read-only summary of what a thread and its branches did.
 pub(super) struct ActivitySummary {
     pub root: gtk4::Box,
     activity: Rc<RefCell<Activity>>,
@@ -291,7 +291,7 @@ impl ActivitySummary {
         this
     }
 
-    /// Redraw from the fold; cheap no-op when `activity.shape` is unchanged since the last refresh.
+    /// Redraws from the fold.
     pub(super) fn refresh(self: &Rc<Self>) {
         let rev = self.activity.borrow().shape;
         if self.last_revision.get() == Some(rev) {
@@ -631,7 +631,7 @@ impl ActivitySummary {
     }
 }
 
-/// A section's children, each by the key and datum it was drawn from.
+/// A section's children, each by its key and datum.
 struct Shown<K, D>(RefCell<Vec<(K, D, gtk4::Widget)>>);
 
 impl<K, D> Default for Shown<K, D> {
@@ -641,8 +641,7 @@ impl<K, D> Default for Shown<K, D> {
 }
 
 impl<K: Eq + Hash, D: PartialEq> Shown<K, D> {
-    /// Brings `parent` to `data`: a child whose datum is unchanged is left alone, a changed one
-    /// is filled again in place, and only new and gone keys add and take widgets.
+    /// Brings `parent` to `data`, touching only changed children.
     fn sync(
         &self,
         parent: &impl Children,
@@ -693,9 +692,9 @@ impl<K: Eq + Hash, D: PartialEq> Shown<K, D> {
     }
 }
 
-/// A container [`Shown`] can fill.
+/// A container a section can fill.
 trait Children {
-    /// Puts `child`, new or already in, at index `at`, which is after `after`.
+    /// Puts `child` at index `at`, after `after`.
     fn place(&self, child: &gtk4::Widget, after: Option<&gtk4::Widget>, at: usize);
     fn take(&self, child: &gtk4::Widget);
 }
@@ -727,7 +726,7 @@ impl Children for gtk4::ListBox {
     }
 }
 
-/// One turn's bar and its chips, `row` filled with `entry`.
+/// Fills `row` with one turn's bar and chips.
 fn fill_turn(row: &gtk4::Box, entry: &TurnStripEntry) {
     clear_box(row);
     row.set_tooltip_text(Some(&entry.tooltip));
@@ -942,7 +941,7 @@ fn fill_files(widget: &gtk4::Widget, datum: &FileData) {
     }
 }
 
-/// One MCP server's heading and calls, or that none were made.
+/// Fills `widget` with one MCP server's heading and calls.
 fn fill_mcp(widget: &gtk4::Box, group: Option<&McpServerGroup>) {
     clear_box(widget);
     let Some(group) = group else {
@@ -1409,8 +1408,7 @@ mod tests {
         }
     }
 
-    /// The Activity tab shows each kind of action by its coloured glyph: a chip per kind under
-    /// each turn's bar, a glyph on each step of the table, and the MCP glyph on each server.
+    /// Checks that the Activity tab shows each kind of action by its glyph.
     #[test]
     #[ignore = "native GTK layout; run alone in an isolated display"]
     fn native_the_activity_tab_shows_each_kind_by_its_glyph() {

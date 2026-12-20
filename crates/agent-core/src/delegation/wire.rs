@@ -138,7 +138,7 @@ pub struct Warning {
 }
 
 impl Warning {
-    /// Bounded to the contract's field limits.
+    /// Builds a warning with its fields bounded.
     pub fn new(code: &str, message: &str) -> Self {
         Self {
             code: super::error::truncate_bytes(code, MAX_WARNING_CODE_BYTES).to_owned(),
@@ -147,9 +147,7 @@ impl Warning {
     }
 }
 
-/// The envelope every mutating tool's output starts with,
-/// flattened into the tool's output object. Frozen at acceptance: a replay refreshes only
-/// `replayed` and `dispatch`.
+/// The envelope every mutating tool's output starts with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MutationReceipt {
     pub api_version: u32,
@@ -161,8 +159,7 @@ pub struct MutationReceipt {
     pub warnings: Vec<Warning>,
 }
 
-/// A worker's delegation status, the same 6 codes in the store, on the wire and
-/// here.
+/// A worker's delegation status code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DelegationStatusCode {
@@ -184,7 +181,7 @@ impl DelegationStatusCode {
         DelegationStatusCode::Unavailable,
     ];
 
-    /// Only `rebind_required` is left by an automatic rebind.
+    /// Returns whether an automatic rebind leaves this status.
     pub fn auto_rebind(self) -> bool {
         match self {
             DelegationStatusCode::RebindRequired => true,
@@ -599,8 +596,7 @@ fn parse_workspace(v: &Value) -> Result<WorkspaceRequest, ToolError> {
     }
 }
 
-/// `show_image`'s `images`: an array of `{path, caption?}` objects. Bounds are
-/// [`ToolRequest::validate`]'s.
+/// Parses `show_image`'s `images` array.
 fn parse_images(v: &Value) -> Result<Vec<ImageSpec>, ToolError> {
     let items = v
         .as_array()
@@ -637,9 +633,7 @@ fn parse_images(v: &Value) -> Result<Vec<ImageSpec>, ToolError> {
         .collect()
 }
 
-/// Parses one tool's arguments: shape, types and formats here, then
-/// [`ToolRequest::validate`] for bounds and cross-field rules. Every refusal is
-/// `invalid_argument` with `details.field` (or the code `validate` names).
+/// Parses one tool's arguments into a request.
 pub fn parse_request(
     tool: ToolName,
     args: &Value,
@@ -814,7 +808,7 @@ fn check_count<T>(field: &str, v: Option<&Vec<T>>, max: u32) -> Result<(), ToolE
     }
 }
 
-/// A commit-ish: no leading `-` (never an option to git), no whitespace or control characters.
+/// Checks that a base is a plain commit-ish.
 fn check_base(base: &str, limits: &Limits) -> Result<(), ToolError> {
     check_bytes("workspace.base", base, 1, limits.max_base_bytes)?;
     if base.starts_with('-') || base.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -826,7 +820,7 @@ fn check_base(base: &str, limits: &Limits) -> Result<(), ToolError> {
 pub const CALL_TIMEOUT_MS: u64 = 30_000;
 pub const CALL_SLACK_MS: u64 = 2_000;
 
-/// [`ToolRequest::call_timeout_ms`]: the one deadline every delegation client gives a call.
+/// Returns the call deadline for a request.
 pub fn call_timeout_ms(request: &ToolRequest) -> u64 {
     request.call_timeout_ms()
 }
@@ -846,8 +840,7 @@ impl ToolRequest {
         }
     }
 
-    /// Bounds and cross-field rules: a spawn's workspace for its mode, a send's
-    /// kind for its direction, read's `idempotency_key` iff `acknowledge`.
+    /// Checks a request's bounds and cross-field rules.
     pub fn validate(&self, limits: &Limits) -> Result<(), ToolError> {
         match self {
             ToolRequest::Capabilities(_) => Ok(()),
@@ -968,7 +961,7 @@ impl ToolRequest {
         }
     }
 
-    /// Mutations: spawn, send, cancel, close, and read only with a non-empty `acknowledge`.
+    /// Returns whether the request mutates state.
     pub fn is_mutating(&self) -> bool {
         match self {
             ToolRequest::Spawn(_)
@@ -983,8 +976,7 @@ impl ToolRequest {
         }
     }
 
-    /// How long a bridge waits on the supervisor for this request: a wait's own timeout (its
-    /// documented default when it names none) plus [`CALL_SLACK_MS`], else [`CALL_TIMEOUT_MS`].
+    /// Returns how long a bridge waits on the supervisor for this request.
     pub fn call_timeout_ms(&self) -> u64 {
         match self.normalised() {
             ToolRequest::Wait(WaitRequest {
@@ -995,7 +987,7 @@ impl ToolRequest {
         }
     }
 
-    /// A canonical request with every omitted optional field's documented default filled in.
+    /// Returns the canonical request with documented defaults filled in.
     pub fn normalised(&self) -> ToolRequest {
         let mut out = self.clone();
         match &mut out {
@@ -1082,8 +1074,7 @@ fn write_canonical(v: &Value, out: &mut String) {
     }
 }
 
-/// A model a profile offers (advisory). `tags`, `tier` and `best_for` come from the tag file
-/// ([`crate::model_tags`]); with none, `tags` is empty and the other two are absent.
+/// A model a profile offers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelInfo {
     pub id: String,
@@ -1130,8 +1121,7 @@ pub struct UsageWindow {
 }
 
 impl UsageWindow {
-    /// The window within its byte bounds (cut on a character boundary); a non-finite share
-    /// reads as 0 so the JSON stays valid.
+    /// Returns the window cut to its byte bounds.
     pub fn bounded(
         group: Option<&str>,
         label: &str,
@@ -1147,7 +1137,7 @@ impl UsageWindow {
     }
 }
 
-/// `capabilities.profiles[].usage`: how much of the agent's plan is left. Never the account.
+/// How much of the agent's plan is left.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageInfo {
     pub headroom: crate::model_tags::Headroom,
@@ -1161,8 +1151,7 @@ pub struct UsageInfo {
 }
 
 impl UsageInfo {
-    /// The usage of a [`Cost::Free`] profile: no quota to burn, so `ok` with no load and no
-    /// window, whatever any reading of its agent's vendor says.
+    /// Returns the usage of a free profile.
     pub fn free() -> UsageInfo {
         UsageInfo {
             headroom: crate::model_tags::Headroom::Ok,
@@ -1189,8 +1178,7 @@ pub struct ProfileControls {
     pub close: bool,
 }
 
-/// One profile in the capabilities catalogue. Its identity, status and usage fields are never
-/// dropped or shortened by truncation; only `models` is cut.
+/// One profile in the capabilities catalogue.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProfileCapabilities {
     pub profile_id: ProfileId,
@@ -1221,7 +1209,7 @@ pub struct CapabilityLimits {
 }
 
 impl CapabilityLimits {
-    /// The limits, with no processes counted ([`Self::live_processes`] is the caller's).
+    /// Builds the limits with no processes counted.
     pub fn from_limits(l: &Limits) -> Self {
         Self {
             max_task_bytes: l.max_task_bytes,
@@ -1384,8 +1372,7 @@ impl EventCategory {
     ];
 }
 
-/// The tokens and cost of one finished turn. Each is null where the agent gave no number (and,
-/// for the cost, where it is not trusted), never zero in its place.
+/// The tokens and cost of one finished turn.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TurnUsage {
     pub input_tokens: Option<u64>,
@@ -1395,8 +1382,7 @@ pub struct TurnUsage {
     pub cost_usd: Option<f64>,
 }
 
-/// A worker's usage summed over every turn it has completed, across process generations. A
-/// count sums the turns that reported it and is null when none did.
+/// A worker's usage summed over every turn it has completed.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkerUsage {
     #[serde(flatten)]
@@ -1535,9 +1521,7 @@ fn fit_value(v: &mut super::identity::ValueProvenance, max: usize) {
     }
 }
 
-/// Brings a summary within its field bounds, shortening `workspace.path` in the middle; then,
-/// should the whole still exceed [`MAX_SUMMARY_BYTES`], shortens the path, then
-/// `last_activity`, then the status paths, until it fits.
+/// Brings a summary within its field bounds.
 pub fn fit_summary(s: &mut WorkerSummary) {
     cut_chars(&mut s.name, MAX_NAME_CHARS);
     if let Some(id) = &mut s.identity {
@@ -1567,8 +1551,7 @@ pub fn fit_summary(s: &mut WorkerSummary) {
     }
 }
 
-/// `len(json(output)) + len(json_string(json(output)))`: the `structuredContent` plus the same
-/// JSON as an escaped text block.
+/// Returns the size of an output as structured content plus a text block.
 pub fn transport_cost(output: &Value) -> usize {
     let Ok(json) = serde_json::to_string(output) else {
         return usize::MAX;
@@ -1581,15 +1564,12 @@ pub(crate) fn escaped_len(s: &str) -> usize {
     serde_json::to_string(s).map_or(usize::MAX, |e| e.len())
 }
 
-/// The encoded JSON-RPC id is at most [`MAX_REQUEST_ID_BYTES`]. `false` → `-32600` with id
-/// null, the id never echoed.
+/// Returns whether an encoded JSON-RPC id is within its size limit.
 pub fn request_id_ok(encoded_id: &str) -> bool {
     encoded_id.len() <= MAX_REQUEST_ID_BYTES
 }
 
-/// The final guard: an over-budget output becomes `internal_error` with
-/// `details.reason: "output_budget"` (and `details.operation_id` when one exists). It only
-/// changes what is sent, never the stored operation.
+/// Replaces an over-budget output with an `internal_error`.
 pub fn guard_output(output: Value, operation: Option<&OperationId>) -> Result<Value, ToolError> {
     if transport_cost(&output) <= OUTPUT_BUDGET {
         return Ok(output);
@@ -1609,7 +1589,7 @@ fn cost_of(resp: &CapabilitiesResponse) -> usize {
     serde_json::to_value(resp).map_or(usize::MAX, |v| transport_cost(&v))
 }
 
-/// The transport cost of removing `v` (and one separating comma) from the serialisation.
+/// Returns the transport cost of removing `v` from the serialisation.
 fn removal_cost<T: Serialize>(v: &T, with_comma: bool) -> usize {
     let Ok(json) = serde_json::to_string(v) else {
         return 0;
@@ -1621,8 +1601,7 @@ fn removal_cost<T: Serialize>(v: &T, with_comma: bool) -> usize {
     c
 }
 
-/// One deterministic truncation step; returns the cost it removed, or `None` when nothing
-/// more may go (only the first profile, with no models, is left).
+/// Performs one truncation step and returns the cost it removed.
 fn truncation_step(resp: &mut CapabilitiesResponse) -> Option<usize> {
     if let Some(pi) = resp.profiles.iter().rposition(|p| !p.models.is_empty()) {
         let models = &mut resp.profiles[pi].models;
@@ -1639,12 +1618,7 @@ fn truncation_step(resp: &mut CapabilitiesResponse) -> Option<usize> {
     None
 }
 
-/// Deterministic: keeps Settings and catalogue order; drops the last model of the last
-/// profile that still lists one until it fits, and only then whole profiles from the end (never
-/// a profile's `usage`, nor the bounded `tag_vocabulary`);
-/// never the first profile; never shortens a profile's identity or status fields. Sets
-/// `truncated` and `omitted`. Post-condition: the response's `transport_cost` is at most
-/// [`OUTPUT_BUDGET`].
+/// Truncates a capabilities response until it fits the budget.
 pub fn truncate_capabilities(resp: &mut CapabilitiesResponse) {
     if cost_of(resp) <= OUTPUT_BUDGET {
         return;
@@ -1669,7 +1643,7 @@ pub(crate) mod fixtures {
     use super::*;
     use crate::delegation::identity::{Provenance, ValueProvenance};
 
-    /// `bytes` bytes of `c` (rounded down to whole characters).
+    /// Returns `bytes` bytes of the character `c`.
     pub(crate) fn text(c: char, bytes: usize) -> String {
         std::iter::repeat_n(c, bytes / c.len_utf8()).collect()
     }
@@ -1837,7 +1811,7 @@ pub(crate) mod fixtures {
         }
     }
 
-    /// 32 profiles, 64 models each with 8 efforts, every string at its byte cap.
+    /// Builds a capabilities response with every field at its cap.
     pub(crate) fn maximal_catalogue(c: char) -> CapabilitiesResponse {
         let modes: Vec<ModeAdmission> = TaskMode::ALL
             .into_iter()
@@ -1953,8 +1927,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// One deadline for every client: a wait's own timeout (its default when it names none)
-    /// plus the slack, everything else the fixed call deadline.
+    /// Tests that a call waits its own timeout plus the slack.
     #[test]
     fn a_call_waits_its_own_timeout_plus_the_slack() {
         let limits = Limits::default();
@@ -2007,8 +1980,7 @@ mod tests {
         );
     }
 
-    /// `EventCategory::ALL` is hand-maintained: `next` has no wildcard, so a new category does not
-    /// compile until it is walked, and the walk must equal `ALL`.
+    /// Tests that `EventCategory::ALL` matches the variants.
     #[test]
     fn event_category_all_is_exhaustive() {
         use EventCategory::*;
@@ -2560,8 +2532,7 @@ mod tests {
         r.profiles.iter().map(|p| p.models.len()).sum()
     }
 
-    /// The real MCP response: a JSON-RPC result carrying `structuredContent` and the same JSON
-    /// as a text block, under the largest allowed request id.
+    /// Returns the length of the real MCP response for an output.
     fn mcp_response_len(output: &Value) -> usize {
         let text = serde_json::to_string(output).expect("ser");
         let id = "i".repeat(MAX_REQUEST_ID_BYTES - 2);

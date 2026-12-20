@@ -3,7 +3,7 @@ use rusqlite::params;
 
 use super::{redact, Result, Store, StoreError};
 
-/// One unsent comment.
+/// One unsent review comment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewDraft {
     pub path: String,
@@ -17,8 +17,7 @@ pub struct ReviewDraft {
 }
 
 impl ReviewDraft {
-    /// The draft as it is stored: its quote redacted whole (a secret split over two lines is
-    /// whole there), then split back into lines, and its note redacted.
+    /// Returns the draft as it is stored, redacted.
     pub fn redacted(&self) -> ReviewDraft {
         ReviewDraft {
             quoted: if self.quoted.is_empty() {
@@ -32,14 +31,13 @@ impl ReviewDraft {
     }
 }
 
-/// The quote's lines from its stored text. A quote is never empty (a draft with none is refused
-/// on write), so an empty text is one empty line, as a blank context line is.
+/// Splits a stored quote into lines.
 fn split_lines(text: &str) -> Vec<String> {
     text.split('\n').map(str::to_owned).collect()
 }
 
 impl Store {
-    /// `thread`'s unsent review comments, by path, then line, then the order they were made.
+    /// Returns a thread's unsent review comments.
     pub fn review_drafts(&self, thread: &str) -> Result<Vec<ReviewDraft>> {
         let mut stmt = self.conn.prepare(
             "SELECT path, side, start_line, end_line, quoted, note, diff_base, created_at
@@ -81,10 +79,7 @@ impl Store {
         Ok(out)
     }
 
-    /// Makes `drafts` the whole of `thread`'s unsent review, in one transaction: an empty list
-    /// deletes it (a review sent or discarded). Each draft is redacted before it is written. A
-    /// draft with no line (a start of 0, an end before its start, or no quoted line) refuses the
-    /// whole write.
+    /// Replaces a thread's unsent review with `drafts` in one transaction.
     pub fn replace_review_drafts(&self, thread: &str, drafts: &[ReviewDraft]) -> Result<()> {
         if let Some(bad) = drafts
             .iter()

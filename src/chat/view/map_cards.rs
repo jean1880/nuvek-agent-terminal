@@ -14,7 +14,7 @@ use super::activity_panel::{
 use super::background::kind_text;
 use super::model::task_name;
 
-/// How a finished card ended, for its outline.
+/// How a finished card ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum End {
     Well,
@@ -44,14 +44,13 @@ pub(super) struct Spec {
 }
 
 impl Spec {
-    /// Whether the card glows: at work, and not waiting on the user.
+    /// Returns whether the card glows.
     pub fn glows(&self) -> bool {
         self.live && !self.waiting
     }
 }
 
-/// Whether branch `t` waits on the user: a request of its own is open, or the view says so
-/// (`waiting`: sub-agents' and workers' ids).
+/// Returns whether branch `t` waits on the user.
 fn waits(a: &Activity, t: TrackId, waiting: &HashSet<String>) -> bool {
     waiting.contains(&a.tracks[t].key) || a.open_needs().any(|(_, n)| n.track == t)
 }
@@ -100,7 +99,7 @@ fn track_spec(a: &Activity, t: TrackId, waiting: &HashSet<String>) -> Spec {
     }
 }
 
-/// `live`: still listed. One that no longer is has finished; how is not reported.
+/// Builds the card spec for a background task.
 fn task_spec(listed: &PanelTask, live: bool) -> Spec {
     let who = task_name(&listed.task);
     let kind = kind_text(listed.task.kind);
@@ -121,9 +120,7 @@ fn task_spec(listed: &PanelTask, live: bool) -> Spec {
     }
 }
 
-/// The cards there are now: the branches at work, in the order they started, then the background
-/// tasks, then those of `gone` (tasks no longer listed). A finished branch or task has one only
-/// while its card is `held`: what finished before it had a card never gets one.
+/// Returns the cards there are now.
 pub(super) fn specs(
     a: &Activity,
     tasks: &[PanelTask],
@@ -144,8 +141,7 @@ pub(super) fn specs(
         .collect()
 }
 
-/// One card: a button that opens what it stands for, or, when there is nothing to open, a plain
-/// card that still takes the focus.
+/// One card, a button or a plain card.
 pub(super) struct LiveCard {
     pub key: Key,
     openable: bool,
@@ -205,8 +201,7 @@ impl LiveCard {
         })
     }
 
-    /// Draws `spec`. True when the card just became finished, and its beat begins. One that no
-    /// longer is takes back a bubble-out that had begun.
+    /// Draws `spec` and returns whether the card just finished.
     fn fill(&self, spec: &Spec) -> bool {
         if self.label.text() != spec.line {
             self.label.set_label(&spec.line);
@@ -266,7 +261,7 @@ impl LiveCards {
         })
     }
 
-    /// Keeps the background tasks for the next [`Self::update`]. True when they changed.
+    /// Keeps the background tasks and returns whether they changed.
     pub fn set_tasks(&self, tasks: Vec<PanelTask>) -> bool {
         if *self.tasks.borrow() == tasks {
             return false;
@@ -280,12 +275,12 @@ impl LiveCards {
         true
     }
 
-    /// A background task that is no longer listed and still has its card.
+    /// Returns a background task that is no longer listed and still has its card.
     pub fn ended_task(&self, key: &TaskKey) -> Option<PanelTask> {
         self.gone.borrow().iter().find(|t| t.key() == *key).cloned()
     }
 
-    /// Keeps who waits on the user for the next [`Self::update`]. True when that changed.
+    /// Keeps who waits on the user and returns whether that changed.
     pub fn set_waiting(&self, waiting: HashSet<String>) -> bool {
         if *self.waiting.borrow() == waiting {
             return false;
@@ -294,8 +289,7 @@ impl LiveCards {
         true
     }
 
-    /// Draws the cards there are now. One already shown stays the widget it is, so it keeps the
-    /// focus and its glow does not start over.
+    /// Draws the cards there are now.
     pub fn update(self: &Rc<Self>, a: &Activity) {
         let old = self.cards.borrow().clone();
         let held: HashSet<Key> = old.iter().map(|c| c.key.clone()).collect();
@@ -356,8 +350,7 @@ impl LiveCards {
         }
     }
 
-    /// Moves the focus from card `at` of `cards`, which is leaving, to the one before it, else
-    /// the one after, else wherever the Map says.
+    /// Moves the focus off the leaving card at `at`.
     fn focus_neighbour(&self, cards: &[Rc<LiveCard>], at: usize) {
         let gone: Vec<bool> = (0..cards.len()).map(|i| i == at).collect();
         match focus_after_removal(&gone, at) {
@@ -368,7 +361,7 @@ impl LiveCards {
         }
     }
 
-    /// Takes a finished card off; the ones under it close up.
+    /// Takes a finished card off.
     fn retire(&self, card: &LiveCard) {
         let cards = self.cards.borrow().clone();
         let Some(at) = cards.iter().position(|c| std::ptr::eq(c.as_ref(), card)) else {
@@ -455,8 +448,7 @@ mod tests {
         assert!(cards[0].glows());
     }
 
-    /// What finished has a card only while it had one, says how it ended, and is not counting
-    /// down while it waits on the user.
+    /// Checks that a finished card says how it ended and a waiting one is not counted down.
     #[test]
     fn a_finished_card_says_how_it_ended_and_a_waiting_one_is_not_counted_down() {
         let mut a = Activity::new();
@@ -508,8 +500,7 @@ mod tests {
         assert_eq!(cards[1].end, None);
     }
 
-    /// A running branch's card glows in its kind's colour on the Map, with its state in its
-    /// name; the rows above keep its history when it ends.
+    /// Checks that a running branch's card glows on the Map.
     #[test]
     #[ignore = "native GTK layout; run alone in an isolated display"]
     fn native_a_running_branch_glows_on_the_map() {
@@ -601,7 +592,7 @@ mod tests {
         window.destroy();
     }
 
-    /// The desktop's animations off until dropped, a failed test included.
+    /// Turns the desktop's animations off until dropped.
     struct AnimationsOff(gtk4::Settings, bool);
 
     impl AnimationsOff {
@@ -619,8 +610,7 @@ mod tests {
         }
     }
 
-    /// The focus on a card that leaves moves to the one before it, else the one after, else to
-    /// the rows; a card waiting on the user stays, and with animations off nothing bubbles.
+    /// Checks that a leaving card hands its focus on and a waiting one stays.
     #[test]
     #[ignore = "native GTK; run alone in an isolated display"]
     fn native_a_leaving_map_card_hands_its_focus_on_and_a_waiting_one_stays() {

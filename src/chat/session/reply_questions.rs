@@ -20,8 +20,7 @@ pub(super) struct ReplyTurn {
     nested: HashSet<String>,
 }
 
-/// Why no chips were offered: something about the turn, or something about the reply. Nothing
-/// is allocated to say it.
+/// Why no chips were offered.
 #[derive(Clone, Copy)]
 pub(super) enum Why {
     Turn(&'static str),
@@ -86,8 +85,7 @@ impl ReplyTurn {
         }
     }
 
-    /// Makes `item` the message being written; true when text for it should be taken. A message
-    /// that is already the current one keeps its text.
+    /// Makes `item` the message being written and returns whether text for it should be taken.
     fn open(&mut self, item: Option<&str>, content: bool) -> bool {
         let Some(item) = item else {
             return content && self.item.is_some();
@@ -149,8 +147,7 @@ impl ReplyTurn {
 }
 
 impl Inner {
-    /// The `TurnCompleted` hook: offers quick replies under the reply when it ends in a question
-    /// with choices. Called after the event reached the view, so the chips follow the reply.
+    /// Offers quick replies under the reply when it ends in a question with choices.
     pub(super) fn offer_reply_question(&self, env: &Envelope) {
         let Event::TurnCompleted { state, .. } = &env.event else {
             return;
@@ -394,7 +391,7 @@ mod session_tests {
         (session, seen, store, thread)
     }
 
-    /// One turn: the reply `text` as an assistant message, then the turn ends in `state`.
+    /// Runs one turn with the reply `text` as an assistant message.
     fn run_turn(session: &ChatSession, text: &str, state: TurnState, native_question: bool) {
         let emit = |e: Envelope| session.inner.emit(e);
         emit(Envelope::new(Event::TurnStarted { model: None }));
@@ -517,7 +514,7 @@ mod session_tests {
         });
     }
 
-    /// The offer reaches the view but not the store, so a reopened thread never shows it again.
+    /// Checks that an offer reaches the view but is never stored.
     #[test]
     fn an_offer_is_delivered_but_never_stored() {
         in_loop(|ctx| {

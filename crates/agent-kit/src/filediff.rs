@@ -20,18 +20,14 @@ pub struct TurnBase {
     pub rev: String,
 }
 
-/// The newest checkpoint commit of tab `key`, if it has one. The baseline when a checkpoint
-/// attempt reports "unchanged since the last one": that checkpoint already is the state.
+/// Returns the newest checkpoint commit of tab `key`, if any.
 pub fn latest_commit(entries: &[RefEntry], key: u64) -> Option<String> {
     checkpoints_of(entries, key)
         .last()
         .map(|(_, entry)| entry.commit.clone())
 }
 
-/// Takes the baseline for a turn about to start, in the repository containing `dir`.
-/// `Ok(None)`: not a repository. With `keep_ref` the state is recorded as the tab's next
-/// checkpoint (so it survives, and the 7-day / 50-per-tab pruning applies to it); without, as a
-/// tree only. Blocking.
+/// Takes the baseline for a turn about to start in the repository containing `dir`.
 pub fn take_turn_base(
     dir: &Path,
     key: u64,
@@ -74,9 +70,7 @@ pub struct RepoFile {
     pub abs: PathBuf,
 }
 
-/// `path` (absolute, or relative to `toplevel`) as a file inside `toplevel`. Refuses `..`, a path
-/// outside the root, a symlinked directory on the way, and a symlink as the file itself. The file
-/// need not exist (a deleted file is still a file of the repository), but its directory must.
+/// Resolves `path` as a file inside `toplevel`.
 pub fn resolve(toplevel: &Path, path: &str) -> Result<RepoFile, String> {
     let root = toplevel
         .canonicalize()
@@ -138,13 +132,12 @@ impl Side {
     }
 }
 
-/// Whether `rev` is a plain object id (hex, non-empty). Anything else is refused before it can
-/// reach git, where a leading `-` would read as an option.
+/// Returns whether `rev` is a plain object id.
 pub fn is_object_id(rev: &str) -> bool {
     !rev.is_empty() && rev.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// The content of `rel` in `rev`, which must be an object id ([`is_object_id`]). Blocking.
+/// Reads the content of `rel` at the object id `rev`.
 pub fn file_at_rev(toplevel: &Path, rev: &str, rel: &Path) -> Result<Side, String> {
     if !is_object_id(rev) {
         return Err("Not a commit id".to_owned());
@@ -194,13 +187,12 @@ pub enum FileDiff {
     TooLarge,
 }
 
-/// Whether `bytes` look like binary data (git's own test: a NUL in the first 8000 bytes).
+/// Returns whether `bytes` look like binary data.
 pub fn is_binary(bytes: &[u8]) -> bool {
     bytes[..bytes.len().min(8000)].contains(&0)
 }
 
-/// The working file's content. Opened without following a link or waiting on a FIFO, judged on
-/// the open handle, and read no further than the cap.
+/// Reads the working file's content.
 pub fn read_working(file: &RepoFile) -> Result<Side, String> {
     use std::io::Read;
     let failed = |e: std::io::Error| format!("Could not read the file: {e}");
@@ -240,8 +232,7 @@ pub fn read_working(file: &RepoFile) -> Result<Side, String> {
     Ok(Side::Bytes(bytes))
 }
 
-/// `path`'s bytes when it is a file of at most `max` bytes, else `None`. The size is checked
-/// before reading and the read itself is bounded, so a huge (or growing) file is never loaded.
+/// Reads `path` when it is a file of at most `max` bytes.
 fn read_capped(path: &Path, max: usize) -> Option<Vec<u8>> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
@@ -313,19 +304,12 @@ pub struct Shown {
     pub root: Option<PathBuf>,
 }
 
-/// The diff of a file-change item whose tool input is `input`. With a `base`, each named file is
-/// compared against it; when there is none, or git cannot answer for one of the files, the whole
-/// diff is the agent's own edit instead. `Err` when the input names no file edit at all.
-/// Blocking when a base is given.
+/// Builds the diff of a file-change item from its tool input.
 pub fn shown_for_item(base: Option<&TurnBase>, input: &serde_json::Value) -> Result<Shown, String> {
     shown_for_item_in(base, input, None)
 }
 
-/// The diff of a file-change item whose tool input is `input`. With a `base`, each named file is
-/// compared against it; when there is none, or git cannot answer for one of the files, the whole
-/// diff is the agent's own edit instead, falling back to on-disk inspection for newly created or
-/// untracked files. `Err` when the input names no file edit at all.
-/// Blocking when a base is given.
+/// Builds the diff of a file-change item from its tool input, inspecting disk for new files.
 pub fn shown_for_item_in(
     base: Option<&TurnBase>,
     input: &serde_json::Value,
@@ -466,8 +450,7 @@ pub fn shown_for_item_in(
     })
 }
 
-/// The diff of a file-change item on another machine: the agent's own edit only. Pure: it never
-/// looks at this machine's disk or git, since every path in it names a file there.
+/// Builds the diff of a file-change item on another machine from the agent's own edit.
 pub fn agent_edit_only(input: &serde_json::Value) -> Result<Shown, String> {
     let mut files = editdiff::paths_from_input(input);
     let preview = editdiff::preview_from_input(input);
@@ -499,8 +482,7 @@ pub fn agent_edit_only(input: &serde_json::Value) -> Result<Shown, String> {
     })
 }
 
-/// Where temp files go: `$XDG_RUNTIME_DIR/agent-terminal/diff`. `None` without a runtime
-/// directory (there is no private place to put them, and `/tmp` is not one).
+/// Returns where temp files go.
 pub fn temp_root(xdg_runtime_dir: Option<&str>) -> Option<PathBuf> {
     let base = xdg_runtime_dir.filter(|d| Path::new(d).is_absolute())?;
     Some(Path::new(base).join("agent-terminal").join("diff"))
@@ -513,8 +495,7 @@ fn private_dir(path: &Path) -> std::io::Result<()> {
         .create(path)
 }
 
-/// Writes `content` as `<root>/<unique>/<name>`: the directory `0700`, the file `0600`, the
-/// original file name kept so the tool can pick syntax from it. Returns the file's path.
+/// Writes `content` as `<root>/<unique>/<name>` and returns the file's path.
 pub fn write_temp_old(root: &Path, name: &OsStr, content: &[u8]) -> std::io::Result<PathBuf> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -541,8 +522,7 @@ pub fn write_temp_old(root: &Path, name: &OsStr, content: &[u8]) -> std::io::Res
     Ok(file)
 }
 
-/// Removes temp directories under `root` not touched for `max_age` (`Duration::ZERO`: all of
-/// them). Run at start-up and exit; best effort. Returns how many were removed.
+/// Removes temp directories under `root` not touched for `max_age` and returns how many.
 pub fn sweep_temp(root: &Path, max_age: Duration) -> usize {
     let Ok(entries) = std::fs::read_dir(root) else {
         return 0;
@@ -562,8 +542,7 @@ pub fn sweep_temp(root: &Path, max_age: Duration) -> usize {
     removed
 }
 
-/// Removes the temp directories this process made (named `<pid>-<n>`). Run at exit: another
-/// instance's files, which a tool of its own may have open, are left to the age sweep.
+/// Removes the temp directories this process made and returns how many.
 pub fn remove_own_temp(root: &Path) -> usize {
     let prefix = format!("{}-", std::process::id());
     let Ok(entries) = std::fs::read_dir(root) else {
@@ -1090,8 +1069,7 @@ mod tests {
 mod remote_tests {
     use super::*;
 
-    /// A remote edit shows the agent's own diff, and never this machine's file at that path: one
-    /// that exists here, in a repository, is not read.
+    /// Tests that a remote edit shows only the agent's own diff.
     #[test]
     fn a_remote_edit_shows_only_the_agents_own_diff() {
         let dir = tempfile::tempdir().unwrap();

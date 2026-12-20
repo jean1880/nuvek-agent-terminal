@@ -41,8 +41,7 @@ pub struct DemoBackend {
     me: RefCell<Weak<DemoBackend>>,
 }
 
-/// The demo backend. Connect it to a view with [`DemoBackend::connect`] after building the view
-/// (`ChatView::new` takes the backend, and the backend needs the view's sink).
+/// Builds the demo backend.
 pub fn demo_backend() -> Rc<DemoBackend> {
     let b = Rc::new(DemoBackend {
         sink: RefCell::new(None),
@@ -93,8 +92,7 @@ impl DiffSource for DemoDiffs {
     }
 }
 
-/// Supplies in-memory diffs and optional deterministic review disclosures. A scene is part
-/// of the fixture, not interaction with a real session: `diff`, `workers`, `usage`, or `queue`.
+/// Supplies in-memory diffs and demo scenes to a view.
 pub fn configure_demo_view(view: &ChatView) {
     view.set_diff_source(Rc::new(DemoDiffs));
     let Ok(scene) = std::env::var("AGENT_TERMINAL_DEMO_SCENE") else {
@@ -121,7 +119,7 @@ pub fn configure_demo_view(view: &ChatView) {
     });
 }
 
-/// A fixed model list for `--chat-demo`: both agents, with an agy route to Claude models.
+/// A fixed model list for the chat demo.
 pub struct DemoModels;
 
 impl DemoModels {
@@ -186,8 +184,7 @@ impl ModelSource for DemoModels {
     fn disconnect(&self, _id: u64) {}
 }
 
-/// Static account and quota data for `--chat-demo`: one agent in the amber, one in the red. The
-/// `usage` scene also shows Codex still loading, its probe never ending.
+/// Builds static account and quota data for the chat demo.
 pub fn demo_account_status() -> Rc<AccountStatus> {
     let status = Rc::new(AccountStatus::new());
     observe_demo_quota(&status);
@@ -197,7 +194,7 @@ pub fn demo_account_status() -> Rc<AccountStatus> {
     status
 }
 
-/// Feeds `status` the demo's accounts and quota windows (Claude and agy).
+/// Feeds `status` the demo's accounts and quota windows.
 pub fn observe_demo_quota(status: &AccountStatus) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -373,8 +370,7 @@ impl DemoBackend {
         });
     }
 
-    /// Every envelope the script emits, in order and at once (for replay): a thread with a
-    /// gauge, sub-agents, a plan, and an approval and a question left open.
+    /// Returns every envelope the demo script emits.
     #[cfg(test)]
     pub fn script_envelopes() -> Vec<Envelope> {
         script()
@@ -386,7 +382,7 @@ impl DemoBackend {
             .collect()
     }
 
-    /// `n` mixed stored items for [`ChatView::replay`], for the transcript stress test.
+    /// Builds `n` mixed stored items for replay.
     pub fn stress_history(n: usize) -> Vec<Envelope> {
         (0..n).flat_map(stress_item).collect()
     }
@@ -1146,7 +1142,7 @@ fn script() -> Vec<Step> {
     s
 }
 
-/// Reproducible worker-wait scene with no processes, accounts or filesystem changes.
+/// Builds the diff review demo script.
 fn diff_review_script() -> Vec<Step> {
     vec![
         Step::Emit(Envelope::new(Event::TurnStarted { model: None })),
@@ -1162,9 +1158,7 @@ fn diff_review_script() -> Vec<Step> {
     ]
 }
 
-/// `AGENT_TERMINAL_DEMO_SCENE=requests`: a Codex turn stopped on a permission request, a form
-/// and a sign-in link, each left open to read and try. `requests-risky` swaps the request for
-/// one that reaches the whole filesystem and one the card cannot read, for the same review.
+/// Builds the requests demo scene.
 fn requests_script(risky: bool) -> Vec<Step> {
     use agent_core::form::{ChoiceOption, FieldInput, Form, FormField};
     let options = |labels: &[&str]| -> Vec<ChoiceOption> {
@@ -1391,8 +1385,7 @@ fn requests_script(risky: bool) -> Vec<Step> {
     s
 }
 
-/// `AGENT_TERMINAL_DEMO_SCENE=queue`: a turn still running, two prompts waiting behind it
-/// (one long), and the reply growing above them. The queue stays pinned under the reply.
+/// Builds the queue demo scene.
 fn queue_script() -> Vec<Step> {
     let queued = |id: &str, text: &str| {
         [
@@ -1438,8 +1431,7 @@ fn queue_script() -> Vec<Step> {
     s
 }
 
-/// A generated test image (a gradient in `hue`), stored like a user's: no file of the user's is
-/// ever read. `None` when there is no blob store (no data folder).
+/// Builds a generated test image with the given hue.
 fn demo_image(
     width: u32,
     height: u32,
@@ -1474,10 +1466,7 @@ fn demo_image(
     }
 }
 
-/// `AGENT_TERMINAL_DEMO_SCENE=images`: every place an image appears. A message with one image and
-/// text, one with four images alone, a queued one, a tool that read an image (thumbnails in its
-/// header), an image the agent showed below its `show_image` card, and an image whose file is
-/// gone.
+/// Builds the images demo scene.
 fn images_script() -> Vec<Step> {
     use agent_core::attachment::{user_message_input, AttachmentKind, AttachmentRef, Origin};
     let img = |w, h, hue, name: Option<&str>, origin| demo_image(w, h, hue, name, origin);
@@ -1611,9 +1600,7 @@ fn images_script() -> Vec<Step> {
     s
 }
 
-/// `AGENT_TERMINAL_DEMO_SCENE=git`: a Claude turn stopped on git and GitHub CLI approvals, each
-/// read as its operation: a commit with a heredoc message, a plain push, a force push and a pull
-/// request.
+/// Builds the git demo scene.
 fn git_script() -> Vec<Step> {
     let ask = |id: &str, command: &str| {
         Step::Emit(
@@ -1658,7 +1645,7 @@ fn git_script() -> Vec<Step> {
     ]
 }
 
-/// The queue scene's envelopes at once (tests).
+/// Returns the queue scene's envelopes at once.
 #[cfg(test)]
 pub fn queue_envelopes() -> Vec<Envelope> {
     queue_script()
@@ -1724,7 +1711,7 @@ fn codex_worker_script() -> Vec<Step> {
     ]
 }
 
-/// One stress item (several envelopes): user, assistant, tool and reasoning in rotation.
+/// Builds one stress item.
 fn stress_item(i: usize) -> Vec<Envelope> {
     let id = format!("s{i}");
     match i % 4 {
@@ -1763,7 +1750,7 @@ fn stress_item(i: usize) -> Vec<Envelope> {
     }
 }
 
-/// `agent-terminal --chat-demo`: a window holding only a [`ChatView`] on the demo backend.
+/// Runs the chat demo window.
 pub fn run() -> glib::ExitCode {
     let app = adw::Application::builder()
         .application_id("ca.nuvek.AgentTerminal.ChatDemo")
@@ -1823,8 +1810,7 @@ pub fn run() -> glib::ExitCode {
     app.run_with_args(&[argv0])
 }
 
-/// Whether the window should run on [`seed_demo_threads`]' store (`AGENT_TERMINAL_DEMO_THREADS`
-/// set and not blank). Tests always run on an in-memory store of their own.
+/// Returns whether the window should run on the seeded demo threads.
 #[cfg(not(test))]
 pub fn demo_threads_requested() -> bool {
     std::env::var("AGENT_TERMINAL_DEMO_THREADS").is_ok_and(|v| !v.trim().is_empty())
@@ -1875,11 +1861,7 @@ const DEMO_THREADS: [(Driver, &str, &str, i64); 7] = [
     ),
 ];
 
-/// Fills an empty (in-memory) store with [`DEMO_THREADS`]. Each has its agent's provider thread
-/// but no native session (nothing to import from the real home) and no events: opening any of
-/// them plays the demo script live ([`play_demo`]). The provider thread is not made active,
-/// which would date the thread "now"; the sidebar takes the agent from it all the same. Folders
-/// are under `home`, so the sidebar shows them as `~/projects/…`.
+/// Fills an empty store with the demo threads.
 pub fn seed_demo_threads(
     store: &agent_kit::store::Store,
     home: &str,
@@ -1899,15 +1881,13 @@ thread_local! {
     static PLAYING: RefCell<Vec<Rc<DemoBackend>>> = const { RefCell::new(Vec::new()) };
 }
 
-/// In the demo window, the backend a thread's view runs on in place of an agent session (no
-/// thread starts an agent; the app's own probes still run); `None` in the real one.
+/// Returns the backend a demo thread's view runs on, if any.
 #[cfg(not(test))]
 pub fn demo_thread_backend() -> Option<Rc<DemoBackend>> {
     demo_threads_requested().then(demo_backend)
 }
 
-/// Plays the demo script live into `sink`, the view `backend` drives, and keeps the backend for
-/// the life of the process.
+/// Plays the demo script live into `sink`.
 pub fn play_demo(backend: Rc<DemoBackend>, sink: EnvelopeSink) {
     backend.connect(sink);
     backend.play_script();
@@ -1918,7 +1898,7 @@ pub fn play_demo(backend: Rc<DemoBackend>, sink: EnvelopeSink) {
 mod tests {
     use super::*;
 
-    /// Every approval in the git scene gets a reading, and only the force push is warned about.
+    /// Checks that the git scene reads every command.
     #[test]
     fn the_git_scene_reads_every_command() {
         use crate::chat::view::model::{Body, Transcript};
@@ -1943,8 +1923,7 @@ mod tests {
         }
     }
 
-    /// The request scenes leave a permission request, a form and a link open, all answerable,
-    /// and the risky variant's unreadable request is still only refusable.
+    /// Checks that the requests scenes leave every card open and answerable.
     #[test]
     fn the_requests_scenes_leave_every_card_open_and_answerable() {
         use crate::chat::view::model::{Body, FormState, Transcript};
@@ -1999,8 +1978,7 @@ mod tests {
         );
     }
 
-    /// The demo store lists every demo thread, newest first, with the scripted one on top (it
-    /// plays live, so it stores nothing); folders sit under the given home.
+    /// Checks that the demo store lists every demo thread.
     #[test]
     fn the_demo_store_lists_the_demo_threads() {
         let store = agent_kit::store::Store::open_in_memory().expect("store");

@@ -76,15 +76,7 @@ struct Bounded<'a> {
     cut: Option<Trim>,
 }
 
-/// The tail of `raw` worth processing: whole lines, at most `RAW_CHARS_FACTOR` times the
-/// character cap and twice the line cap in line breaks (the strip can add breaks, so there is a
-/// margin). The tail is found from the end, reading only what it keeps; counting what came off
-/// the front is one fast pass over it afterwards.
-///
-/// Redaction works line by line and matches prefixes, auth schemes and key names, so a line cut
-/// in the middle can leave a secret with nothing to recognise it by. The rest of a cut line is
-/// therefore dropped, up to its break, and only the whole lines after it are kept. A window with
-/// no break after the cut (one enormous line) keeps nothing.
+/// Returns the tail of `raw` worth processing, as whole lines.
 fn bound_raw(raw: &str, caps: Caps) -> Bounded<'_> {
     let max_chars = caps.max_chars.max(1).saturating_mul(RAW_CHARS_FACTOR);
     let max_breaks = caps.max_lines.max(1).saturating_mul(2);
@@ -143,7 +135,7 @@ fn bound_raw(raw: &str, caps: Caps) -> Bounded<'_> {
     }
 }
 
-/// Whether `head` leaves a PEM block open: its last BEGIN line has no END line after it.
+/// Returns whether `head` leaves a PEM block open.
 fn opens_pem_block(head: &str) -> bool {
     match (head.rfind(PEM_BEGIN), head.rfind(PEM_END)) {
         (Some(begin), Some(end)) => begin > end,
@@ -152,11 +144,7 @@ fn opens_pem_block(head: &str) -> bool {
     }
 }
 
-/// `raw` as a fenced, redacted, size-capped block, or `None` when it holds nothing but blanks.
-///
-/// Order matters: the text is first bounded to its tail (a selection can be a whole scrollback),
-/// then control bytes go, then redaction sees every kept line whole, and only then is the head
-/// cut, so a cap can never split a secret that redaction would have caught.
+/// Formats `raw` as a fenced, redacted, size-capped block, or `None` when blank.
 pub fn format_excerpt(raw: &str, source: Source, caps: Caps) -> Option<Excerpt> {
     let label = source.label();
     let Bounded {
@@ -233,8 +221,7 @@ pub fn format_excerpt(raw: &str, source: Source, caps: Caps) -> Option<Excerpt> 
     })
 }
 
-/// `cut`, moved forward to the end of the mask it falls inside (`****` and up to four characters,
-/// or a PEM marker), so a tail never starts with half a mask that `count_masks` would miss.
+/// Moves `cut` forward past the mask it falls inside.
 fn snap_past_mask(chars: &[char], cut: usize) -> usize {
     const PEM: &str = "[REDACTED PEM BLOCK]";
     let at = |s: usize, pat: &str| {
@@ -263,9 +250,7 @@ fn snap_past_mask(chars: &[char], cut: usize) -> usize {
     snapped.min(chars.len())
 }
 
-/// Masks the redaction added to the last `kept` lines of the text. Line by line when redaction
-/// kept the line count (so masks in the cut-off head do not count); otherwise all it added, but
-/// never more than `body` shows.
+/// Counts the masks redaction added to the last `kept` lines.
 fn masked_in_kept(clean: &str, redacted: &str, kept: usize, body: &str) -> usize {
     let before: Vec<&str> = clean.lines().collect();
     let after: Vec<&str> = redacted.lines().collect();
@@ -285,9 +270,7 @@ fn masked_in_kept(clean: &str, redacted: &str, kept: usize, body: &str) -> usize
     delta.min(count_masks(body))
 }
 
-/// `text` without terminal control: escape sequences (CSI, OSC, and the short forms), C0 and C1
-/// controls other than newline and tab, and bidirectional overrides. A carriage return becomes a
-/// line break (CRLF is one), so text an overwrite would hide stays visible, as its own line.
+/// Returns `text` without terminal control sequences and bidirectional overrides.
 pub fn strip_controls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut it = text.chars().peekable();
@@ -339,7 +322,7 @@ fn skip_escape(it: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     }
 }
 
-/// A CSI body: parameters and intermediates up to its final byte (0x40 to 0x7e).
+/// Skips the body of a CSI sequence.
 fn skip_csi(it: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     for c in it.by_ref() {
         if ('\u{40}'..='\u{7e}').contains(&c) {
@@ -348,7 +331,7 @@ fn skip_csi(it: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     }
 }
 
-/// A string sequence's body, up to BEL or ST (ESC \ or the 8-bit one).
+/// Skips the body of a string sequence.
 fn skip_osc(it: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     while let Some(c) = it.next() {
         match c {
@@ -364,7 +347,7 @@ fn skip_osc(it: &mut std::iter::Peekable<std::str::Chars<'_>>) {
     }
 }
 
-/// The lines of `text` without leading or trailing blank ones, trailing spaces kept as they are.
+/// Returns the lines of `text` without leading or trailing blank ones.
 fn trim_blank_edges(text: &str) -> Vec<&str> {
     let mut lines: Vec<&str> = text.lines().collect();
     while lines.last().is_some_and(|l| l.trim().is_empty()) {
@@ -377,7 +360,7 @@ fn trim_blank_edges(text: &str) -> Vec<&str> {
     lines.split_off(first)
 }
 
-/// Masks in `text`: this crate's `****` convention and a PEM block's marker.
+/// Counts the masks in `text`.
 fn count_masks(text: &str) -> usize {
     text.matches("****").count() + text.matches("[REDACTED PEM BLOCK]").count()
 }
@@ -386,25 +369,19 @@ pub const LAST_OUTPUT_SCAN_ROWS: usize = 1_000;
 pub const LAST_OUTPUT_FALLBACK_LINES: usize = 60;
 const PROMPT_PREFIX_MAX: usize = 64;
 
-/// Which lines above the cursor are the last command's output, from [`last_output_range`].
+/// Which lines above the cursor are the last command's output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LastOutput {
     pub range: std::ops::Range<usize>,
     pub fell_back: bool,
 }
 
-/// The prompt the cursor sits at, from `before_cursor` (the cursor row's text up to the cursor,
-/// as the terminal gives it, so wide glyphs, combining marks and tabs are already resolved):
-/// without trailing blanks, cut after its first prompt sign (`$`, `#`, `%`, `>`, `❯` or `»`
-/// followed by a blank), so a command typed after it is not part of it, and bounded to
-/// [`PROMPT_PREFIX_MAX`] characters. `None` when nothing is left (a blank line, a cursor in
-/// column 0).
+/// Returns the prompt the cursor sits at, from the cursor row's text.
 pub fn prompt_prefix(before_cursor: &str) -> Option<&str> {
     prompt(before_cursor).map(|(prefix, _)| prefix)
 }
 
-/// [`prompt_prefix`], and whether it ends at its prompt sign: such a prefix only matches a line
-/// whose next character is a blank, or that ends there.
+/// Returns the prompt prefix and whether it ends at its prompt sign.
 fn prompt(before_cursor: &str) -> Option<(&str, bool)> {
     let mut prefix = before_cursor.trim_end();
     let mut at_sign = false;
@@ -425,9 +402,7 @@ fn prompt(before_cursor: &str) -> Option<(&str, bool)> {
     (!prefix.trim().is_empty()).then_some((prefix, at_sign))
 }
 
-/// Whether `row` starts with the prompt `prefix`. A prefix that ends at its prompt sign must be
-/// followed by a blank or the end of the line, so with a `$ ` prompt an output line such as
-/// `$PATH`, `#include`, `>>>` or `>quote` is not taken for one.
+/// Returns whether `row` starts with the prompt `prefix`.
 fn starts_with_prompt(row: &str, prefix: &str, at_sign: bool) -> bool {
     let Some(rest) = row.strip_prefix(prefix) else {
         return false;
@@ -435,17 +410,7 @@ fn starts_with_prompt(row: &str, prefix: &str, at_sign: bool) -> bool {
     !at_sign || rest.chars().next().is_none_or(char::is_whitespace)
 }
 
-/// The last command's output among `rows` (the terminal's lines above the cursor, oldest first),
-/// for a cursor after `before_cursor` (the cursor row's text up to the cursor).
-///
-/// VTE 0.72 exposes no prompt marks, so this is a heuristic: the prompt is the cursor line's
-/// leading text ([`prompt_prefix`]), and the output starts at the nearest line above that starts
-/// with the same text (and, past a prompt sign, a blank). A bare prompt with nothing after it
-/// (Enter pressed on an empty line) is skipped, so the previous command is found. With no such
-/// line, or no prompt at the cursor (a TUI, a running command), the result is the last
-/// [`LAST_OUTPUT_FALLBACK_LINES`] lines, and says it fell back. Limits: a prompt that changes
-/// from one command to the next (a clock, an exit status, another folder) is not recognised, and
-/// a cleared screen has no earlier prompt.
+/// Finds the last command's output among the terminal's rows.
 pub fn last_output_range(rows: &[&str], before_cursor: &str) -> LastOutput {
     let fallback = || LastOutput {
         range: rows.len().saturating_sub(LAST_OUTPUT_FALLBACK_LINES)..rows.len(),
@@ -478,7 +443,7 @@ pub fn last_output_range(rows: &[&str], before_cursor: &str) -> LastOutput {
 mod tests {
     use super::*;
 
-    /// The drawer's excerpt: the cleaning, redaction and caps do not depend on the source.
+    /// Formats the drawer's excerpt.
     fn format_excerpt(raw: &str, caps: Caps) -> Option<Excerpt> {
         super::format_excerpt(raw, Source::Drawer, caps)
     }
@@ -901,7 +866,7 @@ mod tests {
         assert!(body(&e).ends_with("done"), "{}", body(&e));
     }
 
-    /// A PEM-shaped block built at run time, so no key-shaped literal sits in the source.
+    /// Builds a PEM-shaped block at run time.
     fn pem_block(body_lines: usize, line_len: usize) -> (String, Vec<String>) {
         let lines: Vec<String> = (0..body_lines)
             .map(|n| format!("{n:04}{}", "Q".repeat(line_len.saturating_sub(4))))

@@ -43,7 +43,7 @@ impl Envelope {
         self
     }
 
-    /// [`Event::ItemStarted`] for item `id`.
+    /// Builds an `ItemStarted` envelope for item `id`.
     pub fn item_started(
         id: impl Into<String>,
         kind: ItemKind,
@@ -60,7 +60,7 @@ impl Envelope {
         .item(id)
     }
 
-    /// [`Event::ItemCompleted`] for item `id`.
+    /// Builds an `ItemCompleted` envelope for item `id`.
     pub fn item_completed(
         id: impl Into<String>,
         status: ItemStatus,
@@ -75,7 +75,7 @@ impl Envelope {
         .item(id)
     }
 
-    /// [`Event::ContentDelta`] for item `id`.
+    /// Builds a `ContentDelta` envelope for item `id`.
     pub fn delta(id: impl Into<String>, stream: StreamKind, text: impl Into<String>) -> Self {
         Self::new(Event::ContentDelta {
             stream,
@@ -84,7 +84,7 @@ impl Envelope {
         .item(id)
     }
 
-    /// [`Event::ContentSnapshot`] for item `id`.
+    /// Builds a `ContentSnapshot` envelope for item `id`.
     pub fn snapshot(id: impl Into<String>, stream: StreamKind, text: impl Into<String>) -> Self {
         Self::new(Event::ContentSnapshot {
             stream,
@@ -93,7 +93,7 @@ impl Envelope {
         .item(id)
     }
 
-    /// [`Event::TurnCompleted`] with no usage or cost.
+    /// Builds a `TurnCompleted` envelope with no usage or cost.
     pub fn turn_completed(state: TurnState, error: Option<&str>) -> Self {
         Self::new(Event::TurnCompleted {
             state,
@@ -108,7 +108,7 @@ impl Envelope {
 
 pub const TURN_CHANGES_PATHS: usize = 8;
 
-/// What an [`Event::TurnChanges`] says: `Changed 3 files (+40 −12)`, or that nothing changed.
+/// Returns the text of a `TurnChanges` event.
 pub fn turn_changes_text(files: u32, added: u64, deleted: u64) -> String {
     match files {
         0 => "No file changes in this turn".to_owned(),
@@ -365,7 +365,7 @@ pub enum StreamKind {
     ToolOutput,
 }
 
-/// Where a reasoning block is in its life ([`Event::Reasoning`]).
+/// The state of a reasoning block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningState {
@@ -377,7 +377,7 @@ pub enum ReasoningState {
     Unknown,
 }
 
-/// What a reasoning block holds, which sets its wording.
+/// The kind of content a reasoning block holds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningLabel {
@@ -406,7 +406,7 @@ pub enum Decision {
     Cancel,
 }
 
-/// Whether an approval can still be answered (approval callbacks die with the process).
+/// Whether an approval can still be answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseCapability {
@@ -457,8 +457,7 @@ pub struct QuestionOption {
     pub preview: Option<String>,
 }
 
-/// Normalised turn usage: input includes cache reads and writes, output includes reasoning.
-/// A count the agent gave no number for is `None`, never zero.
+/// Normalised token usage for one turn.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -472,7 +471,7 @@ pub struct Usage {
 }
 
 impl Usage {
-    /// Adds what `other` reports. A count neither side reports stays `None`.
+    /// Adds the counts `other` reports.
     pub fn add(&mut self, other: &Usage) {
         let sum = |a: &mut Option<u64>, b: Option<u64>| {
             *a = match (*a, b) {
@@ -499,7 +498,7 @@ impl Usage {
     }
 }
 
-/// Who an agent is signed in as. Shown in the UI only; never logged.
+/// Who an agent is signed in as.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
     pub label: String,
@@ -509,7 +508,7 @@ pub struct Account {
     pub provider: Option<String>,
 }
 
-/// One plan-quota window, e.g. "5-hour" at 7 % or Antigravity's "Gemini Models / Weekly".
+/// One plan-quota window.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaWindow {
     #[serde(default)]
@@ -520,8 +519,7 @@ pub struct QuotaWindow {
     pub resets_at: Option<String>,
 }
 
-/// A plan's extra usage this month ([`Event::ExtraUsageUpdated`]), in the account's currency's
-/// major units (dollars, not cents).
+/// A plan's extra usage this month.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtraUsage {
     pub enabled: bool,
@@ -544,7 +542,7 @@ pub struct BackgroundTask {
     pub tool_use_id: Option<String>,
 }
 
-/// Provider-reported identity and last known state of a worker (not a collaboration tool call).
+/// A worker's provider-reported identity and last known state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerSnapshot {
     pub id: String,
@@ -560,8 +558,7 @@ pub struct WorkerSnapshot {
     pub delegation: Option<WorkerDelegation>,
 }
 
-/// What delegation knows about a worker (`WorkerSummary`, cut to what the thread
-/// view shows).
+/// What delegation knows about a worker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerDelegation {
     pub worker_id: WorkerId,
@@ -609,8 +606,7 @@ impl WorkerState {
         WorkerState::Unknown,
     ];
 
-    /// Whether the worker may still be doing work: only an observed exit ends one, so a stop
-    /// in progress still counts.
+    /// Returns whether the worker may still be doing work.
     pub fn is_active(self) -> bool {
         matches!(
             self,
@@ -636,7 +632,7 @@ impl WorkerOrigin {
     ];
 }
 
-/// What a background task runs. A kind this build does not know decodes as `Other`.
+/// What a background task runs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackgroundTaskKind {
@@ -671,8 +667,7 @@ pub enum AgentCommandKind {
 mod tests {
     use super::*;
 
-    /// A stored question from a build that did not read previews loads with none, and an option
-    /// with none writes no `preview` key, so such a build can still read what a newer one stored.
+    /// Checks that a stored option without a preview loads with none.
     #[test]
     fn a_stored_option_without_a_preview_loads_with_none() {
         let old = r#"{"label":"A","description":"first"}"#;
@@ -699,7 +694,7 @@ mod tests {
         assert_eq!(round, shown);
     }
 
-    /// A stored `Answer` command from before annotations reads as having none.
+    /// Checks that a stored `Answer` command without annotations loads with none.
     #[test]
     fn an_answer_command_without_annotations_loads_with_none() {
         let old = r#"{"type":"answer","request":"r1","answers":{"Q?":"A"}}"#;
@@ -713,8 +708,7 @@ mod tests {
         ));
     }
 
-    /// `WorkerState::ALL` and `WorkerOrigin::ALL` are hand-maintained: `next` has no wildcard, so
-    /// a new variant does not compile until it is walked, and the walk must equal `ALL`.
+    /// Checks that `WorkerState::ALL` and `WorkerOrigin::ALL` are exhaustive.
     #[test]
     fn worker_state_and_origin_all_are_exhaustive() {
         fn next_state(s: WorkerState) -> Option<WorkerState> {
@@ -801,8 +795,7 @@ mod tests {
         );
     }
 
-    /// A turn stored before turns carried their model and billing still reads (as not known),
-    /// and a turn without them is written as it always was.
+    /// Checks that a turn stored before its billing stamp still reads.
     #[test]
     fn a_turn_stored_before_its_billing_stamp_still_reads() {
         let old = r#"{"type":"turn_completed","state":"completed","cost_usd":0.25}"#;
@@ -986,8 +979,7 @@ mod tests {
         assert_eq!(back, snap);
     }
 
-    /// The `Event` shape of a build that predates delegation: same tag, no delegation
-    /// variants, `#[serde(other)]` catch-all.
+    /// The `Event` shape of an older build without delegation variants.
     #[derive(Debug, PartialEq, Deserialize)]
     #[serde(tag = "type", rename_all = "snake_case")]
     enum OlderEvent {

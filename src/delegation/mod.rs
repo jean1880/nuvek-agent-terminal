@@ -35,12 +35,12 @@ thread_local! {
     static SUPERVISOR: RefCell<Option<Rc<Supervisor>>> = const { RefCell::new(None) };
 }
 
-/// The running supervisor; `None` before [`start`] finished or after shutdown.
+/// Returns the running supervisor, if any.
 pub(crate) fn supervisor() -> Option<Rc<Supervisor>> {
     SUPERVISOR.with(|s| s.borrow().clone())
 }
 
-/// Starts the supervisor on the main context (reconcile, sweep, bind).
+/// Starts the supervisor on the main context.
 pub(crate) fn start(services: AppServices) {
     STARTING.with(|s| {
         if s.replace(true) {
@@ -74,7 +74,7 @@ thread_local! {
 
 const START_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Waits for startup reconciliation and socket binding. A failed startup stays unavailable.
+/// Waits for startup reconciliation and socket binding.
 pub(crate) async fn ready() -> Option<Rc<Supervisor>> {
     if STARTING.with(|s| s.get()) && !FINISHED.with(|s| s.get()) {
         let (tx, rx) = tokio::sync::oneshot::channel();
@@ -84,14 +84,12 @@ pub(crate) async fn ready() -> Option<Rc<Supervisor>> {
     supervisor()
 }
 
-/// The AppShutdown revocation row: every supervised process still to be seen exiting.
+/// Returns the stop of every supervised process for shutdown.
 pub(crate) fn shutdown_all() -> Vec<seam::ChildStop> {
     supervisor().map(|s| s.shutdown()).unwrap_or_default()
 }
 
-/// Runs the main context until the revocations `shutdown_all` started are committed, at most
-/// `wait`. They are futures on this context: without this they would only run in GLib's flush
-/// after `shutdown`, once the store writer has closed, and be refused.
+/// Runs the main context until the shutdown revocations are committed or `wait` passes.
 pub(crate) fn settle_shutdown(wait: std::time::Duration) {
     if let Some(sup) = supervisor() {
         sup.settle_revokes(wait);

@@ -15,15 +15,14 @@ struct Idle {
 
 static IDLE: Mutex<Vec<Idle>> = Mutex::new(Vec::new());
 
-/// The resolved path and the (device, inode) of the file there now.
+/// Returns the resolved path and the (device, inode) of the file there now.
 fn identify(path: &Path) -> Option<(PathBuf, (u64, u64))> {
     let path = std::fs::canonicalize(path).ok()?;
     let meta = std::fs::metadata(&path).ok()?;
     Some((path, (meta.dev(), meta.ino())))
 }
 
-/// An idle connection to the file at `path`, still at this build's schema. Connections to a file
-/// no longer there are closed.
+/// Takes an idle connection to the file at `path` at this build's schema.
 fn take(path: &Path, file: (u64, u64)) -> Option<Store> {
     loop {
         let idle = {
@@ -39,10 +38,7 @@ fn take(path: &Path, file: (u64, u64)) -> Option<Store> {
 }
 
 impl Store {
-    /// Runs `job`, a read, on a connection to the store at `path` kept from an earlier read, or
-    /// on a new one ([`Store::open`]). The connection is kept for the next read unless the job
-    /// panicked or left a transaction open. A store a newer build wrote is refused
-    /// ([`super::StoreError::SchemaTooNew`]).
+    /// Runs a read `job` on a pooled connection to the store at `path`.
     pub fn with_pooled<T>(path: &Path, job: impl FnOnce(&Store) -> T) -> Result<T> {
         let mut found = identify(path);
         let kept = found.as_ref().and_then(|(p, file)| take(p, *file));

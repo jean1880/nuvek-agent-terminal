@@ -19,20 +19,14 @@ pub struct ProjectInstructions {
     pub notices: Vec<String>,
 }
 
-/// Where a worker runs, when that is a worktree the supervisor made: from its lease record,
-/// never from the worktree's own `.git` file, which the worker writes.
+/// The worktree a worker runs in, as its lease record gives it.
 #[derive(Debug, Clone, Copy)]
 pub struct WorkerTree<'a> {
     pub worktree: &'a Path,
     pub source_repo: &'a Path,
 }
 
-/// The instruction files of a worker running in `cwd`, read from the checkout holding `folder`,
-/// the root thread's: in each folder from that project root down to where `cwd` is in `tree`
-/// (or, with none, in that checkout), the first of `AGENTS.override.md`, `AGENTS.md` and the user's
-/// `project_doc_fallback_filenames`, within their `project_doc_max_bytes` together. Settings
-/// come from the user's `config.toml` in `codex_home` alone. Nothing for a project that file
-/// marks untrusted (Codex loads none there either), and nothing that leads outside the project.
+/// Reads the instruction files of a worker from the root thread's checkout.
 pub fn codex_project_instructions(
     codex_home: Option<&Path>,
     folder: &Path,
@@ -135,7 +129,7 @@ pub fn codex_project_instructions(
     out
 }
 
-/// The first `cap` bytes of a regular file, `None` for anything else (never blocks on a pipe).
+/// Reads the first `cap` bytes of a regular file.
 fn read_start(path: &Path, cap: usize) -> Option<String> {
     let (file, _) = crate::fsutil::open_regular(path).ok()?;
     read_from(file, cap)
@@ -147,8 +141,7 @@ fn read_from(file: std::fs::File, cap: usize) -> Option<String> {
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// The start of the regular file at `path`, only if it is under `root` (both resolved): judged
-/// by what was opened, so a link swapped after a check cannot lead elsewhere.
+/// Reads the start of a regular file if it lies under `root`.
 fn read_inside(path: &Path, root: &Path) -> Option<String> {
     let (file, _) = crate::fsutil::open_regular(path).ok()?;
     let opened = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()?;
@@ -169,7 +162,7 @@ fn strings(config: &Table, key: &str) -> Option<Vec<String>> {
     )
 }
 
-/// The main checkout of a linked worktree at `root`, where the user's trust entry is.
+/// Returns the main checkout of a linked worktree.
 fn main_repository(root: &Path) -> Option<PathBuf> {
     let link = read_start(&root.join(".git"), 4096)?;
     let git_dir = root.join(link.strip_prefix("gitdir:")?.trim());
@@ -195,7 +188,7 @@ fn marked_untrusted<'a>(config: &Table, mut folders: impl Iterator<Item = &'a Pa
 mod tests {
     use super::*;
 
-    /// [`codex_project_instructions`] for a root thread in `checkout` itself, no worktree.
+    /// Reads a root thread's instructions from its own checkout.
     fn read(home: &Path, cwd: &Path) -> ProjectInstructions {
         let checkout = cwd
             .ancestors()
@@ -204,7 +197,7 @@ mod tests {
         codex_project_instructions(Some(home), checkout, cwd, None)
     }
 
-    /// A repository with a linked worktree: `(dir, codex home, main checkout, worktree)`.
+    /// Builds a repository with a linked worktree.
     fn tree() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf) {
         let dir = tempfile::tempdir().expect("dir");
         let base = dir.path().canonicalize().expect("real");
@@ -298,8 +291,7 @@ mod tests {
         }
     }
 
-    /// The files are the root checkout's, at the levels the worker's folder has in its own
-    /// worktree: what the worker writes there is never read, and its `.git` file says nothing.
+    /// Checks that a worktree's files come from the root checkout.
     #[test]
     fn a_worktrees_files_come_from_the_root_checkout() {
         let (_dir, home, repo, wt) = tree();

@@ -11,7 +11,7 @@ pub struct Inputs {
     pub clear: Vec<String>,
 }
 
-/// The app's own environment, lossy (a non-UTF-8 variable must not panic here).
+/// Returns the app's own environment, lossy.
 pub fn process_env() -> Vec<(String, String)> {
     std::env::vars_os()
         .map(|(k, v)| {
@@ -23,8 +23,7 @@ pub fn process_env() -> Vec<(String, String)> {
         .collect()
 }
 
-/// The environment a Codex thread gets, built as `AgentEnv` builds it: inherited minus
-/// `clear_env` and the app's own socket variables, then the shell `PATH`, then the env file.
+/// Builds the environment a Codex thread gets.
 pub fn child_env(inputs: &Inputs) -> Vec<(String, String)> {
     let mut block: Vec<String> = inputs
         .inherited
@@ -53,7 +52,7 @@ pub fn child_env(inputs: &Inputs) -> Vec<(String, String)> {
     env
 }
 
-/// The value of `key` in `env` (the last one wins), empty counting as unset.
+/// Returns the value of `key` in `env`, empty counting as unset.
 pub fn get<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
     env.iter()
         .rev()
@@ -62,9 +61,7 @@ pub fn get<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
         .filter(|v| !v.is_empty())
 }
 
-/// The Codex home in a thread's environment ([`child_env`]): `CODEX_HOME`, else
-/// `$HOME/.codex`. `Err` says why it cannot be known (a relative value, which would depend on
-/// each thread's folder; no home folder).
+/// Resolves the Codex home in a thread's environment.
 pub fn resolve(env: &[(String, String)]) -> Result<PathBuf, String> {
     match get(env, VAR).map(PathBuf::from) {
         Some(path) if path.is_absolute() => Ok(path),

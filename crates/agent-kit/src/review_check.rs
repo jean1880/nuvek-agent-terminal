@@ -23,7 +23,7 @@ pub fn toplevel(dir: &Path) -> Option<PathBuf> {
         .and_then(|repo| repo.toplevel.canonicalize().ok())
 }
 
-/// `rel` as plain components only: no root, no `..`, no `.` (which a repository path never has).
+/// Returns `rel` as a path of plain components only.
 fn plain(rel: &str) -> Option<&Path> {
     let path = Path::new(rel);
     (!rel.is_empty()
@@ -32,9 +32,7 @@ fn plain(rel: &str) -> Option<&Path> {
     .then_some(path)
 }
 
-/// A card's file, named by its header from `root` (the repository its diff was taken in), as a
-/// path from `top` (the repository the thread's review names files from); `None` when it is not
-/// in that repository.
+/// Returns a card's file as a path from the repository `top`.
 pub fn repo_path(top: &Path, root: &Path, rel: &str) -> Option<String> {
     let abs = root.join(plain(rel)?);
     let rel = abs.strip_prefix(top).ok()?;
@@ -55,9 +53,7 @@ fn open_err(err: std::io::Error) -> Unchecked {
     }
 }
 
-/// Opens `target_abs` (already resolved inside canonical `folder`), walking every component from
-/// `/` and then below `folder` with `O_NOFOLLOW` so a folder swapped for a link between the check
-/// and the open fails instead of reading outside `folder`.
+/// Opens `target_abs` inside `folder` without following links.
 fn open_resolved_inside(folder: &Path, target_abs: &Path) -> Result<std::fs::File, Unchecked> {
     let rel = target_abs
         .strip_prefix(folder)
@@ -75,8 +71,7 @@ fn open_resolved_inside(folder: &Path, target_abs: &Path) -> Result<std::fs::Fil
     Ok(std::fs::File::from(fd))
 }
 
-/// The working text of `rel` (from `top`), when the thread may read it: `Ok(None)` when it is
-/// not there.
+/// Reads the working text of `rel` when the thread may read it.
 fn read_text(folder: &Path, top: &Path, rel: &str) -> Result<Option<String>, Unchecked> {
     read_text_with(folder, top, rel, || {})
 }
@@ -126,16 +121,12 @@ fn read_text_with(
         .map_err(|_| Unchecked::Unreadable)
 }
 
-/// Where each of `asks` is in its working file, in order. `folder` is the thread's folder,
-/// `top` the root of the repository the paths are named from (`None`: there is none, and
-/// nothing is checked).
+/// Finds where each ask is in its working file.
 pub fn check(folder: &Path, top: Option<&Path>, asks: &[CheckAsk]) -> Vec<Checked> {
     check_in(folder, top, top, asks)
 }
 
-/// Like [`check`], when card comments (`from_card: true`) and Changes-panel comments (`from_card:
-/// false`) may be named from different roots (e.g. a thread in a parent folder holding several
-/// repositories: cards name from `folder`, while the panel may show one child repository).
+/// Finds where each ask is in its working file, naming files from their own roots.
 pub fn check_in(
     folder: &Path,
     panel_top: Option<&Path>,
@@ -176,7 +167,7 @@ mod tests {
         }
     }
 
-    /// A repository root with the thread's folder `sub` in it, and a folder beside the root.
+    /// Builds a repository root with a thread folder in it and a folder beside it.
     fn tree() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let tmp = tempfile::tempdir().expect("tmp");
         let top = tmp.path().join("repo");

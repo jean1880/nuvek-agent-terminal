@@ -20,8 +20,7 @@ use super::payload;
 use super::shelf::Shelf;
 use super::subagents::{counts, set_if_changed};
 
-/// How tall the open panel grows before its cards scroll, in a thread of `height`: a third of it,
-/// so the conversation keeps its place.
+/// Returns how tall the open panel grows before its cards scroll.
 fn cards_height(height: i32) -> i32 {
     (height / 3).clamp(80, PANEL_HEIGHT)
 }
@@ -42,8 +41,7 @@ pub(super) const BUBBLE_OUT: Duration = Duration::from_millis(220);
 const BUBBLE_IN: Duration = Duration::from_millis(400);
 const NEWS_WAITS: Duration = Duration::from_secs(3);
 
-/// Something seen happening just now (never in replayed history) between a sub-agent and the one
-/// that started it, by the sub-agent's card id.
+/// Something seen happening between a sub-agent and the one that started it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum News {
     Told(String),
@@ -66,7 +64,7 @@ pub enum Key {
     Task(TaskKey),
 }
 
-/// Which background task: two agents, or two processes of one, may each have one of the same id.
+/// Identifies one background task.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TaskKey {
     pub worker: Option<(WorkerId, ProcessGeneration)>,
@@ -91,7 +89,7 @@ impl PanelTask {
     }
 }
 
-/// The panel's one-line summary: the sub-agents ([`agents_text`]), then the background tasks.
+/// Returns the panel's one-line summary.
 pub fn title_text(running: usize, finished: usize, unknown: usize, tasks: usize) -> String {
     let agents =
         (running + finished + unknown > 0).then(|| agents_text(running, finished, unknown));
@@ -127,8 +125,7 @@ fn agents_text(running: usize, finished: usize, unknown: usize) -> String {
     }
 }
 
-/// What sub-agent `id` is doing now: its running step, else its latest one (`None`: no step
-/// yet), titled as its card is (`Run <command>`, `Read <path>`, …).
+/// Returns what sub-agent `id` is doing now.
 pub fn current_step(model: &Transcript, id: &str) -> Option<String> {
     let agent = model.get(id)?;
     let mut latest = None;
@@ -155,8 +152,7 @@ pub fn current_step(model: &Transcript, id: &str) -> Option<String> {
     )
 }
 
-/// The sub-agents at work or with a background task still running, and everyone above them: who a
-/// running one hangs from stays shown.
+/// Returns the sub-agents at work and everyone above them.
 fn at_work(agents: &[SubagentSummary], tasks: &[PanelTask]) -> HashSet<String> {
     let mut found = HashSet::new();
     let has_task = |a: &&SubagentSummary| tasks.iter().any(|t| t.owner.as_ref() == Some(&a.id));
@@ -202,9 +198,7 @@ enum Departure {
     Leave,
 }
 
-/// Whether a card whose beat was armed at `armed` leaves now: only one still in the very state it
-/// was in then (`epoch` counts its changes between at work and ended), ended, and not waiting on
-/// the user. One that ran again meanwhile stays, as does one that is being asked about.
+/// Decides whether a card whose beat was armed leaves now.
 fn departure(armed: u32, epoch: u32, ended: bool, waiting: bool) -> Departure {
     if armed == epoch && ended && !waiting {
         Departure::Leave
@@ -213,14 +207,12 @@ fn departure(armed: u32, epoch: u32, ended: bool, waiting: bool) -> Departure {
     }
 }
 
-/// How long a leaving card bubbles out before it is taken off; `None` with the desktop's
-/// animations off: it goes at once, nothing moves.
+/// Returns how long a leaving card bubbles out before it is taken off.
 fn bubble_out_for(animations: bool) -> Option<Duration> {
     animations.then_some(BUBBLE_OUT)
 }
 
-/// Where a card is in its beat. The panel's cards and the Map's (`map_cards.rs`) keep one each,
-/// so they leave by the same rules.
+/// Where a card is in its beat.
 #[derive(Default)]
 pub(super) struct Beat {
     ended: Cell<bool>,
@@ -229,8 +221,7 @@ pub(super) struct Beat {
 }
 
 impl Beat {
-    /// Records whether `card`'s agent or task is finished. True when it just became so, and its
-    /// beat begins ([`schedule_leave`]). Running again takes back a bubble-out that had begun.
+    /// Records whether `card`'s agent or task is finished and returns true when it just became so.
     pub fn mark(&self, card: &gtk4::Widget, ended: bool) -> bool {
         if self.ended.replace(ended) == ended {
             return false;
@@ -258,9 +249,7 @@ pub(super) trait Leaves {
     fn beat(&self) -> &Beat;
 }
 
-/// A finished card's beat: after `after`, it bubbles out (at once with animations off) and
-/// `retire` takes it off `owner`, unless by then it has changed state (it ran again), waits on
-/// the user, or `owner` is gone.
+/// Schedules a finished card's departure after `after`.
 pub(super) fn schedule_leave<O: 'static, C: Leaves + 'static>(
     owner: &Rc<O>,
     card: &Rc<C>,
@@ -293,8 +282,7 @@ pub(super) fn schedule_leave<O: 'static, C: Leaves + 'static>(
     });
 }
 
-/// A new card bubbles up from small. The class goes again, so showing it later does not play
-/// it over.
+/// Bubbles a new card up from small.
 pub(super) fn bubble_in(card: &gtk4::Widget) {
     card.add_css_class("bubble-in");
     let weak = card.downgrade();
@@ -322,7 +310,7 @@ pub(super) fn set_glow(card: &impl IsA<gtk4::Widget>, class: &str, on: bool) {
     }
 }
 
-/// What the card says of the agent's state, in words: no state is told by colour alone.
+/// Returns what the card says of the agent's state in words.
 fn state_text(agent: &SubagentSummary) -> &'static str {
     match agent.state_label() {
         _ if agent.waiting_on_user => "waiting on you",
@@ -331,7 +319,7 @@ fn state_text(agent: &SubagentSummary) -> &'static str {
     }
 }
 
-/// How long something has run, to the minute (`None`: under one).
+/// Returns how long something has run, to the minute.
 fn minutes_text(ran: Duration) -> Option<String> {
     match ran.as_secs() / 60 {
         0 => None,
@@ -340,9 +328,7 @@ fn minutes_text(ran: Duration) -> Option<String> {
     }
 }
 
-/// The inside of one card: a brand mark, a name, its state in words (not while it works: the glow
-/// says it, and the card's accessible description), what it was asked and what it does now. Its
-/// labels are set in place.
+/// The inside of one card.
 struct Face {
     body: gtk4::Box,
     mark: gtk4::Image,
@@ -384,7 +370,7 @@ impl Face {
         }
     }
 
-    /// `state`: what the card shows of its state (empty: nothing, while it works).
+    /// Sets the card's name, state, detail and time.
     fn set(&self, name: &str, state: &str, detail: &str, now: &str) {
         if self.state.property::<bool>("visible") == state.is_empty() {
             self.state.set_visible(!state.is_empty());
@@ -407,8 +393,7 @@ fn set_tone(card: &impl IsA<gtk4::Widget>, waiting: bool, failed: bool) {
     }
 }
 
-/// A sub-agent's or a background task's card: a button that opens it, or, when there is nothing
-/// to open, a plain card that still takes the focus, so the keyboard reaches what it says.
+/// A sub-agent's or a background task's card.
 struct Card {
     key: Key,
     openable: bool,
@@ -518,7 +503,7 @@ impl Card {
         );
     }
 
-    /// `seen`: how long this view has seen it running. The agent does not say when it started.
+    /// Fills the card from a listed background task.
     fn fill_task(&self, listed: &PanelTask, seen: Duration) {
         let name = task_name(&listed.task);
         let kind = kind_text(listed.task.kind);
@@ -544,8 +529,7 @@ impl Card {
         );
     }
 
-    /// A background task that is no longer listed: it shows that it finished until its beat is
-    /// over. The agent does not say how it ended.
+    /// Fills the card for a background task that is no longer listed.
     fn fill_ended_task(&self, listed: &PanelTask) {
         let name = task_name(&listed.task);
         let kind = kind_text(listed.task.kind);
@@ -606,8 +590,7 @@ pub struct ActivityPanel {
 }
 
 impl ActivityPanel {
-    /// `open` is called with what a card stands for when it is chosen; `cleared` after
-    /// "Clear finished" emptied the dock, or a card left, to redraw it.
+    /// Builds the panel with its open and cleared callbacks.
     pub fn new(open: impl Fn(&Key) + 'static, cleared: impl Fn() + 'static) -> Rc<Self> {
         let clear = gtk4::Button::builder()
             .label("Clear finished")
@@ -731,8 +714,7 @@ impl ActivityPanel {
         this
     }
 
-    /// Moves the focus from the card that has it along the lines, where there is a card that way.
-    /// False when no card has it.
+    /// Moves the focus from the focused card along the lines.
     fn step(&self, step: Step) -> bool {
         let cards = self.cards.borrow().clone();
         let Some(at) = cards.iter().position(|c| c.widget.has_focus()) else {
@@ -745,22 +727,19 @@ impl ActivityPanel {
         true
     }
 
-    /// Fits the open panel to a thread view `height` tall, whose transcript is `transcript`
-    /// tall: the height the user chose, held to what the thread has room for, else
-    /// [`cards_height`].
+    /// Fits the open panel to a thread view and its transcript.
     pub fn set_room(&self, height: i32, transcript: i32) {
         self.room.set(height);
         self.transcript.set(transcript);
         self.apply_height();
     }
 
-    /// Hands the keyboard focus to `focus` when the panel goes away with it in the panel.
+    /// Sets where the focus goes when the panel goes away with it.
     pub fn set_focus_fallback(&self, focus: impl Fn() + 'static) {
         self.focus_fallback.replace(Some(Box::new(focus)));
     }
 
-    /// The least and the most the cards may be tall now ([`height_limits`]). What else the view
-    /// holds is what is not the transcript and not this panel, as drawn.
+    /// Returns the least and most the cards may be tall now.
     fn limits(&self) -> (i32, i32) {
         let own = self.shelf.frame.height();
         let others = if self.transcript.get() > 0 {
@@ -777,9 +756,7 @@ impl ActivityPanel {
         self.canvas.margin_top() + self.canvas.margin_bottom()
     }
 
-    /// Gives the cards' scroller the chosen height, or its default. A chosen height is a ceiling
-    /// and what the canvas asks for when there is room, never a minimum: the window can still
-    /// get smaller, and the panel then shrinks (it scrolls).
+    /// Gives the cards' scroller the chosen height, or its default.
     fn apply_height(&self) {
         let scroller = &self.shelf.scroller;
         let (max, floor, now) = match CHOSEN_HEIGHT.with(Cell::get) {
@@ -821,8 +798,7 @@ impl ActivityPanel {
         }
     }
 
-    /// Makes the open panel `want` tall (held to its limits) for every thread, until the app
-    /// closes.
+    /// Makes the open panel `want` tall for every thread.
     fn resize_to(&self, want: i32) {
         let h = clamp_height(want, self.limits());
         CHOSEN_HEIGHT.with(|c| c.set(Some(h)));
@@ -849,8 +825,7 @@ impl ActivityPanel {
         .map_or(0.0, |p| f64::from(p.y()))
     }
 
-    /// Wires the handle: a drag (up is taller), the arrow keys, its showing with the open panel,
-    /// and the chosen height back whenever the panel opens or is laid out.
+    /// Wires the resize handle.
     fn connect_grip(self: &Rc<Self>) {
         let drag = gtk4::GestureDrag::new();
         drag.set_button(gtk4::gdk::BUTTON_PRIMARY);
@@ -923,9 +898,7 @@ impl ActivityPanel {
             || focus.is_some_and(|w| w.is_ancestor(frame))
     }
 
-    /// Scrolls the open panel until `card`, which waits on the user, shows, once it has its
-    /// place. Not when by then it no longer waits, another is asked for, or the panel is in use:
-    /// while `opening`, only by the focus in a card, since the pointer is on what opened it.
+    /// Scrolls the open panel until `card`, which waits on the user, shows.
     fn bring_into_view(self: &Rc<Self>, card: &Rc<Card>, opening: bool) {
         let asked = self.scrolls.get() + 1;
         self.scrolls.set(asked);
@@ -997,8 +970,7 @@ impl ActivityPanel {
         ]);
     }
 
-    /// Takes the background tasks [`Self::set`] is to show. True when they are not those it
-    /// showed last, so the caller redraws.
+    /// Takes the background tasks to show and returns whether they changed.
     pub fn set_tasks(&self, tasks: Vec<PanelTask>) -> bool {
         let changed = *self.tasks.borrow() != tasks;
         if changed {
@@ -1024,10 +996,7 @@ impl ActivityPanel {
         changed
     }
 
-    /// Follows the thread's sub-agents: a card per docked one (every one seen running since the
-    /// last prompt or "Clear finished"), with its current step or how it ended, then one per
-    /// background task; shown while there is any. A card lives as long as what it stands for is
-    /// shown.
+    /// Follows the thread's sub-agents and background tasks.
     pub fn set(self: &Rc<Self>, model: &Transcript, agents: &[SubagentSummary]) {
         let tasks = self.tasks.borrow().clone();
         let held = at_work(agents, &tasks);
@@ -1133,9 +1102,7 @@ impl ActivityPanel {
         self.run_clock();
     }
 
-    /// If the card among `old` that has the keyboard focus is one of those `gone` says go (one
-    /// entry per card), moves the focus to a neighbour that stays, else to the panel's header: it
-    /// is never left on a widget that is taken away.
+    /// Moves the focus off a card that is about to go.
     fn keep_focus(&self, old: &[Rc<Card>], gone: &[bool], panel_stays: bool) {
         let frame = &self.shelf.frame;
         let inside = frame
@@ -1163,8 +1130,7 @@ impl ActivityPanel {
         }
     }
 
-    /// The panel is going: its focus goes to where the caller says, else nowhere is worse than
-    /// nothing, so it is left to GTK.
+    /// Hands the focus on when the panel goes away.
     fn hand_focus_on(&self) {
         if let Some(focus) = self.focus_fallback.borrow().as_ref() {
             focus();
@@ -1182,8 +1148,7 @@ impl ActivityPanel {
         (self.redraw)();
     }
 
-    /// A background task that finished and whose card is still shown, so choosing the card can
-    /// still read what it last wrote.
+    /// Returns a finished background task whose card is still shown.
     pub fn ended_task(&self, key: &TaskKey) -> Option<PanelTask> {
         self.ended
             .borrow()
@@ -1200,9 +1165,7 @@ impl ActivityPanel {
         }
     }
 
-    /// Runs a pulse along the lines of the cards something just happened to: the news, and each
-    /// sub-agent of `shown` that was at work when last drawn and has ended. `old`: the cards
-    /// there were before.
+    /// Runs a pulse along the lines of the cards something just happened to.
     fn show_news(&self, shown: &[&SubagentSummary], old: &[Rc<Card>]) {
         let cards = self.cards.borrow().clone();
         let card_of = |id: &str| {
@@ -1238,8 +1201,7 @@ impl ActivityPanel {
         }
     }
 
-    /// Brings a sub-agent of `shown` that has just begun to wait on the user into view, unless the
-    /// panel is in use: it never moves under the pointer or away from the focus.
+    /// Brings a sub-agent that just began to wait on the user into view.
     fn show_waiting(self: &Rc<Self>, shown: &[&SubagentSummary]) {
         let cards = self.cards.borrow().clone();
         let mut began = None;
@@ -1286,8 +1248,7 @@ impl ActivityPanel {
         });
     }
 
-    /// Takes the finished sub-agents off the dock (a new prompt, or "Clear finished"). Running
-    /// ones dock again at the next [`Self::set`]; the caller redraws.
+    /// Takes the finished sub-agents off the dock.
     pub fn clear_finished(&self) {
         self.docked.borrow_mut().clear();
         self.retired.borrow_mut().clear();
@@ -1299,7 +1260,7 @@ impl ActivityPanel {
         self.shelf.set_expanded(expanded);
     }
 
-    /// The background tasks' cards, in order: name, state and whether each opens (tests).
+    /// Returns the background tasks' cards for tests.
     #[cfg(test)]
     pub fn listed(&self) -> Vec<(String, String, bool)> {
         let cards = self.cards.borrow();
@@ -1313,14 +1274,13 @@ impl ActivityPanel {
             .collect()
     }
 
-    /// Sets how long a finished card shows how it ended (tests).
+    /// Sets how long a finished card shows how it ended, for tests.
     #[cfg(test)]
     pub fn set_beat(&self, beat: Duration) {
         self.beat.set(beat);
     }
 
-    /// The pulses on their way: whose card each is about and which way it goes; and whether the
-    /// frame clock runs for them (tests).
+    /// Returns the pulses on their way and whether the frame clock runs, for tests.
     #[cfg(test)]
     pub fn pulses(&self) -> (Vec<(Key, Way)>, bool) {
         let (pulses, ticking) = self.canvas.pulses();
@@ -1333,7 +1293,7 @@ impl ActivityPanel {
         (pulses, ticking)
     }
 
-    /// The name of the card that the line to `key`'s card comes from (tests).
+    /// Returns the name of the card a line comes from, for tests.
     #[cfg(test)]
     pub fn starter(&self, key: &Key) -> Option<String> {
         let cards = self.cards.borrow();
@@ -1342,7 +1302,7 @@ impl ActivityPanel {
         Some(starter)
     }
 
-    /// Whether the panel shows, whether it is open, and each card's current step (tests).
+    /// Returns whether the panel shows, whether it is open and each card's step, for tests.
     #[cfg(test)]
     pub fn state(&self) -> (bool, bool, Vec<String>) {
         (
@@ -1379,8 +1339,7 @@ pub(crate) mod tests {
         assert!(shelf.state().0);
     }
 
-    /// A finished card leaves only if it is still in the state its beat was armed for, ended, and
-    /// not waiting on the user.
+    /// Tests that a beat ends only a card still finished and not asked about.
     #[test]
     fn a_beat_ends_only_a_card_still_finished_and_not_asked_about() {
         use Departure::{Leave, Stay};
@@ -1421,10 +1380,7 @@ pub(crate) mod tests {
         assert_eq!(glow_class(&task), "glow-task");
     }
 
-    /// A card that finished, then runs again before its beat is over, stays; one that finishes
-    /// for good leaves, the panel draws again and goes once it is empty; and a beat that comes
-    /// after the panel is gone does nothing. Also: the chosen height is the same for every
-    /// panel, held to its limits, and comes back when the panel is opened again.
+    /// Tests that native finished cards leave after their beat and the height is chosen.
     #[test]
     #[ignore = "native GTK; run alone in an isolated display"]
     fn native_finished_cards_leave_after_their_beat_and_height_is_chosen() {
@@ -1481,9 +1437,7 @@ pub(crate) mod tests {
         CHOSEN_HEIGHT.with(|c| c.set(None));
     }
 
-    /// The chosen height is one for every panel alive (none has to be asked again), held to
-    /// the limits, and kept over closing and opening the panel; it is a ceiling and what the panel
-    /// asks for when there is room, never a minimum size.
+    /// Tests that the chosen height reaches every panel and is never a minimum.
     #[test]
     #[ignore = "native GTK; run alone in an isolated display"]
     fn native_chosen_height_reaches_every_panel_and_is_never_a_minimum() {
@@ -1529,9 +1483,7 @@ pub(crate) mod tests {
         CHOSEN_HEIGHT.with(|c| c.set(None));
     }
 
-    /// Dragged tall in a tall window, the panel does not stop the window from getting smaller:
-    /// the column's least height stays small, and once the room is smaller the panel is held to
-    /// what leaves the transcript its few lines and the composer whole.
+    /// Tests that a tall panel lets the window shrink.
     #[test]
     #[ignore = "native GTK; run alone in an isolated display"]
     fn native_a_tall_panel_lets_the_window_shrink() {
@@ -1595,8 +1547,7 @@ pub(crate) mod tests {
         CHOSEN_HEIGHT.with(|c| c.set(None));
     }
 
-    /// A card waiting on the user stays through a beat, also one that finished and then started
-    /// waiting within it; the card that finished beside it leaves.
+    /// Tests that a card waiting on the user never leaves.
     #[test]
     #[ignore = "native GTK; run alone in an isolated display"]
     fn native_a_card_waiting_on_the_user_never_leaves() {
@@ -1642,8 +1593,7 @@ pub(crate) mod tests {
         slot.borrow_mut().take();
     }
 
-    /// The focus on a card that leaves moves to the card before it, else the one after; with
-    /// no card left it goes to the fallback, the composer in the app.
+    /// Tests that the focus moves off a card that leaves.
     #[test]
     #[ignore = "native GTK; run alone in an isolated display"]
     fn native_focus_moves_off_a_card_that_leaves() {
@@ -1705,8 +1655,7 @@ pub(crate) mod tests {
         window.destroy();
     }
 
-    /// Pressing "Clear finished" from the keyboard, with the panel going when it empties, hands
-    /// the focus on rather than losing it.
+    /// Tests that clearing finished cards from the keyboard keeps the focus.
     #[test]
     #[ignore = "native GTK; run alone in an isolated display"]
     fn native_clearing_finished_from_the_keyboard_keeps_the_focus() {
@@ -1758,7 +1707,7 @@ pub(crate) mod tests {
         window.destroy();
     }
 
-    /// The handle is a vertical slider with a name and a value; its keys are the steps.
+    /// Tests that the grip is a named vertical slider moved by keys.
     #[test]
     #[ignore = "native GTK; run alone in an isolated display"]
     fn native_the_grip_is_a_named_vertical_slider_moved_by_keys() {
@@ -1985,8 +1934,7 @@ pub(crate) mod tests {
         assert_eq!(current_step(&t, "nope"), None);
     }
 
-    /// One started inside another's steps names it, whatever lies between; one the thread's own
-    /// agent started names none.
+    /// Tests that a sub-agent names the one that started it.
     #[test]
     fn a_sub_agent_names_the_one_that_started_it() {
         let mut inner = subagent("s2", "Review");
@@ -2043,9 +1991,7 @@ pub(crate) mod tests {
         assert_eq!(at_work(&agents, &[]).len(), 3);
     }
 
-    /// Shown, collapsed, while a sub-agent runs; a card per running one with its current step,
-    /// following the set as it changes; a card opens its sub-agent (and that may update the panel
-    /// re-entrantly); gone once none runs. Needs GTK (run from `chat::view::tests::ui_checks`).
+    /// Tests that the panel follows running sub-agents.
     pub(crate) fn panel_follows_running_subagents() {
         let opened = Rc::new(RefCell::new(Vec::<Key>::new()));
         let shelf_slot: Rc<RefCell<Option<Rc<ActivityPanel>>>> = Rc::default();

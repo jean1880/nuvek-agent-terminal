@@ -10,7 +10,7 @@ use super::AgentTerminalWindow;
 
 const POLITE_DELAY: Duration = Duration::from_millis(200);
 
-/// The two labels, and what waits to be shown in them.
+/// The two live-region labels and what waits to be shown in them.
 #[derive(Default)]
 pub(super) struct LiveRegions {
     status: RefCell<Option<gtk4::Label>>,
@@ -20,8 +20,7 @@ pub(super) struct LiveRegions {
     alert_queued: Cell<bool>,
 }
 
-/// One live region: drawn nowhere (no opacity, no size worth the name, no pointer), but in the
-/// accessibility tree with its role.
+/// Builds one live region label with a role and name.
 fn region(role: gtk4::AccessibleRole, name: &str) -> gtk4::Label {
     let label = gtk4::Label::builder()
         .accessible_role(role)
@@ -40,13 +39,7 @@ fn region(role: gtk4::AccessibleRole, name: &str) -> gtk4::Label {
     label
 }
 
-/// Shows `text` in `label` so its change is seen: the same words again are cleared first, so a
-/// repeat is still announced.
-///
-/// Only the label's text is set. A GtkLabel keeps its accessible name equal to its text, and
-/// that name changing is the one event a screen reader (Orca) reads a status or alert by; setting
-/// the name again as a property besides would be a second route to the same event, which GTK
-/// drops as unchanged at best and a screen reader reads twice at worst.
+/// Shows `text` in `label` so its change is announced.
 fn say(label: &gtk4::Label, text: &str) {
     if label.text() == text {
         label.set_text("");
@@ -55,7 +48,7 @@ fn say(label: &gtk4::Label, text: &str) {
 }
 
 impl AgentTerminalWindow {
-    /// The live regions' holder, for the window's overlay: never measured, never hit.
+    /// Builds the live regions' holder for the window's overlay.
     pub(super) fn build_live_regions(&self) -> gtk4::Widget {
         let holder = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
@@ -72,8 +65,7 @@ impl AgentTerminalWindow {
         holder.upcast()
     }
 
-    /// Queues `announcement` for its live region, unless announcements are off or the window
-    /// is closing (its threads' last events say nothing).
+    /// Queues `announcement` for its live region.
     pub(super) fn announce(&self, announcement: Announcement) {
         if !self.config.borrow().announce_events || self.is_closing() {
             return;
@@ -103,7 +95,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// What `event` on `thread` (titled `title`) says, if anything, queued.
+    /// Queues what `event` on `thread` says, if anything.
     pub(super) fn announce_event(
         &self,
         event: &agent_core::event::Event,
@@ -140,7 +132,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// The status and alert regions' texts.
+    /// Returns the status and alert regions' texts.
     #[cfg(test)]
     pub(super) fn live_region_texts(&self) -> (String, String) {
         let text = |l: &RefCell<Option<gtk4::Label>>| {
@@ -152,14 +144,14 @@ impl AgentTerminalWindow {
         (text(&self.live.status), text(&self.live.alert))
     }
 
-    /// The status and alert regions.
+    /// Returns the status and alert region labels.
     #[cfg(test)]
     pub(super) fn live_region_labels(&self) -> (gtk4::Label, gtk4::Label) {
         let get = |l: &RefCell<Option<gtk4::Label>>| l.borrow().clone().expect("a live region");
         (get(&self.live.status), get(&self.live.alert))
     }
 
-    /// Whether a flush of either region is queued.
+    /// Returns whether a flush of either region is queued.
     #[cfg(test)]
     pub(super) fn live_region_queued(&self) -> bool {
         self.live.polite_queued.get() || self.live.alert_queued.get()

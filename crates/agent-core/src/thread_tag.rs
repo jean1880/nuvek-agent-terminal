@@ -5,7 +5,7 @@ use crate::redact::redact;
 pub const MAX_TAG_CHARS: usize = 32;
 pub const MAX_TAGS: usize = 8;
 
-/// Why a tag (or a set of them) was refused.
+/// Why a tag, or a set of them, was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TagError {
     Empty,
@@ -44,13 +44,12 @@ impl fmt::Display for TagError {
 
 impl std::error::Error for TagError {}
 
-/// Whether `c` may never be part of a tag.
+/// Returns whether `c` is forbidden in a tag.
 fn forbidden(c: char) -> bool {
     c.is_whitespace() || c.is_control() || c == ','
 }
 
-/// Whether redaction would change `typed`: whole, lowercased, or any run of it between the
-/// characters a tag cannot have (a secret with a stray comma or control character in it).
+/// Returns whether redaction would change `typed`.
 fn looks_like_secret(typed: &str) -> bool {
     let changes = |s: &str| redact(s) != s;
     changes(typed)
@@ -61,10 +60,7 @@ fn looks_like_secret(typed: &str) -> bool {
             .any(|part| changes(part) || changes(&part.to_lowercase()))
 }
 
-/// `input` as a stored tag: trimmed, any leading `#` dropped, lowercased. Refused when nothing
-/// is left, when redaction would change it ([`TagError::LooksLikeSecret`], checked first, so no
-/// other refusal ever echoes a secret), when it holds whitespace, a comma or a control
-/// character, or when it is too long.
+/// Normalises `input` into a stored tag, or says why it is refused.
 pub fn normalize_tag(input: &str) -> Result<String, TagError> {
     let typed = input.trim().trim_start_matches('#');
     if typed.is_empty() {
@@ -83,10 +79,7 @@ pub fn normalize_tag(input: &str) -> Result<String, TagError> {
     Ok(tag)
 }
 
-/// What the user typed into the tags entry: tags separated by commas, spaces or new lines, each
-/// normalised ([`normalize_tag`]), the first of each name kept. A lone `#` is skipped. Refused
-/// at the first bad tag; a list longer than [`MAX_TAGS`] is not refused here ([`tag_set`]
-/// checks the whole set).
+/// Parses the tags typed into the tags entry.
 pub fn parse_tags(input: &str) -> Result<Vec<String>, TagError> {
     let mut tags: Vec<String> = Vec::new();
     for piece in input.split(|c: char| c == ',' || c.is_whitespace()) {
@@ -101,8 +94,7 @@ pub fn parse_tags(input: &str) -> Result<Vec<String>, TagError> {
     Ok(tags)
 }
 
-/// `tags` as a thread's set: each normalised, the first of each name kept, sorted, at most
-/// [`MAX_TAGS`]. What the store writes, so whatever reaches it is checked again.
+/// Normalises `tags` into a thread's set.
 pub fn tag_set<S: AsRef<str>>(tags: &[S]) -> Result<Vec<String>, TagError> {
     let mut set: Vec<String> = Vec::new();
     for tag in tags {
@@ -118,8 +110,7 @@ pub fn tag_set<S: AsRef<str>>(tags: &[S]) -> Result<Vec<String>, TagError> {
     Ok(set)
 }
 
-/// A tag's colour: one of the theme's tokens, never a literal colour, so the desktop's own
-/// colours (`ThemeChoice::System`) draw it too.
+/// A tag's colour, one of the theme's tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TagColour {
     Accent,
@@ -131,7 +122,7 @@ pub enum TagColour {
 impl TagColour {
     pub const ALL: [TagColour; 4] = [Self::Accent, Self::Success, Self::Warning, Self::Danger];
 
-    /// The token name: what is stored, and the CSS class suffix (`tag-<key>`).
+    /// Returns the token name.
     pub fn key(self) -> &'static str {
         match self {
             Self::Accent => "accent",
@@ -141,7 +132,7 @@ impl TagColour {
         }
     }
 
-    /// What a picker calls it.
+    /// Returns the name a picker shows.
     pub fn label(self) -> &'static str {
         match self {
             Self::Accent => "Accent",
@@ -151,7 +142,7 @@ impl TagColour {
         }
     }
 
-    /// The colour stored as `key`; `None` for anything else.
+    /// Returns the colour stored as `key`, if any.
     pub fn from_key(key: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|c| c.key() == key)
     }

@@ -34,7 +34,7 @@ use crate::window::sidebar_model::{display_title, RowKey};
 mod strip;
 pub(in crate::window) use strip::CompareStrip;
 
-/// Selectable `(driver, profile, model, effort)` target offered in the Ask Several dialog.
+/// A selectable target offered in the Ask Several dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TargetOption {
     label: String,
@@ -44,8 +44,7 @@ struct TargetOption {
     effort: Option<String>,
 }
 
-/// Weak widget handles for one participant row in the Ask Several dialog so signal closures never
-/// form strong reference cycles.
+/// Weak widget handles for one participant row in the Ask Several dialog.
 #[derive(Clone)]
 struct ParticipantRow {
     root: glib::WeakRef<gtk4::Box>,
@@ -55,7 +54,7 @@ struct ParticipantRow {
     remove: glib::WeakRef<gtk4::Button>,
 }
 
-/// A Group Keep that landed, for Undo and withdrawing any clean-worktree removal toasts.
+/// A Group Keep that landed.
 struct GroupKeepDone {
     group_id: String,
     kept: String,
@@ -73,7 +72,7 @@ fn unix_now_secs() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// Redacts first so no secret crossing the preview boundary can survive as an unmasked fragment.
+/// Returns a redacted preview of a prompt.
 fn redacted_prompt_preview(prompt: &str) -> String {
     redact(prompt).chars().take(120).collect()
 }
@@ -89,8 +88,7 @@ fn left_behind_said(guards: &[LeftBehind], text: &str) -> String {
     parts.join("\n\n")
 }
 
-/// Builds the list of selectable `(driver, profile, model)` options for the Ask Several dialog
-/// from configured usable agents and cached catalogue models.
+/// Builds the selectable target options for the Ask Several dialog.
 fn target_options(
     config: &crate::config::TerminalConfig,
     usable: impl Fn(Driver) -> bool,
@@ -150,7 +148,7 @@ fn target_cost(
     (free, headroom)
 }
 
-/// Ensures two participant columns picking the same target option get distinct readable headings.
+/// Gives participants that pick the same target distinct headings.
 fn disambiguate_labels(choices: &mut [TargetSpec]) {
     let mut counts: HashMap<String, usize> = HashMap::new();
     for c in choices.iter() {
@@ -166,7 +164,7 @@ fn disambiguate_labels(choices: &mut [TargetSpec]) {
     }
 }
 
-/// Default initial indices into `options` preferring distinct drivers for the initial two rows.
+/// Returns the default option indices for the first two rows.
 fn default_option_indices(options: &[TargetOption]) -> Vec<u32> {
     if options.is_empty() {
         return Vec::new();
@@ -179,7 +177,7 @@ fn default_option_indices(options: &[TargetOption]) -> Vec<u32> {
     vec![first as u32, second as u32]
 }
 
-/// Summarises the last assistant reply from a participant's entries after its fork seq.
+/// Returns the last assistant reply of a participant after its fork.
 fn last_reply_text(column: &CompareColumn) -> String {
     column
         .entries
@@ -723,9 +721,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Creates the participant forks (plus isolated worktrees & git baseline when applicable),
-    /// stores the [`CompareGroup`], opens & starts all participants in the background without
-    /// stealing focus, and opens [`CompareWindow`].
+    /// Creates the participant forks and group, starts them and opens the compare window.
     fn launch_ask_several(&self, source_thread: String, prompt: String, choices: Vec<TargetSpec>) {
         if self.is_closing() {
             return;
@@ -1061,7 +1057,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Context menu action "Compare Group…" on `thread` (whether source or participant).
+    /// Opens the compare group for `thread`.
     pub(super) fn open_compare_group_for(&self, thread: &str) {
         let obj = self.obj().downgrade();
         let thread = thread.to_owned();

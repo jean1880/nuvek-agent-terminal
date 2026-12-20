@@ -1,7 +1,6 @@
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
-/// Inline code background/foreground and link colour, in the active theme. Pango markup takes
-/// no CSS names, so the colours are resolved when a message is parsed.
+/// Returns the inline code and link colours of the active theme.
 fn inline_code_colours() -> (String, String) {
     let chrome = crate::palette::current();
     (chrome.surface_strong.hex(), chrome.fg_strong.hex())
@@ -42,7 +41,7 @@ pub fn escape(text: &str) -> String {
     out
 }
 
-/// One open list level: `Some(n)` is ordered with the next number.
+/// One open list level.
 struct ListLevel {
     next: Option<u64>,
     item_has_text: bool,
@@ -121,10 +120,7 @@ impl Builder {
     }
 }
 
-/// One short passage of markdown as a single label's Pango markup (reasoning paragraphs):
-/// the same renderer as transcript messages, so `**Planning**` is bold with no markers. Every
-/// piece of source text is escaped by [`parse`]; code blocks become escaped monospace, rules
-/// nothing. Blocks are joined by line breaks.
+/// Renders one short passage of markdown as a label's Pango markup.
 pub fn passage_markup(markdown: &str) -> String {
     parse(markdown)
         .into_iter()
@@ -137,8 +133,7 @@ pub fn passage_markup(markdown: &str) -> String {
         .join("\n")
 }
 
-/// Where a parse of text that has grown may start again: the first `blocks` blocks are what the
-/// first `bytes` bytes make, however the text goes on.
+/// Where a parse of growing text may start again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Resume {
     pub bytes: usize,
@@ -156,8 +151,7 @@ pub fn parse(markdown: &str) -> Vec<Block> {
     parse_resumable(markdown).blocks
 }
 
-/// Parses `text`, which goes on from the text `resume` came from, only from there: the number of
-/// earlier blocks that stand, the blocks after them, and where to resume next time.
+/// Parses `text` from where `resume` left off.
 pub fn parse_from(text: &str, resume: Option<Resume>) -> (usize, Vec<Block>, Option<Resume>) {
     if let Some((from, tail)) = resume.and_then(|r| Some((r, text.get(r.bytes..)?))) {
         let parsed = parse_resumable(tail);
@@ -173,9 +167,7 @@ pub fn parse_from(text: &str, resume: Option<Resume>) -> (usize, Vec<Block>, Opt
     (0, parsed.blocks, parsed.resume)
 }
 
-/// Whether the top-level block starting at byte `start` closes everything before it for good:
-/// it begins a line after a blank one, and its own first line is all there (a line half
-/// written may yet continue a list).
+/// Returns whether the block starting at `start` closes everything before it.
 fn settles(text: &str, start: usize) -> bool {
     let (before, after) = text.split_at(start);
     let blank_line = before
@@ -698,8 +690,7 @@ mod tests {
         );
     }
 
-    /// Streams `text` in the pieces ending at `cuts` and checks each step against a full parse.
-    /// Returns how many of them resumed part-way.
+    /// Streams `text` in pieces ending at `cuts` and checks each step against a full parse.
     fn streams_as_parsed_whole(text: &str, cuts: impl Iterator<Item = usize>) -> usize {
         let (mut blocks, mut resume, mut resumed) = (Vec::new(), None, 0);
         for end in cuts {

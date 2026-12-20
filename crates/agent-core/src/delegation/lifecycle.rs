@@ -173,7 +173,7 @@ impl RunState {
         RunState::Unknown,
     ];
 
-    /// Completed, interrupted or failed. `Unknown` (after a restart) is not terminal.
+    /// Returns whether the run is completed, interrupted or failed.
     pub fn is_terminal(self) -> bool {
         match self {
             RunState::Completed | RunState::Interrupted | RunState::Failed => true,
@@ -244,8 +244,7 @@ pub fn cancel_complete(bound: &[(RunId, RunState)]) -> bool {
     bound.iter().all(|(_, s)| s.is_terminal())
 }
 
-/// The bound set: the target's current run (if any) plus every active descendant run. Empty
-/// means `idle`, with no dispatch; an idle target with active descendants is non-empty.
+/// Returns the runs a cancel is bound to.
 pub fn cancel_bound_set(target_run: Option<&RunId>, active_descendants: &[RunId]) -> Vec<RunId> {
     let mut out: Vec<RunId> = target_run.cloned().into_iter().collect();
     for r in active_descendants {

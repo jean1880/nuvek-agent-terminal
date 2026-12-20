@@ -16,15 +16,14 @@ pub(super) const CLOSE_CAP: Duration = Duration::from_secs(5);
 pub(super) const SAVE_DEADLINE: Duration = Duration::from_secs(10);
 const TITLE_CHARS: usize = 40;
 
-/// One agent the window waits for: whose it is (for the step line) and its process.
+/// One agent the window waits for.
 pub(super) struct StopTarget {
     pub(super) agent: String,
     pub(super) title: String,
     pub(super) watch: ExitWatch,
 }
 
-/// The step line for agents in the given phases: what the window is waiting on, in a few calm
-/// words. `(agent, thread title, phase)`.
+/// Builds the step line for agents in the given phases.
 pub(super) fn step_line(targets: &[(&str, &str, StopPhase)]) -> String {
     let waiting: Vec<_> = targets
         .iter()
@@ -47,8 +46,7 @@ pub(super) fn step_line(targets: &[(&str, &str, StopPhase)]) -> String {
     }
 }
 
-/// The step line while the store saves: how many writes are left, and past the deadline, what
-/// Quit Now would leave unsaved.
+/// Builds the step line shown while the store saves.
 pub(super) fn saving_line(left: usize, late: bool) -> String {
     let writes = if left == 1 { "write" } else { "writes" };
     match (left, late) {
@@ -61,7 +59,7 @@ pub(super) fn saving_line(left: usize, late: bool) -> String {
     }
 }
 
-/// `title`, cut to [`TITLE_CHARS`]. No ellipsis of its own: the line's closing one serves.
+/// Returns `title` cut to `TITLE_CHARS`.
 fn short_title(title: &str) -> String {
     let title = title.trim();
     if title.chars().count() <= TITLE_CHARS {
@@ -72,8 +70,7 @@ fn short_title(title: &str) -> String {
     cut
 }
 
-/// The closing screen's timers, each `Some` while pending (a fired one is spent and must not be
-/// removed again).
+/// The closing screen's timers.
 #[derive(Default)]
 struct Timers {
     show: Option<glib::SourceId>,
@@ -199,9 +196,7 @@ impl Closing {
         }
     }
 
-    /// The agents are gone and their last events are queued for the store: the window goes
-    /// once the store writer has committed them, waited for off the main thread (the window
-    /// stays responsive, the cap still applies).
+    /// Finishes closing once the store writer has committed the last events.
     fn save_then_finish(&self) {
         let Some(writer) = super::threads::store_writer().filter(|w| w.pending() > 0) else {
             self.finish();
@@ -292,7 +287,7 @@ impl Closing {
         self.quit_now.set_reveal_child(true);
     }
 
-    /// Closes the window for good, once (from an idle: never inside a process callback).
+    /// Closes the window for good.
     fn finish(&self) {
         if self.finished.replace(true) {
             return;
@@ -326,8 +321,7 @@ impl AgentTerminalWindow {
         self.closing_started.get()
     }
 
-    /// Waits for `targets` to exit before the window goes; see the module docs. The window takes
-    /// no more input from here on.
+    /// Waits for `targets` to exit before the window closes.
     pub(super) fn begin_closing(&self, targets: Vec<StopTarget>) {
         self.closing_started.set(true);
         self.flush_agent_edits();
@@ -382,9 +376,7 @@ impl AgentTerminalWindow {
         closing.update();
     }
 
-    /// Agents for the closing demo (`AGENT_TERMINAL_DEMO_THREADS=1` with
-    /// `AGENT_TERMINAL_DEMO_SCENE=closing`): one real process per open thread (at most two),
-    /// each ignoring SIGTERM, so the closing screen plays through its steps for screenshots.
+    /// Returns stand-in agents for the closing demo.
     pub(super) fn demo_stop_targets(&self) -> Vec<StopTarget> {
         #[cfg(not(test))]
         let wanted = crate::chat::view::demo::demo_threads_requested()
@@ -418,9 +410,7 @@ impl AgentTerminalWindow {
     }
 }
 
-/// A stand-in agent that ignores SIGTERM (for the demo and the tests). It is told to stop, as a
-/// thread's shutdown does (its process dropped: SIGTERM, then the kill after the grace), as soon
-/// as it says it is ready: a SIGTERM sent before its shell has set the trap would end it at once.
+/// Starts a stand-in agent that ignores SIGTERM.
 pub(super) fn stubborn_process() -> Result<ExitWatch, String> {
     let spec = crate::agent_proc::SpawnSpec {
         argv: vec![
@@ -498,7 +488,7 @@ mod tests {
             .any(|w| w == window.upcast_ref::<gtk4::Window>())
     }
 
-    /// Queues a stand-in agent (ignoring SIGTERM, already told to stop) for the next close.
+    /// Queues a stand-in agent for the next close.
     fn add_stubborn_agent(window: &Window, agent: &str, title: &str) -> ExitWatch {
         let watch = stubborn_process().expect("a stand-in agent");
         window.imp().test_stops.borrow_mut().push(StopTarget {
@@ -519,11 +509,7 @@ mod tests {
             .unwrap_or_default()
     }
 
-    /// The close path end to end, on a real window: with nothing to wait for it closes at once;
-    /// with an agent still leaving it shows the closing screen, says what it waits on, takes no
-    /// more input, escalates to SIGKILL for an agent that ignores SIGTERM, and closes when it
-    /// has exited; Quit Now kills at once. (Before: the window always closed at once and the app
-    /// blocked in `terminate_all`.)
+    /// Checks the close path end to end on a real window.
     #[test]
     #[ignore = "native GTK window; run alone in an isolated display"]
     fn native_closing_waits_for_agents_then_closes() {

@@ -132,8 +132,7 @@ impl Fixture {
     }
 }
 
-/// The scripted Codex app-server in `dir` (it records its frames there), on `mode`, resuming
-/// `resume` when set.
+/// Builds the scripted Codex app-server session in `dir`.
 pub(super) fn scripted_codex(dir: &Path, mode: Mode, resume: Option<String>) -> OpenSession {
     let dir_text = dir.to_string_lossy().into_owned();
     OpenSession {
@@ -647,8 +646,7 @@ fn scripted_codex_claude_codex_switch_routes_replies_and_recovers_a_failed_switc
     });
 }
 
-/// A busy switch to another profile of the same agent that cannot start leaves the running
-/// turn alone: nothing is sent into it to "continue" a task that never moved.
+/// Checks that a failed busy switch to another profile sends nothing into the old turn.
 #[test]
 fn a_failed_busy_switch_to_another_profile_sends_nothing_into_the_old_turn() {
     in_loop(|ctx| {
@@ -689,9 +687,7 @@ fn a_failed_busy_switch_to_another_profile_sends_nothing_into_the_old_turn() {
     });
 }
 
-/// A stored Codex thread id whose thread never completed a turn has no rollout. The
-/// reopened thread still works: the next prompt runs in a new Codex thread, carrying the
-/// thread's history as a handoff, with a notice, and only that completed turn stores the new id.
+/// Checks that resuming with no rollout continues in a new Codex thread.
 #[test]
 fn scripted_resume_with_no_rollout_continues_in_a_new_codex_thread() {
     in_loop(|ctx| {
@@ -764,8 +760,7 @@ fn scripted_resume_with_no_rollout_continues_in_a_new_codex_thread() {
     });
 }
 
-/// An answered question card leaves "Sending…" for "Answered" once the adapter
-/// has accepted the answer; the agent never acknowledges it. A refused answer stays sent.
+/// Checks that an accepted answer moves a question card to answered.
 #[test]
 fn scripted_an_accepted_answer_moves_the_question_card_to_answered() {
     use crate::chat::view::model::QuestionState;
@@ -802,9 +797,7 @@ fn scripted_an_accepted_answer_moves_the_question_card_to_answered() {
     });
 }
 
-/// A message written while a Codex turn runs goes into that turn (`turn/steer`, pinned to it)
-/// and shows as an ordinary message, not a queued one; no second turn starts. A slash command
-/// mid-turn still waits in the queue.
+/// Checks that a mid-turn message steers the running Codex turn.
 #[test]
 fn scripted_a_message_mid_turn_steers_the_running_codex_turn() {
     in_loop(|ctx| {
@@ -872,8 +865,7 @@ fn scripted_a_message_mid_turn_steers_the_running_codex_turn() {
     });
 }
 
-/// A turn that produced an item but never completed (the process died
-/// mid-command) still confirms the new Codex thread, so the next reopen resumes it.
+/// Checks that a turn with an item confirms the new Codex thread.
 #[test]
 fn scripted_a_turn_with_an_item_confirms_the_new_codex_thread() {
     in_loop(|ctx| {
@@ -1321,9 +1313,7 @@ fn scripted_forms_answer_through_the_adapter_and_a_link_with_a_secret_is_decline
     });
 }
 
-/// Red-team #382: a link in the project that leads outside it is judged where it leads. The card
-/// shows the resolved target and offers no session grant; the grant itself is still exactly
-/// the path the card listed.
+/// Checks that a symlinked target is shown resolved and never session-granted.
 #[test]
 fn scripted_a_symlinked_target_is_shown_resolved_and_never_session_granted() {
     in_loop(|ctx| {
@@ -1377,13 +1367,12 @@ fn permission_cards(fixture: &Fixture) -> usize {
         .count()
 }
 
-/// Lets every held check finish (they are quick; this outlasts them).
+/// Lets every held check finish.
 fn settle(ctx: &glib::MainContext) {
     pump_until(ctx, 1, || false);
 }
 
-/// Rust review #397: a card whose request ends while its targets are being checked is never
-/// shown, whether the agent resolved it or the process went away; a duplicate shows once.
+/// Checks that a held permission card never outlives its request.
 #[test]
 fn scripted_a_held_permission_card_never_outlives_its_request() {
     in_loop(|ctx| {
@@ -1446,8 +1435,7 @@ fn scripted_a_held_permission_card_never_outlives_its_request() {
     });
 }
 
-/// Red-team #401: an Allow is checked on disk again; if the place changed (here, swapped for a
-/// link) nothing is sent and the card is shown again under a new id, as it is now.
+/// Checks that a request that changed while waiting is shown again, not sent.
 #[test]
 fn scripted_a_request_that_changed_while_waiting_is_shown_again_not_sent() {
     in_loop(|ctx| {
@@ -1498,7 +1486,7 @@ fn scripted_a_request_that_changed_while_waiting_is_shown_again_not_sent() {
     });
 }
 
-/// Rust review #403: a check that outlives its deadline vouches for nothing; one in time does.
+/// Checks that a check outliving its deadline vouches for nothing.
 #[test]
 fn a_disk_check_past_its_deadline_vouches_for_nothing() {
     in_loop(|ctx| {
@@ -1518,8 +1506,7 @@ fn a_disk_check_past_its_deadline_vouches_for_nothing() {
     });
 }
 
-/// Rust review #403: making a sub-folder inside a granted folder between showing the card and
-/// answering it is not a change: the Allow is sent.
+/// Checks that a new sub-folder does not hold back an Allow.
 #[test]
 fn scripted_a_new_sub_folder_does_not_hold_back_an_allow() {
     in_loop(|ctx| {

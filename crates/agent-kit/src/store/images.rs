@@ -22,15 +22,14 @@ const RUN_LINK: &str = "l.worker_id = w.id AND l.event_seq = (
 
 pub const MAX_DISMISSED_IMAGES: usize = 2000;
 
-/// The process and run of a worker an event belongs to. A worker's item ids are its own and may
-/// come again in another one.
+/// The process and run of a worker that an event belongs to.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct ImageRun {
     pub generation: u64,
     pub run: Option<String>,
 }
 
-/// Where an image's event is stored, for [`Store::events_around`].
+/// Where an image's event is stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImagePlace {
     pub thread: String,
@@ -55,7 +54,7 @@ pub struct StoredImage {
     pub place: ImagePlace,
 }
 
-/// The rows [`Store::thread_images`] reads, by `events_attachments`' own term.
+/// Builds the query that reads a thread's images.
 fn thread_images_sql() -> String {
     format!(
         "SELECT e.thread_id, w.id, w.name, COALESCE(p.driver, w.driver), e.envelope_json,
@@ -76,11 +75,7 @@ fn thread_images_sql() -> String {
 }
 
 impl Store {
-    /// The images of `thread` and of every worker under it (a worker's own workers included, and
-    /// closed ones), oldest first. An item's image is listed once, however often its event was
-    /// stored (a queued message is started again when it is sent). One statement, so one
-    /// snapshot. Run it through a store job, never on the main thread: it reads every event that
-    /// could hold an image.
+    /// Lists the images of a thread and its workers, oldest first.
     pub fn thread_images(&self, thread: &str) -> Result<Vec<StoredImage>> {
         let mut stmt = self.conn.prepare(&thread_images_sql())?;
         let mut rows = stmt.query(params![thread])?;
@@ -142,10 +137,7 @@ impl Store {
         Ok(out)
     }
 
-    /// The stored conversation around an image: the events before and after it, oldest first,
-    /// within bounds, led by the start of its item and of the cards that item sits in when they
-    /// came earlier. With `run`, only that run's events: another run may use the same item ids. A row this build cannot read is passed over. Run
-    /// it through a store job.
+    /// Reads the stored events around an image.
     pub fn events_around(
         &self,
         place: &ImagePlace,
@@ -267,9 +259,7 @@ impl Store {
 }
 
 impl Store {
-    /// The images the user took off `thread`'s Images page, in the order they were dismissed:
-    /// strings the view makes to tell one image from another, kept as given. An unreadable value
-    /// is none.
+    /// Returns the images dismissed from a thread's Images page, in order.
     pub fn dismissed_images(&self, thread: &str) -> Result<Vec<String>> {
         Ok(self
             .meta(&thread_dismissed_images_key(thread))?
@@ -277,8 +267,7 @@ impl Store {
             .unwrap_or_default())
     }
 
-    /// Replaces `thread`'s dismissed images with `keys` (the newest [`MAX_DISMISSED_IMAGES`]);
-    /// none removes the value. Removed with the thread.
+    /// Replaces a thread's dismissed images with `keys`.
     pub fn set_dismissed_images(&self, thread: &str, keys: &[String]) -> Result<()> {
         let key = thread_dismissed_images_key(thread);
         if keys.is_empty() {
@@ -317,7 +306,7 @@ mod tests {
         .item(item)
     }
 
-    /// A store with a root thread and one worker under it (`w_kid`): the two threads' ids.
+    /// Builds a store with a root thread and one worker.
     fn worker_store() -> (Store, String, String) {
         let s = Store::open_in_memory().expect("open");
         let root = s.create_thread("/w", Some("root")).expect("root");
@@ -459,9 +448,7 @@ mod tests {
         );
     }
 
-    /// A worker's two runs may use the same item id for the same image: both are listed, and
-    /// each one's surroundings are its own run's. Only the item's start is linked to its run, as
-    /// for an image stored before images were linked, and for streamed text always.
+    /// Checks that each run keeps its own image and surroundings.
     #[test]
     fn each_run_keeps_its_own_image_and_surroundings() {
         let (s, root, kid) = worker_store();
@@ -516,8 +503,7 @@ mod tests {
         assert_eq!(all.len(), 6);
     }
 
-    /// An image stored once its worker's next run began is still its own run's, and the events
-    /// after it are the next run's.
+    /// Checks that a late image belongs to its own run.
     #[test]
     fn a_late_image_is_its_own_runs_and_moves_nothing_else() {
         let (s, root, kid) = worker_store();
@@ -567,8 +553,7 @@ mod tests {
         assert_eq!(around(1), ["start", "text", "image"]);
     }
 
-    /// The surroundings are bounded on both sides, and still lead with the item's start and the
-    /// card it sits in, however long ago those came.
+    /// Checks that the surroundings are bounded and hold the item's start.
     #[test]
     fn the_surroundings_are_bounded_and_hold_the_items_start() {
         let s = Store::open_in_memory().expect("open");
@@ -598,8 +583,7 @@ mod tests {
         assert!(around.windows(2).all(|w| w[0].seq < w[1].seq));
     }
 
-    /// An event past the byte bound is left out on either side, and an enclosing card past it
-    /// keeps its place without its input.
+    /// Checks that the surroundings are bounded in bytes.
     #[test]
     fn the_surroundings_are_bounded_in_bytes() {
         let s = Store::open_in_memory().expect("open");

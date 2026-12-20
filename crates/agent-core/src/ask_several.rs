@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 pub const MIN_CHOICES: usize = MIN_COLUMNS;
 pub const MAX_CHOICES: usize = MAX_COLUMNS;
 
-/// Live attention and work take precedence over the last persisted turn outcome.
+/// Computes a participant's status from live state and its last turn outcome.
 pub fn participant_status(
     approval: bool,
     limited: bool,
@@ -129,7 +129,7 @@ impl CompareGroup {
         Some(parsed)
     }
 
-    /// Converts the group's participants into [`Side`] entries for [`crate::compare::table`].
+    /// Converts the group's participants into compare sides.
     pub fn sides(&self) -> Vec<Side> {
         self.participants
             .iter()
@@ -151,8 +151,7 @@ pub fn participant_meta_key(thread_id: &str) -> String {
     format!("compare_of:{thread_id}")
 }
 
-/// Builds a redacted, length-bounded notice/brief returning a chosen comparison answer back into
-/// the source thread.
+/// Builds a redacted, bounded brief returning a chosen answer to the source thread.
 pub fn keep_handoff_brief(kept_label: &str, kept_answer: &str, prompt_preview: &str) -> String {
     let safe_label = redact(kept_label.trim());
     let safe_prompt = redact(prompt_preview.trim());

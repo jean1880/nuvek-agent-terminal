@@ -1,5 +1,3 @@
-//! Local instruction settings and an off-main-thread preview of the effective request policy.
-
 use super::*;
 use agent_core::local_context::{ContextBudget, LocalDefaults};
 
@@ -50,9 +48,7 @@ impl SubtitledRow for adw::ExpanderRow {
     }
 }
 
-/// Shows a switch, dropdown or button row's save outcome as the text-entry path shows one: a
-/// refusal turns the row red and puts the reason in its subtitle; the next accepted save
-/// restores `original`. The caller has already put the widget back to the saved state.
+/// Shows a switch, dropdown or button row's save outcome.
 pub(super) fn show_outcome<R: SubtitledRow>(row: &R, original: &str, outcome: &Result<(), String>) {
     match outcome {
         Ok(()) => {
@@ -69,8 +65,7 @@ pub(super) fn show_outcome<R: SubtitledRow>(row: &R, original: &str, outcome: &R
 }
 
 impl AgentTerminalWindow {
-    /// Saves the defaults when every profile can still launch on them; the reason otherwise,
-    /// with nothing changed.
+    /// Saves the Local defaults when every profile can still launch on them.
     pub(super) fn save_local_defaults(&self, value: LocalDefaults) -> Result<(), String> {
         validate_defaults(self, &value)?;
         self.config.borrow_mut().local_defaults = value;
@@ -79,7 +74,7 @@ impl AgentTerminalWindow {
         Ok(())
     }
 
-    /// A switch row editing the defaults: a refused save reverts the switch and shows why.
+    /// Builds a switch row editing the defaults.
     fn local_switch(
         &self,
         title: &str,
@@ -102,7 +97,6 @@ impl AgentTerminalWindow {
                 let mut value = saved.clone();
                 edit(&mut value, row.is_active());
                 if value == saved {
-                    // Nothing to save, or a revert's own notification.
                     return;
                 }
                 let outcome = imp.save_local_defaults(value);
@@ -166,8 +160,6 @@ impl AgentTerminalWindow {
     ) -> adw::PreferencesGroup {
         let saved = self.config.borrow().local_defaults.clone();
         let group = adw::PreferencesGroup::builder()
-            // No ampersand: a group title is Pango markup, and an escaped `&amp;` still fails the
-            // title check (`assert_titles_render`) on libadwaita 1.5.
             .title("Local Instructions and Tools")
             .description(SETTINGS_HELP)
             .build();

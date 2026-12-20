@@ -1,14 +1,4 @@
-//! The context-left meter: what a thread's token reading says about its window, in three honest
-//! states, and the actions the header offers from it. Pure: the header, the `/context` panel
-//! and the popover all read it, so the thresholds and the wording live here once.
-//!
-//! A window nobody reported is `Unknown`, never a guessed size: no percentage, no bar. Codex
-//! sends `used` as 0 when it has no figure, so a reading of 0 with no window says nothing at all.
-//!
-//! The warning point is one global setting ([`ContextWarning`]). When a reading first passes it,
-//! the thread offers to compact or continue in a new thread, once per crossing ([`WarnLatch`]).
-
-/// How the reading came to be: reported by the agent, or worked out by the app.
+/// How the reading came to be.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Source {
     #[default]
@@ -16,8 +6,7 @@ pub enum Source {
     Estimated,
 }
 
-/// How full the window is. `Warn` is at the warning threshold (75% unless the setting says
-/// otherwise) or at the agent's own auto-compact point when that comes first; `Hot` is at 90%.
+/// How full the window is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Level {
     Ok,
@@ -27,9 +16,7 @@ pub enum Level {
 
 impl Level {
     pub const ALL: [Level; 3] = [Level::Ok, Level::Warn, Level::Hot];
-    /// Fraction of the window at which a reading is `Warn`, before the agent's own point.
     pub const WARN_AT: f64 = 0.75;
-    /// Fraction of the window at which a reading is `Hot`.
     pub const HOT_AT: f64 = 0.90;
 
     /// A short phrase for the popover.
@@ -42,9 +29,7 @@ impl Level {
     }
 }
 
-/// When the thread offers to compact: "Warn When Context Runs Low" in Settings, one setting for
-/// every thread. Stored as the percentage used (0 for never); the bar turns amber at the same
-/// point (at 75% when the offer is off).
+/// When the thread offers to compact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ContextWarning {
     Off,
@@ -55,7 +40,6 @@ pub enum ContextWarning {
 }
 
 impl ContextWarning {
-    /// Every choice, in the order the Settings dropdown lists them.
     pub const ALL: [ContextWarning; 4] = [
         ContextWarning::Off,
         ContextWarning::At60,
@@ -63,7 +47,7 @@ impl ContextWarning {
         ContextWarning::At90,
     ];
 
-    /// The stored value: percent of the window used, 0 for never.
+    /// Returns the stored percentage.
     pub fn percent(self) -> u8 {
         match self {
             ContextWarning::Off => 0,
@@ -73,7 +57,7 @@ impl ContextWarning {
         }
     }
 
-    /// The choice a stored value names; `None` for any other number.
+    /// The choice a stored value names.
     pub fn from_percent(percent: u8) -> Option<Self> {
         Self::ALL.into_iter().find(|w| w.percent() == percent)
     }
@@ -83,7 +67,7 @@ impl ContextWarning {
         self != ContextWarning::Off
     }
 
-    /// Fraction of the window at which the bar warns: the threshold, or 75% when off.
+    /// Fraction of the window at which the bar warns.
     pub fn fraction(self) -> f64 {
         match self {
             ContextWarning::Off => Level::WARN_AT,
@@ -91,7 +75,7 @@ impl ContextWarning {
         }
     }
 
-    /// The dropdown's words.
+    /// Returns the dropdown's words.
     pub fn label(self) -> &'static str {
         match self {
             ContextWarning::Off => "Never",
@@ -104,12 +88,9 @@ impl ContextWarning {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ContextState {
-    /// No usable window: say so, show no percentage and no bar.
     Unknown,
     Known {
-        /// Tokens left, never below 0.
         left: u64,
-        /// Used share of the window, clamped to 0..=1.
         fraction: f64,
         level: Level,
     },
@@ -121,7 +102,6 @@ pub struct ContextMeter {
     pub window: Option<u64>,
     pub auto_compact_at: Option<u64>,
     pub source: Source,
-    /// The warning threshold the reading is judged against.
     pub warning: ContextWarning,
 }
 
@@ -161,8 +141,7 @@ impl ContextMeter {
         self.window.filter(|w| *w > 0)
     }
 
-    /// Whether the agent reported anything: a window, or tokens used. Codex's 0 with no window
-    /// is its "no figure", not an empty thread.
+    /// Whether the agent reported anything.
     pub fn has_reading(&self) -> bool {
         self.window().is_some() || self.used > 0
     }
@@ -177,8 +156,7 @@ impl ContextMeter {
         own.map_or(threshold, |o| o.min(threshold))
     }
 
-    /// Whether the reading is past the warning point (`Warn` or `Hot`). An unknown window is
-    /// never low: nothing says how much is left.
+    /// Whether the reading is past the warning point.
     pub fn is_low(&self) -> bool {
         matches!(self.state(), ContextState::Known { level, .. } if level != Level::Ok)
     }
@@ -220,8 +198,7 @@ impl ContextMeter {
         }
     }
 
-    /// The header button's text: "37% left" ("~37% left" for an estimate), or a dim
-    /// "context ?" with no window.
+    /// Returns the header button's text.
     pub fn text(&self) -> String {
         match self.percent_left() {
             Some(p) if self.is_estimate() => format!("~{p}% left"),
@@ -230,7 +207,7 @@ impl ContextMeter {
         }
     }
 
-    /// The popover's heading: the header's text, saying when it is an estimate.
+    /// Returns the popover's heading.
     pub fn summary(&self) -> String {
         match self.state() {
             ContextState::Unknown => "Context size not reported".to_owned(),
@@ -241,7 +218,7 @@ impl ContextMeter {
         }
     }
 
-    /// What the window holds so far, for the panel and the tooltip: "50k / 200k", "1.2k tokens".
+    /// What the window holds so far, for the panel and the tooltip.
     pub fn used_text(&self) -> String {
         match self.window() {
             Some(w) => format!("{} / {}", format_tokens(self.used), format_tokens(w)),
@@ -249,7 +226,7 @@ impl ContextMeter {
         }
     }
 
-    /// The header button's tooltip.
+    /// Returns the header button's tooltip.
     pub fn tooltip(&self) -> String {
         let ContextState::Known { left, .. } = self.state() else {
             return if self.used > 0 {
@@ -261,7 +238,6 @@ impl ContextMeter {
                 "This agent has not reported its context window size.".to_owned()
             };
         };
-        // An estimate's window is the profile's own budget, never the model's native size.
         let what = if self.is_estimate() {
             "Context budget"
         } else {
@@ -284,8 +260,7 @@ impl ContextMeter {
         t
     }
 
-    /// What the offer to compact says while the reading is low: how much is left, and that
-    /// nothing happens until a button is pressed. `None` when it is not low.
+    /// What the offer to compact says while the reading is low.
     pub fn offer_text(&self) -> Option<String> {
         let ContextState::Known { left, .. } = self.state() else {
             return None;
@@ -312,19 +287,14 @@ impl ContextMeter {
     }
 }
 
-/// Offers once per crossing: the offer is made when a reading first passes the warning point,
-/// and again only after a reading below it (a compaction, a new agent or model) re-arms it. A
-/// reading with no window says nothing either way. Kept in memory only, per open thread: a
-/// reopened thread already past the point is primed from its history, not offered again.
+/// A latch that offers once per crossing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct WarnLatch {
     warned: bool,
 }
 
 impl WarnLatch {
-    /// A new reading (`None`: the gauge was cleared). True when the offer is to be shown now:
-    /// the first low reading since the last one that was not, with the warning on. A crossing
-    /// while the warning is off is still a crossing: turning it on later does not offer for it.
+    /// Takes a new reading and returns whether the offer is shown now.
     pub fn observe(&mut self, meter: Option<&ContextMeter>) -> bool {
         let Some(meter) = meter else {
             self.warned = false;
@@ -343,8 +313,7 @@ impl WarnLatch {
         meter.warning.enabled()
     }
 
-    /// Takes a reading without offering (history replayed, a changed threshold): one already
-    /// past the point counts as warned.
+    /// Takes a reading without offering.
     pub fn prime(&mut self, meter: Option<&ContextMeter>) {
         let Some(meter) = meter else {
             self.warned = false;
@@ -355,7 +324,7 @@ impl WarnLatch {
         }
     }
 
-    /// Whether the current crossing was already offered (or primed).
+    /// Whether the current crossing was already offered.
     pub fn warned(&self) -> bool {
         self.warned
     }
@@ -381,11 +350,8 @@ pub fn format_tokens(n: u64) -> String {
 /// What the gauge's popover can do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MeterAction {
-    /// The agent's own compaction, or compact-by-handoff where it has none.
     Compact,
-    /// A new thread carrying a budgeted hand-off of this one.
     Continue,
-    /// The `/context` breakdown.
     Breakdown,
 }
 
@@ -397,7 +363,7 @@ impl MeterAction {
     ];
 }
 
-/// One popover button: its words, and why it is off when it is.
+/// One popover button.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActionRow {
     pub action: MeterAction,
@@ -406,8 +372,7 @@ pub struct ActionRow {
     pub reason: Option<String>,
 }
 
-/// The offer's buttons: the popover's Compact (where the agent has its own) and Continue, never
-/// the breakdown.
+/// Returns the offer's buttons.
 pub fn offer_actions(compact_command: Option<&str>, agent: &str, running: bool) -> Vec<ActionRow> {
     actions(compact_command, agent, running, false)
         .into_iter()
@@ -415,9 +380,7 @@ pub fn offer_actions(compact_command: Option<&str>, agent: &str, running: bool) 
         .collect()
 }
 
-/// The popover's rows. `compact_command` is the agent's native one (`/compact`), if any.
-/// Compact and Continue wait for the turn to end; the breakdown only reads. An agent with no
-/// native command gets no Compact row, since compacting by hand-off is Continue.
+/// Returns the popover's rows.
 pub fn actions(
     compact_command: Option<&str>,
     agent: &str,
@@ -426,7 +389,6 @@ pub fn actions(
 ) -> Vec<ActionRow> {
     let busy = running.then(|| "Wait for the current turn to finish.".to_owned());
     let mut rows = Vec::with_capacity(3);
-    // With no native command, Compact would do what Continue does: leave it out.
     if let Some(cmd) = compact_command.map(str::trim).filter(|c| !c.is_empty()) {
         rows.push(ActionRow {
             action: MeterAction::Compact,
@@ -490,9 +452,7 @@ mod tests {
             m.tooltip(),
             "This agent has not reported its context window size."
         );
-        // Used tokens with no window are a reading, though still not a percentage.
         assert!(meter(5, None, None).has_reading());
-        // A known window with nothing used is genuinely empty.
         assert_eq!(meter(0, Some(1_000), None).text(), "100% left");
     }
 
@@ -503,17 +463,14 @@ mod tests {
         assert_eq!(level(meter(899, Some(1_000), None)), Level::Warn);
         assert_eq!(level(meter(900, Some(1_000), None)), Level::Hot);
         assert_eq!(level(meter(5_000, Some(1_000), None)), Level::Hot);
-        // The agent's own point wins when it is lower than 75%.
         assert_eq!(level(meter(600, Some(1_000), Some(600))), Level::Warn);
         assert_eq!(level(meter(599, Some(1_000), Some(600))), Level::Ok);
-        // A higher point never delays the 75% warning.
         assert_eq!(level(meter(750, Some(1_000), Some(950))), Level::Warn);
     }
 
     #[test]
     fn level_array_is_exhaustive() {
         for l in Level::ALL {
-            // Adding a variant fails to compile until it is handled here and in ALL.
             match l {
                 Level::Ok | Level::Warn | Level::Hot => {}
             }
@@ -554,7 +511,6 @@ mod tests {
 
     #[test]
     fn an_estimate_says_so_everywhere_it_is_shown() {
-        // The Local agent: its window is the profile's budget, its use the planner's figure.
         let m = meter(24_576, Some(32_768), None).estimated(true);
         assert_eq!(m.source, Source::Estimated);
         assert_eq!(m.text(), "~25% left");
@@ -565,7 +521,6 @@ mod tests {
         let offer = m.offer_text().expect("low");
         assert!(offer.contains("this profile's context budget"));
         assert!(offer.contains("an estimate"));
-        // A reported reading says none of that.
         let measured = meter(24_576, Some(32_768), None);
         assert_eq!(measured.text(), "25% left");
         assert_eq!(measured.summary(), "25% left");
@@ -575,7 +530,6 @@ mod tests {
 
     #[test]
     fn agy_tokens_with_no_window_are_shown_as_used_and_never_offered() {
-        // agy reports tokens used and no window: no percentage, no bar, no offer, ever.
         let mut latch = WarnLatch::default();
         for used in [10_000, 900_000, 5_000_000] {
             let m = meter(used, None, None).with_warning(ContextWarning::At60);
@@ -616,7 +570,6 @@ mod tests {
         assert!(!meter(850, Some(1_000), None)
             .with_warning(ContextWarning::At90)
             .is_low());
-        // Off keeps the bar's own 75% and Hot stays at 90%.
         assert!(meter(800, Some(1_000), None)
             .with_warning(ContextWarning::Off)
             .is_low());
@@ -624,7 +577,6 @@ mod tests {
             level(meter(950, Some(1_000), None).with_warning(ContextWarning::At90)),
             Level::Hot
         );
-        // The agent's own earlier point still comes first.
         assert!(meter(550, Some(1_000), Some(500))
             .with_warning(ContextWarning::At90)
             .is_low());
@@ -635,19 +587,14 @@ mod tests {
         let mut latch = WarnLatch::default();
         let at = |used| meter(used, Some(1_000), None);
         assert!(!latch.observe(Some(&at(500))));
-        // First crossing: offered once.
         assert!(latch.observe(Some(&at(760))));
-        // Still past it, and further: no repeat, whatever the level.
         for used in [780, 900, 990, 760] {
             assert!(!latch.observe(Some(&at(used))), "{used}");
         }
-        // A reading with no window (Codex's blank) neither offers nor re-arms.
         assert!(!latch.observe(Some(&meter(0, None, None))));
         assert!(!latch.observe(Some(&at(800))));
-        // A compaction brings it below: re-armed, so the next crossing offers again.
         assert!(!latch.observe(Some(&at(200))));
         assert!(latch.observe(Some(&at(800))));
-        // A cleared gauge (an agent or model switch) re-arms too.
         assert!(!latch.observe(None));
         assert!(latch.observe(Some(&at(800))));
     }
@@ -655,24 +602,19 @@ mod tests {
     #[test]
     fn warn_latch_off_or_primed_never_offers_for_that_crossing() {
         let at = |used, w| meter(used, Some(1_000), None).with_warning(w);
-        // Crossing while the setting is off: nothing offered, and turning it on later does not
-        // offer for the same crossing.
         let mut latch = WarnLatch::default();
         assert!(!latch.observe(Some(&at(800, ContextWarning::Off))));
         assert!(latch.warned());
         assert!(!latch.observe(Some(&at(850, ContextWarning::At75))));
-        // History replayed past the point: primed, not offered.
         let mut reopened = WarnLatch::default();
         reopened.prime(Some(&at(900, ContextWarning::At75)));
         assert!(reopened.warned());
         assert!(!reopened.observe(Some(&at(910, ContextWarning::At75))));
-        // A threshold raised past the reading re-arms it; the next crossing offers.
         let mut raised = WarnLatch::default();
         assert!(raised.observe(Some(&at(700, ContextWarning::At60))));
         raised.prime(Some(&at(700, ContextWarning::At90)));
         assert!(!raised.warned());
         assert!(raised.observe(Some(&at(920, ContextWarning::At90))));
-        // Priming with an unknown window keeps what it knew.
         raised.prime(Some(&meter(5, None, None)));
         assert!(raised.warned());
     }
@@ -702,9 +644,7 @@ mod tests {
         let busy = actions(Some("/compact"), "Claude", true, true);
         assert!(!busy[0].enabled && !busy[1].enabled);
         assert!(busy[0].reason.is_some() && busy[1].reason.is_some());
-        // Reading the breakdown is allowed mid-turn.
         assert!(busy[2].enabled);
-        // No native command: no Compact row, only Continue and the breakdown.
         let none = actions(None, "Local", false, false);
         let kinds: Vec<_> = none.iter().map(|r| r.action).collect();
         assert_eq!(kinds, [MeterAction::Continue, MeterAction::Breakdown]);

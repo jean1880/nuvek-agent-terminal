@@ -1,12 +1,3 @@
-//! Canonical, provider-neutral event stream.
-//!
-//! Every adapter turns its agent's native frames into [`Envelope`]s. The UI, the store and the
-//! handoff logic only ever see these types, never a native frame (which is kept in `raw` for the
-//! debug view and for re-mapping after an adapter fix).
-//!
-//! Shape follows T3 Code's `providerRuntime.ts` (MIT, Copyright (c) 2026 T3 Tools Inc.), cut down
-//! to the events agent-terminal renders.
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -18,18 +9,13 @@ use crate::delegation::wire::{Controls, DelegationStatus};
 /// One canonical event plus the ids it belongs to.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Envelope {
-    /// Transcript item this event belongs to (assistant message, tool call, …), when any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<String>,
-    /// Approval / question / control request this event belongs to, when any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub request: Option<String>,
     pub event: Event,
-    /// The native frame, verbatim. Must be scrubbed (`redact`) before it is persisted.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub raw: Option<Value>,
-    /// When the event happened (epoch milliseconds) by its source's own clock: only an imported
-    /// history sets it, for the store to date its row by. Never serialized.
     #[serde(skip)]
     pub at: Option<i64>,
 }
@@ -57,7 +43,7 @@ impl Envelope {
         self
     }
 
-    /// [`Event::ItemStarted`] for item `id`.
+    /// Builds an `ItemStarted` envelope for item `id`.
     pub fn item_started(
         id: impl Into<String>,
         kind: ItemKind,
@@ -74,7 +60,7 @@ impl Envelope {
         .item(id)
     }
 
-    /// [`Event::ItemCompleted`] for item `id`.
+    /// Builds an `ItemCompleted` envelope for item `id`.
     pub fn item_completed(
         id: impl Into<String>,
         status: ItemStatus,
@@ -89,7 +75,7 @@ impl Envelope {
         .item(id)
     }
 
-    /// [`Event::ContentDelta`] for item `id`.
+    /// Builds a `ContentDelta` envelope for item `id`.
     pub fn delta(id: impl Into<String>, stream: StreamKind, text: impl Into<String>) -> Self {
         Self::new(Event::ContentDelta {
             stream,
@@ -98,7 +84,7 @@ impl Envelope {
         .item(id)
     }
 
-    /// [`Event::ContentSnapshot`] for item `id`.
+    /// Builds a `ContentSnapshot` envelope for item `id`.
     pub fn snapshot(id: impl Into<String>, stream: StreamKind, text: impl Into<String>) -> Self {
         Self::new(Event::ContentSnapshot {
             stream,
@@ -107,7 +93,7 @@ impl Envelope {
         .item(id)
     }
 
-    /// [`Event::TurnCompleted`] with no usage or cost.
+    /// Builds a `TurnCompleted` envelope with no usage or cost.
     pub fn turn_completed(state: TurnState, error: Option<&str>) -> Self {
         Self::new(Event::TurnCompleted {
             state,
@@ -120,10 +106,9 @@ impl Envelope {
     }
 }
 
-/// The most paths an [`Event::TurnChanges`] names.
 pub const TURN_CHANGES_PATHS: usize = 8;
 
-/// What an [`Event::TurnChanges`] says: `Changed 3 files (+40 −12)`, or that nothing changed.
+/// Returns the text of a `TurnChanges` event.
 pub fn turn_changes_text(files: u32, added: u64, deleted: u64) -> String {
     match files {
         0 => "No file changes in this turn".to_owned(),
@@ -135,7 +120,6 @@ pub fn turn_changes_text(files: u32, added: u64, deleted: u64) -> String {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
-    /// The agent process is up and has a native session/conversation id.
     SessionStarted {
         native_id: String,
         #[serde(default)]
@@ -143,16 +127,13 @@ pub enum Event {
         #[serde(default)]
         cwd: Option<String>,
     },
-    /// The agent process exited. `expected` is true after a requested interrupt/close.
     SessionExited {
         code: Option<i32>,
         expected: bool,
     },
-    /// Full replacement of the agent's slash commands / skills (typeahead source).
     CommandsChanged {
         commands: Vec<AgentCommand>,
     },
-    /// A turn began (Claude re-emits init per turn: `model` is authoritative).
     TurnStarted {
         #[serde(default)]
         model: Option<String>,
@@ -165,32 +146,23 @@ pub enum Event {
         cost_usd: Option<f64>,
         #[serde(default)]
         error: Option<String>,
-        /// The model the turn ran on, stamped by the session when the turn ends; `None` in a
-        /// turn stored before turns carried it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model: Option<String>,
-        /// How the turn was paid for, stamped by the session from the profile and account it ran
-        /// on, so a profile changed later does not relabel it; `None` when it is not known (and
-        /// in a turn stored before turns carried it).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         billing: Option<crate::spend::Billing>,
     },
-    /// A transcript item opened (`Envelope::item` is its id).
     ItemStarted {
         kind: ItemKind,
         title: String,
         #[serde(default)]
         input: Option<Value>,
-        /// Parent tool-use id for subagent nesting.
         #[serde(default)]
         parent: Option<String>,
     },
-    /// Streaming text appended to an item.
     ContentDelta {
         stream: StreamKind,
         text: String,
     },
-    /// Authoritative full text of an item (replaces accumulated deltas; dedup by item id).
     ContentSnapshot {
         stream: StreamKind,
         text: String,
@@ -202,22 +174,12 @@ pub enum Event {
         #[serde(default)]
         error: Option<String>,
     },
-    /// Images an item shows (`Envelope::item` is its id): a tool's result, a `show_image` call or
-    /// a reply's local images, by content address. Persisted; the bytes are in the app's blob
-    /// store, never in the event.
     Attachments {
         refs: Vec<crate::attachment::AttachmentRef>,
     },
-    /// One image an adapter found in a tool's result, as the agent gave it. Transient: the app
-    /// stores it and replaces it with [`Event::Attachments`] before the event reaches the view or
-    /// the store, which refuses it. Never redacted (base64 is not text, and would be mangled).
     ToolImage {
         image: crate::attachment::ToolImageSource,
     },
-    /// The state of a reasoning item (`Envelope::item` is its id; its text still arrives as
-    /// [`StreamKind::Reasoning`] content). Every agent's reasoning is one block in one of
-    /// [`ReasoningState`]'s states; `label` says what the model shares (Claude and agy: its
-    /// thinking; Codex: a summary of it).
     Reasoning {
         state: ReasoningState,
         #[serde(default)]
@@ -226,7 +188,6 @@ pub enum Event {
     PlanUpdated {
         steps: Vec<PlanStep>,
     },
-    /// The agent wants permission to run a tool (`Envelope::request` is the id to answer).
     ApprovalRequested {
         tool: String,
         #[serde(default)]
@@ -236,68 +197,46 @@ pub enum Event {
         reason: Option<String>,
         options: Vec<Decision>,
         response: ResponseCapability,
-        /// The card's note on its remembering buttons, shown as written: what "Allow for
-        /// session" keeps when it is wider than this call, and what "Always allow" would save
-        /// (the command line and its folder, a path, an MCP tool), so the user can judge how
-        /// broad each is before choosing it. Set by the app's gate; `None` from the adapters.
         #[serde(default)]
         remembers: Option<String>,
     },
     ApprovalResolved {
         decision: Decision,
     },
-    /// The approval can no longer be answered (the process that asked has exited).
     ApprovalExpired,
-    /// The questions were answered or withdrawn; the UI closes the card.
     QuestionResolved {
         answered: bool,
     },
-    /// The session's permission mode changed (reply to a mode switch, or agent-initiated).
     ModeChanged {
         mode: crate::adapter::Mode,
     },
-    /// The next turn's mode was selected, while the active turn retains its original policy.
     ModeChangeDeferred {
         requested: crate::adapter::Mode,
         effective: crate::adapter::Mode,
     },
-    /// The agent runs in dangerous permissive mode because it cannot ask before acting (agy), whatever mode the user chose (`reason`: why); `None` when that
-    /// ended. Never the user's choice: the chosen mode is kept and shown again once it lifts.
     PermissionsForced {
         #[serde(default)]
         reason: Option<String>,
     },
-    /// Structured questions (Claude AskUserQuestion, Codex `requestUserInput`), or questions the
-    /// app found in a finished reply ([`QuestionSource::Reply`]).
     QuestionRequested {
         questions: Vec<Question>,
-        /// Who asked. A reply question is answered with a new prompt, not over the protocol.
         #[serde(default)]
         source: QuestionSource,
     },
-    /// A tool server asks the user to fill in a form or open a link (Codex
-    /// `mcpServer/elicitation/request`). `Envelope::request` is the id to answer with
-    /// [`crate::adapter::Command::SubmitForm`].
     FormRequested {
-        /// The MCP server asking, as the agent names it.
         server: String,
         message: String,
         form: crate::form::Form,
     },
-    /// The form was answered or withdrawn; the UI closes the card.
     FormResolved {
         action: crate::form::FormAction,
     },
-    /// Context-window occupancy for the gauge.
     UsageUpdated {
         used: u64,
         #[serde(default)]
         max: Option<u64>,
         #[serde(default)]
         auto_compact_at: Option<u64>,
-        /// The app worked the figures out rather than the agent reporting them (the Local
-        /// agent: `max` is the profile's configured budget, and `used` the server's prompt
-        /// tokens or the planner's estimate). An older stored event reads as reported.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         estimated: bool,
     },
@@ -307,20 +246,14 @@ pub enum Event {
         #[serde(default)]
         after: Option<u64>,
     },
-    /// Account and plan-quota snapshot for the usage indicator. Claude sends one every turn
-    /// (`rate_limit_event.unifiedWindows`); agy and Codex are refreshed after each turn.
-    /// `account: None` means "unchanged", not "signed out".
     QuotaUpdated {
         #[serde(default)]
         account: Option<Account>,
         windows: Vec<QuotaWindow>,
     },
-    /// What a plan's extra usage (credits bought past the plan's windows: real money) stands at
-    /// this month, as Claude reports it (`rate_limits.extra_usage`).
     ExtraUsageUpdated {
         extra: ExtraUsage,
     },
-    /// Provider quota refusal. `resets_at` is epoch seconds (Claude) or RFC 3339 (agy).
     RateLimited {
         #[serde(default)]
         resets_at: Option<String>,
@@ -330,46 +263,28 @@ pub enum Event {
     ModelChanged {
         model: String,
     },
-    /// A selection is waiting for backend acceptance; it is not yet the running model.
     ModelChangeRequested {
         model: String,
     },
-    /// The backend refused a requested selection. Keep the last accepted model.
     ModelChangeFailed {
         model: String,
         message: String,
     },
-    /// The model a sub-agent actually runs on, as its provider reports it (`Envelope::item` is the
-    /// sub-agent's item). Sent once it is known and again only when it changes. Claude only (the
-    /// sub-agent's own messages, or its result's `resolvedModel`). An older build reads it as
-    /// [`Event::Unknown`].
     SubagentModel {
         model: String,
     },
-    /// Full replacement of the agent's running background tasks (sub-agents, shell commands);
-    /// empty once the last one ends. A thread with any is still working after its turn ended.
-    /// Claude only (`background_tasks_changed`).
     BackgroundTasks {
         tasks: Vec<BackgroundTask>,
     },
-    /// Full registry of known provider workers, including finished and explicitly closed ones.
-    /// `waiting_for` names workers an open, explicit wait operation currently targets; it is
-    /// independent of whether the main turn remains open. Call completion is not worker closure.
     WorkersUpdated {
         #[serde(default)]
         workers: Vec<WorkerSnapshot>,
         #[serde(default)]
         waiting_for: Vec<String>,
     },
-    /// Text the CLI produced itself (local slash command output, synthetic messages).
     Notice {
         text: String,
     },
-    /// What a finished turn changed in the thread's repository, read by the app from the
-    /// working tree before and after it (so edits made through a shell count too). Zero `files`:
-    /// the turn changed nothing. `paths` holds at most [`TURN_CHANGES_PATHS`] of them. Read
-    /// after the turn ends, it may arrive after the next turn's items: `after` is the turn's last
-    /// top-level item, so it is shown at the end of its own turn.
     TurnChanges {
         files: u32,
         added: u64,
@@ -379,7 +294,6 @@ pub enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         after: Option<String>,
     },
-    /// A message between delegated workers. Delegated data: never a `UserMessage` item.
     DelegatedMessage {
         message_id: MessageId,
         direction: Direction,
@@ -391,36 +305,21 @@ pub enum Event {
         text: String,
         delivery: DeliveryState,
     },
-    /// An attested native call card (`Envelope::item`) started this worker.
     WorkerLinked {
         worker_id: WorkerId,
         operation_id: OperationId,
     },
-    /// The mode the user chose for the thread, which the running mode can differ from (agy without
-    /// its hook cannot ask). Stored so a reopened thread, on whichever agent, starts from the
-    /// user's choice rather than that agent's profile default. Never shown.
     ModeChosen {
         mode: crate::adapter::Mode,
     },
-    /// The app handed this thread's history to a new agent session (a switch, a fork). Stored so
-    /// the handoff survives a restart: it is pending until a turn completes after it. Never shown.
     HandoffSeeded {
-        /// The fenced, redacted history (`handoff_budget::render_history`).
         summary: String,
-        /// The fence the summary uses; the prompt's user marker must use it too.
         fence: String,
         carried: usize,
         total: usize,
-        /// Delivery is stored explicitly: only a later `HandoffSeeded` carrying nothing (written
-        /// once the turn that carried it completed, or when a switch is rolled back) spends it, never
-        /// a completed turn alone (Claude's prompt-less init turn carries nothing). `false` for a
-        /// history written before this existed, where a completed turn still counts. Older builds
-        /// ignore the field.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         acknowledged: bool,
     },
-    /// Reply to a control request (`Envelope::request` is the request id). Exactly one of
-    /// `ok` / `error` is set; a successful reply with no payload is `ok: Some(Value::Null)`.
     ControlResult {
         #[serde(default)]
         ok: Option<Value>,
@@ -430,8 +329,6 @@ pub enum Event {
     Error {
         message: String,
     },
-    /// A native frame this adapter does not map (kept in `raw`; never aborts the stream).
-    /// Also what an older build reads for an event type a newer build stored.
     #[serde(other)]
     Unknown,
 }
@@ -468,33 +365,23 @@ pub enum StreamKind {
     ToolOutput,
 }
 
-/// Where a reasoning block is in its life ([`Event::Reasoning`]).
+/// The state of a reasoning block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningState {
-    /// Text is arriving as the model thinks (Claude `thinking_delta`, Codex summary deltas).
     Streaming,
-    /// The whole block is in: streamed and closed, or delivered in one piece (agy reads it from
-    /// its transcript; it is never streamed for show).
     Complete,
-    /// Shown from stored history, not from the live agent. Set by the view on replay; an
-    /// adapter never emits it.
     Replayed,
-    /// The model reasoned but did not share it (a signature-only or redacted block, or a CLI
-    /// that refused the option that shares it).
     Unavailable,
-    /// A state from a newer build.
     #[serde(other)]
     Unknown,
 }
 
-/// What a reasoning block holds, which sets its wording.
+/// The kind of content a reasoning block holds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReasoningLabel {
-    /// A summary of its reasoning (Codex reasoning summaries).
     Summary,
-    /// The model's own thinking (Claude, agy); also what a label from a newer build reads as.
     #[default]
     #[serde(other)]
     Thinking,
@@ -514,21 +401,16 @@ pub enum ItemStatus {
 pub enum Decision {
     Allow,
     AllowForSession,
-    /// Allow, and remember it beyond this session: Claude writes its own suggested rules to the
-    /// project's `.claude/settings.local.json`; agy's exact-match rule is kept by the app per
-    /// workspace. Offered only where such a rule exists; Codex never offers it.
     AllowAlways,
     Deny,
     Cancel,
 }
 
-/// Whether an approval can still be answered (approval callbacks die with the process).
+/// Whether an approval can still be answered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ResponseCapability {
-    /// Answer over the live session (Claude `control_response`, Codex or the Local runner).
     Live,
-    /// The process that asked is gone; the request is shown as expired.
     Expired,
 }
 
@@ -550,11 +432,7 @@ pub enum StepStatus {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum QuestionSource {
-    /// The app found a question with choices at the end of the agent's finished reply; the
-    /// chosen answer is sent as the next prompt.
     Reply,
-    /// The agent asked through its question tool; the answer goes back over the protocol. Also
-    /// what a source from a newer build reads as.
     #[default]
     #[serde(other)]
     Agent,
@@ -575,14 +453,11 @@ pub struct QuestionOption {
     pub label: String,
     #[serde(default)]
     pub description: Option<String>,
-    /// What choosing this option would show: a mockup, a code sample or an outline, as plain
-    /// monospace text. Stored events from builds that did not read it load as `None`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<String>,
 }
 
-/// Normalised turn usage: input includes cache reads and writes, output includes reasoning.
-/// A count the agent gave no number for is `None`, never zero.
+/// Normalised token usage for one turn.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -596,7 +471,7 @@ pub struct Usage {
 }
 
 impl Usage {
-    /// Adds what `other` reports. A count neither side reports stays `None`.
+    /// Adds the counts `other` reports.
     pub fn add(&mut self, other: &Usage) {
         let sum = |a: &mut Option<u64>, b: Option<u64>| {
             *a = match (*a, b) {
@@ -623,46 +498,34 @@ impl Usage {
     }
 }
 
-/// Who an agent is signed in as. Shown in the UI only; never logged.
+/// Who an agent is signed in as.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Account {
-    /// Email or account name.
     pub label: String,
-    /// Plan or tier, e.g. "Claude Pro".
     #[serde(default)]
     pub plan: Option<String>,
-    /// Who serves the quota, e.g. "firstParty", "Google".
     #[serde(default)]
     pub provider: Option<String>,
 }
 
-/// One plan-quota window, e.g. "5-hour" at 7 % or Antigravity's "Gemini Models / Weekly".
+/// One plan-quota window.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct QuotaWindow {
-    /// Model group sharing the window (agy: "Gemini Models"); `None` when the plan has one.
     #[serde(default)]
     pub group: Option<String>,
-    /// Short window name: "5-hour", "Weekly", "Weekly (Fable)".
     pub label: String,
-    /// Used share, 0.0–1.0 (agy reports remaining; adapters convert).
     pub used: f64,
-    /// RFC 3339 reset time, when known.
     #[serde(default)]
     pub resets_at: Option<String>,
 }
 
-/// A plan's extra usage this month ([`Event::ExtraUsageUpdated`]), in the account's currency's
-/// major units (dollars, not cents).
+/// A plan's extra usage this month.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExtraUsage {
-    /// Extra usage is switched on for the account: turns past the plan's windows are billed.
     pub enabled: bool,
-    /// What was spent on it this month.
     pub used: f64,
-    /// The monthly cap the account set, when it has one.
     #[serde(default)]
     pub limit: Option<f64>,
-    /// ISO 4217 code ("USD", "CAD"); `None` when not reported.
     #[serde(default)]
     pub currency: Option<String>,
 }
@@ -670,19 +533,16 @@ pub struct ExtraUsage {
 /// One running background task ([`Event::BackgroundTasks`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BackgroundTask {
-    /// The agent's task id (Claude `task_id`).
     pub id: String,
     #[serde(default)]
     pub kind: BackgroundTaskKind,
     #[serde(default)]
     pub description: Option<String>,
-    /// The tool call that started it, once known (Claude names it in `task_started`, which may
-    /// arrive after the list first shows the task).
     #[serde(default)]
     pub tool_use_id: Option<String>,
 }
 
-/// Provider-reported identity and last known state of a worker (not a collaboration tool call).
+/// A worker's provider-reported identity and last known state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerSnapshot {
     pub id: String,
@@ -692,17 +552,13 @@ pub struct WorkerSnapshot {
     pub task: Option<String>,
     #[serde(default)]
     pub state: WorkerState,
-    /// Latest reported activity or result; absence is unknown, never inferred from silence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub activity: Option<String>,
-    /// A worker agent-terminal supervises or links (cross-agent delegation). `None` for a
-    /// provider's own worker, and for every snapshot a v3 build stored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub delegation: Option<WorkerDelegation>,
 }
 
-/// What delegation knows about a worker (`WorkerSummary`, cut to what the thread
-/// view shows).
+/// What delegation knows about a worker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkerDelegation {
     pub worker_id: WorkerId,
@@ -730,10 +586,7 @@ pub enum WorkerState {
     Completed,
     Failed,
     Stopped,
-    /// Explicit shutdown/closed signal; a completed task leaves its worker open.
     Closed,
-    /// A stop was requested and its outcome is not in yet (delegation: a cancel or revocation
-    /// interrupted the run). Older builds read it as `Unknown`.
     Stopping,
     #[default]
     #[serde(other)]
@@ -741,7 +594,6 @@ pub enum WorkerState {
 }
 
 impl WorkerState {
-    /// Every state, in declaration order (the store's CHECK list is compared with it).
     pub const ALL: [WorkerState; 9] = [
         WorkerState::Starting,
         WorkerState::Running,
@@ -754,8 +606,7 @@ impl WorkerState {
         WorkerState::Unknown,
     ];
 
-    /// Whether the worker may still be doing work: only an observed exit ends one, so a stop
-    /// in progress still counts.
+    /// Returns whether the worker may still be doing work.
     pub fn is_active(self) -> bool {
         matches!(
             self,
@@ -768,16 +619,12 @@ impl WorkerState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkerOrigin {
-    /// The user's own session.
     Root,
-    /// A provider's own sub-agent, shown but not limited by agent-terminal.
     Native,
-    /// Started through `cross_agent_spawn`.
     Supervised,
 }
 
 impl WorkerOrigin {
-    /// Every origin, in declaration order (the store's CHECK list is compared with it).
     pub const ALL: [WorkerOrigin; 3] = [
         WorkerOrigin::Root,
         WorkerOrigin::Native,
@@ -785,13 +632,11 @@ impl WorkerOrigin {
     ];
 }
 
-/// What a background task runs. A kind this build does not know decodes as `Other`.
+/// What a background task runs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BackgroundTaskKind {
-    /// A sub-agent (Claude `local_agent`).
     Agent,
-    /// A shell command (Claude `local_bash`, `bash`).
     Shell,
     #[default]
     #[serde(other)]
@@ -812,13 +657,9 @@ pub struct AgentCommand {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentCommandKind {
-    /// Expanded by the agent only at the start of a message.
     Command,
-    /// A skill, mentionable anywhere.
     Skill,
-    /// Bound to the agent's own terminal UI: never offered (Claude `terminal_slash_commands`).
     TerminalOnly,
-    /// Answered by the CLI outside a session (agy `-p /model`); the adapter must not forward it.
     SideCommand,
 }
 
@@ -826,8 +667,7 @@ pub enum AgentCommandKind {
 mod tests {
     use super::*;
 
-    /// A stored question from a build that did not read previews loads with none, and an option
-    /// with none writes no `preview` key, so such a build can still read what a newer one stored.
+    /// Checks that a stored option without a preview loads with none.
     #[test]
     fn a_stored_option_without_a_preview_loads_with_none() {
         let old = r#"{"label":"A","description":"first"}"#;
@@ -854,7 +694,7 @@ mod tests {
         assert_eq!(round, shown);
     }
 
-    /// A stored `Answer` command from before annotations reads as having none.
+    /// Checks that a stored `Answer` command without annotations loads with none.
     #[test]
     fn an_answer_command_without_annotations_loads_with_none() {
         let old = r#"{"type":"answer","request":"r1","answers":{"Q?":"A"}}"#;
@@ -868,8 +708,7 @@ mod tests {
         ));
     }
 
-    /// `WorkerState::ALL` and `WorkerOrigin::ALL` are hand-maintained: `next` has no wildcard, so
-    /// a new variant does not compile until it is walked, and the walk must equal `ALL`.
+    /// Checks that `WorkerState::ALL` and `WorkerOrigin::ALL` are exhaustive.
     #[test]
     fn worker_state_and_origin_all_are_exhaustive() {
         fn next_state(s: WorkerState) -> Option<WorkerState> {
@@ -956,8 +795,7 @@ mod tests {
         );
     }
 
-    /// A turn stored before turns carried their model and billing still reads (as not known),
-    /// and a turn without them is written as it always was.
+    /// Checks that a turn stored before its billing stamp still reads.
     #[test]
     fn a_turn_stored_before_its_billing_stamp_still_reads() {
         let old = r#"{"type":"turn_completed","state":"completed","cost_usd":0.25}"#;
@@ -1017,7 +855,6 @@ mod tests {
         );
         let back: Envelope = serde_json::from_value(json).expect("deserialize");
         assert_eq!(env, back);
-        // A minimal stored task and a kind from a newer build still decode.
         let event: Event = serde_json::from_str(
             r#"{"type":"background_tasks","tasks":[{"id":"t2"},{"id":"t3","kind":"remote_thing"}]}"#,
         )
@@ -1142,8 +979,7 @@ mod tests {
         assert_eq!(back, snap);
     }
 
-    /// The `Event` shape of a build that predates delegation: same tag, no delegation
-    /// variants, `#[serde(other)]` catch-all.
+    /// The `Event` shape of an older build without delegation variants.
     #[derive(Debug, PartialEq, Deserialize)]
     #[serde(tag = "type", rename_all = "snake_case")]
     enum OlderEvent {

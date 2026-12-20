@@ -1,35 +1,19 @@
-//! A model server's key, handed to Claude Code through a private file rather than its
-//! environment: every child Claude starts (its shell tool, hooks, MCP servers) inherits that
-//! environment, so a key there is one `env` away from the model's context. The files are
-//! `$XDG_RUNTIME_DIR/agent-terminal/provider-keys/<instance>-<n>.key`, `0600` in `0700` folders,
-//! one per agent process, read by the settings overlay's `apiKeyHelper` and removed when the
-//! process exits. There is no fallback to `/tmp`: without a runtime directory the launch is
-//! refused. Blocking file I/O: run it off the main thread.
-//!
-//! Which files are a crashed run's is told by a lock, not a pid (which another namespace or a
-//! reused pid would confuse): each app instance holds an exclusive `flock` on its own
-//! `<instance>.lock`, with a random instance id, for as long as it runs ([`Instance`]). A lock
-//! that can be taken is a gone instance's, and its files are swept ([`sweep_stale`]).
-
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
-/// The folder's name under `$XDG_RUNTIME_DIR/agent-terminal`.
 pub const DIR: &str = "provider-keys";
 
-/// How many names [`KeyFile::write_new`] tries before it gives up.
 const NAME_TRIES: usize = 16;
 
-/// `$XDG_RUNTIME_DIR/agent-terminal/provider-keys`; `None` when the runtime directory is unset
-/// or not absolute. Takes the value, so tests never read the real environment.
+/// Returns the provider key folder under the runtime directory, if usable.
 pub fn key_root(xdg_runtime_dir: Option<&str>) -> Option<PathBuf> {
     let base = xdg_runtime_dir.filter(|d| Path::new(d).is_absolute())?;
     Some(Path::new(base).join("agent-terminal").join(DIR))
 }
 
-/// `path` as a real `0700` folder of this user, created if absent: never a link.
+/// Makes `path` a real `0700` folder of this user, creating it if absent.
 fn private_dir(path: &Path) -> std::io::Result<()> {
     match std::fs::DirBuilder::new().mode(0o700).create(path) {
         Ok(()) => {}
@@ -37,7 +21,6 @@ fn private_dir(path: &Path) -> std::io::Result<()> {
         Err(e) => return Err(e),
     }
     let meta = std::fs::symlink_metadata(path)?;
-    // SAFETY: getuid(2) takes no arguments and cannot fail.
     let uid = unsafe { libc::getuid() };
     if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != uid {
         return Err(std::io::Error::other(format!(
@@ -51,7 +34,7 @@ fn private_dir(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// `root` and the app folder above it, as [`private_dir`]s.
+/// Makes `root` and the app folder above it private folders.
 fn private_root(root: &Path) -> std::io::Result<()> {
     if let Some(app) = root.parent() {
         private_dir(app)?;
@@ -59,7 +42,7 @@ fn private_root(root: &Path) -> std::io::Result<()> {
     private_dir(root)
 }
 
-/// Opens `path` for writing, new, `0600`, never through a link.
+/// Creates `path` new for writing with mode `0600` without following links.
 fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
     std::fs::OpenOptions::new()
         .write(true)
@@ -69,9 +52,8 @@ fn create_private(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
-/// `flock(2)` on `file`, without waiting: whether it was taken.
+/// Takes a non-blocking `flock(2)` on `file` and returns whether it was taken.
 fn try_lock(file: &std::fs::File) -> bool {
-    // SAFETY: flock(2) on a descriptor this function borrows; it touches no memory.
     unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) == 0 }
 }
 
@@ -80,7 +62,6 @@ fn random_id() -> std::io::Result<String> {
     let mut bytes = [0u8; 16];
     let mut filled = 0;
     while filled < bytes.len() {
-        // SAFETY: getrandom(2) writes at most the given length into the buffer it is given.
         let n = unsafe {
             libc::getrandom(bytes[filled..].as_mut_ptr().cast(), bytes.len() - filled, 0)
         };
@@ -96,27 +77,22 @@ fn random_id() -> std::io::Result<String> {
     Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Whether `id` names an instance ([`random_id`]: 32 lowercase hex digits).
+/// Returns whether `id` names an instance.
 fn is_instance_id(id: &str) -> bool {
     id.len() == 32 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// This app instance's claim on the key folder: its random id and the exclusive lock it holds
-/// on `<id>.lock` while it runs. Its key files are named for it, so a later instance can tell
-/// them from its own whatever the pids.
+/// This app instance's claim on the key folder.
 #[derive(Debug)]
 pub struct Instance {
     root: PathBuf,
     id: String,
-    /// The next key file's number.
     next: std::sync::atomic::AtomicU64,
-    /// Held open, locked, for the instance's life: the lock goes with it.
     _lock: std::fs::File,
 }
 
 impl Instance {
-    /// Takes a new instance id under `root` and locks it. The lock file is made and locked under
-    /// a name the sweep ignores, then renamed into place, so no sweep can take it in between.
+    /// Claims a new instance id under `root` and locks it.
     pub fn claim(root: &Path) -> std::io::Result<Self> {
         private_root(root)?;
         let id = random_id()?;
@@ -145,16 +121,13 @@ impl Instance {
         &self.id
     }
 
-    /// A path no other launch of this instance has named: `<root>/<id>-<n>.key`. Choosing it
-    /// does no I/O, so a command line can name it before the file is written.
+    /// Returns a new key file path for this instance.
     pub fn next_path(&self) -> PathBuf {
         let n = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.root.join(format!("{}-{n}.key", self.id))
     }
 
-    /// Removes this instance's key files that are still there, then its lock file (unlinked
-    /// while still held, so no sweep takes it meanwhile): at exit, once its agents are gone.
-    /// Returns how many key files went.
+    /// Removes this instance's key files and then its lock file.
     pub fn remove_own_keys(&self) -> usize {
         let removed = remove_keys_of(&self.root, &self.id);
         let _ = std::fs::remove_file(self.root.join(format!("{}.lock", self.id)));
@@ -162,7 +135,7 @@ impl Instance {
     }
 }
 
-/// Removes `<id>-*.key` under `root`.
+/// Removes the key files of instance `id` under `root`.
 fn remove_keys_of(root: &Path, id: &str) -> usize {
     let prefix = format!("{id}-");
     let Ok(entries) = std::fs::read_dir(root) else {
@@ -179,16 +152,14 @@ fn remove_keys_of(root: &Path, id: &str) -> usize {
         .count()
 }
 
-/// A key written for one agent process. Dropping it removes the file (blocking: drop it off the
-/// main thread).
+/// A key written for one agent process.
 #[derive(Debug)]
 pub struct KeyFile {
     path: PathBuf,
 }
 
 impl KeyFile {
-    /// Writes `key` to `path` (from [`Instance::next_path`]): its folders `0700` and real, the
-    /// file new (`O_EXCL`), never through a link (`O_NOFOLLOW`), `0600`.
+    /// Writes `key` to `path` as a new private file.
     pub fn write(path: &Path, key: &str) -> std::io::Result<Self> {
         let root = path
             .parent()
@@ -198,8 +169,7 @@ impl KeyFile {
         Self::fill(path, file, key)
     }
 
-    /// [`Self::write`] under a new name of `instance`'s, trying the next name when one is taken
-    /// (a leftover of a crash, say), so a stale file never refuses a start.
+    /// Writes `key` under a new name of `instance`, trying the next name if taken.
     pub fn write_new(instance: &Instance, key: &str) -> std::io::Result<Self> {
         private_root(instance.root())?;
         let mut last = None;
@@ -234,10 +204,7 @@ impl Drop for KeyFile {
     }
 }
 
-/// Removes the key files of instances that are gone: each `<id>.lock` whose lock can be taken
-/// (no instance holds it), with its `<id>-*.key` files, and key files whose instance has no lock
-/// at all. A live instance's files, `except`'s among them, are left alone. Run at start-up;
-/// best effort. Returns how many files were removed.
+/// Removes the key files of instances that are gone.
 pub fn sweep_stale(root: &Path, except: Option<&str>) -> usize {
     let Ok(entries) = std::fs::read_dir(root) else {
         return 0;
@@ -263,14 +230,13 @@ pub fn sweep_stale(root: &Path, except: Option<&str>) -> usize {
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&path)
         else {
-            live.push(id); // unreadable: never guessed gone
+            live.push(id);
             continue;
         };
         if !try_lock(&file) {
             live.push(id);
             continue;
         }
-        // Gone: its keys, then its lock (unlinked while still held, so no one takes it).
         gone.push(id);
         removed += remove_keys_of(root, id);
         if std::fs::remove_file(&path).is_ok() {
@@ -285,9 +251,6 @@ pub fn sweep_stale(root: &Path, except: Option<&str>) -> usize {
         else {
             continue;
         };
-        // A key named for an instance whose lock this read did not see is left alone: its lock
-        // may have been renamed into place while the folder was read. Only an older scheme's
-        // leftover (not named for an instance) goes without its lock.
         if is_instance_id(id) && !gone.contains(&id) {
             continue;
         }
@@ -333,7 +296,6 @@ mod tests {
         assert_eq!(mode(&root), 0o700);
         assert_eq!(mode(root.parent().unwrap()), 0o700);
         assert_eq!(mode(&root.join(format!("{}.lock", instance.id()))), 0o600);
-        // Never over an existing file, nor through a link.
         assert!(KeyFile::write(&path, "other").is_err());
         let target = runtime.path().join("elsewhere");
         let link = instance.next_path();
@@ -349,7 +311,6 @@ mod tests {
         let runtime = tempfile::tempdir().unwrap();
         let root = key_root(runtime.path().to_str()).unwrap();
         let instance = Instance::claim(&root).unwrap();
-        // The first names are taken already (leftovers under the same names).
         let taken: Vec<PathBuf> = (0..3)
             .map(|n| root.join(format!("{}-{n}.key", instance.id())))
             .collect();
@@ -377,8 +338,7 @@ mod tests {
         assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
     }
 
-    /// Two instances: the sweep of a new one never touches a live instance's files, whatever its
-    /// pid or namespace, and removes a gone one's (its lock free) with its lock file.
+    /// Checks that the sweep removes only files of instances that are gone.
     #[test]
     fn the_sweep_removes_only_files_of_instances_that_are_gone() {
         let runtime = tempfile::tempdir().unwrap();
@@ -389,9 +349,8 @@ mod tests {
         let gone_key = KeyFile::write_new(&gone, "k-gone").unwrap();
         let gone_path = gone_key.path().to_path_buf();
         let gone_lock = root.join(format!("{}.lock", gone.id()));
-        std::mem::forget(gone_key); // a crash leaves its file
-        drop(gone); // ... and frees its lock
-                    // A key file of an instance with no lock at all (an older scheme's leftover).
+        std::mem::forget(gone_key);
+        drop(gone);
         let orphan = root.join("12345-0.key");
         std::fs::write(&orphan, "old").unwrap();
         let me = Instance::claim(&root).unwrap();
@@ -400,7 +359,6 @@ mod tests {
         assert!(root.join(format!("{}.lock", live.id())).exists());
         assert!(!gone_path.exists() && !gone_lock.exists() && !orphan.exists());
         assert_eq!(sweep_stale(&runtime.path().join("missing"), None), 0);
-        // At exit an instance removes what of its own is left.
         let left = KeyFile::write_new(&me, "k").unwrap();
         let left_path = left.path().to_path_buf();
         std::mem::forget(left);
@@ -412,8 +370,7 @@ mod tests {
         );
     }
 
-    /// A key named for an instance whose lock the sweep did not see (renamed into place while
-    /// the folder was read) is never taken for a leftover.
+    /// Checks that a key whose instance lock was not seen is kept.
     #[test]
     fn a_key_whose_instance_lock_was_not_seen_is_kept() {
         let runtime = tempfile::tempdir().unwrap();

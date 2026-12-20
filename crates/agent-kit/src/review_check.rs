@@ -1,32 +1,17 @@
-//! A review's comments checked against the working files when it is sent, so the message never
-//! quotes lines that moved or went without saying so. Blocking: the app runs it off the main
-//! thread.
-//!
-//! Each file is read once, and only when it is inside the thread's folder (every link followed,
-//! so one that leads out is outside), a regular file of at most [`MAX_BYTES`] and text. Nothing
-//! read reaches the message: only where the comment's own (already quoted) lines are now. A file that is not there has lost the comment's lines; one
-//! that cannot be read is said to be unchecked, never "still there".
-
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use agent_core::review::{locate, Checked, Unchecked};
 
-/// The largest working file read for the check.
 pub const MAX_BYTES: u64 = crate::filediff::MAX_FILE_BYTES;
 
 /// One new-side comment to look for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckAsk {
-    /// Relative to the repository root (or the thread's folder when that folder holds
-    /// repositories without being one itself).
     pub path: String,
-    /// 1-based, inclusive, on the new side.
     pub start: u32,
     pub end: u32,
-    /// The diff rows chosen, prefixes kept, as the draft keeps them (redacted).
     pub quoted: Vec<String>,
-    /// Whether this comment came from a file-change card (`true`) or the Changes panel (`false`).
     pub from_card: bool,
 }
 
@@ -38,7 +23,7 @@ pub fn toplevel(dir: &Path) -> Option<PathBuf> {
         .and_then(|repo| repo.toplevel.canonicalize().ok())
 }
 
-/// `rel` as plain components only: no root, no `..`, no `.` (which a repository path never has).
+/// Returns `rel` as a path of plain components only.
 fn plain(rel: &str) -> Option<&Path> {
     let path = Path::new(rel);
     (!rel.is_empty()
@@ -47,9 +32,7 @@ fn plain(rel: &str) -> Option<&Path> {
     .then_some(path)
 }
 
-/// A card's file, named by its header from `root` (the repository its diff was taken in), as a
-/// path from `top` (the repository the thread's review names files from); `None` when it is not
-/// in that repository.
+/// Returns a card's file as a path from the repository `top`.
 pub fn repo_path(top: &Path, root: &Path, rel: &str) -> Option<String> {
     let abs = root.join(plain(rel)?);
     let rel = abs.strip_prefix(top).ok()?;
@@ -63,8 +46,6 @@ fn nearest_existing(path: &Path) -> Option<PathBuf> {
 }
 
 fn open_err(err: std::io::Error) -> Unchecked {
-    // With O_PATH | O_NOFOLLOW | O_DIRECTORY, Linux returns ENOTDIR on a symlink to a folder
-    // (O_PATH opens the symlink fd, then O_DIRECTORY rejects it) and ELOOP on the leaf.
     if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
         Unchecked::Outside
     } else {
@@ -72,9 +53,7 @@ fn open_err(err: std::io::Error) -> Unchecked {
     }
 }
 
-/// Opens `target_abs` (already resolved inside canonical `folder`), walking every component from
-/// `/` and then below `folder` with `O_NOFOLLOW` so a folder swapped for a link between the check
-/// and the open fails instead of reading outside `folder`.
+/// Opens `target_abs` inside `folder` without following links.
 fn open_resolved_inside(folder: &Path, target_abs: &Path) -> Result<std::fs::File, Unchecked> {
     let rel = target_abs
         .strip_prefix(folder)
@@ -92,8 +71,7 @@ fn open_resolved_inside(folder: &Path, target_abs: &Path) -> Result<std::fs::Fil
     Ok(std::fs::File::from(fd))
 }
 
-/// The working text of `rel` (from `top`), when the thread may read it: `Ok(None)` when it is
-/// not there.
+/// Reads the working text of `rel` when the thread may read it.
 fn read_text(folder: &Path, top: &Path, rel: &str) -> Result<Option<String>, Unchecked> {
     read_text_with(folder, top, rel, || {})
 }
@@ -110,13 +88,11 @@ fn read_text_with(
     let target = match crate::editor::resolve_target(&folder, &abs.to_string_lossy()) {
         Ok(target) => target,
         Err(_) if std::fs::symlink_metadata(&abs).is_err() => {
-            // Not there: gone, if where it would be is the thread's.
             return match nearest_existing(&abs) {
                 Some(at) if at.starts_with(&folder) => Ok(None),
                 _ => Err(Unchecked::Outside),
             };
         }
-        // There but not a regular file, or a link to nothing.
         Err(_) => {
             return match abs.parent().and_then(|p| p.canonicalize().ok()) {
                 Some(parent) if parent.starts_with(&folder) => Err(Unchecked::Unreadable),
@@ -128,8 +104,6 @@ fn read_text_with(
         return Err(Unchecked::Outside);
     }
     before_open();
-    // Opened component-by-component without following any link (the canonical path has none) and
-    // without blocking (a pipe swapped in is never waited on), then checked again as opened.
     let file = open_resolved_inside(&folder, &target.abs)?;
     let meta = file.metadata().map_err(|_| Unchecked::Unreadable)?;
     if !meta.is_file() || meta.len() > MAX_BYTES {
@@ -147,16 +121,12 @@ fn read_text_with(
         .map_err(|_| Unchecked::Unreadable)
 }
 
-/// Where each of `asks` is in its working file, in order. `folder` is the thread's folder,
-/// `top` the root of the repository the paths are named from (`None`: there is none, and
-/// nothing is checked).
+/// Finds where each ask is in its working file.
 pub fn check(folder: &Path, top: Option<&Path>, asks: &[CheckAsk]) -> Vec<Checked> {
     check_in(folder, top, top, asks)
 }
 
-/// Like [`check`], when card comments (`from_card: true`) and Changes-panel comments (`from_card:
-/// false`) may be named from different roots (e.g. a thread in a parent folder holding several
-/// repositories: cards name from `folder`, while the panel may show one child repository).
+/// Finds where each ask is in its working file, naming files from their own roots.
 pub fn check_in(
     folder: &Path,
     panel_top: Option<&Path>,
@@ -197,7 +167,7 @@ mod tests {
         }
     }
 
-    /// A repository root with the thread's folder `sub` in it, and a folder beside the root.
+    /// Builds a repository root with a thread folder in it and a folder beside it.
     fn tree() -> (tempfile::TempDir, PathBuf, PathBuf) {
         let tmp = tempfile::tempdir().expect("tmp");
         let top = tmp.path().join("repo");
@@ -240,14 +210,11 @@ mod tests {
     #[test]
     fn a_file_outside_the_threads_folder_is_never_read() {
         let (tmp, top, sub) = tree();
-        // In the repository, but not in the thread's folder.
         std::fs::write(top.join("root.rs"), "x\n").expect("write");
-        // A link in the folder that leads out, to a file and to a folder.
         let outside = tmp.path().join("elsewhere");
         std::fs::write(outside.join("secret.rs"), "x\n").expect("write");
         symlink(outside.join("secret.rs"), sub.join("link.rs")).expect("link");
         symlink(&outside, sub.join("out")).expect("link");
-        // A link that stays inside is followed.
         std::fs::write(sub.join("real.rs"), "x\n").expect("write");
         symlink(sub.join("real.rs"), sub.join("alias.rs")).expect("link");
         let asks = [
@@ -282,7 +249,6 @@ mod tests {
         std::fs::create_dir(sub.join("dir")).expect("dir");
         let pipe = sub.join("pipe");
         let c = std::ffi::CString::new(pipe.to_string_lossy().as_bytes()).expect("path");
-        // SAFETY: a valid, NUL-terminated path.
         assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
         let big = sub.join("big.txt");
         let file = std::fs::File::create(&big).expect("big");
@@ -308,7 +274,6 @@ mod tests {
             repo_path(top, Path::new("/r"), "src/a.rs").as_deref(),
             Some("src/a.rs")
         );
-        // A card diffed in a repository inside the thread's one.
         assert_eq!(
             repo_path(top, Path::new("/r/vendor/x"), "a.rs").as_deref(),
             Some("vendor/x/a.rs")
@@ -333,7 +298,6 @@ mod tests {
         });
         assert_eq!(outcome, Err(Unchecked::Outside));
 
-        // Swapping the leaf file itself for a symlink to outside is also refused.
         std::fs::write(sub.join("leaf.rs"), "x\n").expect("write");
         let leaf_outcome = read_text_with(&sub, &top, "sub/leaf.rs", || {
             std::fs::remove_file(sub.join("leaf.rs")).expect("remove");
@@ -374,8 +338,6 @@ mod tests {
         let mut card_b = ask(&rel_b, 1, &[" b", "+bb"]);
         card_b.from_card = true;
         let panel_a = ask("src/c.rs", 1, &[" c", "+d"]);
-        // Even when the Changes panel shows repo-a, card comments across repo-a and repo-b
-        // check against the parent folder while the panel comment checks against repo-a.
         assert_eq!(
             check_in(
                 &parent,

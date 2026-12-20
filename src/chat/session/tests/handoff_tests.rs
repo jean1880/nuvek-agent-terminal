@@ -1,7 +1,3 @@
-//! What a handoff carries: each tool item under its title, read from real agent frames (an
-//! empty-output command included); a fork's inherited context exactly once through later
-//! switches; and the newest request always, cut when it is too long.
-
 use super::*;
 use agent_core::claude::ClaudeAdapter;
 use agent_core::codex::CodexAdapter;
@@ -24,8 +20,7 @@ fn out_frames(fixture: &str) -> Vec<Value> {
         .collect()
 }
 
-/// `frames` fed through `adapter` and stored in a fresh thread, as a session stores them; then
-/// the handoff a switch would build from that thread.
+/// Feeds `frames` through `adapter` and builds the handoff.
 fn handoff_of(adapter: &mut dyn Adapter, frames: &[Value]) -> Handoff {
     let store = Store::open_in_memory().expect("store");
     let thread = fresh(&store, "/work/repo");
@@ -38,7 +33,7 @@ fn handoff_of(adapter: &mut dyn Adapter, frames: &[Value]) -> Handoff {
     build_handoff(&messages, "test thread")
 }
 
-/// The first frame of `kind` (its `type`) whose text contains `needle`, edited by `edit`.
+/// The first frame of `kind` whose text contains `needle`, edited by `edit`.
 fn edited(frames: &[Value], kind: &str, needle: &str, edit: impl FnOnce(&mut Value)) -> Value {
     let mut frame = frames
         .iter()
@@ -52,7 +47,6 @@ fn edited(frames: &[Value], kind: &str, needle: &str, edit: impl FnOnce(&mut Val
 #[test]
 fn claude_tool_items_carry_their_titles_and_a_silent_command_still_shows() {
     let mut frames = out_frames(CLAUDE);
-    // A Bash call whose result says nothing, from the recording's own Read call and result.
     let start = edited(&frames, "stream_event", "\"name\":\"Read\"", |f| {
         let block = &mut f["event"]["content_block"];
         block["id"] = json!("toolu_silent");
@@ -76,7 +70,6 @@ fn claude_tool_items_carry_their_titles_and_a_silent_command_still_shows() {
         block["content"] = json!("");
         f["tool_use_result"] = json!({"stdout": "", "stderr": "", "interrupted": false});
     });
-    // After the recorded edit's result, before the closing answer.
     let at = 1 + frames
         .iter()
         .position(|f| {
@@ -86,7 +79,6 @@ fn claude_tool_items_carry_their_titles_and_a_silent_command_still_shows() {
     frames.splice(at..at, [start, call, stop, result]);
     let handoff = handoff_of(&mut ClaudeAdapter::new(), &frames);
     let summary = &handoff.summary;
-    // Claude stores the bare tool name; the handoff says what the tool acted on.
     assert!(
         summary.contains("Read /work/repo/calc.py"),
         "the read's target: {summary}"
@@ -99,7 +91,6 @@ fn claude_tool_items_carry_their_titles_and_a_silent_command_still_shows() {
         summary.contains(": Run touch done.txt"),
         "the silent command: {summary}"
     );
-    // The read's output is still carried after its title.
     assert!(summary.contains("def add(a, b):"), "{summary}");
 }
 
@@ -114,7 +105,6 @@ fn codex_commands_carry_their_command_line_with_or_without_output() {
     );
     assert!(handoff.summary.contains("a.txt"), "the output follows");
 
-    // The same command with no output: the item still says what ran.
     let silent: Vec<Value> = frames
         .iter()
         .filter(|f| f["method"] != "item/commandExecution/outputDelta")
@@ -147,7 +137,6 @@ fn agy_commands_carry_their_command_line_with_or_without_output() {
     );
     assert!(handoff.summary.contains(": Run echo deny-me"));
 
-    // A command that printed nothing.
     let silent: Vec<Value> = frames
         .iter()
         .map(|f| {
@@ -166,12 +155,10 @@ fn agy_commands_carry_their_command_line_with_or_without_output() {
     );
 }
 
-/// A fork, switched twice with history near the budget: what it inherited is carried exactly
-/// once each time, and the newest request is always there.
+/// Checks that a fork, switched twice with history near the budget.
 #[test]
 fn a_forks_inherited_context_survives_two_switches_once_with_the_newest_request() {
     let store = Store::open_in_memory().expect("store");
-    // The source thread the fork was made from.
     let source = fresh(&store, "/w");
     store
         .append_user_message(&source, None, "INHERITED-REQUEST: port the parser")
@@ -182,7 +169,6 @@ fn a_forks_inherited_context_survives_two_switches_once_with_the_newest_request(
     );
     assert!(seed.carried > 0);
 
-    // The fork: created with that seed, then its own work.
     let fork = fresh(&store, "/w");
     for env in seeded_handoff_events(&seed, "“source”") {
         store.append_event(&fork, None, &env).expect("seeded");
@@ -248,7 +234,6 @@ fn a_forks_inherited_context_survives_two_switches_once_with_the_newest_request(
     );
     assert!(second.summary.contains("NEWEST-REQUEST"));
 
-    // An oversized latest request is kept, cut.
     let long = format!("HUGE-HEAD {} HUGE-TAIL", "h".repeat(40_000));
     store
         .append_user_message(&fork, None, &long)
@@ -259,13 +244,10 @@ fn a_forks_inherited_context_survives_two_switches_once_with_the_newest_request(
     assert!(third.summary.contains(" bytes omitted …]"));
 }
 
-/// A credential the stored tool input only holds JSON-escaped, placed where the title's target
-/// is cut: decoding rebuilds it, and the title never shows it, not even a fragment of it.
+/// Checks that a credential the stored tool input only holds JSON-escaped.
 #[test]
 fn a_tool_title_never_shows_a_decoded_credential_even_where_it_is_cut() {
-    // Built here so no credential-shaped literal sits in the source.
     let token = format!("gh{}_{}", "p", "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE3fG5");
-    // `g` escaped, so the stored text never holds the token as written.
     let escaped = format!("\\u0067{}", &token[1..]);
     let store = Store::open_in_memory().expect("store");
     let thread = fresh(&store, "/w");
@@ -316,8 +298,7 @@ fn a_tool_title_never_shows_a_decoded_credential_even_where_it_is_cut() {
     }
 }
 
-/// `inner` wrapped in `layers` JSON quoting layers: the classifier and the title each take
-/// layers off, and only the innermost one decodes the escaped credential.
+/// Wraps `inner` in `layers` JSON quoting layers.
 fn quoted(inner: &str, layers: usize) -> String {
     let mut out = format!("\"{inner}\"");
     for _ in 1..layers {
@@ -326,8 +307,7 @@ fn quoted(inner: &str, layers: usize) -> String {
     out
 }
 
-/// A credential behind many quoting layers (its first letter escaped innermost), and one in a
-/// nested `commandActions` value, at offsets around the title's cut: no fragment of it shows.
+/// Checks that a credential behind many quoting layers.
 #[test]
 fn a_tool_title_never_shows_a_credential_behind_layers_or_nested_values() {
     let token = format!("gh{}_{}", "p", "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE3fG5");
@@ -335,7 +315,6 @@ fn a_tool_title_never_shows_a_credential_behind_layers_or_nested_values() {
     let store = Store::open_in_memory().expect("store");
     let thread = fresh(&store, "/w");
     let mut n = 0;
-    // Past the decoding bound (10 layers) the title fails closed: the verb alone.
     for layers in [1, 5, 6, 10] {
         for pad in [120, 128, 132, 136, 139] {
             let inner = format!("echo {} {escaped} done", "x".repeat(pad - 5));
@@ -384,7 +363,6 @@ fn a_tool_title_never_shows_a_credential_behind_layers_or_nested_values() {
             &token[..end]
         );
     }
-    // A value with no credential still titles by what it ran.
     assert!(messages
         .iter()
         .all(|m| m.title.starts_with("Run") || m.title.starts_with("Search")));

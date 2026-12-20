@@ -1,11 +1,3 @@
-//! The card for a form (or a link) an agent's tool server asks the user for.
-//!
-//! The server's words are quoted under a "<server> tool server" chip, never set in the app's or
-//! the agent's voice. A field the user has not touched and that has no default is not answered
-//! (see [`Draft`]), so Submit never sends a value nobody chose. The card judges an answer with
-//! `form::answer`, the check the adapter makes again before sending. Nothing typed is kept: the
-//! card sends it and the transcript stores only the outcome.
-
 use std::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
@@ -21,11 +13,9 @@ use super::cards::{
 use super::form_draft::{choose_hint, number_value, Draft};
 use super::model::{FormCard, FormState};
 
-/// Options up to this many show as buttons; more become a dropdown.
 const BUTTON_OPTIONS: usize = 6;
 
-/// How a link is handed to the desktop: the URL, the window to attach to, and a callback with
-/// the outcome. Replaced in tests so none opens a browser.
+/// How a link is handed to the desktop.
 pub(super) type Launcher =
     Rc<dyn Fn(&str, Option<gtk4::Window>, Box<dyn FnOnce(Result<(), String>)>)>;
 
@@ -45,13 +35,9 @@ fn desktop_launcher() -> Launcher {
 struct FieldUi {
     root: gtk4::Box,
     error: gtk4::Label,
-    /// The control that takes keyboard focus first.
     focus: gtk4::Widget,
-    /// Controls that read as invalid while the error shows.
     marks: Vec<gtk4::Widget>,
-    /// What the controls announce besides their name (the field's description).
     described: String,
-    /// The user has been through the field (left it, or tried to submit): its error may show.
     visited: Cell<bool>,
 }
 
@@ -72,7 +58,6 @@ struct Inner {
     copy: Option<gtk4::Button>,
     opened: gtk4::Label,
     open_failed: gtk4::Label,
-    /// The agent did not accept the last answer (shown above the buttons).
     refusal: gtk4::Label,
     state: Cell<FormState>,
     used_open: Cell<bool>,
@@ -83,7 +68,7 @@ pub struct FormCardWidget {
     inner: Rc<Inner>,
 }
 
-/// Shows or hides a button of a [`button_row`], with the wrapper that would leave a gap.
+/// Shows or hides a button of a button row.
 fn show_in_row(button: &gtk4::Button, shown: bool) {
     button.set_visible(shown);
     if let Some(wrapper) = button.parent() {
@@ -112,8 +97,7 @@ impl FormCardWidget {
         self.inner.update(card);
     }
 
-    /// Takes keyboard focus to the first field (or, for a link or a form with no fields, the
-    /// first button): the user asked to be taken to this card. Never called on its own.
+    /// Moves keyboard focus to the first field or button of the card.
     pub fn focus_first(&self) -> bool {
         let inner = &self.inner;
         if !matches!(inner.state.get(), FormState::Pending) {
@@ -134,7 +118,6 @@ impl FormCardWidget {
 
 impl Inner {
     fn build(card: &FormCard, sink: &RowSink, weak: &Weak<Inner>) -> Self {
-        // A transcript row, so a list item of the transcript's list.
         let root = super::cards::list_item(gtk4::Orientation::Vertical, 12);
         root.add_css_class("form-card");
         root.add_css_class("question-card");
@@ -144,7 +127,6 @@ impl Inner {
         icon.set_valign(gtk4::Align::Start);
         root.append(&head);
 
-        // Whose words follow: the tool server's, quoted.
         root.append(&chip(&format!("{} tool server", card.server), 48));
         let message = content_label(card.message.trim(), &["md-quote", "form-message"]);
         wrapping(&message);
@@ -191,7 +173,6 @@ impl Inner {
             root.append(&open_failed);
         }
 
-        // Above the buttons: the warning and the refusal (put in front below), then the outcome.
         let status = label("", &["approval-outcome"]);
         let (footer, buttons) = outcome_footer(&status);
         let refusal = label(
@@ -201,7 +182,6 @@ impl Inner {
         wrapping(&refusal);
         refusal.set_visible(card.refused);
         footer.prepend(&refusal);
-        // Text typed here goes to a tool server: say, in the app's own words, what never to type.
         if let Form::Fields { fields: specs } = &card.form {
             if specs
                 .iter()
@@ -261,8 +241,6 @@ impl Inner {
             &[],
             "Tell the tool server you will not answer; the agent carries on",
         );
-        // No second way to say no: Decline is the answer, and the composer's Stop ends the turn.
-        // Tab order: the fields above, then these, left to right.
         for b in [&open, &submit, &done].into_iter().flatten() {
             add_button(&buttons, b);
         }
@@ -346,8 +324,7 @@ impl Inner {
         });
     }
 
-    /// Submit, or Enter in the last field: sends only a valid answer. An invalid one marks
-    /// every field and takes the user to the first that needs them.
+    /// Submits the form if every answer is valid, else marks the invalid fields.
     fn attempt(&self) {
         if self.state.get() != FormState::Pending {
             return;
@@ -377,7 +354,7 @@ impl Inner {
         }
     }
 
-    /// Open in Browser: only a link that still passes the host check, handed to the desktop.
+    /// Opens the link in the browser.
     fn open_link(self: &Rc<Self>) {
         let Form::Link { url } = &self.form else {
             return;
@@ -410,7 +387,7 @@ impl Inner {
         );
     }
 
-    /// Re-judges the draft: field errors where the user has been, Submit and its reason.
+    /// Re-judges the draft.
     fn refresh(&self) {
         let draft = self.draft.borrow();
         for (index, field) in self.fields.iter().enumerate() {
@@ -471,7 +448,7 @@ impl Inner {
         }
     }
 
-    /// The line above the buttons: why Submit is off, or how the form ended. Empty hides it.
+    /// Sets the line above the buttons.
     fn say(&self, text: &str) {
         self.status.set_text(text);
         self.status.set_visible(!text.is_empty());
@@ -546,7 +523,7 @@ impl Inner {
     }
 }
 
-/// The link block: "Opens <host>", a warning when the link needs one, and the whole link.
+/// Builds the link block.
 fn build_link(url: &str, body: &gtk4::Box) {
     let host = form::link_host(url).unwrap_or_default();
     let host_line = label("", &["form-host"]);
@@ -565,7 +542,7 @@ fn build_link(url: &str, body: &gtk4::Box) {
     body.append(&frame);
 }
 
-/// The label row of a field: its name, and "Required" when it must be answered.
+/// Builds the label row of a field.
 fn field_head(spec: &FormField) -> gtk4::Box {
     let head = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
     let name = label(&spec.label(), &["form-field-label"]);
@@ -616,14 +593,12 @@ fn describe_limits(input: &FieldInput) -> Option<String> {
     }
 }
 
-/// Wires the hooks every field has: its value reaches the draft, and leaving it lets its
-/// error show.
+/// Wires the hooks every field has.
 fn wire(ui_root: &gtk4::Box, index: usize, weak: &Weak<Inner>) {
     let focus = gtk4::EventControllerFocus::new();
     let weak = weak.clone();
     let root = ui_root.downgrade();
     focus.connect_leave(move |_| {
-        // Switching to another window is not leaving the field.
         let away = root
             .upgrade()
             .and_then(|r| r.root())
@@ -642,18 +617,15 @@ fn wire(ui_root: &gtk4::Box, index: usize, weak: &Weak<Inner>) {
     ui_root.add_controller(focus);
 }
 
-/// What differs between a text field and a number field, which are otherwise the same entry.
+/// What differs between a text field and a number field.
 struct EntryKind {
     placeholder: &'static str,
     purpose: gtk4::InputPurpose,
-    /// What it starts with (its default), if anything.
     start: Option<String>,
-    /// What typed text means: nothing, or the value the draft holds.
     value: fn(&str) -> Value,
 }
 
-/// A single-line field. It is an `Entry` even for a number (a spin button always holds a number,
-/// so a field nobody touched would send 0). Enter in the last field tries to submit.
+/// Builds a single-line entry field.
 fn entry_field(
     kind: EntryKind,
     accessible: &str,
@@ -692,7 +664,6 @@ fn entry_field(
 
 fn record(weak: &Weak<Inner>, index: usize, value: Value) {
     if let Some(inner) = weak.upgrade() {
-        // Dropped before refresh, which borrows the draft again.
         inner.draft.borrow_mut().set(index, value);
         inner.refresh();
     }
@@ -762,8 +733,6 @@ fn build_field(
             marks.push(entry.upcast());
         }
         FieldInput::Number { integer, .. } => {
-            // An entry, not a spin button: a spin button always holds a number, so a field
-            // nobody touched would send 0.
             let entry = entry_field(
                 EntryKind {
                     placeholder: if *integer { "Whole number" } else { "Number" },
@@ -1027,7 +996,7 @@ fn build_field(
     }
 }
 
-/// "Clear" for an optional yes/no or single choice: puts it back to "not answered".
+/// Builds the Clear button of an optional field.
 fn clear_button(
     field: &str,
     guard: &Rc<Cell<bool>>,
@@ -1056,7 +1025,7 @@ fn clear_button(
 
 #[cfg(test)]
 impl FormCardWidget {
-    /// The status line (the reason Submit is off, or the outcome).
+    /// Returns the status line's text.
     pub(super) fn status(&self) -> String {
         self.inner.status.text().to_string()
     }
@@ -1100,7 +1069,7 @@ impl FormCardWidget {
             .map_or_else(Vec::new, |f| f.marks.clone())
     }
 
-    /// The error under field `index`, when shown.
+    /// Returns the error under a field, if shown.
     pub(super) fn error(&self, index: usize) -> Option<String> {
         let ui = self.inner.fields.get(index)?;
         (ui.error.is_visible() && ui.error.has_css_class("form-error"))
@@ -1122,7 +1091,7 @@ impl FormCardWidget {
             .is_some_and(|b| b.has_css_class("suggested-action"))
     }
 
-    /// The first label of the card with CSS class `class` (visible or not).
+    /// Returns the first label with a CSS class.
     fn label_with(&self, class: &str) -> Option<gtk4::Label> {
         crate::testutil::descendants(self.inner.root.upcast_ref())
             .into_iter()
@@ -1155,7 +1124,7 @@ impl FormCardWidget {
             .then(|| self.inner.refusal.text().to_string())
     }
 
-    /// The app's own warning about secrets, when the form has a text field.
+    /// Returns the app's warning about secrets, if shown.
     pub(super) fn secret_note(&self) -> Option<String> {
         self.label_with("form-secret-note")
             .map(|l| l.text().to_string())
@@ -1189,7 +1158,7 @@ impl FormCardWidget {
 
 #[cfg(test)]
 impl FormCardWidget {
-    /// The user has been through field `index` (as focus leaving it does).
+    /// Marks a field as visited.
     pub(super) fn visit(&self, index: usize) {
         if let Some(field) = self.inner.fields.get(index) {
             field.visited.set(true);
@@ -1197,7 +1166,7 @@ impl FormCardWidget {
         self.inner.refresh();
     }
 
-    /// What the card would send right now, or `None` when Submit is off.
+    /// Returns what the card would send right now.
     pub(super) fn answer(&self) -> Option<serde_json::Map<String, Value>> {
         self.inner.draft.borrow().check().ok()
     }
@@ -1306,7 +1275,6 @@ pub(crate) mod tests {
             ],
         });
         let labels = crate::testutil::label_texts(card.root().upcast_ref());
-        // The server's name is a chip and its words are a quote: never the app's voice.
         assert!(
             labels.contains(&"github tool server".to_owned()),
             "{labels:?}"
@@ -1330,7 +1298,6 @@ pub(crate) mod tests {
             .expect("the message is quoted");
         assert!(quote.has_css_class("form-message"));
 
-        // Nothing is answered, and Submit says why it is off, in one line.
         assert_eq!(card.buttons(), ["Submit", "Decline"]);
         assert_eq!(card.submit_enabled(), Some(false));
         assert_eq!(card.status(), "Fill in Repo name");
@@ -1345,10 +1312,7 @@ pub(crate) mod tests {
             "no 0"
         );
         assert!(card.answer().is_none());
-        // No focus is taken when the card appears.
         assert!(card.root().focus_child().is_none() && !card.root().is_focus());
-        // Escape means nothing on this card: none of its own containers handles keys (the
-        // controls inside bring GTK's own, for arrows in a list and the like).
         for widget in crate::testutil::descendants(card.root().upcast_ref())
             .into_iter()
             .chain([card.root().clone().upcast::<gtk4::Widget>()])
@@ -1364,7 +1328,6 @@ pub(crate) mod tests {
             }
         }
 
-        // The error shows when the user leaves the field, and goes when it is fixed.
         card.visit(0);
         assert_eq!(card.error(0).as_deref(), Some("Repo name is required."));
         let entry = card.entry(0).expect("entry");
@@ -1375,7 +1338,6 @@ pub(crate) mod tests {
         assert_eq!(card.submit_enabled(), Some(true));
         assert_eq!(card.status(), "");
 
-        // A bad number is refused with a reason, once the user has been there.
         let depth = card.entry(1).expect("number entry");
         depth.set_text("0");
         assert_eq!(card.status(), "Fix Depth");
@@ -1386,11 +1348,9 @@ pub(crate) mod tests {
         depth.set_text("4");
         assert!(card.error(1).is_none());
 
-        // Decline sends no content, and there is no second way to say no.
         card.button("Decline").expect("decline").emit_clicked();
         assert_eq!(last_form(&events), (FormAction::Decline, None));
         assert!(card.button("Dismiss").is_none() && card.button("Stop turn").is_none());
-        // Said in the app's own words, because the form has a text field.
         assert_eq!(
             card.secret_note().as_deref(),
             Some("agent-terminal never needs a password, key or code here. Don't paste one.")
@@ -1414,14 +1374,12 @@ pub(crate) mod tests {
                 field("tags", false, choice(3, true, None, None)),
             ],
         });
-        // Defaults count as given; nothing else is sent.
         assert_eq!(
             card.answer().map(Value::Object),
             Some(json!({"name": "octo", "colour": false}))
         );
         assert_eq!(card.submit_enabled(), Some(true));
 
-        // Yes / No are exclusive, neither is picked first, and choosing again clears.
         let toggles = |i: usize| -> Vec<gtk4::ToggleButton> {
             card.marks(i)
                 .into_iter()
@@ -1444,11 +1402,9 @@ pub(crate) mod tests {
             Some(json!({"name": "octo", "colour": false})),
             "un-picking puts it back to unanswered"
         );
-        // A default of "No" is a pick the user can take back with Clear.
         let colour = toggles(2);
         assert!(colour[1].is_active());
 
-        // A few options are buttons, one at a time; many are a dropdown with no pick.
         let kinds = toggles(3);
         assert_eq!(kinds.len(), 3);
         kinds[1].set_active(true);
@@ -1468,7 +1424,6 @@ pub(crate) mod tests {
         flavour.set_selected(0);
         assert!(card.answer().expect("valid").get("flavour").is_none());
 
-        // Several: check buttons, in the options' order.
         let tags: Vec<gtk4::CheckButton> = card
             .marks(5)
             .into_iter()
@@ -1478,7 +1433,6 @@ pub(crate) mod tests {
         tags[0].set_active(true);
         assert_eq!(card.answer().expect("valid")["tags"], json!(["v0", "v2"]));
 
-        // Submit sends exactly that and nothing more.
         card.button("Submit").expect("submit").emit_clicked();
         let (action, content) = last_form(&events);
         assert_eq!(action, FormAction::Accept);
@@ -1522,7 +1476,6 @@ pub(crate) mod tests {
                 Some(json!({"first": "x", "repo_name": "octo"}))
             )
         );
-        // A form whose last field is not a text entry has no Enter shortcut at all.
         let (card, events) = widget(Form::Fields {
             fields: vec![
                 field("a", false, text(Some("kept"))),
@@ -1584,7 +1537,6 @@ pub(crate) mod tests {
             assert!(!card.body_visible(), "{outcome}: nothing left to fill in");
             assert!(card.buttons().is_empty() && card.sent_to().is_none());
         }
-        // A form kind from a newer build is shown closed and says why.
         let unknown = FormCardWidget::new(
             &FormCard {
                 state: FormState::Unanswerable,
@@ -1595,7 +1547,6 @@ pub(crate) mod tests {
         assert!(unknown.status().contains("newer agent-terminal"));
         assert!(unknown.buttons().is_empty() && !unknown.body_visible());
         assert!(!unknown.focus_first(), "a closed card takes no focus");
-        // A pending card takes focus only when asked to (the jump), on its first field.
         let (open, _) = widget(form);
         assert!(open.root().focus_child().is_none());
     }
@@ -1639,7 +1590,6 @@ pub(crate) mod tests {
         card.button("Done").expect("done").emit_clicked();
         assert_eq!(last_form(&events), (FormAction::Accept, None));
 
-        // A failed launch says so and offers the link to copy; Open stays the next step.
         let (card, _) = link_card("https://example.com/auth");
         card.set_launcher(Rc::new(|_, _, done| done(Err("no browser".into()))));
         card.button("Open in Browser").expect("open").emit_clicked();
@@ -1651,7 +1601,6 @@ pub(crate) mod tests {
         assert!(card.buttons().contains(&"Copy Link".to_owned()));
         assert!(card.is_suggested("Open in Browser"));
 
-        // Something to know before opening is said in words.
         let (card, _) = link_card("http://localhost:3000/cb");
         assert_eq!(card.host_line(), "Opens localhost");
         assert!(card
@@ -1675,7 +1624,6 @@ pub(crate) mod tests {
     }
 
     fn a_link_that_cannot_be_opened_never_reaches_the_desktop() {
-        // The model never makes such a card answerable; the card refuses on its own too.
         for url in [
             "javascript:alert(1)",
             "https://user:pw@example.com/",

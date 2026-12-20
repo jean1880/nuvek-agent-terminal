@@ -1,5 +1,3 @@
-//! The narrow application services used by the app-owned delegation supervisor.
-
 use super::*;
 use crate::chat::session::{ChatSession, SwitchTarget};
 use crate::chat::WorkerAction;
@@ -9,8 +7,7 @@ use crate::delegation::supervisor::RootSwitch;
 use agent_core::delegation::scope::{Scope, ScopedEnvelope};
 use agent_core::delegation::wire::WorkerSummary;
 
-/// The thread's notice when an opted-in Antigravity root starts unbound because its managed
-/// registration is unusable (`Supervisor::agy_root_problem`).
+/// Returns the notice for an Antigravity root that starts unbound: registration unusable.
 pub(super) fn unbound_notice(reason: &str) -> String {
     format!(
         "Antigravity started without cross-agent delegation: {reason}. Set it up in Settings → \
@@ -18,8 +15,7 @@ pub(super) fn unbound_notice(reason: &str) -> String {
     )
 }
 
-/// The thread's notice when an Antigravity root starts unbound because its workspace withholds
-/// delegation (`RootSwitch::Unbound`): the fix is in the folder, not in Settings.
+/// Returns the notice for an Antigravity root that starts unbound: workspace withholds delegation.
 pub(super) fn workspace_unbound_notice(reason: &str) -> String {
     format!(
         "Antigravity started without cross-agent delegation: {reason}. Once that is fixed in \
@@ -35,8 +31,7 @@ fn switch_notice(outcome: RootSwitch, problem: Option<String>) -> Option<String>
     }
 }
 
-/// A preparation continuation belongs to one slot and one start attempt. Stop, transfer and
-/// a newer attempt invalidate it; clearing an old attempt must not clear a newer spinner.
+/// A preparation continuation for one slot and start attempt.
 pub(super) struct PendingStart {
     slot: std::rc::Weak<SessionSlot>,
     serial: u64,
@@ -85,9 +80,7 @@ impl PendingStart {
 #[path = "delegation_tests.rs"]
 pub(super) mod tests;
 
-/// Whether any tab, thread or terminal, in any window is in `path` or below it. No disk access
-/// on the UI path: workspace removal also proves containment and ownership on its worker
-/// before invoking git without --force.
+/// Returns whether any tab in any window is in `path` or below it.
 fn tab_open_in(path: &std::path::Path) -> bool {
     every_window().iter().any(|window| {
         window
@@ -95,13 +88,11 @@ fn tab_open_in(path: &std::path::Path) -> bool {
             .tabs
             .borrow()
             .iter()
-            // A page on another machine is in no folder here.
             .any(|tab| tab.remote.is_none() && std::path::Path::new(&tab.dir).starts_with(path))
     })
 }
 
-/// Every window of the application, including one holding only terminal tabs, and any window
-/// an open thread is registered to that the application does not list.
+/// Returns every window of the application.
 pub(super) fn every_window() -> Vec<crate::window::AgentTerminalWindow> {
     let mut windows: Vec<crate::window::AgentTerminalWindow> = gtk4::gio::Application::default()
         .and_downcast::<gtk4::Application>()
@@ -121,11 +112,9 @@ pub(super) fn every_window() -> Vec<crate::window::AgentTerminalWindow> {
     });
     windows
 }
-/// Runs of one worker whose turn baselines stay in memory. An older run's cards compare against
-/// the agent's own edit, as a reopened thread's do.
 const KEPT_DIFF_RUNS: usize = 4;
 
-/// Holds `diffs` for `scope`, letting go of that worker's oldest beyond [`KEPT_DIFF_RUNS`].
+/// Holds `diffs` for `scope`, dropping that worker's oldest beyond the limit.
 pub(super) fn keep_diffs<T>(kept: &mut Vec<(Scope, T)>, scope: Scope, diffs: T) {
     let worker = scope.worker.clone();
     kept.push((scope, diffs));
@@ -179,7 +168,7 @@ pub(super) fn worker_diffs(slot: &SessionSlot, scope: &Scope) -> Option<Rc<Threa
     Some(source)
 }
 
-/// One weak UI subscriber also records diffs in each child's actual working directory.
+/// A weak UI subscriber that also records diffs in each child's working directory.
 struct ThreadWorkerSubscriber {
     slot: std::rc::Weak<SessionSlot>,
     view: Rc<dyn WorkerSubscriber>,
@@ -189,12 +178,9 @@ impl WorkerSubscriber for ThreadWorkerSubscriber {
     fn scoped(&self, event: &ScopedEnvelope) {
         if let Some(slot) = self.slot.upgrade() {
             let diffs = worker_diffs(&slot, &event.scope);
-            // A sub-agent's approval or question is the root thread's to show: its sidebar row,
-            // notification and busy state, as for its own.
             if let Some(thread) = slot.thread.clone() {
                 if event.scope.worker != event.scope.root {
                     if let Some(change) = ChildAskChange::of(&event.scope, &event.envelope) {
-                        // Deferred: the supervisor is publishing this event.
                         glib::idle_add_local_once(move || {
                             if let Some(window) = thread_owner(&thread) {
                                 window.imp().apply_child_ask(&thread, change);
@@ -240,8 +226,6 @@ impl WorkerSubscriber for ThreadWorkerSubscriber {
     fn registry(&self, root: &str, workers: &[WorkerSummary]) {
         self.view.registry(root, workers);
         if let Some(window) = thread_owner(root) {
-            // A child finishing may release a root's held notification; defer to avoid
-            // re-entering the supervisor while it publishes the registry.
             let window = window.downgrade();
             let root = root.to_owned();
             let active: Vec<String> = workers
@@ -264,20 +248,18 @@ impl WorkerSubscriber for ThreadWorkerSubscriber {
 
 /// What a delegated sub-agent's event does to the root thread's wait for the user.
 enum ChildAskChange {
-    /// An approval, question or form the sub-agent waits on (`question`: not an approval).
     Asked {
         worker: String,
         request: Option<String>,
         question: bool,
     },
-    /// An answer, or a withdrawal. `request` names which, when the event does.
     Resolved {
         worker: String,
         request: Option<String>,
     },
-    /// The sub-agent's turn or process ended.
-    Ended { worker: String },
-    /// The sub-agents still active, from the registry: any other asks are stale.
+    Ended {
+        worker: String,
+    },
     Active(Vec<String>),
 }
 
@@ -306,14 +288,13 @@ impl ChildAskChange {
 }
 
 fn scope_matches_slot(slot: &SessionSlot, scope: &Scope) -> bool {
-    // The supervisor owns worker→root membership; the view cannot nominate another open root.
     slot.thread.as_deref().is_some_and(|thread| {
         crate::delegation::supervisor()
             .is_some_and(|s| s.scope_belongs_to_thread(scope, thread) && s.scope_is_current(scope))
     })
 }
 
-/// The session and process generation of `worker`, one of this thread's, while its process is up.
+/// Returns the session and process generation of a running worker.
 pub(super) fn running_worker(
     slot: &SessionSlot,
     worker: &agent_core::delegation::WorkerId,
@@ -383,8 +364,7 @@ pub(super) fn worker_action(slot: &SessionSlot, action: WorkerAction) -> bool {
     true
 }
 
-/// Switches the slot's session to `driver`, on `target`'s profile when one is named (another
-/// model server: a new process there, see [`crate::chat::session::ChatSession::switch_to`]).
+/// Switches the slot's session to `driver`.
 pub(super) fn switch(
     slot: &SessionSlot,
     driver: Driver,
@@ -408,8 +388,6 @@ pub(super) fn switch(
         session.rebind_start();
         return;
     };
-    // The profile the switch names; else the thread's own on its own agent, and another agent's
-    // default on a switch.
     let named = target.as_ref().and_then(|t| {
         SharedConfig::default()
             .borrow()
@@ -479,9 +457,7 @@ pub(super) fn stop_target(stop: ChildStop) -> super::super::closing::StopTarget 
 }
 
 impl AgentTerminalWindow {
-    /// Applies a delegated sub-agent's wait for the user to its root thread: the row's approval
-    /// badge, the desktop notification and the unread mark a thread's own approval gets, and
-    /// their withdrawal once nothing is left to answer.
+    /// Applies a sub-agent's wait for the user to its root thread.
     fn apply_child_ask(&self, thread: &str, change: ChildAskChange) {
         let in_view = self.selected_row_key() == Some(RowKey::Thread(thread.to_owned()));
         let focused = self.obj().is_active();
@@ -583,7 +559,6 @@ impl AgentTerminalWindow {
                 }
                 None => (true, None),
             };
-            // Closing, Stop or a newer transfer invalidates this continuation.
             if prepared && serial.get() == chosen && thread_owner(&thread).is_some() {
                 if let Some(notice) = notice {
                     session.note(notice);
@@ -617,7 +592,6 @@ impl AgentTerminalWindow {
     }
 
     pub(super) fn start_delegation(&self) {
-        // Construction tests never bind sockets or inspect the user's agent configuration.
         if cfg!(test) {
             return;
         }
@@ -634,7 +608,6 @@ impl AgentTerminalWindow {
         let probe_config = config.clone();
         let sandbox_config = config.clone();
         let weak = self.obj().downgrade();
-        // usage.json for tools outside the app; once per process.
         crate::usage_file::install();
         let tags_cache = Rc::new(crate::model_tags_file::TagsCache::default());
         let catalog = crate::delegation::services::CatalogServices {
@@ -660,15 +633,12 @@ impl AgentTerminalWindow {
                 std::boxed::Box::pin(async move { cache.current(files.0, files.1).await })
             }),
             refresh_usage: Rc::new(move |wait: std::time::Duration| -> crate::delegation::seam::LocalFuture<()> {
-                // The Local servers' headroom probes start first and run beside the agents'.
                 let probes = crate::local_headroom::configured(probe_config.borrow().local_servers());
                 std::boxed::Box::pin(async move {
                     let started = std::time::Instant::now();
                     let floor = crate::delegation::services::USAGE_REFRESH_FLOOR;
                     let headroom = crate::local_headroom::LocalHeadroom::shared();
                     headroom.refresh_older_than(&probes, floor, crate::freshness::now_epoch());
-                    // The targets of the window's last availability scan: only agents that are
-                    // ready, in the environment their threads get.
                     let targets = crate::model_catalog::ModelCatalog::shared().last_targets();
                     crate::account_status::AccountStatus::shared()
                         .refresh_and_wait(&targets, floor, crate::freshness::now_epoch(), wait)
@@ -698,8 +668,6 @@ impl AgentTerminalWindow {
                 if profile.disabled || !AgentAvailability::shared().is_ready(driver) {
                     return None;
                 }
-                // Each Local server is its own profile: it delegates only when that profile
-                // itself opted in and its own server lists a chat model.
                 if driver == Driver::Local
                     && (!profile.available_for_delegation
                         || !AgentAvailability::shared().server_ready(&profile.id))
@@ -710,8 +678,6 @@ impl AgentTerminalWindow {
                 if resolved.env_failed {
                     return None;
                 }
-                // A worker whose model provider refuses it is unavailable, never started on its
-                // vendor's models instead.
                 let (extra_args, env) = match profile_launch(
                     profile,
                     driver,
@@ -741,8 +707,6 @@ impl AgentTerminalWindow {
                     program: resolved.program?,
                     extra_args,
                     env,
-                    // On a model server a worker naming no model gets the server's first chat
-                    // model, as a thread does; on the vendor, the profile's own as before.
                     default_model: match source {
                         Some(_) => start_model(profile, driver),
                         None => profile.default_model.clone(),
@@ -752,8 +716,6 @@ impl AgentTerminalWindow {
                     free: crate::config::profile_is_free(profile, driver),
                 })
             }),
-            // A worker's metered turn is spending as a thread's is: its root's window, or any
-            // open one, checks the warnings.
             committed: Rc::new({
                 let weak = weak.clone();
                 move |event| {
@@ -762,8 +724,6 @@ impl AgentTerminalWindow {
                     }
                 }
             }),
-            // Every window lists the root, so each reads its threads again. It only shows a
-            // count: nothing is sent to the root or shown in its thread.
             reports_changed: Rc::new(|| {
                 for window in every_window() {
                     window.imp().reload_summaries();

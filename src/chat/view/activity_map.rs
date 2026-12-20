@@ -1,13 +1,3 @@
-//! The thread's live Map: what the main thread, its sub-agents and its workers did, as a graph
-//! beside the conversation. Branches leave the main line where they were started and come back
-//! where their result was taken; each row is a phase, a reply, a fork, a join, an end, a message
-//! or a request waiting for the user. Picking a row shows it in the side pane, with what can be
-//! done about it: show it in the conversation, open a branch's transcript, message, stop or close
-//! a worker, and bring a branch's result into the main thread's draft.
-//!
-//! It only reads [`Activity`], the fold the view keeps; every action goes back to the view as a
-//! [`MapEvent`], which takes the routes the rest of the view already uses.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -21,38 +11,29 @@ use gtk4::glib;
 use super::activity_panel::{PanelTask, TaskKey};
 use super::map_cards::LiveCards;
 
-/// Pixels between two lanes of the gutter.
 const LANE: f64 = 14.0;
-/// Rows the Map draws at most; older ones are summarised in one line at the top.
 const SHOWN_MAX: usize = 3_000;
 
 /// What the user asked for on the Map.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum MapEvent {
-    /// Bring the main thread's item into view in the conversation.
     ShowItem(String),
-    /// Open a branch's own transcript (a worker's inspector or a sub-agent's panel), by its key.
     OpenTrack(String),
-    /// Open a background task's output.
     OpenTask(TaskKey),
-    /// Go to a request waiting for the user (`track` key, empty for the main thread; request).
     Review(String, String),
-    /// Send a worker a message.
     Send(String, String),
     Stop(String),
     Close(String),
-    /// Put a branch's last reply in the main thread's draft.
     BringResult(TrackId),
 }
 
-/// What a sort of step is drawn in, from the scheme in use (never the only cue: its glyph and
-/// its dot's shape say it too).
+/// Returns the colour a sort of step is drawn in.
 pub(super) fn sort_colour(sort: StepSort) -> (f64, f64, f64) {
     let c = crate::palette::kind_rgb(sort);
     (c.0, c.1, c.2)
 }
 
-/// A track's name as a row says it: `W1 (Port the parser)`.
+/// Returns a track's display name.
 pub(super) fn track_name(a: &Activity, t: TrackId) -> String {
     let Some(track) = a.tracks.get(t) else {
         return String::new();
@@ -73,7 +54,7 @@ pub(super) fn state_text(state: TrackState) -> String {
     }
 }
 
-/// A row's line of text and its accessible name (the same words).
+/// Returns a row's text, which is also its accessible name.
 pub(super) fn row_text(a: &Activity, index: usize) -> String {
     let Some(row) = a.rows.get(index) else {
         return String::new();
@@ -191,8 +172,7 @@ pub(super) fn sort_icon(sort: StepSort) -> &'static str {
     }
 }
 
-/// A row's leading glyph and what it stands for (its tooltip): a phase shows its busiest sort,
-/// every other row what kind of row it is.
+/// Returns a row's leading glyph and its tooltip.
 pub(super) fn row_icon(a: &Activity, index: usize) -> (&'static str, &'static str) {
     let Some(row) = a.rows.get(index) else {
         return ("at-applications-engineering-symbolic", "");
@@ -220,8 +200,7 @@ pub(super) fn row_icon(a: &Activity, index: usize) -> (&'static str, &'static st
     }
 }
 
-/// A phase row's chips: each sort it holds with its count, in [`StepSort::ALL`] order, and its
-/// failures (empty for any other row).
+/// Returns a phase row's chips.
 pub(super) fn row_chips(a: &Activity, index: usize) -> (Vec<(StepSort, usize)>, usize) {
     let Some(RowKind::Phase(p)) = a.rows.get(index).map(|r| &r.kind) else {
         return (Vec::new(), 0);
@@ -238,7 +217,7 @@ pub(super) fn row_chips(a: &Activity, index: usize) -> (Vec<(StepSort, usize)>, 
     (chips, failed)
 }
 
-/// A sort's glyph drawn in its colour ([`crate::palette::kind_class`]), its name the tooltip.
+/// Builds a sort's glyph in its colour.
 pub(super) fn sort_glyph(sort: StepSort) -> gtk4::Image {
     gtk4::Image::builder()
         .icon_name(sort_icon(sort))
@@ -259,8 +238,7 @@ pub(super) fn sort_chip(sort: StepSort, n: usize) -> gtk4::Box {
     )
 }
 
-/// One chip: a glyph (in `glyph_class`, when given) and a number, its words in the tooltip;
-/// `class` styles the whole chip.
+/// Builds one chip with a glyph and a number.
 fn chip(
     icon: &str,
     n: usize,
@@ -291,8 +269,7 @@ fn chip(
     chip
 }
 
-/// The style classes a row's label takes from its kind: a turn reads as a heading, a reply
-/// and an answered request recede, a branch's end in failure reads as an error.
+/// Returns the style classes a row's label takes from its kind.
 fn row_classes(a: &Activity, index: usize) -> &'static [&'static str] {
     match a.rows.get(index).map(|r| &r.kind) {
         Some(RowKind::Turn { .. }) => &["heading"],
@@ -305,17 +282,12 @@ fn row_classes(a: &Activity, index: usize) -> &'static [&'static str] {
     }
 }
 
-/// Everything a gutter's draw function reads: the layout, which track is hovered or focused,
-/// and each row's track and dot.
+/// What a gutter's draw function reads.
 #[derive(Default)]
 struct Gutters {
     layout: Layout,
-    /// The track each row is on, and the sort its dot is drawn in.
     rows: Vec<(TrackId, Option<StepSort>, bool)>,
-    /// Followed branch: the others are drawn faint.
     follow: Option<TrackId>,
-    /// The track whose lane each lane index holds at each row is not kept; the follow dims by
-    /// the row's own track and by lanes the followed track uses.
     follow_lane: Option<usize>,
 }
 
@@ -328,7 +300,6 @@ struct Built {
     chips: gtk4::Box,
     review: gtk4::Button,
     text: String,
-    /// What the glyph, chips and classes were drawn from, so a refresh redraws only a change.
     look: Look,
 }
 
@@ -336,7 +307,6 @@ struct Built {
 #[derive(Clone, PartialEq, Default)]
 struct Look {
     icon: (&'static str, &'static str),
-    /// The sort whose colour the glyph takes (a phase's busiest).
     kind: Option<StepSort>,
     chips: (Vec<(StepSort, usize)>, usize),
     classes: &'static [&'static str],
@@ -354,28 +324,22 @@ impl Look {
 }
 
 pub(super) struct ActivityMap {
-    /// What the view packs: a Region named "Activity map".
     pub root: gtk4::Box,
     activity: Rc<RefCell<Activity>>,
     list: gtk4::ListBox,
     scroller: gtk4::ScrolledWindow,
     older: gtk4::Label,
-    /// The branches and background tasks at work, under the rows.
     pub(super) live: Rc<LiveCards>,
     side: gtk4::Box,
     built: RefCell<Vec<Built>>,
-    /// The first fold row the list draws (older ones are summarised).
     first: Cell<usize>,
     shown_rev: Cell<u64>,
-    /// The fold rows whose words were worked out again (tests).
     #[cfg(test)]
     redrawn: RefCell<Vec<usize>>,
     selected: Cell<Option<usize>>,
     gutters: Rc<RefCell<Gutters>>,
     events: Rc<dyn Fn(MapEvent)>,
-    /// The side pane's message field, when the selected branch can be messaged (M goes there).
     field: RefCell<Option<gtk4::Entry>>,
-    /// Follow the newest rows until the user scrolls up.
     stick: Rc<Cell<bool>>,
 }
 
@@ -391,7 +355,6 @@ impl ActivityMap {
         root.update_property(&[gtk4::accessible::Property::Label("Activity map")]);
         let list = gtk4::ListBox::builder()
             .selection_mode(gtk4::SelectionMode::Single)
-            // A click picks a row; Enter or a double click opens it.
             .activate_on_single_click(false)
             .css_classes(["activity-map-list"])
             .build();
@@ -467,7 +430,6 @@ impl ActivityMap {
             field: RefCell::new(None),
             stick: Rc::new(Cell::new(true)),
         });
-        // Set once: the Map is made only here.
         let _ = map_slot.set(Rc::downgrade(&map));
         let weak = Rc::downgrade(&map);
         map.list.connect_row_selected(move |_, row| {
@@ -485,7 +447,6 @@ impl ActivityMap {
                 }
             }
         });
-        // Scrolled up: stop following; back at the end: follow again.
         let stick = Rc::clone(&map.stick);
         map.scroller
             .vadjustment()
@@ -497,7 +458,7 @@ impl ActivityMap {
         map
     }
 
-    /// M: the selected branch's message field; Escape: back to the list.
+    /// Installs the Map's key bindings.
     fn install_keys(self: &Rc<Self>) {
         let keys = gtk4::EventControllerKey::new();
         keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
@@ -563,7 +524,7 @@ impl ActivityMap {
         }
     }
 
-    /// Selects the first request still waiting for the user and focuses it. False with none.
+    /// Selects and focuses the first request still waiting for the user.
     pub(super) fn select_first_need(&self) -> bool {
         let target = {
             let a = self.activity.borrow();
@@ -583,8 +544,7 @@ impl ActivityMap {
         true
     }
 
-    /// Redraws from the fold when it moved since the last time: only the rows that changed, with
-    /// the drawn window slid along by taking rows off its head.
+    /// Redraws the Map from the fold when it moved.
     pub(super) fn refresh(self: &Rc<Self>) {
         let since = self.shown_rev.get();
         let a = self.activity.borrow();
@@ -607,7 +567,6 @@ impl ActivityMap {
             let dirty: Vec<usize> = (first..a.rows.len())
                 .filter(|&i| i >= drawn || renamed || a.rows[i].changed > since)
                 .collect();
-            // Lanes follow from the rows alone, so only a new row moves them.
             let moved = drawn != a.rows.len();
             let before = g.layout.width;
             if moved {
@@ -676,11 +635,9 @@ impl ActivityMap {
         }
     }
 
-    /// Takes off the rows now older than `first`, the oldest the list draws. Whether one of
-    /// them held the focus.
+    /// Drops the rows older than `first` and returns whether one held the focus.
     fn drop_head(&self, first: usize) -> bool {
         let gone = first.saturating_sub(self.first.replace(first));
-        // Taken out before they leave the list: a removed row that was selected calls back.
         let dropped: Vec<Built> = {
             let mut built = self.built.borrow_mut();
             let gone = gone.min(built.len());
@@ -727,8 +684,6 @@ impl ActivityMap {
                 map.review(index);
             }
         });
-        // The row's kind at a glance: its glyph (a phase's busiest sort), then the words, then a
-        // phase's count of each sort it holds.
         let icon = gtk4::Image::builder()
             .valign(gtk4::Align::Center)
             .accessible_role(gtk4::AccessibleRole::Presentation)
@@ -749,7 +704,6 @@ impl ActivityMap {
         content.set_margin_end(8);
         let row = gtk4::ListBoxRow::builder().child(&content).build();
         row.update_property(&[gtk4::accessible::Property::Label(text)]);
-        // Hovering or focusing a row follows its branch: the other branches go faint.
         let motion = gtk4::EventControllerMotion::new();
         let weak = Rc::downgrade(self);
         motion.connect_enter(move |_, _, _| {
@@ -776,7 +730,7 @@ impl ActivityMap {
         }
     }
 
-    /// Draws `index`'s branch strongly and the rest faint (`None`: every branch alike).
+    /// Draws one branch strongly and the rest faint.
     fn follow(&self, index: Option<usize>) {
         let track = index.and_then(|i| self.activity.borrow().rows.get(i).map(|r| r.track));
         {
@@ -792,7 +746,7 @@ impl ActivityMap {
         }
     }
 
-    /// Draws the live cards under the list, whether the Map is shown or not.
+    /// Draws the live cards under the list.
     pub(super) fn refresh_live(&self) {
         self.live.update(&self.activity.borrow());
     }
@@ -825,8 +779,7 @@ impl ActivityMap {
         }
     }
 
-    /// Enter on a row: its request when one waits, else the main thread's item in the
-    /// conversation, else the branch's transcript.
+    /// Activates a row's request, item or branch transcript.
     fn activate(self: &Rc<Self>, index: usize) {
         if open_need(&self.activity.borrow(), index) {
             self.review(index);
@@ -927,7 +880,6 @@ impl ActivityMap {
 
     /// The side pane for row `index`: what it is, its steps, and its branch's actions.
     fn show_detail(self: &Rc<Self>, index: usize) {
-        // Keep a message being typed: the pane is redrawn as the fold moves.
         let typed = self.field.borrow().as_ref().map(|f| {
             (
                 f.text().to_string(),
@@ -976,8 +928,6 @@ impl ActivityMap {
                         _ => "",
                     };
                     let text = format!("{mark} {}{target}", step.title);
-                    // The step's own sort glyph, so a phase mixing reads, searches and web
-                    // calls tells each apart.
                     let line = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
                     let glyph = sort_glyph(step.sort);
                     glyph.set_valign(gtk4::Align::Start);
@@ -1025,7 +975,6 @@ impl ActivityMap {
                 self.note(text);
             }
         }
-        // The branch the row is about.
         let Some(track) = a.tracks.get(track_id).cloned() else {
             return;
         };
@@ -1138,13 +1087,13 @@ impl ActivityMap {
         self.side.append(&actions);
     }
 
-    /// The rows drawn (tests).
+    /// Returns the rows drawn.
     #[cfg(test)]
     pub(super) fn shown_rows(&self) -> Vec<String> {
         self.built.borrow().iter().map(|b| b.text.clone()).collect()
     }
 
-    /// Picks row `index` as a click would (tests).
+    /// Picks row `index` as a click would.
     #[cfg(test)]
     pub(super) fn pick(self: &Rc<Self>, index: usize) {
         if let Some(b) = self.built.borrow().get(index) {
@@ -1152,7 +1101,7 @@ impl ActivityMap {
         }
     }
 
-    /// The side pane's buttons' labels (tests).
+    /// Returns the side pane's button labels.
     #[cfg(test)]
     pub(super) fn side_buttons(&self) -> Vec<String> {
         let mut out = Vec::new();
@@ -1194,7 +1143,7 @@ impl super::Inner {
         self.views.visible_child_name().as_deref() == Some("map")
     }
 
-    /// Shows the Map (`true`) or the conversation, as the header's switch does.
+    /// Shows the Map or the conversation.
     pub(super) fn show_map(self: &Rc<Self>, map: bool) {
         self.views
             .set_visible_child_name(if map { "map" } else { "conversation" });
@@ -1246,15 +1195,12 @@ impl super::Inner {
         slot.append(&switch);
         slot.append(&self.needs_button);
         self.header.set_view_switch(&slot);
-        // A narrow strip (its gauge dropped) has room for the switch's icons, not its words; the
-        // names stay as the buttons' accessible names and tooltips.
         for (button, name) in [
             (&self.show_conversation, "Conversation"),
             (&self.show_map, "Map"),
         ] {
             button.update_property(&[gtk4::accessible::Property::Label(name)]);
         }
-        // A narrow strip shows only the way to the other view.
         let narrow = Rc::new(Cell::new(false));
         let fit = {
             let weak = Rc::downgrade(self);
@@ -1295,8 +1241,7 @@ impl super::Inner {
         });
     }
 
-    /// The header's "needs you" button: shown while a request waits, its words cut to the count
-    /// on a narrow strip (the words stay its accessible name and tooltip).
+    /// Sets the header's needs-you button label.
     fn label_needs(&self, narrow: bool) {
         let open = self.activity.borrow().open_needs().count();
         self.needs_button.set_visible(open > 0);
@@ -1317,7 +1262,7 @@ impl super::Inner {
         )));
     }
 
-    /// The fold moved: redraw the Map (when shown) and tell the Activity tab, once a frame.
+    /// Queues a redraw of the Map and the Activity tab.
     pub(super) fn queue_activity(self: &Rc<Self>) {
         if self.activity_queued.replace(true) {
             return;
@@ -1327,7 +1272,6 @@ impl super::Inner {
             let Some(inner) = weak.upgrade() else { return };
             inner.activity_queued.set(false);
             inner.label_needs(inner.header.is_narrow());
-            // A shown Map draws its cards with its rows.
             if inner.map_shown() {
                 inner.map.refresh();
             } else {
@@ -1340,7 +1284,7 @@ impl super::Inner {
         });
     }
 
-    /// Carries out what the Map asked for, through the routes the rest of the view uses.
+    /// Carries out what the Map asked for.
     pub(super) fn map_event(self: &Rc<Self>, event: MapEvent) {
         use crate::chat::WorkerAction;
         match event {
@@ -1356,11 +1300,7 @@ impl super::Inner {
             MapEvent::OpenTrack(key) => self.open_subagent(&key),
             MapEvent::OpenTask(key) => self.open_card(&super::activity_panel::Key::Task(key)),
             MapEvent::Review(key, request) => {
-                if key.is_empty() {
-                    self.show_map(false);
-                    self.transcript.focus_pending_card(&request);
-                } else if !self.open_worker(&key) {
-                    // A provider's own sub-agent: its request is on the thread's shelf.
+                if key.is_empty() || !self.open_worker(&key) {
                     self.show_map(false);
                     self.transcript.focus_pending_card(&request);
                 }
@@ -1395,8 +1335,7 @@ impl super::Inner {
         }
     }
 
-    /// Puts a branch's last reply in the composer's draft: redacted, fenced and labelled as
-    /// data, never sent.
+    /// Puts a branch's last reply in the composer's draft.
     fn bring_result(self: &Rc<Self>, track: TrackId) {
         let reply = self
             .activity
@@ -1422,12 +1361,11 @@ impl super::Inner {
     }
 }
 
-/// Draws `look` on a built row: its glyph and tooltip, its chips, its label's classes.
+/// Draws a look on a built row.
 fn apply_look(b: &Built, look: &Look) {
     let (icon, what) = look.icon;
     b.icon.set_icon_name(Some(icon));
     b.icon.set_tooltip_text((!what.is_empty()).then_some(what));
-    // A phase's glyph takes its busiest sort's colour; any other row's stays the text's.
     for sort in StepSort::ALL {
         b.icon.remove_css_class(crate::palette::kind_class(sort));
     }
@@ -1459,17 +1397,13 @@ fn apply_look(b: &Built, look: &Look) {
     b.chips.set_visible(!chips.is_empty());
 }
 
-/// The mark a row's dot takes, so a sort reads by its shape as well as its colour.
+/// The mark a row's dot takes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Mark {
     Dot,
-    /// Edits: the change that matters most stands out.
     Diamond,
-    /// Shell commands.
     Square,
-    /// MCP calls.
     Triangle,
-    /// Sub-agents.
     Ring,
 }
 
@@ -1483,7 +1417,7 @@ pub(super) fn mark_of(sort: Option<StepSort>) -> Mark {
     }
 }
 
-/// Traces `mark` centred on (`cx`, `cy`) and fills it (a ring is stroked).
+/// Traces and fills a mark centred on a point.
 pub(super) fn draw_mark(cr: &gtk4::cairo::Context, mark: Mark, cx: f64, cy: f64, r: f64) {
     match mark {
         Mark::Dot => cr.arc(cx, cy, r, 0.0, std::f64::consts::TAU),
@@ -1521,8 +1455,7 @@ fn gutter_width(lanes: usize) -> i32 {
     (lanes.max(1) as f64 * LANE + LANE / 2.0) as i32
 }
 
-/// One row's gutter, git-graph style: every lane a branch runs in passes through, the row's
-/// own lane has its dot, a fork curves out to the new lane and a join curves back in.
+/// Draws one row's gutter.
 fn draw_gutter(
     g: &Gutters,
     index: usize,
@@ -1568,7 +1501,6 @@ fn draw_gutter(
         stroke(cr, lane);
     }
     if !lanes.through.contains(&lanes.lane) {
-        // The row's own lane ends here (an end row): from the top to its dot.
         cr.move_to(x(lanes.lane), 0.0);
         cr.line_to(x(lanes.lane), mid);
         stroke(cr, lanes.lane);
@@ -1656,7 +1588,6 @@ mod tests {
         map.refresh();
         assert_eq!(map.redrawn.take(), [SHOWN_MAX - 1], "only the reply");
 
-        // Past what the list draws: the head row goes, the new one is added, the rest stay.
         prompt(SHOWN_MAX);
         map.refresh();
         assert_eq!(map.redrawn.take(), [SHOWN_MAX]);
@@ -1667,7 +1598,6 @@ mod tests {
         assert!(map.older.text().starts_with("1 earlier rows"));
         assert_eq!(map.built.borrow()[1].text, row_text(&activity.borrow(), 2));
 
-        // The focused row leaving the window hands the focus on.
         row(0).grab_focus();
         prompt(SHOWN_MAX + 1);
         map.refresh();
@@ -1729,8 +1659,7 @@ mod tests {
         assert_eq!(needs_text(3), "3 need you");
     }
 
-    /// Edits, reads, shell commands and MCP calls each have their own glyph and dot shape, a
-    /// shell command never shares a row with an MCP call, and a phase's chips count each sort.
+    /// Checks that each sort of action has its own glyph, chips and mark.
     #[test]
     fn each_sort_of_action_has_its_own_glyph_chips_and_mark() {
         let mut a = Activity::new();
@@ -1768,7 +1697,6 @@ mod tests {
         ] {
             a.apply_root(&started(id, kind, title, input), None);
         }
-        // Turn, explored, changed, ran, called.
         assert_eq!(a.rows.len(), 5, "{:?}", a.rows);
         let icons: Vec<&str> = (0..a.rows.len()).map(|i| row_icon(&a, i).0).collect();
         assert_eq!(
@@ -1801,9 +1729,7 @@ mod tests {
         );
     }
 
-    /// The header's switch shows the Map in the conversation's place, its rows follow the
-    /// stream, picking a branch shows its actions, and Bring Result puts the branch's result in
-    /// the draft, redacted and fenced, and sends nothing.
+    /// Checks that the Map shows branches and brings a result into the draft.
     #[test]
     #[ignore = "native GTK layout; run alone in an isolated display"]
     fn native_the_map_shows_branches_and_brings_a_result_into_the_draft() {
@@ -1852,7 +1778,6 @@ mod tests {
         assert_eq!(rows.len(), 4, "{rows:?}");
         assert_eq!(rows[1], "↳ Started S1 (Survey)");
         assert_eq!(rows[3], "↲ S1 (Survey) came back with its result");
-        // The Map is the region F6 reaches in the conversation's place.
         let region = view.region_widgets().expect("regions").0;
         assert_eq!(region, inner.map.root.clone().upcast::<gtk4::Widget>());
 
@@ -1864,10 +1789,8 @@ mod tests {
             "{buttons:?}"
         );
         assert!(buttons.contains(&"Open Full Transcript".to_owned()));
-        // A provider's own sub-agent cannot be messaged or stopped from here.
         assert!(!buttons.contains(&"Stop".to_owned()));
 
-        // Each sort of action gets its own row glyph and its chips.
         for (id, kind, title, input) in [
             (
                 "r1",

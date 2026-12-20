@@ -1,9 +1,3 @@
-//! Per-generation launch bindings and Claude overlay files.
-//!
-//! The token reaches only the places the contract's exposure matrix lists: the Claude overlay's
-//! server `env`, agy's process env, and Codex's and the Local runner's `OpenSession.delegation`
-//! (the Local runner's then goes only into its stdin startup frame). Never argv.
-
 use std::io::{Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -21,15 +15,9 @@ use super::seam::{
     BindingRequest, InheritMcpSource, LaunchBinding, PreparedBinding, Role, RuntimeDir,
 };
 
-/// Maximum size of a Claude MCP configuration file (`~/.claude.json` or `.mcp.json`) read for
-/// child inheritance.
 pub(crate) const MAX_MCP_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Reads and parses a JSON file up to [`MAX_MCP_CONFIG_BYTES`] via
-/// [`agent_kit::fsutil::read_bounded`] (non-blocking, regular files only). Returns
-/// `(Some(doc), None)` on success, `(None, None)` when missing, or `(None, Some(notice))` on
-/// read/size/JSON failure — never failing the launch and never including raw file contents (which
-/// may contain credentials) in any notice.
+/// Reads and parses a bounded JSON file, reporting a notice when it cannot.
 fn read_bounded_json(path: &Path, label: &str) -> (Option<serde_json::Value>, Option<String>) {
     use agent_kit::fsutil::{read_bounded, ReadError};
     let text = match read_bounded(path, MAX_MCP_CONFIG_BYTES) {
@@ -73,9 +61,7 @@ fn find_git_repo_root(start: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// Loads inherited Claude MCP servers from `~/.claude.json` (or `$CLAUDE_CONFIG_DIR/.claude.json`)
-/// and user-approved servers from `.mcp.json` at the repository root (never from the worker's
-/// worktree). Blocking: run inside `gio::spawn_blocking`.
+/// Loads the Claude MCP servers a delegated child inherits.
 pub(crate) fn load_claude_inherited_mcp(
     src: &InheritMcpSource,
 ) -> (Vec<InheritedMcpServer>, Vec<String>) {
@@ -107,7 +93,6 @@ pub(crate) fn load_claude_inherited_mcp(
     }
     push_folder(&mut folder_keys, &src.worker_dir);
     let key_refs: Vec<&str> = folder_keys.iter().map(String::as_str).collect();
-    // Only the repository root's own entry approves its `.mcp.json`.
     let root_refs: Vec<&str> = root_keys.iter().map(String::as_str).collect();
 
     let parsed = match &src.claude_json {
@@ -124,8 +109,6 @@ pub(crate) fn load_claude_inherited_mcp(
 
     let mut skipped_invalid_names = parsed.skipped_invalid_names;
     let mut repo_mcp_servers = Vec::new();
-    // Only the repository root's `.mcp.json` is consulted, never `worker_dir/.mcp.json` (a worker
-    // could write one in its own worktree), and only servers approved in `~/.claude.json`.
     if let Some(root) = &repo_root {
         let mcp_json = root.join(".mcp.json");
         let (doc, notice) = read_bounded_json(&mcp_json, ".mcp.json");
@@ -159,7 +142,7 @@ pub(crate) fn load_claude_inherited_mcp(
     (merged, notices)
 }
 
-/// 32 bytes from the kernel's CSPRNG (a std `File` read; no new crate).
+/// Returns 32 random bytes from the kernel.
 fn random_bytes() -> Result<[u8; 32], String> {
     let mut bytes = [0u8; 32];
     std::fs::File::open("/dev/urandom")
@@ -174,17 +157,14 @@ fn utf8(path: &Path, what: &str) -> Result<String, String> {
         .ok_or_else(|| format!("the {what} path is not valid UTF-8"))
 }
 
-/// Mints the token and, for Claude, writes the overlay (`O_EXCL|O_NOFOLLOW`, `0600`). Blocking:
-/// run in `gio::spawn_blocking`.
+/// Mints the delegation token and, for Claude, writes the overlay.
 pub(crate) fn prepare_binding(req: &BindingRequest) -> Result<PreparedBinding, String> {
-    // Each attempt names its own overlay (`overlay_file_name`); unique within this app process,
-    // whose pid the name also carries.
     static ATTEMPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let attempt = ATTEMPT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     prepare_with(req, random_bytes()?, attempt)
 }
 
-/// [`prepare_binding`] with the random bytes and attempt given (tests pin them).
+/// Prepares a binding from given random bytes and attempt.
 fn prepare_with(
     req: &BindingRequest,
     random: [u8; 32],
@@ -210,7 +190,6 @@ fn prepare_with(
             grants = grants.with_inherited(inherited);
             notices = load_notices;
         }
-        // An explicit grant starts outside the worktree too; with no folder known, not at all.
         if !grants.servers().is_empty() {
             match &req.mcp_folder {
                 Some(folder) => {
@@ -249,7 +228,6 @@ fn prepare_with(
             let name = overlay_file_name(req.app_pid, &req.worker, req.generation, attempt);
             let path = req.rundir.path().join(name);
             let path_str = utf8(&path, "overlay")?;
-            // Built before the file exists, so a refusal leaves nothing behind.
             let argv = argv_for(&path_str)?;
             let overlay_value = match req.role {
                 Role::Root => binding.claude_overlay(req.app_pid),
@@ -268,8 +246,6 @@ fn prepare_with(
                 .map(|(k, v)| (k.to_owned(), v))
                 .collect();
         }
-        // Codex takes it in its thread config; the Local adapter puts it in the runner's startup
-        // frame, whose own client connects with it (no bridge process, no environment).
         Driver::Codex | Driver::Local => {
             launch.open = Some(binding);
         }
@@ -285,9 +261,7 @@ fn prepare_with(
     })
 }
 
-/// Creates `path` (inside `dir`) with `O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC`, mode `0600`,
-/// proves its owner and mode by `fstat` before writing, then writes and syncs. The directory is
-/// re-proven first. Any failure after the create unlinks the file.
+/// Creates an overlay file inside `dir`, writes it and syncs it.
 fn write_overlay(dir: &RuntimeDir, path: &Path, body: &[u8], uid: u32) -> Result<(), String> {
     rundir::check(dir.path(), uid)?;
     if path.parent() != Some(dir.path()) {
@@ -318,7 +292,7 @@ fn write_overlay(dir: &RuntimeDir, path: &Path, body: &[u8], uid: u32) -> Result
     written
 }
 
-/// Removes an overlay after its generation's observed exit. A file already gone is fine.
+/// Removes an overlay after its generation has exited.
 pub(crate) fn unlink_overlay(path: &Path) {
     match std::fs::remove_file(path) {
         Ok(()) => {}
@@ -327,8 +301,7 @@ pub(crate) fn unlink_overlay(path: &Path) {
     }
 }
 
-/// Startup: removes every `mcp-<pid>-*.json` whose app pid is not a live agent-terminal. Other
-/// names are left alone.
+/// Removes every overlay whose app pid is not a live agent-terminal.
 pub(crate) fn sweep_overlays(dir: &RuntimeDir, live_app_pid: &dyn Fn(u32) -> bool) {
     let entries = match std::fs::read_dir(dir.path()) {
         Ok(entries) => entries,
@@ -380,8 +353,7 @@ mod tests {
         }
     }
 
-    /// A sandboxed Claude worker's launch carries exactly one `--settings`, its sandbox (network
-    /// only when declared); a root or a worker that asks for every command carries none.
+    /// Tests that a sandboxed Claude child launches with its sandbox settings.
     #[test]
     fn a_sandboxed_claude_child_launches_with_its_sandbox_settings() {
         use agent_core::delegation::sandbox::SandboxedCommands;
@@ -420,13 +392,7 @@ mod tests {
         unlink_overlay(&root.overlay.expect("overlay"));
     }
 
-    /// A Claude worker whose profile passes `--settings` as a file (which cannot be merged with
-    /// a sandbox block), or widens where it may write (`--add-dir`, `additionalDirectories`, an
-    /// allow rule for a writing tool in its settings or `--allowedTools`), or allows `Bash`
-    /// natively (a matching rule would approve an unsandboxed retry unasked), is
-    /// not eligible: its launch carries no sandbox `--settings`, and what Claude is started with
-    /// is the profile's own settings alone. One whose inline settings widen nothing is: its
-    /// launch carries the sandbox, merged with the profile's into one `--settings`.
+    /// Tests that a profile that would lose or widen the sandbox launches without it.
     #[test]
     fn a_profile_that_would_lose_or_widen_the_sandbox_launches_without_it() {
         use agent_core::delegation::authority::{TaskMode, WorkspaceScope};
@@ -468,7 +434,6 @@ mod tests {
                 false,
             ),
             (args(&["--allowed-tools=Write"]), false),
-            // A native `Bash` allow rule would approve an unsandboxed retry without asking.
             (
                 args(&[
                     "--settings",
@@ -498,8 +463,6 @@ mod tests {
                 &lease,
                 None,
                 Some(&profile),
-                // Whatever the test process inherited, none of the variables that rule a worker
-                // out.
                 Some(&crate::agent_proc::AgentEnv {
                     env: Vec::new(),
                     unset: agent_core::delegation::sandbox::CLAUDE_ENV_BLOCKING_SANDBOX
@@ -511,8 +474,6 @@ mod tests {
             let mut req = request(Driver::Claude, Role::Child, dir.clone());
             req.sandboxed = sandboxed;
             let p = prepare_with(&req, [6 + n as u8; 32], 40 + n as u64).expect("child");
-            // What the session starts Claude with: the profile's arguments, then the binding's,
-            // made one `--settings`.
             let mut argv = profile.clone();
             argv.extend(p.launch.argv_tail.iter().cloned());
             let argv = agent_core::provider::collapse_settings(argv).expect("collapses");
@@ -582,7 +543,6 @@ mod tests {
                 at,
                 vec![format!("/mcpServers/agent_terminal/env/{ENV_CAP}")]
             );
-            // Never in argv, and no env or open binding for Claude.
             assert!(!p.launch.argv_tail.iter().any(|a| a.contains("atdc_")));
             assert!(p.launch.argv_tail.contains(&"--mcp-config".to_owned()));
             assert_eq!(
@@ -595,7 +555,7 @@ mod tests {
             assert!(p.launch.open.is_none());
             unlink_overlay(&path);
             assert!(!path.exists());
-            unlink_overlay(&path); // idempotent
+            unlink_overlay(&path);
         }
     }
 
@@ -624,7 +584,6 @@ mod tests {
             codex.launch.open.as_ref().map(|b| &b.token),
             Some(&codex.token)
         );
-        // No overlay was written for either.
         assert_eq!(
             std::fs::read_dir(tmp.path().join("agent-terminal"))
                 .map(|d| d.count())
@@ -633,8 +592,7 @@ mod tests {
         );
     }
 
-    /// The Local runner's binding is only the open binding: no overlay file, no environment and
-    /// no argument, for a root and for a child.
+    /// Tests that the Local runner gets only the open binding.
     #[test]
     fn the_local_runner_gets_only_the_open_binding() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -686,8 +644,7 @@ mod tests {
         assert!(!target.exists(), "nothing written through the link");
     }
 
-    /// Two attempts at the same generation (the first never started; its file may still be on
-    /// its way out) each get their own overlay, so the second is never refused for the first's.
+    /// Tests that each attempt at a generation gets its own overlay.
     #[test]
     fn each_attempt_at_a_generation_gets_its_own_overlay() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -773,12 +730,9 @@ mod tests {
         }])
         .expect("grants");
 
-        // Claude child gets the extra server in its overlay, token only under agent_terminal.env,
-        // and no mcp__ entries in --tools.
         let mut child_req = request(Driver::Claude, Role::Child, dir.clone());
         child_req.child_mcp = grants.clone();
         let child = prepare_with(&child_req, [9; 32], 11).expect("child");
-        // The same servers, each started in the root thread's folder.
         let mut started = grants.clone();
         assert_eq!(started.start_explicit_in("/root/thread"), 0);
         assert_eq!(child.child_mcp, started);
@@ -797,7 +751,6 @@ mod tests {
         );
         unlink_overlay(&path);
 
-        // Claude root never receives child_mcp grants.
         let mut root_req = request(Driver::Claude, Role::Root, dir.clone());
         root_req.child_mcp = grants.clone();
         let root = prepare_with(&root_req, [10; 32], 12).expect("root");
@@ -808,7 +761,6 @@ mod tests {
         assert!(root_json["mcpServers"].get("discussion").is_none());
         unlink_overlay(&root_path);
 
-        // Codex and Agy children never receive child_mcp grants.
         for driver in [Driver::Codex, Driver::Agy, Driver::Local] {
             let mut req = request(driver, Role::Child, dir.clone());
             req.child_mcp = grants.clone();
@@ -890,7 +842,6 @@ mod tests {
         assert_eq!(meta.mode() & 0o7777, 0o600);
         let json: Value =
             serde_json::from_slice(&std::fs::read(&path).expect("read")).expect("json");
-        // Started in the root thread's folder, not the worker's worktree.
         assert_eq!(json["mcpServers"]["user_stdio"]["command"], "/usr/bin/env");
         assert_eq!(
             json["mcpServers"]["user_stdio"]["args"],
@@ -958,7 +909,6 @@ mod tests {
         let repo = tmp.path().join("repo");
         std::fs::create_dir_all(&repo).expect("repo");
 
-        // 1. Missing ~/.claude.json → launch succeeds quietly (no notice).
         let mut req = request(Driver::Claude, Role::Child, dir.clone());
         req.inherit_mcp = Some(InheritMcpSource {
             claude_json: Some(tmp.path().join("missing.claude.json")),
@@ -971,7 +921,6 @@ mod tests {
         assert!(prep.notices.is_empty(), "{:?}", prep.notices);
         unlink_overlay(&prep.overlay.expect("overlay"));
 
-        // 2. Bad JSON containing a secret + oversized .mcp.json → launch succeeds, notices redacted.
         let bad_claude = tmp.path().join("bad.claude.json");
         std::fs::write(
             &bad_claude,
@@ -1047,7 +996,6 @@ mod tests {
         std::fs::create_dir_all(&repo).expect("repo");
         std::fs::create_dir_all(&worktree).expect("worktree");
 
-        // Plant a .mcp.json in the worker's worktree — must never be read, even if approved.
         std::fs::write(
             worktree.join(".mcp.json"),
             serde_json::json!({
@@ -1059,7 +1007,6 @@ mod tests {
         )
         .expect("write worktree .mcp.json");
 
-        // Repo-root .mcp.json has three servers: approved, unapproved, and disabled.
         std::fs::write(
             repo.join(".mcp.json"),
             serde_json::json!({
@@ -1073,7 +1020,6 @@ mod tests {
         )
         .expect("write repo .mcp.json");
 
-        // Case 1: explicit enabledMcpjsonServers + disabledMcpjsonServers.
         let claude_json = tmp.path().join(".claude.json");
         std::fs::write(
             &claude_json,
@@ -1104,8 +1050,6 @@ mod tests {
         assert!(!prep.child_mcp.has_inherited_server("worktree_planted"));
         unlink_overlay(&prep.overlay.expect("overlay"));
 
-        // Case 2: enableAllProjectMcpServers = true still respects disabledMcpjsonServers and
-        // still ignores worker_dir/.mcp.json.
         std::fs::write(
             &claude_json,
             serde_json::json!({
@@ -1128,8 +1072,6 @@ mod tests {
         assert!(!prep2.child_mcp.has_inherited_server("worktree_planted"));
         unlink_overlay(&prep2.overlay.expect("overlay"));
 
-        // Case 3: only the worker's own folder carries an approval (enable-all, or an enabled
-        // list naming the server): the repository's `.mcp.json` stays unapproved.
         for approval in [
             serde_json::json!({ "enableAllProjectMcpServers": true }),
             serde_json::json!({ "enabledMcpjsonServers": ["approved_one", "unapproved_one"] }),

@@ -1,21 +1,12 @@
-//! The part of an approval card that says what a `git` or `gh` command does: the operation in
-//! words, where its effects land, the details worth reading, and a warning for one that can lose
-//! work or rewrite history.
-//!
-//! The reading is [`agent_core::git_command`]'s. It is a reading aid: the card still shows the
-//! command line as sent beneath it, and a reading the parser is unsure of says so.
-
 use adw::prelude::*;
 use agent_core::git_command::{self, GitAction, Kind, Reach, Tool};
 use serde_json::Value;
 
 use super::cards::{content_label, label, wrapping};
 
-/// Characters of a detail shown before it is cut (the command beneath has all of it).
 const DETAIL_CHARS: usize = 600;
 
-/// The reading of an approval for `tool` with `input`, when it is a shell command that runs git
-/// or gh.
+/// The reading of an approval for `tool` when it is a shell command that runs git or gh.
 pub(super) fn reading(tool: &str, input: &Value) -> Option<GitAction> {
     match crate::always_allow::Action::of(tool, input)? {
         crate::always_allow::Action::Shell { command } => git_command::describe_command(&command),
@@ -54,7 +45,7 @@ fn cut(value: &str) -> String {
     }
 }
 
-/// What [`GitSummary::shown`] reads back: title, badges, `(label, value)` details, warning.
+/// What [`GitSummary::shown`] reads back.
 #[cfg(test)]
 pub(super) type Shown = (String, String, Vec<(String, String)>, String);
 
@@ -100,7 +91,6 @@ impl GitSummary {
         details.add_css_class("git-details");
         root.append(&details);
 
-        // A warning in words and a tinted box, never by colour alone.
         let warning = content_label("", &["approval-warning"]);
         wrapping(&warning);
         warning.set_visible(false);
@@ -175,7 +165,7 @@ impl GitSummary {
         self.uncertain.set_visible(action.uncertain);
     }
 
-    /// What the section shows (tests): the title, the badges, each detail and the warning.
+    /// Returns what the section shows.
     #[cfg(test)]
     pub fn shown(&self) -> Option<Shown> {
         if !self.root.is_visible() {
@@ -228,7 +218,7 @@ pub(crate) mod tests {
         assert_eq!(cut("short"), "short");
     }
 
-    /// GTK: run from `view::tests::ui_checks`.
+    /// Checks that the section shows the reading and hides for anything else.
     pub(crate) fn the_section_shows_the_reading_and_hides_for_anything_else() {
         let summary = GitSummary::new();
         let action = reading(

@@ -1,21 +1,3 @@
-//! Undo: put a tab's working tree back the way a checkpoint recorded it.
-//!
-//! This is the one destructive thing the terminal does to a repository, so it
-//! is built to be undone and to touch only what checkpoints know about:
-//!
-//! 1. The working tree as it is now is pinned first, under a ref of its own
-//!    (`refs/agent-terminal/<tab>/pre-restore-<nanos>`), even when nothing
-//!    has changed since the last checkpoint. Restoring to it undoes the undo.
-//! 2. Tracked files are put back with `git restore --worktree`. HEAD and the
-//!    index are never touched, so commits and staged changes stand.
-//! 3. Files the checkpoint lacks are deleted one by one, and only inside the
-//!    working tree: never through a symlinked directory, never a directory.
-//! 4. Files checkpoints never capture (ignored, too large, likely secrets,
-//!    nested repositories) are left exactly as they are.
-//! 5. The result is snapshotted again and compared with the target.
-//!
-//! Everything here blocks; run it off the main thread.
-
 use crate::git::{
     commit_tree, create_ref, git_raw, snapshot_tree, RepoInfo, Skipped, SnapshotOutcome,
     QUERY_TIMEOUT_SECS, REF_ROOT, SNAPSHOT_TIMEOUT_SECS,
@@ -33,7 +15,6 @@ pub struct Pinned {
     pub refname: String,
     pub commit: String,
     pub tree: String,
-    /// What the pin could not capture, and so what a restore leaves alone.
     pub untouched: Vec<Skipped>,
 }
 
@@ -42,19 +23,12 @@ pub struct Pinned {
 pub struct RestorePlan {
     pub pinned: Pinned,
     pub target: String,
-    /// Paths whose content goes back to the target's.
     pub changed: Vec<String>,
-    /// Paths present now and absent from the target, which are deleted.
     pub deleted: Vec<String>,
-    /// Paths the target has but the pin skipped (grown past the size cap,
-    /// renamed to look like a secret, ignored since, a nested repository).
-    /// Restoring them would overwrite files the pin has no copy of, so
-    /// they are excluded, and left as they are.
     pub protected: Vec<String>,
 }
 
-/// Of the paths a pin skipped, those the target has, a skipped directory (a
-/// nested repository, `dir/`) protecting everything under it.
+/// Of the paths a pin skipped, those the target has, a skipped directory.
 pub fn protected_paths(skipped: &[String], target_files: &[String]) -> Vec<String> {
     skipped
         .iter()
@@ -72,8 +46,7 @@ fn covers(p: &str, path: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-/// Pathspecs that leave `protected` out of a restore. `top`: from
-/// the toplevel; `literal`: a `*` in a name is not a glob.
+/// Pathspecs that leave `protected` out of a restore.
 fn exclusions(protected: &[String]) -> Vec<String> {
     protected
         .iter()
@@ -81,8 +54,6 @@ fn exclusions(protected: &[String]) -> Vec<String> {
         .collect()
 }
 
-/// Leave headroom for the environment and git's other arguments. Count
-/// terminators and argv pointers too, not just pathspec text.
 const RESTORE_ARG_BYTES: usize = 32 * 1024;
 
 struct PathspecFile(PathBuf);
@@ -106,8 +77,6 @@ impl PathspecFile {
             .mode(0o600)
             .open(&path)
             .map_err(|err| format!("Could not create the restore pathspec file: {err}"))?;
-        // Own cleanup only after exclusive creation succeeds, so a collision
-        // never removes someone else's file.
         let temp = Self(path);
         for spec in specs {
             file.write_all(spec.as_bytes())
@@ -166,8 +135,7 @@ fn restore_files(
     Ok(())
 }
 
-/// Failing once files may already have changed: says so, and how to get
-/// back what was there.
+/// Failing once files may already have changed.
 pub fn partly_applied(err: &str, pinned: &str) -> String {
     format!(
         "{err}\n\nThe undo may have been partly applied. Your files as they were \
@@ -176,8 +144,7 @@ pub fn partly_applied(err: &str, pinned: &str) -> String {
     )
 }
 
-/// Deletes an undo point that turned out not to be needed: nothing to undo,
-/// or the undo was cancelled.
+/// Deletes an undo point that turned out not to be needed.
 pub fn discard(repo: &RepoInfo, pinned: &Pinned) {
     if let Err(err) = crate::git::delete_ref(repo, &pinned.refname, None) {
         tracing::warn!("Could not delete {}: {err}", pinned.refname);
@@ -206,8 +173,7 @@ fn unix_nanos() -> u128 {
         .map_or(0, |d| d.as_nanos())
 }
 
-/// Pins the working tree as it is now, under a ref of its own. Unlike a
-/// checkpoint it is never skipped as unchanged: the undo must exist.
+/// Pins the working tree as it is now, under a ref of its own.
 pub fn pin(repo: &RepoInfo, key: u64) -> Result<Pinned, String> {
     let snapshot = match snapshot_tree(repo, &format!("restore-{key}-{}", unix_nanos()))? {
         SnapshotOutcome::Taken(snapshot) => snapshot,
@@ -251,8 +217,6 @@ fn ignored_in_target(repo: &RepoInfo, target_set: &HashSet<&[u8]>) -> Result<Vec
         &[],
         SNAPSHOT_TIMEOUT_SECS,
     )?;
-    // A build directory can contain hundreds of thousands of ignored paths.
-    // Compare raw names first; allocate strings only for target files.
     Ok(ignored
         .split(|b| *b == 0)
         .filter(|path| target_set.contains(path))
@@ -261,7 +225,6 @@ fn ignored_in_target(repo: &RepoInfo, target_set: &HashSet<&[u8]>) -> Result<Vec
 }
 
 /// Pins the working tree and works out what restoring to `target` would do.
-/// With nothing to undo, the pin is discarded again and the plan is empty.
 pub fn prepare(repo: &RepoInfo, key: u64, target: &str) -> Result<RestorePlan, String> {
     let mut pinned = pin(repo, key)?;
     let target_listing = git_raw(
@@ -271,8 +234,6 @@ pub fn prepare(repo: &RepoInfo, key: u64, target: &str) -> Result<RestorePlan, S
         SNAPSHOT_TIMEOUT_SECS,
     )?;
     let target_files = nul_paths(&target_listing);
-    // An untracked file captured then but ignored now has no pin copy.
-    // Tracked (including force-added) files still have one and may be restored.
     let target_set = target_listing
         .split(|b| *b == 0)
         .filter(|p| !p.is_empty())
@@ -285,10 +246,6 @@ pub fn prepare(repo: &RepoInfo, key: u64, target: &str) -> Result<RestorePlan, S
                 reason: crate::git::SkipReason::IgnoredNow,
             }),
     );
-    // Skipped paths are matched against the target by name to protect them,
-    // and a name that is not valid UTF-8 reaches here only approximately
-    // (lossily decoded). Such a file cannot be proved protected, so refuse
-    // rather than risk overwriting it.
     if let Some(odd) = pinned
         .untouched
         .iter()
@@ -325,17 +282,11 @@ pub fn prepare(repo: &RepoInfo, key: u64, target: &str) -> Result<RestorePlan, S
     })
 }
 
-/// A restore writes a whole tree's worth of files; killing git part-way would
-/// leave it half-done, so it gets far longer than a query.
 const RESTORE_TIMEOUT_SECS: u64 = 120;
 
-/// Paths named in the confirmation before the rest are counted.
 const LISTED_PATHS: usize = 30;
 
-/// The confirmation's text: what will change, what will be deleted, what is
-/// left alone, and how to take it back. `to` finishes "Puts … back to", e.g.
-/// "how they were before the last turn". `mid_turn` warns that the session
-/// looks busy.
+/// Returns the confirmation's text.
 pub fn summary(plan: &RestorePlan, to: &str, mid_turn: bool) -> String {
     let deleted: std::collections::HashSet<&str> =
         plan.deleted.iter().map(String::as_str).collect();
@@ -394,10 +345,7 @@ pub fn summary(plan: &RestorePlan, to: &str, mid_turn: bool) -> String {
     text
 }
 
-/// `rel` inside `toplevel`, or `None` if it could lead anywhere else: an
-/// absolute path, a `..`, or a directory on the way that resolves outside
-/// (a symlink). `toplevel` must already be canonical. The last component is
-/// not resolved, so a symlink there is itself what gets deleted.
+/// Returns `rel` inside `toplevel`, or `None` if it could lead anywhere else.
 pub fn contained(toplevel: &Path, rel: &Path) -> Option<PathBuf> {
     if !rel.components().all(|c| matches!(c, Component::Normal(_))) {
         return None;
@@ -411,32 +359,17 @@ pub fn contained(toplevel: &Path, rel: &Path) -> Option<PathBuf> {
 /// What a restore did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Restored {
-    /// Paths that still differ from the target afterwards. Empty when the
-    /// working tree now matches it.
     pub mismatched: Vec<String>,
-    /// Paths that were not deleted because they lie outside the working tree.
     pub refused: Vec<String>,
 }
 
-/// Puts the working tree back to `plan.target`. HEAD and the index are left
-/// alone, and so are `plan.protected`. Undo by restoring to
-/// `plan.pinned.commit`. An error after files may have changed says so and
-/// names the pin.
-///
-/// Ceiling: between the check that the tree still matches the pin and the
-/// restore itself there is a window of one snapshot's `write-tree`; anything
-/// written in it is overwritten without being pinned. The confirmation warns
-/// when the session looks busy, which is when that happens. Upgrade path:
-/// restore from the pinned index state rather than the live tree.
+/// Puts the working tree back to `plan.target`.
 pub fn apply(repo: &RepoInfo, plan: &RestorePlan) -> Result<Restored, String> {
     let toplevel = repo
         .toplevel
         .canonicalize()
         .map_err(|err| format!("Could not resolve {}: {err}", repo.toplevel.display()))?;
 
-    // The pin is the undo, so it must still be the whole truth: anything
-    // written since it was taken (the agent, still working) would be
-    // overwritten with nothing to bring it back.
     match snapshot_tree(repo, &format!("recheck-{}", unix_nanos()))? {
         SnapshotOutcome::Taken(now) if now.tree == plan.pinned.tree => {}
         SnapshotOutcome::Taken(_) => {
@@ -451,7 +384,6 @@ pub fn apply(repo: &RepoInfo, plan: &RestorePlan) -> Result<Restored, String> {
         }
     }
 
-    // From here on files may change, so every failure says how to get back.
     restore_checked(repo, plan, &toplevel).map_err(|err| partly_applied(&err, &plan.pinned.commit))
 }
 
@@ -463,9 +395,6 @@ fn restore_checked(
     let toplevel = toplevel.to_path_buf();
     restore_files(repo, &toplevel, &plan.target, &plan.protected)?;
 
-    // `restore` removes files that are tracked but absent from the target;
-    // what it leaves are the untracked ones added since. Asked again rather
-    // than taken from the plan, so the list is exactly the files that exist.
     let added = git_raw(
         &toplevel,
         [
@@ -488,8 +417,6 @@ fn restore_checked(
             continue;
         };
         match std::fs::symlink_metadata(&path) {
-            // Never a directory: a checkpoint records files, so a directory
-            // here is something it does not know about.
             Ok(meta) if meta.is_dir() => continue,
             Ok(_) => {}
             Err(_) => continue,
@@ -500,8 +427,6 @@ fn restore_checked(
             emptied.push(parent.to_path_buf());
         }
     }
-    // Directories the deletions left empty go too, deepest first, and only
-    // while empty: remove_dir refuses anything else.
     emptied.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
     for mut dir in emptied {
         while dir != toplevel && dir.starts_with(&toplevel) && std::fs::remove_dir(&dir).is_ok() {
@@ -511,9 +436,6 @@ fn restore_checked(
         }
     }
 
-    // The check: a fresh snapshot must match the target, skipped and
-    // protected files aside (the snapshot leaves those out, and protected
-    // ones were deliberately not restored).
     let after = match snapshot_tree(repo, &format!("verify-{}", unix_nanos()))? {
         SnapshotOutcome::Taken(snapshot) => snapshot.tree,
         SnapshotOutcome::Busy => {
@@ -538,8 +460,6 @@ fn restore_checked(
         .chain(&ignored)
         .map(String::as_str)
         .collect();
-    // git diff has no pathspec-file option. Filter its names here so a
-    // large protected set cannot overflow its argv either.
     let mismatched = nul_paths(&names(repo, &target_tree, &after, None)?)
         .into_iter()
         .filter(|path| {
@@ -659,7 +579,6 @@ mod tests {
         assert_eq!(contained(&top, Path::new("../escape")), None);
         assert_eq!(contained(&top, Path::new("src/../../escape")), None);
         assert_eq!(contained(&top, Path::new("/etc/passwd")), None);
-        // A parent that does not exist cannot be proved inside.
         assert_eq!(contained(&top, Path::new("gone/a.rs")), None);
     }
 
@@ -670,7 +589,6 @@ mod tests {
         let top = tmp.path().canonicalize().unwrap();
         std::os::unix::fs::symlink(outside.path(), top.join("link")).unwrap();
         assert_eq!(contained(&top, Path::new("link/victim.txt")), None);
-        // The link itself, as the last component, is inside and deletable.
         assert_eq!(contained(&top, Path::new("link")), Some(top.join("link")));
     }
 
@@ -707,7 +625,6 @@ mod tests {
             fs::write(dir.join("keep.txt"), "later\n").unwrap();
             let index = fs::read(&repo.index).unwrap();
             let plan = prepare(&repo, 8, &cp.commit).unwrap();
-            // Check the real trigger before the metadata, so old code proves the data loss.
             let done = apply(&repo, &plan).unwrap();
             assert_eq!(
                 fs::read_to_string(dir.join("data.bin")).unwrap(),
@@ -877,8 +794,6 @@ mod tests {
             let head = sh(dir, &["rev-parse", "HEAD"]);
             let index_before = fs::read(&repo.index).unwrap();
 
-            // The turn to undo: an edit, a deletion, a new file in a new dir,
-            // and a secret the checkpoints never capture.
             fs::write(dir.join("keep.txt"), "v2\n").unwrap();
             fs::remove_file(dir.join("doomed.txt")).unwrap();
             fs::create_dir_all(dir.join("new/deep")).unwrap();
@@ -903,11 +818,9 @@ mod tests {
             );
             assert!(!dir.join("new").exists(), "emptied directories go too");
             assert_eq!(fs::read_to_string(dir.join(".env")).unwrap(), "TOKEN=x\n");
-            // HEAD and the index are the user's, untouched.
             assert_eq!(sh(dir, &["rev-parse", "HEAD"]), head);
             assert_eq!(fs::read(&repo.index).unwrap(), index_before);
 
-            // Undo the undo: back to the pinned state.
             let back = prepare(&repo, 4, &plan.pinned.commit).unwrap();
             let done = apply(&repo, &back).unwrap();
             assert!(done.mismatched.is_empty(), "{:?}", done.mismatched);
@@ -927,7 +840,6 @@ mod tests {
             let head = sh(dir, &["rev-parse", "HEAD"]);
             fs::write(dir.join("keep.txt"), "v2\n").unwrap();
             let plan = prepare(&repo, 3, &head).unwrap();
-            // The agent keeps writing while the confirmation is up.
             fs::write(dir.join("keep.txt"), "v3, not pinned\n").unwrap();
             let err = apply(&repo, &plan).unwrap_err();
             assert!(err.contains("nothing was restored"), "{err}");
@@ -952,7 +864,6 @@ mod tests {
             assert!(!plan.changed.is_empty());
             let listed = sh(tmp.path(), &["for-each-ref", "refs/agent-terminal/2/"]);
             assert!(listed.contains("pre-restore-"), "{listed}");
-            // A cancelled undo drops it again.
             discard(&repo, &plan.pinned);
             let listed = sh(tmp.path(), &["for-each-ref", "refs/agent-terminal/2/"]);
             assert!(!listed.contains("pre-restore-"), "{listed}");
@@ -966,7 +877,6 @@ mod tests {
             let repo = discover(dir).unwrap().unwrap();
             let head = sh(dir, &["rev-parse", "HEAD"]);
             fs::write(dir.join("keep.txt"), "v2\n").unwrap();
-            // Skipped (secret-looking suffix) and not valid UTF-8.
             let odd = dir.join(std::ffi::OsStr::from_bytes(b"odd\xff.key"));
             fs::write(&odd, "k\n").unwrap();
             let err = prepare(&repo, 6, &head).unwrap_err();
@@ -985,12 +895,10 @@ mod tests {
             let Some(tmp) = new_repo() else { return };
             let dir = tmp.path();
             let repo = discover(dir).unwrap().unwrap();
-            // Captured small in a checkpoint...
             fs::write(dir.join("data.bin"), "small\n").unwrap();
             let CheckpointOutcome::Created(cp, _) = take_checkpoint(&repo, 8, "t").unwrap() else {
                 panic!("expected a checkpoint");
             };
-            // ...then grown past the cap, so no pin can hold it.
             let big = vec![b'x'; (MAX_UNTRACKED_BYTES + 1) as usize];
             fs::write(dir.join("data.bin"), &big).unwrap();
             fs::write(dir.join("keep.txt"), "later\n").unwrap();
@@ -1002,7 +910,6 @@ mod tests {
 
             let done = apply(&repo, &plan).unwrap();
             assert!(done.mismatched.is_empty(), "{:?}", done.mismatched);
-            // Compared by size: printing 5 MiB on a failure helps no one.
             let kept = fs::read(dir.join("data.bin")).unwrap();
             assert_eq!(kept.len(), big.len(), "the skipped file was overwritten");
             assert!(kept == big, "the skipped file was overwritten");
@@ -1015,7 +922,6 @@ mod tests {
             let dir = tmp.path();
             let repo = discover(dir).unwrap().unwrap();
             let head = sh(dir, &["rev-parse", "HEAD"]);
-            // A nested repository: never captured, so never deleted.
             let nested = dir.join("vendor/lib");
             fs::create_dir_all(&nested).unwrap();
             sh(&nested, &["init", "-q"]);

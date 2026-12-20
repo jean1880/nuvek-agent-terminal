@@ -1,10 +1,3 @@
-//! Animated hamburger-to-vertical menu button.
-//!
-//! Renders three horizontal bars (hamburger) when closed. When clicked or opened,
-//! the middle line dissolves away, the top line spins +90° clockwise inwards, and the
-//! bottom line spins -90° counter-clockwise inversely inwards into two parallel vertical bars
-//! ("hotdog" style). When closed, it animates smoothly back to the hamburger menu.
-
 use std::cell::Cell;
 use std::f64::consts::FRAC_PI_2;
 use std::rc::Rc;
@@ -49,13 +42,12 @@ fn reduced_motion_finishes_an_active_menu_transition() {
     assert!(!animating.get());
 }
 
-/// Builds a menu button containing the animated hamburger/vertical-lines icon.
+/// Builds a menu button with the animated menu icon.
 pub fn build_animated_menu_button(menu_model: &impl IsA<gio::MenuModel>) -> gtk4::MenuButton {
     let drawing_area = gtk4::DrawingArea::new();
     drawing_area.set_content_width(16);
     drawing_area.set_content_height(16);
 
-    // Progress: 0.0 = closed (hamburger), 1.0 = open (vertical bars)
     let progress = Rc::new(Cell::new(0.0f64));
     let target = Rc::new(Cell::new(0.0f64));
     let animating = Rc::new(Cell::new(false));
@@ -79,13 +71,12 @@ pub fn build_animated_menu_button(menu_model: &impl IsA<gio::MenuModel>) -> gtk4
 
         let line_len_half = 5.0;
         let line_width = 2.0;
-        let dy = 4.5; // vertical offset when closed (hamburger)
-        let dx = 3.5; // horizontal offset when open (vertical bars)
+        let dy = 4.5;
+        let dx = 3.5;
 
         cr.set_line_cap(cairo::LineCap::Round);
         cr.set_line_width(line_width);
 
-        // 1. Middle line: horizontal, centered, fades out and dissolves as t -> 1
         let mid_alpha = (1.0 - t).max(0.0);
         if mid_alpha > 0.001 {
             cr.set_source_rgba(r, g, b, a * mid_alpha);
@@ -95,7 +86,6 @@ pub fn build_animated_menu_button(menu_model: &impl IsA<gio::MenuModel>) -> gtk4
             let _ = cr.stroke();
         }
 
-        // 2. Top line: rotates clockwise +90° inwards, moves from (cx, cy - dy) to (cx - dx, cy)
         let _ = cr.save();
         let top_x = cx - dx * t;
         let top_y = cy - dy * (1.0 - t);
@@ -108,7 +98,6 @@ pub fn build_animated_menu_button(menu_model: &impl IsA<gio::MenuModel>) -> gtk4
         let _ = cr.stroke();
         let _ = cr.restore();
 
-        // 3. Bottom line: rotates counter-clockwise -90° inversely inwards, moves from (cx, cy + dy) to (cx + dx, cy)
         let _ = cr.save();
         let bot_x = cx + dx * t;
         let bot_y = cy + dy * (1.0 - t);
@@ -133,7 +122,6 @@ pub fn build_animated_menu_button(menu_model: &impl IsA<gio::MenuModel>) -> gtk4
         let target = target.clone();
 
         move || {
-            // Animations off: jump straight to the new shape.
             if !crate::brand::animations_enabled() {
                 progress.set(target.get());
                 area.queue_draw();
@@ -157,7 +145,6 @@ pub fn build_animated_menu_button(menu_model: &impl IsA<gio::MenuModel>) -> gtk4
                     return glib::ControlFlow::Break;
                 };
 
-                // The desktop preference can change while this transition is running.
                 if stop_for_reduced_motion(
                     crate::brand::animations_enabled(),
                     &progress,
@@ -211,12 +198,6 @@ pub fn build_animated_menu_button(menu_model: &impl IsA<gio::MenuModel>) -> gtk4
         popover.set_has_arrow(false);
         popover.set_position(gtk4::PositionType::Bottom);
 
-        // The menu sits flush with the window's left edge and flush to the bottom of the title bar.
-        // `halign(Start)` lines the popup *surface* up with the button, so shift it left by the
-        // button's distance from the window edge, and vertically to meet the bottom of the title
-        // bar. `inset_x` and `inset_y` track how far the menu's visible edge sits inside its surface
-        // (the theme's shadow margin / padding). The insets are measured from where the popup
-        // actually landed, then remembered so later opens start in place without jumping.
         let inset_x = Rc::new(Cell::new(0i32));
         let inset_y = Rc::new(Cell::new(0i32));
         let phase = Rc::new(Cell::new(Align::Measure));
@@ -277,9 +258,6 @@ pub fn build_animated_menu_button(menu_model: &impl IsA<gio::MenuModel>) -> gtk4
                         pop.set_offset(x - gap_x, y - gap_y);
                         phase.set(Align::Verify);
                     }
-                    // A gap left after the correction is a constraint (the monitor edge of a
-                    // maximized window), not the theme: forget it so the next open is not
-                    // shifted by it, and stop rather than chase the edge.
                     Align::Verify => {
                         inset_x.set(inset_x.get() - gap_x);
                         inset_y.set(inset_y.get() - gap_y);
@@ -291,7 +269,7 @@ pub fn build_animated_menu_button(menu_model: &impl IsA<gio::MenuModel>) -> gtk4
         });
     }
 
-    /// Progress of one opening's alignment, driven by the popup surface's `layout` signal.
+    /// Progress of one opening's alignment.
     #[derive(Clone, Copy, PartialEq)]
     enum Align {
         Measure,
@@ -299,8 +277,7 @@ pub fn build_animated_menu_button(menu_model: &impl IsA<gio::MenuModel>) -> gtk4
         Done,
     }
 
-    /// Where the bottom of the title bar sits in the window's coordinates,
-    /// falling back to the bottom of the button itself if no header is found.
+    /// Returns the bottom of the title bar in window coordinates.
     fn target_top_in_window(btn: &gtk4::MenuButton) -> Option<i32> {
         let root = btn.root()?;
         if let Some(header) = btn
@@ -317,7 +294,7 @@ pub fn build_animated_menu_button(menu_model: &impl IsA<gio::MenuModel>) -> gtk4
             .map(|p| p.y().round() as i32)
     }
 
-    /// Where the popover's visible menu box starts, in its window's coordinates.
+    /// Returns where the popover's visible menu box starts in window coordinates.
     fn visible_pos_in_window(pop: &gtk4::Popover) -> Option<(i32, i32)> {
         let popup = pop.surface()?.downcast::<gtk4::gdk::Popup>().ok()?;
         let (pop_tx, pop_ty) = pop.surface_transform();

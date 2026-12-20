@@ -1,22 +1,3 @@
-//! Finds a question with choices at the end of a finished reply, so the view can offer the
-//! choices as quick replies.
-//!
-//! Agents that have no question tool of their own (Codex, agy) end a reply with "Which do you
-//! prefer?" and a short list. The reader here is deliberately conservative: a false negative
-//! costs the user nothing (they type), a false positive is noise on every reply. So a reply
-//! qualifies only when its tail is exactly
-//!
-//! - a list of 2 to 6 single-line items, and
-//! - a paragraph ending in `?` (or the full-width `？`) either directly before the list or
-//!   directly after it, whose last sentence reads as a choice ("which", "prefer", "or", …),
-//!
-//! and nothing about the list says it is something else: a procedure (imperative steps, commands
-//! in code spans), a summary of what was done, a list of questions, or anything holding a link,
-//! inline HTML, an image or a character the user cannot see. Option text is the item as rendered
-//! plain text, which is exactly what the composer will hold.
-//!
-//! Pure: no I/O, and no message text in any error (callers log the reason, never the reply).
-
 use std::collections::HashSet;
 use std::fmt;
 
@@ -24,40 +5,26 @@ use pulldown_cmark::{Event, Options, Parser, Tag};
 
 use crate::event::{Question, QuestionOption};
 
-/// Fewest and most choices offered.
 pub const MIN_OPTIONS: usize = 2;
 pub const MAX_OPTIONS: usize = 6;
-/// Longest option, in characters of rendered text.
 pub const MAX_OPTION_CHARS: usize = 120;
-/// Longest question paragraph, in characters.
 const MAX_QUESTION_CHARS: usize = 300;
-/// Replies longer than this are not read at all (parse cost, and no real question is that long).
 pub const MAX_REPLY_BYTES: usize = 200_000;
 
-/// Why a reply was not read as a question with choices. Carries no text from the reply.
+/// Why a reply was not read as a question with choices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Skip {
     Empty,
     TooLong,
-    /// The reply does not end in a list (with a question beside it).
     NoList,
-    /// The list is not directly before or after a paragraph ending in `?`.
     NoQuestion,
-    /// The question does not ask for a choice.
     NotAChoice,
-    /// Fewer than [`MIN_OPTIONS`] or more than [`MAX_OPTIONS`] items.
     ItemCount(usize),
-    /// An item spans lines, nests a block, or is too long.
     ItemShape,
-    /// An item holds a link, inline HTML or an image.
     ItemMarkup,
-    /// An item holds an invisible, zero-width, bidi or control character.
     ItemHiddenChar,
-    /// The items are steps or commands, not alternatives.
     Procedure,
-    /// The items report what was done, or are themselves questions.
     NotAlternatives,
-    /// Two items read the same.
     Duplicate,
 }
 
@@ -89,7 +56,7 @@ pub fn extract(text: &str) -> Option<Question> {
     extract_or_why(text).ok()
 }
 
-/// [`extract`], saying why not when there is none (for one log line per decision).
+/// Extracts a question, or says why there is none.
 pub fn extract_or_why(text: &str) -> Result<Question, Skip> {
     if text.trim().is_empty() {
         return Err(Skip::Empty);
@@ -166,18 +133,16 @@ fn kind(events: &[Event<'_>], block: Span) -> Kind {
     }
 }
 
-/// The list and its question paragraph: `[question, list]` or `[list, question]` at the tail.
+/// Finds the list and its question paragraph at the tail.
 fn tail_shape(events: &[Event<'_>], blocks: &[Span]) -> Result<(Span, Span), Skip> {
     let n = blocks.len();
     let kinds: Vec<Kind> = blocks.iter().map(|b| kind(events, *b)).collect();
-    // A list last: its question is the paragraph before it.
     if n >= 1 && kinds[n - 1] == Kind::List {
         if n >= 2 && kinds[n - 2] == Kind::Paragraph {
             return Ok((blocks[n - 1], blocks[n - 2]));
         }
         return Err(Skip::NoQuestion);
     }
-    // A paragraph last, the list just before it.
     if n >= 2 && kinds[n - 1] == Kind::Paragraph && kinds[n - 2] == Kind::List {
         return Ok((blocks[n - 2], blocks[n - 1]));
     }
@@ -211,9 +176,7 @@ fn ends_with_question(text: &str) -> bool {
     .ends_with(['?', '？'])
 }
 
-/// The question's last sentence reads as a choice rather than a yes/no about something else.
-/// Returns whether the cue is a strong one ("which", "prefer", "pick", "choose", "rather"; a bare "or" is not): the question names
-/// alternatives, which is what lets short imperative items ("Use A", "Use B") pass as choices.
+/// Judges whether the question reads as a choice and whether the cue is strong.
 fn judge_question(question: &str) -> Result<bool, Skip> {
     let body = question.trim_end_matches(|c: char| !c.is_alphanumeric());
     let sentence = body
@@ -261,14 +224,12 @@ fn judge_question(question: &str) -> Result<bool, Skip> {
     }
 }
 
-/// Each item's rendered plain text, or why the list is not a plain list of short single-line
-/// items.
+/// Reads each item's plain text, or says why the list is not a plain list.
 fn read_items(list: &[Event<'_>]) -> Result<Vec<String>, Skip> {
     let mut items = Vec::new();
     let mut cur: Option<ItemReader> = None;
     for event in list {
         let Some(reader) = cur.as_mut() else {
-            // Between items: only the list's own items open a reader.
             if matches!(event, Event::Start(Tag::Item)) {
                 cur = Some(ItemReader::default());
             }
@@ -288,8 +249,6 @@ fn read_items(list: &[Event<'_>]) -> Result<Vec<String>, Skip> {
             _ => reader.feed(event),
         }
     }
-    // Markup and hidden characters disqualify the whole list whichever item holds them, and
-    // before the count says anything about it.
     if !(MIN_OPTIONS..=MAX_OPTIONS).contains(&items.len()) {
         return Err(Skip::ItemCount(items.len()));
     }
@@ -298,7 +257,6 @@ fn read_items(list: &[Event<'_>]) -> Result<Vec<String>, Skip> {
 
 #[derive(Default)]
 struct ItemReader {
-    /// Open tags inside the item (a paragraph, emphasis, a nested list's items).
     nest: usize,
     text: String,
     code_spans: Vec<String>,
@@ -331,7 +289,6 @@ impl ItemReader {
     }
 
     fn finish(self) -> Result<String, Skip> {
-        // Hidden characters and markup first: they disqualify however the rest looks.
         if self.markup || has_bare_link(&self.text) {
             return Err(Skip::ItemMarkup);
         }
@@ -355,15 +312,12 @@ fn has_bare_link(text: &str) -> bool {
     lower.contains("://") || lower.contains("www.") || lower.contains("mailto:")
 }
 
-/// Characters the user cannot see (or that reorder what they see), and any control or unusual
-/// whitespace. A reply that carries one in an option could hide what a click puts in the
-/// composer.
+/// Returns whether a character is invisible, reordering, control or unusual whitespace.
 fn is_hidden(c: char) -> bool {
     crate::text::is_hidden(c)
 }
 
-/// A code span that is something to run rather than a name: several words, a shell sigil, a
-/// flag, a pipe or a redirect.
+/// Returns whether a code span is something to run rather than a name.
 fn looks_like_command(span: &str) -> bool {
     let s = span.trim();
     s.starts_with(['$', '>'])
@@ -372,7 +326,6 @@ fn looks_like_command(span: &str) -> bool {
         || s.contains(['|', ';', '&'])
 }
 
-/// Imperative verbs a step starts with.
 const IMPERATIVES: &[&str] = &[
     "run",
     "open",
@@ -441,11 +394,10 @@ fn first_word(item: &str) -> String {
         .to_lowercase()
 }
 
-/// The list is a set of alternatives, not steps, a report of what was done, or questions.
+/// Judges whether the list is a set of alternatives.
 fn judge_options(options: &[String], strong_cue: bool, ordered: bool) -> Result<(), Skip> {
     let n = options.len();
     let firsts: Vec<String> = options.iter().map(|o| first_word(o)).collect();
-    // "Most" is more than half: two of two, two of three.
     let most = |count: usize| count * 2 > n;
     if most(
         firsts
@@ -453,17 +405,12 @@ fn judge_options(options: &[String], strong_cue: bool, ordered: bool) -> Result<
             .filter(|w| IMPERATIVES.contains(&w.as_str()))
             .count(),
     ) {
-        // Steps run in sequence. Alternatives ("Use SQLite", "Use Postgres") pass only when the
-        // question names alternatives and either every item opens with the same verb, or the
-        // list is a bullet list of short items. A numbered list of different verbs is a procedure.
         let same_verb = firsts.iter().all(|w| *w == firsts[0]);
         let short = options.iter().all(|o| o.split_whitespace().count() <= 8);
         if !(strong_cue && (same_verb || (!ordered && short))) {
             return Err(Skip::Procedure);
         }
     }
-    // A report of what was done. Known past-tense verbs always count; any other "-ed" word
-    // ("Embedded", "Shared") only when the question names no alternatives.
     const PAST: &[&str] = &[
         "fixed",
         "added",
@@ -504,7 +451,6 @@ fn judge_options(options: &[String], strong_cue: bool, ordered: bool) -> Result<
 mod tests {
     use super::*;
 
-    /// Reply shapes a user would want chips for. `(name, reply, options)`.
     const TRUE_CASES: &[(&str, &str, &[&str])] = &[
         (
             "question first, bullets after",
@@ -593,7 +539,6 @@ mod tests {
         ),
     ];
 
-    /// Replies that must offer nothing. `(name, reply)`.
     const FALSE_CASES: &[(&str, &str)] = &[
         (
             "procedure, imperative steps",
@@ -822,7 +767,6 @@ mod tests {
             at_limit
         );
         assert_eq!(extract_or_why(&reply(&over)).unwrap_err(), Skip::ItemShape);
-        // Markup does not count: the limit is on what the composer will hold.
         let bold = format!("**{at_limit}**");
         assert!(extract(&reply(&bold)).is_some());
     }

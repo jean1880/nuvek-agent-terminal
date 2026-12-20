@@ -1,4 +1,3 @@
-//! A user-selected, one-shot import preview. No import path is saved or read at launch.
 use super::*;
 use agent_kit::local_mcp::import::{default_codex_path, read_codex, ImportPreview};
 
@@ -94,7 +93,6 @@ impl AgentTerminalWindow {
             });
         }));
         confirm.connect_clicked(glib::clone!(#[weak]obj,#[weak]summary,#[weak]servers,#[weak]discovery_profile,#[weak]folder,#[strong]data,#[strong]selections,move |button| {
-            // Validate every mapping before consuming the one-shot preview or changing settings.
             let mut mappings=Vec::new();let mut selected=Vec::new();
             for (row,entry,error) in selections.borrow().iter() {
                 if !row.is_active(){mappings.push(BTreeMap::new());selected.push(false);continue;}

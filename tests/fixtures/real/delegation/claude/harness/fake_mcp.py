@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""Fake stdio MCP server. Logs every frame + env var NAMES (never values) as NDJSON.
-
-usage: python3 -I fake_mcp.py <logfile> [server-label]
-Tools: echo{text} -> returns "<label>:echo:<text>"; slow{secs}; crash{}; whoami{} -> label.
-Env check: FAKE_BEARER sentinel compared to "fake-bearer-123" (a fake), logs only a boolean.
-"""
 import json
 import os
 import sys
@@ -27,9 +21,7 @@ log(
     fake_bearer_matches=os.environ.get("FAKE_BEARER") == "fake-bearer-123",
     overlay_var_matches=os.environ.get("OVERLAY_VAR") == "from-overlay",
     cwd=os.getcwd(),
-    # allowlisted non-secret values only
     safe_env={k: os.environ.get(k) for k in ("CLAUDE_EFFORT", "CLAUDE_CODE_ENTRYPOINT", "CLAUDECODE", "AI_AGENT") if k in os.environ},
-    # sha256 prefixes only (never values): compare to the session_id in the init frame
     session_id_sha8=__import__("hashlib").sha256(os.environ.get("CLAUDE_CODE_SESSION_ID", "").encode()).hexdigest()[:8],
 )
 
@@ -83,5 +75,4 @@ for line in sys.stdin:
             send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32602, "message": "unknown tool"}})
     elif mid is not None:
         send({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "method not found"}})
-    # notifications (no id): logged only
 log("stdin_closed")

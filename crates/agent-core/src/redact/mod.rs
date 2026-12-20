@@ -1,14 +1,6 @@
-//! Masking secrets in text headed for a file another program will read.
-//!
-//! Pure string logic: no I/O, no GTK. Every hand-off brief goes through
-//! [`redact`] before it is written. Streamed text is published through
-//! [`stream::StreamSanitiser`], which applies these same rules incrementally.
-
 pub mod stream;
 pub mod structured;
 
-/// Prefixes of well-known credential formats. A token starting with one, and
-/// long enough to be a real credential, is masked wherever it appears.
 const TOKEN_PREFIXES: &[&str] = &[
     "sk-ant-",
     "sk-",
@@ -24,17 +16,13 @@ const TOKEN_PREFIXES: &[&str] = &[
     "xoxa-",
     "xapp-",
     "hf_",
-    // AWS access key IDs, long-term and temporary.
     "AKIA",
     "ASIA",
-    // agent-terminal's own delegation capability (`delegation::token::CapabilityToken`).
     "atdc_",
 ];
 
-/// Authorization schemes whose next word, after one or more blanks, is a credential.
 const AUTH_SCHEMES: &[&str] = &["Bearer", "Basic", "Token"];
 
-/// Parts of a variable or key name that mark its value as secret.
 const SENSITIVE_NAME_PARTS: &[&str] = &[
     "KEY",
     "TOKEN",
@@ -46,8 +34,6 @@ const SENSITIVE_NAME_PARTS: &[&str] = &[
     "CREDENTIAL",
 ];
 
-/// A value shorter than this is left alone: real credentials are longer, and
-/// masking `KEY=1` would only make the brief harder to read.
 const MIN_SECRET_CHARS: usize = 8;
 
 fn is_token_byte(b: u8) -> bool {
@@ -58,33 +44,13 @@ fn is_name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || b == b'.'
 }
 
-/// `****` plus the last four characters, the masking convention.
+/// Returns `****` plus the last four characters, the masking convention.
 fn mask(secret: &str) -> String {
     let tail: Vec<char> = secret.chars().rev().take(4).collect();
     format!("****{}", tail.into_iter().rev().collect::<String>())
 }
 
 /// Masks secrets in text headed for a file another program will read.
-///
-/// Pattern based, so its ceiling is known: a credential with no recognizable
-/// prefix, not assigned to a sensitive-looking name, gets through. The brief
-/// says so in its header. Upgrade path: entropy scoring of long tokens.
-///
-/// Known limits, each a credential this does not mask:
-/// - a value under a name with no sensitive part (`DB_PASS=`, `pw:`, `auth=`);
-/// - a value shorter than eight characters after an assignment or flag (`NAME: 1234567`);
-/// - an unquoted `NAME=value` cut by a blank the shell would not see as one (`NAME=a b`,
-///   unless escaped as `a\ b`), and a value that continues on the next line (YAML block
-///   scalars `|`/`>`, a trailing `\`, JSON with an embedded newline): rules apply line by line;
-/// - command-line credentials of programs other than curl, wget, mysql, mariadb, mysqldump and
-///   sshpass, and of those programs behind an alias or a variable (`$CURL -u u:pw`);
-/// - a secret split by a separator inside its own word (`-u u:a;b` masks only to the `;`);
-/// - an authorization scheme other than Bearer, Basic and Token, and `Basic`/`Token` on a line
-///   that never says "authorization";
-/// - a YAML or INI value on a line that reads as code (it holds ` = ` or ends with `;`, `{` or
-///   `,`), which is cut at its first blank like an `=` value (`NAME: two words,`);
-/// - a flow mapping judged by brackets: an unmatched `{` or `[` in plain text before a key
-///   (outside quotes) makes its value end at the next `,`, `}` or `]`.
 pub fn redact(text: &str) -> String {
     let without_pem = redact_pem_blocks(text);
     let mut out = String::with_capacity(without_pem.len());
@@ -97,11 +63,7 @@ pub fn redact(text: &str) -> String {
     out
 }
 
-/// The per-line rules [`redact`] applies after PEM blocks are gone, in order. The flag is
-/// `true` when some rule's decision reached the end of `line` (a token, value, quote, header
-/// or option argument still open there), so text appended to the line could change the
-/// output for bytes already in it. [`stream`] publishes a line's prefix only when it is
-/// `false`; [`redact`] ignores it.
+/// Applies the per-line redaction rules and reports whether a decision reached the end of the line.
 pub(crate) fn redact_line(line: &str) -> (String, bool) {
     let (line, mut open) = redact_prefixed_tokens(line);
     let (line, o) = redact_auth_schemes(&line);
@@ -116,7 +78,7 @@ pub(crate) fn redact_line(line: &str) -> (String, bool) {
     (line, open | o)
 }
 
-/// `mask`, but never revealing a short value whole: four characters or fewer become `****`.
+/// Masks a value, hiding short values whole.
 fn mask_any(secret: &str) -> String {
     if secret.chars().count() <= 4 {
         "****".to_owned()
@@ -125,11 +87,8 @@ fn mask_any(secret: &str) -> String {
     }
 }
 
-/// Header names whose value is a credential (compared lowercased). `authorization:` is left to
-/// [`redact_auth_schemes`] in free text, and handled as a header in a command's arguments.
 const CREDENTIAL_HEADERS: &[&str] = &["cookie:", "x-api-key:", "proxy-authorization:"];
 
-/// Header names a command's header argument is judged by (lowercased).
 const COMMAND_HEADERS: &[&str] = &[
     "authorization:",
     "proxy-authorization:",
@@ -137,8 +96,7 @@ const COMMAND_HEADERS: &[&str] = &[
     "x-api-key:",
 ];
 
-/// Applies `(start, end, replacement)` edits (byte ranges in `line`) in order; overlapping
-/// ones after the first are dropped.
+/// Applies byte-range edits to a line in order.
 fn apply_edits(line: &str, mut edits: Vec<(usize, usize, String)>) -> String {
     if edits.is_empty() {
         return line.to_owned();
@@ -158,7 +116,7 @@ fn apply_edits(line: &str, mut edits: Vec<(usize, usize, String)>) -> String {
     out
 }
 
-/// The quote character open at byte `pos` of `line` (no escapes: `'` and `"` toggle).
+/// Returns the quote character open at a position.
 fn open_quote_at(line: &str, pos: usize) -> Option<char> {
     let mut open: Option<char> = None;
     for c in line[..pos].chars() {
@@ -171,12 +129,8 @@ fn open_quote_at(line: &str, pos: usize) -> Option<char> {
     open
 }
 
-/// Masks the value of a credential header (`Cookie: …`, `X-Api-Key: …`,
-/// `Proxy-Authorization: …`): to the close of the quotes the header sits in (so `Cookie:
-/// a="b c"` inside `'…'` is masked whole), else to the end of the line. The line is lowercased
-/// once. Open (see [`redact_line`]) when a header's value runs to the end of the line.
+/// Masks the value of each credential header in a line.
 fn redact_header_values(line: &str) -> (String, bool) {
-    // ASCII lower-casing keeps byte positions, so offsets found there are char boundaries.
     let lower = line.to_ascii_lowercase();
     let mut edits = Vec::new();
     let mut open = false;
@@ -203,10 +157,7 @@ fn redact_header_values(line: &str) -> (String, bool) {
     (apply_edits(line, edits), open)
 }
 
-/// The shell words of `line` as byte spans, quote-aware (`'a b'` and `"a b"` stay one word, and
-/// so do adjacent parts such as `'a'b"c"`). A backslash outside quotes or inside double quotes
-/// escapes the next character (`a\ b` is one word); inside single quotes it is literal. The flag
-/// is `true` when a quote or an escape is still open at the end of the line.
+/// Returns the shell words of a line as byte spans.
 fn shell_word_spans(line: &str) -> (Vec<(usize, usize)>, bool) {
     let mut spans = Vec::new();
     let mut start: Option<usize> = None;
@@ -250,30 +201,19 @@ fn shell_word_spans(line: &str) -> (Vec<(usize, usize)>, bool) {
     (spans, quote.is_some() || escaped)
 }
 
-/// The value's range within `word` from `from`: the [`shell_value`] there, to the end of the
-/// shell word.
+/// Returns the value's range within a word.
 fn value_range(word: &str, from: usize) -> (usize, usize) {
     shell_value(word.as_bytes(), from, |_| false)
 }
 
-/// curl's short options that take a value: in a cluster, the first of these takes the rest of
-/// the word (or, at the end of the word, the next word).
 const CURL_VALUE_LETTERS: &str = "bcCdDeEFHKmoPQrtTuUwxXyYz";
 
-/// Where a credential sits in a command's arguments: for the program `program`, each
-/// `(word index, start, end)` byte range (within that word as written, quotes allowed) of a
-/// secret in `words`. Covers curl's `-u`/`-U`/`--user`/`--proxy-user` (the password after the
-/// colon), `--oauth2-bearer` and a `-H`/`--header` naming Authorization, Proxy-Authorization,
-/// Cookie or X-Api-Key (its value), short-option clusters included (`-su alice:pw`, `-vualice:pw`,
-/// `-HCookie:…`); wget's password options; `mysql`/`mariadb`/`mysqldump -p<password>` and
-/// `--password=`; and `sshpass -p`. The one parser behind both the live masking and the rule
-/// engine's refusal of such commands.
+/// Returns where the credentials sit in a command's arguments.
 pub fn credential_args(program: &str, words: &[&str]) -> Vec<(usize, usize, usize)> {
     credential_args_reach(program, words).0
 }
 
-/// [`credential_args`], plus whether an option wanted a value word past the last of `words`
-/// (`curl -u` at the end): a word appended later would be a credential.
+/// Returns the credential locations in a command's arguments and whether a value word is missing.
 fn credential_args_reach(program: &str, words: &[&str]) -> (Vec<(usize, usize, usize)>, bool) {
     let program = program.rsplit('/').next().unwrap_or(program);
     let mut hits = Vec::new();
@@ -285,7 +225,6 @@ fn credential_args_reach(program: &str, words: &[&str]) -> (Vec<(usize, usize, u
         }
         w
     };
-    // The password after the first ':' of the value at (word, from).
     let after_colon = |i: usize, from: usize, hits: &mut Vec<(usize, usize, usize)>| {
         let Some(w) = word(i) else { return };
         let (s, e) = value_range(w, from);
@@ -391,26 +330,16 @@ fn credential_args_reach(program: &str, words: &[&str]) -> (Vec<(usize, usize, u
 
 #[cfg(test)]
 thread_local! {
-    /// Argument words [`redact_credential_options`] handed to the parser: the linearity check.
     static ARGS_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Command words that end one command and start the next on the same line.
 const COMMAND_SEPARATORS: &[&str] = &["|", "||", "&&", ";", "&"];
 
-/// Masks credentials that command-line options carry ([`credential_args`]): only in the words
-/// after a program that uses them (`curl`, `wget`, `mysql`/`mariadb`/`mysqldump`, `sshpass`),
-/// up to the next command separator, so `docker -u 1000:1000` or `mkdir -p dir` are left alone. A
-/// separator attached to the program's word (`true;curl`) still reveals the program.
-/// Credential headers in any text are masked too ([`redact_header_values`]). Open (see
-/// [`redact_line`]) when a header value runs to the end, or a credential program's command does
-/// while a quote is open or an option still waits for its value word.
+/// Masks credentials that command-line options carry.
 fn redact_credential_options(line: &str) -> (String, bool) {
     let (line, mut open) = redact_header_values(line);
     let (spans, quote_open) = shell_word_spans(&line);
     let words: Vec<&str> = spans.iter().map(|&(s, e)| &line[s..e]).collect();
-    // Where the command whose arguments start at word `k` ends, for every `k`, in one backward
-    // pass: a separator word ends it before itself, a word ending in one (`db;`) after itself.
     let mut command_end = vec![words.len(); words.len() + 1];
     for k in (0..words.len()).rev() {
         command_end[k] = if COMMAND_SEPARATORS.contains(&words[k]) {
@@ -421,14 +350,9 @@ fn redact_credential_options(line: &str) -> (String, bool) {
             command_end[k + 1]
         };
     }
-    // The parser judges each argument word on its own and the next word, so a command read from
-    // its first `curl` already covers what a later `curl` in the same command would find: each
-    // span is read once per program name, which keeps the line linear (`curl curl curl …`).
     let mut read: Vec<(&str, usize)> = Vec::new();
     let mut edits = Vec::new();
     for (p, program) in words.iter().enumerate() {
-        // A separator attached to the program (`true;curl`, `a&&curl`, `$(curl`) starts its
-        // command: the name is what follows the last one.
         let program = program
             .rsplit([';', '|', '&', '(', '`'])
             .next()
@@ -441,7 +365,6 @@ fn redact_credential_options(line: &str) -> (String, bool) {
             continue;
         }
         let end = command_end[p + 1];
-        // Words of one command share its end and come together: a new end is a new command.
         if read.last().is_some_and(|&(_, e)| e != end) {
             read.clear();
         }
@@ -467,13 +390,7 @@ fn redact_credential_options(line: &str) -> (String, bool) {
     (apply_edits(&line, edits), open)
 }
 
-/// Masks a structured value whose key is known: a string under a sensitive
-/// name (`api_key`, `client_secret`, …) is masked whole, whatever it looks like;
-/// any other value goes through [`redact`]. Short values stay readable, as in
-/// [`redact`].
-///
-/// Ceiling: only the key's own name is judged, so a secret under an innocuous
-/// key still needs a recognizable shape. Upgrade path: entropy scoring.
+/// Masks a structured value according to its key.
 pub fn redact_keyed(key: &str, value: &str) -> String {
     if is_sensitive_name(key) && value.chars().count() >= MIN_SECRET_CHARS && !is_masked(value) {
         mask(value)
@@ -482,11 +399,7 @@ pub fn redact_keyed(key: &str, value: &str) -> String {
     }
 }
 
-/// [`redact_keyed`] for a value shown for review before it runs (an approval card), where
-/// hiding a plain value misstates what runs. A name sensitive only through `KEY` or `TOKEN`
-/// (`sort_key`, `keyword`, `max_tokens`) masks its value only when it does not read as words
-/// ([`reads_as_words`]); a value that could be a credential stays masked, and every other
-/// sensitive name (`password`, `client_secret`, `private_key`) masks as [`redact_keyed`] does.
+/// Masks a structured value shown for review before it runs.
 pub fn redact_keyed_shown(key: &str, value: &str) -> String {
     let upper = key.to_ascii_uppercase();
     let strong = SENSITIVE_NAME_PARTS
@@ -500,14 +413,7 @@ pub fn redact_keyed_shown(key: &str, value: &str) -> String {
     }
 }
 
-/// Plain words or identifiers, never a credential's shape: every blank-separated word, less
-/// surrounding punctuation, is at most 24 letters with no digit, in segments (split on
-/// `_ - . '`) that are all lower case, all upper case, Capitalised or camelCase, and whose
-/// humps are pronounceable (vowels in a plausible share, no long consonant or vowel runs);
-/// and either two word parts or more (joined by `_ - . '`, a blank or a camelCase capital),
-/// or a single part of at most 10 letters.
-/// Random keys almost always hold a digit, break that case pattern or fail the vowel checks;
-/// anything else is not words.
+/// Returns whether a value reads as plain words rather than a credential.
 fn reads_as_words(value: &str) -> bool {
     fn segment(text: &str) -> bool {
         if !text.chars().all(char::is_alphabetic) {
@@ -516,8 +422,6 @@ fn reads_as_words(value: &str) -> bool {
         if text.chars().all(char::is_uppercase) {
             return true;
         }
-        // An optional leading capital, then humps: a capital starts a new hump only after at
-        // least two lower-case letters, and the last hump holds at least one (`createdAt`).
         let mut chars = text.chars().peekable();
         if chars.peek().is_some_and(|c| c.is_uppercase()) {
             chars.next();
@@ -535,10 +439,6 @@ fn reads_as_words(value: &str) -> bool {
         }
         run > 0
     }
-    // Whether a segment's humps (`created`, `At`; `CUSTOMER`) read as words: a vowel in every
-    // one of two letters or more (`id`, `asc`), and from four letters on at most 16 letters, at
-    // least one vowel in seven, no run of five consonants or four vowels. Random letters break
-    // these almost always (`qwhxjzkplmnbvcxzasdf`); a short uppercase hump is an acronym (`ID`).
     fn pronounceable(segment: &str) -> bool {
         let mut humps = Vec::new();
         let mut start = 0;
@@ -576,7 +476,6 @@ fn reads_as_words(value: &str) -> bool {
             letters.len() <= 16 && vowels * 7 >= letters.len()
         })
     }
-    // Word parts (`created`, `at`; `created`, `At`), and the letters of the last one.
     let mut parts = 0;
     let mut last = 0;
     for word in value.split_whitespace() {
@@ -600,18 +499,12 @@ fn reads_as_words(value: &str) -> bool {
             last = part.chars().count();
         }
     }
-    // A lone part is words only when short: a long pronounceable run of letters
-    // (`tobamelikurasi`) is as likely a generated key as a word.
     parts >= 2 || (parts == 1 && last <= 10)
 }
 
-/// Opens a PEM block.
 pub(crate) const PEM_BEGIN: &str = "-----BEGIN ";
-/// Starts the line that closes a PEM block.
 pub(crate) const PEM_END: &str = "-----END ";
-/// Closes a PEM block: the first of these after [`PEM_END`].
 pub(crate) const PEM_CLOSE: &str = "-----";
-/// What a PEM block becomes.
 pub(crate) const PEM_MASK: &str = "[REDACTED PEM BLOCK]";
 
 fn redact_pem_blocks(text: &str) -> String {
@@ -620,8 +513,6 @@ fn redact_pem_blocks(text: &str) -> String {
     while let Some(start) = rest.find(PEM_BEGIN) {
         out.push_str(&rest[..start]);
         let after = &rest[start..];
-        // The block runs to the end of the END line's closing dashes; an
-        // unterminated block is masked to the end of the text.
         let end = after
             .find(PEM_END)
             .and_then(|e| {
@@ -636,9 +527,7 @@ fn redact_pem_blocks(text: &str) -> String {
     out
 }
 
-/// Masks tokens that start with a known credential prefix. Every index used
-/// to slice sits next to an ASCII byte, so it is always a char boundary. Open (see
-/// [`redact_line`]) when a token runs to the end of the line.
+/// Masks tokens that start with a known credential prefix.
 fn redact_prefixed_tokens(line: &str) -> (String, bool) {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
@@ -652,8 +541,6 @@ fn redact_prefixed_tokens(line: &str) -> (String, bool) {
             while end < bytes.len() && is_token_byte(bytes[end]) {
                 end += 1;
             }
-            // A JWT is three dot-joined base64url parts; masking only the
-            // first would leave its claims and signature in the brief.
             let is_jwt = line[i..end].starts_with("eyJ") && bytes.get(end) == Some(&b'.');
             if is_jwt {
                 while end < bytes.len() && (is_token_byte(bytes[end]) || bytes[end] == b'.') {
@@ -680,13 +567,7 @@ fn redact_prefixed_tokens(line: &str) -> (String, bool) {
     (out, open)
 }
 
-/// Masks the credential after an authorization scheme, in any letter case.
-///
-/// `Bearer` is specific enough to act on anywhere. `Basic` and `Token` are
-/// ordinary words ("Basic functionality"), so they only count on a line that
-/// is about authorization. Open (see [`redact_line`]) when a scheme's value runs to the end,
-/// or when `Basic`/`Token` appear on a line that does not mention authorization yet: the word
-/// arriving later would bring them in.
+/// Masks the credential after an authorization scheme.
 fn redact_auth_schemes(line: &str) -> (String, bool) {
     let lower = line.to_ascii_lowercase();
     let about_auth = lower.contains("authorization");
@@ -710,8 +591,7 @@ fn redact_auth_schemes(line: &str) -> (String, bool) {
     (out, open)
 }
 
-/// Where `scheme` (lowercase) stands in `lower` followed by a blank (space or tab), as the byte
-/// offset just past the scheme.
+/// Returns where a scheme stands in a line followed by a blank.
 fn scheme_positions<'a>(lower: &'a str, scheme: &'a str) -> impl Iterator<Item = usize> + 'a {
     lower
         .match_indices(scheme)
@@ -719,11 +599,8 @@ fn scheme_positions<'a>(lower: &'a str, scheme: &'a str) -> impl Iterator<Item =
         .filter(|&end| matches!(lower.as_bytes().get(end), Some(b' ' | b'\t')))
 }
 
-/// Masks the word following each occurrence of the scheme word `marker` and one or more blanks
-/// (spaces or tabs), ignoring ASCII case. Open when a value runs to the end of the line.
+/// Masks the word following each occurrence of a marker word.
 fn redact_after(line: &str, marker: &str) -> (String, bool) {
-    // ASCII lower-casing keeps every byte where it was, so a position found in the lowered copy
-    // is the same position, and a char boundary, in the original.
     let lower = line.to_ascii_lowercase();
     let marker = marker.to_ascii_lowercase();
     let bytes = line.as_bytes();
@@ -753,8 +630,7 @@ fn redact_after(line: &str, marker: &str) -> (String, bool) {
     (apply_edits(line, edits), open)
 }
 
-/// Masks the password in `scheme://user:password@host`. Open (see [`redact_line`]) when an
-/// authority runs to the end of the line.
+/// Masks the password in a URL's credentials.
 fn redact_url_credentials(line: &str) -> (String, bool) {
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
@@ -762,8 +638,6 @@ fn redact_url_credentials(line: &str) -> (String, bool) {
     while let Some(pos) = rest.find("://") {
         let authority_start = pos + "://".len();
         let authority = &rest[authority_start..];
-        // The userinfo ends at '@', and only counts if that comes before the
-        // path, query or the end of the word.
         let limit = authority
             .find(|c: char| c == '/' || c == '?' || c == '#' || c.is_whitespace())
             .unwrap_or(authority.len());
@@ -789,9 +663,7 @@ fn redact_url_credentials(line: &str) -> (String, bool) {
     (out, open)
 }
 
-/// Masks the value in `--password value` / `--api-token value`: the
-/// space-separated flag form, which `redact_assignments` cannot see. Open (see
-/// [`redact_line`]) when a flag's name, or a sensitive flag's value, runs to the end.
+/// Masks the value of a space-separated sensitive flag.
 fn redact_flag_values(line: &str) -> (String, bool) {
     let bytes = line.as_bytes();
     let mut out = String::with_capacity(line.len());
@@ -822,7 +694,6 @@ fn redact_flag_values(line: &str) -> (String, bool) {
         let (value_start, value_end) = value_span(bytes, name_end, blank);
         open |= value_end == bytes.len();
         let value = &line[value_start..value_end];
-        // A value starting with '-' is the next flag, not this one's argument.
         if value.chars().count() >= MIN_SECRET_CHARS && !is_masked(value) && !value.starts_with('-')
         {
             out.push_str(&line[copied..value_start]);
@@ -835,19 +706,7 @@ fn redact_flag_values(line: &str) -> (String, bool) {
     (out, open)
 }
 
-/// The value that starts at `start` in `bytes`, read as one shell word, as `(start, end)`. Every
-/// path that reads a value goes through this one reader.
-///
-/// Quoted and unquoted parts that touch are joined (`'ab'cd`, `a"b c"`), as the shell joins them
-/// into one argument. A backslash escapes the next byte outside quotes and inside double quotes
-/// (`a\ b`, `"a\"b"`, as in the shell and JSON); inside single quotes it is literal, and `''`
-/// continues the quote (YAML's escaped quote, the shell's join of two quoted strings). Outside
-/// quotes the value ends at the first byte `stop` accepts; a quote in that set ends it too,
-/// except as its very first byte, where it opens the value.
-///
-/// A value that is exactly one quoted part comes back without its quotes (`'a b'` → `a b`), as
-/// does an unterminated one without its opening quote. Joined parts come back whole, quotes
-/// and all. `end` is the length of `bytes` when the value runs to the end.
+/// Returns the value that starts at a position, read as one shell word.
 fn shell_value(bytes: &[u8], start: usize, stop: impl Fn(u8) -> bool) -> (usize, usize) {
     let starts_quoted = matches!(bytes.get(start), Some(b'"' | b'\''));
     let mut quote: Option<u8> = None;
@@ -857,7 +716,6 @@ fn shell_value(bytes: &[u8], start: usize, stop: impl Fn(u8) -> bool) -> (usize,
         let b = bytes[at];
         match quote {
             Some(b'"') if b == b'\\' => {
-                // A trailing backslash leaves the value open.
                 at = (at + 2).min(bytes.len());
                 continue;
             }
@@ -902,8 +760,7 @@ fn shell_value(bytes: &[u8], start: usize, stop: impl Fn(u8) -> bool) -> (usize,
     }
 }
 
-/// The quote open after reading `bytes` as shell text from quote state `quote`, with the same
-/// rules as [`shell_value`].
+/// Returns the quote left open after reading bytes as shell text.
 fn quote_state(bytes: &[u8], mut quote: Option<u8>) -> Option<u8> {
     let mut at = 0;
     while at < bytes.len() {
@@ -921,10 +778,7 @@ fn quote_state(bytes: &[u8], mut quote: Option<u8>) -> Option<u8> {
     quote
 }
 
-/// The mask for `text[s..e]`, a secret read with [`shell_value`] from the quote-neutral
-/// position `from`. The visible tail never holds a quote or a backslash, and the quote state
-/// the secret left is restored after it (`'user:ab'cdefgh` → `'user:****efgh'`), so the masked line
-/// splits into the same shell words, reads the same again, and stays masked.
+/// Returns the mask for a secret read as a shell value.
 fn shell_mask(text: &str, from: usize, s: usize, e: usize) -> String {
     let bytes = text.as_bytes();
     let before = quote_state(&bytes[from..s], None);
@@ -933,7 +787,6 @@ fn shell_mask(text: &str, from: usize, s: usize, e: usize) -> String {
         .chars()
         .filter(|c| !matches!(c, '\'' | '"' | '\\'))
         .collect();
-    // A secret that opens with its own quote (`"ab"cd`) keeps it, so it reads as quoted again.
     let lead = match (before, bytes.get(s)) {
         (None, Some(&q @ (b'"' | b'\''))) if s < e => Some(q),
         _ => None,
@@ -947,7 +800,7 @@ fn shell_mask(text: &str, from: usize, s: usize, e: usize) -> String {
     out
 }
 
-/// `start` moved past spaces and tabs.
+/// Returns `start` moved past spaces and tabs.
 fn skip_blanks(bytes: &[u8], mut start: usize) -> usize {
     while start < bytes.len() && matches!(bytes[start], b' ' | b'\t') {
         start += 1;
@@ -955,24 +808,16 @@ fn skip_blanks(bytes: &[u8], mut start: usize) -> usize {
     start
 }
 
-/// Where the value that follows `start` in `bytes` lies: past any spaces and tabs, the
-/// [`shell_value`] there, ending (outside quotes) at the first byte `stop_unquoted` accepts.
+/// Returns the span of the value that follows a position.
 fn value_span(bytes: &[u8], start: usize, stop_unquoted: impl Fn(u8) -> bool) -> (usize, usize) {
     shell_value(bytes, skip_blanks(bytes, start), stop_unquoted)
 }
 
-/// The value after `name:`. A quoted one is a [`value_span`] that ends at a blank, `,`, `}` or
-/// `]` (`"k": "v", …`). An unquoted one runs to the end of the line or to a `#` that follows a
-/// blank (a YAML/INI comment), trailing whitespace left out; in a flow collection (`flow`:
-/// `{…}` or `[…]` open before the key), it also ends at `,`, `}` or `]`, and inside a quoted
-/// string (`close`: the quote open at the value), at that string's closing quote.
+/// Returns the span of the value after a `name:` key.
 fn yaml_value_span(bytes: &[u8], start: usize, flow: bool, close: Option<u8>) -> (usize, usize) {
     let value_start = skip_blanks(bytes, start);
     let first = bytes.get(value_start).copied();
-    // The closing quote of the string the key sits in is not the start of a quoted value.
     if matches!(first, Some(b'"' | b'\'')) && first != close {
-        // A later quote or `:` ends it, so a malformed `"k": "v, "next": "w"` never swallows
-        // `next`'s value.
         return shell_value(bytes, value_start, |b| {
             matches!(b, b' ' | b'\t' | b',' | b'}' | b']' | b'"' | b'\'' | b':')
         });
@@ -989,17 +834,12 @@ fn yaml_value_span(bytes: &[u8], start: usize, flow: bool, close: Option<u8>) ->
     (value_start, end)
 }
 
-/// `value` is exactly a mask: this module's `****` plus at most four characters (what [`mask`]
-/// and [`mask_any`] write), or a PEM block's. Masking it again would only hide what it was. A
-/// value that merely starts with one (`****abcdSUFFIX`, `****0123 correct horse`) still has
-/// secret text after it and is masked. The one predicate every path uses.
+/// Returns whether a value is exactly a mask.
 fn is_masked(value: &str) -> bool {
     value == PEM_MASK || (value.starts_with("****") && value.chars().count() <= 8)
 }
 
-/// How deep in YAML flow collections (`{…}`, `[…]`) a line is, read left to right once.
-/// Brackets inside a quoted span (`"x{password"`) do not count; the quote state is tracked in
-/// the same pass (a backslash escapes inside double quotes).
+/// Tracks how deep in YAML flow collections a line is.
 #[derive(Default)]
 struct FlowDepth {
     scanned: usize,
@@ -1015,14 +855,13 @@ impl FlowDepth {
         self.depth > 0
     }
 
-    /// The quote open at byte `pos` of `bytes`: the string an assignment sits in, if any.
+    /// Returns the quote open at a position.
     fn quote_at(&mut self, bytes: &[u8], pos: usize) -> Option<u8> {
         self.advance(bytes, pos);
         self.quote
     }
 
-    /// Reads `bytes` up to `pos`. Positions are asked in increasing order, so the line is
-    /// scanned once; an earlier one rescans from the start.
+    /// Reads the bytes up to a position.
     fn advance(&mut self, bytes: &[u8], pos: usize) {
         if pos < self.scanned {
             *self = Self::default();
@@ -1046,9 +885,7 @@ impl FlowDepth {
     }
 }
 
-/// The rest of a `name: value` line reads as code, not as a YAML or INI mapping: it holds ` = `
-/// (`let name: &str = value;`, `name: str = None`) or ends with `;`, `{` or `,` (a statement, a
-/// signature, a struct field).
+/// Returns whether the rest of a `name: value` line reads as code.
 fn looks_like_code(rest: &str) -> bool {
     let rest = rest.trim_end();
     rest.contains(" = ") || rest.ends_with([';', '{', ','])
@@ -1060,9 +897,7 @@ pub fn is_sensitive_name(name: &str) -> bool {
     SENSITIVE_NAME_PARTS.iter().any(|part| upper.contains(part))
 }
 
-/// Masks the value in `NAME=value`, `NAME: value` and `"name": "value"` when
-/// the name looks like it holds a secret. Open (see [`redact_line`]) when such a value runs to
-/// the end of the line.
+/// Masks the value of an assignment whose name looks like it holds a secret.
 fn redact_assignments(line: &str) -> (String, bool) {
     let bytes = line.as_bytes();
     let len = bytes.len();
@@ -1076,8 +911,6 @@ fn redact_assignments(line: &str) -> (String, bool) {
             i += 1;
             continue;
         }
-        // Blanks may stand on either side of the separator (`NAME = value`, `"name" : "value"`):
-        // a name is never missed for them, or its value would be kept whole.
         let mut name_end = i;
         while name_end > 0 && matches!(bytes[name_end - 1], b' ' | b'\t') {
             name_end -= 1;
@@ -1094,31 +927,22 @@ fn redact_assignments(line: &str) -> (String, bool) {
             continue;
         }
 
-        // A path separator (`SecretKey::new`) assigns nothing.
         if bytes[i] == b':' && bytes.get(i + 1) == Some(&b':') {
             i += 2;
             continue;
         }
         let mut value_start = i + 1;
-        // Two-byte separators: `NAME := value` (Go, make) and `'name' => 'value'` (PHP, Ruby,
-        // Perl). Not `==`: a comparison assigns nothing.
         if matches!(
             (bytes[i], bytes.get(value_start)),
             (b':', Some(b'=')) | (b'=', Some(b'>'))
         ) {
             value_start += 1;
         }
-        // `name: value` (YAML, INI): an unquoted value runs to the end of the line or a ` #`
-        // comment, so a passphrase with spaces is masked whole, unless the line reads as code
-        // (`let key: &str = name;`). That is known only at the line's end, so until then the
-        // line stays open. The `=` form keeps shell semantics, where a blank ends the value.
         let neutral = skip_blanks(bytes, value_start);
         let mut yaml = value_start == i + 1
             && bytes[i] == b':'
             && matches!(bytes.get(value_start), Some(b' ' | b'\t'));
         let in_flow = yaml && flow.open_at(bytes, name_start);
-        // Inside a quoted string (`-H 'x-key: v' url`), the value ends at the string's close;
-        // the line-long rule, and the code check it needs, apply only outside quotes.
         let outer = if yaml {
             flow.quote_at(bytes, neutral)
         } else {
@@ -1128,15 +952,10 @@ fn redact_assignments(line: &str) -> (String, bool) {
             open = true;
             yaml = !looks_like_code(&line[neutral..]);
         }
-        // An unquoted YAML value is plain text to the line end; every other value is read as a
-        // shell word.
         let shell_read = !yaml || matches!(bytes.get(neutral), Some(b'"' | b'\''));
         let (value_start, value_end) = if yaml {
             yaml_value_span(bytes, value_start, in_flow, outer)
         } else {
-            // A whole shell word: quoted parts join (`abc"de f"`), and only a blank or a
-            // separator ends it, or the closing quote of a string the assignment sits in
-            // (`echo "NAME=…"`).
             let outer = flow.quote_at(bytes, neutral);
             value_span(bytes, value_start, |b| {
                 matches!(b, b' ' | b'\t' | b',' | b';' | b'&') || Some(b) == outer
@@ -1209,9 +1028,7 @@ mod tests {
             assert!(!out.contains(leaked), "{text} leaked: {out}");
             assert!(out.contains("****"), "{out}");
         }
-        // Short passwords are never shown whole.
         assert!(!redact("curl -u a:pw1 https://x").contains("pw1"));
-        // The offset comes from the colon, so a password equal to the user name goes too.
         for (text, kept) in [
             ("curl -u admin:admin https://x", "curl -u admin:****"),
             ("curl -uroot:root https://x", "curl -uroot:****"),
@@ -1220,12 +1037,10 @@ mod tests {
             let out = redact(text);
             assert!(out.starts_with(kept), "{text}: {out}");
         }
-        // Quoted values with spaces are masked whole.
         let out = redact("curl --user 'alice:two words here' https://x");
         assert!(!out.contains("two") && !out.contains("words"), "{out}");
         let out = redact("curl -H 'Cookie: a=\"b c\"; sid=SESSIONVALUE99' https://x");
         assert!(!out.contains("b c") && !out.contains("SESSIONVAL"), "{out}");
-        // Curl short-option clusters.
         for text in [
             "curl -su alice:DEMOPASS1 https://x",
             "curl -vualice:DEMOPASS1 https://x",
@@ -1233,8 +1048,6 @@ mod tests {
         ] {
             assert!(!redact(text).contains("DEMOPASS1"), "{text}");
         }
-        // Look-alikes stay readable.
-        // `-u` and `-p` mean credentials only for the programs that use them that way.
         for text in [
             "sort -u names.txt",
             "mkdir -p build/out",
@@ -1248,7 +1061,6 @@ mod tests {
         ] {
             assert_eq!(redact(text), text);
         }
-        // The shared parser, as the rule engine sees an argv.
         assert_eq!(credential_args("curl", &["-su", "alice:pw"]), [(1, 6, 8)]);
         assert!(credential_args("docker", &["-u", "1000:1000"]).is_empty());
         assert_eq!(
@@ -1288,11 +1100,9 @@ mod tests {
     fn keyed_values_are_masked_by_their_key_alone() {
         assert_eq!(redact_keyed("api_key", "plain-secret-9981"), "****9981");
         assert_eq!(redact_keyed("Password", "hunter2hunter2"), "****ter2");
-        // Short values, harmless keys and prior masks are left alone.
         assert_eq!(redact_keyed("api_key", "short"), "short");
         assert_eq!(redact_keyed("name", "plain-value-123"), "plain-value-123");
         assert_eq!(redact_keyed("api_key", "****9981"), "****9981");
-        // A harmless key still gets pattern redaction.
         assert!(redact_keyed("note", "ghp_abcdefghijklmnopqrstuvwxyz0123").starts_with("****"));
     }
 
@@ -1321,34 +1131,28 @@ mod tests {
             ("token", "abcdefghijklmnopqrstuvwxyzabcdef"),
             ("key", "aB3dE5gH7jK9"),
             ("key", "xQzRwPtLkMnB"),
-            // Random letters with no digit: no plausible vowels, long consonant runs.
             ("api_key", "qwhxjzkplmnbvcxzasdf"),
             ("api_key", "kdjfhqpwoeirutyz"),
-            // Pronounceable, but one long part: as likely generated as a word.
             ("api_key", "tobamelikurasi"),
             ("token", "Tobamelikurasi"),
             ("sort_key", "lumoravetikan"),
             ("token", "zxcvbnmlkjhg"),
             ("token", "QWHXJZKPLMNB"),
             ("api_key", "plain words qwhxjzkplmnb"),
-            // Strong names mask whatever the value looks like.
             ("password", "correct horse battery staple"),
             ("client_secret", "plainwords"),
             ("private_key", "secondary"),
         ] {
             assert_ne!(redact_keyed_shown(key, value), value, "{key}");
         }
-        // Joined at run time: a scheme and token written out read as a leaked credential to a
-        // secret scanner.
         let bearer = ["Bearer", "7f3a9c2b1d4e5f60"].join(" ");
         assert_ne!(redact_keyed_shown("token", &bearer), bearer);
-        // Pattern redaction still applies to readable values and harmless keys.
         assert!(
             redact_keyed_shown("name", "ghp_abcdefghijklmnopqrstuvwxyz0123").starts_with("****")
         );
     }
 
-    /// Blanks around the separator never hide a secret: each of these leaked whole before.
+    /// Checks that blanks around a separator do not hide a secret.
     #[test]
     fn spaced_assignments_are_masked_too() {
         for (text, leaked, kept) in [
@@ -1377,7 +1181,6 @@ mod tests {
                 "plainvalue123",
                 "\"api_key\" : \"****3abc\"",
             ),
-            // Low-entropy values: a detector-shaped fixture trips the secret scanners.
             (
                 "export SECRET_TOKEN = tokentokentoken1",
                 "tokentokentoken",
@@ -1417,15 +1220,13 @@ mod tests {
     fn harmless_assignments_survive() {
         let text = "keyboard=us\nPATH=/usr/bin:/bin\nname: agent-terminal";
         assert_eq!(redact(text), text);
-        // Spaced, a harmless name or a comparison is still left alone.
         let spaced = "keyboard = us\nname : agent-terminal\nif password == other {";
         assert_eq!(redact(spaced), spaced);
     }
 
     #[test]
     fn bearer_tokens_and_pem_blocks_are_masked() {
-        // A fake key, not a credential: the fixture the masking is tested on.
-        let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAB3NzaC1yc2E\n-----END OPENSSH PRIVATE KEY-----"; // gitleaks:allow
+        let pem = "-----BEGIN OPENSSH PRIVATE KEY-----\nAAAAB3NzaC1yc2E\n-----END OPENSSH PRIVATE KEY-----";
         let out = redact(&format!(
             "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig\n{pem}\nafter"
         ));
@@ -1436,10 +1237,7 @@ mod tests {
 
     #[test]
     fn the_formats_the_first_pass_missed_are_masked() {
-        // Fake values in real shapes; none is a live credential. The AWS key
-        // is AWS's own documentation example, held apart so the scanner's
-        // allow marker can sit on its line.
-        let aws_example = "AKIAIOSFODNN7EXAMPLE"; // gitleaks:allow
+        let aws_example = "AKIAIOSFODNN7EXAMPLE";
         let out = redact(&format!(
             "aws {aws_example} here\n\
              jwt eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.c2lnbmF0dXJlLXZhbHVl done\n\
@@ -1457,7 +1255,6 @@ mod tests {
         ] {
             assert!(!out.contains(leaked), "{leaked} leaked: {out}");
         }
-        // What surrounds a secret is left readable.
         assert!(out.contains("https://deploy:****"), "{out}");
         assert!(out.contains("@git.example.com/repo.git"), "{out}");
         assert!(out.contains("--verbose --token --dry-run"), "{out}");
@@ -1489,9 +1286,6 @@ mod tests {
         assert_eq!(redact(text), text);
     }
 
-    /// Fixture markers and the words they stand for. A fixture is written with markers and
-    /// assembled at run time, so no source line holds a credential-shaped assignment for a
-    /// secret scanner to flag; the fixtures are fake either way.
     const MARKERS: &[(&str, &str)] = &[
         ("%pp%", concat!("pass", "phrase")),
         ("%PW%", concat!("PASS", "WORD")),
@@ -1507,7 +1301,7 @@ mod tests {
         ("%cu%", concat!("cu", "rl")),
     ];
 
-    /// `template` with every marker replaced by the word it stands for.
+    /// Returns `template` with every marker replaced by the word it stands for.
     pub(super) fn fx(template: &str) -> String {
         MARKERS
             .iter()
@@ -1516,8 +1310,7 @@ mod tests {
             })
     }
 
-    /// `text` with every marked word replaced by its marker: the inverse of [`fx`] on text with
-    /// no markers in it.
+    /// Returns the text with every marked word replaced by its marker.
     fn unfx(text: &str) -> String {
         MARKERS
             .iter()
@@ -1533,17 +1326,16 @@ mod tests {
         assert!(!fx(text).contains('%'));
     }
 
-    /// The shapes this module masks, written with [`fx`] markers.
     mod shapes {
         use super::super::*;
         use super::{fx, unfx};
 
-        /// [`super::super::redact`] of a marked fixture, read back with markers.
+        /// Returns the redaction of a marked fixture read back with markers.
         fn redact(text: &str) -> String {
             unfx(&super::super::redact(&fx(text)))
         }
 
-        /// The spaced-separator trigger stays masked (`NAME = value`, `"k" : "v"`).
+        /// Checks that the spaced-separator trigger stays masked.
         #[test]
         fn spaced_separator_trigger_is_masked() {
             let out = redact("DB_%PW% = hunter2hunter2xyz");
@@ -1552,8 +1344,7 @@ mod tests {
             assert_eq!(out, "\"api_%ky%\" : \"****3abc\"");
         }
 
-        /// An unquoted YAML/INI value after `name: ` runs to the end of the line (or a ` #`
-        /// comment), so a passphrase with spaces is masked whole, not cut at its first space.
+        /// Checks that an unquoted YAML passphrase with spaces is masked whole.
         #[test]
         fn unquoted_yaml_passphrase_with_spaces_is_masked_whole() {
             for (text, expected) in [
@@ -1567,17 +1358,15 @@ mod tests {
             ] {
                 assert_eq!(redact(text), expected, "{text:?}");
             }
-            // The `=` form keeps shell semantics: the value ends at a blank.
             assert_eq!(
                 redact("%PW%=hunter2hunter2 make deploy"),
                 "%PW%=****ter2 make deploy"
             );
-            // A path separator is not an assignment.
             let rust = "let k = SecretKey::new(); x";
             assert_eq!(redact(rust), rust);
         }
 
-        /// A backslash-escaped quote inside a double-quoted value does not end it.
+        /// Checks that a backslash-escaped quote in a double-quoted value does not end it.
         #[test]
         fn escaped_quote_does_not_end_a_json_secret() {
             for (text, leaked) in [
@@ -1594,14 +1383,13 @@ mod tests {
                     "{leaked} leaked from {text:?}: {out}"
                 );
             }
-            // An escaped backslash before the closing quote ends the value there.
             assert_eq!(
                 redact("{\"%pw%\": \"abcdefgh\\\\\", \"x\": 1}"),
                 "{\"%pw%\": \"****efgh\", \"x\": 1}"
             );
         }
 
-        /// Two or more blanks after `Bearer` do not hide the token.
+        /// Checks that two or more blanks after Bearer do not hide the token.
         #[test]
         fn bearer_with_extra_spaces_is_masked() {
             for text in [
@@ -1622,7 +1410,7 @@ mod tests {
             );
         }
 
-        /// A separator attached to the program (`true;curl`) does not hide it.
+        /// Checks that a separator attached to the program does not hide it.
         #[test]
         fn attached_separator_does_not_hide_a_credential_program() {
             for text in [
@@ -1642,13 +1430,12 @@ mod tests {
                 redact("true;%cu% -u u:s3cr3tpass https://x"),
                 "true;%cu% -u u:****pass https://x"
             );
-            // Look-alikes after a separator stay readable.
             for text in ["true;docker run -u 1000:1000 img", "a;sort -u names.txt"] {
                 assert_eq!(redact(text), text);
             }
         }
 
-        /// Ordinary prose and short values are not over-masked by the new rules.
+        /// Checks that ordinary prose and short values are not over-masked.
         #[test]
         fn new_rules_do_not_over_mask() {
             for text in [
@@ -1666,8 +1453,7 @@ mod tests {
             }
         }
 
-        /// A backslash is literal inside shell single quotes: `'…\'` closes there, so the next
-        /// assignment on the line is still found and masked.
+        /// Checks that a backslash is literal inside shell single quotes.
         #[test]
         fn backslash_is_literal_in_single_quotes() {
             assert_eq!(
@@ -1676,8 +1462,7 @@ mod tests {
             );
         }
 
-        /// In a YAML flow mapping (`{…}` / `[…]`), an unquoted value ends at `,`, `}` or `]`; a
-        /// short one stays readable and the next key is judged on its own.
+        /// Checks that a YAML flow mapping value stops at its delimiter.
         #[test]
         fn yaml_flow_mapping_value_stops_at_its_delimiter() {
             for text in [
@@ -1690,14 +1475,13 @@ mod tests {
                 redact("{%pw%: hunter2hunter2, host: example.org}"),
                 "{%pw%: ****ter2, host: example.org}"
             );
-            // A closed mapping before the key leaves block context.
             assert_eq!(
                 redact("{a: 1} %pw%: two words here"),
                 "{a: 1} %pw%: ****here"
             );
         }
 
-        /// YAML's doubled single quote (`''`) does not end a single-quoted value.
+        /// Checks that YAML's doubled single quote does not end a single-quoted value.
         #[test]
         fn yaml_doubled_single_quote_does_not_end_a_value() {
             let out = redact("%pp%: 'it''s a very long %sc%'");
@@ -1705,7 +1489,7 @@ mod tests {
             assert_eq!(out, "%pp%: '****cret'");
         }
 
-        /// A masked token at the start of a line-long value does not exempt the rest of it.
+        /// Checks that a masked token at the start of a value does not exempt the rest.
         #[test]
         fn an_inner_mask_does_not_exempt_the_rest_of_a_line_long_value() {
             let out = redact(concat!(
@@ -1716,8 +1500,7 @@ mod tests {
             assert_eq!(out, "%pw%: ****aple");
         }
 
-        /// A credential option's value is the whole shell word: quoted and unquoted parts joined,
-        /// and a backslash-escaped blank kept inside it.
+        /// Checks that a credential option's value is the whole shell word.
         #[test]
         fn credential_value_is_the_whole_shell_word() {
             for text in [
@@ -1734,14 +1517,13 @@ mod tests {
                     "{out}"
                 );
             }
-            // A plain quoted value still keeps its quotes.
             assert_eq!(
                 redact("%cu% --user 'alice:two words here' https://x"),
                 "%cu% --user 'alice:****here' https://x"
             );
         }
 
-        /// A tab directly after the scheme does not hide the credential.
+        /// Checks that a tab after the scheme does not hide the credential.
         #[test]
         fn a_tab_after_the_scheme_does_not_hide_the_credential() {
             for text in [
@@ -1756,13 +1538,11 @@ mod tests {
                 redact("Authorization: %BR%\tabcdefghijklmnop rest"),
                 "Authorization: %BR%\t****mnop rest"
             );
-            // Prose is still left alone.
             let prose = "Basic\tfunctionality works";
             assert_eq!(redact(prose), prose);
         }
 
-        /// Only a value that is exactly a mask (`****` plus at most four characters) is left alone,
-        /// in every path: a mask-shaped prefix never exempts what follows it.
+        /// Checks that a mask-shaped prefix does not exempt a credential.
         #[test]
         fn a_mask_prefix_does_not_exempt_a_credential() {
             let out = redact("%cu% -u user:****abcdSUFFIX https://x");
@@ -1776,7 +1556,6 @@ mod tests {
                 let out = redact(text);
                 assert!(!out.contains("SUFFIX"), "{text:?}: {out}");
             }
-            // The documented mask output itself stays as it is.
             for text in [
                 "%cu% -u user:****abcd https://x",
                 "tool --%pw% ****abcd next",
@@ -1786,8 +1565,7 @@ mod tests {
             }
         }
 
-        /// Every value is read as one shell word: escapes outside quotes and inside double quotes,
-        /// joined quoted and unquoted parts, and literal single quotes.
+        /// Checks that every path reads a value as one shell word.
         #[test]
         fn every_path_reads_a_value_as_one_shell_word() {
             for (text, leaked) in [
@@ -1806,7 +1584,7 @@ mod tests {
             );
         }
 
-        /// Brackets inside a quoted span do not open a YAML flow collection.
+        /// Checks that brackets inside a quoted span do not open a flow collection.
         #[test]
         fn quoted_brackets_do_not_open_a_flow_collection() {
             for text in [
@@ -1820,13 +1598,11 @@ mod tests {
                 redact("\"x{%pw%\": correct,horse,battery,staple"),
                 "\"x{%pw%\": ****aple"
             );
-            // A real flow mapping after a quoted bracket still is one.
             let text = "\"[\" {%pw%: 123, host: example.org}";
             assert_eq!(redact(text), text);
         }
 
-        /// An `=` value is the whole shell word: a quoted part after unquoted text joins it. A quote
-        /// that closes a string the assignment sits in still ends it.
+        /// Checks that concatenated quotes join an assignment value.
         #[test]
         fn concatenated_quotes_join_an_assignment_value() {
             for (text, expected) in [
@@ -1839,7 +1615,6 @@ mod tests {
             ] {
                 assert_eq!(redact(text), expected, "{text:?}");
             }
-            // Inside a quoted string, its closing quote ends the value.
             assert_eq!(
                 redact("echo \"API_%KY%=super%sc%value1234\" done"),
                 "echo \"API_%KY%=****1234\" done"
@@ -1850,8 +1625,7 @@ mod tests {
             );
         }
 
-        /// A `name: value` inside a quoted string ends at that string's closing quote: what
-        /// follows the quote is never taken for the value.
+        /// Checks that a quoted mapping value ends at its closing quote.
         #[test]
         fn a_quoted_mapping_value_ends_at_its_closing_quote() {
             let text = concat!(
@@ -1866,14 +1640,13 @@ mod tests {
                 redact("echo \"%pw%: hunter2hunter2\" done"),
                 "echo \"%pw%: ****ter2\" done"
             );
-            // Spaces inside the string are still part of the value.
             assert_eq!(
                 redact("echo '%pp%: correct horse battery' done"),
                 "echo '%pp%: ****tery' done"
             );
         }
 
-        /// Code is not a YAML mapping: a typed declaration keeps the short-value rule, as before.
+        /// Checks that code is not read as a YAML mapping.
         #[test]
         fn code_declarations_are_not_read_as_yaml() {
             for text in [
@@ -1884,13 +1657,10 @@ mod tests {
             ] {
                 assert_eq!(redact(text), text, "{text:?}");
             }
-            // A struct field keeps what the short-value rule always did (masking a long type name),
-            // never the line-long rule.
             assert_eq!(redact("    %pw%: Option<String>,"), "    %pw%: ****ing>,");
         }
 
-        /// Many credential-program words on one line are parsed in linear time: each command span
-        /// is read once per program name, not once per program word.
+        /// Checks that many program words on one line are scanned linearly.
         #[test]
         fn many_program_words_are_scanned_linearly() {
             let line = "%cu% ".repeat(10_000);
@@ -1899,9 +1669,7 @@ mod tests {
             assert_eq!(redact(&line), line);
             let scanned = ARGS_SCANNED.with(|n| n.get());
             assert!(scanned <= 2 * 10_000, "{scanned} words scanned");
-            // Generous: a debug build takes a few milliseconds.
             assert!(started.elapsed() < std::time::Duration::from_secs(2));
-            // Each program still sees its own options.
             let out = redact("sshpass -p hunter22%sc% %cu% -u u:s3cr3tpass https://x");
             assert!(
                 !out.contains("hunter22") && !out.contains("3cr3tpass"),
@@ -1909,7 +1677,7 @@ mod tests {
             );
         }
 
-        /// `redact` is idempotent on its own output.
+        /// Checks that redacting its own output changes nothing.
         #[test]
         fn redact_is_idempotent_on_its_output() {
             for text in [

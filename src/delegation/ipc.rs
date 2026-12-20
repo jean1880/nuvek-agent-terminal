@@ -1,8 +1,3 @@
-//! The delegation IPC server: a GIO Unix socket on the main
-//! context. Nothing here blocks: the accept loop, every connection's reader and writer are
-//! futures on the main context, and every call goes to the supervisor through the
-//! [`CallDispatcher`]. Local only: a Unix socket in the private runtime directory, no port.
-
 mod conn;
 pub(crate) mod peer;
 #[cfg(test)]
@@ -24,10 +19,9 @@ use tracing::{debug, info, warn};
 use self::conn::Conn;
 use super::seam::{CallDispatcher, ConnId, RuntimeDir};
 
-/// `sun_path` holds 108 bytes, NUL included.
 const MAX_SOCKET_PATH: usize = 107;
 
-/// The app's delegation socket in `dir`: `delegation-<app_pid>.sock`.
+/// Returns the app's delegation socket path in `dir`.
 pub(crate) fn socket_path(dir: &RuntimeDir, app_pid: u32) -> PathBuf {
     dir.path().join(format!("delegation-{app_pid}.sock"))
 }
@@ -35,26 +29,21 @@ pub(crate) fn socket_path(dir: &RuntimeDir, app_pid: u32) -> PathBuf {
 /// The listener on [`socket_path`] and its connections.
 pub(crate) struct IpcServer {
     path: PathBuf,
-    /// The socket file this server made, so only that file is ever unlinked.
     file_id: (u64, u64),
     listener: gio::SocketListener,
     limits: Limits,
     dispatcher: Rc<dyn CallDispatcher>,
     conns: RefCell<BTreeMap<ConnId, Rc<Conn>>>,
     next_conn: Cell<u64>,
-    /// `close_all` ran: no connection is accepted any more.
     shut: Cell<bool>,
     unlinked: Cell<bool>,
-    /// True once a pre-auth cap refusal has logged at `warn!`; cleared when a connection is admitted.
     preauth_warned: Cell<bool>,
 }
 
 /// What [`leftover_verdict`] says about a file already at the socket path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Leftover {
-    /// Nothing there.
     Absent,
-    /// A socket of ours from an earlier run with this pid: remove it.
     Stale,
 }
 
@@ -66,8 +55,7 @@ struct Found {
     uid: u32,
 }
 
-/// Only a socket (not a symlink) owned by `our_uid` is removed; anything else refuses the bind,
-/// since it is not ours to delete and cannot be a leftover of this app.
+/// Decides whether a leftover socket may be removed.
 fn leftover_verdict(found: Option<Found>, our_uid: u32) -> Result<Leftover, String> {
     let Some(f) = found else {
         return Ok(Leftover::Absent);
@@ -93,9 +81,7 @@ fn lstat(path: &Path) -> Result<Option<std::fs::Metadata>, String> {
 }
 
 impl IpcServer {
-    /// Binds `dir/delegation-<app_pid>.sock` (`0600` inside the `0700` runtime directory) and
-    /// starts accepting on the main context. A stale socket of ours is removed first; a symlink,
-    /// a non-socket or another user's socket at that path refuses the bind.
+    /// Binds the delegation socket and starts accepting connections.
     pub(crate) fn bind(
         dir: &RuntimeDir,
         app_pid: u32,
@@ -107,7 +93,6 @@ impl IpcServer {
         if path.as_os_str().len() > MAX_SOCKET_PATH {
             return Err("the delegation socket path is too long".to_owned());
         }
-        // The verified runtime directory is owned by this uid (`rundir::verified`).
         let our_uid = agent_kit::fsutil::effective_uid();
         let found = lstat(&path)?.map(|m| Found {
             symlink: m.file_type().is_symlink(),
@@ -115,7 +100,6 @@ impl IpcServer {
             uid: m.uid(),
         });
         if leftover_verdict(found, our_uid)? == Leftover::Stale {
-            // The name holds our pid: no live server of this process uses it (one per app).
             debug!("removing a stale delegation socket");
             std::fs::remove_file(&path)
                 .map_err(|e| format!("cannot remove the stale delegation socket: {e}"))?;
@@ -148,7 +132,6 @@ impl IpcServer {
             unlinked: Cell::new(false),
             preauth_warned: Cell::new(false),
         });
-        // From here `Drop` unlinks the file, including on the early return below.
         std::fs::set_permissions(&server.path, std::fs::Permissions::from_mode(0o600))
             .map_err(|e| format!("cannot secure the delegation socket: {e}"))?;
         info!("delegation socket listening");
@@ -161,7 +144,7 @@ impl IpcServer {
         &self.path
     }
 
-    /// Sends `revoked` with `error`, flushes (at most the write deadline), then closes.
+    /// Revokes a connection with `error`, flushes it and closes it.
     pub(crate) fn revoke(&self, conn: ConnId, error: ToolError) {
         let found = self.conns.borrow().get(&conn).cloned();
         if let Some(c) = found {
@@ -169,8 +152,7 @@ impl IpcServer {
         }
     }
 
-    /// Stops accepting, removes the socket, and revokes every connection with `error` (each
-    /// flushes its `revoked` frame within the write deadline, then closes).
+    /// Stops accepting, removes the socket and revokes every connection.
     pub(crate) fn close_all(&self, error: ToolError) {
         self.shut.set(true);
         self.listener.close();
@@ -181,7 +163,7 @@ impl IpcServer {
         }
     }
 
-    /// (all connections, unauthenticated connections).
+    /// Returns the counts of all and unauthenticated connections.
     #[cfg(test)]
     pub(crate) fn counts(&self) -> (u32, u32) {
         let usage = self.usage();
@@ -204,7 +186,7 @@ impl IpcServer {
         ConnId(id)
     }
 
-    /// Removes the socket file, only if it is still the one this server made.
+    /// Removes the socket file if it is still the one this server made.
     fn unlink(&self) {
         if self.unlinked.replace(true) {
             return;
@@ -225,8 +207,6 @@ impl Drop for IpcServer {
     fn drop(&mut self) {
         self.listener.close();
         self.unlink();
-        // Nobody is left to dispatch to: close what is open without telling the dispatcher,
-        // which is being torn down with its server.
         let all: Vec<Rc<Conn>> = std::mem::take(self.conns.get_mut()).into_values().collect();
         for c in all {
             c.teardown();
@@ -240,7 +220,7 @@ fn spawn_accept_loop(weak: Weak<IpcServer>, listener: gio::SocketListener) {
     });
 }
 
-/// Admits one accepted connection, or closes it at once if shutting down or past the pre-auth cap.
+/// Admits one accepted connection or closes it.
 fn accept(server: &Rc<IpcServer>, io: gio::SocketConnection) {
     if server.shut.get() {
         let peer = conn::peer_facts(&io);

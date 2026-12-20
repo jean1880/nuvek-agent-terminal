@@ -1,16 +1,10 @@
-//! Turns nobody typed around a usage limit and a switch: a scheduled run waits while the thread
-//! waits for its limit, the continuation after the limit carries a pending handoff (as the app's
-//! notice, never the user's message), and "Continue in" another agent continues there. Real
-//! Claude adapters over scripted processes; nothing reaches a provider.
-
 use super::super::scripted_tests::minimal_env;
 use super::*;
 use crate::chat::session::ContinueOutcome;
 use crate::delegation::seam::SessionOptions;
 use agent_core::delegation::ProcessGeneration;
 
-/// Claude's protocol under another agent's name: a switch's "other agent" that is still a
-/// scripted Claude process.
+/// Claude's protocol under another agent's name.
 struct Relabelled {
     inner: agent_core::claude::ClaudeAdapter,
     driver: Driver,
@@ -60,9 +54,7 @@ impl Adapter for Relabelled {
 
 struct Thread {
     _dir: tempfile::TempDir,
-    /// Where the thread's first agent logs what it is sent.
     old: std::path::PathBuf,
-    /// Where an agent a switch starts logs what it is sent.
     new: std::path::PathBuf,
     store: Rc<Store>,
     thread: ThreadId,
@@ -71,13 +63,12 @@ struct Thread {
 }
 
 impl Thread {
-    /// A root thread on an answering Claude, whose switches start another answering Claude
-    /// under the asked agent's name, settled after its prompt-less first turn.
+    /// A root thread on an answering Claude.
     fn new(ctx: &glib::MainContext) -> Self {
         Self::on(ctx, super::answering_claude)
     }
 
-    /// [`Self::new`] whose first agent is `first` (run in the thread's folder).
+    /// Creates a session whose first agent is `first`.
     fn on(ctx: &glib::MainContext, first: fn(&Path) -> OpenSession) -> Self {
         let dir = tempfile::tempdir().expect("dir");
         let old = dir.path().join("old");
@@ -178,9 +169,7 @@ impl Thread {
     }
 }
 
-/// While the thread waits for its usage limit, a scheduled run waits (the limit would refuse
-/// that turn), yet the continuation the wait is for still starts; once that turn has completed
-/// the agent works again, and nothing holds a scheduled run any more.
+/// Checks that while the thread waits for its usage limit, a scheduled run waits.
 #[test]
 fn a_limit_wait_holds_scheduled_runs_but_never_the_continuation() {
     in_loop(|ctx| {
@@ -199,14 +188,12 @@ fn a_limit_wait_holds_scheduled_runs_but_never_the_continuation() {
             .contains("Your usage limit has reset")));
         assert!(pump_until(ctx, 10, || t.idle()));
 
-        // The continuation's turn completed: the session no longer waits, whatever the window does.
         assert_eq!(t.session.scheduled_busy_reason(), None);
         t.session.shutdown(false);
     });
 }
 
-/// Stop ends the wait of a root no delegation supervisor knows: it never continues on its own
-/// until the user speaks to it again.
+/// Checks that Stop ends the wait of a root no delegation supervisor knows.
 #[test]
 fn a_root_the_user_stopped_never_continues_after_its_limit() {
     in_loop(|ctx| {
@@ -219,7 +206,6 @@ fn a_root_the_user_stopped_never_continues_after_its_limit() {
         assert_eq!(t.session.continue_after_limit(), ContinueOutcome::Refused);
         assert!(!t.sent_old().contains("Your usage limit has reset"));
 
-        // The user wrote again: a later limit continues the thread as before.
         t.session.send_prompt("again");
         assert!(pump_until(ctx, 10, || t.idle() && t.sent_old().contains("again")));
         t.session.set_limit_wait(true);
@@ -228,9 +214,7 @@ fn a_root_the_user_stopped_never_continues_after_its_limit() {
     });
 }
 
-/// The session and its window agree on when the agent works again
-/// ([`agent_core::limit_wait::limit_over`]): a turn that completes with nothing to show does not
-/// end the wait while the window still waits; an answer does.
+/// Checks that the session and its window agree on when the agent works again.
 #[test]
 fn a_turn_with_no_output_does_not_end_the_limit_wait() {
     in_loop(|ctx| {
@@ -256,8 +240,7 @@ fn a_turn_with_no_output_does_not_end_the_limit_wait() {
     });
 }
 
-/// A thread waiting for its usage limit that switches to another agent waits for nothing any
-/// more.
+/// Checks that a thread waiting for its usage limit that switches to another agent waits.
 #[test]
 fn a_switch_to_another_agent_ends_the_limit_wait() {
     in_loop(|ctx| {
@@ -275,7 +258,6 @@ fn a_switch_to_another_agent_ends_the_limit_wait() {
             == Driver::Codex
             && t.idle()
             && t.session.inner.rollback.borrow().is_none()));
-        // The new agent's first prompt carries the handoff; the user sends it.
         t.session.send_prompt("go on");
         assert!(pump_until(ctx, 10, || t.idle()
             && t.session.inner.pending_handoff.borrow().is_none()));
@@ -284,8 +266,7 @@ fn a_switch_to_another_agent_ends_the_limit_wait() {
     });
 }
 
-/// A switch whose new agent cannot start rolls back to the agent the thread waits for: the
-/// session still waits for the limit, as the window does.
+/// Checks that a switch whose new agent cannot start rolls back to the agent the thread waits.
 #[test]
 fn a_switch_that_rolls_back_keeps_the_limit_wait() {
     in_loop(|ctx| {
@@ -329,10 +310,7 @@ fn a_switch_that_rolls_back_keeps_the_limit_wait() {
     });
 }
 
-/// Whose limit a process hits is the server it was launched on: Settings moving its profile off
-/// that server later changes nothing for that process: its next turn is not a move off the
-/// limit, and its wait does not start reading the vendor's usage windows. Only a new launch reads
-/// the profile again.
+/// Checks that whose limit a process hits is the server it was launched.
 #[test]
 fn the_server_a_process_was_launched_on_outlives_a_settings_change() {
     use agent_core::limit_wait::{AgentSource, LimitRecord};
@@ -383,21 +361,17 @@ fn the_server_a_process_was_launched_on_outlives_a_settings_change() {
         };
         assert!(record.observe(&source(), &refused));
 
-        // Settings move the profile off the server: the next launch would read that.
         t.session.set_adapter_factory(factory(None, &t.new));
         t.session.send_prompt("again");
         assert!(pump_until(ctx, 10, || t.idle() && t.sent_new().contains("again")));
         assert_eq!(t.session.launched_server(), Some(ollama));
         assert!(!record.moved_on(&source(), &Event::TurnStarted { model: None }));
-        // Nor does that process's wait start reading the vendor's usage windows.
         assert!(!source().has_vendor_quota());
         t.session.shutdown(false);
     });
 }
 
-/// The turn the limit refused carried a handoff (the thread had just switched agent): the
-/// continuation carries it, through the same path as a user prompt (in flight, then spent once
-/// its turn answers), and is shown as the app's notice, never stored as the user's message.
+/// Checks that the turn the limit refused carried a handoff.
 #[test]
 fn the_continuation_after_a_limit_carries_and_spends_a_pending_handoff() {
     in_loop(|ctx| {
@@ -434,8 +408,7 @@ fn the_continuation_after_a_limit_carries_and_spends_a_pending_handoff() {
     });
 }
 
-/// "Continue in" another agent after the limit: the switch hands the thread over and the new
-/// agent is asked to continue at once, with the handoff, though no turn ran when it was asked.
+/// Checks that "Continue in" another agent after the limit.
 #[test]
 fn continue_in_another_agent_starts_a_continuation_there() {
     in_loop(|ctx| {
@@ -461,7 +434,6 @@ fn continue_in_another_agent_starts_a_continuation_there() {
             1
         );
 
-        // An ordinary idle switch afterwards continues nothing.
         t.session.switch(Driver::Claude, None, None);
         assert!(pump_until(ctx, 10, || t.session.status().driver
             == Driver::Claude
@@ -474,9 +446,7 @@ fn continue_in_another_agent_starts_a_continuation_there() {
     });
 }
 
-/// "Stop and Switch" stops the turn without marking the thread stopped by the user: a later limit
-/// wait still continues it. And the switch's continuation, the user's own request for the work to
-/// go on, ends a stop that held the root (a delegation root's supervisor holds it on that stop).
+/// Checks that "Stop and Switch" stops the turn.
 #[test]
 fn a_stop_for_a_switch_never_holds_the_thread_from_continuing() {
     in_loop(|ctx| {
@@ -502,9 +472,7 @@ fn a_stop_for_a_switch_never_holds_the_thread_from_continuing() {
     });
 }
 
-/// A "Continue in" that was not taken never continues a later switch: its question was
-/// cancelled, or the thread's own agent continued after its limit and completed, or the user
-/// wrote first (a message sent, queued or steered); and taking one back never takes a later one.
+/// Checks that a "Continue in" that was not taken.
 #[test]
 fn a_continue_in_not_taken_never_continues_a_later_switch() {
     in_loop(|ctx| {
@@ -512,14 +480,12 @@ fn a_continue_in_not_taken_never_continues_a_later_switch() {
         t.session.send_prompt("first");
         assert!(pump_until(ctx, 10, || t.idle()));
 
-        // Cancelled: taken back.
         assert!(t
             .session
             .continue_after_switch_to(Driver::Agy, t.session.work_epoch()));
         t.session.forget_continue_after_switch(None);
         assert_eq!(t.session.continue_after_switch_armed(), None);
 
-        // Only the one named is taken back.
         assert!(t
             .session
             .continue_after_switch_to(Driver::Agy, t.session.work_epoch()));
@@ -530,7 +496,6 @@ fn a_continue_in_not_taken_never_continues_a_later_switch() {
         t.session.forget_continue_after_switch(earlier);
         assert!(t.session.continue_after_switch_armed().is_some());
 
-        // The user writes first, however the message goes.
         t.session.queue_prompt("queued");
         assert_eq!(t.session.continue_after_switch_armed(), None);
         assert!(t
@@ -538,12 +503,10 @@ fn a_continue_in_not_taken_never_continues_a_later_switch() {
             .continue_after_switch_to(Driver::Agy, t.session.work_epoch()));
         t.session.steer_prompt("steered");
         assert_eq!(t.session.continue_after_switch_armed(), None);
-        // The queued message goes first, then this one.
         assert!(pump_until(ctx, 10, || t.idle()
             && t.sent_old().contains("queued")
             && t.sent_old().contains("steered")));
 
-        // Left waiting, then the thread's own agent continues after its limit and completes.
         assert!(t
             .session
             .continue_after_switch_to(Driver::Agy, t.session.work_epoch()));
@@ -552,13 +515,11 @@ fn a_continue_in_not_taken_never_continues_a_later_switch() {
         assert!(pump_until(ctx, 10, || t.idle()
             && t.sent_old().contains("Your usage limit has reset")));
 
-        // A later idle switch continues nothing.
         t.session.switch(Driver::Agy, None, None);
         assert!(pump_until(ctx, 10, || t.session.status().driver
             == Driver::Agy
             && t.session.status().alive
             && !t.session.inner.switch_reading.get()));
-        // Long enough for a continuation to have gone, had one been owed.
         let start = std::time::Instant::now();
         while start.elapsed() < Duration::from_millis(300) {
             ctx.iteration(false);
@@ -569,25 +530,20 @@ fn a_continue_in_not_taken_never_continues_a_later_switch() {
     });
 }
 
-/// "Continue in" asked while the thread was stopped by its limit, confirmed only after its
-/// own agent continued after the limit and finished the work (the agy question stayed open
-/// meanwhile): nothing is armed, and the switch then continues nothing.
+/// Checks that "Continue in" asked while the thread was stopped by its limit.
 #[test]
 fn a_continue_in_confirmed_after_the_work_finished_continues_nothing() {
     in_loop(|ctx| {
         let t = Thread::new(ctx);
         t.session.send_prompt("first");
         assert!(pump_until(ctx, 10, || t.idle()));
-        // The question opens: the work as it stands now is what would be continued.
         let asked = t.session.work_epoch();
 
-        // Meanwhile the limit resets and the thread's own agent finishes the work.
         t.session.set_limit_wait(true);
         assert_eq!(t.session.continue_after_limit(), ContinueOutcome::Started);
         assert!(pump_until(ctx, 10, || t.idle()
             && t.sent_old().contains("Your usage limit has reset")));
 
-        // "Continue Anyway": nothing is owed any more.
         assert!(!t.session.continue_after_switch_to(Driver::Agy, asked));
         assert_eq!(t.session.continue_after_switch_armed(), None);
         t.session.switch(Driver::Agy, None, None);

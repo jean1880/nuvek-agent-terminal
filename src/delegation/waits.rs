@@ -1,4 +1,3 @@
-//! Wait registrations belong to a connection and principal turn.
 use super::supervisor::Supervisor;
 use agent_core::delegation::WorkerId;
 use gtk4::glib;
@@ -11,12 +10,11 @@ impl Supervisor {
     }
 }
 
-/// Those waiting for something to change in one tree. Woken, they look again: a wake says
-/// nothing about what changed.
+/// A list of waiters woken when something in a tree changes.
 pub(super) type Waiters = Vec<oneshot::Sender<()>>;
 
 impl Supervisor {
-    /// The tree `worker` is in (itself when it is not known).
+    /// Returns the tree a worker is in.
     fn tree_of(&self, worker: &WorkerId) -> WorkerId {
         self.state
             .borrow()
@@ -25,12 +23,7 @@ impl Supervisor {
             .map_or_else(|| worker.clone(), |w| w.root.clone())
     }
 
-    /// A message to `recipient` committed, or a page showed `recipient` its messages. When
-    /// `recipient` is a root, the count of its workers' messages it has not been shown may have
-    /// changed: [`AppServices::reports_changed`] is called once, after what is already due on
-    /// the loop, however many changes come in this pass. Any other recipient changes no count.
-    ///
-    /// [`AppServices::reports_changed`]: super::AppServices::reports_changed
+    /// Notifies that a recipient's messages changed.
     pub(super) fn notify_reports(&self, recipient: &WorkerId) {
         {
             let mut state = self.state.borrow_mut();
@@ -41,7 +34,6 @@ impl Supervisor {
             }
         }
         let weak = self.weak.clone();
-        // On the supervisor's own context, as the registry's listing is.
         glib::MainContext::ref_thread_default().spawn_local_with_priority(
             glib::Priority::DEFAULT_IDLE,
             async move {
@@ -53,7 +45,7 @@ impl Supervisor {
         );
     }
 
-    /// A run of `worker` ended: its result parts are messages to its parent.
+    /// Notifies that a run of a worker ended.
     pub(super) fn notify_run_reports(&self, worker: &WorkerId) {
         let parent = self
             .state
@@ -66,8 +58,7 @@ impl Supervisor {
         }
     }
 
-    /// Ends with the next change in `worker`'s tree. Registered as it is called, so nothing
-    /// between then and the wait is lost: call it before looking at what is waited for.
+    /// Returns a receiver that ends with the next change in a worker's tree.
     pub(super) fn changed(&self, worker: &WorkerId) -> oneshot::Receiver<()> {
         let (tx, rx) = oneshot::channel();
         let root = self.tree_of(worker);
@@ -90,8 +81,7 @@ impl Supervisor {
         }
     }
 
-    /// Waits until `ready`, looking again at each change in `worker`'s tree, at most `within`.
-    /// Whether it became ready.
+    /// Waits until a condition holds, looking again at each change, up to a limit.
     pub(super) async fn wait_until(
         &self,
         worker: &WorkerId,

@@ -1,13 +1,3 @@
-//! Where the activity panel above the composer puts its cards, and the lines that join them: this
-//! session at the top, and under it a card for each agent, each below the one that started it.
-//! Pure geometry, in pixels: the app draws the cards as widgets and only the lines by hand.
-//!
-//! What the session started is laid out as blocks, each an agent with everything under it, in
-//! rows. A block is a tree (a card over its children) while that fits across the panel, and else
-//! an outline: one column, each child indented under its starter. A line never runs behind a
-//! card: it follows the spaces between rows, and reaches a later row of blocks down a lane kept
-//! free at the panel's left edge.
-
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Point {
     pub x: f64,
@@ -39,36 +29,26 @@ impl Rect {
 /// The sizes a layout is made from.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Metrics {
-    /// The session's card.
     pub root_height: f64,
     pub card_height: f64,
-    /// The narrowest a card can be drawn at all: what an outline's indents leave its deepest.
     pub card_least: f64,
-    /// The narrowest a card may be before the row gives up a column.
     pub card_min: f64,
     pub card_max: f64,
-    /// Between two cards of a row, and between two of an outline.
     pub gap: f64,
-    /// Between two rows, where the lines run.
     pub level: f64,
-    /// The free lane at the left edge, kept only when there is more than one row of blocks.
     pub lane: f64,
-    /// How far an outline sets a child in from its starter, while there is room.
     pub indent: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Layout {
     pub root: Rect,
-    /// One for each card, in the order given.
     pub cards: Vec<Rect>,
-    /// One for each card: the corners of its line, from its starter's card to its own.
     pub lines: Vec<Vec<Point>>,
     pub height: f64,
 }
 
-/// The point `part` (0 to 1) of the way along `line`, and the direction the line runs there, one
-/// unit long. `None`: the line has no length.
+/// Returns the point and direction a part of the way along a line.
 pub fn along(line: &[Point], part: f64) -> Option<(Point, Point)> {
     let length = |a: Point, b: Point| (b.x - a.x).hypot(b.y - a.y);
     let total: f64 = line.windows(2).map(|s| length(s[0], s[1])).sum();
@@ -98,7 +78,7 @@ pub fn along(line: &[Point], part: f64) -> Option<(Point, Point)> {
     found
 }
 
-/// The cards as a tree: who each one hangs from (`None`: the session), and what hangs from it.
+/// The cards as a tree.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Tree {
     pub parents: Vec<Option<usize>>,
@@ -107,8 +87,7 @@ pub struct Tree {
 }
 
 impl Tree {
-    /// `parents[i]` is the card that started card `i`. One that names no card, or that would go
-    /// round in a circle, hangs from the session: no card is ever left out.
+    /// Builds the tree from each card's starter.
     pub fn new(parents: &[Option<usize>]) -> Self {
         let count = parents.len();
         let mut tree = Self {
@@ -118,7 +97,6 @@ impl Tree {
         };
         for (card, parent) in parents.iter().enumerate() {
             let parent = parent.filter(|p| *p < count);
-            // Following the links already accepted from the parent must not come back here.
             let circle = std::iter::successors(parent, |at| tree.parents[*at]).any(|at| at == card);
             match parent.filter(|_| !circle) {
                 Some(parent) => {
@@ -143,8 +121,7 @@ impl Tree {
         under.max().unwrap_or(0)
     }
 
-    /// The card an arrow key goes to from `card`: its starter, the first one it started, or the
-    /// sibling before or after it. `None`: there is none that way.
+    /// Returns the card an arrow key goes to from `card`.
     pub fn step(&self, card: usize, to: Step) -> Option<usize> {
         let parent = *self.parents.get(card)?;
         let siblings = parent.map_or(&self.tops, |p| &self.children[p]);
@@ -167,14 +144,12 @@ pub enum Step {
     After,
 }
 
-/// Lays `tree`'s cards out under the session's within `width`. A panel narrower than one card
-/// still gets one column, as wide as the panel.
+/// Lays the tree's cards out within `width`.
 pub fn layout(width: f64, tree: &Tree, m: &Metrics) -> Layout {
     let width = width.max(1.0);
     let wanted: usize = tree.tops.iter().map(|t| tree.leaves(*t)).sum();
     let columns_in = |room: f64| -> usize {
         let fit = ((room + m.gap) / (m.card_min + m.gap)).floor();
-        // `as` saturates, and a NaN is 0.
         (fit as usize).clamp(1, wanted.max(1))
     };
     let one_row = columns_in(width) >= wanted;
@@ -196,7 +171,6 @@ pub fn layout(width: f64, tree: &Tree, m: &Metrics) -> Layout {
         w: root_w,
         h: m.root_height,
     };
-    // Rows share their columns, so a short last row starts where the others do.
     let used = card_w * columns as f64 + m.gap * (columns - 1) as f64;
     let left = lane + (room - used) / 2.0;
     let nowhere = Rect {
@@ -251,7 +225,7 @@ struct Placing<'a> {
 }
 
 impl Placing<'_> {
-    /// Places `card` at `y` over its children, its leaves from `column` on. Returns the bottom.
+    /// Places `card` at `y` over its children and returns the bottom.
     fn tree(&mut self, card: usize, column: usize, y: f64) -> f64 {
         let mut next = column;
         let below = y + self.m.card_height + self.m.level;
@@ -285,13 +259,10 @@ impl Placing<'_> {
         bottom
     }
 
-    /// Places `card` and everything under it in one column, a child set in from its starter,
-    /// with the line down its left side. Returns the bottom.
+    /// Places `card` and everything under it in one column and returns the bottom.
     fn outline(&mut self, card: usize, column: usize, y: f64) -> f64 {
         let spare = (self.card_w - self.m.card_least).max(0.0);
         let depth = self.tree.depth(card).max(1) as f64;
-        // However deep it goes, the deepest keeps the width a card needs, so a very long chain
-        // is set in less and less.
         let indent = self.m.indent.min(spare / depth);
         let x = self.left + (self.card_w + self.m.gap) * column as f64;
         let right = x + self.card_w;
@@ -321,7 +292,7 @@ impl Placing<'_> {
     }
 }
 
-/// The session's line to `card`, down the lane at `lane` when its row is not the first.
+/// Returns the session's line to `card`.
 fn from_session(root: &Rect, card: &Rect, lane: Option<f64>, m: &Metrics) -> Vec<Point> {
     let first = root.bottom() + m.level / 2.0;
     let above = card.y - m.level / 2.0;
@@ -343,30 +314,22 @@ fn corners(points: impl IntoIterator<Item = (f64, f64)>) -> Vec<Point> {
     points
 }
 
-/// How many pixels the arrow keys on the panel's resize handle move its height by.
 pub const RESIZE_STEP: i32 = 24;
-/// The room kept for the transcript above the open panel: a few lines of it.
 pub const TRANSCRIPT_LEAST: i32 = 96;
 
-/// The least and the most the open panel's scrolling cards may be tall, in pixels, in a thread view
-/// `view` tall. `others`: what else sits in the column under the transcript (the composer and
-/// whatever shows above it), `chrome`: the panel's own header, footer and handle, which is not
-/// cards, and `row`: one card row. From one row up to where [`TRANSCRIPT_LEAST`] of the
-/// transcript remains, the composer always whole. Never inverted, however small the view.
+/// Returns the least and most height the open panel's cards may take.
 pub fn height_limits(view: i32, others: i32, chrome: i32, row: i32) -> (i32, i32) {
     let least = row.max(1);
     let most = view - others - chrome - TRANSCRIPT_LEAST;
     (least, most.max(least))
 }
 
-/// `want` held to `limits` ([`height_limits`]).
+/// Clamps `want` within `limits`.
 pub fn clamp_height(want: i32, limits: (i32, i32)) -> i32 {
     want.clamp(limits.0, limits.1.max(limits.0))
 }
 
-/// Which card takes the keyboard focus when the card at `at` goes, given which cards go (`gone`,
-/// in card order): the nearest one before it that stays (the one it hangs from comes first in
-/// the order), else the nearest after it. `None`: no card stays, so the panel takes it.
+/// Returns which card takes the focus when the card at `at` goes.
 pub fn focus_after_removal(gone: &[bool], at: usize) -> Option<usize> {
     let stays = |i: &usize| !gone.get(*i).copied().unwrap_or(true);
     (0..at.min(gone.len()))
@@ -402,12 +365,9 @@ mod tests {
             && a.y.max(b.y) > r.y
     }
 
-    /// Whatever the width, the number of cards and who started whom: everything is inside the
-    /// panel, no two cards touch, and each line joins a card to its starter's, square, behind no
-    /// card.
+    /// Tests that cards and lines stay inside the panel at every size.
     #[test]
     fn cards_and_lines_never_cross_at_any_size() {
-        // Every third card started by an earlier one, a chain four deep, a wide pair, and none.
         let shapes: [fn(usize) -> Option<usize>; 4] = [
             |i| (i % 3 != 0).then_some(i / 2),
             |i| (i % 5 != 0).then(|| i - 1),
@@ -489,7 +449,6 @@ mod tests {
         assert_eq!(l.cards[0].y, l.cards[1].y);
         assert_eq!(l.cards[0].w, M.card_max);
         assert_eq!(l.cards[0].x, 800.0 - l.cards[1].right());
-        // One card sits straight under the session: its line has no corner.
         let one = layout(800.0, &flat(1), &M);
         assert!(one.lines[0].iter().all(|p| p.x == 400.0));
         assert_eq!(layout(800.0, &flat(0), &M).height, M.root_height);
@@ -536,26 +495,22 @@ mod tests {
 
     #[test]
     fn the_open_panel_keeps_a_row_and_leaves_room_for_the_transcript() {
-        // 900 tall, 300 of composer and the rest, 80 of the panel's own, rows of 70.
         assert_eq!(
             height_limits(900, 300, 80, 70),
             (70, 900 - 300 - 80 - TRANSCRIPT_LEAST)
         );
-        // A view too small for the least still gets one row, never an inverted range.
         assert_eq!(height_limits(300, 280, 80, 70), (70, 70));
         assert_eq!(height_limits(0, 0, 0, 0), (1, 1));
         let limits = height_limits(900, 300, 80, 70);
         assert_eq!(clamp_height(10, limits), 70);
         assert_eq!(clamp_height(200, limits), 200);
         assert_eq!(clamp_height(5000, limits), limits.1);
-        // A window made smaller pulls a chosen height back inside.
         let smaller = height_limits(500, 300, 80, 70);
         assert_eq!(clamp_height(400, smaller), smaller.1);
     }
 
     #[test]
     fn focus_goes_to_a_neighbour_that_stays() {
-        // The one before it that stays, else the one after.
         assert_eq!(focus_after_removal(&[false, true, false], 1), Some(0));
         assert_eq!(focus_after_removal(&[true, true, false], 1), Some(2));
         assert_eq!(focus_after_removal(&[true, false, true], 2), Some(1));

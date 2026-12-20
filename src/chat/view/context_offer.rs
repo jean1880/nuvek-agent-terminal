@@ -1,9 +1,3 @@
-//! The offer above the composer when a thread's context runs low: what is left, then Compact
-//! (the agent's own command, where it has one), Continue in a New Thread, and Dismiss. It only
-//! offers: nothing is sent until a button is pressed, and the press goes through the same path
-//! as the gauge's popover. It is never stored, so a reopened thread does not show it again;
-//! when it appears is [`agent_core::context_meter::WarnLatch`]'s to decide.
-
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -13,15 +7,13 @@ use agent_core::context_meter::{ActionRow, MeterAction};
 
 use super::cards::wrapped_text;
 
-/// What the user pressed: an action, or Dismiss (`None`).
+/// A handler for what the user pressed.
 type PickHandler = Rc<dyn Fn(Option<MeterAction>)>;
 
 pub struct ContextOffer {
     pub revealer: gtk4::Revealer,
     text: gtk4::Label,
-    /// One button per offered action, in [`MeterAction::ALL`] order; Breakdown has none.
     buttons: Vec<(MeterAction, gtk4::Button)>,
-    /// Why the buttons are off, while they are.
     reason: gtk4::Label,
     #[cfg(test)]
     dismiss: gtk4::Button,
@@ -65,7 +57,6 @@ impl ContextOffer {
                 _ => "Continue in a New Thread",
             });
             button.add_css_class("pill");
-            // A narrow window wraps the words rather than widening the thread.
             if let Some(label) = button.child().and_downcast::<gtk4::Label>() {
                 label.set_wrap(true);
                 label.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
@@ -108,8 +99,6 @@ impl ContextOffer {
             .child(&card)
             .visible(false)
             .build();
-        // A closed revealer still measures its child's width; once it has slid away it is
-        // hidden outright, so a note nobody sees never widens the thread.
         revealer.connect_child_revealed_notify(|r| {
             if !r.reveals_child() && !r.is_child_revealed() {
                 r.set_visible(false);
@@ -126,7 +115,7 @@ impl ContextOffer {
         }
     }
 
-    /// Called with what the user pressed (`None`: Dismiss).
+    /// Called with what the user pressed.
     pub fn connect_pick(&self, f: impl Fn(Option<MeterAction>) + 'static) {
         *self.handler.borrow_mut() = Some(Rc::new(f));
     }
@@ -139,15 +128,14 @@ impl ContextOffer {
         self.revealer.set_reveal_child(true);
     }
 
-    /// Updates what an offer already shown says (a newer reading), without showing a hidden one.
+    /// Updates what an offer already shown says.
     pub fn refresh(&self, text: &str) {
         if self.is_shown() {
             self.text.set_text(text);
         }
     }
 
-    /// Takes the offer down. Its buttons go dead at once, not when it has slid away, so a
-    /// second press during the slide never acts again.
+    /// Takes the offer down.
     pub fn hide(&self) {
         self.revealer.set_sensitive(false);
         self.revealer.set_reveal_child(false);
@@ -157,8 +145,7 @@ impl ContextOffer {
         self.revealer.reveals_child()
     }
 
-    /// The buttons as the agent allows them now (Compact only where it has its own command;
-    /// both off, with the reason, while a turn runs).
+    /// The buttons as the agent allows them now.
     pub fn set_actions(&self, rows: &[ActionRow]) {
         let mut reason = None;
         for (action, button) in &self.buttons {
@@ -178,7 +165,7 @@ impl ContextOffer {
         self.reason.set_visible(reason.is_some());
     }
 
-    /// What the offer says while shown, and each visible button's label and sensitivity (tests).
+    /// Returns what the offer says.
     #[cfg(test)]
     pub fn shown(&self) -> Option<(String, Vec<(String, bool)>)> {
         self.is_shown().then(|| {
@@ -193,7 +180,7 @@ impl ContextOffer {
         })
     }
 
-    /// Presses the button for `action` (`None`: Dismiss), as a click would (tests).
+    /// Presses the button for `action`.
     #[cfg(test)]
     pub fn press(&self, action: Option<MeterAction>) {
         match action {

@@ -1,21 +1,13 @@
-//! The model list of a profile's model server ([`agent_core::provider`]): one GET of
-//! `<base>/v1/models`, the address the user configured and nothing else. Redirects are not
-//! followed, so the request never leaves that address. Blocking, bounded by a timeout: run it
-//! off the main thread.
-
 use std::time::Duration;
 
 use agent_core::provider::{
     parse_lmstudio_models, parse_models, parse_ollama_show, ModelInfo, ModelProvider, ProviderKind,
 };
 
-/// How long the whole request may take.
 const TIMEOUT: Duration = Duration::from_secs(10);
-/// The most of a reply read: a list of hundreds of models is well under this.
 const MAX_BODY: u64 = 2 * 1024 * 1024;
 
-/// The model ids `provider` serves. `key` is the value of its key variable, sent as a bearer
-/// token when set; it never appears in an error. The error says what failed, for the user.
+/// Returns the model ids `provider` serves.
 pub fn fetch(
     provider: &ModelProvider,
     key: Option<&str>,
@@ -26,7 +18,6 @@ pub fn fetch(
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(TIMEOUT))
         .max_redirects(0)
-        // The key goes only to the configured address: never through a proxy the environment names.
         .proxy(None)
         .user_agent(user_agent)
         .build()
@@ -43,7 +34,6 @@ pub fn fetch(
             provider.base().unwrap_or_default()
         ),
     })?;
-    // An unfollowed redirect arrives as a reply of its own.
     let status = reply.status().as_u16();
     if !(200..300).contains(&status) {
         return Err(format!("{server} answered with HTTP {status}."));
@@ -57,16 +47,10 @@ pub fn fetch(
     parse_models(&body)
 }
 
-/// The most models whose details are asked of an Ollama server, one request each: the rest are
-/// judged by name.
 const MAX_DETAILED: usize = 50;
-/// How long one detail request may take.
 const DETAIL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// [`fetch`], then what the server says of each model where it says it: Ollama's
-/// `POST /api/show` (its `capabilities`), LM Studio's `GET /api/v1/models` (`type`,
-/// `trained_for_tool_use`). Any other server, or a detail request that fails, leaves a model to
-/// its name ([`ModelInfo::by_name`]): the list itself never fails for want of details.
+/// Fetches the models and what the server says of each.
 pub fn fetch_info(
     provider: &ModelProvider,
     key: Option<&str>,
@@ -77,7 +61,6 @@ pub fn fetch_info(
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(DETAIL_TIMEOUT))
         .max_redirects(0)
-        // The key goes only to the configured address: never through a proxy the environment names.
         .proxy(None)
         .user_agent(user_agent)
         .build()
@@ -146,8 +129,7 @@ mod tests {
     use std::io::{BufRead, BufReader, Write};
     use std::net::TcpListener;
 
-    /// Serves one request on a loopback port with `status` and `body`, and hands back the
-    /// request's head.
+    /// Serves one request on a loopback port with `status` and `body`.
     fn serve_once(status: &str, body: &str) -> (String, std::thread::JoinHandle<String>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
@@ -214,7 +196,6 @@ mod tests {
         server.join().unwrap();
         assert!(err.contains("302"), "a redirect is not followed: {err}");
         assert!(!err.contains("k-secret"));
-        // Nothing listens on port 9 of loopback (discard): unreachable.
         let err = fetch(&at("http://127.0.0.1:9"), Some("k-secret"), "t").unwrap_err();
         assert!(
             err.starts_with("Could not reach Ollama at http://127.0.0.1:9"),
@@ -223,8 +204,7 @@ mod tests {
         assert!(!err.contains("k-secret"));
     }
 
-    /// Serves `n` requests on a loopback port, each answered by `reply(head, body)` with a status
-    /// line and a JSON body.
+    /// Serves `n` requests on a loopback port.
     fn serve_many(
         n: usize,
         reply: fn(&str, &str) -> (&'static str, String),

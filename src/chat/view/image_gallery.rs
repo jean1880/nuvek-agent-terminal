@@ -1,8 +1,3 @@
-//! A page of every image in a thread and its sub-agents, newest first: the Changes panel's Images
-//! page, and a dialog where there is no such panel. Each tile opens the viewer among them all,
-//! says who the image came from, and has a link to where it sits in the conversation. It only
-//! draws the list [`super::thread_images`] gives it.
-
 use std::cell::RefCell;
 use std::rc::{Rc, Weak};
 
@@ -18,19 +13,14 @@ use super::model::ThreadImage;
 
 /// What a tile asks for.
 pub enum Ask {
-    /// The viewer on this image, over the given widget.
     Open(gtk4::Widget),
-    /// The place in the conversation this image sits in.
     Context,
-    /// Take this image off the page.
     Dismiss,
-    /// Put it back (Undo of a dismissal).
     Restore,
 }
 
 pub type OnAsk = Rc<dyn Fn(Ask, &ThreadImage)>;
 
-/// A tile's side on the page.
 const TILE: i32 = 148;
 
 pub struct ImageGallery {
@@ -41,22 +31,19 @@ pub struct ImageGallery {
     count: gtk4::Label,
     restore: gtk4::Button,
     failed: adw::StatusPage,
-    /// What the grid holds, in the thread's order (the grid itself is newest first).
     all: RefCell<Vec<ThreadImage>>,
     ask: OnAsk,
 }
 
-/// The item an image was opened from, in its own conversation.
+/// The item an image was opened from.
 #[derive(Debug, Clone, Copy)]
 pub struct OpenedFrom<'a> {
     pub worker: Option<&'a str>,
-    /// The worker's run, when known.
     pub run: Option<&'a ImageRun>,
     pub item: &'a str,
 }
 
-/// Where an image is in `all`: that item's copy in that run, else (the item was replaced, or its
-/// run was not recorded) the item's copy in any run, else the same conversation's first copy.
+/// Returns where an image is in `all`.
 pub fn index_of(all: &[ThreadImage], from: OpenedFrom<'_>, image: &str) -> Option<usize> {
     let same = |t: &ThreadImage| t.worker.as_deref() == from.worker && t.image.id == image;
     let in_item = |t: &ThreadImage| same(t) && t.item.as_deref() == Some(from.item);
@@ -66,7 +53,7 @@ pub fn index_of(all: &[ThreadImage], from: OpenedFrom<'_>, image: &str) -> Optio
         .or_else(|| all.iter().position(same))
 }
 
-/// "1 image", "12 images".
+/// Returns the count text, such as "12 images".
 pub fn count_text(n: usize) -> String {
     if n == 1 {
         "1 image".to_owned()
@@ -75,7 +62,7 @@ pub fn count_text(n: usize) -> String {
     }
 }
 
-/// The line under a tile: the sub-agent it came from, else who put it in the thread.
+/// Returns the line under a tile.
 fn caption(t: &ThreadImage) -> String {
     match (&t.within, t.image.origin) {
         (Some(name), _) => name.clone(),
@@ -85,8 +72,7 @@ fn caption(t: &ThreadImage) -> String {
 }
 
 impl ImageGallery {
-    /// `retry` reads the images again after a failure; `restore_all` puts every dismissed image
-    /// back.
+    /// Builds the gallery page.
     pub fn new(
         ask: OnAsk,
         retry: impl Fn() + 'static,
@@ -124,7 +110,6 @@ impl ImageGallery {
             .margin_bottom(8)
             .build();
         grid.update_property(&[gtk4::accessible::Property::Label("Images in this thread")]);
-        // The scroller holds the grid itself: only then does it draw just the tiles on show.
         let scroller = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .vexpand(true)
@@ -185,7 +170,6 @@ impl ImageGallery {
             let Some(item) = obj.downcast_ref::<gtk4::ListItem>() else {
                 return;
             };
-            // The tile and its buttons take the focus and the keys; the item is only a place.
             item.set_activatable(false);
             let holder = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
             holder.set_halign(gtk4::Align::Center);
@@ -232,8 +216,7 @@ impl ImageGallery {
         this
     }
 
-    /// Draws `all` (in the thread's order) with `dismissed` more put away, newest first. Only
-    /// what changed is edited, so the place the user scrolled to and their focus stay.
+    /// Draws the images and the count of dismissed ones, editing only what changed.
     pub fn refresh(self: &Rc<Self>, all: &[ThreadImage], dismissed: usize) {
         let newest_first =
             |list: &[ThreadImage]| -> Vec<ThreadImage> { list.iter().rev().cloned().collect() };
@@ -255,7 +238,6 @@ impl ImageGallery {
         self.restore.set_visible(dismissed > 0);
         self.restore
             .set_label(&format!("Show Dismissed ({dismissed})"));
-        // Everything put away is offered back, though nothing else is left to see.
         self.pages
             .set_visible_child_name(if all.is_empty() && dismissed == 0 {
                 "empty"
@@ -264,7 +246,7 @@ impl ImageGallery {
             });
     }
 
-    /// Says the images could not be read: in place of them, or above the ones already drawn.
+    /// Shows that the images could not be read.
     pub fn fail(&self, why: &str) {
         if self.all.borrow().is_empty() {
             self.failed
@@ -276,7 +258,7 @@ impl ImageGallery {
         }
     }
 
-    /// One image's tile, who it came from, and its buttons.
+    /// Builds one image's tile with its source and buttons.
     fn column(self: &Rc<Self>, t: &ThreadImage) -> gtk4::Box {
         let refs: Rc<[AttachmentRef]> = vec![t.image.clone()].into();
         let weak: Weak<Self> = Rc::downgrade(self);
@@ -352,7 +334,7 @@ impl ImageGallery {
         column
     }
 
-    /// Says an image was dismissed, with a way back.
+    /// Offers to undo an image's dismissal.
     fn offer_undo(self: &Rc<Self>, t: &ThreadImage) {
         let toast = adw::Toast::new("Image dismissed");
         toast.set_button_label(Some("Undo"));
@@ -365,7 +347,7 @@ impl ImageGallery {
         self.toasts.add_toast(toast);
     }
 
-    /// The page on show: loading, empty, failed or images (tests).
+    /// Returns the page on show, for tests.
     #[cfg(test)]
     pub fn page(&self) -> String {
         self.pages
@@ -423,12 +405,9 @@ pub(crate) mod tests {
         };
         assert_eq!(at(None, "c", &e), Some(3));
         assert_eq!(at(None, "a", &e), Some(0));
-        // A worker's ids are its own: the same id there is another item.
         assert_eq!(at(Some("w"), "a", &e), Some(1));
-        // The item is gone: the conversation's first copy.
         assert_eq!(at(None, "gone", &e), Some(0));
         assert_eq!(at(Some("w"), "b", &"f".repeat(64)), None);
-        // The same id and image in two runs: the run it was opened from.
         let run = |generation| ImageRun {
             generation,
             run: None,
@@ -451,9 +430,7 @@ pub(crate) mod tests {
         assert_eq!(caption(&all[1]), "w");
     }
 
-    /// New images go in front of the drawn ones, and dismissed ones out of them, without
-    /// rebuilding the rest; only the tiles on show are drawn; a failed read is said. Called on the
-    /// display tests' private display.
+    /// Runs the gallery's checks on the display tests' private display.
     pub(crate) fn gallery_ui_checks() {
         let ctx = glib::MainContext::ref_thread_default();
         let asked: Rc<RefCell<Vec<(&'static str, String)>>> = Rc::default();
@@ -479,7 +456,6 @@ pub(crate) mod tests {
         assert_eq!(gallery.page(), "failed");
         gallery.refresh(&[], 0);
         assert_eq!(gallery.page(), "empty");
-        // Everything dismissed: nothing to see, but the way back.
         gallery.refresh(&[], 2);
         assert_eq!(gallery.page(), "images");
         assert_eq!(
@@ -513,7 +489,6 @@ pub(crate) mod tests {
             "tiles are drawn"
         );
         crate::testutil::settle(&ctx);
-        // The grid draws the tiles on show and a few around them, not all.
         assert!(
             tiles(&gallery) < 1000,
             "only the tiles on show are drawn: {} of 3000",
@@ -528,7 +503,6 @@ pub(crate) mod tests {
             grid.upcast_ref(),
             "Images in this thread"
         ));
-        // The newest is first, and a later one is put in front without rebuilding the rest.
         let item_at = |g: &ImageGallery, i: u32| {
             g.store
                 .item(i)
@@ -544,11 +518,9 @@ pub(crate) mod tests {
         gallery.refresh(&all, 0);
         assert_eq!(gallery.store.n_items(), 3001);
         assert_eq!(item_at(&gallery, 1), newest, "kept, not rebuilt");
-        // A failure keeps what is drawn and says so.
         gallery.fail("busy");
         assert_eq!(gallery.page(), "images");
         assert!(gallery.count.text().contains("busy"));
-        // The first tile's links.
         let first = crate::testutil::find_by_class::<gtk4::Button>(
             gallery.root.upcast_ref(),
             "gallery-context",
@@ -569,7 +541,6 @@ pub(crate) mod tests {
         first.emit_clicked();
         assert_eq!(*asked.borrow(), [("context", "new".to_owned())]);
         asked.borrow_mut().clear();
-        // Dismissing asks, and offers Undo; the page then lists one fewer.
         dismiss.emit_clicked();
         assert_eq!(*asked.borrow(), [("dismiss", "new".to_owned())]);
         let gone = all.pop().expect("newest");
@@ -582,7 +553,6 @@ pub(crate) mod tests {
             gallery.restore.label().as_deref(),
             Some("Show Dismissed (1)")
         );
-        // Restored, it goes back where it was.
         all.push(gone);
         gallery.refresh(&all, 0);
         assert_eq!(gallery.store.n_items(), 3001);

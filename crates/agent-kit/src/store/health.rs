@@ -1,50 +1,39 @@
-//! The daily `PRAGMA quick_check` of the file store. It reports only: a damaged store is never
-//! moved, repaired or deleted.
-
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 
 use super::{preflight, Result, BUSY_TIMEOUT};
 
-/// [`Store::meta`] key of when the check last ran (Unix seconds).
 pub const LAST_QUICK_CHECK_KEY: &str = "last_quick_check";
 
 const CHECK_EVERY_SECS: u64 = 24 * 60 * 60;
-/// Findings kept of a failed check: one damaged page can give a hundred.
 const FINDINGS_SHOWN: usize = 3;
 
 /// What [`daily_quick_check`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuickCheck {
-    /// It ran less than a day ago.
     NotDue,
     Sound,
     Damaged {
-        /// SQLite's first findings.
         found: String,
-        /// The newest pre-upgrade backup that passes the same check.
         backup: Option<PathBuf>,
     },
 }
 
-/// Never run, unreadable, a day old, or dated ahead of the clock.
+/// Returns whether a quick check is due.
 fn is_due(last: Option<&str>, now: u64) -> bool {
     last.and_then(|v| v.parse::<u64>().ok())
         .is_none_or(|last| last > now || now - last >= CHECK_EVERY_SECS)
 }
 
-/// `PRAGMA quick_check`: `["ok"]` for a sound database, else its findings.
+/// Runs `PRAGMA quick_check` and returns its findings.
 fn quick_check(conn: &Connection) -> Result<Vec<String>> {
     let mut stmt = conn.prepare("PRAGMA quick_check")?;
     let rows = stmt.query_map([], |r| r.get(0))?;
     Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
-/// Checks the store at `path` when a day has passed since the time under
-/// [`LAST_QUICK_CHECK_KEY`], which the caller records. Reads the whole database: run it off
-/// the main thread. Its connection is read-only: no upgrade, lock or permission change.
-/// `Err` when the check could not be made (the store is busy, say).
+/// Runs a quick check of the store when a day has passed since the last one.
 pub fn daily_quick_check(path: &Path, now: u64) -> Result<QuickCheck> {
     let findings = (|| -> Result<Option<Vec<String>>> {
         let conn = Connection::open_with_flags(
@@ -72,7 +61,6 @@ pub fn daily_quick_check(path: &Path, now: u64) -> Result<QuickCheck> {
             .take(FINDINGS_SHOWN)
             .collect::<Vec<_>>()
             .join("; "),
-        // Damage SQLite cannot even walk is an error, not a row.
         Err(e) if e.is_corrupt() => e.to_string(),
         Err(e) => return Err(e),
     };
@@ -131,7 +119,6 @@ mod tests {
         let backup = backups.join("threads-v3-100-7-100.db");
         std::fs::copy(&path, &backup).expect("copy");
 
-        // A table of its own, so the store still opens; then its page is overwritten.
         let conn = rusqlite::Connection::open(&path).expect("open");
         conn.execute_batch("CREATE TABLE scratch (x); INSERT INTO scratch VALUES (zeroblob(100));")
             .expect("table");

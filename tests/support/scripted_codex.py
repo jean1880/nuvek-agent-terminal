@@ -1,19 +1,3 @@
-"""Synthetic Codex app-server for session tests; stdlib only, no tools or network.
-
-Each prompt selects a deterministic scenario. Server requests block progress until
-the exact typed ID is answered; stdin/stdout are the real application transport.
-All frames are saved in the test's private directory for failure diagnostics.
-
-Delegation controls, as files in the test's directory:
-- `refuse-steer`: every `turn/steer` is refused (a strict steer that lost its turn);
-- `readback.json`: merged into the `thread/start`/`thread/resume` result, which otherwise
-  reads back the `approvalPolicy` and `sandbox` the request asked for;
-- `mcp-servers`: one name per line, each reported ready by `mcpServer/startupStatus/updated`
-  right after the thread starts.
-A delegated turn's last line selects `hold` (the turn stays open until interrupted) or
-`mcp:<name>` (that server reports in mid-turn, then the turn stays open).
-"""
-
 import json
 from pathlib import Path
 import sys
@@ -29,7 +13,6 @@ scenario = None
 pending = None
 ordinal = 0
 turn_number = 0
-# The current turn already ended (an interrupt after a Stop turn answer only acknowledges).
 ended = False
 
 
@@ -76,17 +59,14 @@ def request():
                                 "question": "Continue?",
                                 "options": [{"label": "Yes"}, {"label": "No"}]}]
     elif scenario.startswith("permissions:"):
-        # "permissions:<RequestPermissionProfile JSON>", asked from the test's directory.
         method = "item/permissions/requestApproval"
         params.update(cwd=str(root), startedAtMs=1, reason="Synthetic permissions",
                       permissions=json.loads(scenario.split(":", 1)[1]))
     elif scenario.startswith("form:"):
-        # "form:<mode fields JSON>" from a synthetic tool server.
         method = "mcpServer/elicitation/request"
         params = {"threadId": thread, "turnId": turn, "serverName": "synthetic",
                   "message": "Synthetic form", **json.loads(scenario.split(":", 1)[1])}
     elif scenario == "file-change":
-        # A patch inside the test's directory: the item names its changes, the request none.
         notify("item/started", turnId=turn, item={
             "id": params["itemId"], "type": "fileChange", "status": "inProgress",
             "changes": [{"path": str(root / "synthetic.txt"), "kind": {"type": "add"},
@@ -99,7 +79,6 @@ def request():
     pending = wire_id
     frame = {"id": wire_id, "method": method, "params": params}
     emit(frame)
-    # The same pending frame must not materialise a second card.
     emit(frame)
     if scenario == "disconnect-approval":
         sys.exit(23)
@@ -108,7 +87,6 @@ def request():
 for line in sys.stdin:
     frame = json.loads(line)
     record("in", frame)
-    # The switch regression uses a minimal alternate stream-json provider too.
     if "--claude" in sys.argv:
         if frame.get("type") == "control_request":
             emit({"type": "control_response", "response": {
@@ -131,7 +109,6 @@ for line in sys.stdin:
         effective = json.loads(config_file.read_text()) if config_file.exists() else {"mcp_servers": {}}
         emit({"id": frame["id"], "result": {"config": effective}})
     elif method == "thread/resume" and frame["params"]["threadId"] == "stale-thread":
-        # A thread that never completed a turn: Codex has no rollout to resume.
         emit({"id": frame["id"], "error": {
             "code": -32600, "message": "no rollout found for thread id stale-thread"}})
     elif method in ("thread/start", "thread/resume"):
@@ -141,7 +118,6 @@ for line in sys.stdin:
         startup_model = root / "startup-model"
         if startup_model.exists():
             result["model"] = startup_model.read_text()
-        # Read back the policy asked for, as codex-cli 0.161.0 does (d6-sandbox-policy).
         params = frame["params"]
         if "approvalPolicy" in params:
             result["approvalPolicy"] = params["approvalPolicy"]
@@ -165,7 +141,7 @@ for line in sys.stdin:
         notify("turn/started", turn={"id": turn, "status": "inProgress"})
         command = scenario.rsplit("\n", 1)[-1]
         if command == "hold":
-            pass  # open until interrupted
+            pass
         elif command.startswith("mcp:"):
             server_status(command.split(":", 1)[1])
         elif scenario in ("denied", "ssh-error"):
@@ -176,13 +152,12 @@ for line in sys.stdin:
             notify("item/started", item={"id": f"{turn}-command", "type": "commandExecution",
                                          "command": "printf synthetic", "status": "inProgress"})
             sys.exit(24)
-        elif (scenario == "success" or scenario.endswith("\nsuccess")  # after a handoff
+        elif (scenario == "success" or scenario.endswith("\nsuccess")
               or "Continue the unfinished task after the model switch." in scenario):
             complete()
         else:
             request()
     elif method == "turn/steer":
-        # Accepted only into the active turn it names (codex-cli 0.161.0's precondition).
         params = frame["params"]
         refused = (root / "refuse-steer").exists()
         if not refused and turn is not None and not ended and params["expectedTurnId"] == turn:

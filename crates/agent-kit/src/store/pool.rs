@@ -1,13 +1,9 @@
-//! Read connections kept open for the app's worker threads ([`Store::with_pooled`]), so a read
-//! does not pay for an open each time and its prepared statements are used again.
-
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use super::{preflight, Result, Store, SCHEMA_VERSION};
 
-/// Most connections kept while nothing reads.
 const MAX_IDLE: usize = 4;
 
 /// A connection waiting for its next read, and the file it has open.
@@ -19,15 +15,14 @@ struct Idle {
 
 static IDLE: Mutex<Vec<Idle>> = Mutex::new(Vec::new());
 
-/// The resolved path and the (device, inode) of the file there now.
+/// Returns the resolved path and the (device, inode) of the file there now.
 fn identify(path: &Path) -> Option<(PathBuf, (u64, u64))> {
     let path = std::fs::canonicalize(path).ok()?;
     let meta = std::fs::metadata(&path).ok()?;
     Some((path, (meta.dev(), meta.ino())))
 }
 
-/// An idle connection to the file at `path`, still at this build's schema. Connections to a file
-/// no longer there are closed.
+/// Takes an idle connection to the file at `path` at this build's schema.
 fn take(path: &Path, file: (u64, u64)) -> Option<Store> {
     loop {
         let idle = {
@@ -36,8 +31,6 @@ fn take(path: &Path, file: (u64, u64)) -> Option<Store> {
             let at = all.iter().position(|i| i.path == path)?;
             all.swap_remove(at)
         };
-        // A newer build may have upgraded the store since: then this one is closed, and the
-        // open that follows refuses it.
         if preflight::read_version(&idle.store.conn).is_ok_and(|v| v == SCHEMA_VERSION) {
             return Some(idle.store);
         }
@@ -45,10 +38,7 @@ fn take(path: &Path, file: (u64, u64)) -> Option<Store> {
 }
 
 impl Store {
-    /// Runs `job`, a read, on a connection to the store at `path` kept from an earlier read, or
-    /// on a new one ([`Store::open`]). The connection is kept for the next read unless the job
-    /// panicked or left a transaction open. A store a newer build wrote is refused
-    /// ([`super::StoreError::SchemaTooNew`]).
+    /// Runs a read `job` on a pooled connection to the store at `path`.
     pub fn with_pooled<T>(path: &Path, job: impl FnOnce(&Store) -> T) -> Result<T> {
         let mut found = identify(path);
         let kept = found.as_ref().and_then(|(p, file)| take(p, *file));
@@ -56,14 +46,12 @@ impl Store {
             Some(store) => store,
             None => {
                 let store = Store::open(path)?;
-                // The open may have made the file.
                 found = found.or_else(|| identify(path));
                 store
             }
         };
         let out = job(&store);
         if let (Some((path, file)), true) = (found, store.conn.is_autocommit()) {
-            // As a close would: nothing a stream held waits for the next read.
             store.end_streams();
             if let Ok(mut all) = IDLE.lock() {
                 if all.len() < MAX_IDLE {
@@ -170,7 +158,6 @@ mod tests {
         let error = Store::open_with(&path, &hooks).err().expect("busy");
         assert!(error.is_busy(), "{error}");
         assert!(started.elapsed() >= wait, "it waited");
-        // Other readers do not exclude one another.
         lock.unlock().expect("upgrader done");
         lock.lock_shared().expect("another reader");
         drop(Store::open_with(&path, &hooks).expect("opens beside a reader"));

@@ -1,10 +1,3 @@
-//! A source thread's live comparison shelf, above its composer.
-//!
-//! The shelf is read again when what the sidebar draws changes (a thread's state, or the store's
-//! list) and when its thread comes into view. A participant in another window changes neither
-//! here, so it is also polled, but only while the comparison is unfinished and its thread is the
-//! one on screen. Its widgets are kept and written over, so a keyboard user keeps their place.
-
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
@@ -27,7 +20,6 @@ const ACTIONS: [&str; 4] = ["Open", "Keep", "Discard", "Keep this thread instead
 pub(in crate::window) struct CompareStrip {
     view: glib::WeakRef<ChatView>,
     source: String,
-    /// At most one store read is in flight; a change during it asks for one more.
     reading: Cell<bool>,
     again: Cell<bool>,
     poll: RefCell<Option<glib::SourceId>>,
@@ -121,7 +113,6 @@ impl AgentTerminalWindow {
             strip.stop_poll();
             return;
         }
-        // Loaded with the thread list, so a thread nothing was asked from reads nothing.
         if !self
             .compare_sources
             .borrow()
@@ -144,7 +135,6 @@ impl AgentTerminalWindow {
         let source = strip.source.clone();
         glib::MainContext::default().spawn_local(async move {
             let read = store_job(move |s| -> agent_kit::store::Result<_> {
-                // The latest run fits above the composer; the picker retains older runs.
                 let group = s.compare_groups_for_source(&source)?.into_iter().next();
                 let mut outcomes = Outcomes::new();
                 for p in group.iter().flat_map(|g| &g.participants) {
@@ -195,7 +185,6 @@ impl AgentTerminalWindow {
                 return glib::ControlFlow::Break;
             };
             obj.imp().refresh_compare_strip(&strip);
-            // A refresh that ends the poll has taken and removed this source.
             glib::ControlFlow::Continue
         });
         strip.poll.replace(Some(source));
@@ -252,7 +241,6 @@ impl AgentTerminalWindow {
             .as_ref()
             .is_some_and(|d| d.group == group.id && d.participants == ids);
         if !same {
-            // The participants changed: the focused button's successor takes the focus.
             let focused = strip.drawn.borrow().as_ref().and_then(|d| {
                 d.rows.iter().zip(&d.participants).find_map(|(row, id)| {
                     let action = row.buttons.iter().position(|b| b.is_focus())?;
@@ -412,7 +400,6 @@ fn write_compare_strip(drawn: &Drawn, group: &CompareGroup, states: &[&'static s
                 "Discard" => state != "Discarded" && !kept,
                 _ => true,
             };
-            // An insensitive button drops the focus to nowhere: its row's Open takes it.
             if !sensitive && button.is_focus() {
                 row.buttons[0].grab_focus();
             }

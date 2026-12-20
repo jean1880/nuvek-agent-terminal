@@ -1,9 +1,3 @@
-//! Route admission and per-driver delegation role facts.
-//!
-//! [`DelegationCaps`] is separate from `caps::Capabilities` on purpose: those are UI features
-//! guarded one to one by `Feature::ALL`; these are role facts no control renders. The same
-//! exhaustive-destructure guard test keeps them honest.
-
 use serde::{Deserialize, Serialize};
 
 use super::authority::TaskMode;
@@ -23,44 +17,25 @@ pub enum RouteStatus {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteBlocker {
-    /// G-C1 (writer modes only).
     ClaudeBashUnderRestricted,
-    /// G-C3.
     ClaudeTokenPersistence,
-    /// G-X1.
     CodexAmbientMcp,
-    /// G-X3.
     CodexTokenPersistence,
-    /// The adapter resends the overlay on every resume.
     CodexOverlayOnResume,
-    /// PR #44 merged: workspace plugin hooks, config-dir flags dropped, fresh proof per start.
     AgyHookProofFix,
     AgyHookProofInWorktree,
-    /// Complete workspace scan (including non-git folders, argv, environment, home and allow rules).
     AgyWorkspaceMcpCheck,
-    /// Process lineage, peer census, single-use tokens and hello deadline.
     AgyPeerAndSingleUse,
-    /// Every tool call carries verified attestation.
     AgyAttestation,
-    /// The child hook denies other servers and sub-agent tools.
     AgyHookPayloadUnrecorded,
-    /// The capability token is absent from persistent provider state.
     AgyTokenPersistence,
     AgyManagedEntry,
     AgyAllowRules,
     AgentSyncEntry,
-    /// The route's provider evidence bundle is not recorded.
     EvidenceBundle,
-    /// G-L1: the Local runner's capability travels only in its stdin startup frame, never in
-    /// argv, an environment, the transcript, the store or a command's environment.
     LocalBridgeBinding,
-    /// G-L2: a Local runner's connection is bound to that generation's own process id.
     LocalPeerPin,
-    /// G-L3: every Local call carries a runner-minted key observed in its stream first.
     LocalAttestation,
-    /// G-L4 (children only): a supervised runner asks the app before every write and command,
-    /// runs no user MCP server, offers only what its mode and capabilities allow, and reads
-    /// that policy back before its task.
     LocalChildSupervision,
 }
 
@@ -88,7 +63,7 @@ impl RouteBlocker {
         RouteBlocker::LocalChildSupervision,
     ];
 
-    /// The snake_case name reported in `route_blockers` (at most 64 bytes).
+    /// Returns the snake_case name of a blocker.
     pub fn as_str(self) -> &'static str {
         match self {
             RouteBlocker::ClaudeBashUnderRestricted => "claude_bash_under_restricted",
@@ -122,7 +97,7 @@ pub enum BlockerScope {
     WriterModes,
 }
 
-/// G-C1 is `WriterModes`; every other blocker `AllModes`.
+/// Returns which modes a blocker counts for.
 pub fn blocker_scope(b: RouteBlocker) -> BlockerScope {
     match b {
         RouteBlocker::ClaudeBashUnderRestricted => BlockerScope::WriterModes,
@@ -153,11 +128,10 @@ pub fn blocker_scope(b: RouteBlocker) -> BlockerScope {
 #[serde(rename_all = "snake_case")]
 pub enum ChildBridge {
     WithBridge,
-    /// Only meaningful for an agy child; other children always have their bridge.
     WithoutBridge,
 }
 
-/// One route: `(parent driver, child driver, task_mode, child bridge)`.
+/// A query for one route between a parent and a child driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RouteQuery {
     pub parent: Driver,
@@ -222,8 +196,7 @@ fn child_group(d: Driver, bridge: ChildBridge) -> &'static [RouteBlocker] {
     }
 }
 
-/// Reviewed evidence for an individual gate. A passing provider proof never clears a separate
-/// application/source-review gate. The recorded proofs are in `tests/fixtures/real/delegation/route-proof/`.
+/// Reviewed evidence for one route gate.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GateEvidence {
     Passed,
@@ -231,8 +204,7 @@ pub enum GateEvidence {
     Unsupported,
 }
 
-/// This exhaustive table is the admission checkpoint: each remaining implementation gate must
-/// be reviewed explicitly rather than being cleared by an unrelated successful provider run.
+/// Returns the reviewed evidence for a route gate.
 pub fn gate_evidence(gate: RouteBlocker) -> GateEvidence {
     use GateEvidence::*;
     use RouteBlocker::*;
@@ -252,18 +224,14 @@ pub fn gate_evidence(gate: RouteBlocker) -> GateEvidence {
         | AgyManagedEntry
         | AgyAllowRules
         | AgentSyncEntry
-        // Recorded in `local.proof.json` (G-L1 to G-L4).
         | LocalBridgeBinding
         | LocalPeerPin
         | LocalAttestation
         | LocalChildSupervision => Passed,
-        // Bundle admission remains route-specific; bridge-free AGY is not implemented.
         EvidenceBundle => PendingReview,
     }
 }
 
-/// Whether the Local route's recorded proof (`local.proof.json`, `make delegation-proof
-/// DELEGATION_PROOF_ARGS=--provider local`) is in.
 const LOCAL_BUNDLE_RECORDED: bool = true;
 
 fn reviewed_bundle(q: &RouteQuery) -> bool {
@@ -274,21 +242,17 @@ fn reviewed_bundle(q: &RouteQuery) -> bool {
     }
 }
 
-/// What a route allows but cannot supervise: admitted (the user chose it), and reported to the
-/// parent beside the route so it delegates knowing the limit.
+/// A limit of a route that is admitted but cannot be supervised.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RouteCaveat {
-    /// G-X2: Codex 0.161.0 starts its own native workers despite both the process and the
-    /// thread disables. They run outside the app's depth, mode and worktree limits; the app
-    /// shows them in the worker dock but cannot stop them starting.
     CodexNativeWorkersUnsupervised,
 }
 
 impl RouteCaveat {
     pub const ALL: [RouteCaveat; 1] = [RouteCaveat::CodexNativeWorkersUnsupervised];
 
-    /// The snake_case name reported in `route_caveats` (at most 64 bytes).
+    /// Returns the snake_case name of a caveat.
     pub fn as_str(self) -> &'static str {
         match self {
             RouteCaveat::CodexNativeWorkersUnsupervised => "codex_native_workers_unsupervised",
@@ -314,10 +278,7 @@ pub fn route_caveats(child: Driver) -> &'static [RouteCaveat] {
     }
 }
 
-/// Route admission: the parent group plus the child group (variant-specific for
-/// agy), mode-conditional blockers counted only for their modes, plus the evidence bundle.
-/// `child_bridge` is ignored for a non-agy child (it always has its bridge). A child's
-/// unsupervised behaviour is a caveat ([`route_caveats`]), never a blocker.
+/// Decides whether a route is admitted and what blocks it.
 pub fn admit_route(q: &RouteQuery) -> RouteSpec {
     let mut blockers: Vec<RouteBlocker> = Vec::new();
     let groups = parent_group(q.parent)
@@ -351,8 +312,7 @@ pub fn admit_route(q: &RouteQuery) -> RouteSpec {
     RouteSpec { status, blockers }
 }
 
-/// Picks an agy child's variant from the two admissions: with bridge if admitted and L2
-/// passed, else without bridge if admitted, else `None` (`route_unverified`).
+/// Picks an agy child's variant from its two admissions.
 pub fn choose_agy_variant(
     with_bridge: RouteStatus,
     without_bridge: RouteStatus,
@@ -385,32 +345,23 @@ pub fn agy_child_variant(parent: Driver, mode: TaskMode, l2_passed: bool) -> Opt
 /// How a parent's bridge entry reaches the provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ParentBinding {
-    /// Claude `--mcp-config <overlay>`.
     LaunchOverlay,
-    /// Codex `thread/start` / `thread/resume` config.
     PerThreadConfig,
-    /// agy's managed entry in `~/.gemini/config/mcp_config.json`.
     PersistentGlobal,
-    /// The Local runner's startup frame on stdin (`Command::ConfigureLocal`).
     LaunchFrame,
 }
 
 /// Where the token travels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenPlacement {
-    /// Only in the bridge server's own `env`.
     ServerEnv,
-    /// In the provider process's environment (agy, the only channel).
     ProcessEnv,
-    /// Only in the Local runner's memory: its own client connects, no process inherits it.
     RunnerMemory,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenReuse {
-    /// Re-hello with the same token within a generation.
     SequentialPerGeneration,
-    /// The first accepted hello consumes it.
     SingleUse,
 }
 
@@ -424,13 +375,9 @@ pub enum BridgeRestart {
 /// What lets the provider call our 8 tools.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BridgeGate {
-    /// Claude `can_use_tool` for `agent_terminal` with `source: "dynamic"`.
     HostAutoAllowByServerName,
-    /// Codex `default_tools_approval_mode = "approve"`.
     ApproveMode,
-    /// agy allow rules (hookless) or the app hook.
     AllowRulesOrHook,
-    /// The Local runner's own delegation gate: no card; the supervisor judges each call.
     AppToolGate,
 }
 
@@ -443,14 +390,9 @@ pub enum PlanEnforcement {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChildMcpIsolation {
-    /// Claude `--strict-mcp-config`.
     StrictConfig,
-    /// Codex `enabled=false` per server, read back.
     DisabledAndReadBack,
-    /// agy: the app hook denies other servers.
     HookDeniesOthers,
-    /// The Local runner: a child's startup frame carries no user server, refused otherwise and
-    /// read back.
     NoUserServers,
 }
 
@@ -471,9 +413,7 @@ pub enum Rebind {
 /// How a delivered message is confirmed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Receipt {
-    /// Claude `--replay-user-messages` echoes, FIFO.
     ReplayEchoFifo,
-    /// Codex `turn/steer` plus the `userMessage` item.
     SteerAndItem,
     None,
 }
@@ -484,9 +424,7 @@ pub struct DelegationCaps {
     pub parent_binding: ParentBinding,
     pub token_placement: TokenPlacement,
     pub token_reuse: TokenReuse,
-    /// The process-lineage peer check is enforced (advisory for Claude and Codex).
     pub peer_check_required: bool,
-    /// Every call must be attested (agy; Claude and Codex once G-C5/G-X5 pass).
     pub attestation_required: bool,
     pub bridge_restart: BridgeRestart,
     pub rebind: Rebind,
@@ -496,12 +434,9 @@ pub struct DelegationCaps {
     pub child_mcp_isolation: ChildMcpIsolation,
     pub native_delegation: NativeDelegationControl,
     pub plan_enforcement: PlanEnforcement,
-    /// Codex `Strict`, Claude `BestEffort`, agy `Unsupported`.
     pub this_run: ThisRunSupport,
     pub receipt: Receipt,
-    /// agy: write the next message only after a `result`.
     pub write_only_after_result: bool,
-    /// The provider sends `notifications/cancelled` on interrupt (none was observed).
     pub mcp_cancel_on_interrupt: bool,
 }
 
@@ -565,9 +500,6 @@ impl DelegationCaps {
                 write_only_after_result: true,
                 mcp_cancel_on_interrupt: false,
             },
-            // The app's own runner: its client connects from the runner's own process (pinned
-            // by pid), a child is supervised (every write and command asks the app) and has no
-            // native sub-agents. A message while it works waits for its next turn.
             Driver::Local => Self {
                 parent_binding: ParentBinding::LaunchFrame,
                 token_placement: TokenPlacement::RunnerMemory,
@@ -595,8 +527,7 @@ impl DelegationCaps {
 mod tests {
     use super::*;
 
-    /// Adding a field to `DelegationCaps` stops this compiling until it is named here and set
-    /// for every driver.
+    /// Checks that every `DelegationCaps` field is named.
     #[test]
     fn every_delegation_caps_field_is_named() {
         for d in Driver::ALL {
@@ -700,9 +631,7 @@ mod tests {
         }
     }
 
-    /// What a route with the Local agent on either side waits for while its gates are pending:
-    /// the parent's gates when it is the parent, the child's (with supervision) when it is the
-    /// child, each once, then the unrecorded bundle when the child is Local.
+    /// Lists the gates a route with the Local agent waits for.
     fn local_pending(parent: Driver, child: Driver, bridge: ChildBridge) -> Vec<RouteBlocker> {
         use RouteBlocker::*;
         let mut out = Vec::new();
@@ -762,7 +691,6 @@ mod tests {
             };
             assert_eq!(gate_evidence(gate), expected, "{gate:?}");
         }
-        // Every agent, the Local one included, now has its bridge.
         let bridged = || Driver::ALL.into_iter();
         for parent in bridged() {
             for mode in TaskMode::ALL {
@@ -782,9 +710,7 @@ mod tests {
         assert_eq!(blocker_scope(EvidenceBundle), BlockerScope::AllModes);
     }
 
-    /// Every agent can be every agent's sub-agent, the Local one included once its gates
-    /// pass. Codex as a child carries its caveat, which never turns into a blocker; the Local
-    /// agent carries none.
+    /// Checks that every bridged agent pair is admitted and only Codex children carry a caveat.
     #[test]
     fn every_bridged_agent_pair_is_admitted_and_only_codex_children_carry_a_caveat() {
         for parent in Driver::ALL {
@@ -814,7 +740,6 @@ mod tests {
                 assert_eq!(route_caveats(child), expected);
             }
         }
-        // Adding a caveat stops this compiling until it is placed in `ALL`.
         fn position(c: RouteCaveat) -> usize {
             match c {
                 RouteCaveat::CodexNativeWorkersUnsupervised => 0,
@@ -850,7 +775,6 @@ mod tests {
         assert_eq!(choose_agy_variant(Unverified, Unverified, true), None);
         for parent in Driver::ALL {
             for m in TaskMode::ALL {
-                // A Local parent is admitted once its gates pass.
                 let waiting = parent == Driver::Local
                     && !local_pending(parent, Driver::Agy, ChildBridge::WithBridge).is_empty();
                 let bridged = (!waiting).then_some(ChildBridge::WithBridge);

@@ -1,15 +1,3 @@
-//! One structured journal record per delegated run, written when the run ends (completed,
-//! failed or interrupted), for tracing delegation in the journal: which agent, profile and model
-//! ran it, in which task mode, how it ended, how long it took, its tokens when known, and how
-//! large its result was. Never the task, the result's text, a path or a credential: only names
-//! the app chose, sizes and counts. A model name passes through the redaction every persisted
-//! text takes, and is cut to a bounded length.
-//!
-//! The record is written when the supervisor ends the run in memory, before the store commits
-//! that end, and the first ending seen wins. In a rare race (two endings, the store keeping the
-//! one written first by its writer, or a commit that fails) the record's outcome can disagree
-//! with the store's; the store is the authority.
-
 use std::time::Duration;
 
 use agent_core::delegation::identity::Identity;
@@ -17,9 +5,7 @@ use agent_core::delegation::lifecycle::RunState;
 use agent_core::event::Usage;
 use agent_kit::store::delegation::WorkerRow;
 
-/// The record's message: one fixed text, so the journal can be searched for it.
 pub(super) const MESSAGE: &str = "delegated run ended";
-/// The longest model name the record carries.
 const MAX_MODEL_BYTES: usize = 128;
 
 /// The fields of one run's record.
@@ -30,13 +16,11 @@ pub(super) struct RunEndFields {
     pub requested_model: Option<String>,
     pub effective_model: Option<String>,
     pub task_mode: Option<String>,
-    /// `completed`, `failed` or `interrupted`.
     pub outcome: String,
     pub duration_ms: Option<u64>,
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub result_bytes: usize,
-    /// No result, or one of whitespace only.
     pub result_empty: bool,
 }
 
@@ -46,8 +30,7 @@ fn model_field(value: Option<&String>) -> Option<String> {
     Some(agent_core::delegation::error::truncate_bytes(&safe, MAX_MODEL_BYTES).to_owned())
 }
 
-/// The record for a run of the worker `row` that ended as `outcome` after `elapsed`, with
-/// `usage` and `result` as the run's end reported them. Pure: everything is passed in.
+/// Builds the log fields for a run of `row` that ended as `outcome`.
 pub(super) fn fields(
     row: &WorkerRow,
     outcome: RunState,
@@ -76,8 +59,7 @@ pub(super) fn fields(
     }
 }
 
-/// Writes the record: the journal's identifier is the app's, each field its own (`F_DRIVER`,
-/// `F_OUTCOME`, …), and a field with no value is left out.
+/// Writes the record.
 pub(super) fn log(f: &RunEndFields) {
     tracing::info!(
         driver = %f.driver,

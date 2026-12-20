@@ -1,23 +1,15 @@
-//! Pure configuration and request policy for the Local runner.
-
 use serde::{Deserialize, Serialize};
 
 use crate::local_mcp::McpServerConfig;
 
-/// Maximum setup frame ([`LocalLaunchContext`]), checked by [`LocalLaunchContext::validate`].
 pub const MAX_SETUP_BYTES: usize = 2 * 1024 * 1024;
 
-/// Maximum stdin command line, including its newline. It fits exactly a prompt carrying
-/// [`crate::attachment::MAX_PER_MESSAGE`] images at the largest stored size
-/// ([`MAX_PROMPT_IMAGE_BYTES`]: 5,242,880 bytes of base64 each, 26,214,400 for five), plus 1 MiB
-/// for its text and each image's ref and path. Every other command is far smaller.
 pub const MAX_COMMAND_BYTES: usize =
     crate::attachment::MAX_PER_MESSAGE * MAX_PROMPT_IMAGE_BYTES.div_ceil(3) * 4 + 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct InstructionSettings {
-    /// Additional files, in priority order. The native XDG file is always considered first.
     pub global_files: Vec<String>,
     pub discover_ancestors: bool,
     pub claude_fallback: bool,
@@ -150,7 +142,6 @@ impl LocalDefaults {
                 .budget
                 .clone()
                 .unwrap_or_else(|| self.budget.clone()),
-            // Selection order is user priority order, independent of definition order.
             mcp_servers: options
                 .mcp_server_ids
                 .iter()
@@ -162,7 +153,7 @@ impl LocalDefaults {
     }
 }
 
-/// An immutable generation snapshot delivered on stdin, never on the command line.
+/// An immutable generation snapshot delivered on stdin.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LocalLaunchContext {
@@ -172,8 +163,7 @@ pub struct LocalLaunchContext {
 }
 
 impl LocalLaunchContext {
-    /// A delegated child's context: its profile's instructions and budget, and no MCP server
-    /// (a child uses no server but agent-terminal's own delegation tools).
+    /// Returns the context of a delegated child.
     pub fn for_delegated_child(self) -> Self {
         Self {
             mcp_servers: Vec::new(),
@@ -181,7 +171,7 @@ impl LocalLaunchContext {
         }
     }
 
-    /// [`Self::validate`], and no MCP server: what a supervised runner accepts.
+    /// Validates for a supervised runner: [`Self::validate`], and no MCP server.
     pub fn validate_for_child(&self) -> Result<(), String> {
         self.validate()?;
         if !self.mcp_servers.is_empty() {
@@ -234,7 +224,7 @@ impl InstructionScope {
     }
 }
 
-/// Source metadata is safe to retain in diagnostics; the document itself is not.
+/// Metadata about where an instruction came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstructionSource {
     pub path: String,
@@ -269,17 +259,13 @@ impl InstructionDocument {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct InstructionSnapshot {
     pub documents: Vec<InstructionDocument>,
-    /// The app's own note on this session's part in delegation, after its policy and before
-    /// every document. Never read from a file.
     pub delegation: Option<DelegationRole>,
 }
 
 /// What a Local session is in delegation, as its system message says it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DelegationRole {
-    /// A root whose delegation tools are offered.
     Root,
-    /// A supervised child: its task comes from a parent agent.
     Child,
 }
 
@@ -317,7 +303,7 @@ impl InstructionSnapshot {
     }
 }
 
-/// Application policy precedes global instructions, then root-to-folder project instructions.
+/// Composes the system message from policy and instructions.
 pub fn compose_system(
     cwd: &str,
     mode: crate::adapter::Mode,
@@ -343,7 +329,6 @@ pub fn compose_system(
         out.push_str("Optional MCP tools use the exact advertised aliases; never infer a server or route from an alias or argument. Only selected, enabled, allowlisted tools with valid arguments may run. Read-only status and approval are separate; server annotations grant no authority. Accept edits grants no MCP containment exemption. MCP calls require approval unless configured or remembered for the reviewed revisions, or in dangerous permissive mode. Bypass skips prompts only; eligibility, validation and budgets still apply.\n");
     }
     for document in &snapshot.documents {
-        // JSON-quoted paths cannot forge a new scope label with a newline in a filename.
         out.push_str(&format!(
             "\nInstruction source ({}, path {:?}):\n{}\nEnd instruction source.\n",
             document.source.scope.label(),
@@ -354,9 +339,7 @@ pub fn compose_system(
     crate::redact::redact(&out)
 }
 
-/// Without a model tokenizer, estimate one token per two serialized UTF-8 bytes, plus eight
-/// tokens per message. This deliberately counts JSON escaping, tool arguments and reasoning.
-/// It is conservative for typical prose/code, not a guarantee for every model tokenizer.
+/// Returns the estimated token count for a number of bytes and messages.
 pub fn estimated_tokens(bytes: usize, messages: usize) -> usize {
     bytes.div_ceil(2).saturating_add(messages.saturating_mul(8))
 }
@@ -369,7 +352,6 @@ const MIN_RESULT_BYTES: usize = 128;
 #[derive(Debug, Clone)]
 pub struct SchemaCandidate {
     pub tool: crate::local_mcp::ResolvedTool,
-    /// Saved server selection order; tool identity breaks ties deterministically.
     pub priority: usize,
 }
 
@@ -419,8 +401,7 @@ impl ContextBudget {
     }
 }
 
-/// Where each exchange begins: at every user message but one the runner added inside a turn
-/// (`ChatMessage::continues_exchange`), which stays part of the exchange it follows.
+/// Returns where each exchange begins.
 pub fn exchange_starts(messages: &[crate::local_agent::ChatMessage]) -> Vec<usize> {
     let mut starts: Vec<_> = messages
         .iter()
@@ -439,8 +420,7 @@ fn encoded_len(value: &impl Serialize) -> Result<usize, String> {
         .map_err(|_| "Cannot serialize the Local request.".into())
 }
 
-/// Built-ins first, then the app's delegation tools in their fixed order, then MCP tools by
-/// server priority.
+/// Returns the sort key that orders schemas.
 fn schema_key(candidate: &SchemaCandidate) -> (u8, usize, &str, &str) {
     use crate::local_mcp::ToolIdentity;
     match &candidate.tool.identity {
@@ -461,12 +441,8 @@ fn schema_key(candidate: &SchemaCandidate) -> (u8, usize, &str, &str) {
 /// What a run of messages adds to a request.
 #[derive(Debug, Clone, Copy, Default)]
 struct Cost {
-    /// JSON bytes, each image as its sizing part ([`crate::local_agent::ImageForm::Sizing`]),
-    /// plus one separator per message.
     bytes: usize,
-    /// Estimated image tokens ([`crate::local_agent::image_tokens`]).
     image_tokens: usize,
-    /// Image data URL bytes ([`crate::local_agent::image_data_url_len`]).
     image_bytes: usize,
 }
 
@@ -504,17 +480,11 @@ fn messages_cost(messages: &[crate::local_agent::ChatMessage]) -> Result<Cost, S
     })
 }
 
-/// The largest stored image the app sends, in bytes: its attachment store's cap.
 pub const MAX_PROMPT_IMAGE_BYTES: usize = 3_932_160;
 
-/// The most image data one request may carry, in bytes of data URLs: a message's
-/// [`crate::attachment::MAX_PER_MESSAGE`] images at the largest stored size
-/// ([`MAX_PROMPT_IMAGE_BYTES`], about 26 MB of base64), with room left for older ones. Apart
-/// from [`MAX_REQUEST_BYTES`], which bounds the rest of the request.
 pub const MAX_IMAGE_REQUEST_BYTES: usize = 32 * 1024 * 1024;
 
-/// [`plan_request_with`], sending only the image bytes the messages already hold: any other
-/// image goes as its placeholder.
+/// Plans a request, sending only the image bytes the messages already hold.
 pub fn plan_request(
     model: &str,
     system: &str,
@@ -525,15 +495,7 @@ pub fn plan_request(
     plan_request_with(model, system, candidates, history, budget, &mut |_| None)
 }
 
-/// Select complete schemas, then newest whole exchanges. The current exchange must fit, its
-/// images included: they are never left out. An older exchange that no longer fits with its
-/// images is sent with each image as its placeholder text before it is dropped, and so is
-/// every exchange older than it. Each image costs [`crate::local_agent::image_tokens`] of the
-/// input allowance, and its data URL counts against [`MAX_IMAGE_REQUEST_BYTES`].
-///
-/// `resolve` gives the base64 of a kept image whose bytes the message does not hold (a
-/// replayed one, read back from its blob); `None` sends its placeholder instead. It is asked
-/// only about images the plan keeps.
+/// Plans a request by selecting schemas, then the newest whole exchanges.
 pub fn plan_request_with(
     model: &str,
     system: &str,
@@ -566,7 +528,6 @@ pub fn plan_request_with(
         let bytes = encoded_len(&candidate.tool.schema)?;
         let proposed_payload = schema_payload_bytes + bytes + usize::from(!schemas.is_empty());
         let static_cost = system_bytes + 2 + proposed_payload;
-        // Adding the tools member contributes its key/array punctuation and whole schemas.
         let cost = empty_bytes + ",\"tools\":[]".len() + proposed_payload;
         let fits = bytes <= MAX_SCHEMA_BYTES
             && static_cost <= budget.static_context_bytes
@@ -616,8 +577,6 @@ pub fn plan_request_with(
     };
     let mut count = 1;
     let mut keep_from = history.len();
-    // Once an exchange goes without its images, every older one does too: messages from
-    // `keep_from` up to this index are sent with placeholders.
     let mut strip_before = 0;
     let starts = exchange_starts(history);
     let mut end = history.len();
@@ -681,7 +640,6 @@ pub fn plan_request_with(
     }
     let body = schema_request(model, &messages, &schemas, budget.response_tokens);
     let request_bytes = encoded_len(&body)?;
-    // The resolver's bytes are the size each ref names; a hard ceiling all the same.
     if request_bytes > MAX_REQUEST_BYTES.saturating_add(MAX_IMAGE_REQUEST_BYTES) {
         return Err(budget.failure("the request's images exceed their byte ceiling"));
     }
@@ -698,9 +656,7 @@ pub fn plan_request_with(
     })
 }
 
-/// Reserve the complete assistant call record and a bounded result for every call before any
-/// dispatch. All old exchanges may be dropped, but the active exchange is indivisible, its
-/// images included.
+/// Reserves room for a call batch's assistant record and results.
 pub fn reserve_batch(
     model: &str,
     system: &str,
@@ -739,7 +695,6 @@ pub fn reserve_batch(
         .flat_map(|m| &m.images)
         .map(|image| image_tokens(&image.meta))
         .sum();
-    // Worst-case JSON escaping uses six bytes per result byte (e.g. control characters).
     let token_bytes = budget
         .input_allowance()
         .saturating_sub(messages.len() * 8)
@@ -753,7 +708,6 @@ pub fn reserve_batch(
     Ok(per_result)
 }
 
-/// Every mode, for [`reserve_batch_for_any_mode`].
 const EVERY_MODE: [crate::adapter::Mode; 4] = [
     crate::adapter::Mode::Ask,
     crate::adapter::Mode::AcceptEdits,
@@ -770,11 +724,7 @@ fn every_mode_is_listed(mode: crate::adapter::Mode) {
     }
 }
 
-/// [`reserve_batch`] that holds whatever mode the next request is planned in: the user may
-/// change the mode while the calls run, and the next request then carries that mode's policy
-/// text and built-in schemas. The least room any mode leaves is reserved, so the results always
-/// fit. `schemas` are those this request advertised; each mode's own built-in schemas take the
-/// place of the built-in ones among them, and the rest (MCP tools) are kept.
+/// Reserves room for a call batch whichever mode the next request is planned in.
 pub fn reserve_batch_for_any_mode(
     model: &str,
     cwd: &str,
@@ -891,8 +841,7 @@ mod tests {
         }
     }
 
-    /// Delegation schemas come after the built-ins and before MCP tools, and one that does not
-    /// fit is left out (and said), never failing the request as a built-in would.
+    /// Tests that delegation schemas rank after built-ins and can be left out.
     #[test]
     fn delegation_schemas_rank_after_builtins_and_are_excludable() {
         use crate::delegation::ToolName;
@@ -965,8 +914,6 @@ mod tests {
             ],
             delegation: None,
         };
-        // The app's delegation note comes after its policy and before every document, only
-        // with tools.
         for role in [DelegationRole::Root, DelegationRole::Child] {
             let noted = InstructionSnapshot {
                 delegation: Some(role),
@@ -1092,9 +1039,7 @@ mod tests {
             .contains("current exchange"));
     }
 
-    /// The runner's nudge belongs to the exchange it follows: under a tight budget the plan
-    /// keeps the prompt, its tool results and the reasoning-only reply with it, and drops only
-    /// older exchanges; never the nudge alone.
+    /// Tests that a nudge is planned with its exchange.
     #[test]
     fn a_nudge_is_planned_with_its_exchange_never_alone() {
         let budget = ContextBudget::default();
@@ -1135,12 +1080,10 @@ mod tests {
         assert_eq!(sent[3]["content"], "what the tool found");
         assert_eq!(sent[5]["content"], "State your answer.");
         assert!(sent[5].get("continues_exchange").is_none(), "never sent");
-        // Too large with it: the turn fails rather than send the nudge without its exchange.
         history[2].content = "é".repeat(50_000);
         assert!(plan_request("m", "system", &[], &history, &budget)
             .unwrap_err()
             .contains("current exchange"));
-        // Never kept on disk either: read back, it is an ordinary message.
         let saved = serde_json::to_string(&nudge).unwrap();
         assert!(!saved.contains("continues_exchange"));
     }
@@ -1191,7 +1134,6 @@ mod tests {
         let snapshot = InstructionSnapshot::default();
         let history = vec![ChatMessage::new("user", "read"), assistant_calls(1, 100, 0)];
         let schemas_of = |mode| -> Vec<_> { tools_for(mode).iter().map(|t| t.schema()).collect() };
-        // Planned in Plan mode, which offers the fewest tools.
         let planned = schemas_of(Mode::Plan);
         let plan_only = reserve_batch(
             "m",
@@ -1205,7 +1147,6 @@ mod tests {
             reserve_batch_for_any_mode("m", "/w", &snapshot, true, &planned, &history, &budget)
                 .unwrap();
         assert!(cap < plan_only, "{cap} {plan_only}");
-        // The user widens to Bypass while the call runs: the next request still carries it.
         let mut with_results = history.clone();
         with_results.push(ChatMessage::tool_result(
             &history[1].tool_calls[0].id,
@@ -1228,7 +1169,6 @@ mod tests {
         .unwrap();
         assert_eq!(next.history_start, 0, "the whole exchange is sent");
         assert!(next.input_tokens <= next.input_allowance);
-        // Reserved for Plan alone, the same result would not have fitted.
         with_results.pop();
         with_results.push(ChatMessage::tool_result(
             &history[1].tool_calls[0].id,
@@ -1271,7 +1211,6 @@ mod tests {
     }
 
     fn image_budget() -> ContextBudget {
-        // 14336 tokens of input: two messages of five 1600-token images do not fit together.
         ContextBudget {
             context_tokens: 16384,
             response_tokens: 1024,
@@ -1298,7 +1237,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(resolved.len(), 2, "each kept image is resolved once");
-        // Two images of 1000 tokens, and the sizing parts' few bytes.
         assert!(plan.input_tokens >= text.input_tokens + 2000);
         assert!(plan.input_tokens < text.input_tokens + 2100);
         let parts = plan.body["messages"][1]["content"]
@@ -1307,14 +1245,12 @@ mod tests {
             .clone();
         assert_eq!(parts[0]["image_url"]["url"], "data:image/png;base64,QUJD");
         assert_eq!(parts[2], json!({"type": "text", "text": "hi"}));
-        // A blob that cannot be read goes as its placeholder.
         let missing =
             plan_request("m", "p", &[], &[with_images("hi", 1, 10, 10)], &budget).unwrap();
         assert_eq!(
             missing.body["messages"][1]["content"][0],
             json!({"type": "text", "text": "[image: hi-0.png]"})
         );
-        // A batch reservation leaves room for the active exchange's images.
         let schemas = vec![Tool::ReadFile.schema()];
         let calls = assistant_calls(1, 10, 0);
         let plain = reserve_batch(
@@ -1354,8 +1290,6 @@ mod tests {
         .unwrap();
         assert_eq!(plan.history_start, 0, "no exchange is dropped");
         let sent = plan.body["messages"].as_array().unwrap();
-        // The newest message keeps its images; every older one goes with placeholders, even
-        // the oldest one whose tiny image alone would have fitted.
         assert_eq!(sent[5]["content"].as_array().unwrap().len(), 6);
         assert_eq!(
             sent[3]["content"],
@@ -1367,7 +1301,6 @@ mod tests {
             "{asked:?}"
         );
         assert!(plan.input_tokens <= plan.input_allowance);
-        // Too tight for even the placeholders of the old exchange: it is dropped.
         let tight = ContextBudget {
             context_tokens: 10_752,
             ..image_budget()
@@ -1376,7 +1309,6 @@ mod tests {
         long[2].content = "x".repeat(1000);
         let plan = plan_request("m", "p", &[], &long, &tight).unwrap();
         assert_eq!(plan.history_start, 4);
-        // The newest message's images are never left out: too many fail the turn.
         let error =
             plan_request("m", "p", &[], &[with_images("new", 9, 4000, 3000)], &budget).unwrap_err();
         assert!(

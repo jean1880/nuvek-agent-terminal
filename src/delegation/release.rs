@@ -1,16 +1,9 @@
-//! Letting go of what a closed worker or a closed thread's tree held in memory. The store keeps
-//! everything: a closed worker's transcript stays readable, and a thread opened again is
-//! restored from it.
-
 use super::supervisor::{Supervisor, WorkerRt};
 use agent_core::delegation::WorkerId;
 
 impl Supervisor {
-    /// Releases what `root`'s tree no longer needs. Nothing while a revocation is being
-    /// committed, and nothing of a worker whose process has not been seen to exit, so it is
-    /// called again as each of those ends.
+    /// Releases what `root`'s tree no longer needs.
     pub(super) fn release_closed(&self, root: &WorkerId) {
-        // Sessions are dropped with no borrow held: dropping one reaches back into the runtime.
         let mut sessions = Vec::new();
         {
             let mut state = self.state.borrow_mut();
@@ -69,7 +62,6 @@ impl Supervisor {
                     state.deferred.remove(id);
                     state.delivery_holds.remove(id);
                     state.controls.retain(|_, c| &c.worker != id);
-                    // Its fence stays: work still in flight from before the close is void.
                 }
             }
         }

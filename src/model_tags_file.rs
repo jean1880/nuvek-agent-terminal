@@ -1,12 +1,3 @@
-//! The model tag files, read off the main thread and cached until a file's modification time or
-//! size changes. Two files are read: the shared tag file (`TerminalConfig::model_tags_path`, by
-//! default `~/.config/agent-terminal/model-tags.json`, authored elsewhere) and the user's own
-//! (`TerminalConfig::user_model_tags_path`, by default `model-tags.user.json` beside it, written
-//! only by the app). Parsing is [`agent_core::model_tags::parse`]. The layers stack user over
-//! shared file over the built-in tags ([`agent_core::model_tags::built_in`]), so every install has
-//! tags: a missing file is not worth a word, and a refused one is never an error to the caller,
-//! only a reason (`status`) the layers below it apply alone.
-
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -22,12 +13,10 @@ use gtk4::gio;
 #[derive(Debug, Clone, Default)]
 pub struct TagsState {
     pub tags: Option<Arc<ModelTags>>,
-    /// Why a tag file is not in `tags` (the layers below it apply alone); `None` when each one
-    /// is, or there is none.
     pub status: Option<String>,
 }
 
-/// One tag file as read: its tags (none when it is missing or refused) and why it was refused.
+/// One tag file as read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Layer {
     pub tags: Option<ModelTags>,
@@ -43,16 +32,15 @@ impl Layer {
     }
 }
 
-/// One look at a file: `Unchanged` when its stamp is `known`.
+/// One look at a file.
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant)] // a short-lived value, matched at once
+#[allow(clippy::large_enum_variant)]
 pub enum Reading {
     Unchanged,
     Loaded(Option<Stamp>, Layer),
 }
 
-/// Blocking: stats `path` and, unless its stamp is `known`, reads and parses it. `what` names the
-/// file in a refusal ("model tag file", "user tag file").
+/// Reads and parses the file at `path` unless its stamp is `known`.
 pub fn read(path: &Path, known: Option<Stamp>, what: &str) -> Reading {
     let (file, stamp) = match fsutil::open_regular(path) {
         Ok(opened) => opened,
@@ -75,8 +63,7 @@ pub fn read(path: &Path, known: Option<Stamp>, what: &str) -> Reading {
     Reading::Loaded(Some(stamp), layer)
 }
 
-/// The shared file's tags over the built-in ones, and the user's over both. `status` joins the
-/// reasons a file was refused.
+/// Combines the shared file's tags over the built-in ones and the user's over both.
 pub fn combine(file: &Layer, user: &Layer) -> TagsState {
     let base = built_in();
     let shared = match file.tags.clone() {
@@ -98,7 +85,7 @@ pub fn combine(file: &Layer, user: &Layer) -> TagsState {
     }
 }
 
-/// Blocking: both files read now, combined (the headless commands and tests).
+/// Reads and combines both files now.
 pub fn load_now(file: &Path, user: &Path) -> TagsState {
     let layer = |path: &Path, what: &str| match read(path, None, what) {
         Reading::Loaded(_, layer) => layer,
@@ -126,8 +113,7 @@ pub struct TagsCache {
 }
 
 impl TagsCache {
-    /// The combined tags: each file re-read off the main thread only when it changed since the
-    /// last call.
+    /// Returns the combined tags, re-reading a file only when it changed.
     pub async fn current(&self, file: PathBuf, user: PathBuf) -> TagsState {
         let last = self.last.borrow().clone();
         let same = last
@@ -156,7 +142,6 @@ impl TagsCache {
         };
         let file_now = resolve(file_reading, cached_file, known.0);
         let user_now = resolve(user_reading, cached_user, known.1);
-        // Nothing moved (a file that is not there never has a stamp to match): the same parse.
         if let Some(c) = same {
             if c.file == file_now && c.user == user_now {
                 return c.state.clone();
@@ -239,9 +224,7 @@ mod tests {
         assert_eq!(big.status.as_deref(), Some("model tag file is too large"));
     }
 
-    /// User over file over built-in: the user's entry for a model beats the shared file's, a
-    /// refused user file leaves the shared one in force and says so, and a Local entry never
-    /// catches a vendor model.
+    /// Checks that the user's file goes over the shared one over the built-in.
     #[test]
     fn the_users_file_goes_over_the_shared_one_over_the_built_in_tags() {
         use agent_core::adapter::Driver;
@@ -297,7 +280,6 @@ mod tests {
             .as_deref()
             .is_some_and(|s| s.starts_with("user tag file refused: not valid JSON")));
 
-        // Both refused: both reasons, within the wire bound.
         std::fs::write(&file, "also not json").expect("write");
         let both = load_now(&file, &user).status.expect("status");
         assert!(both.contains("model tag file") && both.contains("; user tag file"));
@@ -317,14 +299,12 @@ mod tests {
             let second = ctx.block_on(cache.current(path.clone(), user.clone()));
             let (a, b) = (first.tags.expect("a"), second.tags.expect("b"));
             assert!(Arc::ptr_eq(&a, &b), "unchanged: the cached parse");
-            // Another size is another version, whatever the clock's granularity.
             std::fs::write(&path, V1.replace("writes code", "writes more code")).expect("write");
             let third = ctx.block_on(cache.current(path.clone(), user.clone()));
             assert_eq!(
                 third.tags.expect("c").vocabulary["code"],
                 "writes more code"
             );
-            // The user's file appearing is seen, and the shared file is not parsed again.
             std::fs::write(
                 &user,
                 r#"{"version": 1, "models": [{"match": "*opus*", "tier": "fast"}]}"#,
@@ -343,7 +323,6 @@ mod tests {
             let gone = ctx.block_on(cache.current(path.clone(), user.clone()));
             assert_eq!(gone.tags.as_deref(), Some(&built_in()));
             assert_eq!(gone.status, None);
-            // Another path is not the cached one's reading.
             std::fs::write(&path, V1).expect("write");
             let moved = ctx.block_on(cache.current(path.clone(), dir.path().join("other.json")));
             assert!(moved.tags.is_some());

@@ -1,32 +1,3 @@
-//! Claude Code adapter: `claude --input-format stream-json` plus the control protocol.
-//!
-//! A pure, sans-I/O state machine. The wire facts come from probes of the real CLI
-//! and are replayed against the recordings in `tests/fixtures/claude-*.ndjson`.
-//!
-//! Frames are read as untyped [`serde_json::Value`]s, so a field the CLI adds or drops never
-//! aborts the stream: anything this adapter does not map becomes [`Event::Unknown`] with the whole
-//! frame in `raw`. The first envelope produced from a frame carries it as `raw` (once, not per
-//! envelope, so the store keeps one copy).
-//!
-//! Known limits (each with its upgrade path):
-//! - Assistant snapshots carry no block index. The adapter numbers them per message in arrival
-//!   order, which matches the stream indices while the CLI sends one snapshot per block. If it
-//!   ever batches blocks, switch to matching on block type and content.
-//! - The `seen` dedup set is capped at [`SEEN_CAP`] entries and then cleared; a replay older than
-//!   that window would be shown twice.
-//! - `ApprovalResolved` is only emitted for approvals the CLI cancels or that die with the
-//!   process. The CLI never acknowledges an answer, so the session resolves the card itself once
-//!   the answer is written (`ChatSession::respond_approval`).
-//! - A backgrounded sub-agent (`task_started` with `is_backgrounded`, or an `Agent` result whose
-//!   metadata says `async_launched`) stays open past its launch result and its turn's `result`
-//!   and completes on `task_notification`. The per-turn snapshot numbering is reset by the
-//!   parent's `result`; a sub-agent message split across frames on either side of it would
-//!   reuse a block index. Upgrade path: key `snap_counts` cleanup by parent.
-//! - A sub-agent continued with `SendMessage` runs again on its first `Agent` card, but only
-//!   when this process saw that call (`agent_items`). Continued from a new process, the task
-//!   is started under the `SendMessage` call, which then stands in for it as before. Upgrade
-//!   path: read the first call from the transcript the session resumed.
-
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{json, Map, Value};
@@ -43,7 +14,6 @@ use crate::event::{
     ResponseCapability, StreamKind, TurnState, Usage,
 };
 
-/// Dedup window for replayed frames (see the module notes).
 const SEEN_CAP: usize = 20_000;
 
 /// An unanswered `can_use_tool` request.
@@ -58,9 +28,7 @@ struct PendingApproval {
 #[derive(Debug, Clone)]
 struct Block {
     item: String,
-    /// Tool blocks finish on their `tool_result`; text and thinking blocks on `content_block_stop`.
     tool: bool,
-    /// A thinking block: its stop says whether its reasoning was shared ([`Event::Reasoning`]).
     reasoning: bool,
 }
 
@@ -70,93 +38,48 @@ pub struct ClaudeAdapter {
     caps: Capabilities,
     counter: u64,
     init_id: Option<String>,
-    /// The process answered `init_id` with success ([`Adapter::handshake_answered`]).
     init_answered: bool,
     session_started: bool,
     model: Option<String>,
     turn_open: bool,
     interrupt_pending: bool,
-    // Commands: the bare init names are replaced by the richer `commands_changed` list.
     commands: Vec<AgentCommand>,
     commands_seen: bool,
     init_seen: bool,
     skills: Vec<String>,
     terminal_only: Vec<String>,
-    // Streaming bookkeeping, keyed by parent tool use (None = main thread).
     msg_ids: HashMap<Option<String>, String>,
     blocks: HashMap<(Option<String>, u64), Block>,
     snap_counts: HashMap<String, u64>,
     started_items: HashSet<String>,
     open_items: Vec<String>,
-    /// Thinking items that received any text: one that closes without is
-    /// [`ReasoningState::Unavailable`] (Claude sends a signature-only block when it withholds
-    /// its thinking, as it does without `--thinking-display summarized`).
     reasoning_shared: HashSet<String>,
-    /// Backgrounded sub-agents (`Agent` tool uses) still running: they outlive the turn that
-    /// launched them and finish on their `task_notification`.
     background: HashSet<String>,
-    /// Items opened inside a backgrounded sub-agent, mapped to that sub-agent's tool-use id.
     background_children: HashMap<String, String>,
-    /// The running background tasks last reported (`background_tasks_changed`).
     tasks: Vec<BackgroundTask>,
-    /// The task list last announced (`Event::BackgroundTasks`), which also carries the
-    /// backgrounded sub-agents `tasks` lacks.
     announced: Vec<BackgroundTask>,
-    /// Background task id → the tool call that started it (`task_started`).
     task_tools: HashMap<String, String>,
-    /// Shell calls that launch an agent (`cross-agent codex …`, `claude -p …`), by tool-use id:
-    /// backgrounded, their task is listed as the sub-agent it is, not as a shell command.
     shell_agents: HashMap<String, crate::agent_command::AgentCommand>,
-    /// Sub-agent task id (its `agentId`) → the `Agent` call that first ran it. A continuation
-    /// (`SendMessage` to that id) restarts the same task under the `SendMessage` call's id, but
-    /// its steps nest under the original call, so the original card is the one that runs again.
-    /// Kept past the task list (a continuation comes after the task ended) and past an exit: the
-    /// next process resumes the same session (a mode or model restart), and a
-    /// sub-agent it continues is still the one on that card.
     agent_items: HashMap<String, String>,
-    /// Open `Agent` calls. A sub-agent task started under any other open call (a `SendMessage`
-    /// continuing a sub-agent whose first call this adapter never saw) makes that call its card.
     agent_calls: HashSet<String>,
-    /// Sub-agent tool-use id → the model last reported for it ([`Event::SubagentModel`]).
     subagent_models: HashMap<String, String>,
     seen: HashSet<String>,
-    // Requests in flight.
     pending: HashMap<String, PendingApproval>,
     pending_controls: HashSet<String>,
     context_requests: HashSet<String>,
-    /// `get_usage` requests in flight, whose replies also become `QuotaUpdated`.
     usage_requests: HashSet<String>,
-    /// `set_permission_mode` requests in flight: Claude's success reply is the only sign the mode
-    /// changed, so it becomes `ModeChanged` (without it the picker snapped back on the next
-    /// status refresh).
     mode_requests: HashMap<String, Mode>,
-    /// Model controls await acknowledgement; request order prevents a delayed reply from
-    /// replacing a newer successfully selected model.
     model_requests: HashMap<String, (u64, String)>,
     model_ack_order: u64,
     outbox: Outbox,
-    /// The permission mode Claude last reported in `init` (it changes it itself too, as when
-    /// a plan is accepted).
     mode: Option<Mode>,
-    /// `--effort` of the running process (set by `argv`, which takes `&self`).
     current_effort: std::cell::RefCell<Option<String>>,
-    /// The prepared child binding owns the restricted permission/tool arguments.
     child: bool,
-    /// The `total_cost_usd` of the last `result` frame: Claude's total for the life of its
-    /// process, so a turn's own cost is the step from it. Forgotten when the process exits.
     last_total_cost: Option<f64>,
-    /// The process being launched resumes a session, which may start its total from what the
-    /// session already cost. Its first total is then only a base (no cost is reported for it),
-    /// and later turns report the step from it. Set by `argv`, which takes `&self`; a fresh
-    /// launch reports its first total in full.
     resume_base_pending: std::cell::Cell<bool>,
-    /// How the running process is paid for, from what it said of itself: its `init` frame's
-    /// `apiKeySource`, and its `initialize` reply's `apiProvider` and `subscriptionType`
-    /// ([`crate::spend::claude_billing`]). Forgotten when the process exits.
     api_key_source: Option<String>,
     api_provider: Option<String>,
     plan: Option<String>,
-    /// The extra usage last reported ([`Event::ExtraUsageUpdated`]), so a repeat says nothing.
     extra_usage: Option<crate::event::ExtraUsage>,
 }
 
@@ -228,8 +151,7 @@ impl ClaudeAdapter {
         json!({"type": "control_request", "request_id": id, "request": request}).to_string()
     }
 
-    /// [`Event::SubagentModel`] for sub-agent `id`, the first time `model` is reported for it and
-    /// on a change. Claude's `<synthetic>` placeholder and a blank are no model.
+    /// Returns the sub-agent model event when a model is first reported or changes.
     fn subagent_model(&mut self, id: &str, model: Option<&str>) -> Option<Envelope> {
         let model = model
             .map(str::trim)
@@ -249,7 +171,7 @@ impl ClaudeAdapter {
         )
     }
 
-    /// First sighting of `key` returns true; a replay returns false.
+    /// Returns whether `key` is seen for the first time.
     fn first_time(&mut self, key: String) -> bool {
         if self.seen.len() >= SEEN_CAP {
             self.seen.clear();
@@ -262,9 +184,7 @@ impl ClaudeAdapter {
         self.open_items.push(id.to_owned());
     }
 
-    /// [`open_item`](Self::open_item) for an item nested under `parent`: an item inside a
-    /// backgrounded sub-agent (at any depth) is remembered as that sub-agent's, so the parent
-    /// turn's end does not settle it.
+    /// Opens an item nested under `parent`, remembering backgrounded sub-agent children.
     fn open_child(&mut self, id: &str, parent: Option<&str>) {
         self.open_item(id);
         let Some(parent) = parent else {
@@ -284,23 +204,12 @@ impl ClaudeAdapter {
         self.open_items.retain(|i| i != id);
     }
 
-    /// Whether `id` belongs to a backgrounded sub-agent (the `Agent` call itself or anything
-    /// inside it).
+    /// Returns whether `id` belongs to a backgrounded sub-agent.
     fn in_background(&self, id: &str) -> bool {
         self.background.contains(id) || self.background_children.contains_key(id)
     }
 
-    // ----- background sub-agents -----
-
-    /// `task_started`: a backgrounded `Agent` call stays open past its immediate "launched"
-    /// tool result. A foreground one keeps the usual tool-result completion, and so does a
-    /// backgrounded shell command (its "running in background" result is its answer; the
-    /// task list says it is still running). The tool-use id also fills in the task list,
-    /// which may have shown the task first.
-    ///
-    /// A sub-agent task this process already ran (continued with `SendMessage`, or started
-    /// again after its notification) belongs to its first `Agent` call: that card runs again,
-    /// and the `SendMessage` call completes on its own result like any tool.
+    /// Handles `task_started`, keeping a backgrounded `Agent` call open.
     fn task_started(&mut self, v: &Value) -> Vec<Envelope> {
         let mut out = self.task_started_cards(v);
         out.extend(self.tasks_changed_event());
@@ -330,8 +239,6 @@ impl ClaudeAdapter {
             .cloned();
         let mut out = Vec::new();
         match &known {
-            // Its card was closed by its notification: it runs again until the next one, which
-            // is the only thing left that can close it.
             Some(item) if !self.open_items.contains(item) => {
                 self.open_item(item);
                 self.background.insert(item.clone());
@@ -346,13 +253,10 @@ impl ClaudeAdapter {
                 );
             }
             Some(_) => {}
-            // The first start of a sub-agent whose call is on screen names its card.
             None if agent && self.open_items.iter().any(|i| i == tool) => {
                 if let Some(task) = task {
                     self.remember_agent(task, tool);
                 }
-                // A continuation of a sub-agent this adapter never saw start (one from before
-                // the app was restarted): the `SendMessage` call stands in as its card.
                 if self.agent_calls.insert(tool.to_owned()) {
                     out.push(
                         Envelope::new(Event::ItemStarted {
@@ -383,7 +287,7 @@ impl ClaudeAdapter {
         out
     }
 
-    /// Remember `item` as the card of sub-agent task `task`, unless one already is.
+    /// Remembers `item` as the card of sub-agent task `task`.
     fn remember_agent(&mut self, task: &str, item: &str) {
         if self.agent_items.contains_key(task) {
             return;
@@ -416,14 +320,7 @@ impl ClaudeAdapter {
         self.shell_agents.insert(id.to_owned(), launch);
     }
 
-    /// The task list as shown: a shell task whose call launched an agent is that sub-agent,
-    /// named as its card is (Claude's description of it is whatever the call said, even a log
-    /// line).
-    ///
-    /// A backgrounded sub-agent the task list does not carry (Claude's list is the usual
-    /// source, but a sub-agent known only from `task_started` or its launch result is still
-    /// running) is listed under an id of its own, so whatever counts running tasks, such as the
-    /// idle pause of a delegated worker, counts it too.
+    /// Returns the task list as shown, naming shell-launched sub-agents by their card.
     fn shown_tasks(&self) -> Vec<BackgroundTask> {
         let listed = |item: &str| {
             self.tasks.iter().any(|t| {
@@ -467,7 +364,7 @@ impl ClaudeAdapter {
             .collect()
     }
 
-    /// `background_tasks_changed`: the full list of running background tasks.
+    /// Reads `background_tasks_changed`: the full list of running background tasks.
     fn background_tasks(&mut self, v: &Value) -> Vec<Envelope> {
         let tasks: Vec<BackgroundTask> = array_of(v, "tasks")
             .iter()
@@ -481,7 +378,6 @@ impl ClaudeAdapter {
                 })
             })
             .collect();
-        // Forget the tool ids of tasks that ended.
         self.task_tools.retain(|task, _| {
             tasks.iter().any(|t| t.id == *task) || !self.tasks.iter().any(|t| t.id == *task)
         });
@@ -492,9 +388,7 @@ impl ClaudeAdapter {
         self.tasks_changed_event().into_iter().collect()
     }
 
-    /// `task_notification`: a backgrounded sub-agent finished. Its item completes with the
-    /// notification's summary; anything still open inside it never got a result. A continued
-    /// sub-agent's notification names the `SendMessage` call; its card is the first `Agent` call.
+    /// Handles `task_notification`, completing a backgrounded sub-agent's item.
     fn task_notification(&mut self, v: &Value) -> Vec<Envelope> {
         let task = str_of(v, "task_id");
         if let Some(task) = task {
@@ -506,7 +400,6 @@ impl ClaudeAdapter {
             task.and_then(|t| self.agent_items.get(t)).cloned(),
             str_of(v, "tool_use_id").map(str::to_owned),
         ];
-        // A foreground sub-agent's own tool result follows and completes it.
         let Some(id) = candidates
             .into_iter()
             .flatten()
@@ -554,8 +447,6 @@ impl ClaudeAdapter {
         out
     }
 
-    // ----- commands -----
-
     fn commands_event(&self) -> Event {
         let mut commands: Vec<AgentCommand> = self
             .commands
@@ -578,7 +469,7 @@ impl ClaudeAdapter {
         Event::CommandsChanged { commands }
     }
 
-    /// Adopt the rich `{name, description, argumentHint}` list (replace, never merge).
+    /// Adopts the rich command list sent by the CLI.
     fn adopt_commands(&mut self, list: &[Value]) -> Event {
         self.commands = list
             .iter()
@@ -599,9 +490,7 @@ impl ClaudeAdapter {
         self.commands_event()
     }
 
-    /// [`Event::ExtraUsageUpdated`] when `v` (an assistant frame's `usage_report`, or a
-    /// `get_usage` reply) says what the plan's extra usage stands at, and it changed since the
-    /// last one: the assistant frames repeat it.
+    /// Returns the extra-usage event when `v` reports a changed figure.
     fn extra_usage(&mut self, v: &Value) -> Option<Envelope> {
         let extra = crate::quota::claude_extra_usage(v)?;
         if self.extra_usage.as_ref() == Some(&extra) {
@@ -610,8 +499,6 @@ impl ClaudeAdapter {
         self.extra_usage = Some(extra.clone());
         Some(Envelope::new(Event::ExtraUsageUpdated { extra }))
     }
-
-    // ----- frame mapping -----
 
     fn map_frame(&mut self, v: &Value) -> Vec<Envelope> {
         match str_of(v, "type").unwrap_or("") {
@@ -656,8 +543,6 @@ impl ClaudeAdapter {
             "task_started" => self.task_started(v),
             "task_notification" => self.task_notification(v),
             "background_tasks_changed" => self.background_tasks(v),
-            // Progress chatter that carries nothing the UI renders. A sub-agent's
-            // `task_updated` status patch is repeated by its `task_notification`.
             "status"
             | "thinking_tokens"
             | "hook_started"
@@ -692,11 +577,6 @@ impl ClaudeAdapter {
             }
         }
 
-        // Claude reports its permission mode in every `init`; a change it made itself (leaving
-        // plan mode once a plan is accepted) shows here. The first one is what it was started
-        // with, which the host already knows — unless it starts in `Bypass` on its own (such as
-        // a remote setting or wrapper forcing dangerous permissive mode), which must be reported
-        // so the host can refuse it.
         if let Some(mode) = str_of(v, "permissionMode").and_then(mode_from_name) {
             if self.mode.is_some_and(|m| m != mode) || (self.mode.is_none() && mode == Mode::Bypass)
             {
@@ -705,7 +585,6 @@ impl ClaudeAdapter {
             self.mode = Some(mode);
         }
 
-        // `init` is re-emitted at the start of every turn.
         self.turn_open = true;
         out.push(Envelope::new(Event::TurnStarted { model }));
 
@@ -764,7 +643,6 @@ impl ClaudeAdapter {
                     "text_delta" => (StreamKind::Assistant, str_of(delta, "text")),
                     "thinking_delta" => (StreamKind::Reasoning, str_of(delta, "thinking")),
                     "input_json_delta" => (StreamKind::ToolInput, str_of(delta, "partial_json")),
-                    // `signature_delta` and any future delta carry nothing to render.
                     _ => return Vec::new(),
                 };
                 match text {
@@ -870,7 +748,6 @@ impl ClaudeAdapter {
         let uuid = str_of(v, "uuid").unwrap_or_default().to_owned();
         let content = array_of(msg, "content");
 
-        // The CLI's own output (local commands) is a synthetic assistant message.
         if str_of(msg, "model") == Some("<synthetic>") {
             if !self.first_time(format!("{uuid}#synthetic")) {
                 return Vec::new();
@@ -881,10 +758,6 @@ impl ClaudeAdapter {
         let parent = str_of(v, "parent_tool_use_id").map(str::to_owned);
         let msg_id = str_of(msg, "id").unwrap_or_default().to_owned();
         let mut out = Vec::new();
-        // A sub-agent's own messages name the model it runs on. A replayed frame is an old
-        // observation: only a frame seen for the first time may update it. A frame with no
-        // uuid cannot be told from a replay, so it counts (the model is still sent only when
-        // it changes); a frame that names no model leaves its uuid free.
         if let Some(parent) = &parent {
             let model = str_of(msg, "model")
                 .map(str::trim)
@@ -922,7 +795,7 @@ impl ClaudeAdapter {
                     };
                     let text = text.unwrap_or_default();
                     if text.is_empty() {
-                        continue; // redacted thinking: nothing to show
+                        continue;
                     }
                     let item = format!("{msg_id}:{index}");
                     let fresh = !self.started_items.contains(&item);
@@ -939,11 +812,9 @@ impl ClaudeAdapter {
                             .item(item.clone()),
                         );
                         if is_reasoning {
-                            // Delivered whole, with no stream before it.
                             out.push(reasoning(ReasoningState::Complete).item(item.clone()));
                         }
                     } else if is_reasoning {
-                        // The streamed block's own stop closes it as shared.
                         self.reasoning_shared.insert(item.clone());
                     }
                     out.push(
@@ -954,7 +825,6 @@ impl ClaudeAdapter {
                         .item(item.clone()),
                     );
                     if fresh {
-                        // No stream preceded this snapshot, so nothing will close the item.
                         self.close_item(&item);
                         out.push(
                             Envelope::new(Event::ItemCompleted {
@@ -1010,16 +880,12 @@ impl ClaudeAdapter {
             .unwrap_or(&Value::Null);
         let mut out = Vec::new();
 
-        // Tool results complete their item.
         if let Value::Array(blocks) = content {
             let results: Vec<&Value> = blocks
                 .iter()
                 .filter(|b| str_of(b, "type") == Some("tool_result"))
                 .collect();
-            // The frame-level result metadata describes a frame's single result.
             let async_launch = results.len() == 1 && is_async_launch(v);
-            // A sub-agent's result names the model it ran on, which a transcript (whose
-            // sub-agent messages are elsewhere) has no other record of.
             let resolved = if results.len() == 1 {
                 resolved_model(v)
             } else {
@@ -1031,12 +897,8 @@ impl ClaudeAdapter {
                     continue;
                 };
                 out.extend(self.subagent_model(id, resolved));
-                // A backgrounded sub-agent answers its `Agent` call at once with internal
-                // "launched" metadata; the item stays open until its `task_notification`.
-                // `task_started` says so first; the structured result is the fallback.
                 if self.background.contains(id) || async_launch {
                     if async_launch && self.open_items.iter().any(|i| i == id) {
-                        // The launch names the sub-agent a continuation addresses.
                         if let Some(agent) = launched_agent_id(v) {
                             self.remember_agent(agent, id);
                         }
@@ -1048,8 +910,6 @@ impl ClaudeAdapter {
                 let content = b.get("content").unwrap_or(&Value::Null);
                 let text = tool_result_text(content);
                 let failed = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                // Transient: the app stores each image and replaces it with a ref before anything
-                // is persisted or shown.
                 out.extend(
                     tool_result_images(content)
                         .into_iter()
@@ -1085,7 +945,6 @@ impl ClaudeAdapter {
             text.contains("<local-command-stdout>") || text.contains("<local-command-stderr>");
         let interrupted = text.starts_with("[Request interrupted");
         if (synthetic || local || interrupted) && self.first_time(format!("{uuid}#user")) {
-            // TurnCompleted supplies the stop notice; a tool-use rejection keeps its own notice.
             if interrupted
                 && (self.interrupt_pending
                     || (self.turn_open && text == "[Request interrupted by user]"))
@@ -1108,10 +967,6 @@ impl ClaudeAdapter {
         let tool = str_of(req, "tool_name").unwrap_or("tool").to_owned();
         let tool_use_id = str_of(req, "tool_use_id").unwrap_or(request_id).to_owned();
         let input = req.get("input").cloned().unwrap_or(Value::Null);
-        // "Allow for session" and "Always allow" are the app's: it records the rule
-        // and answers later matching requests itself, so Claude's `permission_suggestions` are
-        // never forwarded. The app narrows these options to what a rule can describe. Stop turn
-        // (Cancel) denies with `interrupt`, ending the turn.
         let options = vec![
             Decision::Allow,
             Decision::AllowForSession,
@@ -1265,8 +1120,7 @@ impl ClaudeAdapter {
         out
     }
 
-    /// The CLI sends `rate_limit_event` every turn, mostly with `status: "allowed"`. Only a refusal
-    /// is a rate limit (it drives "Continue in …"); a warning is a notice; anything else is quiet.
+    /// Maps a `rate_limit_event` frame to rate-limit or notice events.
     fn rate_limit(&mut self, v: &Value) -> Vec<Envelope> {
         let info = v.get("rate_limit_info").cloned();
         let status = info
@@ -1278,9 +1132,7 @@ impl ClaudeAdapter {
             .as_ref()
             .and_then(|i| i.get("resetsAt"))
             .and_then(Value::as_u64)
-            .map(|s| s.to_string()); // epoch seconds; the UI formats it
-                                     // Every event carries the plan windows, whatever its status: the usage indicator
-                                     // updates on every turn. `account: None` leaves the known account unchanged.
+            .map(|s| s.to_string());
         let windows = info
             .as_ref()
             .map(crate::quota::claude_turn_windows)
@@ -1304,9 +1156,6 @@ impl ClaudeAdapter {
     }
 
     fn result(&mut self, v: &Value) -> Vec<Envelope> {
-        // A turn Claude ran itself to report a finished background task ends with a `result`
-        // whose `origin.kind` is "task-notification". It normally follows its own `init`; one
-        // with no turn open (print mode flushes both results at the end) ends nothing new.
         let from_task =
             v.get("origin").and_then(|o| str_of(o, "kind")) == Some("task-notification");
         if from_task && !self.turn_open {
@@ -1322,9 +1171,6 @@ impl ClaudeAdapter {
 
         let is_error = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
         let success = str_of(v, "subtype") == Some("success");
-        // An abort, or an error result whose `errors` say the user stopped the run. Only those
-        // phrases: a bare "cancel" or "interrupt" ("connection cancelled by server",
-        // "interrupted system call") is a real failure and keeps its error text.
         let said_cancelled = (is_error || !success)
             && strings_of(v, "errors").iter().any(|e| {
                 let e = e.to_ascii_lowercase();
@@ -1349,9 +1195,6 @@ impl ClaudeAdapter {
             (TurnState::Failed, Some(failure_text(v)))
         };
         let usage = v.get("usage").map(usage_of);
-        // Anything still open never got its own close: the turn is over, so settle it. A
-        // backgrounded sub-agent and everything inside it outlive the turn: they finish on
-        // their `task_notification`.
         let (keep, settle): (Vec<String>, Vec<String>) = std::mem::take(&mut self.open_items)
             .into_iter()
             .partition(|i| self.in_background(i));
@@ -1372,9 +1215,6 @@ impl ClaudeAdapter {
                 .item(item)
             })
             .collect();
-        // A turn refused for the account's limit ("You've hit your session limit · resets …")
-        // comes with no `rate_limit_event` when it is not the first refusal: say so from the
-        // result itself, so the UI can offer another agent whatever the wording.
         if state == TurnState::Failed && limit_refusal(v) {
             let info = v.pointer("/api_error_params/rate_limit_info").cloned();
             out.push(Envelope::new(Event::RateLimited {
@@ -1386,9 +1226,6 @@ impl ClaudeAdapter {
                 detail: info,
             }));
         }
-        // `total_cost_usd` runs on for the whole process; report this turn's share of it.
-        // A resumed process's first total only sets the base: it may hold the session's earlier
-        // cost, which no turn of this process spent.
         let cost_usd = v
             .get("total_cost_usd")
             .and_then(Value::as_f64)
@@ -1406,14 +1243,13 @@ impl ClaudeAdapter {
             usage,
             cost_usd,
             error,
-            // The session stamps the model it knows the turn ran on.
             model: None,
             billing: self.billing(),
         }));
         out
     }
 
-    /// How the running process is paid for, as far as it said ([`crate::spend::claude_billing`]).
+    /// Returns how the running process is paid for, if it said.
     fn billing(&self) -> Option<crate::spend::Billing> {
         crate::spend::claude_billing(
             self.api_key_source.as_deref(),
@@ -1469,13 +1305,11 @@ impl Adapter for ClaudeAdapter {
             argv.push("--effort".to_owned());
             argv.push(effort.clone());
         }
-        // The effort this process runs with, for `SetModel`'s respawn decision.
         *self.current_effort.borrow_mut() = session.effort.clone();
         if !self.child {
             argv.extend(["--permission-mode", mode_name(session.mode)].map(str::to_owned));
         }
         self.resume_base_pending.set(session.resume.is_some());
-        // Session flags take `=`; resuming wins over naming a new session.
         if let Some(id) = &session.resume {
             argv.push(format!("--resume={id}"));
         } else if let Some(id) = &session.new_session_id {
@@ -1489,8 +1323,6 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn handshake(&mut self) -> Vec<String> {
-        // The host reuses this adapter when effort changes respawn the process. Its first
-        // init must confirm the restarted session even if only effort changed.
         self.session_started = false;
         self.init_seen = false;
         self.commands_seen = false;
@@ -1509,25 +1341,18 @@ impl Adapter for ClaudeAdapter {
     fn encode(&mut self, command: Command) -> Result<Vec<Action>, AdapterError> {
         let line = match command {
             Command::ConfigureLocal { .. } => return Err(AdapterError::Unsupported("Local setup")),
-            // A steer is the same user line: written while a turn runs, Claude folds it into
-            // that turn (one `result`, no new `init`); written as the turn ends, it starts the
-            // next one, which opens with its own `init` like any prompt.
             Command::Prompt { text, attachments } | Command::Steer { text, attachments } => json!({
                 "type": "user",
                 "message": {"role": "user", "content": user_content(text, &attachments)},
                 "parent_tool_use_id": null,
             })
             .to_string(),
-            // A strict steer pinned to a turn: Claude has no such guarantee (its live lines are
-            // best effort), so delegated live input goes as `Steer`.
             Command::DelegatedSteer { .. } => {
                 return Err(AdapterError::Unsupported(
                     "Claude cannot pin a message to a running turn",
                 ))
             }
             Command::Interrupt => {
-                // Only an open turn can be interrupted; a stale flag would mislabel the next
-                // result or exit.
                 self.interrupt_pending = self.turn_open;
                 let id = self.next_id("int");
                 self.control_line(&id, json!({"subtype": "interrupt"}))
@@ -1539,8 +1364,6 @@ impl Adapter for ClaudeAdapter {
                 message,
             } => {
                 let line = self.answer_line(&request, decision, updated_input, message)?;
-                // Stop turn: the deny carries `interrupt`, so the result that follows is the
-                // user's stop, like Command::Interrupt's.
                 if decision == Decision::Cancel {
                     self.interrupt_pending = self.turn_open;
                 }
@@ -1561,7 +1384,6 @@ impl Adapter for ClaudeAdapter {
                     _ => Map::new(),
                 };
                 merged.insert("answers".to_owned(), answers);
-                // Only when a question has something to carry: no empty `annotations` key.
                 if let Some(annotations) =
                     annotations.filter(|a| a.as_object().is_some_and(|m| !m.is_empty()))
                 {
@@ -1570,15 +1392,11 @@ impl Adapter for ClaudeAdapter {
                 self.answer_line(&request, Decision::Allow, Some(Value::Object(merged)), None)?
             }
             Command::SetModel { model, effort } => {
-                // There is no in-session effort control: a different effort means a new process
-                // (`--effort`) resumed on the same session. The same effort (or none given)
-                // stays a live `set_model`.
                 if effort.is_some() && effort != *self.current_effort.borrow() {
                     return Ok(vec![Action::Respawn(OpenSessionDelta {
                         model: Some(model),
                         effort,
                         mode: None,
-                        // The host fills in the native session id it already holds.
                         resume: None,
                     })]);
                 }
@@ -1593,9 +1411,6 @@ impl Adapter for ClaudeAdapter {
                 );
                 self.control_line(&id, json!({"subtype": "set_model", "model": model}))
             }
-            // A live `setMode` to `bypassPermissions` is a no-op unless the process was launched
-            // with bypass available (Claude Code docs, hooks: permission update entries), and
-            // no launch carries it otherwise: entering it is a resumed restart in that mode.
             Command::SetMode { mode: Mode::Bypass } => {
                 return Ok(vec![Action::Respawn(OpenSessionDelta {
                     model: None,
@@ -1632,7 +1447,6 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn feed(&mut self, line: &str) -> Vec<Envelope> {
-        // The line as given, untrimmed, is what a malformed one keeps.
         crate::adapter::map_json_frame(line, |frame| self.map_frame(frame))
     }
 
@@ -1655,16 +1469,12 @@ impl Adapter for ClaudeAdapter {
     }
 
     fn feed_side(&mut self, _id: &str, stdout: &str, _success: bool) -> Vec<Envelope> {
-        // Claude has no side processes; keep whatever arrives rather than lose it.
         vec![Envelope::new(Event::Unknown).raw(Value::String(stdout.to_owned()))]
     }
 
     fn on_exit(&mut self, code: Option<i32>) -> Vec<Envelope> {
         let expected = self.interrupt_pending;
         let mut out = Vec::new();
-        // Background tasks die with the process: sub-agents are settled with everything else,
-        // and the task list empties. Which card each sub-agent ran on is kept for the resumed
-        // session that may continue it.
         self.background.clear();
         self.background_children.clear();
         self.task_tools.clear();
@@ -1733,13 +1543,10 @@ impl Adapter for ClaudeAdapter {
             }));
         }
         out.push(Envelope::new(Event::SessionExited { code, expected }));
-        // The next process counts its cost from zero, and says again how it is paid for.
         self.last_total_cost = None;
         self.api_key_source = None;
         self.api_provider = None;
         self.plan = None;
-        // The next process's first reading is said again, whatever the last one was: what it
-        // fed may have been forgotten meanwhile (a sign-out, another account).
         self.extra_usage = None;
         self.blocks.clear();
         self.reasoning_shared.clear();
@@ -1749,7 +1556,7 @@ impl Adapter for ClaudeAdapter {
 }
 
 impl ClaudeAdapter {
-    /// Build the `control_response` for a pending `can_use_tool` request.
+    /// Builds the `control_response` for a pending `can_use_tool` request.
     fn answer_line(
         &mut self,
         request: &str,
@@ -1769,9 +1576,6 @@ impl ClaudeAdapter {
                     "updatedInput".to_owned(),
                     updated_input.unwrap_or_else(|| p.input.clone()),
                 );
-                // Never `updatedPermissions`: the scope is the app's. Claude gets no
-                // `setMode`, no `addRules` and no `addDirectories`, so its mode stays as the user
-                // set it and nothing is written to `.claude/settings.local.json`.
             }
             Decision::Deny | Decision::Cancel => {
                 body.insert("behavior".to_owned(), json!("deny"));
@@ -1797,8 +1601,6 @@ impl ClaudeAdapter {
     }
 }
 
-// ----- free helpers -----
-
 fn unknown_request(id: &str) -> AdapterError {
     AdapterError::Invalid(format!(
         "no pending approval {id} (answered, cancelled or expired)"
@@ -1814,7 +1616,7 @@ fn mode_name(mode: Mode) -> &'static str {
     }
 }
 
-/// [`mode_name`] backwards; `None` for Claude's modes the picker has no entry for (`dontAsk`).
+/// Maps a Claude mode name to a picker mode.
 fn mode_from_name(name: &str) -> Option<Mode> {
     match name {
         "default" => Some(Mode::Ask),
@@ -1847,21 +1649,11 @@ fn control_request_body(control: &Control) -> Value {
     }
 }
 
-// ----- `--thinking-display summarized` -----
-//
-// Without it Claude sends signature-only thinking blocks (nothing to read). The flag is hidden
-// (absent from `--help`), so it is passed only to versions known to accept it, and a CLI that
-// refuses it at start is retried once without it (the host's job; these are the pure parts).
-
-/// The arguments that make Claude share (a summary of) its thinking as `thinking_delta` text.
 pub const THINKING_DISPLAY_ARGS: [&str; 2] = ["--thinking-display", "summarized"];
 
-/// The oldest Claude Code version known to accept [`THINKING_DISPLAY_ARGS`], verified by
-/// `tests/fixtures/real/claude/thinking-and-touch.jsonl` recorded on 2.1.293.
 pub const THINKING_DISPLAY_MIN_VERSION: (u32, u32, u32) = (2, 1, 293);
 
-/// The first `major.minor.patch` in `text` (`claude --version` prints "2.1.293 (Claude Code)";
-/// `init` carries `claude_code_version: "2.1.293"`). A pre-release suffix is ignored.
+/// Parses the first `major.minor.patch` in `text`.
 pub fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
     text.split(|c: char| c.is_whitespace() || c == '(' || c == ')')
         .find_map(|word| {
@@ -1874,14 +1666,12 @@ pub fn parse_version(text: &str) -> Option<(u32, u32, u32)> {
         })
 }
 
-/// Whether a Claude of `version` is known to accept [`THINKING_DISPLAY_ARGS`]. An unreadable
-/// version is not.
+/// Returns whether a Claude version accepts the thinking-display arguments.
 pub fn accepts_thinking_display(version: &str) -> bool {
     parse_version(version).is_some_and(|v| v >= THINKING_DISPLAY_MIN_VERSION)
 }
 
-/// Whether a stderr line is the CLI refusing [`THINKING_DISPLAY_ARGS`] (commander's
-/// "error: unknown option '--thinking-display'", or a value it does not take).
+/// Returns whether a stderr line is the CLI refusing the thinking-display arguments.
 pub fn refuses_thinking_display(stderr_line: &str) -> bool {
     let lower = stderr_line.to_ascii_lowercase();
     lower.contains("thinking-display")
@@ -1890,14 +1680,14 @@ pub fn refuses_thinking_display(stderr_line: &str) -> bool {
             .any(|w| lower.contains(w))
 }
 
-/// The Claude Code version an `init` frame reports (`claude_code_version`).
+/// Returns the Claude Code version an `init` frame reports.
 pub fn session_version(frame: &Value) -> Option<&str> {
     (str_of(frame, "type") == Some("system") && str_of(frame, "subtype") == Some("init"))
         .then(|| str_of(frame, "claude_code_version"))
         .flatten()
 }
 
-/// A Claude thinking block's state (Claude shares its thinking, never a summary of it).
+/// Builds the reasoning event for a thinking block's state.
 fn reasoning(state: ReasoningState) -> Envelope {
     Envelope::new(Event::Reasoning {
         state,
@@ -1917,9 +1707,7 @@ fn tool_kind(name: &str) -> ItemKind {
     }
 }
 
-/// Whether a `user` record holding a tool result is a backgrounded sub-agent's immediate
-/// "launched" answer. Stream-json names the metadata `tool_use_result`, the transcript
-/// `toolUseResult`; both carry `{"isAsync": true, "status": "async_launched", …}`.
+/// Returns whether a `user` record is a backgrounded sub-agent's immediate launch result.
 pub(crate) fn is_async_launch(record: &Value) -> bool {
     ["tool_use_result", "toolUseResult"]
         .iter()
@@ -1930,8 +1718,7 @@ pub(crate) fn is_async_launch(record: &Value) -> bool {
         })
 }
 
-/// The sub-agent id an async launch result names (`toolUseResult.agentId`): the task id its
-/// `task_started` carries and a `SendMessage` continuation addresses.
+/// Returns the sub-agent id an async launch result names.
 fn launched_agent_id(record: &Value) -> Option<&str> {
     ["tool_use_result", "toolUseResult"]
         .iter()
@@ -1940,7 +1727,7 @@ fn launched_agent_id(record: &Value) -> Option<&str> {
         .filter(|a| !a.is_empty())
 }
 
-/// The model a sub-agent's result says it ran on (`toolUseResult.resolvedModel`).
+/// Returns the model a sub-agent's result says it ran on.
 fn resolved_model(record: &Value) -> Option<&str> {
     ["tool_use_result", "toolUseResult"]
         .iter()
@@ -1948,7 +1735,7 @@ fn resolved_model(record: &Value) -> Option<&str> {
         .find_map(|r| str_of(r, "resolvedModel"))
 }
 
-/// A background task's `task_type`. Seen: `local_agent`, `local_bash`, `bash`.
+/// Maps a background task's `task_type` to its kind.
 fn task_kind(task_type: &str) -> BackgroundTaskKind {
     match task_type {
         t if t.ends_with("agent") => BackgroundTaskKind::Agent,
@@ -1957,8 +1744,7 @@ fn task_kind(task_type: &str) -> BackgroundTaskKind {
     }
 }
 
-/// A background task's final status (`task_notification.status`) as an item status. Claude
-/// reports `completed`, `failed`, `killed` and `stopped`; an unknown one counts as a failure.
+/// Maps a background task's final status to an item status.
 pub(crate) fn task_status(status: &str) -> ItemStatus {
     match status {
         "completed" => ItemStatus::Completed,
@@ -2001,7 +1787,7 @@ fn non_empty_object(v: Option<&Value>) -> Option<Value> {
     }
 }
 
-/// Text of a message `content`: a plain string, or the `text` of each block.
+/// Returns the text of a message's `content`.
 fn content_text(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
@@ -2014,8 +1800,7 @@ fn content_text(content: &Value) -> String {
     }
 }
 
-/// A user message's `content`: the bare text, or, with images, their base64 blocks followed by
-/// the text block (left out when empty: an image alone is a valid message).
+/// Builds a user message's `content`, with images before the text.
 fn user_content(text: String, attachments: &[PromptAttachment]) -> Value {
     if attachments.is_empty() {
         return Value::String(text);
@@ -2034,9 +1819,7 @@ fn user_content(text: String, attachments: &[PromptAttachment]) -> Value {
     Value::Array(blocks)
 }
 
-/// The images of a `tool_result`'s `content` (`{type: image, source: {type: base64, …}}`, what
-/// Read of an image file returns, live 2026-11-02): `(media_type, base64)` each, at most
-/// [`attachment::MAX_PER_ITEM`].
+/// Returns the base64 images in a `tool_result`'s `content`.
 fn tool_result_images(content: &Value) -> Vec<(String, String)> {
     let Value::Array(blocks) = content else {
         return Vec::new();
@@ -2056,9 +1839,7 @@ fn tool_result_images(content: &Value) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Text of a `tool_result`'s `content`: like [`content_text`], but a block with
-/// no text (an image, a `tool_reference`) shows as a `[type]` placeholder, so a
-/// result made only of those is not an empty output.
+/// Returns the text of a `tool_result`'s `content`, with placeholders for non-text blocks.
 fn tool_result_text(content: &Value) -> String {
     let Value::Array(blocks) = content else {
         return content_text(content);
@@ -2095,7 +1876,7 @@ fn notice(text: String) -> Vec<Envelope> {
     }
 }
 
-/// Input includes cache reads and writes; output already includes thinking tokens.
+/// Converts a usage object into normalised usage.
 fn usage_of(u: &Value) -> Usage {
     let n = |k: &str| u64_of(u, k);
     let cached = n("cache_read_input_tokens");
@@ -2110,8 +1891,7 @@ fn usage_of(u: &Value) -> Usage {
     }
 }
 
-/// Whether a failed `result` is the account's limit: HTTP 429, or the CLI's `api_error`
-/// `usage_limit_reached` / `rate_limit` (as recorded 2026-10-11).
+/// Returns whether a failed `result` is the account's usage limit.
 fn limit_refusal(v: &Value) -> bool {
     v.get("api_error_status").and_then(Value::as_u64) == Some(429)
         || matches!(
@@ -2120,7 +1900,7 @@ fn limit_refusal(v: &Value) -> bool {
         )
 }
 
-/// Why a turn failed. `subtype: "success"` with `is_error` is a real failure (401, 429, 529).
+/// Returns the text explaining why a turn failed.
 fn failure_text(v: &Value) -> String {
     if let Some(r) = str_of(v, "result").filter(|r| !r.is_empty()) {
         return r.to_owned();
@@ -2204,7 +1984,7 @@ mod tests {
     const CONTROLS: &str = include_str!("../tests/fixtures/claude-controls-slash.ndjson");
     const INTERRUPT: &str = include_str!("../tests/fixtures/claude-interrupt.ndjson");
 
-    /// Feed every stdout frame of a recording.
+    /// Feeds every stdout frame of a recording to a new adapter.
     fn replay(fixture: &str) -> (ClaudeAdapter, Vec<Envelope>) {
         let mut a = ClaudeAdapter::new();
         let mut out = Vec::new();
@@ -2244,9 +2024,7 @@ mod tests {
                 })
                 .collect()
         };
-        // The first init is the mode it was started with: nothing new.
         assert!(changed(&a.feed(&init("default"))).is_empty());
-        // The picker asks; Claude's success reply is the change.
         let req = written(
             &mut a,
             Command::SetMode {
@@ -2257,34 +2035,26 @@ mod tests {
         let ok = json!({"type": "control_response",
                         "response": {"subtype": "success", "request_id": id}});
         assert_eq!(changed(&a.feed(&ok.to_string())), [Mode::AcceptEdits]);
-        // Reported again as it already is: nothing.
         assert!(changed(&a.feed(&init("acceptEdits"))).is_empty());
-        // A refused request changes nothing.
         let req = written(&mut a, Command::SetMode { mode: Mode::Plan });
         let id = req["request_id"].as_str().expect("id").to_owned();
         let err = json!({"type": "control_response",
                          "response": {"subtype": "error", "request_id": id, "error": "no"}});
         assert!(changed(&a.feed(&err.to_string())).is_empty());
-        // Claude changing it itself (a plan accepted) shows at the next turn.
         assert_eq!(changed(&a.feed(&init("default"))), [Mode::Ask]);
-        // A mode the picker has no entry for is not forced onto it.
         assert!(changed(&a.feed(&init("dontAsk"))).is_empty());
-        // Bypass (the dangerous permissive entry) is reported as itself, including on the first
-        // init when Claude starts in it on its own.
         assert_eq!(changed(&a.feed(&init("bypassPermissions"))), [Mode::Bypass]);
         let mut fresh = ClaudeAdapter::new();
         assert_eq!(
             changed(&fresh.feed(&init("bypassPermissions"))),
             [Mode::Bypass]
         );
-        // Claude entering plan or accept-edits on its own is reported as exactly that.
         assert_eq!(changed(&a.feed(&init("plan"))), [Mode::Plan]);
         assert_eq!(changed(&a.feed(&init("acceptEdits"))), [Mode::AcceptEdits]);
     }
 
     #[test]
     fn every_turn_updates_the_quota_and_initialize_brings_the_account() {
-        // The per-turn rate_limit_event carries both plan windows, with the account unchanged.
         let (_, out) = replay(APPROVAL);
         let quotas: Vec<_> = events(&out)
             .into_iter()
@@ -2303,9 +2073,8 @@ mod tests {
             "an allowed event is not a rate limit"
         );
 
-        // The initialize reply carries the account and no windows.
         let mut a = ClaudeAdapter::new();
-        a.handshake(); // the recording starts with the same request id
+        a.handshake();
         let mut out = Vec::new();
         for line in CONTROLS.lines().filter(|l| !l.trim().is_empty()) {
             let rec: Value = serde_json::from_str(line).expect("fixture line is JSON");
@@ -2344,7 +2113,6 @@ mod tests {
             matches!(&out[1].event, Event::QuotaUpdated { account: None, windows }
             if windows.len() == 1 && windows[0].used == 0.5)
         );
-        // Other control replies do not.
         let out = a.feed(&reply.to_string());
         assert!(out
             .iter()
@@ -2374,7 +2142,6 @@ mod tests {
             .expect("TurnCompleted Completed");
         assert!(started < approval && approval < done);
 
-        // The edit's tool_result completes its item after the approval.
         let edit_done = out
             .iter()
             .position(|e| {
@@ -2390,7 +2157,6 @@ mod tests {
             .expect("ItemCompleted for the edit");
         assert!(approval < edit_done && edit_done < done);
 
-        // The approval is addressable, tied to its tool item, and live.
         let req = &out[approval];
         assert_eq!(
             req.request.as_deref(),
@@ -2405,7 +2171,6 @@ mod tests {
             }
         ));
 
-        // The edit is a file change; the read before it is a file read.
         assert!(out.iter().any(|e| matches!(
             &e.event,
             Event::ItemStarted { kind: ItemKind::FileChange, title, .. } if title == "Edit"
@@ -2417,7 +2182,6 @@ mod tests {
                 ..
             }
         )));
-        // Tool arguments stream in, and text streams out.
         assert!(out.iter().any(|e| matches!(
             e.event,
             Event::ContentDelta {
@@ -2429,7 +2193,6 @@ mod tests {
             &e.event,
             Event::ContentDelta { stream: StreamKind::Assistant, text } if text == "Done"
         )));
-        // The final text snapshot lands on the streamed item, with no second ItemStarted.
         let snapshot = out
             .iter()
             .find(|e| {
@@ -2450,16 +2213,13 @@ mod tests {
                 .count(),
             1
         );
-        // Init is a turn start per turn.
         assert!(
             evs.iter()
                 .filter(|e| matches!(e, Event::TurnStarted { .. }))
                 .count()
                 >= 1,
         );
-        // Frames are kept raw (on the first envelope each produced).
         assert!(out.iter().any(|e| e.raw.is_some()));
-        // Usage is normalised: input includes the cache.
         let Some(Event::TurnCompleted {
             usage: Some(u),
             cost_usd,
@@ -2495,7 +2255,7 @@ mod tests {
         );
     }
 
-    /// The `cost_usd` of every `TurnCompleted`, in order.
+    /// Returns the `cost_usd` of every `TurnCompleted`, in order.
     fn turn_costs(out: &[Envelope]) -> Vec<Option<f64>> {
         out.iter()
             .filter_map(|e| match &e.event {
@@ -2507,8 +2267,6 @@ mod tests {
 
     #[test]
     fn turn_cost_is_the_step_from_the_process_total() {
-        // The recording's totals are 0.0173455, 0.0173455 (a slash command), 0.02596535 and
-        // 0.05526575: each turn reports only what it added.
         let (_, out) = replay(CONTROLS);
         let costs: Vec<f64> = turn_costs(&out).into_iter().flatten().collect();
         assert_eq!(costs.len(), 4);
@@ -2524,7 +2282,7 @@ mod tests {
         assert!((costs.iter().sum::<f64>() - 0.05526575).abs() < 1e-9);
     }
 
-    /// One `result` frame, with a total when `total` is given.
+    /// Builds one `result` frame, with a total when given.
     fn result_frame(total: Option<f64>) -> String {
         let mut v = json!({"type": "result", "subtype": "success", "is_error": false});
         if let Some(t) = total {
@@ -2533,7 +2291,7 @@ mod tests {
         v.to_string()
     }
 
-    /// The costs a launch reports for results carrying these totals.
+    /// Returns the costs a launch reports for results with these totals.
     fn costs_for(a: &mut ClaudeAdapter, totals: &[Option<f64>]) -> Vec<Option<f64>> {
         let mut out = Vec::new();
         for t in totals {
@@ -2563,17 +2321,14 @@ mod tests {
     fn a_resumed_launch_reports_nothing_for_its_first_total_then_steps() {
         let mut a = ClaudeAdapter::new();
         launch(&a, Some("abc"));
-        // The session's earlier 3.0 is not this process's spend.
         let costs = costs_for(&mut a, &[Some(3.0), Some(3.5), Some(3.5)]);
         assert_eq!(costs, [None, Some(0.5), Some(0.0)]);
-        // A reused adapter resumed after an exit does the same.
         a.on_exit(Some(0));
         launch(&a, Some("abc"));
         assert_eq!(
             costs_for(&mut a, &[Some(4.0), Some(4.25)]),
             [None, Some(0.25)]
         );
-        // A fresh launch on that adapter reports its first total in full.
         a.on_exit(Some(0));
         launch(&a, None);
         assert_eq!(costs_for(&mut a, &[Some(0.25)]), [Some(0.25)]);
@@ -2622,8 +2377,7 @@ mod tests {
             .collect()
     }
 
-    /// The assistant frames' usage report names the plan's extra usage: said once, and again
-    /// only when it changes; a `get_usage` reply says it too.
+    /// Checks that extra usage is reported once and again on change.
     #[test]
     fn extra_usage_is_reported_once_and_on_change() {
         let (mut a, out) = replay(CONTROLS);
@@ -2646,8 +2400,6 @@ mod tests {
                 .count()
         };
         assert_eq!(extras_in(&mut a), 0, "the same process repeats nothing");
-        // The next process says its reading again: what the last one fed may have been
-        // forgotten (a sign-out, another account) meanwhile.
         a.on_exit(Some(0));
         assert_eq!(extras_in(&mut a), 1, "a new process reports its reading");
         a.encode(Command::Control {
@@ -2670,18 +2422,16 @@ mod tests {
         assert_eq!(used, [2.5]);
     }
 
-    /// The recording is a plan account signed in with no key: its turns are at list price. A
-    /// key in `init` makes them metered, and an exit forgets both.
+    /// Checks that each turn says how the process is paid for.
     #[test]
     fn each_turn_says_how_the_process_is_paid_for() {
         use crate::spend::Billing;
-        // Without its initialize reply, "no key" alone says nothing of a plan.
         let (_, out) = replay(CONTROLS);
         let kinds = turn_payment_kinds(&out);
         assert!(!kinds.is_empty());
         assert!(kinds.iter().all(Option::is_none), "{kinds:?}");
         let mut a = ClaudeAdapter::new();
-        a.handshake(); // the recording starts with the same request id
+        a.handshake();
         let mut out = Vec::new();
         for line in CONTROLS.lines().filter(|l| !l.trim().is_empty()) {
             let rec: Value = serde_json::from_str(line).expect("fixture line is JSON");
@@ -2713,7 +2463,6 @@ mod tests {
         let (mut a, first) = replay(CONTROLS);
         let (_, second) = replay(CONTROLS);
         assert_eq!(turn_costs(&first), turn_costs(&second));
-        // The same adapter after its process exits starts over too.
         a.on_exit(Some(0));
         let mut again = Vec::new();
         for frame in stdout_frames(CONTROLS, Malformed::Panic) {
@@ -2742,7 +2491,6 @@ mod tests {
             .iter()
             .all(|e| !matches!(e.event, Event::ControlResult { error: Some(_), .. })));
 
-        // /cost: a synthetic assistant message becomes one Notice (the replay is deduped).
         let cost_notices = out
             .iter()
             .filter(
@@ -2759,12 +2507,10 @@ mod tests {
                 after: Some(2_082)
             }
         )));
-        // The synthetic summary and the "Compacted" stdout are notices too.
         assert!(out
             .iter()
             .any(|e| matches!(&e.event, Event::Notice { text } if text == "Compacted")));
 
-        // set_model: the next init reports the new model.
         let changes: Vec<&str> = out
             .iter()
             .filter_map(|e| match &e.event {
@@ -2778,12 +2524,9 @@ mod tests {
             Event::Notice { text } if text.starts_with("Set model to")
         )));
 
-        // The context gauge comes from get_context_usage only when the request was ours, so a
-        // bare replay (no encode) must not invent one.
         assert!(!out
             .iter()
             .any(|e| matches!(e.event, Event::UsageUpdated { .. })));
-        // Local commands close their turn.
         assert!(
             out.iter()
                 .filter(|e| matches!(
@@ -2840,15 +2583,12 @@ mod tests {
             })
             .expect("CommandsChanged");
         let find = |n: &str| last.iter().find(|c| c.name == n);
-        // Rich entries (description + hint) win over init's bare names.
         let design = find("design").expect("design");
         assert!(design.description.is_some());
         assert_eq!(design.argument_hint.as_deref(), Some("consent | revoke"));
-        // Terminal-only commands are present but tagged for hiding.
         for n in ["doctor", "color", "focus", "reload-plugins"] {
             assert_eq!(find(n).expect(n).kind, AgentCommandKind::TerminalOnly);
         }
-        // Skills are tagged as skills.
         assert!(last.iter().any(|c| c.kind == AgentCommandKind::Skill));
         assert!(last.iter().any(|c| c.kind == AgentCommandKind::Command));
     }
@@ -2940,13 +2680,11 @@ mod tests {
             })
             .expect("TurnCompleted");
         assert_eq!(last, (TurnState::Interrupted, None));
-        // The interrupt's own ack is a control result.
         assert!(out.iter().any(|e| e.request.as_deref() == Some("int-1")
             && matches!(e.event, Event::ControlResult { error: None, .. })));
     }
 
-    /// Claude's card offers Stop turn; answering it denies with `interrupt` and the error
-    /// result that follows ends the turn Interrupted, not Failed. Deny alone does not.
+    /// Checks that stopping a turn on an approval ends the turn Interrupted.
     #[test]
     fn stop_turn_on_an_approval_ends_the_turn_interrupted() {
         for (decision, expected) in [
@@ -2980,9 +2718,7 @@ mod tests {
         }
     }
 
-    /// 2026-10-11: a retry refused for the account's limit ends with a 429 `result` and no
-    /// `rate_limit_event`; the result itself raises the rate limit, with the reset when it has one.
-    /// Any other failure (a 529 overload) does not.
+    /// Checks that a turn refused for the account's limit raises a rate limit.
     #[test]
     fn a_turn_refused_for_the_limit_raises_a_rate_limit() {
         let limited = |frame: Value| {
@@ -3028,14 +2764,12 @@ mod tests {
                 other => panic!("not a TurnCompleted: {other:?}"),
             }
         };
-        // success + is_error is a failure, with the API status explained.
         let (s, e) = turn(
             &mut a,
             json!({"type": "result", "subtype": "success", "is_error": true, "result": "", "api_error_status": 529}),
         );
         assert_eq!(s, TurnState::Failed);
         assert_eq!(e.as_deref(), Some("API error 529"));
-        // A pending interrupt (of an open turn) turns an error result into Interrupted.
         a.feed(&json!({"type": "system", "subtype": "init", "model": "m"}).to_string());
         written(&mut a, Command::Interrupt);
         let (s, _) = turn(
@@ -3043,7 +2777,6 @@ mod tests {
             json!({"type": "result", "subtype": "error_during_execution", "is_error": true}),
         );
         assert_eq!(s, TurnState::Interrupted);
-        // ... once; the flag does not leak into the next turn.
         let (s, _) = turn(
             &mut a,
             json!({"type": "result", "subtype": "error_during_execution", "is_error": true, "errors": ["boom"]}),
@@ -3076,7 +2809,6 @@ mod tests {
             ),
             TurnState::Interrupted
         );
-        // A genuine failure stays one, even when its text mentions cancelling.
         for error in [
             "boom",
             "connection cancelled by server",
@@ -3111,8 +2843,7 @@ mod tests {
         }
     }
 
-    /// Read of an image file answers with a base64 image block (live, 2026-11-02): it becomes a
-    /// transient `ToolImage` for that item, ahead of its completion, which keeps the `[image]` text.
+    /// Checks that a tool-result image becomes a transient `ToolImage`.
     #[test]
     fn a_tool_result_image_becomes_a_transient_tool_image() {
         let mut a = ClaudeAdapter::new();
@@ -3179,7 +2910,6 @@ mod tests {
                 {"type": "text", "text": "what is this?"},
             ])
         );
-        // An image alone is a message; a steer carries images the same way.
         let line = first_line(
             a.encode(Command::Steer {
                 text: " ".into(),
@@ -3188,7 +2918,6 @@ mod tests {
             .expect("encoded"),
         );
         assert_eq!(line["message"]["content"].as_array().map(Vec::len), Some(1));
-        // No images: the bare string, exactly as before.
         let line = first_line(a.encode(Command::prompt("hi")).expect("encoded"));
         assert_eq!(line["message"]["content"], json!("hi"));
     }
@@ -3259,7 +2988,6 @@ mod tests {
             &out[4].event,
             Event::ItemStarted { kind: ItemKind::Command, parent: Some(p), .. } if p == "toolu_parent"
         ));
-        // A replay of the same frame is ignored.
         assert!(a.feed(&frame).is_empty());
     }
 
@@ -3343,19 +3071,16 @@ mod tests {
         };
         let q = "How should the backlog be laid out?";
 
-        // A note, with no preview.
         let sent = answer(Some(json!({q: {"notes": "Keep it short"}})));
         assert_eq!(sent["annotations"][q]["notes"], "Keep it short");
         assert!(sent["annotations"][q].get("preview").is_none());
         assert_eq!(sent["answers"][q], "By epic");
         assert!(sent["questions"].is_array());
 
-        // The chosen option's preview.
         let sent = answer(Some(json!({q: {"preview": "Backlog outline"}})));
         assert_eq!(sent["annotations"][q]["preview"], "Backlog outline");
         assert!(sent["annotations"][q].get("notes").is_none());
 
-        // Neither: no `annotations` key at all, whether none or an empty map was given.
         for none in [None, Some(json!({}))] {
             assert!(answer(none).get("annotations").is_none());
         }
@@ -3431,7 +3156,6 @@ mod tests {
                 expected: true
             })
         ));
-        // An exit nobody asked for is not expected.
         let mut b = ClaudeAdapter::new();
         assert!(matches!(
             b.on_exit(Some(1)).last().map(|e| &e.event),
@@ -3454,7 +3178,6 @@ mod tests {
 
     #[test]
     fn result_closes_items_still_open() {
-        // Failed turn: the dangling tool fails with a reason.
         let mut a = ClaudeAdapter::new();
         a.feed(&init_frame());
         a.feed(&open_tool_frame());
@@ -3466,13 +3189,11 @@ mod tests {
         ));
         assert_eq!(out[0].item.as_deref(), Some("t1"));
         assert!(matches!(out[1].event, Event::TurnCompleted { .. }));
-        // An exit afterwards has nothing left to close.
         assert!(!a
             .on_exit(Some(0))
             .iter()
             .any(|e| matches!(e.event, Event::ItemCompleted { .. })));
 
-        // Interrupted turn: the item is Interrupted.
         let mut a = ClaudeAdapter::new();
         a.feed(&init_frame());
         a.feed(&open_tool_frame());
@@ -3497,8 +3218,6 @@ mod tests {
             }
         ));
     }
-
-    // ----- sub-agents (shapes from claude 2.1.29x stream-json captures, ids shortened) -----
 
     fn model_frame(uuid: &str, parent: Option<&str>, model: &str) -> String {
         json!({"type": "assistant", "uuid": uuid, "parent_tool_use_id": parent,
@@ -3541,7 +3260,6 @@ mod tests {
             reported_models(&changed),
             [("toolu_a".to_owned(), "claude-sonnet-5-5".to_owned())]
         );
-        // The main thread's own model is the session's, not a sub-agent's.
         let main = a.feed(&model_frame("m1", None, "claude-opus-5-5"));
         assert!(reported_models(&main).is_empty());
     }
@@ -3654,7 +3372,6 @@ mod tests {
             ),
             "the card still completes"
         );
-        // Its messages already named that model: a later result does not repeat it.
         let mut b = ClaudeAdapter::new();
         b.feed(&agent_call("toolu_a", false));
         b.feed(&model_frame("s1", Some("toolu_a"), "claude-haiku-5-5"));
@@ -3739,14 +3456,10 @@ mod tests {
             .collect()
     }
 
-    /// A backgrounded sub-agent known only from `task_started` or its launch result (Claude sent
-    /// no `background_tasks_changed` for it) still counts as a running task until its
-    /// notification, so a delegated worker with one is never paused as idle; one the task list
-    /// does carry is counted once.
+    /// Checks that a sub-agent missing from the task list still counts as a running task.
     #[test]
     fn a_backgrounded_sub_agent_the_task_list_lacks_is_still_a_running_task() {
         let ids = |out: &[Envelope]| task_lists(out).last().map(|l| l.len());
-        // Known from `task_started` alone.
         let mut a = ClaudeAdapter::new();
         a.feed(&agent_call("toolu_bg", true));
         let out = a.feed(&task_started("t1", "toolu_bg", true));
@@ -3754,7 +3467,6 @@ mod tests {
         let out = a.feed(&task_notification("t1", "toolu_bg", "completed", "OK"));
         assert_eq!(ids(&out), Some(0), "{out:?}");
 
-        // Known from the launch result alone.
         let mut a = ClaudeAdapter::new();
         a.feed(&agent_call("toolu_bg", true));
         let out = a.feed(&async_launched("toolu_bg"));
@@ -3762,7 +3474,6 @@ mod tests {
         let out = a.feed(&task_notification("t1", "toolu_bg", "completed", "OK"));
         assert_eq!(ids(&out), Some(0), "{out:?}");
 
-        // Listed by Claude too: one task, not two, and none left once it ends.
         let mut a = ClaudeAdapter::new();
         a.feed(&agent_call("toolu_bg", true));
         a.feed(&tasks_changed(&["t1"]));
@@ -3778,18 +3489,13 @@ mod tests {
                 .map(|l| l.len()),
             Some(0)
         );
-        // The process ending empties whatever was announced.
         let mut a = ClaudeAdapter::new();
         a.feed(&agent_call("toolu_bg", true));
         a.feed(&task_started("t1", "toolu_bg", true));
         assert_eq!(ids(&a.on_exit(Some(1))), Some(0));
     }
 
-    /// Claude Code 2.1.346 in a trusted folder, headless: an `Agent` call with `isolation:
-    /// "remote"` is accepted and runs as a local sub-agent (`task_type: local_agent`, spawned
-    /// and completed once in the stats), so its tool calls reach `can_use_tool`. The adapter reads
-    /// that start as an ordinary local sub-agent. The delegated-worker gate's safety rests on this
-    /// (and on the input check in `authority::decide` for a CLI that behaves otherwise).
+    /// Checks that a remote-isolation call is read as a local sub-agent.
     #[test]
     fn a_remote_isolation_call_is_read_as_a_local_sub_agent() {
         let rec: Value = serde_json::from_str(include_str!(
@@ -3827,7 +3533,7 @@ mod tests {
         );
     }
 
-    /// The command list a frame announced, as (name, kind), if it announced one.
+    /// Returns the command list a frame announced, if any.
     fn announced(out: &[Envelope]) -> Option<Vec<(String, AgentCommandKind)>> {
         out.iter().find_map(|e| match &e.event {
             Event::CommandsChanged { commands } => {
@@ -3854,17 +3560,14 @@ mod tests {
             )
         };
         let mut a = ClaudeAdapter::new();
-        // The first init always announces; a terminal-only command is never a plain one.
         assert_eq!(
             announced(&a.feed(&init(&["a", "s", "t"], &["s"], &["t"]))),
             named(&[("a", C), ("s", S), ("t", T)])
         );
-        // The same again: nothing to announce.
         assert_eq!(
             announced(&a.feed(&init(&["a", "s", "t"], &["s"], &["t"]))),
             None
         );
-        // A new command, a skill change, or a terminal-only change each announce.
         assert_eq!(
             announced(&a.feed(&init(&["a", "b", "s", "t"], &["s"], &["t"]))),
             named(&[("a", C), ("b", C), ("s", S), ("t", T)])
@@ -3878,7 +3581,6 @@ mod tests {
             named(&[("a", C), ("s", C), ("t", T), ("b", T)])
         );
 
-        // Once the rich list has come, init only takes back what became terminal-only.
         let mut a = ClaudeAdapter::new();
         a.feed(&init(&[], &[], &[]));
         a.feed(
@@ -3892,7 +3594,7 @@ mod tests {
         );
     }
 
-    /// The tool id each task in the newest task list carries.
+    /// Returns the tool id each task in the newest task list carries.
     fn listed_tools(out: &[Envelope]) -> Vec<(String, Option<String>)> {
         task_lists(out)
             .last()
@@ -3933,7 +3635,6 @@ mod tests {
             "message": {"role": "user", "content": [{"type": "tool_result",
                 "tool_use_id": "toolu_sh", "content": "Command running in background"}]}});
         let out = a.feed(&result.to_string());
-        // Unlike a background sub-agent, its "running in background" result is its answer.
         assert_eq!(completions(&out, "toolu_sh").len(), 1, "{out:?}");
     }
 
@@ -3955,8 +3656,6 @@ mod tests {
     fn a_tool_id_outlives_an_unlisted_task_but_not_a_listed_one_that_ended() {
         let mut a = ClaudeAdapter::new();
         a.feed(&init_frame());
-        // Started before any list names it: kept through lists without it, including one that
-        // arrives while other tasks are already listed.
         a.feed(&task_started("t1", "toolu_1", true));
         a.feed(&tasks_changed(&["other"]));
         a.feed(&tasks_changed(&["other"]));
@@ -3968,7 +3667,6 @@ mod tests {
                 ("t1".to_owned(), Some("toolu_1".to_owned()))
             ]
         );
-        // Listed, then gone from the list: forgotten, so a reused id starts bare.
         a.feed(&tasks_changed(&["other"]));
         let out = a.feed(&tasks_changed(&["other", "t1"]));
         assert_eq!(listed_tools(&out)[1], ("t1".to_owned(), None));
@@ -3978,10 +3676,8 @@ mod tests {
     fn a_notification_forgets_only_a_task_no_list_still_shows() {
         let mut a = ClaudeAdapter::new();
         a.feed(&init_frame());
-        // Never listed, then finished: its tool id goes.
         a.feed(&task_started("t2", "toolu_2", true));
         a.feed(&task_notification("t2", "toolu_2", "completed", "done"));
-        // Still listed when its notification came: kept.
         a.feed(&tasks_changed(&["t3"]));
         a.feed(&task_started("t3", "toolu_3", true));
         a.feed(&task_notification("t3", "toolu_3", "completed", "done"));
@@ -4008,7 +3704,6 @@ mod tests {
         let out = a.feed(&task_notification("tx", "toolu_x", "completed", "X"));
         assert_eq!(completions(&out, "child_x").len(), 1, "{out:?}");
         assert!(completions(&out, "child_y").is_empty(), "{out:?}");
-        // Y's child is still Y's after X finished.
         let out = a.feed(&task_notification("ty", "toolu_y", "completed", "Y"));
         assert!(
             matches!(
@@ -4035,21 +3730,18 @@ mod tests {
         feed(&mut a, agent_call("toolu_bg", true));
         feed(&mut a, tasks_changed(&["task1"]));
         feed(&mut a, task_started("task1", "toolu_bg", true));
-        // The immediate "launched" result does not complete it.
         let so_far = feed(&mut a, async_launched("toolu_bg"));
         assert!(completions(&so_far, "toolu_bg").is_empty(), "{so_far:?}");
         feed(
             &mut a,
             text_frame("main1", None, "Agent launched in the background."),
         );
-        // The sub-agent's own tool call nests under it.
         let child = json!({"type": "assistant", "uuid": "sub1", "parent_tool_use_id": "toolu_bg",
             "message": {"id": "m-sub1", "role": "assistant", "content": [
                 {"type": "tool_use", "id": "toolu_child", "name": "Read", "input": {"file_path": "/x"}}]}});
         let so_far = feed(&mut a, child.to_string());
         assert!(so_far.iter().any(|e| e.item.as_deref() == Some("toolu_child")
             && matches!(&e.event, Event::ItemStarted { parent: Some(p), .. } if p == "toolu_bg")));
-        // The parent turn ends: neither the sub-agent nor its open child is settled.
         let so_far = feed(
             &mut a,
             json!({"type": "result", "subtype": "success"}).to_string(),
@@ -4072,7 +3764,6 @@ mod tests {
                 if o == "OK"
         ));
         feed(&mut a, tasks_changed(&[]));
-        // Claude then runs a turn of its own about the notification.
         feed(&mut a, init_frame());
         feed(&mut a, text_frame("main2", None, "DONE"));
         let out = feed(
@@ -4097,7 +3788,6 @@ mod tests {
                 ..
             }]
         ));
-        // The task list: shown, then given its tool call by task_started, then empty.
         let lists = task_lists(&out);
         assert_eq!(lists.len(), 3, "{lists:?}");
         assert_eq!(lists[0].len(), 1);
@@ -4110,8 +3800,6 @@ mod tests {
 
     #[test]
     fn print_mode_flushing_both_results_at_the_end_ends_one_turn() {
-        // The recorded `-p` order: the second turn's init arrives before the first result, and
-        // both results come last.
         let mut a = ClaudeAdapter::new();
         let mut out = Vec::new();
         for line in [
@@ -4190,7 +3878,6 @@ mod tests {
             .map(|(i, _)| i)
             .collect();
         assert_eq!(done.len(), 1);
-        // The notification itself adds nothing; the tool result after it completes the card.
         assert!(done[0] >= notified_at, "completed by its tool result");
         assert!(matches!(
             &out[done[0]].event,
@@ -4212,14 +3899,12 @@ mod tests {
         a.feed(&task_started("task1", "toolu_bg", true));
         a.feed(&async_launched("toolu_bg"));
         let out = a.feed(&task_notification("task1", "toolu_bg", "failed", "boom"));
-        // The card fails, and the sub-agent no longer counts as a running task.
         assert!(matches!(
             out.as_slice(),
             [e, t] if matches!(&e.event, Event::ItemCompleted { status: ItemStatus::Failed, error: Some(m), .. } if m == "boom")
                 && matches!(&t.event, Event::BackgroundTasks { tasks } if tasks.is_empty())
         ));
 
-        // Still running when the process exits: interrupted, and the task list empties.
         let mut a = ClaudeAdapter::new();
         a.feed(&init_frame());
         a.feed(&agent_call("toolu_bg", true));
@@ -4255,7 +3940,7 @@ mod tests {
         .to_string()
     }
 
-    /// The `ItemStarted` envelopes for `id`, as their kinds.
+    /// Returns the kinds of the `ItemStarted` envelopes for `id`.
     fn starts(out: &[Envelope], id: &str) -> Vec<ItemKind> {
         out.iter()
             .filter(|e| e.item.as_deref() == Some(id))
@@ -4278,7 +3963,6 @@ mod tests {
         assert_eq!(completions(&out, "toolu_a").len(), 1, "{out:?}");
         a.feed(&tasks_changed(&[]));
 
-        // The root continues it in a turn of its own.
         a.feed(&init_frame());
         a.feed(&send_message("toolu_s", "ag1"));
         let out = a.feed(&task_started("ag1", "toolu_s", true));
@@ -4289,10 +3973,8 @@ mod tests {
             listed_tools(&out),
             [("ag1".to_owned(), Some("toolu_a".to_owned()))]
         );
-        // The SendMessage call completes on its own result, as a plain tool.
         let out = a.feed(&send_message_result("toolu_s", "ag1"));
         assert_eq!(completions(&out, "toolu_s").len(), 1, "{out:?}");
-        // The resumed run's steps nest under the original call and outlive the root's turn.
         a.feed(&child_call("toolu_a", "child_1"));
         let out = a.feed(&model_frame("c-1", Some("toolu_a"), "claude-haiku-5-5"));
         assert_eq!(
@@ -4302,7 +3984,6 @@ mod tests {
         let out = a.feed(&json!({"type": "result", "subtype": "success"}).to_string());
         assert!(completions(&out, "toolu_a").is_empty(), "{out:?}");
         assert!(completions(&out, "child_1").is_empty(), "{out:?}");
-        // The notification names the SendMessage call; the original card finishes.
         let out = a.feed(&task_notification("ag1", "toolu_s", "completed", "second"));
         assert!(
             matches!(
@@ -4314,11 +3995,9 @@ mod tests {
         );
         assert_eq!(completions(&out, "child_1").len(), 1, "{out:?}");
         assert!(completions(&out, "toolu_s").is_empty(), "{out:?}");
-        // A repeated notification is a no-op.
         assert!(a
             .feed(&task_notification("ag1", "toolu_s", "completed", "second"))
             .is_empty());
-        // A start sent again after the notification runs it again, until its notification.
         let out = a.feed(&task_started("ag1", "toolu_s", true));
         assert_eq!(starts(&out, "toolu_a"), [ItemKind::Subagent], "{out:?}");
         let out = a.feed(&task_notification("ag1", "toolu_s", "completed", "third"));
@@ -4332,7 +4011,6 @@ mod tests {
         let mut a = ClaudeAdapter::new();
         a.feed(&init_frame());
         a.feed(&agent_call("toolu_a", true));
-        // Only the launch result names it: that is enough to know its card.
         a.feed(&async_launched("toolu_a"));
         a.feed(&task_notification("ag1", "toolu_a", "completed", "first"));
         let out = a.feed(&task_started("ag1", "toolu_a", true));
@@ -4343,8 +4021,6 @@ mod tests {
 
     #[test]
     fn a_continued_sub_agent_keeps_its_card_across_a_restart() {
-        // A mode or model restart resumes the same session in a new process: a sub-agent it
-        // continues still runs on its first card.
         let mut a = ClaudeAdapter::new();
         a.feed(&init_frame());
         a.feed(&agent_call("toolu_a", true));
@@ -4368,7 +4044,6 @@ mod tests {
 
     #[test]
     fn a_task_whose_call_was_never_seen_runs_on_the_call_that_continued_it() {
-        // A continuation from a new app run: the SendMessage call becomes the sub-agent's card.
         let mut a = ClaudeAdapter::new();
         a.feed(&init_frame());
         a.feed(&send_message("toolu_s", "ag1"));
@@ -4380,17 +4055,14 @@ mod tests {
             [("ag1".to_owned(), Some("toolu_s".to_owned()))]
         );
         assert!(a.feed(&send_message_result("toolu_s", "ag1")).is_empty());
-        // Said once: a second start under the same call starts nothing more.
         assert!(starts(&a.feed(&task_started("ag1", "toolu_s", true)), "toolu_s").is_empty());
         let out = a.feed(&task_notification("ag1", "toolu_s", "completed", "OK"));
         assert_eq!(completions(&out, "toolu_s").len(), 1, "{out:?}");
-        // A first start under an Agent call does not start its card again.
         let mut a = ClaudeAdapter::new();
         a.feed(&init_frame());
         a.feed(&agent_call("toolu_a", true));
         let out = a.feed(&task_started("ag2", "toolu_a", true));
         assert!(starts(&out, "toolu_a").is_empty(), "{out:?}");
-        // A task first started under a call that is not open is not remembered either.
         let mut a = ClaudeAdapter::new();
         a.feed(&init_frame());
         a.feed(&task_started("t1", "toolu_x", true));
@@ -4419,7 +4091,6 @@ mod tests {
             completions(&a.feed(&result.to_string()), "toolu_sh").len(),
             1
         );
-        // Started again: still not a sub-agent card, and its notification completes nothing.
         let out = a.feed(&task_started_of("sh1", "toolu_sh", "local_bash"));
         assert!(starts(&out, "toolu_sh").is_empty(), "{out:?}");
         assert!(a
@@ -4448,12 +4119,10 @@ mod tests {
         let changed = json!({"type": "system", "subtype": "background_tasks_changed",
             "tasks": [{"task_id": "xa1", "task_type": "local_bash",
                        "description": "2026-10-29T15:27:20 INFO cross-agent | delegate"}]});
-        // Listed before its call is known: a shell command still.
         assert_eq!(
             task_lists(&a.feed(&changed.to_string())),
             [list("xa1", None)]
         );
-        // Its start names the call: from then on it is the sub-agent it launched.
         let shown = task_lists(&a.feed(&task_started_of("xa1", "toolu_xa", "local_bash")));
         let agent = BackgroundTask {
             kind: BackgroundTaskKind::Agent,
@@ -4461,7 +4130,6 @@ mod tests {
             ..list("xa1", Some("toolu_xa")).remove(0)
         };
         assert_eq!(shown, [vec![agent]]);
-        // Its call still completes on its own result, like any backgrounded shell command.
         let result = json!({"type": "user", "uuid": "r-xa", "parent_tool_use_id": null,
             "message": {"role": "user", "content": [{"type": "tool_result",
                 "tool_use_id": "toolu_xa", "content": "Command running in background"}]}});
@@ -4470,7 +4138,6 @@ mod tests {
             1
         );
 
-        // A plain backgrounded command keeps its kind and description.
         let mut a = ClaudeAdapter::new();
         a.feed(&init_frame());
         let call = json!({"type": "assistant", "uuid": "u-sh", "parent_tool_use_id": null,
@@ -4487,11 +4154,9 @@ mod tests {
 
     #[test]
     fn the_launch_result_alone_keeps_a_sub_agent_open() {
-        // No task_started before the result: the structured result metadata is enough.
         let mut a = ClaudeAdapter::new();
         a.feed(&init_frame());
         a.feed(&agent_call("toolu_bg", true));
-        // It counts as a running task from then on.
         let out = a.feed(&async_launched("toolu_bg"));
         assert!(
             matches!(out.as_slice(), [e] if matches!(&e.event, Event::BackgroundTasks { tasks } if tasks.len() == 1)),
@@ -4521,7 +4186,6 @@ mod tests {
     #[test]
     fn raw_is_attached_to_the_first_envelope_only() {
         let mut a = ClaudeAdapter::new();
-        // init yields SessionStarted, TurnStarted and CommandsChanged.
         let out = a.feed(&init_frame());
         assert!(out.len() > 1);
         assert!(out[0].raw.is_some());
@@ -4536,8 +4200,6 @@ mod tests {
         assert!(matches!(&out[0].event, Event::Error { message } if message == "Error: boom"));
         assert_eq!(a.feed_side("x", "out", true)[0].event, Event::Unknown);
     }
-
-    // ----- encode: exact JSON -----
 
     #[test]
     fn argv_flags() {
@@ -4594,8 +4256,7 @@ mod tests {
         assert!(!argv.iter().any(|x| x.contains("dangerously")));
     }
 
-    /// A live `setMode` to bypass is a no-op on a process not launched with it: entering it is
-    /// a resumed restart in that mode. Leaving it is a plain live request.
+    /// Checks that entering bypass restarts the process and leaving it does not.
     #[test]
     fn entering_bypass_restarts_the_process_and_leaving_it_does_not() {
         let mut a = ClaudeAdapter::new();
@@ -4635,7 +4296,6 @@ mod tests {
         let mut a = ClaudeAdapter::new();
         a.handshake();
         assert!(!a.handshake_answered(), "nothing answered yet");
-        // Blank or malformed output, another request's reply and a refusal answer nothing.
         for line in ["", "not json", "{\"type\":\"system\"}"] {
             a.feed(line);
         }
@@ -4653,7 +4313,6 @@ mod tests {
             a.handshake_answered(),
             "a bare success, with no event of its own"
         );
-        // A new process must answer again.
         a.handshake();
         assert!(!a.handshake_answered());
     }
@@ -4671,7 +4330,6 @@ mod tests {
             ),
             json!({"type": "user", "message": {"role": "user", "content": "hello"}, "parent_tool_use_id": null})
         );
-        // A message mid-turn is the same line: Claude folds it into the running turn.
         assert_eq!(
             written(
                 &mut a,
@@ -4723,7 +4381,7 @@ mod tests {
     const W0_TOUCH: &str =
         include_str!("../../../tests/fixtures/real/claude/thinking-and-touch.jsonl");
 
-    /// Every frame the CLI sent in a recording, fed in order.
+    /// Feeds every frame of a recording to a new adapter and returns the events.
     fn replay_w0(fixture: &str) -> Vec<Envelope> {
         let mut a = ClaudeAdapter::new();
         stdout_frames(fixture, Malformed::Skip)
@@ -4732,8 +4390,7 @@ mod tests {
             .collect()
     }
 
-    /// Recorded frames of `--thinking-display summarized` on 2.1.293: each
-    /// thinking block is one reasoning item that goes Streaming → Complete with non-empty text.
+    /// Checks that thinking blocks stream then complete with their text.
     #[test]
     fn w0_thinking_blocks_stream_then_complete_with_their_text() {
         let out = replay_w0(W0_TOUCH);
@@ -4783,7 +4440,7 @@ mod tests {
         }
     }
 
-    /// A signature-only thinking block (Claude withholding its thinking) closes Unavailable.
+    /// Checks that a thinking block with no text is unavailable.
     #[test]
     fn a_thinking_block_with_no_text_is_unavailable() {
         let mut a = ClaudeAdapter::new();
@@ -4814,7 +4471,7 @@ mod tests {
         assert!(matches!(stop[1].event, Event::ItemCompleted { .. }));
     }
 
-    /// The version gate and the refusal check behind `--thinking-display summarized`.
+    /// Checks that the thinking-display gate follows known versions.
     #[test]
     fn thinking_display_is_gated_on_known_versions() {
         assert_eq!(parse_version("2.1.293 (Claude Code)"), Some((2, 1, 293)));
@@ -4834,7 +4491,6 @@ mod tests {
         ));
         assert!(!refuses_thinking_display("error: unknown option '--foo'"));
         assert!(!refuses_thinking_display("thinking-display summarized"));
-        // The init frame names its version.
         let init = W0_TOUCH
             .lines()
             .filter_map(|l| serde_json::from_str::<Value>(l).ok())
@@ -4846,9 +4502,7 @@ mod tests {
         assert_eq!(THINKING_DISPLAY_ARGS, ["--thinking-display", "summarized"]);
     }
 
-    /// Session and always scope are the app's. Whatever Claude suggests (the frame offers
-    /// `addRules`, `addDirectories` and `setMode acceptEdits`), every allow is a plain allow with
-    /// no `updatedPermissions`, so Claude's mode and settings files are never changed.
+    /// Checks that allowing for a session or always sends no updated permissions.
     #[test]
     fn allow_for_session_and_always_send_no_updated_permissions() {
         let frame = W0_TOUCH
@@ -4896,7 +4550,6 @@ mod tests {
             );
             assert_eq!(body["updatedInput"]["command"], "touch x.tmp");
         }
-        // The same holds for a hand-written Bash request with a prefix suggestion.
         let mut a = ClaudeAdapter::new();
         pending_bash(&mut a);
         let line = written(&mut a, approve(Decision::AllowAlways, "r2"));
@@ -4949,7 +4602,6 @@ mod tests {
                 "response": {"behavior": "deny", "message": "The user denied this request",
                     "interrupt": true, "toolUseID": "tu1"}}})
         );
-        // Answered requests are gone.
         assert!(matches!(
             a.encode(approve(Decision::Allow, "r1")),
             Err(AdapterError::Invalid(_))
@@ -4974,7 +4626,6 @@ mod tests {
         };
         let argv = a.argv(&session);
         assert!(argv.windows(2).any(|w| w == ["--effort", "medium"]));
-        // Same effort, or none given: a live set_model.
         for effort in [Some("medium".to_owned()), None] {
             let actions = a
                 .encode(Command::SetModel {
@@ -4987,7 +4638,6 @@ mod tests {
                 "{actions:?}"
             );
         }
-        // A different effort restarts the process on the same session.
         assert_eq!(
             a.encode(Command::SetModel {
                 model: "opus".into(),
@@ -5001,7 +4651,6 @@ mod tests {
                 resume: None,
             })]
         );
-        // A session started without an effort treats any explicit effort as a change.
         let bare = OpenSession {
             effort: None,
             ..session

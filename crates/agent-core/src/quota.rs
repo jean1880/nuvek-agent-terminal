@@ -1,10 +1,3 @@
-//! Account and plan-quota parsers for the usage indicator, plus the small time helpers it needs.
-//!
-//! Each agent reports usage differently (Claude: `unifiedWindows` on every turn and a richer
-//! `get_usage` on demand; agy: `/usage` buckets holding the REMAINING fraction), and the shapes
-//! drift between CLI versions, so every parser is lenient: unknown shapes yield fewer windows,
-//! never an error. All of them return the canonical [`QuotaWindow`] with `used` in 0.0-1.0.
-
 use serde_json::Value;
 
 use crate::event::{Account, ExtraUsage, QuotaWindow};
@@ -25,15 +18,12 @@ fn text(v: &Value, key: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Follows nested `response` objects until `key` is found (bare payload, `{response: ..}`
-/// envelope or a whole recorded frame).
-/// The first level where `key` is present wins, whatever its type.
+/// Finds `key` in a value or its nested `response` objects.
 fn find_in_response<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
     crate::adapter::response_chain(v).find_map(|cur| cur.get(key))
 }
 
-/// Claude's per-turn windows: `rate_limit_event.rate_limit_info`
-/// (`unifiedWindows.{five_hour,seven_day}.{utilization 0..1, resetsAt epoch seconds}`).
+/// Reads Claude's per-turn windows from a rate limit event.
 pub fn claude_turn_windows(rate_limit_info: &Value) -> Vec<QuotaWindow> {
     let Some(windows) = rate_limit_info.get("unifiedWindows") else {
         return Vec::new();
@@ -55,8 +45,7 @@ pub fn claude_turn_windows(rate_limit_info: &Value) -> Vec<QuotaWindow> {
         .collect()
 }
 
-/// The signed-in account from the `initialize` control response
-/// (`response.account {email, organization, subscriptionType, apiProvider}`).
+/// Reads the signed-in account from Claude's `initialize` response.
 pub fn claude_account(initialize: &Value) -> Option<Account> {
     let account = find_in_response(initialize, "account")?;
     let label = text(account, "email").or_else(|| text(account, "organization"))?;
@@ -67,8 +56,7 @@ pub fn claude_account(initialize: &Value) -> Option<Account> {
     })
 }
 
-/// Claude's `get_usage` reply: `rate_limits.limits[] {kind, percent 0..100, resets_at,
-/// scope.model.display_name}`.
+/// Reads the quota windows from Claude's `get_usage` reply.
 pub fn claude_usage(usage: &Value) -> Vec<QuotaWindow> {
     let Some(limits) = find_in_response(usage, "rate_limits")
         .and_then(|r| r.get("limits"))
@@ -99,10 +87,7 @@ pub fn claude_usage(usage: &Value) -> Vec<QuotaWindow> {
         .collect()
 }
 
-/// Claude's extra usage, from a `get_usage` reply or an assistant frame's `usage_report`:
-/// `rate_limits.extra_usage {is_enabled, used_credits, monthly_limit, currency}`. Credits are in
-/// the currency's minor units (cents), so they are divided by 100. `None` without an amount
-/// spent that can be read: an unreadable amount is never taken as nothing spent.
+/// Reads Claude's extra usage, or returns `None` without a readable amount.
 pub fn claude_extra_usage(v: &Value) -> Option<ExtraUsage> {
     let rate_limits =
         find_in_response(v, "rate_limits").or_else(|| v.pointer("/usage_report/rate_limits"))?;
@@ -127,10 +112,7 @@ pub fn claude_extra_usage(v: &Value) -> Option<ExtraUsage> {
     })
 }
 
-/// agy's `-p /usage --output-format json`: `command.data.groups[].buckets[]
-/// {window weekly|5h, remaining_fraction, reset_time}`; used is `1 - remaining`. A group not yet
-/// used reports its reset as the zero time (`1970-01-01T00:00:00Z`): that is no reset time, never
-/// one long past, so it reads as `None`.
+/// Reads the quota windows from agy's usage output.
 pub fn agy_usage(usage: &Value) -> Vec<QuotaWindow> {
     let Some(groups) = usage
         .pointer("/command/data/groups")
@@ -164,8 +146,7 @@ pub fn agy_usage(usage: &Value) -> Vec<QuotaWindow> {
         .collect()
 }
 
-/// agy's signed-in account from `~/.gemini/google_accounts.json`: ONLY the `active` field is
-/// read (it is an email address, not a credential).
+/// Reads agy's signed-in account from its Google accounts file.
 pub fn agy_account(google_accounts: &Value) -> Option<Account> {
     Some(Account {
         label: text(google_accounts, "active")?,
@@ -174,8 +155,7 @@ pub fn agy_account(google_accounts: &Value) -> Option<Account> {
     })
 }
 
-/// Codex's `account/read` result: `account {type: chatgpt, email, planType}` or `{type: apiKey}`
-/// (`null` when signed out). The label is the email, or "API key".
+/// Reads the account from Codex's `account/read` result.
 pub fn codex_account(result: &Value) -> Option<Account> {
     let account = result.get("account").filter(|a| a.is_object())?;
     match account.get("type").and_then(Value::as_str)? {
@@ -193,10 +173,7 @@ pub fn codex_account(result: &Value) -> Option<Account> {
     }
 }
 
-/// Whether Claude's `initialize` reply says no one is signed in. A fresh install (Claude Code
-/// 2.1, captured live) answers `account {tokenSource: "none", apiProvider}` with no email; a
-/// signed-in one names the account and has no `tokenSource` of "none". An API key or token in
-/// the environment shows as another source, not "none".
+/// Returns whether Claude's `initialize` reply says no one is signed in.
 pub fn claude_signed_out(initialize: &Value) -> bool {
     find_in_response(initialize, "account")
         .and_then(|a| a.get("tokenSource"))
@@ -204,21 +181,14 @@ pub fn claude_signed_out(initialize: &Value) -> bool {
         == Some("none")
 }
 
-/// Whether output from agy (`agy -p /usage`) says no one is signed in. A fresh install prints
-/// "Authentication required. Please visit the URL to log in:" on stderr (captured live), opens
-/// a browser and waits for the login; stopped meanwhile, it ends with a JSON error on stdout,
-/// "authentication failed or timed out". The app must not keep probing it. That error is the
-/// login flow's own (a signed-in agy never starts one), so a plain network timeout does not
-/// match it; and a false verdict costs only a "Check Again".
+/// Returns whether agy's usage output says no one is signed in.
 pub fn agy_signed_out(output: &str) -> bool {
     let output = output.to_ascii_lowercase();
     output.contains("authentication required")
         || output.contains("authentication failed or timed out")
 }
 
-/// Whether an `account/read` result says no one is signed in to Codex: no account, while the
-/// server needs OpenAI auth. Then every turn fails with "401 Unauthorized" and no usage can be
-/// read, so the app says so rather than hanging or hiding the agent.
+/// Returns whether an `account/read` result says no one is signed in to Codex.
 pub fn codex_signed_out(result: &Value) -> bool {
     let no_account = result.get("account").is_none_or(Value::is_null);
     let needs_auth = result
@@ -228,7 +198,7 @@ pub fn codex_signed_out(result: &Value) -> bool {
     no_account && needs_auth
 }
 
-/// A window's label from its length: 300 min is the "5-hour" window, a week is "Weekly".
+/// Returns a window's label from its length.
 fn codex_window_label(mins: Option<i64>, fallback: &str) -> String {
     match mins {
         Some(300) => "5-hour".to_owned(),
@@ -261,10 +231,7 @@ fn codex_snapshot_windows(snapshot: &Value, group: Option<String>) -> Vec<QuotaW
         .collect()
 }
 
-/// Codex's plan windows from an `account/rateLimits/read` result, or from the params of an
-/// `account/rateLimits/updated` notification (`{rateLimits: snapshot}`). The multi-bucket view
-/// wins when present, one group per metered limit (the plain `codex` bucket has no group);
-/// otherwise the single-bucket `rateLimits` is used. `usedPercent` is 0-100.
+/// Reads Codex's plan windows from a rate limits result or notification.
 pub fn codex_rate_limits(result: &Value) -> Vec<QuotaWindow> {
     if let Some(buckets) = result
         .get("rateLimitsByLimitId")
@@ -292,8 +259,7 @@ pub fn codex_rate_limits(result: &Value) -> Vec<QuotaWindow> {
         .unwrap_or_default()
 }
 
-/// Whether an error message or status indicates that the model ran out of tokens,
-/// hit a quota limit, or was rate limited.
+/// Returns whether an error indicates a rate limit or exhausted quota.
 pub fn is_rate_limit_or_quota(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("resource_exhausted")
@@ -310,18 +276,13 @@ pub fn is_rate_limit_or_quota(text: &str) -> bool {
         || lower.contains("insufficient tokens")
         || lower.contains("capacity exceeded")
         || lower.contains("out of credits")
-        // Claude's own wording: "You've hit your session limit · resets 2:10pm", and the
-        // weekly and usage variants.
         || lower.contains("session limit")
         || lower.contains("weekly limit")
         || lower.contains("usage limit")
         || lower.contains("hit your limit")
 }
 
-/// Whether an error says the account's usage quota is spent: a quota, a session, weekly or usage
-/// limit, tokens or credits run out. Unlike [`is_rate_limit_or_quota`], a rate limit alone (a
-/// 429, "too many requests", a server at capacity) is not: it passes on its own, and may be a
-/// tool's own.
+/// Returns whether an error says the account's usage quota is spent.
 pub fn is_quota_exhausted(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("quota")
@@ -335,11 +296,7 @@ pub fn is_quota_exhausted(text: &str) -> bool {
         || lower.contains("hit your limit")
 }
 
-// ---------------------------------------------------------------------------------------------
-// Time helpers (no chrono: the UI needs only epoch seconds and an "in 3 h 47 min" phrase)
-// ---------------------------------------------------------------------------------------------
-
-/// Days since 1970-01-01 for a proleptic Gregorian date (Hinnant's algorithm).
+/// Returns the days since 1970-01-01 for a Gregorian date.
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
     let era = y.div_euclid(400);
@@ -362,7 +319,7 @@ fn civil_from_days(z: i64) -> (i64, i64, i64) {
     (yoe + era * 400 + i64::from(m <= 2), m, d)
 }
 
-/// Epoch seconds as an RFC 3339 UTC timestamp (`2026-10-06T16:30:00Z`).
+/// Formats epoch seconds as an RFC 3339 UTC timestamp.
 pub fn epoch_to_rfc3339(secs: i64) -> String {
     let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
     let rem = secs.rem_euclid(86_400);
@@ -374,8 +331,7 @@ pub fn epoch_to_rfc3339(secs: i64) -> String {
     )
 }
 
-/// Epoch seconds of an RFC 3339 timestamp (`Z` or `+hh:mm`, optional fraction). `None` for
-/// anything else.
+/// Parses an RFC 3339 timestamp into epoch seconds.
 pub fn parse_rfc3339(s: &str) -> Option<i64> {
     let s = s.trim();
     let (date, rest) = s.split_once(['T', 't', ' '])?;
@@ -388,7 +344,6 @@ pub fn parse_rfc3339(s: &str) -> Option<i64> {
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
-    // Split the time from its zone designator.
     let zone_at = rest.find(['Z', 'z', '+', '-']);
     let (time, zone) = match zone_at {
         Some(i) => rest.split_at(i),
@@ -415,13 +370,12 @@ pub fn parse_rfc3339(s: &str) -> Option<i64> {
     Some(days_from_civil(y, m, d) * 86_400 + hh * 3600 + mm * 60 + ss - offset)
 }
 
-/// "resets in 3 h 47 min" style phrase for a reset `secs_left` seconds away. Past or zero:
-/// "resets now".
+/// Returns a phrase like "resets in 3 h 47 min" for a reset time.
 pub fn resets_in_text(secs_left: i64) -> String {
     if secs_left <= 0 {
         return "resets now".to_owned();
     }
-    let mins = (secs_left + 59) / 60; // round up: never say "0 min"
+    let mins = (secs_left + 59) / 60;
     let (d, h, m) = (mins / 1440, mins % 1440 / 60, mins % 60);
     let body = match (d, h, m) {
         (0, 0, m) => format!("{m} min"),
@@ -448,7 +402,6 @@ mod tests {
             "You're out of credits",
         ] {
             assert!(is_quota_exhausted(spent), "{spent}");
-            // Every spent quota is also what the rate-limit banner shows.
             assert!(is_rate_limit_or_quota(spent), "{spent}");
         }
         for passing in [
@@ -481,7 +434,7 @@ mod tests {
         assert_eq!(codex_account(&json!({"account": {"type": "other"}})), None);
     }
 
-    /// Captured live: a fresh Claude Code's `initialize` account, and a signed-in one's shape.
+    /// Tests that a fresh Claude Code account reads as signed out.
     #[test]
     fn claude_signed_out_is_token_source_none() {
         let fresh = json!({"type": "control_response", "response": {"subtype": "success",
@@ -502,7 +455,6 @@ mod tests {
         assert!(agy_signed_out(
             "Authentication required. Please visit the URL to log in:\n  https://accounts…"
         ));
-        // Its stdout once stopped while waiting for the login (captured live).
         assert!(agy_signed_out(
             r#"{"conversation_id":"","status":"ERROR","response":"","error":"authentication failed or timed out"}"#
         ));
@@ -511,8 +463,7 @@ mod tests {
         ));
     }
 
-    /// The shape a signed-out `codex app-server` 0.160 answers `account/read` with (captured
-    /// live): no account, and auth required.
+    /// Tests that a signed-out Codex reply reads as signed out.
     #[test]
     fn codex_signed_out_is_no_account_while_auth_is_required() {
         assert!(codex_signed_out(&json!(
@@ -540,11 +491,9 @@ mod tests {
         assert_eq!((w[1].label.as_str(), w[1].used), ("Weekly", 1.0));
         assert_eq!(w[1].resets_at, None);
 
-        // The notification shape is the same snapshot; a missing length falls back to the slot.
         let note = json!({"rateLimits": {"primary": {"usedPercent": 5}}});
         assert_eq!(codex_rate_limits(&note)[0].label, "Primary");
 
-        // Buckets win over the single view; the `codex` bucket has no group.
         let multi = json!({
             "rateLimits": {"primary": {"usedPercent": 1, "windowDurationMins": 300}},
             "rateLimitsByLimitId": {
@@ -570,7 +519,7 @@ mod tests {
             .map(|r| r["frame"].clone())
     }
 
-    /// Shape of a real `get_usage` reply, scrubbed (no identity in it).
+    /// Builds a scrubbed `get_usage` reply.
     fn usage_reply() -> Value {
         json!({"response": {"request_id": "usage-1", "subtype": "success", "response": {
         "subscription_type": "pro",
@@ -628,7 +577,6 @@ mod tests {
         assert_eq!(a.label, "user@example.com");
         assert_eq!(a.plan.as_deref(), Some("Claude Pro"));
         assert_eq!(a.provider.as_deref(), Some("firstParty"));
-        // The inner payload alone works too; no account means None.
         assert_eq!(claude_account(&init["response"]["response"]), Some(a));
         assert_eq!(claude_account(&json!({"models": []})), None);
         assert_eq!(claude_account(&json!({"account": {}})), None);
@@ -651,7 +599,6 @@ mod tests {
 
     #[test]
     fn claude_extra_usage_is_read_in_major_units() {
-        // The recording's assistant frame: switched off, nothing spent, a CAD 40.00 cap.
         let extra = frames(CONTROLS)
             .find_map(|f| claude_extra_usage(&f))
             .expect("the recorded extra usage");
@@ -664,7 +611,6 @@ mod tests {
                 currency: Some("CAD".into()),
             }
         );
-        // A get_usage reply carries the same shape.
         let reply = json!({"response": {"subtype": "success", "response": {"rate_limits": {
             "extra_usage": {"is_enabled": true, "used_credits": 1234, "monthly_limit": null,
                             "currency": "usd"}}}}});
@@ -675,7 +621,6 @@ mod tests {
             (extra.limit, extra.currency.as_deref()),
             (None, Some("USD"))
         );
-        // An amount that cannot be read is no reading at all, never nothing spent.
         for bad in [
             json!({"rate_limits": {"extra_usage": {"is_enabled": true}}}),
             json!({"rate_limits": {"extra_usage": {"used_credits": -5}}}),

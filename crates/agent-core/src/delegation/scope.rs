@@ -1,5 +1,3 @@
-//! Which worker, generation and run an event belongs to, and its sanitiser key.
-
 use super::ids::{ProcessGeneration, RunId, WorkerId};
 use crate::event::{Envelope, StreamKind};
 use crate::redact::stream::StreamKey;
@@ -30,8 +28,7 @@ fn stream_name(stream: StreamKind) -> &'static str {
 }
 
 impl Scope {
-    /// The concrete key: worker handle, generation, `Envelope.item` and the stream kind in
-    /// snake_case.
+    /// Returns the concrete key for an item and stream kind.
     pub fn stream_key(&self, item: &str, stream: StreamKind) -> StreamKey {
         StreamKey {
             worker: self.worker.as_str().to_owned(),
@@ -68,7 +65,6 @@ mod tests {
             }
         );
         assert_ne!(key, scope(4).stream_key("item-1", StreamKind::ToolOutput));
-        // The stream name is StreamKind's own serde name.
         for kind in [
             StreamKind::Assistant,
             StreamKind::Reasoning,

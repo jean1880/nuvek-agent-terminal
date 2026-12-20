@@ -1,7 +1,4 @@
 #!/usr/bin/env python3
-"""Offline checks for live_smoke.py: arguments, dry-run, the sandbox guard, and the
-assertion functions fed from the recorded fixtures. Spends no quota and spawns no agent."""
-
 import contextlib
 import copy
 import io
@@ -113,7 +110,7 @@ class SandboxGuardTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix=ls.PREFIX) as work:
             sandbox = Path(work) / "sandbox"
             sandbox.mkdir()
-            with self.assertRaises(ls.SandboxError):  # no marker
+            with self.assertRaises(ls.SandboxError):
                 ls.assert_sandbox(sandbox)
 
     def test_refuses_a_symlink_into_home(self):
@@ -207,7 +204,6 @@ class CodexCheckTests(unittest.TestCase):
         self.assertEqual(failed(results), [])
 
     def test_declined_edit_is_not_an_accept(self):
-        # The decline fixture is the negative case for the accept check.
         names = failed(ls.codex_edit_checks(entries("codex", "ask-edit-decline.jsonl")))
         self.assertIn("codex: accept sent as the answer", names)
         self.assertIn("codex: accept applies the edit (fileChange item completed)", names)
@@ -229,7 +225,6 @@ class AgyCheckTests(unittest.TestCase):
         self.assertEqual(failed(ls.agy_checks(self.rows)), [])
 
     def test_the_w0_cwd_slip_is_caught(self):
-        # The fixture recorded cwd "~" (the home directory): the sandbox check must flag it.
         self.assertIn("agy: init cwd is the sandbox", failed(ls.agy_checks(self.rows, W0_SANDBOX)))
 
     def test_cwd_in_the_sandbox_passes(self):

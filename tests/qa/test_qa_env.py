@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Regression checks for the probes' private environment and bounded runs."""
-
 import os
 from pathlib import Path
 import sys

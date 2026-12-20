@@ -1,6 +1,3 @@
-//! A delegation root's restart for new Local settings is a planned rotation its supervisor
-//! must agree to.
-
 use super::*;
 use crate::agent_proc::ExitWatch;
 use crate::delegation::seam::{
@@ -35,13 +32,11 @@ impl ChildPublish for Pass {
     fn cancel_generation(&self, _generation: ProcessGeneration) {}
 }
 
-/// Hooks standing in for the supervisor: they consent to a rotation when told to, and count how
-/// often they were asked.
+/// Hooks standing in for the supervisor that count how often they were asked.
 #[derive(Default)]
 struct Consent {
     allow: Cell<bool>,
     asks: Cell<usize>,
-    /// Sub-agents alive below this root: a restart would cut them.
     holds: Cell<bool>,
 }
 
@@ -72,9 +67,7 @@ impl DelegationHooks for Consent {
     fn mode_changed(&self, _effective: Mode) {}
 }
 
-/// A delegation root's new Local settings never restart it under its live sub-agents: they
-/// wait (said once), and apply as a planned rotation once it has none. A delegated child keeps
-/// the settings it was spawned with.
+/// Checks that a delegation root's new Local settings wait for its sub-agents.
 #[test]
 fn a_delegation_roots_new_local_settings_wait_for_its_sub_agents() {
     in_loop(|_| {
@@ -97,7 +90,6 @@ fn a_delegation_roots_new_local_settings_wait_for_its_sub_agents() {
             },
         );
         let inner = &session.inner;
-        // Its process is up (stood in for: nothing is spawned here).
         inner.state.borrow_mut().alive = true;
         let mut context = agent_core::local_context::LocalLaunchContext::default();
         context.budget.context_tokens = 65536;
@@ -117,7 +109,6 @@ fn a_delegation_roots_new_local_settings_wait_for_its_sub_agents() {
         }
         assert_eq!(held(&seen), 1, "said once");
         assert_eq!(hooks.asks.get(), 0, "no rotation while held");
-        // Nothing held, but the supervisor refuses the rotation: still deferred, never stopped.
         hooks.holds.set(false);
         assert!(inner.prepare_local_context());
         assert_ne!(inner.adapter.borrow().local_context(), Some(&context));
@@ -128,7 +119,6 @@ fn a_delegation_roots_new_local_settings_wait_for_its_sub_agents() {
         assert_eq!(inner.adapter.borrow().local_context(), Some(&context));
         assert_eq!(hooks.asks.get(), 2, "applied as a planned rotation");
 
-        // A narrowing never waits: it stops the root at once and says its sub-agents went too.
         let server: agent_core::local_mcp::McpServerConfig = serde_json::from_value(serde_json::json!({"id":"docs","label":"Docs","enabled":true,"command":"server","args":[],"cwd":"$WORKSPACE","env":{},"tools":[],"approval":"ask","startup_timeout_secs":15,"call_timeout_secs":60})).unwrap();
         let wider = agent_core::local_context::LocalLaunchContext {
             mcp_servers: vec![server],
@@ -144,7 +134,6 @@ fn a_delegation_roots_new_local_settings_wait_for_its_sub_agents() {
             Event::Notice { text } if text.contains("and so were any of this thread's sub-agents")
         )));
 
-        // A child ignores staged settings.
         let child_thread = fresh(&store, "/child");
         let (sink, _) = make_sink();
         let child = ChatSession::with_options(

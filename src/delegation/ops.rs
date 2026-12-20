@@ -1,4 +1,3 @@
-//! Authenticated tools and the durable acceptance/reservation/write protocol.
 use super::seam::{CallDispatcher, ConnId, LocalFuture, PeerFacts, ProcFacts};
 use super::supervisor::{error, opted_in, Supervisor};
 use agent_core::adapter::Driver;
@@ -32,46 +31,32 @@ pub(super) struct PageMarks {
 struct PageBounds {
     max_events: Option<u32>,
     max_bytes: Option<u32>,
-    /// How long the read may take before it is given up.
     within: Duration,
 }
 
-/// Why a worker whose bridge connection closed needs a rebind.
 pub(super) const LOST_BRIDGE: &str =
     "the delegation bridge connection was lost; it rebinds before the next turn";
 
-/// Work resumed after an `await` waits at most this long for a revocation being committed
-/// before it re-reads its epoch (a durable store write; it normally takes milliseconds).
 pub(super) const REVOCATION_SETTLE: Duration = Duration::from_secs(5);
 
-/// A cancel waits at most this long for its runs to end before its outcome is recorded as
-/// unknown: far past an interrupt and the stop that follows one that was ignored.
 const CANCEL_CONFIRM_WAIT: Duration = Duration::from_secs(120);
 
-/// The least a `cross_agent_wait` gives a page read, however little of its timeout is left: a
-/// healthy store answers well within it, so a very short wait still gets its page.
 const WAIT_READ_FLOOR: Duration = Duration::from_secs(1);
 
-/// `cross_agent_capabilities` with `refresh` waits at most this long for usage probes.
 const USAGE_REFRESH_WAIT: Duration = Duration::from_secs(20);
 
-/// Identical bridge refusal/loss notices for the same worker are dropped within this window.
 const BRIDGE_NOTICE_COOLDOWN: Duration = Duration::from_secs(60);
 
-/// Maximum distinct bridge-notice keys retained per worker while within [`BRIDGE_NOTICE_COOLDOWN`].
 const MAX_BRIDGE_NOTICE_KEYS: usize = 32;
 
-/// Extra slack past `Limits::reconnect_deadline_ms` before posting a "did not reconnect" notice,
-/// so a client reconnecting at the end of its own window never races the supervisor timer.
 const RECONNECT_NOTICE_SLACK: Duration = Duration::from_secs(2);
 
-/// A Local runner's hello is accepted only from the process its token was issued to: the
-/// kernel's peer pid (`SO_PEERCRED`) and the pid the hello names are both that generation's.
+/// Whether a Local runner's hello comes from the process its token was issued to.
 fn local_peer_ok(token_pid: Option<u32>, peer_pid: Option<u32>, hello_pid: u32) -> bool {
     token_pid.is_some() && token_pid == peer_pid && token_pid == Some(hello_pid)
 }
 
-/// True when `id` is gone, closed, restricted, or fenced by a revocation without a newer token.
+/// True when `id` is gone, closed, restricted, or fenced by a revocation.
 fn worker_closed_or_revoked(state: &super::supervisor::Runtime, id: &WorkerId) -> bool {
     match state.workers.get(id) {
         None => true,
@@ -92,7 +77,6 @@ mod local_peer_tests {
     fn a_local_hello_is_pinned_to_its_runner() {
         use super::local_peer_ok;
         assert!(local_peer_ok(Some(40), Some(40), 40));
-        // Another process with the token, a lying hello, an unknown peer or runner.
         assert!(!local_peer_ok(Some(40), Some(41), 41));
         assert!(!local_peer_ok(Some(40), Some(40), 41));
         assert!(!local_peer_ok(Some(40), None, 40));
@@ -234,8 +218,6 @@ impl CallDispatcher for Supervisor {
                     sup.recheck_agy(&worker).await?;
                 } else if driver == Driver::Local && !local_peer_ok(pid, peer.pid, hello.bridge.pid)
                 {
-                    // The Local runner's own client connects from the runner itself: the kernel's
-                    // peer pid and the hello's must both be that generation's process.
                     return Err(error(
                         ErrorCode::AuthenticationFailed,
                         "the Local runner's connection is not from its own process",
@@ -330,7 +312,6 @@ impl CallDispatcher for Supervisor {
     fn call(&self, conn: ConnId, call: Call) -> LocalFuture<CallOutcome> {
         let weak = self.weak.clone();
         let key = (conn, call.id);
-        // Now, so that a cancel or a close arriving before the page is read still counts.
         self.state.borrow_mut().pages.insert(key, None);
         Box::pin(async move {
             let result = match weak.upgrade() {
@@ -363,17 +344,11 @@ impl CallDispatcher for Supervisor {
             state.pages.remove(&(conn, id));
             state.waits.remove(&(conn, id))
         };
-        // A cancelled wait ends now, not at its next change or its timeout.
         if let Some(worker) = waiting {
             self.state_changed(&worker);
         }
     }
     fn closed(&self, conn: ConnId) {
-        // A connection its own credential still held: the bridge went away (a rotation or a
-        // revocation takes the token first, so neither lands here). Claude's bridge and the
-        // Local runner's client may connect again with the same token; the others cannot, so
-        // the worker needs a rebind, and says why, durably, where `list` and the activity panel can
-        // see it.
         let ended: Vec<WorkerId> = self
             .state
             .borrow()
@@ -400,12 +375,6 @@ impl CallDispatcher for Supervisor {
         let Some((worker, driver, generation, issued)) = lost else {
             return;
         };
-        // Claude's bridge, and the Local runner's own client, may connect again with the same
-        // token. This side does not count reconnects: the clients try once
-        // (`agent_kit::delegation_client`), one live connection per token is allowed, and a
-        // Local one is accepted only from its runner's own process (`local_peer_ok`). If no
-        // reconnect arrives within `reconnect_deadline_ms` (and the worker was not rotated or
-        // closed), post a throttled notice in the worker's thread.
         if matches!(driver, Driver::Claude | Driver::Local) {
             info!(%worker, ?driver, "delegation bridge disconnected; it may reconnect");
             let weak = self.weak.clone();
@@ -458,14 +427,11 @@ impl Supervisor {
             canonical_request, idempotency, replay, IdempotencyDecision, OperationKind,
             StoredOperation,
         };
-        // An acknowledging read has a key too, but its replay is the read path's own.
         let Some((key, expected)) = agent_kit::store::delegation_typed::key_and_epoch(request)
             .filter(|_| !matches!(request, ToolRequest::Read(_)))
         else {
             return Ok(None);
         };
-        // A used key is answered from its stored outcome whatever the epochs
-        // (`operation::idempotency`): the lookup comes first, the epoch only for an unused key.
         let principal = caller.to_string();
         let key = key.to_string();
         let kind_of = OperationKind::of(request);
@@ -533,7 +499,6 @@ impl Supervisor {
                 })
                 .transpose()?,
         };
-        // A used key never looks at the epochs, so the stored one stands in for the current.
         match idempotency(
             Some(&op),
             kind_of,
@@ -606,9 +571,6 @@ impl Supervisor {
         if bound.is_empty() {
             return Ok(a.receipt);
         }
-        // A sibling's close or exit while this was accepted moved the epoch on, and the cancel
-        // with it; only a revocation covering either end fails it, and an accepted cancel that
-        // cannot go out is recorded failed, never left reserved.
         let checked = match self
             .settled_delivery_epoch(caller, &r.worker_id, epoch)
             .await
@@ -644,8 +606,7 @@ impl Supervisor {
         });
         Ok(a.receipt)
     }
-    /// Records the cancel `op` confirmed once none of the `bound` runs is open, or unknown
-    /// when one still is after `within`.
+    /// Records the cancel `op` confirmed.
     pub(super) async fn confirm_cancel(
         &self,
         op: OperationId,
@@ -697,9 +658,6 @@ impl Supervisor {
             (w.session(), w.generation, w.pending.take())
         };
         if let Some(input) = data.2 {
-            // The cancel is latched now, with the task taken: its child's startup check (still
-            // running on this generation) decides nothing from here, so its end is neither the
-            // task's nor a failure of the worker, and it starts nothing.
             {
                 let mut state = self.state.borrow_mut();
                 state.dispatching.remove(&input.operation);
@@ -714,11 +672,6 @@ impl Supervisor {
             if let Some(session) = &data.0 {
                 session.expire_approvals(reason);
             }
-            // One completion: the run ends interrupted, then its task's dispatch fails, in the
-            // same transaction (a failed dispatch recorded first would end the run as failed).
-            // The child never got its task: it is stopped only once that end committed, since
-            // stopping now would end its startup turn, which would then pass for the task's and
-            // end the run first.
             self.complete_run_with(
                 worker,
                 agent_core::event::TurnState::Interrupted,
@@ -819,7 +772,6 @@ impl Supervisor {
             glib::spawn_future_local(async move {
                 let worktree = lease.worktree.clone();
                 for watch in watches {
-                    // A process not seen to exit may still be writing: keep its worktree.
                     if !super::capacity::wait_exit(&watch).await {
                         return;
                     }
@@ -846,9 +798,6 @@ impl Supervisor {
             w.row.parent_id.is_some()
                 && w.root == scope.root
                 && w.generation == scope.generation
-                // A request outlives the run that asked it within one process generation, so
-                // while one is open an earlier run's scope still reaches the worker. The
-                // session refuses an id that is not open; another generation never passes.
                 && (w.run.as_ref().or(w.last_run.as_ref()) == scope.run.as_ref()
                     || w.waiting_on_user())
         })
@@ -911,8 +860,7 @@ impl Supervisor {
             sup.close_worker_call(&caller, r).await
         });
     }
-    /// Runs `act` for the user, as `worker`'s parent, under a fresh `human-<uuid>` key, and
-    /// reports a refusal. A worker with no parent (a root) is left alone.
+    /// Runs `act` for the user as `worker`'s parent.
     pub(super) fn act_as_parent<F, Fut>(self: &Rc<Self>, worker: &WorkerId, act: F)
     where
         F: FnOnce(Rc<Self>, WorkerId, WorkerId, agent_core::delegation::IdempotencyKey) -> Fut
@@ -940,9 +888,7 @@ impl Supervisor {
             }
         });
     }
-    /// Posts a throttled notice to `worker`'s thread (the root's session or the child's backing
-    /// thread) when its delegation bridge is refused or lost. Repeats of the same notice within
-    /// [`BRIDGE_NOTICE_COOLDOWN`] are dropped so a flapping bridge cannot flood the thread or store.
+    /// Posts a throttled notice to `worker`'s thread.
     pub(super) fn note_bridge_issue(self: &Rc<Self>, worker: &WorkerId, text: String) {
         let text = agent_core::redact::redact(&text);
         let target = {
@@ -1059,8 +1005,6 @@ impl Supervisor {
                 .get(worker)
                 .filter(|w| Some(w.generation) == generation)
                 .map_or((false, false), |w| (true, !w.generations.is_empty()));
-            // A child refused before its first launch is failed by the launch path, but its
-            // status must still say why, never the `available` it was created with.
             if current {
                 self.set_status(worker, "workspace_untrusted", &e.message);
             }
@@ -1070,8 +1014,7 @@ impl Supervisor {
         }
         result
     }
-    /// Refuses `worker` if the agy bridge that presented its capability no longer passes the
-    /// process census. A capability not yet presented has no bridge to check.
+    /// Checks that the agy bridge that presented `worker`'s capability still passes.
     async fn bridge_census_unchanged(&self, worker: &WorkerId) -> Result<(), ToolError> {
         let peer_info = {
             let state = self.state.borrow();
@@ -1157,14 +1100,10 @@ impl Supervisor {
             .ok_or_else(|| error(ErrorCode::ProviderUnavailable, "profile unavailable"))?;
         let resolved = (self.services.resolve)(&profile)
             .ok_or_else(|| error(ErrorCode::ProviderUnavailable, "agent unavailable"))?;
-        // agy runs forced into dangerous permissive mode: only the workspace and redirect
-        // checks below judge the launch.
         self.bridge_census_unchanged(worker).await?;
         let limits = self.limits;
         let bridge_command = self.services.bridge_command.clone();
         gio::spawn_blocking(move || {
-            // The child's environment as it is spawned; a variable that is not UTF-8 is read
-            // lossily rather than panicking, and such a HOME proves no home.
             let child = crate::agent_home::child_env(&resolved.env);
             let home = crate::agent_home::home_in_child(&child)
                 .ok_or_else(|| error(ErrorCode::WorkspaceUntrusted, "agent home unavailable"))?;
@@ -1196,8 +1135,6 @@ impl Supervisor {
     ) -> Result<(), ToolError> {
         let bridge = self.services.bridge_command.clone();
         let limits = self.limits;
-        // agy runs forced into dangerous permissive mode; the scan still protects its
-        // delegation capability against planted configuration.
         gio::spawn_blocking(move || {
             let home = facts
                 .effective_home
@@ -1260,7 +1197,6 @@ impl Supervisor {
         let args = attestation_arguments(call.tool, &call.args, &self.limits)?;
         let until = Instant::now() + Duration::from_millis(self.limits.attestation_wait_ms);
         let attested = loop {
-            // Registered before the look, so a call recorded right after it is not missed.
             let changed = self.changed(&worker);
             let matched = self
                 .state
@@ -1282,7 +1218,6 @@ impl Supervisor {
             let _ = glib::future_with_timeout(left, changed).await;
             self.epoch(&worker)?;
         };
-        // agy and the Local runner must show every call in their own stream first.
         let enforced = matches!(driver, Driver::Agy | Driver::Local)
             && agent_core::delegation::correlation::attestation_required(driver, call.tool, false);
         if enforced && !attested {
@@ -1295,7 +1230,6 @@ impl Supervisor {
         if driver == Driver::Agy {
             self.recheck_agy(&worker).await?;
         }
-        // Attestation and the agy recheck awaited: the same checks again before dispatch.
         self.still_authorized(conn, &worker)?;
         match req {
             ToolRequest::Capabilities(r) => self.capabilities(conn, &worker, r).await,
@@ -1312,8 +1246,7 @@ impl Supervisor {
             }
         }
     }
-    /// Whether an agy profile's managed MCP registration would let a child launch: the same
-    /// check `check_agy` makes before every agy spawn, run off the main thread.
+    /// Whether an agy profile's managed MCP registration would let a child launch.
     async fn agy_registration(&self, profile: &str) -> Result<(), ToolError> {
         let profile = (self.services.profiles)()
             .into_iter()
@@ -1333,9 +1266,7 @@ impl Supervisor {
             )
         })?
     }
-    /// Why an opted-in Antigravity root could not be bound now (its managed registration is
-    /// missing or unsafe), or `None` when it can, or when the profile is not an opted-in agy one.
-    /// Such a root starts unbound, like an opted-out one, rather than not at all.
+    /// Why an opted-in Antigravity root could not be bound now.
     pub(crate) async fn agy_root_problem(
         &self,
         profile: &crate::config::Profile,
@@ -1349,9 +1280,7 @@ impl Supervisor {
             .err()
             .map(|e| e.message)
     }
-    /// The caller checks `handle_call` makes before dispatch, and again after any `await`: the
-    /// connection still holds the worker's live capability, the worker's root epoch is current,
-    /// and a child's credential belongs to that epoch. Returns the current epoch.
+    /// The caller checks `handle_call` makes before dispatch, and again after any `await`.
     pub(super) fn still_authorized(
         &self,
         conn: ConnId,
@@ -1392,12 +1321,9 @@ impl Supervisor {
     ) -> Result<Value, ToolError> {
         self.epoch(worker)?;
         if request.refresh {
-            // At most once a minute per agent (the status's own gate); the wait never blocks the
-            // main loop, and a probe still running when it ends is left to finish.
             (self.services.catalog.refresh_usage)(USAGE_REFRESH_WAIT).await;
         }
         let tags = (self.services.catalog.tags)().await;
-        // The world may have moved during those awaits: answer only a caller still authorized.
         self.still_authorized(conn, worker)?;
         let now = crate::freshness::now_epoch();
         let caller = {
@@ -1424,7 +1350,6 @@ impl Supervisor {
                 let driver = crate::config::profile_driver(&p)?;
                 let id = agent_core::delegation::ProfileId::parse(&p.id).ok()?;
                 let available = opted_in(&p) && (self.services.resolve)(&p).is_some();
-                // Each profile's own source: three servers of one agent list three lists.
                 let models = (self.services.catalog.models)(driver, &p)
                     .iter()
                     .filter_map(|m| {
@@ -1432,7 +1357,6 @@ impl Supervisor {
                     })
                     .collect();
                 let cost = super::catalog_info::profile_cost(&p, driver);
-                // A Local server's headroom probe, when it has one, says how busy it is.
                 let probed = (self.services.catalog.local_usage)(&p, now);
                 Some(ProfileCapabilities {
                     profile_id: id,
@@ -1489,8 +1413,6 @@ impl Supervisor {
                 })
             })
             .collect::<Vec<_>>();
-        // agy refuses every launch without its managed registration: say so here rather than
-        // accept a spawn that can only fail.
         let mut profiles = profiles;
         for p in profiles
             .iter_mut()
@@ -1501,16 +1423,13 @@ impl Supervisor {
                 p.reason = Some(e.message);
             }
         }
-        // The last await is behind us: check again, and report the epoch as it is now.
         let epoch = self.still_authorized(conn, worker)?;
-        // The caller's own profile may have been switched off for delegation meanwhile.
         if !self.profile_available(worker) {
             return Err(error(
                 ErrorCode::ProviderUnavailable,
                 "profile disabled for delegation",
             ));
         }
-        // The schema's bound on models per profile; what goes is counted like truncation's cuts.
         let mut omitted = Omitted::default();
         for p in &mut profiles {
             let over = p
@@ -1561,10 +1480,7 @@ impl Supervisor {
         }
         false
     }
-    /// `target` names the subtree root, which is never listed itself: a worker with no
-    /// children lists `[]`. Each worker's run is the store's active run, the same one `cancel`
-    /// checks, so a listed `run_id` is one `cancel(expected_run_id)` accepts (barring a real race
-    /// with the run's end, which `cancel` reports as `stale_run`).
+    /// Lists the workers under the subtree root `target`.
     async fn list_workers(&self, caller: &WorkerId, r: ListRequest) -> Result<Value, ToolError> {
         let target = r.target.clone().unwrap_or_else(|| caller.clone());
         if !self.visible(caller, &target, true) {
@@ -1596,8 +1512,6 @@ impl Supervisor {
             ids.sort();
             (offset, ids, w.root.clone(), stream_epoch)
         };
-        // A page holds at most `limit` workers: look up only those, plus one so the page knows
-        // whether more remain (`truncated`).
         let limit = r.limit.unwrap_or(50);
         let ids = ids
             .into_iter()
@@ -1709,14 +1623,13 @@ impl Supervisor {
         };
         Ok((out.page, marks))
     }
-    /// Keeps `marks` for the call to deliver, unless it was cancelled or its connection closed.
+    /// Keeps `marks` for the call to deliver.
     fn hold_marks(&self, conn: ConnId, id: u64, marks: PageMarks) {
         if let Some(slot) = self.state.borrow_mut().pages.get_mut(&(conn, id)) {
             *slot = Some(marks);
         }
     }
-    /// The caller has its page: its messages are marked presented, and once that is written the
-    /// root's count of messages it has not been shown is read again.
+    /// The caller has its page.
     fn mark_page(self: &Rc<Self>, marks: PageMarks) {
         let PageMarks { caller, presented } = marks;
         if presented.is_empty() {
@@ -1735,7 +1648,6 @@ impl Supervisor {
             }
             return;
         };
-        // Queued now, ahead of whatever the caller asks next (an acknowledgement of these).
         let receipt = writer.durable_receipt("present delegation messages", job);
         let this = Rc::downgrade(self);
         glib::spawn_future_local(async move {
@@ -1752,10 +1664,7 @@ impl Supervisor {
             }
         });
     }
-    /// What a page request can be refused for before anything is read or written: a target or
-    /// waited worker the caller cannot see, or a cursor issued for another filter or root.
-    /// `read` checks it before applying its acknowledgement, so a refused request records no
-    /// idempotency key and a corrected retry with the same key is not a conflict.
+    /// What a page request can be refused for before anything is read or written.
     fn check_page(
         &self,
         caller: &WorkerId,
@@ -1781,16 +1690,12 @@ impl Supervisor {
                 .stream_epoch
                 .max(0) as u64
         };
-        // Expiry is the store's to decide: only a cursor that can never fit this call is refused.
         match self.check_cursor(caller, "after", after, filter, stream_epoch) {
             Err(e) if e.code == ErrorCode::InvalidArgument => Err(e),
             _ => Ok(()),
         }
     }
-    /// Decodes a cursor for `filter`. One issued for another filter is refused naming that
-    /// filter when it is one this caller could have used (no target or one target, no waited
-    /// workers, one, all its children or all its descendants, either mailbox setting), so the
-    /// caller can repeat it; otherwise the error says it matches none of them.
+    /// Decodes a cursor for `filter`.
     pub(super) fn check_cursor(
         &self,
         caller: &WorkerId,
@@ -1843,8 +1748,7 @@ impl Supervisor {
             .with_detail("reason", "filter")
             .with_detail("expected", filter_json(filter)))
     }
-    /// The filters this caller could have been issued a cursor for, as far as they can be
-    /// enumerated (a wait over an arbitrary set of workers cannot).
+    /// Returns the filters this caller could have been issued a cursor for.
     fn cursor_candidates(&self, caller: &WorkerId) -> Vec<PageFilter> {
         let state = self.state.borrow();
         let mut seen = state
@@ -1945,18 +1849,13 @@ impl Supervisor {
             .borrow_mut()
             .waits
             .insert((conn, id), caller.clone());
-        // Chunk each glib timer so huge timeouts never overflow g_timeout_add's u32 ms range.
         const MAX_WAIT_SLEEP: Duration = Duration::from_secs(3600);
         let timeout_ms = r.timeout_ms.unwrap_or(self.limits.wait_timeout_default_ms);
         let until = Instant::now().checked_add(Duration::from_millis(timeout_ms));
         let explicit_workers = r.workers.as_ref().filter(|ws| !ws.is_empty());
         let had_open_descendants = explicit_workers.is_none() && self.has_open_descendants(caller);
         loop {
-            // Registered before the read, so a commit between the read and the wait still ends
-            // the wait: it is woken by commits in its tree, a cancel or its close, never by a
-            // timer.
             let changed = self.changed(caller);
-            // A cancelled wait reads nothing more; its answer is dropped by the bridge.
             if !self.state.borrow().waits.contains_key(&(conn, id)) {
                 return Ok(json!({"api_version":1,"events":[],"messages":[],"timed_out":false}));
             }
@@ -1976,8 +1875,6 @@ impl Supervisor {
             let bounds = PageBounds {
                 max_events: r.max_events,
                 max_bytes: r.max_bytes,
-                // The wait's own timeout holds even while its page is being read, capped by
-                // READ_FLUSH_WAIT so a long wait never hangs on a stalled store writer.
                 within,
             };
             let result = self
@@ -2037,8 +1934,7 @@ impl Supervisor {
             false
         })
     }
-    /// `request` from `caller`, ready for [`Self::accept`]: the limits and the operations
-    /// being dispatched are read now.
+    /// Builds the accepted operation for `request` from `caller`, ready for [`Self::accept`].
     pub(super) fn accept_request(
         &self,
         caller: &WorkerId,
@@ -2173,11 +2069,7 @@ impl Supervisor {
         }
         Ok(())
     }
-    /// The epoch work for `worker` that captured `captured` goes on under: the current one,
-    /// unless a revocation since then covered `worker` (its subtree's close or exit, or a
-    /// root-wide event: see `latch_revoke`'s fences), which fails it with `stale_epoch`. A
-    /// revocation of a sibling only moves the epoch on, and the work with it. Refused while a
-    /// revocation is being committed (see [`Self::settled_epoch_for`]).
+    /// The epoch work for `worker` that captured `captured` goes on under.
     pub(super) fn epoch_for(
         &self,
         worker: &WorkerId,
@@ -2201,9 +2093,7 @@ impl Supervisor {
         }
         Ok(now)
     }
-    /// [`Self::epoch_for`], after waiting (at most [`REVOCATION_SETTLE`]) for a revocation of
-    /// `worker`'s tree being committed: work resumed after an `await` re-reads its epoch only
-    /// once the bump it may have missed is known, rather than failing on the bump itself.
+    /// Waits, then returns [`Self::epoch_for`].
     pub(super) async fn settled_epoch_for(
         &self,
         worker: &WorkerId,
@@ -2213,10 +2103,7 @@ impl Supervisor {
             .await;
         self.epoch_for(worker, captured)
     }
-    /// The epoch a delivery from `from` to `target` that captured `captured` goes on under,
-    /// once a revocation being committed is known: both ends are checked against what was
-    /// captured, so a revocation covering either (the target's own exit while its parent stays
-    /// current, say) fails it before the delivery is moved on to the new epoch.
+    /// The epoch a delivery from `from` to `target` that captured `captured` goes on under, once.
     pub(super) async fn settled_delivery_epoch(
         &self,
         from: &WorkerId,
@@ -2244,7 +2131,7 @@ impl Supervisor {
             });
     }
 }
-/// A page filter as the caller wrote it: `target`, `workers` and `mailbox`.
+/// Describes a page filter in words.
 fn describe_filter(f: &PageFilter) -> String {
     let mut parts = Vec::new();
     if let Some(t) = &f.target {
@@ -2260,9 +2147,7 @@ fn describe_filter(f: &PageFilter) -> String {
 fn filter_json(f: &PageFilter) -> Value {
     json!({"target": f.target, "workers": f.workers, "mailbox": f.mailbox})
 }
-/// The home an agent launched with `env` sees, as its approval socket proves it
-/// ([`crate::agent_home::effective_home`]). A home it cannot prove (none, relative, with `..`)
-/// refuses the check.
+/// Returns the home an agent launched with `env` has.
 fn agent_home(env: &crate::agent_proc::AgentEnv) -> Result<std::path::PathBuf, ToolError> {
     crate::agent_home::effective_home(env)
         .ok_or_else(|| error(ErrorCode::WorkspaceUntrusted, "agent home unavailable"))
@@ -2278,7 +2163,6 @@ pub(super) fn managed_registration_ready(
         command,
         agent_kit::delegation_config::Action::Configure,
     )
-    // `preview`'s messages name a condition, never file contents: safe to pass on.
     .map_err(|e| {
         error(
             ErrorCode::WorkspaceUntrusted,
@@ -2304,12 +2188,7 @@ pub(super) fn replay_value(r: ReplayOutcome) -> Result<Value, ToolError> {
     }
 }
 
-/// Once a closed worker's processes have exited, asks whether a tab is open in its worktree and
-/// dispatches the removal with that answer in the same main-loop turn (no await between the two),
-/// so a tab opened during the wait keeps the worktree. The removal then runs off the main thread
-/// and re-checks the lease and cleanliness; a tab opened after the dispatch, before
-/// `git worktree remove` finishes, is the one window left: the tab's owner has no way to see the
-/// removal in progress from here.
+/// Once a closed worker's processes have exited, asks.
 async fn cleanup_after_exit<R, F: std::future::Future<Output = R>>(
     exited: impl std::future::Future<Output = ()>,
     open_in: impl Fn() -> bool,
@@ -2341,7 +2220,6 @@ mod tests {
 
     #[test]
     fn a_tab_opened_at_any_await_of_the_exit_wait_keeps_the_worktree() {
-        // The wait has three await points; a tab opens at each in turn.
         for opens_at in 0..3 {
             let open = std::cell::Cell::new(false);
             let polls = std::cell::Cell::new(0u32);
@@ -2362,7 +2240,6 @@ mod tests {
                     open.get()
                 },
                 |seen| {
-                    // Dispatch happens with no await since the check.
                     assert_eq!(Some(polls.get()), polls_at_check.get());
                     dispatched.set(Some(seen));
                     async {}

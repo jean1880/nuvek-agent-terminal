@@ -1,4 +1,3 @@
-//! Called by the existing isolated window walkthrough, on GTK's owning thread.
 use super::*;
 use crate::testutil::pump_until;
 
@@ -74,7 +73,7 @@ pub(in crate::window::imp::threads) fn cancelled_start_can_retry(
             Some((Driver::Codex, None, None))
         );
     }
-    slot.interrupt(); // The real Stop path advances the same serial as mode/switch/transfer.
+    slot.interrupt();
     assert!(!cancelled.current(imp, &thread));
     cancelled.clear_cancelled(imp, &thread);
     assert!(
@@ -129,7 +128,6 @@ pub(in crate::window::imp::threads) fn transfer_keeps_live_view_routes(
     destination.imp().finish_shell(None);
     destination.imp().reveal_shell();
     destination.present();
-    // A window no open thread is registered to is still searched for tabs in a workspace.
     assert!(
         super::every_window().contains(&destination),
         "a window without threads is checked before a workspace is removed"
@@ -172,8 +170,6 @@ pub(in crate::window::imp::threads) fn transfer_keeps_live_view_routes(
         "transfer must stop its old process and resume the same session in a new generation"
     );
 
-    // The original view's action handler must resolve its owner when invoked, rather than
-    // retaining the source window captured at construction. Submit through its real composer.
     let children = crate::testutil::descendants(chat_view.upcast_ref());
     let field = children
         .iter()
@@ -210,8 +206,6 @@ pub(in crate::window::imp::threads) fn transfer_keeps_live_view_routes(
     destination.imp().close_row_now(&RowKey::Thread(extra));
     destination_tabs.set_selected_page(&page);
 
-    // An approval keeps the fixture turn open. Root envelopes must update the destination's
-    // busy state through the already-created session sink, while the source has no such tab.
     slot.send_prompt("approve after transfer");
     assert!(pump_until(&ctx, 15, || destination
         .imp()

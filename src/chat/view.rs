@@ -1,19 +1,3 @@
-//! The chat thread widget: transcript, composer with typeahead, approvals and panels.
-//!
-//! [`ChatView`] renders one thread from canonical [`Envelope`]s (fed through [`ChatView::sink`])
-//! and calls [`ChatBackend`] for every user action. It never touches a process, the store or
-//! an adapter.
-//!
-//! Structure:
-//! - `model`: the pure envelope → item reducer (expand state, approvals, gauge, plan);
-//! - `markdown`: pure markdown → Pango-markup/code blocks;
-//! - `typeahead`, `payload`: pure key handling, completion and control-payload readers;
-//! - `transcript`, `cards`, `composer`, `header`, `panels`: the widgets;
-//! - `demo`: a scripted fake backend for `--chat-demo`.
-//!
-//! Re-entrancy rule: a backend may call the sink synchronously from inside any trait method,
-//! so no `RefCell` borrow is ever held across a backend call.
-
 mod activity_map;
 mod activity_panel;
 mod activity_summary;
@@ -87,44 +71,29 @@ use panels::{ModelListener, PanelCtx, Requests};
 use transcript::TranscriptView;
 use usage::UsageIndicator;
 
-/// Something the view cannot do itself; the window (wave 3) connects to these.
+/// Something the view cannot do itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ViewAction {
-    /// `/clear`, `/new`.
     NewThread,
-    /// A turn's changes row: show this thread's Changes panel.
     ShowChanges,
-    /// `/images`: every image of the thread and its sub-agents.
     ShowImages,
-    /// The transcript went to a place the user asked for: what covers it gives way.
     ConversationShown,
-    /// `/handoff [agent]`.
-    Handoff { target: Option<Driver> },
-    /// `/fork`.
+    Handoff {
+        target: Option<Driver>,
+    },
     Fork,
-    /// `/fork worktree`: a fork in a new worktree of its own (asked first).
     ForkInWorktree,
-    /// `/compare`: this thread beside a fork of it (or its source).
     CompareForks,
-    /// `/ask`: ask several agents at once in parallel forks.
     AskSeveral(Option<String>),
-    /// `/rewind`.
     Rewind,
-    /// `/compact` on an agent with no compaction command: continue in a fresh thread of the same
-    /// agent through a budgeted handoff ("handoff-to-self").
     CompactByHandoff,
-    /// The user picked `mode` in the header for this thread's `driver`: the window offers to make
-    /// it that agent's default for new threads.
-    ModeChosen { driver: Driver, mode: Mode },
-    /// "Don't suggest these" on the quick-reply chips: the window turns the setting off, which
-    /// applies at once, and says where it turns back on.
+    ModeChosen {
+        driver: Driver,
+        mode: Mode,
+    },
     StopQuickReplies,
-    /// A comment written on one of this thread's file-change cards: the window adds it to the
-    /// thread's review, the one its diff panel's "Send Review" sends.
     ReviewComment(CardComment),
-    /// Opens the merge preview for a delegated child's isolated worktree branch.
     MergeWorker(String),
-    /// Opens the schedule dialog seeded with an optional draft/command argument.
     Schedule {
         initial: Option<String>,
         has_images: bool,
@@ -135,23 +104,19 @@ pub enum ViewAction {
 /// A comment written on a file-change card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardComment {
-    /// The repository root (canonical) the card's diff names its files from.
     pub root: std::path::PathBuf,
-    /// The file, as the card's diff names it from `root`, and the lines chosen.
     pub place: agent_kit::diff::CardSpan,
-    /// What the user wrote.
     pub note: String,
 }
 
-/// What a gauge popover action runs: a built-in command, or something for the window.
+/// What a gauge popover action runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum MeterDispatch {
     Builtin(BuiltinAction),
     View(ViewAction),
 }
 
-/// Compact is the `/compact` built-in (the agent's own command, else the hand-off notice and
-/// fork); Continue is the hand-off fork itself; the breakdown is `/context`.
+/// Maps a meter action to its dispatch.
 fn meter_dispatch(action: MeterAction) -> MeterDispatch {
     match action {
         MeterAction::Compact => MeterDispatch::Builtin(BuiltinAction::Compact),
@@ -177,7 +142,7 @@ thread_local! {
     static STYLE_LOADED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Loads the embedded style sheet once per process (above the app's brand CSS).
+/// Loads the embedded style sheet once per process.
 fn load_style() {
     crate::style::install_once(&STYLE_LOADED, STYLE);
 }
@@ -216,8 +181,7 @@ glib::wrapper! {
         @implements gtk4::Accessible, gtk4::Buildable, gtk4::ConstraintTarget, gtk4::Orientable;
 }
 
-/// A thread's stored history reduced to what its view holds. It touches no widget, so a long
-/// history is reduced off the main thread and only shown on it ([`ChatView::show_replayed`]).
+/// A thread's stored history reduced to what its view holds.
 pub struct Replayed {
     model: Transcript,
     activity: agent_core::activity::Activity,
@@ -225,8 +189,7 @@ pub struct Replayed {
 }
 
 impl Replayed {
-    /// Reduces `envs`, each with the agent that produced it (`None`: `current`), for a view
-    /// whose agent process is up (`alive`) or is not.
+    /// Reduces `envs`, each with the agent that produced it.
     pub fn reduce(envs: &[(Option<Driver>, Envelope)], current: Driver, alive: bool) -> Self {
         let mut model = Transcript::new();
         let mut activity = agent_core::activity::Activity::default();
@@ -249,20 +212,15 @@ fn reduce_history<'a>(
 ) {
     for (driver, env) in envs {
         model.apply(env, driver.unwrap_or(current));
-        // Stored history has no times the view saw: its steps are placed by order.
         activity.apply_root(env, None);
     }
-    // With no live agent behind the view (it is built before its session starts), what the
-    // history left open can never finish: settle it now, before any row is built. A session
-    // that starts (and resumes) afterwards emits fresh events of its own.
     if !alive && model.settle_stale() {
         tracing::info!("chat view: settled a stored turn left open");
     }
-    // Reasoning loaded from the store says so.
     model.mark_replayed();
 }
 
-/// The view's state. Held strongly only by the widget; every handler holds a `Weak`.
+/// The view's state.
 pub(crate) struct Inner {
     backend: Rc<dyn ChatBackend>,
     model: Rc<RefCell<Transcript>>,
@@ -276,86 +234,50 @@ pub(crate) struct Inner {
     schedule_status_action: RefCell<Option<ScheduleActionHandler>>,
     plan: PlanPanel,
     interruption: interruption::InterruptionShelf,
-    /// The worker run shown on the shelf; `None` means the root transcript.
     interruption_scope: RefCell<Option<agent_core::delegation::scope::Scope>>,
-    /// Worker approvals dangerous permissive mode already answered, while they still wait.
     worker_auto_allowed:
         RefCell<std::collections::HashSet<(agent_core::delegation::scope::Scope, String)>>,
-    /// The bouncing dots above the composer while the agent works.
     thinking: thinking::ThinkingStrip,
-    /// The offer to compact or continue, above the composer, when the context runs low.
     context_offer: context_offer::ContextOffer,
-    /// When the offer is made (Settings → General → Threads), set by the window.
     context_warning: Cell<ContextWarning>,
-    /// Whether this crossing of the warning point was already offered. In memory only.
     warn_latch: Cell<WarnLatch>,
-    /// Where the agent process ran when it last started ([`ChatBackend::launch_source`]);
-    /// `None` before the first live start.
     shown_source: RefCell<Option<Option<String>>>,
-    /// What the header's agent chip was last drawn from: redrawn only on a change.
     shown_chip: RefCell<Option<AgentChip>>,
     requests: Rc<Requests>,
-    /// Both agents' model lists for the picker (`None`: the backend's `ListModels`).
     models: RefCell<Option<Rc<dyn ModelSource>>>,
-    /// The id of the view's listener on `models`, removed when the view goes away.
     model_conn: Cell<Option<u64>>,
-    /// Account and plan usage: fed by this thread's `QuotaUpdated` events, shown in the header.
     account: RefCell<Option<Rc<AccountStatus>>>,
     usage: RefCell<Option<Rc<UsageIndicator>>>,
-    /// The open model picker's refresh hook (see [`PanelCtx::model_listener`]).
     model_listener: ModelListener,
     actions: RefCell<Vec<ActionHandler>>,
-    /// Where file-change cards get their diff and open it in the external tool.
     diffs: RefCell<Option<Rc<dyn DiffSource>>>,
-    /// The user's saved prompts and the diff panel's focused file (the `/` typeahead).
     prompts: RefCell<Option<Rc<dyn PromptSource>>>,
-    /// Items changed since the last flush (streaming deltas are coalesced per frame).
     dirty: RefCell<Vec<String>>,
     flush_queued: Cell<bool>,
     widget: glib::WeakRef<ChatView>,
-    /// Where every card's events go (the transcript's and the sub-agent panel's).
     row_sink: RowSink,
-    /// The header's list of the thread's sub-agents.
     subagent_button: Rc<subagents::SubagentButton>,
-    /// The sticky card above the composer listing the sub-agents still at work.
     activity_panel: Rc<activity_panel::ActivityPanel>,
-    /// The sub-agent shown on its own, while its dialog is open.
     subagent_panel: RefCell<Option<Rc<subagents::SubagentPanel>>>,
-    /// Sub-agent items (and their steps) changed since the last flush.
     subagent_changes: RefCell<Vec<String>>,
     delegation: RefCell<delegation::Workers>,
     worker_inspector: RefCell<Option<Rc<delegation::Inspector>>>,
-    /// A sub-agent to open in the inspector once the registry lists it.
     pending_inspect: RefCell<Option<String>>,
     worker_flush_queued: Cell<bool>,
-    /// The background shell task whose output is shown, while its dialog is open.
     task_panel: RefCell<Option<Rc<background::TaskOutputPanel>>>,
-    /// The thread's folder: what the app's own `@` file index lists for agents that do not
-    /// answer `Control::FileSuggestions` themselves.
     workspace: RefCell<Option<std::path::PathBuf>>,
     file_seq: Cell<u64>,
-    /// The folder's file list, reused for a few seconds between keystrokes.
     file_index: RefCell<workspace_files::Index>,
-    /// The agent process's [`crate::chat::Lifecycle`] as the header last showed it: an envelope
-    /// that moves it (the agent answering, exiting) refreshes the header.
     shown_lifecycle: Cell<crate::chat::Lifecycle>,
-    /// What the thread and its branches did, folded for the Map and the Activity tab.
     activity: Rc<RefCell<agent_core::activity::Activity>>,
-    /// The Map, beside the conversation in `views`.
     map: Rc<activity_map::ActivityMap>,
-    /// The conversation and the Map: one shown at a time.
     views: gtk4::Stack,
-    /// The header's Conversation / Map switch.
     show_conversation: gtk4::ToggleButton,
     show_map: gtk4::ToggleButton,
-    /// "N need you": requests waiting on the user, the Map's included.
     needs_button: gtk4::Button,
     activity_queued: Cell<bool>,
-    /// Listeners told when the fold moved (the Activity tab).
     activity_listeners: RefCell<Vec<Rc<dyn Fn()>>>,
-    /// The Activity tab's summary, once the window asked for it.
     summary: RefCell<Option<Rc<activity_summary::ActivitySummary>>>,
-    /// Every image of the thread and its workers, and the galleries showing them.
     images: thread_images::ThreadImages,
 }
 
@@ -375,10 +297,7 @@ impl Inner {
         gauge.map(|g| g.meter().with_warning(self.context_warning.get()))
     }
 
-    /// A new live reading: offers to compact the first time it passes the warning point (once
-    /// per crossing), keeps a shown offer's figures current, and takes the offer down once the
-    /// reading is back under the point or the gauge is cleared. A reading with no window leaves
-    /// it as it is.
+    /// Offers to compact when a live reading passes the warning point.
     fn offer_if_low(&self, gauge: Option<&model::Gauge>) {
         let meter = self.meter_of(gauge);
         let mut latch = self.warn_latch.get();
@@ -395,8 +314,7 @@ impl Inner {
         }
     }
 
-    /// The warning setting changed: the bar is drawn against it at once, and the crossing is
-    /// judged again without offering (a lower point never pops an offer by itself).
+    /// Applies a changed context warning setting.
     fn apply_context_warning(&self, warning: ContextWarning) {
         self.context_warning.set(warning);
         let gauge = self.model.borrow().gauge;
@@ -411,9 +329,7 @@ impl Inner {
         }
     }
 
-    /// Runs what the gauge's popover or the low-context offer picked. Compact and Continue wait
-    /// for the turn to end (both are off while one runs, and one can have started since they
-    /// were drawn); the breakdown only reads.
+    /// Runs what the gauge's popover or the low-context offer picked.
     fn run_meter_action(self: &Rc<Self>, action: MeterAction) {
         let status = self.backend.status();
         let busy = status.running_turn || self.model.borrow().running;
@@ -428,8 +344,7 @@ impl Inner {
     }
 }
 
-/// The text selected in the transcript under `root`: the first selectable label or text view
-/// (a code block) holding a selection. An in-memory read of the rows on show.
+/// The text selected in the transcript under `root`.
 fn transcript_selection(root: &gtk4::Widget) -> Option<String> {
     if let Some(label) = root.downcast_ref::<gtk4::Label>() {
         if label.is_selectable() {
@@ -465,8 +380,7 @@ fn transcript_selection(root: &gtk4::Widget) -> Option<String> {
     None
 }
 
-/// A callback that runs `f` on the view's state while the view lives. It holds the state weakly,
-/// so a widget's handler never keeps the view alive.
+/// A callback that runs `f` on the view's state while the view lives.
 fn on_inner<A>(weak: &Weak<Inner>, f: impl Fn(&Rc<Inner>, A) + 'static) -> impl Fn(A) + 'static {
     let weak = weak.clone();
     move |arg| {
@@ -476,7 +390,7 @@ fn on_inner<A>(weak: &Weak<Inner>, f: impl Fn(&Rc<Inner>, A) + 'static) -> impl 
     }
 }
 
-/// [`on_inner`] for a callback given a reference.
+/// Runs a callback given a reference on the view's state.
 fn on_inner_ref<T: ?Sized + 'static>(
     weak: &Weak<Inner>,
     f: impl Fn(&Rc<Inner>, &T) + 'static,
@@ -606,14 +520,8 @@ impl ChatView {
         inner.schedule_status.set_margin_top(4);
         inner.schedule_status.set_margin_bottom(4);
         view.append(&inner.schedule_status);
-        // Toasts cover the transcript only, never the shelves or the composer where the next
-        // action is (see `ChatView::toast_overlay`).
         let toasts = adw::ToastOverlay::new();
         toasts.set_vexpand(true);
-        // The conversation and the Map share the composer, the shelves and the stream: a
-        // thread always opens on the conversation.
-        // In a page of its own: hiding the transcript itself must never make the stack switch
-        // to the Map.
         let conversation = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
             .vexpand(true)
@@ -645,7 +553,6 @@ impl ChatView {
             .compare_strip
             .update_property(&[gtk4::accessible::Property::Label("Agent comparison")]);
         column.append(&inner.compare_strip);
-        // Right above where the reply is typed: the one place the eye already is.
         column.append(&inner.thinking.revealer);
         column.append(inner.composer.widget());
         clamp.set_child(Some(&column));
@@ -653,7 +560,6 @@ impl ChatView {
         view.append(&bottom);
 
         inner.transcript.connect_load_older(inner.model.clone());
-        // The conversation takes what the rest leaves, so its height changes with the view's.
         let panel = Rc::downgrade(&inner.activity_panel);
         let of = view.downgrade();
         let conversation = inner.transcript.widget().downgrade();
@@ -686,7 +592,7 @@ impl ChatView {
         self.imp().inner.borrow().clone()
     }
 
-    /// The scheduler owns the status and actions; this view only draws the supplied state.
+    /// The scheduler owns the status and actions.
     pub(crate) fn set_schedule_status(
         &self,
         text: Option<&str>,
@@ -705,8 +611,6 @@ impl ChatView {
         if inner.schedule_status_label.text() != text {
             inner.schedule_status_label.set_label(text);
         }
-        // Refreshing the store or changing a pause reason must keep the same controls and
-        // keyboard focus. Their callback reads the latest schedule action from the slot.
         if inner.schedule_status_paused.replace(Some(paused)) == Some(paused) {
             return;
         }
@@ -748,11 +652,9 @@ impl ChatView {
         inner.compare_strip.set_visible(child.is_some());
     }
 
-    /// The thread's regions for F6: the transcript and the message box, and the box's text
-    /// field, which takes the focus.
+    /// Returns the thread's regions for F6.
     pub fn region_widgets(&self) -> Option<(gtk4::Widget, gtk4::Widget, gtk4::Widget)> {
         let inner = self.inner()?;
-        // The Map stands in for the transcript while it is shown.
         let conversation: gtk4::Widget = if inner.map_shown() {
             inner.map.root.clone().upcast()
         } else {
@@ -765,15 +667,14 @@ impl ChatView {
         ))
     }
 
-    /// The activity panel (tests).
+    /// Returns the activity panel's shelf widget.
     #[cfg(test)]
     pub(crate) fn shelf_widget(&self) -> Option<gtk4::Widget> {
         self.inner()
             .map(|inner| inner.activity_panel.widget().clone().upcast())
     }
 
-    /// Where this thread's toasts go: over the transcript, so one never covers the shelves or
-    /// the composer.
+    /// Returns the overlay this thread's toasts go to.
     pub fn toast_overlay(&self) -> Option<adw::ToastOverlay> {
         self.imp().toasts.borrow().clone()
     }
@@ -785,17 +686,12 @@ impl ChatView {
         }
     }
 
-    /// Bulk-loads stored history (thread open, restore): reduces every envelope into the model
-    /// and then materialises only the newest window of rows, instead of building a widget per
-    /// item. Control replies in history are dropped (nobody is waiting for them). Every envelope
-    /// is credited to the thread's current agent; [`Replayed::reduce`] credits each to its own.
+    /// Bulk-loads stored history.
     pub fn replay(&self, envs: &[Envelope]) {
         self.replay_with(envs.iter().map(|e| (None, e)), envs.len());
     }
 
-    /// [`ChatView::replay`] of stored history that names, per envelope, the agent that produced
-    /// it (`None`: unknown, credited to the current agent). A thread that switched agents then
-    /// shows each reply under its own agent and its "Continued in" dividers, as it did live.
+    /// Replays stored history that names its agent, per envelope.
     #[cfg(test)]
     pub fn replay_by_agent(&self, envs: &[(Option<Driver>, Envelope)]) {
         self.replay_with(envs.iter().map(|(d, e)| (*d, e)), envs.len());
@@ -832,7 +728,7 @@ impl ChatView {
         Self::show_model(&inner, replayed.count, started);
     }
 
-    /// Draws the model a replay filled: the newest window of rows, and everything read off it.
+    /// Draws the model a replay filled.
     fn show_model(inner: &Rc<Inner>, count: usize, started: std::time::Instant) {
         inner.queue_activity();
         inner.dirty.borrow_mut().clear();
@@ -840,7 +736,6 @@ impl ChatView {
         let model = inner.model.borrow();
         inner.plan.set(&model.plan);
         inner.header.set_gauge(model.gauge.as_ref());
-        // Reopening is not a crossing: history already past the point is taken as offered.
         let mut latch = WarnLatch::default();
         latch.prime(inner.meter_of(model.gauge.as_ref()).as_ref());
         inner.warn_latch.set(latch);
@@ -857,8 +752,7 @@ impl ChatView {
         );
     }
 
-    /// The thread's activity summary for the Changes panel's Activity page: built once, then
-    /// redrawn whenever the fold moves while it is on screen.
+    /// The thread's activity summary for the Changes panel's Activity page.
     pub fn activity_summary(&self) -> Option<gtk4::Widget> {
         let inner = self.inner()?;
         if let Some(summary) = inner.summary.borrow().as_ref() {
@@ -871,7 +765,6 @@ impl ChatView {
                 summary.refresh();
             }
         }));
-        // Shown after the fold moved while hidden: catch up then.
         let weak = Rc::downgrade(&summary);
         summary.root.connect_map(move |_| {
             if let Some(summary) = weak.upgrade() {
@@ -884,7 +777,7 @@ impl ChatView {
         Some(root)
     }
 
-    /// Where the backend delivers envelopes. Holds the view weakly.
+    /// Returns the sink the backend delivers envelopes to.
     pub fn sink(&self) -> EnvelopeSink {
         let weak = self.downgrade();
         Rc::new(move |env: &Envelope| {
@@ -894,43 +787,37 @@ impl ChatView {
         })
     }
 
-    /// Called for every [`ViewAction`] (new thread, handoff, fork, rewind, compact fallback).
+    /// Connects a handler for every [`ViewAction`].
     pub fn connect_action(&self, f: impl Fn(&ViewAction) + 'static) {
         if let Some(inner) = self.inner() {
             inner.actions.borrow_mut().push(Rc::new(f));
         }
     }
 
-    /// Tells the view the thread's folder, so `@` lists its files for agents that do not list
-    /// them themselves (agy, Codex).
+    /// Tells the view the thread's folder.
     pub fn set_workspace(&self, dir: &std::path::Path) {
         if let Some(inner) = self.inner() {
             *inner.workspace.borrow_mut() = Some(dir.to_path_buf());
         }
     }
 
-    /// Gives the composer the user's saved prompts (listed after `/`) and the diff panel's focused
-    /// file. Without one (the demo, tests) no saved prompt is offered.
+    /// Gives the composer the user's saved prompts and the diff panel's focused file.
     pub fn set_prompt_source(&self, source: Rc<dyn PromptSource>) {
         if let Some(inner) = self.inner() {
             *inner.prompts.borrow_mut() = Some(source);
         }
     }
 
-    /// Gives file-change cards a source for their diffs and the external diff tool. Without one
-    /// (the demo) "View diff" says there is none.
+    /// Gives file-change cards a source for their diffs and the external diff tool.
     pub fn set_diff_source(&self, source: Rc<dyn DiffSource>) {
         if let Some(inner) = self.inner() {
             *inner.diffs.borrow_mut() = Some(source);
         }
     }
 
-    /// Feeds the model picker both agents' full model lists. Without a source the picker asks
-    /// the backend (`Control::ListModels`), which lists only the current agent.
+    /// Feeds the model picker both agents' full model lists.
     pub fn set_model_source(&self, source: Rc<dyn ModelSource>) {
         let Some(inner) = self.inner() else { return };
-        // One connection per source; the open picker (if any) is the listener. The hook is
-        // cloned out of its cell first, so it may re-register or clear itself.
         let listener = inner.model_listener.clone();
         let id = source.connect_changed(Box::new(move || {
             let hook = listener.borrow().clone();
@@ -938,19 +825,13 @@ impl ChatView {
                 hook();
             }
         }));
-        // A source that was set before is let go of first.
         inner.disconnect_models();
         inner.model_conn.set(Some(id));
         *inner.models.borrow_mut() = Some(source);
         inner.shown_chip.take();
     }
 
-    /// Shows the usage indicator in the header, filtered to the thread's current agent, and
-    /// feeds `status` from this thread's `QuotaUpdated` events.
-    ///
-    /// Contract: Claude reports its plan windows on every turn by itself. agy reports none
-    /// during a turn, so the HOST should send `Control::Usage` after each agy `TurnCompleted`
-    /// (its reply becomes a `QuotaUpdated` that lands here).
+    /// Shows the usage indicator in the header, filtered to the thread's current agent.
     pub fn set_account_status(&self, status: Rc<AccountStatus>) {
         let Some(inner) = self.inner() else { return };
         let driver = inner.backend.status().driver;
@@ -962,7 +843,7 @@ impl ChatView {
         inner.shown_chip.take();
     }
 
-    /// Opens the model picker (what the header's agent chip does).
+    /// Opens the model picker.
     pub fn open_model_picker(&self) {
         if let Some(inner) = self.inner() {
             inner.run_action(BuiltinAction::OpenModelPicker, "");
@@ -975,22 +856,14 @@ impl ChatView {
         }
     }
 
-    /// Appends a block of text (terminal output, a quoted diff, a saved prompt) to the draft at
-    /// the cursor, a blank line apart from the text around it, and focuses the composer. The
-    /// draft is never sent; the caller has already redacted what it passes.
+    /// Appends a block of text to the draft at the cursor.
     pub fn insert_attachment_text(&self, text: &str) {
         if let Some(inner) = self.inner() {
             inner.composer.insert_block(text);
         }
     }
 
-    /// Sends a review from the diff panel as one message of the user's: queued behind a running
-    /// turn (shown as queued, where the composer can take it back to edit), never steered into
-    /// it; sent at once otherwise, which starts a stopped agent as any message does. The draft
-    /// in the composer is left alone. `text` is the composed review, already redacted (the
-    /// session redacts it again). `Err` says why it was not taken: empty, read as a slash
-    /// command, or no session runs the thread to send or queue it (the backend's
-    /// [`ChatBackend::send_refusal`]); nothing is sent then, so the caller keeps the review.
+    /// Sends a review from the diff panel as one message of the user's.
     pub fn submit_review(&self, text: &str) -> Result<(), String> {
         let Some(inner) = self.inner() else {
             return Err("the thread is not open".to_owned());
@@ -1014,9 +887,7 @@ impl ChatView {
         Ok(())
     }
 
-    /// Whether the composer holds unsent text (a thread with one is not blank).
-    /// Whether this thread's agent runs on another machine: its transcript opens only the web
-    /// links [`agent_core::remote::remote_link_allowed`] accepts.
+    /// Whether the composer holds unsent text.
     pub fn web_links_only(&self) -> bool {
         self.inner()
             .is_some_and(|inner| inner.backend.status().remote)
@@ -1027,8 +898,7 @@ impl ChatView {
             .is_some_and(|inner| !inner.composer.text().trim().is_empty())
     }
 
-    /// Whether the view holds something a rebuild from the store would lose, or something on
-    /// its way: a draft, staged images, a request to answer, a jump waiting for its row.
+    /// Whether the view holds something a rebuild from the store would lose.
     pub fn holds_unsaved(&self) -> bool {
         self.inner().is_some_and(|inner| {
             !inner.composer.text().trim().is_empty()
@@ -1054,7 +924,7 @@ impl ChatView {
         }
     }
 
-    /// The composer's text (tests).
+    /// Returns the composer's text.
     #[cfg(test)]
     pub(crate) fn draft(&self) -> String {
         self.inner()
@@ -1062,13 +932,13 @@ impl ChatView {
             .unwrap_or_default()
     }
 
-    /// Whether the composer is its window's focus widget (tests).
+    /// Whether the composer is its window's focus widget.
     #[cfg(test)]
     pub(crate) fn composer_is_focus(&self) -> bool {
         self.inner().is_some_and(|inner| inner.composer.is_focus())
     }
 
-    /// Puts `text` in the composer, as typing it would (tests).
+    /// Puts `text` in the composer.
     #[cfg(test)]
     pub(crate) fn set_draft(&self, text: &str) {
         if let Some(inner) = self.inner() {
@@ -1076,8 +946,7 @@ impl ChatView {
         }
     }
 
-    /// Stops the thread's agent process and starts it again on the same conversation (a
-    /// recovery tool: Restart Agent in the window menu).
+    /// Stops the thread's agent process and starts it again on the same conversation.
     pub fn restart_agent(&self) {
         if let Some(inner) = self.inner() {
             inner.backend.reload_session();
@@ -1092,9 +961,7 @@ impl ChatView {
         }
     }
 
-    /// Brings the transcript item `id` (a stored item id, as message search names it) into view,
-    /// opening any card it sits in. False when the view does not hold it: older than the history
-    /// the thread replays, or no longer there.
+    /// Brings the transcript item `id` into view, opening any card it sits.
     pub fn show_item(&self, id: &str) -> bool {
         let Some(inner) = self.inner() else {
             return false;
@@ -1109,15 +976,13 @@ impl ChatView {
         held
     }
 
-    /// Whether a jump to an item ([`Self::show_item`]) is still waiting for its row to be laid
-    /// out (its page was not on screen yet, say): showing the thread then keeps it.
+    /// Whether a jump to an item is still waiting for its row to be laid out.
     pub fn jump_pending(&self) -> bool {
         self.inner()
             .is_some_and(|inner| inner.transcript.jump_pending())
     }
 
-    /// Whether item `id`'s row is on screen in the transcript, and whether the transcript is
-    /// at its newest end (tests).
+    /// Whether item `id`'s row is on screen in the transcript.
     #[cfg(test)]
     pub(crate) fn item_in_view(&self, id: &str) -> (bool, bool) {
         self.inner().map_or((false, false), |inner| {
@@ -1125,42 +990,39 @@ impl ChatView {
         })
     }
 
-    /// The item a jump the transcript has not placed yet goes to (tests).
+    /// The item a jump the transcript has not placed yet goes.
     #[cfg(test)]
     pub(crate) fn pending_jump_id(&self) -> Option<String> {
         self.inner()
             .and_then(|inner| inner.transcript.pending_jump_id())
     }
 
-    /// The thread's mode as its replayed history last set it (what the picker shows), so a
-    /// reopened thread's session starts in it; `None` when the history never changed it.
+    /// The thread's mode as its replayed history last set it.
     pub fn replayed_mode(&self) -> Option<Mode> {
         self.inner().and_then(|i| i.model.borrow().mode)
     }
 
-    /// Re-reads [`ChatBackend::status`] into the header (after an external switch).
+    /// Re-reads [`ChatBackend::status`] into the header.
     pub fn refresh_status(&self) {
         if let Some(inner) = self.inner() {
             inner.refresh_status();
         }
     }
 
-    /// When this thread offers to compact as its context runs low (Settings → General →
-    /// Threads). Applies at once: the gauge is drawn against it, and an offer shown under the
-    /// old setting goes when the new one says the context is not low (or never to offer).
+    /// When this thread offers to compact as its context runs low.
     pub fn set_context_warning(&self, warning: ContextWarning) {
         if let Some(inner) = self.inner() {
             inner.apply_context_warning(warning);
         }
     }
 
-    /// What the low-context offer says while shown, and its buttons (tests).
+    /// What the low-context offer says while shown, and its buttons.
     #[cfg(test)]
     pub(crate) fn context_offer(&self) -> Option<(String, Vec<(String, bool)>)> {
         self.inner().and_then(|inner| inner.context_offer.shown())
     }
 
-    /// Presses a button of the low-context offer (`None`: Dismiss), as a click would (tests).
+    /// Presses a button of the low-context offer.
     #[cfg(test)]
     pub(crate) fn press_context_offer(&self, action: Option<MeterAction>) {
         if let Some(inner) = self.inner() {
@@ -1168,9 +1030,7 @@ impl ChatView {
         }
     }
 
-    /// Scales the app's text (the one app-wide scale, [`crate::style::set_text_scale`]: this
-    /// view, the sidebar, Settings and every dialog alike), and moves this view's header
-    /// breakpoints with it.
+    /// Scales the app's text, and moves this view's header breakpoints with it.
     pub fn set_text_scale(&self, scale: f64) {
         let scale = crate::style::clamp_text_scale(scale);
         crate::style::set_text_scale(scale);
@@ -1181,8 +1041,7 @@ impl ChatView {
 }
 
 impl Inner {
-    /// Removes the view's listener from the model source (app-wide objects must not keep a
-    /// callback for a view that is gone).
+    /// Removes the view's listener from the model source.
     fn disconnect_models(&self) {
         let (source, id) = (self.models.borrow().clone(), self.model_conn.take());
         if let (Some(source), Some(id)) = (source, id) {
@@ -1224,7 +1083,6 @@ impl Inner {
             .borrow_mut()
             .apply_root(env, Some(activity_map::now_ms()));
         self.queue_activity();
-        // Clone out of the cell: observers repaint widgets, which must not re-enter this borrow.
         let account = self.account.borrow().clone();
         if let Some(account) = account {
             account.observe(driver, env);
@@ -1238,9 +1096,6 @@ impl Inner {
             self.subagent_changes.borrow_mut().push(id.clone());
             self.queue_flush();
         }
-        // A process on another profile or model server has another window, even on the same
-        // agent and model id: its predecessor's reading (and crossing) means nothing now. The
-        // first start only records where it runs.
         if matches!(env.event, Event::SessionStarted { .. }) {
             let source = self.backend.launch_source();
             let previous = self.shown_source.replace(Some(source.clone()));
@@ -1252,8 +1107,6 @@ impl Inner {
         if matches!(env.event, Event::TurnCompleted { .. }) && polls_context(driver) {
             self.poll_context_soon();
         }
-        // Phase changes are discrete events: never walk the transcript for each text delta. The
-        // agent's first answer (or its exit) ends its "Starting…" or "Resuming…".
         if self.backend.lifecycle() != self.shown_lifecycle.get()
             || matches!(
                 env.event,
@@ -1273,9 +1126,6 @@ impl Inner {
     }
 
     fn handle(self: &Rc<Self>, changes: Vec<Change>) {
-        // The shelf reads only approvals, questions and forms: a streamed delta (an assistant,
-        // reasoning or tool item's update) or a new row of another kind never moves it, so
-        // only other changes rescan the transcript for it.
         let shelf = {
             let model = self.model.borrow();
             changes.iter().any(|change| match change {
@@ -1288,8 +1138,6 @@ impl Inner {
                 _ => true,
             })
         };
-        // A sub-agent or one of its steps coming or changing moves the explorer: noted here,
-        // refreshed with the next flush, once per frame (other items never touch it).
         {
             let model = self.model.borrow();
             let mut noted = self.subagent_changes.borrow_mut();
@@ -1308,7 +1156,6 @@ impl Inner {
         for change in changes {
             match change {
                 Change::Added(id) => {
-                    // Rows are built at once; a pending update for them is redundant.
                     self.dirty.borrow_mut().retain(|d| *d != id);
                     self.transcript.added(&self.model.borrow(), &id);
                 }
@@ -1332,8 +1179,6 @@ impl Inner {
                 }
                 Change::Mode => {
                     let mode = self.model.borrow().mode;
-                    // Entering dangerous permissive mode answers the workers already waiting.
-                    // A forced one never does: the user did not choose it.
                     if mode == Some(Mode::Bypass) {
                         self.queue_worker_flush();
                     }
@@ -1351,12 +1196,10 @@ impl Inner {
                         .collect();
                     self.refresh_subagents(&ids);
                 }
-                // The hint names the `$ skills` trigger only once the agent lists skills.
                 Change::Commands => self.composer.refresh_placeholder(),
                 Change::Control { request, result } => self.control_result(&request, result),
             }
         }
-        // Model and agent changes arrive as several event kinds; the header is cheap to redo.
         self.refresh_agent_chip();
         self.header
             .set_extra_access(self.model.borrow().extra_access());
@@ -1380,7 +1223,6 @@ impl Inner {
                     inner.transcript.updated(&model, id);
                 }
                 let mut changed = std::mem::take(&mut *inner.subagent_changes.borrow_mut());
-                // Read once a frame, not for every piece of a command's output.
                 for id in seen.iter().filter(|id| model.is_launch(id)) {
                     if !changed.iter().any(|c| c == id) {
                         changed.push((*id).to_owned());
@@ -1394,30 +1236,24 @@ impl Inner {
         });
     }
 
-    /// The header's sub-agent list, and the open sub-agent panel (adding its new steps and
-    /// updating the `changed` ones), from the model.
+    /// The header's sub-agent list, and the open sub-agent panel, from the model.
     fn refresh_subagents(&self, changed: &[String]) {
         let model = self.model.borrow();
         let own = model.subagents();
         let agents = Transcript::with_supervised(own.clone(), self.delegation.borrow().summaries());
-        // Every sub-agent the thread started: the running ones first, then the finished ones
-        // with how they ended (a replayed thread, or one whose sub-agents are all done, still
-        // lists them).
         self.subagent_button.set(&subagents::running_first(&agents));
         if let Some(panel) = self.subagent_panel.borrow().as_ref() {
             let summary = agents.iter().find(|a| a.id == panel.id());
             panel.refresh(&model, summary, &changed.iter().cloned().collect());
         }
         drop(model);
-        // A background task moves under its sub-agent once that is known.
         let tasks = self.panel_tasks(&own);
         self.map.set_tasks(tasks.clone());
         self.activity_panel.set_tasks(tasks);
         self.draw_panel(&agents);
     }
 
-    /// Expands every sub-agent card in the thread, or collapses them all when every one is
-    /// already open (Ctrl+Shift+A). False when the thread has none.
+    /// Expands every sub-agent card in the thread.
     fn toggle_all_subagents(self: &Rc<Self>) -> bool {
         let (ids, expand) = {
             let model = self.model.borrow();
@@ -1439,10 +1275,7 @@ impl Inner {
         true
     }
 
-    /// The thread's keys for its pending approval and its sub-agent cards: active while focus is
-    /// in this thread, in the capture phase so they reach it before the composer, and each lets
-    /// its key through when there is nothing for it to do (Ctrl+Backspace still deletes a word,
-    /// Ctrl+Enter is untouched, when no approval is waiting).
+    /// The thread's keys for its pending approval and its sub-agent cards.
     fn install_shortcuts(self: &Rc<Self>, view: &gtk4::Widget) {
         let controller = gtk4::ShortcutController::new();
         controller.set_propagation_phase(gtk4::PropagationPhase::Capture);
@@ -1527,8 +1360,7 @@ impl Inner {
         *self.subagent_panel.borrow_mut() = Some(panel);
     }
 
-    /// Presents `dialog` on the view's window. False when the view is not in one (yet): a dialog
-    /// needs a window to sit on.
+    /// Presents `dialog` on the view's window.
     pub(super) fn present_dialog(&self, dialog: &adw::Dialog) -> bool {
         let Some(parent) = self.widget.upgrade().filter(|w| w.root().is_some()) else {
             return false;
@@ -1537,15 +1369,12 @@ impl Inner {
         true
     }
 
-    /// What runs in the background, for the activity panel, from the model. `own`: the model's
-    /// [`Transcript::subagents`], which the caller has already computed. A sub-agent the thread
-    /// knows has a card of its own, so it is not listed twice.
+    /// What runs in the background, for the activity panel, from the model.
     fn panel_tasks(&self, own: &[model::SubagentSummary]) -> Vec<activity_panel::PanelTask> {
         let readable = self.backend.status().capabilities.task_output;
         let model = self.model.borrow();
         let workers = self.delegation.borrow();
         let carded = |task: &BackgroundTask| {
-            // Claude's tasks name their `Agent` call; a provider worker is its own item.
             let id = task.tool_use_id.as_deref().unwrap_or(&task.id);
             own.iter().any(|a| a.id == id) || workers.has_worker(id)
         };
@@ -1565,8 +1394,7 @@ impl Inner {
             .collect()
     }
 
-    /// Draws the activity panel. `agents`: the model's sub-agents with the delegation registry's
-    /// workers.
+    /// Draws the activity panel.
     fn draw_panel(&self, agents: &[model::SubagentSummary]) {
         let nested = self.delegation.borrow().nested();
         let waiting = agents.iter().chain(&nested).filter(|a| a.waiting_on_user);
@@ -1580,12 +1408,11 @@ impl Inner {
         }
     }
 
-    /// Opens what a card of the activity panel stands for.
+    /// Opens what a card of the activity panel stands.
     fn open_card(self: &Rc<Self>, key: &activity_panel::Key) {
         match key {
             activity_panel::Key::Agent(id) => self.open_subagent(id),
             activity_panel::Key::Task(key) => {
-                // One that has just finished can still be read once more.
                 let task = self
                     .listed_task(key)
                     .or_else(|| self.activity_panel.ended_task(key))
@@ -1597,14 +1424,13 @@ impl Inner {
         }
     }
 
-    /// The background task `key` names, while it runs.
+    /// Returns the background task `key` names.
     fn listed_task(&self, key: &activity_panel::TaskKey) -> Option<activity_panel::PanelTask> {
         let own = self.model.borrow().subagents();
         self.panel_tasks(&own).into_iter().find(|t| t.key() == *key)
     }
 
-    /// Shows one background task's output in a dialog, read from the agent once a second until
-    /// the dialog closes or the task has ended (then once more, for its last lines).
+    /// Shows one background task's output in a dialog.
     fn open_task_output(self: &Rc<Self>, task: &activity_panel::PanelTask) {
         let panel = background::TaskOutputPanel::new(task);
         if !self.present_dialog(panel.dialog()) {
@@ -1652,8 +1478,6 @@ impl Inner {
         };
         let task_id = panel.task().id.clone();
         match &panel.task().worker {
-            // The worker's own process is asked: the thread's knows nothing of it, and may have
-            // a task of the same id.
             Some((worker, generation)) => {
                 let reply = std::boxed::Box::new(reply);
                 let asked = self
@@ -1687,9 +1511,7 @@ impl Inner {
         self.requests.resolve(request, result);
     }
 
-    /// Asks the agent for its context occupancy once this turn has unwound, so the gauge fills
-    /// without the user opening `/context`. The reply is a `UsageUpdated` from the adapter; the
-    /// request itself needs no answer here.
+    /// Asks the agent for its context occupancy once this turn has unwound.
     fn poll_context_soon(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
         glib::idle_add_local_once(move || {
@@ -1707,16 +1529,11 @@ impl Inner {
     fn refresh_status(&self) {
         let status = self.backend.status();
         let running = status.running_turn || self.model.borrow().running;
-        // The header counts background work too, delegated workers included; the stop button
-        // follows the main turn only.
-        // Every sub-agent, walked out of the model once for everything below.
         let (activity, sub_agents, own, agents) = {
             let model = self.model.borrow();
             let workers = self.delegation.borrow();
             let own = model.subagents();
             let agents = Transcript::with_supervised(own.clone(), workers.summaries());
-            // A worker waiting on the user holds up the thread as the agent's own request would;
-            // an approval outranks a question, whoever asks.
             let activity = match (model.activity_among(running, &agents), workers.needs_user()) {
                 (own @ model::Activity::NeedsApproval, _) => own,
                 (_, Some(needs)) => needs,
@@ -1725,8 +1542,6 @@ impl Inner {
             let drivers = Transcript::running_drivers_among(&agents);
             (activity, drivers, own, agents)
         };
-        // The agent's own start, resume or pause shows in the header only: the strip by the
-        // composer keeps the turn's own activity.
         let lifecycle = self.backend.lifecycle();
         self.shown_lifecycle.set(lifecycle);
         self.header
@@ -1761,8 +1576,7 @@ impl Inner {
         self.composer.refresh_placeholder();
     }
 
-    /// The mode picker as the model has it: its mode (else `fallback`), the next turn's, and the
-    /// forced lock last, so nothing that redraws the mode clears the lock.
+    /// The mode picker as the model has it.
     fn sync_mode_header(&self, fallback: Mode) {
         let model = self.model.borrow();
         self.header.set_mode(model.mode.unwrap_or(fallback));
@@ -1779,7 +1593,6 @@ impl Inner {
                 .then(|| self.model.borrow().current_model().map(str::to_owned))
                 .flatten()
         });
-        // Which of the agent's servers: three Ollama servers all read "Local" otherwise.
         let server = self
             .models
             .borrow()
@@ -1804,10 +1617,7 @@ impl Inner {
             chip.effort.as_deref(),
         );
         *self.shown_chip.borrow_mut() = Some(chip);
-        // A new thread's empty transcript lights its agent's dot; a switch moves the light.
         self.transcript.set_agent(status.driver);
-        // The composer's hint names the agent too: it must follow a switch, which arrives as
-        // events and never goes through `refresh_status` (that only runs on running changes).
         self.composer.refresh_placeholder();
         let usage = self.usage.borrow().clone();
         if let Some(usage) = usage {
@@ -1822,7 +1632,6 @@ impl Inner {
             .connect_clicked(on_inner_ref(&weak, |inner, _: &gtk4::Button| {
                 inner.run_action(BuiltinAction::OpenModelPicker, "")
             }));
-        // The gauge opens a popover; the action the user picks arrives here once it has closed.
         self.header.connect_meter_action({
             let weak = weak.clone();
             move |action| {
@@ -1831,16 +1640,12 @@ impl Inner {
                 }
             }
         });
-        // The low-context offer: only a press acts, through the popover's own path. A press that
-        // a running turn holds back leaves the offer up; Dismiss takes it down until the next
-        // crossing.
         self.context_offer.connect_pick({
             let weak = weak.clone();
             move |pick| {
                 let Some(inner) = weak.upgrade() else {
                     return;
                 };
-                // A press on an offer already taken down (still sliding away) does nothing.
                 if !inner.context_offer.is_shown() {
                     return;
                 }
@@ -1866,7 +1671,6 @@ impl Inner {
                 let Some(mode) = MODES.get(dd.selected() as usize).copied() else {
                     return;
                 };
-                // Never offered as a default: session-only, and only once confirmed.
                 if mode == Mode::Bypass {
                     inner.confirm_bypass();
                     return;
@@ -1876,8 +1680,7 @@ impl Inner {
         ));
     }
 
-    /// Asks before dangerous permissive mode, every time it is picked. Until the user agrees, the
-    /// picker shows the mode still running; Cancel (the default, and Escape) changes nothing.
+    /// Asks before dangerous permissive mode, every time it is picked.
     fn confirm_bypass(self: &Rc<Self>) {
         self.refresh_status();
         if self.refuse_remote_bypass() {
@@ -1891,8 +1694,7 @@ impl Inner {
         });
     }
 
-    /// A thread on another machine offers no dangerous permissive mode: says why, keeps the
-    /// picker on the running mode, and is true (nothing is asked of the backend or the user).
+    /// A thread on another machine offers no dangerous permissive mode.
     fn refuse_remote_bypass(self: &Rc<Self>) -> bool {
         if !self.backend.status().remote {
             return false;
@@ -1906,7 +1708,7 @@ impl Inner {
         true
     }
 
-    /// Asks the backend for `mode`; false when the agent has no such mode (nothing was asked).
+    /// Asks the backend for `mode`.
     fn set_mode(self: &Rc<Self>, mode: Mode, header_pick: bool) -> bool {
         if mode == Mode::Bypass && self.refuse_remote_bypass() {
             return false;
@@ -1922,7 +1724,6 @@ impl Inner {
             self.refresh_status();
             return false;
         }
-        // Forced into dangerous permissive mode, any mode is kept for later, and nothing restarts.
         let forced = self.model.borrow().forced.is_some();
         if mode == Mode::Ask && !forced {
             if let Some(note) = caps.unsupported_note(
@@ -1940,7 +1741,6 @@ impl Inner {
             let weak = Rc::downgrade(self);
             header::confirm_mode_switch(&self.header.mode, move || {
                 let Some(inner) = weak.upgrade() else { return };
-                // A dialog can outlive an agent switch. Never apply its choice to another agent.
                 if inner.backend.status().driver == status.driver {
                     inner.apply_mode_choice(mode, header_pick);
                 }
@@ -1971,7 +1771,6 @@ impl Inner {
             RowEvent::Toggle { id, expanded } => {
                 self.model.borrow_mut().set_expanded(&id, expanded);
                 self.transcript.updated(&self.model.borrow(), &id);
-                // The same card may be open in the sub-agent panel too.
                 if self.model.borrow().in_subagent(&id) {
                     self.subagent_changes.borrow_mut().push(id);
                     self.queue_flush();
@@ -1989,7 +1788,6 @@ impl Inner {
                 self.handle(changes);
                 self.backend
                     .respond_approval_with_rule(&request, decision, custom_rule);
-                // The decision is made: typing goes back to the composer, not the spent card.
                 self.composer.grab_focus();
             }
             RowEvent::Answer {
@@ -2013,7 +1811,6 @@ impl Inner {
                 if self.backend.respond_form(&request, action, content) {
                     self.composer.grab_focus();
                 } else {
-                    // Refused: the card is answerable again, with a line saying so.
                     let changes = self.model.borrow_mut().mark_form_refused(&request);
                     self.handle(changes);
                 }
@@ -2057,7 +1854,7 @@ impl Inner {
         }
     }
 
-    /// What a file-change card asks the diff source about: its id and tool input.
+    /// What a file-change card asks the diff source about.
     fn diff_ask(&self, id: &str) -> Option<DiffAsk> {
         let model = self.model.borrow();
         let item = model.get(id)?;
@@ -2074,7 +1871,7 @@ impl Inner {
         })
     }
 
-    /// A card's "View diff": asks the source and hands the answer back to that card.
+    /// Loads the diff for a card's "View diff".
     fn load_diff(self: &Rc<Self>, id: &str) {
         let source = self.diffs.borrow().clone();
         let (Some(source), Some(ask)) = (source, self.diff_ask(id)) else {
@@ -2092,8 +1889,7 @@ impl Inner {
         );
     }
 
-    /// A computed diff goes to every copy of the card: the transcript's and, for a sub-agent's
-    /// edit, the open panel's.
+    /// A computed diff goes to every copy of the card.
     fn show_diff(&self, id: &str, reply: &super::DiffReply) {
         self.transcript.show_diff(id, reply);
         if let Some(panel) = self.subagent_panel.borrow().as_ref() {
@@ -2101,7 +1897,7 @@ impl Inner {
         }
     }
 
-    /// Runs a built-in locally. `args` is whatever followed the command name.
+    /// Runs a built-in locally.
     fn run_action(self: &Rc<Self>, action: BuiltinAction, args: &str) {
         let status = self.backend.status();
         match action {
@@ -2155,7 +1951,6 @@ impl Inner {
                     self.set_mode(mode, false);
                 }
                 None => {
-                    // No (or an unknown) argument: open the dropdown instead of guessing.
                     if !args.is_empty() {
                         let changes = self.model.borrow_mut().push_notice(
                             format!("Unknown mode “{args}”. Use plan, default or accept-edits."),
@@ -2214,17 +2009,12 @@ impl Inner {
     }
 }
 
-/// Whether the host must ask for the context gauge itself after each turn. Codex pushes its
-/// occupancy (`thread/tokenUsage/updated`); Claude and agy report it only when asked
-/// (`get_context_usage`, agy's running token count), which left Claude's gauge empty. The Local
-/// agent's runner sends its own after every request.
+/// Whether the host must ask for the context gauge itself after each turn.
 fn polls_context(driver: Driver) -> bool {
     !matches!(driver, Driver::Codex | Driver::Local)
 }
 
-/// Images dropped anywhere on the thread (its transcript or its composer) are attached to the
-/// next message; the composer shows "Drop images to attach" while they are over it. Files that
-/// are not images are refused with a toast.
+/// Images dropped anywhere on the thread are attached to the next message.
 fn image_drop_target(composer: &Rc<Composer>) -> gtk4::DropTarget {
     let target = gtk4::DropTarget::new(glib::Type::INVALID, gdk::DragAction::COPY);
     target.set_types(&[gdk::FileList::static_type(), gdk::Texture::static_type()]);
@@ -2273,9 +2063,7 @@ fn image_drop_target(composer: &Rc<Composer>) -> gtk4::DropTarget {
     target
 }
 
-/// Why the thread's agent cannot take images, in its own words ("Antigravity can't take images
-/// (its input is text only)."), or `None` when it can. A session that refuses them although its
-/// agent takes them (Codex on another machine) says its own reason.
+/// Why the thread's agent cannot take images, in its own words.").
 fn image_refusal(status: &SessionStatus) -> Option<String> {
     if let Some(why) = status.images_refused {
         return Some(why.to_owned());
@@ -2286,9 +2074,7 @@ fn image_refusal(status: &SessionStatus) -> Option<String> {
     )
 }
 
-/// The notice for a whole prompt that is a built-in this agent cannot back (`/mcp` on Codex):
-/// what it lacks, as the greyed-control tooltip would say. `None` for anything else, including
-/// a command the agent lists itself (that one is the agent's to run).
+/// The notice for a whole prompt that is a built-in this agent cannot back.
 fn unavailable_builtin_note(text: &str, status: &SessionStatus) -> Option<String> {
     let name = text.trim().strip_prefix('/')?.split_whitespace().next()?;
     let (_, feature) = agent_core::commands::unavailable_builtin(name, &status.capabilities)?;
@@ -2301,8 +2087,7 @@ fn unavailable_builtin_note(text: &str, status: &SessionStatus) -> Option<String
         .unsupported_note(feature, status.driver.info().label)
 }
 
-/// The `/help` text: the built-ins this agent can back, then the ones it cannot (with why), then
-/// the keys.
+/// Returns the `/help` text.
 fn help_text(caps: &agent_core::caps::Capabilities, agent: &str) -> String {
     let mut s = String::from("Commands\n");
     for b in builtins().iter().filter(|b| b.available(caps)) {
@@ -2317,7 +2102,6 @@ fn help_text(caps: &agent_core::caps::Capabilities, agent: &str) -> String {
             Some(format!("  /{} — {note}\n", b.name))
         })
         .collect();
-    // Facts no command stands for (stop, @ files, compaction, reasoning, ...) are told too.
     let command_features: Vec<_> = builtins().iter().filter_map(|b| b.feature()).collect();
     missing.extend(
         agent_core::caps::Feature::ALL
@@ -2353,7 +2137,6 @@ impl ComposerHost for Inner {
     fn submit_input(&self, input: crate::chat::PromptInput) -> bool {
         let status = self.backend.status();
         if !input.images.is_empty() {
-            // Refused before anything is sent: the message and its images stay in the composer.
             if let Some(why) = image_refusal(&status) {
                 self.notify(&why);
                 return false;
@@ -2377,37 +2160,30 @@ impl ComposerHost for Inner {
         }
         let text = input.text.as_str();
         if let Some(cl) = typeahead::parse_command_line(text, &status.capabilities) {
-            // Built-ins never reach the agent.
             if let Some(me) = self.view().and_then(|v| v.inner()) {
                 me.run_action(cl.builtin.action, &cl.args);
             }
             return true;
         }
         if let Some(note) = unavailable_builtin_note(text, &status) {
-            // A built-in this agent cannot back: say so rather than send it as a prompt.
             if let Some(me) = self.view().and_then(|v| v.inner()) {
                 let changes = me.model.borrow_mut().push_notice(note, Tone::Info);
                 me.handle(changes);
             }
             return true;
         }
-        // What you just sent, and the reply to it, are where the view goes.
         self.transcript.scroll_to_end();
-        // A prompt that starts a new round of work: the last one's finished workers leave the
-        // dock. One sent mid-turn joins the running turn, whose finished workers stay.
         if !status.running_turn {
             self.activity_panel.clear_finished();
             self.refresh_subagents(&[]);
         }
         if status.running_turn && status.capabilities.live_input {
-            // Straight to the agent, which takes it into the running turn.
             self.backend.steer_prompt(text);
         } else if status.running_turn {
             self.backend.queue_prompt(text);
         } else {
             self.backend.send_prompt(text);
         }
-        // A paused agent starts again for this message: the header says "Resuming…" at once.
         if let Some(me) = self.view().and_then(|v| v.inner()) {
             me.refresh_status();
         }
@@ -2491,7 +2267,6 @@ impl ComposerHost for Inner {
         if let Some(dir) = self.workspace.borrow().as_deref() {
             values = values.with_folder(&dir.to_string_lossy());
         }
-        // Redacted by `with_branch`, like every value. With none, `{branch}` stays to fill.
         match branch {
             Some(agent_kit::worktree::HeadBranch::Branch(b)) => values = values.with_branch(b),
             Some(other) => {
@@ -2510,7 +2285,6 @@ impl ComposerHost for Inner {
         if let Some(file) = file {
             values = values.with_file(&file);
         }
-        // The transcript's selection, else the composer's: read only when the body asks.
         if saved_prompts::uses(&prompt.body, saved_prompts::Placeholder::Selection) {
             let picked = transcript_selection(self.transcript.widget().upcast_ref())
                 .or_else(|| selection.map(str::to_owned));
@@ -2554,8 +2328,6 @@ impl ComposerHost for Inner {
                 query: query.to_owned(),
             }));
         }
-        // The agent lists no files: the app's own index of the thread's folder answers, off the
-        // main thread. The reply goes through the same request id path as the agent's.
         let root = self.workspace.borrow().clone()?;
         let id = {
             self.file_seq.set(self.file_seq.get() + 1);
@@ -2567,10 +2339,7 @@ impl ComposerHost for Inner {
             .map(|i| Rc::downgrade(&i))?;
         let (reply_id, query, seq) = (id.clone(), query.to_owned(), self.file_seq.get());
         glib::spawn_future_local(async move {
-            // The folder's list is reused for a few seconds and only re-ranked per keystroke.
-            // A newer query supersedes this one at each step, so stale work is dropped.
             let superseded = |inner: &Inner| inner.file_seq.get() != seq;
-            // No strong reference is held across an await: the view may go away meanwhile.
             let cached = {
                 let Some(inner) = weak.upgrade() else { return };
                 let fresh = inner.file_index.borrow().fresh(&root);
@@ -2606,7 +2375,6 @@ impl ComposerHost for Inner {
     }
 
     fn placeholder(&self) -> String {
-        // The question or form is above the composer, and typing is not the way to answer it.
         let waiting = match self.model.borrow().pending_interruption() {
             Some(model::PendingInterruption::Approval { .. }) => Some("Awaiting approval above…"),
             Some(model::PendingInterruption::Question { .. })
@@ -2632,9 +2400,8 @@ struct AgentChip {
     commands: Rc<[agent_core::event::AgentCommand]>,
 }
 
-/// The composer's hint for the thread's CURRENT agent: its name and the triggers it backs.
+/// The composer's hint for the thread's CURRENT agent.
 fn placeholder_text(status: &SessionStatus) -> String {
-    // `@` works for every agent: the agent's own list (Claude) or the app's index of the folder.
     let mut tips = vec!["/ commands", "@ files"];
     if status
         .commands
@@ -2649,10 +2416,6 @@ fn placeholder_text(status: &SessionStatus) -> String {
         tips.join("  ·  ")
     )
 }
-
-// ---------------------------------------------------------------------------------------------
-// Plan / todos
-// ---------------------------------------------------------------------------------------------
 
 /// The pinned plan panel above the composer.
 struct PlanPanel {
@@ -2712,7 +2475,6 @@ impl PlanPanel {
             row.add_css_class(class);
             row.append(&cards::label(glyph, &["step-glyph"]));
             let text = cards::content_label(&step.text, &["step-text"]);
-            // WordChar: one unbreakable word of a step must not set the thread's width.
             cards::wrapping(&text);
             row.append(&text);
             self.steps.append(&row);
@@ -2721,7 +2483,7 @@ impl PlanPanel {
     }
 }
 
-/// Why a saved prompt's `{branch}` was left to fill, as a toast; `None` when it was filled.
+/// Why a saved prompt's `{branch}` was left to fill.
 fn branch_note(head: &agent_kit::worktree::HeadBranch) -> Option<&'static str> {
     use agent_kit::worktree::HeadBranch;
     match head {
@@ -2741,7 +2503,7 @@ pub(crate) mod tests {
 
     pub(super) use crate::testutil::native_init;
 
-    /// Saved prompts and a focused file, as the window would give them.
+    /// Saved prompts and a focused file.
     struct StubPrompts {
         prompts: Vec<agent_core::saved_prompts::SavedPrompt>,
         focused: Option<String>,
@@ -2762,9 +2524,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Every kind of transcript row, built as the transcript builds it, is a list item named
-    /// by `row_label`: notices, dividers, errors, requests, quick replies and plans as much as
-    /// messages and tools.
+    /// Checks every kind of transcript row, built as the transcript builds it.
     #[test]
     #[ignore = "constructs GTK widgets; run on a private display"]
     fn every_kind_of_transcript_row_is_a_named_list_item() {
@@ -2874,9 +2634,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// The transcript is a list a screen reader steps through: each message, step and request
-    /// is a list item, named by its author or kind ("You", "Claude", "Tool: …"), and a reply
-    /// streaming in or a tool at work is busy until it is done.
+    /// Checks that the transcript is a list a screen reader steps through.
     #[test]
     #[ignore = "constructs GTK widgets; run on a private display"]
     fn transcript_rows_are_list_items_named_by_their_author() {
@@ -2914,7 +2672,7 @@ pub(crate) mod tests {
         for (id, body) in &rows {
             let name = row_label(body);
             let Some(widget) = inner.transcript.with_row(id, cards::Row::widget) else {
-                continue; // not built: outside the window of rows
+                continue;
             };
             assert!(
                 crate::testutil::has_accessible_label(&widget, &name),
@@ -2929,7 +2687,6 @@ pub(crate) mod tests {
                 gtk4::test_accessible_has_role(&widget, gtk4::AccessibleRole::ListItem),
                 "{name}: not a list item"
             );
-            // A card's nested steps are list items: their container is a named list.
             if let Some(children) = inner
                 .transcript
                 .with_row(id, |row| row.children_box().cloned())
@@ -2952,8 +2709,6 @@ pub(crate) mod tests {
             assert!(kinds.contains(author), "no row named {author}: {kinds:?}");
         }
 
-        // What the row's widget says: its name and whether it is busy, as a screen reader
-        // reads them.
         let says = |id: &str, name: &str, busy: bool| {
             while ctx.iteration(false) {}
             let widget = inner
@@ -2969,7 +2724,6 @@ pub(crate) mod tests {
                 "{id}: not busy={busy}"
             );
         };
-        // A reply streaming in and a running tool, in a turn of their own.
         let start = |reply: &str, tool: &str, input: Option<serde_json::Value>| {
             view.apply(&Envelope::new(Event::TurnStarted { model: None }));
             view.apply(&Envelope::item_started(
@@ -2995,7 +2749,6 @@ pub(crate) mod tests {
             says(tool, "Tool: cargo test", true);
         };
 
-        // Done, neither is busy.
         start("live-reply", "live-tool", None);
         view.apply(&Envelope::item_completed(
             "live-reply",
@@ -3013,8 +2766,6 @@ pub(crate) mod tests {
         says("live-tool", "Tool: cargo test", false);
         view.apply(&Envelope::turn_completed(TurnState::Completed, None));
 
-        // Stopped, or failed, with neither finished: both settle, the tool shown interrupted.
-        // A command run in the background outlives a failed turn and stays busy.
         let tool_status = |id: &str| match &inner.model.borrow().get(id).expect(id).body {
             model::Body::Tool(t) => t.status,
             other => panic!("{id}: {other:?}"),
@@ -3039,7 +2790,6 @@ pub(crate) mod tests {
             says(&bg, "Tool: cargo build", true);
         }
 
-        // The session exits mid-turn: nothing goes on, background work included.
         start("exit-reply", "exit-tool", None);
         view.apply(&Envelope::new(Event::SessionExited {
             code: Some(1),
@@ -3049,7 +2799,6 @@ pub(crate) mod tests {
         says("exit-tool", "Tool: cargo test", false);
         says("bg1", "Tool: cargo build", false);
 
-        // Reasoning is done once the reply after it begins.
         view.apply(&Envelope::new(Event::TurnStarted { model: None }));
         view.apply(&Envelope::item_started(
             "think",
@@ -3102,7 +2851,6 @@ pub(crate) mod tests {
         }));
         view.set_workspace(std::path::Path::new("/w/app"));
 
-        // The typeahead lists them after `/`, under their own badge, never as a built-in.
         let trigger = agent_core::commands::detect_trigger("/", 1).expect("trigger");
         let items = ComposerHost::command_items(&*inner, &trigger);
         let saved: Vec<&str> = items
@@ -3112,8 +2860,6 @@ pub(crate) mod tests {
             .collect();
         assert_eq!(saved, ["here", "review"]);
 
-        // No `@path` in the draft: `{file}` is the diff panel's focused file. No transcript
-        // selection: the composer's. `{branch}` has no value and stays to be filled.
         let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
         let r = ComposerHost::expand_saved(
             &*inner,
@@ -3129,33 +2875,27 @@ pub(crate) mod tests {
         );
         assert_eq!(&r.text[r.unresolved[0].range.clone()], "{branch}");
 
-        // An `@path` already in the draft wins over the panel's file.
         let r = ComposerHost::expand_saved(&*inner, "review", " see @src/main.rs", None, None)
             .expect("expanded");
         assert!(r
             .text
             .starts_with("Review src/main.rs in /w/app: {selection}"));
 
-        // A selection over the cap is cut and said to be.
         let big = "line of text\n".repeat(2_000);
         let r =
             ComposerHost::expand_saved(&*inner, "review", "", Some(&big), None).expect("expanded");
         assert!(r.selection_cut);
         assert!(r.text.len() < agent_core::saved_prompts::SELECTION_MAX_BYTES + 100);
 
-        // One unbroken run too long to keep: left to fill, and said to be.
         let run = "x".repeat(agent_core::saved_prompts::SELECTION_MAX_BYTES * 4 + 1);
         let r =
             ComposerHost::expand_saved(&*inner, "review", "", Some(&run), None).expect("expanded");
         assert!(r.selection_dropped && !r.selection_cut);
         assert!(r.text.contains("{selection}"));
 
-        // A name no prompt has any more.
         assert!(ComposerHost::expand_saved(&*inner, "gone", "", None, None).is_none());
         assert!(ComposerHost::expand_saved(&*inner, "model", "", None, None).is_none());
 
-        // `{branch}`: asked for only by a prompt that uses it, read in the thread's folder (a
-        // folder outside any repository says so), and redacted like every value.
         assert!(ComposerHost::saved_branch_reader(&*inner, "here").is_none());
         let read = ComposerHost::saved_branch_reader(&*inner, "review").expect("a reader");
         assert_eq!(
@@ -3275,7 +3015,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Iterates the main loop until `cond` holds; false after 5 s.
+    /// Iterates the main loop until `cond` holds.
     pub(super) fn pump_until(ctx: &glib::MainContext, cond: impl Fn() -> bool) -> bool {
         crate::testutil::pump_until(ctx, 5, cond)
     }
@@ -3396,8 +3136,7 @@ pub(crate) mod tests {
         window.close();
     }
 
-    /// A review goes as one message: sent when the agent is idle, queued behind a running turn
-    /// even for an agent that takes input mid-turn, and never read as a command.
+    /// Checks that a review goes as one message.
     #[test]
     #[ignore = "constructs GTK widgets; run on a private display"]
     fn a_review_is_queued_behind_a_running_turn_and_never_steered() {
@@ -3443,10 +3182,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// A thread's file-change card takes a comment on lines of its diff: "Comment" follows the
-    /// selection, header rows are refused with the reason, and the saved note goes to the window
-    /// as the thread's review comment, naming the file, its lines and the repository the diff
-    /// was taken in. The agent's own edit (no repository) and an approval's diff take none.
+    /// Checks that a thread's file-change card takes a comment on lines of its diff.
     #[test]
     #[ignore = "presents a window; run on a private display"]
     fn a_cards_comment_goes_to_the_threads_review() {
@@ -3531,7 +3267,6 @@ pub(crate) mod tests {
             "on once the diff is on screen with a selection"
         );
 
-        // Header rows alone: the reason, and nothing for the window.
         with_text("edit1", &|t| {
             t.select_rows(7, 8);
             None
@@ -3543,7 +3278,6 @@ pub(crate) mod tests {
         );
         refused.popdown();
 
-        // The second file's two added lines.
         with_text("edit1", &|t| {
             t.select_rows(10, 11);
             None
@@ -3578,7 +3312,6 @@ pub(crate) mod tests {
         assert_eq!(comment.place.span.quoted, ["+x", "+y"]);
         assert_eq!(comment.note, "Name these.");
 
-        // The agent's own account of its edit names no repository: no comment, and why.
         view.set_diff_source(diffs(None));
         sink(&Envelope::item_started(
             "edit2",
@@ -3612,17 +3345,13 @@ pub(crate) mod tests {
         window.close();
     }
 
-    /// Transitions ease colour and opacity only: a transitioned size or spacing would relayout the
-    /// transcript every frame and fight its stick-to-bottom. Every animation names a keyframes
-    /// block that exists.
+    /// Checks that transitions ease colour and opacity only.
     #[test]
     fn motion_never_animates_layout() {
-        // The value of every `property:` declaration, split into its comma-separated entries.
         let values = |property: &str| -> Vec<Vec<Vec<String>>> {
             let key = format!("{property}:");
             STYLE
                 .match_indices(&key)
-                // `transition:` must not also match inside `-transition:`-style longer names.
                 .filter(|(at, _)| {
                     !STYLE[..*at].ends_with(|c: char| c.is_ascii_alphanumeric() || c == '-')
                 })
@@ -3666,7 +3395,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Every custom-drawn button class has a keyboard focus ring in the stylesheet.
+    /// Checks that every custom-drawn button class has a keyboard focus ring in the stylesheet.
     #[test]
     fn custom_buttons_have_a_focus_ring() {
         for class in [
@@ -3690,16 +3419,9 @@ pub(crate) mod tests {
         }
     }
 
-    /// A button filled with a colour the focus ring may equal (the accent) draws its ring
-    /// outside itself, on the surface around it, never inset on its own fill: in the chat's
-    /// stylesheet and in the global one (main.rs), whose `button.suggested-action` fill reaches
-    /// every dialog, popover and page. A ring covers a fill only when its selector is the
-    /// fill's own or a wider one: one compound selector the fill's last compound includes
-    /// (`button.suggested-action` covers `.chat-view button.suggested-action`, `.send-button`
-    /// covers `button.send-button`; never the reverse).
+    /// Checks that a button filled with a colour the focus ring may equal draws its ring outside.
     #[test]
     fn a_filled_button_rings_outside_its_fill() {
-        // (selectors, body) of every rule in both stylesheets, comments dropped.
         let mut css = String::new();
         for sheet in [STYLE, crate::GLOBAL_CSS] {
             let mut rest = sheet;
@@ -3731,7 +3453,6 @@ pub(crate) mod tests {
         for wanted in ["button.send-button", "button.suggested-action"] {
             assert!(filled.iter().any(|s| s == wanted), "{wanted}: {filled:?}");
         }
-        // A compound selector's element name (empty for any) and its classes.
         fn compound(sel: &str) -> (&str, std::collections::BTreeSet<&str>) {
             let mut parts = sel.split('.');
             let element = parts.next().unwrap_or_default();
@@ -3751,8 +3472,6 @@ pub(crate) mod tests {
                 && ring_classes.is_subset(&fill_classes)
         };
         for fill in filled {
-            // Every rule whose ring reaches the fill and places it (the bare `:focus-visible`
-            // that only colours every ring places none).
             let offsets: Vec<&str> = rules
                 .iter()
                 .filter(|(sel, _)| {
@@ -3905,7 +3624,6 @@ pub(crate) mod tests {
         });
         let view = ChatView::new(backend.clone());
         let inner = view.imp().inner.borrow().as_ref().expect("view").clone();
-        // It was alive when the idle poll was scheduled, then died before the callback.
         inner.poll_context_soon();
         fixture.session.shutdown(false);
         let before = fixture
@@ -3916,7 +3634,6 @@ pub(crate) mod tests {
         while context.pending() {
             context.iteration(false);
         }
-        // Shutdown answers the unacknowledged initialize handshake; that is not a context poll.
         assert!(fixture.events.borrow().iter().any(|env| env.request.as_deref() == Some("init-1")
             && matches!(&env.event, Event::ControlResult { error: Some(error), .. } if error == "agent exited")));
         assert!(
@@ -3940,13 +3657,10 @@ pub(crate) mod tests {
         assert_eq!(stored.len(), before);
     }
 
-    /// A backend for view tests: it records what the view asks of it (prompts, controls with
-    /// distinct request ids, approvals, forms, modes) and answers as the test sets it.
+    /// A backend for view tests.
     pub(super) struct StubBackend {
         pub(super) status: RefCell<SessionStatus>,
-        /// Prompts sent, queued or steered.
         pub(super) sent: RefCell<Vec<String>>,
-        /// How each prompt went: `send`, `queue` or `steer`, with its text.
         pub(super) routes: RefCell<Vec<(&'static str, String)>>,
         pub(super) controls: RefCell<Vec<(String, Control)>>,
         pub(super) approvals: RefCell<Vec<(String, Decision)>>,
@@ -3958,23 +3672,19 @@ pub(crate) mod tests {
             )>,
         >,
         pub(super) modes: RefCell<Vec<Mode>>,
-        /// Answer `false` to `respond_form`, as an adapter that refused it does.
         pub(super) refuse_form: Cell<bool>,
-        /// A switch takes the new agent's status, as a session does.
         pub(super) switch_updates_status: Cell<bool>,
-        /// Fail the test if questions are answered over the protocol.
         pub(super) panic_on_answer: Cell<bool>,
-        /// What [`ChatBackend::launch_source`] says: the profile the process runs on.
         pub(super) source: RefCell<Option<String>>,
     }
 
     impl StubBackend {
-        /// On `driver`; a switch changes its status.
+        /// Creates a stub backend on `driver`.
         pub(super) fn new(driver: Driver) -> Rc<Self> {
             Self::with_status(status_of(driver))
         }
 
-        /// With `status`; a switch changes it.
+        /// Creates a stub backend with `status`.
         pub(super) fn with_status(status: SessionStatus) -> Rc<Self> {
             Rc::new(Self {
                 status: RefCell::new(status),
@@ -3991,7 +3701,7 @@ pub(crate) mod tests {
             })
         }
 
-        /// On `driver` whatever is switched to.
+        /// Creates a stub backend fixed on `driver`.
         pub(super) fn fixed(driver: Driver) -> Rc<Self> {
             let backend = Self::new(driver);
             backend.switch_updates_status.set(false);
@@ -4066,8 +3776,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Completion arrives while the turn is still running; history stays inspectable after
-    /// reopening and subsequent interrupted/failed plans never become completed.
+    /// Checks that completion arrives while the turn is still running.
     #[test]
     #[ignore = "presents a window; run on a private display"]
     fn completed_plans_retire_to_history_and_new_turns_start_fresh() {
@@ -4181,8 +3890,6 @@ pub(crate) mod tests {
             })
             .flatten()
             .expect("plan expander");
-        // Invoke the widget's own notification path as a user expansion does, outside the
-        // transcript accessor's borrow; it must persist the choice without re-entering GTK.
         for expanded in [false, true] {
             expander.set_expanded(expanded);
             assert_eq!(
@@ -4245,8 +3952,7 @@ pub(crate) mod tests {
         window.close();
     }
 
-    /// A thread stored mid-turn, reopened: replayed before its session starts (no live agent),
-    /// it must show no phantom running turn, no answerable card and no background work.
+    /// Checks that a thread stored mid-turn and reopened shows no running turn.
     fn stale_replay_checks() {
         use agent_core::event::{
             BackgroundTask, BackgroundTaskKind, Event, ItemKind, ResponseCapability,
@@ -4320,8 +4026,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// Live, your message and the first row after it fade in, and later rows just appear;
-    /// opening the thread again (a replay) builds every row without an entrance.
+    /// Live, your message and the first row after it fade in, and later rows just appear.
     fn live_rows_make_an_entrance_and_replayed_rows_do_not() {
         use agent_core::event::ItemKind;
         let started = |id: &str, kind: ItemKind| Envelope::item_started(id, kind, "", None, None);
@@ -4353,8 +4058,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// An approval's card sits right above the command it let run (whose card started first),
-    /// so the command's result reads after "Allowed", not before it.
+    /// An approval's card sits right above the command it let run.
     fn approval_row_precedes_its_step() {
         use agent_core::event::{Event, ItemKind, ResponseCapability};
         let backend = StubBackend::new(Driver::Claude);
@@ -4395,11 +4099,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// The low-context offer: shown once when a reading first passes the warning point, never
-    /// again for the same crossing, and again after a compaction brings it back under. It acts
-    /// only on a press, through the popover's path, and never while a turn runs. The threshold
-    /// applies as it is set; a reopened thread is not offered for history; the Local agent's
-    /// offer says it is an estimate; agy (tokens used, no window) is never offered.
+    /// Checks that the low-context offer warns once and acts only on a click.
     fn context_offer_warns_once_and_acts_only_on_click() {
         use agent_core::context_meter::ContextWarning;
         let usage = |used: u64, max: Option<u64>, estimated: bool| {
@@ -4432,10 +4132,8 @@ pub(crate) mod tests {
                 ("Continue in a new thread".to_owned(), true),
             ]
         );
-        // Offering sends nothing and asks the window for nothing.
         assert!(backend.sent.borrow().is_empty());
         assert!(emitted.borrow().is_empty());
-        // Further readings in the same crossing keep it current, never offer it again.
         view.apply(&claude(170_000));
         let (text, _) = view.context_offer().expect("still shown");
         assert!(text.contains("15% of the context window is left"), "{text}");
@@ -4445,7 +4143,6 @@ pub(crate) mod tests {
         assert_eq!(view.context_offer(), None, "never twice for one crossing");
         assert!(backend.sent.borrow().is_empty());
 
-        // A compaction brings it back under: the next crossing offers again.
         view.apply(&Envelope::new(Event::Compacted {
             manual: true,
             before: 180_000,
@@ -4455,7 +4152,6 @@ pub(crate) mod tests {
         view.apply(&claude(165_000));
         assert!(view.context_offer().is_some(), "a new crossing is offered");
 
-        // While a turn runs both buttons are off and a press does nothing.
         backend.status.borrow_mut().running_turn = true;
         view.refresh_status();
         let (_, buttons) = view.context_offer().expect("still shown");
@@ -4467,7 +4163,6 @@ pub(crate) mod tests {
         assert!(view.context_offer().is_some(), "held, not lost");
         backend.status.borrow_mut().running_turn = false;
         view.refresh_status();
-        // Compact is the agent's own command, sent only now that it was pressed.
         view.press_context_offer(Some(MeterAction::Compact));
         view.press_context_offer(Some(MeterAction::Compact));
         assert_eq!(
@@ -4480,21 +4175,17 @@ pub(crate) mod tests {
             .inner()
             .is_some_and(|i| i.context_offer.revealer.is_sensitive()));
 
-        // Continue is the hand-off fork the popover's Continue asks for.
         view.apply(&Envelope::new(Event::Compacted {
             manual: true,
             before: 165_000,
             after: Some(10_000),
         }));
         view.apply(&claude(190_000));
-        // Two presses in a row (the second while it slides away) are one hand-off.
         view.press_context_offer(Some(MeterAction::Continue));
         view.press_context_offer(Some(MeterAction::Continue));
         assert_eq!(*emitted.borrow(), [ViewAction::CompactByHandoff]);
         assert_eq!(backend.sent.borrow().len(), 1, "Continue sends no prompt");
 
-        // The threshold applies as it is set: 90% takes down an offer at 82%, and the bar
-        // follows; a reading past 90% is then a new crossing. "Never" takes the offer down.
         view.apply(&Envelope::new(Event::Compacted {
             manual: true,
             before: 190_000,
@@ -4517,13 +4208,11 @@ pub(crate) mod tests {
         }));
         view.apply(&claude(195_000));
         assert_eq!(view.context_offer(), None, "off never offers");
-        // Turned back on past the point: the crossing it missed is not offered late.
         view.set_context_warning(ContextWarning::At60);
         assert_eq!(view.context_offer(), None);
         view.apply(&claude(196_000));
         assert_eq!(view.context_offer(), None);
 
-        // A reopened thread is primed from its history, not offered for it.
         let reopened = ChatView::new(StubBackend::new(Driver::Claude));
         reopened.replay(&[claude(150_000), claude(170_000)]);
         assert_eq!(reopened.context_offer(), None);
@@ -4534,8 +4223,6 @@ pub(crate) mod tests {
             "history's crossing was its own"
         );
 
-        // The Local agent: its window is the profile's budget, and its offer says so. It has
-        // no native command, so the offer is Continue alone.
         let local = ChatView::new(StubBackend::new(Driver::Local));
         local.apply(&usage(28_000, Some(32_768), true));
         let (text, buttons) = local.context_offer().expect("offered");
@@ -4545,8 +4232,6 @@ pub(crate) mod tests {
         let header = &local.inner().expect("a built view").header;
         assert!(header.gauge_text_shown().starts_with('~'));
 
-        // Another profile on the same agent and model id (Local server A's 32k budget, then
-        // server B's 8k): the old reading and its crossing go with the old process.
         let started = || {
             Envelope::new(Event::SessionStarted {
                 native_id: "n".into(),
@@ -4560,7 +4245,6 @@ pub(crate) mod tests {
         moving.apply(&started());
         moving.apply(&usage(28_000, Some(32_768), true));
         assert!(moving.context_offer().is_some(), "offered on server A");
-        // The same process starting again (a resume) keeps it.
         moving.apply(&started());
         assert!(
             moving.context_offer().is_some(),
@@ -4578,14 +4262,12 @@ pub(crate) mod tests {
             "server A's reading is gone"
         );
         assert_eq!(moving.context_offer(), None);
-        // Re-armed: B's first crossing is offered.
         moving.apply(&usage(7_500, Some(8_192), true));
         assert!(
             moving.context_offer().is_some(),
             "server B's crossing is its own"
         );
 
-        // agy: tokens used and no window. No percentage, so never an offer.
         let agy_backend = StubBackend::new(Driver::Agy);
         let agy = ChatView::new(agy_backend.clone());
         for used in [100_000, 900_000, 2_000_000] {
@@ -4599,14 +4281,13 @@ pub(crate) mod tests {
         assert!(agy_backend.sent.borrow().is_empty());
     }
 
-    /// The dots above the composer show while a turn runs, name the agent, and go when it ends.
+    /// The dots above the composer show while a turn runs, name the agent.
     fn thinking_strip_follows_the_turn() {
         use agent_core::event::{Event, TurnState};
         let backend = StubBackend::new(Driver::Claude);
         let view = ChatView::new(backend.clone());
         let inner = view.inner().expect("a built view");
         assert_eq!(inner.thinking.shown(), None, "a new thread shows nothing");
-        // The empty transcript's dots light the thread's agent, and follow a switch.
         assert_eq!(inner.transcript.empty_lead().as_deref(), Some("claude"));
         backend.switch(Driver::Codex, None, None);
         view.sink()(&Envelope::new(Event::ModelChanged {
@@ -4622,7 +4303,6 @@ pub(crate) mod tests {
             inner.thinking.shown().as_deref(),
             Some("Claude is working…")
         );
-        // The agent at work leads the wave; the others keep it company, dimmed.
         assert_eq!(
             inner.thinking.dot_states(),
             ["lead", "dimmed", "dimmed", "dimmed"]
@@ -4687,8 +4367,6 @@ pub(crate) mod tests {
             "Claude · opus · Switch model or agent in this thread; stops the current turn (/model)"
         );
 
-        // The reducer still remembers Claude's model while the replacement provider starts.
-        // A pending Codex selection must not make that old model look like a Codex model.
         {
             let mut status = backend.status.borrow_mut();
             *status = status_of(Driver::Codex);
@@ -4715,8 +4393,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// The whole view, header (usage meter, sub-agent counter), shelves and the demo
-    /// transcript: no selectable label sits in a button or other click target.
+    /// The whole view, header, shelves and the demo transcript.
     fn whole_view_has_no_dead_click_targets() {
         let backend = demo::demo_backend();
         let view = ChatView::new(backend.clone());
@@ -4727,10 +4404,8 @@ pub(crate) mod tests {
         assert!(problems.is_empty(), "dead click targets: {problems:#?}");
         let missing = crate::testutil::blocks_without_copy(view.upcast_ref());
         assert!(missing.is_empty(), "blocks with no Copy: {missing:#?}");
-        // 4.5: every button is named for assistive tech and is a usable target.
         let problems = crate::testutil::button_problems(view.upcast_ref(), 24);
         assert!(problems.is_empty(), "button problems: {problems:#?}");
-        // The walk saw the targets it guards.
         let all = crate::testutil::descendants(view.upcast_ref());
         let text = |t: &str| {
             all.iter()
@@ -4743,8 +4418,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// Forms and permission requests through the whole view: the shelf, the thread's status,
-    /// the composer's hint, the answer reaching the backend, and the "Extra access" chip.
+    /// Forms and permission requests through the whole view.
     pub(crate) fn requests_ui_checks() {
         use agent_core::form::{FieldInput, Form, FormAction, FormField};
         use serde_json::json;
@@ -4797,7 +4471,6 @@ pub(crate) mod tests {
         entry.emit_activate();
         assert!(backend.forms.borrow().is_empty(), "invalid: nothing sent");
         entry.set_text("octo");
-        // An answer the adapter refuses must not strand the card at "Sending…".
         backend.refuse_form.set(true);
         entry.emit_activate();
         let ctx = glib::MainContext::default();
@@ -4846,7 +4519,6 @@ pub(crate) mod tests {
         assert_eq!((status.as_str(), buttons.len()), ("Submitted", 0));
         assert!(hint().starts_with("Message Codex"), "{}", hint());
 
-        // A permission request answered for the session: one click, no rule, and a chip.
         view.apply(
             &Envelope::new(Event::ApprovalRequested {
                 tool: "codex_permissions".into(),
@@ -4902,9 +4574,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// GTK checks, run from the window test (GTK belongs to the one thread that initialised it).
-    /// Ctrl+Shift+A: every sub-agent card opens when any is closed, then all close; a thread
-    /// with none lets the key through.
+    /// GTK checks, run from the window test.
     fn all_subagent_cards_toggle_together() {
         use agent_core::event::ItemKind;
         let view = ChatView::new(StubBackend::new(Driver::Claude));
@@ -4927,13 +4597,11 @@ pub(crate) mod tests {
             let model = inner.model.borrow();
             ["a1", "a2"].map(|id| model.get(id).is_some_and(|i| i.expanded))
         };
-        // Sub-agent cards start open: the first press closes them all, the next opens them all.
         assert_eq!(expanded(&inner), [true, true]);
         assert!(inner.toggle_all_subagents());
         assert_eq!(expanded(&inner), [false, false], "all closed");
         assert!(inner.toggle_all_subagents());
         assert_eq!(expanded(&inner), [true, true], "all open again");
-        // Mixed: one closed by hand, so the key opens the rest rather than closing the open one.
         inner.row_event(RowEvent::Toggle {
             id: "a1".into(),
             expanded: false,
@@ -4942,8 +4610,7 @@ pub(crate) mod tests {
         assert_eq!(expanded(&inner), [true, true], "any closed: open all");
     }
 
-    /// A replay builds the newest rows at once and the rest of the window on idle, around a row
-    /// streamed in meanwhile; jumping to a row not built yet builds the window first.
+    /// A replay builds the newest rows at once and the rest of the window on idle.
     fn replay_fills_the_window_in_steps() {
         use agent_core::event::ItemKind;
         use transcript::{FIRST_PAINT, WINDOW};
@@ -4986,8 +4653,6 @@ pub(crate) mod tests {
             "and the fill is over"
         );
 
-        // A reset while a fill is pending cancels it and starts over; a view dropped mid-fill
-        // leaves nothing behind that runs.
         let view = ChatView::new(StubBackend::new(Driver::Claude));
         let inner = view.inner().expect("view");
         view.replay(&history);
@@ -5001,8 +4666,7 @@ pub(crate) mod tests {
         pump();
     }
 
-    /// A jump to a card the fill has not built yet lands on it once it is laid out, and the
-    /// fill's "keep my place" does not move the view away afterwards. Run on a private display.
+    /// Checks that a jump to a card the fill has not built yet lands on it once it is laid out.
     #[test]
     #[ignore = "presents a window; run on a private display"]
     fn a_jump_to_an_unbuilt_card_lands_on_it() {
@@ -5050,7 +4714,6 @@ pub(crate) mod tests {
             pump_for(50);
         }
         let first = top();
-        // Several more frames: nothing (the fill's anchor above all) throws the view elsewhere.
         pump_for(3_000);
         let after = top();
         eprintln!("s60 top: on landing {first:?}, 3 s later {after:?}");
@@ -5059,7 +4722,7 @@ pub(crate) mod tests {
         assert!(landed(after), "the view moved off s60: {after:?}");
     }
 
-    /// The model picker in a real window (a libadwaita one, so the dialog sits in its host).
+    /// The model picker in a real window.
     fn escape_closes_the_model_picker() {
         let backend = StubBackend::new(Driver::Claude);
         let view = ChatView::new(backend);
@@ -5077,10 +4740,7 @@ pub(crate) mod tests {
         window.destroy();
     }
 
-    /// Live appends keep the rows built (nested ones included) within the budget while following,
-    /// after a jump left the bottom, and after coming back; a jump to a step not built (evicted
-    /// with its card, or under a card's cap) builds it and lands on it; "earlier steps" builds
-    /// the rest of a card and keeps focus; a focused row is never evicted.
+    /// Live appends keep the rows built within the budget while following.
     pub(crate) fn live_append_keeps_the_window_bounded() {
         use agent_core::event::{ItemKind, ItemStatus};
         use transcript::{CHILD_CAP, ROW_BUDGET};
@@ -5109,7 +4769,6 @@ pub(crate) mod tests {
             ));
         };
         let built = |id: &str| t.with_row(id, |_| ()).is_some();
-        // Twelve sub-agents of 100 steps each, with plain steps between them, all live.
         for a in 0..12 {
             let agent = format!("a{a}");
             view.apply(&Envelope::item_started(
@@ -5144,7 +4803,6 @@ pub(crate) mod tests {
         let (count, _) = t.earlier_of("a11").expect("an earlier-steps button");
         assert_eq!(count, 100 - CHILD_CAP);
 
-        // A jump leaves the bottom; what arrives meanwhile stays within the budget.
         assert!(crate::testutil::pump_until(&ctx, 10, || {
             t.row_bounds_in_viewport("a11-s19")
                 .is_some_and(|(b, _)| b.height() > 0.0)
@@ -5157,13 +4815,11 @@ pub(crate) mod tests {
         assert!(t.row_count() <= ROW_BUDGET, "{} rows", t.row_count());
         assert!(t.tail_len() > 0 && t.jump_shown(), "the rest waits below");
         assert!(built("a11-s0"), "the view kept what it showed");
-        // Back to the end: the newest rows are built, and the window is bounded again.
         view.scroll_to_end();
         pump();
         assert!(built("late-299") && t.tail_len() == 0);
         assert!(t.row_count() <= ROW_BUDGET, "{} rows", t.row_count());
 
-        // A jump to a step of an evicted card builds it and lands on it.
         assert!(!built("a0-c99"));
         t.scroll_to_card("a0-c99");
         assert!(built("a0-c99"), "the jump built what it needs");
@@ -5176,12 +4832,10 @@ pub(crate) mod tests {
             "the jump never showed the step: {}",
             t.scroll_debug()
         );
-        // A step under a built card's cap: built from it on, the button counting the rest.
         assert!(!built("a0-c3"));
         t.scroll_to_card("a0-c3");
         assert!(built("a0-c3") && built("a0-c59"));
         assert_eq!(t.earlier_of("a0").map(|(n, _)| n), Some(3));
-        // "3 earlier steps" builds the rest, and focus moves to the first of them.
         let (_, button) = t.earlier_of("a0").expect("the button");
         assert_eq!(button.label().as_deref(), Some("3 earlier steps"));
         assert!(button.grab_focus());
@@ -5194,7 +4848,6 @@ pub(crate) mod tests {
             "focus moved to the first earlier step"
         );
 
-        // A focused row is never evicted, however much arrives while following.
         view.scroll_to_end();
         for s in 0..400 {
             step(&format!("later-{s}"), None);
@@ -5254,9 +4907,7 @@ pub(crate) mod tests {
         None
     }
 
-    /// A half-filled form keeps its widgets, and so its unsent answer, when the view returns to
-    /// the end past more than a window of rows that waited, and on a jump far from the window:
-    /// neither starts the window over while it is built.
+    /// A half-filled form keeps its widgets, and so its unsent answer.
     pub(crate) fn a_pending_answer_survives_returning_to_the_end_and_a_far_jump() {
         use agent_core::form::{FieldInput, Form, FormField};
         let ctx = glib::MainContext::default();
@@ -5297,7 +4948,6 @@ pub(crate) mod tests {
             .expect("the form is built");
         let field = first_entry(&card).expect("a text field");
         field.set_text("half-typed");
-        // Away (to the form), then more than a window of rows arrives and waits.
         t.scroll_to_card("form:f");
         for i in 0..200 {
             live_step(&view, &format!("late-{i}"), None);
@@ -5314,7 +4964,6 @@ pub(crate) mod tests {
         assert!(built("late-199"), "back at the end");
         assert_eq!(t.with_row("form:f", |r| r.widget()).as_ref(), Some(&card));
         assert_eq!(field.text(), "half-typed", "the answer survives");
-        // A jump far above the window builds its way there instead of starting over.
         assert!(!built("early-0"));
         t.scroll_to_card("early-0");
         assert!(built("early-0"));
@@ -5323,8 +4972,7 @@ pub(crate) mod tests {
         window.destroy();
     }
 
-    /// History reduced on another thread and shown is what the replay on the main thread made:
-    /// each reply under its own agent, and what it left open settled.
+    /// Checks that history reduced on another thread matches the replay on the main thread.
     #[test]
     fn history_reduced_off_the_main_thread_replays_the_same() {
         use agent_core::event::{ItemKind, ItemStatus, StreamKind, TurnState};
@@ -5343,11 +4991,9 @@ pub(crate) mod tests {
         history.push((claude, Envelope::turn_completed(TurnState::Completed, None)));
         history.push((None, Envelope::new(Event::TurnStarted { model: None })));
         history.extend(say("b", "from the current").map(|e| (None, e)));
-        // Left open: a command that never finished, in a turn that never ended.
         let open = Envelope::item_started("c", ItemKind::Command, "sleep 1", None, None);
         history.push((None, open));
 
-        // As a view is at its first build: no agent behind it.
         let unstarted = || {
             let backend = StubBackend::new(Driver::Codex);
             backend.status.borrow_mut().alive = false;
@@ -5378,8 +5024,7 @@ pub(crate) mod tests {
         assert_eq!(of(shown.inner().expect("view")), expected);
     }
 
-    /// Loading older pages all the way to the first row keeps the rows built within the budget,
-    /// the far end waiting as a tail, and scrolling down again brings it back, still within it.
+    /// Checks that loading older pages all the way to the first row keeps the rows built within.
     #[test]
     fn loading_older_rows_stays_within_the_budget() {
         use transcript::ROW_BUDGET;
@@ -5400,7 +5045,6 @@ pub(crate) mod tests {
         assert!(crate::testutil::pump_until(&ctx, 20, || {
             adj.upper() > adj.page_size() + 1000.0 && at_end()
         }));
-        // The user scrolls up to the top of what is built, again and again.
         while !built("s0") {
             adj.set_value(0.0);
             pause(50);
@@ -5414,7 +5058,6 @@ pub(crate) mod tests {
         assert!(t.row_count() <= ROW_BUDGET, "{} rows", t.row_count());
         assert!(t.tail_len() > 0 && t.jump_shown(), "the far end waits");
         assert!(!built("s1499"));
-        // And down again: each page comes back, and the oldest go.
         assert!(
             crate::testutil::pump_until(&ctx, 60, || {
                 if t.tail_len() > 0 || !at_end() {
@@ -5435,9 +5078,7 @@ pub(crate) mod tests {
         window.destroy();
     }
 
-    /// Steps arriving in an expanded sub-agent while the user reads inside it, away from the
-    /// end, wait once the window is at its budget: the rows stay within it and the view does
-    /// not move; returning to the end builds the newest of them.
+    /// Steps arriving in an expanded sub-agent while the user reads inside it.
     pub(crate) fn nested_steps_arriving_while_reading_a_card_stay_within_the_budget() {
         use agent_core::event::ItemKind;
         use transcript::ROW_BUDGET;
@@ -5457,7 +5098,6 @@ pub(crate) mod tests {
         for c in 0..50 {
             live_step(&view, &format!("agent-c{c}"), Some("agent"));
         }
-        // Rows after the card, so a jump into it leaves the view well away from the end.
         for i in 0..20 {
             live_step(&view, &format!("after-{i}"), None);
         }
@@ -5467,8 +5107,6 @@ pub(crate) mod tests {
                 .filter(|(b, _)| b.height() > 0.0)
                 .map(|(b, _)| b.y())
         };
-        // Laid out (the scroller knows its content) and following the end, as a live view is
-        // before the user jumps.
         let (_, adj) = t.scroll_parts();
         assert!(crate::testutil::pump_until(&ctx, 10, || {
             top().is_some()
@@ -5493,7 +5131,6 @@ pub(crate) mod tests {
             live_step(&view, &format!("agent-c{c}"), Some("agent"));
             assert!(t.row_count() <= ROW_BUDGET, "{} rows", t.row_count());
         }
-        // Frames go by: whatever would move the view has had its layout.
         settle();
         let after = top().expect("still built");
         assert!(
@@ -5511,8 +5148,7 @@ pub(crate) mod tests {
         window.destroy();
     }
 
-    /// A jump to a step inside a collapsed card opens the card (in the model, so it stays open)
-    /// and lands on the step.
+    /// A jump to a step inside a collapsed card opens the card and lands on the step.
     pub(crate) fn a_jump_into_a_collapsed_card_lands_on_its_step() {
         use agent_core::event::ItemKind;
         let ctx = glib::MainContext::default();
@@ -5553,8 +5189,7 @@ pub(crate) mod tests {
         window.destroy();
     }
 
-    /// A jump to a built row, and the shelf's jump-and-focus to a built question, each move the
-    /// view once, onto the row, from bounds read after a layout.
+    /// A jump to a built row, and the shelf's jump-and-focus to a built question.
     pub(crate) fn a_jump_to_a_built_row_moves_once_onto_it() {
         use agent_core::event::{Question, QuestionOption, QuestionSource};
         let ctx = glib::MainContext::default();
@@ -5628,8 +5263,7 @@ pub(crate) mod tests {
         window.destroy();
     }
 
-    /// Back at the end, a focused "later steps" button is not compacted away: the steps it stood
-    /// for are built in place and focus moves to the first of them.
+    /// Back at the end, a focused "later steps" button is not compacted away.
     pub(crate) fn a_focused_later_steps_button_hands_focus_on_back_at_the_end() {
         use agent_core::event::ItemKind;
         let ctx = glib::MainContext::default();
@@ -5666,7 +5300,6 @@ pub(crate) mod tests {
             t.row_bounds_in_viewport("agent-c45").map(|(b, _)| b.y()),
             t.scroll_debug()
         );
-        // Built until the window reaches its budget, then they wait.
         for c in 50..700 {
             live_step(&view, &format!("agent-c{c}"), Some("agent"));
         }
@@ -5688,9 +5321,7 @@ pub(crate) mod tests {
         window.destroy();
     }
 
-    /// A pending jump always ends: it lands once from a fractional scroll position (the viewport
-    /// lays its content out at a whole-pixel offset), it is dropped when its row goes while it
-    /// waits, and it gives up after a bounded number of frames if its layout never comes.
+    /// Checks that a pending jump lands or ends.
     pub(crate) fn a_pending_jump_lands_or_ends() {
         use agent_core::event::ItemKind;
         let ctx = glib::MainContext::default();
@@ -5708,7 +5339,6 @@ pub(crate) mod tests {
             let until = std::time::Instant::now() + std::time::Duration::from_millis(1000);
             let _ = crate::testutil::pump_until(&ctx, 3, || std::time::Instant::now() > until);
         };
-        // The user scrolls to a fractional position, then jumps.
         adj.set_value((adj.upper() - adj.page_size() - 600.0).floor() + 0.75);
         settle();
         assert!((adj.value().fract() - 0.75).abs() < 1e-6, "{}", adj.value());
@@ -5724,7 +5354,6 @@ pub(crate) mod tests {
         );
         assert_eq!(t.settle_counts().1 - before, 1, "once");
 
-        // Its row goes while it waits: the jump goes with it, whatever the layout.
         view.apply(&Envelope::item_started(
             "q1",
             ItemKind::UserMessage,
@@ -5740,8 +5369,6 @@ pub(crate) mod tests {
         t.settle_now();
         assert!(!t.jump_pending(), "a gone row ends its jump");
 
-        // A layout that never comes: the jump gives up after a bounded wait, measured in
-        // frame-clock time (aged here, so no display rate decides it).
         t.scroll_to_card("s30");
         assert!(t.jump_pending());
         t.settle_now();
@@ -5756,9 +5383,7 @@ pub(crate) mod tests {
         window.destroy();
     }
 
-    /// A jump asked for before the transcript was ever laid out (a thread just replayed, its
-    /// page not on screen yet) waits for its row and lands on it, never at the end; and one
-    /// whose transcript is hidden meanwhile is kept until it shows again.
+    /// A jump asked for before the transcript was ever laid out waits for its row.
     pub(crate) fn a_jump_before_any_layout_waits_for_its_row() {
         use agent_core::event::{ItemKind, ItemStatus};
         let ctx = glib::MainContext::default();
@@ -5783,7 +5408,6 @@ pub(crate) mod tests {
         view.replay(&history);
         let inner = view.inner().expect("view");
         let t = &inner.transcript;
-        // Among the rows the first paint built, well above the end; nothing laid out yet.
         t.scroll_to_card("s55");
         assert!(t.jump_pending(), "the jump waits: {}", t.scroll_debug());
         assert_eq!(t.pending_jump_id().as_deref(), Some("s55"));
@@ -5803,7 +5427,6 @@ pub(crate) mod tests {
             t.scroll_debug()
         );
 
-        // Hidden while it waits (its page left the screen): kept, and placed once shown.
         t.scroll_to_card("s20");
         t.widget().set_visible(false);
         t.settle_now();
@@ -5823,8 +5446,7 @@ pub(crate) mod tests {
         window.destroy();
     }
 
-    /// A jump into a card still opening is never given up while it opens, however long the
-    /// revealer's transition runs against the display's frame rate.
+    /// A jump into a card still opening.
     pub(crate) fn a_jump_into_an_opening_card_waits_for_it() {
         use agent_core::event::ItemKind;
         let ctx = glib::MainContext::default();
@@ -5856,7 +5478,6 @@ pub(crate) mod tests {
         }));
         t.scroll_to_card("c2");
         assert!(t.jump_pending(), "{}", t.scroll_debug());
-        // However much time passes while the card opens, the jump is kept.
         assert!(
             t.jump_opening(),
             "the card is opening: {}",
@@ -5924,7 +5545,6 @@ pub(crate) mod tests {
         image_gallery::tests::gallery_ui_checks();
         let backend = StubBackend::new(Driver::Claude);
         let view = ChatView::new(backend.clone());
-        // A focus-chasing viewport scrolled back up to a spent card and let go of the bottom.
         assert!(
             !view
                 .inner()
@@ -5938,8 +5558,6 @@ pub(crate) mod tests {
         };
         assert!(hint().starts_with("Message Claude"), "{}", hint());
 
-        // The backend switches agent; the view hears of it only as events, never as a status
-        // refresh, and the composer's hint must still follow.
         backend.switch(Driver::Agy, None, None);
         view.sink()(&Envelope::new(agent_core::event::Event::ModelChanged {
             model: "gemini-3.1-pro-high".into(),
@@ -5953,8 +5571,6 @@ pub(crate) mod tests {
         }));
         assert!(hint().starts_with("Message Codex"), "{}", hint());
 
-        // A mode picked in the header offers to become the agent's default; a mode the agent
-        // reports moves the picker without offering anything.
         let chosen: Rc<RefCell<Vec<(Driver, Mode)>>> = Rc::default();
         let seen = chosen.clone();
         view.connect_action(move |a| {
@@ -5998,8 +5614,6 @@ pub(crate) mod tests {
             "deferred adoption is not another user choice"
         );
 
-        // The header says whether the thread is still working, counting its background work;
-        // the stop button follows the main turn only.
         {
             use agent_core::event::{BackgroundTask, BackgroundTaskKind, Event, TurnState};
             let inner = view.inner().expect("view");
@@ -6042,7 +5656,6 @@ pub(crate) mod tests {
             assert_eq!(shown(), (Some("Completed".into()), false));
         }
 
-        // The model-source listener goes away with the view.
         let source = Rc::new(CountingSource::default());
         view.set_model_source(source.clone());
         assert_eq!(source.listeners.len(), 1);
@@ -6081,11 +5694,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// While following the bottom, the newest row stays in view through a whole scripted turn
-    /// (thinking, streamed markdown with code, a sub-agent, an approval, tool cards, the summary)
-    /// and through sending prompts. Measured as the user sees it: the last row's bottom edge
-    /// against the visible area, not the adjustment. A row may overflow for a frame while it
-    /// grows; it must not stay below the fold. Run like the test below.
+    /// Checks that the newest row stays in view while following the bottom.
     #[test]
     #[ignore = "presents a window; run on a private display"]
     fn the_newest_row_stays_in_view_while_following() {
@@ -6098,10 +5707,6 @@ pub(crate) mod tests {
         window.set_child(Some(&view));
         window.present();
         let inner = view.inner().expect("view");
-        // Samples every ~16 ms for `ms`; returns the most frames a stretch of the last row below
-        // the fold (while following) lasted, and the worst overflow. Frames, not milliseconds:
-        // a headless display draws about once a second. A row that grows is drawn below the fold
-        // for the frame it grew in at most; the next frame must show it.
         let watch = |ms: u64, what: &str| -> (u64, f64) {
             let until = std::time::Instant::now() + std::time::Duration::from_millis(ms);
             let (mut since, mut longest, mut worst) = (None, 0u64, 0f64);
@@ -6152,9 +5757,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Needs a realised window and a running main loop, so it is not part of the window smoke
-    /// test. Run it on a private display (an isolated Broadway or Xvfb session) with the test binary
-    /// and `jump_to_latest_returns_to_the_bottom --ignored --nocapture`.
+    /// Checks that needs a realised window and a running main loop.
     #[test]
     #[ignore = "presents a window; run on a private display"]
     fn jump_to_latest_returns_to_the_bottom() {
@@ -6194,8 +5797,6 @@ pub(crate) mod tests {
             adj.upper()
         );
 
-        // The user scrolls well up (then right to the top, which loads older rows), more
-        // arrives, and the jump button shows; a click must bring the bottom back each time.
         let mut n = 400;
         for (round, up) in [600.0, f64::INFINITY, f64::INFINITY]
             .into_iter()
@@ -6217,7 +5818,6 @@ pub(crate) mod tests {
             );
             assert!(!at_end(&adj), "stays where the user put it");
             assert!(jump.is_visible(), "the jump button shows");
-            // A real click goes to whatever the pointer picks: it must be the button.
             let centre =
                 gtk4::graphene::Point::new(jump.width() as f32 / 2.0, jump.height() as f32 / 2.0);
             let at = jump
@@ -6258,25 +5858,16 @@ pub(crate) mod tests {
         window.destroy();
     }
 
-    /// What the user sees of a view, for comparing a thread streamed while hidden with one
-    /// streamed in view and one replayed from its stored events.
+    /// What the user sees of a view.
     #[derive(Debug, PartialEq)]
     struct Seen {
-        /// Every materialised row, nested ones included: id, shown, allocated height.
         rows: Vec<(String, bool, i32)>,
-        /// The header's sub-agent button: shown, count text, listed ids.
         subagents: (bool, String, Vec<String>),
-        /// The header says the agent is working.
         running: bool,
-        /// Approval cards: id, buttons shown, buttons sensitive, outcome line.
         approvals: Vec<(String, bool, bool, String)>,
-        /// Tool cards still showing a spinner.
         spinning: Vec<String>,
-        /// Reasoning cards: id, title, shown.
         reasoning: Vec<(String, String, bool)>,
-        /// The jump-to-latest button shows.
         jump: bool,
-        /// Dividers, notices and errors (their text), and replies (the agent credited).
         statics: Vec<(String, String)>,
     }
 
@@ -6317,7 +5908,6 @@ pub(crate) mod tests {
                         s.reasoning.push((id.clone(), title, shown));
                     }
                     cards::Row::Assistant { root, .. } => {
-                        // The agent the reply is credited to (its name in the row's head).
                         let mut name = String::new();
                         let mut stack: Vec<gtk4::Widget> = vec![root.clone().upcast()];
                         while let Some(w) = stack.pop() {
@@ -6335,7 +5925,6 @@ pub(crate) mod tests {
                         s.statics.push((id.clone(), format!("reply by {name}")));
                     }
                     cards::Row::Static(w) | cards::Row::Switch { root: w, .. } => {
-                        // Dividers and notices: the text they show.
                         let mut texts = Vec::new();
                         let mut stack = vec![w.clone()];
                         while let Some(w) = stack.pop() {
@@ -6357,17 +5946,7 @@ pub(crate) mod tests {
         (s, t.last_row_overflow())
     }
 
-    /// A thread keeps receiving its stream while another tab is selected (its view unmapped: no
-    /// layout, no frame ticks). Streams the demo turn, three sends and a sub-agent into two views
-    /// at once: A in view the whole time, B on a tab page that is first shown (as a thread is
-    /// built) and then left for another page. Each time B is shown again it must look exactly like
-    /// A: every row's size, the newest row in view and followed, the sub-agent list, approval
-    /// cards, thinking cards, spinners, the header. C replays B's recorded stream, as a thread
-    /// opened later is built from the store, and must look the same too.
-    ///
-    /// A minimised window is not covered: neither this Wayland session nor XWayland lets a test
-    /// restore a window it minimised itself (its frame clock never resumes), so the restored
-    /// state cannot be observed.
+    /// Checks that a thread keeps receiving its stream while another tab is selected.
     #[test]
     #[ignore = "presents a window; run on a private display"]
     fn a_thread_streamed_on_another_tab_shows_what_a_visible_one_does() {
@@ -6382,10 +5961,6 @@ pub(crate) mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(8));
             }
         };
-        // Each view sits in a tab view like the app's, all of one fixed width (wide enough that
-        // no card's minimum width widens it), side by side in ONE window: separate windows
-        // overlap, and the compositor stops laying out a covered one, which is not what is
-        // measured here.
         let holder = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
         let scroller = gtk4::ScrolledWindow::new();
         scroller.set_child(Some(&holder));
@@ -6405,8 +5980,6 @@ pub(crate) mod tests {
         a_backend.connect(a.sink());
         let b_backend = demo::demo_backend();
         let b = ChatView::new(b_backend.clone());
-        // B's stream as the store records it: each envelope with the agent B was on when it
-        // arrived (the store knows it from the provider thread the event is stored under).
         type Credited = Vec<(Option<Driver>, Envelope)>;
         let recorded: Rc<RefCell<Credited>> = Rc::default();
         let (b_sink, rec) = (b.sink(), recorded.clone());
@@ -6438,7 +6011,6 @@ pub(crate) mod tests {
             b.inner().expect("b").submit(&text);
             pump(3_500);
         }
-        // A sub-agent starts while B is hidden: B must list it once shown.
         let both = |env: Envelope| {
             a.sink()(&env);
             b_stream(&env);
@@ -6472,7 +6044,6 @@ pub(crate) mod tests {
             mid_b.subagents
         );
 
-        // It finishes, and the turn ends, while B is hidden again.
         hide_b();
         pump(300);
         both(Envelope::item_completed(
@@ -6494,8 +6065,6 @@ pub(crate) mod tests {
         pump(1_000);
         show_b();
 
-        // C: a thread opened later, built from B's stored events (as `build_thread` does:
-        // replayed before it is in a window, then shown).
         let c_backend = demo::demo_backend();
         let c = ChatView::new(c_backend);
         c.replay_by_agent(&recorded.borrow());
@@ -6546,9 +6115,6 @@ pub(crate) mod tests {
             sa, sb,
             "the thread streamed while hidden differs from the one in view"
         );
-        // Replayed with each event's own agent, every reply and "Continued in" divider is
-        // credited as it was live (C's backend is on Claude, the agent the stream began on,
-        // not the one it ended on).
         assert!(
             sc.statics
                 .iter()
@@ -6559,8 +6125,7 @@ pub(crate) mod tests {
         assert_eq!(sa, sc, "the replayed thread differs from the one in view");
     }
 
-    /// A thinking block whose text never streams (the model withheld it) must not end as an
-    /// empty, openable "Thought process"; one with text stays openable.
+    /// Checks the reasoning UI.
     pub(crate) fn reasoning_ui_checks() {
         use agent_core::event::{ItemKind, ItemStatus, StreamKind};
 
@@ -6587,7 +6152,6 @@ pub(crate) mod tests {
         };
         think("withheld", None);
         think("shared", Some("weighing two options"));
-        // Row updates are flushed on idle, as a frame would.
         let ctx = glib::MainContext::default();
         while ctx.iteration(false) {}
         let state = |id: &str| {
@@ -6607,8 +6171,6 @@ pub(crate) mod tests {
         assert_eq!(title, "Thought process");
         assert!(shown);
 
-        // Streaming must not re-lay out the whole block per frame: a collapsed card holds no
-        // text, and an open one changes only its last paragraph's label.
         let delta = |text: &str| {
             sink(&Envelope::delta("long", StreamKind::Reasoning, text));
         };
@@ -6653,8 +6215,6 @@ pub(crate) mod tests {
             "the paragraphs' labels are kept, not rebuilt"
         );
 
-        // A Codex summary's markdown renders (bold, no `**`), and markup in the text stays
-        // text.
         delta("\n\n**Planning** the listing\n\n<b>not bold</b>");
         while ctx.iteration(false) {}
         let (texts, labels_now) = labels("long");
@@ -6752,10 +6312,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// Measures what a streamed thinking block costs the main loop, per delta: the view's own
-    /// work (reduce + row update), the size request the next frame then pays, and the real frame
-    /// times. Prints numbers; asserts nothing. Run on a private display like the tests above,
-    /// with `stream_cost_of_a_long_thinking_block --ignored --nocapture`.
+    /// Checks that measures what a streamed thinking block costs the main loop, per delta.
     #[test]
     #[ignore = "presents a window; a measurement, run on a private display"]
     fn stream_cost_of_a_long_thinking_block() {
@@ -6770,7 +6327,6 @@ pub(crate) mod tests {
         window.set_child(Some(&view));
         window.present();
         let sink = view.sink();
-        // A thread with history: the transcript box holds its full window of rows.
         for n in 0..140 {
             sink(&Envelope::new(Event::Notice {
                 text: format!(
@@ -6787,7 +6343,6 @@ pub(crate) mod tests {
         };
         pump(800);
 
-        // Real frame times: before-paint to after-paint covers update, layout and paint.
         let clock = window.frame_clock().expect("frame clock");
         let frames: Rc<RefCell<Vec<f64>>> = Rc::default();
         let start: Rc<Cell<Option<Instant>>> = Rc::default();
@@ -6838,11 +6393,9 @@ pub(crate) mod tests {
             }
             frames.borrow_mut().clear();
             let (mut apply, mut measure) = (Vec::new(), Vec::new());
-            // The view's own width: the size the frame's layout asks for, so cached rows hit.
             let width = view.width();
             let began = Instant::now();
             for n in 0..1500 {
-                // Paragraphs of about 500 characters, as thinking comes.
                 let mut chunk = words[(n * 7) % 60..(n * 7) % 60 + 20].to_owned();
                 if n % 25 == 24 {
                     chunk.push_str("\n\n");
@@ -6851,7 +6404,6 @@ pub(crate) mod tests {
                 sink(&Envelope::delta(&id, StreamKind::Reasoning, chunk));
                 while ctx.iteration(false) {}
                 apply.push(t.elapsed().as_secs_f64() * 1e3);
-                // The size request the next frame pays for what changed.
                 let t = Instant::now();
                 let _ = view.measure(gtk4::Orientation::Vertical, width);
                 measure.push(t.elapsed().as_secs_f64() * 1e3);
@@ -6863,7 +6415,6 @@ pub(crate) mod tests {
                         recent.iter().sum::<f64>() / 50.0
                     );
                 }
-                // About Claude's pace: deltas a few ms apart, so frames interleave.
                 if n % 4 == 0 {
                     std::thread::sleep(Duration::from_millis(4));
                     while ctx.iteration(false) {}
@@ -6887,7 +6438,6 @@ pub(crate) mod tests {
             pump(200);
         }
 
-        // The session's own per-delta work: one scrubbed store row per delta, on the main loop.
         let dir = std::env::temp_dir().join(format!("at-stream-cost-{}", std::process::id()));
         let store =
             agent_kit::store::Store::open(&dir.join("threads.db")).expect("temp store opens");
@@ -6906,7 +6456,6 @@ pub(crate) mod tests {
             writes.push(t.elapsed().as_secs_f64() * 1e3);
         }
         eprintln!("  store append per delta: {}", pct(&mut writes));
-        // Once per item: the completion re-scrubs the item's deltas (`heal_split_deltas`).
         let t = Instant::now();
         store
             .append_event(
@@ -6924,7 +6473,6 @@ pub(crate) mod tests {
             "  store append of the completion (heal over 1500 deltas): {:.2} ms",
             t.elapsed().as_secs_f64() * 1e3
         );
-        // The status the view reads per envelope, with a realistic slash-command list.
         let mut status = status_of(Driver::Claude);
         status.commands = (0..150)
             .map(|n| agent_core::event::AgentCommand {
@@ -6946,8 +6494,7 @@ pub(crate) mod tests {
         window.destroy();
     }
 
-    /// The sub-agent explorer: the header lists the thread's sub-agents, and an open panel
-    /// follows the one it shows as new steps arrive.
+    /// Checks the sub-agent UI.
     pub(crate) fn subagent_ui_checks() {
         use agent_core::event::ItemKind;
         use serde_json::json;
@@ -6987,7 +6534,6 @@ pub(crate) mod tests {
         assert_eq!(panel().steps_shown(), 1);
         let first = panel().row_widget("read1").expect("step row");
         step("read2", ItemKind::FileRead, Some("agent1"), None);
-        // A step outside any sub-agent never touches the explorer.
         step("solo", ItemKind::Command, None, None);
         pump();
         assert_eq!(panel().steps_shown(), 2, "the panel follows new steps");
@@ -6999,11 +6545,8 @@ pub(crate) mod tests {
         let (_, count, ids) = inner.subagent_button.state();
         assert_eq!((count.as_str(), ids.len()), ("1 active · 0 finished", 1));
 
-        // A second one starts: running ones are listed first.
         step("agent2", ItemKind::Subagent, None, None);
         pump();
-        // Done: it stays listed, after the running one and labelled done, and the panel the
-        // user opened stays.
         sink(&Envelope::item_completed(
             "agent1",
             agent_core::event::ItemStatus::Completed,
@@ -7021,7 +6564,6 @@ pub(crate) mod tests {
         );
         assert_eq!(panel().steps_shown(), 2, "the open panel keeps showing it");
 
-        // A replayed thread whose sub-agent finished long ago still lists it.
         let replayed = ChatView::new(StubBackend::new(Driver::Claude));
         replayed.replay(&[
             Envelope::item_started(
@@ -7051,7 +6593,7 @@ pub(crate) mod tests {
         assert_eq!(r.subagent_button.statuses(), ["completed"]);
     }
 
-    /// GTK checks of the diff viewer: the card's toggle, its buttons, the approval's diff.
+    /// GTK checks of the diff viewer.
     pub(crate) fn diff_ui_checks() {
         use agent_core::event::{Event, ItemKind, ResponseCapability};
         use agent_kit::filediff::{Origin, Shown};
@@ -7099,7 +6641,6 @@ pub(crate) mod tests {
             })
         };
 
-        // Only a file edit has a diff bar; the "Open in" button follows the configured tool.
         let tools = crate::diff_tool::DiffTools::shared();
         tools.set(None);
         assert_eq!(
@@ -7123,9 +6664,6 @@ pub(crate) mod tests {
             Some("Open in Kompare".to_owned())
         );
 
-        // "Open in ‹editor›" follows Settings: the configured editor's name, else the plain
-        // "Open" with the system handler and a tooltip saying it cannot jump to a line. It is
-        // on offer either way, and asks the source with the item's id and input.
         let editors = crate::editor_tool::EditorTools::shared();
         editors.set(None);
         let editor_button = || {
@@ -7152,8 +6690,6 @@ pub(crate) mod tests {
         assert_eq!(asked[0].input, edit_input);
         assert!(source.opened.borrow().is_empty(), "not the diff tool");
 
-        // A read's card offers "Open in ‹editor›" for the file and line it read, and asks the
-        // source with them; a search (a pattern) and an edit card offer no such button.
         sink(&Envelope::item_started(
             "read1",
             ItemKind::FileRead,
@@ -7200,8 +6736,6 @@ pub(crate) mod tests {
         assert_eq!(label, crate::editor_tool::DEFAULT_LABEL);
         assert_eq!(tip.as_deref(), Some(crate::editor_tool::NO_EDITOR_HINT));
 
-        // A reply's file links open in the editor: a link to a path, `path:line` in code, a
-        // `file://` URL; a web link is left to GTK and code that is no file is no link.
         sink(&Envelope::item_started(
             "msg1",
             ItemKind::AssistantMessage,
@@ -7229,7 +6763,6 @@ pub(crate) mod tests {
                 .flatten()
                 .unwrap_or(false)
         };
-        // Streamed text is drawn on the next frame's flush.
         let drawn = crate::testutil::pump_until(&glib::MainContext::default(), 5, || {
             inner
                 .transcript
@@ -7245,7 +6778,6 @@ pub(crate) mod tests {
         assert!(activate("src/b.rs#L9"), "a path link is handled");
         assert!(activate("src/c.rs:3:2"), "a location in code is a link");
         assert!(activate("file:///w/d.rs"));
-        // Not activated here: GTK would hand it to the system's browser.
         assert!(
             agent_kit::editor::file_link("https://example.com/a.rs:4").is_none(),
             "a web link is GTK's"
@@ -7260,7 +6792,6 @@ pub(crate) mod tests {
             ]
         );
 
-        // Toggling View diff asks the source with the item's id and input, and shows the answer.
         inner.transcript.with_row("edit1", |row| {
             if let cards::Row::Tool(c) = row {
                 c.click_view_diff();
@@ -7283,7 +6814,6 @@ pub(crate) mod tests {
         assert_eq!(state.3, "Changes this turn");
         assert_eq!(state.4.as_deref(), Some("diff"), "highlighted as a diff");
 
-        // A reply that is an error says so instead of a diff.
         let failing = Rc::new(FakeDiffs {
             asks: RefCell::default(),
             opened: RefCell::default(),
@@ -7315,8 +6845,6 @@ pub(crate) mod tests {
         assert_eq!(state.1, "No diff is available for this edit.");
         assert_eq!(state.2, "");
 
-        // An Edit approval shows the proposed change as a diff, with the JSON behind "Show Raw";
-        // a command approval keeps its command line and has neither.
         sink(
             &Envelope::new(Event::ApprovalRequested {
                 tool: "Edit".into(),
@@ -7358,7 +6886,6 @@ pub(crate) mod tests {
         let (files, diff_visible, raw_visible, _) = approval("approval:r2");
         assert_eq!(files, "$ rm -rf build", "the command stays prominent");
         assert!(!diff_visible && !raw_visible);
-        // "Always allow" says exactly what it would save; a card without it says nothing.
         let remembers = |id: &str| {
             inner
                 .transcript
@@ -7374,7 +6901,6 @@ pub(crate) mod tests {
         );
         assert_eq!(remembers("approval:r1"), None);
 
-        // A Codex file-change approval carries no diff itself; the item it names has it.
         sink(&Envelope::item_started(
             "cx1",
             ItemKind::FileChange,
@@ -7425,22 +6951,18 @@ pub(crate) mod tests {
     fn only_a_scroll_up_the_view_did_not_make_lets_go_of_the_bottom() {
         use transcript::{Look, TranscriptView as T};
         let look = |value, upper, page| Look { value, upper, page };
-        // A one-line arrow-key or slow touchpad move up (well under the old 48 px slop) counts.
         assert!(T::user_moved_up(
             look(980.0, 2000.0, 600.0),
             look(1000.0, 2000.0, 600.0)
         ));
-        // GTK clamping a transcript that shrank (a card collapsing) is a relayout, not the user.
         assert!(!T::user_moved_up(
             look(900.0, 1900.0, 600.0),
             look(1000.0, 2000.0, 600.0)
         ));
-        // Nor is the visible height changing (the composer growing or shrinking around a send).
         assert!(!T::user_moved_up(
             look(960.0, 2000.0, 640.0),
             look(1000.0, 2000.0, 600.0)
         ));
-        // Moving down, or not at all, never lets go.
         assert!(!T::user_moved_up(
             look(1000.0, 2000.0, 600.0),
             look(980.0, 2000.0, 600.0)
@@ -7449,8 +6971,6 @@ pub(crate) mod tests {
             look(1000.0, 2000.0, 600.0),
             look(1000.0, 2000.0, 600.0)
         ));
-        // Either way counts as the user scrolling (it cancels a jump waiting for layout); a
-        // relayout or no move does not.
         assert!(T::user_moved(
             look(1000.0, 2000.0, 600.0),
             look(980.0, 2000.0, 600.0)
@@ -7474,7 +6994,6 @@ pub(crate) mod tests {
         let claude = help_text(&agent_core::caps::Capabilities::claude(), "claude");
         assert!(claude.contains("/mcp"));
         assert!(claude.contains("/mode plan|default|accept-edits"));
-        // Claude lacks only tool-server forms (Codex passes them on): no built-in is missing.
         let (claude_backed, claude_missing) = claude
             .split_once("Not available here")
             .expect("forms are explained");
@@ -7490,9 +7009,7 @@ pub(crate) mod tests {
         assert!(agy.contains("Esc stops"));
     }
 
-    /// The caps contract: every built-in that needs a capability is a working control when
-    /// the agent has it, and a named, explained absence when it does not (`/help` lists it, and
-    /// typing it says why instead of sending it to the agent as a prompt).
+    /// Checks that every capability a command needs is a control or an explained absence.
     #[test]
     fn every_capability_a_command_needs_is_a_control_or_an_explained_absence() {
         use agent_core::adapter::Driver;
@@ -7540,7 +7057,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// `/fork` is a built-in for every agent, run locally, never sent to the agent as text.
+    /// Checks that `/fork` is a built-in for every agent, run locally.
     #[test]
     fn slash_fork_is_a_local_builtin_for_every_agent() {
         use agent_core::adapter::Driver;
@@ -7568,7 +7085,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// `/compare` is a built-in for every agent, run locally, never sent to the agent as text.
+    /// Checks that `/compare` is a built-in for every agent, run locally.
     #[test]
     fn slash_compare_is_a_local_builtin_for_every_agent() {
         use agent_core::adapter::Driver;
@@ -7583,7 +7100,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// `/images` is a built-in for every agent, run locally, never sent to the agent as text.
+    /// Checks that `/images` is a built-in for every agent, run locally.
     #[test]
     fn slash_images_is_a_local_builtin_for_every_agent() {
         use agent_core::adapter::Driver;
@@ -7594,7 +7111,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// `/ask` is a built-in for every agent, run locally, never sent as plain text.
+    /// Checks that `/ask` is a built-in for every agent, run locally.
     #[test]
     fn slash_ask_is_a_local_builtin_for_every_agent() {
         use agent_core::adapter::Driver;
@@ -7636,7 +7153,6 @@ pub(crate) mod tests {
 
     #[test]
     fn approval_round_trip_through_a_fake_backend() {
-        // The reducer side of an approval: sent, then resolved by the agent's echo.
         let mut t = Transcript::new();
         t.apply(
             &Envelope::new(agent_core::event::Event::ApprovalRequested {

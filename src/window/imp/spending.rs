@@ -1,12 +1,3 @@
-//! Spending…: what the agents' completed turns cost, from the store, by day, week or month and
-//! grouped by folder, agent, profile or model.
-//!
-//! Everything is read off the main thread: the spending index is made through the store writer
-//! on first use ([`agent_kit::store::Store::ensure_spend_index`]), then the turns are read and
-//! every period's and grouping's totals are summed in one `store_job`. The dialog only shows
-//! them. Kinds of spend are never added into one number, and a turn that reported no cost is
-//! "not reported", never $0. Deleted threads still count (their turns are kept in the ledger).
-
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -26,21 +17,16 @@ use crate::account_status::AccountStatus;
 use crate::config::TerminalConfig;
 
 const DAY_MS: i64 = 86_400_000;
-/// How far back the dialog reads: every period starts within this (twelve months at most 366
-/// days before today, plus the month's own start).
 const READ_BACK_DAYS: i64 = 400;
 
-/// Every period's and grouping's report, read in one job.
+/// Every period's and grouping's report.
 pub(super) struct Loaded {
-    /// `Period::ALL` × `Group::ALL`, in that order ([`Loaded::report`]).
     reports: Vec<Report>,
-    /// Real money spent today and this month (metered turns, micro-dollars), for the banner.
     real_today: i64,
     real_month: i64,
 }
 
-/// The banner's text when a warning amount is reached, worst first; `None` below 80 % of every
-/// amount set. The amounts are micro-dollars of metered turns.
+/// Returns the banner text when a warning amount is reached.
 pub(super) fn budget_banner(
     budget: &spend::Budget,
     real_today: i64,
@@ -64,8 +50,7 @@ impl Loaded {
     }
 }
 
-/// Reads and sums the store's turns as of `now_ms` (epoch milliseconds). Blocking: run it in a
-/// `store_job`.
+/// Reads and sums the store's turns as of `now_ms`.
 pub(super) fn load(store: &Store, now_ms: i64) -> Result<Loaded, String> {
     let today = local_day(now_ms);
     let data = store
@@ -84,7 +69,7 @@ pub(super) fn load(store: &Store, now_ms: i64) -> Result<Loaded, String> {
     })
 }
 
-/// What the dialog calls a group's raw key: a profile by its name, an agent by its own.
+/// Names for a group's raw keys.
 pub(super) struct Names {
     profiles: HashMap<String, String>,
     home: Option<PathBuf>,
@@ -105,7 +90,6 @@ impl Names {
     pub(super) fn label(&self, group: Group, key: &str) -> String {
         match group {
             Group::Folder if key.is_empty() => "No folder".to_owned(),
-            // A folder on another machine is named as its threads are: `alias:/path`.
             Group::Folder if agent_core::remote::is_remote_cwd(key) => {
                 crate::window::imp::threads::thread_folder_label(key).0
             }
@@ -138,8 +122,7 @@ fn turns(n: u64) -> String {
     }
 }
 
-/// A total's amount as shown: each kind of spend apart, "Not reported" (never $0) for turns
-/// that reported no cost, "Free" for free profiles.
+/// Returns a total's amount as shown.
 pub(super) fn amount_text(total: &Total) -> String {
     match total.amount() {
         Amount::Nothing => "Nothing".to_owned(),
@@ -160,7 +143,7 @@ pub(super) fn amount_text(total: &Total) -> String {
     }
 }
 
-/// "12.3k tokens · 4 turns".
+/// Returns a total's token and turn counts as text.
 pub(super) fn tokens_text(total: &Total) -> String {
     format!(
         "{} tokens · {}",
@@ -169,7 +152,7 @@ pub(super) fn tokens_text(total: &Total) -> String {
     )
 }
 
-/// "Claude: 5-hour 12% · Weekly 30%"; `None` without windows.
+/// Returns an agent's plan usage line, if it has windows.
 pub(super) fn plan_usage_line(agent: &str, windows: &[QuotaWindow]) -> Option<String> {
     if windows.is_empty() {
         return None;
@@ -187,7 +170,7 @@ pub(super) fn plan_usage_line(agent: &str, windows: &[QuotaWindow]) -> Option<St
     Some(format!("{agent}: {}", parts.join(" · ")))
 }
 
-/// The notes under the totals: sub-agents' share, withheld costs, and what the numbers are.
+/// Returns the notes under the totals.
 pub(super) fn notes(report: &Report) -> Vec<String> {
     let mut out = Vec::new();
     let delegated = report.total.delegated_total();
@@ -225,7 +208,7 @@ fn label(text: &str, classes: &[&str]) -> gtk4::Label {
         .build()
 }
 
-/// One row: its name and amount, a bar, and its tokens.
+/// Builds one row with a name, amount, bar and tokens.
 fn total_row(name: &str, total: &Total, fraction: f64) -> gtk4::ListBoxRow {
     let body = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
     body.set_margin_top(8);
@@ -279,7 +262,7 @@ fn list(rows: impl IntoIterator<Item = gtk4::ListBoxRow>) -> gtk4::ListBox {
     list
 }
 
-/// Fills `content` with `report`: the total, the groups, the buckets and the notes.
+/// Fills `content` with `report`.
 fn show_report(content: &gtk4::Box, report: &Report, names: &Names, plan_lines: &[String]) {
     while let Some(child) = content.first_child() {
         content.remove(&child);
@@ -337,8 +320,7 @@ fn show_report(content: &gtk4::Box, report: &Report, names: &Names, plan_lines: 
     }
 }
 
-/// The live plan windows of every agent that has some, one line each, each followed by its
-/// extra usage while it is switched on.
+/// Returns one line per agent's live plan windows.
 fn plan_lines(status: &AccountStatus) -> Vec<String> {
     Driver::ALL
         .into_iter()
@@ -359,8 +341,7 @@ fn now_ms() -> i64 {
     glib::real_time() / 1000
 }
 
-/// Whether `event` moved the real money spent: a metered turn that reported a cost. Only this
-/// starts a budget check (extra usage never counts: its unit is not confirmed).
+/// Returns whether `event` moved the real money spent.
 pub(in crate::window) fn moves_real_money(event: &agent_core::event::Event) -> bool {
     matches!(
         event,
@@ -372,7 +353,7 @@ pub(in crate::window) fn moves_real_money(event: &agent_core::event::Event) -> b
     )
 }
 
-/// An open main window other than `except`, to show what a closed one cannot.
+/// Returns an open main window other than `except`.
 fn another_window(
     except: Option<&crate::window::AgentTerminalWindow>,
 ) -> Option<crate::window::AgentTerminalWindow> {
@@ -385,8 +366,7 @@ fn another_window(
         .find(|w| Some(w) != except)
 }
 
-/// [`AgentTerminalWindow::check_spending_budget`] from outside a window (a delegated worker's
-/// committed turn): on `preferred` while it is open, else on any open window.
+/// Checks the spending budget on a preferred or any open window.
 pub(in crate::window) fn check_spending_budget_on(
     preferred: Option<crate::window::AgentTerminalWindow>,
 ) {
@@ -395,15 +375,13 @@ pub(in crate::window) fn check_spending_budget_on(
     }
 }
 
-/// How a warning amount is shown in its entry: "25", "12.5"; blank for none.
+/// Returns how a warning amount is shown in its entry.
 pub(super) fn budget_text(amount: Option<f64>) -> String {
     amount.map(|n| n.to_string()).unwrap_or_default()
 }
 
 thread_local! {
-    /// A budget check is running; a second one asked for meanwhile runs once it ends.
     static BUDGET_CHECK: Cell<(bool, bool)> = const { Cell::new((false, false)) };
-    /// Warnings raised while no window was open, held until a window can toast them.
     static PENDING_WARNINGS: std::cell::RefCell<Vec<spend::BudgetWarning>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
@@ -432,8 +410,7 @@ fn send_spending_notification(warning: &spend::BudgetWarning) {
     app.send_notification(Some(&warning_notification_id(warning)), &notification);
 }
 
-/// Shows `warnings` as toasts on `shown`, or queues them (one per `(period, level)`) and notifies
-/// the desktop when no window is open so a recorded warning is never dropped silently.
+/// Shows spending warnings as toasts or queues them for later.
 fn deliver_spending_warnings(
     shown: Option<&crate::window::AgentTerminalWindow>,
     warnings: Vec<spend::BudgetWarning>,
@@ -472,8 +449,7 @@ const BUDGET_HELP_MONTHLY: &str =
     "Warn when this month's real money spent reaches 80% and then all of this amount, in US \
      dollars. Blank: no monthly warning";
 
-/// Shows on a warning amount's row whether its entry holds an amount Settings can keep: the
-/// reason in the subtitle and the entry marked invalid. Returns the amount when it can.
+/// Checks whether a warning entry holds an amount Settings can keep.
 fn check_budget_entry(
     entry: &gtk4::Entry,
     row: &adw::ActionRow,
@@ -505,9 +481,7 @@ fn check_budget_entry(
 }
 
 impl AgentTerminalWindow {
-    /// Settings → General → Spending: the warning switch and its two amounts. Each applies as
-    /// it is made (the switch at once, an amount when Enter is pressed or the entry loses
-    /// focus); an amount that is not one is refused inline, never saved.
+    /// Builds the Spending group with its switch and amounts.
     pub(super) fn spending_group(&self) -> adw::PreferencesGroup {
         let group = adw::PreferencesGroup::builder()
             .title("Spending")
@@ -605,11 +579,7 @@ impl AgentTerminalWindow {
         row
     }
 
-    /// Checks the spending warnings now, off the main thread, through the store writer (which
-    /// records each warning given, so it is given once a period, across windows and restarts),
-    /// and shows a toast for each one due. Asked again while one runs, it runs once more after.
-    /// A window closed before the writer answered hands its toasts, and the check asked for
-    /// meanwhile, to another open window: a warning recorded as given is never lost.
+    /// Checks the spending warnings now and shows a toast for each one due.
     pub(super) fn check_spending_budget(&self) {
         let budget = self.config.borrow().spend_budget();
         if budget == spend::Budget::default() {
@@ -637,8 +607,6 @@ impl AgentTerminalWindow {
                 })
             })
             .await;
-            // The window that asked while it is still open (still the application's), else
-            // another open one.
             let asked = weak.upgrade();
             let shown = match asked {
                 Some(w) if w.application().is_some() => Some(w),
@@ -662,8 +630,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Shows any spending warnings that arrived while no window was open, withdrawing their
-    /// desktop notifications so the user does not see the same warning twice.
+    /// Shows spending warnings that arrived while no window was open.
     pub(super) fn flush_pending_spending_warnings(&self) {
         let pending = PENDING_WARNINGS.with(|p| std::mem::take(&mut *p.borrow_mut()));
         let app = gtk4::gio::Application::default();
@@ -677,7 +644,7 @@ impl AgentTerminalWindow {
 }
 
 impl AgentTerminalWindow {
-    /// Spending…: opens the dialog at once (loading), then reads the store off the main thread.
+    /// Opens the Spending dialog and reads the store off the main thread.
     pub(super) fn show_spending(&self) -> adw::Dialog {
         let obj = self.obj();
         let dialog = adw::Dialog::builder()
@@ -708,8 +675,6 @@ impl AgentTerminalWindow {
             #[weak]
             stack,
             async move {
-                // Made once, through the writer; a failure leaves the read slower, never wrong.
-                // The cost marker again too, in case the writer could not record it at start.
                 let prepared = write_job("make the spending index", |s| {
                     s.ensure_spend_index()?;
                     if let Err(e) = s.ensure_spend_cost_marker() {
@@ -900,7 +865,6 @@ pub(super) mod tests {
         assert!(n.last().is_some_and(|l| l.contains("list price")));
         assert_eq!(notes(&report(&[])).len(), 1);
 
-        // Sub-agents that report tokens only are not reported, never $0.00.
         let r = report(&[row("codex", None, true), row("agy", None, true)]);
         let n = notes(&r);
         assert!(n[0].contains(": Not reported (2 turns)"), "{n:?}");
@@ -943,7 +907,6 @@ pub(super) mod tests {
         };
         assert_eq!(names.label(Group::Folder, "/home/u/src"), "~/src");
         assert_eq!(names.label(Group::Folder, ""), "No folder");
-        // A folder on another machine, never shown as its stored `ssh://` value.
         assert_eq!(
             names.label(Group::Folder, "ssh://box/home/u/src"),
             "box:/home/u/src"
@@ -1002,7 +965,6 @@ pub(super) mod tests {
             budget_banner(&budget, usd(8.0), usd(10.0)).as_deref(),
             Some("Spending today is $8.00, near your $10.00 warning")
         );
-        // A month past its amount outranks a day only near.
         assert_eq!(
             budget_banner(&budget, usd(8.0), usd(105.0)).as_deref(),
             Some("Spending this month is $105.00, past your $100.00 warning")
@@ -1015,9 +977,7 @@ pub(super) mod tests {
         assert_eq!(budget_text(None), "");
     }
 
-    /// The Spending group saves only amounts it can keep: typing saves nothing, a refused
-    /// amount is shown as wrong and keeps the previous one, blank clears it. Run from the
-    /// window test.
+    /// Checks that the Spending group saves only valid amounts.
     pub(in crate::window) fn the_spending_group_saves_only_valid_amounts(
         window: &crate::window::AgentTerminalWindow,
     ) {
@@ -1080,7 +1040,6 @@ pub(super) mod tests {
         );
         commit(monthly, "");
         assert_eq!(saved(), (Some(12.5), None), "blank is no warning");
-        // Leaving the field commits it as Enter does.
         monthly.set_text("75");
         crate::testutil::settle(&ctx);
         assert_eq!(saved().1, None, "typing saves nothing");
@@ -1113,9 +1072,7 @@ pub(super) mod tests {
         ) = before;
     }
 
-    /// A metered turn's cost, checked through the store writer, shows its warning as a toast
-    /// once: the same check again shows nothing, and a turn on a plan never warns. Run from the
-    /// window test.
+    /// Checks that a metered turn warns once through the window.
     pub(in crate::window) fn a_metered_turn_warns_once_through_the_window(
         window: &crate::window::AgentTerminalWindow,
     ) {
@@ -1146,7 +1103,6 @@ pub(super) mod tests {
             });
             store.append_event(&thread, Some(&pt), &env).expect("turn");
         };
-        // Whatever today already spent, the amount is set so this turn reaches 90% of it.
         let spent_before = load(&store, now_ms()).map(|l| l.real_today).unwrap_or(0);
         turn(9.0, Billing::Metered);
         turn(500.0, Billing::Plan);
@@ -1176,8 +1132,6 @@ pub(super) mod tests {
         crate::testutil::settle(&ctx);
         assert_eq!(warned(), shown + 1, "a level is warned of once a period");
 
-        // A warning raised while no window is open is kept (deduplicated per period and level) and
-        // toasted once when a window opens.
         let older = spend::BudgetWarning {
             period: spend::BudgetPeriod::Day,
             level: spend::BudgetLevel::Over,
@@ -1225,9 +1179,7 @@ pub(super) mod tests {
         ) = before;
     }
 
-    /// The dialog, driven as a user drives it, on the window's store: the totals of a priced
-    /// and an unpriced agent, regrouping, another period, and a deleted thread still counted.
-    /// Run from the window test.
+    /// Checks that the Spending dialog shows and keeps what turns cost.
     pub(in crate::window) fn the_spending_dialog_shows_and_keeps_what_turns_cost(
         window: &crate::window::AgentTerminalWindow,
     ) {
@@ -1270,7 +1222,6 @@ pub(super) mod tests {
             assert!(shown, "the report is shown");
             dialog
         };
-        // A row's name and amount, by its name: other tests' threads may share the store.
         let amount = |dialog: &adw::Dialog, name: &str| -> Option<String> {
             let of = |row: &gtk4::ListBoxRow, class: &str| {
                 crate::testutil::find_by_class::<gtk4::Label>(row.upcast_ref(), class)

@@ -29,7 +29,6 @@ fn a_busy_model_switch_keeps_the_queue_for_the_next_process() {
         session.queue_prompt("second");
         let generation = session.inner.generation.get();
         session.switch(Driver::Agy, Some("m2".into()), None);
-        // stop_current invalidates old callbacks; start_process adds the new generation.
         assert_eq!(
             session.inner.generation.get(),
             generation + 2,
@@ -37,13 +36,11 @@ fn a_busy_model_switch_keeps_the_queue_for_the_next_process() {
         );
         assert_eq!(session.inner.queued_prompts.borrow().len(), 1);
         let replacement = session.inner.generation.get();
-        // Command logs pin the order independently of asynchronous stdin.
         assert_eq!(prompts(&log).len(), 2, "first and the continue prompt only");
         turn_completed(&session, TurnState::Completed);
         assert_eq!(prompts(&log).last().map(String::as_str), Some("second"));
         assert_eq!(prompts(&log).iter().filter(|p| *p == "second").count(), 1);
         assert_eq!(session.inner.generation.get(), replacement);
-        // cat echoes actual writes from the replacement; old callbacks are discarded.
         assert!(pump_until(ctx, 5, || has(
             &seen,
             |e| matches!(e, Event::Notice { text } if text == "second")
@@ -87,8 +84,7 @@ fn a_busy_switch_writes_one_prompt_per_turn() {
     });
 }
 
-/// A message waiting in a start that never spawned, as `note_unspawned_prompt` records one:
-/// stored in the thread when `stored`, as a sent message is.
+/// Plants a message waiting in a start that never spawned.
 fn plant_unspawned(
     store: &Store,
     thread: &ThreadId,
@@ -121,10 +117,7 @@ fn sent_alone(log: &Log, text: &str) -> usize {
     prompts(log).iter().filter(|p| p.as_str() == text).count()
 }
 
-/// A busy switch carries the unfinished task itself (handoff and continuation): a stored
-/// message waiting in an unspawned start is in its handoff, and never also sent on its own.
-/// One that could not be stored is not in it, so it goes after the continuation. An idle switch
-/// carries nothing, so the message goes to the new agent, once.
+/// Checks that a switch sends an unspawned message exactly once.
 #[test]
 fn a_switch_sends_an_unspawned_message_exactly_once() {
     in_loop(|_| {
@@ -192,9 +185,7 @@ fn a_switch_sends_an_unspawned_message_exactly_once() {
     });
 }
 
-/// A replacement that spawns, takes the continuation, then exits before it ever starts rolls
-/// back too: the message the switch held is queued again for the old agent, once. A replacement
-/// that does start lets it go.
+/// Checks that a replacement that dies before starting gives the message back once.
 #[test]
 fn a_replacement_that_dies_before_starting_gives_the_message_back() {
     in_loop(|_| {
@@ -205,7 +196,6 @@ fn a_replacement_that_dies_before_starting_gives_the_message_back() {
         session.switch(Driver::Claude, Some("sonnet".into()), None);
         assert_eq!(session.status().driver, Driver::Claude);
         assert_eq!(session.inner.carried_unsent.borrow().len(), 1, "held");
-        // Exits before any session or turn started: the switch fails.
         session
             .inner
             .on_exit(session.inner.generation.get(), Some(1));
@@ -241,9 +231,7 @@ fn a_replacement_that_dies_before_starting_gives_the_message_back() {
     });
 }
 
-/// A busy switch whose replacement cannot spawn rolls back to the old agent and sends no
-/// continuation: the message it took over is given back to the old agent once, never lost and
-/// never left waiting for the user.
+/// Checks that a switch that rolls back keeps the unspawned message.
 #[test]
 fn a_switch_that_rolls_back_keeps_the_unspawned_message() {
     in_loop(|_| {
@@ -261,8 +249,6 @@ fn a_switch_that_rolls_back_keeps_the_unspawned_message() {
         plant_unspawned(&store, &thread, &session, "append one line", true);
         session.switch(Driver::Claude, Some("sonnet".into()), None);
         assert_eq!(session.status().driver, Driver::Agy, "rolled back");
-        // It was the old agent's all along, not written for the new one: it goes to the old
-        // agent once nothing runs there, without waiting for the user to write again.
         if session.status().running_turn {
             turn_completed(&session, TurnState::Completed);
         }
@@ -451,7 +437,6 @@ fn a_failed_control_write_is_answered() {
     in_loop(|_| {
         let log: Log = Rc::default();
         let (_, _, session, seen) = queued_session(Driver::Claude, &log);
-        // The status has not caught up with a transport that can no longer write.
         let proc = session.inner.proc.borrow_mut().take();
         drop(proc);
         assert!(session.status().alive);

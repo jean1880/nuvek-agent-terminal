@@ -1,21 +1,9 @@
-/* agent-terminal chat view.
- *
- * Colours are the theme's named colours (the at_ names, defined per theme in src/palette.rs), so the
- * selected theme restyles the chat too. The agent colours are not themed, because they
- * identify the agent in every theme: @brand_claude, @brand_agy, @brand_codex and @brand_local, defined by
- * src/brand.rs from DriverInfo::accent_hex in agent-core (the app icon's dots). Text tints
- * are the accent mixed 40% toward white: mix(@brand_claude, white, 0.4).
- */
 
 .chat-view {
     background-color: @at_bg;
     color: @at_fg;
 }
 
-/* ---------------------------------------------------------------- motion */
-/* Hover and state changes ease rather than snap: colour and opacity only, never size or spacing,
-   so nothing relays out mid-transition (the transcript's stick-to-bottom reads the layout). GTK
-   drops every CSS transition and animation when the desktop turns animations off. */
 .chat-view button,
 .chat-view .tool-card,
 .chat-view .approval-card,
@@ -29,24 +17,20 @@
     transition-duration: 150ms;
     transition-timing-function: ease-out;
 }
-/* Something still settling (a reconnect, a switch waiting for its turn). */
 @keyframes pulse {
     0% { opacity: 1; }
     50% { opacity: 0.35; }
     100% { opacity: 1; }
 }
-/* A pending switch can wait a whole turn: it pulses a few times to be noticed, then rests. */
 .agent-chip.pending .chip-model,
 .pending-mode { animation: pulse 1400ms ease-in-out 3; }
 
-/* ---------------------------------------------------------------- header strip */
 
 .chat-header {
     padding: 8px 16px;
     background-color: @at_bg_deep;
     border-bottom: 1px solid @at_border;
 }
-/* The header's narrowest breakpoint (header.rs). */
 .chat-header.compact { padding: 8px 8px; }
 
 .agent-chip {
@@ -77,36 +61,27 @@
     border: 1px solid @at_border;
     color: @at_fg;
 }
-/* Dangerous permissive mode: set apart by a divider in the list, and in danger colours (with
-   a warning icon and its own words, never by colour alone) wherever it shows. */
 .mode-dropdown.mode-danger > button {
     background-color: alpha(@at_danger, 0.16);
     border-color: alpha(@at_danger, 0.6);
     color: @at_danger_soft;
 }
-/* The labels too: the window's own label colour would otherwise win over the inherited one. */
 .mode-dropdown.mode-danger > button label,
 .mode-dropdown .mode-danger-row,
 .mode-dropdown .mode-danger-row label { color: @at_danger_soft; font-weight: 700; }
 .mode-dropdown .mode-divider { margin: 4px 0; }
 
 .activity .activity-text { color: @at_fg_dim; font-size: 0.9em; }
-/* Only background work left (sub-agents, background commands): the sidebar's background colour. */
 .activity.activity-background spinner,
 .activity.activity-background .activity-text { color: @at_info; }
 .activity.activity-finished .activity-text { color: alpha(@at_fg_dim, 0.7); }
 
 .usage-indicator { padding: 2px 8px; border-radius: 8px; }
 .usage-bar { min-height: 4px; }
-/* min-width: Adwaita gives every progress trough 150 px, which outweighs the bar's own width
-   request and made each agent's meter (and the sidebar holding two) far wider than drawn. */
-/* A faint trough, so every fill stands out from it at 3:1
-   (palette.rs: `the_context_and_usage_bars_are_seen_on_their_troughs`). */
 .usage-bar trough { min-height: 4px; min-width: 24px; background-color: alpha(@at_fg, 0.08); border-radius: 2px; }
 .usage-bar progress { min-height: 4px; border-radius: 2px; background-color: @at_success; }
 .usage-bar.usage-warn progress { background-color: @at_warning; }
 .usage-bar.usage-crit progress { background-color: @at_danger; }
-/* An Aging reading (freshness.rs): never the healthy green, and the whole meter muted. */
 .usage-bar.usage-stale progress { background-color: @at_fg_dim; }
 .usage-stale-meter { opacity: 0.6; }
 .usage-text { font-family: monospace; font-size: 0.85em; color: @at_fg_dim; }
@@ -118,7 +93,6 @@
 .subagent-status, .subagent-task { font-size: 0.85em; }
 .subagent-panel-title { font-weight: 700; font-size: 1.15em; color: @at_fg_strong; }
 .subagent-text { color: @at_fg; }
-/* The shelf above the composer (shelf.rs): the frame draws the border and corners. */
 .shelf-frame {
     background-color: @at_surface;
     border: 1px solid @at_border;
@@ -129,8 +103,6 @@
 .shelf .shelf-title { color: @at_fg_strong; }
 .shelf-body { padding-bottom: 6px; }
 .shelf-action { margin-right: 6px; font-size: 0.9em; }
-/* The activity panel (activity_panel.rs): a card for this session, each sub-agent and each
-   background task. The canvas's own colour is its lines' (card_canvas.rs). */
 .card-canvas { color: @at_border_strong; margin: 12px 14px; }
 .agent-card {
     padding: 6px 10px;
@@ -142,15 +114,11 @@
     color: @at_fg;
     font-weight: normal;
 }
-/* A card's colour is its kind's: the session and the sub-agents, then the background tasks. */
 .agent-card.card-agent { background-color: @at_card_agent; }
 .agent-card.card-task { background-color: @at_card_task; }
 button.agent-card:hover { border-color: @at_border_hover; }
 .agent-card.waiting { border-color: @at_warning; }
 .agent-card.failed { border-color: @at_danger; }
-/* While it runs a card glows in its kind's colour (the state is also said in words, never by
-   the glow alone). The glow is steady; the pulse is an animation GTK drops when the desktop turns
-   animations off, and it runs only while a card carries the class. */
 @keyframes glow-agent {
     from { box-shadow: 0 0 5px 0 alpha(@at_glow_agent, 0.35); }
     to { box-shadow: 0 0 9px 1px alpha(@at_glow_agent, 0.8); }
@@ -169,8 +137,6 @@ button.agent-card:hover { border-color: @at_border_hover; }
     box-shadow: 0 0 8px 1px alpha(@at_glow_task, 0.6);
     animation: glow-task 1600ms ease-in-out infinite alternate;
 }
-/* A card arriving bubbles up from small, one leaving shrinks away: a transform is drawn, not laid
-   out, so nothing moves under the pointer. */
 @keyframes bubble-in {
     from { opacity: 0; transform: scale(0.4); }
     to { opacity: 1; transform: none; }
@@ -181,11 +147,9 @@ button.agent-card:hover { border-color: @at_border_hover; }
 }
 .agent-card.bubble-in { animation: bubble-in 240ms ease-out; }
 .agent-card.bubble-out { animation: bubble-out 220ms ease-in forwards; }
-/* For a moment after it ended, in the colour of how. */
 .agent-card.ended { border-color: @at_fg_soft; box-shadow: 0 0 0 1px @at_fg_soft; }
 .agent-card.ended-well { border-color: @at_success; box-shadow: 0 0 0 1px @at_success; }
 .agent-card.ended-badly { border-color: @at_danger; box-shadow: 0 0 0 1px @at_danger; }
-/* The handle on the open panel's top edge: drag it, or press Up and Down on it. */
 .panel-grip { min-height: 12px; border-radius: 6px; }
 .panel-grip-bar {
     min-width: 40px;
@@ -211,8 +175,6 @@ button.agent-card:hover { border-color: @at_border_hover; }
 levelbar.context-level trough {
     min-height: 6px;
     border-radius: 999px;
-    /* Not the strong border, which is lifted for outlines: the fill must stand out from it
-       (palette.rs: `the_context_and_usage_bars_are_seen_on_their_troughs`). */
     background-color: mix(@at_surface_strong, @at_border, 0.5);
     padding: 0;
 }
@@ -222,7 +184,6 @@ levelbar.context-level block.warn { background-color: @at_warning; border-radius
 levelbar.context-level block.hot { background-color: @at_danger; border-radius: 999px; }
 levelbar.context-level block.empty { background-color: transparent; }
 
-/* ---------------------------------------------------------------- transcript */
 
 .transcript-scroller { background-color: @at_bg; }
 .transcript { padding: 24px 24px 18px 24px; }
@@ -232,7 +193,6 @@ levelbar.context-level block.empty { background-color: transparent; }
 
 .jump-button { min-width: 36px; min-height: 36px; }
 
-/* user bubble */
 .user-row { margin-left: 96px; }
 .user-bubble {
     background-image: linear-gradient(135deg, @at_accent_surface, mix(@at_accent_surface, @at_surface_strong, 0.5));
@@ -241,7 +201,6 @@ levelbar.context-level block.empty { background-color: transparent; }
     border-radius: 18px 18px 6px 18px;
     border: 1px solid alpha(@at_accent, 0.25);
 }
-/* the prompt a busy switch sent for the user: a marker, not their bubble */
 .user-row.switch-continuation { margin-left: 0; }
 .continuation-marker {
     color: @at_fg_dim;
@@ -258,7 +217,6 @@ levelbar.context-level block.empty { background-color: transparent; }
     opacity: 0.85;
 }
 
-/* assistant message */
 .assistant-row {
     padding: 2px 0 2px 16px;
     border-left: 2px solid alpha(@at_accent, 0.6);
@@ -308,11 +266,9 @@ textview.code-view, textview.code-view text {
 }
 .code-block scrolledwindow { border-radius: 0 0 10px 10px; }
 
-/* reasoning */
 .reasoning-toggle { padding: 2px 8px; border-radius: 8px; color: @at_fg_dim; }
 .reasoning-toggle:hover { color: @at_fg_dim; }
 .reasoning-title { color: @at_fg_dim; font-style: italic; }
-/* Not shared by the model: a closed line, quieter than a block with text to open. */
 .reasoning-unavailable .reasoning-toggle:disabled { opacity: 0.75; }
 .reasoning-text {
     color: @at_fg_dim;
@@ -320,7 +276,6 @@ textview.code-view, textview.code-view text {
     padding: 6px 12px 4px 30px;
 }
 
-/* ---------------------------------------------------------------- cards */
 
 .card {
     background-color: @at_surface;
@@ -383,7 +338,6 @@ textview.code-view, textview.code-view text {
 }
 .card-children .card { background-color: @at_bg_sunken; }
 
-/* approval */
 .approval-card {
     padding: 14px 16px;
     border-color: alpha(@at_warning, 0.5);
@@ -407,7 +361,6 @@ textview.code-view, textview.code-view text {
 .approval-card.resolved .approval-outcome { color: @at_success; font-style: normal; font-weight: 700; }
 .approval-card.resolved.denied .approval-icon,
 .approval-card.resolved.denied .approval-outcome { color: @at_danger; }
-/* a warning is shown in words and in a tinted box, never by colour alone */
 .approval-warning {
     padding: 8px 12px;
     border-radius: 8px;
@@ -417,7 +370,6 @@ textview.code-view, textview.code-view text {
     border-left: 3px solid @at_warning;
 }
 .approval-note { font-size: 0.88em; }
-/* a git or gh command's operation, above the command line */
 .git-summary {
     padding: 10px 12px;
     border-radius: 8px;
@@ -453,7 +405,6 @@ button.pill { padding: 6px 16px; border-radius: 999px; }
 }
 .chat-view button.destructive-action:hover { background-color: alpha(@at_danger, 0.26); }
 
-/* question */
 .question-card {
     padding: 14px 16px;
     border-color: alpha(@at_info, 0.45);
@@ -481,7 +432,6 @@ togglebutton.option-button, button.option-button {
     background-color: alpha(@at_info, 0.18);
     border-color: @at_info;
 }
-/* the mark on a question's option: a ring with a dot (choose one), a square with a tick (choose any) */
 .choice-indicator {
     min-width: 16px;
     min-height: 16px;
@@ -500,7 +450,6 @@ togglebutton.option-button, button.option-button {
     border-radius: 999px;
     background-color: @at_info;
 }
-/* the preview of the option in view: the agent's own text, monospace, scrolled and never wrapped */
 .option-preview {
     border: 1px solid @at_border_strong;
     border-radius: 10px;
@@ -519,7 +468,6 @@ togglebutton.option-button, button.option-button {
 }
 .option-preview:focus-visible { outline: 2px solid @at_focus; outline-offset: 2px; }
 .question-note { margin-top: 2px; }
-/* quick replies: suggestions under a reply, muted so they never read as a question to answer */
 .quick-replies { margin: 0 4px 4px 4px; }
 .quick-replies-label { color: @at_fg_dim; font-size: 0.85em; }
 button.quick-reply {
@@ -545,10 +493,8 @@ button.flat.quick-reply-action:hover { color: @at_fg_soft; text-decoration: unde
 .option-label { color: @at_fg_strong; font-weight: 600; }
 .option-desc { color: @at_fg_dim; font-size: 0.85em; }
 
-/* button rows wrap; their wrappers add no padding of their own */
 .approval-card flowboxchild, .form-card flowboxchild { padding: 0; }
 
-/* a tool server's form or link: the server's words are quoted, the fields sit below */
 .form-card .form-message { font-style: normal; color: @at_fg_soft; }
 .form-field-label { color: @at_fg_strong; font-weight: 600; }
 .form-required {
@@ -567,11 +513,9 @@ button.flat.quick-reply-action:hover { color: @at_fg_soft; text-decoration: unde
 .form-card.resolved.declined .approval-outcome,
 .form-card.expired .approval-outcome { color: @at_fg_dim; font-weight: 600; }
 
-/* header: the user's session-long grants to Codex */
 .extra-access { color: @at_warning; font-size: 0.9em; }
 .extra-access-title { color: @at_fg_strong; font-weight: 700; }
 
-/* notices, errors, dividers */
 .notice-row {
     padding: 8px 12px;
     border-radius: 10px;
@@ -612,15 +556,12 @@ button.flat.quick-reply-action:hover { color: @at_fg_soft; text-decoration: unde
 .switch-divider .divider-text { color: @at_fg_strong; font-weight: 600; }
 .compaction-divider .divider-text { font-style: italic; }
 
-/* ---------------------------------------------------------------- bottom: plan + composer */
 
 .chat-bottom {
     padding: 8px 24px 16px 24px;
     background-color: @at_bg;
 }
 
-/* The agent at work (thinking.rs): the app icon's three cursor dots, bouncing in turn as on
-   the startup splash (window/loading.css), just above the composer. */
 @keyframes thinking-bounce {
     0% { transform: none; }
     15% { transform: translateY(-5px) scale(1.12, 0.92); }
@@ -629,7 +570,6 @@ button.flat.quick-reply-action:hover { color: @at_fg_soft; text-decoration: unde
     100% { transform: none; }
 }
 .thinking-strip { padding: 2px 6px 0 6px; min-height: 22px; }
-/* The low-context offer: said in words and with its icon, the tint only underlines it. */
 .context-offer {
     padding: 8px 12px;
     border-radius: 12px;
@@ -639,8 +579,6 @@ button.flat.quick-reply-action:hover { color: @at_fg_soft; text-decoration: unde
 .context-offer-icon { color: @at_warning; }
 .context-offer-text { color: @at_fg_strong; font-size: 0.92em; }
 .context-offer-reason { font-size: 0.88em; }
-/* The app icon's dots (brand.rs `dots`): each in its agent's colour; `set_lead` lights the agent
-   at work and dims the others, easing between the two so a switch reads as the light moving. */
 .brand-dot {
     border-radius: 9999px;
     transition-property: opacity;
@@ -660,8 +598,6 @@ button.flat.quick-reply-action:hover { color: @at_fg_soft; text-decoration: unde
 .thinking-dot.dot-agy { animation-delay: 150ms; }
 .thinking-dot.dot-codex { animation-delay: 300ms; }
 .thinking-dot.dot-local { animation-delay: 450ms; }
-/* Every agent at work is lit (brand.rs `set_working`): the thread's own, and each agent its
-   running sub-agents are on; the rest are dimmed. The thread's own agent hops a little higher. */
 @keyframes thinking-bounce-lead {
     0% { transform: none; }
     15% { transform: translateY(-7px) scale(1.18, 0.9); }
@@ -670,19 +606,6 @@ button.flat.quick-reply-action:hover { color: @at_fg_soft; text-decoration: unde
     100% { transform: none; }
 }
 .thinking-dot.lead { animation-name: thinking-bounce-lead; }
-/* Usage still loading (brand.rs `drip`): one droplet, never two, on one 1800 ms beat.
-     0-4 %   it forms at the top of the loop;
-     4-54 %  it goes once round counter-clockwise, easing out of and into the top;
-     54 %    it hands over, in place, to the falling droplet (the loop's goes out);
-     54-60 % it hangs at the top;
-     60-74 % it falls as under gravity (distance ∝ time²), stretching as it speeds up;
-     74-77 % it breaks the surface and is gone;
-     75-97 % the ripple, a ring squashed flat (a circle seen in perspective, like water), spreads
-             and fades; only then does the next droplet form.
-   The ripple sits low: fully spread (8 × 1.1 by 8 × 0.42 = 8.8 × 3.36 px) its bottom edge meets
-   the bottom of the 14 px mark, so its centre is 12.3 px down, 5.3 px below the middle. Each
-   phase is written out as keyframes (linear between them; the loop's easing is a smoothstep
-   sampled at fifths). A transform is drawn, not laid out. */
 @keyframes drip-spin {
     0% { opacity: 0; transform: rotate(0deg); }
     4% { opacity: 1; transform: rotate(0deg); }
@@ -720,7 +643,6 @@ button.flat.quick-reply-action:hover { color: @at_fg_soft; text-decoration: unde
     animation: drip-spin 1800ms linear infinite;
 }
 .brand-drip .drip-drop { min-width: 3px; min-height: 3px; }
-/* At rest (animations off) only the loop's droplet shows, at the top. */
 .brand-drip .drip-fall {
     opacity: 0;
     animation: drip-fall 1800ms linear infinite;
@@ -737,18 +659,13 @@ button.flat.quick-reply-action:hover { color: @at_fg_soft; text-decoration: unde
 .drip-ripple.dot-agy { border-color: @brand_agy; }
 .drip-ripple.dot-codex { border-color: @brand_codex; }
 .drip-ripple.dot-local { border-color: @brand_local; }
-/* A new thread's empty transcript: the dots at rest, the thread's agent lit. */
 .transcript-empty .brand-dots { margin-bottom: 6px; }
 .transcript-empty .brand-dot { min-width: 10px; min-height: 10px; }
-/* A row arriving live (transcript.rs `entrance`): your message, or the first row of the reply,
-   fades in; never a replayed row. Opacity only: the stick-to-bottom reads the layout. */
 @keyframes row-enter {
     from { opacity: 0; }
     to { opacity: 1; }
 }
 .row-enter { animation: row-enter 180ms ease-out; }
-/* An agent switch's divider settles into place once: its pill pops in, in the new agent's
-   colours. A transform is drawn, not laid out, so nothing below it moves. */
 @keyframes divider-settle {
     0% { opacity: 0; transform: scale(0.9); }
     60% { opacity: 1; transform: scale(1.04); }
@@ -772,7 +689,6 @@ button.flat.quick-reply-action:hover { color: @at_fg_soft; text-decoration: unde
 .plan-step.step-done .step-glyph { color: @at_success; }
 .plan-step.step-done .step-text { color: @at_fg_dim; }
 
-/* sticky interruption shelf */
 .interruption-shelf {
     padding: 8px 14px;
     border-radius: 12px;
@@ -815,15 +731,11 @@ button.flat.quick-reply-action:hover { color: @at_fg_soft; text-decoration: unde
 }
 .composer:hover { border-color: @at_border_hover; }
 .composer:focus-within { border-color: @at_focus; }
-/* The typing area itself is an inset field, a shade lighter than the bar around it, so it
-   reads as the place to click. */
 textview.composer-view {
     background-color: @at_surface_strong;
     border-radius: 11px;
 }
 .composer-field { border-radius: 11px; }
-/* Tinted with the plain border: the strong one is lifted for outlines, and the text on it must
-   keep its contrast. */
 textview.composer-view:hover { background-color: mix(@at_surface_strong, @at_border, 0.4); }
 textview.composer-view:focus-within { background-color: mix(@at_surface_strong, @at_border, 0.6); }
 textview.composer-view text {
@@ -842,7 +754,6 @@ button.send-button {
 button.send-button:hover { background-color: @at_accent_hover; }
 button.send-button.stop { background-color: @at_danger; color: @at_bg; }
 
-/* typeahead */
 popover.typeahead > contents {
     padding: 4px;
     border-radius: 12px;
@@ -870,7 +781,6 @@ popover.typeahead > contents {
 .badge-file { background-color: alpha(@at_info, 0.16); color: mix(@at_info, @at_fg_strong, 0.4); }
 .badge-prompt { background-color: alpha(@at_warning, 0.16); color: mix(@at_warning, @at_fg_strong, 0.4); }
 
-/* panels */
 dialog.chat-panel sheet,
 dialog.chat-panel floating-sheet > sheet,
 dialog.chat-panel bottom-sheet > sheet,
@@ -895,12 +805,10 @@ dialog.chat-panel bottom-sheet > sheet,
 .chat-panel .mcp-pending { color: @at_warning; }
 .chat-panel .mcp-off { color: @at_fg_faint; }
 .chat-panel .mcp-bad { color: @at_danger; }
-/* A reconnect in flight (panels.rs `show_reconnecting`): the dot pulses until the list reloads. */
 .chat-panel .mcp-reconnecting { animation: pulse 900ms ease-in-out infinite; }
 .chat-panel .context-big { font-size: 1.6em; font-weight: 700; color: @at_fg_strong; font-family: monospace; }
 .chat-panel .json-row .subtitle { font-family: monospace; }
 
-/* keyboard focus: one visible ring on every custom-drawn button */
 .tool-card .card-header:focus-visible,
 .reasoning-toggle:focus-visible,
 .plan-toggle:focus-visible,
@@ -919,17 +827,11 @@ dialog.chat-panel bottom-sheet > sheet,
     outline: 2px solid @at_focus;
     outline-offset: -2px;
 }
-/* Filled with the accent, which the focus colour may equal: the ring goes outside it, on the
-   composer, where the focus colour reads at 3:1. Every `button.suggested-action` has its ring
-   in the global stylesheet (main.rs). */
 .send-button:focus-visible {
     outline: 2px solid @at_focus;
     outline-offset: 2px;
 }
 
-/* ---------------------------------------------------------------- images */
-/* One look for every image: a rounded tile on a neutral backdrop (a transparent PNG reads on any
-   theme), the size reserved before the picture arrives, a soft pulse while it loads. */
 .image-tile {
     border-radius: 12px;
     background-color: @at_surface_strong;
@@ -939,18 +841,14 @@ dialog.chat-panel bottom-sheet > sheet,
 .image-unavailable { color: @at_fg_dim; padding: 6px; }
 .image-strip .image-tile.thumb { border-radius: 6px; }
 .image-more { color: @at_fg_dim; font-size: 0.85em; margin-left: 2px; }
-/* Inside the user's bubble the images nest in its corners (18px bubble, 6px padding, 12px tiles). */
 .user-bubble.with-images { padding: 6px; }
 .user-bubble.with-images .user-text { padding: 4px 9px 4px 9px; }
 .user-row.queued .image-tile { opacity: 0.7; border-style: dashed; }
-/* An image the agent showed sits under its card, in the agent's column. */
 .shown-images { margin-left: 2px; }
 .shown-images .image-tile { border-color: @at_border_strong; }
 
-/* the gallery: each tile with who it came from and its place in the conversation */
 .gallery-context { padding: 2px 6px; min-height: 24px; font-size: 0.85em; font-weight: normal; }
 
-/* the composer's tray */
 .attachment-tray { padding: 2px 2px 0 2px; }
 .attachment-tray .tray-tile { border-radius: 8px; }
 .tray-remove {
@@ -969,7 +867,6 @@ dialog.chat-panel bottom-sheet > sheet,
 button.attach-button { min-width: 36px; min-height: 36px; color: @at_fg_dim; }
 button.attach-button:hover { color: @at_fg_strong; }
 
-/* the viewer */
 .image-viewer-picture { background-color: @at_bg_deep; }
 .image-counter { padding: 2px 10px; border-radius: 999px; font-size: 0.9em; }
 .image-menu-item { padding: 6px 12px; }

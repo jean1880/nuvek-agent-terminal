@@ -1,6 +1,3 @@
-//! Authority: task modes, the live mode ceiling, depth, workspace rules,
-//! Inherited authority and the revocation table.
-
 use serde::{Deserialize, Serialize};
 
 use super::error::ErrorCode;
@@ -30,7 +27,7 @@ impl TaskMode {
         }
     }
 
-    /// Whether the mode can change files or run commands (and so needs an isolated worktree).
+    /// Returns whether the mode can change files or run commands.
     pub fn writes(self) -> bool {
         match self {
             TaskMode::Ask | TaskMode::AcceptEdits => true,
@@ -47,18 +44,12 @@ impl TaskMode {
     }
 }
 
-/// What a parent lets a child do beyond reading, when it says so at spawn. A declaration only
-/// narrows the task mode: a call outside it is the parent's intent and is denied, never asked
-/// (so no rule or dangerous permissive mode can approve it). With none declared the task mode
-/// alone decides.
+/// An action a child may be allowed beyond reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Capability {
-    /// Change files in its worktree.
     Edit,
-    /// Run shell commands.
     Exec,
-    /// Fetch or search the web.
     Network,
 }
 
@@ -73,8 +64,7 @@ impl Capability {
         }
     }
 
-    /// Whether a child in `mode` can hold it at all: a plan child neither edits nor runs
-    /// commands, whatever is declared.
+    /// Returns whether a child in `mode` can hold this capability.
     pub fn fits(self, mode: TaskMode) -> bool {
         match self {
             Capability::Edit | Capability::Exec => mode.writes(),
@@ -83,15 +73,14 @@ impl Capability {
     }
 }
 
-/// `caps` sorted with no duplicates: the one stored and compared form.
+/// Returns `caps` sorted with no duplicates: the one stored and compared form.
 pub fn normalize_capabilities(mut caps: Vec<Capability>) -> Vec<Capability> {
     caps.sort();
     caps.dedup();
     caps
 }
 
-/// A declaration may not name what its task mode cannot do: refused rather than silently cut,
-/// so the parent learns its request meant nothing.
+/// Checks that a declared capability list fits the task mode.
 pub fn capabilities_allowed(mode: TaskMode, caps: &[Capability]) -> Result<(), Capability> {
     match caps.iter().find(|c| !c.fits(mode)) {
         Some(c) => Err(*c),
@@ -99,9 +88,7 @@ pub fn capabilities_allowed(mode: TaskMode, caps: &[Capability]) -> Result<(), C
     }
 }
 
-/// The capabilities a new child holds. Under a parent that declared none, its own declaration
-/// (or none). Under a restricted parent it never holds more: none declared inherits the
-/// parent's (cut to what its mode can hold), and a declaration naming more is refused.
+/// Works out the capabilities a new child holds from its parent's and its own.
 pub fn inherit_capabilities(
     parent: Option<&[Capability]>,
     requested: Option<Vec<Capability>>,
@@ -123,9 +110,7 @@ const CEILING_ACCEPT_EDITS: [TaskMode; 3] = [TaskMode::AcceptEdits, TaskMode::As
 const CEILING_ASK: [TaskMode; 2] = [TaskMode::Ask, TaskMode::Plan];
 const CEILING_PLAN: [TaskMode; 1] = [TaskMode::Plan];
 
-/// Mode ceiling, applied to the principal's mode after [`Mode::delegation_safe`]: an
-/// unattended Bypass session may start Accept edits children, but Bypass itself never
-/// propagates (a child's mode is fixed at its task mode).
+/// Returns the task modes a principal in `principal_mode` may delegate.
 pub fn ceiling(principal_mode: Mode) -> &'static [TaskMode] {
     match principal_mode.delegation_safe() {
         Mode::AcceptEdits | Mode::Bypass => &CEILING_ACCEPT_EDITS,
@@ -139,15 +124,12 @@ pub fn permits(principal_mode: Mode, requested: TaskMode) -> bool {
     ceiling(principal_mode).contains(&requested)
 }
 
-/// The root is depth 0. A tree goes as deep as its agents take it: a worker at any depth may
-/// spawn, as far as its depth can be counted.
+/// Returns whether a worker at `depth` may spawn.
 pub fn can_spawn(depth: u8) -> bool {
     depth < u8::MAX
 }
 
-/// Writers (`ask`, `accept_edits`) need an isolated worktree; a shared read-only tree needs
-/// `plan`. Whether the provider's read-only enforcement is proven is
-/// the route's question, not this one.
+/// Checks that the workspace request suits the task mode.
 pub fn workspace_allowed(mode: TaskMode, ws: &WorkspaceRequest) -> Result<(), ErrorCode> {
     match ws {
         WorkspaceRequest::SharedReadOnly if mode.writes() => Err(ErrorCode::UnsupportedWorkspace),
@@ -155,18 +137,14 @@ pub fn workspace_allowed(mode: TaskMode, ws: &WorkspaceRequest) -> Result<(), Er
     }
 }
 
-/// Whether a child takes the user's own MCP servers: they are network access, which a child has
-/// when its parent declared `network`, or declared nothing and the child writes. A plan child
-/// has none unless declared.
+/// Returns whether a child takes the user's own MCP servers.
 pub fn inherits_mcp(mode: TaskMode, declared: Option<&[Capability]>) -> bool {
     declared.map_or(mode.writes(), |declared| {
         declared.contains(&Capability::Network)
     })
 }
 
-/// The capabilities a principal effectively holds: its declared list when it has one (cut to
-/// what `mode` allows), or every capability `mode` allows when none were declared. A plan
-/// principal with nothing declared holds none: it has network only when declared.
+/// Returns the capabilities a principal effectively holds.
 pub fn effective_capabilities(mode: Mode, declared: Option<&[Capability]>) -> Vec<Capability> {
     let plan = matches!(mode.delegation_safe(), Mode::Plan);
     let fits = |c: Capability| match c {
@@ -181,9 +159,7 @@ pub fn effective_capabilities(mode: Mode, declared: Option<&[Capability]>) -> Ve
     normalize_capabilities(caps)
 }
 
-/// A peer `instruction` requires the sender's effective capabilities to cover the recipient's so
-/// declared capability restrictions cannot be laundered through a more-capable sibling.
-/// `question`, `report` and `reply` (and non-peer directions) are judged by mode ceiling only.
+/// Checks that a peer instruction's sender covers the recipient's capabilities.
 pub fn peer_capabilities_allowed(
     dir: Direction,
     kind: MessageKind,
@@ -207,9 +183,7 @@ pub fn peer_capabilities_allowed(
     }
 }
 
-/// Every parent→child or peer delivery, any kind: the recipient's `task_mode` must be within the
-/// sender's live ceiling (an unknown recipient mode is refused). Child→parent: kind rules only.
-/// Called at acceptance and again at dispatch.
+/// Checks that a delivery's recipient mode is within the sender's ceiling.
 pub fn delivery_allowed(
     dir: Direction,
     kind: MessageKind,
@@ -250,14 +224,12 @@ pub struct InheritedAuthority {
     pub parent: Option<WorkerId>,
     pub epoch: AuthorityEpoch,
     pub policy_revision: u64,
-    /// The worker's effective mode, which is the ceiling for what it starts.
     pub mode_ceiling: Mode,
     pub depth: u8,
     pub workspace: WorkspaceScope,
 }
 
-/// How permissive a mode is as a delegation ceiling: Plan < Ask < AcceptEdits (Bypass lends
-/// AcceptEdits, see [`Mode::delegation_safe`]).
+/// Ranks a mode as a delegation ceiling.
 fn rank(mode: Mode) -> u8 {
     match mode.delegation_safe() {
         Mode::Plan => 0,
@@ -267,9 +239,7 @@ fn rank(mode: Mode) -> u8 {
 }
 
 impl InheritedAuthority {
-    /// The child's root = `self.root`, parent = `Some(self.worker)`, depth = `self.depth + 1`
-    /// (`AuthorityDenied` only past what a depth can count), mode within `ceiling(self.mode_ceiling)`
-    /// (`AuthorityDenied` otherwise), epoch = `self.epoch`.
+    /// Builds the authority of a child spawned under this one.
     pub fn child(
         &self,
         child: WorkerId,
@@ -294,8 +264,7 @@ impl InheritedAuthority {
         })
     }
 
-    /// The same authority with its ceiling narrowed to `mode` if that is narrower. Never
-    /// widens, and never yields Bypass.
+    /// Returns this authority with its ceiling narrowed to `mode`.
     pub fn narrow(&self, mode: Mode) -> InheritedAuthority {
         let current = self.mode_ceiling.delegation_safe();
         let proposed = mode.delegation_safe();
@@ -312,23 +281,16 @@ impl InheritedAuthority {
 /// An event that may revoke credentials.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RevocationEvent {
-    /// The user stopped the root.
     RootStop,
-    /// The user narrowed the root's mode.
-    RootRestriction {
-        new_mode: Mode,
-    },
-    /// The user widened the root's mode: no bump.
+    RootRestriction { new_mode: Mode },
     RootWidening,
     Close(WorkerId),
-    /// The observed exit of a worker's process generation.
     GenerationExited(WorkerId),
     AppShutdown,
 }
 
 impl RevocationEvent {
-    /// Whether the event covers the whole tree: exactly the events whose [`revocation`] scope
-    /// is [`RevocationScope::Root`].
+    /// Returns whether the event covers the whole tree.
     pub fn is_root_wide(&self) -> bool {
         match self {
             RevocationEvent::RootStop
@@ -349,19 +311,14 @@ pub enum RevocationScope {
     None,
 }
 
-/// What a revocation does. The caller applies it (connections get `revoked`, then close).
+/// What a revocation does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RevocationEffect {
-    /// Bump the root's authority epoch once.
     pub bump: bool,
     pub scope: RevocationScope,
-    /// Workers whose current token dies.
     pub kill_tokens: Vec<WorkerId>,
-    /// Workers whose runs are interrupted and processes stopped.
     pub stop_processes: Vec<WorkerId>,
-    /// Workers marked `restricted` (no automatic rebind; sends refused; still readable).
     pub mark_restricted: Vec<WorkerId>,
-    /// The root's own token stays valid.
     pub keep_root_token: bool,
 }
 
@@ -370,7 +327,7 @@ fn tree_root(tree: &[(WorkerId, Option<WorkerId>, Option<TaskMode>)]) -> Option<
     tree.iter().find(|(_, p, _)| p.is_none()).map(|(w, _, _)| w)
 }
 
-/// `of` and every descendant, in tree order (breadth first). Bounded by the snapshot's size.
+/// Returns a worker and every descendant in tree order.
 fn subtree(
     tree: &[(WorkerId, Option<WorkerId>, Option<TaskMode>)],
     of: &WorkerId,
@@ -389,8 +346,7 @@ fn subtree(
     out
 }
 
-/// Credential revocation over a caller-supplied tree snapshot:
-/// `(worker, parent, task_mode)`, the root having no parent.
+/// Works out which workers a revocation covers in a tree snapshot.
 pub fn revocation(
     event: &RevocationEvent,
     tree: &[(WorkerId, Option<WorkerId>, Option<TaskMode>)],
@@ -486,7 +442,6 @@ mod tests {
             assert!(c.fits(TaskMode::Ask) && c.fits(TaskMode::AcceptEdits));
             assert_eq!(serde_json::to_value(c).ok(), Some(c.as_str().into()));
         }
-        // A plan child can only be granted the network.
         assert_eq!(capabilities_allowed(TaskMode::Plan, &[Network]), Ok(()));
         assert_eq!(
             capabilities_allowed(TaskMode::Plan, &[Network, Exec]),
@@ -494,13 +449,11 @@ mod tests {
         );
         assert_eq!(capabilities_allowed(TaskMode::Ask, &[Edit, Exec]), Ok(()));
 
-        // A parent with no declaration passes on whatever the child asks for, or nothing.
         assert_eq!(inherit_capabilities(None, None, TaskMode::Ask), Ok(None));
         assert_eq!(
             inherit_capabilities(None, Some(vec![Exec]), TaskMode::Ask),
             Ok(Some(vec![Exec]))
         );
-        // A restricted parent's limits reach its child, cut to the child's mode.
         assert_eq!(
             inherit_capabilities(Some(&[Edit, Network]), None, TaskMode::Plan),
             Ok(Some(vec![Network]))
@@ -643,7 +596,6 @@ mod tests {
 
     #[test]
     fn delivery_allowed_applies_the_ceiling_to_every_parent_to_child_kind() {
-        // A Plan sender to an accept_edits child: refused for instruction and reply alike.
         for kind in [MessageKind::Instruction, MessageKind::Reply] {
             assert_eq!(
                 delivery_allowed(
@@ -676,8 +628,6 @@ mod tests {
                 assert_eq!(r, expected, "{dir:?} {kind:?}");
             }
         }
-        // Peer sends obey the sender's mode ceiling for every kind: a Plan worker cannot
-        // message a writing sibling, while a Plan→Plan peer send is allowed.
         for kind in kinds {
             assert_eq!(
                 delivery_allowed(Direction::Peer, kind, Mode::Plan, Some(TaskMode::Ask)),
@@ -715,7 +665,6 @@ mod tests {
                 "unknown recipient mode peer {kind:?}"
             );
         }
-        // A child→parent report is judged by kind only.
         assert_eq!(
             delivery_allowed(
                 Direction::ChildToParent,
@@ -725,7 +674,6 @@ mod tests {
             ),
             Ok(())
         );
-        // An unknown recipient mode is refused.
         assert_eq!(
             delivery_allowed(
                 Direction::ParentToChild,
@@ -740,7 +688,6 @@ mod tests {
     #[test]
     fn peer_instructions_cannot_launder_declared_capabilities() {
         use Capability::{Edit, Exec, Network};
-        // No-edit sender cannot instruct an edit-capable sibling.
         assert_eq!(
             peer_capabilities_allowed(
                 Direction::Peer,
@@ -763,7 +710,6 @@ mod tests {
             ),
             Err(ErrorCode::AuthorityDenied)
         );
-        // Non-instruction peer messages are judged by mode ceiling only.
         for kind in [
             MessageKind::Question,
             MessageKind::Report,
@@ -782,7 +728,6 @@ mod tests {
                 "{kind:?}"
             );
         }
-        // Sender covering recipient's effective capabilities is allowed.
         assert_eq!(
             peer_capabilities_allowed(
                 Direction::Peer,
@@ -805,8 +750,6 @@ mod tests {
             ),
             Ok(())
         );
-        // A plan sender with nothing declared has no network, so it cannot drive a plan
-        // sibling declared network; an undeclared plan sibling it may instruct.
         assert_eq!(
             peer_capabilities_allowed(
                 Direction::Peer,

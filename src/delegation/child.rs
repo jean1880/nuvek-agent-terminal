@@ -1,5 +1,3 @@
-//! Supervised child construction and guarded process startup.
-
 use std::path::PathBuf;
 use std::rc::Rc;
 
@@ -27,7 +25,6 @@ pub(super) struct ChildSpec {
     pub profile: Profile,
     pub driver: Driver,
     pub mode: TaskMode,
-    /// What the parent declared the child may do beyond reading; `None`: nothing declared.
     pub capabilities: Option<Vec<agent_core::delegation::authority::Capability>>,
     pub model: Option<String>,
     pub effort: Option<String>,
@@ -37,22 +34,15 @@ pub(super) struct ChildSpec {
     pub provider: String,
     pub lease: Option<super::workspace::WorktreeLease>,
     pub resume: Option<String>,
-    /// The worker runs its commands in its agent's sandbox without asking: decided when it was
-    /// spawned (or restored), and what both its launch and its gate are given.
     pub sandboxed: Option<agent_core::delegation::sandbox::SandboxedCommands>,
-    /// [`super::authority::sandbox_withdrawals`] when `sandboxed` was decided: once it moves on
-    /// (the setting turned off), the worker asks for every command again, for good.
     pub sandbox_since: u64,
 }
 
-/// Said once in a root's thread when Claude's command sandbox is found not to run here.
 pub(super) const CLAUDE_SANDBOX_BROKEN_NOTICE: &str =
     "Claude's command sandbox cannot run on this system, so Claude sub-agents' commands ask \
      again, and Claude plan sub-agents' commands are refused.";
 
-/// [`ChildSpec::sandboxed`] for a worker, from the setting as it is now, the arguments its
-/// profile adds and the environment it starts with (`None` when that cannot be resolved: not
-/// eligible).
+/// Returns [`ChildSpec::sandboxed`] for a worker from the setting and its profile.
 pub(super) fn sandboxed_for(
     setting: bool,
     driver: Driver,
@@ -73,22 +63,19 @@ pub(super) fn sandboxed_for(
     .filter(|_| env.is_some_and(|env| env_keeps_sandbox(driver, env, inherited_var)))
 }
 
-/// Whether the last read of the machine's managed settings rules a Claude plan worker's
-/// sandboxed commands out (`managed`).
+/// Whether the last read of the machine's managed settings rules out a plan worker's sandbox.
 pub(super) fn managed_rules_out(driver: Driver, mode: TaskMode) -> bool {
     driver == Driver::Claude
         && mode == TaskMode::Plan
         && super::managed::claude_managed_blocked().is_some()
 }
 
-/// The app's own value of `name`, which a child inherits unless its environment unsets it.
+/// The app's own value of `name`.
 fn inherited_var(name: &str) -> Option<String> {
     std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
 }
 
-/// Whether the environment a worker's process gets (`inherited`, the app's own, less what `env`
-/// unsets, plus what it sets, the last value winning) leaves its sandbox alone
-/// ([`agent_core::delegation::sandbox::env_blocks_sandbox`]).
+/// Whether the environment a worker's process gets.
 pub(super) fn env_keeps_sandbox(
     driver: Driver,
     env: &crate::agent_proc::AgentEnv,
@@ -113,10 +100,7 @@ pub(super) fn env_keeps_sandbox(
     blocking.is_none()
 }
 impl Supervisor {
-    /// Makes `worker` ready to take `input`, starting a new generation when it has no live
-    /// process. Every await re-reads `input.epoch` (`settled_delivery_epoch`): a sibling's close or
-    /// exit moves it on to the new epoch, and only a revocation covering the sender or this worker
-    /// fails the delivery.
+    /// Makes `worker` ready to take `input`, starting a new generation if needed.
     pub(super) async fn ensure_child(
         self: &Rc<Self>,
         worker: &WorkerId,
@@ -146,10 +130,6 @@ impl Supervisor {
         if ready {
             return Ok(());
         }
-        // The start's slot, its own until this start ends (`_slot` drops on every return), by
-        // when its process holds it. A worker with no process (paused, or gone) takes one again;
-        // one whose process is still up or stopping (a pause whose exit is not seen yet) carries
-        // that process's slot over, so its exit never frees capacity this start still needs.
         let restart = {
             let state = self.state.borrow();
             state
@@ -160,8 +140,6 @@ impl Supervisor {
         let _slot = restart.map(|_| self.reserve_launch());
         if let Some(slot) = &_slot {
             slot.bind(worker);
-            // Making room may have waited out a sibling's close: its epoch is known before the
-            // launch is prepared, and only a revocation covering either end fails this.
             input.epoch = self
                 .settled_delivery_epoch(&input.from, worker, input.epoch)
                 .await?;
@@ -184,12 +162,9 @@ impl Supervisor {
         {
             spec.profile = live_profile;
         } else {
-            // A removed profile must not carry its old MCP grants into a new generation.
             spec.profile.child_mcp_servers.clear();
             spec.profile.share_mcp_with_workers = false;
         }
-        // A Claude plan worker's read-only sandbox is read against the machine's managed
-        // settings again before every process; `narrow_sandbox` takes the verdict.
         if spec.sandboxed.is_some() && spec.driver == Driver::Claude && spec.mode == TaskMode::Plan
         {
             if let Some(why) = super::managed::refresh_claude_managed().await {
@@ -218,9 +193,6 @@ impl Supervisor {
             .settled_delivery_epoch(&input.from, worker, input.epoch)
             .await?;
         self.dispatch_check(&input.from, worker, input.epoch, None, Some(&input.source))?;
-        // The new generation's startup check, set only once the old generation is gone: what
-        // the old one still says as it stops (an unfinished startup check of its own, say) is
-        // never taken for the new one's.
         let fresh_readback = || -> Result<(), ToolError> {
             let mut state = self.state.borrow_mut();
             let w = state
@@ -369,10 +341,7 @@ impl Supervisor {
                 "the caller is as deep as a tree can be counted",
             ));
         }
-        // How many workers run is never limited. The launch counts as a process from now until
-        // its process exists or the spawn ends (`slot` drops on every return).
         let slot = self.reserve_launch();
-        // A restricted worker's limits reach the children it starts (a root has none).
         let parent_capabilities = self
             .state
             .borrow()
@@ -386,8 +355,6 @@ impl Supervisor {
         )
         .map_err(|code| error(code, "requested capabilities exceed the caller's own"))?;
         let model = r.model.clone().or(resolved.default_model.clone());
-        // A worker on a model server with no model known would start on its CLI's own setting,
-        // a vendor model the server does not have: refused, the caller can name one.
         if model.is_none() && resolved.source.is_some() {
             return Err(error(
                 ErrorCode::ProviderUnavailable,
@@ -405,7 +372,6 @@ impl Supervisor {
                 "model or effort contains protected text",
             ));
         }
-        // The list of the source the child's own profile runs it on.
         let models = crate::model_catalog::ModelCatalog::shared()
             .models_for(driver, resolved.source.as_ref());
         if driver == Driver::Claude
@@ -421,8 +387,6 @@ impl Supervisor {
             ));
         }
         let mut warnings = Vec::new();
-        // The Local agent has no effort setting: a requested one (or the profile's) is never
-        // passed, and is said and recorded as unsupported rather than refusing the spawn.
         let (effort, ignored_effort) = if driver == Driver::Local {
             if effort.is_some() {
                 warnings.push(Warning::new(
@@ -434,8 +398,6 @@ impl Supervisor {
         } else {
             (effort, None)
         };
-        // A Local child works only through tools: a model its server does not list, or says
-        // cannot call tools, is refused before anything starts.
         if driver == Driver::Local {
             if let Some(model) = &model {
                 if !models.is_empty() && !models.iter().any(|m| &m.id == model) {
@@ -467,8 +429,6 @@ impl Supervisor {
                 "The provider has not listed this effort.",
             ));
         }
-        // agy takes no `--effort` for a catalogue model ("--effort is not supported for model …"):
-        // its effort rides in the model id (`gemini-4-argon-high`), as a thread's picker does.
         let model = if driver == Driver::Agy {
             if effort.as_ref().is_some_and(|e| {
                 models
@@ -484,7 +444,6 @@ impl Supervisor {
         } else {
             model
         };
-        // A lease namespace is random and independent of the authority worker minted at accept.
         let lease_plan = if let WorkspaceRequest::IsolatedWorktree { base } = &r.workspace {
             let namespace =
                 WorkerId::from_suffix(&gtk4::glib::uuid_string_random().replace('-', ""))
@@ -693,8 +652,6 @@ impl Supervisor {
                         self.fail_worker(&worker, e);
                         return Ok(accepted.receipt);
                     }
-                    // agy's task waits for its process (`Readback::started`); Codex's for its
-                    // read-back; Claude's for its startup check.
                     if driver == Driver::Claude {
                         self.send_bootstrap(&worker);
                     }
@@ -703,13 +660,11 @@ impl Supervisor {
             }
             Err(e) => self.fail_worker(&worker, e),
         }
-        // Started (its session counts its launch until the process exists) or failed.
         drop(slot);
         self.notify_registry();
         Ok(accepted.receipt)
     }
-    /// The root thread's folder, where an inherited MCP server that names none starts: never
-    /// the worker's worktree, which the worker writes. `None` when it is not known.
+    /// Returns the root thread's folder.
     pub(super) fn root_folder(&self, root: &WorkerId) -> Option<String> {
         let state = self.state.borrow();
         let cwd = state.workers.get(root)?.cwd.to_str()?;
@@ -739,8 +694,7 @@ impl Supervisor {
             .and_then(|w| w.project_instructions.clone())
     }
 
-    /// The supervisor's record of the worktree a worker runs in: its own lease, or that of the
-    /// worker whose tree it shares.
+    /// The supervisor's record of the worktree a worker runs in.
     fn lease_holding(&self, spec: &ChildSpec) -> Option<super::workspace::WorktreeLease> {
         spec.lease.clone().or_else(|| {
             self.state
@@ -753,9 +707,7 @@ impl Supervisor {
         })
     }
 
-    /// Reads a Codex worker's repository instruction files, which its Codex will not load from
-    /// the untrusted folder it runs in, for the process about to start: from the root thread's
-    /// checkout, never a worktree a worker writes.
+    /// Reads a Codex worker's repository instruction files.
     pub(super) async fn load_project_instructions(&self, spec: &ChildSpec) {
         if spec.driver != Driver::Codex {
             return;
@@ -820,14 +772,10 @@ impl Supervisor {
                 })??;
         }
         if spec.driver == Driver::Agy {
-            // agy runs only in dangerous permissive mode, a delegated one too: no hook socket,
-            // and its own tool calls are not judged. The workspace check still guards the
-            // delegation capability.
             self.recheck_agy(&spec.worker).await?;
         }
         self.stage_with_child_mcp(&spec.worker, generation, &spec.profile, child_mcp)
             .await?;
-        // After staging, which sets the launch's notices.
         self.load_project_instructions(spec).await;
         Ok(())
     }
@@ -841,10 +789,6 @@ impl Supervisor {
                 "child environment is unavailable",
             )
         })?;
-        // The session keeps this environment for every process it starts, so it is judged here,
-        // where it is fixed: one that loads plugins or settings or turns permission checks off
-        // takes the worker's sandboxed commands away for good. The launch's final snapshot
-        // (`attest::Hooks::binding`) then starts it without its sandbox.
         let sandboxed = spec
             .sandboxed
             .filter(|_| env_keeps_sandbox(spec.driver, &resolved.env, inherited_var));
@@ -930,7 +874,6 @@ impl Supervisor {
             self.weak.clone(),
             worker.clone(),
         ));
-        // The publisher emits scoped activity only after its store receipt commits.
         let sink: EnvelopeSink = Rc::new(|_| {});
         let mut env = resolved.env;
         for name in agent_core::delegation::env::STRIP_ON_SPAWN {
@@ -952,8 +895,6 @@ impl Supervisor {
             delegation: None,
         };
         let generation_base = self.state.borrow().workers[&worker].generation;
-        // A Local child runs on its profile's instructions and budget, with no user MCP server,
-        // under the policy its parent declared.
         let adapter: Box<dyn agent_core::adapter::Adapter> = match spec.driver {
             Driver::Local => Box::new(
                 agent_core::local_agent::LocalAdapter::new()
@@ -1002,7 +943,6 @@ impl Supervisor {
         session.set_delegation_worker(worker.clone());
         session.share_child_mcp(self.codex_mcp_folder(spec));
         session.set_project_instructions(self.project_instructions(&spec.worker));
-        // How its turns are paid for: its profile's server bills them, unless free to run.
         session.set_launched_server(resolved.source.clone().map(|source| source.provider));
         session.set_launched_free(resolved.free);
         let notices = if let Some(w) = self.state.borrow_mut().workers.get_mut(&worker) {
@@ -1061,8 +1001,6 @@ impl Supervisor {
         operation: Option<agent_core::delegation::OperationId>,
         e: ToolError,
     ) {
-        // The failure is a lifecycle event on the worker's page, so its parent learns why
-        // without the journal; a worker never registered in memory has no page to show it on.
         let reason = format!("worker failed: {}", e.message);
         let notice = self.publication(
             &worker,
@@ -1092,16 +1030,11 @@ impl Supervisor {
                 Ok(())
             })
             .await;
-        // On success its parent reads why from the failure event on its page.
         if failed.is_err() {
             (self.services.report)("Delegated worker stopped, but its failure state could not be committed. Its durable outcome remains unknown.");
         }
     }
-    /// Ends the open run of each stopped worker as interrupted, unless it already ended. Call
-    /// after their sessions shut down: a turn in flight was ended as interrupted then, but a stop
-    /// that landed after the task was dispatched and before its turn opened had no turn to end,
-    /// and would leave the run open for good (a parent waiting on it would wait out its
-    /// deadline). In the writer's order, so whichever ending comes first wins.
+    /// Ends the open run of each stopped worker as interrupted.
     pub(super) fn interrupt_open_runs(self: &Rc<Self>, workers: &[WorkerId]) {
         let ended: Vec<_> = {
             let mut state = self.state.borrow_mut();
@@ -1150,8 +1083,7 @@ impl Supervisor {
             }
         });
     }
-    /// Tells `worker`'s read-back that its session withdrew its sandbox. When the state is
-    /// borrowed elsewhere, it is told as soon as the main loop is free, before the next line.
+    /// Tells `worker`'s read-back that its session withdrew its sandbox.
     pub(super) fn sandbox_withdrawn(&self, worker: &WorkerId) -> Rc<dyn Fn()> {
         let weak = self.weak.clone();
         let worker = worker.clone();
@@ -1184,11 +1116,7 @@ impl Supervisor {
         })
     }
 
-    /// Whether `worker`'s sandboxed commands still hold, read live by its gate and its session:
-    /// the setting on and not turned off since the worker's were decided, and its spec still
-    /// sandboxed (a relaunch may have narrowed it). The spec is not read while the supervisor's
-    /// state is borrowed elsewhere; the setting and the count, which narrow every worker, still
-    /// are.
+    /// Whether `worker`'s sandboxed commands still hold, read live by its gate and its session.
     pub(super) fn sandbox_live(&self, worker: &WorkerId) -> Rc<dyn Fn() -> bool> {
         let weak = self.weak.clone();
         let worker = worker.clone();
@@ -1205,17 +1133,12 @@ impl Supervisor {
         })
     }
 
-    /// The setting is on, and has not been turned off since `since`
-    /// ([`super::authority::sandbox_withdrawals`]).
+    /// The setting is on, and has not been turned off.
     pub(super) fn sandbox_setting_holds(&self, since: u64) -> bool {
         (self.services.sandboxed_commands)() && super::authority::sandbox_withdrawals() == since
     }
 
-    /// Before a worker's next process: its sandboxed commands are taken away (never given) when
-    /// the setting was turned off since they were decided, Claude's sandbox was found not to run
-    /// here, its profile adds settings or options beyond display and model choices, or the
-    /// environment it would start with loads plugins or settings or turns permission checks off.
-    /// The launch, the startup check and the gate then agree that every command asks.
+    /// Before a worker's next process.
     pub(super) fn narrow_sandbox(&self, spec: &mut ChildSpec) {
         if spec.sandboxed.is_none() {
             return;
@@ -1244,9 +1167,7 @@ impl Supervisor {
         }
     }
 
-    /// A Claude plan worker's sandboxed commands, kept only while the machine's managed
-    /// settings leave its read-only sandbox alone (read now, off the main thread); otherwise
-    /// `None`, and the root's thread is told once why.
+    /// A Claude plan worker's sandboxed commands, if managed settings allow them.
     pub(super) async fn managed_keeps(
         &self,
         root: &WorkerId,
@@ -1266,8 +1187,7 @@ impl Supervisor {
         }
     }
 
-    /// Tells `root`'s thread, once per reason, that managed settings refuse its Claude plan
-    /// workers' commands.
+    /// Tells `root`'s thread that managed settings refuse plan workers' commands.
     fn managed_notice(&self, root: &WorkerId, why: &str) {
         let Some(text) = super::managed::notice(root.as_str(), why) else {
             return;
@@ -1284,10 +1204,6 @@ impl Supervisor {
     }
 
     /// A command result of `worker` says Claude's command sandbox cannot run on this system.
-    /// For a sandboxed Claude worker, the sandbox is marked broken for the rest of the app's
-    /// process (every Claude worker's commands ask again, and a Claude plan worker's are
-    /// refused), and the first time, its root's thread is told once. Nothing ran: such a command
-    /// fails closed.
     pub(super) fn claude_sandbox_failed(self: &Rc<Self>, worker: &WorkerId) {
         let root_session = {
             let state = self.state.borrow();
@@ -1326,8 +1242,6 @@ impl Supervisor {
                 w.last_run = run.clone();
                 w.token = None;
                 w.child_mcp.borrow_mut().clear();
-                // A root's delegation failing is not its agent failing: it keeps running, without
-                // sub-agents, until it is bound again (a switch, a reopen).
                 if is_root {
                     w.registration_off = true;
                 }
@@ -1358,7 +1272,6 @@ impl Supervisor {
                     .workers
                     .iter()
                     .filter(|(id, _)| self.visible(worker, id, true))
-                    // The root's own session is the user's thread: it is never stopped here.
                     .filter(|(_, w)| w.row.parent_id.is_some())
                     .filter_map(|(id, w)| Some((id.clone(), w.session()?)))
                     .collect::<Vec<_>>()
@@ -1390,9 +1303,7 @@ impl Supervisor {
     }
 }
 
-/// Whether a Codex child inherits the user's MCP servers: its profile shares them and its
-/// parent did not declare it without the network. A server, and the resources Codex reads from
-/// it unasked, is network the gate could not withhold once it runs.
+/// Whether a Codex child inherits the user's MCP servers.
 fn shares_codex_mcp(
     driver: Driver,
     mode: TaskMode,
@@ -1405,7 +1316,6 @@ fn shares_codex_mcp(
 }
 
 /// Validates and freezes the explicit child MCP grants for one Claude child generation.
-/// Non-Claude drivers always receive an empty grant set.
 fn snapshot_child_mcp(
     driver: Driver,
     profile: &Profile,
@@ -1419,8 +1329,7 @@ fn snapshot_child_mcp(
     .map_err(|reason| error(ErrorCode::InvalidArgument, &reason))
 }
 
-/// Resolves the Claude configuration JSON path (`$CLAUDE_CONFIG_DIR/.claude.json` when
-/// `CLAUDE_CONFIG_DIR` is set in the child environment, otherwise `$HOME/.claude.json`).
+/// Resolves the Claude configuration JSON path.
 pub(super) fn claude_json_path(env: &crate::agent_proc::AgentEnv) -> Option<PathBuf> {
     let child = crate::agent_home::child_env(env);
     claude_json_path_in_child(&child)
@@ -1437,15 +1346,12 @@ fn claude_json_path_in_child(child: &[(String, String)]) -> Option<PathBuf> {
     crate::agent_home::home_in_child(child).map(|home| home.join(".claude.json"))
 }
 
-/// The home whose dotfiles a child's authority keeps out of automatic grants: the one its
-/// approval socket proves ([`crate::agent_home::effective_home`]), else the raw value it is
-/// given, so a home that cannot be proven never turns the protection off.
+/// The home whose dotfiles a child's authority keeps out of automatic grants.
 fn authority_home(env: &crate::agent_proc::AgentEnv) -> Option<PathBuf> {
     crate::agent_home::effective_home(env).or_else(|| raw_home(env, std::env::var_os("HOME")))
 }
 
-/// The child's `HOME` as given: the profile's last value, else `inherited` unless the profile
-/// unsets it.
+/// The child's `HOME` as given.
 fn raw_home(
     env: &crate::agent_proc::AgentEnv,
     inherited: Option<std::ffi::OsString>,
@@ -1484,9 +1390,7 @@ mod tests {
         assert_eq!(authority_home(&proven), Some("/profile/home".into()));
     }
 
-    /// A Claude worker is judged on the environment its process gets: a plugin folder its profile
-    /// sets, or one the app inherited and does not unset, keeps it asking; an unrelated
-    /// variable, an unset inherited one or an empty profile value does not.
+    /// A Claude worker is judged on the environment its process gets.
     #[test]
     fn a_claude_worker_is_judged_on_the_environment_it_starts_with() {
         let plugins = "CLAUDE_CODE_PLUGIN_DIRS";
@@ -1499,18 +1403,15 @@ mod tests {
                 .collect(),
             unset: unset.iter().map(|n| (*n).to_owned()).collect(),
         };
-        // Profile-supplied, whatever the app has.
         let profile = env(&[(plugins, "/plugins")], &[plugins]);
         assert!(!env_keeps_sandbox(Driver::Claude, &profile, none));
         let settings_dir = env(&[("CLAUDE_CONFIG_DIR", "/elsewhere")], &[]);
         assert!(!env_keeps_sandbox(Driver::Claude, &settings_dir, none));
-        // Inherited from the app.
         assert!(!env_keeps_sandbox(
             Driver::Claude,
             &env(&[], &[]),
             inherited
         ));
-        // Unrelated, removed, or emptied by the profile.
         let unrelated = env(&[("ANTHROPIC_MODEL", "m"), ("PATH", "/usr/bin")], &[]);
         assert!(env_keeps_sandbox(Driver::Claude, &unrelated, none));
         assert!(env_keeps_sandbox(
@@ -1523,9 +1424,7 @@ mod tests {
             &env(&[(plugins, "")], &[]),
             inherited
         ));
-        // Codex is judged on its arguments only.
         assert!(env_keeps_sandbox(Driver::Codex, &profile, inherited));
-        // Spawn, restore and revalidation pass it through.
         let lease = WorkspaceScope::Lease {
             worktree: "/w".into(),
             source_repo: "/r".into(),
@@ -1578,7 +1477,6 @@ mod tests {
         for mode in [TaskMode::Ask, TaskMode::AcceptEdits] {
             assert!(shares(mode, &on, None), "{mode:?}");
         }
-        // A plan child has no network unless its parent declared it.
         assert!(!shares(TaskMode::Plan, &on, None));
         for mode in TaskMode::ALL {
             assert!(shares(mode, &on, Some(&[Network])), "{mode:?}");

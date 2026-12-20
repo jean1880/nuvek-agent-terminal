@@ -1,26 +1,3 @@
-//! Whether a Codex permission request may be allowed for the rest of the Codex session, judged
-//! on what its targets really are on disk (red-team #382–#384, Codex peer #3/#4/#8).
-//!
-//! The adapter types the request lexically; this module looks at the filesystem. It runs off
-//! the main thread ([`judge`] does blocking I/O). Allow for session is offered only when every
-//! read and write target is a literal path (or the thread's project) that resolves, through any
-//! symlinks, to a place inside the thread's folder, or to one existing file outside it; and
-//! nothing it reaches is the filesystem root, the home folder or above, Codex's own folder, or
-//! a path the sensitive list names in any component. Globs and places Codex resolves itself
-//! (the temp folder, `/tmp`, system libraries, the whole filesystem) get Allow for this turn
-//! only. Anything that cannot be checked withholds it (fail closed).
-//!
-//! A session grant names a path, and Codex resolves that name again on every later command. So
-//! a name whose folder Codex can write (the project under Accept edits, or a place an earlier
-//! session grant covers) is turn-only: Codex could swap it for a link later. A hard-linked file
-//! is turn-only too. A folder is looked into one level deep only: the project root, or a folder
-//! whose own entries include `.git`, agent instructions or tool configs, is turn-only; deeper
-//! contents are not listed.
-//!
-//! Assumption: the app and Codex see the same filesystem (same user, same machine, same mount
-//! namespace). A Codex run in another namespace or container would resolve names differently,
-//! and these checks would not describe what it opens.
-
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -28,26 +5,21 @@ use serde_json::Value;
 
 use crate::agent_proc::AgentEnv;
 
-/// The longest warning shown on a card.
 const MAX_WARNING: usize = 600;
 
-/// The folders the Codex child sees, as far as they can be known. `None` is "cannot tell":
-/// no session grant is offered then.
+/// The folders the Codex child sees.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ChildHomes {
     pub home: Option<PathBuf>,
     pub codex: Option<PathBuf>,
 }
 
-/// `path` when it names one place as written ([`agent_core::codex::is_plain_absolute`]).
+/// Returns `path` when it names one place as written.
 fn plain_absolute(path: PathBuf) -> Option<PathBuf> {
     agent_core::codex::is_plain_absolute(&path).then_some(path)
 }
 
-/// `HOME` and `CODEX_HOME` as the Codex child sees them, through the one resolver the rules
-/// lane uses too ([`crate::codex_home`]): `inherited` is the app's own environment, `env` the
-/// thread's (its profile's variables and what `clear_env` removes). A relative value, or one
-/// with `.` or `..`, is unknown; `CODEX_HOME` unset is `$HOME/.codex`.
+/// Returns `HOME` and `CODEX_HOME` as the Codex child sees them.
 pub(super) fn child_homes(env: &AgentEnv, inherited: Vec<(String, String)>) -> ChildHomes {
     let child = crate::codex_home::child_env(&crate::codex_home::Inputs {
         inherited,
@@ -62,42 +34,28 @@ pub(super) fn child_homes(env: &AgentEnv, inherited: Vec<(String, String)>) -> C
     ChildHomes { home, codex }
 }
 
-/// What a card is judged against: the card's `input` (the adapter's shape) and the thread as
-/// it is now.
+/// What a card is judged against.
 #[derive(Debug, Clone)]
 pub(super) struct Check {
     pub input: Value,
-    /// The thread's folder.
     pub workspace: PathBuf,
     pub homes: ChildHomes,
-    /// The agent may write inside the project without asking (Accept edits: `workspaceWrite`).
     pub project_writable: bool,
-    /// Where earlier session grants already let Codex write (resolved).
     pub granted: Vec<PathBuf>,
 }
 
-/// What [`judge`] decided for one card. Two verdicts for the same card compare equal only if
-/// nothing a grant depends on moved in between (see the answer-time re-check).
+/// What [`judge`] decided for one card.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct Verdict {
     pub session_allowed: bool,
     pub warning: Option<String>,
-    /// For each entry of `input.entries`, where it really leads when that differs from what it
-    /// says (a symlink on the way).
     pub resolved: Vec<Option<String>>,
-    /// For each entry, the identity of what it really names on disk (device, inode, link count)
-    /// when it exists.
     pub marks: Vec<Option<(u64, u64, u64)>>,
-    /// Literal path entries (`kind: "path"`) that lead elsewhere: as written → as resolved. The
-    /// grant names them as resolved, which the card showed.
     pub renames: Vec<(String, String)>,
-    /// The resolved targets of write entries, for later parent checks.
     pub writes: Vec<PathBuf>,
 }
 
-/// `path` with every symlink resolved: the nearest existing ancestor is canonicalised and the
-/// missing rest appended. `None` when that fails for any reason but "not found", or when a
-/// component exists but cannot be followed (a dangling or looping link).
+/// Returns `path` with every symlink resolved.
 pub(super) fn real(path: &Path) -> Option<PathBuf> {
     let mut existing = path.to_path_buf();
     let mut rest: Vec<OsString> = Vec::new();
@@ -119,15 +77,14 @@ pub(super) fn real(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// The folder an absolute glob starts from: everything up to the last `/` before its first
-/// wildcard.
+/// The folder an absolute glob starts.
 fn glob_base(pattern: &str) -> PathBuf {
     let fixed = &pattern[..pattern.find(['*', '?', '[', '{']).unwrap_or(pattern.len())];
     let dir = fixed.rfind('/').map_or("/", |i| &fixed[..=i]);
     PathBuf::from(if dir.is_empty() { "/" } else { dir })
 }
 
-/// The literal (wildcard-free) segments of a glob, as one path, for the sensitive-name check.
+/// The literal segments of a glob.
 fn glob_literals(pattern: &str) -> PathBuf {
     let mut out = PathBuf::from("/");
     for segment in pattern.split('/') {
@@ -138,31 +95,22 @@ fn glob_literals(pattern: &str) -> PathBuf {
     out
 }
 
-/// Collects what withholds Allow for session: `danger` (places too broad or sensitive to grant
-/// even once without a warning) and `scope` (places a session grant is not given for).
+/// Collects what withholds Allow for session.
 #[derive(Default)]
 struct Findings {
     danger: Vec<String>,
     scope: Vec<String>,
-    /// A granted folder holds the project's settings or history (or is the project root).
     settings: bool,
-    /// A granted file has hard links elsewhere.
     linked: bool,
-    /// Codex can write the folder holding a granted name, so it could swap that name later.
     renameable: bool,
 }
 
-/// Said when a grant takes in the project's own settings and history. Only a folder's own
-/// entries are looked at, so it says "directly".
 const SETTINGS_WARNING: &str = "This includes the project's own settings and history (.git, \
      agent instructions) kept directly in this folder.";
 
-/// Most entries listed when looking for settings in a folder; a larger one is not vouched for.
 const MAX_LISTED: usize = 10_000;
 
-/// Whether `dir`'s own entries include a name the sensitive list holds (`.git`, `.github`,
-/// agent instruction files, tool configs) or an `.env` file. `None` when it cannot be listed in
-/// full.
+/// Whether `dir`'s own entries include a name the sensitive list holds or an `.env`.
 fn holds_settings(dir: &Path) -> Option<bool> {
     let mut listed = 0;
     for entry in std::fs::read_dir(dir).ok()? {
@@ -228,16 +176,11 @@ impl Findings {
     }
 }
 
-/// Said when Codex could swap a granted name for something else later.
 const RENAME_NOTE: &str =
     "Codex could rename this place later, so it is allowed for this turn only.";
-/// Said when a granted file has hard links.
 const LINKED_NOTE: &str = "This file has other names elsewhere on disk.";
 
-/// Where the card's own write entries would let Codex write, judged before any target (Codex
-/// peer check): a literal path or the project covers itself (as written and as resolved), a
-/// write glob covers the folder it starts from, a special place covers its folder. A special
-/// place with no known folder covers everything (`true`).
+/// Where the card's own write entries would let Codex write, judged before any target.
 fn card_writes(entries: &[Value]) -> (Vec<PathBuf>, bool) {
     let mut covered = Vec::new();
     for entry in entries {
@@ -262,7 +205,7 @@ fn card_writes(entries: &[Value]) -> (Vec<PathBuf>, bool) {
     (covered, false)
 }
 
-/// [`judge_check`] for a thread in Ask mode with no earlier session grants.
+/// Judges like [`judge_check`], for a thread in Ask mode with no earlier session grants.
 #[cfg(test)]
 pub(super) fn judge(input: &Value, workspace: &Path, homes: &ChildHomes) -> Verdict {
     judge_check(&Check {
@@ -274,8 +217,7 @@ pub(super) fn judge(input: &Value, workspace: &Path, homes: &ChildHomes) -> Verd
     })
 }
 
-/// Judges a card. Blocking: it reads the filesystem, in the app's own mount namespace, which is
-/// assumed to be the one Codex sees (both run as the same user on the same machine).
+/// Judges a card.
 pub(super) fn judge_check(check: &Check) -> Verdict {
     let mut f = Findings::default();
     let entries = check
@@ -284,7 +226,6 @@ pub(super) fn judge_check(check: &Check) -> Verdict {
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    // Every name a place is known by: as configured and as it really is.
     let both = |p: &Option<PathBuf>| -> Vec<PathBuf> {
         p.iter()
             .flat_map(|p| [Some(p.clone()), real(p)])
@@ -309,7 +250,7 @@ pub(super) fn judge_check(check: &Check) -> Verdict {
         v.resolved.push(None);
         v.marks.push(None);
         if entry.get("access").and_then(Value::as_str) == Some("deny") {
-            continue; // a deny restricts
+            continue;
         }
         let write = entry.get("access").and_then(Value::as_str) == Some("write");
         let target = &entry["target"];
@@ -358,8 +299,6 @@ pub(super) fn judge_check(check: &Check) -> Verdict {
         let meta = std::fs::metadata(&actual).ok();
         if let (Some(mark), Some(meta)) = (v.marks.last_mut(), &meta) {
             use std::os::unix::fs::MetadataExt;
-            // A folder's link count moves with its sub-folders; only a file's says it has
-            // other names.
             let links = if meta.is_file() { meta.nlink() } else { 0 };
             *mark = Some((meta.dev(), meta.ino(), links));
         }
@@ -402,12 +341,10 @@ pub(super) fn judge_check(check: &Check) -> Verdict {
         {
             f.linked = true;
         }
-        // Whoever can write the folder holding the granted name can swap that name later.
         let parent = actual.parent().unwrap_or(Path::new("/"));
         let parent_in_project = workspace_real
             .as_ref()
             .is_some_and(|w| parent.starts_with(w));
-        // That includes what this same card would let Codex write.
         if (check.project_writable && parent_in_project)
             || check.granted.iter().any(|g| parent.starts_with(g))
             || covers_all
@@ -415,8 +352,6 @@ pub(super) fn judge_check(check: &Check) -> Verdict {
         {
             f.renameable = true;
         }
-        // A folder holding the project's settings or history directly (one level deep): the
-        // project root itself, or one whose own entries include .git or agent instructions.
         if meta.as_ref().is_some_and(|m| m.is_dir()) {
             let root = workspace_real.as_ref().is_some_and(|w| *w == actual);
             match holds_settings(&actual) {
@@ -511,7 +446,7 @@ mod tests {
         assert!(v.session_allowed, "network only");
     }
 
-    /// Red-team #382: a link inside the project that leads to `~/.ssh` is judged where it leads.
+    /// Checks that a symlink is judged by where it leads and shown resolved.
     #[test]
     fn a_symlink_is_judged_by_where_it_leads_and_shown_resolved() {
         let (_dir, home, project) = tree();
@@ -532,7 +467,6 @@ mod tests {
         let w = v.warning.expect("warning");
         assert!(w.contains("outside the project"), "{w}");
         assert!(w.contains("dotfiles"), "{w}");
-        // A dangling link cannot be checked: withheld.
         std::os::unix::fs::symlink(home.join("gone"), project.join("dangling")).expect("link");
         let v = judge(
             &one("write", path(&project.join("dangling"))),
@@ -545,7 +479,7 @@ mod tests {
             .is_some_and(|w| w.contains("could not be checked")));
     }
 
-    /// Red-team #384, Codex peer #3/#8: only literal, contained targets get a session grant.
+    /// Checks that globs, specials and folders outside the project are turn-only.
     #[test]
     fn globs_specials_and_folders_outside_the_project_are_turn_only() {
         let (_dir, home, project) = tree();
@@ -582,10 +516,8 @@ mod tests {
                 "{target}: {v:?}"
             );
         }
-        // One existing file outside the project is a literal, single target.
         let v = judge(&one("read", path(&outside)), &project, &h);
         assert!(v.session_allowed, "{v:?}");
-        // Sensitive names after the first wildcard are still named.
         let v = judge(
             &one(
                 "write",
@@ -629,12 +561,10 @@ mod tests {
                 sensitive.display()
             );
         }
-        // Deny entries restrict: never a reason.
         assert!(judge(&one("deny", path(Path::new("/"))), &project, &h).session_allowed);
     }
 
-    /// A folder grant takes in everything below it: the project root, or any folder whose own
-    /// entries hold its settings or history, is for this turn only.
+    /// Checks that a folder grant takes in everything below it.
     #[test]
     fn folders_holding_the_projects_settings_are_turn_only() {
         let (_dir, home, project) = tree();
@@ -666,7 +596,6 @@ mod tests {
                 "{name}: {warning}"
             );
         }
-        // A plain sub-folder of the project is session-grantable.
         let (allowed, warning) = settings(&project.join("src"));
         assert!(allowed, "{warning}");
     }
@@ -690,7 +619,7 @@ mod tests {
         }
     }
 
-    /// Codex peer #4, red-team #391: the child's environment decides, not the app's.
+    /// Checks that the child's home and Codex home are resolved like its environment.
     #[test]
     fn the_childs_home_and_codex_home_are_resolved_like_its_environment() {
         let env = |pairs: &[(&str, &str)], unset: &[&str]| AgentEnv {
@@ -700,7 +629,6 @@ mod tests {
                 .collect(),
             unset: unset.iter().map(|k| (*k).into()).collect(),
         };
-        // The app's own environment.
         let app = |codex: Option<&str>| -> Vec<(String, String)> {
             let mut vars = vec![("HOME".to_owned(), "/home/gui".to_owned())];
             vars.extend(codex.map(|c| ("CODEX_HOME".to_owned(), c.to_owned())));
@@ -727,12 +655,10 @@ mod tests {
                 codex: Some("/p/codex".into())
             }
         );
-        // clear_env removes the inherited value: back to the default under the child's home.
         assert_eq!(
             child_homes(&env(&[], &["CODEX_HOME"]), app(Some("/opt/gui-codex"))).codex,
             Some("/home/gui/.codex".into())
         );
-        // Relative, `..` or a missing home: unknown, never guessed.
         for codex in ["rel/codex", "/opt/x/../codex"] {
             assert_eq!(
                 child_homes(&env(&[("CODEX_HOME", codex)], &[]), app(None)).codex,
@@ -763,7 +689,7 @@ mod tests {
         }
     }
 
-    /// Red-team #400: a hard-linked file names the same data as another path.
+    /// Checks that a hard-linked file is turn-only.
     #[test]
     fn a_hard_linked_file_is_turn_only() {
         let (_dir, home, project) = tree();
@@ -781,9 +707,7 @@ mod tests {
         );
     }
 
-    /// Red-team #399: Codex re-resolves a granted name on every later command, so a name in a
-    /// folder Codex may write (Accept edits in the project, or an earlier session grant) could
-    /// be swapped for a link later.
+    /// Checks that a name Codex could rename is turn-only.
     #[test]
     fn a_name_codex_could_rename_is_turn_only() {
         let (_dir, home, project) = tree();
@@ -801,7 +725,6 @@ mod tests {
             ..check(target, &project, &home)
         };
         assert!(!judge_check(&granted).session_allowed);
-        // Network only stays session-grantable in either case.
         let network = Check {
             project_writable: true,
             ..check(card(json!([])), &project, &home)
@@ -809,7 +732,7 @@ mod tests {
         assert!(judge_check(&network).session_allowed);
     }
 
-    /// A literal path that leads elsewhere is granted by where it leads.
+    /// Checks that a literal path that leads elsewhere is granted by where it leads.
     #[test]
     fn a_path_through_a_link_is_renamed_to_where_it_leads() {
         let (_dir, home, project) = tree();
@@ -830,8 +753,7 @@ mod tests {
         assert_eq!(v.writes, [real_x]);
     }
 
-    /// A folder's link count changes with its sub-folders: it is not part of the verdict, so a
-    /// sub-folder made in a granted folder does not count as the place changing.
+    /// Checks that a folder's link count changes with its sub-folders.
     #[test]
     fn a_new_sub_folder_does_not_change_a_folders_verdict() {
         let (_dir, home, project) = tree();
@@ -845,8 +767,7 @@ mod tests {
         assert!(matches!(before.marks[0], Some((_, _, 0))));
     }
 
-    /// Codex peer check: a write on the same card lets Codex replace the names below it, so
-    /// those names are turn-only even in Ask mode with no earlier grant.
+    /// Checks that a write on the same card makes the names below it turn-only.
     #[test]
     fn a_write_on_the_same_card_makes_the_names_below_it_turn_only() {
         let (_dir, home, project) = tree();
@@ -855,7 +776,6 @@ mod tests {
         let file = sub.join("main.rs");
         std::fs::write(&file, "x").expect("file");
         let entry = |access: &str, target: Value| json!({"access": access, "target": target});
-        // The folder alone is judged as before.
         assert!(judge(&one("write", path(&sub)), &project, &h).session_allowed);
         for (entries, why) in [
             (
@@ -896,7 +816,6 @@ mod tests {
                 "{why}: {v:?}"
             );
         }
-        // A read of the folder does not cover the names below it.
         let v = judge(
             &card(json!([
                 entry("read", path(&sub)),

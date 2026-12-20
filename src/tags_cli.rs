@@ -1,17 +1,3 @@
-//! `agent-terminal tags …`: the headless way to read and edit the user's model tags, run before
-//! any GTK setup like the app's other command-line roles.
-//!
-//! ```text
-//! agent-terminal tags list [--json]
-//! agent-terminal tags show  <model> [--driver D] [--profile P] [--json]
-//! agent-terminal tags set   <model> [--driver D] [--profile P] [--tier T] [--tags a,b] [--best-for TEXT]
-//! agent-terminal tags unset <model> [--driver D] [--profile P]
-//! ```
-//!
-//! It writes only the user's tag file. No agent tool changes tags (the delegation tools only read
-//! them); the file is the user's, so any process with the user's shell can still run this command
-//! or edit the file.
-
 use std::fmt::Write as _;
 use std::path::Path;
 
@@ -36,9 +22,7 @@ is written. No agent tool changes tags, but any process with your shell can run 
 
 /// The files a run reads and writes.
 pub struct Paths<'a> {
-    /// The shared tag file (read only).
     pub file: &'a Path,
-    /// The user's tag file (the only one written).
     pub user: &'a Path,
 }
 
@@ -93,7 +77,7 @@ fn driver_named(name: &str) -> Result<Driver, String> {
         })
 }
 
-/// The profile `text` names: its id, else its name (case-insensitive); never ambiguous.
+/// Returns the profile `text` names.
 pub fn resolve_profile<'a>(profiles: &'a [Profile], text: &str) -> Result<&'a Profile, String> {
     let text = text.trim();
     if let Some(p) = profiles.iter().find(|p| p.id == text) {
@@ -287,7 +271,6 @@ fn list_text(tags: &ModelTags, json_out: bool) -> Result<String, String> {
 }
 
 /// Runs `args` (everything after `tags`) against `paths`, with `profiles` to name `--profile`.
-/// `Ok` is what to print; `Err` is the message for a non-zero exit.
 pub fn run(args: &[String], paths: &Paths<'_>, profiles: &[Profile]) -> Result<String, String> {
     let o = parse_args(args)?;
     let state = load_now(paths.file, paths.user);
@@ -311,7 +294,6 @@ pub fn run(args: &[String], paths: &Paths<'_>, profiles: &[Profile]) -> Result<S
                 return Err("set needs --tier, --tags or --best-for".into());
             }
             tag_edit::set(paths.user, &tags, target(&r), &edit)?;
-            // What now applies, read back from the files.
             let now = load_now(paths.file, paths.user).tags.unwrap_or_default();
             show_lines(&now, &r, false)
         }
@@ -438,10 +420,8 @@ mod tests {
         let v: Value = serde_json::from_str(&json).expect("json");
         assert_eq!(v[0]["tags_source"], "user");
         assert_eq!(v[0]["tier"], "fast");
-        // Without a driver, every driver with an entry is shown.
         let any = e.run("show tiny").expect("any");
         assert_eq!(any.matches("tiny (").count(), 1, "{any}");
-        // Unset: the shared file's entry applies again.
         let back = e.run("unset tiny --driver local").expect("unset");
         assert!(
             back.contains("[file]") && back.contains("tier: deep"),
@@ -456,7 +436,6 @@ mod tests {
     #[test]
     fn a_profile_scopes_an_entry_and_implies_its_driver() {
         let e = env();
-        // A name with a space is one argument.
         let named: Vec<String> = ["set", "m", "--profile", "SMALL card", "--tier", "fast"]
             .iter()
             .map(|s| (*s).to_owned())
@@ -487,7 +466,6 @@ mod tests {
                 .expect("json");
         assert_eq!(json[0]["tier"], "fast");
         assert_eq!(json[0]["profile_scoped"], true);
-        // No profile given: the scoped entries never apply.
         assert!(e
             .run("show m --driver local")
             .unwrap_err()
@@ -500,7 +478,6 @@ mod tests {
         assert!(e.run("unset m --profile p-small").is_ok());
         assert!(e.run("show m --profile p-small").is_err());
         assert!(e.run("show m --profile p-big").is_ok());
-        // A profile whose agent differs from --driver is refused.
         assert!(e
             .run("set m --profile p-big --driver claude --tier fast")
             .unwrap_err()
@@ -556,7 +533,6 @@ mod tests {
             assert!(err.contains(needle), "{line}: {err}");
         }
         assert!(!e.user.exists(), "nothing was written");
-        // A user file that cannot be read back is never replaced.
         std::fs::write(&e.user, "not json").expect("write");
         let err = e.run("set m --driver local --tier fast").unwrap_err();
         assert!(err.contains("not valid JSON"), "{err}");
@@ -605,7 +581,6 @@ mod tests {
         let json: Value = serde_json::from_str(&e.run("list --json").expect("json")).expect("json");
         assert_eq!(json[0]["tags_source"], "user");
         assert_eq!(json[0]["match"], "mine");
-        // The built-in tags name no local model.
         assert!(json
             .as_array()
             .expect("array")

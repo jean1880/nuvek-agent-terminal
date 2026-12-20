@@ -1,4 +1,3 @@
-//! Bounded, cancellation-safe newline framing shared by stdio MCP endpoints.
 use agent_core::delegation::wire::request_id_ok;
 use serde_json::Value;
 use std::{io, sync::Arc, time::Duration};
@@ -20,8 +19,7 @@ impl<R: AsyncRead> FrameReader<R> {
     }
 }
 impl<R: AsyncRead + Unpin> FrameReader<R> {
-    /// A boundary EOF is a close; EOF inside a frame is a protocol error.
-    /// Buffered bytes survive cancellation of this future.
+    /// A boundary EOF is a close.
     pub async fn next_frame(&mut self) -> io::Result<Option<Vec<u8>>> {
         loop {
             let chunk = self.reader.fill_buf().await?;
@@ -53,9 +51,7 @@ impl<R: AsyncRead + Unpin> FrameReader<R> {
     }
 }
 
-/// Writes `value` as one line. A write that fails, times out or is dropped may have left part
-/// of the line behind, so the writer is then dropped: `writer` is left `None`, nothing follows a
-/// partial line and the peer sees its end. A value over the frame budget writes nothing.
+/// Writes `value` as one line.
 pub async fn write_value<W: AsyncWrite + Unpin>(
     writer: &Arc<Mutex<Option<W>>>,
     value: Value,
@@ -73,7 +69,6 @@ pub async fn write_value<W: AsyncWrite + Unpin>(
     bytes.push(b'\n');
     tokio::time::timeout(timeout, async {
         let mut guard = writer.lock().await;
-        // Out of the slot until the whole line is out: only success puts it back.
         let mut writer = guard
             .take()
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
@@ -86,8 +81,7 @@ pub async fn write_value<W: AsyncWrite + Unpin>(
     .map_err(|_| io::Error::from(io::ErrorKind::TimedOut))?
 }
 
-/// Checks the response id and a cancellation's target before typed SDK dispatch. It never
-/// serialises the full request into an error or includes a rejected id in a response.
+/// Checks the response id and a cancellation's target before typed SDK dispatch.
 pub fn bounded_ids(value: &Value) -> bool {
     let within =
         |id: &Value| serde_json::to_string(id).is_ok_and(|encoded| request_id_ok(&encoded));
@@ -99,8 +93,7 @@ pub fn bounded_ids(value: &Value) -> bool {
                 .is_none_or(within))
 }
 
-/// Measure the original encoding as well: serde_json normalises numeric exponents and
-/// Unicode escapes, which must not make a 257-byte wire id pass the 256-byte bound.
+/// Measure the original encoding as well.
 pub fn bounded_wire_ids(line: &[u8]) -> bool {
     let mut valid = true;
     let _ = visit_field(line, "id", &mut |id| valid &= id.len() <= 256);
@@ -279,7 +272,6 @@ mod tests {
                     .unwrap();
                 assert_eq!(received, b"{\"a\"");
 
-                // An oversized value writes nothing, so the writer stays.
                 let (writer, _peer) = tokio::io::duplex(64);
                 let writer = Arc::new(Mutex::new(Some(writer)));
                 assert!(write_value(&writer, value, 4, timeout).await.is_err());

@@ -1,12 +1,3 @@
-//! The external diff tool at run time: the one shared current tool (so every card and the diff
-//! panel follow Settings at once), and opening a file in it.
-//!
-//! The tool is run as an argv, never through a shell ([`agent_kit::difftool`]). Everything that
-//! touches the disk or a process (reading the old side from git, the temp files, locating and
-//! spawning the program) runs off the main thread. Every path is confined to the thread's
-//! repository ([`agent_kit::filediff::resolve`]). Logging names the tool, never a file's content
-//! or path.
-
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 
@@ -21,7 +12,6 @@ use crate::probe::ListenerSet;
 #[derive(Default)]
 pub struct DiffTools {
     current: RefCell<Option<DiffTool>>,
-    /// Settings → Diff Tool "Expand diffs": a completed edit opens its diff on its own.
     expand_by_default: Cell<bool>,
     listeners: ListenerSet,
 }
@@ -35,8 +25,7 @@ impl DiffTools {
         SHARED.with(std::rc::Rc::clone)
     }
 
-    /// The tool to open files in, when one is configured and valid. A tool that fails
-    /// validation (a hand edit) is treated as none: the buttons hide rather than fail.
+    /// The tool to open files in, when one is configured and valid.
     pub fn get(&self) -> Option<DiffTool> {
         self.current
             .borrow()
@@ -62,7 +51,7 @@ impl DiffTools {
         self.expand_by_default.set(on);
     }
 
-    /// Calls `f` (on the main thread) whenever the tool changes; the id disconnects it.
+    /// Calls `f` (on the main thread) whenever the tool changes.
     pub fn connect_changed(&self, f: impl Fn() + 'static) -> u64 {
         self.listeners.add(f)
     }
@@ -72,31 +61,25 @@ impl DiffTools {
     }
 }
 
-/// The button label: "Open in Meld".
+/// Returns the button label.
 pub fn open_label(tool: &DiffTool) -> String {
     format!("Open in {}", tool.name)
 }
 
-/// The tooltip a button shows when no tool is configured.
 pub const NO_TOOL_HINT: &str = "Set a diff tool in Settings";
 
-/// Where `{new}` comes from.
+/// The source `{new}` is read from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NewSide {
-    /// The working file as it is now.
     Working,
-    /// The file as of a commit (the diff panel's "last turn" base compares two checkpoints).
     Rev(String),
 }
 
 /// One file to open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenRequest {
-    /// The repository root.
     pub toplevel: PathBuf,
-    /// The file, as the agent or git named it (confined to `toplevel` before use).
     pub path: String,
-    /// The commit or tree the old side is read from, and `{rev}`.
     pub old_rev: String,
     pub new_side: NewSide,
 }
@@ -112,10 +95,7 @@ fn temp_from(root: &Path, rel: &Path, side: Side) -> Result<PathBuf, String> {
         .map_err(|e| format!("Could not write the temporary file: {e}"))
 }
 
-/// Everything short of starting the process: resolves and confines the path, reads the old side
-/// from git into a private temp file, finds the program, and fills the argv. Blocking.
-///
-/// `locate` is `SystemProbe::locate`; only an absolute answer is used.
+/// Everything short of starting the process.
 pub fn prepare(
     tool: &DiffTool,
     req: &OpenRequest,
@@ -127,7 +107,6 @@ pub fn prepare(
     let root = filediff::temp_root(runtime_dir).ok_or(
         "There is no runtime directory ($XDG_RUNTIME_DIR) to keep the old version of the file in",
     )?;
-    // The program first: no temp file for a tool that is not there.
     let program_name = tool.argv.first().map(String::as_str).unwrap_or_default();
     let program = locate(program_name)
         .filter(|p| Path::new(p).is_absolute())
@@ -142,7 +121,6 @@ pub fn prepare(
     let old = temp_from(&root, &file.rel, old_side)?;
     let new: PathBuf = match &req.new_side {
         NewSide::Working if file.abs.is_file() => file.abs.clone(),
-        // A deleted file: the tool is given an empty one to compare against.
         NewSide::Working => temp_from(&root, &file.rel, Side::Missing)?,
         NewSide::Rev(rev) => {
             let side = filediff::file_at_rev(&file_root(&req.toplevel)?, rev, &file.rel)?;
@@ -157,7 +135,7 @@ pub fn prepare(
         rev: req.old_rev.clone(),
     };
     let mut argv = difftool::substitute(tool, &values)?.into_iter();
-    argv.next(); // the program as written; the located path replaces it
+    argv.next();
     Ok(Prepared {
         program: PathBuf::from(program),
         args: argv.collect(),
@@ -171,7 +149,7 @@ fn file_root(toplevel: &Path) -> Result<PathBuf, String> {
         .map_err(|e| format!("Could not resolve the repository: {e}"))
 }
 
-/// The whole open, blocking: [`prepare`] then [`spawn_detached`].
+/// Opens the file, blocking until it is done.
 pub fn open_blocking(
     tool: &DiffTool,
     req: &OpenRequest,
@@ -182,7 +160,7 @@ pub fn open_blocking(
     spawn_detached("diff tool", &tool.name, &prepared)
 }
 
-/// [`open_blocking`] off the main thread, locating the program with the app's own probe.
+/// Opens the file off the main thread, locating the program with the app's own probe.
 pub async fn open(tool: DiffTool, req: OpenRequest) -> Result<(), String> {
     let (path, home, shell) = (
         std::env::var("PATH").ok(),
@@ -198,8 +176,7 @@ pub async fn open(tool: DiffTool, req: OpenRequest) -> Result<(), String> {
     .unwrap_or_else(|_| Err("opening the diff tool panicked".to_owned()))
 }
 
-/// Opens a file of the diff panel: the repository is found from the tab's `dir` first.
-/// `old_rev` and `new_side` come from the diff on show.
+/// Opens a file of the diff panel.
 pub async fn open_from_dir(
     tool: DiffTool,
     dir: PathBuf,
@@ -230,8 +207,7 @@ pub async fn open_from_dir(
     .unwrap_or_else(|_| Err("opening the diff tool panicked".to_owned()))
 }
 
-/// The presets that are installed, by index into [`difftool::PRESETS`], found off the main
-/// thread (the probe may start the user's shell). Only absolute locations count.
+/// The installed presets, by index into [`difftool::PRESETS`].
 pub async fn installed_presets() -> Vec<bool> {
     let (path, home, shell) = (
         std::env::var("PATH").ok(),
@@ -249,7 +225,7 @@ pub async fn installed_presets() -> Vec<bool> {
     .unwrap_or_default()
 }
 
-/// Start-up housekeeping: files left by a crashed run, older than a day, go.
+/// Removes stale diff temp files at start-up.
 pub fn sweep_stale() {
     let Some(root) = filediff::temp_root(std::env::var("XDG_RUNTIME_DIR").ok().as_deref()) else {
         return;
@@ -262,7 +238,7 @@ pub fn sweep_stale() {
     });
 }
 
-/// Exit housekeeping: this process's temp files go.
+/// Removes this process's own diff temp files at exit.
 pub fn remove_own() {
     if let Some(root) = filediff::temp_root(std::env::var("XDG_RUNTIME_DIR").ok().as_deref()) {
         filediff::remove_own_temp(&root);
@@ -349,7 +325,6 @@ mod tests {
         assert_eq!(prepared.cwd, top);
         assert_eq!(prepared.args.len(), 3, "one argument per element");
         assert_eq!(prepared.args[0], OsString::from("--label=my file.txt"));
-        // {old}: the pre-turn content in a 0600 file with the original name, in a 0700 directory.
         let old = PathBuf::from(&prepared.args[1]);
         assert_eq!(std::fs::read_to_string(&old).expect("old"), "before\n");
         assert_eq!(
@@ -362,7 +337,6 @@ mod tests {
         assert_eq!(mode(&old), 0o600);
         assert_eq!(mode(old.parent().expect("dir")), 0o700);
         assert!(old.starts_with(f.run.path().join("agent-terminal/diff")));
-        // {new}: the working file itself.
         assert_eq!(PathBuf::from(&prepared.args[2]), top.join("my file.txt"));
     }
 
@@ -387,7 +361,6 @@ mod tests {
         )
         .expect("prepare");
         assert_eq!(prepared.args[0], OsString::from("./-dash.txt"));
-        // The new side was materialised from the commit, not read from the working file.
         assert_eq!(
             std::fs::read_to_string(PathBuf::from(&prepared.args[1])).expect("new"),
             "before\n"
@@ -433,9 +406,7 @@ mod tests {
             !f.run.path().join("agent-terminal").exists(),
             "no temp file for a missing tool"
         );
-        // A bare name from `locate` is not a location.
         assert!(prepare(&tool(&["x", "{old}"]), &req, |c| Some(c.to_owned()), run).is_err());
-        // An unknown placeholder, and a rev that is not hex, never reach a process.
         assert!(prepare(
             &tool(&["recorder", "{nope}"]),
             &req,
@@ -454,7 +425,6 @@ mod tests {
             run
         )
         .is_err());
-        // No runtime directory: nowhere private to write.
         assert!(prepare(
             &tool(&["recorder", "{old}"]),
             &req,

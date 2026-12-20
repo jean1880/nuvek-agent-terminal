@@ -1,9 +1,3 @@
-//! What the user has put into a form so far, and what that lets them do (pure: no GTK).
-//!
-//! A field the user has not touched and that has no default holds nothing (`Null`), so it is
-//! never sent as if it were an answer: a number is not `0`, a yes/no is not "no". The card
-//! judges the draft with [`form::answer`], the same check the adapter makes before sending.
-
 use agent_core::form::{self, FieldError, FieldInput, FormField};
 use serde_json::{Map, Value};
 
@@ -13,8 +7,7 @@ pub struct Draft {
     values: Vec<Value>,
 }
 
-/// A number field's text as a JSON value: a number when it reads as one, else the text itself
-/// (which the check then refuses as "Enter a number."). Blank is nothing.
+/// Turns a number field's text into a JSON value.
 pub fn number_value(text: &str) -> Value {
     let text = text.trim();
     if text.is_empty() {
@@ -80,12 +73,12 @@ impl Draft {
         }
     }
 
-    /// The value field `index` starts with (what the widget shows first).
+    /// Returns the value a field starts with.
     pub fn initial(&self, index: usize) -> Value {
         self.fields.get(index).map_or(Value::Null, initial)
     }
 
-    /// Records what field `index` now holds (`Null`: nothing).
+    /// Records what a field now holds.
     pub fn set(&mut self, index: usize, value: Value) {
         if let Some(slot) = self.values.get_mut(index) {
             *slot = value;
@@ -108,7 +101,7 @@ impl Draft {
         form::answer(&self.fields, &self.content())
     }
 
-    /// The problem with field `index`, if it has one.
+    /// Returns the problem with a field, if it has one.
     pub fn error(&self, index: usize) -> Option<String> {
         let name = &self.fields.get(index)?.name;
         self.check()
@@ -118,8 +111,7 @@ impl Draft {
             .map(|e| e.message)
     }
 
-    /// Why Submit is disabled, in one line; `None` when it may be pressed. A missing required
-    /// field is "Fill in Repo name"; anything else wrong is "Fix Repo name".
+    /// Returns why Submit is disabled, if it is.
     pub fn submit_hint(&self) -> Option<String> {
         let errors = self.check().err()?;
         let label_of = |name: &str| {
@@ -128,8 +120,6 @@ impl Draft {
                 .find(|f| f.name == name)
                 .map(FormField::label)
         };
-        // A required field of a kind this build cannot show is the one thing that is no use
-        // filling in: say so, instead of asking for what cannot be given.
         if let Some(field) = self
             .fields
             .iter()
@@ -161,8 +151,7 @@ impl Draft {
         })
     }
 
-    /// Whether any field has an optional kind this build cannot fill in: it is left out of
-    /// the answer, and the card says so.
+    /// Returns whether a field has an optional kind this build cannot fill in.
     pub fn left_out_unknown(&self, index: usize) -> bool {
         self.fields
             .get(index)
@@ -179,8 +168,7 @@ fn blank(v: &Value) -> bool {
     }
 }
 
-/// "Choose 1 to 3", "Choose at least 2", "Choose up to 3", "Choose any": what a multi-choice
-/// field asks, before the user has picked anything.
+/// Returns the hint a multi-choice field shows before anything is picked.
 pub fn choose_hint(min: Option<u64>, max: Option<u64>) -> String {
     match (min.filter(|m| *m > 0), max) {
         (Some(min), Some(max)) if min == max => format!("Choose {min}"),

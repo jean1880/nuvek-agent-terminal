@@ -1,6 +1,3 @@
-//! The strip at the top of the chat view: agent + model chip, mode dropdown, the thread's
-//! activity (its turn and its background work) and the context gauge.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -14,7 +11,7 @@ use agent_core::context_meter::{
     MeterAction,
 };
 
-/// Hookless agy cannot enforce a new policy mid-turn without interrupting it.
+/// Asks the user to confirm a mode switch for hookless agy.
 pub fn confirm_mode_switch(parent: &impl IsA<gtk4::Widget>, then: impl Fn() + 'static) {
     let dialog = crate::dialogs::confirm_dialog(
         "Change Antigravity mode now?",
@@ -34,11 +31,8 @@ pub fn confirm_mode_switch(parent: &impl IsA<gtk4::Widget>, then: impl Fn() + 's
     dialog.present(Some(parent));
 }
 
-/// Dropdown order of the modes. Driven by index both ways; the guard test keeps it complete.
-/// The dangerous one is last, below a divider ([`mode_factory`]).
 pub const MODES: [Mode; 4] = [Mode::Ask, Mode::AcceptEdits, Mode::Plan, Mode::Bypass];
 
-/// The names the narrow header uses, in [`MODES`] order.
 const SHORT_NAMES: [&str; 4] = ["Ask", "Accept", "Plan", "Danger"];
 
 pub fn mode_index(mode: Mode) -> u32 {
@@ -50,8 +44,7 @@ pub fn mode_index(mode: Mode) -> u32 {
     }
 }
 
-/// Draws the mode names: the dangerous mode with a warning icon in danger colours and, in the
-/// popup's list (`list`), a divider above it.
+/// Builds the factory that draws the mode names.
 fn mode_factory(list: bool) -> gtk4::SignalListItemFactory {
     let factory = gtk4::SignalListItemFactory::new();
     factory.connect_setup(move |_, obj| {
@@ -71,7 +64,6 @@ fn mode_factory(list: bool) -> gtk4::SignalListItemFactory {
         text.set_hexpand(true);
         text.set_xalign(0.0);
         row.append(&text);
-        // GTK's own list marks the current mode; a custom factory has to do it itself.
         let check = gtk4::Image::from_icon_name("at-object-select-symbolic");
         check.set_visible(false);
         if list {
@@ -116,48 +108,36 @@ fn mode_factory(list: bool) -> gtk4::SignalListItemFactory {
     factory
 }
 
-/// Gauge fill (0..=1) and the auto-compact threshold as a fraction, when known.
+/// Returns the gauge fill and the auto-compact threshold.
 pub fn gauge_fraction(g: &Gauge) -> Option<(f64, Option<f64>)> {
     g.meter().bar()
 }
 
-/// The button's text: "N% left", or a dim "context ?" when the window is not known.
+/// Returns the button's text.
 #[cfg(test)]
 pub fn gauge_text(g: &Gauge) -> String {
     g.meter().text()
 }
 
-/// What the window holds, "50k / 200k" or "1.2k tokens" (the `/context` panel's big number).
+/// Returns what the window holds as text.
 pub fn gauge_used_text(g: &Gauge) -> String {
     g.meter().used_text()
 }
 
-/// The gauge's tooltip. With no known window it says so, so a tooltip from an earlier reading
-/// never outlives the bar it described.
+/// Returns the gauge's tooltip text.
 #[cfg(test)]
 pub fn gauge_tooltip(g: &Gauge) -> String {
     g.meter().tooltip()
 }
 
-/// The header's own width breakpoints (sp), widest first. Each drops more of the strip, so it
-/// fits the thread at any window size: the activity's words, then the usage meter and the context
-/// gauge, then the sub-agents button and the model's name, with tighter spacing.
-// With explicit active/history counts the complete strip measures 956 px.
-// Drop the activity's words before that width; the usage meter stays until the gauge goes.
 const HIDE_ACTIVITY_WORDS_BELOW: f64 = 976.0;
-// The complete strip measures 741 px with a thread sidebar open. Hide the gauge before the
-// content pane reaches that size so its parent never has to expand beyond the window.
 const HIDE_GAUGE_BELOW: f64 = 760.0;
-// Without the gauge, the strip (the view switch included) measures 530 px under libadwaita 1.5.
-// Go compact with room to spare, so a header just wider than that never holds a strip it cannot.
 const COMPACT_BELOW: f64 = 560.0;
-/// The narrowest the strip supports: the whole window at its minimum.
 const MIN_WIDTH: i32 = 340;
 
 type MeterHandler = Rc<RefCell<Option<Rc<dyn Fn(MeterAction)>>>>;
 
-/// What the gauge opens: the numbers and state, then Compact, Continue and the breakdown. Each
-/// row is a labelled button with its reason underneath while it is off.
+/// The popover the gauge opens.
 struct GaugePopover {
     popover: gtk4::Popover,
     summary: gtk4::Label,
@@ -233,7 +213,6 @@ impl GaugePopover {
     }
 
     fn set_actions(&self, actions: &[ActionRow]) {
-        // A row the agent has no use for (Compact with no native command) is not shown.
         for (action, button, reason) in &self.rows {
             if !actions.iter().any(|r| r.action == *action) {
                 button.set_visible(false);
@@ -258,7 +237,6 @@ impl GaugePopover {
 }
 
 pub struct Header {
-    /// What the view packs: the strip in its breakpoint bin.
     pub bin: adw::BreakpointBin,
     root: gtk4::Box,
     pub chip: gtk4::Button,
@@ -267,39 +245,29 @@ pub struct Header {
     model: gtk4::Label,
     pub mode: gtk4::DropDown,
     pending_mode: gtk4::Label,
-    /// Set while the view changes the dropdown itself, so that is not taken as a user choice.
     pub mode_guard: Rc<Cell<bool>>,
     breakpoints: [adw::Breakpoint; 3],
-    /// The "Extra access" chip: shown while the user has granted Codex session-long access.
     access: gtk4::MenuButton,
     access_list: gtk4::Label,
     shown_access: RefCell<Vec<String>>,
     activity: gtk4::Box,
-    /// Where [`Self::set_usage`] and [`Self::set_subagents`] put their widgets, so the
-    /// breakpoints can drop each.
     usage_slot: gtk4::Box,
     subagent_slot: gtk4::Box,
     view_slot: gtk4::Box,
     activity_text: gtk4::Label,
-    /// Process lifecycle hints stay visible when breakpoints hide ordinary work details.
     lifecycle_text: gtk4::Label,
     spinner: gtk4::Spinner,
-    /// The status the header shows now.
     shown: RefCell<Activity>,
     pub gauge: gtk4::MenuButton,
     level: gtk4::LevelBar,
     gauge_label: gtk4::Label,
     gauge_pop: GaugePopover,
-    /// The warning threshold the bar is drawn against.
     warning: Cell<ContextWarning>,
     last_driver: Cell<Option<Driver>>,
     steady_height: Rc<Cell<i32>>,
 }
 
-/// Fits `bin`'s height request to `root`'s minimum height. Steady strip changes (items coming and
-/// going across turns or breakpoints) ratchet `steady_height` upward so the header does not jump
-/// by a few pixels, while transient multi-line states (`pending_mode`) release their extra height
-/// once cleared.
+/// Fits a bin's height request to the minimum height of its root.
 fn fit_height(
     bin: &adw::BreakpointBin,
     root: &gtk4::Box,
@@ -316,8 +284,7 @@ fn fit_height(
     }
 }
 
-/// The effort the chip adds after the model, if any: not when the model's id already ends with
-/// it (agy composes `<base>-<effort>`), nor when there is none.
+/// Returns the effort the chip adds after the model, if any.
 fn chip_effort<'a>(model_text: &str, effort: Option<&'a str>) -> Option<&'a str> {
     let effort = effort.filter(|e| !e.is_empty())?;
     let base = model_text.trim_end_matches(" (pending)");
@@ -333,7 +300,7 @@ fn set_mode_names(mode: &gtk4::DropDown, guard: &Cell<bool>, names: &[&str]) {
 }
 
 impl Header {
-    /// Re-fits the bin to the strip after its contents changed (see [`fit_height`]).
+    /// Re-fits the bin to the strip.
     pub fn fit_height(&self) {
         fit_height(
             &self.bin,
@@ -343,8 +310,7 @@ impl Header {
         );
     }
 
-    /// A callback for widgets placed in the strip that change size on their own (the usage
-    /// meter): re-fits the bin, holding it weakly.
+    /// Returns a callback that re-fits the bin when a strip widget changes size.
     pub fn refitter(&self) -> impl Fn() + 'static {
         let (bin, root, pending_mode) = (
             self.bin.downgrade(),
@@ -403,7 +369,6 @@ impl Header {
         pending_mode.set_visible(false);
         mode_box.append(&pending_mode);
         root.append(&mode_box);
-        // The Conversation / Map switch: never dropped as the strip narrows.
         let view_slot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         view_slot.set_valign(gtk4::Align::Center);
         root.append(&view_slot);
@@ -412,8 +377,6 @@ impl Header {
         spacer.set_hexpand(true);
         root.append(&spacer);
 
-        // What the user allowed Codex beyond its usual limits for this session. A menu button,
-        // so the list is one keypress away, not only in a tooltip.
         let access = gtk4::MenuButton::new();
         access.add_css_class("flat");
         access.add_css_class("extra-access");
@@ -487,7 +450,6 @@ impl Header {
         let gauge_pop = GaugePopover::new();
         gauge.set_popover(Some(&gauge_pop.popover));
         gauge.set_visible(false);
-        // In a slot of its own: `set_gauge` shows and hides the gauge itself.
         let gauge_slot = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
         gauge_slot.set_valign(gtk4::Align::Center);
         gauge_slot.append(&gauge);
@@ -495,13 +457,8 @@ impl Header {
 
         let bin = adw::BreakpointBin::new();
         bin.set_child(Some(&root));
-        // With breakpoints, the bin's size request is its minimum, in both directions. The
-        // width is fixed; the height follows the strip, whose items change (the usage meter is
-        // two lines once it has data): see `fit_height`.
         bin.set_width_request(MIN_WIDTH);
         let steady_height = Rc::new(Cell::new(0));
-        // A breakpoint can bring an item back that is taller than what was measured. Not from
-        // inside the allocation that switched it.
         bin.connect_current_breakpoint_notify({
             let (bin, root, pending_mode) =
                 (bin.downgrade(), root.downgrade(), pending_mode.downgrade());
@@ -528,10 +485,6 @@ impl Header {
             b
         };
         let hidden = false.to_value();
-        // Added widest first: where several match, the last added (the narrowest) applies, so
-        // each repeats the ones before it.
-        // The activity's words go before the usage meter: the spinner and its tooltip still say
-        // what the thread is doing, and the meter is the one thing here with no stand-in.
         let words_off = breakpoint(HIDE_ACTIVITY_WORDS_BELOW);
         words_off.add_setter(&activity_text, "visible", Some(&hidden));
         let gauge_off = breakpoint(HIDE_GAUGE_BELOW);
@@ -549,15 +502,12 @@ impl Header {
             subagent_slot.upcast_ref(),
             model.upcast_ref(),
             agent.upcast_ref(),
-            // The spinner stays; the words are in the activity's tooltip and the shelf.
             activity_text.upcast_ref(),
-            // The shield stays, with the list in its menu and its accessible name.
             access_text.upcast_ref(),
         ] {
             compact.add_setter(slot, "visible", Some(&hidden));
         }
         compact.add_setter(&root, "spacing", Some(&6.to_value()));
-        // A class, not a `css-classes` setter: that would replace GTK's own (`horizontal`).
         compact.connect_apply({
             let root = root.downgrade();
             let mode = mode.downgrade();
@@ -619,7 +569,7 @@ impl Header {
         }
     }
 
-    /// Puts the plan-usage indicator after the activity (dropped first as the strip narrows).
+    /// Puts the plan-usage indicator after the activity.
     pub fn set_usage(&self, widget: &impl IsA<gtk4::Widget>) {
         while let Some(old) = self.usage_slot.first_child() {
             self.usage_slot.remove(&old);
@@ -634,8 +584,7 @@ impl Header {
         self.fit_height();
     }
 
-    /// Whether the strip has dropped its gauge (or more): too narrow for words that can be
-    /// icons.
+    /// Returns whether the strip has dropped its gauge or more.
     pub fn is_narrow(&self) -> bool {
         let current = self.bin.current_breakpoint();
         self.breakpoints[1..]
@@ -643,8 +592,7 @@ impl Header {
             .any(|b| current.as_ref() == Some(b))
     }
 
-    /// Calls `f` with whether the strip is narrow ([`Self::is_narrow`]): now, and whenever that
-    /// changes.
+    /// Calls a function with whether the strip is narrow, now and whenever that changes.
     pub fn connect_narrow(&self, f: impl Fn(bool) + 'static) {
         let f = Rc::new(f);
         f(self.is_narrow());
@@ -663,7 +611,7 @@ impl Header {
         self.fit_height();
     }
 
-    /// The chip: the agent (and the model server it runs on, `server`), its model and effort.
+    /// Sets the chip's agent, model and effort.
     pub fn set_agent(
         &self,
         driver: Driver,
@@ -700,7 +648,6 @@ impl Header {
             model_text.push_str(effort);
         }
         self.model.set_text(&model_text);
-        // The class starts the chip's pulse; adding it again while pending does not restart it.
         if pending.is_some() {
             self.chip.add_css_class("pending");
         } else {
@@ -731,9 +678,7 @@ impl Header {
             ))]);
     }
 
-    /// Locks the mode picker on dangerous permissive mode while the agent runs in it because
-    /// nothing can gate it (`reason`), and unlocks it on `None`; the caller then shows the user's
-    /// own mode again with [`Self::set_mode`].
+    /// Locks or unlocks the mode picker on dangerous permissive mode.
     pub fn set_forced(&self, reason: Option<&str>) {
         match reason {
             Some(reason) => {
@@ -778,7 +723,6 @@ impl Header {
         let effective_hint = format!("{} (/mode)", effective.label());
         self.pending_mode.set_text(hint.as_deref().unwrap_or(""));
         self.pending_mode.set_visible(pending.is_some());
-        // The class starts its pulse, so it comes and goes with the hint.
         if pending.is_some() {
             self.pending_mode.add_css_class("pending-mode");
         } else {
@@ -793,8 +737,7 @@ impl Header {
         self.fit_height();
     }
 
-    /// Shows the "Extra access" chip while `grants` (one line each) is not empty, and lists
-    /// them in its tooltip and menu. Cheap to call on every change.
+    /// Shows the "Extra access" chip while there are grants.
     pub fn set_extra_access(&self, grants: &[String]) {
         if *self.shown_access.borrow() == grants {
             return;
@@ -805,7 +748,6 @@ impl Header {
         self.access.set_visible(!grants.is_empty());
         let tip = format!("Allowed for this Codex session:\n{list}");
         self.access.set_tooltip_text(Some(&tip));
-        // A short name, and the list (which may be long) as its description.
         self.access.update_property(&[
             gtk4::accessible::Property::Label("Extra access for this Codex session"),
             gtk4::accessible::Property::Description(&grants.join(", ")),
@@ -824,9 +766,7 @@ impl Header {
         })
     }
 
-    /// Shows what the thread is doing: its agent starting, resuming or paused, the main agent
-    /// working, only background work left (its spinner in the background colour), finished, or
-    /// nothing.
+    /// Shows what the thread is doing.
     pub fn set_activity(&self, activity: &Activity) {
         if *self.shown.borrow() == *activity {
             return;
@@ -881,8 +821,7 @@ impl Header {
                 || self.lifecycle_text.is_visible())
     }
 
-    /// The right edge of the last visible item of the strip, and the width the strip has, in px
-    /// (tests): the item is clipped by the window when the first exceeds the second.
+    /// Returns the right edge of the last visible item and the width of the strip.
     #[cfg(test)]
     pub fn right_edge(&self) -> (f32, f32) {
         let mut edge = 0f32;
@@ -931,13 +870,12 @@ impl Header {
         ));
     }
 
-    /// Called with the popover action the user picked (the popover is already closed).
+    /// Sets the function called with the popover action picked.
     pub fn connect_meter_action(&self, f: impl Fn(MeterAction) + 'static) {
         *self.gauge_pop.handler.borrow_mut() = Some(Rc::new(f));
     }
 
-    /// The warning threshold the bar turns amber at (Settings → General → Threads); the gauge
-    /// is drawn again against it.
+    /// Sets the warning threshold the bar turns amber at.
     pub fn set_warning(&self, warning: ContextWarning, gauge: Option<&Gauge>) {
         self.warning.set(warning);
         self.set_gauge(gauge);
@@ -960,7 +898,6 @@ impl Header {
             Some((fill, _)) => {
                 self.level.set_visible(true);
                 self.level.set_value(fill);
-                // Past the warning point the bar turns amber; at 90% it turns red.
                 self.level
                     .remove_offset_value(Some(gtk4::LEVEL_BAR_OFFSET_LOW));
                 self.level
@@ -1001,7 +938,6 @@ mod tests {
 
     #[test]
     fn modes_array_is_complete_and_indexed_both_ways() {
-        // Exhaustive: adding a Mode fails to compile until MODES and mode_index are updated.
         for m in [Mode::Ask, Mode::AcceptEdits, Mode::Plan, Mode::Bypass] {
             match m {
                 Mode::Ask | Mode::AcceptEdits | Mode::Plan | Mode::Bypass => {}
@@ -1010,7 +946,6 @@ mod tests {
         }
         assert_eq!(MODES.len(), 4);
         assert_eq!(SHORT_NAMES.len(), MODES.len());
-        // The divider sets the dangerous mode apart from the others: it must stay last.
         assert_eq!(MODES.last(), Some(&Mode::Bypass));
     }
 
@@ -1021,7 +956,6 @@ mod tests {
             chip_effort("opus → sonnet (pending)", Some("low")),
             Some("low")
         );
-        // agy's id already carries it.
         assert_eq!(chip_effort("gemini-3-pro-high", Some("high")), None);
         assert_eq!(
             chip_effort("gemini-3-pro-high (pending)", Some("high")),
@@ -1051,7 +985,6 @@ mod tests {
         assert_eq!(gauge_fraction(&unknown), None);
         assert_eq!(gauge_text(&unknown), "context ?");
         assert_eq!(gauge_used_text(&unknown), "1.2k tokens");
-        // A zero window is as unknown as a missing one: no bar, never a full or empty one.
         let zero = Gauge {
             max: Some(0),
             ..unknown
@@ -1080,7 +1013,6 @@ mod tests {
             ..unknown
         };
         assert_eq!(gauge_fraction(&over), Some((1.0, None)));
-        // Codex's "no figure": used 0 and no window reads as unknown, not as an empty window.
         let codex_blank = Gauge { used: 0, ..unknown };
         assert_eq!(gauge_fraction(&codex_blank), None);
         assert_eq!(gauge_text(&codex_blank), "context ?");
@@ -1104,13 +1036,11 @@ mod tests {
         };
         header.set_gauge(Some(&known));
         assert!(header.gauge.is_visible() && header.level.is_visible());
-        // The threshold setting moves the bar's warning point as it is made.
         assert_eq!(header.level_warn_offset(), Some(0.75));
         header.set_warning(ContextWarning::At60, Some(&known));
         assert_eq!(header.level_warn_offset(), Some(0.6));
         header.set_warning(ContextWarning::Off, Some(&known));
         assert_eq!(header.level_warn_offset(), Some(0.75));
-        // The Local agent's estimate says so on the button and in the popover.
         let local = Gauge {
             used: 8_192,
             max: Some(32_768),
@@ -1134,7 +1064,6 @@ mod tests {
         assert!(header.gauge.is_visible());
         assert!(!header.level.is_visible());
         assert_eq!(header.gauge_label.text(), "context ?");
-        // agy: tokens used, no window, so no bar and no percentage.
         let agy = Gauge {
             used: 120_000,
             ..unknown
@@ -1172,7 +1101,6 @@ mod tests {
             .rows
             .iter()
             .all(|(_, b, r)| b.property::<bool>("sensitive") && !r.property::<bool>("visible")));
-        // No native command: Compact is not offered at all.
         header.set_meter_actions(None, "Local", false, false);
         let compact = &header.gauge_pop.rows[0];
         assert_eq!(compact.0, MeterAction::Compact);
@@ -1201,7 +1129,6 @@ mod tests {
         let steady_req = header.bin.height_request();
         assert!(steady_req > 0);
 
-        // Newlines in a user-configured server name or model ID must never make the chip taller.
         header.set_agent(
             Driver::Local,
             Some("Ollama\nRTX 4080"),
@@ -1214,8 +1141,6 @@ mod tests {
             single_line_chip_h
         );
 
-        // A deferred mode switch grows the header strip temporarily while shown, then releases
-        // that extra height once cleared instead of latching it permanently.
         header.set_pending_mode(Some(Mode::Bypass));
         assert!(header.bin.height_request() > steady_req);
         header.set_pending_mode(None);

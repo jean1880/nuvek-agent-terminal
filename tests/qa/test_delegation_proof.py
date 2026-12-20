@@ -1,5 +1,3 @@
-"""The proof harness itself is hermetic: these checks never start an installed agent."""
-
 import json
 import copy
 from pathlib import Path
@@ -79,21 +77,15 @@ class DelegationProofTests(unittest.TestCase):
             found = [f for f in frames if f.get("event")==event and all(f.get(k)==v for k,v in match.items())]
             self.assertTrue(found, (event, match))
             return found[0]
-        # G-L1: never in the runner's environment or argv, nor any file or line.
         scans = {f["tool"]: f for f in frames if f.get("event")=="proc_scan"}
         self.assertTrue(all(f["clean"] for f in scans.values()))
-        # Not dumpable: its environment and memory are refused to other processes outright.
         self.assertTrue(scans["environ"]["refused"] and scans["mem"]["refused"])
         self.assertEqual(one("leaks")["count"], 0)
-        # G-L2: its own process, with its frame's capability.
         hello = one("hello")
         self.assertTrue(hello["peer_is_runner"] and hello["hello_pid_is_runner"] and hello["cap_is_frame_token"])
-        # G-L3: the call under the key of the item it showed, with the same arguments.
         call = one("call")
         self.assertEqual(call["key"], one("item", tool=call["tool"])["key"])
         self.assertTrue(call["same_arguments"] and call["within_window"])
-        # G-L4: the policy read back first, a write asked and refused, a plan child offered no
-        # writing tool, a child naming an MCP server refused.
         policy = one("child_policy")
         self.assertTrue(policy["before_session_started"])
         self.assertEqual(policy["echo"]["mcp_servers"], 0)

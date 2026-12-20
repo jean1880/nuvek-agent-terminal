@@ -1,26 +1,18 @@
-//! The shelf the activity panel (`activity_panel.rs`) is built on: a collapsible card docked above
-//! the composer, its header a one-line summary, over content that scrolls inside it.
-
 use gtk4::prelude::*;
 
 use super::cards::label;
 
-/// One shelf: a collapsible card whose header says what it holds, over content that scrolls
-/// inside the card, and an optional action under it.
+/// One shelf: a collapsible card with a header, scrolling content and an optional action.
 pub struct Shelf {
-    /// The whole of it: gone while the shelf is hidden, once its closing slide is over, so it
-    /// leaves no gap.
     pub frame: gtk4::Box,
     pub revealer: gtk4::Revealer,
     pub title: gtk4::Label,
-    /// What the content scrolls in.
     pub scroller: gtk4::ScrolledWindow,
     pub fold: super::cards::Collapsible,
 }
 
 impl Shelf {
-    /// `icon` and `what` head the card ("Show `what`"); `footer`, if any, sits under `content`,
-    /// which scrolls past `height` pixels. Collapsed and hidden to start with.
+    /// Builds a shelf card headed by `icon` and `what`.
     pub fn new(
         icon: &str,
         what: &'static str,
@@ -29,9 +21,7 @@ impl Shelf {
         footer: Option<&gtk4::Button>,
     ) -> Self {
         let title = label("", &["plan-title", "shelf-title"]);
-        // Every count at once is wider than a narrow window has room for.
         title.set_ellipsize(gtk4::pango::EllipsizeMode::End);
-        // Long content scrolls inside the card rather than pushing the composer away.
         let scroller = gtk4::ScrolledWindow::builder()
             .hscrollbar_policy(gtk4::PolicyType::Never)
             .vscrollbar_policy(gtk4::PolicyType::Automatic)
@@ -52,7 +42,6 @@ impl Shelf {
             .reveal_child(false)
             .child(&fold.card)
             .build();
-        // A group a screen reader names: what runs beside the turn.
         let frame = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
             .accessible_role(gtk4::AccessibleRole::Group)

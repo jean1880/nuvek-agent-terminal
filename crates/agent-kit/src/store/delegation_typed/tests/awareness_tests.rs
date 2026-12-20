@@ -1,10 +1,7 @@
-//! Pages a parent reads: an activity line is one short line, and a question or a form the user
-//! has to answer says so.
 use super::*;
 use agent_core::event::{ItemStatus, Question};
 
-/// Publishes `event` as `worker`'s, linked under `category`, and returns the page events a
-/// root reads afterwards.
+/// Publishes `event` as `worker`'s under `category` and returns the page events a root reads.
 fn page_of(event: Event, category: EventCategory) -> Vec<Value> {
     let f = fx();
     let child = spawn(&f.s, &f.root.worker, "k1").worker.expect("w");

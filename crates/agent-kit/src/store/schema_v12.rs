@@ -1,10 +1,3 @@
-//! Schema v12: indexes only. The delegation event page's walk is covered, two worker indexes no
-//! query needs are dropped, and the pinned threads are indexed. An older build refuses the
-//! upgraded store (`SchemaTooNew`).
-
-/// The v12 migration step. `delegation_event_links_worker` keeps its name: the page query names
-/// it. The workers' `driver` refers to `drivers`, whose rows are never deleted, and the one
-/// search by their `state` is the recovery at start-up, over a small table.
 pub(crate) const SCHEMA_V12: &str = "
 DROP INDEX delegation_event_links_worker;
 CREATE INDEX delegation_event_links_worker
@@ -38,7 +31,6 @@ mod tests {
         let conn = Connection::open_in_memory().expect("open");
         conn.execute_batch("CREATE TABLE schema_version (version INTEGER NOT NULL)")
             .expect("version table");
-        // As the real migration runs its steps: table rebuilds need foreign keys off.
         conn.execute_batch("PRAGMA foreign_keys = OFF")
             .expect("foreign keys off");
         migrate_locked_to(&conn, 0, 11).expect("a v11 store");

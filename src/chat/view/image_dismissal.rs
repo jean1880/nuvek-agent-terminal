@@ -1,14 +1,8 @@
-//! The images a user took off a thread's Images page: how one is told from another in the store
-//! ([`key`]), which of a list are still shown ([`visible`]), and the smallest edits that turn
-//! the list a grid draws into a new one ([`splices`]), so a dismissal or a restore does not
-//! rebuild the page.
-
 use std::collections::HashSet;
 
 use super::model::ThreadImage;
 
-/// An image's identity in the stored dismissed set: the same one the gallery finds an image by
-/// (worker, run, item and image together; a worker's item ids may come again in another run).
+/// Returns an image's identity in the stored dismissed set.
 pub fn key(t: &ThreadImage) -> String {
     const SEP: char = '\u{1f}';
     let (generation, run) = t
@@ -57,8 +51,7 @@ pub struct Splice {
     pub added: Vec<ThreadImage>,
 }
 
-/// Edits that, applied one after another to `old`, give `new`: what is in both stays, so what
-/// the user scrolled to and focused is not rebuilt. Runs of new items go in as one edit.
+/// Returns the edits that turn the old image list into the new one.
 pub fn splices(old: &[ThreadImage], new: &[ThreadImage]) -> Vec<Splice> {
     let mut left: HashSet<String> = old.iter().map(key).collect();
     let mut out = Vec::new();
@@ -154,7 +147,6 @@ mod tests {
             assert_eq!(found.len(), edits, "{old:?} -> {new:?}");
             assert_eq!(apply(&list(old), found), list(new), "{old:?} -> {new:?}");
         }
-        // A changed image under the same key is replaced.
         let (old, mut new) = (list(&[1]), list(&[1]));
         new[0].agent = Some("x".into());
         assert_eq!(apply(&old, splices(&old, &new)), new);

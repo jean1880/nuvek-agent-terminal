@@ -1,14 +1,6 @@
-//! Markdown → a small widget model (pure; no GTK).
-//!
-//! Assistant text is parsed with `pulldown-cmark` into [`Block`]s: runs of Pango markup for
-//! prose (rendered as wrapping, selectable labels) and verbatim code (rendered in a monospace
-//! source view). A message still streaming is parsed again only from its last settled block
-//! ([`parse_from`]), and the widget layer touches only the blocks that changed.
-
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
-/// Inline code background/foreground and link colour, in the active theme. Pango markup takes
-/// no CSS names, so the colours are resolved when a message is parsed.
+/// Returns the inline code and link colours of the active theme.
 fn inline_code_colours() -> (String, String) {
     let chrome = crate::palette::current();
     (chrome.surface_strong.hex(), chrome.fg_strong.hex())
@@ -20,16 +12,8 @@ fn link_colour() -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Block {
-    /// Pango markup for one prose block.
-    Text {
-        markup: String,
-        kind: TextKind,
-    },
-    /// A fenced or indented code block (verbatim text, trailing newline trimmed).
-    Code {
-        lang: Option<String>,
-        text: String,
-    },
+    Text { markup: String, kind: TextKind },
+    Code { lang: Option<String>, text: String },
     Rule,
 }
 
@@ -57,7 +41,7 @@ pub fn escape(text: &str) -> String {
     out
 }
 
-/// One open list level: `Some(n)` is ordered with the next number.
+/// One open list level.
 struct ListLevel {
     next: Option<u64>,
     item_has_text: bool,
@@ -72,10 +56,8 @@ struct Builder {
     lists: Vec<ListLevel>,
     quote_depth: usize,
     code: Option<(Option<String>, String)>,
-    /// Table cells collected as plain text, rendered as an aligned monospace block.
     table: Option<Vec<Vec<String>>>,
     cell: Option<String>,
-    /// How many links are open: Pango cannot nest one in another.
     link_depth: usize,
 }
 
@@ -121,7 +103,7 @@ impl Builder {
 
     fn push_markup(&mut self, s: &str) {
         if self.cell.is_some() {
-            return; // Tables are plain text.
+            return;
         }
         let kind = self.text_kind();
         self.begin_text(kind);
@@ -138,10 +120,7 @@ impl Builder {
     }
 }
 
-/// One short passage of markdown as a single label's Pango markup (reasoning paragraphs):
-/// the same renderer as transcript messages, so `**Planning**` is bold with no markers. Every
-/// piece of source text is escaped by [`parse`]; code blocks become escaped monospace, rules
-/// nothing. Blocks are joined by line breaks.
+/// Renders one short passage of markdown as a label's Pango markup.
 pub fn passage_markup(markdown: &str) -> String {
     parse(markdown)
         .into_iter()
@@ -154,8 +133,7 @@ pub fn passage_markup(markdown: &str) -> String {
         .join("\n")
 }
 
-/// Where a parse of text that has grown may start again: the first `blocks` blocks are what the
-/// first `bytes` bytes make, however the text goes on.
+/// Where a parse of growing text may start again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Resume {
     pub bytes: usize,
@@ -165,7 +143,6 @@ pub struct Resume {
 struct Parsed {
     blocks: Vec<Block>,
     resume: Option<Resume>,
-    /// The text defines link references, which change text before them.
     defines: bool,
 }
 
@@ -174,8 +151,7 @@ pub fn parse(markdown: &str) -> Vec<Block> {
     parse_resumable(markdown).blocks
 }
 
-/// Parses `text`, which goes on from the text `resume` came from, only from there: the number of
-/// earlier blocks that stand, the blocks after them, and where to resume next time.
+/// Parses `text` from where `resume` left off.
 pub fn parse_from(text: &str, resume: Option<Resume>) -> (usize, Vec<Block>, Option<Resume>) {
     if let Some((from, tail)) = resume.and_then(|r| Some((r, text.get(r.bytes..)?))) {
         let parsed = parse_resumable(tail);
@@ -191,9 +167,7 @@ pub fn parse_from(text: &str, resume: Option<Resume>) -> (usize, Vec<Block>, Opt
     (0, parsed.blocks, parsed.resume)
 }
 
-/// Whether the top-level block starting at byte `start` closes everything before it for good:
-/// it begins a line after a blank one, and its own first line is all there (a line half
-/// written may yet continue a list).
+/// Returns whether the block starting at `start` closes everything before it.
 fn settles(text: &str, start: usize) -> bool {
     let (before, after) = text.split_at(start);
     let blank_line = before
@@ -212,7 +186,6 @@ fn parse_resumable(markdown: &str) -> Parsed {
     let mut resume = None;
     let mut depth = 0usize;
     for (event, range) in parser.into_offset_iter() {
-        // An HTML block's text joins the next one's, so no parse may start at one.
         let opens =
             depth == 0 && matches!(&event, Event::Start(tag) if !matches!(tag, Tag::HtmlBlock));
         match &event {
@@ -236,9 +209,6 @@ fn parse_resumable(markdown: &str) -> Parsed {
                 if let Some(cell) = b.cell.as_mut() {
                     cell.push_str(&code);
                 } else if b.link_depth == 0 && agent_kit::editor::code_location(&code).is_some() {
-                    // A file location in code (`src/a.rs:12`) is a link that opens it in the
-                    // editor (`agent_kit::editor::file_link` reads the href back); never inside
-                    // another link.
                     let (bg, _) = inline_code_colours();
                     b.push_markup(&format!(
                         "<a href=\"{}\"><span font_family=\"monospace\" bgcolor=\"{bg}\" fgcolor=\"{}\">\u{2009}{}\u{2009}</span></a>",
@@ -273,7 +243,6 @@ fn parse_resumable(markdown: &str) -> Parsed {
             Event::FootnoteReference(r) => b.push_inline(&escape(&format!("[{r}]"))),
             Event::InlineMath(m) | Event::DisplayMath(m) => b.push_inline(&escape(&m)),
         }
-        // The block's start has flushed what came before it.
         if opens && !defines && settles(markdown, range.start) {
             resume = Some(Resume {
                 bytes: range.start,
@@ -281,7 +250,6 @@ fn parse_resumable(markdown: &str) -> Parsed {
             });
         }
     }
-    // Streaming text may stop mid-block: whatever is open is flushed as it stands.
     if let Some((lang, text)) = b.code.take() {
         b.blocks.push(Block::Code {
             lang,
@@ -654,11 +622,9 @@ mod tests {
             [Block::Text { markup, .. }] => markup.clone(),
             other => panic!("expected one text block: {other:?}"),
         };
-        // Code naming a file and line is a link whose href reads back as that location.
         let m = markup("see `src/a.rs:12` here");
         assert!(m.contains("<a href=\"src/a.rs:12\">"), "{m}");
         assert!(m.ends_with("</span></a> here"), "{m}");
-        // Code that names no file stays code; so does a URL in code.
         for code in [
             "`x = 1`",
             "`localhost:8080`",
@@ -666,13 +632,10 @@ mod tests {
         ] {
             assert!(!markup(code).contains("<a "), "{code}");
         }
-        // Escaped like the rest: a hostile name cannot close the attribute.
         let m = markup("`a\"><b>x.rs:1`");
         assert!(!m.contains("\"><b>"), "{m}");
-        // Never a link inside a link.
         let m = markup("[`src/a.rs:1`](https://example.com)");
         assert_eq!(m.matches("<a ").count(), 1, "{m}");
-        // Links keep their href: a path one is read as a file, a web one is not.
         let m = markup("[x](src/b.rs#L9) [y](https://example.com/b.rs:9)");
         assert!(m.contains("href=\"src/b.rs#L9\""), "{m}");
         assert!(agent_kit::editor::file_link("src/b.rs#L9").is_some());
@@ -707,12 +670,10 @@ mod tests {
 
     #[test]
     fn passage_markup_renders_reasoning_markdown_and_escapes_the_rest() {
-        // Codex summaries arrive as markdown; the markers must not show.
         assert_eq!(
             passage_markup("**Planning** the listing"),
             "<b>Planning</b> the listing"
         );
-        // Plain-text safe: markup in the source is text, not Pango.
         let hostile = passage_markup("<span foreground='red'>x</span> & **y**");
         assert!(!hostile.contains("<span"), "{hostile}");
         assert!(hostile.contains("&lt;span") && hostile.contains("&amp;"));
@@ -729,8 +690,7 @@ mod tests {
         );
     }
 
-    /// Streams `text` in the pieces ending at `cuts` and checks each step against a full parse.
-    /// Returns how many of them resumed part-way.
+    /// Streams `text` in pieces ending at `cuts` and checks each step against a full parse.
     fn streams_as_parsed_whole(text: &str, cuts: impl Iterator<Item = usize>) -> usize {
         let (mut blocks, mut resume, mut resumed) = (Vec::new(), None, 0);
         for end in cuts {
@@ -795,7 +755,6 @@ mod tests {
                 .char_indices()
                 .map(|(at, c)| at + c.len_utf8())
                 .collect();
-            // Every character in turn, then pieces of random size.
             resumed += streams_as_parsed_whole(&text, ends.iter().copied());
             let mut at = 0;
             let mut chunks = Vec::new();

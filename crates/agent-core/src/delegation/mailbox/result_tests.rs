@@ -1,8 +1,6 @@
-//! A run's result split into its parent's mailbox messages, and the one way a refused steer
-//! goes back to wait for the next turn.
 use super::*;
 
-/// The text a part carries, without its "[part i/n]" header and the omission note.
+/// The text a part carries.
 fn body(part: &str) -> &str {
     let text = part
         .strip_prefix("[part ")
@@ -21,7 +19,6 @@ fn a_result_that_fits_one_message_is_that_message_unchanged() {
     let one = result_parts("short answer", 64, 0);
     assert_eq!(one.parts, vec!["short answer".to_owned()]);
     assert_eq!(one.omitted, 0);
-    // Exactly the cap still fits; one byte more is two parts.
     let exact = "x".repeat(64);
     assert_eq!(result_parts(&exact, 64, 0).parts, vec![exact.clone()]);
     let over = "x".repeat(65);
@@ -68,7 +65,6 @@ fn past_eight_parts_the_last_says_how_much_was_cut() {
         last.ends_with(&omission_note(split.omitted)),
         "the last part names the cut: {last}"
     );
-    // What was cut before the split counts too, even for text that would fit.
     let earlier = result_parts("tail", cap, 300);
     assert_eq!(earlier.omitted, 300);
     assert_eq!(earlier.parts.len(), 1);
@@ -78,8 +74,6 @@ fn past_eight_parts_the_last_says_how_much_was_cut() {
 
 #[test]
 fn a_cut_never_splits_a_character() {
-    // Three- and four-byte characters against caps that fall inside one, at every alignment,
-    // split whole and cut past eight parts.
     for cap in 141..=148 {
         let text = "日本語🦀".repeat(100);
         let split = result_parts(&text, cap, 0);
@@ -104,8 +98,6 @@ fn only_a_refused_auto_steer_goes_back_to_wait_for_the_next_turn() {
     use DeliveryState as D;
     for from in D::ALL {
         for policy in [Delivery::Auto, Delivery::NextTurn, Delivery::ThisRun] {
-            // Written (`submitted`), or overdue (`unknown`) and then refused, or reserved for a
-            // run that ended before it was written.
             let ok = matches!(from, D::Submitted | D::Unknown | D::DispatchReserved)
                 && policy == Delivery::Auto;
             assert_eq!(
@@ -114,7 +106,6 @@ fn only_a_refused_auto_steer_goes_back_to_wait_for_the_next_turn() {
                 "{from:?} {policy:?}"
             );
         }
-        // No ordinary step (an echo, a confirmation, an unknown outcome) takes that way back.
         if from == D::Submitted {
             assert!(delivery_step(from, D::QueuedNextTurn).is_err());
         }
@@ -132,8 +123,7 @@ fn a_cap_too_small_for_a_header_and_note_still_bounds_every_part() {
     }
 }
 
-/// The note's room is reserved for the most that can be cut, so the last part always ends with
-/// it, whole, at any cap that fits a header and a note, including where the count gains a digit.
+/// Checks that the note's room is reserved for the most that can be cut.
 #[test]
 fn the_omission_note_survives_every_boundary_of_a_cap_that_fits_it() {
     for cap in 96..=160 {
@@ -164,6 +154,5 @@ fn only_an_overdue_steer_is_confirmed_late() {
             "{from:?}"
         );
     }
-    // No ordinary step leaves `unknown`.
     assert!(delivery_step(D::Unknown, D::ProviderConfirmed).is_err());
 }

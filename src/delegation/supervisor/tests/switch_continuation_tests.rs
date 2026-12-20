@@ -1,9 +1,3 @@
-//! A delegation root's busy switch, driven as the window drives it: the supervisor prepares the
-//! switch (its rebind stops the root, which ends the running turn as an exit would), the session
-//! switches, then the rebind ends. The interrupted task continues exactly once on the new
-//! process, whether the switch read the thread before the rebind ended (an in-memory store) or
-//! after (the store writer); a superseded switch never continues, and a turn that finished on
-//! its own is not redone.
 use super::*;
 use crate::chat::session::{AgentLaunch, SessionStore};
 use crate::chat::ChatBackend;
@@ -15,8 +9,7 @@ use std::cell::Cell;
 
 const CONTINUATION: &str = "Continue the unfinished task";
 
-/// Claude's protocol under another agent's name: the switch's "other agent" is a scripted
-/// Claude too.
+/// A scripted Claude that stands in for another agent.
 struct Relabelled {
     inner: agent_core::claude::ClaudeAdapter,
     driver: Driver,
@@ -64,8 +57,7 @@ impl Adapter for Relabelled {
     }
 }
 
-/// A scripted Claude in `dir`: logs its arguments and every line it is sent, ends its
-/// prompt-less first turn, and answers each prompt, holding that turn while a `hold` file exists.
+/// Writes a scripted Claude agent into `dir` and returns its path.
 fn agent_script(dir: &std::path::Path) -> PathBuf {
     let script = dir.join("agent.sh");
     std::fs::write(
@@ -89,11 +81,7 @@ fn agent_script(dir: &std::path::Path) -> PathBuf {
 /// How the root's session stores its thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Storage {
-    /// The supervisor's in-memory store: the switch reads the thread at once, before the
-    /// rebind ends.
     Direct,
-    /// A file store behind a store writer kept busy: the switch reads the thread after the
-    /// rebind ended.
     Writer,
 }
 
@@ -102,9 +90,7 @@ struct Root {
     new: PathBuf,
     session: Rc<ChatSession>,
     thread: String,
-    /// The store writer, for [`Storage::Writer`].
     writer: Option<StoreWriter>,
-    /// The window's switch serial: a later pick overtakes an earlier one still preparing.
     serial: Rc<Cell<u64>>,
 }
 
@@ -140,7 +126,7 @@ impl Root {
         status.alive && !status.running_turn
     }
 
-    /// Keeps the store writer busy for `ms` with a write queued before anything that follows.
+    /// Keeps the store writer busy for `ms`.
     fn hold_writer(&self, ms: u64) {
         if let Some(writer) = &self.writer {
             writer
@@ -152,17 +138,14 @@ impl Root {
         }
     }
 
-    /// What the window does when the user picks `driver`/`model` in the root's thread
-    /// (`window::imp::threads::delegation::switch`): prepare the root's switch, then switch,
-    /// then end the rebind, unless a later pick overtook it meanwhile.
+    /// Switches the root's driver and model as the window does.
     async fn switch_as_the_window_does(&self, sup: &Rc<Supervisor>, driver: Driver, model: &str) {
         if self.prepare(sup, driver).await {
             self.finish(driver, model);
         }
     }
 
-    /// The window's first half: a new pick, and the supervisor's preparation of it. False when
-    /// it failed or a later pick overtook it.
+    /// Makes a new pick and prepares it, returning false when it failed or was overtaken.
     async fn prepare(&self, sup: &Rc<Supervisor>, driver: Driver) -> bool {
         let chosen = self.serial.get().wrapping_add(1);
         self.serial.set(chosen);
@@ -173,8 +156,6 @@ impl Root {
             available_for_delegation: true,
             ..Default::default()
         };
-        // Unbound (as for an agy whose hook is not proven): no binding is staged, and the stop,
-        // switch and rebind run in the same order as a bound switch's.
         sup.prepare_root_switch(&self.thread, &profile, driver, false)
             .await
             .is_ready()
@@ -188,8 +169,7 @@ impl Root {
     }
 }
 
-/// The harness's root, in a session stored as `storage` says, busy with a held turn on
-/// "REQUEST: port the parser".
+/// Starts the harness's root busy with a held turn.
 async fn busy_root(
     sup: &Rc<Supervisor>,
     dir: &std::path::Path,
@@ -300,7 +280,6 @@ async fn busy_root(
         writer,
         serial: Rc::default(),
     };
-    // Claude's prompt-less first turn has ended: the next turn is the request's.
     pump_until(|| r.idle() && turns_ended.get() >= 1).await;
     r.hold(true);
     r.session.send_prompt("REQUEST: port the parser");
@@ -309,14 +288,12 @@ async fn busy_root(
     r
 }
 
-/// Longer than any continuation needs: what has not happened by then is not merely late.
+/// Waits longer than any continuation needs.
 async fn settle() {
     glib::timeout_future(Duration::from_millis(400)).await;
 }
 
-/// A busy switch on a root continues its task exactly once on the new process, with the
-/// handoff, for a model switch (same agent) and an agent switch, in both orders of the switch's
-/// read and the rebind's end.
+/// Tests that a busy root switch continues once whichever finishes first.
 #[test]
 fn a_busy_root_switch_continues_once_whichever_finishes_first() {
     for storage in [Storage::Direct, Storage::Writer] {
@@ -331,7 +308,6 @@ fn a_busy_root_switch_continues_once_whichever_finishes_first() {
                 settle().await;
                 let case = format!("{storage:?} to {driver:?}");
                 assert_eq!(r.continuations(), 1, "continued once ({case})");
-                // On the new process, with the handoff of the interrupted request.
                 let (dir_sent, launches) = if driver == Driver::Claude {
                     (Root::sent(&r.old), Root::launches(&r.old))
                 } else {
@@ -359,16 +335,13 @@ fn a_busy_root_switch_continues_once_whichever_finishes_first() {
     }
 }
 
-/// A switch picked while an earlier one still prepares overtakes it: the earlier one never
-/// switches nor continues; the interrupted task continues once, on the later choice.
+/// Tests that a superseded root switch never continues.
 #[test]
 fn a_superseded_root_switch_never_continues() {
     in_context(async {
         let (dir, sup, root) = harness();
         let r = Rc::new(busy_root(&sup, dir.path(), &root, Storage::Direct).await);
         r.hold(false);
-        // A revocation still settling holds each switch after the root's exit, so the second
-        // pick comes while the first still prepares, however quickly the process exits.
         let revoking = |on: bool| {
             if let Some(root) = sup.state.borrow_mut().roots.get_mut(&root) {
                 root.revoking = on;
@@ -407,8 +380,7 @@ fn a_superseded_root_switch_never_continues() {
     });
 }
 
-/// A turn that finished on its own before the switch was prepared is not redone: the switch is
-/// an idle one, in both orders.
+/// Tests that a root switch after the turn finished continues nothing.
 #[test]
 fn a_root_switch_after_the_turn_finished_continues_nothing() {
     for storage in [Storage::Direct, Storage::Writer] {
@@ -435,9 +407,7 @@ fn a_root_switch_after_the_turn_finished_continues_nothing() {
     }
 }
 
-/// A pick made after an earlier busy switch already ran, while that switch still reads the
-/// thread (the store writer is busy): the earlier switch goes no further, and the task it was
-/// to continue is continued once, on the later choice.
+/// Tests that a pick after a busy switch ran continues the task on the later choice.
 #[test]
 fn a_pick_after_a_busy_switch_ran_continues_the_task_on_the_later_choice() {
     in_context(async {
@@ -455,7 +425,6 @@ fn a_pick_after_a_busy_switch_ran_continues_the_task_on_the_later_choice() {
         r.switch_as_the_window_does(&sup, Driver::Claude, "second-choice")
             .await;
         pump_until(|| r.continuations() == 1).await;
-        // Long past the earlier read's end too: it never continues anything.
         glib::timeout_future(Duration::from_millis(900)).await;
         assert_eq!(r.continuations(), 1);
         let launches = Root::launches(&r.old);
@@ -473,9 +442,7 @@ fn a_pick_after_a_busy_switch_ran_continues_the_task_on_the_later_choice() {
     });
 }
 
-/// The earlier switch's read finishes while the later pick's rebind holds the root (after its
-/// preparation, before its switch): that read is overtaken and continues nothing in a process
-/// that is not there; the later switch continues the task once.
+/// Tests that an overtaken switch finishing mid-rebind leaves the task to the later one.
 #[test]
 fn an_overtaken_switch_finishing_during_the_next_rebind_leaves_the_task_to_it() {
     in_context(async {
@@ -486,7 +453,6 @@ fn an_overtaken_switch_finishing_during_the_next_rebind_leaves_the_task_to_it() 
         r.switch_as_the_window_does(&sup, Driver::Claude, "first-choice")
             .await;
         assert!(r.prepare(&sup, Driver::Claude).await);
-        // Long past the earlier read's end, with the later rebind still holding the root.
         glib::timeout_future(Duration::from_millis(700)).await;
         assert_eq!(r.continuations(), 0);
         assert!(

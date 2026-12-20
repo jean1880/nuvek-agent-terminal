@@ -1,7 +1,3 @@
-//! IPC server tests: real sockets in a temp runtime directory, a fake dispatcher, and the test's
-//! own main context driven by `pump_until`. The client is a non-blocking `UnixStream` on the
-//! test thread, so nothing waits on the loop it is meant to drive.
-
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
@@ -26,15 +22,11 @@ use super::{leftover_verdict, Found, IpcServer, Leftover};
 use crate::delegation::seam::{CallDispatcher, ConnId, LocalFuture, PeerFacts, RuntimeDir};
 use crate::testutil::{in_loop, pump_until};
 
-// ---- fake dispatcher ---------------------------------------------------------------------------
-
 /// How the fake answers a call.
 #[derive(Clone)]
 enum Answer {
     Echo,
-    /// A result of about this many bytes.
     Big(usize),
-    /// Never answers until [`Fake::release`].
     Hold,
 }
 
@@ -152,8 +144,6 @@ impl CallDispatcher for Fake {
     }
 }
 
-// ---- client ------------------------------------------------------------------------------------
-
 struct Client {
     s: UnixStream,
     decoder: FrameDecoder,
@@ -259,8 +249,6 @@ fn result(c: &mut Client, ctx: &glib::MainContext) -> CallResult {
     }
 }
 
-// ---- fixture -----------------------------------------------------------------------------------
-
 struct Setup {
     _tmp: tempfile::TempDir,
     dir: RuntimeDir,
@@ -297,8 +285,6 @@ fn fast() -> Limits {
     }
 }
 
-// ---- tests -------------------------------------------------------------------------------------
-
 #[test]
 fn binds_a_private_socket_and_round_trips_a_call_with_the_peer_pid() {
     in_loop(|ctx| {
@@ -321,10 +307,8 @@ fn binds_a_private_socket_and_round_trips_a_call_with_the_peer_pid() {
         let r = result(&mut c, ctx);
         assert_eq!(r.id, 7);
         assert_eq!(r.outcome, CallOutcome::Ok(json!({"echo": 7})));
-        // The dispatcher hears the result was written.
         assert!(pump_until(ctx, 5, || s.fake.delivered.borrow().len() == 1));
         assert_eq!(s.fake.delivered.borrow()[0], (s.fake.conn(), 7));
-        // The id is free again once answered.
         c.call(7);
         assert_eq!(result(&mut c, ctx).id, 7);
         c.send(&Frame::Cancel { id: 7 });
@@ -344,7 +328,6 @@ fn an_oversized_length_closes_the_connection_before_any_body_is_read() {
         let server = s.bind(fast());
         let mut c = Client::connect(server.socket_path());
         let mut bytes = (MAX_FRAME as u32 + 1).to_be_bytes().to_vec();
-        // The body that would follow is never read: the length alone closes the connection.
         bytes.extend_from_slice(&[b'{'; 1024]);
         c.raw(&bytes);
         assert!(c.closed_within(ctx, 5));
@@ -377,7 +360,6 @@ fn no_hello_before_the_deadline_closes() {
         assert!(c.closed_within(ctx, 5));
         assert!(pump_until(ctx, 5, || server.counts() == (0, 0)));
 
-        // A hello in time is not cut off by the timer afterwards.
         let mut ok = Client::connect(server.socket_path());
         welcomed(&mut ok, ctx);
         assert!(
@@ -424,7 +406,6 @@ fn preauth_cap_remains_while_authenticated_connections_are_uncapped() {
         assert!(third.closed_within(ctx, 5), "third unauthenticated");
         assert_eq!(server.counts(), (2, 2));
 
-        // Authenticated connections leave the pre-auth count and have no total cap.
         welcomed(&mut a, ctx);
         welcomed(&mut b, ctx);
         assert_eq!(server.counts(), (2, 0));
@@ -436,7 +417,6 @@ fn preauth_cap_remains_while_authenticated_connections_are_uncapped() {
             clients.push(c);
         }
         assert_eq!(server.counts(), (42, 0));
-        // Still capping unauthenticated connections even with 42 authenticated ones open.
         let u1 = Client::connect(&path);
         let u2 = Client::connect(&path);
         assert!(pump_until(ctx, 5, || server.counts() == (44, 2)));
@@ -444,8 +424,6 @@ fn preauth_cap_remains_while_authenticated_connections_are_uncapped() {
         assert!(u3.closed_within(ctx, 5), "third unauthenticated");
         assert_eq!(server.counts(), (44, 2));
 
-        // Refusing an authenticating connection frees its pre-auth slot while authenticated
-        // connections remain open and the pre-auth cap still holds.
         drop(u1);
         assert!(pump_until(ctx, 5, || server.counts() == (43, 1)));
         s.fake.refuse.set(true);
@@ -483,7 +461,6 @@ fn a_call_past_max_inflight_gets_capacity_reached_and_is_never_dispatched() {
         }
         let ids: Vec<u64> = s.fake.calls.borrow().iter().map(|(_, id)| *id).collect();
         assert_eq!(ids, vec![1, 2]);
-        // Answering one frees a slot.
         s.fake.release(1);
         assert_eq!(result(&mut c, ctx).id, 1);
         c.call(4);
@@ -563,7 +540,6 @@ fn a_frame_body_that_stalls_past_its_deadline_closes() {
 fn a_reader_that_never_reads_misses_the_write_deadline_and_is_closed() {
     in_loop(|ctx| {
         let s = setup();
-        // Four ~900 KB results: far more than a Unix socket buffers.
         *s.fake.answer.borrow_mut() = Answer::Big(900 * 1024);
         let server = s.bind(Limits {
             write_deadline_ms: 200,
@@ -574,7 +550,6 @@ fn a_reader_that_never_reads_misses_the_write_deadline_and_is_closed() {
         for id in 1..=4 {
             c.call(id);
         }
-        // The client reads nothing more: the blocked write times out.
         assert!(pump_until(ctx, 10, || s.fake.closed.borrow().len() == 1));
         assert_eq!(server.counts(), (0, 0));
         assert!(
@@ -624,10 +599,8 @@ fn revoke_sends_revoked_then_closes() {
         assert!(c.closed_within(ctx, 5));
         assert!(pump_until(ctx, 5, || s.fake.closed.borrow().len() == 1));
         assert_eq!(server.counts(), (0, 0));
-        // A late result for the closed connection goes nowhere.
         s.fake.release(1);
         assert!(pump_until(ctx, 1, || s.fake.held.borrow().is_empty()));
-        // Revoking an unknown connection does nothing.
         server.revoke(
             ConnId(999),
             ToolError::new(ErrorCode::RuntimeUnavailable, "x"),

@@ -12,15 +12,8 @@ use std::{
 use tokio::io::{AsyncRead, AsyncWrite};
 
 pub(super) const MAX_FRAME: usize = 1024 * 1024;
-/// Server requests (each answered with an error) allowed between two responses.
 const MAX_SERVER_REQUESTS: usize = 128;
-/// Notifications read between two responses before the rest count as dropped. None is ever
-/// kept (only `tools/list_changed` marks discovery stale), so a chatty server costs no memory.
 const MAX_NOTIFICATIONS: usize = 128;
-/// The notification rate past which the connection fails: more than 2,000 frames, or 8 MiB
-/// of them, within one fixed 10 s window (so at most twice that across a window boundary).
-/// A server streaming them without pause would otherwise keep this runtime's reader busy,
-/// idle or not; a server that logs now and then, for hours, never comes near it.
 const NOTIFICATION_RATE_FRAMES: usize = 2_000;
 const NOTIFICATION_RATE_BYTES: usize = 8 * 1024 * 1024;
 const NOTIFICATION_WINDOW: Duration = Duration::from_secs(10);
@@ -61,11 +54,9 @@ pub(super) struct ClientTransport<R, W> {
     pub closed: Arc<std::sync::atomic::AtomicBool>,
     pub failure: Arc<Mutex<Option<&'static str>>>,
     pub received_bytes: Arc<std::sync::atomic::AtomicUsize>,
-    /// Notifications past [`MAX_NOTIFICATIONS`] in one wait for a response.
     dropped: usize,
     rate: RateWindow,
     ended: bool,
-    /// Told when a request could not be written, which ends a wait for its response.
     broken: Arc<tokio::sync::Notify>,
 }
 
@@ -173,15 +164,12 @@ where
                     return None;
                 }
             };
-            // Reverse requests are unsupported, including during discovery. Answer here so
-            // SDK startup cannot ignore them or log their potentially sensitive contents.
             if value.get("method").is_some() {
                 if let Some(id) = value.get("id") {
                     if !id.is_string() && id.as_i64().is_none() {
                         self.fail("Invalid MCP request ID.");
                         return None;
                     }
-                    // Each request costs a written answer: a server that keeps asking fails.
                     requests += 1;
                     if requests > MAX_SERVER_REQUESTS {
                         self.fail("MCP server exceeded the server request limit.");
@@ -199,8 +187,6 @@ where
                     {
                         self.stale.store(true, std::sync::atomic::Ordering::Release);
                     } else if notifications > MAX_NOTIFICATIONS {
-                        // Progress and log messages are never kept; past the limit they are
-                        // counted as dropped unless their rate ends the connection.
                         self.dropped = self.dropped.saturating_add(1);
                     }
                 }
@@ -215,8 +201,6 @@ where
                             .and_then(|id| id.parse::<i64>().ok())
                             .is_some_and(|id| pending.remove(&id.to_string()))
                 } else if value.get("error").is_some() && pending.len() == 1 {
-                    // The SDK accepts an id-less protocol error when there is exactly one
-                    // possible request; never guess when startup fallback left two IDs.
                     pending.pop_first();
                     true
                 } else {
@@ -250,7 +234,6 @@ impl<R, W> Drop for ClientTransport<R, W> {
         self.closed
             .store(true, std::sync::atomic::Ordering::Release);
         if self.dropped > 0 {
-            // A count only: notification contents never reach a log.
             eprintln!(
                 "agent-terminal: an MCP server sent {} notifications past the limit of {MAX_NOTIFICATIONS} between responses; they were dropped.",
                 self.dropped
@@ -355,21 +338,18 @@ mod tests {
                     let failure = *transport.failure.lock().unwrap();
                     (answered, failure)
                 };
-                // One log line every 2 s for almost seven idle hours, then the response.
                 let (answered, failure) = run(
                     format!("{}{response}", notification.repeat(12_000)),
                     Duration::from_secs(2),
                 )
                 .await;
                 assert!(answered && failure.is_none());
-                // As fast as the window allows, but no faster, also survives.
                 let (answered, _) = run(
                     format!("{}{response}", notification.repeat(NOTIFICATION_RATE_FRAMES)),
                     Duration::ZERO,
                 )
                 .await;
                 assert!(answered);
-                // A burst past the rate ends it, by count or by bytes.
                 for input in [
                     format!(
                         "{}{response}",

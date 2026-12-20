@@ -1,38 +1,23 @@
-//! A thread's unsent review: the comments its user wrote on diff lines in the diff panel, kept
-//! until they are sent or discarded (`review_drafts`).
-//!
-//! Every quoted line and every note is redacted when it is written, as every persisted text is,
-//! so a secret in a diff line never reaches the disk. The panel writes the whole draft list at
-//! once ([`Store::replace_review_drafts`]): on the single writer, in order, the last write is what
-//! stays, and no row id is ever needed by the app.
-
 use agent_core::review::Side;
 use rusqlite::params;
 
 use super::{redact, Result, Store, StoreError};
 
-/// One unsent comment.
+/// One unsent review comment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReviewDraft {
-    /// Repository-relative, as the diff named it.
     pub path: String,
     pub side: Side,
-    /// 1-based, inclusive, on `side`.
     pub start_line: u32,
     pub end_line: u32,
-    /// The diff lines chosen, prefix kept. Redacted when written.
     pub quoted: Vec<String>,
-    /// What the user wrote. Redacted when written.
     pub note: String,
-    /// The diff base it was made on (`DiffBase::key`).
     pub diff_base: String,
-    /// Epoch milliseconds.
     pub created_at: i64,
 }
 
 impl ReviewDraft {
-    /// The draft as it is stored: its quote redacted whole (a secret split over two lines is
-    /// whole there), then split back into lines, and its note redacted.
+    /// Returns the draft as it is stored, redacted.
     pub fn redacted(&self) -> ReviewDraft {
         ReviewDraft {
             quoted: if self.quoted.is_empty() {
@@ -46,14 +31,13 @@ impl ReviewDraft {
     }
 }
 
-/// The quote's lines from its stored text. A quote is never empty (a draft with none is refused
-/// on write), so an empty text is one empty line, as a blank context line is.
+/// Splits a stored quote into lines.
 fn split_lines(text: &str) -> Vec<String> {
     text.split('\n').map(str::to_owned).collect()
 }
 
 impl Store {
-    /// `thread`'s unsent review comments, by path, then line, then the order they were made.
+    /// Returns a thread's unsent review comments.
     pub fn review_drafts(&self, thread: &str) -> Result<Vec<ReviewDraft>> {
         let mut stmt = self.conn.prepare(
             "SELECT path, side, start_line, end_line, quoted, note, diff_base, created_at
@@ -75,7 +59,6 @@ impl Store {
         let mut out = Vec::new();
         for row in rows {
             let (path, side, start, end, quoted, note, diff_base, created_at) = row?;
-            // The schema's checks keep these in range; a row that is not is skipped, not guessed.
             let (Some(side), Ok(start_line), Ok(end_line)) =
                 (Side::parse(&side), u32::try_from(start), u32::try_from(end))
             else {
@@ -96,10 +79,7 @@ impl Store {
         Ok(out)
     }
 
-    /// Makes `drafts` the whole of `thread`'s unsent review, in one transaction: an empty list
-    /// deletes it (a review sent or discarded). Each draft is redacted before it is written. A
-    /// draft with no line (a start of 0, an end before its start, or no quoted line) refuses the
-    /// whole write.
+    /// Replaces a thread's unsent review with `drafts` in one transaction.
     pub fn replace_review_drafts(&self, thread: &str, drafts: &[ReviewDraft]) -> Result<()> {
         if let Some(bad) = drafts
             .iter()
@@ -179,7 +159,6 @@ mod tests {
         assert_eq!(back[1].quoted.len(), 2, "still two lines");
         assert_eq!(back[1].quoted[1], " x");
         assert_eq!((back[1].start_line, back[1].end_line), (3, 4));
-        // Nothing of the secret was written, in the quote or the note.
         let raw: String = s
             .conn
             .query_row(
@@ -196,7 +175,6 @@ mod tests {
             "what was kept is the redacted draft"
         );
 
-        // A second write replaces the list; an empty one deletes it.
         s.replace_review_drafts(&t, &[removed.clone()])
             .expect("write");
         assert_eq!(s.review_drafts(&t).expect("read"), vec![removed]);
@@ -250,7 +228,6 @@ mod tests {
             s.replace_review_drafts(&t, std::slice::from_ref(&one))
                 .expect("write");
             assert_eq!(s.review_drafts(&t).expect("read")[0].quoted, vec![blank]);
-            // And so it is still found in the diff it was made on.
             let chunk = format!("@@ -4 +4 @@\n{blank}\n");
             let found = crate::diff::anchor(&chunk, Side::New, 4, 4, &one.redacted().quoted);
             assert_eq!(found.located, agent_core::review::Located::Exact);

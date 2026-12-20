@@ -1,18 +1,9 @@
-//! What a window resize costs a chat thread on the CPU: layout, and layout plus building the
-//! render nodes, at widths new to GTK's caches, by how many rows are materialised and how many
-//! other threads are open. `make bench T=resize_cost`.
-//!
-//! Measured 2026-10-17 (Xvfb): before a thread's rows have ever been laid out, a layout of 150 rows
-//! costs ~50 ms, all of it one-off style and shaping work. Once shown, a resize of 150 rows costs
-//! ~1–7 ms of layout and ~1 ms more for its render nodes. Hidden threads (each shown once first, as
-//! in the app) add nothing: `AdwTabView` lays out only the visible page.
-
 use super::tests::{native_init, pump_until, StubBackend};
 use super::*;
 use agent_core::event::{ItemKind, ItemStatus, StreamKind};
 use std::time::{Duration, Instant};
 
-/// Iterates the main loop for `ms`: idle fills and the window's own frames run.
+/// Iterates the main loop for `ms` milliseconds.
 fn pump_for(ctx: &glib::MainContext, ms: u64) {
     let until = Instant::now() + Duration::from_millis(ms);
     pump_until(ctx, || Instant::now() > until);
@@ -22,7 +13,7 @@ const PARA: &str = "The transcript keeps every materialised row as a real widget
 change re-wraps every paragraph in it. This sentence is long enough to wrap a few times at the \
 usual column width, like a real assistant reply does, with `inline code` and **bold** words.";
 
-/// A thread of `n` items with wrapping replies, as a real one has.
+/// Builds a thread of `n` items with wrapping replies.
 fn history(n: usize) -> Vec<Envelope> {
     let mut out = Vec::new();
     for i in 0..n {
@@ -53,9 +44,7 @@ fn chat(n: usize) -> ChatView {
     view
 }
 
-/// Mean time (ms) to lay `content` out at each of `widths`: what a resize frame does to it
-/// (Xvfb has no window manager, so the window itself cannot be resized). Each width is new to
-/// GTK's measure cache, as during a drag.
+/// Returns the mean time in milliseconds to lay `content` out at each width.
 fn layout_cost(content: &gtk4::Widget, widths: &[i32]) -> f64 {
     let started = Instant::now();
     for &w in widths {
@@ -66,8 +55,6 @@ fn layout_cost(content: &gtk4::Widget, widths: &[i32]) -> f64 {
     started.elapsed().as_secs_f64() * 1000.0 / widths.len() as f64
 }
 
-/// Sweeps from one base before widths repeat. GTK caches only a few sizes per widget, so a width
-/// last used a whole cycle (160 layouts) ago is a miss again: any number of sweeps is fine.
 const SWEEPS: i32 = 16;
 
 thread_local! {
@@ -75,26 +62,23 @@ thread_local! {
     static WIDE: Cell<i32> = const { Cell::new(0) };
 }
 
-/// 10 widths from `base`, interleaved with the other sweeps', so none is in any widget's
-/// measure cache (as during a drag).
+/// Returns 10 fresh widths from `base`.
 fn fresh(base: i32, sweep: &'static std::thread::LocalKey<Cell<i32>>) -> Vec<i32> {
     let k = sweep.with(|s| s.replace(s.get() + 1)) % SWEEPS;
     (0..10).map(|i| base + i * SWEEPS + k).collect()
 }
 
-/// Widths inside the transcript's clamp (700–860 px): every step re-wraps the column.
+/// Returns widths inside the transcript's clamp.
 fn narrow() -> Vec<i32> {
     fresh(700, &NARROW)
 }
 
-/// Widths above the clamp's 908 px: the column keeps its width.
+/// Returns widths above the transcript's clamp.
 fn wide() -> Vec<i32> {
     fresh(1300, &WIDE)
 }
 
-/// Mean time (ms) to lay `content` out at each of `widths` and build its render nodes: the CPU
-/// half of a resize frame (the GPU only rasterises the nodes afterwards). After a resize every
-/// widget's cached node is stale, as here.
+/// Returns the mean time in milliseconds to lay out and build render nodes at each width.
 fn frame_cost(content: &gtk4::Widget, widths: &[i32]) -> f64 {
     let paintable = gtk4::WidgetPaintable::new(Some(content));
     let started = Instant::now();
@@ -124,7 +108,6 @@ fn report(label: &str, content: &impl IsA<gtk4::Widget>) {
 fn resize_cost_of_long_threads() {
     use adw::prelude::AdwWindowExt;
     let ctx = native_init();
-    // The window of rows built and laid out at least once, as a thread the user has looked at.
     let shown = |view: &ChatView, n: usize| {
         let inner = view.inner().expect("inner");
         let want = n.min(transcript::WINDOW);
@@ -147,8 +130,6 @@ fn resize_cost_of_long_threads() {
         let rows = shown(&view, n);
         report(&format!("{n} items, {rows} rows"), &tabs);
         if n == 150 {
-            // Laid out at these widths' neighbours by now: GTK's style and Pango's shaping are
-            // cached, as during a drag. The baseline for the hidden threads below.
             report("150 rows, laid out before", &tabs);
             for hidden in 1..=3 {
                 let other = chat(150);
@@ -164,10 +145,7 @@ fn resize_cost_of_long_threads() {
     }
 }
 
-/// Envelopes of `turns` live turns from `start`: each a prompt, a streamed reply, two tool steps
-/// and a closing reply (6 top-level items). Every 10th turn also starts a sub-agent with
-/// `children` steps, one of them a nested sub-agent with 10 steps of its own. Every 20th step
-/// (5%) never completes, as a step whose completion was lost.
+/// Builds envelopes of live turns starting at `start`.
 fn live_turns(start: usize, turns: usize, children: usize) -> Vec<Envelope> {
     let mut out = Vec::new();
     let mut steps = 0usize;
@@ -219,7 +197,6 @@ fn live_turns(start: usize, turns: usize, children: usize) -> Vec<Envelope> {
                 None,
                 None,
             ));
-            // Streamed in pieces, as a live reply is.
             for chunk in PARA.split_inclusive(". ") {
                 out.push(Envelope::delta(&id, StreamKind::Assistant, chunk));
             }
@@ -287,8 +264,7 @@ fn live_turns(start: usize, turns: usize, children: usize) -> Vec<Envelope> {
     out
 }
 
-/// Applies `envs` one at a time, as a live session does, running the main loop between bursts
-/// (idle flushes and frames run as they would). Milliseconds spent in `ChatView::apply`.
+/// Applies `envs` one at a time and returns the milliseconds spent in `ChatView::apply`.
 fn feed(ctx: &glib::MainContext, view: &ChatView, envs: &[Envelope]) -> f64 {
     let mut spent = Duration::ZERO;
     for burst in envs.chunks(20) {
@@ -302,19 +278,7 @@ fn feed(ctx: &glib::MainContext, view: &ChatView, envs: &[Envelope]) -> f64 {
     spent.as_secs_f64() * 1000.0
 }
 
-/// What a live session costs a resize, against a replay of the same envelopes.
-///
-/// Measured 2026-10-23 (Xvfb, measure profile), M = steps per sub-agent, rows nested included,
-/// layout / layout+snapshot ms at narrow widths, before and after bounding the live transcript:
-///
-/// | M   | live rows   | live resize        | jumped +300 rows | jumped resize       |
-/// |-----|-------------|--------------------|------------------|---------------------|
-/// | 0   | 205 → 205   | 1.9 / 1.8 → 1.5 / 1.8 | 460 → 460     | 3.0 / 4.1 → 2.7 / 4.3 |
-/// | 50  | 449 → 405   | 2.5 / 5.5 → 2.3 / 4.8 | 1009 → 600    | 4.8 / 13.8 → 2.3 / 7.4 |
-/// | 300 | 1449 → 365  | 6.2 / 21.1 → 2.0 / 3.9 | 3259 → 600   | 21.9 / 57.7 → 2.4 / 6.7 |
-///
-/// At M = 300, applying the 7775 envelopes took 7.1 s → 5.3 s, and the 300 items after the jump
-/// 7.2 s → 2.7 s; a replay builds 1083 → 270 rows.
+/// Measures what a live session costs a resize against a replay.
 #[test]
 #[ignore = "a measurement: prints costs, asserts nothing (make bench T=resize_cost_of_live_sessions)"]
 fn resize_cost_of_live_sessions() {
@@ -335,7 +299,6 @@ fn resize_cost_of_live_sessions() {
         window.set_content(Some(&tabs));
         window.present();
 
-        // Live: every envelope through `apply`, with an agent alive behind the view.
         let view = ChatView::new(StubBackend::new(Driver::Claude));
         let page = tabs.append(&view);
         tabs.set_selected_page(&page);
@@ -350,7 +313,6 @@ fn resize_cost_of_live_sessions() {
         );
         report(&format!("M={children:3} live, resize"), &tabs);
 
-        // Not following: a jump to an old card, 300 more items arrive, then back to the end.
         let old = {
             let model = inner.model.borrow();
             let order = model.order();
@@ -373,7 +335,6 @@ fn resize_cost_of_live_sessions() {
         tabs.close_page(&page);
         pump_for(&ctx, 200);
 
-        // Replay: the same envelopes as a thread opened from history.
         let replayed = ChatView::new(StubBackend::new(Driver::Claude));
         let started = Instant::now();
         replayed.replay(&envs);
@@ -395,8 +356,7 @@ fn resize_cost_of_live_sessions() {
     }
 }
 
-/// Nanoseconds the calling thread has run on a CPU (`/proc/thread-self/schedstat`'s first
-/// field): the test thread, which is the one GTK runs on here. 0 when unreadable.
+/// Returns the nanoseconds the calling thread has run on a CPU.
 fn gtk_thread_cpu_ns() -> u64 {
     std::fs::read_to_string("/proc/thread-self/schedstat")
         .ok()
@@ -404,8 +364,7 @@ fn gtk_thread_cpu_ns() -> u64 {
         .unwrap_or(0)
 }
 
-/// How long (ms) the first frame after `action` took, from before-paint to after-paint: style
-/// validation, layout and snapshot of whatever `action` invalidated.
+/// Returns the milliseconds the first frame after `action` took.
 fn frame_after(ctx: &glib::MainContext, window: &gtk4::Window, action: impl FnOnce()) -> f64 {
     let clock = window.frame_clock().expect("mapped");
     let started = Rc::new(Cell::new(None::<Instant>));
@@ -426,9 +385,7 @@ fn frame_after(ctx: &glib::MainContext, window: &gtk4::Window, action: impl FnOn
     took.get().map_or(f64::NAN, |d| d.as_secs_f64() * 1000.0)
 }
 
-/// Mean ms per frame spent in each frame-clock phase over `ms` of idling: (update — ticks and
-/// style —, layout, paint). Each handler is connected after GTK's own, so it runs at the end of
-/// its phase.
+/// Returns the mean milliseconds per frame in each frame-clock phase.
 fn idle_phases(ctx: &glib::MainContext, window: &gtk4::Window, ms: u64) -> (f64, f64, f64, u64) {
     let clock = window.frame_clock().expect("mapped");
     let marks = Rc::new(RefCell::new((None::<Instant>, [Duration::ZERO; 3], 0u64)));
@@ -466,14 +423,12 @@ fn idle_phases(ctx: &glib::MainContext, window: &gtk4::Window, ms: u64) -> (f64,
     (per(spent[0]), per(spent[1]), per(spent[2]), frames)
 }
 
-/// What open threads cost while nothing happens in them, and when the window's style changes
-/// (focus in and out restyles every widget that tracks `:backdrop`).
+/// Measures what open threads cost while idle and on style changes.
 #[test]
 #[ignore = "a measurement: prints costs, asserts nothing (make bench T=idle_cost)"]
 fn idle_cost_of_open_threads() {
     use adw::prelude::AdwWindowExt;
     let ctx = native_init();
-    // 1 again last: a cost that stays is the run's (earlier windows), not the threads'.
     for threads in [1usize, 4, 8, 1] {
         let tabs = adw::TabView::new();
         let window = adw::Window::new();
@@ -499,7 +454,6 @@ fn idle_cost_of_open_threads() {
                 .map(|(_, inner)| inner.transcript.tick_count())
                 .sum()
         };
-        // (settles, moves) of the shown thread's transcript and of all the hidden ones.
         let settles = || {
             let of = |v: &[(ChatView, Rc<Inner>)]| {
                 v.iter().fold((0, 0), |(s, m), (_, inner)| {
@@ -544,7 +498,6 @@ fn idle_cost_of_open_threads() {
             "{threads} thread(s) open, 1 shown: idle {frames:5.1} frames/s, hidden ticks {ticks:6.1}/s, \
              main thread {cpu:5.1}% CPU | backdrop frame {backdrop:6.2} ms, refocus frame {focus:6.2} ms"
         );
-        // The same style change with the hidden threads' views invisible, not just unmapped.
         for (view, _) in &views[1..] {
             view.set_visible(false);
         }

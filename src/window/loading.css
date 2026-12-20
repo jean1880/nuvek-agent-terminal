@@ -1,14 +1,5 @@
-/* Startup splash and loading skeletons (src/window/loading.rs). Colours follow the brand
-   chrome in main.rs; the dots use the agent accents of the sidebar's thread dots. */
 
-/* ---------------------------------------------------------------- splash */
 
-/* The splash is a short sequence (about 2 s), then idles:
-     0–700 ms    the chat bubble bubbles up from below, overshoots and settles, then floats;
-     700–1000 ms the three cursor dots pop in, one after another;
-     from 1.1 s  the dots bounce in turn, a slow typing wave;
-     900–1600 ms the app's name folds down out of the bubble's bottom edge;
-     about 1.8 s the status line fades in, only worth reading if the wait goes on. */
 
 @keyframes splash-bubble-up {
     0% { opacity: 0; transform: translateY(48px) scale(0.55); }
@@ -25,7 +16,6 @@
     70% { opacity: 1; transform: scale(1.35); }
     100% { opacity: 1; transform: none; }
 }
-/* One bounce per dot per cycle; the delays below stagger them into a wave. */
 @keyframes splash-dot-bounce {
     0% { transform: none; }
     15% { transform: translateY(-9px) scale(1.12, 0.92); }
@@ -33,7 +23,6 @@
     40% { transform: none; }
     100% { transform: none; }
 }
-/* Hinged at its top edge, the name swings down from flat under the bubble to face the user. */
 @keyframes splash-fold-down {
     0% { opacity: 0; transform: perspective(420px) rotateX(-92deg); }
     60% { opacity: 1; transform: perspective(420px) rotateX(12deg); }
@@ -68,8 +57,6 @@
                splash-dot-bounce 1800ms ease-in-out 1400ms infinite;
 }
 
-/* Sizes relative to the window's, so the app's text scale reaches them (22pt and 10pt at the
-   default 11pt text). */
 label.splash-name {
     font-size: 200%;
     font-weight: 800;
@@ -84,7 +71,6 @@ label.splash-status {
     animation: splash-fade 600ms ease-out 1800ms both;
 }
 
-/* ---------------------------------------------------------------- skeletons */
 
 @keyframes bone-pulse {
     from { opacity: 1; }
@@ -96,7 +82,6 @@ label.splash-status {
     border-radius: 6px;
     animation: bone-pulse 900ms ease-in-out infinite alternate both;
 }
-/* Staggered so the shimmer travels down the page. */
 .bone-d1 { animation-delay: 150ms; }
 .bone-d2 { animation-delay: 300ms; }
 .bone-d3 { animation-delay: 450ms; }
@@ -119,7 +104,6 @@ label.splash-status {
     border: 1px solid @at_border_strong;
 }
 
-/* The chat view's header strip, in its padding and colours. */
 .skeleton-thread-header {
     padding: 8px 16px;
     min-height: 32px;
@@ -130,13 +114,11 @@ label.splash-status {
     background-color: @at_bg;
 }
 
-/* Nothing loading any more (a read that failed): still, so it does not promise progress. */
 .skeleton-idle .bone {
     animation: none;
     opacity: 0.5;
 }
 
-/* What replaces a skeleton fades into the space it held. */
 .loaded-in {
     animation: splash-fade 200ms ease-out both;
 }

@@ -1,14 +1,3 @@
-//! SQLite store for the app-owned transcript.
-//!
-//! The app owns the thread: native agent sessions are only references
-//! (`provider_threads.native_id`). One app thread may span several provider
-//! threads after a model switch or a hand-off. Events are an append-only log of
-//! [`agent_core::event::Envelope`]s, scrubbed with [`agent_core::redact::redact`]
-//! before they touch disk.
-//!
-//! `rusqlite` is built with `bundled`, so the single shipped binary carries its
-//! own SQLite and needs no runtime library.
-
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -57,8 +46,6 @@ pub use search::{
 };
 pub use spend::{local_day, SpendData, SPEND_COST_FROM_KEY};
 
-/// A store write (an append, a batch, a checkpoint) slower than this is logged as a warning with
-/// its kind and duration: one frame at 60 Hz.
 pub const SLOW_WRITE: Duration = Duration::from_millis(16);
 
 /// Identifier of an app thread (a UUID string).
@@ -66,66 +53,50 @@ pub type ThreadId = String;
 /// Identifier of a provider thread (a UUID string).
 pub type ProviderThreadId = String;
 
-/// How long a writer waits on another connection's lock before failing.
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Schema version this build writes. Bump it and add a step to [`migrate`]. An existing store is
-/// only ever upgraded by the preflight (`preflight::run`), after a verified backup.
 const SCHEMA_VERSION: i64 = 13;
-/// `PRAGMA synchronous = FULL`: a durable control write's level.
 const SYNC_FULL: i64 = 2;
-/// [`Store::meta`] key of the native sessions whose threads the user deleted (JSON list of
-/// `driver:native_id`).
 const DISMISSED_KEY: &str = "dismissed_natives";
-/// [`Store::meta`] key of the folders of deleted threads (JSON list of paths, each once).
 const FORGOTTEN_FOLDERS_KEY: &str = "thread_folders_forgotten";
-/// Where an unreadable [`FORGOTTEN_FOLDERS_KEY`] value is kept, rather than overwritten.
 const FORGOTTEN_FOLDERS_BACKUP_KEY: &str = "thread_folders_forgotten.unreadable";
-/// Most folders [`Store::forgotten_folders`] keeps (the newest).
 const MAX_FORGOTTEN_FOLDERS: usize = 1000;
 
-/// The recovery metadata for a thread whose first prompt has not been sent.
+/// Returns the meta key for a thread's pending first prompt.
 pub fn pending_prompt_key(thread: &str) -> String {
     format!("pending_prompt:{thread}")
 }
 
-/// The [`Store::meta`] key of the profile id a thread was opened with (see
-/// [`ThreadAttributes::profile_id`]).
+/// Returns the meta key of the profile id a thread was opened with.
 pub fn thread_profile_key(thread: &str) -> String {
     format!("thread_profile:{thread}")
 }
 
-/// The [`Store::meta`] key of the worktree a thread was opened in, as JSON (see
-/// [`ThreadAttributes::worktree`]).
+/// Returns the meta key of the worktree a thread was opened in.
 pub fn thread_worktree_key(thread: &str) -> String {
     format!("thread_worktree:{thread}")
 }
 
-/// The [`Store::meta`] key of the fork point a forked thread came from, as JSON (see
-/// [`ThreadAttributes::fork`]).
+/// Returns the meta key of the fork point a forked thread came from.
 pub fn thread_fork_key(thread: &str) -> String {
     format!("{THREAD_FORK_PREFIX}{thread}")
 }
 
-/// What every [`thread_fork_key`] starts with.
 const THREAD_FORK_PREFIX: &str = "thread_fork:";
 
-/// The [`Store::meta`] key of the last event seq of a thread when the user dismissed its error
-/// mark ([`Store::dismiss_error`]): only events after it can mark the thread again.
+/// Returns the meta key of the last event seq when a thread's error mark was dismissed.
 pub fn thread_error_dismissed_key(thread: &str) -> String {
     format!("{THREAD_ERROR_DISMISSED_PREFIX}{thread}")
 }
 
-/// What every [`thread_error_dismissed_key`] starts with; the summary query builds the key from it.
 const THREAD_ERROR_DISMISSED_PREFIX: &str = "thread_error_dismissed:";
 
-/// The [`Store::meta`] key of the images the user took off a thread's Images page, as a JSON list
-/// of the strings the view makes ([`Store::dismissed_images`]).
+/// Returns the meta key of the images taken off a thread's Images page.
 pub fn thread_dismissed_images_key(thread: &str) -> String {
     format!("thread_dismissed_images:{thread}")
 }
 
-/// Every per-thread [`Store::meta`] key: what deleting a thread removes with it.
+/// Returns every per-thread meta key.
 fn thread_meta_keys(thread: &str) -> [String; 7] {
     [
         pending_prompt_key(thread),
@@ -139,46 +110,31 @@ fn thread_meta_keys(thread: &str) -> [String; 7] {
 }
 const MAX_DISMISSED_NATIVES: usize = 500;
 
-/// What a thread was opened with, beside its rows: kept in [`Store::meta`] (no schema change, so
-/// an older build still opens the store and ignores them).
+/// What a thread was opened with, beside its rows.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ThreadAttributes {
-    /// The id of the profile the user chose for the thread (`Profile::id`). Honoured only while
-    /// that profile still runs the thread's current agent; else the agent's default profile.
     pub profile_id: Option<String>,
-    /// The worktree the thread was opened in (New Thread in Isolated Git Worktree).
     pub worktree: Option<crate::worktree::WorktreeInfo>,
-    /// Where the thread was forked from (Fork thread, `/fork`): only a fork has one, never a
-    /// compaction, a continuation or a switch.
     pub fork: Option<agent_core::fork_compare::ForkLink>,
 }
 
-/// A thread's provider thread, written with it by [`Store::create_thread_record`].
+/// A thread's provider thread, written with it.
 #[derive(Debug, Clone)]
 pub struct ProviderRecord<'a> {
-    /// Made beforehand ([`Store::new_id`]), or `None` for a fresh one.
     pub id: Option<&'a str>,
     pub driver: &'a str,
-    /// `None`: the agent's own default (stored as `"default"`, the one sentinel).
     pub model: Option<&'a str>,
-    /// The agent's own session the thread holds (a resumed or listed one).
     pub native_id: Option<&'a str>,
 }
 
-/// Everything a new thread is created with, in one unit ([`Store::create_thread_record`]).
+/// Everything a new thread is created with, in one unit.
 #[derive(Debug, Clone)]
 pub struct ThreadRecord<'a> {
-    /// Made beforehand ([`Store::new_id`]): a write queued to the writer knows its id.
     pub id: &'a str,
     pub cwd: &'a str,
     pub title: Option<&'a str>,
-    /// When it sorts (epoch milliseconds): an existing session's own time. `None`: now.
     pub at_ms: Option<i64>,
-    /// Its agent, made active. `None` for a delegated child's backing thread, whose provider
-    /// thread is added when its process is prepared.
     pub provider: Option<ProviderRecord<'a>>,
-    /// Stored after the rows, under the provider thread (scrubbed like any event): the mode the
-    /// user chose, a handoff it carries.
     pub events: Vec<Envelope>,
     pub attributes: ThreadAttributes,
 }
@@ -197,14 +153,11 @@ impl<'a> ThreadRecord<'a> {
     }
 }
 
-/// What [`Store::create_native_thread`] found or made for an agent's native session.
+/// What was found or made for an agent's native session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeThread {
-    /// A new thread was made for it.
     Created,
-    /// A visible thread already holds it: open that one, never a duplicate.
     Existing(ThreadId),
-    /// A supervised child's hidden backing thread holds it: never surfaced as a thread.
     Supervised,
 }
 
@@ -213,27 +166,14 @@ pub enum StoreError {
     Sqlite(rusqlite::Error),
     Io(std::io::Error),
     Json(serde_json::Error),
-    /// The thread or provider thread does not exist.
     NotFound(String),
-    /// The database was written by a newer build.
-    SchemaTooNew {
-        found: i64,
-        supported: i64,
-    },
-    /// The store writer thread has stopped (or never started): the write was not queued.
+    SchemaTooNew { found: i64, supported: i64 },
     WriterGone,
-    /// The store writer's queue is full: the write was refused (counted and shown).
     Overloaded,
-    /// The store writer did not catch up in time: a read that needs it was not made.
     Behind,
-    /// SQLite rolled the transaction back on its own (disk full, I/O error, …).
     TransactionLost,
-    /// A store job failed (its own error, as text): what the writer's batch saw of it.
     Failed(String),
-    /// The schema upgrade (its backup, lock or migration) was refused; the schema is untouched.
     Upgrade(String),
-    /// A durable control write could not switch `synchronous` (to FULL before, or back after):
-    /// the operation is refused. "committed" in the text says the restore failed after the commit.
     Durability(String),
 }
 
@@ -294,7 +234,7 @@ impl From<serde_json::Error> for StoreError {
 pub type Result<T> = std::result::Result<T, StoreError>;
 
 impl StoreError {
-    /// Another connection held the database past the busy timeout.
+    /// Returns whether another connection held the database past the busy timeout.
     pub fn is_busy(&self) -> bool {
         matches!(
             self.sqlite_code(),
@@ -302,7 +242,7 @@ impl StoreError {
         )
     }
 
-    /// The file is damaged, or is not a database at all.
+    /// Returns whether the file is damaged or not a database.
     pub fn is_corrupt(&self) -> bool {
         matches!(
             self.sqlite_code(),
@@ -325,38 +265,22 @@ pub struct ThreadSummary {
     pub title: String,
     pub cwd: String,
     pub updated_at: i64,
-    /// Driver of the active (else most recent) provider thread.
     pub driver: Option<String>,
     pub model: Option<String>,
-    /// True when events arrived after the last [`Store::mark_read`].
     pub unread: bool,
-    /// Hidden from the default list ([`Store::list_threads`] with `include_archived` false).
     pub archived: bool,
-    /// A pinned thread's place among the pinned (0 is first); `None` when not pinned.
     pub pin_rank: Option<i64>,
-    /// The user's tags for the thread, sorted ([`Store::set_tags`]).
     pub tags: Vec<String>,
-    /// Whether the thread's work ended on an error since the user last dismissed one
-    /// ([`agent_core::thread_error`], [`Store::dismiss_error`]).
     pub error: agent_core::thread_error::ErrorMark,
-    /// For a delegation root's thread: how many messages from its workers no read or wait of
-    /// the root has shown it yet (`presented_at` unset; every delivery state counts, as the
-    /// root's mailbox page lists them all). Not acknowledgement: roots rarely acknowledge, so
-    /// that count would stay up on every root that ever delegated. Read from the stored
-    /// messages, never stored itself; 0 for any other thread.
     pub unread_reports: u32,
 }
 
-/// [`Store::meta`] key of the tags' colours: a JSON object from tag to colour token
-/// ([`agent_core::thread_tag::TagColour::key`]).
 pub const TAG_COLOURS_KEY: &str = "tag_colours";
 
-/// What [`Store::ensure_search_fts`] found.
+/// What the search index check found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SearchIndex {
-    /// The full-text index and its triggers exist.
     Ready,
-    /// This SQLite has no FTS5 (its error, as text): the store works on without search.
     Unavailable(String),
 }
 
@@ -370,73 +294,47 @@ pub struct ProviderThread {
     pub native_id: Option<String>,
 }
 
-/// One stored event and the agent it came from ([`Store::events_by_agent`]).
+/// One stored event and the agent it came from.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredEvent {
     pub seq: i64,
-    /// The driver key (`claude`, `agy`, …) of the provider thread it was stored under, when known.
     pub driver: Option<String>,
     pub envelope: Envelope,
 }
 
-/// A transcript item with its final text, free of `agent_core` types so the
-/// hand-off budget can consume it directly.
+/// A transcript item with its final text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptMessage {
-    /// `user`, `assistant` or `tool`.
     pub role: String,
-    /// The `ItemKind` in snake case (`user_message`, `command`, …).
     pub kind: String,
     pub text: String,
     pub item_id: String,
-    /// `open` until the item completes, then `completed`, `failed`,
-    /// `declined` or `interrupted`.
     pub status: String,
-    /// A tool item's title in the shared card grammar (`Run cargo test`, `Edit src/lib.rs`),
-    /// read from its structured or streamed input: what a hand-off says the tool did, output
-    /// or none. Empty for every other item.
     pub title: String,
 }
 
-/// `role` of the [`TranscriptMessage`] that carries a thread's inherited context.
 pub const INHERITED_ROLE: &str = "inherited";
 
-/// `role` and `kind` of the [`TranscriptMessage`] a notice becomes ([`FoldOptions::keep_notices`]).
-/// The item id prefix of a turn's changes notice in a folded transcript.
 const TURN_CHANGES_PREFIX: &str = "changes:";
 
 pub const NOTICE_ROLE: &str = "notice";
 
-/// What [`Store::transcript_items`] keeps of a thread. The default is what a hand-off reads:
-/// the model's private thinking and the app's own notices stay out.
+/// What a transcript read keeps of a thread.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct FoldOptions {
-    /// Keep `reasoning` items, with the text of their reasoning stream.
     pub keep_reasoning: bool,
-    /// Keep each notice as an item of [`NOTICE_ROLE`], in event order, its id `notice:<seq>`.
     pub keep_notices: bool,
 }
 
-/// A [`TranscriptMessage`] and where it came from: what a search index, an export or a
-/// comparison of forked threads needs to point back at the stored events.
+/// A transcript message and where it came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptItem {
-    /// The folded item: its id, role, kind, text, status and title.
     pub message: TranscriptMessage,
-    /// The driver key (`claude`, `agy`, …) of the provider thread the item's first event was
-    /// stored under; `None` when that event had none (an inherited seed's, say), or its provider
-    /// thread is gone. A caller falls back to the thread's current agent.
     pub agent: Option<String>,
-    /// The sequence number of the first event that made the item. An item made only by a held
-    /// stream (text not yet stored: [`HELD_PLACEHOLDER`]) has no such event: it carries the last
-    /// sequence number read (0 on a thread with no events), which points at no event of its own.
     pub first_seq: i64,
 }
 
-/// `$XDG_STATE_HOME/agent-terminal/threads.db`, falling back to
-/// `~/.local/state/agent-terminal/threads.db`. Takes the environment values so
-/// tests never read the real home. Empty and relative `xdg_state_home` values
-/// are ignored, as the XDG spec requires.
+/// Returns the default path of the thread database.
 pub fn default_path(xdg_state_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
     let base = match xdg_state_home.filter(|v| Path::new(v).is_absolute()) {
         Some(xdg) => PathBuf::from(xdg),
@@ -447,25 +345,13 @@ pub fn default_path(xdg_state_home: Option<&str>, home: Option<&str>) -> Option<
     Some(base.join("agent-terminal").join("threads.db"))
 }
 
-/// Masks secrets in every string of an envelope (`raw` included) before it is
-/// persisted.
-///
-/// A string under a sensitive key (`api_key`, `password`, …) is masked whole,
-/// as its key alone marks it secret; every other string goes through the
-/// pattern redaction.
-///
-/// Ceiling: redaction is per envelope, so a token split across two streaming
-/// deltas is not recognized here. [`Store::append_event`] closes that gap: a
-/// delta's text first passes the stream gate (`DeltaStreams`), which withholds
-/// what cannot yet be judged whole, and the item's rows are healed again when
-/// it completes or snapshots (see `heal_split_deltas`).
+/// Masks secrets in every string of an envelope before it is persisted.
 pub fn scrub_envelope(env: Envelope) -> Result<Envelope> {
     let value = serde_json::to_value(&env)?;
     Ok(serde_json::from_value(scrub_value(None, value))?)
 }
 
-/// Tests inject panics on purpose; their messages would bury real failures. Silences only those
-/// (by message), leaving every other panic report as it was.
+/// Silences the panic reports of injected test panics.
 #[cfg(test)]
 pub(crate) fn quiet_injected_panics() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -485,13 +371,9 @@ pub(crate) fn quiet_injected_panics() {
     });
 }
 
-/// The largest native frame kept in an event's `raw`. An unparsed line can carry a whole image
-/// as base64 (Claude repeats a read image in `tool_use_result`), which is neither text worth
-/// redacting nor worth keeping.
 pub const RAW_CAP: usize = 256 * 1024;
 
-/// `env` with its `raw` frame replaced by a size marker when that frame is over [`RAW_CAP`];
-/// `None` when it is kept as it is.
+/// Returns `env` with an over-cap `raw` frame replaced by a size marker.
 fn raw_over_cap(env: &Envelope) -> Option<Envelope> {
     let raw = env.raw.as_ref()?;
     let size = serde_json::to_string(raw).map_or(usize::MAX, |s| s.len());
@@ -502,8 +384,7 @@ fn raw_over_cap(env: &Envelope) -> Option<Envelope> {
     })
 }
 
-/// The event's wire name (`content_delta`, `item_completed`, …), for logs. Encodes the event, so
-/// only call it off the hot path (a slow write already being reported).
+/// Returns the event's wire name, for logs.
 pub fn event_kind(event: &Event) -> String {
     serde_json::to_value(event)
         .ok()
@@ -511,8 +392,7 @@ pub fn event_kind(event: &Event) -> String {
         .unwrap_or_else(|| "unknown".to_owned())
 }
 
-/// `key` is the name of the nearest enclosing object field; array elements
-/// inherit it, so `{"tokens": ["..."]}` is judged by "tokens".
+/// Scrubs a JSON value, judging strings by the nearest enclosing key.
 fn scrub_value(key: Option<&str>, v: Value) -> Value {
     match v {
         Value::String(s) => Value::String(agent_core::redact::structured::redact_text(key, &s)),
@@ -532,19 +412,13 @@ fn scrub_value(key: Option<&str>, v: Value) -> Value {
             }
             Value::Object(masked)
         }
-        // Token counts and capability flags are typed event fields too. Only a caller with
-        // configured credential values can distinguish secret numeric or boolean primitives.
         other => other,
     }
 }
 
-/// How far back, in global `seq` numbers from a thread's newest row, [`Store::heal_split_deltas`]
-/// searches (rows of other threads in that range count against it).
 const HEAL_WINDOW: i64 = 4000;
 
-/// A delta stream's key in the gate: its thread, its item (scrubbed, then bounded) and its
-/// stream. The thread is the store's own id; the item comes from the provider, so it is kept
-/// in a bounded form ([`bounded`]).
+/// A delta stream's key in the gate: thread, item and stream.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct GateKey {
     thread: String,
@@ -553,7 +427,7 @@ struct GateKey {
 }
 
 impl GateKey {
-    /// `item` is the scrubbed item id, as stored.
+    /// Builds a key from a thread, a scrubbed item id and a stream.
     fn new(thread: &str, item: &str, stream: StreamKind) -> Self {
         Self {
             thread: thread.to_owned(),
@@ -572,22 +446,17 @@ impl GateKey {
     }
 }
 
-/// What a stream still held when it ended: where it goes, and the text now safe to store.
+/// What a stream still held when it ended.
 #[derive(Debug)]
 struct StreamEnd {
     thread: String,
-    /// The bounded item id ([`GateKey::item`]).
     item: String,
     kind: StreamKind,
     text: String,
-    /// The `seq` of its last stored row (`None`: none was stored).
     last_seq: Option<i64>,
 }
 
-/// An open stream that holds text not yet published, as a hand-off read shows it
-/// ([`Store::transcript_messages`]): [`HELD_PLACEHOLDER`] after the stream's stored text, never
-/// the text itself. Keyed by item, not by row, so a write committed after the writer published
-/// it (a later delta of the same line) does not erase it.
+/// An open stream's held text, shown as a placeholder in a hand-off read.
 #[derive(Debug, Clone)]
 pub(crate) struct HeldText {
     thread: String,
@@ -595,32 +464,16 @@ pub(crate) struct HeldText {
     kind: StreamKind,
 }
 
-/// Every held text the store writer last published, per database (canonical path), for the
-/// app's other connections: a hand-off read after a barrier sees the writer's unfinished lines.
-/// Published at every barrier, a map of the open streams that hold something (no text): its
-/// cost is one walk over the open streams.
 static HELD: std::sync::Mutex<Vec<(PathBuf, Vec<HeldText>)>> = std::sync::Mutex::new(Vec::new());
 
-/// Longest line held whole. Past it (or past [`GATE_RETAINED_BYTES`] for all streams) the line
-/// loses its context: what is held unpublished is dropped and marked, and the rest of the line
-/// is masked ([`Mask`]), never judged on its own.
 const LINE_HARD_BYTES: usize = 1 << 20;
-/// Most bytes the sanitiser may hold for all the gate's streams together.
 const GATE_RETAINED_BYTES: usize = 32 << 20;
-/// Each stream's sanitiser budget: a line of [`LINE_HARD_BYTES`] and room to spare, so the
-/// sanitiser never overflows or seals one (the gate bounds lines itself, before it would).
 const SANITISER_STREAM_BYTES: usize = LINE_HARD_BYTES + DEFAULT_PER_STREAM_BYTES;
-/// Most raw text kept to rebuild a stream after a rollback. Past it (a PEM block that long),
-/// a rolled-back stream cannot be rebuilt and its line is masked whole instead.
 const REPLAY_CAP: usize = 256 * 1024;
-/// Shown in a hand-off read in place of the part of a line still being judged: never that
-/// text, redacted or not (`redact` leaves short values readable).
 pub(crate) const HELD_PLACEHOLDER: &str = "…";
-/// Most streams open at once; past it the least recently fed is ended (stored, redacted).
 const MAX_OPEN_STREAMS: usize = DEFAULT_MAX_STREAMS;
 
-/// `s` if it is short, else its start, length and a 128-bit digest: what the gate keeps of an
-/// id of any length. Deterministic, so every connection bounds an id the same way.
+/// Returns `s` if it is short, else its start, length and a digest.
 fn bounded(s: &str) -> String {
     if s.len() <= MAX_KEY_FIELD_BYTES {
         return s.to_owned();
@@ -640,7 +493,7 @@ fn bounded(s: &str) -> String {
     )
 }
 
-/// The largest char boundary of `s` at or below `i`.
+/// Returns the largest char boundary of `s` at or below `i`.
 fn floor_boundary(s: &str, i: usize) -> usize {
     let mut i = i.min(s.len());
     while !s.is_char_boundary(i) {
@@ -658,8 +511,7 @@ fn stream_label(stream: StreamKind) -> &'static str {
     }
 }
 
-/// A line whose start the gate never saw (see [`OpenStream::mask`]), masked whole: `****` and
-/// its last four characters, or `****` alone when it is short.
+/// Masks a line whole, keeping its last four characters.
 fn mask_line(line: &str) -> String {
     if line.is_empty() {
         return String::new();
@@ -671,31 +523,24 @@ fn mask_line(line: &str) -> String {
     format!("****{}", line.chars().skip(n - 4).collect::<String>())
 }
 
-/// Appended to a stream's text when it ends inside a PEM block, so a resumed stream knows its
-/// next text is the block's rest (see [`Mask::PemEnd`]).
 const PEM_CUT_MARK: &str = "[PEM BLOCK CUT]";
 
-/// Where a stream is in PEM blocks, followed on its raw text with the markers `redact` uses.
-/// It only says where the stream is: masking stays the sanitiser's.
+/// Where a stream is in PEM blocks.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum PemState {
     #[default]
     Outside,
-    /// Past `-----BEGIN `, looking for `-----END `.
     Block,
-    /// Past `-----END `, looking for the `-----` that closes it.
     BlockEnd,
 }
 
 #[derive(Debug, Clone, Default)]
 struct PemTrack {
     state: PemState,
-    /// The end of the text so far, as long as a marker's start could be in it.
     tail: String,
 }
 
 impl PemTrack {
-    // Built from pieces so no source line spells a PEM armour marker.
     const BEGIN: &'static str = concat!("-----BEG", "IN ");
     const END: &'static str = concat!("-----EN", "D ");
     const CLOSE: &'static str = "-----";
@@ -711,13 +556,12 @@ impl PemTrack {
         self.state != PemState::Outside
     }
 
-    /// Inside a block, or past what may be the start of `-----BEGIN `: what follows may be a
-    /// block's body.
+    /// Returns whether what follows may be a PEM block's body.
     fn might_be_inside(&self) -> bool {
         self.inside() || (1..Self::BEGIN.len()).any(|k| self.tail.ends_with(&Self::BEGIN[..k]))
     }
 
-    /// Follows `piece`; returns the offset in it just past the last block that closes in it.
+    /// Follows `piece` and returns the offset just past the last block that closes in it.
     fn advance(&mut self, piece: &str) -> Option<usize> {
         let carried = self.tail.len();
         let buf = format!("{}{piece}", self.tail);
@@ -747,18 +591,16 @@ impl PemTrack {
     }
 }
 
-/// The rest of a line being masked whole: only its length and last four characters are kept
-/// (what [`mask_line`] shows), so it holds no text and costs no room however long it runs.
+/// The rest of a line being masked whole.
 #[derive(Debug, Clone, Default)]
 struct LineMask {
     chars: usize,
     last: std::collections::VecDeque<char>,
-    /// PEM blocks in the masked text: one open at the line's end is masked to its end too.
     pem: PemTrack,
 }
 
 impl LineMask {
-    /// A mask continuing text whose PEM state is `pem`.
+    /// Builds a mask continuing text whose PEM state is `pem`.
     fn after(pem: &PemTrack) -> Self {
         Self {
             pem: pem.clone(),
@@ -777,7 +619,7 @@ impl LineMask {
         }
     }
 
-    /// The masked line so far, as [`mask_line`] would mask it.
+    /// Returns the masked line so far.
     fn masked(&self) -> String {
         match self.chars {
             0 => String::new(),
@@ -787,16 +629,10 @@ impl LineMask {
     }
 }
 
-/// How text is masked once a stream lost its redaction context (it ended and went on: a close,
-/// an eviction, a reused id, an import; a line too long to hold; a rollback it cannot be
-/// rebuilt from). What follows cannot be judged with what came before, and is never judged on
-/// its own: it is masked until the context is back.
+/// How text is masked once a stream lost its redaction context.
 #[derive(Debug, Clone)]
 enum Mask {
-    /// The rest of the current line, masked whole at its end.
     LineEnd(LineMask),
-    /// The rest of a PEM block, dropped up to and including its `-----END …-----`; then the
-    /// rest of that line, masked.
     PemEnd(PemTrack),
 }
 
@@ -804,24 +640,15 @@ enum Mask {
 #[derive(Debug, Clone)]
 struct OpenStream {
     kind: StreamKind,
-    /// The `seq` and stored text length of its last row.
     last_seq: Option<i64>,
     last_len: usize,
-    /// The raw text pushed since the sanitiser last held nothing for this stream, in the
-    /// pieces it was pushed in: replayed to rebuild the stream after a rollback. `None` past
-    /// [`REPLAY_CAP`].
     replay: Option<Vec<String>>,
     replay_bytes: usize,
-    /// The sanitiser holds something for this stream.
     has_state: bool,
-    /// Raw bytes of the current line, and what of it was published.
     line_len: usize,
     line_out: String,
-    /// Where the stream's raw text is in PEM blocks (no cut is made inside one).
     pem: PemTrack,
-    /// The stream lost its context and masks what follows (see [`Mask`]).
     mask: Option<Mask>,
-    /// When it was last fed (for eviction).
     touched: u64,
 }
 
@@ -842,7 +669,7 @@ impl OpenStream {
         }
     }
 
-    /// The sanitiser holds nothing for the stream from here on. Large buffers are given back.
+    /// Releases what the sanitiser holds for the stream.
     fn clean(&mut self) {
         self.has_state = false;
         self.replay = Some(Vec::new());
@@ -853,14 +680,13 @@ impl OpenStream {
         self.pem = PemTrack::default();
     }
 
-    /// The current line's raw text, when the stream still has it all.
+    /// Returns the current line's raw text, when the stream still has it all.
     fn line_raw(&self) -> Option<String> {
         let raw = self.replay.as_ref()?.concat();
         Some(raw.rsplit('\n').next().unwrap_or("").to_owned())
     }
 
-    /// Whether everything the line holds is published (no rule's judgement still open): a
-    /// safe place to cut it.
+    /// Returns whether everything the line holds is published.
     fn settled(&self) -> bool {
         if !self.has_state {
             return true;
@@ -872,63 +698,20 @@ impl OpenStream {
             .is_some_and(|line| redact(&line) == self.line_out)
     }
 
-    /// Whether the stream holds text not yet published (a hand-off read shows
-    /// [`HELD_PLACEHOLDER`] for it: never that text, redacted or not).
+    /// Returns whether the stream holds text not yet published.
     fn holds(&self) -> bool {
         self.mask.is_some() || !self.settled()
     }
 }
 
-/// The gate every streamed delta's text passes before it is scrubbed and stored.
-///
-/// Scrubbing delta by delta masks a secret split across deltas piece by piece: a first part
-/// masked alone (`ghp_…` → `****mnop`) leaves the rest of the token plain, and no later join of
-/// the stored rows can see it again. So each `(thread, item, stream)` goes through
-/// [`StreamSanitiser`]: a row holds only text whose redaction can no longer change, and the
-/// rest is withheld, in memory only, until the stream can be judged whole. When the item
-/// completes, its text is whole and what its streams held is judged and appended to their last
-/// rows. A snapshot restarts the stream from its text, which is the context of the deltas
-/// after it. A deleted thread's streams are cancelled.
-///
-/// **Fail-closed where context is lost.** Whenever a stream loses its redaction context, what
-/// follows is masked until the context is back, never judged on its own ([`Mask`]): the rest of
-/// the current line, and if the context was inside a PEM block, everything up to and including
-/// its `-----END …-----`. Context is lost when:
-/// - a stream ends but may go on (a turn's or session's end, a closed thread or store, an
-///   eviction, the end of an imported history): what it held unpublished is dropped and marked
-///   `****`, never judged as if the line had ended; ending inside a PEM block leaves
-///   [`PEM_CUT_MARK`];
-/// - such a stream goes on (live or in an import): its last row's cut word is masked, and the
-///   rest of the line (or block) after it ([`resume_mask`]), however old that row is;
-/// - a line outgrows [`LINE_HARD_BYTES`] (or the gate [`GATE_RETAINED_BYTES`]): lines are held
-///   whole, never cut and judged in pieces;
-/// - a rollback cannot rebuild a stream (past [`REPLAY_CAP`]).
-///
-/// - **Transactional.** Like the heal tails, the gate follows the store's transactions
-///   ([`DeltaStreams::begin`] / `release` / `rollback`): a delta or an ending rolled back is
-///   taken back from the gate too (the sanitiser rebuilt from the stream's raw text since it
-///   last held nothing), so a write sent again is judged once, and nothing is lost.
-/// - **Bounded.** At most [`MAX_OPEN_STREAMS`] streams (past it the least recently fed is
-///   ended, as above), ids kept bounded, lines and all held text capped, replay text capped,
-///   masks keeping no copy of what they mask.
-///
-/// Ceiling: what is held lives in this connection's memory only. A crash or kill loses it; it
-/// is never written unredacted, but nothing marks the cut. Every delta writes a row, its text
-/// withheld or not, so a stream resumed after a crash whose last row is empty or ended
-/// mid-line is still masked to the line's end. One whose last row ended a line while the
-/// stream held the next line's start (a delta that published a whole line and held what came
-/// after it), or a PEM block's, is judged afresh: the rest of a secret the crash cut there can
-/// be stored.
+/// The gate every streamed delta's text passes before it is stored.
 struct DeltaStreams {
     sanitiser: StreamSanitiser,
     open: HashMap<GateKey, OpenStream>,
     max_open: usize,
     clock: u64,
-    /// Off (tests only): deltas are scrubbed alone, as before the gate.
     enabled: bool,
-    /// Entries as they were before each change made inside open levels, oldest first.
     journal: Vec<(GateKey, Option<OpenStream>)>,
-    /// Where each open level's changes start in `journal`.
     levels: Vec<usize>,
 }
 
@@ -951,13 +734,11 @@ impl DeltaStreams {
         }
     }
 
-    /// Room for every open stream at its full budget, so the sanitiser never refuses or seals
-    /// one: the gate bounds streams and lines itself.
+    /// Builds limits with room for every open stream at its full budget.
     fn limits(max_open: usize) -> Limits {
         let streams = max_open.max(1) + 1;
         Limits {
             per_stream_bytes: SANITISER_STREAM_BYTES,
-            // Never binding: the gate stops at `GATE_RETAINED_BYTES` first.
             aggregate_bytes: GATE_RETAINED_BYTES + SANITISER_STREAM_BYTES.saturating_mul(2),
             max_streams: streams,
         }
@@ -971,7 +752,7 @@ impl DeltaStreams {
         };
     }
 
-    /// Bytes the open streams' masks keep, by capacity.
+    /// Returns the bytes the open streams' masks keep.
     #[cfg(test)]
     fn mask_scratch_bytes(&self) -> usize {
         self.open
@@ -984,7 +765,7 @@ impl DeltaStreams {
             .sum()
     }
 
-    /// Bytes of ids the gate keeps.
+    /// Returns the bytes of ids the gate keeps.
     #[cfg(test)]
     fn key_bytes(&self) -> usize {
         self.open
@@ -992,8 +773,6 @@ impl DeltaStreams {
             .map(|k| k.thread.len() + k.item.len())
             .sum()
     }
-
-    // ---- transactions ----
 
     fn begin(&mut self) {
         self.levels.push(self.journal.len());
@@ -1006,7 +785,7 @@ impl DeltaStreams {
         }
     }
 
-    /// Takes the innermost level's changes back, rebuilding each stream's sanitiser state.
+    /// Takes the innermost level's changes back.
     fn rollback(&mut self) {
         let Some(start) = self.levels.pop() else {
             return;
@@ -1027,8 +806,6 @@ impl DeltaStreams {
                                 }
                             }
                             None => {
-                                // Not rebuildable: what continues it is masked, to the end of
-                                // its PEM block if it is in one, else of its line.
                                 let mask = if stream.pem.inside() {
                                     Mask::PemEnd(stream.pem.clone())
                                 } else {
@@ -1048,7 +825,7 @@ impl DeltaStreams {
         }
     }
 
-    /// Records the key's entry as it is, if a level is open.
+    /// Records the key's entry, if a level is open.
     fn save(&mut self, key: &GateKey) {
         if !self.levels.is_empty() {
             self.journal
@@ -1056,20 +833,16 @@ impl DeltaStreams {
         }
     }
 
-    // ---- streams ----
-
     fn is_open(&self, key: &GateKey) -> bool {
         self.open.contains_key(key)
     }
 
-    /// Opens `key`'s stream (`mask`: it continues text stored before, see [`Mask`]); returns
-    /// the streams ended to make room, for the caller to store.
+    /// Opens `key`'s stream and returns the streams ended to make room.
     fn open(&mut self, key: &GateKey, kind: StreamKind, mask: Option<Mask>) -> Vec<StreamEnd> {
         if self.open.contains_key(key) {
             return Vec::new();
         }
         if self.sanitiser.saturated() && self.open.is_empty() {
-            // Nothing is held or refused: a fresh sanitiser loses no stream's context.
             self.sanitiser = StreamSanitiser::new(Self::limits(self.max_open));
         }
         let mut ends = Vec::new();
@@ -1092,8 +865,7 @@ impl DeltaStreams {
         ends
     }
 
-    /// Feeds one delta's (or a snapshot's) raw text to `key`'s open stream; returns what is
-    /// safe to store now.
+    /// Feeds raw text to `key`'s open stream and returns what is safe to store.
     fn push(&mut self, key: &GateKey, text: &str) -> String {
         self.save(key);
         self.clock += 1;
@@ -1109,15 +881,12 @@ impl DeltaStreams {
         let mut out = String::new();
         let mut rest = text;
         while !rest.is_empty() {
-            // A resumed stream's continuation is masked first (see `Mask`).
             match stream.mask.as_mut() {
                 Some(Mask::LineEnd(line)) => match rest.find('\n') {
                     Some(i) => {
                         line.push(&rest[..i]);
                         out.push_str(&line.masked());
                         out.push('\n');
-                        // A block open at the masked line's end is masked to its end as well
-                        // (a marker never spans a line break, so a partial one ends here).
                         stream.mask = line.pem.inside().then(|| {
                             let mut pem = line.pem.clone();
                             pem.tail.clear();
@@ -1133,7 +902,6 @@ impl DeltaStreams {
                 },
                 Some(Mask::PemEnd(track)) => match track.advance(rest) {
                     Some(i) => {
-                        // The block is over; the rest of its last line is masked too.
                         stream.mask = Some(Mask::LineEnd(LineMask::default()));
                         rest = &rest[i..];
                         continue;
@@ -1148,17 +916,10 @@ impl DeltaStreams {
             let fits = stream.line_len + body <= LINE_HARD_BYTES
                 && sanitiser.retained_bytes() + body <= GATE_RETAINED_BYTES;
             if stream.pem.inside() || fits {
-                // A line is held whole, never cut and judged in pieces: no place in it is safe
-                // to restart from (a `curl` at its start still governs a `-u` far along). Never
-                // inside a PEM block either (it would restart outside it and publish the key);
-                // the sanitiser holds nothing of a block, so that costs no room.
                 feed(sanitiser, &sk, stream, seg, &mut out);
                 rest = &rest[seg_len..];
                 continue;
             }
-            // The line cannot be held whole: what fits is held, then its context is lost, so
-            // nothing of it is judged apart. What is held and not published is dropped and
-            // marked, and the rest of the line is masked (`Mask`).
             let room = LINE_HARD_BYTES
                 .saturating_sub(stream.line_len)
                 .min(GATE_RETAINED_BYTES.saturating_sub(sanitiser.retained_bytes()));
@@ -1178,7 +939,7 @@ impl DeltaStreams {
         out
     }
 
-    /// `key`'s last row is `seq`, holding `len` bytes of text.
+    /// Records that `key`'s last row is `seq`, holding `len` bytes of text.
     fn stored(&mut self, key: &GateKey, seq: i64, len: usize) {
         if self.open.contains_key(key) {
             self.save(key);
@@ -1189,10 +950,7 @@ impl DeltaStreams {
         }
     }
 
-    /// Ends `key`'s stream. `whole`: its text is complete (its item completed), so what it held
-    /// is judged as the end of its text. Otherwise (a turn's or session's end, a close, an
-    /// eviction) it may go on later, without this context: what it held is judged as nothing,
-    /// it is dropped and marked `****`, never judged apart from what may follow.
+    /// Ends `key`'s stream.
     fn finish(&mut self, key: &GateKey, whole: bool) -> Option<StreamEnd> {
         if !self.open.contains_key(key) {
             return None;
@@ -1215,10 +973,7 @@ impl DeltaStreams {
             Some(Mask::LineEnd(line)) => line.pem.might_be_inside(),
             None => stream.pem.might_be_inside(),
         };
-        // A whole text that ends inside a block is marked too: its id may be reused.
         if pem_open && (!whole || stream.pem.inside()) {
-            // Ended inside a block, or maybe inside its opening marker: a resumed stream masks
-            // the block's rest.
             text.push_str(PEM_CUT_MARK);
         }
         Some(StreamEnd {
@@ -1237,25 +992,24 @@ impl DeltaStreams {
             .filter(|(k, _)| keep(k))
             .map(|(k, s)| (k.clone(), s.touched))
             .collect();
-        // Deterministic: in the order the streams were last fed.
         keys.sort_by_key(|(_, touched)| *touched);
         keys.into_iter()
             .filter_map(|(k, _)| self.finish(&k, whole))
             .collect()
     }
 
-    /// The item completed: its streams' text is whole.
+    /// Ends an item's streams on item completion.
     fn finish_item(&mut self, thread: &str, item: &str) -> Vec<StreamEnd> {
         let item = bounded(item);
         self.finish_where(|k| k.thread == thread && k.item == item, true)
     }
 
-    /// The thread's turn or session ended, or it closed: its streams may go on later.
+    /// Ends a thread's streams at the end of its turn or session.
     fn finish_thread(&mut self, thread: &str) -> Vec<StreamEnd> {
         self.finish_where(|k| k.thread == thread, false)
     }
 
-    /// The store closes, or an import's history ends: the streams may go on later.
+    /// Ends every stream when the store closes or an import ends.
     fn finish_all(&mut self) -> Vec<StreamEnd> {
         self.finish_where(|_| true, false)
     }
@@ -1280,7 +1034,7 @@ impl DeltaStreams {
         }
     }
 
-    /// Every open stream that holds text not yet published.
+    /// Returns every open stream that holds text not yet published.
     fn held(&self) -> Vec<HeldText> {
         self.open
             .iter()
@@ -1294,7 +1048,7 @@ impl DeltaStreams {
     }
 }
 
-/// Pushes `piece` to the sanitiser, keeping the stream's replay text, state and line in step.
+/// Pushes `piece` to the sanitiser, keeping the stream's state in step.
 fn feed(
     sanitiser: &mut StreamSanitiser,
     sk: &StreamKey,
@@ -1315,7 +1069,6 @@ fn feed(
         stream.replay = Some(Vec::new());
         stream.replay_bytes = 0;
     }
-    // Only this stream's entry changed, so the count says whether it now holds something.
     stream.has_state = match after.cmp(&before) {
         std::cmp::Ordering::Greater => true,
         std::cmp::Ordering::Less => false,
@@ -1332,8 +1085,6 @@ fn feed(
         stream.replay = Some(Vec::new());
         stream.replay_bytes = 0;
     }
-    // The line's length, for cuts: a PEM block's body is not in the sanitiser's line (it is
-    // dropped as it comes), so it does not count.
     let was_inside = stream.pem.inside();
     stream.pem.advance(piece);
     match piece.rfind('\n') {
@@ -1351,10 +1102,7 @@ fn feed(
     out.push_str(&published.text);
 }
 
-/// A stream about to go on after it ended, its last stored row's text being `text`: how what
-/// follows must be masked (`None`: its context is whole, the row ended a line outside any PEM
-/// block). The word the row was cut in is masked in `text` too, unless it is a mask already:
-/// judged apart from its rest it might be a secret's start its own shape does not give away.
+/// Returns how text following a stream's last stored row must be masked.
 fn resume_mask(text: &mut String) -> Option<Mask> {
     if text.ends_with(PEM_CUT_MARK) {
         return Some(Mask::PemEnd(PemTrack::in_block()));
@@ -1363,7 +1111,6 @@ fn resume_mask(text: &mut String) -> Option<Mask> {
         return None;
     }
     if text.is_empty() {
-        // Its delta's text was withheld and never stored: the stream stopped holding it.
         return Some(Mask::LineEnd(LineMask::default()));
     }
     let start = text.rfind([' ', '\t', '\n']).map_or(0, |i| i + 1);
@@ -1374,25 +1121,18 @@ fn resume_mask(text: &mut String) -> Option<Mask> {
     Some(Mask::LineEnd(LineMask::default()))
 }
 
-/// The most ended streams a [`LiveGate`] remembers the mask of.
 const LIVE_RESUMES: usize = 4096;
 
-/// The delta gate ([`DeltaStreams`]) for one session's events as they are shown, so a view gets
-/// the text the store keeps: what a stream's redaction could still change is withheld until
-/// enough has followed, or its item or turn ends.
+/// The delta gate for one session's events as they are shown.
 #[derive(Default)]
 pub struct LiveGate {
     streams: DeltaStreams,
-    /// How a stream that goes on after it ended is masked, from what was last shown of it.
     resume: HashMap<GateKey, Mask>,
-    /// What each unfinished item's streams show, since their last snapshot: the store redacts
-    /// that whole again ([`Store::heal`]), so the view must too.
     shown: HashMap<GateKey, (StreamKind, String)>,
 }
 
 impl LiveGate {
-    /// What may be shown for `env`: first what the streams it ends were still holding, then
-    /// `env` itself with only its safe text (nothing for a delta that has none yet).
+    /// Returns what may be shown for `env`.
     pub fn pass(&mut self, mut env: Envelope) -> Vec<Envelope> {
         let item = env.item.as_deref().map(scrub_item);
         let ends = match (&env.event, item.as_deref()) {
@@ -1414,7 +1154,6 @@ impl LiveGate {
             }
             self.shown.clear();
         }
-        // A native frame may carry the very text withheld from a sibling delta.
         if !matches!(env.event, Event::Unknown) {
             env.raw = None;
         }
@@ -1440,7 +1179,6 @@ impl LiveGate {
                     shown = !text.is_empty();
                 }
                 Event::ContentSnapshot { stream, text } => {
-                    // The stream's whole text so far: it replaces what the deltas held.
                     let key = GateKey::new("", item, *stream);
                     self.streams.cancel(&key);
                     let ends = self.streams.open(&key, *stream, None);
@@ -1452,8 +1190,6 @@ impl LiveGate {
                 _ => {}
             }
         }
-        // Where the store re-redacts an item: its completion (ahead of which the view takes the
-        // result) and each snapshot (after it).
         let item = item.as_deref();
         match (&env.event, item) {
             (Event::ItemCompleted { .. }, Some(item)) => {
@@ -1471,7 +1207,7 @@ impl LiveGate {
         out
     }
 
-    /// Replaces what `item`'s streams show wherever redacting it whole changes it.
+    /// Replaces what an item's streams show wherever redacting it whole changes it.
     fn heal(&mut self, item: &str, out: &mut Vec<Envelope>) {
         let item = bounded(item);
         for (key, (stream, shown)) in self.shown.iter_mut().filter(|(k, _)| k.item == item) {
@@ -1490,14 +1226,14 @@ impl LiveGate {
         }
     }
 
-    /// [`Self::end`] for streams ended to make room, whose items the store heals at once.
+    /// Ends streams ended to make room and heals their items.
     fn end_and_heal(&mut self, ends: Vec<StreamEnd>, out: &mut Vec<Envelope>) {
         for item in self.end(ends, out) {
             self.heal(&item, out);
         }
     }
 
-    /// Records how `key`'s stream is masked if it ends after showing `text` last.
+    /// Records how `key`'s stream is masked if it ends after showing `text`.
     fn note(&mut self, key: GateKey, text: &str) {
         match resume_mask(&mut text.to_owned()) {
             Some(mask) => {
@@ -1514,7 +1250,7 @@ impl LiveGate {
         }
     }
 
-    /// Shows what ended streams held; returns their items.
+    /// Shows what ended streams held and returns their items.
     fn end(&mut self, ends: Vec<StreamEnd>, out: &mut Vec<Envelope>) -> Vec<String> {
         let mut items = Vec::new();
         for end in ends {
@@ -1544,21 +1280,19 @@ impl LiveGate {
     }
 }
 
-/// An imported history through a delta gate of its own: what [`Store::import_events`] stores,
-/// before it is scrubbed. Each stream's end is appended to its last row (by position), and a
-/// stream that goes on after it ended (a reused item, an eviction) is masked as a live one is.
+/// Passes an imported history through a delta gate of its own.
 fn gate_import(thread: &str, envs: &[Envelope], enabled: bool) -> Vec<Envelope> {
     if !enabled {
         return envs.to_vec();
     }
-    /// The text of a delta or snapshot row.
+    /// Returns the text of a delta or snapshot row.
     fn row_text(env: &mut Envelope) -> Option<&mut String> {
         match &mut env.event {
             Event::ContentDelta { text, .. } | Event::ContentSnapshot { text, .. } => Some(text),
             _ => None,
         }
     }
-    /// Stores ended streams' text in their last rows, noting each stream's last row.
+    /// Stores ended streams' text in their last rows.
     fn apply(
         out: &mut Vec<Envelope>,
         last_rows: &mut HashMap<GateKey, usize>,
@@ -1590,7 +1324,6 @@ fn gate_import(thread: &str, envs: &[Envelope], enabled: bool) -> Vec<Envelope> 
     }
     let mut gate = DeltaStreams::default();
     let mut out: Vec<Envelope> = Vec::with_capacity(envs.len());
-    // Each stream's last row: what a stream that ended and goes on continues.
     let mut last_rows: HashMap<GateKey, usize> = HashMap::new();
     for env in envs {
         let item = env.item.as_deref().map(scrub_item);
@@ -1654,7 +1387,7 @@ fn gate_import(thread: &str, envs: &[Envelope], enabled: bool) -> Vec<Envelope> 
     out
 }
 
-/// The item id as [`scrub_envelope`] stores it.
+/// Returns the item id as it is stored.
 fn scrub_item(item: &str) -> String {
     match scrub_value(Some("item"), Value::String(item.to_owned())) {
         Value::String(s) => s,
@@ -1664,66 +1397,38 @@ fn scrub_item(item: &str) -> String {
 
 pub struct Store {
     conn: Connection,
-    /// Last timestamp handed out, so `updated_at` strictly increases even
-    /// within one millisecond (list ordering stays deterministic).
     last_ms: Cell<i64>,
-    /// Streamed text of open items, so a heal need not scan the table (see `heal_tail`).
     tails: RefCell<HealTails>,
-    /// The gate streamed deltas pass before they are stored (see [`DeltaStreams`]).
     streams: RefCell<DeltaStreams>,
-    /// Where each stream written by this connection last stored a row ([`LastRows`]).
     last_rows: RefCell<LastRows>,
-    /// The database's canonical path (`None`: in memory), under which the writer publishes
-    /// what its streams hold ([`HELD`]).
     path: Option<PathBuf>,
-    /// This connection publishes its held text (it is the store writer's): it never reads
-    /// another's.
     publishes_held: Cell<bool>,
-    /// Inside [`Store::batch`]: methods that open a transaction take a savepoint instead.
     in_batch: Cell<bool>,
-    /// `PRAGMA data_version` when the tails and `last_rows` were last known to match the
-    /// database. It changes
-    /// only when ANOTHER connection commits (a second process, a worker): rows the tails never
-    /// saw, so every tail is then dropped before a heal trusts one.
     seen_version: Cell<i64>,
-    /// Threads appended to in the current batch: their tails are distrusted if it fails.
     batch_threads: RefCell<HashSet<String>>,
-    /// Test hook: the next append fails after its insert and tail update (an injected error).
     #[cfg(test)]
     fail_next_append: Cell<bool>,
-    /// Test hook: the next append panics after its insert and tail update.
     #[cfg(test)]
     panic_next_append: Cell<bool>,
-    /// Test hook: the next batch COMMIT fails.
     #[cfg(test)]
     fail_next_commit: Cell<bool>,
     #[cfg(test)]
     panic_next_commit: Cell<bool>,
-    /// Test record of which heal ran: `[tail, sql]`.
     #[cfg(test)]
     heal_paths: Cell<[u32; 2]>,
-    /// Test count of the thread scans [`Store::last_stream_row`] ran.
     #[cfg(test)]
     stream_scans: Cell<u32>,
-    /// Test hook: the `synchronous` switch this many switches from now fails.
     #[cfg(test)]
     fail_sync_switch_in: Cell<Option<u32>>,
-    /// Test hook: the next COMMIT of a transaction of its own (not a batch, not a savepoint) fails.
     #[cfg(test)]
     fail_next_txn_commit: Cell<bool>,
-    /// Test hook: [`Store::ensure_search_fts`] names an FTS module SQLite does not have, as a
-    /// build without FTS5 would meet.
     #[cfg(test)]
     fts5_missing: Cell<bool>,
-    /// Test hook: runs once in [`Store::spend_rows`], between its read of the live turns and
-    /// its read of the ledger.
     #[cfg(test)]
     between_spend_reads: RefCell<Option<Box<dyn FnOnce() + Send>>>,
 }
 
-/// A unit of work that commits or rolls back as one: a transaction, or inside a
-/// [`Store::batch`] a savepoint of the batch's transaction. Rolled back when dropped uncommitted.
-/// The heal tails follow it: a level opened with it, kept or taken back with it.
+/// A unit of work that commits or rolls back as one.
 struct Scope<'a> {
     store: &'a Store,
     savepoint: bool,
@@ -1734,7 +1439,6 @@ impl Scope<'_> {
     fn commit(mut self) -> Result<()> {
         #[cfg(test)]
         if !self.savepoint && self.store.fail_next_txn_commit.replace(false) {
-            // Dropped uncommitted: rolled back, as after a real COMMIT failure.
             return Err(StoreError::Io(std::io::Error::other(
                 "injected transaction commit failure",
             )));
@@ -1770,15 +1474,13 @@ impl Drop for Scope<'_> {
     }
 }
 
-/// An open batch transaction ([`Store::begin_batch`]).
+/// An open batch transaction.
 pub struct Batch<'a> {
     store: &'a Store,
     committed: bool,
 }
 
-/// One job's savepoint inside a batch, with its level of the heal tails: kept only if the job
-/// succeeded and its savepoint was released; else (an error, an `Err` result, a panic, a lost
-/// transaction, a failed RELEASE) both are taken back.
+/// One job's savepoint inside a batch.
 struct JobLevel<'a> {
     store: &'a Store,
     done: bool,
@@ -1801,15 +1503,12 @@ impl Drop for JobLevel<'_> {
 }
 
 impl Batch<'_> {
-    /// Whether the transaction is still open. SQLite rolls a whole transaction back on its own
-    /// after some errors (disk full, I/O, out of memory); what ran in it is then gone, and what
-    /// runs next would autocommit. The writer checks this after every job.
+    /// Returns whether the transaction is still open.
     pub fn alive(&self) -> bool {
         !self.store.conn.is_autocommit()
     }
 
-    /// Runs one job under a savepoint of its own: rolled back, leaving no partial rows and no
-    /// tail change, when it fails, returns `Err` or panics (the panic then carries on).
+    /// Runs one job under a savepoint of its own.
     pub fn job<T>(&self, f: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
         let conn = &self.store.conn;
         conn.execute_batch("SAVEPOINT job")?;
@@ -1827,8 +1526,7 @@ impl Batch<'_> {
         result
     }
 
-    /// Commits the batch. On failure nothing of it is stored, the tails take back everything
-    /// the batch changed, and its threads' tails are distrusted.
+    /// Commits the batch.
     pub fn commit(mut self) -> Result<()> {
         #[cfg(test)]
         if self.store.fail_next_commit.replace(false) {
@@ -1855,7 +1553,6 @@ impl Drop for Batch<'_> {
         store.in_batch.set(false);
         let threads: Vec<String> = store.batch_threads.borrow_mut().drain().collect();
         if self.committed {
-            // Committed: so are the tail changes.
             store.level_release();
             return;
         }
@@ -1866,15 +1563,13 @@ impl Drop for Batch<'_> {
         store.last_rows.borrow_mut().clear();
         let mut tails = store.tails.borrow_mut();
         tails.rollback();
-        // Belt and braces: the batch's threads are not vouched for until they start afresh.
         for t in threads {
             tails.distrust_thread(&t);
         }
     }
 }
 
-/// Distrusts a thread's heal tails unless disarmed: held across an append, so an error or a
-/// panic (unwinding past the append) never leaves a tail vouching for a row not stored.
+/// A guard that distrusts a thread's heal tails.
 struct DistrustUnlessDone<'a> {
     store: &'a Store,
     thread: &'a str,
@@ -1889,10 +1584,6 @@ impl Drop for DistrustUnlessDone<'_> {
     }
 }
 
-/// A store closing (the writer's shutdown, an inline store dropped) ends every delta stream it
-/// still holds, as [`Store::forget_tails`] does for one thread: their withheld text is stored,
-/// redacted, and a stream resumed later masks the rest of its line (see [`DeltaStreams`]).
-/// Best effort; a crash loses the withheld text, it is never stored unredacted.
 impl Drop for Store {
     fn drop(&mut self) {
         if self.publishes_held.get() {
@@ -1904,27 +1595,17 @@ impl Drop for Store {
     }
 }
 
-/// What a `PRAGMA wal_checkpoint` reported.
+/// What a WAL checkpoint reported.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CheckpointStats {
-    /// The checkpoint could not finish (a reader or writer was in the way).
     pub busy: bool,
-    /// Frames in the WAL.
     pub wal_frames: i64,
-    /// Of those, frames copied into the database.
     pub checkpointed: i64,
-    /// Bytes the WAL's frames hold (`wal_frames` × page size).
     pub wal_bytes: i64,
 }
 
 impl Store {
-    /// Opens (creating if needed) the database at `path`: parent directory
-    /// `0700`, file `0600`, WAL mode, schema migrated.
-    ///
-    /// An existing file goes through the upgrade preflight first (`preflight::run`, once per
-    /// process while the file stays at this build's schema): an older schema is backed up,
-    /// verified and migrated under the upgrade lock before anything else writes to it. Only a
-    /// missing file (a fresh install) is created and migrated directly.
+    /// Opens or creates the database at `path`.
     pub fn open(path: &Path) -> Result<Self> {
         Self::open_with(path, &preflight::Hooks::default())
     }
@@ -1935,9 +1616,6 @@ impl Store {
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
         create_private_dir(parent)?;
-        // An existing store is resolved first, once, to its real absolute path, and only the
-        // directory that really holds it is made trustworthy (`preflight::trust_dir`): never the
-        // directory a symlink to it lives in.
         let resolved;
         let path = if path.exists() {
             resolved = preflight::resolve(path)?;
@@ -1953,22 +1631,14 @@ impl Store {
         let conn = Connection::open(path)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         enable_wal(&conn)?;
-        // NORMAL is durable enough under WAL (a power cut can lose the last commits, never
-        // corrupt) and avoids an fsync per event. The WAL is synced at checkpoints, so the
-        // commits at risk are those since the last one: on the store writer's connection that
-        // is its checkpoint interval (`store_writer::Timing`).
         conn.pragma_update(None, "synchronous", "NORMAL")?;
-        // The preflight has upgraded any existing store: here only a fresh one is migrated, and
-        // an older schema that slipped past it is refused rather than upgraded unbacked.
         let canonical = std::fs::canonicalize(path).ok();
         let mut store = Self::init(conn, false)?;
         store.path = canonical;
         Ok(store)
     }
 
-    /// An in-memory store for tests. It is always new, so every cost it will hold is per turn:
-    /// it records where trusted costs begin ([`Store::ensure_spend_cost_marker`]) at once, as
-    /// no writer ever starts on it.
+    /// Opens an in-memory store for tests.
     pub fn open_in_memory() -> Result<Self> {
         let store = Self::init(Connection::open_in_memory()?, true)?;
         store.ensure_spend_cost_marker()?;
@@ -2014,15 +1684,14 @@ impl Store {
         })
     }
 
-    /// This connection's `PRAGMA synchronous` (0 OFF, 1 NORMAL, 2 FULL, 3 EXTRA).
+    /// Returns this connection's `PRAGMA synchronous` level.
     pub fn synchronous(&self) -> Result<i64> {
         Ok(self
             .conn
             .query_row("PRAGMA synchronous", [], |r| r.get(0))?)
     }
 
-    /// Switches `synchronous` and reads it back. Only outside any transaction: SQLite refuses the
-    /// change inside one ("Safety level may not be changed inside a transaction").
+    /// Switches `synchronous` and reads it back.
     fn set_synchronous(&self, level: i64) -> Result<()> {
         if self.in_batch.get() || !self.conn.is_autocommit() {
             return Err(StoreError::Durability(
@@ -2054,38 +1723,31 @@ impl Store {
         Ok(())
     }
 
-    /// Test hook: the `synchronous` switch `n` switches from now fails (0: the next one, the
-    /// switch to FULL of a durable write; 1: the one after, its restore).
+    /// Makes a later `synchronous` switch fail, for tests.
     #[cfg(test)]
     pub(crate) fn fail_sync_switch_after(&self, n: u32) {
         self.fail_sync_switch_in.set(Some(n));
     }
 
-    /// Test hook: the next batch COMMIT fails.
+    /// Makes the next batch commit fail, for tests.
     #[cfg(test)]
     pub(crate) fn fail_next_batch_commit(&self) {
         self.fail_next_commit.set(true);
     }
 
-    /// Test hook: the next batch COMMIT panics, outside every write's own guard.
+    /// Makes the next batch commit panic, for tests.
     #[cfg(test)]
     pub(crate) fn panic_next_batch_commit(&self) {
         self.panic_next_commit.set(true);
     }
 
-    /// Test hook: the next COMMIT of a transaction of its own (a durable write's) fails.
+    /// Makes the next commit of a transaction of its own fail, for tests.
     #[cfg(test)]
     pub(crate) fn fail_next_txn_commit(&self) {
         self.fail_next_txn_commit.set(true);
     }
 
-    /// Runs `f` as one control transaction committed under `synchronous=FULL` (an fsync at
-    /// COMMIT), then restores the previous level. Only outside any transaction, so the caller (the
-    /// store writer) commits its open batch first.
-    ///
-    /// Refused (`Durability`) when the switch to FULL fails or does not read back: `f` does not
-    /// run. When the restore fails after `f` committed, the result is still `Durability` (its text
-    /// says it committed): the caller must treat the operation as refused, never as delivered.
+    /// Runs `f` as one control transaction committed under `synchronous=FULL`.
     pub fn durably<T>(&self, f: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
         let previous = self
             .synchronous()
@@ -2119,14 +1781,12 @@ impl Store {
         }
     }
 
-    /// Whether heals may use the in-memory tails (on by default). Off, every heal scans the
-    /// table, as before the tails existed: the reference the differential test compares with.
+    /// Switches the in-memory heal tails on or off.
     pub fn set_heal_tails(&self, enabled: bool) {
         self.tails.borrow_mut().set_enabled(enabled);
     }
 
-    /// Forgets the thread's heal tails (its page closed). Its next heal scans the table. Its
-    /// delta streams end too: what they still held is stored, redacted, in their last rows.
+    /// Forgets the thread's heal tails and ends its delta streams.
     pub fn forget_tails(&self, thread: &str) {
         let ends = self.streams.borrow_mut().finish_thread(thread);
         if let Err(e) = self.store_stream_ends(None, ends, true) {
@@ -2136,15 +1796,13 @@ impl Store {
         self.tails.borrow_mut().clear_thread(thread);
     }
 
-    /// Test switch: off, every delta is scrubbed alone as before the gate ([`DeltaStreams`]),
-    /// so the heal tests still have split fragments to heal.
+    /// Switches the delta gate on or off, for tests.
     #[cfg(test)]
     pub(crate) fn set_delta_gate(&self, enabled: bool) {
         self.streams.borrow_mut().enabled = enabled;
     }
 
-    /// Ends every delta stream still open, storing what each held, redacted. A store does this
-    /// as it drops; the writer does it first, so its last checkpoint takes those rows too.
+    /// Ends every delta stream still open, storing what each held.
     pub(crate) fn end_streams(&self) {
         let ends = self.streams.borrow_mut().finish_all();
         if ends.iter().all(|end| end.text.is_empty()) {
@@ -2168,14 +1826,13 @@ impl Store {
         }
     }
 
-    /// Caps the WAL file this connection leaves behind: once a checkpoint lets it restart, a
-    /// longer file is cut back to `bytes`.
+    /// Caps the WAL file this connection leaves behind.
     pub(crate) fn set_journal_size_limit(&self, bytes: i64) -> Result<()> {
         self.conn.pragma_update(None, "journal_size_limit", bytes)?;
         Ok(())
     }
 
-    /// This connection's `PRAGMA journal_size_limit` (-1: none).
+    /// Returns this connection's `PRAGMA journal_size_limit`.
     #[cfg(test)]
     pub(crate) fn journal_size_limit(&self) -> Result<i64> {
         Ok(self
@@ -2183,23 +1840,21 @@ impl Store {
             .query_row("PRAGMA journal_size_limit", [], |r| r.get(0))?)
     }
 
-    /// Sets this connection's automatic checkpoint threshold in pages (0: off; SQLite's default
-    /// is 1000). The store writer turns it off and checkpoints on its own thread instead.
+    /// Sets this connection's automatic checkpoint threshold in pages.
     pub fn set_autocheckpoint(&self, pages: i64) -> Result<()> {
         self.conn
             .pragma_update(None, "wal_autocheckpoint", pages)
             .map_err(Into::into)
     }
 
-    /// This connection's automatic checkpoint threshold, in pages.
+    /// Returns this connection's automatic checkpoint threshold in pages.
     pub fn autocheckpoint(&self) -> Result<i64> {
         Ok(self
             .conn
             .query_row("PRAGMA wal_autocheckpoint", [], |r| r.get(0))?)
     }
 
-    /// A PASSIVE checkpoint: copies what it can from the WAL into the database without waiting
-    /// on anyone. Never TRUNCATE: that waits for readers and could stall its caller.
+    /// Runs a passive WAL checkpoint.
     pub fn checkpoint(&self) -> Result<CheckpointStats> {
         let (busy, frames, done): (i64, i64, i64) =
             self.conn
@@ -2215,11 +1870,8 @@ impl Store {
         })
     }
 
-    /// Runs `f` inside one batch ([`Store::begin_batch`]), committed at the end. `Err` (and
-    /// nothing of `f` stored) when the batch could not begin, SQLite rolled it back on its own
-    /// meanwhile, or the COMMIT failed. A batch inside a batch just runs `f`.
+    /// Runs `f` inside one batch, committed at the end.
     pub fn batch<R>(&self, f: impl FnOnce(&Store) -> R) -> Result<R> {
-        // (Tests and the writer use it; the tails follow the batch: see `Batch`.)
         if self.in_batch.get() {
             return Ok(f(self));
         }
@@ -2232,17 +1884,11 @@ impl Store {
         Ok(out)
     }
 
-    /// Begins one `BEGIN IMMEDIATE` transaction for many writes: the store writer's batches.
-    /// Every method called meanwhile that opens a transaction of its own takes a savepoint
-    /// instead, so one failing write rolls back alone. The batch is committed only by
-    /// [`Batch::commit`]; any other end (an error, a panic, a lost transaction) rolls it back
-    /// and distrusts the heal tails of every thread appended to in it.
+    /// Begins one `BEGIN IMMEDIATE` transaction for many writes.
     pub fn begin_batch(&self) -> Result<Batch<'_>> {
         if self.in_batch.get() {
             return Err(StoreError::Sqlite(rusqlite::Error::InvalidQuery));
         }
-        // Another process holding the write lock past the busy timeout: try again before the
-        // batch is given up (and reported).
         let mut attempt = 0;
         loop {
             match self.conn.execute_batch("BEGIN IMMEDIATE") {
@@ -2268,16 +1914,14 @@ impl Store {
         })
     }
 
-    /// Test hook: SQLite rolling the open transaction back on its own (as after a disk-full or
-    /// I/O error), behind the store's back.
+    /// Makes SQLite roll the open transaction back on its own, for tests.
     #[cfg(test)]
     pub(crate) fn lose_transaction(&self) {
         let _ = self.conn.execute_batch("ROLLBACK");
     }
 
-    /// A transaction, or a savepoint of the open batch (see [`Store::batch`]).
+    /// Opens a transaction, or a savepoint of the open batch.
     fn scope(&self, behavior: rusqlite::TransactionBehavior) -> Result<Scope<'_>> {
-        // Inside any open transaction (a batch, `atomically`, another scope): a savepoint of it.
         let savepoint = self.in_batch.get() || !self.conn.is_autocommit();
         let sql = match (savepoint, behavior) {
             (true, _) => "SAVEPOINT op",
@@ -2293,25 +1937,22 @@ impl Store {
         })
     }
 
-    /// Runs `f` under the named savepoint, with a level of the heal tails: both kept if it
-    /// succeeds, both taken back if it fails or panics.
-    /// Opens a level of the heal tails and the delta gate, tied to a transaction or savepoint.
+    /// Opens a level of the heal tails and the delta gate.
     fn level_begin(&self) {
         self.tails.borrow_mut().begin();
         self.streams.borrow_mut().begin();
     }
 
-    /// Keeps the innermost level's changes (its transaction or savepoint was kept).
+    /// Keeps the innermost level's changes.
     fn level_release(&self) {
         self.tails.borrow_mut().release();
         self.streams.borrow_mut().release();
     }
 
-    /// Takes the innermost level's changes back (its transaction or savepoint was not kept).
+    /// Takes the innermost level's changes back.
     fn level_rollback(&self) {
         self.tails.borrow_mut().rollback();
         self.streams.borrow_mut().rollback();
-        // Not journalled: forgetting only costs a scan.
         self.last_rows.borrow_mut().clear();
     }
 
@@ -2349,8 +1990,7 @@ impl Store {
         Ok(out)
     }
 
-    /// Runs `f` as one unit: all of it stored, or (an `Err`, a panic) none of it, tails
-    /// included. Inside a batch, a savepoint of it; else a transaction of its own.
+    /// Runs `f` as one unit, all stored or none.
     pub fn atomically<T>(&self, f: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
         let scope = self.scope(rusqlite::TransactionBehavior::Immediate)?;
         let out = f(self)?;
@@ -2368,13 +2008,11 @@ impl Store {
         next
     }
 
-    /// A fresh random v4 UUID string. Touches no table, so it takes no lock: callers that queue
-    /// a write (the store writer) make the row's id here first.
+    /// Returns a fresh random v4 UUID string.
     pub fn new_id(&self) -> Result<String> {
         let hex: String = self
             .conn
             .query_row("SELECT lower(hex(randomblob(16)))", [], |r| r.get(0))?;
-        // Stamp the version (4) and variant (10xx) nibbles of a random UUID.
         let nibble = hex
             .chars()
             .nth(16)
@@ -2392,11 +2030,7 @@ impl Store {
         ))
     }
 
-    /// A write transaction that takes the write lock at BEGIN (`IMMEDIATE`). A deferred one that
-    /// reads first fails at once with SQLITE_BUSY_SNAPSHOT when another connection commits in
-    /// between (WAL), without waiting on the busy timeout; this one waits instead. Callers use
-    /// plain statements only: SQLite has no nested transactions, so never call another
-    /// transaction-opening method (`write_txn`, `append_event`, …) while one is open.
+    /// Opens a write transaction that takes the write lock at BEGIN.
     fn write_txn(&self) -> Result<Scope<'_>> {
         self.scope(rusqlite::TransactionBehavior::Immediate)
     }
@@ -2409,23 +2043,19 @@ impl Store {
         require_row(n, thread)
     }
 
-    // ---- threads ----
-
     pub fn create_thread(&self, cwd: &str, title: Option<&str>) -> Result<ThreadId> {
         let now = self.now();
         self.create_thread_at(cwd, title, now)
     }
 
-    /// A thread for a session that already exists elsewhere (an agent's own history), dated
-    /// `at_ms` (epoch milliseconds) so it sorts where that session does, not as brand new.
+    /// Creates a thread for an existing session, dated `at_ms`.
     pub fn create_thread_at(&self, cwd: &str, title: Option<&str>, at_ms: i64) -> Result<ThreadId> {
         let id = self.new_id()?;
         self.insert_thread(&id, cwd, title, at_ms)?;
         Ok(id)
     }
 
-    /// [`Store::create_thread`] under an id the caller made ([`Store::new_id`]): a write queued
-    /// to the store writer knows its thread's id before it runs.
+    /// Creates a thread under an id the caller made.
     pub fn create_thread_with_id(&self, id: &str, cwd: &str, title: Option<&str>) -> Result<()> {
         let now = self.now();
         self.insert_thread(id, cwd, title, now)
@@ -2440,9 +2070,7 @@ impl Store {
         Ok(())
     }
 
-    /// A thread for an agent's existing session (`driver`, `native_id`), dated `at_ms` (epoch
-    /// milliseconds) so it sorts where that session does, with its provider thread already
-    /// active. All or nothing: a failure part-way leaves no orphan thread behind.
+    /// Creates a thread for an agent's existing session, with its provider thread active.
     pub fn link_native_thread(
         &self,
         cwd: &str,
@@ -2466,11 +2094,7 @@ impl Store {
         Ok(thread)
     }
 
-    /// Creates a thread from `record`, all or nothing: its row, its provider thread (made
-    /// active), its events and its attributes. The one way a thread is made (a new thread, a
-    /// fork, a resumed or listed session, a delegated child's backing thread), so none of them
-    /// can leave a thread without what it was created with. Inside an open transaction, a
-    /// savepoint of it.
+    /// Creates a thread from `record`, all or nothing.
     pub fn create_thread_record(&self, record: &ThreadRecord<'_>) -> Result<()> {
         self.atomically(|s| {
             let at = record.at_ms.unwrap_or_else(|| s.now());
@@ -2500,18 +2124,13 @@ impl Store {
             }
             s.write_thread_attributes(record.id, &record.attributes)?;
             if record.at_ms.is_some() {
-                // Recording the agent and events bumped the time to now; the thread sorts by
-                // its own.
                 s.touch(record.id, at)?;
             }
             Ok(())
         })
     }
 
-    /// Opens a thread on `driver`'s native session `native_id`, checked and created in one unit,
-    /// so two resumes of one session never make two threads: a visible thread that already
-    /// holds it is returned instead, and a supervised child's hidden one is refused. `record`
-    /// gives the new thread (its provider must name that session).
+    /// Opens a thread on a driver's native session, or returns the one that holds it.
     pub fn create_native_thread(
         &self,
         record: &ThreadRecord<'_>,
@@ -2531,8 +2150,7 @@ impl Store {
         })
     }
 
-    /// What `thread` was opened with ([`ThreadAttributes`]). A malformed value is ignored (with
-    /// a warning): the thread then opens as one without it.
+    /// Returns what `thread` was opened with.
     pub fn thread_attributes(&self, thread: &str) -> Result<ThreadAttributes> {
         let profile_id = self
             .meta(&thread_profile_key(thread))?
@@ -2554,8 +2172,7 @@ impl Store {
         })
     }
 
-    /// Records (or with `None` clears) the profile a thread runs with: an in-place switch to
-    /// another agent clears it, so the thread follows that agent's default profile.
+    /// Records or clears the profile a thread runs with.
     pub fn set_thread_profile(&self, thread: &str, profile_id: Option<&str>) -> Result<()> {
         let key = thread_profile_key(thread);
         match profile_id.filter(|id| !id.trim().is_empty()) {
@@ -2578,12 +2195,7 @@ impl Store {
         }
     }
 
-    /// The thread (archived or not) that already holds `driver`'s native session `native_id`,
-    /// so a session is never listed twice.
-    ///
-    /// A supervised child's hidden backing thread is deliberately found too: the native import
-    /// (`link_recent_sessions`) skips a held session, so a child's session is never imported as a
-    /// visible thread. Excluding hidden threads here would do the opposite and surface it.
+    /// Returns the thread that already holds a driver's native session.
     pub fn thread_with_native_id(&self, driver: &str, native_id: &str) -> Result<Option<ThreadId>> {
         Ok(self
             .conn
@@ -2596,8 +2208,7 @@ impl Store {
             .optional()?)
     }
 
-    /// Newest first (by `updated_at`). The hidden backing threads of supervised children are never
-    /// listed: this is the sidebar's list and the open-thread restoration's set of known threads.
+    /// Lists threads, newest first.
     pub fn list_threads(&self, include_archived: bool) -> Result<Vec<ThreadSummary>> {
         let mut stmt = self.conn.prepare(&format!(
             "{SUMMARY_SQL} WHERE (?1 OR t.archived = 0) AND {NOT_HIDDEN_CHILD}
@@ -2607,7 +2218,7 @@ impl Store {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
-    /// One thread's summary, archived or not; `None` when it does not exist.
+    /// Returns one thread's summary, if it exists.
     pub fn thread_summary(&self, thread: &str) -> Result<Option<ThreadSummary>> {
         let mut stmt = self
             .conn
@@ -2615,29 +2226,14 @@ impl Store {
         Ok(stmt.query_row(params![thread], summary_row).optional()?)
     }
 
-    /// Deletes a thread: its events first, then its row, whose foreign-key cascade takes its
-    /// provider threads and other rows. Only this store's rows go: the agents' own session files
-    /// (`native_id` references) are never touched.
-    ///
-    /// The native sessions it held are remembered as dismissed ([`Store::native_dismissed`]), so
-    /// listing the agents' recent sessions does not bring a deleted thread straight back.
-    ///
-    /// A delegation root's thread or a supervised child's hidden thread is refused while any
-    /// delegated worker it would take is live; close them first
-    /// ([`Store::close_and_revoke_for_delete`]). Its delegation rows then go with it, and so do the
-    /// hidden threads of its descendants (their native sessions dismissed too).
-    ///
-    /// Its completed turns, and its hidden threads', are first folded into `spend_ledger` by
-    /// their own local day, so the spending history keeps what they cost.
+    /// Deletes a thread with its events and rows.
     pub fn delete_thread(&self, thread: &str) -> Result<()> {
         let tx = self.write_txn()?;
-        // Read before the release removes the rows that name a worker's root.
         let delegated = self.spend_delegated_before_delete(thread)?;
         let hidden = self.release_delegation_for_delete(thread)?;
         let all: Vec<&str> = std::iter::once(thread)
             .chain(hidden.iter().map(String::as_str))
             .collect();
-        // Before the per-thread metadata (the profile) and the events go.
         self.fold_spend_for_delete(&all, &delegated, &local_day)?;
         let mut folders: Vec<String> = Vec::new();
         for t in &all {
@@ -2654,13 +2250,10 @@ impl Store {
                 .filter_map(|pt| pt.native_id.map(|n| (pt.driver, n)))
                 .collect();
             self.add_dismissed(&natives)?;
-            // Before the thread's own link to its group goes.
             self.forget_compare_thread(t)?;
             for key in thread_meta_keys(t) {
                 self.delete_meta(&key)?;
             }
-            // The events first: left to the cascade, deleting the thread's provider threads
-            // rewrites every event that named one, only for it to be removed.
             self.conn
                 .execute("DELETE FROM events WHERE thread_id = ?1", params![t])?;
             let n = self
@@ -2671,9 +2264,7 @@ impl Store {
             }
         }
         self.remember_folders(&folders)?;
-        // A deleted pinned thread leaves no gap in the ranks.
         self.renumber_pins()?;
-        // Nor a colour for a tag no thread holds now.
         self.prune_tag_colours()?;
         tx.commit()?;
         for t in &all {
@@ -2683,14 +2274,7 @@ impl Store {
         Ok(())
     }
 
-    /// Adds `folders` to [`Store::forgotten_folders`], each once. Inside the caller's write
-    /// transaction, so a delete and its record commit together.
-    ///
-    /// The list is the [`MAX_FORGOTTEN_FOLDERS`] most recently forgotten folders (one forgotten
-    /// again moves to the newest end). A folder not there now is kept: an unmounted disk or a
-    /// network share comes back, and the uninstall checks each one. An unreadable value is never overwritten
-    /// into oblivion: it is kept under [`FORGOTTEN_FOLDERS_BACKUP_KEY`] (appended to what is
-    /// there), and the list starts afresh.
+    /// Adds folders to the forgotten-folders list.
     fn remember_folders(&self, folders: &[String]) -> Result<()> {
         if folders.is_empty() {
             return Ok(());
@@ -2719,9 +2303,7 @@ impl Store {
         self.set_meta(FORGOTTEN_FOLDERS_KEY, &serde_json::to_string(&known)?)
     }
 
-    /// Deletes the thread only if it is still blank ([`Store::is_blank`]), checked and deleted
-    /// in one write transaction so a message stored just before cannot be lost. Returns whether
-    /// it was deleted.
+    /// Deletes the thread only if it is still blank.
     pub fn delete_if_blank(&self, thread: &str) -> Result<bool> {
         let tx = self.write_txn()?;
         if !self.is_blank(thread)? {
@@ -2732,9 +2314,7 @@ impl Store {
         Ok(true)
     }
 
-    /// Whether the thread holds nothing the user would miss: not archived, no title, no unsent first prompt,
-    /// and no stored event beyond the session's own bookkeeping (start, exit, models, modes,
-    /// usage). Any other event type, including one added later, counts as content.
+    /// Returns whether the thread holds nothing the user would miss.
     pub fn is_blank(&self, thread: &str) -> Result<bool> {
         let Some(summary) = self.thread_summary(thread)? else {
             return Ok(false);
@@ -2761,11 +2341,8 @@ impl Store {
         Ok(!content)
     }
 
-    /// Remembers a native session as no longer the thread's to list again (its thread moved on
-    /// to another session, e.g. a resume that started a new one).
+    /// Remembers a native session as no longer the thread's to list again.
     pub fn dismiss_native(&self, driver: &str, native_id: &str) -> Result<()> {
-        // A read-modify-write of one meta value: under the write lock, so two connections
-        // cannot lose each other's entry.
         let tx = self.write_txn()?;
         self.add_dismissed(&[(driver.to_owned(), native_id.to_owned())])?;
         tx.commit()?;
@@ -2783,13 +2360,12 @@ impl Store {
                 dismissed.push(key);
             }
         }
-        // Bounded: only the newest few hundred matter, the lister looks at the latest sessions.
         let excess = dismissed.len().saturating_sub(MAX_DISMISSED_NATIVES);
         dismissed.drain(..excess);
         self.set_meta(DISMISSED_KEY, &serde_json::to_string(&dismissed)?)
     }
 
-    /// Whether the user deleted the thread that held `driver`'s native session `native_id`.
+    /// Returns whether the user deleted the thread that held a native session.
     pub fn native_dismissed(&self, driver: &str, native_id: &str) -> Result<bool> {
         Ok(self
             .dismissed_natives()?
@@ -2803,19 +2379,13 @@ impl Store {
         match serde_json::from_str(&value) {
             Ok(list) => Ok(list),
             Err(e) => {
-                // Starting over only means a deleted session may be listed once more.
                 tracing::warn!(error = %e, "the dismissed-sessions list was unreadable; starting over");
                 Ok(Vec::new())
             }
         }
     }
 
-    /// The folders (`cwd`) of deleted threads, oldest first, each once: a repository whose
-    /// last thread was deleted may still hold what the app put there (checkpoint refs), so the
-    /// uninstall looks in these as well as in the live threads' folders. Only paths are kept,
-    /// the [`MAX_FORGOTTEN_FOLDERS`] most recent, whether or not they are there now (the
-    /// uninstall checks each). An unreadable list is an error, not an empty one: the caller
-    /// must not take it for "no folders".
+    /// Returns the folders of deleted threads, oldest first.
     pub fn forgotten_folders(&self) -> Result<Vec<String>> {
         let Some(value) = self.meta(FORGOTTEN_FOLDERS_KEY)? else {
             return Ok(Vec::new());
@@ -2825,9 +2395,7 @@ impl Store {
         })
     }
 
-    // ---- app state ----
-
-    /// A small value the app keeps beside its threads (e.g. which were open), or `None`.
+    /// Returns a small value the app keeps beside its threads.
     pub fn meta(&self, key: &str) -> Result<Option<String>> {
         Ok(self
             .conn
@@ -2836,9 +2404,7 @@ impl Store {
             .optional()?)
     }
 
-    /// Sets (replacing) a [`Store::meta`] value. Not redacted: callers store ids, paths and
-    /// user-chosen names; never agent or user text (that goes through a redacting writer, such
-    /// as [`Store::set_pending_prompt`]).
+    /// Sets a meta value, replacing any.
     pub fn set_meta(&self, key: &str, value: &str) -> Result<()> {
         self.conn
             .prepare_cached(
@@ -2849,7 +2415,7 @@ impl Store {
         Ok(())
     }
 
-    /// Removes an app value entirely; removing a missing key is harmless.
+    /// Removes an app value.
     pub fn delete_meta(&self, key: &str) -> Result<()> {
         self.conn
             .prepare_cached("DELETE FROM meta WHERE key = ?1")?
@@ -2857,7 +2423,7 @@ impl Store {
         Ok(())
     }
 
-    /// An unsent first prompt, redacted and kept only until a user message is stored.
+    /// Stores an unsent first prompt, redacted.
     pub fn set_pending_prompt(&self, thread: &str, text: &str) -> Result<()> {
         let tx = self.write_txn()?;
         let key = pending_prompt_key(thread);
@@ -2885,10 +2451,7 @@ impl Store {
         require_row(n, thread)
     }
 
-    /// Pins a thread at the end of the pinned list, or unpins it. Pinning an already pinned thread
-    /// keeps its place. Ranks stay dense (0..n). `updated_at` is never touched, so a pin does not
-    /// reorder folders. A hidden backing thread of a supervised child is refused
-    /// ([`StoreError::NotFound`]): it is never listed, so it is never pinned.
+    /// Pins a thread at the end of the pinned list, or unpins it.
     pub fn set_pinned(&self, thread: &str, pinned: bool) -> Result<()> {
         let tx = self.write_txn()?;
         self.require_listed(thread)?;
@@ -2909,9 +2472,7 @@ impl Store {
         tx.commit()
     }
 
-    /// Moves a pinned thread `delta` places along the pinned list (negative is up), stopping at
-    /// either end, then renumbers the ranks 0..n. A thread that is not pinned is refused
-    /// ([`StoreError::NotFound`]). `updated_at` is never touched.
+    /// Moves a pinned thread along the pinned list.
     pub fn move_pin(&self, thread: &str, delta: i64) -> Result<()> {
         let tx = self.write_txn()?;
         let mut order: Vec<String> = {
@@ -2937,8 +2498,7 @@ impl Store {
         tx.commit()
     }
 
-    /// Refuses (as [`StoreError::NotFound`]) a thread that is missing or is the hidden backing
-    /// thread of a supervised child, which is never listed.
+    /// Refuses a thread that is missing or hidden.
     fn require_listed(&self, thread: &str) -> Result<()> {
         let listed: bool = self.conn.query_row(
             &format!(
@@ -2954,12 +2514,7 @@ impl Store {
         }
     }
 
-    /// Replaces a thread's tags with `tags`, as one write. Each is checked again here
-    /// ([`agent_core::thread_tag::tag_set`]: one word of at most 32 characters, lowercased, at
-    /// most 8 a thread, and never one that redaction would change), so a refused set
-    /// ([`StoreError::Failed`], saying why) leaves the old one as it was. `updated_at` is never
-    /// touched, so tagging does not reorder folders. A hidden backing thread is refused
-    /// ([`StoreError::NotFound`]). Deleting the thread deletes its tags.
+    /// Replaces a thread's tags with `tags`, as one write.
     pub fn set_tags<S: AsRef<str>>(&self, thread: &str, tags: &[S]) -> Result<()> {
         let set =
             agent_core::thread_tag::tag_set(tags).map_err(|e| StoreError::Failed(e.to_string()))?;
@@ -2979,8 +2534,7 @@ impl Store {
         tx.commit()
     }
 
-    /// Every tag a listed thread holds, archived ones included, each once and sorted, with how
-    /// many threads hold it: what the Tags dialog offers.
+    /// Returns every tag a listed thread holds with its thread count.
     pub fn list_tags(&self) -> Result<Vec<(String, usize)>> {
         let mut stmt = self.conn.prepare(&format!(
             "SELECT g.tag, COUNT(*) FROM thread_tags g JOIN threads t ON t.id = g.thread_id
@@ -2992,9 +2546,7 @@ impl Store {
         Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
     }
 
-    /// The tags' colours ([`TAG_COLOURS_KEY`]). An entry whose tag or colour is not one this
-    /// build knows is left out; an unreadable value reads as no colours (they are cosmetic, and
-    /// the next [`Store::set_tag_colours`] writes them afresh).
+    /// Returns the tags' colours.
     pub fn tag_colours(&self) -> Result<BTreeMap<String, TagColour>> {
         let Some(raw) = self.meta(TAG_COLOURS_KEY)? else {
             return Ok(BTreeMap::new());
@@ -3015,9 +2567,7 @@ impl Store {
             .collect())
     }
 
-    /// Sets (or, with `None`, clears) the colour of each tag in `colours`, as one write, and drops
-    /// the colours of tags no thread holds any more. A tag is checked as [`Store::set_tags`]
-    /// checks one ([`StoreError::Failed`] when refused, changing nothing).
+    /// Sets or clears the colour of each tag in `colours`, as one write.
     pub fn set_tag_colours<S: AsRef<str>>(&self, colours: &[(S, Option<TagColour>)]) -> Result<()> {
         let mut changes = Vec::with_capacity(colours.len());
         for (tag, colour) in colours {
@@ -3037,8 +2587,7 @@ impl Store {
         tx.commit()
     }
 
-    /// Stores `map` as the tags' colours, keeping only the tags a thread holds. Inside the
-    /// caller's write transaction.
+    /// Stores `map` as the tags' colours, keeping only held tags.
     fn write_tag_colours(&self, mut map: BTreeMap<String, TagColour>) -> Result<()> {
         let held: HashSet<String> = self.list_tags()?.into_iter().map(|(t, _)| t).collect();
         map.retain(|tag, _| held.contains(tag));
@@ -3051,8 +2600,7 @@ impl Store {
         }
     }
 
-    /// Drops the colours of tags no thread holds any more (a write only when one goes). Inside
-    /// the caller's write transaction.
+    /// Drops the colours of tags no thread holds.
     fn prune_tag_colours(&self) -> Result<()> {
         if self.meta(TAG_COLOURS_KEY)?.is_none() {
             return Ok(());
@@ -3082,9 +2630,7 @@ impl Store {
         require_row(n, thread)
     }
 
-    // ---- objects created after open ----
-
-    /// Whether `sqlite_master` holds every one of `names`: a read, so it takes no write lock.
+    /// Returns whether `sqlite_master` holds every one of `names`.
     fn has_objects(&self, names: &[&str]) -> Result<bool> {
         let mut stmt = self
             .conn
@@ -3103,19 +2649,7 @@ impl Store {
         self.has_objects(&names)
     }
 
-    /// Makes sure the full-text index over `search_items` (`search_fts`, external content, and
-    /// the triggers that keep it in step) exists. Idempotent: when it does, this is one read of
-    /// `sqlite_master` and takes no write lock. Otherwise it is created under the write lock
-    /// (checked again there, since another connection may have made it meanwhile) and rebuilt
-    /// from `search_items`.
-    ///
-    /// A SQLite without FTS5 is no error: the answer is [`SearchIndex::Unavailable`], nothing is
-    /// left half made, and the store works on without search. `Err` only for a failure of the
-    /// store itself (the lock, the disk).
-    ///
-    /// Writers to `search_items` must upsert with `ON CONFLICT DO UPDATE`, never
-    /// `INSERT OR REPLACE`: a replace deletes without firing the delete trigger while
-    /// `recursive_triggers` is off, leaving the index naming text that is gone.
+    /// Makes sure the full-text index over `search_items` exists.
     pub fn ensure_search_fts(&self) -> Result<SearchIndex> {
         if self.search_fts_present()? {
             return Ok(SearchIndex::Ready);
@@ -3133,7 +2667,6 @@ impl Store {
             let sql = schema_v11::SEARCH_FTS_SQL.replace("{module}", module);
             if let Err(e) = self.conn.execute_batch(&sql) {
                 if is_missing_module(&e) {
-                    // `tx` is dropped uncommitted: whatever the batch made is rolled back.
                     return Ok(SearchIndex::Unavailable(e.to_string()));
                 }
                 return Err(e.into());
@@ -3143,20 +2676,13 @@ impl Store {
         Ok(SearchIndex::Ready)
     }
 
-    /// Test hook: [`Store::ensure_search_fts`] meets a SQLite without FTS5 (`missing`), or the
-    /// real one again.
+    /// Simulates a SQLite without FTS5, for tests.
     #[cfg(test)]
     pub(crate) fn simulate_missing_fts5(&self, missing: bool) {
         self.fts5_missing.set(missing);
     }
 
-    /// Makes sure `events_turns` exists: the partial index over completed turns that the
-    /// spending history reads live threads' costs through. Idempotent: when it exists, this is
-    /// one read of `sqlite_master` and takes no write lock. Building it parses every stored
-    /// event once, so it is made on first use, through the store writer, off the main thread;
-    /// never in a migration. A query should repeat the index's WHERE term with the literal
-    /// `'turn_completed'`: with the type bound as a parameter, SQLite reaches the index only by
-    /// planning again for each bound value, so the plan is not fixed by the statement.
+    /// Makes sure the partial index over completed turns exists.
     pub fn ensure_spend_index(&self) -> Result<()> {
         if self.has_objects(&[schema_v11::SPEND_INDEX])? {
             return Ok(());
@@ -3166,12 +2692,7 @@ impl Store {
         tx.commit()
     }
 
-    /// Makes sure `events_turn_ends` and `events_sessions` exist: the partial indexes over turn
-    /// ends, and process starts and exits, that the thread list reads each thread's error mark
-    /// through. Idempotent: when they exist, this is a read of `sqlite_master` and takes no write
-    /// lock. Building them parses every stored event, so the store writer makes them after open,
-    /// off the main thread; never in a migration (an older build ignores them). Without them the
-    /// list is only slower. The one index they replace is dropped.
+    /// Makes sure the partial indexes over turn ends and process starts exist.
     pub fn ensure_outcome_index(&self) -> Result<()> {
         if self.has_objects(&[schema_v11::TURN_END_INDEX, schema_v11::SESSION_INDEX])?
             && !self.has_objects(&[schema_v11::OLD_OUTCOME_INDEX])?
@@ -3183,9 +2704,7 @@ impl Store {
         tx.commit()
     }
 
-    /// Makes sure `events_attachments` exists: the partial index the attachment sweep and
-    /// [`Store::thread_images`] read through. As [`Store::ensure_outcome_index`]: one read once
-    /// it exists, made by the store writer after open, never in a migration.
+    /// Makes sure the partial index over attachment events exists.
     pub fn ensure_attachment_index(&self) -> Result<()> {
         if self.has_objects(&[schema_v11::ATTACHMENT_INDEX])? {
             return Ok(());
@@ -3195,8 +2714,7 @@ impl Store {
         tx.commit()
     }
 
-    /// Clears a thread's error mark (Dismiss Error): records its newest event's seq, so only what
-    /// happens after this can mark it again. Its rows and `updated_at` are left alone.
+    /// Clears a thread's error mark.
     pub fn dismiss_error(&self, thread: &str) -> Result<()> {
         let tx = self.write_txn()?;
         let newest: Option<i64> = self.conn.query_row(
@@ -3210,8 +2728,6 @@ impl Store {
         tx.commit()
     }
 
-    // ---- provider threads ----
-
     pub fn add_provider_thread(
         &self,
         thread: &str,
@@ -3223,7 +2739,7 @@ impl Store {
         Ok(id)
     }
 
-    /// [`Store::add_provider_thread`] under an id the caller made ([`Store::new_id`]).
+    /// Adds a provider thread under an id the caller made.
     pub fn add_provider_thread_with_id(
         &self,
         id: &str,
@@ -3241,9 +2757,7 @@ impl Store {
         Ok(())
     }
 
-    /// Records the model a provider thread was last set to: what a reopened thread resumes on.
-    /// Store an alias when the agent offers one (it follows the agent's newest model); the
-    /// resolved id an event reports is for display only.
+    /// Records the model a provider thread was last set to.
     pub fn set_provider_model(&self, provider_thread: &str, model: &str) -> Result<()> {
         let n = self.conn.execute(
             "UPDATE provider_threads SET model = ?2, updated_at = ?3 WHERE id = ?1",
@@ -3314,9 +2828,7 @@ impl Store {
         }
     }
 
-    // ---- events ----
-
-    /// Appends one scrubbed envelope; returns its sequence number.
+    /// Appends one scrubbed envelope and returns its sequence number.
     pub fn append_event(
         &self,
         thread: &str,
@@ -3324,14 +2836,11 @@ impl Store {
         env: &Envelope,
     ) -> Result<i64> {
         let started = Instant::now();
-        // Anything but success (an error, a panic unwinding through here): the tail may now
-        // hold a row the database does not, or the reverse.
         let mut guard = DistrustUnlessDone {
             store: self,
             thread,
             done: false,
         };
-        // The insert and the `updated_at` bump commit together or not at all.
         let result = self
             .scope(rusqlite::TransactionBehavior::Deferred)
             .and_then(|tx| {
@@ -3352,13 +2861,7 @@ impl Store {
         result
     }
 
-    /// The body of [`Store::append_event`]; the caller owns the transaction.
-    ///
-    /// The heal tails are updated as each row is written, from the scrubbed envelope; a write
-    /// that fails afterwards (this append's, or the batch's COMMIT) distrusts the thread's tails.
-    ///
-    /// With `gate`, streamed text passes the delta gate ([`DeltaStreams`]); without it (a user's
-    /// prompt, whole when it is stored) a snapshot is scrubbed whole, as it is.
+    /// Appends an envelope inside the caller's transaction.
     fn append_in_txn(
         &self,
         thread: &str,
@@ -3366,8 +2869,6 @@ impl Store {
         env: &Envelope,
         gate: bool,
     ) -> Result<i64> {
-        // An image's bytes never reach the events table: the session stores them as a blob and
-        // sends refs (`Event::Attachments`) instead.
         if matches!(env.event, Event::ToolImage { .. }) {
             return Err(StoreError::Failed(
                 "a tool image is stored as a blob, never as an event".to_owned(),
@@ -3385,10 +2886,7 @@ impl Store {
             self.batch_threads.borrow_mut().insert(thread.to_owned());
         }
         let gated = gate && self.streams.borrow().enabled;
-        // The id as it is stored: the gate keys, compares and writes only that.
         let item = env.item.as_deref().map(scrub_item);
-        // Streams this event ends are finished first: what they held joins their last rows
-        // before this row is stored and before any heal reads them.
         match (&env.event, item.as_deref()) {
             (Event::ItemCompleted { .. }, Some(item)) => {
                 let ends = self.streams.borrow_mut().finish_item(thread, item);
@@ -3403,9 +2901,6 @@ impl Store {
         let mut out = env.clone();
         let mut stored_key = None;
         if gated && !matches!(env.event, Event::Unknown) {
-            // A native frame rides on the first envelope it produced, which may be a sibling
-            // (an item's start, a turn's) of a delta whose text the gate withholds: it would
-            // carry that text verbatim. Kept only where it is the whole event.
             out.raw = None;
         }
         match (&env.event, item.as_deref()) {
@@ -3421,8 +2916,6 @@ impl Store {
                 stored_key = Some(key);
             }
             (Event::ContentSnapshot { stream, text }, Some(item)) => {
-                // The snapshot is the stream's whole text so far: it replaces what the deltas
-                // held, and is the context of the deltas after it.
                 let key = GateKey::new(thread, item, *stream);
                 self.streams.borrow_mut().cancel(&key);
                 if gated {
@@ -3447,14 +2940,10 @@ impl Store {
             self.streams.borrow_mut().stored(key, seq, text.len());
         }
         if let (Event::ContentSnapshot { .. }, Some(item)) = (&scrubbed.event, &scrubbed.item) {
-            // A snapshot starts a segment the heal joins with the deltas after it, which the
-            // tails do not follow: the item heals by the scan.
             self.tails.borrow_mut().refuse(thread, item);
         }
         match (&scrubbed.event, &scrubbed.item) {
             (Event::ItemStarted { .. }, Some(item)) => {
-                // A reused item id (a second start, a reopened thread, another process) already
-                // has rows the scan would heal with; a tail started now would not hold them.
                 if self.tails.borrow().would_arm(thread, item) {
                     if self.item_has_rows(thread, item, seq)? {
                         self.tails.borrow_mut().refuse(thread, item);
@@ -3471,8 +2960,6 @@ impl Store {
                 .borrow_mut()
                 .record(thread, item, *stream, seq, text),
             (Event::ItemCompleted { .. } | Event::ContentSnapshot { .. }, Some(item)) => {
-                // Under a savepoint: a heal that fails is undone on its own and the event is
-                // still stored (each delta row is already scrubbed alone).
                 if let Err(e) = self.in_savepoint("heal", |s| s.heal(thread, item)) {
                     tracing::warn!(error = %e, "could not re-scrub an item's streamed text");
                     self.tails.borrow_mut().distrust_thread(thread);
@@ -3489,8 +2976,6 @@ impl Store {
         ) {
             self.tails.borrow_mut().clear_thread(thread);
         }
-        // Injected after the tails moved, so a failing append really leaves them ahead of the
-        // database: only the distrust on the way out keeps them honest.
         #[cfg(test)]
         if self.fail_next_append.replace(false) {
             return Err(StoreError::Io(std::io::Error::other(
@@ -3505,7 +2990,7 @@ impl Store {
         Ok(seq)
     }
 
-    /// Inserts one already scrubbed envelope; returns its `seq`.
+    /// Inserts one scrubbed envelope and returns its `seq`.
     fn insert_event(
         &self,
         thread: &str,
@@ -3534,21 +3019,13 @@ impl Store {
         Ok(seq)
     }
 
-    /// Stores what ended streams still held ([`DeltaStreams`]): appended to each stream's last
-    /// delta row when that row is still this item's delta on this stream, else (the row was
-    /// rolled back, or none was stored) as a new delta row. The text is the sanitiser's output,
-    /// redacted once more on its own: never weaker than scrubbing the delta alone.
-    ///
-    /// With `heal`, each item written to is then healed ([`Store::heal`]): its stream ended
-    /// without the item completing (a turn's or session's end, a closed thread, the store
-    /// closing), so no completion will join this text with the rows before it.
+    /// Stores what ended streams still held.
     fn store_stream_ends(
         &self,
         provider_thread: Option<&str>,
         ends: Vec<StreamEnd>,
         heal: bool,
     ) -> Result<()> {
-        // `(thread, item as stored)` of each item written to.
         let mut written: Vec<(String, String)> = Vec::new();
         for end in ends {
             if end.text.is_empty() {
@@ -3595,8 +3072,7 @@ impl Store {
         Ok(())
     }
 
-    /// Appends `text` to row `seq` if it is still the end's last row: its thread's, its item's
-    /// delta or snapshot on its stream. Returns the row's item id as stored, when it was.
+    /// Appends `text` to row `seq` if it is still the end's last row.
     fn amend_last_row(&self, end: &StreamEnd, seq: i64, text: &str) -> Result<Option<String>> {
         let json: Option<String> = self
             .conn
@@ -3640,9 +3116,7 @@ impl Store {
         Ok(Some(item))
     }
 
-    /// Opens `key`'s gate stream if it is not open, storing the streams ended to make room.
-    /// With `resume`, a stream that already has rows (it ended, and now goes on) is masked as
-    /// [`resume_mask`] says, from its last stored row.
+    /// Opens `key`'s gate stream if it is not open.
     fn open_stream(
         &self,
         thread: &str,
@@ -3662,8 +3136,7 @@ impl Store {
         Ok(self.streams.borrow_mut().open(key, stream, mask))
     }
 
-    /// A stream about to go on after it ended: [`resume_mask`] of its last stored row, whose
-    /// cut word is masked in place.
+    /// Builds the resume mask of a stream from its last stored row.
     fn resume_from_last_row(
         &self,
         thread: &str,
@@ -3700,11 +3173,7 @@ impl Store {
         Ok(mask)
     }
 
-    /// The `seq` of the last row of `item`'s `stream` (a delta or a snapshot): from the item's
-    /// trusted tail when it has one (it holds every row), else from what this connection last
-    /// wrote ([`LastRows`]), else by a scan of the thread from its newest row back, with no
-    /// window: a row older than [`HEAL_WINDOW`] is still the context
-    /// this stream lost.
+    /// Returns the `seq` of the last row of an item's stream.
     fn last_stream_row(&self, thread: &str, item: &str, stream: StreamKind) -> Result<Option<i64>> {
         if let Some(streams) = self.tails.borrow().trusted(thread, item) {
             return Ok(streams
@@ -3746,9 +3215,7 @@ impl Store {
         Ok(None)
     }
 
-    /// Drops what is remembered of the rows (the heal tails and the streams' last rows) when
-    /// another connection has committed since they were last known good: they may miss its
-    /// rows. Whether it had.
+    /// Drops the remembered rows when another connection has committed since.
     fn drop_if_written_elsewhere(&self) -> Result<bool> {
         let version: i64 = self
             .conn
@@ -3763,8 +3230,7 @@ impl Store {
         Ok(true)
     }
 
-    /// The store writer publishes what its streams hold, for the app's other connections to
-    /// show in a hand-off read ([`Store::transcript_messages`]). Called at every barrier.
+    /// Publishes what the writer's streams hold for other connections to read.
     pub(crate) fn publish_held(&self) {
         self.publishes_held.set(true);
         let Some(path) = &self.path else {
@@ -3780,8 +3246,7 @@ impl Store {
         }
     }
 
-    /// The held text of `thread`'s open streams: this connection's own, or (a reader of a
-    /// store with a writer) what the writer last published.
+    /// Returns the held text of a thread's open streams.
     fn held_of(&self, thread: &str) -> Vec<HeldText> {
         let own = self.streams.borrow();
         let mut held = if self.publishes_held.get() || !own.open.is_empty() || self.path.is_none() {
@@ -3800,10 +3265,7 @@ impl Store {
         held
     }
 
-    /// Whether `thread` already has a row naming `item`, other than row `seq`, within the rows
-    /// [`Store::heal_split_deltas`] would search. A substring test on the stored JSON: a false
-    /// "yes" (the id quoted in some text) only costs the SQL heal; a false "no" cannot happen,
-    /// since every row of the item carries exactly this `"item":"…"` field.
+    /// Returns whether a thread already has a row naming `item` other than row `seq`.
     fn item_has_rows(&self, thread: &str, item: &str, seq: i64) -> Result<bool> {
         let needle = format!("\"item\":{}", serde_json::to_string(item)?);
         Ok(self.conn.query_row(
@@ -3817,13 +3279,9 @@ impl Store {
         )?)
     }
 
-    /// Re-scrubs an item's streamed text as a whole: from its trusted in-memory tail when there
-    /// is one, else by scanning the table ([`Store::heal_split_deltas`]). Both write the same
-    /// rows; the tail only skips the scan (and, for an item longer than [`HEAL_WINDOW`], also
-    /// reaches the rows the scan cannot).
+    /// Re-scrubs an item's streamed text as a whole.
     fn heal(&self, thread: &str, item: &str) -> Result<()> {
         let mut tail = self.tails.borrow().trusted(thread, item);
-        // Another connection's rows (a fragment of this very item) are not in the tail: scan.
         if tail.is_some() && self.drop_if_written_elsewhere()? {
             tail = None;
         }
@@ -3835,8 +3293,6 @@ impl Store {
         }
         if let Some(streams) = tail {
             tracing::debug!(path = "tail", "healing an item's streamed text");
-            // Its own savepoint: a tail heal that fails is undone whole and the scan runs
-            // instead, so a broken tail can never leave fragments the scan would have healed.
             match self.in_savepoint("tail_heal", |s| s.heal_from_tail(thread, item, streams)) {
                 Ok(()) => return Ok(()),
                 Err(e) => {
@@ -3855,8 +3311,7 @@ impl Store {
         self.heal_split_deltas(thread, item)
     }
 
-    /// [`Store::heal_split_deltas`] with the rows already known: only a stream whose joined text
-    /// redaction changes is read back (by `seq`) and rewritten, exactly as the scan would.
+    /// Heals split deltas from the rows already known.
     fn heal_from_tail(
         &self,
         thread: &str,
@@ -3879,8 +3334,6 @@ impl Store {
                     |r| r.get(0),
                 )?;
                 let env: Envelope = serde_json::from_str(&json)?;
-                // The row must still be this item's delta on this stream: never rewrite a row
-                // the tail only thinks it knows.
                 let ours = env.item.as_deref() == Some(item)
                     && matches!(&env.event, Event::ContentDelta { stream: s, .. } if *s == stream);
                 if !ours {
@@ -3896,9 +3349,7 @@ impl Store {
         Ok(())
     }
 
-    /// Writes one healed delta row back in place (same `seq`): its text becomes `replacement`
-    /// (already redacted: the whole stream's text, or empty) and its `raw` frame, which carries
-    /// the fragment verbatim, is dropped.
+    /// Writes one healed delta row back in place.
     fn rewrite_healed_delta(&self, seq: i64, mut env: Envelope, replacement: String) -> Result<()> {
         if let Event::ContentDelta { text, .. } | Event::ContentSnapshot { text, .. } =
             &mut env.event
@@ -3913,25 +3364,7 @@ impl Store {
         Ok(())
     }
 
-    /// Re-scrubs an item's streamed text as a whole. Each delta is scrubbed
-    /// alone, so a token split across two deltas survives in both rows. When
-    /// the item completes (or snapshots), join each stream's delta text, redact
-    /// it, and if anything changed put the redacted whole in the first row,
-    /// empty the rest (their `seq` stays) and drop those rows' `raw` frames,
-    /// which carry the fragments verbatim.
-    ///
-    /// Ceiling: only rows within [`HEAL_WINDOW`] sequence numbers of the
-    /// thread's newest are searched (there is no item column to index;
-    /// `seq` is global, so other threads' rows interleaved there shrink the
-    /// window), and an item that never
-    /// completes or snapshots keeps its fragments. This scan is the fallback: an item whose
-    /// in-memory tail is trusted heals from it instead ([`Store::heal`], `heal_tail`), and
-    /// writes the same rows.
-    ///
-    /// A snapshot replaces the deltas before it and is continued by the deltas after it, so a
-    /// stream is healed in segments: its deltas before its first snapshot, then each snapshot
-    /// with the deltas that follow it. (Items with a snapshot always heal by this scan: the
-    /// tails follow deltas only.)
+    /// Re-scrubs an item's streamed text by scanning the table.
     fn heal_split_deltas(&self, thread: &str, item: &str) -> Result<()> {
         let mut stmt = self.conn.prepare(
             "SELECT seq, envelope_json FROM events
@@ -3945,7 +3378,6 @@ impl Store {
         let rows = stmt.query_map(params![thread, item, HEAL_WINDOW], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
         })?;
-        // Per stream, its segments (each a run of rows, a snapshot only ever first).
         type Segment = Vec<(i64, Envelope)>;
         let mut groups: Vec<(StreamKind, Vec<Segment>)> = Vec::new();
         for row in rows {
@@ -3997,30 +3429,17 @@ impl Store {
         Ok(())
     }
 
-    /// Stores an imported conversation (an agent's own transcript) in one transaction: every
-    /// envelope scrubbed like [`Store::append_event`]'s, but the thread's `updated_at` is left
-    /// alone (opening an old session must not move it to the top of the list) and the imported
-    /// events count as read. Only into a thread with no events yet (checked inside the
-    /// transaction, so two openers cannot both import); returns how many rows were stored (not
-    /// how many envelopes were given), 0 when the thread already had history. All or none.
-    ///
-    /// Imported deltas go through a delta gate of their own, as live ones do ([`DeltaStreams`]):
-    /// a secret split across them is judged whole, and each stream's end (its item's completion,
-    /// a turn's end, the end of the history) joins its last row.
+    /// Stores an imported conversation in one transaction.
     pub fn import_events(
         &self,
         thread: &str,
         provider_thread: Option<&str>,
         envs: &[Envelope],
     ) -> Result<usize> {
-        // Gated and scrubbed before the write lock is taken, so the main connection (live
-        // events) waits only for the inserts.
         let rows: Vec<(Option<i64>, String)> =
             gate_import(thread, envs, self.streams.borrow().enabled)
                 .into_iter()
                 .map(|env| {
-                    // A turn whose source gave no time is dated 0, which the spending history
-                    // leaves out: dated now, old turns would count as today's.
                     let untimed_turn = matches!(env.event, Event::TurnCompleted { .. });
                     let at = env.at.or(untimed_turn.then_some(0));
                     Ok((at, serde_json::to_string(&scrub_envelope(env)?)?))
@@ -4051,12 +3470,10 @@ impl Store {
             params![thread],
         )?;
         tx.commit()?;
-        // The rows stored: the gate may add one to an envelope's (a stream's end with no row).
         Ok(rows.len())
     }
 
-    /// Stores a user prompt as `ItemStarted{UserMessage}` + `ContentSnapshot`;
-    /// returns the new item id.
+    /// Stores a user prompt and returns the new item id.
     pub fn append_user_message(
         &self,
         thread: &str,
@@ -4066,8 +3483,7 @@ impl Store {
         self.append_user_input(thread, provider_thread, text, &[])
     }
 
-    /// [`Store::append_user_message`] with the images sent with it, kept by ref in its
-    /// `ItemStarted.input` ([`agent_core::attachment::user_message_input`]); never their bytes.
+    /// Stores a user prompt with the images sent with it.
     pub fn append_user_input(
         &self,
         thread: &str,
@@ -4080,7 +3496,7 @@ impl Store {
         Ok(item)
     }
 
-    /// [`Store::append_user_message`] under an item id the caller made ([`Store::new_id`]).
+    /// Stores a user prompt under an item id the caller made.
     pub fn append_user_message_with_id(
         &self,
         thread: &str,
@@ -4091,7 +3507,7 @@ impl Store {
         self.append_user_input_with_id(thread, provider_thread, item, text, &[])
     }
 
-    /// [`Store::append_user_input`] under an item id the caller made ([`Store::new_id`]).
+    /// Stores a user prompt with images under an item id the caller made.
     pub fn append_user_input_with_id(
         &self,
         thread: &str,
@@ -4130,7 +3546,7 @@ impl Store {
         Ok(item)
     }
 
-    /// [`Store::append_scheduled_user_input`] under an item id the caller made ([`Store::new_id`]).
+    /// Stores a scheduled prompt under an item id the caller made.
     pub fn append_scheduled_user_input_with_id(
         &self,
         thread: &str,
@@ -4186,8 +3602,7 @@ impl Store {
         result
     }
 
-    /// The `seq` just before the newest `n` events of `thread`, to pass as `after_seq` to
-    /// [`Store::events`]; `None` when the thread has `n` or fewer events (so all of it fits).
+    /// Returns the `seq` just before the newest `n` events of a thread.
     pub fn tail_after(&self, thread: &str, n: usize) -> Result<Option<i64>> {
         let offset = i64::try_from(n).unwrap_or(i64::MAX);
         Ok(self
@@ -4200,7 +3615,7 @@ impl Store {
             .optional()?)
     }
 
-    /// Events after `after_seq` (exclusive), oldest first, at most `limit`.
+    /// Returns up to `limit` events after `after_seq`, oldest first.
     pub fn events(
         &self,
         thread: &str,
@@ -4214,10 +3629,7 @@ impl Store {
             .collect())
     }
 
-    /// [`Store::events`], each with the agent that produced it: the driver key of the provider
-    /// thread it was stored under. `None` for an event stored with no provider thread, or whose
-    /// provider thread is gone (the column is `ON DELETE SET NULL`); the caller falls back to the
-    /// thread's current agent. Reads only existing columns, so every database version has it.
+    /// Returns events with the agent that produced each.
     pub fn events_by_agent(
         &self,
         thread: &str,
@@ -4255,14 +3667,7 @@ impl Store {
         Ok(out)
     }
 
-    /// Whether the user has sent this thread a message (so there is something to hand over).
-    /// Does not decode the events: it walks this thread's rows through the `(thread_id, seq)`
-    /// index and stops at the first user message. That is quick when the user has written (the
-    /// first prompt is early); a thread with no user message at all is scanned in full. The text
-    /// test only skips rows cheaply: a row counts when its event is the start of a user message
-    /// item, never because a tool input or a notice happens to hold the same word. Adding an
-    /// indexed `kind` column would make it constant, and is the upgrade path if a thread's event
-    /// count ever makes the empty case slow.
+    /// Returns whether the user has sent this thread a message.
     pub fn has_messages(&self, thread: &str) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM events
@@ -4274,14 +3679,7 @@ impl Store {
         )?)
     }
 
-    /// Every attachment id any stored event refers to, in every thread: what the blob store's
-    /// sweep must keep. Refs are read from a user message's `ItemStarted.input.attachments` and
-    /// from `Event::Attachments`; only content addresses count ([`AttachmentRef::valid_id`]). The
-    /// substring test only picks the rows (through `events_attachments`); each candidate is read as plain JSON, not as an
-    /// [`Envelope`], so a row this build cannot decode still keeps its images, and only the `id`
-    /// of a ref is needed.
-    ///
-    /// [`AttachmentRef::valid_id`]: agent_core::attachment::AttachmentRef::valid_id
+    /// Returns every attachment id any stored event refers to.
     pub fn attachment_ids(&self) -> Result<HashSet<String>> {
         let mut stmt = self.conn.prepare(ATTACHMENT_ROWS_SQL)?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -4307,17 +3705,7 @@ impl Store {
         Ok(out)
     }
 
-    /// Rebuilds the thread's items with their final text: a snapshot replaces
-    /// the deltas accumulated so far, later deltas append to it. Items appear
-    /// in the order they first occur. `Reasoning` items are left out: a
-    /// hand-off built from this must not replay the model's private thinking.
-    /// Tool items carry their title ([`TranscriptMessage::title`]).
-    ///
-    /// A thread created carrying a hand-off (a fork, a compaction) starts with
-    /// it: the first `HandoffSeeded` that carried anything, stored before the
-    /// thread's first user message, is its inherited context, and comes first
-    /// with [`INHERITED_ROLE`]. Only that one: every later seed (a switch's)
-    /// was built from this same transcript, so carrying it would repeat it.
+    /// Rebuilds the thread's items with their final text.
     pub fn transcript_messages(&self, thread: &str) -> Result<Vec<TranscriptMessage>> {
         Ok(self
             .transcript_items(thread, FoldOptions::default())?
@@ -4326,11 +3714,7 @@ impl Store {
             .collect())
     }
 
-    /// [`Store::transcript_messages`] under `options`, each item with the agent and the event
-    /// sequence it began at ([`TranscriptItem`]). The same fold, read in the same batches, so the
-    /// default options give exactly the hand-off's messages. With
-    /// [`FoldOptions::keep_reasoning`] a reasoning item carries its reasoning text; with
-    /// [`FoldOptions::keep_notices`] each notice is an item of its own, in order.
+    /// Rebuilds the thread's items under `options`, each with its agent and start seq.
     pub fn transcript_items(
         &self,
         thread: &str,
@@ -4347,9 +3731,7 @@ impl Store {
         Ok(fold.finish(self.held_of(thread)))
     }
 
-    /// Fold a caller-bounded event suffix, without reading earlier transcript rows.
-    /// Items already open before the suffix may be incomplete; callers must reject them when
-    /// their start is required. Held stream tails are included as in `transcript_items`.
+    /// Folds a caller-bounded event suffix without reading earlier rows.
     pub fn transcript_suffix(
         &self,
         thread: &str,
@@ -4370,22 +3752,16 @@ impl Store {
     }
 }
 
-/// The fold behind [`Store::transcript_items`], fed stored events in order, a batch at a time.
-/// The search index reads a thread through it too, from any point in the thread.
+/// The fold that turns stored events into transcript items.
 pub(crate) struct TranscriptFold {
     out: Vec<TranscriptItem>,
     index: HashMap<String, usize>,
     tools: HashMap<String, ToolInput>,
-    /// The images each user message carried: a hand-off says they were there.
     images: HashMap<String, Vec<AttachmentRef>>,
-    /// Each item's id as stored, by its bounded form.
     items: HashMap<String, String>,
-    /// The items that completed, by their bounded form.
     completed: HashSet<String>,
-    /// Whether the inherited context is settled: taken, or a user message came first.
     seed_settled: bool,
     options: FoldOptions,
-    /// The sequence number of the last event fed (where the fold started, before any).
     pub(crate) after: i64,
 }
 
@@ -4394,7 +3770,7 @@ impl TranscriptFold {
         Self::after(options, 0)
     }
 
-    /// A fold of the events after `after`.
+    /// Builds a fold of the events after `after`.
     pub(crate) fn after(options: FoldOptions, after: i64) -> Self {
         Self {
             out: Vec::new(),
@@ -4409,13 +3785,12 @@ impl TranscriptFold {
         }
     }
 
-    /// The items folded so far, before [`TranscriptFold::finish`] gives tools their titles and
-    /// user messages their image placeholders.
+    /// Returns the items folded so far.
     pub(crate) fn items_so_far(&self) -> &[TranscriptItem] {
         &self.out
     }
 
-    /// Folds `batch`, the events that follow the ones fed so far, oldest first.
+    /// Folds a batch of events that follow the ones fed so far.
     pub(crate) fn feed(&mut self, batch: Vec<StoredEvent>) {
         let options = self.options;
         for StoredEvent {
@@ -4457,9 +3832,6 @@ impl TranscriptFold {
                         first_seq: seq,
                     });
                 }
-                // What a turn changed reads as the app's notice: exported, and left out wherever
-                // notices are. Read after its turn ended, it may come once the next turn has
-                // begun: placed right after its own turn's last item, as the transcript shows it.
                 Event::TurnChanges {
                     files,
                     added,
@@ -4503,7 +3875,6 @@ impl TranscriptFold {
                     match at {
                         Some(at) => {
                             self.out.insert(at, item);
-                            // Every item after it moved down one: its index must follow.
                             for i in self.index.values_mut().filter(|i| **i >= at) {
                                 *i += 1;
                             }
@@ -4543,12 +3914,9 @@ impl TranscriptFold {
         }
     }
 
-    /// The finished items. `held` names the streams holding text not yet published.
+    /// Returns the finished items.
     pub(crate) fn finish(mut self, held: Vec<HeldText>) -> Vec<TranscriptItem> {
         let options = self.options;
-        // A turn still running: an open stream that holds text not yet published shows
-        // `HELD_PLACEHOLDER` after its stored text (a hand-off made now must not take the line
-        // in progress for finished), never that text. Not once its item has completed.
         for held in held {
             if self.completed.contains(&held.item) {
                 continue;
@@ -4559,7 +3927,6 @@ impl TranscriptFold {
                 text: HELD_PLACEHOLDER.to_owned(),
             })
             .item(item);
-            // An item the stored events never named: no event made it, so no agent either.
             let origin = Origin {
                 seq: self.after,
                 agent: None,
@@ -4574,7 +3941,6 @@ impl TranscriptFold {
             );
         }
         let mut out = self.out;
-        // A hand-off replays this; the model's private thinking must not travel with it.
         if !options.keep_reasoning {
             out.retain(|i| i.message.kind != "reasoning");
         }
@@ -4598,35 +3964,22 @@ impl TranscriptFold {
     }
 }
 
-/// What a tool item was asked to do, as its events said it: the title is built from it once the
-/// whole transcript is read ([`ToolInput::title`]).
+/// What a tool item was asked to do.
 struct ToolInput {
     kind: ItemKind,
-    /// The item's own title: Claude's native tool name, agy's most telling parameter.
     name: String,
     input: Option<Value>,
-    /// The input as streamed (`StreamKind::ToolInput`), for an item that never stored it whole.
     streamed: String,
 }
 
 impl ToolInput {
-    /// The tool's title in the shared card grammar (`agent_core::tool_title`): from its
-    /// structured input, else from the streamed input once it parses, else the tool alone.
-    ///
-    /// The classifier decodes what it reads (agy's quoted arguments, a shell wrapper's body)
-    /// and cuts long targets: a credential the stored text only held escaped or split could be
-    /// rebuilt and then cut into a fragment too short for the redactor to recognise. So every
-    /// string the title may read (the name, every input value, nested ones such as Codex's
-    /// `commandActions` included) is decoded first to the end, and redacted whole. A value that
-    /// still decodes past [`DECODE_LAYERS`], or one whose shell-wrapper reading holds a
-    /// credential, fails closed: the title is the tool's verb alone, naming no value at all.
+    /// Returns the tool's title in the shared card grammar.
     fn title(&self) -> String {
         let input = match &self.input {
             Some(v) if !v.is_null() => Some(v.clone()),
             _ => serde_json::from_str::<Value>(&self.streamed).ok(),
         };
         let name = safe_string(&self.name);
-        // Outer `None`: a value failed closed; inner `None`: there is no input.
         let input = match input {
             Some(v) => safe_value(&v).map(Some),
             None => Some(None),
@@ -4639,10 +3992,9 @@ impl ToolInput {
     }
 }
 
-/// Quoting layers a title value may carry (agy quotes its arguments once; nesting is rare).
 const DECODE_LAYERS: usize = 8;
 
-/// One JSON quoting layer off `s`, as the classifier takes one off (`"\"x\""` → `"x"`).
+/// Takes one JSON quoting layer off `s`.
 fn unquote_once(s: &str) -> Option<String> {
     let t = s.trim();
     if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
@@ -4652,9 +4004,7 @@ fn unquote_once(s: &str) -> Option<String> {
     }
 }
 
-/// `s` decoded and redacted, for a title: every quoting layer taken off, then redacted whole.
-/// `None` (fail closed) when layers remain past [`DECODE_LAYERS`], or when the command a shell
-/// wrapper runs (what the classifier shows of one) still holds a credential once read out.
+/// Decodes and redacts `s` for a title, or fails closed.
 fn safe_string(s: &str) -> Option<String> {
     let mut decoded = s.to_owned();
     let mut layers = 0;
@@ -4673,8 +4023,7 @@ fn safe_string(s: &str) -> Option<String> {
     Some(redacted)
 }
 
-/// `value` with every string in it, at any depth, made [`safe_string`]; `None` when any one
-/// fails closed.
+/// Makes every string in `value` safe, or fails closed.
 fn safe_value(value: &Value) -> Option<Value> {
     Some(match value {
         Value::String(s) => Value::String(safe_string(s)?),
@@ -4688,8 +4037,7 @@ fn safe_value(value: &Value) -> Option<Value> {
     })
 }
 
-/// The stored event an item's fold step reads: its sequence number and the agent it was stored
-/// under. An item takes both from the first event that makes it.
+/// The stored event an item's fold step reads.
 struct Origin {
     seq: i64,
     agent: Option<String>,
@@ -4731,7 +4079,6 @@ fn apply_to_transcript(
             let name = kind_name(kind);
             slot(out, &name);
             if role_of(&name) == "tool" {
-                // A later start of the same item (input complete) refines the first.
                 let tool = tools.entry(item.clone()).or_insert_with(|| ToolInput {
                     kind,
                     name: String::new(),
@@ -4786,9 +4133,7 @@ fn apply_to_transcript(
     }
 }
 
-/// Tool input lives in `ItemStarted::input`, not in the transcript text. Reasoning is part of it
-/// only when the fold keeps reasoning, and then only on an item already started as reasoning
-/// (`on_reasoning`): a reasoning stream that names any other item, or none yet, is not text.
+/// Returns whether a stream's text counts as transcript text.
 fn counts_as_text(stream: StreamKind, options: FoldOptions, on_reasoning: bool) -> bool {
     match stream {
         StreamKind::ToolInput => false,
@@ -4805,8 +4150,7 @@ fn role_of(kind: &str) -> &'static str {
     }
 }
 
-/// The serde (snake case) name of an item kind, so it never drifts from the
-/// wire format.
+/// Returns the serde name of an item kind.
 fn kind_name(kind: ItemKind) -> String {
     serde_json::to_value(kind)
         .ok()
@@ -4823,7 +4167,6 @@ fn status_name(status: ItemStatus) -> &'static str {
     }
 }
 
-/// [`Store::renumber_pins`]' update, over `threads_pinned`'s rows.
 const RENUMBER_PINS_SQL: &str = "UPDATE threads SET pin_rank = (
          SELECT COUNT(*) FROM threads o
          WHERE o.pin_rank IS NOT NULL
@@ -4831,11 +4174,9 @@ const RENUMBER_PINS_SQL: &str = "UPDATE threads SET pin_rank = (
                 OR (o.pin_rank = threads.pin_rank AND o.rowid < threads.rowid)))
      WHERE pin_rank IS NOT NULL";
 
-/// The rows [`Store::attachment_ids`] reads, by `events_attachments`' own term.
 const ATTACHMENT_ROWS_SQL: &str =
     "SELECT envelope_json FROM events WHERE instr(envelope_json, '\"attachments\"') > 0";
 
-/// The columns of a [`ThreadSummary`], before its `WHERE` / `ORDER BY`.
 const SUMMARY_SQL: &str = "SELECT t.id, t.title, t.cwd, t.updated_at,
             p.driver, p.model,
             EXISTS (SELECT 1 FROM events e WHERE e.thread_id = t.id AND e.seq > t.read_seq),
@@ -4865,8 +4206,6 @@ const SUMMARY_SQL: &str = "SELECT t.id, t.title, t.cwd, t.updated_at,
           ORDER BY q.created_at DESC, q.rowid DESC LIMIT 1))
      LEFT JOIN meta d ON d.key = 'thread_error_dismissed:' || t.id";
 
-/// Excludes the hidden backing thread of a supervised child (by join, not by a new
-/// column on `threads`). Root threads stay visible: a root worker never has a backing thread.
 const NOT_HIDDEN_CHILD: &str =
     "NOT EXISTS (SELECT 1 FROM delegation_workers w WHERE w.backing_thread_id = t.id)";
 
@@ -4882,7 +4221,6 @@ fn summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSummary> {
         archived: r.get(7)?,
         pin_rank: r.get(8)?,
         tags: {
-            // Tags hold no control character, so the separator never splits one.
             let joined: Option<String> = r.get(9)?;
             let mut tags: Vec<String> = joined
                 .map(|j| j.split('\u{1f}').map(str::to_owned).collect())
@@ -4895,10 +4233,7 @@ fn summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSummary> {
     })
 }
 
-/// A thread's [`ErrorMark`](agent_core::thread_error::ErrorMark) from the summary query's two
-/// outcome columns: its last turn to end, and its last process start or unexpected exit, each
-/// `[seq, event]` (or `NULL`), taken in the order they were stored. An unreadable column counts as
-/// none: the mark is a pointer to the thread, never its only record.
+/// Reads a thread's error mark from the summary query's outcome columns.
 fn error_mark(columns: &[Option<String>]) -> agent_core::thread_error::ErrorMark {
     let mut outcomes: Vec<(i64, Event)> = columns
         .iter()
@@ -4921,7 +4256,7 @@ fn require_row(changed: usize, what: &str) -> Result<()> {
     }
 }
 
-/// A foreign-key failure on insert means the thread does not exist.
+/// Maps a foreign-key failure on insert to a missing-thread error.
 fn fk_or(e: rusqlite::Error, thread: &str) -> StoreError {
     match &e {
         rusqlite::Error::SqliteFailure(f, _)
@@ -4933,12 +4268,8 @@ fn fk_or(e: rusqlite::Error, thread: &str) -> StoreError {
     }
 }
 
-// ---- filesystem ----
-
 fn create_private_dir(dir: &Path) -> Result<()> {
     use std::os::unix::fs::DirBuilderExt;
-    // `mode` applies only to directories this call creates; an existing
-    // directory (the user's own state dir) is left as it is.
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
@@ -4946,9 +4277,7 @@ fn create_private_dir(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Switches to WAL. Changing the journal mode needs an exclusive moment that
-/// SQLite does not always wait for (the busy handler is skipped when another
-/// connection is mid-open), so a busy answer is retried for the busy timeout.
+/// Switches the connection to WAL.
 fn enable_wal(conn: &Connection) -> Result<()> {
     let deadline = std::time::Instant::now() + BUSY_TIMEOUT;
     loop {
@@ -4964,11 +4293,7 @@ fn enable_wal(conn: &Connection) -> Result<()> {
     }
 }
 
-/// Brings an existing database (and its directory) down to `0600` / `0700`: files
-/// created by an older build or a loose umask must not stay readable. The
-/// directory is only changed when the same user owns it and the file, so a
-/// shared directory such as `/tmp` is never locked down by pointing the store
-/// into it.
+/// Brings an existing database and its directory down to `0600` and `0700`.
 fn tighten_permissions(path: &Path) -> Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     let file = std::fs::metadata(path)?;
@@ -4977,7 +4302,6 @@ fn tighten_permissions(path: &Path) -> Result<()> {
     }
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
         let dir = std::fs::metadata(parent)?;
-        // Only the app's own state directory: a directory the user chose is never changed.
         if preflight::is_app_dir(parent)
             && dir.uid() == file.uid()
             && dir.permissions().mode() & 0o777 != 0o700
@@ -4990,8 +4314,6 @@ fn tighten_permissions(path: &Path) -> Result<()> {
 
 fn create_private_file(path: &Path) -> Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
-    // Created `0600` before SQLite opens it; WAL and SHM files copy the main
-    // database file's permissions.
     std::fs::OpenOptions::new()
         .write(true)
         .create(true)
@@ -5001,28 +4323,18 @@ fn create_private_file(path: &Path) -> Result<()> {
     Ok(())
 }
 
-// ---- schema ----
-
-/// Brings the schema to [`SCHEMA_VERSION`]. Each step runs once, inside a
-/// `BEGIN IMMEDIATE` transaction that re-reads the version after taking the
-/// write lock, so two processes opening a fresh database cannot both create the
-/// tables, and calling this on an up-to-date database changes nothing.
+/// Brings the schema to the current version.
 #[cfg(test)]
 fn migrate(conn: &Connection) -> Result<()> {
     migrate_with(conn, true)
 }
 
-/// [`migrate`]; with `allow_upgrade` false only a fresh database (no schema yet) is migrated, and
-/// an older schema is refused: on disk, upgrades belong to the preflight and its backup.
+/// Migrates the schema, refusing an older one when upgrades are not allowed.
 fn migrate_with(conn: &Connection, allow_upgrade: bool) -> Result<()> {
     conn.execute_batch("CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL)")?;
     if schema_version(conn)? == SCHEMA_VERSION {
-        return Ok(()); // the common case takes no write lock
+        return Ok(());
     }
-    // A table rebuild (v2) must not fire `ON DELETE` actions of the tables that point at the
-    // dropped one, and the pragma is a no-op inside a transaction, so it is switched off around
-    // the whole migration and restored whatever the outcome. `migrate_locked` checks
-    // `foreign_key_check` before it commits.
     let fk_was_on: bool = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
     conn.execute_batch("PRAGMA foreign_keys = OFF")?;
     let result = migrate_in_txn(conn, allow_upgrade);
@@ -5047,8 +4359,7 @@ fn schema_version(conn: &Connection) -> Result<i64> {
     schema_version_within(conn, SCHEMA_VERSION)
 }
 
-/// The database's schema version, refused (`SchemaTooNew`) when newer than `supported`: the
-/// check every build makes against its own [`SCHEMA_VERSION`].
+/// Returns the schema version, refusing one newer than `supported`.
 fn schema_version_within(conn: &Connection, supported: i64) -> Result<i64> {
     let current: i64 = conn.query_row(
         "SELECT COALESCE(MAX(version), 0) FROM schema_version",
@@ -5064,16 +4375,13 @@ fn schema_version_within(conn: &Connection, supported: i64) -> Result<i64> {
     Ok(current)
 }
 
-/// Whether `e` is SQLite naming a virtual-table module it was built without.
+/// Returns whether `e` is SQLite naming a missing virtual-table module.
 fn is_missing_module(e: &rusqlite::Error) -> bool {
     matches!(e, rusqlite::Error::SqliteFailure(_, Some(msg)) if msg.starts_with("no such module"))
 }
 
-/// Brings the schema to [`SCHEMA_VERSION`] inside the caller's reserved transaction (the
-/// preflight's, or [`migrate_in_txn`]'s). `allow_upgrade` false refuses a database already at an
-/// older version.
+/// Brings the schema to the current version inside the caller's transaction.
 fn migrate_locked(conn: &Connection, allow_upgrade: bool) -> Result<()> {
-    // Another process may have migrated while this one waited for the lock.
     let current = schema_version(conn)?;
     if !allow_upgrade && (1..SCHEMA_VERSION).contains(&current) {
         return Err(StoreError::Upgrade(format!(
@@ -5083,14 +4391,12 @@ fn migrate_locked(conn: &Connection, allow_upgrade: bool) -> Result<()> {
     migrate_locked_to(conn, current, SCHEMA_VERSION)
 }
 
-/// The migration steps from `current` up to `target`, then the foreign-key check. Tests stop at
-/// an older `target` to build real v1/v2/v3 fixtures.
+/// Runs the migration steps from `current` up to `target`.
 fn migrate_locked_to(conn: &Connection, current: i64, target: i64) -> Result<()> {
     if current < 1 && target >= 1 {
         conn.execute_batch(SCHEMA_V1)?;
     }
     if current < 2 && target >= 2 {
-        // Small app state that belongs with the threads (the open-thread list).
         conn.execute_batch(
             "CREATE TABLE meta (
                  key TEXT PRIMARY KEY,
@@ -5100,9 +4406,6 @@ fn migrate_locked_to(conn: &Connection, current: i64, target: i64) -> Result<()>
         )?;
     }
     if current < 3 && target >= 3 {
-        // SQLite cannot alter a CHECK constraint, so the table is rebuilt (the documented
-        // create-new, copy, drop, rename sequence) to allow the 'codex' driver. Rows keep their
-        // ids, so `events.provider_thread_id` and `threads.active_provider_thread` stay valid.
         conn.execute_batch(
             "CREATE TABLE provider_threads_v3 (
                  id TEXT PRIMARY KEY,
@@ -5124,13 +4427,9 @@ fn migrate_locked_to(conn: &Connection, current: i64, target: i64) -> Result<()>
         )?;
     }
     if current < 4 && target >= 4 {
-        // Strictly additive: new tables, indexes and triggers on them only.
         conn.execute_batch(delegation::SCHEMA_V4)?;
     }
     if current < 5 && target >= 5 {
-        // Scope generation is independent of the run: bootstrap/rebind events can belong to
-        // a new generation while still referring to the last completed run. Legacy links
-        // remain explicitly unknown (0), rather than inventing their process generation.
         conn.execute_batch(
             "ALTER TABLE delegation_event_links ADD COLUMN process_generation INTEGER NOT NULL
                  DEFAULT 0 CHECK (process_generation >= 0);
@@ -5138,9 +4437,6 @@ fn migrate_locked_to(conn: &Connection, current: i64, target: i64) -> Result<()>
         )?;
     }
     if current < 6 && target >= 6 {
-        // The 'local' driver (the app's own agent on a model server), by the same rebuild as
-        // v3. Ids are kept, so `events.provider_thread_id`, `threads.active_provider_thread` and
-        // the delegation tables' references stay valid; the check below proves it.
         conn.execute_batch(
             "CREATE TABLE provider_threads_v6 (
                  id TEXT PRIMARY KEY,
@@ -5162,35 +4458,25 @@ fn migrate_locked_to(conn: &Connection, current: i64, target: i64) -> Result<()>
         )?;
     }
     if current < 7 && target >= 7 {
-        // The 'local' driver for delegation workers too, so a root thread can move to it.
         conn.execute_batch(delegation::SCHEMA_V7)?;
     }
     if current < 8 && target >= 8 {
-        // The drivers reference table, ownership keys with cascades, and the missing indexes.
         conn.execute_batch(schema_v8::SCHEMA_V8)?;
     }
     if current < 9 && target >= 9 {
-        // An accepted operation's carried epoch moves from `meta` into a column the schema
-        // keeps valid.
         conn.execute_batch(delegation::SCHEMA_V9)?;
         delegation::migrate_v9_carried_epochs(conn)?;
     }
     if current < 10 && target >= 10 {
-        // An operation outlives the worker it targets and the run it started, so its key
-        // still replays; workers are indexed by driver.
         conn.execute_batch(delegation::SCHEMA_V10)?;
     }
     if current < 11 && target >= 11 {
-        // Strictly additive: a column and new, empty tables; no rebuild, no event read.
         conn.execute_batch(schema_v11::SCHEMA_V11)?;
     }
     if current < 12 && target >= 12 {
-        // Indexes only: no table rebuild.
         conn.execute_batch(schema_v12::SCHEMA_V12)?;
     }
     if current < 13 && target >= 13 {
-        // A tree goes as deep as its agents take it: the workers' depth check is loosened in
-        // place, no rebuild.
         schema_v13::migrate(conn)?;
     }
     let broken: Option<String> = conn
@@ -5211,8 +4497,6 @@ fn migrate_locked_to(conn: &Connection, current: i64, target: i64) -> Result<()>
     Ok(())
 }
 
-/// The first schema. Kept verbatim: databases created before v2 are upgraded from it, and the
-/// migration test builds one.
 const SCHEMA_V1: &str = "CREATE TABLE threads (
          id TEXT PRIMARY KEY,
          title TEXT NOT NULL,
@@ -5291,7 +4575,6 @@ mod tests {
 
         s.append_event(&t, None, &failed("Can't reach the API server"))
             .unwrap();
-        // Noise after it changes nothing: an interrupt, a stray error, an expected exit.
         s.append_event(
             &t,
             None,
@@ -5311,13 +4594,11 @@ mod tests {
             "the list says so too"
         );
 
-        // Dismissed: cleared, without touching the thread's place in the list.
         let updated = s.thread_summary(&t).unwrap().unwrap().updated_at;
         s.dismiss_error(&t).unwrap();
         assert!(!mark(&s).is_set());
         assert_eq!(s.thread_summary(&t).unwrap().unwrap().updated_at, updated);
 
-        // A process that dies and stays dead marks it again; a start clears that.
         event(Event::SessionExited {
             code: Some(1),
             expected: false,
@@ -5330,7 +4611,6 @@ mod tests {
         });
         assert!(!mark(&s).is_set());
 
-        // A failure, then a completed turn: done.
         s.append_event(&t, None, &failed("boom")).unwrap();
         assert!(mark(&s).is_set());
         s.append_event(
@@ -5341,7 +4621,6 @@ mod tests {
         .unwrap();
         assert!(!mark(&s).is_set());
 
-        // The dismissal goes with the thread.
         s.dismiss_error(&t).unwrap();
         assert!(s.meta(&thread_error_dismissed_key(&t)).unwrap().is_some());
         s.delete_thread(&t).unwrap();
@@ -5402,7 +4681,6 @@ mod tests {
         let env = Envelope::new(Event::Error {
             message: "x".into(),
         });
-        // SQLite asks the authorizer only while it prepares a statement.
         let asked = Arc::new(AtomicUsize::new(0));
         let seen = Arc::clone(&asked);
         s.conn
@@ -5426,8 +4704,6 @@ mod tests {
 
     #[test]
     fn deleting_a_thread_does_not_rewrite_its_events_first() {
-        // The WAL frames `delete` writes for a thread of 2,000 events, past what the page cache
-        // holds, so rows written and then removed reach the WAL twice.
         let frames = |delete: fn(&Store, &str)| {
             let dir = tempfile::tempdir().expect("tmp");
             let path = dir.path().join("threads.db");
@@ -5447,7 +4723,6 @@ mod tests {
                 Ok(())
             })
             .expect("events");
-            // As the app meets it: a store read back from disk, not the one that made it.
             drop(s);
             let s = Store::open(&path).expect("reopen");
             s.set_autocheckpoint(0).expect("no autocheckpoint");
@@ -5484,7 +4759,6 @@ mod tests {
             name: None,
             origin: Origin::User,
         };
-        // Real digests: the store's scrubbing must leave a content address as it is.
         let [a, b, c] = [b"one".as_slice(), b"two", b"three"].map(crate::attachments::hex_sha256);
         let s = store();
         let t = s.create_thread("/w", None).unwrap();
@@ -5509,7 +4783,6 @@ mod tests {
             }),
         )
         .unwrap();
-        // A tool's input that merely names the key is not a ref.
         s.append_event(
             &t,
             None,
@@ -5581,7 +4854,6 @@ mod tests {
                 fork: None,
             }
         );
-        // A later write of the same id fails whole: nothing half-made is left of the second.
         let again = s.create_thread_record(&ThreadRecord::new(&t, "/elsewhere"));
         assert!(again.is_err());
         assert_eq!(
@@ -5596,7 +4868,6 @@ mod tests {
         let t = s.new_id().unwrap();
         let other = s.create_thread("/w", None).unwrap();
         let pt = s.add_provider_thread(&other, "claude", "default").unwrap();
-        // The provider id is taken: the whole record is refused.
         let made = s.create_thread_record(&ThreadRecord {
             provider: Some(ProviderRecord {
                 id: Some(&pt),
@@ -5652,7 +4923,6 @@ mod tests {
         for key in thread_meta_keys(&t) {
             assert_eq!(s.meta(&key).unwrap(), None, "{key}");
         }
-        // And through the blank-thread discard, which deletes the same way.
         let blank = s.new_id().unwrap();
         s.create_thread_record(&ThreadRecord {
             attributes: ThreadAttributes {
@@ -5729,7 +4999,6 @@ mod tests {
         }
         assert!(s.delete_if_blank(&blank).unwrap());
         assert!(s.thread_summary(&blank).unwrap().is_none());
-        // Gone already: nothing to delete, and no error.
         assert!(!s.delete_if_blank(&blank).unwrap());
 
         let named = s.create_thread("/w", Some("kept")).unwrap();
@@ -5740,7 +5009,6 @@ mod tests {
         let written = s.create_thread("/w", None).unwrap();
         s.append_event(&written, None, &started("u1", ItemKind::UserMessage))
             .unwrap();
-        // An event type outside the bookkeeping list is content, whatever it is.
         let noticed = s.create_thread("/w", None).unwrap();
         s.append_event(
             &noticed,
@@ -5960,7 +5228,6 @@ mod tests {
             "normalised, once each"
         );
 
-        // A refused set leaves the old one whole.
         let nine: Vec<String> = (0..9).map(|i| format!("t{i}")).collect();
         assert!(matches!(s.set_tags(&a, &nine), Err(StoreError::Failed(_))));
         assert!(matches!(
@@ -6093,15 +5360,12 @@ mod tests {
         );
         s.set_tag_colours(&[("ops", None)]).expect("clear one");
         assert_eq!(s.tag_colours().expect("colours").len(), 1);
-        // A tag no thread holds keeps no colour: dropped when its last thread loses it, and
-        // never kept for one no thread has.
         s.set_tags(&a, &["ops"]).expect("retag");
         assert!(s.tag_colours().expect("colours").is_empty());
         assert_eq!(s.meta(TAG_COLOURS_KEY).expect("meta"), None);
         s.set_tag_colours(&[("unheld", Some(TagColour::Danger))])
             .expect("write");
         assert!(s.tag_colours().expect("colours").is_empty());
-        // Nor once the thread holding it is deleted.
         let b = s.create_thread("/b", Some("b")).expect("b");
         s.set_tags(&b, &["gone"]).expect("tag");
         s.set_tag_colours(&[("gone", Some(TagColour::Danger))])
@@ -6114,7 +5378,6 @@ mod tests {
             s.set_tag_colours(&[("not ok", Some(TagColour::Danger))]),
             Err(StoreError::Failed(_))
         ));
-        // Unknown colours or tags this build cannot read are left out; garbage reads as none.
         s.set_meta(
             TAG_COLOURS_KEY,
             r##"{"ops":"#ff0000","Bad Tag":"accent","x":"danger"}"##,
@@ -6141,7 +5404,6 @@ mod tests {
     fn an_imported_session_keeps_its_own_time_is_found_by_native_id_and_reads_as_seen() {
         let s = store();
         let fresh = s.create_thread("/new", None).expect("fresh");
-        // A session from last week, imported now: it sorts under the new thread, not above.
         let old = s
             .create_thread_at("/old", Some("old session"), 1_000)
             .expect("old");
@@ -6183,7 +5445,6 @@ mod tests {
         );
         assert!(!summary.unread, "imported history counts as seen");
 
-        // Deleting it remembers the session, so the recent-sessions scan does not bring it back.
         assert!(!s.native_dismissed("claude", "native-7").expect("q"));
         s.delete_thread(&old).expect("delete");
         assert!(s.native_dismissed("claude", "native-7").expect("q"));
@@ -6197,7 +5458,6 @@ mod tests {
         );
         assert_eq!(s.list_threads(true).expect("list").len(), 1);
 
-        // Linking is one step: a thread with its active provider thread, at the session's time.
         let linked = s
             .link_native_thread("/w", Some("t"), 500, "agy", "conv-1")
             .expect("link");
@@ -6239,7 +5499,6 @@ mod tests {
         s.append_event(&t, None, &Envelope::new(Event::Unknown))
             .expect("event");
         assert!(!s.has_messages(&t).expect("only a notice"));
-        // A tool whose input holds the word is not a user message.
         s.append_event(
             &t,
             None,
@@ -6287,7 +5546,6 @@ mod tests {
         assert_eq!(count("events", &gone), 0);
         assert_eq!(count("provider_threads", &gone), 0);
         assert_eq!(s.thread_summary(&gone).expect("query"), None);
-        // The other thread is untouched.
         assert!(count("events", &keep) > 0);
         assert_eq!(count("provider_threads", &keep), 1);
         assert_eq!(s.list_threads(true).expect("list").len(), 1);
@@ -6388,7 +5646,6 @@ mod tests {
     #[test]
     fn events_round_trip_in_order_with_paging() {
         let s = store();
-        // Envelopes as sent, row for row: the delta gate would hold "he" back until "llo".
         s.set_delta_gate(false);
         let t = s.create_thread("/", None).expect("t");
         let p = s.add_provider_thread(&t, "claude", "m").expect("p");
@@ -6421,10 +5678,7 @@ mod tests {
         assert!(s.events(&t, Some(seqs[3]), 10).expect("end").is_empty());
     }
 
-    /// Through the gate the same deltas keep their rows, and a delta's native frame (which
-    /// holds the fragment verbatim) is not kept. A turn that ends before its item completes
-    /// may leave it to go on: what the stream held unpublished is masked, not judged as if the
-    /// line had ended.
+    /// Checks that gated deltas keep their rows and a turn end masks what is held.
     #[test]
     fn gated_deltas_keep_their_rows_and_a_turn_end_masks_what_is_held() {
         let s = store();
@@ -6466,9 +5720,7 @@ mod tests {
         assert_eq!(text(&s), ["", "hello ", "****"]);
     }
 
-    /// A store closed mid-item stores what its streams still held (redacted) in their last
-    /// rows. A first part too short to be masked alone is stored as it is at the close; when the
-    /// item resumes, the word it was cut in is masked, and so is the rest of its line.
+    /// Checks that a store closed mid-item stores what it held and masks the cut word on resume.
     #[test]
     fn a_store_closed_mid_item_stores_what_it_held_and_masks_the_cut_word_on_resume() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -6523,7 +5775,6 @@ mod tests {
             [Some("claude".to_owned()), None, Some("agy".to_owned())],
             "an event stored without a provider thread has no agent"
         );
-        // The plain reader returns the same events.
         assert_eq!(s.events(&t, None, 10).expect("events").len(), 3);
     }
 
@@ -6539,9 +5790,7 @@ mod tests {
         assert!(!s.list_threads(false).expect("l")[0].unread);
     }
 
-    /// A user message's images are kept by ref, every field intact through the scrub (a content
-    /// address is long hex, which must not read as a secret); a tool image is refused; an
-    /// oversized raw frame is replaced by its size.
+    /// Checks that images are kept by ref and their bytes never.
     #[test]
     fn images_are_kept_by_ref_and_their_bytes_never() {
         use agent_core::attachment::{refs_in, AttachmentKind, Origin, ToolImageSource};
@@ -6565,7 +5814,6 @@ mod tests {
             _ => None,
         });
         assert_eq!(refs_in(input.as_ref()), vec![image.clone()]);
-        // A hand-off reads the message with its image named, never its bytes.
         let messages = s.transcript_messages(&t).expect("messages");
         assert_eq!(messages[0].text, "look\n[image: screenshot.png]");
         let refs = Envelope::new(Event::Attachments {
@@ -6595,9 +5843,7 @@ mod tests {
         assert!(all.contains("omitted_bytes"));
     }
 
-    /// A thread that holds every shape the transcript fold reads: inherited context, user,
-    /// assistant and tool items, reasoning, a notice, an agent switch, an assistant reply streamed
-    /// in pieces, and enough events to need several read batches. Returns the thread.
+    /// Builds a thread holding every shape the transcript fold reads.
     fn fold_fixture(s: &Store) -> String {
         let t = s.create_thread("/", None).expect("t");
         let claude = s.add_provider_thread(&t, "claude", "m1").expect("claude");
@@ -6647,7 +5893,6 @@ mod tests {
             text: "compacted".into(),
         });
         s.append_event(&t, Some(&claude), &notice).expect("notice");
-        // The switch: a later seed (ignored by the fold) and the new agent's own provider thread.
         let reseed = Envelope::new(Event::HandoffSeeded {
             summary: "the history so far".into(),
             fence: "~~~".into(),
@@ -6659,7 +5904,6 @@ mod tests {
         s.set_active_provider_thread(&t, &agy).expect("switch");
         s.append_user_message(&t, Some(&agy), "and now?")
             .expect("user 2");
-        // Past one read batch (1,000 events), every item a start, a delta and a completion.
         for i in 0..400 {
             let item = format!("bulk-{i}");
             for e in [
@@ -6673,9 +5917,7 @@ mod tests {
         t
     }
 
-    /// What a hand-off reads of [`fold_fixture`]: the inherited context first, reasoning, the
-    /// notice and the later seed left out, the streamed reply whole, the tool with its title.
-    /// Pins the fold's output before it is generalised.
+    /// Checks that the hand-off transcript of a mixed thread is pinned.
     #[test]
     fn the_hand_off_transcript_of_a_mixed_thread_is_pinned() {
         let s = store();
@@ -6851,8 +6093,6 @@ mod tests {
         for env in reply("a1", "first").into_iter().chain(a2) {
             s.append_event(&t, None, &env).expect("reply");
         }
-        // The second turn's read finished first, and the first turn's lands before a2 while a2
-        // is still streaming: its later text and completion still reach a2, not the summary.
         s.append_event(&t, None, &changes("two.rs", "a2"))
             .expect("two");
         s.append_event(&t, None, &changes("one.rs", "a1"))
@@ -6941,7 +6181,6 @@ mod tests {
         assert_eq!(by_id("r1").agent.as_deref(), Some("claude"));
         assert_eq!(by_id("c1").agent.as_deref(), Some("claude"));
         assert_eq!(by_id("bulk-0").agent.as_deref(), Some("agy"));
-        // The inherited seed and the notice: the seed was stored under no provider thread.
         let seed = &items[0];
         assert_eq!((seed.first_seq, seed.agent.as_deref()), (1, None));
         let notice = items
@@ -6956,7 +6195,6 @@ mod tests {
             .seq;
         assert_eq!(notice.message.item_id, format!("notice:{notice_seq}"));
         assert_eq!(notice.first_seq, notice_seq);
-        // The two user messages, either side of the switch.
         let users: Vec<_> = items
             .iter()
             .filter(|i| i.message.role == "user")
@@ -6988,7 +6226,6 @@ mod tests {
         let s = store();
         let t = fold_fixture(&s);
         let items = s.transcript_items(&t, KEEP_ALL).expect("items");
-        // 400 bulk items of 3 events each cross the 1,000-event read batch twice over.
         let bulk: Vec<_> = items
             .iter()
             .filter(|i| i.message.item_id.starts_with("bulk-"))
@@ -7069,8 +6306,7 @@ mod tests {
     fn a_planted_token_is_masked_in_raw_and_text() {
         let s = store();
         let t = s.create_thread("/", None).expect("t");
-        // A fake token in a real shape, the fixture the masking is tested on.
-        let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123"; // gitleaks:allow
+        let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123";
         s.append_user_message(&t, None, &format!("my token is {secret}"))
             .expect("user");
         s.append_event(
@@ -7125,7 +6361,6 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tmp");
         let dir = tmp.path().join("agent-terminal");
         std::fs::create_dir(&dir).expect("dir");
-        // Only the app's own state directory is tightened: this one stands in for it.
         preflight::treat_as_app_dir(&dir);
         let path = dir.join("threads.db");
         drop(Store::open(&path).expect("first"));
@@ -7184,7 +6419,6 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
             .expect("count");
         assert_eq!(n, 0);
-        // And a good append is atomic with the timestamp bump.
         let t = s.create_thread("/", None).expect("t");
         let before = s.list_threads(false).expect("l")[0].updated_at;
         s.append_event(&t, None, &Envelope::new(Event::Unknown))
@@ -7195,7 +6429,6 @@ mod tests {
     #[test]
     fn thread_titles_are_redacted() {
         let s = store();
-        // A fake token in a real shape, assembled so no literal sits in a command line.
         let secret = format!("ghp_{}", "abcdefghijklmnopqrstuvwxyz0123");
         let t = s
             .create_thread("/", Some(&format!("fix {secret}")))
@@ -7272,11 +6505,10 @@ mod tests {
     fn sensitive_keys_are_masked_in_nested_json_and_raw_frames() {
         let s = store();
         let t = s.create_thread("/", None).expect("t");
-        // Not a delta: a delta's frame is not kept at all.
         let mut env = Envelope::new(Event::Unknown).item("a1");
         env.raw = Some(serde_json::json!({
-            "api_key": "plain-secret-9981", // gitleaks:allow
-            "nested": {"db": {"Password": "hunter2hunter2"}, "list": [{"client_secret": "abcdefgh5678"}]}, // gitleaks:allow
+            "api_key": "plain-secret-9981",
+            "nested": {"db": {"Password": "hunter2hunter2"}, "list": [{"client_secret": "abcdefgh5678"}]},
             "note": "fine"
             ,"tokens":["array-private-1111",["nested-private-2222"],{"ordinary":["object-private-3333"]}]
         }));
@@ -7330,7 +6562,6 @@ mod tests {
         }
         let all =
             |s: &Store| serde_json::to_string(&s.events(&t, None, 50).expect("ev")).expect("j");
-        // Until completion the unfinished token is withheld, never stored in pieces.
         assert!(!all(&s).contains(a));
         assert!(all(&s).contains("it is "));
         s.append_event(
@@ -7350,9 +6581,7 @@ mod tests {
         assert_eq!(msgs[0].text, "it is ****0123 ok");
     }
 
-    /// A `ghp_` token split after a first part that redaction masks alone: scrubbed delta by
-    /// delta, the first row became `****mnop` and the heal joined that mask with the raw tail,
-    /// so the tail survived. No 8-character run of the token may be stored, in any row.
+    /// Checks that a token split after a maskable first part leaves no stored run of it.
     #[test]
     fn a_token_split_after_a_maskable_first_part_leaves_no_run_of_it_stored() {
         let s = store();
@@ -7376,7 +6605,6 @@ mod tests {
         }
         let stored: String = event_rows(&s).into_iter().map(|r| r.3).collect();
         for at in 0..=secret.len() - 8 {
-            // The position only: the run itself is secret-shaped.
             assert!(
                 !stored.contains(&secret[at..at + 8]),
                 "an 8-character run of the token at {at} was stored"
@@ -7386,8 +6614,7 @@ mod tests {
         assert_eq!(msgs[0].text, "token is ****0123 ok");
     }
 
-    /// Deleting a repository's last thread must not make the repository invisible to the
-    /// uninstall: its folder is remembered.
+    /// Checks that deleting a folder's last thread remembers the folder.
     #[test]
     fn deleting_the_last_thread_of_a_folder_remembers_the_folder() {
         let s = store();
@@ -7407,7 +6634,6 @@ mod tests {
         s.delete_thread(&c).expect("delete c");
         assert!(s.list_threads(true).expect("list").is_empty());
         assert_eq!(s.forgotten_folders().expect("folders"), vec![one, two]);
-        // Only paths are kept: a failed delete records nothing.
         assert!(s.delete_thread("missing").is_err());
         assert_eq!(s.forgotten_folders().expect("folders").len(), 2);
     }
@@ -7452,7 +6678,6 @@ mod tests {
     fn meta_values_are_set_replaced_and_survive_a_v1_upgrade() {
         let tmp = tempfile::tempdir().expect("tmp");
         let path = tmp.path().join("threads.db");
-        // A database as the first schema left it: no meta table yet.
         {
             let conn = Connection::open(&path).expect("open");
             conn.execute_batch(
@@ -7645,9 +6870,7 @@ mod tests {
         migrate(&conn).expect("a second run is a no-op");
     }
 
-    /// A v7 store with a row in every table: two threads (a root's and a supervised child's
-    /// backing thread), their provider threads and events, the root and child workers, a run, an
-    /// operation, a message and its reply, a link and an alias.
+    /// Builds a v7 store with a row in every table.
     fn v7_fixture() -> Connection {
         let conn = Connection::open_in_memory().expect("open");
         conn.pragma_update(None, "foreign_keys", "ON").expect("fk");
@@ -7784,13 +7007,11 @@ mod tests {
         let refused = |sql: &str| {
             assert!(conn.execute_batch(sql).is_err(), "accepted: {sql}");
         };
-        // A driver not in the reference table.
         refused(
             "INSERT INTO provider_threads (id, thread_id, driver, model, created_at, updated_at)
              VALUES ('p9', 't1', 'gpt', 'm', 0, 0)",
         );
         refused("UPDATE delegation_workers SET driver = 'gpt' WHERE id = 'w_kid'");
-        // Another thread's provider thread, as the active one or on an event.
         refused("UPDATE threads SET active_provider_thread = 'p2' WHERE id = 't1'");
         refused("UPDATE threads SET active_provider_thread = 'nope' WHERE id = 't1'");
         refused(
@@ -7798,7 +7019,6 @@ mod tests {
              VALUES ('t1', 'p2', 9, '{}')",
         );
         refused("UPDATE provider_threads SET thread_id = 't2' WHERE id = 'p1'");
-        // A second root, to name its workers from the first.
         conn.execute_batch(
             "BEGIN;
              INSERT INTO threads (id, title, cwd, created_at, updated_at)
@@ -7830,7 +7050,6 @@ mod tests {
              VALUES ('m9', 'r1', 'w_root', 'w_other', 'instruction', 'x', 'next_turn', 'queued',
                      1, 2)",
         );
-        // A run of a worker other than the recipient, as its target or the one it reached.
         refused(
             "INSERT INTO delegation_messages (id, root_id, sender_worker_id, recipient_worker_id,
                  kind, body, delivery_policy, target_run_id, delivery_state, queued_at, updated_at)
@@ -7845,7 +7064,6 @@ mod tests {
             "INSERT INTO delegation_event_links (event_seq, worker_id, root_id, category)
              VALUES (1, 'w_other', 'r1', 'lifecycle')",
         );
-        // A NULL text key.
         refused("INSERT INTO meta (key, value) VALUES (NULL, 'v')");
         refused(
             "INSERT INTO threads (id, title, cwd, created_at, updated_at)
@@ -7857,9 +7075,6 @@ mod tests {
     fn v8_cascades_take_exactly_what_a_worker_and_a_root_own() {
         let conn = v7_fixture();
         migrate(&conn).expect("migrate");
-        // The child's subtree: its run, both messages (the instruction to it and its reply), its
-        // link and its alias. The root and its thread stay, and so does the root's operation
-        // that targeted it, its key with it, naming neither the child nor its run any more.
         conn.execute("DELETE FROM delegation_workers WHERE id = 'w_kid'", [])
             .expect("delete the child");
         for table in [
@@ -7881,19 +7096,15 @@ mod tests {
         assert_eq!(kept, ("w_root".into(), "k1".into(), None, None));
         assert_eq!(count(&conn, "delegation_workers"), 1);
         assert_eq!(count(&conn, "delegation_roots"), 1);
-        // Its backing thread was released, so it can go; the root's thread cannot while the
-        // root holds it (the release path must run first).
         conn.execute("DELETE FROM threads WHERE id = 't2'", [])
             .expect("the released backing thread");
         assert!(conn
             .execute("DELETE FROM threads WHERE id = 't1'", [])
             .is_err());
-        // The root row takes its root worker, and the root worker its operations.
         conn.execute("DELETE FROM delegation_roots WHERE id = 'r1'", [])
             .expect("delete the root");
         assert_eq!(count(&conn, "delegation_workers"), 0);
         assert_eq!(count(&conn, "delegation_operations"), 0);
-        // Then the thread takes its provider threads and events.
         conn.execute("DELETE FROM threads WHERE id = 't1'", [])
             .expect("delete the thread");
         for table in ["threads", "provider_threads", "events"] {
@@ -7904,7 +7115,6 @@ mod tests {
     #[test]
     fn v8_clears_links_to_another_threads_provider_thread() {
         let conn = v7_fixture();
-        // Older schemas let both links name another thread's provider thread.
         conn.execute_batch(
             "UPDATE threads SET active_provider_thread = 'p2' WHERE id = 't1';
              INSERT INTO events (seq, thread_id, provider_thread_id, at, envelope_json)
@@ -7937,7 +7147,6 @@ mod tests {
     #[test]
     fn v8_repairs_rows_that_name_another_roots_worker_or_another_workers_run() {
         let conn = v7_fixture();
-        // Older schemas checked only that a referenced row existed.
         conn.execute_batch(
             "BEGIN;
              INSERT INTO threads (id, title, cwd, created_at, updated_at)
@@ -8039,7 +7248,7 @@ mod tests {
         migrate(&conn).expect("a second run is a no-op");
     }
 
-    /// [`v7_fixture`] brought to v8, with an accepted operation `op2` beside the confirmed `op1`.
+    /// Builds a v8 store from the v7 fixture.
     fn v8_fixture() -> Connection {
         let conn = v7_fixture();
         conn.pragma_update(None, "foreign_keys", "OFF")
@@ -8123,8 +7332,7 @@ mod tests {
         assert_eq!(left, 0);
     }
 
-    /// A v9 store (as a 1.1 beta wrote it) is brought to v10 keeping every operation, its rowid
-    /// and its carried epoch; the rebuilt table keeps its checks.
+    /// Checks that a v9 database migrates to v10 keeping every operation.
     #[test]
     fn a_v9_database_migrates_to_v10_keeping_every_operation() {
         let conn = v8_fixture();
@@ -8170,7 +7378,6 @@ mod tests {
             )
             .expect("index");
         assert_eq!(indexed, 0, "dropped by a later step");
-        // The checks came back with the table: frozen fields, carried epochs, the target's root.
         let refused = |sql: &str| assert!(conn.execute_batch(sql).is_err(), "accepted: {sql}");
         refused("UPDATE delegation_operations SET target_worker_id = 'w_root' WHERE id = 'op1'");
         refused("UPDATE delegation_operations SET run_id = 'run_x' WHERE id = 'op1'");
@@ -8244,9 +7451,7 @@ mod tests {
         .expect("dropped in the same statement");
     }
 
-    /// Every foreign key has a full (not partial) index led by one of its child columns (the
-    /// primary key counts), so deleting or updating a parent never scans the child table. `drivers` is exempt: its
-    /// rows are never deleted.
+    /// Checks that every foreign key child column is indexed.
     #[test]
     fn every_foreign_key_child_column_is_indexed() {
         let s = store();
@@ -8270,7 +7475,6 @@ mod tests {
             let leading: Vec<String> = s
                 .conn
                 .prepare(
-                    // A partial index serves only the rows its WHERE admits, never a parent's delete.
                     "SELECT ii.name FROM pragma_index_list(?1) il
                      JOIN pragma_index_info(il.name) ii ON ii.seqno = 0
                      WHERE il.partial = 0",
@@ -8331,10 +7535,7 @@ mod tests {
         assert_eq!(count(&conn, "events"), 2, "the events themselves stay");
     }
 
-    /// Every SQL value list (`CHECK (col IN (...))`) in the migrated schema, read back from
-    /// `sqlite_master`, against the Rust enum it mirrors; and the drivers table against
-    /// `Driver::ALL`. A new variant fails here until the schema gains it, and a new list fails
-    /// until it is registered.
+    /// Checks that every SQL value list matches its Rust enum.
     #[test]
     fn every_sql_value_list_matches_its_rust_enum() {
         use agent_core::delegation::authority::TaskMode;
@@ -8373,8 +7574,6 @@ mod tests {
             names(&EventCategory::ALL),
         );
         expected.insert(("schedules", "mode"), names(&TaskMode::ALL));
-        // Lists that mirror no enum: a task's own state and flags; and the v11 lists whose
-        // enums arrive with their features (to be registered here then).
         let not_enums = [
             ("delegation_roots", "task_state"),
             ("delegation_roots", "continuation_reserved"),
@@ -8510,7 +7709,6 @@ mod tests {
             .expect("active");
         assert_eq!(active, "p1");
 
-        // Foreign keys are back on, the new CHECK allows codex and still refuses others.
         let fk: i64 = conn
             .query_row("PRAGMA foreign_keys", [], |r| r.get(0))
             .expect("fk");
@@ -8534,7 +7732,6 @@ mod tests {
             .expect("index");
         assert_eq!(index, 1);
 
-        // The cascade from threads still reaches the rebuilt table, and a second run is a no-op.
         migrate(&conn).expect("again");
         conn.execute("DELETE FROM threads WHERE id = 't1'", [])
             .expect("delete");
@@ -8557,8 +7754,6 @@ mod tests {
         assert_eq!(default_path(None, None), None);
     }
 
-    // ---- heal tails, batches, checkpoints ----
-
     fn completed(item: &str, status: ItemStatus) -> Envelope {
         Envelope::new(Event::ItemCompleted {
             status,
@@ -8577,7 +7772,7 @@ mod tests {
         .raw(serde_json::json!({"frag": text}))
     }
 
-    /// Every events row, byte for byte (`at` aside: it is the wall clock).
+    /// Returns every events row, byte for byte.
     fn event_rows(s: &Store) -> Vec<(i64, String, Option<String>, String)> {
         let mut stmt = s
             .conn
@@ -8591,7 +7786,7 @@ mod tests {
         rows.collect::<std::result::Result<_, _>>().expect("rows")
     }
 
-    /// A small deterministic generator (xorshift), so a failing seed replays.
+    /// A small deterministic random number generator.
     struct Rng(u64);
     impl Rng {
         fn next(&mut self) -> u64 {
@@ -8605,27 +7800,18 @@ mod tests {
         }
     }
 
-    /// One step of a randomised script, applied the same way to both stores.
-    #[allow(clippy::large_enum_variant)] // a test script, built once
+    /// One step of a randomised script.
+    #[allow(clippy::large_enum_variant)]
     enum Step {
         Append(String, Envelope),
-        /// A user prompt (`append_user_message_with_id`: two rows in one transaction).
         Prompt(String, String),
-        /// An imported history (`import_events`), into a thread that has none yet.
         Import(String, Vec<Envelope>),
-        /// The next append fails after its insert and tail update (an injected write error).
         Fail,
-        /// The next append panics after its insert and tail update.
         Panic,
-        /// SQLite rolls the open transaction back on its own (inside a batch).
         LoseTxn,
-        /// The next batch's COMMIT fails.
         FailCommit,
         Forget(String),
-        /// One job doing these steps, then ending as `end` says: its savepoint (and its tail
-        /// level) kept, or taken back after an `Err` or a panic.
         Job(Vec<Step>, End),
-        /// These steps as one batch of the store writer (`store_writer::run_jobs_as_batch`).
         Batch(Vec<Step>),
     }
 
@@ -8656,14 +7842,11 @@ mod tests {
         let threads = ["t1", "t2", "t3"];
         let streams = [StreamKind::Assistant, StreamKind::Reasoning];
         let secret = format!("ghp_{}", "abcdefghijklmnopqrstuvwxyz0123");
-        // Open items: (thread, item, pending fragments of a split secret).
         let mut open: Vec<(usize, String, Vec<String>)> = Vec::new();
-        // Items completed (or whose turn ended): an id that may come back.
         let mut closed: Vec<(usize, String)> = Vec::new();
         let mut next_item = 0;
         let mut imported = false;
         let mut steps = Vec::new();
-        // The next delta of an open item, consuming a fragment of its secret when it has one.
         let next_delta =
             |rng: &mut Rng, open: &mut Vec<(usize, String, Vec<String>)>| -> Option<Step> {
                 if open.is_empty() {
@@ -8691,8 +7874,6 @@ mod tests {
             let t = rng.below(2);
             let step = match rng.below(27) {
                 0..=2 => {
-                    // A new item; sometimes one open already (started twice), sometimes one
-                    // completed before (a reused id).
                     let item = match rng.below(8) {
                         0 if !open.is_empty() => open[rng.below(open.len())].1.clone(),
                         1 if !closed.is_empty() => closed.remove(rng.below(closed.len())).1,
@@ -8736,7 +7917,6 @@ mod tests {
                     Step::Append(threads[t].into(), completed(&item, status))
                 }
                 15 => {
-                    // Deltas of an item that never started here (a restart mid-item).
                     next_item += 1;
                     let item = format!("i{next_item}");
                     open.push((t, item.clone(), Vec::new()));
@@ -8764,9 +7944,6 @@ mod tests {
                     Step::Prompt(threads[t].into(), format!("u{next_item}"))
                 }
                 22 | 23 => {
-                    // A secret split around a delta that does not survive (its write fails,
-                    // panics, or its batch is rolled back or not committed): only a tail that
-                    // forgets that row heals what the store really holds.
                     next_item += 1;
                     let item = format!("x{next_item}");
                     let at = 1 + rng.below(secret.len() - 1);
@@ -8796,10 +7973,6 @@ mod tests {
                     Step::Append(threads[t].into(), completed(&item, ItemStatus::Completed))
                 }
                 25 => {
-                    // Codex's case: a job appends the rest of a split secret and a snapshot
-                    // that heals it, then fails, returns Err or panics. Its rows and its
-                    // heal go; the tail must forget them too, or the next completion would
-                    // trust healed text the store no longer holds.
                     next_item += 1;
                     let item = format!("j{next_item}");
                     let at = 1 + rng.below(secret.len() - 1);
@@ -8833,14 +8006,11 @@ mod tests {
                     } else {
                         steps.push(job);
                     }
-                    // The rest again (it was taken back, unless the job was Ok), then done.
                     steps.push(delta(&secret[at..]));
                     closed.push((t, item.clone()));
                     Step::Append(threads[t].into(), completed(&item, ItemStatus::Completed))
                 }
                 24 => {
-                    // A reused id: half a secret in its first life, the rest after it starts
-                    // again. The scan joins both lives; a tail started anew would not.
                     next_item += 1;
                     let item = format!("r{next_item}");
                     let at = 1 + rng.below(secret.len() - 1);
@@ -8863,8 +8033,6 @@ mod tests {
                     continue;
                 }
                 21 if !imported => {
-                    // A history with half a secret in an item that never completed there: a
-                    // later start of the same id must not trust a tail without that row.
                     imported = true;
                     let mut frags = split(&mut rng, &secret);
                     let first = frags.remove(0);
@@ -8878,7 +8046,6 @@ mod tests {
                     )
                 }
                 _ => {
-                    // A batch of the writer: deltas, with now and then a failure inside it.
                     let mut inner = Vec::new();
                     for _ in 0..1 + rng.below(5) {
                         match rng.below(12) {
@@ -8894,7 +8061,6 @@ mod tests {
             };
             steps.push(step);
         }
-        // Everything still open completes, so every item gets its final heal.
         for (t, item, _) in open {
             steps.push(Step::Append(
                 threads[t].into(),
@@ -8904,7 +8070,7 @@ mod tests {
         steps
     }
 
-    /// One step as a job of the store writer.
+    /// Converts one step into a store writer job.
     fn job_of(step: &Step) -> crate::store_writer::TestJob {
         match step {
             Step::Append(t, env) => {
@@ -8945,8 +8111,6 @@ mod tests {
             Step::Job(inner, end) => {
                 let jobs: Vec<_> = inner.iter().map(job_of).collect();
                 let end = *end;
-                // Plain, as the writer's jobs are: inside a batch only the job's own savepoint
-                // (and its tail level) stands between a failed job and the store.
                 Box::new(move |s: &Store| {
                     for job in jobs {
                         job(s)?;
@@ -8962,8 +8126,7 @@ mod tests {
         }
     }
 
-    /// The invariant the tails rest on: outside any transaction, every trusted tail holds
-    /// exactly the item's committed delta rows, stream by stream, as a fresh scan reads them.
+    /// Asserts that every trusted tail holds exactly the item's committed delta rows.
     fn assert_tails_match_committed(s: &Store, context: &str) {
         let tails = s.tails.borrow();
         assert!(!tails.in_level(), "{context}: a tail level left open");
@@ -8994,7 +8157,6 @@ mod tests {
                     None => scanned.push((stream, vec![(seq, text)])),
                 }
             }
-            // No values in the failure: the streams hold secret-shaped text.
             assert!(
                 streams == scanned,
                 "{context}: a trusted tail is not what the store holds"
@@ -9010,7 +8172,6 @@ mod tests {
                     crate::store_writer::run_jobs_as_batch(s, inner.iter().map(job_of).collect());
                 }
                 step @ Step::Job(..) => {
-                    // On its own, a job runs as the inline store runs one: atomically.
                     let job = job_of(step);
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         s.atomically(job)
@@ -9023,14 +8184,12 @@ mod tests {
             }
             assert_tails_match_committed(s, &format!("after step {n}"));
         }
-        // A hook left set by the last steps must not leak into the comparison.
         s.fail_next_append.set(false);
         s.panic_next_append.set(false);
         s.fail_next_commit.set(false);
     }
 
-    /// A store for the heal tests. The delta gate is off, so split fragments are stored and the
-    /// heals have work to do; the differential test turns it back on for half its seeds.
+    /// Builds a store for the heal tests.
     fn diff_store(tails: bool, seed: u64) -> Store {
         let s = store();
         s.set_heal_tails(tails);
@@ -9039,7 +8198,6 @@ mod tests {
             s.tails.borrow_mut().set_caps(120, 360);
         }
         if tails && seed.is_multiple_of(5) {
-            // Few tails at once: deltas of items past the limit leave no marker at all.
             s.tails.borrow_mut().set_max_items(2);
         }
         for t in ["t1", "t2", "t3"] {
@@ -9048,12 +8206,7 @@ mod tests {
         s
     }
 
-    /// The same randomised script (split secrets across 2-5 deltas, two interleaved
-    /// streams and threads, snapshots, interrupts, items started twice, never, or again after
-    /// completing (reused ids), prompts, an import, overflow, too many items, injected append
-    /// errors and panics, forgotten tails, and writer batches with failures, panics, a lost
-    /// transaction or a failed COMMIT inside) into a store healing from its tails and one forced
-    /// to the SQL scan leaves byte-identical events tables.
+    /// Checks that healing from tails writes exactly what the SQL scan does.
     #[test]
     fn healing_from_tails_writes_exactly_what_the_sql_scan_does() {
         let mut paths = [0u32; 2];
@@ -9062,7 +8215,6 @@ mod tests {
             let steps = script(seed);
             let tail = diff_store(true, seed);
             let sql = diff_store(false, seed);
-            // Half the seeds through the delta gate: its stream ends amend rows the tails hold.
             let gated = seed.is_multiple_of(2);
             tail.set_delta_gate(gated);
             sql.set_delta_gate(gated);
@@ -9082,14 +8234,11 @@ mod tests {
                 "the forced store never used a tail"
             );
         }
-        // Both paths really ran: the comparison was not vacuous.
         assert!(paths[0] > 100 && paths[1] > 20, "{paths:?}");
-        // And split secrets really were healed (masked whole in a delta row).
         assert!(healed_rows > 5, "{healed_rows}");
     }
 
-    /// Past [`HEAL_WINDOW`] the scan no longer sees an item's first rows; the tail still does,
-    /// so the tail store is at least as scrubbed (here: strictly more).
+    /// Checks that an item longer than the heal window is at least as scrubbed from its tail.
     #[test]
     fn an_item_longer_than_the_heal_window_is_at_least_as_scrubbed_from_its_tail() {
         let secret = format!("ghp_{}", "abcdefghijklmnopqrstuvwxyz0123");
@@ -9143,14 +8292,12 @@ mod tests {
             .item("a1")
         };
         add(&started("a1", ItemKind::AssistantMessage));
-        // A snapshot ends the tail's trust; the item's other stream still has no row.
         add(&Envelope::new(Event::ContentSnapshot {
             stream: StreamKind::Assistant,
             text: "so far\n".into(),
         })
         .item("a1"));
         add(&thought("hm\n"));
-        // A turn's end clears the tails; both streams go on afterwards.
         add(&Envelope::new(Event::TurnCompleted {
             state: TurnState::Completed,
             usage: None,
@@ -9218,8 +8365,7 @@ mod tests {
             .any(|(_, _, _, json)| parts.iter().any(|p| json.contains(p)))
     }
 
-    /// An item id that comes back (after its completion cleared its tail) already has rows;
-    /// a tail started anew would miss them, so it heals by the scan, which joins both lives.
+    /// Checks that a reused item id heals by the scan.
     #[test]
     fn a_reused_item_id_heals_by_the_scan() {
         let s = diff_store(true, 1);
@@ -9243,8 +8389,7 @@ mod tests {
         );
     }
 
-    /// A delta that came before its item's start while the tails were full left no marker;
-    /// the start that follows must still not trust a tail that lacks that row.
+    /// Checks that a delta unseen by full tails is not vouched for later.
     #[test]
     fn a_delta_unseen_by_full_tails_is_not_vouched_for_later() {
         let s = diff_store(true, 1);
@@ -9266,8 +8411,7 @@ mod tests {
         assert!(!leaks(&s, &[a, b]));
     }
 
-    /// A tail that no longer matches the store (here a row rewritten behind its back) is not
-    /// healed from: the tail heal is undone and the scan runs instead.
+    /// Checks that a tail that does not match the store falls back to the scan.
     #[test]
     fn a_tail_that_does_not_match_the_store_falls_back_to_the_scan() {
         let s = diff_store(true, 1);
@@ -9277,7 +8421,6 @@ mod tests {
             .expect("start");
         let first = s.append_event("t1", None, &delta("m", a)).expect("a");
         s.append_event("t1", None, &delta("m", b)).expect("b");
-        // The row the tail knows as the item's first now belongs to another item.
         let other = serde_json::to_string(&delta("other", a)).expect("json");
         s.conn
             .execute(
@@ -9292,22 +8435,19 @@ mod tests {
             [1, 1],
             "tried the tail, healed by the scan"
         );
-        // The scan saw only `b` for this item: nothing to heal, and nothing half-rewritten.
         let rows = event_rows(&s);
         assert!(rows
             .iter()
             .any(|(seq, _, _, j)| *seq == first && j.contains("\"other\"")));
     }
 
-    /// A fragment committed by another connection (a second process on the same store) between
-    /// an item's start and its completion: the tail never saw it, so it must not be trusted.
+    /// Checks that a row committed by another connection is healed by the scan.
     #[test]
     fn a_row_committed_by_another_connection_is_healed_by_the_scan() {
         let tmp = tempfile::tempdir().expect("tmp");
         let path = tmp.path().join("threads.db");
         let a = Store::open(&path).expect("a");
         let b = Store::open(&path).expect("b");
-        // The heal under test: fragments stored as they come.
         a.set_delta_gate(false);
         b.set_delta_gate(false);
         let t = a.create_thread("/", None).expect("t");
@@ -9323,7 +8463,6 @@ mod tests {
         assert_eq!(a.heal_paths.get(), [0, 1], "healed by the scan");
         let all = serde_json::to_string(&a.events(&t, None, 10).expect("ev")).expect("json");
         assert!(!all.contains(one) && !all.contains(two), "{all}");
-        // Its own commits do not count as another connection's: a tail heals again.
         a.append_event(&t, None, &started("y", ItemKind::AssistantMessage))
             .expect("start");
         a.append_event(&t, None, &delta("y", one)).expect("one");
@@ -9333,9 +8472,7 @@ mod tests {
         assert_eq!(a.heal_paths.get(), [1, 1]);
     }
 
-    /// Through the gate, the rest of a token held by another connection is masked when that
-    /// connection ends, never stored plain. (The completing connection judges its own part as
-    /// the item's whole text: two connections writing one item is a stated residual risk.)
+    /// Checks that a rest held by another connection is masked when it closes.
     #[test]
     fn a_rest_held_by_another_connection_is_masked_when_it_closes() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -9360,29 +8497,22 @@ mod tests {
         );
     }
 
-    // ---- the delta gate: regressions ----
-
-    // Fake credentials in real shapes, built from pieces so that no source line spells a
-    // credential keyword next to a value, or a PEM armour line.
     const TOKEN: &str = concat!("ghp_", "abcdefghijklmnopqrstuvwxyz0123");
-    /// The label of the fake key's armour lines.
     const KEY_LABEL: &str = concat!("RSA PRI", "VATE KEY");
-    /// The start every fake key body line has.
     const BODY: &str = concat!("MI", "IE");
-    /// `Bearer `, the scheme whose next word is a credential.
     const BEARER: &str = concat!("Bear", "er ");
 
-    /// A PEM armour line: `edge` is `BEGIN` or `END`.
+    /// Builds a PEM armour line.
     fn pem(edge: &str) -> String {
         format!("-----{edge} {KEY_LABEL}-----")
     }
 
-    /// A fake key body line.
+    /// Builds a fake key body line.
     fn body(rest: &str) -> String {
         format!("{BODY}{rest}")
     }
 
-    /// A fake key: its armour around `lines`, each a body line, joined by newlines.
+    /// Builds a fake key from body lines.
     fn pem_block(lines: &[&str]) -> String {
         let mut out = pem(concat!("BEG", "IN"));
         for line in lines {
@@ -9394,12 +8524,12 @@ mod tests {
         out
     }
 
-    /// `name` (in pieces) assigned `value` with `sep`.
+    /// Builds a name assigned `value` with `sep`.
     fn kv(name: &[&str], sep: &str, value: &str) -> String {
         format!("{}{sep}{value}", name.concat())
     }
 
-    /// The position of the first 8-character run of `secret` stored in any row, if any.
+    /// Returns the position of the first 8-character run of `secret` stored in any row.
     fn stored_run(s: &Store, secret: &str) -> Option<usize> {
         let stored: String = event_rows(s).into_iter().map(|r| r.3).collect();
         (0..=secret.len() - 8).find(|&at| stored.contains(&secret[at..at + 8]))
@@ -9413,9 +8543,7 @@ mod tests {
             .collect()
     }
 
-    /// A stream refused for want of room, mid-token, must never restart without its context
-    /// once the others end: the rest of the token would be stored plain. Nor is any stream's
-    /// text dropped to make room.
+    /// Checks that a stream past the stream limit never stores a token's tail.
     #[test]
     fn a_stream_past_the_stream_limit_never_stores_a_tokens_tail() {
         let s = store();
@@ -9446,8 +8574,7 @@ mod tests {
         assert!(texts["i2"].starts_with("key ") && texts["i2"].ends_with(" ok"));
     }
 
-    /// A line far longer than the sanitiser's per-stream budget (minified JSON, base64, a
-    /// progress line) is stored whole, redacted, never replaced by the withheld notice.
+    /// Checks that a 100 KiB line is stored whole and redacted.
     #[test]
     fn a_100_kib_line_is_stored_whole_and_redacted() {
         let s = store();
@@ -9485,8 +8612,7 @@ mod tests {
         assert_eq!(stored_run(&s, TOKEN), None);
     }
 
-    /// A hand-off mid-turn reads the transcript: the unfinished line is in it, its part still
-    /// being judged shown only as a placeholder, and reading does not consume it.
+    /// Checks that an answer in progress is in the transcript redacted.
     #[test]
     fn an_answer_in_progress_is_in_the_transcript_redacted() {
         let s = store();
@@ -9513,7 +8639,7 @@ mod tests {
         assert_eq!(stored_run(&s, TOKEN), None);
     }
 
-    /// A corrupt forgotten-folders list is kept aside, never overwritten into oblivion.
+    /// Checks that a corrupt forgotten-folders list is kept, not overwritten.
     #[test]
     fn a_corrupt_forgotten_folders_list_is_kept_not_overwritten() {
         let s = store();
@@ -9532,8 +8658,7 @@ mod tests {
         assert_eq!(s.forgotten_folders().expect("folders"), vec![cwd]);
     }
 
-    /// The list is the most recent folders, a folder that is not there now (an unmounted disk,
-    /// a network share) included, and only so many of them.
+    /// Checks that forgotten folders keep the most recent ones even when unmounted.
     #[test]
     fn forgotten_folders_keep_the_most_recent_even_when_unmounted() {
         let s = store();
@@ -9555,7 +8680,6 @@ mod tests {
             s.forgotten_folders().expect("folders"),
             vec![unmounted.clone(), kept.clone(), next.clone()]
         );
-        // Forgotten again: it moves to the newest end.
         s.remember_folders(std::slice::from_ref(&unmounted))
             .expect("remember");
         assert_eq!(
@@ -9569,8 +8693,7 @@ mod tests {
         assert_eq!(folders.last(), many.last(), "the newest are kept");
     }
 
-    /// An item id that holds a credential is scrubbed in every row, the rows written when a
-    /// stream ends included.
+    /// Checks that an item id holding a credential is scrubbed in every row.
     #[test]
     fn an_item_id_holding_a_credential_is_scrubbed_in_every_row() {
         let s = store();
@@ -9589,8 +8712,7 @@ mod tests {
         assert_eq!(msgs[0].text, "hello world");
     }
 
-    /// agy's first response frame makes the item's start and its first delta: the native
-    /// frame rides on the start, and must not carry the delta's withheld fragment there.
+    /// Checks that an agy frame never stores a withheld fragment on a sibling event.
     #[test]
     fn an_agy_frame_never_stores_a_withheld_fragment_on_a_sibling_event() {
         use agent_core::adapter::Adapter;
@@ -9625,8 +8747,7 @@ mod tests {
         assert!(saw_raw_start, "the frame rode on the item's start");
     }
 
-    /// A snapshot that ends with a token's first part, then a delta with the rest: the
-    /// snapshot is the stream's context, so the rest is judged with it.
+    /// Checks that a snapshot is the context of the deltas after it.
     #[test]
     fn a_snapshot_is_the_context_of_the_deltas_after_it() {
         let s = store();
@@ -9651,8 +8772,7 @@ mod tests {
         );
     }
 
-    /// With deltas stored as they come (the gate off), the heal joins a snapshot with the
-    /// deltas that follow it.
+    /// Checks that the heal joins a snapshot with the deltas after it.
     #[test]
     fn the_heal_joins_a_snapshot_with_the_deltas_after_it() {
         let s = diff_store(false, 1);
@@ -9676,8 +8796,7 @@ mod tests {
         );
     }
 
-    /// Closed after a token's first part (masked on its own), reopened, the same item resumed
-    /// with the rest: the rest is never stored plain, at any point.
+    /// Checks that an item resumed after a close never stores a token's tail.
     #[test]
     fn an_item_resumed_after_a_close_never_stores_a_tokens_tail() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -9712,8 +8831,7 @@ mod tests {
         );
     }
 
-    /// An imported history goes through the same gate: a token split across imported
-    /// deltas is not stored in pieces.
+    /// Checks that imported deltas go through the gate.
     #[test]
     fn imported_deltas_go_through_the_gate() {
         let s = store();
@@ -9740,7 +8858,7 @@ mod tests {
         assert_eq!(texts["open"], "never ****", "the history ended mid-item");
     }
 
-    /// What an import returns is the number of rows it stored, as read back.
+    /// Checks that an import returns the rows it stored.
     #[test]
     fn an_import_returns_the_rows_it_stored() {
         let s = store();
@@ -9756,8 +8874,7 @@ mod tests {
         assert_eq!(s.import_events(&t, None, &envs).expect("again"), 0);
     }
 
-    /// The part of an unfinished line still being judged is never shown, redacted or not:
-    /// `redact` leaves a value under eight characters readable, and a hand-off would carry it.
+    /// Checks that held text never shows the part still being judged.
     #[test]
     fn held_text_never_shows_the_part_still_being_judged() {
         for (line, secret) in [
@@ -9776,8 +8893,7 @@ mod tests {
         }
     }
 
-    /// A PEM block on one line longer than any cut point (minified JSON holding a key) is
-    /// never cut inside the block: its body is not stored.
+    /// Checks that a PEM block on one long line is never cut open.
     #[test]
     fn a_pem_block_on_one_long_line_is_never_cut_open() {
         let s = store();
@@ -9802,8 +8918,7 @@ mod tests {
         assert!(texts_by_item(&s, &t)["k"].ends_with("\"n\":1} done"));
     }
 
-    /// A stream that ended inside a PEM block, resumed: everything up to the block's end is
-    /// masked, however many lines it runs.
+    /// Checks that a stream resumed inside a PEM block masks up to its end.
     #[test]
     fn a_stream_resumed_inside_a_pem_block_masks_up_to_its_end() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -9843,22 +8958,18 @@ mod tests {
         assert!(texts_by_item(&s, &t)["x"].ends_with("after it"));
     }
 
-    /// A long line is never cut right after `Bearer ` (where the earlier gate cut, at its first
-    /// blank past 32 KiB): the credential after it would be judged alone, and kept.
+    /// Checks that a long line is never cut between Bearer and its credential.
     #[test]
     fn a_long_line_is_never_cut_between_bearer_and_its_credential() {
         const EARLIER_SOFT_CUT: usize = 32 * 1024;
         let s = store();
         let t = s.create_thread("/", None).expect("t");
-        // The header name and its scheme, ending just before the blank its credential follows.
         let head = format!(" {}: {}", concat!("Authori", "zation"), BEARER.trim_end());
         let opaque = "abcdefghijklmnopqrstuvwxyz012345";
         let line = format!(
             "{}{head} {opaque} rest of it",
             "x".repeat(EARLIER_SOFT_CUT - head.len())
         );
-        // Two deltas, the second starting with the credential: no row may hold it, at any
-        // point (a crash before the completion's heal would keep it for good).
         let (first, second) = line.split_at(EARLIER_SOFT_CUT + 1);
         for env in [
             started("b", ItemKind::AssistantMessage),
@@ -9872,7 +8983,7 @@ mod tests {
         assert!(texts_by_item(&s, &t)["b"].ends_with(" rest of it"));
     }
 
-    /// A resumed stream masking a very long line keeps no copy of it: its scratch stays tiny.
+    /// Checks that a resumed stream's mask holds no copy of the line.
     #[test]
     fn a_resumed_streams_mask_holds_no_copy_of_the_line() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -9900,10 +9011,7 @@ mod tests {
         );
     }
 
-    /// A line held to the hard bound with an assignment open at it (a sensitive name and `=`,
-    /// its value in the deltas after it): the value is never judged on its own, so never stored
-    /// plain. (Its first character comes alone, so the cut and the rest land in different rows:
-    /// in one row the row's own scrub would have joined them.)
+    /// Checks that a value past the hard bound is never judged on its own.
     #[test]
     fn a_value_past_the_hard_bound_is_never_judged_on_its_own() {
         let s = store();
@@ -9923,8 +9031,7 @@ mod tests {
         }
     }
 
-    /// A stream whose last row is older than the heal window still resumes with its context
-    /// lost, never as a fresh stream.
+    /// Checks that a stream resumed past the heal window is still masked.
     #[test]
     fn a_stream_resumed_past_the_heal_window_is_still_masked() {
         let s = store();
@@ -9959,8 +9066,7 @@ mod tests {
         }
     }
 
-    /// An imported item that ends and goes on (a reused id) resumes with its context lost, as
-    /// a live one does.
+    /// Checks that an imported stream that goes on after it ended is masked.
     #[test]
     fn an_imported_stream_that_goes_on_after_it_ended_is_masked() {
         let s = store();
@@ -9982,8 +9088,7 @@ mod tests {
         assert_eq!(stored_run(&s, TOKEN), None);
     }
 
-    /// A rollback past the replay cap inside a PEM block cannot rebuild the stream: the rest
-    /// of the block is masked, however many lines it runs, not just the rest of a line.
+    /// Checks that a rollback past the replay cap inside a PEM block masks the block.
     #[test]
     fn a_rollback_past_the_replay_cap_inside_a_pem_block_masks_the_block() {
         let s = store();
@@ -10019,14 +9124,10 @@ mod tests {
         assert!(texts_by_item(&s, &t)["p"].ends_with("after"));
     }
 
-    /// For random secret shapes (a prefixed token, a `Bearer` credential, an assignment, a PEM
-    /// block) and positions, line breaks, delta cuts, closes and reopens, evictions and
-    /// rolled-back writes: no 8-character run of the secret is ever stored, checked after
-    /// every step.
+    /// Checks that no run of a token is stored through cuts, closes, evictions and rollbacks.
     #[test]
     fn no_run_of_a_token_is_ever_stored_through_cuts_closes_evictions_and_rollbacks() {
         let tmp = tempfile::tempdir().expect("tmp");
-        // `(text placed in the stream, the secret part of it)`; fake values in real shapes.
         let opaque = "abcdefghijklmnopqrstuvwxyz012345";
         let value = concat!("super", "secretvalue1234567");
         let shapes: [(String, String); 4] = [
@@ -10116,8 +9217,7 @@ mod tests {
         }
     }
 
-    /// A delta whose write is rolled back is taken back from the gate too: sent again, it is
-    /// stored once. A completion rolled back keeps what its stream held for the next one.
+    /// Checks that a rolled-back write neither loses nor duplicates held text.
     #[test]
     fn a_rolled_back_write_neither_loses_nor_duplicates_held_text() {
         let s = store();
@@ -10141,7 +9241,7 @@ mod tests {
         assert_eq!(texts_by_item(&s, &t)["a"], "hello world");
     }
 
-    /// The gate's bookkeeping is bounded: an item id of any length is kept in a bounded form.
+    /// Checks that a huge item id is kept bounded by the gate.
     #[test]
     fn a_huge_item_id_is_kept_bounded_by_the_gate() {
         let s = store();
@@ -10161,7 +9261,6 @@ mod tests {
     fn atomically_nests_transactions_and_takes_everything_back_on_err() {
         let s = store();
         let t = s.create_thread("/", None).expect("t");
-        // Methods that open transactions of their own nest inside it.
         s.atomically(|s| {
             s.append_event(&t, None, &Envelope::new(Event::Unknown))?;
             s.append_user_message(&t, None, "hi")?;
@@ -10219,11 +9318,7 @@ mod tests {
         assert_eq!(before.checkpointed, before.wal_frames);
     }
 
-    /// The append benchmark: run it on a read-only snapshot of a real store,
-    /// release build:
-    /// `sqlite3 -readonly ~/.local/state/agent-terminal/threads.db ".backup /tmp/x/threads.db"`,
-    /// then `AGENT_TERMINAL_BENCH_DB=/tmp/x/threads.db cargo test --release -p agent-kit
-    /// append_bench -- --ignored --nocapture`. It appends to the copy's busiest thread.
+    /// Benchmarks appends against a snapshot of a real store.
     #[test]
     #[ignore = "benchmark: needs AGENT_TERMINAL_BENCH_DB, a scratch copy of a real store"]
     fn append_bench() {
@@ -10266,7 +9361,6 @@ mod tests {
             done.sort();
             starts.sort();
             let us = |d: Duration| d.as_secs_f64() * 1e6;
-            // The start checks the item has no rows yet (a reused id heals by the scan).
             eprintln!(
                 "{label}: item_started p50 {:.1} µs, p99 {:.1} µs",
                 us(starts[starts.len() / 2]),
@@ -10279,7 +9373,6 @@ mod tests {
                 us(done[done.len() * 99 / 100]),
             );
         }
-        // What the main thread pays now: queueing an append for the writer.
         let reader = std::rc::Rc::new(Store::open(&path).expect("open"));
         let writer = crate::store_writer::StoreWriter::spawn(&path).expect("writer");
         let handle = crate::store_writer::StoreHandle::Queued {
@@ -10314,7 +9407,7 @@ mod tests {
         assert_eq!(writer.failures().0, 0);
     }
 
-    /// What a view shows of `item`: deltas appended, a snapshot replacing them.
+    /// Returns what a view shows of `item`.
     fn shown_text<'a>(envs: impl Iterator<Item = &'a Envelope>, item: &str) -> String {
         let mut text = String::new();
         for env in envs.filter(|e| e.item.as_deref() == Some(item)) {
@@ -10351,7 +9444,6 @@ mod tests {
         let mut n = 0;
         for whole in &shapes {
             for at in (0..=whole.len()).step_by(3) {
-                // Completed, or left open for the turn's end.
                 for completes in [true, false] {
                     n += 1;
                     let item = format!("item-{n}");
@@ -10379,8 +9471,7 @@ mod tests {
         }
     }
 
-    /// Whatever fragments got through, completing the item replaces what is shown with its
-    /// whole text redacted, as the store does with its rows.
+    /// Checks that a live gate redacts an item's whole text again when it completes.
     #[test]
     fn a_live_gate_redacts_an_items_whole_text_again_when_it_completes() {
         let mut live = LiveGate::default();

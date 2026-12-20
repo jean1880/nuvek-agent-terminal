@@ -1,5 +1,3 @@
-//! Pure view-model logic, local-clock GLib adapter, and form validation for scheduled prompts (F6).
-
 use agent_core::adapter::Mode;
 use agent_core::redact::redact;
 use agent_core::schedule::{
@@ -9,7 +7,6 @@ use agent_core::schedule::{
 };
 use gtk4::glib;
 
-/// Modes offered for scheduled new-thread targets (`Mode::Bypass` is never allowed).
 pub const SAFE_MODES: [Mode; 3] = [Mode::Plan, Mode::Ask, Mode::AcceptEdits];
 
 /// Text shared by a sidebar clock's tooltip and the row's screen-reader description.
@@ -72,14 +69,12 @@ impl LocalClock for GlibLocalClock {
         let resolved_minute = dt.minute();
         let resolved_day = dt.day_of_month();
         let epoch = dt.to_unix();
-        // Spring-forward gap: GLib shifts forward past the skipped wall clock time.
         if resolved_day != i32::from(day)
             || resolved_hour != i32::from(hour)
             || resolved_minute != i32::from(minute)
         {
             return ResolveLocal::SkippedSpringForward(epoch);
         }
-        // Check if an hour later still resolves to the exact same wall time (fall-back fold).
         if let Ok(later) = glib::DateTime::from_unix_local(epoch.saturating_add(3600)) {
             if later.day_of_month() == i32::from(day)
                 && later.hour() == i32::from(hour)

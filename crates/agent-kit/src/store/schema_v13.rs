@@ -1,13 +1,3 @@
-//! Schema v13: a delegation tree may go as deep as its agents take it. `delegation_workers`
-//! kept `depth` between 0 and 2; it now allows what a worker's depth can count (a `u8`). An
-//! older build refuses the upgraded store (`SchemaTooNew`).
-//!
-//! SQLite cannot alter a CHECK constraint. Rather than a third rebuild of the table (which
-//! would have to name again every index and trigger made on it since), the stored table text is
-//! edited under `writable_schema`, the way SQLite documents for loosening a CHECK constraint:
-//! every row already holds, the file format is unchanged, and `schema_version` is bumped so
-//! every connection reads the new text. All of it inside the migration's transaction.
-
 use rusqlite::Connection;
 
 use super::{Result, StoreError};
@@ -24,7 +14,6 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
          WHERE type = 'table' AND name = 'delegation_workers' AND instr(sql, ?1) > 0",
         [OLD, NEW],
     );
-    // Off again whatever happened, before anything else is read.
     let bumped = conn.execute_batch(&format!("PRAGMA schema_version = {}", version + 1));
     conn.execute_batch("PRAGMA writable_schema = OFF")?;
     let changed = changed?;
@@ -37,8 +26,6 @@ pub(crate) fn migrate(conn: &Connection) -> Result<()> {
             )),
         )));
     }
-    // Read back through the new text: a table that would not parse fails here, and the
-    // transaction takes all of it back.
     let sql: String = conn.query_row(
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'delegation_workers'",
         [],

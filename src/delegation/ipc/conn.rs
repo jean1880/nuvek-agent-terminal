@@ -1,17 +1,3 @@
-//! One connection's state machine: the hello deadline, bounded
-//! frame reads, the outbox and its write deadline.
-//!
-//! ```text
-//! PreAuth --hello ≤ hello deadline--> Authenticating --Welcome--> Authenticated
-//!    |                                     `--Refused (flush ≤ write deadline) → Closed
-//!    `-- other frame / deadline / bad length → Closed
-//! Authenticated --revoke--> Draining (flush `revoked` ≤ write deadline) → Closed
-//! ```
-//!
-//! Reads take at most what the [`FrameDecoder`] wants, so a length is checked before any
-//! body is buffered and at most one frame is ever held. Each connection has a reader task, a
-//! hello timer, and a write pump while its outbox is non-empty; closing aborts all three.
-
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
@@ -29,19 +15,15 @@ use tracing::{debug, warn};
 use super::IpcServer;
 use crate::delegation::seam::{ConnId, PeerFacts};
 
-/// The most read from the socket at once.
 const READ_CHUNK: usize = 64 * 1024;
-/// The frame length prefix.
 const HEADER: usize = 4;
 const PRIORITY: glib::Priority = glib::Priority::DEFAULT;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     PreAuth,
-    /// The hello is with the dispatcher; nothing more is read until it answers.
     Authenticating,
     Authenticated,
-    /// A final `refused` or `revoked` is being flushed; nothing more is read or queued.
     Draining,
     Closed,
 }
@@ -53,7 +35,6 @@ pub(super) struct Overflow;
 /// The outbound queue: at most `max_frames` frames and `max_bytes` bytes.
 #[derive(Debug)]
 pub(super) struct Outbox {
-    /// Each frame, with the call it answers when its dispatcher is to hear it was written.
     frames: VecDeque<(Vec<u8>, Option<u64>)>,
     bytes: usize,
     max_frames: usize,
@@ -100,8 +81,6 @@ pub(super) struct Conn {
     peer: PeerFacts,
     phase: Cell<Phase>,
     proto: RefCell<ConnState>,
-    /// The dispatcher has seen this connection (its hello went to `authenticate`), so it is
-    /// told when the connection closes.
     known: Cell<bool>,
     outbox: RefCell<Outbox>,
     reader: RefCell<Option<glib::JoinHandle<()>>>,
@@ -123,7 +102,7 @@ impl Conn {
         }
     }
 
-    /// Closes without telling anyone (the server is being dropped).
+    /// Closes without telling anyone.
     pub(super) fn teardown(&self) {
         if self.phase.replace(Phase::Closed) == Phase::Closed {
             return;
@@ -134,7 +113,7 @@ impl Conn {
     }
 }
 
-/// Shuts the socket down and closes it. Never blocks: a socket close is a local fd operation.
+/// Shuts the socket down and closes it.
 pub(super) fn close_io(io: &gio::SocketConnection) {
     let socket = io.socket();
     let _ = socket.shutdown(true, true);
@@ -197,8 +176,7 @@ pub(super) fn start(server: &Rc<IpcServer>, id: ConnId, io: gio::SocketConnectio
     *conn.hello_timer.borrow_mut() = Some(timer);
 }
 
-/// Closes the connection now: aborts its tasks, drops its outbox, removes it from the server,
-/// and tells the dispatcher if it ever saw it. Idempotent.
+/// Closes the connection now.
 fn close(conn: &Rc<Conn>, why: &'static str) {
     if conn.phase.replace(Phase::Closed) == Phase::Closed {
         return;
@@ -215,7 +193,7 @@ fn close(conn: &Rc<Conn>, why: &'static str) {
     }
 }
 
-/// Sends `revoked`, then closes once it is flushed (or the write deadline passes).
+/// Sends `revoked`, then closes once it is flushed.
 pub(super) fn revoke(_server: &IpcServer, conn: &Rc<Conn>, error: ToolError) {
     drain(conn, Frame::Revoked { error });
 }
@@ -240,8 +218,7 @@ fn drain(conn: &Rc<Conn>, last: Frame) {
     ensure_pump(conn);
 }
 
-/// Queues a frame on an authenticated connection; an overflow closes it. False when the
-/// connection is (now) closed or draining.
+/// Queues a frame on an authenticated connection and returns whether it was queued.
 fn send(conn: &Rc<Conn>, frame: Frame) -> bool {
     let call = match &frame {
         Frame::Result(result) => Some(result.id),
@@ -262,8 +239,7 @@ fn send(conn: &Rc<Conn>, frame: Frame) -> bool {
     true
 }
 
-/// The frame's bytes. A result too large to frame becomes an `internal_error` result: the
-/// call still gets an answer.
+/// Encodes a frame into bytes.
 fn encode(frame: Frame) -> Option<Vec<u8>> {
     match encode_frame(&frame) {
         Ok(b) => Some(b),
@@ -297,8 +273,7 @@ fn ensure_pump(conn: &Rc<Conn>) {
     *conn.pump.borrow_mut() = Some(task);
 }
 
-/// Writes the outbox in order, each frame within `deadline`. A failure or a missed deadline
-/// closes the connection; a draining connection closes once the outbox is empty.
+/// Writes the outbox in order, each frame within `deadline`.
 async fn pump(conn: Rc<Conn>, deadline: Duration) {
     let out = conn.io.output_stream();
     loop {
@@ -321,15 +296,13 @@ async fn pump(conn: Rc<Conn>, deadline: Duration) {
             server.dispatcher.delivered(conn.id, id);
         }
     }
-    // Detach this task's own handle; a later frame starts a new pump.
     drop(conn.pump.borrow_mut().take());
     if conn.phase.get() == Phase::Draining {
         close(&conn, "final frame flushed");
     }
 }
 
-/// Reads frames one at a time and acts on each. Ends by closing the connection, or when a
-/// final frame is draining.
+/// Reads frames one at a time and acts on each.
 async fn read_loop(conn: Rc<Conn>) {
     let input = conn.io.input_stream();
     let mut decoder = FrameDecoder::new();
@@ -400,7 +373,7 @@ async fn read_loop(conn: Rc<Conn>) {
     }
 }
 
-/// Acts on one decoded frame. False: stop reading (closed or draining).
+/// Acts on one decoded frame and returns whether to keep reading.
 async fn on_frame(conn: &Rc<Conn>, frame: Frame) -> bool {
     let Some(server) = conn.server.upgrade() else {
         conn.teardown();
@@ -427,7 +400,6 @@ async fn on_frame(conn: &Rc<Conn>, frame: Frame) -> bool {
             }
             conn.known.set(true);
             let verdict = server.dispatcher.authenticate(conn.id, hello, conn.peer);
-            // Never hold the server across an await: its `Drop` must stay possible.
             drop(server);
             let verdict = verdict.await;
             if conn.phase.get() != Phase::Authenticating {
@@ -457,7 +429,6 @@ async fn on_frame(conn: &Rc<Conn>, frame: Frame) -> bool {
             let weak = Rc::downgrade(conn);
             glib::spawn_future_local(async move {
                 let outcome = outcome.await;
-                // A closed connection drops the result; the call itself has done its work.
                 let Some(conn) = weak.upgrade() else { return };
                 if conn.phase.get() != Phase::Authenticated {
                     return;
@@ -488,7 +459,6 @@ async fn on_frame(conn: &Rc<Conn>, frame: Frame) -> bool {
             dispatcher.cancel(conn.id, id);
             conn.phase.get() == Phase::Authenticated
         }
-        // `ConnState` pairs each action with its frame; anything else is a broken invariant.
         _ => {
             drop(server);
             close(conn, "frame and action disagree");

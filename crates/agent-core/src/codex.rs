@@ -1,134 +1,3 @@
-//! OpenAI Codex adapter: `codex app-server`, a JSON-RPC-shaped protocol over stdio NDJSON.
-//!
-//! A pure, sans-I/O state machine, like [`crate::claude`] and [`crate::agy`]. Frames are
-//! `{id,method,params}` requests, `{method,params}` notifications and `{id,result|error}`
-//! responses, WITHOUT a `"jsonrpc"` field, one per line.
-//!
-//! # Provenance
-//!
-//! Real frames are recorded under `tests/fixtures/real/codex/` (codex-cli 0.161.0); the older
-//! `tests/fixtures/codex-synthetic-turn.ndjson` is SYNTHETIC. The mapping was built against
-//! **codex-cli 0.160.1** and re-verified live against 0.161.0 (`tests/qa/live_smoke.py`): the method registry, the enums
-//! (`AskForApproval`, `ApprovalsReviewer`, `SandboxPolicy`, `ReasoningSummary`, the approval
-//! decisions) and `Model` were cross-checked against the JSON Schema that binary generates
-//! (`codex app-server generate-json-schema`, stable surface; it writes files only). The struct
-//! detail comes from the upstream protocol source, `openai/codex`
-//! `codex-rs/app-server-protocol/src/protocol/` at HEAD:
-//!
-//! - `common.rs`: the method registry (`client_request_definitions!`, `server_request_definitions!`,
-//!   `server_notification_definitions!`): `initialize`, `thread/start`, `thread/resume`,
-//!   `thread/compact/start`, `turn/start`, `turn/interrupt`, `model/list`; the server requests
-//!   `item/commandExecution/requestApproval` and `item/fileChange/requestApproval`; the
-//!   notifications used below.
-//! - `v1.rs`: `InitializeParams` (`clientInfo{name,title,version}`, optional `capabilities`).
-//! - `v2/thread.rs`: `ThreadStartParams`, `ThreadResumeParams` (`excludeTurns`),
-//!   `ThreadStartResponse`, `ThreadTokenUsageUpdatedNotification`, `ThreadTokenUsage`.
-//! - `v2/turn.rs`: `TurnStartParams`, `TurnInterruptParams`, `UserInput`, `TurnStatus`,
-//!   `TurnPlanUpdatedNotification`.
-//! - `v2/thread_data.rs`: `Thread`, `Turn`, `TurnError`.
-//! - `v2/item.rs`: `ThreadItem` (internally tagged by `type`), the approval params and decision
-//!   enums, the item delta notifications, `CommandExecutionStatus` / `PatchApplyStatus`.
-//! - `v2/shared.rs`: `AskForApproval` (kebab-case: `untrusted`, `on-request`, `never`),
-//!   `ApprovalsReviewer` (`user`), `SandboxMode`.
-//! - `v2/permissions.rs`: `SandboxPolicy` (tag `type`: `readOnly`, `workspaceWrite`, ...).
-//! - `v2/model.rs`: `ModelListParams`, `Model`, `ModelListResponse`.
-//! - `v2/notification.rs`: `ErrorNotification` (`willRetry`), `ServerRequestResolvedNotification`.
-//!
-//! The one thing taken from T3 Code (MIT, Copyright (c) 2026 T3 Tools Inc.,
-//! `CodexAdapterV2.ts`) rather than the protocol crate is the `tools.update_plan.enabled` thread
-//! config (Codex 0.152 made the `update_plan` tool opt-in; without it `turn/plan/updated` never
-//! fires), the runtime-mode table's starting point, and always sending `approvalsReviewer`.
-//!
-//! # Handshake
-//!
-//! `handshake()` returns three lines at once: the `initialize` request, the `initialized`
-//! notification and `thread/start` (or `thread/resume` when [`OpenSession::resume`] is set). The
-//! adapter cannot write after reading (a `feed` returns events, not writes), so the sequence is
-//! pipelined; the server handles one connection's messages in order. No experimental API is
-//! used, so `initialize` carries no `capabilities`.
-//!
-//! The session the adapter was given in [`Adapter::argv`] is remembered (behind a `Mutex`,
-//! because `argv` takes `&self`) and read by `handshake()` and by every `turn/start`.
-//!
-//! # Prompts and the outbox
-//!
-//! `turn/start` needs the thread id, which arrives in the `thread/start` response. A prompt encoded
-//! earlier is queued and written when the response is fed. Writes and events the adapter
-//! produces outside a call's return value (that flush, replies to server requests the app cannot
-//! serve, the answer to `Control::ContextUsage`, `ModelChanged` / `ModeChanged`) go to
-//! [`Adapter::drain_outbox`], which the transport calls after every `encode` / `feed`.
-//!
-//! # Modes (`approvalPolicy` + `sandboxPolicy`, sent on every `turn/start`)
-//!
-//! | [`Mode`]      | approvalPolicy | sandboxPolicy       | Effect                                  |
-//! |---------------|----------------|---------------------|-----------------------------------------|
-//! | `Ask`         | `untrusted`    | `readOnly`          | only known-safe reads run unasked; every edit and other command asks |
-//! | `AcceptEdits` | `untrusted`    | `workspaceWrite`    | every edit and other command asks; the app answers in-workspace edits itself, so shell still asks |
-//! | `Plan`        | `never`        | `readOnly`          | cannot write and never asks (T3 Code has no read-only row; this is the strictest the enums allow without the experimental `collaborationMode`) |
-//! | `Bypass`      | `never`        | `dangerFullAccess`  | runs everything unasked and unsandboxed (dangerous permissive mode; session-only) |
-//!
-//! `Ask` is T3's `approval-required` row. `AcceptEdits` is not T3's `auto-accept-edits`
-//! (`on-request`, under which Codex runs shell commands unasked):
-//! (`untrusted-workspacewrite.jsonl`) showed that on `untrusted` + `workspaceWrite` both edits and
-//! shell ask, and an `accept` applies the edit. The app's session accepts edits whose
-//! every path is inside the workspace and not sensitive.
-//!
-//! # Known limits (each with its upgrade path)
-//!
-//! - `model/list` reads one page of up to [`MODEL_PAGE`] models; follow `nextCursor` if a catalogue
-//!   ever exceeds that.
-//! - The legacy `execCommandApproval` / `applyPatchApproval` server requests (turns started over
-//!   the pre-v2 API) are not served: turns here always use `turn/start`, which only raises the
-//!   v2 requests. They get a JSON-RPC error reply so the server never waits on them.
-//! - `item/tool/call` is answered with a JSON-RPC error and a [`Event::Notice`]; map it once the
-//!   UI has a place for it. `item/tool/requestUserInput` is mapped to the native question card.
-//! - Approval decisions that carry a payload (`acceptWithExecpolicyAmendment`,
-//!   `applyNetworkPolicyAmendment`) and `acceptForSession` are never sent: session and always
-//!   scope of commands and edits are agent-terminal's own rules, answered with a plain
-//!   `accept`.
-//!
-//! # Permission requests (`item/permissions/requestApproval`)
-//!
-//! Mapped to an [`Event::ApprovalRequested`] with tool `codex_permissions` (see
-//! [`permissions`] for the `input` shape). The request is typed entry by entry; one that cannot
-//! be typed exactly is unrenderable and offers only Deny and Stop turn. Allow sends the grant
-//! rebuilt from the typed entries with `scope: "turn"`, Allow for session the same with
-//! `scope: "session"` (Codex's own grant, kept by the app-server process until it exits; nothing
-//! on disk); Deny grants nothing (`{"permissions": {}}`, the protocol has no refusal value);
-//! Stop turn grants nothing, then sends `turn/interrupt` when the request belongs to the active
-//! turn. `strictAutoReview` is never sent (its behaviour is unverified). No Always allow: the
-//! app keeps no rule for these. The session narrows Allow for session further (home, root,
-//! Codex's own folder, sensitive paths) because only it knows those places.
-//!
-//! # MCP forms (`mcpServer/elicitation/request`)
-//!
-//! `mode: "form"` becomes [`Event::FormRequested`] with [`crate::form::Form::Fields`] (the
-//! server's field order is read from the raw frame); `mode: "url"` with a plain web link becomes
-//! [`crate::form::Form::Link`]. The adapter declines, with a notice naming the server and the
-//! reason, a form it cannot show safely (see [`elicitation`]); `openai/form` / `openaiForm` are
-//! declined as not shown yet. Declined, never errored: the server and the turn carry on.
-//! [`Command::SubmitForm`] sends exactly what [`crate::form::answer`] returns; Cancel also stops
-//! the turn, but only when the form named the active turn. A form without a `turnId` is not
-//! tied to any turn: a turn ending does not expire it, and answering it never interrupts one.
-//! An open form expires (resolved as [`crate::form::FormAction::Cancel`], nothing sent) when the
-//! server resolves it elsewhere, its turn ends, its worker closes or the process exits. The
-//! session emits `FormResolved` for an answer the adapter accepted; the adapter never does. An
-//! MCP tool-call approval is the one form that is not shown as a form (next section).
-//!
-//! # MCP tool-call approvals
-//!
-//! Codex asks to approve an MCP tool call as an MCP form of its own: no fields,
-//! `_meta.codex_approval_kind: "mcp_tool_call"` (`tests/fixtures/real/codex/
-//! mcp-tool-approval-accept.jsonl`). It is mapped to an [`Event::ApprovalRequested`] with tool
-//! `mcp__<server>__<tool>`, the name Claude's calls carry, so the app's rules answer it the same
-//! way. The form names no item; the `mcpToolCall` item Codex starts just before it does
-//! ([`CodexAdapter::on_mcp_tool_approval`]). Allow, Allow for session and Always allow send
-//! `{"action": "accept", "content": {}}` (never `_meta.persist`: those scopes are the app's);
-//! Deny sends `decline` (Codex tells the model the user rejected the call); Stop turn
-//! sends `cancel` and interrupts the turn. It expires like any approval.
-//!
-//! stderr (Codex's tracing output) is ignored.
-
 mod elicitation;
 mod permissions;
 
@@ -155,7 +24,7 @@ use crate::event::{
 };
 use crate::text::{BoundedText, STREAM_COPY_BYTES};
 
-/// A Codex reasoning item's state: Codex shares a summary of its reasoning (label "summary").
+/// A Codex reasoning item's state.
 fn reasoning_state(state: ReasoningState) -> Envelope {
     Envelope::new(Event::Reasoning {
         state,
@@ -163,18 +32,12 @@ fn reasoning_state(state: ReasoningState) -> Envelope {
     })
 }
 
-/// Page size asked of `model/list`.
 const MODEL_PAGE: u32 = 200;
 
-// Bound retired-turn history on long-lived connections; settled active-turn requests retire
-// with their scope, so delayed frames do not require keeping the entire conversation here.
 const TURN_TOMBSTONE_LIMIT: usize = 128;
 
-/// How many answered turnless requests are remembered against retransmission.
 const TURNLESS_SETTLED_LIMIT: usize = 256;
 
-/// Notifications that carry nothing the UI renders (bookkeeping, or covered by another frame):
-/// dropped without an [`Event::Unknown`], which would only add noise to every turn.
 const QUIET: &[&str] = &[
     "thread/name/updated",
     "thread/settings/updated",
@@ -194,7 +57,7 @@ const QUIET: &[&str] = &[
     "item/autoApprovalReview/completed",
 ];
 
-/// A user message on its way to Codex: its text and images.
+/// A user message on its way to Codex.
 #[derive(Debug, Clone, PartialEq)]
 struct UserInput {
     text: String,
@@ -202,9 +65,7 @@ struct UserInput {
 }
 
 impl UserInput {
-    /// `turn/start` / `turn/steer` `input`: a `localImage` per image (Codex reads the file, from
-    /// any path in every sandbox: live, 2026-11-02), then the text, left out when it is empty and
-    /// images carry the message.
+    /// Builds the `input` of a `turn/start` or `turn/steer` request.
     fn json(&self) -> Value {
         let mut items: Vec<Value> = self
             .attachments
@@ -222,33 +83,18 @@ impl UserInput {
 #[derive(Debug, Clone)]
 enum Pending {
     Initialize,
-    /// Bound child startup waits for the effective MCP names, without exposing the config.
-    ChildConfig {
-        method: String,
-        params: Value,
-    },
-    /// A delegation root's `config/read`, for the user's own developer instructions, which its
-    /// `thread/start` or `thread/resume` (`method`, `params`) adds the delegation note to.
-    RootConfig {
-        method: String,
-        params: Value,
-    },
-    /// `thread/start` or `thread/resume`.
+    ChildConfig { method: String, params: Value },
+    RootConfig { method: String, params: Value },
     ThreadStart,
     TurnStart(SubmittedModel),
     Compact,
     Interrupt,
-    /// `turn/steer` carrying this input: refused (the turn ended first), it starts a turn of its
-    /// own instead.
     Steer(UserInput),
-    /// A delegated `turn/steer` ([`Command::DelegatedSteer`]): its outcome is a
-    /// `ControlResult` for this tag, and a refusal starts nothing.
     DelegatedSteer(String),
-    /// `model/list`, answering the control with this id.
     Models(String),
 }
 
-/// The selection actually written to one `turn/start`, independent of later picker changes.
+/// The selection actually written to one `turn/start`.
 #[derive(Debug, Clone)]
 struct SubmittedModel {
     model: Option<String>,
@@ -265,23 +111,15 @@ impl SubmittedModel {
 /// An unanswered approval server request.
 #[derive(Debug, Clone)]
 struct PendingApproval {
-    /// The JSON-RPC id to put in the response, verbatim (number or string).
     rpc_id: Value,
     item: String,
     scope: RequestScope,
-    /// The decisions the server offered (`availableDecisions`, or all of ours when it named
-    /// none we know). A decision outside this is refused rather than sent.
     options: Vec<Decision>,
-    /// A permission request: the grant an Allow sends (rebuilt from the typed entries the card
-    /// showed). `None` for command and patch approvals, which answer with a decision.
     grant: Option<Value>,
-    /// An MCP tool-call approval, which Codex asks as a form: answered with an elicitation
-    /// `action`, not a decision.
     form: bool,
 }
 
-/// An open `mcpToolCall` item: Codex starts it before it asks to approve the call, and the
-/// approval form names no item, so the card and the app's rules take the tool from here.
+/// An open `mcpToolCall` item.
 #[derive(Debug, Clone)]
 struct McpCall {
     thread: Option<String>,
@@ -290,7 +128,7 @@ struct McpCall {
     arguments: Value,
 }
 
-/// What an approval card shows besides its options, which come from its [`PendingApproval`].
+/// What an approval card shows besides its options.
 struct ApprovalCard {
     tool: String,
     title: Option<String>,
@@ -299,26 +137,20 @@ struct ApprovalCard {
     remembers: Option<String>,
 }
 
-/// An unanswered MCP form (`mcpServer/elicitation/request`).
+/// An unanswered MCP form.
 #[derive(Debug, Clone)]
 struct PendingForm {
-    /// The JSON-RPC id to put in the response, verbatim (number or string).
     rpc_id: Value,
-    /// The thread and the turn the request named; `turn` is `None` for a turnless form, which
-    /// no turn's end expires and whose Cancel interrupts nothing.
     scope: RequestScope,
-    /// The fields an Accept is judged against; `None` for a link.
     fields: Option<Vec<crate::form::FormField>>,
 }
 
 /// An unanswered `request_user_input` server request.
 #[derive(Debug, Clone)]
 struct PendingQuestion {
-    /// The JSON-RPC id to put in the response, verbatim (number or string).
     rpc_id: Value,
     item: String,
     scope: RequestScope,
-    /// The app-server question ids, paired with the unique text shown by the shared card UI.
     keys: Vec<(String, String)>,
 }
 
@@ -335,21 +167,16 @@ const PATCH_METADATA_WAIT: std::time::Duration = std::time::Duration::from_milli
 pub struct CodexAdapter {
     caps: Capabilities,
     client_version: String,
-    /// The session given to [`Adapter::argv`].
     session: Mutex<Option<OpenSession>>,
     next_id: u64,
     pending: HashMap<u64, Pending>,
     startup_failed: bool,
-    /// The process answered `initialize` with a result ([`Adapter::handshake_answered`]).
     initialized: bool,
     thread_id: Option<String>,
     turn_id: Option<String>,
     turn_open: bool,
-    /// An interrupt was sent for the open turn, so an exit before it ends is expected.
     interrupt_sent: bool,
     model: Option<String>,
-    /// An explicit launch model or later choice must survive the initial thread response.
-    /// That response reports startup state separately from the selected turn default.
     model_selected_during_start: bool,
     selection_revision: u64,
     confirmed_revision: u64,
@@ -357,71 +184,39 @@ pub struct CodexAdapter {
     confirmed_model: Option<String>,
     confirmed_effort: Option<String>,
     effective_selection: Option<SubmittedModel>,
-    /// Reasoning effort sent on every `turn/start` (`low`/`medium`/`high`/...; a model-advertised
-    /// string). Seeded from `OpenSession::effort`, changed by `Command::SetModel { effort }`
-    /// (per turn: no respawn).
     effort: Option<String>,
     mode: Mode,
-    /// Policy sent for the active or pending turn. Selecting a new default cannot mutate it.
     effective_mode: Option<Mode>,
     cwd: Option<String>,
-    /// Prompts encoded before the thread id arrived.
     queued: VecDeque<UserInput>,
     outbox: Outbox,
     approvals: HashMap<String, PendingApproval>,
     questions: HashMap<String, PendingQuestion>,
     forms: HashMap<String, PendingForm>,
-    /// Settled turnless request keys, oldest first (see `remember_settled_request`).
     turnless_settled: VecDeque<String>,
-    /// Keep every settled identity until its turn ends, then retire that scope. Retention
-    /// grows with active work, not connection lifetime; evicting an active identity would
-    /// make an old answer valid again. Child scopes retire only with child terminal evidence.
     settled_requests: HashMap<String, RequestScope>,
     ended_turns: HashSet<RequestScope>,
     ended_turn_order: VecDeque<RequestScope>,
-    /// Ids of items started and not yet completed, in start order.
     open_items: Vec<String>,
-    /// Accumulated streamed text per open message item (snapshot fallback).
     texts: HashMap<String, BoundedText>,
-    /// Accumulated reasoning summary per open reasoning item.
     reasoning: HashMap<String, BoundedText>,
-    /// The `changes` of each open `fileChange` item: its approval request carries no path or
-    /// diff, so the card and the app's rules take them from here.
     file_changes: HashMap<FileChangeKey, Value>,
-    /// Cards held until their item supplies paths, or their bounded metadata wait ends.
     waiting_patches: HashMap<String, ApprovalCard>,
     completed_patches: HashSet<FileChangeKey>,
-    /// Each open `mcpToolCall` item, by item id.
     mcp_calls: HashMap<String, McpCall>,
-    /// While a `thread/resume` is unanswered: the `thread/start` params to fall back on when it
-    /// finds no rollout (a thread that never completed a turn has none).
     resume_fallback: Option<Value>,
-    /// Worker identity is a thread id, independent of collaboration operation/item ids.
     workers: BTreeMap<String, WorkerSnapshot>,
-    /// Current child turn ids: unscoped child requests must never borrow the parent's id.
     worker_turns: HashMap<String, String>,
-    /// Open explicit wait operations, keyed by item id (several can target one worker).
     worker_waits: BTreeMap<String, Vec<String>>,
-    /// Latest cumulative thread usage, and the cumulative usage when the last turn ended.
     usage_total: Option<Usage>,
     usage_base: Usage,
-    /// Whether this process resumed a thread with history of its own.
     resumed: bool,
-    /// Context occupancy and window from the last `thread/tokenUsage/updated`.
     context: Option<(u64, Option<u64>)>,
-    /// A `/compact` was requested, so the coming `contextCompaction` item is manual.
     compact_pending: bool,
-    /// A supervised delegation child: its policies come from [`child_mode_policy`].
     child: bool,
-    /// A supervised child that runs its commands in Codex's sandbox without asking.
     child_sandbox: Option<crate::delegation::sandbox::SandboxedCommands>,
-    /// A supervised child takes the user's own MCP servers (`Profile::share_mcp_with_workers`,
-    /// and nothing withholds the network from it): the root thread's folder, where a server
-    /// naming none starts.
     share_child_mcp: Option<String>,
-    /// The repository instructions a child's thread is given as developer instructions.
     project_instructions: Option<String>,
-    /// This generation's launch inherited at least one MCP server.
     inherits_mcp: bool,
 }
 
@@ -490,8 +285,7 @@ impl CodexAdapter {
         }
     }
 
-    /// The `approvalPolicy` value sent for `approval`: a child that inherited MCP servers asks
-    /// about their calls where its policy would have had Codex refuse them unasked.
+    /// The `approvalPolicy` value sent for `approval`.
     fn child_approval(&self, approval: &str) -> Value {
         if self.child && self.inherits_mcp && approval == "never" {
             codex_plan_mcp_approval()
@@ -500,8 +294,7 @@ impl CodexAdapter {
         }
     }
 
-    /// The `(approvalPolicy, sandboxPolicy)` this adapter sends for `mode`: a root's
-    /// [`mode_policy`], or a supervised child's [`child_mode_policy`].
+    /// Returns the approval and sandbox policy this adapter sends for `mode`.
     fn policy(&self, mode: Mode) -> (&'static str, Value) {
         if self.child {
             child_mode_policy(mode, self.child_sandbox)
@@ -510,22 +303,19 @@ impl CodexAdapter {
         }
     }
 
-    /// Sets the thread id directly (used by transcript importers).
+    /// Sets the thread id directly.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_thread_id(&mut self, thread_id: String) {
         self.thread_id = Some(thread_id);
     }
 
-    /// The version reported in `initialize`'s `clientInfo` (default: this crate's version; the
-    /// app passes its own).
+    /// The version reported in `initialize`'s `clientInfo`.
     pub fn client_version(mut self, version: impl Into<String>) -> Self {
         self.client_version = version.into();
         self
     }
 
     fn session(&self) -> MutexGuard<'_, Option<OpenSession>> {
-        // A poisoned lock only means another thread panicked while holding it; the data is
-        // plain and still valid.
         self.session.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -659,8 +449,7 @@ impl CodexAdapter {
         self.finish_effective_mode(out);
     }
 
-    /// Verified against the installed app-server schema: operation statuses and agent statuses
-    /// are different enums. Preserve worker ids/statuses even when no nickname was reported.
+    /// Verified against the installed app-server schema.
     fn track_collaboration(&mut self, item: &Value, completed: bool, out: &mut Vec<Envelope>) {
         if s(item, "type") != Some("collabAgentToolCall") {
             return;
@@ -674,7 +463,6 @@ impl CodexAdapter {
         let prompt = s(item, "prompt").filter(|p| !p.trim().is_empty());
         for id in &receivers {
             let worker = self.worker(id);
-            // A message is not necessarily a new task. These operations actually assign work.
             if matches!(tool, "spawnAgent" | "sendInput" | "followupTask") {
                 if let Some(prompt) = prompt {
                     if worker.task.as_deref() != Some(prompt) {
@@ -708,8 +496,7 @@ impl CodexAdapter {
         }
     }
 
-    /// Child notifications cannot change the main thread's turn id, reasoning or quota. Scope
-    /// child metadata by a verified parent id (including nested workers) or a known receiver.
+    /// Child notifications cannot change the main thread's turn id, reasoning or quota.
     fn worker_notification(
         &mut self,
         method: &str,
@@ -771,9 +558,6 @@ impl CodexAdapter {
             return method == "thread/status/changed";
         }
         if !self.workers.contains_key(id) {
-            // Notifications about unrelated threads share this transport on newer servers.
-            // Their approvals share it too. Keep only the scoped patch metadata needed to
-            // judge those requests; never let their items or turns alter the main transcript.
             if self.thread_id.is_some() && !self.stale_explicit_turn(params) {
                 match method {
                     "item/started" | "item/completed" => {
@@ -885,7 +669,6 @@ impl CodexAdapter {
     }
 
     fn turn_start_line(&mut self, thread: &str, input: &UserInput) -> String {
-        // Capture before writing: the user can change the picker before turn/started arrives.
         if self.effective_mode.is_none() {
             self.effective_mode = Some(self.mode);
         }
@@ -903,10 +686,8 @@ impl CodexAdapter {
             params.insert("effort".into(), json!(effort));
         }
         params.insert("approvalPolicy".into(), self.child_approval(approval));
-        // Always explicit: omitting it leaves a previously set reviewer in effect.
         params.insert("approvalsReviewer".into(), json!("user"));
         params.insert("sandboxPolicy".into(), sandbox);
-        // The model catalogue can default summaries to "none"; ask for them every turn.
         params.insert("summary".into(), json!("detailed"));
         let submitted = SubmittedModel {
             model: self.model.clone(),
@@ -922,8 +703,6 @@ impl CodexAdapter {
             Value::Object(params),
         )
     }
-
-    // ---- items ----
 
     fn start_item(
         &mut self,
@@ -959,7 +738,6 @@ impl CodexAdapter {
 
     fn close_all(&mut self, out: &mut Vec<Envelope>) {
         for id in std::mem::take(&mut self.open_items) {
-            // An item cut short never completes: its patch must not outlive it.
             self.file_changes
                 .retain(|(scope, item), _| scope.thread != self.thread_id || item != &id);
             self.mcp_calls.remove(&id);
@@ -993,8 +771,6 @@ impl CodexAdapter {
         if self.completed_patches.contains(&key) {
             return;
         }
-        // Even a start without changes opens the item: a patchUpdated before the approval
-        // must be able to fill it, while an update for an item never started stays orphaned.
         let changes = item
             .get("changes")
             .filter(|c| c.is_array())
@@ -1014,7 +790,6 @@ impl CodexAdapter {
                 && pending.item == key.1
                 && self.waiting_patches.contains_key(request)
         });
-        // An orphan delta cannot seed metadata for a later item or revive a completed one.
         if self.completed_patches.contains(&key)
             || !(self.file_changes.contains_key(&key) || waiting)
         {
@@ -1174,8 +949,6 @@ impl CodexAdapter {
         if matches!(kind, ItemKind::WebSearch | ItemKind::FileChange)
             && self.open_items.iter().any(|open| open == id)
         {
-            // Completed metadata is authoritative: file changes can start with no patch.
-            // The reducer refines a matching ItemStarted without creating another card.
             out.push(
                 Envelope::new(Event::ItemStarted {
                     kind,
@@ -1188,8 +961,6 @@ impl CodexAdapter {
         } else {
             self.start_item(out, id, kind, title, input);
         }
-        // An image Codex looked at (`imageView`, an absolute path: live, 2026-11-02): the app
-        // reads it wherever it is (Codex already gave it to its model) and shows it in this card.
         if let Some(path) = viewed {
             out.push(
                 Envelope::new(Event::ToolImage {
@@ -1198,8 +969,6 @@ impl CodexAdapter {
                 .item(id),
             );
         }
-        // The completed item is authoritative: its text replaces whatever streamed.
-        // An item past its copy's bound has no snapshot here: what was streamed stands.
         let streamed_text = self.texts.remove(id).and_then(BoundedText::into_whole);
         let reasoning = self.reasoning.remove(id);
         let reasoning_streamed = reasoning.as_ref().is_some_and(|t| !t.is_empty());
@@ -1232,7 +1001,6 @@ impl CodexAdapter {
             out.push(Envelope::new(Event::ContentSnapshot { stream, text }).item(id));
         }
         if s(item, "type") == Some("reasoning") {
-            // A reasoning item with no summary is one the model did not share.
             out.push(
                 reasoning_state(if shared {
                     ReasoningState::Complete
@@ -1264,7 +1032,6 @@ impl CodexAdapter {
         };
         self.start_item(out, id, kind, title.to_owned(), None);
         if stream == StreamKind::Reasoning && !self.reasoning.contains_key(id) {
-            // Codex shares a summary of its reasoning, streamed.
             out.push(reasoning_state(ReasoningState::Streaming).item(id));
         }
         let acc = match stream {
@@ -1283,8 +1050,6 @@ impl CodexAdapter {
         );
         true
     }
-
-    // ---- notifications ----
 
     fn on_notification(&mut self, method: &str, params: &Value, out: &mut Vec<Envelope>) {
         if self.startup_failed {
@@ -1317,8 +1082,6 @@ impl CodexAdapter {
                 }));
             }
             "turn/completed" => self.on_turn_completed(params, out),
-            // What names a turn that has ended, or one other than the active turn, belongs under
-            // no later one: the ended turn closed its items.
             m if m.starts_with("item/") && self.stale_explicit_turn(params) => {}
             "item/started" => self.on_item_started(params, out),
             "item/completed" => self.on_item_completed(params, out),
@@ -1333,7 +1096,6 @@ impl CodexAdapter {
                 }
             }
             "item/reasoning/summaryPartAdded" => {
-                // A new summary part: separate it from the text already shown.
                 if let Some(id) = s(params, "itemId") {
                     let has_text = self.reasoning.get(id).is_some_and(|t| !t.is_empty());
                     if has_text {
@@ -1411,7 +1173,6 @@ impl CodexAdapter {
             }
             "thread/tokenUsage/updated" => self.on_token_usage(params, out),
             "account/rateLimits/updated" => {
-                // A sparse rolling update; the app merges windows by (group, label).
                 let windows = crate::quota::codex_rate_limits(params);
                 if !windows.is_empty() {
                     out.push(Envelope::new(Event::QuotaUpdated {
@@ -1421,7 +1182,6 @@ impl CodexAdapter {
                 }
             }
             "serverRequest/resolved" => {
-                // Resolved by something other than our answer (the turn was interrupted).
                 let approval = self
                     .approvals
                     .iter()
@@ -1512,7 +1272,7 @@ impl CodexAdapter {
         let turn = params.get("turn").unwrap_or(&Value::Null);
         let scope = self.notification_turn_scope(params);
         if self.ended_turns.contains(&scope) {
-            return; // also protects the gap before the next turn/started supplies its id
+            return;
         }
         if self
             .turn_id
@@ -1520,11 +1280,10 @@ impl CodexAdapter {
             .zip(scope.turn.as_deref())
             .is_some_and(|(active, ended)| active != ended)
         {
-            return; // a late terminal notification cannot close the active turn
+            return;
         }
         self.retire_turn_requests(scope, out);
         self.clear_worker_waits(out);
-        // Anything still open when the turn ends was cut short.
         self.close_all(out);
         let message = turn
             .get("error")
@@ -1541,7 +1300,6 @@ impl CodexAdapter {
         };
         let usage = self.usage_total.clone().and_then(|total| {
             let base = &self.usage_base;
-            // An unknown base leaves its count unknown, never the thread's whole history.
             let less = |total: Option<u64>, base: Option<u64>| {
                 total.zip(base).map(|(t, b)| t.saturating_sub(b))
             };
@@ -1562,8 +1320,6 @@ impl CodexAdapter {
         self.turn_open = false;
         self.turn_id = None;
         self.interrupt_sent = false;
-        // A requested compaction completes (and takes the flag) within its turn; a turn that
-        // ended, failed or was interrupted without one leaves no manual compaction coming.
         self.compact_pending = false;
         out.push(Envelope::new(Event::TurnCompleted {
             state,
@@ -1576,8 +1332,7 @@ impl CodexAdapter {
         self.finish_effective_mode(out);
     }
 
-    /// Expire this turn's requests and patch metadata, including entries whose turn was not
-    /// reported. Turnless MCP forms are separate and survive a turn ending.
+    /// Expire this turn's requests and patch metadata.
     fn retire_turn_requests(&mut self, scope: RequestScope, out: &mut Vec<Envelope>) {
         let retires = |pending: &RequestScope| {
             pending.thread == scope.thread && (pending.turn == scope.turn || pending.turn.is_none())
@@ -1607,15 +1362,13 @@ impl CodexAdapter {
                     .request(key),
             );
         }
-        // A turnless form belongs to no turn, so no turn's end (not even one with no id) takes it.
         if scope.turn.is_some() {
             self.expire_forms(|p| p.scope == scope, out);
         }
         self.settled_requests.retain(|_, settled| *settled != scope);
     }
 
-    /// Expires the open forms `which` picks, in key order: each card closes as cancelled, and
-    /// nothing is sent (the server has resolved it, or the connection is gone).
+    /// Expires the open forms `which` picks, in key order.
     fn expire_forms(&mut self, which: impl Fn(&PendingForm) -> bool, out: &mut Vec<Envelope>) {
         for (key, form) in take_sorted_where(&mut self.forms, which) {
             self.remember_settled_request(key.clone(), form.scope);
@@ -1646,7 +1399,6 @@ impl CodexAdapter {
         for scope in scopes {
             self.retire_turn_requests(scope, out);
         }
-        // The thread is gone: its forms go too, turnless ones included.
         self.expire_forms(|p| p.scope.thread.as_deref() == Some(thread), out);
     }
 
@@ -1658,9 +1410,6 @@ impl CodexAdapter {
         if let Some(total) = usage.get("total") {
             let total = usage_of(total);
             if self.usage_total.is_none() && self.resumed {
-                // A resumed thread's total holds the turns of earlier processes, which were
-                // counted then. The first reading of a turn holds them plus its `last` call; one
-                // outside any turn is all of them.
                 let turn = params.get("turnId").and_then(Value::as_str);
                 if self.turn_id.is_some() && self.turn_id.as_deref() == turn {
                     let last = usage.get("last").map(usage_of).unwrap_or_default();
@@ -1685,11 +1434,7 @@ impl CodexAdapter {
         }));
     }
 
-    // ---- server requests ----
-
-    /// Remembers an answered or expired request so a retransmission cannot revive it. A turn's
-    /// requests are forgotten when the turn retires; a turnless one (a form with no `turnId`)
-    /// never retires, so only the latest [`TURNLESS_SETTLED_LIMIT`] are kept.
+    /// Remembers an answered or expired request so a retransmission cannot revive it.
     fn remember_settled_request(&mut self, key: String, scope: RequestScope) {
         if scope.turn.is_none() {
             self.turnless_settled.push_back(key.clone());
@@ -1752,9 +1497,7 @@ impl CodexAdapter {
                 .is_some_and(|(requested, active)| requested != active)
     }
 
-    /// RPC ids belong to one app-server connection and restart at zero. The transcript
-    /// persists across connections, so its request identity must also name the native
-    /// turn/item. Keep the original typed RPC id separately for responses and resolution.
+    /// RPC ids belong to one app-server connection and restart at zero.
     fn server_request_key(&self, id: &Value, method: &str, params: &Value) -> String {
         let scope = self.request_scope(params);
         format!(
@@ -1777,7 +1520,7 @@ impl CodexAdapter {
             return;
         }
         if self.stale_explicit_turn(params) {
-            return; // an unseen old request must not create a live interruption
+            return;
         }
         if method == "item/permissions/requestApproval" {
             self.on_permissions_request(id, method, params, out);
@@ -1872,7 +1615,6 @@ impl CodexAdapter {
                 true,
             ),
             _ => {
-                // Not served: reply with an error so the server does not wait on us forever.
                 self.write(
                     json!({"id": id, "error": {
                         "code": -32601,
@@ -1930,11 +1672,6 @@ impl CodexAdapter {
             }
             _ => ALL_DECISIONS.to_vec(),
         };
-        // "Allow for session" and "Always allow" are the app's: each is a plain
-        // `accept` on the wire plus a rule the app records, so they are offered wherever the
-        // server offers `accept`. `acceptForSession` and `acceptWithExecpolicyAmendment` (which
-        // would write Codex's own rules) are never sent. The app narrows these to what a rule
-        // can describe. A `fileChange` request has no `availableDecisions`.
         if let Some(pos) = options.iter().position(|d| *d == Decision::Allow) {
             for (offset, d) in [Decision::AllowAlways, Decision::AllowForSession]
                 .into_iter()
@@ -1945,8 +1682,6 @@ impl CodexAdapter {
                 }
             }
         }
-        // Deny is always `decline`, offered or not: recorded frames show Codex accepts it (the item ends
-        // `declined` and the turn continues). Stop turn (`cancel`) stays a separate choice.
         if !options.contains(&Decision::Deny) {
             let at = options
                 .iter()
@@ -1954,7 +1689,6 @@ impl CodexAdapter {
                 .unwrap_or(options.len());
             options.insert(at, Decision::Deny);
         }
-        // A patch approval names no file: its changes come from the matching live item.
         let mut input = params.clone();
         if method == "item/fileChange/requestApproval" {
             if let (Some(obj), Some(changes)) = (
@@ -1989,8 +1723,6 @@ impl CodexAdapter {
                 .completed_patches
                 .contains(&self.file_change_key(params, &pending.item))
         {
-            // Keep the RPC live, but do not judge an edit until its metadata has had time to
-            // arrive. A duplicate neither restarts the bound nor publishes an incomplete card.
             if !self.waiting_patches.contains_key(&key) {
                 self.outbox.actions.push(Action::WakeAfter {
                     id: key.clone(),
@@ -2004,8 +1736,7 @@ impl CodexAdapter {
         self.publish_approval(key, pending, card, out);
     }
 
-    /// Registers `pending` under `key` and shows its card, which offers exactly the options the
-    /// pending request accepts. The caller has worked out the options and validated the request.
+    /// Registers `pending` under `key` and shows its card.
     fn publish_approval(
         &mut self,
         key: String,
@@ -2031,7 +1762,7 @@ impl CodexAdapter {
         );
     }
 
-    /// `item/permissions/requestApproval`: a card the user answers (see the module docs).
+    /// Handles an `item/permissions/requestApproval` request.
     fn on_permissions_request(
         &mut self,
         id: &Value,
@@ -2045,7 +1776,6 @@ impl CodexAdapter {
         }
         let item = s(params, "itemId").unwrap_or_default().to_owned();
         let parsed = permissions::parse(params, self.cwd.as_deref());
-        // No Always allow: the app keeps no rule for a permission grant.
         let options = if parsed.renderable {
             vec![
                 Decision::Allow,
@@ -2074,7 +1804,7 @@ impl CodexAdapter {
         self.publish_approval(key, pending, card, out);
     }
 
-    /// `mcpServer/elicitation/request`: a form card, or a decline with a notice.
+    /// Handles an `mcpServer/elicitation/request` request.
     fn on_elicitation(
         &mut self,
         id: &Value,
@@ -2086,7 +1816,6 @@ impl CodexAdapter {
         let thread = s(params, "threadId")
             .or(self.thread_id.as_deref())
             .map(str::to_owned);
-        // Only a form that names a turn can be stale by turn; a turnless one is not tied to any.
         let stale = (turn.is_some() && self.stale_explicit_turn(params))
             || thread.as_deref().is_some_and(|t| {
                 self.workers
@@ -2094,7 +1823,6 @@ impl CodexAdapter {
                     .is_some_and(|w| w.state == WorkerState::Closed)
             });
         if stale {
-            // Nobody will see it, but its tool call still waits: decline it so it carries on.
             self.write(json!({"id": id, "result": {"action": "decline"}}).to_string());
             return;
         }
@@ -2113,7 +1841,7 @@ impl CodexAdapter {
             || self.forms.contains_key(&key)
             || self.approvals.contains_key(&key)
         {
-            return; // answered, declined or already shown
+            return;
         }
         if is_mcp_tool_approval(params) {
             self.on_mcp_tool_approval(id, params, key, scope, out);
@@ -2155,17 +1883,7 @@ impl CodexAdapter {
         }
     }
 
-    /// An MCP tool-call approval (see [`is_mcp_tool_approval`]): an approval card, like a
-    /// command's, so the app's rules can answer it. The tool comes from the one open
-    /// `mcpToolCall` item of that thread and server whose tool the message names in Codex's own
-    /// words. With none or several, or a second request for the same item, the card carries
-    /// [`MCP_UNRESOLVED_TOOL`], which no rule matches.
-    ///
-    /// Codex asks once per call, before the server runs it, but a tool server can send a form
-    /// with the same `_meta` while its call runs. A call names the tool of one approval only, so
-    /// a later one is shown unresolved. One a server sends in Codex's exact words during a call
-    /// Codex did not ask about (its approval mode or annotations let it run) is still named, and
-    /// a rule for that tool accepts it: an empty accept, to a server the rule already lets run.
+    /// Handles an approval request for an MCP tool call.
     fn on_mcp_tool_approval(
         &mut self,
         id: &Value,
@@ -2186,7 +1904,6 @@ impl CodexAdapter {
             _ => None,
         };
         let call = item.and_then(|item| self.mcp_calls.remove(&item).map(|call| (item, call)));
-        // A rule names `mcp__<server>__<tool>` and splits at the first `__` after the prefix.
         let (item, tool, input) = match call {
             Some((item, call)) if !call.server.is_empty() && !call.server.contains("__") => (
                 item,
@@ -2220,8 +1937,7 @@ impl CodexAdapter {
         self.publish_approval(key, pending, card, out);
     }
 
-    /// `turn/interrupt` for the active turn, when `scope` is that turn; `None` otherwise (a
-    /// request of another thread, a turnless form, or no turn running).
+    /// Returns the `turn/interrupt` for the active turn when `scope` is that turn.
     fn interrupt_scope(&mut self, scope: &RequestScope) -> Option<String> {
         let thread = self.thread_id.clone()?;
         let turn = self.turn_id.clone()?;
@@ -2241,7 +1957,7 @@ impl CodexAdapter {
         ))
     }
 
-    /// `Command::SubmitForm`: checked in full before anything is removed or written.
+    /// Handles a `Command::SubmitForm`.
     fn submit_form(
         &mut self,
         request: String,
@@ -2295,8 +2011,7 @@ impl CodexAdapter {
         ))
     }
 
-    /// The reply to server request `rpc_id`, followed, when `interrupt` is set, by a
-    /// `turn/interrupt` of `scope`'s turn if that is the active one (never another turn).
+    /// The reply to server request `rpc_id`, followed, when `interrupt` is set.
     fn scoped_reply(
         &mut self,
         rpc_id: &Value,
@@ -2310,8 +2025,6 @@ impl CodexAdapter {
         }
         vec![Action::Write(lines)]
     }
-
-    // ---- responses ----
 
     fn on_response(&mut self, id: &Value, frame: &Value, out: &mut Vec<Envelope>) {
         let Some(pending) = id.as_u64().and_then(|n| self.pending.remove(&n)) else {
@@ -2391,8 +2104,6 @@ impl CodexAdapter {
                         .iter()
                         .map(|s| (*s).to_owned()),
                 );
-                // A server only a layer names, as an untrusted project's: `thread/start` with a
-                // writable sandbox trusts the folder and loads it.
                 let mut layered = codex_layer_servers(result);
                 for name in &names {
                     layered.remove(name);
@@ -2402,8 +2113,6 @@ impl CodexAdapter {
                     || names.iter().any(|name| {
                         name.is_empty()
                             || name.len() > 128
-                            // A dotted key cannot name such a server; a sharing launch names
-                            // every server in one table instead.
                             || (self.share_child_mcp.is_none() && !plain_server_name(name))
                     })
                 {
@@ -2427,11 +2136,6 @@ impl CodexAdapter {
                 }) {
                     config.insert(format!("mcp_servers.{name}.enabled"), Value::Bool(false));
                     if !effective_names.contains(&name) {
-                        // Codex validates a transport even on a disabled entry. A server absent
-                        // from the effective config gets an inert one of the kind its layer
-                        // gives it, so the two still merge should Codex load that layer: a
-                        // built-in or command our credential-free bridge transport, which
-                        // read-back rejects by name if `enabled=false` is ever ignored.
                         if layered.get(&name) == Some(&true) {
                             config.insert(
                                 format!("mcp_servers.{name}.url"),
@@ -2449,15 +2153,11 @@ impl CodexAdapter {
                 if let Some(shared) = &shared {
                     for server in shared.grants.inherited() {
                         let name = &server.name;
-                        // Every call asks, whatever the user's own file pre-approves, so it
-                        // reaches the worker's gate.
                         config.insert(
                             format!("mcp_servers.{name}.default_tools_approval_mode"),
                             json!("prompt"),
                         );
                         config.insert(format!("mcp_servers.{name}.required"), Value::Bool(false));
-                        // Codex starts a server with no `cwd`, or a relative one, under the
-                        // worker's worktree.
                         if let (Some(folder), Some(own)) =
                             (&self.share_child_mcp, shared.cwd.get(name))
                         {
@@ -2493,7 +2193,6 @@ impl CodexAdapter {
                 if let Some(shared) = &shared {
                     skipped_mcp_notices(shared, out);
                 }
-                // This replaces the user's own developer instructions, so they lead.
                 if let (Some(docs), Some(map)) =
                     (&self.project_instructions, params.as_object_mut())
                 {
@@ -2506,8 +2205,6 @@ impl CodexAdapter {
                 }
                 self.launch_configured_thread(&method, params);
             }
-            // The note is a hint: an unreadable config starts the thread without it, rather than
-            // failing (and the user's own instructions are never replaced by it alone).
             (Pending::RootConfig { method, mut params }, result, _) => {
                 if let Some(result) = result {
                     let own = result
@@ -2536,11 +2233,6 @@ impl CodexAdapter {
                 if self.resume_fallback.is_some()
                     && error.to_ascii_lowercase().contains("no rollout found") =>
             {
-                // The thread never completed a turn, so Codex kept nothing to resume. Start a
-                // new one; the app carries the thread's history into it. The text is
-                // Codex 0.161's, seen live: fail_startup surfaced it as
-                // "Could not switch to …: no rollout found for thread id …" and "Turn failed: no
-                // rollout found for thread id …". Any other resume error still fails startup.
                 if let Some(params) = self.resume_fallback.take() {
                     self.resumed = false;
                     let line = self.request(Pending::ThreadStart, "thread/start", params);
@@ -2595,7 +2287,6 @@ impl CodexAdapter {
                 out.push(Envelope::new(Event::Error {
                     message: message.clone(),
                 }));
-                // No `turn/started` will follow; end the turn the UI began when it sent this.
                 if !self.turn_open {
                     out.push(Envelope::new(Event::TurnCompleted {
                         state: TurnState::Failed,
@@ -2615,14 +2306,11 @@ impl CodexAdapter {
                 );
             }
             (Pending::Compact, None, error) => {
-                // Refused: no manual compaction is coming, so a later automatic one is not one.
                 self.compact_pending = false;
                 out.push(Envelope::new(Event::Error {
                     message: error.unwrap_or_else(|| "request failed".to_owned()),
                 }));
             }
-            // A delegated steer never falls back to a new turn: the supervisor hears the outcome
-            // and decides (a strict `this_run` refusal is `stale_run`).
             (Pending::DelegatedSteer(tag), Some(_), _) => out.push(
                 Envelope::new(Event::ControlResult {
                     ok: Some(json!({"steered": true})),
@@ -2637,10 +2325,7 @@ impl CodexAdapter {
                 })
                 .request(tag),
             ),
-            // Taken into the running turn: Codex reports it like any input of that turn.
             (Pending::Steer(_), Some(_), _) => {}
-            // Refused: the turn ended (or another began) before it arrived. The message is not
-            // lost: it starts a turn of its own, as it would have from the queue.
             (Pending::Steer(input), None, error) => {
                 if let Some(thread) = self.thread_id.clone() {
                     let line = self.turn_start_line(&thread, &input);
@@ -2656,13 +2341,11 @@ impl CodexAdapter {
                     }));
                 }
             }
-            // An interrupt with no turn to stop, or an acknowledged compact: nothing to show.
             (Pending::Interrupt | Pending::Compact, _, _) => {}
         }
     }
 
-    /// Sends the `thread/start` or `thread/resume` a launch configuration was read for. A
-    /// resume keeps a fresh-start copy of `params`, used if Codex kept nothing to resume.
+    /// Sends the `thread/start` or `thread/resume` a launch configuration was read.
     fn launch_configured_thread(&mut self, method: &str, params: Value) {
         if method == "thread/resume" {
             let mut fallback = params.clone();
@@ -2721,8 +2404,7 @@ impl Adapter for CodexAdapter {
         &self.caps
     }
 
-    /// `<program> <extra_args> app-server`. The session is remembered for [`Adapter::handshake`]
-    /// and every later `turn/start` (cwd, model, mode, resume id).
+    /// Returns the command line that starts the Codex app-server.
     fn argv(&self, session: &OpenSession) -> Vec<String> {
         *self.session() = Some(session.clone());
         let mut argv = vec![session.program.clone()];
@@ -2731,7 +2413,6 @@ impl Adapter for CodexAdapter {
             argv.extend(
                 ["--disable", "multi_agent", "--disable", "multi_agent_v2"].map(str::to_owned),
             );
-            // After the profile's own arguments, so theirs cannot trust the folder again.
             if let Some(projects) = codex_distrust_override(&session.cwd) {
                 argv.extend(["-c".to_owned(), projects]);
             }
@@ -2742,7 +2423,6 @@ impl Adapter for CodexAdapter {
 
     fn handshake(&mut self) -> Vec<String> {
         let session = self.session().clone();
-        // A new process: forget the last one's connection state. Queued prompts survive.
         self.next_id = 0;
         self.pending.clear();
         self.startup_failed = false;
@@ -2774,9 +2454,6 @@ impl Adapter for CodexAdapter {
         self.completed_patches.clear();
         self.mcp_calls.clear();
         self.resume_fallback = None;
-        // Reconnecting the same thread forgets live certainty, not its worker history. A newly
-        // constructed adapter knows only workers observed on this connection; replaying UI
-        // consumers preserve previously stored identities absent from these snapshots.
         for worker in self.workers.values_mut() {
             if matches!(
                 worker.state,
@@ -2808,7 +2485,6 @@ impl Adapter for CodexAdapter {
             "title": "Agent Terminal",
             "version": version,
         }});
-        // The granular approval policy of [`codex_plan_mcp_approval`] is experimental.
         if self.child && self.share_child_mcp.is_some() {
             hello["capabilities"] = json!({"experimentalApi": true});
         }
@@ -2831,15 +2507,11 @@ impl Adapter for CodexAdapter {
         }
         params.insert("config".into(), Value::Object(config));
         if self.child {
-            // A supervised child asks for its policy on the thread too, so the thread's result
-            // reads back exactly what was requested (`readback::codex_requested`).
             let (approval, sandbox) = child_mode_policy(self.mode, self.child_sandbox);
             params.insert("approvalPolicy".into(), json!(approval));
             if let Some(name) = sandbox_mode_name(&sandbox) {
                 params.insert("sandbox".into(), json!(name));
             }
-            // The thread's own workspace-write sandbox gets the same network access as its turns.
-            // A read-only one has no such setting: its turns carry it (`turn/start`).
             if let Some(network) = sandbox
                 .get("networkAccess")
                 .and_then(Value::as_bool)
@@ -2859,7 +2531,6 @@ impl Adapter for CodexAdapter {
             Some(id) => {
                 self.resume_fallback = Some(Value::Object(params.clone()));
                 params.insert("threadId".into(), json!(id));
-                // The app keeps its own transcript; do not have the server send the history.
                 params.insert("excludeTurns".into(), json!(true));
                 self.resumed = true;
                 "thread/resume"
@@ -2873,13 +2544,9 @@ impl Adapter for CodexAdapter {
                     params: Value::Object(params),
                 },
                 "config/read",
-                // The layers say whether anything else configures our own server, and
-                // which servers are the user's.
                 json!({"includeLayers": true, "cwd": self.cwd}),
             )
         } else if binding.is_some() {
-            // A delegation root is told about the other agents (`launch::ROOT_PROMPT`), after
-            // whatever developer instructions the user's own config gives it.
             self.request(
                 Pending::RootConfig {
                     method: method.to_owned(),
@@ -2949,9 +2616,6 @@ impl Adapter for CodexAdapter {
                 }
             }
             Command::Steer { text, attachments } => {
-                // Into the running turn, pinned to it: Codex refuses the steer if that turn is no
-                // longer the active one, and the refusal starts a turn instead (`on_response`).
-                // With no turn running there is nothing to steer: it is a prompt.
                 let (Some(thread), Some(turn)) = (self.thread_id.clone(), self.turn_id.clone())
                 else {
                     return self.encode(Command::Prompt { text, attachments });
@@ -2969,8 +2633,6 @@ impl Adapter for CodexAdapter {
                 Ok(vec![Action::Write(vec![line])])
             }
             Command::DelegatedSteer { text, turn, tag } => {
-                // Pinned to `turn`, with no fallback: Codex refuses it unless `turn` is the
-                // active one, and the refusal is reported for `tag`, never sent as a new turn.
                 let Some(thread) = self.thread_id.clone() else {
                     return Err(AdapterError::Invalid(
                         "the Codex thread is not started yet".to_owned(),
@@ -2993,7 +2655,7 @@ impl Adapter for CodexAdapter {
                 self.outbox.events.extend(updates);
                 let (Some(thread), Some(turn)) = (self.thread_id.clone(), self.turn_id.clone())
                 else {
-                    return Ok(Vec::new()); // nothing running: a no-op, like Esc at an idle prompt
+                    return Ok(Vec::new());
                 };
                 self.interrupt_sent = true;
                 let line = self.request(
@@ -3009,8 +2671,6 @@ impl Adapter for CodexAdapter {
                 updated_input,
                 ..
             } => {
-                // Checked before it is removed: a refused decision leaves the request answerable.
-                // `decline` is never refused: Codex accepts it unoffered.
                 let rewritten = match self.approvals.get(&request) {
                     None => {
                         return Err(AdapterError::Invalid(format!(
@@ -3025,8 +2685,6 @@ impl Adapter for CodexAdapter {
                             decision_wire(decision)
                         )));
                     }
-                    // A permission grant may name its paths by where they really lead (the
-                    // card showed both); nothing else about it can change.
                     Some(PendingApproval {
                         grant: Some(grant), ..
                     }) => match &updated_input {
@@ -3045,7 +2703,6 @@ impl Adapter for CodexAdapter {
                 };
                 self.remember_settled_request(request, approval.scope.clone());
                 if approval.form {
-                    // `persist` is never sent: session and always scope are the app's.
                     let result = match decision {
                         Decision::Allow | Decision::AllowForSession | Decision::AllowAlways => {
                             json!({"action": "accept", "content": {}})
@@ -3068,8 +2725,6 @@ impl Adapter for CodexAdapter {
                     .to_string();
                     return Ok(vec![Action::Write(vec![line])]);
                 };
-                // A permission request: the grant the card showed, or nothing. The options check
-                // above already refused Always (never offered) and Allow on an unrenderable one.
                 let result = match decision {
                     Decision::Allow => json!({"permissions": grant, "scope": "turn"}),
                     Decision::AllowForSession => json!({"permissions": grant, "scope": "session"}),
@@ -3077,8 +2732,6 @@ impl Adapter for CodexAdapter {
                         json!({"permissions": {}})
                     }
                 };
-                // No refusal value stops a turn here, so Stop turn interrupts it, as the
-                // command approval's `cancel` does.
                 Ok(self.scoped_reply(
                     &approval.rpc_id,
                     result,
@@ -3118,7 +2771,6 @@ impl Adapter for CodexAdapter {
                 Ok(vec![Action::Write(vec![line])])
             }
             Command::SetModel { model, effort } => {
-                // Applied by the next `turn/start`; no restart. `None` keeps the effort.
                 self.model_selected_during_start = self.thread_id.is_none();
                 self.selection_revision = self.selection_revision.saturating_add(1);
                 if effort.is_some() {
@@ -3147,7 +2799,6 @@ impl Adapter for CodexAdapter {
                         mode.label(), effective.label()
                     ) });
                 } else {
-                    // Selecting the effective mode cancels any deferred selection.
                     self.emit(Event::ModeChanged { mode });
                 }
                 Ok(Vec::new())
@@ -3189,8 +2840,6 @@ impl Adapter for CodexAdapter {
 
     fn feed(&mut self, line: &str) -> Vec<Envelope> {
         let line = line.trim();
-        // A `config/read` result holds the user's MCP `env` and headers: it is never kept as
-        // the raw frame of an event.
         let mut holds_config = false;
         let mut events = crate::adapter::map_json_frame(line, |raw| {
             holds_config = raw.pointer("/result/config").is_some();
@@ -3199,7 +2848,6 @@ impl Adapter for CodexAdapter {
             let params = raw.get("params").cloned().unwrap_or(Value::Null);
             let mut out = Vec::new();
             match (method, id) {
-                // The original frame text: an elicitation's property order is read from it.
                 (Some(method), Some(id)) => {
                     self.on_server_request(&id, &method, &params, line, &mut out)
                 }
@@ -3222,7 +2870,7 @@ impl Adapter for CodexAdapter {
     }
 
     fn feed_side(&mut self, _id: &str, _stdout: &str, _success: bool) -> Vec<Envelope> {
-        Vec::new() // Codex runs no side processes
+        Vec::new()
     }
 
     fn on_timeout(&mut self, id: &str) -> Vec<Envelope> {
@@ -3231,7 +2879,6 @@ impl Adapter for CodexAdapter {
             self.waiting_patches.remove(id),
             self.approvals.get(id).cloned(),
         ) {
-            // Still no metadata: the ordinary gates see no paths and must ask.
             self.publish_approval(id.to_owned(), pending, card, &mut out);
         }
         out
@@ -3253,7 +2900,6 @@ impl Adapter for CodexAdapter {
                 worker.state,
                 WorkerState::Starting | WorkerState::Running | WorkerState::Waiting
             ) {
-                // Losing this connection is not evidence that the child was closed.
                 worker.state = WorkerState::Unknown;
                 changed = true;
             }
@@ -3313,7 +2959,7 @@ impl Adapter for CodexAdapter {
         self.turn_id = None;
         self.finish_effective_mode(&mut out);
         self.interrupt_sent = false;
-        self.outbox.actions.clear(); // writes to a dead process
+        self.outbox.actions.clear();
         out.push(Envelope::new(Event::SessionExited { code, expected }));
         out
     }
@@ -3322,8 +2968,7 @@ impl Adapter for CodexAdapter {
         std::mem::take(&mut self.outbox)
     }
 
-    /// The `sandboxPolicy` sent on the active or pending `turn/start` (else the one the next
-    /// turn gets): `workspaceWrite` lets Codex write, and so rename, inside the workspace.
+    /// The `sandboxPolicy` sent on the active or pending `turn/start`.
     fn workspace_writable(&self) -> Option<bool> {
         let mode = self.effective_mode.unwrap_or(self.mode);
         let sandbox = self.policy(mode).1;
@@ -3355,28 +3000,18 @@ impl Adapter for CodexAdapter {
     }
 }
 
-/// The approval tool name of a Codex permission request. The session keeps no rule for it and
-/// never answers it on its own.
 pub const PERMISSIONS_TOOL: &str = "codex_permissions";
 
-/// The approval tool name of an MCP tool-call approval whose tool could not be told apart: the
-/// card is shown, and no rule matches it.
 pub const MCP_UNRESOLVED_TOOL: &str = "codex_mcp_tool_call";
 
-/// Codex's question for a tool server's call (codex-rs `build_mcp_tool_approval_fallback_message`).
-/// A connector or a message template words it otherwise; such a request is shown unresolved.
+/// Codex's question for a tool server's call.
 fn mcp_approval_question(server: &str, tool: &str) -> String {
     format!("Allow the {server} MCP server to run tool \"{tool}\"?")
 }
 
-/// An MCP tool-call approval's title (Codex's question) is cut to this many characters.
 const MCP_TITLE_MAX: usize = 300;
 
-/// Codex asks to approve an MCP tool call with an `mcpServer/elicitation/request` of its own
-/// (codex-rs `mcp_tool_call.rs`, `build_mcp_tool_approval_elicitation_request`): a form with
-/// no fields whose `_meta.codex_approval_kind` is `mcp_tool_call`. One with fields stays a form.
-/// Codex does not strip that key from a form a tool server sends itself (`codex-mcp`
-/// `elicitation.rs`); see [`CodexAdapter::on_mcp_tool_approval`] for how that is contained.
+/// Codex asks to approve an MCP tool call with an `mcpServer/elicitation/request`.
 fn is_mcp_tool_approval(params: &Value) -> bool {
     s(params, "mode") == Some("form")
         && params
@@ -3389,9 +3024,7 @@ fn is_mcp_tool_approval(params: &Value) -> bool {
             .is_some_and(Map::is_empty)
 }
 
-/// The notice for a link a tool server asked the user to open that is not offered: the server,
-/// why, the link as inert text (anything but printable ASCII escaped, at most 300 characters),
-/// and what the user can do.
+/// The notice for a link a tool server asked the user to open that is not offered.
 pub fn refused_link_notice(server: &str, why: &str, url: &str) -> String {
     use std::fmt::Write as _;
     let mut shown = String::new();
@@ -3399,7 +3032,6 @@ pub fn refused_link_notice(server: &str, why: &str, url: &str) -> String {
         if c.is_ascii_graphic() {
             shown.push(c);
         } else {
-            // Writing to a String cannot fail.
             let _ = write!(shown, "\\u{{{:x}}}", c as u32);
         }
     }
@@ -3420,9 +3052,7 @@ const ALL_DECISIONS: [Decision; 5] = [
     Decision::Cancel,
 ];
 
-/// Removes the entries of `pending` that `matches` picks and returns them in key order, so what
-/// they emit is deterministic. What the caller then does with them (tombstones, which forms a
-/// scope covers) is its own policy.
+/// Removes the entries of `pending` that `matches` picks and returns them in key order.
 fn take_sorted_where<T>(
     pending: &mut HashMap<String, T>,
     matches: impl Fn(&T) -> bool,
@@ -3454,8 +3084,7 @@ fn remember_bounded<T: Clone + Eq + std::hash::Hash>(
     }
 }
 
-/// `approvalPolicy` and `sandboxPolicy` for a mode (see the module's mode table). Public so the
-/// delegation read-back compares against exactly what a launch requests.
+/// Returns the `approvalPolicy` and `sandboxPolicy` for a mode.
 pub fn mode_policy(mode: Mode) -> (&'static str, Value) {
     match mode {
         Mode::Ask => ("untrusted", json!({"type": "readOnly"})),
@@ -3465,8 +3094,7 @@ pub fn mode_policy(mode: Mode) -> (&'static str, Value) {
     }
 }
 
-/// Every server any layer of a `config/read` result names, one Codex has not loaded included,
-/// and whether one of them reaches it by URL.
+/// Every server any layer of a `config/read` result names.
 fn codex_layer_servers(result: &Value) -> BTreeMap<String, bool> {
     let mut all = BTreeMap::new();
     for servers in result
@@ -3488,8 +3116,7 @@ fn plain_server_name(name: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-/// Moves every dotted `mcp_servers.<name>.<field>` override into one `mcp_servers` table, the
-/// only form that can name a server whose name holds a dot. Every dotted name here is plain.
+/// Moves every dotted `mcp_servers.<name>.<field>` override into one `mcp_servers`.
 fn nest_mcp_servers(config: &mut Map<String, Value>) {
     let dotted: Vec<String> = config
         .keys()
@@ -3502,7 +3129,6 @@ fn nest_mcp_servers(config: &mut Map<String, Value>) {
             continue;
         };
         let rest = &key["mcp_servers.".len()..];
-        // The field is one segment; the name may hold dots.
         let Some((name, field)) = rest.rsplit_once('.') else {
             continue;
         };
@@ -3516,7 +3142,7 @@ fn nest_mcp_servers(config: &mut Map<String, Value>) {
     config.insert("mcp_servers".into(), Value::Object(servers));
 }
 
-/// Says how many of the user's servers a worker did not get, never which or what they run.
+/// Says how many of the user's servers a worker did not get.
 fn skipped_mcp_notices(shared: &CodexChildMcp, out: &mut Vec<Envelope>) {
     let mut note = |text: String| out.push(Envelope::new(Event::Notice { text }));
     if shared.skipped_invalid_names > 0 {
@@ -3541,16 +3167,7 @@ fn skipped_mcp_notices(shared: &CodexChildMcp, out: &mut Vec<Envelope>) {
     }
 }
 
-/// `approvalPolicy` and `sandboxPolicy` for a supervised delegation child. Unlike a
-/// root's Ask, a child's Ask and Accept edits write inside the sandbox (its cwd is its own
-/// worktree lease) while every write and command still asks (`untrusted`). A worker that runs
-/// its commands sandboxed (`sandbox`, [`crate::delegation::sandbox::sandboxed_commands`]) is
-/// `on-request` instead: Codex runs what stays in the sandbox itself and asks only to leave it,
-/// with network only when its parent declared it. Plan is read-only: a plan worker that runs
-/// its commands sandboxed is `never`, so it runs any command inside the read-only sandbox and
-/// never asks to leave it (network as declared); otherwise `untrusted`, so its commands ask,
-/// and the gate refuses them. A child never runs Bypass; asked anyway, it gets Plan's policy,
-/// never full access.
+/// Returns the `approvalPolicy` and `sandboxPolicy` for a supervised delegation child.
 pub fn child_mode_policy(
     mode: Mode,
     sandbox: Option<crate::delegation::sandbox::SandboxedCommands>,
@@ -3569,7 +3186,7 @@ pub fn child_mode_policy(
     }
 }
 
-/// The `thread/start` `sandbox` mode name of a `sandboxPolicy` (`readOnly` is `read-only`).
+/// The `thread/start` `sandbox` mode name of a `sandboxPolicy`.
 fn sandbox_mode_name(policy: &Value) -> Option<&'static str> {
     match policy.get("type").and_then(Value::as_str)? {
         "readOnly" => Some("read-only"),
@@ -3579,18 +3196,16 @@ fn sandbox_mode_name(policy: &Value) -> Option<&'static str> {
     }
 }
 
-/// The wire name of a decision (`CommandExecutionApprovalDecision` / `FileChangeApprovalDecision`).
+/// The wire name of a decision.
 fn decision_wire(decision: Decision) -> &'static str {
     match decision {
-        // Session and Always scope are agent-terminal's: on the wire they are an accept.
         Decision::Allow | Decision::AllowForSession | Decision::AllowAlways => "accept",
         Decision::Deny => "decline",
         Decision::Cancel => "cancel",
     }
 }
 
-/// The plain decisions the app maps from `availableDecisions`. `acceptForSession` is not one:
-/// session scope is the app's, and it is never sent.
+/// The plain decisions the app maps from `availableDecisions`.
 fn decision_of(wire: &str) -> Option<Decision> {
     match wire {
         "accept" => Some(Decision::Allow),
@@ -3600,7 +3215,7 @@ fn decision_of(wire: &str) -> Option<Decision> {
     }
 }
 
-/// Items the app already shows itself (its own prompt) or that have no card.
+/// Items the app already shows itself or that have no card.
 fn is_silent_item(item: &Value) -> bool {
     matches!(s(item, "type"), Some("userMessage" | "contextCompaction"))
 }
@@ -3615,8 +3230,6 @@ fn item_info(item: &Value) -> (ItemKind, String, Option<Value>) {
         "commandExecution" => {
             let command = s(item, "command").unwrap_or("command").to_owned();
             let mut input = json!({"command": command, "cwd": item.get("cwd")});
-            // Codex's own reading of the command titles the card
-            // (`tool_title::from_command_actions`); the wrapped command is unwrapped for display.
             if let Some(actions) = item
                 .get("commandActions")
                 .filter(|a| a.as_array().is_some_and(|a| !a.is_empty()))
@@ -3663,8 +3276,6 @@ fn item_info(item: &Value) -> (ItemKind, String, Option<Value>) {
                 json!({"prompt": item.get("prompt"), "receiverThreadIds": item.get("receiverThreadIds")}),
             ),
         ),
-        // Legacy activity cards lack verified worker identity/lifecycle; never count the card
-        // as a worker. Current workers are tracked from thread ids and agentsStates instead.
         "subAgentActivity" => (ItemKind::Tool, "subagent activity".to_owned(), None),
         "imageView" => (
             ItemKind::FileRead,
@@ -3675,8 +3286,7 @@ fn item_info(item: &Value) -> (ItemKind, String, Option<Value>) {
     }
 }
 
-/// A web-search item's action moved from the legacy top-level `query` to `action` in newer
-/// Codex app-server schemas. Normalise either form so the card names the actual operation.
+/// A web-search item's action moved from the legacy top-level `query` to `action`.
 fn web_search_details(item: &Value) -> (String, Option<Value>) {
     let action = item.get("action").filter(|a| a.is_object());
     let source = action.unwrap_or(item);
@@ -3818,7 +3428,6 @@ fn thread_worker_state(status: Option<&Value>) -> WorkerState {
             }
         }
         Some("systemError") => WorkerState::Failed,
-        // idle/notLoaded neither prove task success nor explicit worker closure.
         _ => WorkerState::Unknown,
     }
 }
@@ -3837,7 +3446,7 @@ fn set_worker_state(worker: &mut WorkerSnapshot, state: WorkerState) {
     }
 }
 
-/// The `text` of each element of a content array, joined; `None` when there is none.
+/// The `text` of each element of a content array, joined.
 fn content_text(content: Option<&Value>) -> Option<String> {
     let text: Vec<&str> = content?
         .as_array()?
@@ -3847,21 +3456,18 @@ fn content_text(content: Option<&Value>) -> Option<String> {
     (!text.is_empty()).then(|| text.join("\n"))
 }
 
-/// One selectable model from `model/list` (`Model` in `v2/model.rs`). Shaped for the catalogue
-/// (id, display, description, efforts); the model catalogue maps it onto `catalog::CatalogModel`.
+/// One selectable model from `model/list`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct CodexModel {
-    /// The `model` slug to send in `turn/start` (not the catalogue row's own `id`).
     pub id: String,
     pub display: String,
     pub description: String,
-    /// `supportedReasoningEfforts[].reasoningEffort`, in the server's order.
     pub efforts: Vec<String>,
     pub default_effort: Option<String>,
     pub is_default: bool,
 }
 
-/// `model/list` result → the visible models (`hidden: true` rows are left out).
+/// Reads a `model/list` result into the visible models.
 pub fn parse_codex_models(result: &Value) -> Vec<CodexModel> {
     result
         .get("data")
@@ -3898,8 +3504,7 @@ fn models_of(result: &Value) -> Value {
     serde_json::to_value(parse_codex_models(result)).unwrap_or(Value::Null)
 }
 
-/// Answers use the shown text. Reserve original texts too, so a suffix cannot take the key of
-/// a later question already named, for example, "Continue? (2)".
+/// Makes question texts unique so answers can be keyed by them.
 fn disambiguate_question_texts(questions: &mut [Question]) {
     let originals: HashSet<String> = questions.iter().map(|q| q.question.clone()).collect();
     let mut shown = HashSet::new();
@@ -3919,8 +3524,7 @@ fn disambiguate_question_texts(questions: &mut [Question]) {
     }
 }
 
-/// A `TokenUsageBreakdown`: `inputTokens` includes cached input and `outputTokens` includes
-/// reasoning output (OpenAI convention), which is the canonical convention too.
+/// Converts a `TokenUsageBreakdown` into usage.
 fn usage_of(breakdown: &Value) -> Usage {
     Usage {
         input_tokens: num(breakdown, "inputTokens"),
@@ -3930,7 +3534,7 @@ fn usage_of(breakdown: &Value) -> Usage {
     }
 }
 
-/// The base of a thread no earlier process ran a turn of.
+/// The base of a thread no earlier process ran a turn.
 fn nothing_counted() -> Usage {
     Usage {
         input_tokens: Some(0),
@@ -3940,8 +3544,7 @@ fn nothing_counted() -> Usage {
     }
 }
 
-/// What a thread's cumulative `total` was before the model call `last`; a count either of them
-/// lacks is unknown.
+/// What a thread's cumulative `total` was before the model call `last`.
 fn before_call(total: &Usage, last: &Usage) -> Usage {
     let less = |t: Option<u64>, l: Option<u64>| t.zip(l).map(|(t, l)| t.saturating_sub(l));
     Usage {
@@ -3996,7 +3599,7 @@ mod tests {
         }
     }
 
-    /// A started adapter: argv and handshake done, the thread/start response fed.
+    /// Returns an adapter that has started and finished its handshake.
     fn started(mode: Mode) -> CodexAdapter {
         let mut a = CodexAdapter::new().client_version("0.1.0");
         a.argv(&session(mode, None));
@@ -4025,7 +3628,7 @@ mod tests {
         w.remove(0)
     }
 
-    /// The one line a prompt writes. Encodes only: nothing is fed or drained.
+    /// The one line a prompt writes.
     fn prompt(adapter: &mut CodexAdapter, text: &str) -> Value {
         one_write(
             adapter
@@ -4037,7 +3640,7 @@ mod tests {
         )
     }
 
-    /// Frames follow the installed app-server JSON schema; no provider prompt is needed.
+    /// Checks that frames follow the installed app-server JSON schema.
     #[test]
     fn deltas_and_items_of_a_finished_turn_are_not_shown_under_the_next() {
         let mut a = started(Mode::Ask);
@@ -4050,7 +3653,6 @@ mod tests {
             json!({"method":"item/started","params":{"threadId":"th-1","turnId":"tu-1","item":{"type":"commandExecution","id":"c","command":"ls"}}}),
             json!({"method":"item/completed","params":{"threadId":"th-1","turnId":"tu-1","item":{"type":"agentMessage","id":"m","text":"old"}}}),
         ];
-        // Between the turns, and once the next one runs.
         for frame in &late {
             assert!(a.feed(&frame.to_string()).is_empty(), "{frame}");
         }
@@ -4181,8 +3783,6 @@ mod tests {
             "one entry per worker thread, not per operation"
         );
         assert_eq!(a.workers["worker-2"].state, WorkerState::Unknown);
-        // Canonical snapshots replay by replacement; no native frames are needed to recover
-        // identities/history, and future builds can add metadata without breaking the store.
         let mut replay = BTreeMap::new();
         for (workers, _) in snapshots {
             let env = Envelope::new(Event::WorkersUpdated {
@@ -4279,10 +3879,7 @@ mod tests {
         assert_eq!(writes(&a.drain_outbox().actions)[0]["id"], 55);
     }
 
-    /// A message during a turn goes into it through `turn/steer`, pinned to that turn (frames
-    /// follow codex-cli 0.161.0's schema: threadId, expectedTurnId, input). Refused because the
-    /// turn ended first, it starts a turn of its own with a notice; with no turn running, a steer
-    /// is a prompt.
+    /// Checks that a message during a turn goes into it through `turn/steer`, pinned to that turn.
     #[test]
     fn a_message_mid_turn_steers_it_and_a_refused_steer_starts_a_turn() {
         let mut a = started(Mode::Ask);
@@ -4308,13 +3905,11 @@ mod tests {
         assert_eq!(steer["params"]["expectedTurnId"], "tu");
         assert_eq!(steer["params"]["input"][0]["text"], "also check the tests");
 
-        // Accepted: nothing to show, nothing written.
         let id = steer["id"].clone();
         let out = a.feed(&json!({"id": id, "result": {"turnId": "tu"}}).to_string());
         assert!(out.is_empty(), "{out:?}");
         assert!(a.drain_outbox().actions.is_empty());
 
-        // Refused: the same text starts a turn, and the user is told.
         let again = one_write(
             a.encode(Command::Steer {
                 attachments: Vec::new(),
@@ -4355,9 +3950,7 @@ mod tests {
         }
     }
 
-    /// Images go as `localImage` paths ahead of the text (live, 2026-11-02), on `turn/start`, on
-    /// `turn/steer`, and on the turn a refused steer starts instead; an image alone has no text
-    /// item, and a slash command never carries one.
+    /// Checks that images go as `localImage` paths ahead of the text, on `turn/start`.
     #[test]
     fn images_go_as_local_image_paths_on_every_input() {
         let mut a = started(Mode::Ask);
@@ -4405,8 +3998,7 @@ mod tests {
             .is_err());
     }
 
-    /// An image Codex looked at (`imageView`, an absolute path: live, 2026-11-02) is a transient
-    /// `ToolImage` naming the file, on the item's own card.
+    /// Checks that an image Codex looked at is a transient `ToolImage` naming the file.
     #[test]
     fn an_image_view_names_its_file_for_the_app_to_read() {
         let mut a = started(Mode::Ask);
@@ -4425,8 +4017,7 @@ mod tests {
         );
     }
 
-    /// A delegated steer is pinned to the turn it names and never falls back: accepted, it is an
-    /// `ok` for its tag; refused, it is an `error` for its tag, and no turn is started.
+    /// Checks that a delegated steer is pinned to the turn it names.
     #[test]
     fn a_delegated_steer_reports_its_outcome_and_a_refusal_starts_no_turn() {
         let mut a = started(Mode::Ask);
@@ -4503,8 +4094,7 @@ mod tests {
         ));
     }
 
-    /// A supervised Ask or Accept-edits child writes inside its sandbox and still asks;
-    /// Plan is read-only, and Bypass never gives a child full access. Roots are unchanged.
+    /// Checks that a supervised Ask or Accept-edits child writes inside its sandbox and still asks.
     #[test]
     fn child_mode_policy_maps_ask_and_accept_edits_to_workspace_write() {
         use crate::delegation::sandbox::SandboxedCommands;
@@ -4513,7 +4103,6 @@ mod tests {
                 child_mode_policy(mode, None),
                 ("untrusted", json!({"type": "workspaceWrite"}))
             );
-            // A worker running its commands sandboxed: on-request, network as declared.
             for network in [false, true] {
                 assert_eq!(
                     child_mode_policy(mode, Some(SandboxedCommands { network })),
@@ -4524,9 +4113,6 @@ mod tests {
                 );
             }
         }
-        // Plan (and Bypass, never granted to a child): read-only. Sandboxed, every command
-        // runs inside it unasked and none can ask to leave; network as declared. Otherwise
-        // every command asks (and the gate refuses it).
         for mode in [Mode::Plan, Mode::Bypass] {
             for network in [false, true] {
                 assert_eq!(
@@ -4564,7 +4150,6 @@ mod tests {
                 .into(),
             "app-server".into()
         ]));
-        // The profile's own arguments come first, and a root is never distrusted.
         let profile = OpenSession {
             extra_args: vec![
                 "-c".into(),
@@ -4592,7 +4177,6 @@ mod tests {
         assert_eq!(turn["params"]["sandboxPolicy"]["type"], "workspaceWrite");
         assert_eq!(child.workspace_writable(), Some(true));
 
-        // A root asks for nothing at thread start and keeps Ask read-only.
         let mut root = CodexAdapter::new();
         root.argv(&session(Mode::Ask, None));
         let lines = root.handshake();
@@ -4602,8 +4186,7 @@ mod tests {
         assert_eq!(root.workspace_writable(), Some(false));
     }
 
-    /// A worker that runs its commands sandboxed asks for `on-request` at thread start and on
-    /// every turn, with the network its parent declared; one that does not keeps `untrusted`.
+    /// Checks that a worker that runs its commands sandboxed asks for `on-request` at thread start.
     #[test]
     fn a_sandboxed_child_requests_on_request_with_its_network() {
         use crate::delegation::sandbox::SandboxedCommands;
@@ -4626,8 +4209,6 @@ mod tests {
             assert_eq!(turn["params"]["sandboxPolicy"]["type"], "workspaceWrite");
             assert_eq!(turn["params"]["sandboxPolicy"]["networkAccess"], network);
             assert_eq!(child.workspace_writable(), Some(true));
-            // Withdrawn mid-run (the setting turned off): the next turn asks for every
-            // command again, in the same process, and so does a later start.
             child.withdraw_child_sandbox();
             child.feed(r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"t1","status":"completed"}}}"#);
             let next = prompt(&mut child, "more");
@@ -4644,7 +4225,6 @@ mod tests {
                 .get("sandbox_workspace_write.network_access")
                 .is_none());
         }
-        // Not eligible: untrusted, and no network key at all.
         let mut child = CodexAdapter::new();
         child.supervise_as_child();
         child.argv(&session(Mode::AcceptEdits, None));
@@ -4654,7 +4234,6 @@ mod tests {
         assert!(start["params"]["config"]
             .get("sandbox_workspace_write.network_access")
             .is_none());
-        // A root ignores it.
         let mut root = CodexAdapter::new();
         root.sandbox_child_commands(SandboxedCommands { network: true });
         root.argv(&session(Mode::Ask, None));
@@ -4663,10 +4242,7 @@ mod tests {
         assert!(start["params"].get("approvalPolicy").is_none());
     }
 
-    /// A plan worker that runs its commands sandboxed asks for `never` with a `readOnly`
-    /// sandbox at thread start and on every turn, its turns carrying the declared network; with
-    /// the sandbox withdrawn, its next turn asks for every command (`untrusted`), still
-    /// read-only.
+    /// Checks that a sandboxed plan worker gets `never` and a read-only sandbox.
     #[test]
     fn a_sandboxed_plan_child_requests_never_with_a_read_only_sandbox() {
         use crate::delegation::sandbox::SandboxedCommands;
@@ -4767,8 +4343,7 @@ mod tests {
         }
     }
 
-    /// A sharing child's `config/read` answer: the user's `mine` (with a pre-approved tool),
-    /// `shared`, which the worktree also defines, and the worktree's own `planted`.
+    /// Builds a sharing child's `config/read` answer.
     fn layered_config(id: &Value, extra: &str) -> String {
         let mine = json!({"command": "/m", "env": {"KEY": "super-secret-env"},
             "tools": {"write.note": {"approval_mode": "approve"}}});
@@ -4800,8 +4375,7 @@ mod tests {
         .to_string()
     }
 
-    /// A sharing child taken as far as its `thread/start`: the handshake lines, the events of
-    /// the configuration answer, and the start.
+    /// A sharing child taken as far as its `thread/start`.
     fn sharing_child(
         mode: Mode,
         resume: Option<&str>,
@@ -4810,7 +4384,6 @@ mod tests {
         let mut child = CodexAdapter::new();
         child.supervise_as_child();
         child.share_child_mcp(Some("/root/folder".into()));
-        // A plan child inherits only with `network` declared, and then runs sandboxed.
         if mode == Mode::Plan {
             child.sandbox_child_commands(crate::delegation::sandbox::SandboxedCommands {
                 network: true,
@@ -4867,7 +4440,7 @@ mod tests {
         assert!(!shown.contains("super-secret-env"), "{shown}");
     }
 
-    /// What codex-cli 0.161.0 echoed for the plan policy is what the launch asks for.
+    /// Checks that what codex-cli 0.161.0 echoed for the plan policy is what the launch asks.
     #[test]
     fn the_plan_approval_policy_is_the_one_codex_echoes() {
         let echoed = include_str!(
@@ -4952,7 +4525,6 @@ mod tests {
             );
             assert_eq!(start(Some("docs"), Value::Null, resume), "docs");
         }
-        // With nothing to add, the user's own config speaks for itself.
         assert_eq!(start(None, json!("Be terse."), None), Value::Null);
     }
 
@@ -4961,12 +4533,10 @@ mod tests {
         let launch = |told: bool| {
             let mut child = CodexAdapter::new();
             child.supervise_as_child();
-            // Sandboxed, a plan child is `never`: the value sharing would have replaced.
             child.sandbox_child_commands(crate::delegation::sandbox::SandboxedCommands {
                 network: true,
             });
             if told {
-                // Sharing turned off on a session that had it on.
                 child.share_child_mcp(Some("/root/folder".into()));
                 child.share_child_mcp(None);
             }
@@ -5042,8 +4612,7 @@ mod tests {
         assert!(events.is_empty(), "{events:?}");
     }
 
-    /// An untrusted project's servers are not in the effective configuration, but its layer is
-    /// listed, and a writable `thread/start` trusts the folder.
+    /// Checks that an untrusted project's servers are not in the effective configuration.
     #[test]
     fn a_child_disables_the_servers_of_a_layer_codex_has_not_loaded() {
         let mut child = CodexAdapter::new();
@@ -5110,7 +4679,6 @@ mod tests {
             let mut root = CodexAdapter::new();
             root.argv(&bound_session(resume));
             let lines = root.handshake();
-            // It reads its effective config first, to keep the user's developer instructions.
             let query: Value = serde_json::from_str(&lines[2]).expect("config/read");
             assert_eq!(query["method"], "config/read");
             root.feed(
@@ -5140,7 +4708,6 @@ mod tests {
             );
             assert!(config.get("mcp_servers.codex_apps.enabled").is_none());
         }
-        // An unreadable config is no reason to fail: the thread starts without the note.
         let mut root = CodexAdapter::new();
         root.argv(&bound_session(None));
         let lines = root.handshake();
@@ -5149,7 +4716,6 @@ mod tests {
         let start = one_write(root.drain_outbox().actions);
         assert_eq!(start["method"], "thread/start");
         assert!(start["params"].get("developerInstructions").is_none());
-        // An unbound root is told nothing: it has no delegation tools to point to.
         let mut plain = CodexAdapter::new();
         plain.argv(&session(Mode::Ask, None));
         let lines = plain.handshake();
@@ -5313,10 +4879,7 @@ mod tests {
         }
     }
 
-    // ---- synthetic replay ----
-
-    /// Replays the fixture: `out` frames are fed; each `in` frame must be exactly what the adapter
-    /// wrote at that point (handshake, the queued prompt, the approval answer).
+    /// Replays the fixture.
     fn replay(fixture: &str) -> Vec<Envelope> {
         let mut a = CodexAdapter::new().client_version("0.1.0");
         a.argv(&session(Mode::Ask, None));
@@ -5325,7 +4888,6 @@ mod tests {
             .iter()
             .map(|l| serde_json::from_str(l).expect("handshake line"))
             .collect();
-        // The user types before the thread exists: queued, flushed by the thread/start response.
         assert!(a
             .encode(Command::Prompt {
                 attachments: Vec::new(),
@@ -5354,7 +4916,6 @@ mod tests {
                 }
                 Some("in") => {
                     if frame.get("method").is_none() {
-                        // The app answers the approval.
                         let decision = match frame["result"]["decision"].as_str() {
                             Some("accept") => Decision::Allow,
                             Some("acceptForSession") => Decision::AllowForSession,
@@ -5419,7 +4980,6 @@ mod tests {
         assert!(
             matches!(&ev[1].event, Event::TurnStarted { model: Some(m) } if m == "gpt-5-codex")
         );
-        // The reasoning summary is the snapshot, not the sum of its deltas' framing.
         assert!(
             matches!(&ev[6].event, Event::ContentSnapshot { text, .. } if text == "**Planning** the listing")
         );
@@ -5461,11 +5021,8 @@ mod tests {
             ),
             other => panic!("expected TurnCompleted, got {other:?}"),
         }
-        // `raw` rides on the first envelope of a frame only.
         assert!(ev[0].raw.is_some() && ev[1].raw.is_some());
     }
-
-    // ---- argv, handshake, modes ----
 
     #[test]
     fn argv_is_program_extra_args_then_app_server() {
@@ -5505,7 +5062,6 @@ mod tests {
                     "config": {"tools.update_plan.enabled": true}}}),
             ]
         );
-        // No frame carries a "jsonrpc" field.
         assert!(lines.iter().all(|l| l.get("jsonrpc").is_none()));
     }
 
@@ -5519,12 +5075,10 @@ mod tests {
         };
         let mut a = start();
         assert!(!a.handshake_answered());
-        // Blank or malformed output and another request's result answer nothing.
         for line in ["", "not json", r#"{"method":"thread/started","params":{}}"#] {
             a.feed(line);
         }
         assert!(!a.handshake_answered());
-        // A refused initialize.
         a.feed(r#"{"id":1,"error":{"message":"unsupported client"}}"#);
         assert!(!a.handshake_answered());
 
@@ -5532,12 +5086,10 @@ mod tests {
         a.feed(r#"{"id":1,"result":{},"error":{"message":"failed"}}"#);
         assert!(!a.handshake_answered(), "an error cannot also be a success");
 
-        // Success is silent: no event says the agent is up, only this.
         let mut a = start();
         let events = a.feed(r#"{"id":1,"result":{"userAgent":"codex"}}"#);
         assert!(events.is_empty(), "{events:?}");
         assert!(a.handshake_answered());
-        // A new process must answer again.
         a.handshake();
         assert!(!a.handshake_answered());
     }
@@ -5560,9 +5112,7 @@ mod tests {
         );
     }
 
-    /// A resume of a thread that never completed a turn finds no rollout. The adapter
-    /// starts a new thread with the same settings (and says so) instead of failing, and a prompt
-    /// queued meanwhile goes to the new thread. Any other resume error still fails startup.
+    /// Checks that resuming a thread with no rollout starts a new thread.
     #[test]
     fn a_resume_with_no_rollout_starts_a_new_thread() {
         let mut a = CodexAdapter::new();
@@ -5600,7 +5150,6 @@ mod tests {
         assert_eq!(turn[0]["method"], "turn/start");
         assert_eq!(turn[0]["params"]["threadId"], "th-new");
 
-        // Not a missing rollout: startup fails as before, and a fresh start never falls back.
         let mut a = CodexAdapter::new();
         a.argv(&session(Mode::Ask, Some("th-1")));
         a.handshake();
@@ -6195,7 +5744,6 @@ mod tests {
         .expect("set");
         let w = prompt(&mut a, "b");
         assert_eq!(w["params"]["effort"], "high");
-        // `None` keeps the effort; no respawn is asked for.
         let actions = a
             .encode(Command::SetModel {
                 model: "gpt-5.5".into(),
@@ -6224,7 +5772,6 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        // Nothing usable in it: no event, not an Unknown.
         assert!(a
             .feed(r#"{"method":"account/rateLimits/updated","params":{"rateLimits":{}}}"#)
             .is_empty());
@@ -6242,8 +5789,6 @@ mod tests {
         assert_eq!(w["params"]["effort"], "low");
     }
 
-    // ---- interrupt, approvals, controls ----
-
     #[test]
     fn interrupt_needs_a_running_turn() {
         let mut a = started(Mode::Ask);
@@ -6254,7 +5799,6 @@ mod tests {
             w,
             json!({"id": 3, "method": "turn/interrupt", "params": {"threadId": "th-1", "turnId": "tu-1"}})
         );
-        // The process survives an interrupt; the turn ends with status "interrupted".
         let ev = a.feed(
             r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"interrupted","error":null}}}"#,
         );
@@ -6293,7 +5837,6 @@ mod tests {
             assert_ne!(request, "17");
             let w = one_write(a.encode(approve_cmd(&request, decision)).expect("approve"));
             assert_eq!(w, json!({"id": 17, "result": {"decision": wire}}));
-            // Answered once: a second answer is invalid, and nothing expires at exit.
             assert!(matches!(
                 a.encode(approve_cmd(&request, decision)),
                 Err(AdapterError::Invalid(_))
@@ -6434,9 +5977,7 @@ mod tests {
             .to_string()
     }
 
-    /// (`codex/ask-shell-decline.jsonl`): the server offers `accept`, an execpolicy amendment
-    /// and `cancel`, never `acceptForSession`. "Allow for session" and "Always allow" are offered
-    /// by the app and both go out as a plain `accept`; the amendment is never sent.
+    /// Checks that the session and always choices answer with a plain accept.
     #[test]
     fn w0_session_and_always_answer_a_plain_accept() {
         let frame = w0_request(W0_SHELL, "item/commandExecution/requestApproval");
@@ -6463,7 +6004,6 @@ mod tests {
             let w = one_write(a.encode(approve_cmd(&request, decision)).expect("answer"));
             assert_eq!(w, json!({"id": 0, "result": {"decision": "accept"}}));
         }
-        // A file change names no decisions: the plain ones, Session and Always included.
         let mut a = started(Mode::Ask);
         let mut ev = a.feed(&w0_request(W0_EDIT, "item/fileChange/requestApproval"));
         ev.extend(patch_deadline(&mut a));
@@ -6518,8 +6058,6 @@ mod tests {
 
     #[test]
     fn a_question_needs_both_an_id_and_its_text() {
-        // Without an id the answer could not be sent back; without text there is nothing to
-        // ask. Either makes the question unusable, and a request with none usable is refused.
         for question in [
             r#"{"id":"","header":"H","question":"Pick one","options":[{"label":"A"}]}"#,
             r#"{"id":"q1","header":"H","question":"","options":[{"label":"A"}]}"#,
@@ -6552,13 +6090,11 @@ mod tests {
             a.encode(approve(Decision::Allow)),
             Err(AdapterError::Invalid(m)) if m.contains("accept")
         ));
-        // Still pending: an offered decision goes through.
         let w = one_write(a.encode(approve(Decision::Deny)).expect("offered"));
         assert_eq!(w, json!({"id": 5, "result": {"decision": "decline"}}));
     }
 
-    /// A patch whose item never completes (the turn was interrupted or failed, or the process
-    /// exited) leaves no stored change behind for a later approval to borrow.
+    /// Checks that file changes of items cut short are dropped.
     #[test]
     fn file_changes_of_items_cut_short_are_dropped() {
         let begin = |a: &mut CodexAdapter, id: &str| {
@@ -6623,8 +6159,7 @@ mod tests {
         );
     }
 
-    /// Codex 0.161.0 with a loopback fixture model: the native child is announced through
-    /// subAgentActivity, without thread/started. Only its lane and those announcements are kept.
+    /// Checks that Codex 0.161.0 with a loopback fixture model.
     #[test]
     fn native_child_patch_replays_the_recorded_transport_order() {
         let mut a = in_turn();
@@ -6932,10 +6467,7 @@ mod tests {
         native_child_patch_retirement("thread/closed");
     }
 
-    /// The frames from a fixture, replayed: server frames are fed (collecting the events),
-    /// the recorded prompt is encoded so the turn/start reply matches, and the replay stops
-    /// after the first frame with method `until`. Returns the adapter, the events up to there
-    /// and the server frames after it.
+    /// The frames from a fixture, replayed.
     fn w0_replay(fixture: &str, until: &str) -> (CodexAdapter, Vec<Envelope>, Vec<String>) {
         let mut a = CodexAdapter::new().client_version("0.1.0");
         a.argv(&session(Mode::Ask, None));
@@ -6980,10 +6512,7 @@ mod tests {
         frames.iter().flat_map(|f| a.feed(f)).collect()
     }
 
-    /// `ask-shell-decline.jsonl` and `ask-edit-decline.jsonl`: Deny sends
-    /// `decline` though neither request offers it, the item ends `declined` and the turn goes
-    /// on to complete; Stop turn sends `cancel`. The patch approval, which names no file,
-    /// shows the change its `item/started` frame carried.
+    /// Checks that Deny sends decline and Stop sends cancel.
     #[test]
     fn w0_deny_sends_decline_and_stop_sends_cancel() {
         for (fixture, method) in [
@@ -7652,7 +7181,6 @@ mod tests {
                 "efforts": ["low", "high"], "default_effort": "low", "is_default": true}]))
         );
 
-        // Context usage: unknown first, then from the last tokenUsage.
         let ask = |a: &mut CodexAdapter| {
             assert!(a
                 .encode(Command::Control {
@@ -7717,7 +7245,6 @@ mod tests {
                 ..
             }
         ));
-        // Not yet started: nothing to compact.
         let mut b = CodexAdapter::new();
         assert!(matches!(
             b.encode(Command::Prompt {
@@ -7726,7 +7253,6 @@ mod tests {
             }),
             Err(AdapterError::Invalid(_))
         ));
-        // A longer text that merely starts with it is a normal prompt.
         let w = prompt(&mut a, "/compact please");
         assert_eq!(w["method"], "turn/start");
     }
@@ -7770,8 +7296,6 @@ mod tests {
         ));
     }
 
-    // ---- notifications ----
-
     #[test]
     fn items_map_to_kinds_titles_and_results() {
         let mut a = started(Mode::Ask);
@@ -7780,7 +7304,6 @@ mod tests {
                 r#"{{"method":"item/completed","params":{{"threadId":"th-1","turnId":"tu","completedAtMs":1,"item":{{"type":"{ty}","id":"{ty}-1"{extra}}}}}}}"#
             )
         };
-        // Never started: the completion opens the card first.
         let ev = a.feed(&item(
             "commandExecution",
             r#","command":"false","cwd":"/w","status":"failed","exitCode":1,"aggregatedOutput":"nope""#,
@@ -7846,7 +7369,6 @@ mod tests {
             matches!(&ev[0].event, Event::ItemStarted { kind: ItemKind::Tool, title, .. } if title == "somethingNew")
         );
 
-        // The app shows its own prompt; Codex's echo of it is dropped.
         assert!(a.feed(&item("userMessage", r#","content":[]"#)).is_empty());
     }
 
@@ -7885,7 +7407,6 @@ mod tests {
             )
         };
         let first = a.feed(&delta(0, "first"));
-        // One Streaming state, labelled "summary", when the first words arrive.
         let summary = |state| Event::Reasoning {
             state,
             label: crate::event::ReasoningLabel::Summary,
@@ -7913,7 +7434,6 @@ mod tests {
             matches!(&done[0].event, Event::ContentSnapshot { stream: StreamKind::Reasoning, text } if text == "first\n\nsecond")
         );
         assert_eq!(done[1].event, summary(ReasoningState::Complete));
-        // A reasoning item with no summary at all was not shared.
         let bare = a.feed(
             r#"{"method":"item/completed","params":{"threadId":"th-1","turnId":"tu","completedAtMs":1,"item":{"type":"reasoning","id":"rs2","summary":[],"content":[]}}}"#,
         );
@@ -7923,9 +7443,7 @@ mod tests {
                 && e.item.as_deref() == Some("rs2")));
     }
 
-    /// The recorded command item carries its `commandActions` on, and titles through the shared
-    /// grammar: the wrapped `/usr/bin/zsh -lc 'ls -la'` is `Run ls -la` (its one `listFiles`
-    /// action has no path); a `read` action titles `Read <path>`.
+    /// Checks that the recorded command item carries its `commandActions`.
     #[test]
     fn w0_command_items_title_through_the_shared_grammar() {
         let item = records(W0_SHELL, Malformed::Skip)
@@ -7998,7 +7516,6 @@ mod tests {
             matches!(&second[0].event, Event::TurnCompleted { usage: Some(u), .. }
             if u.input_tokens == Some(30) && u.output_tokens == Some(15))
         );
-        // No usage reported in a turn: none claimed.
         let third = a.feed(&done.replace("\"tu\"", "\"tu-3\""));
         assert!(matches!(
             &third[0].event,
@@ -8006,8 +7523,7 @@ mod tests {
         ));
     }
 
-    /// A resumed thread's total holds earlier processes' turns: none of them is counted again,
-    /// whether the total is first read before the turn or during it.
+    /// Checks that a resumed thread's total holds earlier processes' turns.
     #[test]
     fn a_resumed_threads_earlier_usage_is_not_counted_again() {
         let usage = |turn: &str, total: u64, last: u64| {
@@ -8039,16 +7555,13 @@ mod tests {
             output_tokens: Some(50),
             ..Usage::default()
         });
-        // Read during the turn only.
         assert_eq!(counted(&mut resumed()), fifty);
-        // Replayed at the resume, before the turn.
         let mut a = resumed();
         a.feed(&usage("t1", 100, 40));
         assert_eq!(counted(&mut a), fifty);
     }
 
-    /// Without the call's own count, what a resumed thread held before it cannot be told: the
-    /// turn's count is unknown, not the whole history, and the next turn counts again.
+    /// Checks that a resumed thread's earlier total cannot be told without the call's own count.
     #[test]
     fn a_resumed_thread_without_its_last_call_reports_no_count() {
         let mut a = CodexAdapter::new().client_version("0.1.0");
@@ -8154,8 +7667,6 @@ mod tests {
         ));
     }
 
-    // ---- exit and bad input ----
-
     #[test]
     fn on_exit_closes_items_expires_approvals_and_ends_the_turn() {
         let mut a = started(Mode::Ask);
@@ -8194,7 +7705,6 @@ mod tests {
             }
         ));
 
-        // After an interrupt the exit is expected and the turn is Interrupted.
         let mut a = started(Mode::Ask);
         a.feed(r#"{"method":"turn/started","params":{"threadId":"th-1","turn":{"id":"tu"}}}"#);
         a.encode(Command::Interrupt).expect("ok");
@@ -8227,16 +7737,13 @@ mod tests {
         assert!(a.feed(r#"{"method":"from/thefuture","params":{}}"#)[0]
             .raw
             .is_some());
-        // A response nobody asked for.
         assert_eq!(a.feed(r#"{"id":99,"result":{}}"#)[0].event, Event::Unknown);
-        // Bookkeeping notifications are quiet.
         assert!(a
             .feed(r#"{"method":"thread/started","params":{}}"#)
             .is_empty());
         assert!(a.feed("  ").is_empty());
         assert!(a.feed_stderr("INFO noise").is_empty());
         assert!(a.feed_side("x", "", true).is_empty());
-        // Malformed params of a known method.
         assert_eq!(
             a.feed(r#"{"method":"item/started","params":{}}"#)[0].event,
             Event::Unknown
@@ -8253,8 +7760,6 @@ mod tests {
         assert!(!c.file_suggestions && !c.mcp_panel && !c.settings_panel && !c.usage);
         assert_eq!(c.compact_command.as_deref(), Some("/compact"));
     }
-
-    // ---- permission requests ----
 
     /// A started adapter with turn `tu-1` running.
     fn in_turn() -> CodexAdapter {
@@ -8345,7 +7850,6 @@ mod tests {
                     "network": {"enabled": true},
                 }}})
             );
-            // Grant equals shown: every granted path is one the card listed.
             assert_eq!(
                 input["entries"][0]["target"]["path"],
                 w["result"]["permissions"]["fileSystem"]["write"][0]
@@ -8416,8 +7920,6 @@ mod tests {
         assert!(a.encode(approve_cmd(&request, Decision::Allow)).is_err());
     }
 
-    // ---- forms ----
-
     fn form_frame(id: Value, turn: Option<&str>, mode_fields: Value) -> String {
         let mut params = json!({"serverName": "github", "threadId": "th-1", "turnId": turn,
                                 "message": "Which repository?"});
@@ -8472,7 +7974,6 @@ mod tests {
         let Form::Fields { fields } = form else {
             panic!("fields")
         };
-        // (`json!` sorts keys, so this frame's order is alphabetical; `elicitation` tests order.)
         assert_eq!(fields[0].name, "private");
         assert!(matches!(
             fields[0].input,
@@ -8480,7 +7981,6 @@ mod tests {
         ));
         assert_eq!(fields[1].name, "repo");
         assert!(fields[1].required);
-        // An answer the form would refuse is never sent, and the form stays answerable.
         for bad in [
             None,
             Some(json!({"repo": "x/y"})),
@@ -8539,7 +8039,6 @@ mod tests {
         assert_eq!(w[0], json!({"id": 2, "result": {"action": "cancel"}}));
         assert_eq!(w[1]["method"], "turn/interrupt");
 
-        // Turnless: cancelled without touching the running turn, and no turn's end expires it.
         let mut a = in_turn();
         let (request, _) = form_request(&a.feed(&form_frame(json!(3), None, repo_form())));
         let ended = a.feed(r#"{"method":"turn/completed","params":{"threadId":"th-1","turn":{"id":"tu-1","status":"completed"}}}"#);
@@ -8663,8 +8162,7 @@ mod tests {
         assert!(long.contains("a…\n"), "the link is cut at 300 characters");
     }
 
-    /// A form nobody will see (its turn ended, or its worker closed) is still answered, so the
-    /// tool call that raised it does not wait for its own timeout.
+    /// Checks that a form nobody will see is still answered.
     #[test]
     fn a_form_for_an_ended_turn_is_declined_not_dropped() {
         let mut a = in_turn();
@@ -8679,7 +8177,7 @@ mod tests {
         );
     }
 
-    /// Turnless forms never retire with a turn, so their settled keys are bounded.
+    /// Checks that settled turnless forms are bounded.
     #[test]
     fn settled_turnless_forms_are_bounded() {
         use crate::form::FormAction;
@@ -8691,15 +8189,13 @@ mod tests {
         }
         assert_eq!(a.turnless_settled.len(), TURNLESS_SETTLED_LIMIT);
         assert_eq!(a.settled_requests.len(), TURNLESS_SETTLED_LIMIT);
-        // The newest are still protected against retransmission.
         let last = TURNLESS_SETTLED_LIMIT + 49;
         assert!(a
             .feed(&form_frame(json!(last), None, repo_form()))
             .is_empty());
     }
 
-    /// The session sends a granted path by where it really leads (`updated_input`); a rename the
-    /// grant does not hold is refused and the request stays answerable.
+    /// Checks that the session sends a granted path by where it really leads.
     #[test]
     fn an_allow_can_name_a_granted_path_by_where_it_leads() {
         let mut a = in_turn();
@@ -8728,8 +8224,7 @@ mod tests {
         );
     }
 
-    /// The session judges renames against the sandbox the running turn was sent, not the mode
-    /// picked since: a switch mid-turn applies from the next turn.
+    /// Checks that the session judges renames against the sandbox the running turn was sent.
     #[test]
     fn workspace_writability_follows_the_live_turns_sandbox() {
         let mut a = started(Mode::Ask);
@@ -8765,8 +8260,6 @@ mod tests {
             "the pending turn was sent workspaceWrite"
         );
     }
-
-    // ---- MCP tool-call approvals ----
 
     const MCP_APPROVAL: &str =
         include_str!("../../../tests/fixtures/real/codex/mcp-tool-approval-accept.jsonl");
@@ -8818,9 +8311,7 @@ mod tests {
         )
     }
 
-    /// The recorded run: the item starts, then Codex asks with a fieldless form. It is an
-    /// approval card named like Claude's MCP calls, never a form, and Allow (whatever its
-    /// scope) answers exactly what the recorded run sent.
+    /// Checks that a recorded MCP tool approval is an approval card for the call.
     #[test]
     fn a_recorded_mcp_tool_approval_is_an_approval_card_for_the_call() {
         for decision in [
@@ -8877,10 +8368,7 @@ mod tests {
         assert_eq!(w[1]["method"], "turn/interrupt");
     }
 
-    /// The tool is named only from the one open call of that server whose tool the message
-    /// names in Codex's words: none, several, another tool, other words, a server name a rule
-    /// could not split, or a second request for the same call leave it unresolved, shown with
-    /// the form's own parameters and matched by no rule.
+    /// Checks that the tool is named only from the one open call of that server.
     #[test]
     fn an_mcp_tool_approval_names_its_tool_only_when_one_call_is_certain() {
         let unresolved = |a: &mut CodexAdapter, frame: &str| {
@@ -8896,14 +8384,12 @@ mod tests {
         a.feed(&mcp_call_started("c3", "a__b", "t"));
         unresolved(&mut a, &mcp_approval_frame(3, "a__b"));
 
-        // The one open call is of another tool, or the words are not Codex's.
         let mut a = in_turn();
         a.feed(&mcp_call_started("c1", "s", "u"));
         unresolved(&mut a, &mcp_approval_frame(1, "s"));
         a.feed(&mcp_call_started("c2", "s2", "t"));
         let reworded = mcp_approval_frame(2, "s2").replace("Allow the", "Let the");
         unresolved(&mut a, &reworded);
-        // Neither consumed its call: Codex's own request still names it.
         let (_, item, tool, _) = approval_card(&a.feed(&mcp_approval_frame(3, "s2")));
         assert_eq!((item.as_str(), tool.as_str()), ("c2", "mcp__s2__t"));
 
@@ -8915,7 +8401,6 @@ mod tests {
         assert_eq!(input, json!({"q": "c1"}));
         unresolved(&mut a, &mcp_approval_frame(2, "s"));
 
-        // A completed call names nothing.
         let mut a = in_turn();
         a.feed(&mcp_call_started("c1", "s", "t"));
         a.feed(r#"{"method":"item/completed","params":{"threadId":"th-1","turnId":"tu-1","item":{"type":"mcpToolCall","id":"c1","server":"s","tool":"t","status":"completed"}}}"#);
@@ -8970,7 +8455,6 @@ mod tests {
         .to_string();
         a.feed(&delta);
         a.feed(&delta);
-        // Completed with no text of its own: only the streamed copy could have been sent.
         let out = a.feed(
             r#"{"method":"item/completed","params":{"threadId":"th-1","turnId":"tu","item":{"type":"agentMessage","id":"m"}}}"#,
         );

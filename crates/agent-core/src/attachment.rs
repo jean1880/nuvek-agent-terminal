@@ -1,23 +1,11 @@
-//! Attachments: images (for now) a user sends with a prompt, or an agent shows back.
-//!
-//! The event stream, the store and the view only ever carry an [`AttachmentRef`]: the content
-//! address of a normalised blob the app keeps on disk (`agent_kit::attachments`), never its bytes.
-//! The bytes travel only in a [`PromptAttachment`], from the app to an adapter, at the moment a
-//! prompt is written to the agent, and in the transient [`crate::event::Event::ToolImage`] from an
-//! adapter to the app, which stores them and replaces the event with refs before anything is
-//! persisted or shown.
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-/// The most images one message may carry.
 pub const MAX_PER_MESSAGE: usize = 5;
-/// The most images one agent item (a reply, a tool result, a `show_image` call) may show.
 pub const MAX_PER_ITEM: usize = 10;
-/// The most images a turn may show; past it the view says how many were left out.
 pub const MAX_PER_TURN: usize = 50;
 
-/// What an attachment is. Only images today; a new kind adds a variant and its mappings.
+/// What kind of attachment this is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AttachmentKind {
@@ -25,32 +13,26 @@ pub enum AttachmentKind {
     Image,
 }
 
-/// Who put the attachment in the thread: the reader can always tell what the user sent, what the
-/// agent chose to show, and what a tool handed the agent.
+/// Names who put an attachment in the thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum Origin {
     #[default]
     User,
-    /// The agent showed it (`show_image`, or an image in its reply).
     AgentShown,
-    /// A tool returned it to the agent (a file it read, a screenshot).
     ToolResult,
 }
 
-/// One stored attachment, by content address. What events, the store and the view carry.
+/// One stored attachment, by content address.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct AttachmentRef {
-    /// Lowercase hex SHA-256 of the stored (normalised) bytes.
     pub id: String,
     #[serde(default)]
     pub kind: AttachmentKind,
-    /// `image/png` or `image/jpeg`.
     pub mime: String,
     pub width: u32,
     pub height: u32,
     pub bytes: u64,
-    /// The original file name, redacted; `None` for a pasted image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
     #[serde(default)]
@@ -58,13 +40,12 @@ pub struct AttachmentRef {
 }
 
 impl AttachmentRef {
-    /// Whether `id` is a content address this app wrote: 64 lowercase hex digits. Anything else
-    /// (a crafted ref in an imported or damaged event) is never turned into a path.
+    /// Returns whether an id is a content address this app wrote.
     pub fn valid_id(id: &str) -> bool {
         id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     }
 
-    /// The stored file's extension for `mime`; `None` for a type the store never writes.
+    /// Returns the stored file's extension for a mime type.
     pub fn extension_for(mime: &str) -> Option<&'static str> {
         match mime {
             "image/png" => Some("png"),
@@ -73,14 +54,13 @@ impl AttachmentRef {
         }
     }
 
-    /// The stored file's name (`<id>.<ext>`), or `None` when the ref is not one the store wrote.
+    /// Returns the stored file's name, if the ref is one the store wrote.
     pub fn file_name(&self) -> Option<String> {
         let ext = Self::extension_for(&self.mime)?;
         Self::valid_id(&self.id).then(|| format!("{}.{ext}", self.id))
     }
 
-    /// What stands in for the image where only text can go (a handoff brief, a wake notice, a
-    /// copy of the message): `[image: name]` or `[image: W×H]`.
+    /// Returns the text that stands in for the image where only text can go.
     pub fn placeholder(&self) -> String {
         match &self.name {
             Some(name) if !name.trim().is_empty() => format!("[image: {}]", name.trim()),
@@ -88,7 +68,7 @@ impl AttachmentRef {
         }
     }
 
-    /// The screen-reader name: "Image, name, W by H".
+    /// Returns the screen-reader name of the image.
     pub fn accessible_label(&self) -> String {
         match &self.name {
             Some(name) if !name.trim().is_empty() => {
@@ -99,8 +79,7 @@ impl AttachmentRef {
     }
 }
 
-/// An attachment on its way to an agent: the ref, the stored file, and its bytes as base64.
-/// Codex reads the path (`localImage`); Claude and the Local agent send the bytes inline.
+/// An attachment on its way to an agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PromptAttachment {
     pub meta: AttachmentRef,
@@ -109,16 +88,13 @@ pub struct PromptAttachment {
 }
 
 impl PromptAttachment {
-    /// A `data:` URL of the image (the OpenAI-compatible `image_url` form).
+    /// Returns a `data:` URL of the image.
     pub fn data_url(&self) -> String {
         format!("data:{};base64,{}", self.meta.mime, self.data_base64)
     }
 }
 
-/// The local files a reply's markdown images name (`![alt](src)`), in order, at most
-/// [`MAX_PER_ITEM`], each once: absolute or relative paths and `file://` URLs. A web address,
-/// a `data:` URL or any other scheme is never one (the app never fetches an image), and an
-/// image inside a code span or block is text, not an image.
+/// Returns the local files a reply's markdown images name.
 pub fn markdown_image_paths(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut in_fence = false;
@@ -131,7 +107,6 @@ pub fn markdown_image_paths(text: &str) -> Vec<String> {
         if in_fence {
             continue;
         }
-        // Code spans: only what lies outside backticks is read.
         for (i, part) in line.split('`').enumerate() {
             if i % 2 == 1 {
                 continue;
@@ -148,7 +123,6 @@ pub fn markdown_image_paths(text: &str) -> Vec<String> {
                 };
                 let inner = rest[..end].trim();
                 rest = &rest[end + 1..];
-                // `<path with spaces>`, or a path then an optional "title".
                 let src = match inner.strip_prefix('<') {
                     Some(angled) => angled.split('>').next().unwrap_or(""),
                     None => inner.split_whitespace().next().unwrap_or(""),
@@ -174,8 +148,7 @@ pub fn markdown_image_paths(text: &str) -> Vec<String> {
     out
 }
 
-/// Where a tool-result image is ([`crate::event::Event::ToolImage`]): its bytes, or a file the
-/// agent already read, which the app reads wherever it is (Codex `imageView`).
+/// Where a tool-result image comes from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "source", rename_all = "snake_case")]
 pub enum ToolImageSource {
@@ -183,13 +156,12 @@ pub enum ToolImageSource {
     File { path: String },
 }
 
-/// The refs a user message's `ItemStarted.input` (or any item's) carries under `attachments`.
-/// Malformed entries, and refs whose id is not a content address, are dropped.
+/// Returns the attachment refs carried in an item's input.
 pub fn refs_in(input: Option<&Value>) -> Vec<AttachmentRef> {
     refs_of(input.and_then(|v| v.get("attachments")))
 }
 
-/// The refs in a JSON list of them, under [`refs_in`]'s rules.
+/// Returns the refs in a JSON list.
 pub fn refs_of(list: Option<&Value>) -> Vec<AttachmentRef> {
     list.and_then(Value::as_array)
         .map(|items| {
@@ -202,8 +174,7 @@ pub fn refs_of(list: Option<&Value>) -> Vec<AttachmentRef> {
         .unwrap_or_default()
 }
 
-/// The one `ItemStarted.input` shape of a user message: `{"queued": bool, "attachments": [...]}`
-/// (each key only when it says something), so the live path, the queue and the store agree.
+/// Builds the input of a user message item.
 pub fn user_message_input(queued: bool, refs: &[AttachmentRef]) -> Option<Value> {
     let mut map = serde_json::Map::new();
     if queued {
@@ -218,8 +189,7 @@ pub fn user_message_input(queued: bool, refs: &[AttachmentRef]) -> Option<Value>
     (!map.is_empty()).then_some(Value::Object(map))
 }
 
-/// `text` with a placeholder line per image appended: what a text-only path (a handoff, a
-/// notice) carries instead of the images.
+/// Returns the text with a placeholder line per image appended.
 pub fn text_with_placeholders(text: &str, refs: &[AttachmentRef]) -> String {
     if refs.is_empty() {
         return text.to_owned();

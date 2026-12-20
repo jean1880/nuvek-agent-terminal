@@ -1,15 +1,5 @@
-//! A Codex permission request as its card says it (pure: no GTK).
-//!
-//! The adapter hands the view a typed, display-ready input for an approval whose tool is
-//! [`TOOL`]: the working folder, the entries asked for (a path, a glob or a named place, each
-//! read, write or deny), network access, whether the grant may last the session, and a warning.
-//! This module turns that into the words on the card, the shelf's one line and the "Extra access"
-//! chip's list. It fails closed: anything it cannot read exactly makes the request
-//! unrenderable, which the card shows raw and lets the user only refuse.
-
 use serde_json::Value;
 
-/// The approval tool name a Codex permission request carries.
 pub const TOOL: &str = agent_core::codex::PERMISSIONS_TOOL;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,24 +13,18 @@ pub enum Access {
 pub enum Target {
     Path(String),
     Glob(String),
-    /// A named place (`project`, `temp`, `slash_tmp`, `root`, `minimal`), with the folder it
-    /// resolves to when the adapter knew it.
-    Special {
-        name: String,
-        path: Option<String>,
-    },
+    Special { name: String, path: Option<String> },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub access: Access,
     pub target: Target,
-    /// Where the target really is, when it reaches there through a symlink.
     pub resolved: Option<String>,
 }
 
 impl Entry {
-    /// How the place reads in a list: "<target> → <resolved>" when it resolves elsewhere.
+    /// Returns how the place reads in a list.
     pub fn words(&self) -> String {
         match &self.resolved {
             Some(real) => format!("{} → {real}", self.target.words()),
@@ -55,24 +39,18 @@ pub struct Request {
     pub reason: Option<String>,
     pub entries: Vec<Entry>,
     pub network: Option<bool>,
-    /// "Allow for this session" may be offered.
     pub session_allowed: bool,
-    /// The adapter's own plain warning (a broad grant), if any.
     pub warning: Option<String>,
-    /// The adapter's own one-line summary, preferred for the shelf.
     pub summary: Option<String>,
-    /// The card can say all of it. False: show the raw request and offer only a refusal.
     pub renderable: bool,
 }
 
-/// Whether `s` is safe to print as a line: no control, bidi or zero-width characters.
+/// Returns whether `s` is safe to print as a line.
 pub(super) fn plain(s: &str) -> bool {
     !agent_core::text::has_control_or_bidi(s, &[])
 }
 
-/// How a Codex special place (`project`, `temp`, `slash_tmp`, `root`, `minimal`) reads, the same
-/// on the card and in the policy's warnings; `None` for a name it does not know, which each
-/// caller words in its own way.
+/// Returns how a Codex special place reads, or `None` for an unknown name.
 pub(crate) fn special_words(name: &str) -> Option<&'static str> {
     Some(match name {
         "project" => "the project",
@@ -110,8 +88,7 @@ impl Target {
 }
 
 impl Request {
-    /// Reads the adapter's input. A shape it does not know exactly gives an unrenderable
-    /// request (never a partial summary of one).
+    /// Reads the adapter's input into a permission request.
     pub fn parse(input: &Value) -> Self {
         let mut request = Self {
             cwd: String::new(),
@@ -151,7 +128,6 @@ impl Request {
                 None => exact = false,
             }
         }
-        // A request that asks for nothing at all is not one the user can judge.
         exact &= !request.entries.is_empty() || request.network == Some(true);
         exact &= [
             Some(&request.cwd),
@@ -170,7 +146,7 @@ impl Request {
         self.entries.iter().filter(move |e| e.access == access)
     }
 
-    /// Places it would read or write (not the denied ones).
+    /// Returns the places the request would read or write.
     fn granted(&self) -> impl Iterator<Item = &Entry> {
         self.entries.iter().filter(|e| e.access != Access::Deny)
     }
@@ -179,13 +155,12 @@ impl Request {
         self.network == Some(true)
     }
 
-    /// A grant that reaches the whole filesystem: Allow is no longer the suggested button.
+    /// Returns whether the grant reaches the whole filesystem.
     pub fn reaches_everything(&self) -> bool {
         self.granted().any(|e| e.target.reaches_everything())
     }
 
-    /// Words that must be shown prominently, whoever wrote them: the adapter's warning, and the
-    /// whole-filesystem notice this view adds itself.
+    /// Returns the words that must be shown prominently.
     pub fn warnings(&self) -> Vec<String> {
         let mut warnings = Vec::new();
         if self.reaches_everything() {
@@ -258,7 +233,7 @@ impl Request {
         lines
     }
 
-    /// The shelf's single line.
+    /// Returns the shelf's single line.
     pub fn one_line(&self) -> String {
         if let Some(summary) = &self.summary {
             return summary.clone();
@@ -331,7 +306,6 @@ fn parse_entry(raw: &Value) -> Option<Entry> {
         }
         _ => return None,
     };
-    // A resolved location must be as readable as the target itself, or the entry is not exact.
     let resolved = match object.get("resolved") {
         None | Some(Value::Null) => None,
         Some(Value::String(s)) if !s.is_empty() && plain(s) => Some(s.clone()),
@@ -349,8 +323,7 @@ pub(super) mod tests {
     use super::*;
     use serde_json::json;
 
-    /// A Codex permission request as the adapter hands it to the card: `entries` and `network`
-    /// in the workspace `/w`, offering "Allow for session" when `session_allowed`.
+    /// Builds a Codex permission request as the adapter hands it to the card.
     pub(in crate::chat::view) fn request_input(
         entries: Value,
         network: Value,
@@ -454,7 +427,6 @@ pub(super) mod tests {
             let request = Request::parse(&input(entries.clone(), json!(null)));
             assert!(!request.renderable, "{entries}");
         }
-        // The adapter's own verdict stands too, and a missing one means no.
         let mut unrenderable = input(json!([path("read", "/a")]), json!(null));
         unrenderable["renderable"] = json!(false);
         assert!(!Request::parse(&unrenderable).renderable);
@@ -462,7 +434,6 @@ pub(super) mod tests {
         assert!(!Request::parse(&unrenderable).renderable);
         assert!(!Request::parse(&json!("not an object")).renderable);
         assert!(!Request::parse(&Value::Null).renderable);
-        // Asking for nothing is not a request the user can judge.
         assert!(!Request::parse(&input(json!([]), json!(null))).renderable);
     }
 
@@ -501,7 +472,6 @@ pub(super) mod tests {
             Request::parse(&data).one_line(),
             "Write to /w/link (a symlink)"
         );
-        // A resolved location or warning that is not plain text is not exact.
         data["entries"][0]["resolved"] = json!("/real/\u{202E}out");
         assert!(!Request::parse(&data).renderable);
         data["entries"][0]["resolved"] = json!(7);

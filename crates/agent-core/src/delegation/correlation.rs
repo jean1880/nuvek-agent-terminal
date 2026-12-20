@@ -1,9 +1,3 @@
-//! Invocation keys and attestation.
-//!
-//! A bridge call is attested when its key matches an unconsumed call to `agent_terminal` seen
-//! in the principal's own provider stream, with the same tool and the same attestation
-//! arguments. Attestation never grants authority: the caller only denies on `Unattested`.
-
 use std::collections::VecDeque;
 use std::fmt;
 
@@ -16,34 +10,32 @@ use super::tools::ToolName;
 use super::wire::{canonical_json, parse_request};
 use crate::adapter::Driver;
 
-/// Longest invocation key field, in bytes.
 pub const MAX_KEY_FIELD_BYTES: usize = 256;
 
-/// How a provider identifies one tool call (copied from `_meta`, nothing else).
+/// How a provider identifies one tool call.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(tag = "provider", rename_all = "snake_case")]
 pub enum InvocationKey {
-    /// `_meta["claudecode/toolUseId"]` = the stream's `tool_use.id`.
-    Claude { tool_use_id: String },
-    /// `(_meta.threadId, _meta.callId)` = the `mcpToolCall` item.
-    Codex { thread_id: String, call_id: String },
-    /// `_meta["antigravity.google/conversation_id"]` and the `<n>` of `progressToken`
-    /// `"<uuid>:<n>"` = `step_update.step_index`.
+    Claude {
+        tool_use_id: String,
+    },
+    Codex {
+        thread_id: String,
+        call_id: String,
+    },
     Agy {
         conversation_id: String,
         step_index: u64,
     },
-    /// The Local runner's own item id for the call (`call-<generation>-<n>`), minted by the
-    /// runner, never by the model, and sent by its own delegation client in `Call.invocation`.
-    /// Never read from `_meta`: an MCP bridge cannot produce one.
-    Local { item_id: String },
+    Local {
+        item_id: String,
+    },
 }
 
-/// The longest item id a Local key may carry (the runner's are about 20 bytes).
 pub const MAX_LOCAL_ITEM_ID: usize = 64;
 
 impl InvocationKey {
-    /// A Local key the runner could have minted: `[A-Za-z0-9-]{1,64}`. Other keys pass.
+    /// A Local key the runner could have minted.
     pub fn is_well_formed(&self) -> bool {
         match self {
             InvocationKey::Local { item_id } => {
@@ -64,7 +56,7 @@ fn key_field<'a>(meta: &'a Map<String, Value>, name: &str) -> Option<&'a str> {
     }
 }
 
-/// `"<id>:<n>"` → n.
+/// Parses `"<id>:<n>"` into n.
 fn agy_step(progress_token: &str) -> Option<u64> {
     let (id, n) = progress_token.rsplit_once(':')?;
     if id.is_empty() || n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
@@ -73,9 +65,7 @@ fn agy_step(progress_token: &str) -> Option<u64> {
     n.parse().ok()
 }
 
-/// The whitelisted keys only; every other `_meta` entry, Codex
-/// `x-codex-turn-metadata` included, is ignored. A present but malformed or over-long value
-/// gives `None`.
+/// Returns the invocation key read from the whitelisted keys only.
 pub fn invocation_from_meta(meta: &Map<String, Value>) -> Option<InvocationKey> {
     if meta.contains_key("claudecode/toolUseId") {
         return key_field(meta, "claudecode/toolUseId").map(|id| InvocationKey::Claude {
@@ -101,9 +91,7 @@ pub fn invocation_from_meta(meta: &Map<String, Value>) -> Option<InvocationKey> 
     None
 }
 
-/// The transcript item a call's key names, as each adapter ids that call's item: Claude's
-/// `tool_use.id`, Codex's `mcpToolCall` item id (its `callId`), and agy's step item
-/// `<conv8>:step-<n>` (the first 8 characters of its conversation id).
+/// The transcript item a call's key names, as each adapter ids that call's item.
 pub fn item_id(key: &InvocationKey) -> String {
     match key {
         InvocationKey::Claude { tool_use_id } => tool_use_id.clone(),
@@ -115,14 +103,11 @@ pub fn item_id(key: &InvocationKey) -> String {
             let prefix: String = conversation_id.chars().take(8).collect();
             format!("{prefix}:step-{step_index}")
         }
-        // The runner's own id for the call's item.
         InvocationKey::Local { item_id } => item_id.clone(),
     }
 }
 
-/// Whether a started item is a call to our `show_image`: Claude titles it
-/// `mcp__agent_terminal__show_image`, Codex `agent_terminal.show_image`, and agy's
-/// `call_mcp_tool` names the server and tool in its input (in any of its spellings).
+/// Whether a started item is a call to our `show_image`.
 pub fn is_show_image_item(
     kind: crate::event::ItemKind,
     title: &str,
@@ -141,14 +126,11 @@ pub fn is_show_image_item(
         keys.iter()
             .find_map(|k| input.get(*k).and_then(Value::as_str))
     };
-    // agy's `call_mcp_tool`, and the Local runner's delegation call (`server`, `tool`).
     field(&["ServerName", "server_name", "serverName", "server"]) == Some(server)
         && field(&["ToolName", "tool_name", "toolName", "tool"]) == Some(name)
 }
 
-/// The item a `show_image` call's images go on: the item its key names when that item is one of
-/// the thread's open `show_image` calls (`open`, oldest first); else the newest open one (agy's
-/// item id can carry another prefix, or the call came with no key); else the keyed id as it is.
+/// The item a `show_image` call's images go on.
 pub fn show_image_item(exact: Option<String>, open: &[String]) -> Option<String> {
     match exact {
         Some(id) if open.contains(&id) => Some(id),
@@ -156,8 +138,7 @@ pub fn show_image_item(exact: Option<String>, open: &[String]) -> Option<String>
     }
 }
 
-/// The attestation form of a call's arguments. Its `Debug` prints only the length: it may
-/// hold un-redacted text.
+/// The attestation form of a call's arguments.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AttestationArgs(String);
 
@@ -177,11 +158,7 @@ impl AttestationArgs {
     }
 }
 
-/// The ONE helper for both the stream step (`record`) and the bridge call (`attest`).
-/// `raw` may be an object or a JSON string holding one. Validated by the tool's schema,
-/// syntax-normalised (defaults filled), every input field kept (`idempotency_key` and
-/// `expected_authority_epoch` included), NOT scrubbed, sorted-key JSON. Distinct from
-/// `operation::canonical_request`, which is scrubbed and drops the key and epoch.
+/// The ONE helper for both the stream step.
 pub fn attestation_arguments(
     tool: ToolName,
     raw: &Value,
@@ -202,8 +179,7 @@ pub fn attestation_arguments(
     )))
 }
 
-/// Whether a call by a `driver` principal must be attested. agy: every tool, always.
-/// Claude and Codex: every tool, once their gate (G-C5 / G-X5) passed.
+/// Whether a call by a `driver` principal must be attested.
 pub fn attestation_required(driver: Driver, tool: ToolName, gate_passed: bool) -> bool {
     let _every_tool = tool;
     match driver {
@@ -246,8 +222,7 @@ fn le_u64(bytes: &[u8]) -> u64 {
     u64::from_le_bytes(word)
 }
 
-/// Keyed SipHash-2-4 as in the reference implementation (Aumasson & Bernstein,
-/// `veorq/SipHash`), with a 64-bit (`out128 == false`) or 128-bit output, little-endian.
+/// Keyed SipHash-2-4 as in the reference implementation.
 fn siphash24(key: &[u8; 16], msg: &[u8], out128: bool) -> Vec<u8> {
     let k0 = le_u64(&key[..8]);
     let k1 = le_u64(&key[8..]);
@@ -297,10 +272,7 @@ pub(crate) fn siphash24_128(key: &[u8; 16], msg: &[u8]) -> [u8; 16] {
     out
 }
 
-/// One principal generation's observed native calls to `agent_terminal`, newest last. Each
-/// keeps its key, its tool and a 128-bit digest of its attestation arguments: keyed
-/// SipHash-2-4-128 (hand-rolled to the reference specification), key = the caller's 16-byte
-/// salt. Never persisted or logged.
+/// One principal generation's observed native calls to `agent_terminal`, newest last.
 pub struct ObservedCalls {
     salt: [u8; 16],
     cap: usize,
@@ -317,7 +289,7 @@ impl fmt::Debug for ObservedCalls {
 }
 
 impl ObservedCalls {
-    /// `salt`: 16 random bytes from the app (the SipHash key), one per principal generation.
+    /// Builds the set from `salt`, 16 random bytes from the app.
     pub fn new(salt: [u8; 16], cap: usize) -> Self {
         Self {
             salt,
@@ -338,7 +310,7 @@ impl ObservedCalls {
         self.calls.is_empty()
     }
 
-    /// Records a call seen in the stream; past `cap`, the oldest is dropped.
+    /// Records a call seen in the stream.
     pub fn record(
         &mut self,
         key: InvocationKey,
@@ -352,7 +324,7 @@ impl ObservedCalls {
         self.calls.push_back((key, tool, digest));
     }
 
-    /// Consumes the matching observed call, if any. Never grants authority.
+    /// Consumes the matching observed call, if any.
     pub fn attest(
         &mut self,
         key: Option<&InvocationKey>,
@@ -390,12 +362,12 @@ mod tests {
         }
     }
 
-    /// Scrubbed `_meta` from tests/fixtures/real/delegation/claude/d1_basic/mcp-server.ndjson.
+    /// Returns the scrubbed `_meta` of a recorded Claude call.
     fn claude_meta() -> Map<String, Value> {
         meta(json!({"claudecode/toolUseId": "toolu_01JqmgHtuKFaLatCTWfyf523", "progressToken": 2}))
     }
 
-    /// Scrubbed `_meta` from tests/fixtures/real/delegation/codex/d3-d6-mcp-approval.mcp-server.jsonl.
+    /// Scrubbed `_meta` from a recorded Codex MCP approval.
     fn codex_meta() -> Map<String, Value> {
         meta(json!({
             "callId": "exec-c520e370-5e14-491f-82f2-1dee3b60ab00",
@@ -426,7 +398,7 @@ mod tests {
         }))
     }
 
-    /// Scrubbed `_meta` from tests/fixtures/real/delegation/agy/d1-d3-mcp-exchange.global.mcp-server.jsonl.
+    /// Scrubbed `_meta` from a recorded agy MCP exchange.
     fn agy_meta() -> Map<String, Value> {
         meta(json!({
             "antigravity.google/artifacts_dir": "$TMP_HOME/.gemini/antigravity-cli/brain/00000000-0000-4000-8000-000000000001",
@@ -451,7 +423,6 @@ mod tests {
                 call_id: "exec-c520e370-5e14-491f-82f2-1dee3b60ab00".into()
             })
         );
-        // x-codex-turn-metadata (git remote, HEAD) never reaches the key.
         let json = serde_json::to_string(&codex).expect("ser");
         assert!(!json.contains("associated_remote_urls"));
         assert!(!json.contains("gpt-5.6-luna"));
@@ -465,8 +436,7 @@ mod tests {
         assert_eq!(invocation_from_meta(&Map::new()), None);
     }
 
-    /// A Local key travels only in the runner's own `Call`: no `_meta` spelling produces one,
-    /// and only an id the runner could have minted is well formed.
+    /// A Local key travels only in the runner's own `Call`.
     #[test]
     fn local_keys_never_come_from_meta() {
         for m in [
@@ -555,7 +525,6 @@ mod tests {
         let read_bridge = json!({"idempotency_key": "k", "max_bytes": 65536, "max_events": 100,
                                  "acknowledge": ["m_aaaaaaaa"], "after": "c1"});
         let from_stream = args(ToolName::CrossAgentRead, &read_stream);
-        // The stream may carry the arguments as a JSON string.
         let as_string = Value::String(read_stream.to_string());
         assert_eq!(args(ToolName::CrossAgentRead, &as_string), from_stream);
         assert_eq!(args(ToolName::CrossAgentRead, &read_bridge), from_stream);
@@ -587,8 +556,6 @@ mod tests {
             &send_args(json!({"expected_authority_epoch": 4})),
         );
         assert_ne!(with_epoch, other_epoch);
-        // Two secrets that redact scrubs to the same text still differ.
-        // Built at run time so no credential-shaped literal sits in the source.
         let s1 = format!(
             "token {}{}WXYZ end",
             "ghp",
@@ -606,7 +573,6 @@ mod tests {
         let dbg = format!("{a1:?}");
         assert!(!dbg.contains("ghp_"));
         assert!(!dbg.contains("token"));
-        // An invalid call cannot be attested.
         assert!(attestation_arguments(
             ToolName::CrossAgentSend,
             &json!({"text": "x"}),
@@ -654,7 +620,6 @@ mod tests {
             Attestation::Unattested,
             "consumed"
         );
-        // Eviction: the oldest is dropped past the cap.
         let mut o = ObservedCalls::new([3; 16], 2);
         let k = |n: u64| InvocationKey::Agy {
             conversation_id: "c".into(),
@@ -672,15 +637,13 @@ mod tests {
             o.attest(Some(&k(2)), ToolName::CrossAgentList, &a),
             Attestation::Attested
         );
-        // A different salt gives a different digest of the same arguments.
         let o1 = ObservedCalls::new([1; 16], 1);
         let o2 = ObservedCalls::new([2; 16], 1);
         assert_ne!(o1.digest(&a), o2.digest(&a));
         assert!(!format!("{o1:?}").contains("salt"));
     }
 
-    /// Reference vectors (`veorq/SipHash` `vectors.h`, also the paper's appendix): key
-    /// 00..0f, message 00..(n-1).
+    /// Checks that SipHash matches the reference vectors.
     #[test]
     fn siphash_matches_the_reference_vectors() {
         let key: [u8; 16] = std::array::from_fn(|i| i as u8);
@@ -690,8 +653,6 @@ mod tests {
             (1, [0xfd, 0x67, 0xdc, 0x93, 0xc5, 0x39, 0xf8, 0x74]),
             (2, [0x5a, 0x4f, 0xa9, 0xd9, 0x09, 0x80, 0x6c, 0x0d]),
             (3, [0x2d, 0x7e, 0xfb, 0xd7, 0x96, 0x66, 0x67, 0x85]),
-            // The paper prints this one as the u64 0xa129ca6149be45e5; vectors.h holds its
-            // little-endian bytes.
             (15, [0xe5, 0x45, 0xbe, 0x49, 0x61, 0xca, 0x29, 0xa1]),
             (63, [0x72, 0x45, 0x06, 0xeb, 0x4c, 0x32, 0x8a, 0x95]),
         ];
@@ -730,8 +691,7 @@ mod tests {
         }
     }
 
-    /// A call's images go on the item of the call itself: the id its key names, as each adapter
-    /// ids that item, and the newest open `show_image` call when the key cannot be matched.
+    /// A call's images go on the item of the call itself.
     #[test]
     fn show_image_lands_on_its_own_tool_item() {
         use crate::event::ItemKind;
@@ -760,7 +720,6 @@ mod tests {
             ("ServerName", "ToolName"),
             ("server_name", "tool_name"),
             ("serverName", "toolName"),
-            // The Local runner's own delegation call.
             ("server", "tool"),
         ] {
             let input = json!({server: "agent_terminal", tool: "show_image"});
@@ -788,18 +747,15 @@ mod tests {
         ));
 
         let open = vec!["a".to_owned(), "b".to_owned()];
-        // The keyed item, when it is open.
         assert_eq!(
             show_image_item(Some("a".into()), &open),
             Some("a".to_owned())
         );
-        // Fallback: a key naming no open call, or no key, takes the newest open call.
         assert_eq!(
             show_image_item(Some("zz:step-9".into()), &open),
             Some("b".to_owned())
         );
         assert_eq!(show_image_item(None, &open), Some("b".to_owned()));
-        // Nothing open: the keyed id as it is, else nowhere.
         assert_eq!(show_image_item(Some("x".into()), &[]), Some("x".to_owned()));
         assert_eq!(show_image_item(None, &[]), None);
     }

@@ -197,7 +197,6 @@ fn a_long_replys_deltas_redraw_nothing_once_both_bounds_are_reached() {
         delta(&mut a, "naïve  words\n");
         whole.push_str("naïve  words\n");
     }
-    // The same text as summarizing everything received in one go.
     let row = a.rows.iter().find_map(|r| match &r.kind {
         RowKind::Reply { text } => Some(text.clone()),
         _ => None,
@@ -206,7 +205,6 @@ fn a_long_replys_deltas_redraw_nothing_once_both_bounds_are_reached() {
     let kept = a.tracks[MAIN].last_reply.clone().expect("kept");
     assert!(kept.len() <= RESULT_MAX && whole.starts_with(&kept));
 
-    // Fill the last bytes a multi-byte character left, then nothing changes any more.
     delta(&mut a, "xxxx");
     let revision = a.revision;
     delta(&mut a, "more");
@@ -376,7 +374,6 @@ fn a_supervised_worker_forks_at_its_spawn_and_joins_where_it_is_waited_for() {
         Some(2),
     );
     a.apply_root(&done("s1", ItemStatus::Completed), Some(2));
-    // The worker's own stream: its ids are its own.
     a.apply_worker(
         w.as_str(),
         &started(
@@ -583,7 +580,6 @@ fn lanes_are_reused_once_a_branch_comes_back() {
     );
     let layout = a.layout();
     let forks: Vec<Option<usize>> = layout.rows.iter().map(|l| l.fork_to).collect();
-    // turn, phase, fork a→1, fork b→2, join a, phase, fork c reuses lane 1.
     assert_eq!(
         forks.iter().flatten().copied().collect::<Vec<_>>(),
         vec![1, 2, 1]
@@ -668,7 +664,6 @@ fn a_session_of_hundreds_of_actions_stays_a_few_rows() {
 #[test]
 fn every_agents_names_read_the_same() {
     let mut a = Activity::new();
-    // agy names its tools in `tool_name` and stores arguments JSON-encoded.
     a.apply_root(
         &started(
             "1",
@@ -678,7 +673,6 @@ fn every_agents_names_read_the_same() {
         ),
         None,
     );
-    // Codex runs commands through a shell wrapper.
     a.apply_root(
         &started(
             "2",
@@ -719,7 +713,6 @@ fn an_exited_worker_ends_its_branch() {
         None,
     );
     assert_eq!(a.tracks[1].state, TrackState::Ended(EndKind::Failed));
-    // A provider label for the worker's agent.
     let mut b = Activity::new();
     let mut snap = worker_snapshot("w_abcdefgh", WorkerState::Running);
     snap.name = None;
@@ -806,14 +799,12 @@ fn the_registry_names_a_worker_and_says_when_it_finished() {
     assert_eq!(a.tracks[t].agent.as_deref(), Some("Codex"));
     assert_eq!(a.tracks[t].activity.as_deref(), Some("Running the tests"));
     assert_eq!(a.tracks[t].state, TrackState::Running);
-    // A nested worker forks off its parent's branch.
     a.set_worker(
         &facts("w_two", Some("w_one"), WorkerState::Running),
         Some(2),
     );
     let nested = a.worker_track("w_two").expect("a branch");
     assert_eq!(a.tracks[nested].parent, Some(t));
-    // The same listing again changes nothing.
     let rev = a.revision;
     a.set_worker(&facts("w_one", None, WorkerState::Running), Some(3));
     assert_eq!(a.revision, rev);
@@ -855,7 +846,6 @@ fn a_workers_later_run_reusing_an_id_is_a_step_of_its_own() {
     }
     assert_eq!(a.steps.len(), 2, "each run's t1 is its own step");
     assert!(a.steps.iter().all(|s| s.status == StepStatus::Completed));
-    // A request keeps the id it is answered by.
     a.apply_worker_in("w_one", "1/r_b", &approval("q1".to_owned()), Some(4));
     assert_eq!(a.needs.len(), 1);
     assert_eq!(a.needs[0].request, "q1");
@@ -891,9 +881,7 @@ fn a_branch_working_again_never_shares_a_lane_taken_meanwhile() {
     prompt(&mut a, "u1", "Delegate");
     a.set_worker(&facts("w_one", None, WorkerState::Completed), Some(2));
     wait_for(&mut a, "wt1", json!({}));
-    // Another branch takes the lane w_one gave back.
     a.set_worker(&facts("w_two", None, WorkerState::Running), Some(3));
-    // w_one is told more and works again while w_two still runs.
     a.set_worker(&facts("w_one", None, WorkerState::Running), Some(4));
     a.apply_worker(
         "w_one",

@@ -1,21 +1,3 @@
-//! The composer: a GtkSourceView prompt with a typeahead popover.
-//!
-//! # Typeahead: a custom popover, not `GtkSourceCompletion`
-//!
-//! GtkSourceCompletion was the plan's first choice and was rejected after trying it on paper
-//! against what the composer needs:
-//! - its providers re-filter and re-sort proposals themselves, while ranking must be
-//!   `agent_core::commands` (T3's scoring, built-ins first, shadowing rules);
-//! - choosing a built-in must *run* it locally and never insert text, which fights the
-//!   proposal-activation model;
-//! - `@file` replies arrive asynchronously as `ControlResult` envelopes keyed by request id,
-//!   which needs the debounce and stale-reply cancellation done here anyway;
-//! - each provider and proposal is a GObject subclass, which is a lot of ceremony for a list.
-//!
-//! So the popover is a plain `gtk4::Popover` holding a `ListBox`, never taking focus from the
-//! text view, with all decisions (keys, insertion, stale replies) in the pure
-//! [`super::typeahead`] module.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Duration;
@@ -33,10 +15,9 @@ use sourceview5::prelude::*;
 use super::cards::{label, wrap_words};
 use super::typeahead::{apply_completion, Key, KeyOutcome, LatestRequest, Popup};
 
-/// Reads a thread's branch for a saved prompt's `{branch}`. Blocking: run off the main thread.
+/// Reads a thread's branch for a saved prompt's `{branch}`.
 pub type BranchReader = Box<dyn FnOnce() -> HeadBranch + Send + 'static>;
 
-/// Debounce for `@file` suggestions (a round trip to the agent CLI).
 const FILE_DEBOUNCE: Duration = Duration::from_millis(120);
 
 fn keys_pass_to_ime(preedit_active: bool, key: Key) -> bool {
@@ -51,8 +32,7 @@ fn reset_preedit(active: &Cell<bool>) {
     active.set(false);
 }
 
-/// Whether a pasted or dropped file is one the composer attaches, by its extension (its content
-/// is checked when it is taken in).
+/// Whether a pasted or dropped file is one the composer attaches, by its extension.
 pub fn looks_like_image(path: &std::path::Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
         matches!(
@@ -69,8 +49,7 @@ pub fn file_label(path: &std::path::Path) -> String {
         .unwrap_or_else(|| "The image".to_owned())
 }
 
-/// Per-thread prompt recall. The draft is held while browsing, so Down restores exactly what
-/// the user had typed before they pressed Up.
+/// Per-thread prompt recall.
 #[derive(Debug, Default)]
 struct PromptHistory {
     entries: Vec<String>,
@@ -155,26 +134,23 @@ pub enum Entry {
 
 /// What the composer asks of the view.
 pub trait ComposerHost {
-    /// Enter on a non-empty prompt (already trimmed). The host decides between a built-in and
-    /// sending it.
+    /// Enter on a non-empty prompt.
     fn submit(&self, text: &str);
     fn interrupt(&self);
-    /// Whether a turn is running (Esc interrupts, the button stops).
+    /// Whether a turn is running.
     fn running(&self) -> bool;
     /// A built-in was chosen from the popup.
     fn run_builtin(&self, name: &str);
     /// Candidates for a `/` or `$` trigger.
     fn command_items(&self, trigger: &Trigger) -> Vec<CompletionItem>;
-    /// Asks for `@` suggestions; `None` when the agent cannot answer them.
+    /// Asks for `@` suggestions.
     fn request_files(&self, query: &str) -> Option<String>;
     fn placeholder(&self) -> String;
     /// Pulls the most recently queued prompt out of the queue to allow editing, if any.
     fn pop_queued_prompt(&self) -> Option<String> {
         None
     }
-    /// Enter with images staged (or none): `false` keeps the text and images in the composer
-    /// (the agent cannot take them, or the message is a command). A host that takes no images
-    /// sends text alone and refuses the rest.
+    /// Submits the input when Enter is pressed with images staged.
     fn submit_input(&self, input: crate::chat::PromptInput) -> bool {
         if input.images.is_empty() {
             self.submit(&input.text);
@@ -183,21 +159,17 @@ pub trait ComposerHost {
             false
         }
     }
-    /// [`Self::pop_queued_prompt`] with the images it carried.
+    /// Pops the queued prompt with the images it carried.
     fn pop_queued_input(&self) -> Option<crate::chat::PromptInput> {
         self.pop_queued_prompt().map(crate::chat::PromptInput::text)
     }
-    /// The tray's fit warning for the current agent ("Antigravity can't take images."), if any.
+    /// The tray's fit warning for the current agent.
     fn image_note(&self) -> Option<String> {
         None
     }
-    /// A sentence for the user about the composer's images (a toast).
+    /// A sentence for the user about the composer's images.
     fn notify(&self, _text: &str) {}
-    /// A saved prompt was chosen: its text for this thread, placeholders filled, or `None` when
-    /// there is no such prompt any more. `draft` is the rest of the draft (where `{file}` looks
-    /// for an `@path`), `selection` the text selected in the composer, if any, and `branch`
-    /// what [`Self::saved_branch_reader`]'s reader found (`None`: none was asked for). Nothing
-    /// is sent: the composer puts the text in the draft.
+    /// A saved prompt was chosen.
     fn expand_saved(
         &self,
         _name: &str,
@@ -207,8 +179,7 @@ pub trait ComposerHost {
     ) -> Option<Resolved> {
         None
     }
-    /// How to read the branch for saved prompt `name`, when its text asks for `{branch}`. The
-    /// composer runs it off the main thread before it expands the prompt.
+    /// How to read the branch for saved prompt `name`, when its text asks for `{branch}`.
     fn saved_branch_reader(&self, _name: &str) -> Option<BranchReader> {
         None
     }
@@ -220,7 +191,6 @@ pub trait ComposerHost {
 
 pub struct Composer {
     root: gtk4::Box,
-    /// The images staged with the next message.
     tray: Rc<super::tray::Tray>,
     attach: gtk4::Button,
     view: sourceview5::View,
@@ -239,20 +209,15 @@ pub struct Composer {
     files: Rc<RefCell<LatestRequest>>,
     file_timer: Rc<RefCell<Option<glib::SourceId>>>,
     history: RefCell<PromptHistory>,
-    /// Suppresses re-triggering while the composer itself edits the buffer.
     editing: Cell<bool>,
     preedit_active: Cell<bool>,
     host: RefCell<Option<std::rc::Weak<dyn ComposerHost>>>,
-    /// This composer, for work that finishes after an await (the branch lookup).
     me: RefCell<std::rc::Weak<Self>>,
-    /// Bumped by each saved prompt chosen: a branch answer for an earlier one is dropped.
     saved_seq: Cell<u64>,
 }
 
 impl Composer {
     pub fn new() -> Rc<Self> {
-        // The tray (hidden while empty) over the row: attach, the field, Send.
-        // A landmark: F6 cycles to it, and a screen reader can jump to it.
         let root = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
             .spacing(6)
@@ -275,8 +240,6 @@ impl Composer {
 
         let buffer = sourceview5::Buffer::new(None);
         buffer.set_highlight_matching_brackets(false);
-        // Without the app's dark scheme, GtkSourceView's default draws its caret dark on our
-        // dark background, so there is no visible cursor (the CSS caret-color backs this up).
         super::cards::apply_scheme(&buffer);
         let view = sourceview5::View::with_buffer(&buffer);
         view.set_wrap_mode(gtk4::WrapMode::WordChar);
@@ -302,7 +265,6 @@ impl Composer {
         scroller.set_min_content_height(24);
         scroller.set_child(Some(&view));
         scroller.set_hexpand(true);
-        // Clip to the field's rounded corners (its tint is drawn by the view, see style.css).
         scroller.set_overflow(gtk4::Overflow::Hidden);
         scroller.add_css_class("composer-field");
 
@@ -371,7 +333,6 @@ impl Composer {
         popover.set_has_arrow(false);
         popover.set_can_focus(false);
         popover.set_position(gtk4::PositionType::Top);
-        // Left edge on the trigger rather than centred on it.
         popover.set_halign(gtk4::Align::Start);
         popover.add_css_class("typeahead");
         popover.set_child(Some(&pop_scroller));
@@ -430,7 +391,7 @@ impl Composer {
         self.view.clone().upcast()
     }
 
-    /// Whether the text view is its window's focus widget (tests).
+    /// Whether the text view is its window's focus widget.
     #[cfg(test)]
     pub fn is_focus(&self) -> bool {
         self.view.is_focus()
@@ -458,9 +419,7 @@ impl Composer {
         self.refresh_trigger();
     }
 
-    /// Puts a suggested reply in the box with the cursor after it, and focuses the box. Nothing
-    /// is sent. A draft already there is kept: the suggestion follows it after a space, so a
-    /// click never throws typing away.
+    /// Puts a suggested reply in the box with the cursor after it, and focuses the box.
     pub fn fill(&self, text: &str) {
         let draft = self.text();
         if draft.trim().is_empty() {
@@ -472,8 +431,7 @@ impl Composer {
         self.view.grab_focus();
     }
 
-    /// Appends `block` at the cursor, set apart from the text around it by a blank line, with the
-    /// cursor after it, and focuses the box. Nothing is sent.
+    /// Appends `block` at the cursor, set apart by a blank line, and focuses the box.
     pub fn insert_block(&self, block: &str) {
         let cursor = self.buffer.iter_at_mark(&self.buffer.get_insert());
         let before = self.buffer.text(&self.buffer.start_iter(), &cursor, false);
@@ -488,7 +446,7 @@ impl Composer {
         self.view.grab_focus();
     }
 
-    /// Whether the cursor sits after the last character (tests).
+    /// Whether the cursor sits after the last character.
     #[cfg(test)]
     pub fn cursor_at_end(&self) -> bool {
         self.buffer.cursor_position() == self.buffer.char_count()
@@ -508,8 +466,7 @@ impl Composer {
         self.history.borrow_mut().replace(entries);
     }
 
-    /// Send ⇄ stop. `stop_note` is what stopping does to this agent when it is more than ending
-    /// the turn (agy exits, and restarts on the next message).
+    /// Switches the composer between send and stop.
     pub fn set_running(&self, running: bool, stop_note: Option<&str>) {
         if running {
             self.send.set_icon_name("at-media-playback-stop-symbolic");
@@ -536,7 +493,6 @@ impl Composer {
 
     pub fn refresh_placeholder(&self) {
         if let Some(host) = self.host() {
-            // Only on a change: this runs after every batch of events.
             let text = if self.tray.is_empty() {
                 host.placeholder()
             } else {
@@ -551,8 +507,7 @@ impl Composer {
         self.refresh_accessibility();
     }
 
-    /// Keep the editable field's name stable, and expose its changing hint and completion
-    /// without moving keyboard focus out of the prompt.
+    /// Keeps the editable field's name stable and exposes its changing hint and completion.
     fn refresh_accessibility(&self) {
         let mut description = format!(
             "{} Enter sends; Shift+Enter adds a line.",
@@ -583,7 +538,7 @@ impl Composer {
         self.placeholder.text().to_string()
     }
 
-    /// Whether the send button is the stop button (tests).
+    /// Whether the send button is the stop button.
     #[cfg(test)]
     pub fn shows_stop(&self) -> bool {
         self.send.has_css_class("stop")
@@ -665,7 +620,6 @@ impl Composer {
         });
 
         let weak = Rc::downgrade(self);
-        // Weak: the popover holds this button, so a strong capture would keep both forever.
         let popover = self.send_popover.downgrade();
         self.ask_several_btn.connect_clicked(move |_| {
             if let Some(popover) = popover.upgrade() {
@@ -703,13 +657,11 @@ impl Composer {
             }
         });
 
-        // Losing focus (clicking elsewhere) closes the popup.
         let focus = gtk4::EventControllerFocus::new();
         let weak = Rc::downgrade(self);
         focus.connect_leave(move |_| {
             if let Some(c) = weak.upgrade() {
                 reset_preedit(&c.preedit_active);
-                // Deferred: a click on a popup row moves focus before it activates.
                 let weak = Rc::downgrade(&c);
                 glib::timeout_add_local_once(Duration::from_millis(150), move || {
                     if let Some(c) = weak.upgrade() {
@@ -741,8 +693,6 @@ impl Composer {
             || state.contains(gdk::ModifierType::SUPER_MASK)
             || state.contains(gdk::ModifierType::ALT_MASK);
         let modified = shift || ctrl || meta;
-        // BackSpace with nothing before the caret steps into the tray: the next BackSpace
-        // removes the image focused there, so nothing goes by surprise.
         if !modified
             && keyval == gdk::Key::BackSpace
             && self.buffer.char_count() == 0
@@ -845,20 +795,18 @@ impl Composer {
             host.submit_input(input);
             return;
         }
-        // With images, the composer empties only once the host took them: refused, the text and
-        // images stay to be edited or sent elsewhere.
         if host.submit_input(input) {
             self.clear();
             self.tray.clear();
         }
     }
 
-    /// Takes an image in for the next message (a drop on the thread, a paste).
+    /// Takes an image in for the next message.
     pub fn add_image(&self, source: crate::attachments::Source, what: String) {
         self.tray.add(source, what);
     }
 
-    /// Tells the user something about the composer's images (a toast, through the host).
+    /// Tells the user something about the composer's images.
     pub fn notify_host(&self, text: &str) {
         if let Some(host) = self.host() {
             host.notify(text);
@@ -893,7 +841,7 @@ impl Composer {
         let weak = Rc::downgrade(self);
         glib::spawn_future_local(async move {
             let Ok(files) = dialog.open_multiple_future(window.as_ref()).await else {
-                return; // Cancelled.
+                return;
             };
             let Some(composer) = weak.upgrade() else {
                 return;
@@ -910,9 +858,7 @@ impl Composer {
         });
     }
 
-    /// Ctrl+V: a text paste stays a text paste, as it always was. A list of image files (copied
-    /// in a file manager) attaches them, and a bare image (a screenshot tool, "Copy Image")
-    /// attaches it. True when the paste was taken as images.
+    /// Ctrl+V: a text paste stays a text paste, as it always was.
     fn paste_images(self: &Rc<Self>) -> bool {
         let clipboard = self.view.clipboard();
         let formats = clipboard.formats();
@@ -937,7 +883,6 @@ impl Composer {
                         composer.add_image(crate::attachments::Source::File(path), what);
                     }
                 } else {
-                    // Not all images: paste what a text paste would have.
                     let text: Vec<String> = paths
                         .iter()
                         .map(|p| p.to_string_lossy().into_owned())
@@ -977,7 +922,6 @@ impl Composer {
     fn cursor_offset(&self) -> (String, usize) {
         let text = self.text();
         let iter = self.buffer.iter_at_mark(&self.buffer.get_insert());
-        // Char offset → byte offset.
         let chars = usize::try_from(iter.offset()).unwrap_or(0);
         let byte = text
             .char_indices()
@@ -1028,7 +972,6 @@ impl Composer {
                 self.show_entries(entries, &token);
             }
             TriggerKind::File => {
-                // Debounced: each keystroke restarts the timer and drops the in-flight reply.
                 self.files.borrow_mut().cancel();
                 self.cancel_file_timer();
                 let query = trigger.query;
@@ -1036,7 +979,6 @@ impl Composer {
                 let files = Rc::downgrade(&self.files);
                 let timer = Rc::downgrade(&self.file_timer);
                 let id = glib::timeout_add_local_once(FILE_DEBOUNCE, move || {
-                    // The source is spent: forget its id so nothing removes it twice.
                     if let Some(timer) = timer.upgrade() {
                         timer.borrow_mut().take();
                     }
@@ -1057,7 +999,7 @@ impl Composer {
         }
     }
 
-    /// A `ControlResult` for an `@file` request. Returns whether it was ours.
+    /// A `ControlResult` for an `@file` request.
     pub fn file_reply(&self, request: &str, files: Vec<String>) -> bool {
         if !self.files.borrow_mut().accept(request) {
             return false;
@@ -1115,8 +1057,6 @@ impl Composer {
     }
 
     fn place_popover(&self) {
-        // A fixed 480 px popup overflowed small windows. Its labels can shrink (their complete
-        // text is still exposed accessibly); cap the list by the actual window allocation.
         let available = self
             .view
             .root()
@@ -1150,7 +1090,6 @@ impl Composer {
                     row.upcast_ref(),
                 )]);
             self.refresh_accessibility();
-            // Keep the selected row in view without moving focus off the text view.
             if let Some(bounds) = row.compute_bounds(&self.list) {
                 let adj = self.pop_scroller.vadjustment();
                 let (y, h) = (f64::from(bounds.y()), f64::from(bounds.height()));
@@ -1187,7 +1126,6 @@ impl Composer {
                 let builtin = builtins().iter().find(|b| b.name == item.name);
                 match builtin {
                     Some(b) if super::typeahead::runs_immediately(b) => {
-                        // Run locally; the typed trigger goes away.
                         let (new, cursor) = apply_completion(&text, trigger.range, "");
                         self.replace(&new, cursor);
                         if let Some(host) = self.host() {
@@ -1195,7 +1133,6 @@ impl Composer {
                         }
                     }
                     _ => {
-                        // Needs an argument: complete the name and let the user type it.
                         let (new, cursor) =
                             apply_completion(&text, trigger.range, &item.insert_text);
                         self.replace(&new, cursor);
@@ -1217,12 +1154,7 @@ impl Composer {
         }
     }
 
-    /// Puts saved prompt `name`'s text where its `/name` was typed (`range` of `text`), with the
-    /// first placeholder left to fill selected, else the cursor after the text. Never submits.
-    ///
-    /// A prompt that asks for `{branch}` waits for the branch, read off the main thread: the
-    /// typed `/name` stays until the answer comes, and the answer is used only if the draft is
-    /// still exactly `text` and no other saved prompt was chosen meanwhile.
+    /// Puts saved prompt `name`'s text where its `/name` was typed.
     fn expand_saved(&self, name: &str, text: &str, range: std::ops::Range<usize>) {
         let Some(host) = self.host() else {
             return;
@@ -1294,7 +1226,7 @@ impl Composer {
         (!text.is_empty()).then_some(text)
     }
 
-    /// Selects the byte range `range` of `text` (the buffer's text).
+    /// Selects the byte range `range` of `text`.
     fn select_bytes(&self, text: &str, range: std::ops::Range<usize>) {
         let chars = |byte: usize| {
             text.get(..byte)
@@ -1376,8 +1308,7 @@ fn entry_description(entry: &Entry) -> String {
     }
 }
 
-/// Candidates for a `/` or `$` trigger (wraps `completion_items_with` so the host stays small).
-/// `saved` are the saved prompts offered in this thread, as items.
+/// Candidates for a `/` or `$` trigger.
 pub fn items_for(
     trigger: &Trigger,
     commands: &[agent_core::event::AgentCommand],
@@ -1387,10 +1318,7 @@ pub fn items_for(
     completion_items_with(builtins(), commands, saved, caps, trigger)
 }
 
-/// `block` as it goes into a draft between `before` and `after` (the text either side of the
-/// cursor): a blank line apart from any text before it, and from any text after it, counting the
-/// newlines already there. With nothing after it, one newline ends it so typing starts on a new
-/// line.
+/// Returns `block` as it goes into a draft between `before` and `after`.
 fn block_with_separators(before: &str, block: &str, after: &str) -> String {
     let newlines = |s: &str, from_end: bool| -> usize {
         let it: Box<dyn Iterator<Item = char>> = if from_end {
@@ -1439,7 +1367,6 @@ pub(super) mod tests {
             window.set_child(Some(composer.widget()));
             window.present();
             crate::testutil::settle(ctx);
-            // As the view does: GtkTextView's own dispose never lets go of the typeahead.
             composer.dispose();
             assert_eq!(
                 Rc::strong_count(&composer),
@@ -1571,11 +1498,8 @@ pub(super) mod tests {
         running: Cell<bool>,
         interrupts: Cell<usize>,
         submitted: RefCell<Vec<String>>,
-        /// A saved prompt the typeahead offers: name and body.
         saved: RefCell<Option<(String, String)>>,
-        /// The draft and selection `expand_saved` was given.
         expanded_with: RefCell<Option<(String, Option<String>)>>,
-        /// Where the next `{branch}` answer comes from: the test sends it when it chooses.
         branch: RefCell<Option<std::sync::mpsc::Receiver<HeadBranch>>>,
     }
 
@@ -1658,12 +1582,10 @@ pub(super) mod tests {
         let host_trait: Rc<dyn ComposerHost> = host.clone();
         let composer = Composer::new();
         composer.set_host(Rc::downgrade(&host_trait));
-        // The popup is a popover: it needs a window to open in.
         let window = gtk4::Window::new();
         window.set_child(Some(composer.widget()));
         window.present();
 
-        // Typing `/rev` lists the saved prompt under its badge.
         composer.set_text("/rev @src/a.rs");
         let at = composer.buffer.iter_at_offset(4);
         composer.buffer.place_cursor(&at);
@@ -1675,7 +1597,6 @@ pub(super) mod tests {
         assert!(entry_description(&entries[index]).starts_with("Saved prompt /review"));
 
         composer.accept(index);
-        // The `/rev` token became the text; the rest of the draft stays and fed `{file}`.
         assert_eq!(
             composer.text(),
             "Review src/a.rs in /w on {branch}, then {selection} @src/a.rs"
@@ -1687,7 +1608,6 @@ pub(super) mod tests {
                 .map(|(d, _)| d.as_str()),
             Some(" @src/a.rs")
         );
-        // Nothing went to the agent, and the first placeholder to fill is selected.
         assert!(host.submitted.borrow().is_empty());
         assert_eq!(composer.selected_text().as_deref(), Some("{branch}"));
         composer.dispose();
@@ -1722,7 +1642,6 @@ pub(super) mod tests {
             composer.accept(index);
         };
 
-        // The typed `/rel` stays until the branch is read, then the answer fills it.
         let (send, answer) = std::sync::mpsc::channel();
         *host.branch.borrow_mut() = Some(answer);
         choose(&composer);
@@ -1731,8 +1650,6 @@ pub(super) mod tests {
             .expect("send");
         assert!(crate::testutil::pump_until(&ctx, 10, || composer.text() == "Notes for feat/x"));
 
-        // The prompt was chosen again while the first read was still out: the first answer,
-        // arriving late into the very same draft, is dropped; the second one fills it.
         let (first_send, first) = std::sync::mpsc::channel();
         *host.branch.borrow_mut() = Some(first);
         choose(&composer);
@@ -1752,7 +1669,6 @@ pub(super) mod tests {
             .expect("send");
         assert!(crate::testutil::pump_until(&ctx, 10, || composer.text() == "Notes for fresh"));
 
-        // The user typed meanwhile: the answer, arriving late, changes nothing.
         let (send, answer) = std::sync::mpsc::channel();
         *host.branch.borrow_mut() = Some(answer);
         choose(&composer);
@@ -1760,7 +1676,6 @@ pub(super) mod tests {
         send.send(HeadBranch::Branch("late".into())).expect("send");
         assert!(!crate::testutil::pump_until(&ctx, 1, || composer.text() != "something else"));
 
-        // A detached HEAD (or no repository): `{branch}` is left in place, selected to fill.
         let (send, answer) = std::sync::mpsc::channel();
         *host.branch.borrow_mut() = Some(answer);
         choose(&composer);
@@ -1775,8 +1690,7 @@ pub(super) mod tests {
         window.destroy();
     }
 
-    /// Runs on the window smoke test's GTK thread. Exercise the actual button callback: a
-    /// non-empty draft previously made the visually labelled Stop button submit another turn.
+    /// Runs on the window smoke test's GTK thread.
     pub(crate) fn stop_preserves_a_draft_and_completions_stay_in_the_field() {
         let host = Rc::new(Host::default());
         host.running.set(true);

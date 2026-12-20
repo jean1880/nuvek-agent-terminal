@@ -1,10 +1,3 @@
-//! "Commit…" in a diff panel: the ticked files committed in one step through the user's own git,
-//! after a dialog that shows the branch, what stays staged, the message and the exact commands.
-//!
-//! The commit itself is `agent_kit::commit`, run off the main thread. Drafting a message is a
-//! prompt put in the thread's composer for the user to review and send: no side request, so no
-//! new process, credential or model ever sees the diff.
-
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use agent_core::commit_message::{self, MessageCheck};
@@ -17,7 +10,6 @@ use super::threads::{off_main, store_job};
 use super::{present_message_over, AgentTerminalWindow};
 use crate::window::diff_panel::{CommitAsk, DiffPanel};
 
-/// At most this many files are named in the dialog; the rest are counted.
 const LISTED_FILES: usize = 12;
 const REPLY_LIMIT: usize = 2_000;
 const EVENT_LIMIT: usize = 10_000;
@@ -60,8 +52,6 @@ fn draft_reply(
         if *seq <= user.first_seq {
             continue;
         }
-        // A message queued during another turn predates that turn's end. Its next reply may
-        // belong to an earlier queued message, so its turn cannot be identified safely here.
         if started.is_none()
             && completion.is_none()
             && matches!(env.event, Event::TurnCompleted { .. })
@@ -130,8 +120,7 @@ fn last_seq(store: &agent_kit::store::Store, thread: &str) -> agent_kit::store::
         .map_or(0, |(seq, _)| *seq))
 }
 
-/// Every path `ask` commits (whole files, renames' old paths, and partial-hunk files), each once
-/// and in the diff's order.
+/// Returns every path `ask` commits, each once in the diff's order.
 pub(super) fn ask_paths(ask: &CommitAsk) -> Vec<String> {
     let mut paths: Vec<String> = Vec::new();
     for path in ask
@@ -147,7 +136,7 @@ pub(super) fn ask_paths(ask: &CommitAsk) -> Vec<String> {
     paths
 }
 
-/// Whole-file paths `ask` commits, renames' old paths included, each once and in the diff's order.
+/// Returns the whole-file paths `ask` commits.
 pub(super) fn whole_paths(ask: &CommitAsk) -> Vec<String> {
     let mut paths: Vec<String> = Vec::new();
     for path in ask.files.iter().flat_map(|f| f.paths()) {
@@ -158,7 +147,7 @@ pub(super) fn whole_paths(ask: &CommitAsk) -> Vec<String> {
     paths
 }
 
-/// The dialog's file list: the chosen files (whole and partial-hunk), the first [`LISTED_FILES`] named.
+/// Returns the dialog's file list.
 fn file_lines(ask: &CommitAsk) -> String {
     let entries = ask
         .files
@@ -181,7 +170,7 @@ fn file_lines(ask: &CommitAsk) -> String {
     lines.join("\n")
 }
 
-/// What the dialog says about where the commit goes, what it leaves out and what stays staged.
+/// Returns what the dialog says about where the commit goes.
 pub(super) fn context_lines(ctx: &CommitContext, ask: &CommitAsk) -> Vec<String> {
     let mut lines = Vec::new();
     let chosen = ask.files.len() + ask.patches.len();
@@ -234,9 +223,7 @@ pub(super) fn check_words(check: &MessageCheck) -> String {
     words.join(" ")
 }
 
-/// The commands a commit runs, as the confirmation shows them, built from the very argument
-/// lists the commit runs. Everything but the message depends on the paths alone, so it is
-/// written once; each keystroke only quotes the message.
+/// The commands a commit runs, as the confirmation shows them.
 pub(super) struct ShownCommit {
     before_commit: Vec<String>,
     before_message: String,
@@ -339,9 +326,7 @@ pub(super) struct CommitDialog {
     pub reply_hint: gtk4::Label,
 }
 
-/// Builds the dialog for committing `ask` with `ctx`, its message box holding `draft`. Commit is
-/// on only while the message is not empty; the commands follow the message as it is typed.
-/// `can_draft`: the tab is a thread, so "Draft Message" is offered.
+/// Builds the dialog for committing `ask` with `ctx`.
 pub(super) fn commit_dialog(
     ctx: &CommitContext,
     ask: &CommitAsk,
@@ -560,9 +545,7 @@ fn connect_reply_button(
 }
 
 impl AgentTerminalWindow {
-    /// "Commit…" in the diff panel behind `panel_root`: reads the repository off the main thread,
-    /// then asks with the dialog. Too many files, a half-done merge or rebase, or a repository
-    /// that cannot be read, is said instead. The panel's button stays off until one or the other.
+    /// Opens the commit dialog for the diff panel behind `panel_root`.
     pub(super) fn commit_from_panel(&self, panel_root: &gtk4::Box, ask: CommitAsk) {
         let Some((page, panel, view, thread)) = self.tab_by_panel(panel_root, |t| {
             (
@@ -652,7 +635,6 @@ impl AgentTerminalWindow {
             let obj = obj.downgrade();
             parts.dialog.connect_response(None, move |_, response| {
                 let text = text_of(&message);
-                // Kept whatever the answer: a commit that works clears it.
                 panel.set_commit_draft(&text);
                 let Some(obj) = obj.upgrade() else { return };
                 match response {
@@ -689,8 +671,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Commits `request` in `repo`, asking once more first when its message looks like it holds
-    /// a secret (it is committed as typed, never masked).
+    /// Commits `request` in `repo`, confirming first when the message looks like a secret.
     fn confirm_and_commit(
         &self,
         page: &adw::TabPage,
@@ -1030,7 +1011,6 @@ pub(super) mod tests {
                 paths: paths.clone(),
                 expected: ctx(None, &[]).expected(),
             };
-            // Exactly the argument lists the commit runs, written as a shell would read them.
             assert_eq!(
                 shown.text(message),
                 format!(
@@ -1082,8 +1062,7 @@ pub(super) mod tests {
             .any(|l| l == "Unselected hunks stay unstaged in your working tree."));
     }
 
-    /// GTK: run from the window's construction test. Commit is off while the message is empty
-    /// and the commands follow what is typed; the draft comes back; the branch warning shows.
+    /// Tests that the commit dialog follows its message.
     pub(crate) fn the_commit_dialog_follows_its_message() {
         let a = ask(&[("a.rs", None)], 1);
         let paths = whole_paths(&a);

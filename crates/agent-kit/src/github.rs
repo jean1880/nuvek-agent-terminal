@@ -1,28 +1,7 @@
-//! Opening a pull request: where the current branch would go on GitHub, whether it has been
-//! pushed, and the push itself.
-//!
-//! The app makes no request to GitHub. [`PrState::compare_url`] is GitHub's own "compare" page
-//! for the branch, built from the remote's URL and handed to the browser, where the pull request
-//! is written. The one network operation here is [`push_branch`], a plain `git push` (never
-//! forced) that runs only when the user confirms it.
-//!
-//! Ceilings:
-//! - The pull request opens on the repository of the branch's push remote. A fork workflow
-//!   (push to `origin`, open against `upstream`) gets the fork's own compare page, where GitHub
-//!   offers to switch the base repository.
-//! - The base is read from remote-tracking refs, never from the network. When a remote has no
-//!   `HEAD` and no `main`/`master` ref, it stays unknown and only the destination rules (never a
-//!   differently named branch) protect it. A repository reached by two different SSH host aliases
-//!   reads as two repositories, so its push state is `Unknown` and a default-named branch is
-//!   refused.
-//! - Only `github.com`, GitHub Enterprise Cloud (`*.ghe.com`) and hosts named `github.*` are
-//!   recognised. An SSH host alias (`github-work:o/r`) is not read through `~/.ssh/config`.
-
 use std::path::Path;
 
 use crate::git::{git_output, git_raw, QUERY_TIMEOUT_SECS};
 
-/// How long a push may take before it is given up on.
 pub const PUSH_TIMEOUT_SECS: u64 = 120;
 
 /// A repository on a GitHub host.
@@ -34,7 +13,7 @@ pub struct GithubRepo {
 }
 
 impl GithubRepo {
-    /// `owner/name`.
+    /// Returns `owner/name`.
     pub fn slug(&self) -> String {
         format!("{}/{}", self.owner, self.name)
     }
@@ -60,9 +39,7 @@ fn host_ok(host: &str) -> bool {
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '.')))
 }
 
-/// Reads a remote URL as a GitHub repository: `https://github.com/o/r(.git)`,
-/// `ssh://git@github.com[:port]/o/r.git`, `git@github.com:o/r.git` or `git://github.com/o/r`.
-/// Any user, password or token in the URL is dropped, never carried into what is built from it.
+/// Reads a remote URL as a GitHub repository.
 pub fn parse_remote(url: &str) -> Option<GithubRepo> {
     let url = url.trim();
     let (authority, path) = if let Some((scheme, rest)) = url.split_once("://") {
@@ -71,7 +48,6 @@ pub fn parse_remote(url: &str) -> Option<GithubRepo> {
         }
         rest.split_once('/')?
     } else {
-        // scp-like: `[user@]host:owner/repo`.
         let (authority, path) = url.split_once(':')?;
         if authority.contains('/') {
             return None;
@@ -96,7 +72,7 @@ pub fn parse_remote(url: &str) -> Option<GithubRepo> {
     })
 }
 
-/// Percent-encodes a branch name for a URL path: everything but unreserved characters and `/`.
+/// Percent-encodes a branch name for a URL path.
 fn encode_ref(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for b in name.bytes() {
@@ -109,8 +85,7 @@ fn encode_ref(name: &str) -> String {
     out
 }
 
-/// GitHub's page for opening a pull request from `head` into `base` (the repository's default
-/// branch when `None`).
+/// Builds GitHub's page for opening a pull request from `head` into `base`.
 pub fn compare_url(repo: &GithubRepo, base: Option<&str>, head: &str) -> String {
     let range = match base {
         Some(base) => format!("{}...{}", encode_ref(base), encode_ref(head)),
@@ -125,18 +100,13 @@ pub fn compare_url(repo: &GithubRepo, base: Option<&str>, head: &str) -> String 
 /// Whether the branch is on the remote as it is here.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PushState {
-    /// It has no upstream: never pushed, or pushed without `-u`.
     NoUpstream,
-    /// The upstream has every commit.
     UpToDate,
-    /// This many commits are not on the upstream yet.
     Ahead(u32),
-    /// What the push target holds cannot be read from here (a different push repository, or a
-    /// target never fetched): it may need pushing.
     Unknown,
 }
 
-/// A remote setting shown to the user, without the user, password or token of a URL.
+/// Returns a remote setting without the user, password or token of a URL.
 fn without_userinfo(value: &str) -> String {
     match value.split_once("://") {
         Some((scheme, rest)) => {
@@ -155,18 +125,12 @@ fn without_userinfo(value: &str) -> String {
 /// What opening a pull request for a tab's repository would involve.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PrState {
-    /// The branch checked out.
     pub branch: String,
-    /// The remote it pushes to.
     pub remote: String,
-    /// Its name on that remote (the upstream's, else the same as here).
     pub remote_branch: String,
-    /// The branch a pull request would go into, when the remote names its default.
     pub base: Option<String>,
-    /// The remote's repository, when it is on GitHub.
     pub github: Option<GithubRepo>,
     pub push: PushState,
-    /// Changes not committed yet (they are not part of a pull request).
     pub uncommitted: bool,
 }
 
@@ -178,14 +142,12 @@ impl PrState {
             .map(|repo| compare_url(repo, self.base.as_deref(), &self.remote_branch))
     }
 
-    /// Whether the branch must be pushed before its pull request shows every commit.
+    /// Returns whether the branch must be pushed before its pull request shows every commit.
     pub fn needs_push(&self) -> bool {
         self.push != PushState::UpToDate
     }
 
-    /// Whether the push destination is the branch pull requests go into. The base is read from
-    /// the push remote's repository (and is unknown when that differs from the fetch one), so
-    /// equal names are the same branch of the same repository.
+    /// Returns whether the push destination is the branch pull requests go into.
     pub fn on_base(&self) -> bool {
         self.base.as_deref() == Some(self.remote_branch.as_str())
     }
@@ -195,7 +157,6 @@ impl PrState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrOutcome {
     Ready(PrState),
-    /// A sentence for the button's tooltip.
     Unavailable(String),
 }
 
@@ -205,8 +166,7 @@ fn line(dir: &Path, args: &[&str]) -> Option<String> {
     (out.status.success() && !text.is_empty()).then_some(text)
 }
 
-/// Reads, in `dir`'s repository, what opening a pull request would involve. Blocking: run it off
-/// the main thread. Reads only; never fetches.
+/// Reads what opening a pull request from `dir`'s repository would involve.
 pub fn pr_state(dir: &Path) -> Result<PrOutcome, String> {
     let Some(repo) = crate::git::discover(dir)? else {
         return Ok(PrOutcome::Unavailable(
@@ -227,10 +187,6 @@ pub fn pr_state(dir: &Path) -> Result<PrOutcome, String> {
     let remotes: Vec<String> = line(top, &["remote"])
         .map(|r| r.lines().map(str::to_owned).collect())
         .unwrap_or_default();
-    // git's own order: branch.<b>.pushRemote, remote.pushDefault, branch.<b>.remote, origin.
-    // A configured push remote that is not a remote's name (a URL, say) is never replaced by
-    // another repository.
-    // Only the setting that wins is checked: an invalid default does not disable a valid branch one.
     let configured_push = [
         format!("branch.{branch}.pushRemote"),
         "remote.pushDefault".to_owned(),
@@ -262,15 +218,12 @@ pub fn pr_state(dir: &Path) -> Result<PrOutcome, String> {
         ));
     };
     let fetch_url = line(top, &["remote", "get-url", "--", &remote]);
-    // A push goes to every push URL, so all of them are read.
     let push_urls: Vec<String> = line(
         top,
         &["remote", "get-url", "--push", "--all", "--", &remote],
     )
     .map(|u| u.lines().map(str::to_owned).collect())
     .unwrap_or_default();
-    // Remote-tracking refs describe the fetch repository; they say nothing of a different push
-    // one. The same repository over another scheme (https fetch, ssh push) is not a different one.
     let fetch_identity = fetch_url.as_deref().map(repo_identity);
     let push_elsewhere = push_urls.len() > 1
         || push_urls
@@ -278,7 +231,6 @@ pub fn pr_state(dir: &Path) -> Result<PrOutcome, String> {
             .is_some_and(|p| Some(repo_identity(p)) != fetch_identity);
     let github = parse_remote(push_urls.first().or(fetch_url.as_ref()).map_or("", |s| s));
 
-    // The upstream's branch, read from the config exactly (never by splitting `origin/a/b`).
     let upstream_branch = if tracked_remote.as_deref() == Some(remote.as_str()) {
         line(top, &["config", "--get", &format!("branch.{branch}.merge")])
             .and_then(|m| m.strip_prefix("refs/heads/").map(str::to_owned))
@@ -312,12 +264,8 @@ pub fn pr_state(dir: &Path) -> Result<PrOutcome, String> {
             .is_some()
         })
     });
-    // The remote-tracking refs describe the fetch repository: when the push goes elsewhere, the
-    // base read from them is not the push repository's, so it is unknown.
     let fetch_base = base.clone();
     let base = if push_elsewhere { None } else { base };
-    // With the push repository's base unknown, a branch that is, or is named like, a default
-    // branch could be pushed straight onto it. No request is made to find out.
     if push_elsewhere
         && (fetch_base.as_deref() == Some(branch.as_str())
             || ["main", "master", "trunk", "develop"].contains(&branch.as_str()))
@@ -326,17 +274,9 @@ pub fn pr_state(dir: &Path) -> Result<PrOutcome, String> {
             "Can't tell this repository's base branch; push from a feature branch".to_owned(),
         ));
     }
-    // The upstream names the remote branch only when git's push would follow it, and never when
-    // that is the base branch of a feature branch: `checkout -b feat origin/main` tracks main.
     let remote_branch = upstream_branch
-        .filter(|u| {
-            // A differently named destination needs a known base that it is not.
-            follows_upstream && (*u == branch || base.as_deref().is_some_and(|b| b != u))
-        })
+        .filter(|u| follows_upstream && (*u == branch || base.as_deref().is_some_and(|b| b != u)))
         .unwrap_or_else(|| branch.clone());
-    // Whether the push target has every commit, judged by its own remote-tracking ref.
-    // A different push repository, or a tracked branch whose push target was never fetched, cannot
-    // be judged from here: `Unknown`. A branch with neither upstream nor target is `NoUpstream`.
     let tracked = line(top, &["config", "--get", &format!("branch.{branch}.merge")]).is_some();
     let push = if push_elsewhere {
         PushState::Unknown
@@ -369,9 +309,7 @@ pub fn pr_state(dir: &Path) -> Result<PrOutcome, String> {
     }))
 }
 
-/// The arguments of the `git` command [`push_branch`] runs, and the one a confirmation shows:
-/// never forced, with the fully qualified refspec. Only a branch with no upstream gets one
-/// (`pr_state` reports a tracked branch as `Unknown`).
+/// Builds the arguments of the `git` command that pushes the branch.
 pub fn push_args(state: &PrState) -> Vec<String> {
     let mut args = vec!["push".to_owned()];
     if state.push == PushState::NoUpstream {
@@ -385,8 +323,7 @@ pub fn push_args(state: &PrState) -> Vec<String> {
     args
 }
 
-/// A repository's identity from its URL: `host/owner/name` for a GitHub one, whatever the scheme
-/// (https, ssh, scp-style) or `.git` suffix; the trimmed URL otherwise.
+/// Returns a repository's identity from its URL.
 fn repo_identity(url: &str) -> String {
     match parse_remote(url) {
         Some(r) => format!("{}/{}", r.host, r.slug()).to_ascii_lowercase(),
@@ -394,9 +331,7 @@ fn repo_identity(url: &str) -> String {
     }
 }
 
-/// Pushes `state`'s branch to its remote, never forced. A branch with no upstream gets one
-/// (`--set-upstream`); one with an upstream pushes to it. Blocking. Git's own message on failure,
-/// with anything secret-shaped in it masked.
+/// Pushes `state`'s branch to its remote.
 pub fn push_branch(dir: &Path, state: &PrState) -> Result<(), String> {
     for (name, what) in [
         (&state.remote, "remote name"),
@@ -608,7 +543,6 @@ mod tests {
             let s = ready(&work);
             assert_eq!(
                 s.compare_url().as_deref(),
-                // The fetch repository's base is not this repository's: GitHub picks its default.
                 Some("https://github.com/o/r/compare/feat/y?expand=1")
             );
         }
@@ -727,7 +661,6 @@ mod tests {
             let other = tmp.path().join("release.git");
             fs::create_dir_all(&other).unwrap();
             sh(&other, &["init", "-q", "--bare"]);
-            // `git remote add` refuses the name, but a hand-edited config can hold it.
             sh(
                 &work,
                 &[

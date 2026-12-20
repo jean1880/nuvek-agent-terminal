@@ -1,10 +1,3 @@
-//! Worktree leases for `isolated_worktree` children. Every function here blocks
-//! (git): run it in `gio::spawn_blocking`.
-//!
-//! The AGENTS.md worktree rules hold: names reaching git never start with `-` (agent-kit's
-//! prechecks) and paths follow `--`; a worktree is removed only when clean, never forced, never
-//! with a tab open in it, and its branch is never deleted.
-
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
@@ -20,7 +13,6 @@ pub(crate) struct LeasePlan {
     pub base_commit: String,
     pub branch: String,
     pub path: PathBuf,
-    /// The caller's tree had uncommitted changes (receipt warning `parent_changes_absent`).
     pub dirty_parent: bool,
 }
 
@@ -47,13 +39,12 @@ fn untrusted(message: impl Into<String>) -> ToolError {
     ToolError::new(ErrorCode::WorkspaceUntrusted, message)
 }
 
-/// The branch a worker's lease is on.
+/// Returns the branch a worker's lease is on.
 fn lease_branch(worker: &WorkerId) -> String {
     format!("agent-terminal/{worker}")
 }
 
-/// Whether `path` (absolute, no `..`) reaches no symlink: the canonical form of its longest
-/// existing ancestor is that ancestor itself.
+/// Returns whether `path` reaches no symlink.
 fn no_symlink_component(path: &Path) -> bool {
     if !path.is_absolute() || path.components().any(|c| c == Component::ParentDir) {
         return false;
@@ -67,14 +58,12 @@ fn no_symlink_component(path: &Path) -> bool {
     }
 }
 
-/// A worktree path that would put the child where the sensitive-file list applies (inside a
-/// `.git`, an agent config directory, …).
+/// Returns whether a worktree path falls where the sensitive-file list applies.
 fn sensitive_location(path: &Path) -> bool {
     crate::tool_policy::sensitive_anywhere(path, None)
 }
 
-/// Physical containment: the worktree is neither inside the source tree nor holds it, has no
-/// symlink on its path, and is in no sensitive location.
+/// Checks the worktree's physical location against the source tree.
 fn check_location(source: &Path, path: &Path) -> Result<(), ToolError> {
     if !no_symlink_component(path) {
         return Err(untrusted("the worktree path goes through a symlink"));
@@ -90,8 +79,7 @@ fn check_location(source: &Path, path: &Path) -> Result<(), ToolError> {
     Ok(())
 }
 
-/// Whether `tree` has uncommitted or untracked changes (ignored files do not count: they never
-/// reach the child either way). A tree git cannot read is reported as changed.
+/// Returns whether `tree` has uncommitted or untracked changes.
 fn has_changes(tree: &Path) -> bool {
     git_raw(
         tree,
@@ -112,8 +100,7 @@ fn head_of(tree: &Path) -> Result<String, String> {
     .map(|out| String::from_utf8_lossy(&out).trim().to_owned())
 }
 
-/// At acceptance: the source repository (the caller's main working tree), the explicit committed
-/// base, the branch `agent-terminal/<worker>` (unused and valid) and the default worktree path.
+/// Plans a lease from the source repository, base commit, branch and path.
 pub(crate) fn plan_lease(
     caller_tree: &Path,
     base: &str,
@@ -125,7 +112,6 @@ pub(crate) fn plan_lease(
     let main = worktree::main_toplevel(&caller).map_err(unsupported)?;
     let source_repo = std::fs::canonicalize(&main)
         .map_err(|e| unsupported(format!("cannot resolve the repository: {e}")))?;
-    // Resolved in the caller's own tree, so `HEAD` is the caller's HEAD.
     let base_commit = worktree::resolve_base(&caller, base)
         .map_err(|e| ToolError::invalid("base", "not_a_commit").with_detail("reason", e))?;
     let branch = lease_branch(worker);
@@ -141,10 +127,7 @@ pub(crate) fn plan_lease(
     })
 }
 
-/// Creates the planned worktree on its new branch at the base commit, then proves it: canonical,
-/// no symlink on the way, outside the source tree, `HEAD == base_commit`, on its branch. A
-/// worktree that fails the proof after creation is never removed: the error carries its path
-/// (`retained_worktree`) and branch so the UI can show it as retained work.
+/// Creates the planned worktree and proves it.
 pub(crate) fn create_lease(plan: &LeasePlan) -> Result<WorktreeLease, ToolError> {
     check_location(&plan.source_repo, &plan.path)?;
     worktree::add(
@@ -166,8 +149,6 @@ pub(crate) fn create_lease(plan: &LeasePlan) -> Result<WorktreeLease, ToolError>
         Err(e) => Err(untrusted(e)),
     });
     if let Err(e) = proven {
-        // Never removed: an unproven worktree may hold output a checkout hook made (ignored files
-        // included), and its identity is in doubt. It is kept and reported as retained work.
         tracing::warn!(
             reason = %e.message,
             path = %lease.worktree.display(),
@@ -183,8 +164,7 @@ pub(crate) fn create_lease(plan: &LeasePlan) -> Result<WorktreeLease, ToolError>
     Ok(lease)
 }
 
-/// Before every relaunch: the worktree is still a real directory at its canonical path, still a
-/// linked worktree of the source repository, still on its branch, and still where it may be.
+/// Verifies a lease's worktree before a relaunch.
 pub(crate) fn verify_lease(lease: &WorktreeLease) -> Result<(), ToolError> {
     let meta = std::fs::symlink_metadata(&lease.worktree)
         .map_err(|e| untrusted(format!("the worktree is gone: {e}")))?;
@@ -197,8 +177,6 @@ pub(crate) fn verify_lease(lease: &WorktreeLease) -> Result<(), ToolError> {
         return Err(untrusted("the worktree path goes through a symlink"));
     }
     check_location(&lease.source_repo, &lease.worktree)?;
-    // A linked worktree's `.git` is a file naming its git directory; a link there could point
-    // the child's git anywhere.
     let dot_git = std::fs::symlink_metadata(lease.worktree.join(".git"))
         .map_err(|e| untrusted(format!("the worktree has no .git: {e}")))?;
     if !dot_git.is_file() {
@@ -215,8 +193,7 @@ pub(crate) fn verify_lease(lease: &WorktreeLease) -> Result<(), ToolError> {
     Ok(())
 }
 
-/// After close: removes the worktree only when it is clean (nothing uncommitted, untracked or
-/// ignored) and no tab is open in it. Never forced; the branch is kept.
+/// Removes the worktree after close only when it is clean and no tab is in it.
 pub(crate) fn cleanup_if_clean(
     lease: &WorktreeLease,
     tab_open_in: bool,
@@ -243,7 +220,7 @@ pub(crate) fn cleanup_if_clean(
     Ok(Cleanup::Removed)
 }
 
-/// The lease as the authority scope it grants.
+/// Returns the authority scope a lease grants.
 pub(crate) fn scope(lease: &WorktreeLease) -> WorkspaceScope {
     WorkspaceScope::Lease {
         source_repo: lease.source_repo.to_string_lossy().into_owned(),
@@ -259,7 +236,7 @@ mod tests {
     use agent_kit::test_support::git;
     use std::fs;
 
-    /// `<tmp>/work/main` with two commits; `None` without git.
+    /// Makes a temporary repository with two commits, or `None` without git.
     fn new_repo() -> Option<(tempfile::TempDir, PathBuf)> {
         if !agent_kit::git::git_installed() {
             return None;
@@ -292,7 +269,6 @@ mod tests {
         };
         let first = git(&main, &["rev-parse", "HEAD~1"]);
         let head_before = git(&main, &["rev-parse", "HEAD"]);
-        // Uncommitted user work, staged and unstaged.
         fs::write(main.join("a.txt"), "user edit\n").expect("write");
         fs::write(main.join("new.txt"), "staged\n").expect("write");
         git(&main, &["add", "new.txt"]);
@@ -322,7 +298,6 @@ mod tests {
                 if Path::new(worktree) == lease.worktree && *base_commit == first
         ));
 
-        // The user's HEAD, index and working tree are exactly as they were.
         assert_eq!(git(&main, &["rev-parse", "HEAD"]), head_before);
         assert_eq!(git(&main, &["symbolic-ref", "HEAD"]), "refs/heads/main");
         assert_eq!(
@@ -331,7 +306,6 @@ mod tests {
         );
         assert_eq!(git(&main, &["status", "--porcelain"]), status_before);
 
-        // The same worker cannot plan a second lease: its branch exists.
         assert!(plan_lease(&main, "HEAD", &worker(), None).is_err());
     }
 
@@ -364,7 +338,6 @@ mod tests {
         assert!(lease.worktree.join("work.txt").exists());
         fs::remove_file(lease.worktree.join("work.txt")).expect("rm");
 
-        // Ignored files would be lost by a remove, so they keep it too.
         fs::create_dir_all(lease.worktree.join("build")).expect("mkdir");
         fs::write(lease.worktree.join("build/out"), "x").expect("write");
         assert!(matches!(
@@ -373,7 +346,6 @@ mod tests {
         ));
         fs::remove_dir_all(lease.worktree.join("build")).expect("rm");
 
-        // A tab open in it keeps it.
         assert_eq!(
             cleanup_if_clean(&lease, true),
             Ok(Cleanup::Retained("a tab is open in it".to_owned()))
@@ -382,7 +354,6 @@ mod tests {
 
         assert_eq!(cleanup_if_clean(&lease, false), Ok(Cleanup::Removed));
         assert!(!lease.worktree.exists());
-        // The branch survives its worktree.
         assert_eq!(
             git(
                 &main,
@@ -415,14 +386,11 @@ mod tests {
         std::os::unix::fs::symlink(&real, &link).expect("symlink");
         let err = plan_lease(&main, "HEAD", &worker(), Some(&link)).expect_err("symlink");
         assert_eq!(err.code, ErrorCode::WorkspaceUntrusted);
-        // A root inside the source tree would nest the worktree in it.
         let err = plan_lease(&main, "HEAD", &worker(), Some(&main)).expect_err("nested");
         assert_eq!(err.code, ErrorCode::WorkspaceUntrusted);
-        // A root inside a sensitive directory.
         let sensitive = main.parent().expect("parent").join(".claude");
         let err = plan_lease(&main, "HEAD", &worker(), Some(&sensitive)).expect_err("sensitive");
         assert_eq!(err.code, ErrorCode::WorkspaceUntrusted);
-        // A configured plain root is fine.
         let plan = plan_lease(&main, "HEAD", &worker(), Some(&real)).expect("plan");
         assert!(plan.path.starts_with(&real));
     }
@@ -433,8 +401,6 @@ mod tests {
         let Some((tmp, main)) = new_repo() else {
             return;
         };
-        // A checkout hook that makes ignored build output and moves the new worktree's branch,
-        // so the proof fails after `worktree add`.
         let hooks = tmp.path().canonicalize().expect("canonical").join("hooks");
         fs::create_dir_all(&hooks).expect("mkdir");
         let hook = hooks.join("post-checkout");
@@ -457,7 +423,6 @@ mod tests {
             details.get("retained_worktree").and_then(|v| v.as_str()),
             plan.path.to_str()
         );
-        // Kept, with the hook's ignored output intact.
         assert!(plan.path.is_dir());
         assert_eq!(
             fs::read_to_string(plan.path.join("build/out"))
@@ -474,7 +439,6 @@ mod tests {
         };
         let plan = plan_lease(&main, "HEAD", &worker(), None).expect("plan");
         let lease = create_lease(&plan).expect("lease");
-        // Switched to another branch.
         git(&lease.worktree, &["checkout", "-q", "-b", "other"]);
         assert!(verify_lease(&lease).is_err());
         git(
@@ -482,7 +446,6 @@ mod tests {
             &["checkout", "-q", "agent-terminal/w_lease001"],
         );
         assert_eq!(verify_lease(&lease), Ok(()));
-        // Pointed at through a symlink instead of its real path.
         let link = tmp
             .path()
             .canonicalize()

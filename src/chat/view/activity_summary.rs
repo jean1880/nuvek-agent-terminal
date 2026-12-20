@@ -1,5 +1,3 @@
-//! Read-only "Activity" summary widget for a chat thread, drawn from [`Activity`].
-
 use std::cell::{Cell, RefCell};
 use std::collections::{HashSet, VecDeque};
 use std::hash::Hash;
@@ -20,7 +18,7 @@ const TIMELINE_LANE_HEIGHT: i32 = 22;
 const TIMELINE_LABEL_WIDTH: f64 = 84.0;
 const STRIP_BAR_HEIGHT: i32 = 10;
 
-/// Read-only summary of what a thread and its branches did.
+/// A read-only summary of what a thread and its branches did.
 pub(super) struct ActivitySummary {
     pub root: gtk4::Box,
     activity: Rc<RefCell<Activity>>,
@@ -41,8 +39,6 @@ pub(super) struct ActivitySummary {
     table_empty: gtk4::Label,
     files_box: gtk4::Box,
     mcp_box: gtk4::Box,
-    // What each section shows, so a refresh touches only what changed and keeps the widgets (and
-    // with them the focus and what is expanded).
     strip_shown: Shown<usize, TurnStripEntry>,
     branches_shown: Shown<usize, Branch>,
     table_shown: Shown<(bool, usize), TableRow>,
@@ -117,7 +113,6 @@ impl ActivitySummary {
         content_box.append(&switcher);
         content_box.append(&stack);
 
-        // 1. Branches
         let branches_list = gtk4::ListBox::builder()
             .selection_mode(gtk4::SelectionMode::None)
             .css_classes(["boxed-list"])
@@ -125,7 +120,6 @@ impl ActivitySummary {
         branches_list.update_property(&[gtk4::accessible::Property::Label("Branches")]);
         stack.add_titled(&branches_list, Some("branches"), "Branches");
 
-        // 2. Timeline
         let timeline_box = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
             .spacing(6)
@@ -144,7 +138,6 @@ impl ActivitySummary {
         timeline_box.append(&timeline_area);
         stack.add_titled(&timeline_box, Some("timeline"), "Timeline");
 
-        // 3. Table
         let table_box = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
             .spacing(8)
@@ -185,14 +178,12 @@ impl ActivitySummary {
         table_box.append(&table_cap_label);
         stack.add_titled(&table_box, Some("table"), "Table");
 
-        // 4. Files
         let files_box = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
             .spacing(6)
             .build();
         stack.add_titled(&files_box, Some("files"), "Files");
 
-        // 5. MCP
         let mcp_box = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
             .spacing(8)
@@ -300,7 +291,7 @@ impl ActivitySummary {
         this
     }
 
-    /// Redraw from the fold; cheap no-op when `activity.shape` is unchanged since the last refresh.
+    /// Redraws from the fold.
     pub(super) fn refresh(self: &Rc<Self>) {
         let rev = self.activity.borrow().shape;
         if self.last_revision.get() == Some(rev) {
@@ -443,7 +434,6 @@ impl ActivitySummary {
         for (lane_idx, (sort, _count)) in layout.lanes.iter().enumerate() {
             let y = lane_idx as f64 * lane_h;
 
-            // Subtle separator between lanes.
             if lane_idx > 0 {
                 cr.set_source_rgba(
                     f64::from(fg.red()),
@@ -455,7 +445,6 @@ impl ActivitySummary {
                 let _ = cr.fill();
             }
 
-            // Lane label at left, after its sort's mark (the Map's dot shape and colour).
             let (r, g, b) = sort_colour(*sort);
             cr.set_source_rgb(r, g, b);
             draw_mark(cr, mark_of(Some(*sort)), 9.0, y + lane_h / 2.0, 4.0);
@@ -469,7 +458,6 @@ impl ActivitySummary {
             let _ = cr.show_text(sort_lane_label(*sort));
         }
 
-        // Draw ticks/bars.
         let bar_pad = 4.0;
         let bar_h = (lane_h - bar_pad * 2.0).max(4.0);
         for tick in &layout.ticks {
@@ -620,7 +608,6 @@ impl ActivitySummary {
                 .into_iter()
                 .map(Some)
                 .collect();
-        // With none, one line saying so.
         if groups.is_empty() {
             groups.push(None);
         }
@@ -644,7 +631,7 @@ impl ActivitySummary {
     }
 }
 
-/// A section's children, each by the key and datum it was drawn from.
+/// A section's children, each by its key and datum.
 struct Shown<K, D>(RefCell<Vec<(K, D, gtk4::Widget)>>);
 
 impl<K, D> Default for Shown<K, D> {
@@ -654,8 +641,7 @@ impl<K, D> Default for Shown<K, D> {
 }
 
 impl<K: Eq + Hash, D: PartialEq> Shown<K, D> {
-    /// Brings `parent` to `data`: a child whose datum is unchanged is left alone, a changed one
-    /// is filled again in place, and only new and gone keys add and take widgets.
+    /// Brings `parent` to `data`, touching only changed children.
     fn sync(
         &self,
         parent: &impl Children,
@@ -706,9 +692,9 @@ impl<K: Eq + Hash, D: PartialEq> Shown<K, D> {
     }
 }
 
-/// A container [`Shown`] can fill.
+/// A container a section can fill.
 trait Children {
-    /// Puts `child`, new or already in, at index `at`, which is after `after`.
+    /// Puts `child` at index `at`, after `after`.
     fn place(&self, child: &gtk4::Widget, after: Option<&gtk4::Widget>, at: usize);
     fn take(&self, child: &gtk4::Widget);
 }
@@ -740,7 +726,7 @@ impl Children for gtk4::ListBox {
     }
 }
 
-/// One turn's bar and its chips, `row` filled with `entry`.
+/// Fills `row` with one turn's bar and chips.
 fn fill_turn(row: &gtk4::Box, entry: &TurnStripEntry) {
     clear_box(row);
     row.set_tooltip_text(Some(&entry.tooltip));
@@ -888,11 +874,7 @@ enum FileKey {
 #[derive(PartialEq)]
 enum FileData {
     Empty,
-    /// The folder's heading and each file's line, as markup.
-    Folder {
-        title: String,
-        files: Vec<String>,
-    },
+    Folder { title: String, files: Vec<String> },
     More(usize),
     Unreported(usize),
 }
@@ -959,7 +941,7 @@ fn fill_files(widget: &gtk4::Widget, datum: &FileData) {
     }
 }
 
-/// One MCP server's heading and calls, or that none were made.
+/// Fills `widget` with one MCP server's heading and calls.
 fn fill_mcp(widget: &gtk4::Box, group: Option<&McpServerGroup>) {
     clear_box(widget);
     let Some(group) = group else {
@@ -1043,10 +1025,6 @@ fn draw_strip_bar(
         x += w;
     }
 }
-
-// ---------------------------------------------------------------------------
-// Pure helpers (tested below without GTK)
-// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TurnStripEntry {
@@ -1213,9 +1191,7 @@ fn timeline_accessible_label(lanes: &[(StepSort, usize)]) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TableRow {
-    /// A request's row, and its index among the steps or the requests.
     key: (bool, usize),
-    /// The step's sort; `None` for a request waiting on the user.
     sort: Option<StepSort>,
     track_label: String,
     title: String,
@@ -1432,8 +1408,7 @@ mod tests {
         }
     }
 
-    /// The Activity tab shows each kind of action by its coloured glyph: a chip per kind under
-    /// each turn's bar, a glyph on each step of the table, and the MCP glyph on each server.
+    /// Checks that the Activity tab shows each kind of action by its glyph.
     #[test]
     #[ignore = "native GTK layout; run alone in an isolated display"]
     fn native_the_activity_tab_shows_each_kind_by_its_glyph() {
@@ -1717,13 +1692,11 @@ mod tests {
         assert_eq!(total, 1);
         assert_eq!(filtered[0].title, "Read src/lib.rs");
 
-        // Resolved need q2 must be excluded when failures_only is true.
         let (fails, total) = table_rows(&act, "", true);
         assert_eq!(total, 2);
         assert_eq!(fails[0].status, "Failed");
         assert_eq!(fails[1].status, "Waiting");
 
-        // Exercise the 500-row cap.
         let mut big = Activity::new();
         for i in 0..505 {
             big.apply_root(

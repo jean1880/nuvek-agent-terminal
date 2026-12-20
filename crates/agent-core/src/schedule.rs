@@ -1,26 +1,11 @@
-//! Pure scheduling math, validation and firing decisions for scheduled prompts (no GTK, no I/O).
-//!
-//! Covers one-shot, weekday-and-time, and interval rules across local-time DST transitions
-//! through [`LocalClock`], missed-run coalescing at app launch, and the invariants for
-//! unattended turns:
-//! - never in dangerous permissive mode (`Mode::Bypass`),
-//! - `agy` only in an isolated worktree,
-//! - never answering an approval,
-//! - capped at [`MAX_UNATTENDED_SCHEDULED_RUNS`] unattended runs between user messages.
-
 use crate::adapter::{Driver, Mode};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-/// Maximum unattended runs for one schedule since the user last spoke, edited or resumed it.
 pub const MAX_UNATTENDED_SCHEDULED_RUNS: u32 = 10;
-/// Shortest allowed interval for repeating interval rules (60 minutes).
 pub const MIN_INTERVAL_SECS: i64 = 60 * 60;
-/// Grace window after `due` within which a busy/waiting thread defers instead of skipping (30 min).
 pub const FIRE_GRACE_SECS: i64 = 30 * 60;
-/// Most schedules started in a single scheduler tick across the whole app.
 pub const MAX_FIRES_PER_TICK: usize = 3;
-/// Key inside `ItemStarted.input` tagging a user message emitted by a scheduled run.
 pub const SCHEDULED_MARKER_KEY: &str = "scheduled";
 
 /// The three scheduling modes.
@@ -33,7 +18,6 @@ pub enum RuleKind {
 }
 
 impl RuleKind {
-    /// Every rule kind, guarded by [`tests::rule_kind_all_is_exhaustive`].
     pub const ALL: [RuleKind; 3] = [RuleKind::Once, RuleKind::Days, RuleKind::Interval];
 
     pub fn label(self) -> &'static str {
@@ -49,16 +33,18 @@ impl RuleKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Rule {
-    /// Run once at `at` (Unix epoch seconds).
-    Once { at: i64 },
-    /// Run on selected weekdays (`[Mon, Tue, Wed, Thu, Fri, Sat, Sun]`) at local `hour:minute`.
+    Once {
+        at: i64,
+    },
     Days {
         weekdays: [bool; 7],
         hour: u8,
         minute: u8,
     },
-    /// Run every `every_secs` seconds (>= [`MIN_INTERVAL_SECS`]) anchored at `anchor` (epoch secs).
-    Interval { every_secs: i64, anchor: i64 },
+    Interval {
+        every_secs: i64,
+        anchor: i64,
+    },
 }
 
 impl Rule {
@@ -123,7 +109,7 @@ fn weekday_summary(weekdays: &[bool; 7]) -> String {
     }
 }
 
-/// What happens when one or more occurrences passed while the app was closed or suspended.
+/// How occurrences missed while the app was closed are handled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MissedPolicy {
@@ -132,7 +118,6 @@ pub enum MissedPolicy {
 }
 
 impl MissedPolicy {
-    /// Every missed-run policy, guarded by [`tests::missed_policy_all_is_exhaustive`].
     pub const ALL: [MissedPolicy; 2] = [MissedPolicy::Skip, MissedPolicy::RunOnce];
 
     pub fn as_str(self) -> &'static str {
@@ -172,7 +157,7 @@ pub enum Ends {
     },
 }
 
-/// Recorded outcome of the most recent scheduled check/fire (`schedules.last_outcome`).
+/// The recorded outcome of the most recent scheduled check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LastOutcome {
     Ran,
@@ -186,8 +171,6 @@ pub enum LastOutcome {
 }
 
 impl LastOutcome {
-    /// Every outcome stored in `schedules.last_outcome`, guarded by
-    /// [`tests::last_outcome_all_is_exhaustive`].
     pub const ALL: [LastOutcome; 8] = [
         LastOutcome::Ran,
         LastOutcome::Missed,
@@ -230,7 +213,7 @@ impl LastOutcome {
     }
 }
 
-/// Why a schedule is paused (`schedules.paused_reason`).
+/// Why a schedule is paused.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PausedReason {
     User,
@@ -243,8 +226,6 @@ pub enum PausedReason {
 }
 
 impl PausedReason {
-    /// Every pause reason stored in `schedules.paused_reason`, guarded by
-    /// [`tests::paused_reason_all_is_exhaustive`].
     pub const ALL: [PausedReason; 7] = [
         PausedReason::User,
         PausedReason::StoppedRun,
@@ -300,30 +281,24 @@ pub enum Target {
     },
 }
 
-/// Civil local date and time fields used by [`LocalClock`].
+/// Civil local date and time fields.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CivilDateTime {
     pub year: i32,
     pub month: u8,
     pub day: u8,
-    /// `0` = Monday .. `6` = Sunday.
     pub weekday_mon0: u8,
     pub hour: u8,
     pub minute: u8,
     pub second: u8,
 }
 
-/// Result of resolving a local wall-clock `(year, month, day, hour, minute)` to Unix epoch secs.
+/// The result of resolving a local wall-clock time to a Unix timestamp.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolveLocal {
     Exact(i64),
-    /// Clocks sprang forward over this wall time; carries the first valid instant after the gap.
     SkippedSpringForward(i64),
-    /// Clocks fell back so the wall time occurs twice; carries both instants in order.
-    AmbiguousFallBack {
-        first: i64,
-        second: i64,
-    },
+    AmbiguousFallBack { first: i64, second: i64 },
     Invalid,
 }
 
@@ -373,7 +348,7 @@ pub fn validate_rule(rule: &Rule) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Validates the target of a schedule (refuses `Mode::Bypass` and non-worktree `Driver::Agy`).
+/// Validates the target of a schedule.
 pub fn validate_target(target: &Target) -> Result<(), &'static str> {
     match target {
         Target::ExistingThread { thread_id } => {
@@ -423,8 +398,7 @@ pub fn validate_ends(ends: Ends) -> Result<(), &'static str> {
     }
 }
 
-/// Computes the next Unix epoch timestamp strictly after `after` for `rule`, or `None` when none
-/// remains (e.g. a past `Once`, or an invalid rule).
+/// Returns the next Unix timestamp after `after` at which `rule` is due, if any.
 pub fn next_due(rule: &Rule, after: i64, clock: &dyn LocalClock) -> Option<i64> {
     validate_rule(rule).ok()?;
     match rule {
@@ -435,7 +409,6 @@ pub fn next_due(rule: &Rule, after: i64, clock: &dyn LocalClock) -> Option<i64> 
             minute,
         } => {
             let start = clock.civil_at(after)?;
-            // Scan up to 8 days so a same-day time already passed wraps cleanly to next week.
             for days in (days_from_civil(start.year, start.month, start.day)..).take(8) {
                 let (y, m, d) = civil_from_days(days);
                 let wd = weekday_mon0_from_days(days) as usize;
@@ -464,7 +437,7 @@ pub fn next_due(rule: &Rule, after: i64, clock: &dyn LocalClock) -> Option<i64> 
     }
 }
 
-/// Outcome of checking whether a scheduled run missed its window while the app was closed.
+/// The outcome of checking whether a scheduled run missed its window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissedResult {
     NotDue,
@@ -653,7 +626,7 @@ pub fn scheduled_input(schedule: &str, due: i64) -> Value {
     })
 }
 
-/// Reads [`ScheduledMarker`] from `ItemStarted.input` when present and valid.
+/// Reads a scheduled marker from an item's input, if valid.
 pub fn parse_scheduled_input(input: &Value) -> Option<ScheduledMarker> {
     let inner = input.get(SCHEDULED_MARKER_KEY)?;
     serde_json::from_value::<ScheduledMarker>(inner.clone())
@@ -661,7 +634,6 @@ pub fn parse_scheduled_input(input: &Value) -> Option<ScheduledMarker> {
         .filter(|m| !m.schedule.trim().is_empty())
 }
 
-// Howard Hinnant's proleptic Gregorian calendar conversions (days since 1970-01-01).
 fn days_from_civil(y: i32, m: u8, d: u8) -> i64 {
     let y = i64::from(y) - i64::from(m <= 2);
     let era = if y >= 0 { y } else { y - 399 } / 400;
@@ -687,7 +659,7 @@ fn civil_from_days(z: i64) -> (i32, u8, u8) {
     (y as i32, m as u8, d as u8)
 }
 
-/// Weekday `0 = Mon .. 6 = Sun` from Unix days (1970-01-01 was Thursday = 3).
+/// Returns the weekday from Unix days, 0 for Monday.
 fn weekday_mon0_from_days(days: i64) -> u8 {
     ((days + 3).rem_euclid(7)) as u8
 }
@@ -737,16 +709,12 @@ mod tests {
         }
     }
 
-    /// Fake clock that models US-Eastern-like DST transitions on specific dates:
-    /// - Spring forward on 2026-03-08: 02:00..02:59 skipped, jumps to 03:00 EDT (-4h).
-    /// - Fall back on 2026-11-01: 01:00..01:59 happens twice (-4h first, -5h second).
+    /// A fake clock that models US-Eastern-like daylight saving transitions.
     struct DstClock;
 
     impl LocalClock for DstClock {
         fn civil_at(&self, epoch: i64) -> Option<CivilDateTime> {
-            // Spring transition instant: 2026-03-08 02:00 EST = 2026-03-08 07:00 UTC.
             let spring = days_from_civil(2026, 3, 8) * 86_400 + 7 * 3600;
-            // Fall transition instant: 2026-11-01 02:00 EDT = 2026-11-01 06:00 UTC.
             let fall = days_from_civil(2026, 11, 1) * 86_400 + 6 * 3600;
             let offset = if epoch >= spring && epoch < fall {
                 -4 * 3600
@@ -875,7 +843,6 @@ mod tests {
             hour: 8,
             minute: 0,
         };
-        // Friday 2026-11-13 09:00 UTC -> next weekday is Monday 2026-11-16 08:00 UTC.
         let fri = days_from_civil(2026, 11, 13) * 86_400 + 9 * 3600;
         let mon = days_from_civil(2026, 11, 16) * 86_400 + 8 * 3600;
         assert_eq!(next_due(&rule, fri, &clock), Some(mon));
@@ -900,7 +867,6 @@ mod tests {
             hour: 1,
             minute: 30,
         };
-        // First 01:30 EDT = 05:30 UTC; asking after 05:30 UTC advances to next day (Nov 2).
         let first_occurrence = days_from_civil(2026, 11, 1) * 86_400 + 5 * 3600 + 30 * 60;
         let sat = days_from_civil(2026, 10, 31) * 86_400 + 12 * 3600;
         assert_eq!(next_due(&rule, sat, &DstClock), Some(first_occurrence));

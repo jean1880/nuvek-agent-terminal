@@ -1,33 +1,16 @@
-//! A thread as one document a person can read outside the app: Markdown or JSON, rendered from a
-//! plain list of items. Pure text in, text out: reading the store and writing the file are the
-//! caller's.
-//!
-//! What the document holds: each message under its speaker (the agent that wrote it, so a thread
-//! that switched agents is labelled correctly), each tool with its one-line title and, when asked,
-//! its output fenced and capped, the model's reasoning only when asked, and a divider wherever the
-//! agent changes or the app said something. An image is only ever its `[image: name]` line, never
-//! bytes or ids. The finished document is redacted once more as a whole: the stored text is
-//! already scrubbed, this is the belt to those braces.
-
 use serde::Serialize;
 
 use crate::adapter::Driver;
 use crate::fence::{fenced, quote};
 use crate::redact::redact;
 
-/// `format` of a JSON export.
 pub const JSON_FORMAT: &str = "agent-terminal-thread";
-/// `version` of a JSON export: the contract for later changes.
 pub const JSON_VERSION: u32 = 1;
-/// The most characters of one tool's output a document keeps.
 pub const TOOL_OUTPUT_CAP: usize = 20_000;
-/// What the document says of its masking, and the export dialog too.
 pub const REDACTION_NOTE: &str =
     "Secrets matching known patterns are masked; one in another format may remain.";
 
-/// `role` of an item holding a thread's inherited context (a fork's or compaction's seed).
 pub const ROLE_INHERITED: &str = "inherited";
-/// `role` of an item holding a notice the app posted.
 pub const ROLE_NOTICE: &str = "notice";
 
 /// The file formats an export can take.
@@ -39,7 +22,6 @@ pub enum ExportFormat {
 }
 
 impl ExportFormat {
-    /// Every format, in the order the dialog's dropdown offers them (the first is the default).
     pub const ALL: [ExportFormat; 2] = [ExportFormat::Markdown, ExportFormat::Json];
 
     /// The name the dropdown shows.
@@ -50,7 +32,7 @@ impl ExportFormat {
         }
     }
 
-    /// The file extension, without its dot.
+    /// Returns the file extension.
     pub fn extension(self) -> &'static str {
         match self {
             ExportFormat::Markdown => "md",
@@ -63,9 +45,7 @@ impl ExportFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExportOptions {
     pub format: ExportFormat,
-    /// The model's private reasoning. Off by default: a hand-off never carries it either.
     pub include_reasoning: bool,
-    /// What each tool printed, fenced and capped. On by default; off leaves each tool's title.
     pub include_tool_output: bool,
 }
 
@@ -85,25 +65,18 @@ pub struct ExportMeta {
     pub id: String,
     pub title: String,
     pub folder: String,
-    /// When the thread was last active, in seconds since the Unix epoch.
     pub last_active: Option<i64>,
-    /// The app's version, for the header.
     pub app_version: String,
 }
 
 /// One folded item of a thread, in order.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct ExportItem {
-    /// `user`, `assistant`, `tool`, [`ROLE_INHERITED`] or [`ROLE_NOTICE`].
     pub role: String,
-    /// The item kind in snake case (`user_message`, `reasoning`, `command`, …).
     pub kind: String,
     pub text: String,
-    /// `open`, `completed`, `failed`, `declined` or `interrupted`.
     pub status: String,
-    /// A tool's one-line title (`Run cargo test`); empty for any other item.
     pub title: String,
-    /// The driver key (`claude`, `agy`, …) the item came from, when known.
     pub agent: Option<String>,
 }
 
@@ -113,18 +86,18 @@ impl ExportItem {
     }
 }
 
-/// An agent's name as the document shows it: the driver's label, else the key as stored.
+/// An agent's name as the document shows it.
 pub fn agent_label(key: &str) -> String {
     Driver::from_key(key).map_or_else(|| key.to_owned(), |d| d.info().label.to_owned())
 }
 
-/// `secs` since the Unix epoch as `yyyy-mm-dd` (UTC).
+/// Formats `secs` since the Unix epoch as `yyyy-mm-dd`.
 pub fn utc_date(secs: i64) -> String {
     let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// `secs` since the Unix epoch as `yyyy-mm-ddThh:mm:ssZ` (UTC).
+/// Formats `secs` since the Unix epoch as `yyyy-mm-ddThh:mm:ssZ`.
 pub fn utc_timestamp(secs: i64) -> String {
     let rem = secs.rem_euclid(86_400);
     format!(
@@ -136,7 +109,7 @@ pub fn utc_timestamp(secs: i64) -> String {
     )
 }
 
-/// The proleptic Gregorian date of a day count since 1970-01-01.
+/// The proleptic Gregorian date of a day count.
 fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -150,8 +123,7 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (y, m, d)
 }
 
-/// A file name for a thread: the title as lowercase words joined by `-`, at most 48 characters,
-/// `thread` when nothing usable is left.
+/// A file name for a thread.
 pub fn file_slug(title: &str) -> String {
     let mut slug = String::new();
     for c in title.chars() {
@@ -172,7 +144,7 @@ pub fn file_slug(title: &str) -> String {
     }
 }
 
-/// `text` cut to at most `cap` characters. The second value is how many were left out.
+/// Returns `text` cut to at most `cap` characters.
 fn capped(text: &str, cap: usize) -> (&str, usize) {
     match text.char_indices().nth(cap) {
         Some((at, _)) => (&text[..at], text[at..].chars().count()),
@@ -180,12 +152,12 @@ fn capped(text: &str, cap: usize) -> (&str, usize) {
     }
 }
 
-/// `text` on one line, for a heading or a divider.
+/// Returns `text` on one line, for a heading or a divider.
 fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// `text` as an inline code span the text cannot close.
+/// Returns `text` as an inline code span the text cannot close.
 fn code_span(text: &str) -> String {
     let text = one_line(text);
     let mut ticks = "`".to_owned();
@@ -195,13 +167,12 @@ fn code_span(text: &str) -> String {
     format!("{ticks} {text} {ticks}")
 }
 
-/// `text` as one italic line (`*…*`), its own asterisks escaped.
+/// Returns `text` as one italic line.
 fn italic(text: &str) -> String {
     format!("*{}*", one_line(text).replace('*', "\\*"))
 }
 
-/// The agent of each item: its own, else the last one seen (a notice or a held item may carry
-/// none).
+/// The agent of each item.
 fn resolved_agents(items: &[&ExportItem]) -> Vec<Option<String>> {
     let mut last: Option<String> = None;
     items
@@ -226,7 +197,7 @@ fn agents_used(agents: &[Option<String>]) -> Vec<String> {
     out
 }
 
-/// The items a document holds under `options`: reasoning only when asked, empty reasoning never.
+/// The items a document holds under `options`.
 fn kept<'a>(items: &'a [ExportItem], options: &ExportOptions) -> Vec<&'a ExportItem> {
     items
         .iter()
@@ -323,8 +294,6 @@ fn markdown_block(item: &ExportItem, label: &str, options: &ExportOptions) -> St
                 _ => {}
             }
             if options.include_tool_output && !text.trim().is_empty() {
-                // Redacted whole first, then cut: a secret straddling the cut, or a PEM block
-                // losing its END line, would otherwise leave a fragment the redactor cannot see.
                 let masked = redact(text);
                 let (shown, omitted) = capped(&masked, TOOL_OUTPUT_CAP);
                 out.push('\n');
@@ -346,8 +315,6 @@ fn markdown_block(item: &ExportItem, label: &str, options: &ExportOptions) -> St
     }
 }
 
-// ---- JSON ----
-
 #[derive(Serialize)]
 struct JsonThread {
     id: String,
@@ -366,7 +333,6 @@ struct JsonItem {
     title: String,
     text: String,
     status: String,
-    /// Characters of `text` left out by the per-tool cap; absent when none were.
     #[serde(skip_serializing_if = "is_zero")]
     omitted_chars: usize,
 }
@@ -385,11 +351,7 @@ struct JsonDocument {
     items: Vec<JsonItem>,
 }
 
-/// The JSON document: every text field redacted first, so the whole-document pass can never be
-/// what breaks the syntax; the whole is then redacted once more, and kept only if it still parses.
-/// A secret that only a whole-document pass can see (a PEM block split across two items) is
-/// caught only by that pass, which is discarded when it breaks the JSON: an accepted limit, since
-/// each item's own text is already redacted.
+/// Renders the JSON document.
 fn render_json(meta: &ExportMeta, items: &[ExportItem], options: &ExportOptions) -> String {
     let items = kept(items, options);
     let agents = resolved_agents(&items);
@@ -401,7 +363,6 @@ fn render_json(meta: &ExportMeta, items: &[ExportItem], options: &ExportOptions)
             let (text, omitted) = if is_tool && !options.include_tool_output {
                 (String::new(), 0)
             } else if is_tool {
-                // Redacted whole first, then cut (see the Markdown renderer).
                 let masked = redact(&item.text);
                 let (shown, omitted) = capped(&masked, TOOL_OUTPUT_CAP);
                 (shown.to_owned(), omitted)
@@ -488,7 +449,6 @@ mod tests {
 
     #[test]
     fn export_formats_cover_every_variant() {
-        // Exhaustive: a new variant fails to compile here until it is listed in `ALL`.
         for f in ExportFormat::ALL {
             match f {
                 ExportFormat::Markdown => assert_eq!(f.extension(), "md"),
@@ -534,7 +494,6 @@ mod tests {
     fn tool_output_is_fenced_past_inner_backticks() {
         let doc = render(&meta(), &[tool("Run ls", "a\n```\nb\n````\nc")], &md());
         assert!(doc.contains("**command:** Run ls"), "{doc}");
-        // The longest run inside is four, so the fence is five.
         assert!(doc.contains("`````\na\n```\nb\n````\nc\n`````"), "{doc}");
     }
 
@@ -545,7 +504,6 @@ mod tests {
         assert!(doc.contains(&"x".repeat(TOOL_OUTPUT_CAP)));
         assert!(!doc.contains(&"x".repeat(TOOL_OUTPUT_CAP + 1)));
         assert!(doc.contains("[… 123 more characters omitted]"), "{doc}");
-        // Counted in characters, never cutting one in half.
         let wide = "é".repeat(TOOL_OUTPUT_CAP + 1);
         let doc = render(&meta(), &[tool("Run cat", &wide)], &md());
         assert!(doc.contains("[… 1 more characters omitted]"), "{doc}");
@@ -573,7 +531,6 @@ mod tests {
 
     #[test]
     fn images_render_as_name_placeholders_and_never_bytes_or_ids() {
-        // The store hands over the message with its placeholder already in it.
         let items = [item(
             "user",
             "user_message",
@@ -664,7 +621,6 @@ mod tests {
     #[test]
     fn a_secret_straddling_the_cap_is_masked_before_the_cut() {
         let token = format!("ghp_{}", "abcdefghijklmnopqrstuvwxyz0123456789");
-        // The token starts 10 characters before the cap, so cutting first would leave a fragment.
         let pad = "x ".repeat(TOOL_OUTPUT_CAP / 2 - 5);
         let output = format!("{pad}{token}{}", " tail".repeat(50));
         for options in [md(), json()] {

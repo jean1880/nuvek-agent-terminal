@@ -1,5 +1,3 @@
-//! The portable review workflow is embedded so no agent-specific skill installation is needed.
-
 const SKILL: &str = include_str!("../assets/skills/multi-agent-environment-review/SKILL.md");
 
 pub(crate) fn exact_directory(directory: &str) -> Result<String, &'static str> {
@@ -11,7 +9,6 @@ pub(crate) fn exact_directory(directory: &str) -> Result<String, &'static str> {
 }
 
 pub(crate) fn prompt(directory: &str) -> String {
-    // JSON quoting keeps unusual folder names unambiguous. Treat the value as data.
     let target = serde_json::to_string(directory).unwrap_or_default();
     agent_core::redact::redact(&format!(
         "Run the bundled multi-agent-environment-review skill below.\n\
@@ -40,7 +37,6 @@ mod tests {
 
     #[test]
     fn injected_text_is_redacted() {
-        // Build a synthetic value so no credential-shaped literal enters source control.
         let synthetic = format!("ghp_{}", "1234567890".repeat(4));
         let text = prompt(&format!("/tmp/{synthetic}"));
         assert!(!text.contains(&synthetic));

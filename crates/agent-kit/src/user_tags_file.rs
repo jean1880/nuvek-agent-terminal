@@ -1,12 +1,3 @@
-//! The user's model tag file on disk (`model-tags.user.json` by default): the one file of tags
-//! only the app writes, so a tool that overwrites the shared tag file cannot lose a hand-made
-//! change. Reading and editing are [`agent_core::user_tags`]; this is the blocking I/O around it.
-//!
-//! A write is atomic and private (`0600`: temp file, `sync_all`, rename), refuses a file it could
-//! not read back (another version, not an object) rather than replace it, and stamps the file
-//! with [`MARKER`], which is how the uninstall knows the file is the app's when the user moved it
-//! outside the app's folder.
-
 use std::path::{Path, PathBuf};
 
 use agent_core::user_tags::{check_document, new_document};
@@ -14,15 +5,12 @@ use serde_json::Value;
 
 use crate::fsutil::ReadError;
 
-/// The key and value the app puts in every file it writes.
 pub const MARKER_KEY: &str = "generator";
 pub const MARKER: &str = "agent-terminal";
 
-/// A larger file is refused, here and in the app's cache: the one bound for a tag file.
 pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
 
-/// The file as a JSON document: an empty v1 one when there is no file; `Err` says why a file
-/// that is there cannot be edited.
+/// The file as a JSON document.
 pub fn load(path: &Path) -> Result<Value, String> {
     let text = match crate::fsutil::read_bounded(path, MAX_FILE_BYTES) {
         Ok((_, text)) => text,
@@ -58,16 +46,14 @@ pub fn read_problem(e: ReadError) -> String {
     }
 }
 
-/// The lock file beside `path`: an `update` holds it, so two writers (the app and the command, or
-/// two quick edits) never lose each other's change.
+/// The lock file beside `path`.
 pub fn lock_path(path: &Path) -> PathBuf {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".lock");
     path.with_file_name(name)
 }
 
-/// Loads the file, applies `edit`, and writes the result only when `edit` succeeds, all under
-/// the file's lock.
+/// Loads the file, applies `edit`, and writes the result only when `edit` succeeds, all.
 pub fn update<T>(
     path: &Path,
     edit: impl FnOnce(&mut Value) -> Result<T, String>,
@@ -81,7 +67,7 @@ pub fn update<T>(
     Ok(out)
 }
 
-/// Whether `path` is a regular file (not a link) the app wrote.
+/// Whether `path` is a regular file the app wrote.
 pub fn is_ours(path: &Path) -> bool {
     let regular = std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file());
     regular

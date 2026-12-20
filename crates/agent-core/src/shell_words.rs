@@ -1,12 +1,9 @@
-//! Small readings of one shell word, shared by every command-line reader.
-
-/// The last `/`-separated part of `word`: the program a path names.
+/// The last `/`-separated part of `word`.
 pub fn basename(word: &str) -> &str {
     word.rsplit('/').next().unwrap_or(word)
 }
 
-/// Whether `word` is a shell variable assignment (`NAME=value`): a name of ASCII letters,
-/// digits and `_`, not starting with a digit.
+/// Whether `word` is a shell variable assignment.
 pub fn is_assignment(word: &str) -> bool {
     word.split_once('=').is_some_and(|(name, _)| {
         !name.is_empty()

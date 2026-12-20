@@ -1,61 +1,3 @@
-//! The scrolling transcript.
-//!
-//! # Design: a windowed `GtkBox`, not `GtkListView`
-//!
-//! The transcript uses a windowed `GtkBox` to keep streaming rows and predictable scroll
-//! positioning. The container had to handle 5k mixed items, streaming into the last row,
-//! expand/collapse surviving, and stick-to-bottom unless the user scrolled up. `GtkListView`
-//! over a `gio::ListStore` of item objects was weighed against a `GtkBox` in a
-//! `GtkScrolledWindow` that holds only a window of the newest items and loads older ones on
-//! scroll-up. The box wins:
-//!
-//! - **Stick-to-bottom.** `ListView::scroll_to` needs GTK 4.12 and the floor is 4.10. Without
-//!   it the only lever is the vertical adjustment, and a list view's `upper` is an *estimate*
-//!   built from the rows it has measured: it jumps while a variable-height row streams and as
-//!   unmeasured rows scroll in, so "pin to the end" fights the estimate. In a box `upper` is
-//!   exact, so pinning is one assignment on `notify::upper`.
-//! - **Streaming into the last row.** A list view recycles row widgets and rebinds them, so a
-//!   markdown row would be rebuilt (labels, source views) on every rebind. Here each row keeps its
-//!   widgets and a streamed delta re-renders only the trailing markdown block.
-//! - **Nesting.** Subagent cards hold their children inline. A flat list model would need a
-//!   `TreeListModel` and per-depth indentation; in a box the child rows simply live inside the
-//!   card.
-//! - **Expand/collapse.** Kept on the model item (`Item::expanded`) either way; in a box the
-//!   widget also simply keeps it while materialised.
-//! - **5k items.** The reducer holds all 5k (it reduces 5k items in a few ms; see
-//!   `model::tests::five_thousand_mixed_items_reduce_quickly`). Only the newest
-//!   [`WINDOW`] top-level rows are widgets; scrolling to the top materialises [`PAGE`] more
-//!   while keeping the viewport anchored, and returning to the bottom (or following a stream)
-//!   trims back to the window. Measured with
-//!   `AGENT_TERMINAL_DEMO_STRESS=5000 agent-terminal --chat-demo` (debug build, Broadway):
-//!   `ChatView::replay` of 5k items / 12.5k envelopes took 16 ms; appending the same 5k one
-//!   envelope at a time (the live path, every row built) took 478 ms before trimming was added.
-//!   Thread-open history must therefore go through `replay`, not `apply`.
-//!
-//! The cost of the box is memory proportional to how far up the user has scrolled, which the
-//! trim on return bounds.
-//!
-//! # Filling the window in steps
-//!
-//! A [`TranscriptView::reset`] builds only the newest [`FIRST_PAINT`] rows, so the thread shows
-//! at once; the rest of the window is prepended in idle steps of about [`FILL_BUDGET`], below
-//! layout and paint in priority, through the same anchored prepend as loading older rows. A jump
-//! to a row the fill has not built yet builds the rest at once and scrolls once it is laid out.
-//! Measured on real threads of 42k–47k envelopes (release build), building the whole window
-//! was 70–80% of the 36–64 ms a thread open held the main thread.
-//!
-//! # Bounding a live session
-//!
-//! Every built row is re-wrapped on a width change, so what a resize costs follows the rows
-//! built, nested ones included. A card builds only its newest [`CHILD_CAP`] children, under a
-//! button that builds the rest; while following, the oldest top-level rows go once the window
-//! passes [`WINDOW`] or all rows pass [`ROW_BUDGET`]. Away from the bottom (a jump, a Tab, a
-//! scroll up), rows arriving once the budget is reached are not built: they wait as the window's
-//! tail, built a [`PAGE`] at a time when the user scrolls down to them, or at once when the view
-//! returns to the end. A jump to a row not built (an evicted card, a card's earlier step) builds
-//! what it needs first. A row holding focus is never evicted (it stays, pinned above the
-//! window), nor is a pending approval, question or form.
-
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::{Rc, Weak};
@@ -67,49 +9,30 @@ use gtk4::prelude::*;
 use super::cards::{Row, RowSink};
 use super::model::{ApprovalState, Body, FormState, ItemId, QuestionState, Transcript};
 
-/// How long a live row keeps its entrance class: longer than its animation, so a row moved
-/// later (a trim, a reload) does not play it again.
 const ENTRANCE_MS: u64 = 600;
 
-/// The entrance a row arriving live makes, by what it is and what comes before it: a message of
-/// yours, or the first row of the reply after it, fades in (`row-enter`); an agent switch's
-/// divider settles into place (`divider-settle`). Everything else, and every replayed row,
-/// simply appears: in a fast stream more motion would only flicker.
+/// Returns the entrance a row arriving live makes.
 fn entrance(this: &Body, before: Option<&Body>) -> Option<&'static str> {
     match (this, before) {
         (Body::Switch { .. }, _) => Some("divider-settle"),
-        // A queued message waits for the turn running now: what follows it is not its reply.
         (Body::User { .. }, _) | (_, Some(Body::User { queued: false, .. })) => Some("row-enter"),
         _ => None,
     }
 }
 
-/// Top-level rows kept as widgets when the user is at the bottom.
 pub const WINDOW: usize = 150;
-/// Rows materialised per scroll-up step.
 pub const PAGE: usize = 60;
-/// Top-level rows a reset builds before it returns: more than a tall window shows.
 pub const FIRST_PAINT: usize = 30;
-/// Rows the window keeps as widgets, nested ones included. A width change re-wraps every one of
-/// them, so a live session's resize grew with every sub-agent step it had built
-/// (`resize_tests::resize_cost_of_live_sessions`); this many is still several screens of the
-/// densest thread.
 pub const ROW_BUDGET: usize = 600;
-/// Children a card builds: its newest ones. A button above them builds the rest on request.
 pub const CHILD_CAP: usize = 40;
-/// Time after which a fill step stops starting new rows and yields to the next frame. Checked
-/// between top-level rows, so one large row (a sub-agent card and its children) can overrun it.
 const FILL_BUDGET: Duration = Duration::from_millis(6);
-/// Distance from the end (px) that counts as reaching the bottom when scrolling down.
 const STICK_SLOP: f64 = 48.0;
 
 /// The scroll position and the two heights it depends on, at one moment.
 #[derive(Debug, Clone, Copy)]
 pub struct Look {
     pub value: f64,
-    /// Content height.
     pub upper: f64,
-    /// Visible height.
     pub page: f64,
 }
 
@@ -119,80 +42,42 @@ pub struct TranscriptView {
     list: gtk4::Box,
     jump: gtk4::Button,
     rows: RefCell<HashMap<ItemId, Row>>,
-    /// Index (into `Transcript::order`) of the first materialised top-level item.
     first: Cell<usize>,
-    /// Top-level items after the materialised ones, not built: rows arrived while the view was
-    /// away from the bottom with the window at its [`ROW_BUDGET`]. 0 while the window reaches
-    /// the end, which it always does while following.
     tail: Cell<usize>,
-    /// A load of the next [`PAGE`] of the tail is queued (the user scrolled down to it).
     newer_queued: Cell<bool>,
-    /// Older rows were loaded past the [`ROW_BUDGET`]: once the view is back in its place, rows
-    /// below it go into the tail.
     evict_due: Cell<bool>,
-    /// Per card building only its newest [`CHILD_CAP`] children: the index (into
-    /// `Item::children`) of its first built child, and the button that builds the rest.
     earlier: RefCell<HashMap<ItemId, (usize, gtk4::Button)>>,
-    /// Per card whose newest children arrived away from the bottom with the window at its
-    /// budget: how many there are (the last ones of `Item::children`), not built, and the button
-    /// under the built ones that builds them.
     later: RefCell<HashMap<ItemId, (usize, gtk4::Button)>>,
-    /// Cards whose earlier children the user asked for: not capped again while they are built.
     uncapped: RefCell<HashSet<ItemId>>,
-    /// A top-level row the trim passed while it held keyboard focus: kept, first in the list,
-    /// though older than the window, until focus leaves it or the window grows back to it.
     pinned: RefCell<Option<ItemId>>,
-    /// The view itself, for the handlers of the buttons it builds.
     this: Weak<Self>,
     stick: Cell<bool>,
-    /// Set while the view moves itself (see `move_to`).
     own_move: Cell<bool>,
-    /// The value and content height at the last look, to tell a user scroll from a relayout.
     last_value: Cell<f64>,
     last_upper: Cell<f64>,
     last_page: Cell<f64>,
-    /// Distance from the end to restore after prepending older rows.
     anchor: Cell<Option<f64>>,
-    /// The value that distance came to once the older rows were measured; applied by the tick.
     restore_to: Cell<Option<f64>>,
-    /// A [`Self::settle`] is queued for after the current layout.
     settle_queued: Cell<bool>,
-    /// The mapped frame clock's post-layout handler; disconnected on unmap.
     layout_handler: RefCell<Option<(gtk4::gdk::FrameClock, glib::SignalHandlerId)>>,
-    /// The per-frame backstop tick, only while mapped: GTK runs a tick callback for as long as
-    /// its widget is realised, and a thread's hidden page stays realised, so every open thread
-    /// ticked at the display's refresh rate (measured: `idle_cost_of_open_threads`).
     tick: RefCell<Option<gtk4::TickCallbackId>>,
-    /// Frames the tick callback has seen (tests read it).
     #[cfg(test)]
     ticks: Cell<u64>,
-    /// Times `settle` and `move_to` ran (measurements read them).
     #[cfg(test)]
     settles: Cell<u64>,
     #[cfg(test)]
     moves: Cell<u64>,
     sink: RowSink,
     empty: gtk4::Box,
-    /// The app icon's dots over the empty transcript, the thread's agent lit (`set_agent`).
     empty_dots: gtk4::Box,
-    /// The model the rows are built from (set by `connect_load_older`), for the fill steps.
     model: RefCell<Weak<RefCell<Transcript>>>,
-    /// The pending fill of the window after a reset (see [`FIRST_PAINT`]).
     fill: RefCell<Option<glib::SourceId>>,
-    /// A card a jump built just now: it has no position until the next layout, so
-    /// [`Self::settle`] scrolls to it then.
     jump_to: RefCell<Option<String>>,
-    /// The frame time (µs) the pending jump started waiting for its layout at (see
-    /// [`Self::jump_gives_up`]); not counted while a card it sits in is still opening.
     jump_since: Cell<Option<i64>>,
-    /// Tests: the content never counts as laid out, as if a layout never came.
     #[cfg(test)]
     never_laid_out: Cell<bool>,
-    /// Tests: added to the frame clock's time, so a wait can be aged without a display.
     #[cfg(test)]
     clock_offset: Cell<i64>,
-    /// The pending jump also brings the card's focused control into view (an interruption
-    /// shelf jump focuses the card's first answer).
     reveal_after_jump: Cell<bool>,
 }
 
@@ -209,8 +94,6 @@ impl Drop for TranscriptView {
 
 impl TranscriptView {
     pub fn new(sink: RowSink) -> Rc<Self> {
-        // The messages, as a list a screen reader steps through item by item (each row is a
-        // list item naming its author: `cards::Row::build`).
         let list = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
             .spacing(14)
@@ -219,10 +102,7 @@ impl TranscriptView {
         list.update_property(&[gtk4::accessible::Property::Label("Messages")]);
         list.add_css_class("transcript");
         list.set_valign(gtk4::Align::End);
-        // A readable measure: centred column, capped width.
         let clamp = adw::Clamp::new();
-        // This list owns 24px padding on each edge; the bottom puts the same padding outside
-        // its 860px clamp. Include it here so cards and composer share an outer grid.
         clamp.set_maximum_size(908);
         clamp.set_tightening_threshold(688);
         clamp.set_child(Some(&list));
@@ -230,15 +110,8 @@ impl TranscriptView {
         let scroller = gtk4::ScrolledWindow::new();
         scroller.set_policy(gtk4::PolicyType::Never, gtk4::PolicyType::Automatic);
         scroller.set_vexpand(true);
-        // The viewport must size its content by *natural* height: the default (minimum) lets
-        // nested propagate-natural-height scrollers (tool output) shrink, so the end of the
-        // transcript fell outside the scrollable range.
         let viewport = gtk4::Viewport::new(None::<&gtk4::Adjustment>, None::<&gtk4::Adjustment>);
         viewport.set_vscroll_policy(gtk4::ScrollablePolicy::Natural);
-        // Never chase keyboard focus. A clicked card button keeps focus; when its card resolves,
-        // GTK moves focus to another widget in the card and a focus-scrolling viewport jumps up
-        // to it. That reads as the user scrolling up, so stick-to-bottom let go and every later
-        // card (approvals above all) landed below the fold.
         viewport.set_scroll_to_focus(false);
         viewport.set_child(Some(&clamp));
         scroller.set_child(Some(&viewport));
@@ -248,9 +121,6 @@ impl TranscriptView {
         empty.add_css_class("transcript-empty");
         empty.set_valign(gtk4::Align::Center);
         empty.set_halign(gtk4::Align::Center);
-        // Not selectable: the box takes no pointer, so a selectable label would only be a tab
-        // stop. `$ skills` is left to the composer's hint, which shows it only for an agent
-        // that has skills.
         let title = gtk4::Label::new(Some("Start a Conversation"));
         title.add_css_class("empty-title");
         let hint = gtk4::Label::new(Some("Type a message below. / for commands, @ for files."));
@@ -276,7 +146,6 @@ impl TranscriptView {
         )]);
         jump.set_visible(false);
 
-        // A landmark: F6 cycles to it, and a screen reader can jump to it.
         let root = gtk4::Overlay::builder()
             .accessible_role(gtk4::AccessibleRole::Region)
             .build();
@@ -333,13 +202,12 @@ impl TranscriptView {
         view
     }
 
-    /// Lights `driver`'s dot over the empty transcript. A switch of agent before the first
-    /// prompt fades the light across; the dots never loop (nothing is at work yet).
+    /// Lights `driver`'s dot over the empty transcript.
     pub fn set_agent(&self, driver: agent_core::adapter::Driver) {
         crate::brand::set_lead(&self.empty_dots, Some(driver));
     }
 
-    /// Which dot over the empty transcript is lit (tests).
+    /// Returns which dot over the empty transcript is lit, for tests.
     #[cfg(test)]
     pub fn empty_lead(&self) -> Option<String> {
         let mut dot = self.empty_dots.first_child();
@@ -355,7 +223,7 @@ impl TranscriptView {
         None
     }
 
-    /// Whether the viewport scrolls to keyboard focus (tests: it must not).
+    /// Returns whether the viewport scrolls to keyboard focus, for tests.
     #[cfg(test)]
     pub fn scrolls_to_focus(&self) -> bool {
         self.scroller
@@ -382,9 +250,7 @@ impl TranscriptView {
         .flatten()
     }
 
-    /// How far (px) the last row's bottom edge is below the visible area (negative: inside it),
-    /// and whether the view is following the bottom. For realised-window tests: this is what the
-    /// user sees, where the adjustment alone can be at its end while the content is taller.
+    /// Returns how far the last row is below the visible area and whether the view follows the bottom.
     #[cfg(test)]
     pub fn last_row_overflow(&self) -> Option<(f64, bool)> {
         let last = self.list.last_child()?;
@@ -393,8 +259,7 @@ impl TranscriptView {
         Some((bottom - f64::from(self.scroller.height()), self.stick.get()))
     }
 
-    /// Frames the window's frame clock has drawn. A headless display runs it at about one frame
-    /// a second, so tests measure in frames, not milliseconds.
+    /// Returns the frames the window's frame clock has drawn.
     #[cfg(test)]
     pub fn frames(&self) -> u64 {
         self.scroller
@@ -483,8 +348,7 @@ impl TranscriptView {
         &self.root
     }
 
-    /// Moves the view itself (pinning, anchoring). Marked as its own, so it is never read as the
-    /// user scrolling.
+    /// Moves the view itself.
     fn move_to(&self, value: f64) {
         #[cfg(test)]
         self.moves.set(self.moves.get() + 1);
@@ -497,15 +361,7 @@ impl TranscriptView {
         self.last_page.set(adj.page_size());
     }
 
-    /// Moves the value where it belongs: the bottom while following, or the place to restore
-    /// after older rows were prepended. The only place (with `scroll_to_end` and the jump) that
-    /// moves the view, after a viewport allocation rather than inside its size notifications.
-    ///
-    /// Not from the size notifications: GTK emits them while the viewport lays out its child,
-    /// and a value set then is not applied to the child until something else lays it out
-    /// again. The content stayed drawn at the previous value, so a sent message or a turn's
-    /// summary sat below the fold until the user scrolled up and back down (measured on
-    /// Broadway: value 3133 with the list drawn at -2911, the previous value, for seconds).
+    /// Moves the value to the bottom while following, or to the place to restore.
     fn settle(&self) {
         #[cfg(test)]
         self.settles.set(self.settles.get() + 1);
@@ -513,26 +369,12 @@ impl TranscriptView {
         let pending = self.jump_to.borrow().clone();
         if let Some(id) = pending {
             let row = self.rows.borrow().get(&id).map(Row::widget);
-            // In a card still opening: placed once it has opened. Built but not on screen:
-            // placed once it is. Gone meanwhile (evicted, removed): nothing to jump to,
-            // whatever the layout.
             let waiting = match &row {
-                // Opening takes its own time (a revealer's transition): the wait for a layout
-                // only starts once it has opened, so no display rate cuts it short.
                 Some(w) if self.opening(w) => {
                     self.jump_since.set(None);
                     return;
                 }
-                Some(w) if w.is_mapped() => {
-                    // The value moved since the content was last allocated (its bounds would
-                    // mix the old layout with the new value), or the row was built since the
-                    // last layout (no allocation yet: the frame tick runs before layout). The
-                    // layout after it places the row.
-                    !self.laid_out_at_value(&adj) || w.height() == 0
-                }
-                // Built but not on screen yet: the page it is on is not shown, or the row came
-                // after the last layout. Placed once it is mapped; on a shown transcript the
-                // wait still ends with `jump_gives_up`, so a row that stays hidden holds nothing.
+                Some(w) if w.is_mapped() => !self.laid_out_at_value(&adj) || w.height() == 0,
                 Some(_) => true,
                 None => {
                     self.clear_jump();
@@ -541,11 +383,6 @@ impl TranscriptView {
                 }
             };
             if waiting {
-                // While the window is still filling in (older rows prepended in idle steps,
-                // each moving the value), its layout is not the one the jump waits for: the
-                // wait starts once the fill is done, so a slow display never gives it up early.
-                // Nor while the transcript is off screen (its page not shown): only a layout on
-                // screen can place the row, so the wait is not counted until there is one.
                 if self.fill.borrow().is_some() || !self.scroller.is_mapped() {
                     self.jump_since.set(None);
                     return;
@@ -557,18 +394,12 @@ impl TranscriptView {
                 self.clear_jump();
                 let reveal = self.reveal_after_jump.replace(false);
                 if let Some(bounds) = w.compute_bounds(&self.scroller) {
-                    // The jump's place wins over a "keep my place" older rows prepended while
-                    // it waited left behind (read off a layout from before, or none at all, it
-                    // would throw the view back to where it was: the end, for a thread just
-                    // built out of sight).
                     self.anchor.set(None);
                     self.restore_to.set(None);
                     self.move_to(self.jump_target(&adj, bounds.y(), reveal));
                     return;
                 }
             }
-            // The jump ended without moving (it gave up, or its row went): asking for it left
-            // following, so a view still at the end follows again.
             if adj.value() >= adj.upper() - adj.page_size() - 0.5 {
                 self.stick.set(true);
             }
@@ -582,16 +413,13 @@ impl TranscriptView {
             }
         } else if let Some(target) = self.restore_to.take() {
             self.move_to(target);
-            // Only now: what is below the view is known once it is back in its place.
             if self.evict_due.replace(false) {
                 self.queue_evict_newer();
             }
         }
     }
 
-    /// [`Self::settle`] right after the current layout (one idle, however many sizes changed).
-    /// A frame tick alone is not enough: the frame clock can run layouts without ticking for a
-    /// while (seen on a headless display; a throttled window is the same).
+    /// Queues a settle right after the current layout.
     fn queue_settle(self: &Rc<Self>) {
         if self.settle_queued.replace(true) {
             return;
@@ -606,16 +434,12 @@ impl TranscriptView {
         });
     }
 
-    /// Whether a value move the view did not make itself is the user scrolling up. Any device
-    /// (wheel, touchpad, keys, touch, scrollbar) counts, by any amount. A move with the content
-    /// height or the visible height changed since the last look is a relayout (GTK clamping a
-    /// shrunk transcript, the composer growing or shrinking around a send), never the user.
+    /// Returns whether a move the view did not make is the user scrolling up.
     pub fn user_moved_up(now: Look, last: Look) -> bool {
         now.value < last.value - 0.5 && Self::user_moved(now, last)
     }
 
-    /// Whether a value move the view did not make itself is the user scrolling, either way: the
-    /// value moved while neither height did (see [`Self::user_moved_up`]).
+    /// Returns whether a move the view did not make is the user scrolling.
     pub fn user_moved(now: Look, last: Look) -> bool {
         (now.value - last.value).abs() > 0.5
             && (now.upper - last.upper).abs() < 0.5
@@ -623,8 +447,6 @@ impl TranscriptView {
     }
 
     fn connect_scrolling(self: &Rc<Self>) {
-        // Only deliberate keyboard navigation reveals focus. Automatic focus changes when a
-        // resolved card removes buttons must retain the existing stick-to-bottom behaviour.
         let keys = gtk4::EventControllerKey::new();
         keys.set_propagation_phase(gtk4::PropagationPhase::Capture);
         let weak = Rc::downgrade(self);
@@ -644,18 +466,12 @@ impl TranscriptView {
             glib::Propagation::Proceed
         });
         self.scroller.add_controller(keys);
-        // GtkViewport freezes adjustment notifications until after allocating its child.
-        // The tick runs before layout, so both tick and idle can be one allocation behind
-        // during continuous growth. Settle after GTK's layout handler; adjustment changes
-        // request another layout pass in this frame, before painting the newest row.
         let weak = Rc::downgrade(self);
         self.scroller.connect_map(move |_| {
             if let Some(view) = weak.upgrade() {
                 view.on_mapped();
             }
         });
-        // Wired from `new`, before the scroller has a parent; a scroller already on show would
-        // never see `map`, and so never get its tick or layout handler.
         if self.scroller.is_mapped() {
             self.on_mapped();
         }
@@ -671,9 +487,6 @@ impl TranscriptView {
             }
         });
         let adj = self.scroller.vadjustment();
-        // The view leaves the bottom only when the user scrolls up, and comes back when they
-        // scroll down into it, jump, or send. Every move it makes itself goes through
-        // `move_to`, so anything else that moves the value is the user (or a relayout).
         let weak = Rc::downgrade(self);
         adj.connect_value_changed(move |adj| {
             let Some(view) = weak.upgrade() else {
@@ -692,7 +505,6 @@ impl TranscriptView {
                 upper: view.last_upper.replace(now.upper),
                 page: view.last_page.replace(now.page),
             };
-            // The user scrolling, either way, takes over from a jump still waiting for layout.
             if Self::user_moved(now, last) {
                 view.clear_jump();
                 view.reveal_after_jump.set(false);
@@ -701,7 +513,6 @@ impl TranscriptView {
                 view.stick.set(false);
             } else if now.value > last.value && now.value + now.page >= now.upper - STICK_SLOP {
                 if view.tail.get() > 0 {
-                    // The end of what is built, not of the thread: build on, follow later.
                     view.queue_load_newer();
                 } else {
                     view.stick.set(true);
@@ -714,16 +525,12 @@ impl TranscriptView {
             let Some(view) = weak.upgrade() else {
                 return;
             };
-            // Only note what changed; `settle` moves, once this layout is over.
             view.queue_settle();
             if let Some(from_end) = view.anchor.take() {
-                // Following the bottom wins over a pending "keep my place" from loading older
-                // rows: restoring it after a jump threw the view back to the top.
                 if !view.stick.get() {
                     view.restore_to.set(Some((adj.upper() - from_end).max(0.0)));
                 }
             }
-            // The next value move is judged against these heights.
             view.last_upper.set(adj.upper());
             view.last_page.set(adj.page_size());
         };
@@ -737,7 +544,7 @@ impl TranscriptView {
         });
     }
 
-    /// The scroller came on show: the backstop tick and the post-layout settle, each once.
+    /// Starts the backstop tick and the post-layout settle when the scroller is shown.
     fn on_mapped(self: &Rc<Self>) {
         if self.tick.borrow().is_none() {
             *self.tick.borrow_mut() = Some(self.add_tick());
@@ -758,8 +565,7 @@ impl TranscriptView {
         *self.layout_handler.borrow_mut() = Some((clock, handler));
     }
 
-    /// Every frame while mapped, as a backstop for content that settles without a size
-    /// notification. Added on map and removed on unmap (see [`Self::tick`]).
+    /// Adds a per-frame tick that settles content without a size notification.
     fn add_tick(self: &Rc<Self>) -> gtk4::TickCallbackId {
         let weak = Rc::downgrade(self);
         self.scroller.add_tick_callback(move |_, _| {
@@ -773,8 +579,7 @@ impl TranscriptView {
         })
     }
 
-    /// Connects the "scrolled to the top" edge to loading older rows. Separate from `new` because
-    /// it needs the model, which the view owns.
+    /// Connects the "scrolled to the top" edge to loading older rows.
     pub fn connect_load_older(self: &Rc<Self>, model: Rc<RefCell<Transcript>>) {
         *self.model.borrow_mut() = Rc::downgrade(&model);
         let weak = Rc::downgrade(self);
@@ -786,10 +591,7 @@ impl TranscriptView {
             let (Some(view), Some(model)) = (weak.upgrade(), weak_model.upgrade()) else {
                 return;
             };
-            // Defer: changing children inside the scroll handler re-enters allocation.
             glib::idle_add_local_once(move || {
-                // Only for a user reading upward: a view following the bottom (a jump or a send
-                // since) never loads older rows, which would re-anchor it away from the end.
                 if !view.stick.get() {
                     view.load_older(&model.borrow());
                 }
@@ -829,15 +631,11 @@ impl TranscriptView {
         self.move_to(adj.upper() - adj.page_size());
     }
 
-    /// Following again with rows not built at the end: builds them (then trims to the window),
-    /// or, when there are more than a window of them, starts over from the newest window as a
-    /// thread open does. Never the latter while focus is in the transcript, which it would take
-    /// away, or a pending request is built, whose unsent answer lives in its widgets.
+    /// Builds the unbuilt rows at the end.
     fn build_tail(&self) {
         let Some(model) = self.model.borrow().upgrade() else {
             return;
         };
-        // Being reduced into right now: the next row added while following builds it.
         if let Ok(model) = model.try_borrow() {
             self.build_tail_of(&model);
         };
@@ -869,8 +667,7 @@ impl TranscriptView {
             .is_some_and(|f| f.is_ancestor(&self.list))
     }
 
-    /// Builds the next [`PAGE`] rows of the tail on idle: the user scrolled down to the end of
-    /// what is built. Appended below the view, they move nothing on screen.
+    /// Builds the next page of the tail on idle.
     fn queue_load_newer(&self) {
         if self.newer_queued.replace(true) {
             return;
@@ -922,9 +719,7 @@ impl TranscriptView {
         })
     }
 
-    /// While the user reads older rows past the [`ROW_BUDGET`]: takes the newest built ones,
-    /// below the visible area, down into the tail, from which scrolling down builds them again.
-    /// A focused row or a pending request stays, with everything above it.
+    /// Takes the newest built rows below the visible area down into the tail.
     fn evict_newer(&self, model: &Transcript) {
         if self.stick.get() {
             return;
@@ -964,15 +759,13 @@ impl TranscriptView {
             let Some(model) = view.model.borrow().upgrade() else {
                 return;
             };
-            // Being reduced into: the next older page asks again.
             if let Ok(model) = model.try_borrow() {
                 view.evict_newer(&model);
             };
         });
     }
 
-    /// The other end of [`Self::evict_newer`]: the user reads on downwards, so the oldest built
-    /// rows, above the visible area, go, and the view moves up by what they took.
+    /// Takes the oldest built rows above the visible area down.
     fn evict_older(&self, model: &Transcript) {
         if self.stick.get() {
             return;
@@ -1018,11 +811,6 @@ impl TranscriptView {
     pub fn scroll_to_card(&self, id: &str) {
         self.clear_jump();
         self.reveal_after_jump.set(false);
-        // It may be in the part of the window still filling in, outside the window, or a
-        // card's earlier step. Built now, it has no position until the next layout: `settle`
-        // scrolls to it then, and nothing else (the fill's "keep my place" above all) moves the
-        // view meanwhile.
-        // A step inside a collapsed card is opened to first: hidden, it could not be shown.
         let opened = self.open_ancestors(id);
         if opened || !self.rows.borrow().contains_key(id) {
             if !self.rows.borrow().contains_key(id)
@@ -1039,10 +827,6 @@ impl TranscriptView {
                 return;
             }
         }
-        // Built already: placed by `settle`, once, from bounds read after a layout (bounds read
-        // now can predate the layout the last change of content or scroll position queued). A
-        // row built a moment ago (a thread just replayed, or one whose page is not on screen)
-        // has no allocation yet: the jump waits for it, never falling back to the end.
         if self.rows.borrow().contains_key(id) {
             self.stick.set(false);
             self.anchor.set(None);
@@ -1054,8 +838,7 @@ impl TranscriptView {
         self.scroll_to_end();
     }
 
-    /// Expands every collapsed card `id` sits in, in the model (so it stays open, as if the user
-    /// had opened it) and on its built row. Whether any was collapsed.
+    /// Expands every collapsed card `id` sits in and returns whether any was collapsed.
     fn open_ancestors(&self, id: &str) -> bool {
         let Some(model) = self.model.borrow().upgrade() else {
             return false;
@@ -1095,9 +878,7 @@ impl TranscriptView {
         true
     }
 
-    /// Whether the content is allocated at the scroll position the adjustment holds: the
-    /// viewport has laid its child out since the value last changed. The viewport places its
-    /// child at a whole-pixel offset, so a fractional value matches within a pixel.
+    /// Returns whether the content is allocated at the adjustment's scroll position.
     fn laid_out_at_value(&self, adj: &gtk4::Adjustment) -> bool {
         #[cfg(test)]
         if self.never_laid_out.get() {
@@ -1120,11 +901,9 @@ impl TranscriptView {
         self.jump_since.set(None);
     }
 
-    /// How long (µs of frame-clock time) a pending jump waits for its layout before it gives
-    /// up. Time, not frames: a fast display runs many frames in the time a slow one runs few.
     const JUMP_PATIENCE_US: i64 = 2_000_000;
 
-    /// The frame clock's time in µs (plus the tests' offset), `None` with no clock.
+    /// Returns the frame clock's time in microseconds.
     fn clock_us(&self) -> Option<i64> {
         let now = self.scroller.frame_clock()?.frame_time();
         #[cfg(test)]
@@ -1132,9 +911,7 @@ impl TranscriptView {
         Some(now)
     }
 
-    /// A pending jump still waiting: true once it has waited [`Self::JUMP_PATIENCE_US`] for
-    /// its layout, when it is dropped (with a debug log), so no layout that never comes leaves
-    /// one hanging.
+    /// Returns whether a pending jump has waited long enough and is dropped.
     fn jump_gives_up(&self, id: &str) -> bool {
         let Some(now) = self.clock_us() else {
             return false;
@@ -1158,8 +935,7 @@ impl TranscriptView {
         }
     }
 
-    /// Whether a card `widget` sits in is still opening: it is laid out where it ends up only
-    /// once its revealer has finished.
+    /// Returns whether the card `widget` sits in is still opening.
     fn opening(&self, widget: &gtk4::Widget) -> bool {
         let mut at = widget.parent();
         while let Some(w) = at.filter(|w| w != self.list.upcast_ref::<gtk4::Widget>()) {
@@ -1173,8 +949,7 @@ impl TranscriptView {
         false
     }
 
-    /// Where the view goes to show a card whose top is `y` px below the visible area's top: the
-    /// card 40 px from the top, within the scrollable range.
+    /// Returns where the view goes to show a card at `y`.
     fn card_target(adj: &gtk4::Adjustment, y: f32) -> f64 {
         Self::clamp_value(adj, adj.value() + f64::from(y) - 40.0)
     }
@@ -1186,8 +961,7 @@ impl TranscriptView {
         )
     }
 
-    /// [`Self::card_target`] for a pending jump; with `reveal_focus`, moved further down when
-    /// the card's focused control (a tall card's first answer) would otherwise be below the fold.
+    /// Returns the scroll target for a pending jump.
     fn jump_target(&self, adj: &gtk4::Adjustment, y: f32, reveal_focus: bool) -> f64 {
         let target = Self::card_target(adj, y);
         let focus = reveal_focus
@@ -1208,8 +982,7 @@ impl TranscriptView {
         }
     }
 
-    /// An explicit question/approval jump reveals and focuses its first pending choice.
-    /// Returns false when the card has expired, disappeared, or has no actionable answer.
+    /// Reveals and focuses a card's first pending choice and returns whether it could.
     pub fn focus_pending_card(&self, id: &str) -> bool {
         self.scroll_to_card(id);
         let focused = self
@@ -1217,7 +990,6 @@ impl TranscriptView {
             .borrow()
             .get(id)
             .is_some_and(Row::focus_pending_action);
-        // A card built just now is revealed by the pending jump once laid out.
         if focused {
             if self.jump_to.borrow().is_some() {
                 self.reveal_after_jump.set(true);
@@ -1258,8 +1030,7 @@ impl TranscriptView {
         }
     }
 
-    /// Rebuilds everything from the model (initial load, or a thread swap): the newest
-    /// [`FIRST_PAINT`] rows now, the rest of the window in idle steps.
+    /// Rebuilds everything from the model.
     pub fn reset(self: &Rc<Self>, model: &Transcript) {
         if let Some(fill) = self.fill.take() {
             fill.remove();
@@ -1282,8 +1053,7 @@ impl TranscriptView {
         }
     }
 
-    /// Fills the window up to [`WINDOW`] rows, one [`FILL_BUDGET`] step per idle. Below layout
-    /// and paint in priority, so a frame is never held for longer than one step.
+    /// Fills the window up to its row count one step per idle.
     fn queue_fill(self: &Rc<Self>) {
         let weak = Rc::downgrade(self);
         let started = Instant::now();
@@ -1295,7 +1065,6 @@ impl TranscriptView {
                 view.fill.take();
                 return glib::ControlFlow::Break;
             };
-            // Being reduced into right now: try again on the next idle.
             let Ok(model) = model.try_borrow() else {
                 return glib::ControlFlow::Continue;
             };
@@ -1312,12 +1081,9 @@ impl TranscriptView {
         *self.fill.borrow_mut() = Some(source);
     }
 
-    /// Prepends older rows until the window is full or `budget` is spent, keeping the viewport
-    /// where it was. Whether the window is full: [`WINDOW`] top-level rows, or [`ROW_BUDGET`]
-    /// rows in all.
+    /// Prepends older rows until the window is full or `budget` is spent; returns whether it is full.
     fn fill_step(&self, model: &Transcript, budget: Duration) -> bool {
         let order = model.order();
-        // Recomputed each step: rows streamed in since the reset move the window's start.
         let target = (order.len() - self.tail.get()).saturating_sub(WINDOW);
         let full =
             |view: &Self| view.first.get() <= target || view.rows.borrow().len() >= ROW_BUDGET;
@@ -1335,8 +1101,7 @@ impl TranscriptView {
         full(self)
     }
 
-    /// Builds the rest of the window now, for a caller that needs one of its rows. Whether a
-    /// fill was pending.
+    /// Builds the rest of the window now and returns whether a fill was pending.
     fn finish_fill(&self) -> bool {
         let Some(fill) = self.fill.take() else {
             return false;
@@ -1350,19 +1115,16 @@ impl TranscriptView {
         true
     }
 
-    /// Rows are about to be prepended: keep the viewport where it is (unless following the
-    /// bottom, which wins; see the size handler).
+    /// Keeps the viewport where it is before rows are prepended.
     fn hold_place(&self) {
         let adj = self.scroller.vadjustment();
         self.anchor.set(Some(adj.upper() - adj.value()));
     }
 
-    /// Builds a row and its nested children, registering every one. A card builds only its
-    /// newest [`CHILD_CAP`] children, under a button that builds the rest.
+    /// Builds a row and its nested children.
     fn build_tree(&self, model: &Transcript, id: &str) -> Option<gtk4::Widget> {
         let item = model.get(id)?;
         let row = Row::build(item, &self.sink);
-        // The thread's own cards take review comments; a sub-agent's, in the inspector, never.
         row.allow_comments();
         let widget = row.widget();
         if let Some(children) = row.children_box() {
@@ -1400,7 +1162,7 @@ impl TranscriptView {
         }
     }
 
-    /// Takes every row down (a reset, or a jump that starts the window over).
+    /// Takes every row down.
     fn clear_rows(&self) {
         for (_, row) in self.rows.borrow_mut().drain() {
             if row.widget().parent().as_ref() == Some(self.list.upcast_ref()) {
@@ -1422,9 +1184,7 @@ impl TranscriptView {
         Some((at, widget))
     }
 
-    /// Builds the top-level row at `index`, just above the window: first in the list, or right
-    /// under the pinned row when that is older. Reaching the pinned row's own index takes it
-    /// back into the window, built as it is.
+    /// Builds the top-level row at `index` just above the window.
     fn prepend_at(
         &self,
         model: &Transcript,
@@ -1486,8 +1246,7 @@ impl TranscriptView {
         Self::set_step_count(button, count, "earlier");
     }
 
-    /// Words a step button: "3 earlier steps", "1 later step", for sight and for assistive
-    /// technology.
+    /// Words a step button as "3 earlier steps" or "1 later step".
     fn set_step_count(button: &gtk4::Button, count: usize, which: &str) {
         let steps = if count == 1 { "step" } else { "steps" };
         button.set_label(&format!("{count} {which} {steps}"));
@@ -1501,7 +1260,7 @@ impl TranscriptView {
         ))]);
     }
 
-    /// The button under a card's built children that builds the `count` that arrived since.
+    /// Builds the button that builds the children that arrived since.
     fn later_button(&self, id: &str, count: usize) -> gtk4::Button {
         let button = gtk4::Button::new();
         button.add_css_class("flat");
@@ -1524,11 +1283,7 @@ impl TranscriptView {
         button
     }
 
-    /// Builds the children of card `id` that waited under its "later steps" button. `compact`
-    /// (following, or a jump, where the view moves anyway): when they are more than a card
-    /// builds, the card's steps start over from its newest [`CHILD_CAP`]. Otherwise (the user
-    /// asked, reading there) all of them are built in place below the others, so nothing above
-    /// moves; focus goes to the first of them when the button had it.
+    /// Builds the children of card `id` that waited under its "later steps" button.
     fn build_later(&self, model: &Transcript, id: &str, compact: bool) {
         let Some((count, button)) = self.later.borrow_mut().remove(id) else {
             return;
@@ -1547,8 +1302,6 @@ impl TranscriptView {
         let from = self.earlier.borrow().get(id).map_or(0, |(from, _)| *from);
         let built = &item.children[from.min(start)..start];
         let had_focus = button.is_focus();
-        // The button holding focus is protected as a focused row is: built in place below, it
-        // hands focus to the first of the steps it stood for.
         let start_over = compact
             && !had_focus
             && !self.uncapped.borrow().contains(id)
@@ -1601,7 +1354,7 @@ impl TranscriptView {
         }
     }
 
-    /// Builds every card's waiting steps: the view follows the end again.
+    /// Builds every card's waiting steps.
     fn build_all_later(&self, model: &Transcript) {
         let cards: Vec<ItemId> = self.later.borrow().keys().cloned().collect();
         for card in cards {
@@ -1609,8 +1362,7 @@ impl TranscriptView {
         }
     }
 
-    /// The user asked for a card's earlier children: builds them all, and keeps focus on the
-    /// first of them (the button that had it goes).
+    /// Builds all of a card's earlier children and keeps focus on the first.
     fn show_earlier(&self, id: &str) {
         let Some(model) = self.model.borrow().upgrade() else {
             return;
@@ -1622,9 +1374,7 @@ impl TranscriptView {
         self.build_earlier(&model, id, 0);
     }
 
-    /// Builds the children of card `id` from index `to` up to its first built one, in place
-    /// under its button, which then counts what is left (and goes when nothing is). The first
-    /// row built.
+    /// Builds the children of card `id` up to its first built one and returns the first row built.
     fn build_earlier(&self, model: &Transcript, id: &str, to: usize) -> Option<gtk4::Widget> {
         let (from, button) = self
             .earlier
@@ -1662,9 +1412,7 @@ impl TranscriptView {
         first
     }
 
-    /// Keeps a capped card at its newest [`CHILD_CAP`] built children after one was added:
-    /// drops the oldest, unless dropping it would move what the user sees or it holds focus
-    /// or a pending request.
+    /// Keeps a capped card at its newest built children after one was added.
     fn cap_children(&self, model: &Transcript, id: &str) {
         if self.uncapped.borrow().contains(id) {
             return;
@@ -1707,9 +1455,7 @@ impl TranscriptView {
         }
     }
 
-    /// Whether taking `widget` out would move what the user sees: the view is not following
-    /// and the row starts above the bottom of the visible area. A row not laid out (a collapsed
-    /// card's) moves nothing.
+    /// Returns whether taking `widget` out would move what the user sees.
     fn moves_view(&self, widget: &gtk4::Widget) -> bool {
         if self.stick.get() || !widget.is_mapped() {
             return false;
@@ -1719,16 +1465,12 @@ impl TranscriptView {
             .is_some_and(|b| f64::from(b.y()) < f64::from(self.scroller.height()))
     }
 
-    /// Whether the row for `id` must stay built: it holds keyboard focus, or it (or a row inside
-    /// it) is an approval, question or form waiting on the user.
+    /// Returns whether the row for `id` must stay built.
     fn protected(&self, model: &Transcript, id: &str) -> bool {
         self.holds_focus(id) || Self::waits_on_user(model, id)
     }
 
-    /// Whether the window may be taken down and built again elsewhere: nothing the user is in
-    /// the middle of lives in its widgets. Focus in the transcript would be lost, and a pending
-    /// approval, question or form keeps its unsent answer (choices, a form's fields) only in its
-    /// widgets.
+    /// Returns whether the window may be taken down and built again elsewhere.
     fn may_start_over(&self, model: &Transcript) -> bool {
         !self.focus_in_list()
             && !self.rows.borrow().keys().any(|id| {
@@ -1748,7 +1490,7 @@ impl TranscriptView {
         matches!((focus, row), (Some(focus), Some(row)) if focus == row || focus.is_ancestor(&row))
     }
 
-    /// Whether `id`, or an item inside it, is an approval, question or form waiting on the user.
+    /// Returns whether `id` or an item inside it waits on the user.
     fn waits_on_user(model: &Transcript, id: &str) -> bool {
         fn pending(model: &Transcript, id: &str) -> bool {
             let Some(item) = model.get(id) else {
@@ -1765,8 +1507,7 @@ impl TranscriptView {
         pending(model, id)
     }
 
-    /// Builds what a jump to `id` needs: its top-level row (and the window up to it), then each
-    /// card on the way down to it, from the child on the way to its first built one.
+    /// Builds what a jump to `id` needs.
     fn build_for(&self, id: &str) {
         let Some(model) = self.model.borrow().upgrade() else {
             return;
@@ -1809,11 +1550,7 @@ impl TranscriptView {
         }
     }
 
-    /// Makes the top-level item at `index` (not built) part of the window: the rows between it
-    /// and the window are built when they are at most a window's worth, or focus is in the
-    /// transcript or a pending request is built ([`Self::may_start_over`]); otherwise the window
-    /// starts over at it, the rows after it built up to a
-    /// window (the rest load as the user scrolls either way).
+    /// Makes the top-level item at `index` part of the window.
     fn build_window_at(&self, model: &Transcript, index: usize) {
         let order = model.order();
         let first = self.first.get();
@@ -1852,8 +1589,7 @@ impl TranscriptView {
         self.jump.set_visible(self.tail.get() > 0);
     }
 
-    /// After an item that was not built left the transcript, which side of the window it was
-    /// on is unknown: the window's bounds are read back from its first and last rows.
+    /// Reads the window's bounds back from its first and last rows.
     fn resync_bounds(&self, model: &Transcript) {
         let order = model.order();
         let id_of = |w: Option<gtk4::Widget>| {
@@ -1886,11 +1622,8 @@ impl TranscriptView {
         }
     }
 
-    /// Puts `widget` (the row for `id`) into `container` where `id` sits among `siblings`: after
-    /// the row of the item before it, else first. A new item is usually the last; an approval goes
-    /// just before the step it asks about, so its outcome reads before the step's result.
+    /// Puts `widget` into `container` where `id` sits among `siblings`.
     fn place(&self, container: &gtk4::Box, siblings: &[String], id: &str, widget: &gtk4::Widget) {
-        // The usual case, checked first: a long thread's order is thousands of items long.
         if siblings.last().is_some_and(|s| s == id) {
             container.append(widget);
             return;
@@ -1905,8 +1638,6 @@ impl TranscriptView {
             .and_then(|p| siblings.get(p))
             .and_then(|p| self.rows.borrow().get(p).map(Row::widget))
             .filter(|w| w.parent().as_ref() == Some(container.upcast_ref()));
-        // First of what is built: under a card's "earlier steps" button, or the transcript's
-        // pinned row (older than the window), if there is one.
         let button = container
             .first_child()
             .filter(|c| c.has_css_class("earlier-steps"));
@@ -1924,9 +1655,7 @@ impl TranscriptView {
         }
     }
 
-    /// A new item was reduced, usually at the end; it goes where the model placed it. Nested
-    /// items go into their parent card when that card is materialised (otherwise they appear
-    /// when it is).
+    /// Shows an item that was added to the model.
     pub fn added(&self, model: &Transcript, id: &str) {
         let Some(item) = model.get(id) else {
             return;
@@ -1951,13 +1680,11 @@ impl TranscriptView {
                     };
                     let later = self.later.borrow().get(parent).map(|(n, _)| *n);
                     if let Some(later) = later {
-                        // After steps still waiting: it waits with them.
                         if let Some(entry) = self.later.borrow_mut().get_mut(parent) {
                             entry.0 = later + 1;
                             Self::set_step_count(&entry.1, later + 1, "later");
                         }
                         if self.stick.get() {
-                            // Following again: they are all built now.
                             self.build_later(model, parent, true);
                         }
                         self.updated(model, parent);
@@ -1969,8 +1696,6 @@ impl TranscriptView {
                         && !self.stick.get()
                         && self.rows.borrow().len() >= ROW_BUDGET
                     {
-                        // Away from the bottom with the window at its budget: it waits, under
-                        // the built steps, as the window's own tail does. Nothing moves.
                         let button = self.later_button(parent, 1);
                         children.append(&button);
                         self.later.borrow_mut().insert(parent.clone(), (1, button));
@@ -1980,7 +1705,6 @@ impl TranscriptView {
                     }
                     let from = self.earlier.borrow().get(parent).map(|(from, _)| *from);
                     match from {
-                        // Among the children not built: one more for the button to count.
                         Some(from) if pos < from => {
                             if let Some(entry) = self.earlier.borrow_mut().get_mut(parent) {
                                 entry.0 = from + 1;
@@ -2008,13 +1732,9 @@ impl TranscriptView {
                     order.iter().position(|o| o == id).unwrap_or(order.len())
                 };
                 if pos < self.first.get() {
-                    // Above the materialised window: it appears when older rows load. The window
-                    // still starts at the same item, now one further down.
                     self.first.set(self.first.get() + 1);
                     return;
                 }
-                // After the materialised window (the tail), or past the budget while the view is
-                // away from the bottom: not built until the user comes back down to it.
                 let tail = self.tail.get();
                 let in_tail = if tail > 0 {
                     pos + 1 + tail >= order.len()
@@ -2026,7 +1746,6 @@ impl TranscriptView {
                 if in_tail {
                     self.tail.set(tail + 1);
                     if self.stick.get() {
-                        // Following, with a tail left from when the model was busy: build it.
                         self.build_tail_of(model);
                     } else {
                         self.jump.set_visible(true);
@@ -2054,7 +1773,6 @@ impl TranscriptView {
                     self.place(&self.list, order, id, &w);
                 }
                 if self.stick.get() {
-                    // Keep the window bounded while following the stream.
                     self.trim(model);
                 } else {
                     self.jump.set_visible(true);
@@ -2069,7 +1787,7 @@ impl TranscriptView {
         self.rows.borrow().get(id).map(f)
     }
 
-    /// Hands a computed diff to the file-change card of item `id`, if that row is still a widget.
+    /// Hands a computed diff to the file-change card of item `id`.
     pub fn show_diff(&self, id: &str, reply: &crate::chat::DiffReply) {
         if let Some(Row::Tool(card)) = self.rows.borrow().get(id) {
             card.show_diff(reply);
@@ -2085,9 +1803,7 @@ impl TranscriptView {
         }
     }
 
-    /// An item was removed from the transcript (e.g. popping a queued user message). A built
-    /// row leaves the window's bounds as they were; one that was not built was above or after
-    /// the window, which moves.
+    /// Handles an item removed from the transcript.
     pub fn removed(&self, model: &Transcript, id: &str) {
         let row = self.rows.borrow_mut().remove(id);
         self.earlier.borrow_mut().remove(id);
@@ -2102,8 +1818,7 @@ impl TranscriptView {
         }
     }
 
-    /// Materialises up to [`PAGE`] older top-level rows above the current window, keeping the
-    /// viewport where it was; past the budget, rows far below it go ([`Self::evict_newer`]).
+    /// Builds older top-level rows above the current window.
     pub fn load_older(&self, model: &Transcript) {
         let first = self.first.get();
         if first == 0 {
@@ -2122,10 +1837,7 @@ impl TranscriptView {
         }
     }
 
-    /// Back at the bottom: drop the oldest rows beyond the window, and beyond the
-    /// [`ROW_BUDGET`] counting nested ones, so memory and a resize's cost stay bounded. The
-    /// newest [`FIRST_PAINT`] rows stay whatever they hold, and so does a pending request (with
-    /// everything after it). A row holding focus stays too, pinned above the window.
+    /// Drops the oldest rows beyond the window and row budget.
     fn trim(&self, model: &Transcript) {
         if self.tail.get() > 0 {
             return;
@@ -2133,7 +1845,6 @@ impl TranscriptView {
         self.release_pin(model);
         let order = model.order();
         let first = self.first.get();
-        // Only trim once the excess is worth a relayout.
         let over_window = order.len().saturating_sub(first) > WINDOW + PAGE;
         let over_budget = self.rows.borrow().len() > ROW_BUDGET;
         if !over_window && !over_budget {
@@ -2147,7 +1858,6 @@ impl TranscriptView {
             if !needed || Self::waits_on_user(model, &order[at]) {
                 break;
             }
-            // Keeps focus where it is: the row stays, pinned above the window.
             if self.holds_focus(&order[at]) {
                 if self.pinned.borrow().is_some() {
                     break;
@@ -2271,8 +1981,7 @@ mod tests {
     use super::super::model::{Body, Tone};
     use super::entrance;
 
-    /// A live message of yours and the reply's first row fade in; a switch's divider settles;
-    /// the rest of a turn (tool steps, the reply's later rows) just appears.
+    /// Tests that only a turn's first rows and a switch make an entrance.
     #[test]
     fn only_a_turns_first_rows_and_a_switch_make_an_entrance() {
         let user = Body::User {

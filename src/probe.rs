@@ -1,7 +1,3 @@
-//! Small pieces the background probes share (Claude, Codex, agy): coalescing concurrent callers
-//! onto one process, what a Claude or Codex probe reads, and joining a fixed number of
-//! background tasks.
-
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::future::Future;
@@ -16,42 +12,31 @@ use gtk4::glib;
 
 use crate::agent_proc::AgentEnv;
 
-/// What one agent's background probe runs: its resolved binary and the environment its threads
-/// get (profile env file, `clear_env`), so a probe sees the account a thread would.
+/// What one agent's background probe runs.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProbeTarget {
     pub program: String,
     pub env: AgentEnv,
 }
 
-/// The probes of one refresh: one per agent that is ready (see `availability::probe_targets`).
-/// A missing, disabled or not yet detected agent has none, so its binary is never spawned.
+/// The probes of one refresh.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProbeTargets {
     targets: Vec<(agent_core::adapter::Driver, ProbeTarget)>,
-    /// The model servers agents run on ([`agent_core::provider`]), with their keys: their model
-    /// list comes from the server, and their vendor's account is never probed.
     providers: Vec<(agent_core::adapter::Driver, ServerSource, ProviderKey)>,
-    /// The sources other profiles of an agent use, when not the agent's own: another model
-    /// server, or (`None`) the vendor while the agent's own profile is on a server. Their lists
-    /// are fetched with the agent's, so each thread's picker shows what its profile can run.
     other_sources: Vec<OtherSource>,
 }
 
-/// A source another profile of an agent uses ([`ProbeTargets::other_sources`]), with what
-/// fetching its list takes from that profile: the server's key, or the profile's own binary and
-/// environment for the vendor's list (its account may not be the agent's own profile's).
+/// A source another profile of an agent uses.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OtherSource {
     pub driver: agent_core::adapter::Driver,
-    /// The model server; `None`: the vendor.
     pub source: Option<ServerSource>,
     pub key: ProviderKey,
     pub target: ProbeTarget,
 }
 
-/// A model server's API key, held in memory for its model-list request. Its `Debug` never shows
-/// the value.
+/// A model server's API key, held in memory for its model-list request.
 #[derive(Clone, Default, PartialEq)]
 pub struct ProviderKey(Option<String>);
 
@@ -84,7 +69,7 @@ impl ProbeTargets {
         }
     }
 
-    /// These targets, with the sources other profiles use ([`Self::other_sources`]).
+    /// These targets, with the sources other profiles use.
     pub fn with_other_sources(mut self, sources: Vec<OtherSource>) -> Self {
         self.other_sources = sources;
         self
@@ -139,10 +124,7 @@ impl ProbeTargets {
     }
 }
 
-/// Callers waiting for one in-flight probe's result. A probe is expensive (a process), so the
-/// first caller starts it and callers with the same target join it. Other targets wait for
-/// their own probe, coalesced by target and run in arrival order.
-/// Serial probes avoid overlapping processes; each target's wait is bounded by the probes' own timeouts.
+/// Callers waiting for one in-flight probe's result.
 pub struct InFlight<R> {
     running: RefCell<Option<Flight<R>>>,
     queued: RefCell<VecDeque<Flight<R>>>,
@@ -163,7 +145,7 @@ impl<R> InFlight<R> {
         }
     }
 
-    /// Registers `done`. True when the caller must start the probe (none was running).
+    /// Registers `done` to run when the probe in flight for `target` finishes.
     pub fn join(&self, target: &ProbeTarget, done: impl FnOnce(&R) + 'static) -> bool {
         let mut running = self.running.borrow_mut();
         match running.as_mut() {
@@ -193,8 +175,7 @@ impl<R> InFlight<R> {
         }
     }
 
-    /// Hands `result` only to this target's waiters. Returns the next target the owner must
-    /// probe, reserved before callbacks run so a reentrant caller joins rather than overtakes it.
+    /// Hands `result` only to this target's waiters.
     pub fn finish(&self, result: &R) -> Option<ProbeTarget> {
         let finished = self.running.borrow_mut().take();
         let next = self.queued.borrow_mut().pop_front();
@@ -208,9 +189,7 @@ impl<R> InFlight<R> {
 }
 
 impl<R: 'static> InFlight<R> {
-    /// Runs `run` for `target`, or joins the probe of `target` already running or queued in
-    /// `flights` (one provider's own queue); `done` gets the result on the main loop. The first
-    /// caller's loop then runs every target queued meanwhile, in arrival order, one at a time.
+    /// Runs `run` for `target`, or joins the probe of `target` already running or queued.
     pub fn request<F: Future<Output = R> + 'static>(
         flights: &'static LocalKey<Self>,
         target: ProbeTarget,
@@ -230,22 +209,17 @@ impl<R: 'static> InFlight<R> {
     }
 }
 
-/// What a Claude or Codex probe read: the models, the account, the plan windows, and whether
-/// no one is signed in.
+/// What a Claude or Codex probe read.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ProbeReading {
     pub models: Vec<CatalogModel>,
     pub account: Option<Account>,
     pub windows: Vec<QuotaWindow>,
-    /// The plan's extra usage this month, when reported (Claude's `get_usage`).
     pub extra: Option<agent_core::event::ExtraUsage>,
-    /// No one is signed in (a fresh install, a login that was removed or expired).
     pub signed_out: bool,
 }
 
-/// Runs Claude's or Codex's shared probe for `target` (the model catalogue and the usage
-/// indicator both read it, so one refresh costs one process) and hands `done` what it read.
-/// agy has no shared probe (its callers run their own command): it gets an `Err` at once.
+/// Runs Claude's or Codex's shared probe for `target`.
 pub fn read_shared(
     driver: Driver,
     target: &ProbeTarget,
@@ -268,13 +242,11 @@ pub fn read_shared(
             });
         }
         Driver::Agy => done(Err("agy has no shared probe")),
-        // Its models come from its server's list, and it has no account to read.
         Driver::Local => done(Err("the Local agent has no shared probe")),
     }
 }
 
-/// Change listeners that can be disconnected: a view that goes away must not leave its
-/// callback behind in an app-wide object.
+/// Change listeners that can be disconnected.
 #[derive(Default)]
 pub struct ListenerSet {
     next: Cell<u64>,
@@ -301,8 +273,7 @@ impl ListenerSet {
         self.items.borrow().len()
     }
 
-    /// Calls every listener. They are cloned out first, so one may call back into the owner,
-    /// connect or disconnect.
+    /// Calls every listener.
     pub fn notify(&self) {
         let items: Vec<_> = self.items.borrow().iter().map(|(_, f)| f.clone()).collect();
         for f in items {
@@ -311,8 +282,7 @@ impl ListenerSet {
     }
 }
 
-/// Returns a callback to call once per task; the `n`th call runs `all_done`, exactly once (a
-/// call past the `n`th does nothing).
+/// Returns a callback to call once per task.
 pub fn join_n(n: usize, all_done: impl Fn() + 'static) -> Rc<dyn Fn()> {
     let pending = Cell::new(n);
     Rc::new(move || {
@@ -326,7 +296,6 @@ pub fn join_n(n: usize, all_done: impl Fn() + 'static) -> Rc<dyn Fn()> {
     })
 }
 
-/// Test plumbing for the Claude and Codex probes and their consumers.
 #[cfg(test)]
 pub(crate) mod fixtures {
     use std::io::Write;
@@ -336,7 +305,7 @@ pub(crate) mod fixtures {
     use super::*;
     use crate::testutil::{in_loop, pump_until};
 
-    /// Writes an executable `/bin/sh` script `name` in `dir` running `body`; returns its path.
+    /// Writes an executable `/bin/sh` script `name` in `dir` running `body`.
     pub(crate) fn fake_script(dir: &Path, name: &str, body: &str) -> String {
         let path = dir.join(name);
         let mut f = std::fs::OpenOptions::new()
@@ -351,7 +320,7 @@ pub(crate) mod fixtures {
         path.display().to_string()
     }
 
-    /// Runs `probe` on its own main context until it ends; fails after `secs`.
+    /// Runs `probe` on its own main context until it ends.
     pub(crate) fn run_to_end<R: 'static>(secs: u64, probe: impl Future<Output = R> + 'static) -> R {
         in_loop(|ctx| {
             let out = Rc::new(RefCell::new(None));
@@ -368,8 +337,7 @@ pub(crate) mod fixtures {
         })
     }
 
-    /// Starts `callers` probes at once through `start`, each handed a callback taking whether
-    /// its result was a success, and asserts all are served (successfully) within `secs`.
+    /// Starts `callers` probes at once through `start` and asserts all are served within `secs`.
     pub(crate) fn serve_concurrently(
         secs: u64,
         callers: u32,
@@ -393,8 +361,7 @@ pub(crate) mod fixtures {
         assert_eq!(got, callers);
     }
 
-    /// A fake agent that leaves a line in the returned mark file each time it is started, then
-    /// fails.
+    /// A fake agent that leaves a line in the returned mark file each time it starts.
     pub(crate) fn marking_target(dir: &Path) -> (ProbeTarget, PathBuf) {
         let mark = dir.join("started");
         let program = crate::claude_probe::tests::fake_claude(
@@ -458,7 +425,6 @@ mod tests {
         assert_eq!(starts, 1);
         assert_eq!(flight.finish(&7), None);
         assert_eq!(*got.borrow(), [(0, 7), (1, 7), (2, 7)]);
-        // Cleared: the next caller starts a new probe.
         assert!(flight.join(&target, |_| {}));
     }
 
@@ -487,7 +453,6 @@ mod tests {
         let mut starts = Vec::new();
         while let Some(t) = target {
             starts.push(t.clone());
-            // Fake runner: a target's program and environment determine its result.
             target = flight.finish(&format!("{}:{:?}", t.program, t.env.unset));
         }
         assert_eq!(starts, [a, b, c]);
@@ -523,8 +488,7 @@ mod tests {
         assert_eq!(got.get(), 2);
     }
 
-    /// The first caller's loop runs each target once, in arrival order, and every caller gets
-    /// its own target's result.
+    /// Checks that the first caller's loop runs each target once and every caller gets its result.
     #[test]
     fn a_request_runs_each_target_once_in_arrival_order() {
         use crate::testutil::{in_loop, pump_until};
@@ -574,7 +538,7 @@ mod tests {
         let s = set.clone();
         let b = set.add(move || {
             h.set(h.get() + 10);
-            s.remove(a); // from inside a notify
+            s.remove(a);
         });
         set.notify();
         assert_eq!(hits.get(), 11);
@@ -607,10 +571,8 @@ mod tests {
         assert_eq!(fired.get(), 0);
         done();
         assert_eq!(fired.get(), 1);
-        // Exactly once: a stray call past the last does not finish it again.
         done();
         assert_eq!(fired.get(), 1);
-        // More tasks than a byte holds: none finishes it early.
         let fired = Rc::new(Cell::new(0));
         let f = fired.clone();
         let done = join_n(300, move || f.set(f.get() + 1));

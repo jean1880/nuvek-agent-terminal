@@ -1,10 +1,3 @@
-//! Exporting a thread to a file: read its folded items from the store, render the document
-//! ([`agent_core::export`]), redact it once more and write it atomically with mode `0600`.
-//!
-//! The app writes only where the user chose, so no app folder is added here (nothing for
-//! `uninstall` to remove). The read and the write are separate so a caller can do the first on
-//! the store's own worker and the second on another thread; [`export_thread`] joins them.
-
 use std::path::Path;
 
 use agent_core::export::{render, ExportItem, ExportMeta, ExportOptions};
@@ -12,16 +5,12 @@ use agent_core::export::{render, ExportItem, ExportMeta, ExportOptions};
 use crate::fsutil::write_private_atomic;
 use crate::store::{FoldOptions, Store, StoreError, TranscriptItem, NOTICE_ROLE};
 
-/// Why an export did not happen. Nothing is written for any of them.
+/// Why an export did not happen.
 #[derive(Debug)]
 pub enum ExportError {
-    /// The thread is not in the store.
     NotFound,
-    /// The thread has nothing to export.
     Empty,
-    /// The store could not be read.
     Store(StoreError),
-    /// The file could not be written.
     Io(std::io::Error),
 }
 
@@ -38,15 +27,14 @@ impl std::fmt::Display for ExportError {
 
 impl std::error::Error for ExportError {}
 
-/// What was read of a thread: its details and its items, ready to render.
+/// What was read of a thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportSource {
     pub meta: ExportMeta,
     pub items: Vec<ExportItem>,
 }
 
-/// Reads `thread` through [`Store::transcript_items`], keeping the reasoning only when
-/// `options` ask and always the notices (they become dividers).
+/// Reads `thread` and its items, keeping the reasoning on request.
 pub fn read_thread(
     store: &Store,
     thread: &str,
@@ -66,7 +54,6 @@ pub fn read_thread(
             },
         )
         .map_err(ExportError::Store)?;
-    // A thread's own agent stands in for an item no stored event named.
     let fallback = summary.driver.clone();
     let items = folded
         .into_iter()
@@ -86,7 +73,6 @@ pub fn read_thread(
 
 fn export_item(item: TranscriptItem, fallback_agent: Option<&str>) -> ExportItem {
     let TranscriptItem { message, agent, .. } = item;
-    // A notice names no agent of its own worth a heading; the agent that stored it is enough.
     let agent = agent.or_else(|| {
         (message.role != NOTICE_ROLE)
             .then(|| fallback_agent.map(str::to_owned))
@@ -102,9 +88,7 @@ fn export_item(item: TranscriptItem, fallback_agent: Option<&str>) -> ExportItem
     }
 }
 
-/// Renders `source` (its last step redacts the whole document) and writes it to `target` (`0600`, through a
-/// temp file beside it, so a link at `target` is replaced, never written through). A source with
-/// no items writes nothing.
+/// Renders `source`.
 pub fn write_export(
     source: &ExportSource,
     options: &ExportOptions,
@@ -113,8 +97,6 @@ pub fn write_export(
     if source.items.is_empty() {
         return Err(ExportError::Empty);
     }
-    // `render` already ends with the whole-document pass, safely for each format: a second pass
-    // here could break a JSON document the first one kept intact.
     let document = render(&source.meta, &source.items, options);
     write_private_atomic(target, document.as_bytes()).map_err(ExportError::Io)
 }
@@ -195,7 +177,6 @@ mod tests {
         let store = Store::open_in_memory().expect("store");
         let t = store.create_thread("/work", Some("Long")).expect("t");
         let p = store.add_provider_thread(&t, "claude", "m").expect("p");
-        // Two events a message: well past one 1,000-event page.
         for i in 0..1200 {
             store
                 .append_user_message(&t, Some(&p), &format!("message {i:04}"))
@@ -226,9 +207,7 @@ mod tests {
             .items
             .iter()
             .any(|i| i.kind == "reasoning" && i.text == "thinking hard"));
-        // Notices are always read: they become dividers.
         assert!(off.items.iter().any(|i| i.role == NOTICE_ROLE));
-        // The hand-off's own read is unchanged.
         let handoff = store.transcript_messages(&t).expect("messages");
         assert!(handoff.iter().all(|m| m.kind != "reasoning"));
         assert!(handoff.iter().all(|m| m.role != NOTICE_ROLE));
@@ -251,15 +230,12 @@ mod tests {
         assert!(text.contains("### Claude\n\nhi there"), "{text}");
         assert!(text.contains("*Compacted.*"), "{text}");
         assert!(!text.contains("thinking hard"));
-        // No temp file is left beside it.
         let names: Vec<_> = std::fs::read_dir(dir.path())
             .expect("dir")
             .map(|e| e.expect("entry").file_name())
             .collect();
         assert_eq!(names, ["out.md"]);
 
-        // A failed write leaves an existing file as it was (a folder that cannot be written to;
-        // root ignores the mode, so the check is skipped there).
         if crate::fsutil::effective_uid() != 0 {
             std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o500))
                 .expect("chmod");
@@ -319,11 +295,6 @@ mod tests {
 
     #[test]
     fn a_whole_document_pass_never_leaves_json_that_does_not_parse() {
-        // A header name with no value, after a quote: alone it masks nothing, but in the
-        // finished document the escaped quote reads as closing a string, so the header's value is
-        // the `",` that follows and masking it eats the closing quote. The renderer keeps its own
-        // whole-document pass only when the result still parses; nothing may redact the file
-        // again after it.
         let dir = tempfile::tempdir().expect("tmp");
         for text in ["a\" cookie:", "a\" x-api-key:"] {
             let source = ExportSource {

@@ -1,25 +1,11 @@
-//! What the app tells a screen reader when a thread needs the user: a turn that finished or
-//! failed, an approval, question or form waiting, an error. The window shows the text in an
-//! off-screen live region (a polite status for most, an alert for requests), which is what the
-//! screen reader reads; it is never stored, logged or sent anywhere.
-//!
-//! The text is short and plain: built from fields the store already scrubs (a thread's title,
-//! a tool's title, an error message), each passed through [`crate::redact::redact`] again, its
-//! hidden characters dropped, its whitespace collapsed and cut to [`MAX_PART`] characters.
-//! Nothing is said for an event a desktop notification already announced, so a screen reader
-//! never reads the same thing twice.
-
 use crate::event::{Event, QuestionSource, TurnState};
 
-/// The most characters any one part of an announcement (a title, an error) keeps.
 pub const MAX_PART: usize = 120;
 
 /// How urgently a screen reader should speak an announcement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Urgency {
-    /// After what it is saying now (a status live region).
     Polite,
-    /// At once, interrupting (an alert): only for a request waiting on the user.
     Assertive,
 }
 
@@ -33,13 +19,9 @@ pub struct Announcement {
 /// What the window knows about the event's thread when it arrives.
 #[derive(Debug, Clone, Copy)]
 pub struct Context<'a> {
-    /// The thread's title, as its page shows it.
     pub thread: &'a str,
-    /// The user is looking at the thread: it is shown in the focused window.
     pub looking: bool,
-    /// A desktop notification was raised for this very event.
     pub notified: bool,
-    /// A finished turn finishes the thread: no sub-agent or background command still runs.
     pub finished: bool,
 }
 
@@ -60,7 +42,6 @@ pub fn announce(event: &Event, cx: &Context<'_>) -> Option<Announcement> {
             urgency: Urgency::Assertive,
         })
     };
-    // Every variant is named, so a new one has to decide here whether it is said.
     match event {
         Event::TurnCompleted { state, error, .. } => match state {
             TurnState::Completed if cx.finished => polite(if cx.looking {
@@ -69,7 +50,6 @@ pub fn announce(event: &Event, cx: &Context<'_>) -> Option<Announcement> {
                 format!("{} finished.", quoted(cx.thread))
             }),
             TurnState::Completed => None,
-            // Stopped on purpose: nothing to say.
             TurnState::Interrupted => None,
             TurnState::Failed => polite(with_detail(
                 &if cx.looking {
@@ -94,7 +74,6 @@ pub fn announce(event: &Event, cx: &Context<'_>) -> Option<Announcement> {
             } else {
                 format!("{} has a question.", quoted(cx.thread))
             }),
-            // Found in a finished reply: the reply itself is the news.
             QuestionSource::Reply => None,
         },
         Event::FormRequested { server, .. } => {
@@ -118,7 +97,6 @@ pub fn announce(event: &Event, cx: &Context<'_>) -> Option<Announcement> {
         } else {
             format!("{} hit its usage limit.", quoted(cx.thread))
         }),
-        // Said only to someone looking: the thread's own finish already speaks for the rest.
         Event::TurnChanges { files, .. } => {
             (cx.looking && *files > 0).then_some(()).and_then(|()| {
                 let noun = if *files == 1 { "file" } else { "files" };
@@ -171,18 +149,11 @@ pub fn announce(event: &Event, cx: &Context<'_>) -> Option<Announcement> {
     }
 }
 
-/// The most announcements one live-region update reads out; the rest are counted ("And 2
-/// more.").
 pub const MAX_SAID: usize = 3;
-/// The most characters one live-region update holds, its count of the rest included.
 pub const MAX_TEXT: usize = 480;
-/// The most distinct announcements of one urgency held while they wait; past it they are only
-/// counted.
 pub const MAX_HELD: usize = 16;
 
-/// Announcements made while one was waiting to be shown, joined: each urgency's texts in
-/// order, a repeat dropped, at most [`MAX_SAID`] within [`MAX_TEXT`] characters, the rest
-/// counted. The polite text first, then the assertive.
+/// Coalesces pending announcements into a polite text and an assertive one.
 pub fn coalesce(pending: &[Announcement]) -> (Option<String>, Option<String>) {
     let mut held = Pending::default();
     for a in pending {
@@ -191,8 +162,7 @@ pub fn coalesce(pending: &[Announcement]) -> (Option<String>, Option<String>) {
     (held.take(Urgency::Polite), held.take(Urgency::Assertive))
 }
 
-/// What waits to be shown, bounded: up to [`MAX_HELD`] distinct texts of each urgency, and a
-/// count of those past it.
+/// What waits to be shown, bounded.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Pending {
     polite: Held,
@@ -202,7 +172,6 @@ pub struct Pending {
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct Held {
     texts: Vec<String>,
-    /// Past [`MAX_HELD`]: said only as a count.
     more: usize,
 }
 
@@ -214,7 +183,7 @@ impl Pending {
         }
     }
 
-    /// Holds `announcement` (a repeat of one held is dropped).
+    /// Adds `announcement` to those held.
     pub fn push(&mut self, announcement: Announcement) {
         let held = self.held(announcement.urgency);
         if held.texts.contains(&announcement.text) {
@@ -248,15 +217,13 @@ impl Pending {
     }
 }
 
-/// `texts` read one after another: the first [`MAX_SAID`] that fit in [`MAX_TEXT`] characters,
-/// and "And N more." for the rest and `more` besides.
+/// Joins `texts` to be read one after another.
 fn join(texts: &[String], more: usize) -> Option<String> {
     if texts.is_empty() && more == 0 {
         return None;
     }
     let total = texts.len() + more;
     let tail = |left: usize| (left > 0).then(|| format!("And {left} more."));
-    // Room for the count however many are left out; one alone is never counted.
     let room = if total > 1 {
         MAX_TEXT - format!(" And {total} more.").chars().count()
     } else {
@@ -274,7 +241,6 @@ fn join(texts: &[String], more: usize) -> Option<String> {
     }
     let mut out = said.join(" ");
     if out.chars().count() > room {
-        // One text longer than the room (parts are capped, so only a very long sentence).
         let cut: String = out.chars().take(room.saturating_sub(1)).collect();
         out = format!("{}…", cut.trim_end());
     }
@@ -285,7 +251,7 @@ fn join(texts: &[String], more: usize) -> Option<String> {
     }
 }
 
-/// `title` in quotation marks, or "A thread" when it has none.
+/// Returns `title` in quotation marks, or "A thread" when it has none.
 fn quoted(title: &str) -> String {
     let title = part(title);
     if title.is_empty() {
@@ -295,7 +261,7 @@ fn quoted(title: &str) -> String {
     }
 }
 
-/// `head`, then the first line of `detail` when there is one: "Turn failed: …".
+/// Returns `head`, then the first line of `detail` when there is one.
 fn with_detail(head: &str, detail: Option<&str>) -> String {
     let detail = detail
         .and_then(|d| d.lines().map(str::trim).find(|l| !l.is_empty()))
@@ -313,15 +279,12 @@ fn with_detail(head: &str, detail: Option<&str>) -> String {
     }
 }
 
-/// `text` redacted, without hidden characters, its whitespace collapsed, cut to [`MAX_PART`]
-/// characters (with an ellipsis).
+/// Returns `text` redacted, without hidden characters, whitespace collapsed, cut to [`MAX_PART`].
 pub fn part(text: &str) -> String {
     plain(text, MAX_PART)
 }
 
-/// `text` as one plain line a screen reader may be given: redacted, without control, bidi,
-/// zero-width or other hidden characters, its whitespace collapsed, cut to `max` characters
-/// with an ellipsis. Announcements' parts and transcript rows' names both come from it.
+/// Returns `text` as one plain line a screen reader may be given.
 pub fn plain(text: &str, max: usize) -> String {
     let redacted = crate::redact::redact(text);
     let words: Vec<&str> = redacted
@@ -557,24 +520,19 @@ mod tests {
             Some("“Thread 0” finished. “Thread 1” finished. “Thread 2” finished. And 7 more.")
         );
 
-        // Long texts: fewer, within the ceiling, the rest counted.
         let long: Vec<Announcement> = (0..5)
             .map(|i| polite(format!("{i} {}.", "x".repeat(200))))
             .collect();
         let said = coalesce(&long).0.unwrap();
         assert!(said.chars().count() <= MAX_TEXT, "{}", said.chars().count());
         assert!(said.ends_with("And 3 more."), "{said}");
-        // One alone longer than the ceiling is cut.
         let huge = coalesce(&[polite("y".repeat(2000))]).0.unwrap();
         assert!(huge.chars().count() <= MAX_TEXT);
         assert!(huge.ends_with('…'));
-        // One alone that fits the ceiling is read whole: no room is kept for a count it
-        // never has.
         let whole = "z".repeat(MAX_TEXT);
         assert_eq!(coalesce(&[polite(whole.clone())]).0, Some(whole));
         let near = "w".repeat(MAX_TEXT - 3);
         assert_eq!(coalesce(&[polite(near.clone())]).0, Some(near));
-        // Two: the count's room is kept, so the whole stays within the ceiling.
         let said = coalesce(&[polite("a".repeat(MAX_TEXT)), polite("b".into())])
             .0
             .unwrap();

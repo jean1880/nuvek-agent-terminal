@@ -804,7 +804,6 @@ fn shell_value(bytes: &[u8], start: usize, stop: impl Fn(u8) -> bool) -> (usize,
         let b = bytes[at];
         match quote {
             Some(b'"') if b == b'\\' => {
-                // A trailing backslash leaves the value open.
                 at = (at + 2).min(bytes.len());
                 continue;
             }
@@ -880,7 +879,6 @@ fn shell_mask(text: &str, from: usize, s: usize, e: usize) -> String {
         .chars()
         .filter(|c| !matches!(c, '\'' | '"' | '\\'))
         .collect();
-    // A secret that opens with its own quote (`"ab"cd`) keeps it, so it reads as quoted again.
     let lead = match (before, bytes.get(s)) {
         (None, Some(&q @ (b'"' | b'\''))) if s < e => Some(q),
         _ => None,
@@ -916,7 +914,6 @@ fn value_span(bytes: &[u8], start: usize, stop_unquoted: impl Fn(u8) -> bool) ->
 fn yaml_value_span(bytes: &[u8], start: usize, flow: bool, close: Option<u8>) -> (usize, usize) {
     let value_start = skip_blanks(bytes, start);
     let first = bytes.get(value_start).copied();
-    // The closing quote of the string the key sits in is not the start of a quoted value.
     if matches!(first, Some(b'"' | b'\'')) && first != close {
         return shell_value(bytes, value_start, |b| {
             matches!(b, b' ' | b'\t' | b',' | b'}' | b']' | b'"' | b'\'' | b':')
@@ -1021,8 +1018,6 @@ fn redact_assignments(line: &str) -> (String, bool) {
             i += 1;
             continue;
         }
-        // Blanks may stand on either side of the separator (`NAME = value`, `"name" : "value"`):
-        // a name is never missed for them, or its value would be kept whole.
         let mut name_end = i;
         while name_end > 0 && matches!(bytes[name_end - 1], b' ' | b'\t') {
             name_end -= 1;

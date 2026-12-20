@@ -85,8 +85,6 @@ pub fn mask_json(
             self.strings.push(start..self.at);
             let safe = (self.mask)(parent, &decoded, key);
             if safe != decoded {
-                // Re-encoding noncanonical escapes could change a shell/file string outside
-                // the masked value. Strict callers must refuse this case.
                 self.spelling_changed |= serde_json::to_string(&decoded)
                     .map_err(|_| "Cannot encode original JSON string.")?
                     != original;

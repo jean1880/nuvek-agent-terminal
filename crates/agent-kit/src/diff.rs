@@ -269,7 +269,6 @@ pub fn classify(diff: &str) -> Vec<LineKind> {
             } else if line.starts_with('-') {
                 LineKind::Removed
             } else if line.starts_with('\\') {
-                // "\ No newline at end of file"
                 LineKind::Meta
             } else {
                 LineKind::Context
@@ -281,11 +280,8 @@ pub fn classify(diff: &str) -> Vec<LineKind> {
 /// One line of a unified diff with its place in the old and new file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LineRef {
-    /// The 1-based line in the old file: context and removed lines only.
     pub old: Option<u32>,
-    /// The 1-based line in the new file: context and added lines only.
     pub new: Option<u32>,
-    /// What [`classify`] makes of the line, so a row agrees with what the panel shows.
     pub kind: LineKind,
 }
 

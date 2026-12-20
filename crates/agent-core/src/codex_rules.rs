@@ -225,8 +225,6 @@ fn statements(text: &str) -> Option<Vec<Statement>> {
                 i += 1;
                 Tok::Op
             }
-            // A backslash outside a string, a control or non-ASCII character: not Starlark the
-            // reader can vouch for.
             _ => return None,
         };
         if current.is_empty() {
@@ -263,7 +261,6 @@ fn string(chars: &[char], start: usize, raw: bool) -> Option<(Tok, usize)> {
         }
         if c == '\\' {
             if raw {
-                // The next character never ends the string, and is kept as it is.
                 chars.get(i + 1)?;
                 i += 2;
                 continue;

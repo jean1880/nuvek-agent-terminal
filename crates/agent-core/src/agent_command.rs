@@ -257,8 +257,6 @@ fn segments(command: &str) -> (Vec<Vec<String>>, Vec<String>) {
                             Some('\n') => i += 1,
                             _ => lx.word.push('\\'),
                         },
-                        // A substitution runs its command even inside double quotes; its text
-                        // stays in the word and is read again as a command line of its own.
                         '$' | '`' if q == '`' || chars.get(i) == Some(&'(') => {
                             let (open, close) = if q == '`' {
                                 (None, '`')
@@ -290,7 +288,6 @@ fn segments(command: &str) -> (Vec<Vec<String>>, Vec<String>) {
                 }
             }
             '$' if chars.get(i) == Some(&'\'') => {
-                // `$'…\n…'`: C-style escapes.
                 lx.in_word = true;
                 i += 1;
                 while let Some(&q) = chars.get(i) {
@@ -325,14 +322,10 @@ fn skip_blanks(chars: &[char], mut i: usize) -> usize {
     i
 }
 
-// ---- reading one simple command ----
-
-/// Reserved words and groupers that can open a simple command.
 const OPENERS: &[&str] = &[
     "if", "then", "else", "elif", "do", "while", "until", "{", "!",
 ];
 
-/// Shells whose `-c` argument is another command line.
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash", "fish"];
 
 /// Skips a wrapper's options. `with_value` lists the options (exact words) that take the next
@@ -384,7 +377,6 @@ fn from_words(words: &[String], depth: usize) -> Option<AgentCommand> {
             }
             "timeout" => {
                 let j = skip_options(words, i + 1, &["-s", "-k", "--signal", "--kill-after"]);
-                // The duration.
                 j + usize::from(words.get(j).is_some())
             }
             "nice" => skip_options(words, i + 1, &["-n", "--adjustment"]),
@@ -423,7 +415,6 @@ fn shell_body(args: &[String]) -> Option<String> {
             if cluster.contains('c') {
                 return args.get(i + 1).cloned();
             }
-            // `-o option` and `-O option` take a word.
             i += if cluster.ends_with(['o', 'O']) { 2 } else { 1 };
         } else {
             i += 1;
@@ -431,8 +422,6 @@ fn shell_body(args: &[String]) -> Option<String> {
     }
     None
 }
-
-// ---- options ----
 
 /// An argument list split into its options and positionals. Option names are kept without their
 /// dashes (`-m` is `m`, `--model` is `model`).
@@ -533,8 +522,6 @@ fn asks_for_help(scan: &Scan) -> bool {
     scan.has(&["help", "h", "version", "V"])
 }
 
-// ---- the four programs ----
-
 fn cross_agent(rest: &[String]) -> Option<AgentCommand> {
     let (sub, rest) = rest.split_first()?;
     let driver = match sub.as_str() {
@@ -564,7 +551,6 @@ fn cross_agent(rest: &[String]) -> Option<AgentCommand> {
         return None;
     }
     let from_file = args.has(&["prompt-file"]);
-    // Without a prompt there is nothing to run.
     if !from_file && args.positionals.is_empty() {
         return None;
     }
@@ -581,7 +567,6 @@ fn cross_agent(rest: &[String]) -> Option<AgentCommand> {
     })
 }
 
-/// `claude` subcommands: none of these launches an agent.
 const CLAUDE_SUBCOMMANDS: &[&str] = &[
     "mcp",
     "config",
@@ -689,10 +674,7 @@ fn codex(rest: &[String]) -> Option<AgentCommand> {
         return None;
     }
     let (sub, tail) = args.positionals.split_first()?;
-    // `codex review` is the non-interactive review; `codex exec` and its alias `e` run a prompt.
     let task = match (sub.as_str(), tail.first().map(String::as_str)) {
-        // `exec resume [ID] [PROMPT]`, `exec fork [ID] [PROMPT]`: the prompt is the last word,
-        // and only when it is not the session id.
         ("exec" | "e", Some("resume" | "fork")) => {
             let after = tail.get(1..).unwrap_or_default();
             let has_id = !args.has(&["last"]);

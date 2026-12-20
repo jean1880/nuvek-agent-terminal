@@ -231,7 +231,6 @@ pub fn split(command: &str) -> Option<Vec<String>> {
                 }
             }
             '#' if !in_word => return None,
-            // A shell expands `~` only at a word's start: `HEAD~3` is literal.
             '~' if in_word => word.push('~'),
             c if UNQUOTED_SYNTAX.contains(&c) => return None,
             c => {
@@ -277,11 +276,8 @@ fn quoted_heredoc(chars: &[char], at: usize) -> Option<(String, usize)> {
         )
     };
     let consumed = rest.chars().count() - tail.chars().count();
-    // `$(…)` drops trailing newlines from what it captured; the heredoc's own is the last.
     Some((body.trim_end_matches('\n').to_owned(), at + consumed))
 }
-
-// ---- options ----
 
 /// The options a subcommand knows: those that take a value, and plain flags. Short options are
 /// written `-m`, long ones `--message`. A flag also accepts `--flag=value` (git's optional
@@ -307,7 +303,6 @@ struct Args {
     opts: Vec<(String, Option<String>)>,
     positionals: Vec<String>,
     paths: Vec<String>,
-    /// Options the spec does not know.
     unknown: Vec<String>,
 }
 
@@ -374,7 +369,6 @@ fn parse(args: &[String], spec: Spec<'_>) -> Args {
             continue;
         }
         if arg.len() > 1 && arg.starts_with('-') {
-            // A cluster of shorts: `-am msg`, `-fd`, `-mmsg`, `-Skey`.
             let chars: Vec<char> = arg[1..].chars().collect();
             let mut j = 0;
             while j < chars.len() {
@@ -428,9 +422,6 @@ fn quoted(s: &str) -> String {
     format!("“{s}”")
 }
 
-// ---- git ----
-
-/// Git's global options that take a value.
 const GIT_GLOBAL_VALUES: &[&str] = &[
     "-C",
     "-c",
@@ -443,7 +434,6 @@ const GIT_GLOBAL_VALUES: &[&str] = &[
 ];
 
 fn git(args: &[String]) -> Option<GitAction> {
-    // Global options come before the subcommand.
     let mut i = 0;
     let mut globals: Vec<(String, Option<String>)> = Vec::new();
     while let Some(arg) = args.get(i) {
@@ -596,9 +586,6 @@ fn git_sub(sub: &str, rest: &[String]) -> GitAction {
             };
             let args = parse(rest, spec);
             a.list("Of", &args.targets());
-            // `--output` writes a file; `--ext-diff`/`--textconv` run configured programs.
-            // `git grep -O`/`--open-files-in-pager` opens the matches in a program. Git takes
-            // any unambiguous prefix of a long option.
             let opens_pager = sub == "grep" && args.opts.iter().any(|(n, _)| n == "-O");
             if opens_pager
                 || args.opts.iter().any(|(n, _)| {
@@ -1137,7 +1124,6 @@ fn git_branch(rest: &[String]) -> GitAction {
     a
 }
 
-/// `git grep`'s options that take a value, so a pattern such as `-O` is not read as an option.
 const GREP_VALUES: Spec<'static> = Spec {
     values: &[
         "-e",
@@ -1217,8 +1203,6 @@ fn git_checkout(rest: &[String]) -> GitAction {
         || args.positionals.iter().any(|p| p == ".")
     {
         a.kind = Kind::Restore;
-        // Without `--`, two or more positionals are `<rev> <file>...`, unless the first looks
-        // like a path (`.`, `src/`, `a.rs`): git then takes every word as a pathspec.
         let first_is_path = args.positionals.first().is_some_and(|p| looks_like_path(p));
         let source = (!args.paths.is_empty() || (args.positionals.len() >= 2 && !first_is_path))
             .then(|| args.positionals.first().cloned())
@@ -1991,9 +1975,6 @@ fn git_remote(rest: &[String]) -> GitAction {
     a
 }
 
-// ---- gh ----
-
-/// `gh`'s options that take a value, wherever they appear.
 const GH_VALUES: &[&str] = &[
     "-R",
     "--repo",
@@ -2460,7 +2441,6 @@ fn gh(args: &[String]) -> Option<GitAction> {
         }
         "api" => {
             a.kind = Kind::Api;
-            // `gh api <endpoint> [flags]`: the endpoint is the verb slot.
             let parsed = gh_parse(args.get(1..).unwrap_or_default(), "api", "");
             let endpoint = parsed.positionals.first().cloned().unwrap_or_default();
             let fields = parsed.has(&["-f", "--raw-field", "-F", "--field", "--input"]);

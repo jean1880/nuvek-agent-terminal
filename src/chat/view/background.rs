@@ -238,7 +238,6 @@ pub fn plain_text(raw: &str) -> String {
                     }
                 }
             }
-            // A two-byte sequence (charset selection, keypad mode, ...).
             _ => {}
         }
     }

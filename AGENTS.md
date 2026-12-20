@@ -1658,6 +1658,9 @@ epoch field) in `make package` and `packaging/build-deb.sh`; the rpm has `epoch 
   documentation. Commit messages, PR descriptions and code comments never cite plans, reviews,
   tracking-board topics or finding numbers: state the fact itself. `make lint` enforces the `docs/`
   allowlist.
+- Code comments: only one line directly above a function or type, saying what it does or is.
+  No inline, field, variant, const, module or `SAFETY:` comments and no rationale; reasons go in
+  the commit message. `make lint` runs `tools/comment_rule.py`.
 - Always prioritize the **Standalone Philosophy**.
 - Colours are user-selectable (`ThemeChoice` in `config.rs`, palettes in
   `theme.rs`, app-wide names in `palette.rs`); add new schemes there and update the

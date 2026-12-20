@@ -1,15 +1,44 @@
-//! Diffs of any worktree a session touched, each against the baseline first recorded for it.
-
 use super::{
-    diff_against, discover, fresh_snapshot, numstat_totals, DiffOutcome, RepoInfo, SessionStat,
+    commit_tree, create_ref, diff_against, discover, fresh_snapshot, git_raw, numstat_totals,
+    trimmed, DiffOutcome, RepoInfo, SessionStat, QUERY_TIMEOUT_SECS,
 };
 use crate::diff::{DiffBase, SessionStart};
 use std::path::Path;
 
-/// What ThisTab says for a worktree with no baseline yet.
 pub const NOTHING_RECORDED: &str = "Nothing recorded for this worktree yet";
-/// What LastTurn says for a worktree other than the thread's folder.
 pub const LAST_TURN_ELSEWHERE: &str = "Last turn is shown for this thread's folder only";
+pub const WORKTREE_BASE_REF_ROOT: &str = "refs/agent-terminal/worktree-base";
+
+/// The ref that keeps worktree baseline `commit` from garbage collection until pruned by age.
+pub fn worktree_base_ref(commit: &str) -> String {
+    format!("{WORKTREE_BASE_REF_ROOT}/{commit}")
+}
+
+/// Records `tree` as a parentless commit held by its own ref.
+fn keep(repo: &RepoInfo, tree: &str) -> Result<String, String> {
+    let commit = commit_tree(repo, tree, None, "agent-terminal worktree baseline")?;
+    hold(repo, &commit)?;
+    Ok(commit)
+}
+
+/// Creates `commit`'s ref with an empty old value, accepting one that already holds it.
+fn hold(repo: &RepoInfo, commit: &str) -> Result<(), String> {
+    let refname = worktree_base_ref(commit);
+    if let Err(why) = create_ref(repo, &refname, commit) {
+        let held = git_raw(
+            &repo.toplevel,
+            ["rev-parse", "-q", "--verify", &refname],
+            &[],
+            QUERY_TIMEOUT_SECS,
+        )
+        .map(|out| trimmed(&out))
+        .unwrap_or_default();
+        if held != commit {
+            return Err(why);
+        }
+    }
+    Ok(())
+}
 
 /// The repository whose worktree is at `toplevel`; `None` when it is gone or not one.
 fn repo_at(toplevel: &Path) -> Result<Option<RepoInfo>, String> {
@@ -28,12 +57,15 @@ fn checked(baseline: &str) -> Result<&str, String> {
     }
 }
 
-/// Snapshots the worktree at `toplevel` as a tree id, writing no ref; `None` outside a repository or when git is busy.
+/// Snapshots the worktree at `toplevel` as a commit kept by its own ref; `None` outside a repository or when git is busy.
 pub fn take_worktree_baseline(toplevel: &Path) -> Result<Option<String>, String> {
     let Some(repo) = repo_at(toplevel)? else {
         return Ok(None);
     };
-    fresh_snapshot(&repo, "worktree-base")
+    match fresh_snapshot(&repo, "worktree-base")? {
+        Some(tree) => keep(&repo, &tree).map(Some),
+        None => Ok(None),
+    }
 }
 
 /// The diff of the worktree at `toplevel` for `base`, ThisTab starting at `baseline`, never offering Undo.
@@ -75,7 +107,7 @@ pub fn worktree_stat(toplevel: &Path, baseline: &str) -> Result<Option<SessionSt
 
 #[cfg(test)]
 mod tests {
-    use super::super::{tab_diff, TabDiff};
+    use super::super::{tab_diff, TabDiff, REF_ROOT};
     use super::*;
     use crate::test_support::{git as sh, git_or_skip, init_repo_at};
     use std::fs;
@@ -166,9 +198,48 @@ mod tests {
         assert_eq!(diff.to_checkpoint, None);
         let stat = worktree_stat(&wt, &base).unwrap().unwrap();
         assert_eq!((stat.files, stat.added, stat.deleted), (2, 2, 1));
-        assert!(fs::read_dir(main.path().join(".git/refs"))
-            .unwrap()
-            .all(|e| e.unwrap().file_name() != "agent-terminal"));
+        assert_eq!(
+            sh(main.path(), &["rev-parse", &worktree_base_ref(&base)]),
+            base
+        );
+    }
+
+    #[test]
+    fn a_baseline_survives_gc_and_goes_with_age_pruning_and_uninstall() {
+        let Some(main) = repo() else { return };
+        let dir = main.path();
+        fs::write(dir.join("only-here.txt"), "kept\n").unwrap();
+        let base = take_worktree_baseline(dir).unwrap().unwrap();
+        fs::remove_file(dir.join("only-here.txt")).unwrap();
+        sh(dir, &["reflog", "expire", "--expire=now", "--all"]);
+        sh(dir, &["gc", "-q", "--prune=now"]);
+        sh(dir, &["cat-file", "-e", &format!("{base}:only-here.txt")]);
+        let diff = ready(worktree_diff(dir, DiffBase::ThisTab, Some(&base)).unwrap());
+        assert_eq!(paths(&diff), vec!["only-here.txt"]);
+
+        let repo = discover(dir).unwrap().unwrap();
+        let entries = super::super::list_refs(&repo).unwrap();
+        let ours = worktree_base_ref(&base);
+        assert!(entries.iter().any(|e| e.refname == ours), "{entries:?}");
+        assert!(super::super::checkpoints_of(&entries, 0).is_empty());
+        assert!(!super::super::refs_to_prune(&entries, 0, 50, 0).contains(&ours));
+        assert!(super::super::refs_to_prune(&entries, 0, 50, u64::MAX).contains(&ours));
+        assert!(ours.starts_with(&format!("{REF_ROOT}/")));
+    }
+
+    #[test]
+    fn an_identical_baseline_ref_is_accepted_and_a_different_one_is_never_overwritten() {
+        let Some(main) = repo() else { return };
+        let repo = discover(main.path()).unwrap().unwrap();
+        let tree = sh(main.path(), &["rev-parse", "HEAD^{tree}"]);
+        let commit = keep(&repo, &tree).unwrap();
+        let refname = worktree_base_ref(&commit);
+        hold(&repo, &commit).unwrap();
+        assert_eq!(sh(main.path(), &["rev-parse", &refname]), commit);
+        let head = sh(main.path(), &["rev-parse", "HEAD"]);
+        sh(main.path(), &["update-ref", &refname, &head]);
+        assert!(hold(&repo, &commit).is_err());
+        assert_eq!(sh(main.path(), &["rev-parse", &refname]), head);
     }
 
     #[test]

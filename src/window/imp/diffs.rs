@@ -97,7 +97,23 @@ impl BaseSlot {
 
 type Toast = Rc<dyn Fn(&str)>;
 
-/// How many worktree baselines are taken at once.
+/// Records one worktree's baseline and answers with its rev, `None` when there is nothing to record.
+type BaselineTaker = Rc<
+    dyn Fn(
+        PathBuf,
+    )
+        -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Option<String>, String>>>>,
+>;
+
+/// Takes a worktree's baseline on a worker thread, a panic answering as an error.
+fn off_main_taker() -> BaselineTaker {
+    Rc::new(|toplevel| {
+        Box::pin(off_main("recording a worktree's state", move || {
+            agent_kit::git::take_worktree_baseline(&toplevel)
+        }))
+    })
+}
+
 const WORKTREE_BASES_AT_ONCE: usize = 4;
 
 /// Worktrees waiting for a baseline, started at most a bounded number at a time.
@@ -155,10 +171,9 @@ pub(super) struct ThreadDiffs {
     /// The session's baseline: the first turn's that could be taken. Never a checkpoint, so
     /// none taken, skipped or pruned moves it.
     session: RefCell<Option<Rc<BaseSlot>>>,
-    /// Each other worktree the session touched, with the baseline first taken for it.
     worktree_bases: RefCell<HashMap<PathBuf, Rc<BaseSlot>>>,
-    /// Worktrees whose baseline is still to be taken.
     worktree_queue: RefCell<BaselineQueue>,
+    worktree_taker: RefCell<BaselineTaker>,
     in_turn: Cell<bool>,
     toast: Toast,
     /// Itself, so the async halves of the [`DiffSource`] methods can keep it alive.
@@ -182,6 +197,7 @@ impl ThreadDiffs {
             session: RefCell::default(),
             worktree_bases: RefCell::default(),
             worktree_queue: RefCell::new(BaselineQueue::new(WORKTREE_BASES_AT_ONCE)),
+            worktree_taker: RefCell::new(off_main_taker()),
             in_turn: Cell::new(false),
             toast,
             remote: agent_core::remote::is_remote_cwd(dir),
@@ -272,7 +288,7 @@ impl ThreadDiffs {
         }
     }
 
-    /// Records a baseline for each worktree not yet known: a lease's base commit at once, otherwise a snapshot taken off the main thread.
+    /// Records each worktree's first baseline: a lease's base commit at once (even over a pending snapshot), otherwise a snapshot off the main thread.
     pub(super) fn note_worktrees(&self, worktrees: Vec<(PathBuf, Option<String>)>) {
         if self.remote {
             return;
@@ -280,9 +296,14 @@ impl ThreadDiffs {
         let mut start = Vec::new();
         let mut seen = HashSet::new();
         for (toplevel, commit) in worktrees {
-            if !seen.insert(toplevel.clone())
-                || self.worktree_bases.borrow().contains_key(&toplevel)
-            {
+            if !seen.insert(toplevel.clone()) {
+                continue;
+            }
+            let known = self.worktree_bases.borrow().get(&toplevel).cloned();
+            if let Some(slot) = known {
+                if let Some(rev) = commit.filter(|_| slot.pending()) {
+                    *slot.state.borrow_mut() = BaseState::Ready(TurnBase { toplevel, rev });
+                }
                 continue;
             }
             let slot = Rc::new(BaseSlot::default());
@@ -304,28 +325,29 @@ impl ThreadDiffs {
         }
     }
 
-    /// Takes one worktree's baseline off the main thread, then starts the next one waiting.
+    /// Takes one worktree's baseline off the main thread, then starts the next one waiting while this thread lives.
     fn take_worktree_base(&self, toplevel: PathBuf) {
-        let Some(me) = self.me.upgrade() else { return };
+        let Some(slot) = self.worktree_bases.borrow().get(&toplevel).cloned() else {
+            return;
+        };
+        let taken = (self.worktree_taker.borrow())(toplevel.clone());
+        let me = self.me.clone();
         glib::MainContext::default().spawn_local(async move {
-            let dir = toplevel.clone();
-            let taken =
-                gtk4::gio::spawn_blocking(move || agent_kit::git::take_worktree_baseline(&dir))
-                    .await;
-            let state = match taken {
-                Ok(Ok(Some(rev))) => BaseState::Ready(TurnBase {
+            let state = match taken.await {
+                Ok(Some(rev)) => BaseState::Ready(TurnBase {
                     toplevel: toplevel.clone(),
                     rev,
                 }),
-                Ok(Ok(None)) | Err(_) => BaseState::Unavailable,
-                Ok(Err(why)) => {
+                Ok(None) => BaseState::Unavailable,
+                Err(why) => {
                     warn!("could not record {}'s state: {why}", toplevel.display());
                     BaseState::Unavailable
                 }
             };
-            if let Some(slot) = me.worktree_bases.borrow().get(&toplevel) {
+            if slot.pending() {
                 *slot.state.borrow_mut() = state;
             }
+            let Some(me) = me.upgrade() else { return };
             let next = me.worktree_queue.borrow_mut().finished();
             for toplevel in next {
                 me.take_worktree_base(toplevel);
@@ -637,6 +659,142 @@ mod tests {
         let remote = ThreadDiffs::new("ssh://box/repo", 1, "test", Rc::new(|_| {}));
         remote.note_worktrees(vec![(PathBuf::from("/w/x"), Some("abc".into()))]);
         assert!(remote.known_worktrees().is_empty());
+    }
+
+    type Answer = Result<Option<String>, String>;
+
+    /// Baseline takers held open until the test answers each one.
+    #[derive(Default)]
+    struct Gates {
+        asked: RefCell<Vec<PathBuf>>,
+        open: RefCell<HashMap<PathBuf, tokio::sync::oneshot::Sender<Answer>>>,
+    }
+
+    impl Gates {
+        /// Installs a taker on `d` that waits for this test's answer.
+        fn install(self: &Rc<Self>, d: &ThreadDiffs) {
+            let gates = Rc::downgrade(self);
+            *d.worktree_taker.borrow_mut() = Rc::new(move |toplevel: PathBuf| {
+                let (send, answer) = tokio::sync::oneshot::channel();
+                if let Some(gates) = gates.upgrade() {
+                    gates.asked.borrow_mut().push(toplevel.clone());
+                    gates.open.borrow_mut().insert(toplevel, send);
+                }
+                Box::pin(async move { answer.await.unwrap_or(Err("never answered".into())) })
+            });
+        }
+
+        /// Answers the taker of `toplevel` and runs what that wakes.
+        fn answer(&self, toplevel: &str, answer: Answer) {
+            let send = self
+                .open
+                .borrow_mut()
+                .remove(Path::new(toplevel))
+                .expect("asked");
+            let _ = send.send(answer);
+            settle();
+        }
+
+        fn asked(&self) -> Vec<PathBuf> {
+            self.asked.borrow().clone()
+        }
+    }
+
+    /// Runs every task the default context has ready.
+    fn settle() {
+        let ctx = glib::MainContext::default();
+        while ctx.iteration(false) {}
+    }
+
+    fn noted(paths: &[&str]) -> Vec<(PathBuf, Option<String>)> {
+        paths.iter().map(|p| (PathBuf::from(p), None)).collect()
+    }
+
+    fn paths(paths: &[&str]) -> Vec<PathBuf> {
+        paths.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn a_snapshot_answering_after_the_worktree_was_noted_again_does_not_overwrite_it() {
+        let d = diffs();
+        let gates = Rc::new(Gates::default());
+        gates.install(&d);
+        d.note_worktrees(noted(&["/w/a"]));
+        settle();
+        assert_eq!(gates.asked(), paths(&["/w/a"]));
+        d.note_worktrees(vec![(PathBuf::from("/w/a"), Some("c0ffee".into()))]);
+        assert_eq!(
+            d.worktree_start(Path::new("/w/a")).as_deref(),
+            Some("c0ffee")
+        );
+        gates.answer("/w/a", Ok(Some("beef".into())));
+        assert_eq!(
+            d.worktree_start(Path::new("/w/a")).as_deref(),
+            Some("c0ffee")
+        );
+        assert_eq!(gates.asked(), paths(&["/w/a"]), "never taken again");
+    }
+
+    #[test]
+    fn a_failed_snapshot_frees_its_place_and_the_next_one_starts() {
+        let d = diffs();
+        let gates = Rc::new(Gates::default());
+        gates.install(&d);
+        d.note_worktrees(noted(&["/w/0", "/w/1", "/w/2", "/w/3", "/w/4"]));
+        settle();
+        assert_eq!(gates.asked(), paths(&["/w/0", "/w/1", "/w/2", "/w/3"]));
+        gates.answer("/w/0", Err("git failed".into()));
+        assert_eq!(d.worktree_start(Path::new("/w/0")), None);
+        assert!(!d.worktree_bases.borrow()[Path::new("/w/0")].pending());
+        assert_eq!(gates.asked().last(), Some(&PathBuf::from("/w/4")));
+        gates.answer("/w/4", Ok(Some("abc".into())));
+        assert_eq!(d.worktree_start(Path::new("/w/4")).as_deref(), Some("abc"));
+        assert_eq!(d.worktree_queue.borrow().running, 3);
+    }
+
+    #[test]
+    fn a_panicked_snapshot_frees_its_place_and_the_next_one_starts() {
+        let d = diffs();
+        let gates = Rc::new(Gates::default());
+        gates.install(&d);
+        let gated = d.worktree_taker.borrow().clone();
+        *d.worktree_taker.borrow_mut() = Rc::new(move |toplevel: PathBuf| {
+            if toplevel == Path::new("/w/panics") {
+                Box::pin(off_main("a test snapshot", || -> Answer {
+                    panic!("snapshot")
+                }))
+            } else {
+                gated(toplevel)
+            }
+        });
+        d.note_worktrees(noted(&["/w/panics", "/w/1", "/w/2", "/w/3", "/w/4"]));
+        let ctx = glib::MainContext::default();
+        while gates.asked().len() < 4 {
+            ctx.iteration(true);
+        }
+        assert_eq!(gates.asked(), paths(&["/w/1", "/w/2", "/w/3", "/w/4"]));
+        assert_eq!(d.worktree_start(Path::new("/w/panics")), None);
+        assert!(!d.worktree_bases.borrow()[Path::new("/w/panics")].pending());
+    }
+
+    #[test]
+    fn a_thread_gone_while_snapshots_run_starts_no_more() {
+        let d = diffs();
+        let gates = Rc::new(Gates::default());
+        gates.install(&d);
+        d.note_worktrees(noted(&["/w/0", "/w/1", "/w/2", "/w/3", "/w/4", "/w/5"]));
+        settle();
+        assert_eq!(gates.asked().len(), 4);
+        let weak = Rc::downgrade(&d);
+        drop(d);
+        assert!(weak.upgrade().is_none(), "no task keeps the thread alive");
+        gates.answer("/w/0", Ok(Some("abc".into())));
+        gates.answer("/w/1", Err("failed".into()));
+        assert_eq!(
+            gates.asked().len(),
+            4,
+            "a queued worktree started after the thread went"
+        );
     }
 
     #[test]

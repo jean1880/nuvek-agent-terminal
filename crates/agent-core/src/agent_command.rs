@@ -191,7 +191,7 @@ fn skip_heredocs(chars: &[char], mut i: usize, delimiters: &[String]) -> usize {
 /// Splits a command line into simple commands, each as its words with quotes removed. Operators
 /// that end a command (`;`, `&`, `|`, `(`, `)`, a backtick, a newline) split it; redirections,
 /// comments and heredoc bodies are dropped. Nothing is expanded.
-fn segments(command: &str) -> (Vec<Vec<String>>, Vec<String>) {
+pub(crate) fn segments(command: &str) -> (Vec<Vec<String>>, Vec<String>) {
     let chars: Vec<char> = command.chars().collect();
     let mut lx = Lexer {
         out: Vec::new(),

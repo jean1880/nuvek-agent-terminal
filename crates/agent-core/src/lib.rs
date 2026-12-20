@@ -50,6 +50,7 @@ pub mod schedule;
 pub mod search_query;
 pub mod sensitive;
 pub mod serde_name;
+pub mod session_worktrees;
 pub mod shell_words;
 pub mod spend;
 pub mod terminal_excerpt;

@@ -1062,6 +1062,45 @@ pub struct DiffPanel {
     /// The file row the user last expanded or moved focus to: what a saved prompt's `{file}`
     /// falls back to. Kept across a refresh while the file is still listed.
     focused: Rc<RefCell<Option<String>>>,
+    own_heading: gtk4::Label,
+    own_status: gtk4::Label,
+    own_message: Rc<RefCell<Option<String>>>,
+    others: gtk4::Box,
+    other_count: Rc<Cell<usize>>,
+    others_open: Rc<RefCell<BTreeSet<PathBuf>>>,
+}
+
+/// Another worktree of the session, as one section of the panel.
+#[derive(Debug, Clone)]
+pub struct WorktreeSection {
+    pub path: PathBuf,
+    pub title: String,
+    pub detail: String,
+    pub outcome: Result<DiffOutcome, String>,
+}
+
+/// The line under a section's title: its changes, or why it shows none.
+fn section_summary(outcome: &Result<DiffOutcome, String>) -> String {
+    match outcome {
+        Err(err) => format!("Git failed: {err}"),
+        Ok(DiffOutcome::NotRepo) => "No longer a git repository".to_owned(),
+        Ok(DiffOutcome::Unavailable(reason)) => reason.clone(),
+        Ok(DiffOutcome::Ready(diff)) if diff.stats.is_empty() => "No changes".to_owned(),
+        Ok(DiffOutcome::Ready(diff)) => crate::diff::summary(&diff.stats),
+    }
+}
+
+/// The line saying how many other worktrees have nothing to show.
+fn quiet_words(count: usize) -> String {
+    match count {
+        1 => "1 other worktree, no changes".to_owned(),
+        n => format!("{n} other worktrees, no changes"),
+    }
+}
+
+/// Whether a section has files to list.
+fn section_has_changes(outcome: &Result<DiffOutcome, String>) -> bool {
+    matches!(outcome, Ok(DiffOutcome::Ready(diff)) if !diff.stats.is_empty())
 }
 
 impl DiffPanel {
@@ -1236,9 +1275,40 @@ impl DiffPanel {
             .margin_top(6)
             .css_classes(["dim-label"])
             .build();
+        let own_heading = gtk4::Label::builder()
+            .xalign(0.0)
+            .margin_start(6)
+            .margin_end(6)
+            .margin_top(6)
+            .ellipsize(gtk4::pango::EllipsizeMode::Middle)
+            .css_classes(["heading", "diff-own-heading"])
+            .visible(false)
+            .build();
+        let own_status = gtk4::Label::builder()
+            .xalign(0.0)
+            .wrap(true)
+            .margin_start(6)
+            .margin_end(6)
+            .margin_top(4)
+            .css_classes(["dim-label"])
+            .visible(false)
+            .build();
+        let others = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .spacing(2)
+            .margin_start(6)
+            .margin_end(6)
+            .margin_top(6)
+            .margin_bottom(6)
+            .css_classes(["diff-other-worktrees"])
+            .visible(false)
+            .build();
         let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        column.append(&own_heading);
+        column.append(&own_status);
         column.append(&files);
         column.append(&note);
+        column.append(&others);
         let diff_page = gtk4::ScrolledWindow::builder()
             .vexpand(true)
             .child(&column)
@@ -1437,6 +1507,12 @@ impl DiffPanel {
             shown_sides: Rc::new(RefCell::new(None)),
             split: Rc::new(RefCell::new(None)),
             focused: Rc::new(RefCell::new(None)),
+            own_heading,
+            own_status,
+            own_message: Rc::new(RefCell::new(None)),
+            others,
+            other_count: Rc::new(Cell::new(0)),
+            others_open: Rc::new(RefCell::new(BTreeSet::new())),
         };
         panel.set_colours(colours);
         panel.show_pop_state();
@@ -2239,6 +2315,139 @@ impl DiffPanel {
         self.retry.set_visible(retry);
         self.show_uncommitted.set_visible(false);
         self.stack.set_visible_child_name("status");
+        *self.own_message.borrow_mut() = Some(if description.is_empty() {
+            title.to_owned()
+        } else {
+            format!("{title}: {description}")
+        });
+        self.sync_sections();
+    }
+
+    /// Lays out the own folder beside the other worktrees, its status inline once there are others.
+    fn sync_sections(&self) {
+        let others = self.other_count.get() > 0;
+        self.own_heading.set_visible(others);
+        self.others.set_visible(others);
+        let message = self.own_message.borrow().clone();
+        match message {
+            Some(message) if others => {
+                while let Some(child) = self.files.first_child() {
+                    self.files.remove(&child);
+                }
+                self.rows.borrow_mut().clear();
+                self.file_rows.set(0);
+                self.note.set_visible(false);
+                self.own_status.set_text(&message);
+                self.own_status.set_visible(true);
+                self.stack.set_visible_child_name("diff");
+            }
+            Some(_) => {
+                self.own_status.set_visible(false);
+                self.stack.set_visible_child_name("status");
+            }
+            None => self.own_status.set_visible(false),
+        }
+    }
+
+    /// Names the thread's own folder over its files, once other worktrees are listed too.
+    pub fn set_own_title(&self, title: &str) {
+        self.own_heading.set_text(title);
+        self.own_heading.set_tooltip_text(Some(title));
+    }
+
+    /// Shows the session's other worktrees that changed, unless a newer refresh has started since.
+    pub fn show_others(&self, generation: u64, sections: Vec<WorktreeSection>) {
+        if !self.generation.is_current(generation) {
+            return;
+        }
+        while let Some(child) = self.others.first_child() {
+            self.others.remove(&child);
+        }
+        let total = sections.len();
+        let shown: Vec<WorktreeSection> = sections
+            .into_iter()
+            .filter(|s| section_has_changes(&s.outcome) || s.outcome.is_err())
+            .collect();
+        for section in &shown {
+            self.others.append(&self.section_widget(section));
+        }
+        let quiet = total - shown.len();
+        if quiet > 0 && !shown.is_empty() {
+            self.others.append(
+                &gtk4::Label::builder()
+                    .label(quiet_words(quiet))
+                    .xalign(0.0)
+                    .margin_top(6)
+                    .css_classes(["dim-label", "caption"])
+                    .build(),
+            );
+        }
+        self.other_count.set(shown.len());
+        self.sync_sections();
+    }
+
+    /// How many other worktrees are listed.
+    #[cfg(test)]
+    pub fn other_sections(&self) -> usize {
+        self.other_count.get()
+    }
+
+    /// One worktree's collapsible section, its files read-only beneath.
+    fn section_widget(&self, section: &WorktreeSection) -> gtk4::Expander {
+        let title = gtk4::Label::builder()
+            .label(&section.title)
+            .xalign(0.0)
+            .ellipsize(gtk4::pango::EllipsizeMode::Middle)
+            .css_classes(["heading"])
+            .build();
+        let summary = section_summary(&section.outcome);
+        let detail = gtk4::Label::builder()
+            .label(format!("{} · {summary}", section.detail))
+            .xalign(0.0)
+            .ellipsize(gtk4::pango::EllipsizeMode::End)
+            .css_classes(["dim-label", "caption"])
+            .build();
+        let heading = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Vertical)
+            .hexpand(true)
+            .tooltip_text(section.path.display().to_string())
+            .build();
+        heading.append(&title);
+        heading.append(&detail);
+        let open = self.others_open.borrow().contains(&section.path);
+        let expander = gtk4::Expander::builder()
+            .label_widget(&heading)
+            .expanded(open)
+            .margin_top(6)
+            .build();
+        expander.add_css_class("diff-worktree-section");
+        expander.update_property(&[gtk4::accessible::Property::Label(&format!(
+            "{}, {}, {summary}",
+            section.title, section.detail
+        ))]);
+        let child: gtk4::Widget = match &section.outcome {
+            Ok(DiffOutcome::Ready(diff)) => read_only_files(diff).upcast(),
+            _ => gtk4::Label::builder()
+                .label(&summary)
+                .xalign(0.0)
+                .wrap(true)
+                .margin_start(8)
+                .css_classes(["dim-label"])
+                .build()
+                .upcast(),
+        };
+        child.set_margin_start(8);
+        expander.set_child(Some(&child));
+        let opened = Rc::clone(&self.others_open);
+        let path = section.path.clone();
+        expander.connect_expanded_notify(move |e| {
+            if e.is_expanded() {
+                opened.borrow_mut().insert(path.clone());
+            } else {
+                opened.borrow_mut().remove(&path);
+            }
+        });
+        expander
     }
 
     /// Calls `open` when a file row's "Open in …" is clicked.
@@ -2602,6 +2811,8 @@ impl DiffPanel {
         self.note.set_visible(note.is_some());
         self.note.set_text(note.as_deref().unwrap_or_default());
         self.stack.set_visible_child_name("diff");
+        self.own_message.borrow_mut().take();
+        self.sync_sections();
         match place {
             Some(place) => self.return_to(place),
             None => self.page.vadjustment().set_value(0.0),
@@ -3047,6 +3258,68 @@ pub(crate) mod tests {
         assert_eq!(chosen_words(1, 1), "1 file to commit");
         assert_eq!(chosen_words(3, 3), "All 3 files to commit");
         assert_eq!(chosen_words(2, 3), "2 of 3 files to commit");
+    }
+
+    fn section(path: &str, outcome: Result<DiffOutcome, String>) -> WorktreeSection {
+        WorktreeSection {
+            path: PathBuf::from(path),
+            title: path.to_owned(),
+            detail: "linked worktree".to_owned(),
+            outcome,
+        }
+    }
+
+    #[test]
+    fn quiet_worktrees_are_counted_in_one_line() {
+        assert_eq!(quiet_words(1), "1 other worktree, no changes");
+        assert_eq!(quiet_words(3), "3 other worktrees, no changes");
+        assert_eq!(section_summary(&Err("x".into())), "Git failed: x");
+        assert_eq!(section_summary(&ready(&[])), "No changes");
+    }
+
+    #[test]
+    fn other_worktrees_with_changes_get_a_section_and_the_rest_are_left_out() {
+        crate::testutil::adw_init().unwrap();
+        let panel = DiffPanel::new(&crate::theme::Theme::diff_colours(Default::default()));
+        let generation = panel.begin();
+        panel.show(generation, ready(&["a.rs"]));
+        panel.show_others(
+            generation,
+            vec![
+                section("/w/one", ready(&["b.rs", "c.rs"])),
+                section("/w/clean", ready(&[])),
+                section("/w/later", Ok(DiffOutcome::Unavailable("not yet".into()))),
+                section("/w/broken", Err("bad object".into())),
+            ],
+        );
+        assert_eq!(panel.other_sections(), 2);
+        assert!(panel.own_heading.is_visible());
+        assert!(!panel.own_status.is_visible());
+        assert_eq!(panel.stack.visible_child_name().as_deref(), Some("diff"));
+
+        panel.show_others(generation, Vec::new());
+        assert_eq!(panel.other_sections(), 0);
+        assert!(!panel.own_heading.is_visible());
+    }
+
+    #[test]
+    fn an_own_folder_with_nothing_to_show_says_so_inline_while_others_are_listed() {
+        crate::testutil::adw_init().unwrap();
+        let panel = DiffPanel::new(&crate::theme::Theme::diff_colours(Default::default()));
+        let generation = panel.begin();
+        panel.show(generation, ready(&[]));
+        assert_eq!(panel.stack.visible_child_name().as_deref(), Some("status"));
+        panel.show_others(generation, vec![section("/w/one", ready(&["b.rs"]))]);
+        assert_eq!(panel.stack.visible_child_name().as_deref(), Some("diff"));
+        assert!(panel.own_status.is_visible());
+        assert_eq!(panel.own_status.text(), "No changes");
+
+        let next = panel.begin();
+        panel.show_others(generation, Vec::new());
+        assert_eq!(panel.other_sections(), 1);
+        panel.show(next, ready(&["a.rs"]));
+        assert!(!panel.own_status.is_visible());
+        assert_eq!(panel.stack.visible_child_name().as_deref(), Some("diff"));
     }
 
     fn ready(paths: &[&str]) -> Result<DiffOutcome, String> {

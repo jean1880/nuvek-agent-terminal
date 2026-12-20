@@ -273,7 +273,6 @@ impl ThreadDiffs {
     }
 
     /// Records a baseline for each worktree not yet known: a lease's base commit at once, otherwise a snapshot taken off the main thread.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn note_worktrees(&self, worktrees: Vec<(PathBuf, Option<String>)>) {
         if self.remote {
             return;
@@ -335,7 +334,6 @@ impl ThreadDiffs {
     }
 
     /// The baseline recorded for the worktree at `toplevel`, once it is ready.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn worktree_start(&self, toplevel: &Path) -> Option<String> {
         self.worktree_bases
             .borrow()
@@ -345,7 +343,6 @@ impl ThreadDiffs {
     }
 
     /// Every worktree noted so far, whether or not its baseline is ready.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn known_worktrees(&self) -> Vec<PathBuf> {
         let mut known: Vec<PathBuf> = self.worktree_bases.borrow().keys().cloned().collect();
         known.sort();

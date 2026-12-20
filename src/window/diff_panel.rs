@@ -1179,6 +1179,8 @@ fn section_summary(outcome: &Result<DiffOutcome, String>) -> String {
     }
 }
 
+pub const INCOMPLETE_WORDS: &str = "Some of this session's worktrees may not be listed";
+
 /// The line saying how many other worktrees have nothing to show.
 fn quiet_words(count: usize) -> String {
     match count {
@@ -2488,8 +2490,13 @@ impl DiffPanel {
         self.own_heading.set_tooltip_text(Some(title));
     }
 
-    /// Shows the session's other worktrees that changed, unless a newer refresh has started since.
-    pub fn show_others(&self, generation: u64, sections: Vec<WorktreeSection>) {
+    /// Shows the session's other worktrees that changed, with `incomplete` as a caption beneath them, unless a newer refresh has started since.
+    pub fn show_others(
+        &self,
+        generation: u64,
+        sections: Vec<WorktreeSection>,
+        incomplete: Option<&str>,
+    ) {
         if !self.generation.is_current(generation) {
             return;
         }
@@ -2516,8 +2523,33 @@ impl DiffPanel {
                     .build(),
             );
         }
+        if let Some(words) = incomplete.filter(|_| !shown.is_empty()) {
+            self.others.append(
+                &gtk4::Label::builder()
+                    .label(words)
+                    .xalign(0.0)
+                    .wrap(true)
+                    .margin_top(6)
+                    .css_classes(["dim-label", "caption"])
+                    .build(),
+            );
+        }
         self.other_count.set(shown.len());
         self.sync_sections();
+    }
+
+    /// The captions under the other worktrees' sections.
+    #[cfg(test)]
+    fn other_captions(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut child = self.others.first_child();
+        while let Some(widget) = child {
+            if let Some(label) = widget.downcast_ref::<gtk4::Label>() {
+                out.push(label.label().to_string());
+            }
+            child = widget.next_sibling();
+        }
+        out
     }
 
     /// How many other worktrees are listed.
@@ -3571,6 +3603,7 @@ pub(crate) mod tests {
         panel.show_others(
             generation,
             vec![on_branch.clone(), detached.clone(), unavailable],
+            None,
         );
         assert_eq!(panel.section_actions("/w/gone"), (None, None));
         let (commit, merge_button) = panel.section_actions("/w/branch");
@@ -3615,7 +3648,7 @@ pub(crate) mod tests {
         panel.select_base(DiffBase::LastTurn);
         let generation = panel.begin();
         panel.show(generation, ready(&["a.rs"]));
-        panel.show_others(generation, vec![on_branch, detached]);
+        panel.show_others(generation, vec![on_branch, detached], None);
         let (commit, merge_button) = panel.section_actions("/w/branch");
         assert!(
             commit.is_none(),
@@ -3647,15 +3680,34 @@ pub(crate) mod tests {
                 section("/w/later", Ok(DiffOutcome::Unavailable("not yet".into()))),
                 section("/w/broken", Err("bad object".into())),
             ],
+            None,
         );
         assert_eq!(panel.other_sections(), 3);
         assert!(panel.own_heading.is_visible());
         assert!(!panel.own_status.is_visible());
         assert_eq!(panel.stack.visible_child_name().as_deref(), Some("diff"));
 
-        panel.show_others(generation, Vec::new());
+        panel.show_others(generation, Vec::new(), None);
         assert_eq!(panel.other_sections(), 0);
         assert!(!panel.own_heading.is_visible());
+    }
+
+    #[test]
+    fn an_incomplete_session_says_so_under_the_sections() {
+        crate::testutil::adw_init().unwrap();
+        let panel = DiffPanel::new(&crate::theme::Theme::diff_colours(Default::default()));
+        let generation = panel.begin();
+        panel.show(generation, ready(&["a.rs"]));
+        let others = vec![section("/w/one", ready(&["b.rs"]))];
+        panel.show_others(generation, others.clone(), Some(INCOMPLETE_WORDS));
+        assert_eq!(
+            panel.other_captions(),
+            ["Some of this session's worktrees may not be listed"]
+        );
+        panel.show_others(generation, others.clone(), None);
+        assert!(panel.other_captions().is_empty());
+        panel.show_others(generation, Vec::new(), Some(INCOMPLETE_WORDS));
+        assert!(panel.other_captions().is_empty());
     }
 
     #[test]
@@ -3665,14 +3717,14 @@ pub(crate) mod tests {
         let generation = panel.begin();
         panel.show(generation, ready(&[]));
         assert_eq!(panel.stack.visible_child_name().as_deref(), Some("status"));
-        panel.show_others(generation, vec![section("/w/one", ready(&["b.rs"]))]);
+        panel.show_others(generation, vec![section("/w/one", ready(&["b.rs"]))], None);
         assert_eq!(panel.stack.visible_child_name().as_deref(), Some("diff"));
         assert!(panel.own_status.is_visible());
         assert_eq!(panel.own_status.text(), "No changes");
         assert!(!panel.own_actions.is_visible());
 
         let next = panel.begin();
-        panel.show_others(generation, Vec::new());
+        panel.show_others(generation, Vec::new(), None);
         assert_eq!(panel.other_sections(), 1);
         panel.show(next, ready(&["a.rs"]));
         assert!(!panel.own_status.is_visible());
@@ -3685,7 +3737,7 @@ pub(crate) mod tests {
         let panel = DiffPanel::new(&crate::theme::Theme::diff_colours(Default::default()));
         let generation = panel.begin();
         panel.show(generation, Err("index.lock exists".into()));
-        panel.show_others(generation, vec![section("/w/one", ready(&["b.rs"]))]);
+        panel.show_others(generation, vec![section("/w/one", ready(&["b.rs"]))], None);
         assert_eq!(panel.stack.visible_child_name().as_deref(), Some("diff"));
         assert!(panel.own_actions.is_visible());
         assert!(panel.own_retry.is_visible());

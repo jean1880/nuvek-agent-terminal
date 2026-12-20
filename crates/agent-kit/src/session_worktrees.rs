@@ -34,6 +34,7 @@ pub struct SessionInputs {
     pub workers: Vec<WorkerInput>,
     pub threads: Vec<ThreadEvents>,
     pub workers_left_out: usize,
+    pub events_cut: bool,
 }
 
 /// Every worktree of the repository `dir` belongs to that exists on disk and is not prunable.
@@ -273,7 +274,7 @@ pub fn resolve(own_dir: &Path, inputs: &SessionInputs) -> SessionWorktrees {
         }
     }
     let mut found = merge(candidates);
-    found.left_out += inputs.workers_left_out;
+    found.incomplete = inputs.workers_left_out > 0 || inputs.events_cut;
     found
 }
 
@@ -324,6 +325,7 @@ mod tests {
                 events: events.to_vec(),
             }],
             workers_left_out: 0,
+            events_cut: false,
         }
     }
 
@@ -613,6 +615,7 @@ mod tests {
                     },
                 ],
                 workers_left_out: 2,
+                events_cut: false,
             },
         );
         let lease_entry = found.list.iter().find(|w| w.path == lease).unwrap();
@@ -621,7 +624,23 @@ mod tests {
         assert!(!main_entry.sources.contains(&Source::Edited));
         let spaced_entry = found.list.iter().find(|w| w.path == spaced).unwrap();
         assert!(spaced_entry.sources.contains(&Source::Created));
-        assert_eq!(found.left_out, 2);
+        assert_eq!(found.left_out, 0);
+        assert!(found.incomplete);
+    }
+
+    #[test]
+    fn resolve_flags_a_cut_event_budget_without_touching_the_overflow_count() {
+        if !git_or_skip() {
+            return;
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let main = repo(&real(tmp.path()), "main");
+        let mut cut = inputs(&[], &[]);
+        assert!(!resolve(&main, &cut).incomplete);
+        cut.events_cut = true;
+        let found = resolve(&main, &cut);
+        assert!(found.incomplete);
+        assert_eq!(found.left_out, 0);
     }
 
     #[test]

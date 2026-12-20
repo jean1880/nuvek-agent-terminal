@@ -119,8 +119,14 @@ pub fn thread_error_dismissed_key(thread: &str) -> String {
 /// What every [`thread_error_dismissed_key`] starts with; the summary query builds the key from it.
 const THREAD_ERROR_DISMISSED_PREFIX: &str = "thread_error_dismissed:";
 
+/// The [`Store::meta`] key of the images the user took off a thread's Images page, as a JSON list
+/// of the strings the view makes ([`Store::dismissed_images`]).
+pub fn thread_dismissed_images_key(thread: &str) -> String {
+    format!("thread_dismissed_images:{thread}")
+}
+
 /// Every per-thread [`Store::meta`] key: what deleting a thread removes with it.
-fn thread_meta_keys(thread: &str) -> [String; 6] {
+fn thread_meta_keys(thread: &str) -> [String; 7] {
     [
         pending_prompt_key(thread),
         thread_profile_key(thread),
@@ -128,6 +134,7 @@ fn thread_meta_keys(thread: &str) -> [String; 6] {
         thread_fork_key(thread),
         agent_core::ask_several::participant_meta_key(thread),
         thread_error_dismissed_key(thread),
+        thread_dismissed_images_key(thread),
     ]
 }
 const MAX_DISMISSED_NATIVES: usize = 500;

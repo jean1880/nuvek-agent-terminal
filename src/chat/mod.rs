@@ -374,6 +374,11 @@ pub type ImagesRead = std::pin::Pin<
     Box<dyn std::future::Future<Output = Result<Vec<agent_kit::store::StoredImage>, String>>>,
 >;
 
+/// What [`ImageSource::dismissed`] answers with: the images taken off the page, as the view keyed
+/// them, oldest dismissal first, or why they could not be read.
+pub type DismissedRead =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<String>, String>>>>;
+
 /// What [`ImageSource::around`] answers with: the events, oldest first, or why they could not be
 /// read.
 pub type AroundRead = std::pin::Pin<
@@ -391,6 +396,12 @@ pub type RunRead = std::pin::Pin<
 pub trait ImageSource {
     /// Reads them off the main thread, after the writes queued so far.
     fn read(&self) -> ImagesRead;
+    /// Reads which images the user took off the thread's page, off the main thread.
+    fn dismissed(&self) -> DismissedRead {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+    /// Saves the whole set of dismissed images (queued on the store writer).
+    fn set_dismissed(&self, _keys: Vec<String>) {}
     /// Reads the stored conversation around one, for a part of the history the view does not
     /// hold ([`agent_kit::store::Store::events_around`]).
     fn around(

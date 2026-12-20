@@ -21,6 +21,7 @@ use gtk4::prelude::*;
 
 use super::activity_map::MapEvent;
 use super::cards::RowEvent;
+use super::image_dismissal;
 use super::image_gallery::{index_of, Ask, ImageGallery, OpenedFrom};
 use super::images::{self, Viewed};
 use super::model::{ThreadImage, Transcript};
@@ -41,6 +42,10 @@ pub(super) struct ThreadImages {
     source: RefCell<Option<Rc<dyn ImageSource>>>,
     /// The last list read, and how many image events had come when its read began.
     list: RefCell<Option<(u64, Rc<[ThreadImage]>)>>,
+    /// The images taken off the page, oldest dismissal first, as [`image_dismissal::key`] makes
+    /// them; read with the first list, then kept here and saved on each change.
+    dismissed: RefCell<Vec<String>>,
+    dismissed_read: Cell<bool>,
     /// Image events so far.
     events: Cell<u64>,
     queued: Cell<bool>,
@@ -83,6 +88,11 @@ impl ThreadImages {
         let list = self.list.borrow();
         let (events, images) = list.as_ref()?;
         (*events == self.events.get()).then(|| images.clone())
+    }
+
+    /// `list` without the dismissed images.
+    fn shown(&self, list: &[ThreadImage]) -> Rc<[ThreadImage]> {
+        image_dismissal::visible(list, &self.dismissed.borrow()).into()
     }
 
     fn live(&self) -> Vec<Rc<ImageGallery>> {
@@ -177,17 +187,25 @@ impl Inner {
     fn new_gallery(self: &Rc<Self>) -> Rc<ImageGallery> {
         let weak = Rc::downgrade(self);
         let again = weak.clone();
+        let all = weak.clone();
         let gallery = ImageGallery::new(
             Rc::new(move |ask, t| {
                 let Some(inner) = weak.upgrade() else { return };
                 match ask {
                     Ask::Open(from) => inner.open_image(&from, place_of(t), &t.image),
                     Ask::Context => inner.show_image_context(t),
+                    Ask::Dismiss => inner.set_dismissed(t, true),
+                    Ask::Restore => inner.set_dismissed(t, false),
                 }
             }),
             move || {
                 if let Some(inner) = again.upgrade() {
                     inner.refresh_galleries();
+                }
+            },
+            move || {
+                if let Some(inner) = all.upgrade() {
+                    inner.restore_dismissed();
                 }
             },
         );
@@ -231,13 +249,58 @@ impl Inner {
         glib::spawn_future_local(async move {
             let Some(inner) = weak.upgrade() else { return };
             let read = inner.read_images().await;
-            for gallery in inner.images.live() {
-                match &read {
-                    Ok(list) => gallery.refresh(list),
-                    Err(why) => gallery.fail(why),
-                }
+            match &read {
+                Ok(list) => inner.draw(list),
+                Err(why) => inner.images.live().iter().for_each(|g| g.fail(why)),
             }
         });
+    }
+
+    /// Draws `list` (every image, dismissed ones included) in every gallery there is.
+    fn draw(&self, list: &[ThreadImage]) {
+        let dismissed = self.images.dismissed.borrow();
+        let shown = image_dismissal::visible(list, &dismissed);
+        let away = image_dismissal::present(list, &dismissed);
+        drop(dismissed);
+        for gallery in self.images.live() {
+            gallery.refresh(&shown, away);
+        }
+    }
+
+    /// The list last known, for a change that needs no new read.
+    fn known_images(self: &Rc<Self>) -> Vec<ThreadImage> {
+        match self.images.list.borrow().as_ref() {
+            Some((_, list)) => list.to_vec(),
+            None => self.model.borrow().images(),
+        }
+    }
+
+    /// Takes `t` off the Images page, or puts it back, and saves the set.
+    fn set_dismissed(self: &Rc<Self>, t: &ThreadImage, away: bool) {
+        let key = image_dismissal::key(t);
+        {
+            let mut kept = self.images.dismissed.borrow_mut();
+            kept.retain(|k| *k != key);
+            if away {
+                kept.push(key);
+            }
+        }
+        self.save_dismissed();
+    }
+
+    /// Puts every dismissed image back.
+    fn restore_dismissed(self: &Rc<Self>) {
+        self.images.dismissed.borrow_mut().clear();
+        self.save_dismissed();
+    }
+
+    fn save_dismissed(self: &Rc<Self>) {
+        let keys = self.images.dismissed.borrow().clone();
+        if let Some(source) = self.images.source.borrow().clone() {
+            source.set_dismissed(keys);
+        }
+        let list = self.known_images();
+        self.draw(&list);
     }
 
     /// The whole list: the last one read while nothing came since, else read now.
@@ -251,6 +314,13 @@ impl Inner {
         }
         let began = self.images.events.get();
         let stored = source.read().await?;
+        if !self.images.dismissed_read.get() {
+            let kept = source.dismissed().await?;
+            // A change made while it was read is newer than what was stored.
+            if !self.images.dismissed_read.replace(true) {
+                *self.images.dismissed.borrow_mut() = kept;
+            }
+        }
         let list: Rc<[ThreadImage]> = {
             let model = self.model.borrow();
             stored.into_iter().map(|s| listed(s, &model)).collect()
@@ -276,7 +346,7 @@ impl Inner {
         image: &AttachmentRef,
     ) {
         let at = |list: &[ThreadImage]| index_of(list, place, &image.id);
-        if let Some(list) = self.images.fresh() {
+        if let Some(list) = self.images.fresh().map(|l| self.images.shown(&l)) {
             if let Some(index) = at(&list) {
                 self.present_viewer(from, list, index);
                 return;
@@ -296,10 +366,11 @@ impl Inner {
                 item: &item,
             };
             let at = |list: &[ThreadImage]| index_of(list, place, &image.id);
-            let held: Rc<[ThreadImage]> = inner.model.borrow().images().into();
-            let found = [read.ok().and_then(Result::ok), Some(held)]
+            let held = inner.model.borrow().images();
+            let found = [read.ok().and_then(Result::ok), Some(held.into())]
                 .into_iter()
                 .flatten()
+                .map(|list| inner.images.shown(&list))
                 .find_map(|list| at(&list).map(|index| (list, index)));
             match found {
                 Some((list, index)) => inner.present_viewer(&from, list, index),

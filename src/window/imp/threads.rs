@@ -226,6 +226,33 @@ impl crate::chat::ImageSource for ThreadImageSource {
         })
     }
 
+    fn dismissed(&self) -> crate::chat::DismissedRead {
+        let thread = self.thread.clone();
+        std::boxed::Box::pin(async move {
+            match store_job(move |s| s.dismissed_images(&thread)).await {
+                Some(Ok(keys)) => Ok(keys),
+                Some(Err(e)) => {
+                    warn!("Cannot read a thread's dismissed images: {e}");
+                    Err("the thread store could not be read".to_owned())
+                }
+                None => Err("the thread store did not answer".to_owned()),
+            }
+        })
+    }
+
+    fn set_dismissed(&self, keys: Vec<String>) {
+        let thread = self.thread.clone();
+        glib::MainContext::default().spawn_local(async move {
+            let saved = write_job("save a thread's dismissed images", move |s| {
+                s.set_dismissed_images(&thread, &keys)
+            })
+            .await;
+            if let Some(Err(e)) = saved {
+                warn!("Cannot save a thread's dismissed images: {e}");
+            }
+        });
+    }
+
     fn around(
         &self,
         place: &agent_kit::store::ImagePlace,

@@ -9,7 +9,7 @@ use agent_core::event::{Envelope, Event};
 use rusqlite::{params, OptionalExtension};
 use serde_json::Value;
 
-use super::{Result, Store, StoredEvent};
+use super::{thread_dismissed_images_key, Result, Store, StoredEvent};
 
 /// The most events read on each side of an image, and the most bytes of them. The cards around its
 /// item, when they came earlier, have as many bytes again.
@@ -31,6 +31,9 @@ const RUN_LINK: &str = "l.worker_id = w.id AND l.event_seq = (
        AND (own.event_seq = e.seq
             OR json_extract(o.envelope_json, '$.event.type') <> 'attachments')
      ORDER BY own.event_seq DESC LIMIT 1)";
+
+/// The most images a thread keeps dismissed; past it the oldest dismissals are forgotten.
+pub const MAX_DISMISSED_IMAGES: usize = 2000;
 
 /// The process and run of a worker an event belongs to. A worker's item ids are its own and may
 /// come again in another one.
@@ -284,6 +287,31 @@ impl Store {
             );
         }
         Ok(out)
+    }
+}
+
+impl Store {
+    /// The images the user took off `thread`'s Images page, in the order they were dismissed:
+    /// strings the view makes to tell one image from another, kept as given. An unreadable value
+    /// is none.
+    pub fn dismissed_images(&self, thread: &str) -> Result<Vec<String>> {
+        Ok(self
+            .meta(&thread_dismissed_images_key(thread))?
+            .and_then(|json| serde_json::from_str(&json).ok())
+            .unwrap_or_default())
+    }
+
+    /// Replaces `thread`'s dismissed images with `keys` (the newest [`MAX_DISMISSED_IMAGES`]);
+    /// none removes the value. Removed with the thread.
+    pub fn set_dismissed_images(&self, thread: &str, keys: &[String]) -> Result<()> {
+        let key = thread_dismissed_images_key(thread);
+        if keys.is_empty() {
+            return self.delete_meta(&key);
+        }
+        let keep = &keys[keys.len().saturating_sub(MAX_DISMISSED_IMAGES)..];
+        let json = serde_json::to_string(keep)
+            .map_err(|e| super::StoreError::Failed(format!("dismissed images: {e}")))?;
+        self.set_meta(&key, &json)
     }
 }
 
@@ -629,5 +657,32 @@ mod tests {
         };
         assert_eq!(card(0), (false, AROUND_TITLE));
         assert_eq!(card(1), (true, "read ".len() + 10));
+    }
+
+    #[test]
+    fn dismissed_images_are_kept_per_thread_capped_and_go_with_it() {
+        let s = Store::open_in_memory().expect("open");
+        let (a, b) = (
+            s.create_thread("/w", Some("a")).expect("a"),
+            s.create_thread("/w", Some("b")).expect("b"),
+        );
+        assert!(s.dismissed_images(&a).unwrap().is_empty());
+        let keys = vec!["x\u{1f}1".to_owned(), "y".to_owned()];
+        s.set_dismissed_images(&a, &keys).unwrap();
+        assert_eq!(s.dismissed_images(&a).unwrap(), keys);
+        assert!(s.dismissed_images(&b).unwrap().is_empty());
+        // Past the cap the oldest go.
+        let many: Vec<String> = (0..MAX_DISMISSED_IMAGES + 3)
+            .map(|i| i.to_string())
+            .collect();
+        s.set_dismissed_images(&b, &many).unwrap();
+        let kept = s.dismissed_images(&b).unwrap();
+        assert_eq!((kept.len(), kept[0].as_str()), (MAX_DISMISSED_IMAGES, "3"));
+        // Nothing left removes the value; a thread's deletion removes it too.
+        s.set_dismissed_images(&b, &[]).unwrap();
+        assert_eq!(s.meta(&thread_dismissed_images_key(&b)).unwrap(), None);
+        s.delete_thread(&a).unwrap();
+        assert_eq!(s.meta(&thread_dismissed_images_key(&a)).unwrap(), None);
+        assert!(s.dismissed_images(&a).unwrap().is_empty());
     }
 }

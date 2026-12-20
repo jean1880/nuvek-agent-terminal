@@ -295,6 +295,8 @@ impl Inner {
     }
 
     fn save_dismissed(self: &Rc<Self>) {
+        // What is held now is newer than anything a read still under way brings back.
+        self.images.dismissed_read.set(true);
         let keys = self.images.dismissed.borrow().clone();
         if let Some(source) = self.images.source.borrow().clone() {
             source.set_dismissed(keys);
@@ -316,7 +318,8 @@ impl Inner {
         let stored = source.read().await?;
         if !self.images.dismissed_read.get() {
             let kept = source.dismissed().await?;
-            // A change made while it was read is newer than what was stored.
+            // A change made while it was read (`save_dismissed` sets the flag) is newer than
+            // what was stored.
             if !self.images.dismissed_read.replace(true) {
                 *self.images.dismissed.borrow_mut() = kept;
             }

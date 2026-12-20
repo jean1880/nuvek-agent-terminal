@@ -784,7 +784,7 @@ async fn session_others(
     found.unwrap_or_default()
 }
 
-/// Records a baseline for each newly found worktree, then counts the page's session again once they are taken.
+/// Records a baseline for each newly found worktree, then refreshes the page's changes once they are taken.
 fn note_session_worktrees(
     diffs: &std::rc::Rc<diffs::ThreadDiffs>,
     found: &[(
@@ -817,7 +817,7 @@ fn note_session_worktrees(
             .find(|t| t.page.child() == child)
             .map(|t| t.page.clone());
         if let Some(page) = page {
-            obj.imp().refresh_session_stat(&page);
+            obj.imp().refresh_diff(&page);
         }
     });
 }
@@ -7750,7 +7750,7 @@ impl AgentTerminalWindow {
     /// Counts, off the main thread, what `page`'s session has changed, then shows it: the badge,
     /// the panel's session line, the sidebar marker, and the panel opening on a first change.
     pub(super) fn refresh_session_stat(&self, page: &adw::TabPage) {
-        let Some((dir, key, start, generation, others)) = self
+        let Some((dir, key, start, generation, others, pending)) = self
             .with_page_tab_mut(page, |t| {
                 t.remote.is_none().then(|| {
                     t.session_gen += 1;
@@ -7765,12 +7765,19 @@ impl AgentTerminalWindow {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let pending = t.chat.as_ref().is_some_and(|c| {
+                        c.diffs
+                            .known_worktrees()
+                            .iter()
+                            .any(|p| c.diffs.worktree_base_pending(p))
+                    });
                     (
                         t.repo_dir(),
                         t.key,
                         page_session_start(t),
                         t.session_gen,
                         others,
+                        pending,
                     )
                 })
             })
@@ -7782,6 +7789,9 @@ impl AgentTerminalWindow {
         glib::MainContext::default().spawn_local(async move {
             let read = blocking_or(
                 move || {
+                    if pending {
+                        return Ok(None);
+                    }
                     let path = std::path::Path::new(&dir);
                     let own = match crate::git::session_stat(path, key, &start)? {
                         None if !others.is_empty()

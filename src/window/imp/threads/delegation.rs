@@ -761,6 +761,13 @@ impl AgentTerminalWindow {
                     }
                 }
             }),
+            // Every window lists the root, so each reads its threads again. It only shows a
+            // count: nothing is sent to the root or shown in its thread.
+            reports_changed: Rc::new(|| {
+                for window in every_window() {
+                    window.imp().reload_summaries();
+                }
+            }),
             sandboxed_commands: Rc::new({
                 let config = sandbox_config;
                 move || config.borrow().worker_sandboxed_commands

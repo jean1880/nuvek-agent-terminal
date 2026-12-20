@@ -685,6 +685,9 @@ pub struct SidebarRow {
     /// Why the thread is marked as having ended on an error
     /// ([`agent_core::thread_error::ErrorMark::reason`]); `None` when it is not.
     pub error: Option<String>,
+    /// Messages from the thread's delegated workers that no read or wait of its agent has shown
+    /// it yet (0: none, or not a delegation root).
+    pub unread_reports: u32,
 }
 
 impl SidebarRow {
@@ -706,6 +709,19 @@ pub fn changes_marker(files: usize) -> Option<(String, String)> {
         (
             format!("±{files}"),
             format!("{files} {noun} changed this session"),
+        )
+    })
+}
+
+/// A delegation root's unread badge: its text, the bare count (a row has little room), and its
+/// tooltip and accessible name in words. `None` while the root has been shown every message
+/// from its workers.
+pub fn reports_marker(count: u32) -> Option<(String, String)> {
+    (count > 0).then(|| {
+        let noun = if count == 1 { "message" } else { "messages" };
+        (
+            count.to_string(),
+            format!("{count} unread {noun} from workers"),
         )
     })
 }
@@ -1746,6 +1762,7 @@ mod tests {
             compare_source: None,
             changed_files: 0,
             error: None,
+            unread_reports: 0,
         }
     }
 
@@ -2005,6 +2022,7 @@ mod tests {
             compare_source: None,
             changed_files: 0,
             error: None,
+            unread_reports: 0,
         }
     }
 
@@ -3553,6 +3571,19 @@ mod message_search_tests {
         );
     }
 
+    #[test]
+    fn the_reports_badge_shows_a_count_said_in_words_and_hides_at_zero() {
+        assert_eq!(reports_marker(0), None);
+        assert_eq!(
+            reports_marker(1),
+            Some(("1".to_owned(), "1 unread message from workers".to_owned()))
+        );
+        assert_eq!(
+            reports_marker(6),
+            Some(("6".to_owned(), "6 unread messages from workers".to_owned()))
+        );
+    }
+
     fn summary(id: &str, title: &str) -> ThreadSummary {
         ThreadSummary {
             id: id.into(),
@@ -3566,6 +3597,7 @@ mod message_search_tests {
             pin_rank: None,
             tags: Vec::new(),
             error: Default::default(),
+            unread_reports: 0,
         }
     }
 

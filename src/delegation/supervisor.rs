@@ -180,6 +180,9 @@ mod tests {
         static TEST_REPORTS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
         /// For the next harness on this thread: what hears each committed worker event.
         static TEST_COMMITTED: RefCell<Option<CommittedHook>> = const { RefCell::new(None) };
+        /// How often any harness on this thread called `reports_changed`.
+        pub(crate) static TEST_REPORTS_CHANGED: std::cell::Cell<u32> =
+            const { std::cell::Cell::new(0) };
         /// The "Run worker commands without asking" setting every harness on this thread reads
         /// live (default off).
         static TEST_SANDBOX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -475,6 +478,9 @@ mod tests {
             committed: TEST_COMMITTED
                 .with(|c| c.borrow_mut().take())
                 .unwrap_or_else(|| Rc::new(|_| {})),
+            reports_changed: Rc::new(|| {
+                TEST_REPORTS_CHANGED.with(|c| c.set(c.get() + 1));
+            }),
             // Workers ask for every command, as the fakes' startup frames expect, unless a test
             // turns the setting on.
             sandboxed_commands: Rc::new(|| TEST_SANDBOX.with(std::cell::Cell::get)),
@@ -3168,6 +3174,8 @@ pub(super) struct Runtime {
     pub root_generations: HashMap<String, ProcessGeneration>,
     /// A registry listing is owed to subscribers and its build is scheduled.
     pub registry_dirty: bool,
+    /// [`AppServices::reports_changed`] is owed and scheduled.
+    pub reports_dirty: bool,
     /// How many thread listings were built.
     #[cfg(test)]
     pub registry_builds: usize,

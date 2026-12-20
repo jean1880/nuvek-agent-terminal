@@ -194,6 +194,7 @@ impl Supervisor {
         // A wait in this tree may be for this message.
         self.state_changed(caller);
         if direction == Direction::ChildToParent {
+            self.notify_reports(&target);
             // Queued for the parent's mailbox, read when the parent asks.
             return Ok(a.receipt);
         }

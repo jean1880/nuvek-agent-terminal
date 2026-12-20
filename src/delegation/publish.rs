@@ -329,13 +329,19 @@ impl Publisher {
                     return;
                 };
                 match result {
-                    Ok(seq) => sup.on_child_envelope(
-                        &worker,
-                        next.scope,
-                        next.envelope,
-                        seq,
-                        next.bootstrap,
-                    ),
+                    Ok(seq) => {
+                        if next.terminal {
+                            // A run's end stores its result as messages to the parent.
+                            sup.notify_run_reports(&worker);
+                        }
+                        sup.on_child_envelope(
+                            &worker,
+                            next.scope,
+                            next.envelope,
+                            seq,
+                            next.bootstrap,
+                        );
+                    }
                     Err(_) => {
                         // A run's end the store holds all the same is no failure of it.
                         if let (Some(run), true) = (&next.scope.run, next.terminal) {
@@ -996,6 +1002,8 @@ impl Supervisor {
         }
         self.drain_deferred(worker);
         self.notify_registry();
+        // Its result parts, stored with its end, are messages to its parent.
+        self.notify_run_reports(worker);
     }
 }
 

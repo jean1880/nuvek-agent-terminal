@@ -759,7 +759,12 @@ Architectural mandates, standards, and workflows for this codebase.
   its children only by calling `cross_agent_wait` or `cross_agent_read`, and the tool
   descriptions say so. A run is never stopped for its length. Do not add a path that starts a
   root's turn on a child's behalf; `root_tests::an_idle_root_is_never_prompted_by_its_childs_result_or_report`
-  guards it.
+  guards it. The one sign shown to the user, never the agent, is the root's sidebar badge
+  (`ThreadSummary::unread_reports`): how many of those messages no read or wait of the root has
+  shown it (`presented_at` unset), read by the summary query, so nothing is stored. The
+  supervisor asks for it again through `AppServices::reports_changed`, once per pass of the
+  main loop, when a message to a root commits (a send, a run's result) or a page shows a root its
+  messages (`root_tests::a_roots_unread_count_is_read_again_when_its_workers_messages_arrive_or_are_shown`).
   Root-to-descendant messages (direct child or deeper descendant, such as root → grandchild) are
   classified as `Direction::ParentToChild` (`instruction`/`reply`, root's mode ceiling). Peer
   messages (`Direction::Peer`) go between any two non-root workers under the same

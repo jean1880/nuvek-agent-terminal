@@ -11157,6 +11157,7 @@ mod tests {
         threads::tests::sidebar_updates_in_place(window);
         threads::tests::a_changed_row_is_redrawn_in_its_widget(window);
         threads::tests::sidebar_refresh_cost(window);
+        threads::tests::a_roots_unread_reports_badge_is_drawn(window);
 
         // Archive and delete go through the store; the sidebar follows the loaded list.
         let ids: Vec<String> = rows

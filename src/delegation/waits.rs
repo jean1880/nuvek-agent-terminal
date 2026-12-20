@@ -25,6 +25,47 @@ impl Supervisor {
             .map_or_else(|| worker.clone(), |w| w.root.clone())
     }
 
+    /// A message to `recipient` committed, or a page showed `recipient` its messages. When
+    /// `recipient` is a root, the count of its workers' messages it has not been shown may have
+    /// changed: [`AppServices::reports_changed`] is called once, after what is already due on
+    /// the loop, however many changes come in this pass. Any other recipient changes no count.
+    ///
+    /// [`AppServices::reports_changed`]: super::AppServices::reports_changed
+    pub(super) fn notify_reports(&self, recipient: &WorkerId) {
+        {
+            let mut state = self.state.borrow_mut();
+            if !state.roots.contains_key(recipient)
+                || std::mem::replace(&mut state.reports_dirty, true)
+            {
+                return;
+            }
+        }
+        let weak = self.weak.clone();
+        // On the supervisor's own context, as the registry's listing is.
+        glib::MainContext::ref_thread_default().spawn_local_with_priority(
+            glib::Priority::DEFAULT_IDLE,
+            async move {
+                if let Some(sup) = weak.upgrade() {
+                    sup.state.borrow_mut().reports_dirty = false;
+                    (sup.services.reports_changed)();
+                }
+            },
+        );
+    }
+
+    /// A run of `worker` ended: its result parts are messages to its parent.
+    pub(super) fn notify_run_reports(&self, worker: &WorkerId) {
+        let parent = self
+            .state
+            .borrow()
+            .workers
+            .get(worker)
+            .and_then(|w| w.row.parent());
+        if let Some(parent) = parent {
+            self.notify_reports(&parent);
+        }
+    }
+
     /// Ends with the next change in `worker`'s tree. Registered as it is called, so nothing
     /// between then and the wait is lost: call it before looking at what is waited for.
     pub(super) fn changed(&self, worker: &WorkerId) -> oneshot::Receiver<()> {

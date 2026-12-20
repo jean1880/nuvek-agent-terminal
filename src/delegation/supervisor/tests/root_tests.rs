@@ -202,6 +202,73 @@ fn an_idle_root_is_never_prompted_by_its_childs_result_or_report() {
     });
 }
 
+/// The sidebar reads a root's count of messages it was not shown again when one of its workers'
+/// messages commits (a finished run's result, a sent report) and when a page shows the root its
+/// messages. The root's own message to a child, and a page with nothing new, ask for nothing.
+#[test]
+fn a_roots_unread_count_is_read_again_when_its_workers_messages_arrive_or_are_shown() {
+    in_context(async {
+        let (_dir, sup, root) = harness();
+        let told = || TEST_REPORTS_CHANGED.with(std::cell::Cell::get);
+        let quiet = |sup: &Rc<Supervisor>| !sup.state.borrow().reports_dirty;
+        connect(&sup, &root, ConnId(41)).await;
+        let worker = worker_of(
+            &sup.spawn_worker(&root, spawn_request("counted"))
+                .await
+                .unwrap(),
+        );
+        completed(&sup, &worker).await;
+        // The finished run's result is a message to the root.
+        pump_until(|| told() > 0 && quiet(&sup)).await;
+        let before = told();
+        connect(&sup, &worker, ConnId(42)).await;
+        use agent_core::delegation::mailbox::MessageKind;
+        let send = |target: Target, kind: MessageKind, key: &str| {
+            ToolRequest::Send(SendRequest {
+                target,
+                text: "a message".into(),
+                kind,
+                reply_to: None,
+                delivery: Delivery::NextTurn,
+                expected_run_id: None,
+                expected_authority_epoch: None,
+                idempotency_key: IdempotencyKey::parse(key).unwrap(),
+            })
+        };
+        tool(
+            &sup,
+            ConnId(42),
+            1,
+            send(Target::Parent, MessageKind::Report, "up"),
+        )
+        .await;
+        pump_until(|| told() > before && quiet(&sup)).await;
+        // The root's own message to its child is no message to the root: asked for nothing,
+        // since a send asks (synchronously) before it answers.
+        let before = told();
+        let down = send(
+            Target::Worker(worker.clone()),
+            MessageKind::Instruction,
+            "down",
+        );
+        tool(&sup, ConnId(41), 1, down).await;
+        assert!(
+            quiet(&sup) && told() == before,
+            "the root's send to a child asked for a reload"
+        );
+        // A page that shows the root its messages lowers its count.
+        tool(
+            &sup,
+            ConnId(41),
+            2,
+            ToolRequest::Read(ReadRequest::default()),
+        )
+        .await;
+        pump_until(|| told() > before && quiet(&sup)).await;
+        stop(&sup).await;
+    });
+}
+
 /// A Claude child's startup check runs a turn of its own before its task is sent. The parent's
 /// page never shows that turn: its "turn completed" would name the task's run as completed, with
 /// no result, before the task even began, and a parent reading it would stop waiting. The turn

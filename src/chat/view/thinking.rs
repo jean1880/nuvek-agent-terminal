@@ -1,8 +1,3 @@
-//! The strip just above the composer that shows the agent is at work: the app icon's three
-//! cursor dots bouncing in turn (the startup splash's wave, see `window/loading.css`), every
-//! agent at work in the thread (its own and its sub-agents') lit, beside a short status. It slides in when a turn starts and out when the thread settles, so the
-//! composer moves smoothly rather than jumping.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::time::Instant;
@@ -31,8 +26,7 @@ impl StripInner {
         self.started_at.set(None);
     }
 
-    /// The timer's second: the status again with the time it has run, or, once there is nothing
-    /// to say, the strip hidden and the timer ended.
+    /// Runs the timer's tick, updating the status or hiding the strip.
     fn tick(&self) -> glib::ControlFlow {
         let elapsed = self.started_at.get().map(|t| t.elapsed().as_secs());
         let text = status_text(
@@ -64,7 +58,6 @@ impl Drop for StripInner {
 
 pub struct ThinkingStrip {
     pub revealer: gtk4::Revealer,
-    /// The icon's dots, the agent at work lit and leading the wave (`brand::set_lead`).
     dots: gtk4::Box,
     inner: Rc<StripInner>,
 }
@@ -111,9 +104,7 @@ impl ThinkingStrip {
         }
     }
 
-    /// Follows the thread: shown while its turn runs or background work it waits on does,
-    /// hidden once it settles. `driver`: the thread's agent, whose dot leads; `sub_agents`: the
-    /// agents its running sub-agents are on (any route), whose dots are lit beside it.
+    /// Updates the strip to follow the thread's activity.
     pub fn set(&self, activity: &Activity, driver: Driver, sub_agents: &[Driver]) {
         let agent = driver.info().label;
         crate::brand::set_working(&self.dots, driver, sub_agents);
@@ -146,7 +137,7 @@ impl ThinkingStrip {
         }
     }
 
-    /// Whether the strip is shown, and what it says (tests).
+    /// Returns whether the strip is shown and what it says.
     #[cfg(test)]
     pub fn shown(&self) -> Option<String> {
         self.revealer
@@ -154,7 +145,7 @@ impl ThinkingStrip {
             .then(|| self.inner.label.text().to_string())
     }
 
-    /// Each dot's classes beyond its colour: `lead`, `working`, `dimmed` or none (tests).
+    /// Returns each dot's classes beyond its colour.
     #[cfg(test)]
     pub fn dot_states(&self) -> Vec<&'static str> {
         let mut states = Vec::new();
@@ -175,7 +166,7 @@ impl ThinkingStrip {
     }
 }
 
-/// What the strip says for `activity`; `None` hides it.
+/// Returns what the strip says for `activity`, or `None` to hide it.
 fn status_text(activity: &Activity, agent: &str, elapsed: Option<u64>) -> Option<String> {
     match activity {
         Activity::Working { background: 0 } => match elapsed.filter(|&s| s > 0) {
@@ -200,7 +191,6 @@ fn status_text(activity: &Activity, agent: &str, elapsed: Option<u64>) -> Option
             1 => "Waiting on 1 background task…".to_owned(),
             n => format!("Waiting on {n} background tasks…"),
         }),
-        // The agent's own start is the header's to say.
         Activity::Idle
         | Activity::Finished
         | Activity::Failed

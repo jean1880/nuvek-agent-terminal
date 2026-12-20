@@ -1,20 +1,12 @@
-//! Pure domain types and validation for asking 2 to 4 agents the same prompt side by side (F7).
-//!
-//! No GTK and no I/O: participant rules (`MIN_CHOICES`..=`MAX_CHOICES`, `agy` worktree
-//! isolation, no remote threads), persistent comparison group metadata, and handoff redaction
-//! when bringing a chosen answer back into the source thread.
-
 use crate::adapter::Driver;
 use crate::compare::{Side, MAX_COLUMNS, MIN_COLUMNS};
 use crate::redact::redact;
 use serde::{Deserialize, Serialize};
 
-/// Fewest participants that can be compared side by side.
 pub const MIN_CHOICES: usize = MIN_COLUMNS;
-/// Most participants that can be compared side by side.
 pub const MAX_CHOICES: usize = MAX_COLUMNS;
 
-/// Live attention and work take precedence over the last persisted turn outcome.
+/// Computes a participant's status from live state and its last turn outcome.
 pub fn participant_status(
     approval: bool,
     limited: bool,
@@ -37,7 +29,6 @@ pub fn participant_status(
         }
     }
 }
-/// Maximum characters retained from a kept answer when building the return brief for the source thread.
 const MAX_KEPT_BRIEF_CHARS: usize = 6_000;
 
 /// Target agent configuration for one column in an Ask Several launch.
@@ -51,7 +42,6 @@ pub struct TargetSpec {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
-    /// Whether this participant runs in its own isolated git worktree.
     pub worktree: bool,
 }
 
@@ -88,7 +78,6 @@ pub struct CompareParticipant {
     pub profile_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// Store sequence number in the participant thread at fork time; entries after it belong to this ask.
     pub after_seq: i64,
 }
 
@@ -140,7 +129,7 @@ impl CompareGroup {
         Some(parsed)
     }
 
-    /// Converts the group's participants into [`Side`] entries for [`crate::compare::table`].
+    /// Converts the group's participants into compare sides.
     pub fn sides(&self) -> Vec<Side> {
         self.participants
             .iter()
@@ -162,8 +151,7 @@ pub fn participant_meta_key(thread_id: &str) -> String {
     format!("compare_of:{thread_id}")
 }
 
-/// Builds a redacted, length-bounded notice/brief returning a chosen comparison answer back into
-/// the source thread.
+/// Builds a redacted, bounded brief returning a chosen answer to the source thread.
 pub fn keep_handoff_brief(kept_label: &str, kept_answer: &str, prompt_preview: &str) -> String {
     let safe_label = redact(kept_label.trim());
     let safe_prompt = redact(prompt_preview.trim());

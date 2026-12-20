@@ -1,25 +1,3 @@
-//! A commit the user confirms in the diff panel: the chosen paths, committed in one step through
-//! the user's own git, so their hooks, signing and identity apply.
-//!
-//! With the merge back from a worktree (`merge`), this is one of the two places the app writes
-//! the user's index or HEAD. It never uses a private index
-//! (`GIT_INDEX_FILE`) and shares nothing with checkpoints: `snapshot_tree`, `take_checkpoint` and
-//! `restore` are untouched, and so is `refs/agent-terminal/*`.
-//!
-//! The paths are staged (`git add -A -- <paths>`) and then committed with `git commit -m <message>
-//! -- <paths>`, whose `--only` meaning commits exactly those paths: whatever else the user staged
-//! stays staged and is not committed. Every pathspec is literal (`--literal-pathspecs`), so a
-//! file named `*` or `:(exclude)x` names only itself. Nothing is ever skipped, amended or forced:
-//! [`commit_args`] and [`add_args`] never carry `--no-verify`, `-n`, `--amend`, `--allow-empty`,
-//! `-a` or `--no-gpg-sign`.
-//!
-//! Before anything is staged, the commit checks that the branch and HEAD are the ones the dialog
-//! showed, and refuses a chosen path that is now a folder (a tracked file replaced by one), which
-//! `add -A` would take whole, files the panel never listed included. Each step runs in a process
-//! group of its own, so a timeout ends the hooks and helpers git started too.
-//!
-//! Blocking: run everything here off the main thread.
-
 use crate::git::{
     failure_message, git_output, git_output_in_group, git_raw, git_raw_with_input, RepoInfo,
     QUERY_TIMEOUT_SECS,
@@ -28,17 +6,12 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
-/// Timeout for each step of a commit, longer than a query's because the user's hooks run.
 pub const COMMIT_TIMEOUT_SECS: u64 = 120;
 
-/// At most this many paths go in one commit from the panel, and at most [`MAX_PATH_BYTES`] of
-/// them, so the command line stays well inside the system's argument limit.
 pub const MAX_PATHS: usize = 1_000;
-/// See [`MAX_PATHS`].
 pub const MAX_PATH_BYTES: usize = 64 * 1024;
 
-/// An operation git has left half done, during which the panel offers no commit: finishing it
-/// is the user's, in a terminal.
+/// An operation git has left half done, during.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InProgress {
     Merge,
@@ -48,7 +21,6 @@ pub enum InProgress {
 }
 
 impl InProgress {
-    /// Every operation, in the order they are looked for.
     pub const ALL: [InProgress; 4] = [
         InProgress::Merge,
         InProgress::Rebase,
@@ -79,7 +51,7 @@ impl InProgress {
     }
 }
 
-/// The operation `git_dir` (a worktree's own git directory) is in the middle of, if any.
+/// The operation `git_dir` is in the middle of, if any.
 pub fn in_progress_op(git_dir: &Path) -> Option<InProgress> {
     InProgress::ALL.into_iter().find(|op| {
         op.markers()
@@ -88,8 +60,7 @@ pub fn in_progress_op(git_dir: &Path) -> Option<InProgress> {
     })
 }
 
-/// The operation `dir`'s repository (its worktree) is in the middle of, if any. `Ok(None)` too
-/// when `dir` is in no repository.
+/// Returns the operation in progress in `dir`'s repository.
 pub fn in_progress(dir: &Path) -> Result<Option<InProgress>, String> {
     Ok(crate::git::discover(dir)?.and_then(|repo| in_progress_op(&repo.git_dir)))
 }
@@ -97,25 +68,17 @@ pub fn in_progress(dir: &Path) -> Result<Option<InProgress>, String> {
 /// What the commit dialog shows about the repository before anything is committed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitContext {
-    /// Where the commit runs: the paths are relative to it.
     pub toplevel: PathBuf,
-    /// The branch checked out; `None` on a detached HEAD.
     pub branch: Option<String>,
-    /// The commit HEAD points at; `None` before the first.
     pub head: Option<String>,
-    /// No commit yet: this is the first.
     pub unborn: bool,
-    /// The branch is the repository's default one (its remote's `HEAD`, else `main` or `master`).
     pub on_default_branch: bool,
     pub in_progress: Option<InProgress>,
-    /// Paths the user staged themselves that are not among the chosen ones: they stay staged
-    /// and are not part of this commit.
     pub staged_elsewhere: Vec<String>,
 }
 
 impl CommitContext {
-    /// A warning for committing here, when one is due: on a detached HEAD, or on the default
-    /// branch. Neither is refused.
+    /// A warning for committing here, when one is due.
     pub fn branch_warning(&self) -> Option<String> {
         match &self.branch {
             None => Some(
@@ -130,7 +93,7 @@ impl CommitContext {
         }
     }
 
-    /// What the commit must still find when it runs: the branch and HEAD shown here.
+    /// What the commit must still find when it runs.
     pub fn expected(&self) -> Expected {
         Expected {
             branch: self.branch.clone(),
@@ -139,15 +102,14 @@ impl CommitContext {
     }
 }
 
-/// The branch and HEAD the user saw in the dialog. A commit that finds either moved does
-/// nothing: what the dialog warned about (or did not) would no longer be true.
+/// The branch and HEAD the user saw in the dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expected {
     pub branch: Option<String>,
     pub head: Option<String>,
 }
 
-/// Reads what committing `chosen` in `dir`'s repository would involve. Reads only.
+/// Reads what committing `chosen` in `dir`'s repository would involve.
 pub fn commit_context(dir: &Path, chosen: &[String]) -> Result<CommitContext, String> {
     context_with(dir, chosen, &[])
 }
@@ -193,8 +155,7 @@ fn repository(dir: &Path) -> Result<RepoInfo, String> {
     crate::git::discover(dir)?.ok_or_else(|| "This folder is not inside a git repository".into())
 }
 
-/// The repository's default branch, by its short name: the branch its `origin` remote's `HEAD`
-/// names, else `main` or `master`, whichever exists here.
+/// The repository's default branch, by its short name.
 fn default_branch(top: &Path, env: &[(&str, &OsStr)]) -> Option<String> {
     let line = |args: &[&str]| {
         git_output(top, args, env, QUERY_TIMEOUT_SECS)
@@ -214,19 +175,15 @@ fn default_branch(top: &Path, env: &[(&str, &OsStr)]) -> Option<String> {
         .find(|b| line(&["rev-parse", "--verify", "-q", &format!("refs/heads/{b}")]).is_some())
 }
 
-/// The paths `git status --porcelain=v2 -z` reports as staged (their index differs from HEAD),
-/// each with the path it was renamed from, if it was.
+/// The paths `git status --porcelain=v2 -z` reports as staged.
 pub fn staged_paths(status: &[u8]) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
     let mut records = status.split(|b| *b == 0).filter(|r| !r.is_empty());
     while let Some(record) = records.next() {
         let text = String::from_utf8_lossy(record);
         let (kind, fields) = match text.as_bytes().first() {
-            // `1 XY sub mH mI mW hH hI path`
             Some(b'1') => (1, 9),
-            // `2 XY sub mH mI mW hH hI Xscore path`, then the original path as its own record.
             Some(b'2') => (2, 10),
-            // `u XY sub m1 m2 m3 mW h1 h2 h3 path`: unmerged, staged by definition.
             Some(b'u') => (3, 11),
             _ => continue,
         };
@@ -252,11 +209,8 @@ pub fn staged_paths(status: &[u8]) -> Vec<(String, Option<String>)> {
 /// A commit to make.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitRequest {
-    /// The message, exactly as the user typed it.
     pub message: String,
-    /// Repository-relative paths, as the diff named them.
     pub paths: Vec<String>,
-    /// The branch and HEAD the dialog showed.
     pub expected: Expected,
 }
 
@@ -281,12 +235,10 @@ pub struct PartialCommitRequest {
 /// A commit that was made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Committed {
-    /// The new commit, abbreviated.
     pub short: String,
 }
 
-/// Whether a path, as the diff named it, can be committed from the panel. A name that is not
-/// valid UTF-8 reached the panel decoded lossily (with U+FFFD) and would name another file.
+/// Whether a path, as the diff named it, can be committed from the panel.
 pub fn committable_path(path: &str) -> bool {
     let p = Path::new(path);
     !path.is_empty()
@@ -297,7 +249,7 @@ pub fn committable_path(path: &str) -> bool {
             .any(|c| c.is_control() || c == char::REPLACEMENT_CHARACTER)
 }
 
-/// Refuses paths git should never see: none, too many, or one [`committable_path`] refuses.
+/// Refuses paths git should never see.
 pub fn validate_paths(paths: &[String]) -> Result<(), String> {
     if paths.is_empty() {
         return Err("Choose at least one file to commit".into());
@@ -317,8 +269,7 @@ pub fn validate_paths(paths: &[String]) -> Result<(), String> {
     }
 }
 
-/// Refuses a request git should never see: an empty message, or paths [`validate_paths`]
-/// refuses.
+/// Refuses a request that git should not be given.
 pub fn validate(request: &CommitRequest) -> Result<(), String> {
     if request.message.trim().is_empty() {
         return Err("Write a commit message first".into());
@@ -326,9 +277,7 @@ pub fn validate(request: &CommitRequest) -> Result<(), String> {
     validate_paths(&request.paths)
 }
 
-/// Refuses a chosen path that is a folder on disk, unless it is a submodule (a gitlink in the
-/// index). Such a path is a tracked file replaced by a folder: `git add -A` would take it for a
-/// folder and stage everything in it, files the panel never listed included. Nothing is staged.
+/// Refuses a chosen path that is a folder on disk.
 fn refuse_folders(top: &Path, paths: &[String], env: &[(&str, &OsStr)]) -> Result<(), String> {
     for path in paths {
         let is_dir = std::fs::symlink_metadata(top.join(path)).is_ok_and(|m| m.is_dir());
@@ -355,7 +304,7 @@ fn refuse_folders(top: &Path, paths: &[String], env: &[(&str, &OsStr)]) -> Resul
     Ok(())
 }
 
-/// Refuses a commit whose branch or HEAD moved since the dialog showed them.
+/// Refuses a commit whose branch or HEAD moved.
 fn check_expected(repo: &RepoInfo, expected: &Expected) -> Result<(), String> {
     if repo.branch != expected.branch || repo.head != expected.head {
         let now = repo.branch.as_deref().unwrap_or("a detached HEAD");
@@ -367,8 +316,7 @@ fn check_expected(repo: &RepoInfo, expected: &Expected) -> Result<(), String> {
     Ok(())
 }
 
-/// The arguments of the `git add` that stages the chosen paths: every change to them, new and
-/// deleted files included, and nothing else.
+/// The arguments of the `git add` that stages the chosen paths.
 pub fn add_args(paths: &[String]) -> Vec<String> {
     let mut args: Vec<String> = ["--literal-pathspecs", "add", "-A", "--"]
         .map(str::to_owned)
@@ -377,12 +325,9 @@ pub fn add_args(paths: &[String]) -> Vec<String> {
     args
 }
 
-/// Where the message sits in [`commit_args`]: everything before it and after it depends on the
-/// paths alone.
 pub const MESSAGE_ARG: usize = 3;
 
-/// The arguments of the `git commit` that commits exactly the chosen paths. The message is one
-/// `-m` value, so whatever it says (a leading `-` included) is never read as an option.
+/// The arguments of the `git commit` that commits exactly the chosen paths.
 pub fn commit_args(request: &CommitRequest) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "--literal-pathspecs".to_owned(),
@@ -395,9 +340,7 @@ pub fn commit_args(request: &CommitRequest) -> Vec<String> {
     args
 }
 
-/// Commits `request` in `dir`'s repository: stages the chosen paths, then commits them alone.
-/// The user's hooks and signing run; a hook that fails leaves HEAD where it was (the paths stay
-/// staged). Git's message on failure, with anything secret-shaped in it masked.
+/// Commits `request` in `dir`'s repository.
 pub fn commit_paths(dir: &Path, request: &CommitRequest) -> Result<Committed, String> {
     commit_with(dir, request, &[], COMMIT_TIMEOUT_SECS)
 }
@@ -409,8 +352,7 @@ pub fn apply_cached_args() -> Vec<String> {
         .to_vec()
 }
 
-/// Arguments passed to `git commit` when committing a temporary index built from whole paths and
-/// partial patches (`--only <paths>` cannot be used because it ignores `--cached` hunks).
+/// Arguments passed to `git commit` when committing a temporary index built from whole paths.
 pub fn index_commit_args(message: &str) -> Vec<String> {
     [
         "--literal-pathspecs".to_owned(),
@@ -421,9 +363,7 @@ pub fn index_commit_args(message: &str) -> Vec<String> {
     .to_vec()
 }
 
-/// Commits a mix of whole-file `paths` and partial-hunk `patches`. When `patches` is empty, runs
-/// [`commit_paths`]; otherwise stages into a private temporary index (`GIT_INDEX_FILE`), commits
-/// with user hooks and signing, and refreshes only the committed paths in the real index.
+/// Commits a mix of whole-file `paths` and partial-hunk `patches`.
 pub fn commit_partial(dir: &Path, request: &PartialCommitRequest) -> Result<Committed, String> {
     commit_partial_with(dir, request, &[], COMMIT_TIMEOUT_SECS)
 }
@@ -581,8 +521,6 @@ fn commit_partial_with(
     .map(|out| String::from_utf8_lossy(&out).trim().to_owned())
     .unwrap_or_default();
 
-    // Refresh only the committed paths in the user's real index to match the new HEAD, leaving
-    // uncommitted hunks in the working tree and leaving anything else staged untouched.
     let mut reset_args = vec![
         "--literal-pathspecs".to_owned(),
         "reset".to_owned(),
@@ -643,9 +581,7 @@ fn split_raw_diff_hunks(raw: &[u8]) -> Option<(Vec<u8>, Vec<&[u8]>)> {
     Some((header, hunks))
 }
 
-/// Resolves exact patch bytes for `git apply --cached`. When the UI-derived `patch.patch` contains
-/// UTF-8 replacement characters (`'\u{FFFD}'`) from lossy diff decoding, re-reads raw diff bytes
-/// from `HEAD` and selects the matching hunks verbatim so non-UTF-8 bytes are preserved untouched.
+/// Resolves exact patch bytes for `git apply --cached`.
 fn raw_patch_bytes(
     top: &Path,
     patch: &HunkPatch,
@@ -718,8 +654,6 @@ fn commit_with(
     check_expected(&repo, &request.expected)?;
     let top = repo.toplevel.as_path();
     refuse_folders(top, &request.paths, env)?;
-    // Each step in a process group of its own: a timeout kills the hooks and signing helpers
-    // git started, not git alone.
     let step = |args: Vec<String>| -> Result<(), String> {
         let out = git_output_in_group(top, &args, env, timeout_secs)
             .map_err(|why| failure(&why, timeout_secs))?;
@@ -743,9 +677,7 @@ fn commit_with(
     Ok(Committed { short })
 }
 
-/// Added to a failure after the files were staged: what the user's index now holds, and how to
-/// unstage one. Before the first commit there is no HEAD to restore from, so `git restore
-/// --staged` fails there; `git rm --cached` unstages and leaves the file on disk.
+/// Added to a failure after the files were staged.
 pub fn still_staged(unborn: bool) -> String {
     let unstage = if unborn {
         "git rm --cached -- <file>"
@@ -758,8 +690,7 @@ pub fn still_staged(unborn: bool) -> String {
     )
 }
 
-/// What the user is told when a step fails: git's (and a hook's) own words, masked, with what a
-/// timeout means.
+/// What the user is told when a step fails.
 fn failure(why: &str, timeout_secs: u64) -> String {
     let why = agent_core::redact::redact(why);
     if why.contains(&format!("did not finish within {timeout_secs}s")) {
@@ -808,7 +739,6 @@ mod tests {
         ] {
             let args = commit_args(&req);
             assert_eq!(args[MESSAGE_ARG], req.message);
-            // Every argument before `--` is an option of ours, except the message after `-m`.
             let split = args.iter().position(|a| a == "--").unwrap_or(args.len());
             let options: Vec<&String> = args[..split]
                 .iter()
@@ -859,7 +789,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         assert_eq!(in_progress_op(dir.path()), None);
         for op in InProgress::ALL {
-            // Exhaustive: a new operation fails to compile until it is listed and worded.
             match op {
                 InProgress::Merge
                 | InProgress::Rebase
@@ -926,15 +855,12 @@ mod tests {
         assert!(!masked.contains("ghp_abcdefghijklmnopqrstuvwxyz0123456789"));
     }
 
-    /// Against real repositories, with a hermetic config. Skipped when git is not installed.
     mod repo {
         use super::*;
         use crate::test_support::{git as sh, git_or_skip, git_output as sh_output, init_repo_at};
         use std::fs;
         use std::os::unix::fs::PermissionsExt;
 
-        /// Neither the user's global nor the system config reaches the commit; the repository's
-        /// own (identity, no signing) does.
         const ENV: [(&str, &str); 2] = [
             ("GIT_CONFIG_GLOBAL", "/dev/null"),
             ("GIT_CONFIG_NOSYSTEM", "1"),
@@ -960,7 +886,7 @@ mod tests {
             Some(dir)
         }
 
-        /// A request as the dialog builds it: expecting the branch and HEAD it read.
+        /// Builds a commit request as the dialog does.
         fn asked(dir: &Path, message: &str, paths: &[&str]) -> CommitRequest {
             let mut req = request(message, paths);
             req.expected = context_with(dir, &req.paths, &env()).unwrap().expected();
@@ -976,11 +902,10 @@ mod tests {
             )
         }
 
-        /// Whether process `pid` is gone (or only a zombie waiting to be reaped).
+        /// Whether process `pid` is gone.
         fn gone(pid: &str) -> bool {
             match fs::read_to_string(format!("/proc/{}/stat", pid.trim())) {
                 Err(_) => true,
-                // `pid (comm) state …`: the state follows the last `)`.
                 Ok(stat) => stat
                     .rsplit_once(')')
                     .is_some_and(|(_, rest)| rest.trim_start().starts_with('Z')),
@@ -1021,10 +946,8 @@ mod tests {
             let done = commit(dir, "Change a, add new", &["a.txt", "new.txt"]).unwrap();
             assert!(!done.short.is_empty());
             assert_eq!(committed_files(dir), vec!["a.txt", "new.txt"]);
-            // What the user staged elsewhere stays staged, and uncommitted.
             assert_eq!(staged(dir), "b.txt");
             assert_eq!(sh(dir, &["show", "HEAD:b.txt"]), "two");
-            // A literal pathspec: the file named `*` is not everything.
             fs::write(dir.join("a.txt"), "again\n").unwrap();
             commit(dir, "Star only", &["*"]).unwrap();
             assert_eq!(committed_files(dir), vec!["*"]);
@@ -1075,7 +998,6 @@ mod tests {
             assert!(err.contains("`git restore --staged -- <file>`"), "{err}");
             assert_eq!(sh(dir, &["rev-parse", "HEAD"]), before);
             assert_eq!(staged(dir), "a.txt");
-            // The command it gives works, and leaves the file on disk.
             sh(dir, &["restore", "--staged", "--", "a.txt"]);
             assert_eq!(staged(dir), "");
             assert_eq!(fs::read_to_string(dir.join("a.txt")).unwrap(), "changed\n");
@@ -1096,7 +1018,6 @@ mod tests {
             assert!(err.ends_with(&still_staged(true)), "{err}");
             assert!(err.contains("`git rm --cached -- <file>`"), "{err}");
             assert_eq!(staged(dir), "first.txt");
-            // `git restore --staged` has no HEAD to restore from here; `git rm --cached` works.
             assert!(!sh_output(dir, &["restore", "--staged", "--", "first.txt"])
                 .status
                 .success());
@@ -1201,7 +1122,6 @@ mod tests {
             let ctx = context_with(dir, &[], &env()).unwrap();
             assert_eq!(ctx.branch, None);
             assert!(ctx.branch_warning().is_some_and(|w| w.contains("detached")));
-            // Allowed with the warning: the commit is made.
             fs::write(dir.join("a.txt"), "detached\n").unwrap();
             commit(dir, "On a detached HEAD", &["a.txt"]).unwrap();
             assert_eq!(sh(dir, &["log", "-1", "--format=%s"]), "On a detached HEAD");
@@ -1225,7 +1145,6 @@ mod tests {
             if !git_or_skip() {
                 return;
             }
-            // An identity from the environment would be used, as git would; this test needs none.
             if [
                 "GIT_AUTHOR_NAME",
                 "GIT_AUTHOR_EMAIL",
@@ -1246,7 +1165,6 @@ mod tests {
             fs::write(dir.join("a.txt"), "changed\n").unwrap();
             let before = sh(dir, &["rev-parse", "HEAD"]);
             let err = commit(dir, "Nobody", &["a.txt"]).unwrap_err();
-            // git's own refusal: useConfigOnly forbids guessing an identity.
             assert!(err.contains("auto-detection is disabled"), "{err}");
             assert_eq!(sh(dir, &["rev-parse", "HEAD"]), before);
             let log = sh_output(dir, &["log", "--format=%ae"]);
@@ -1257,7 +1175,6 @@ mod tests {
         fn a_slow_hook_times_out_with_the_hook_explained() {
             let Some(tmp) = new_repo() else { return };
             let dir = tmp.path();
-            // The hook and a helper it starts, each recording its pid.
             hook(
                 dir,
                 "pre-commit",
@@ -1294,7 +1211,6 @@ mod tests {
                 .code()
                 .is_some_and(|c| c != 0));
 
-            // A rename as the panel lists it: the new path with the old one.
             fs::rename(dir.join("b.txt"), dir.join("c.txt")).unwrap();
             fs::write(dir.join("other.txt"), "left out\n").unwrap();
             commit(dir, "Rename b", &["c.txt", "b.txt"]).unwrap();
@@ -1322,7 +1238,6 @@ mod tests {
             assert_eq!(staged(dir), "", "nothing under the folder was staged");
             assert_eq!(sh(dir, &["rev-parse", "HEAD"]), head);
 
-            // The same as a rename's old path.
             fs::write(dir.join("b2.txt"), "two\n").unwrap();
             fs::remove_file(dir.join("b.txt")).unwrap();
             fs::create_dir(dir.join("b.txt")).unwrap();
@@ -1341,14 +1256,12 @@ mod tests {
             let dir = tmp.path();
             sh(dir, &["checkout", "-q", "-b", "feat"]);
             fs::write(dir.join("a.txt"), "changed\n").unwrap();
-            // The dialog was opened on feat; the user then switched to main.
             let req = asked(dir, "Moved", &["a.txt"]);
             sh(dir, &["checkout", "-q", "main"]);
             let err = commit_with(dir, &req, &env(), COMMIT_TIMEOUT_SECS).unwrap_err();
             assert!(err.contains("changed since the dialog opened"), "{err}");
             assert!(err.contains("now on main"), "{err}");
             assert_eq!(staged(dir), "", "nothing was staged");
-            // Or a commit landed meanwhile on the same branch.
             let req = asked(dir, "Moved", &["a.txt"]);
             fs::write(dir.join("b.txt"), "elsewhere\n").unwrap();
             sh(dir, &["commit", "-q", "-am", "meanwhile"]);
@@ -1393,11 +1306,9 @@ mod tests {
             sh(dir, &["add", "a.txt", "whole.txt"]);
             sh(dir, &["commit", "-q", "-m", "init"]);
 
-            // Stage an unrelated file by hand.
             fs::write(dir.join("mine.txt"), "staged by hand\n").unwrap();
             sh(dir, &["add", "mine.txt"]);
 
-            // Edit two separated hunks in a.txt and one whole file.
             lines[1] = "hunk one change".into();
             lines[27] = "hunk two change".into();
             fs::write(dir.join("a.txt"), format!("{}\n", lines.join("\n"))).unwrap();
@@ -1512,8 +1423,6 @@ mod tests {
                 "must not commit lossy UTF-8 replacement chars"
             );
 
-            // Hold .git/index.lock during reset: partial commit still commits on temporary index
-            // and surfaces the real-index reset failure explicitly.
             let raw_diff2 = std::process::Command::new("git")
                 .current_dir(dir)
                 .args(["diff", "--", "bin.txt"])

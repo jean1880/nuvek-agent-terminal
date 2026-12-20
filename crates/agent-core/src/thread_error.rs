@@ -1,24 +1,11 @@
-//! Whether a thread's work ended on an error, read from its events, so the sidebar can pull the
-//! thread up and mark it until the user deals with it.
-//!
-//! Two things count: the last turn that ran to an end failed (an interrupted turn was stopped on
-//! purpose and changes nothing), or the agent process exited unexpectedly and none has started
-//! since. A later completed turn clears both; a process that starts again clears only the exit,
-//! so a turn a crash cut short stays marked after the restart. The store reads the same rule in
-//! SQL (`ThreadSummary::error`); [`ErrorMark::observe`] keeps it live for an open thread.
-
 use crate::event::{Event, TurnState};
 
-/// Most characters of the reason a tooltip or screen reader is given.
 const MAX_REASON: usize = 160;
 
-/// Why a thread's work ended on an error, as far as its events say; the default is none.
+/// Why a thread's work ended on an error.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ErrorMark {
-    /// The last turn to end failed: its error text, empty when it gave none.
     pub turn: Option<String>,
-    /// The agent process exited unexpectedly and no process has started since: its exit code,
-    /// `None` inside when it was killed by a signal.
     pub exit: Option<Option<i32>>,
 }
 
@@ -49,8 +36,7 @@ impl ErrorMark {
         }
     }
 
-    /// What went wrong, as one plain, redacted line for a tooltip or a screen reader; `None`
-    /// when the thread is not marked.
+    /// Returns what went wrong.
     pub fn reason(&self) -> Option<String> {
         let text = match (&self.turn, &self.exit) {
             (Some(error), _) if !error.trim().is_empty() => format!("Turn failed: {error}"),
@@ -104,7 +90,6 @@ mod tests {
             failed.reason().as_deref(),
             Some("Turn failed: Can't reach the API server")
         );
-        // Stopping on purpose is not news: the failure stands.
         let stopped = after(&[
             turn(TurnState::Failed, None),
             turn(TurnState::Interrupted, None),
@@ -127,7 +112,6 @@ mod tests {
         );
         assert!(!after(&[exited(false, None), started()]).is_set());
         assert!(!after(&[exited(true, Some(1))]).is_set(), "asked for");
-        // A crash mid-turn: the adapter fails the turn, the restart does not clear it.
         let crashed = after(&[
             turn(TurnState::Failed, Some("the agent exited mid-turn")),
             exited(false, Some(1)),

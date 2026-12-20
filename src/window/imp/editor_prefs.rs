@@ -1,12 +1,3 @@
-//! Preferences → Editor: the external editor the "Open in …" buttons open a file in, at a line.
-//!
-//! A preset dropdown (VS Code, Zed, JetBrains, GNOME Text Editor, Custom) and an editable argv
-//! field, apart from the diff tool's group. The field is validated as it is typed
-//! ([`agent_kit::editor::validate`]) and an invalid value is never persisted. Both apply on
-//! change. A preset's program is marked installed, missing or (until the probe answers)
-//! unknown: the probe runs off the main thread, absolute locations only. Running the editor in
-//! a terminal is not offered yet.
-
 use std::cell::Cell;
 use std::rc::Rc;
 
@@ -16,18 +7,15 @@ use super::diff_prefs::{format_argv, parse_argv};
 use super::*;
 use crate::editor_tool::EditorTools;
 
-/// Dropdown rows: "None", every preset, then "Custom".
 const NONE_INDEX: u32 = 0;
 const CUSTOM_INDEX: u32 = PRESETS.len() as u32 + 1;
 
-/// The Command field's title while its text is wrong. Row titles are Pango markup, and `why`
-/// can quote what was typed (`&`, `<`, an unbalanced quote), so it is escaped.
+/// Returns the Command field's title.
 fn command_error_title(why: &str) -> String {
     format!("Command — {}", gtk4::glib::markup_escape_text(why))
 }
 
-/// The editor a field's text describes: a preset when the argv is exactly one, else a custom
-/// editor named after its program. `Err` is the reason to show; `Ok(None)` is an empty field.
+/// The editor a field's text describes.
 pub(super) fn tool_from_text(text: &str) -> Result<Option<EditorTool>, String> {
     let argv = parse_argv(text)?;
     if argv.is_empty() {
@@ -104,8 +92,6 @@ impl AgentTerminalWindow {
         group.add(&command_row);
         page.add(&group);
 
-        // Set by code that moves one control because the other changed, so the move is not
-        // taken for the user's own edit.
         let syncing = Rc::new(Cell::new(false));
 
         preset_row.connect_selected_notify(glib::clone!(
@@ -130,7 +116,6 @@ impl AgentTerminalWindow {
                         imp.set_editor(None);
                     }
                     CUSTOM_INDEX => {
-                        // Keep what is typed; a custom editor is whatever the field holds.
                         command_row.grab_focus();
                     }
                     n => {
@@ -149,8 +134,6 @@ impl AgentTerminalWindow {
             }
         ));
 
-        // The field says at once whether it is valid, but saves only when committed (Enter, its
-        // apply button, or focus leaving it), from what it then holds.
         command_row.connect_changed(glib::clone!(
             #[strong]
             syncing,
@@ -190,11 +173,9 @@ impl AgentTerminalWindow {
             #[strong]
             syncing,
             move || {
-                // Still invalid when committed: nothing is saved.
                 let Ok(tool) = tool_from_text(&command_row.text()) else {
                     return;
                 };
-                // A typed argv that is a preset's selects it; otherwise it is Custom.
                 let want = row_of(tool.as_ref());
                 if preset_row.selected() != want {
                     syncing.set(true);
@@ -214,8 +195,6 @@ impl AgentTerminalWindow {
         focus.connect_leave(move |_| commit());
         command_row.add_controller(focus);
 
-        // Mark presets whose program is not installed, once the (off-thread) probe answers.
-        // Until then a preset is unknown: listed under its own name.
         glib::MainContext::default().spawn_local(glib::clone!(
             #[weak]
             model,
@@ -247,7 +226,7 @@ impl AgentTerminalWindow {
         ));
     }
 
-    /// Applies a validated editor (or none): the config, its save, and every card and panel row.
+    /// Applies a validated editor.
     pub(super) fn set_editor(&self, tool: Option<EditorTool>) {
         if self.config.borrow().editor == tool {
             return;
@@ -262,8 +241,7 @@ impl AgentTerminalWindow {
 pub(super) mod tests {
     use super::*;
 
-    /// The Editor group, driven as a user drives it: what is typed or chosen is what is saved,
-    /// and an invalid command is shown and never saved. Run from the window test.
+    /// Checks that the Editor group saves only valid values and applies them live.
     pub(in crate::window) fn the_group_saves_only_what_is_valid_and_applies_live(
         window: &crate::window::AgentTerminalWindow,
     ) {
@@ -289,58 +267,47 @@ pub(super) mod tests {
             crate::testutil::settle(&ctx);
         };
 
-        // Typing alone saves nothing, even a valid prefix of a command.
         entry.set_text("z");
         crate::testutil::settle(&ctx);
         assert_eq!(saved(), None, "a half-typed command is never saved");
-        // A preset typed out selects it, is saved, and is what the buttons now use.
         type_in("zed {file}:{line}:{column}");
         assert_eq!(combo.selected(), 2);
         assert_eq!(saved().map(|t| t.name).as_deref(), Some("Zed"));
         assert_eq!(live().map(|t| t.name).as_deref(), Some("Zed"));
-        // An edit that breaks it is shown on the field, and what was saved is left alone.
         let end = entry.text().chars().count() as i32;
         entry.delete_text(end - 1, end);
         crate::testutil::settle(&ctx);
         assert!(entry.has_css_class("error"));
         assert_ne!(entry.title(), "Command", "the title says what is wrong");
         assert_eq!(saved().map(|t| t.name).as_deref(), Some("Zed"));
-        // A refused paste keeps the saved editor, and names the placeholder.
         type_in("zed {fiel}");
         assert!(entry.title().contains("{fiel}"), "{}", entry.title());
         assert_eq!(saved().map(|t| t.name).as_deref(), Some("Zed"));
-        // No {file}, or a placeholder program: refused.
         type_in("zed --new-window");
         assert_eq!(saved().map(|t| t.name).as_deref(), Some("Zed"));
         type_in("{file} {line}");
         assert_eq!(saved().map(|t| t.name).as_deref(), Some("Zed"));
-        // Clearing the field on purpose is "no editor", and is saved and applied.
         type_in("");
         assert_eq!(saved(), None);
         assert_eq!(live(), None);
         assert_eq!(combo.selected(), NONE_INDEX);
-        // Anything else valid is a custom editor, named after its program, never in a terminal.
         type_in("/opt/bin/kate -l {line} {file}");
         assert!(!entry.has_css_class("error"));
         assert_eq!(entry.title(), "Command");
         assert_eq!(combo.selected(), CUSTOM_INDEX);
         assert_eq!(saved().map(|t| t.name).as_deref(), Some("kate"));
         assert_eq!(saved().map(|t| t.terminal), Some(false));
-        // Choosing a preset writes its command into the field and saves it.
         combo.set_selected(1);
         let first = PRESETS[0].tool();
         assert_eq!(entry.text(), format_argv(&first.argv));
         assert_eq!(saved(), Some(first.clone()));
         assert_eq!(live(), Some(first));
-        // Custom keeps what is there; None clears both.
         combo.set_selected(CUSTOM_INDEX);
         assert_eq!(saved(), Some(PRESETS[0].tool()));
         combo.set_selected(NONE_INDEX);
         assert_eq!(entry.text(), "");
         assert_eq!(saved(), None);
 
-        // Before or after the installed-programs probe answers, a preset is listed under its
-        // own name or marked as not installed, never anything else.
         crate::testutil::settle(&glib::MainContext::default());
         let model = combo
             .model()

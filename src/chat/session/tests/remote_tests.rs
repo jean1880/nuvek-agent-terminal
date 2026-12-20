@@ -1,9 +1,3 @@
-//! A thread on another machine: its agent runs through the user's `ssh` in batch mode with every
-//! forwarding off, in nothing of this machine's profile, socket or delegation binding; agy and
-//! the Local agent are refused before anything runs; a remote card offers Allow once and Deny,
-//! and no rule ever answers it. No test connects anywhere: `ssh` is a recording fake
-//! ([`set_test_ssh`]), and a test that installs none runs `false`.
-
 use super::*;
 use agent_core::claude::ClaudeAdapter;
 use agent_core::event::ResponseCapability;
@@ -22,14 +16,12 @@ fn launch(cli: &str) -> RemoteLaunch {
     }
 }
 
-/// A fake `ssh` in `dir` that writes what it was started with (its exported environment, then
-/// its arguments, one a line, and a line more in `runs` each time it runs) with shell builtins
-/// only, and exits `code`. It runs nothing else.
+/// Writes a fake `ssh` in `dir` that records its arguments.
 fn fake_ssh(dir: &Path, code: i32) -> std::path::PathBuf {
     fake_ssh_saying(dir, code, "")
 }
 
-/// [`fake_ssh`] that also writes `stderr` to its standard error, as ssh says why it failed.
+/// Builds a [`fake_ssh`] that also writes `stderr` to its standard error, as ssh does.
 fn fake_ssh_saying(dir: &Path, code: i32, stderr: &str) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let script = dir.join("ssh");
@@ -55,7 +47,7 @@ fn remote_session(
     remote_session_listed(adapter, store, env, cli, Rc::new(|_: &str| Ok(())))
 }
 
-/// [`remote_session`] whose machine is listed as long as `listed` says.
+/// Builds a [`remote_session`] whose machine is listed as long as `listed` says.
 fn remote_session_listed(
     adapter: Box<dyn Adapter>,
     store: &Rc<Store>,
@@ -78,7 +70,7 @@ fn remote_session_listed(
     (session, seen)
 }
 
-/// How many times the fake `ssh` in `dir` ran ([`fake_ssh`] appends a line to `runs`).
+/// How many times the fake `ssh` in `dir` ran.
 fn runs(dir: &Path) -> usize {
     std::fs::read_to_string(dir.join("runs"))
         .map(|s| s.lines().count())
@@ -92,9 +84,7 @@ fn a_remote_agent_runs_through_batch_ssh_with_nothing_of_this_machine() {
         set_test_ssh(&fake_ssh(tmp.path(), 0).to_string_lossy());
         let store = Rc::new(Store::open_in_memory().expect("store"));
         let env = LaunchEnv {
-            // A profile's environment file would put this here: it never reaches ssh.
             env: vec![("AT_PROFILE_SECRET".into(), "s3cret-value".into())],
-            // `clear_env`: removed from what ssh inherits.
             unset: vec!["HOME".into()],
         };
         let (session, seen) = remote_session(Box::new(ClaudeAdapter::new()), &store, env, "claude");
@@ -120,7 +110,6 @@ fn a_remote_agent_runs_through_batch_ssh_with_nothing_of_this_machine() {
             assert!(argv.contains(&needed), "{needed}");
         }
         assert!(!argv.iter().any(|a| *a == "-t" || *a == "-tt"));
-        // One remote command line after the host, everything in it quoted.
         assert_eq!(argv.len(), options.len() + 3, "{argv:?}");
         let line = argv[argv.len() - 1];
         let prefix = format!(
@@ -137,7 +126,6 @@ fn a_remote_agent_runs_through_batch_ssh_with_nothing_of_this_machine() {
             !line.contains("--replay-user-messages"),
             "no delegation: {line}"
         );
-        // Nothing of the profile, the approval socket or delegation in ssh's environment.
         let env = std::fs::read_to_string(tmp.path().join("env")).expect("env");
         assert!(!env.contains("AT_PROFILE_SECRET") && !env.contains("s3cret-value"));
         assert!(!env.contains("export HOME="), "clear_env applies: {env}");
@@ -145,8 +133,6 @@ fn a_remote_agent_runs_through_batch_ssh_with_nothing_of_this_machine() {
         for name in agent_core::delegation::env::STRIP_ON_SPAWN {
             assert!(!env.contains(&format!("export {name}=")), "{name}");
         }
-        // What the spawn is told, whatever this test process inherited (the checks of ssh's
-        // environment above prove nothing for a variable that was never set here).
         let spec = session.inner.launch_spec();
         assert!(spec.env.is_empty(), "no variable is added: {:?}", spec.env);
         assert!(spec.cwd.is_none(), "no local folder");
@@ -156,7 +142,6 @@ fn a_remote_agent_runs_through_batch_ssh_with_nothing_of_this_machine() {
         {
             assert!(spec.unset.iter().any(|u| u == name), "{name} is removed");
         }
-        // The adapter was given no local folder (Codex would send it as a path there).
         assert_eq!(session.inner.open.borrow().cwd, "");
     });
 }
@@ -186,7 +171,6 @@ fn agy_and_the_local_agent_are_refused_before_anything_runs() {
                 ),
                 "{why}"
             );
-            // A message is refused the same way: still nothing runs.
             session.send_prompt("hello");
             pump_until(ctx, 1, || false);
             assert!(!tmp.path().join("argv").exists(), "ssh never ran");
@@ -237,7 +221,6 @@ fn options_of(env: &Envelope) -> Vec<Decision> {
 #[test]
 fn a_remote_card_offers_allow_once_and_deny_and_no_rule_answers_it() {
     in_loop(|_| {
-        // No fake installed: the session's ssh is `false`, which connects nowhere.
         let store = Rc::new(Store::open_in_memory().expect("store"));
         let (session, _) = remote_session(
             Box::new(ClaudeAdapter::new()),
@@ -260,7 +243,6 @@ fn a_remote_card_offers_allow_once_and_deny_and_no_rule_answers_it() {
                 "{tool}"
             );
             assert!(!auto, "{tool}: nothing answers a remote card but the user");
-            // Not even with the session's state somehow in dangerous permissive mode.
             let before = session.inner.state.borrow().mode;
             session.inner.state.borrow_mut().mode = Mode::Bypass;
             let (shown, auto) = session.inner.gate_approval(card(tool, every.clone()));
@@ -282,7 +264,6 @@ fn a_remote_card_offers_allow_once_and_deny_and_no_rule_answers_it() {
             session.inner.pending_rules.borrow().is_empty(),
             "no rule is recorded to keep from an answer"
         );
-        // A Codex permission request names paths there: it can only be denied.
         let permission = card(agent_core::codex::PERMISSIONS_TOOL, every);
         let generation = session.inner.generation.get();
         let held = session
@@ -295,8 +276,7 @@ fn a_remote_card_offers_allow_once_and_deny_and_no_rule_answers_it() {
     });
 }
 
-/// [`fake_ssh`] that stays up, reading its standard input until the session closes it, as a live
-/// agent there would: shell builtins only.
+/// Writes a fake `ssh` that stays up until the session closes its input.
 fn live_fake_ssh(dir: &Path) -> std::path::PathBuf {
     use std::os::unix::fs::PermissionsExt;
     let script = dir.join("ssh");
@@ -316,10 +296,7 @@ fn is_set_mode_bypass(command: &Command) -> bool {
     matches!(command, Command::SetMode { mode: Mode::Bypass })
 }
 
-/// Dangerous permissive mode is refused on another machine for a live agent there, by the
-/// session itself and so for every caller: the mode never changes, nothing is ever told to enter
-/// it and nothing restarts into it. An agent that reports it on its own is kept in the safe mode,
-/// told so, and the thread says it once; no card is auto-answered meanwhile.
+/// Checks that dangerous permissive mode is refused for a live remote agent.
 #[test]
 fn dangerous_permissive_mode_is_refused_for_a_live_remote_agent() {
     in_loop(|ctx| {
@@ -356,7 +333,6 @@ fn dangerous_permissive_mode_is_refused_for_a_live_remote_agent() {
         );
         assert_eq!(runs(tmp.path()), 1, "nothing restarted into it");
 
-        // The agent there reports dangerous permissive mode on its own, twice.
         for _ in 0..2 {
             session
                 .inner
@@ -395,9 +371,7 @@ fn dangerous_permissive_mode_is_refused_for_a_live_remote_agent() {
     });
 }
 
-/// Real [`ClaudeAdapter`] in a remote session whose initial `system/init` frame reports
-/// `bypassPermissions`: it is refused on arrival, the session keeps its safe mode, tells the
-/// user once, and sends `set_permission_mode` back over ssh.
+/// Real [`ClaudeAdapter`] in a remote session whose initial `system/init` frame reports.
 #[test]
 fn real_claude_adapter_refuses_bypass_on_initial_remote_init() {
     use std::os::unix::fs::PermissionsExt;
@@ -452,8 +426,7 @@ fn real_claude_adapter_refuses_bypass_on_initial_remote_init() {
     });
 }
 
-/// Even a start that somehow had dangerous permissive mode in hand goes in a safe mode: Claude
-/// there is never started with its bypass.
+/// Even a start that somehow had dangerous permissive mode in hand goes in a safe mode.
 #[test]
 fn a_remote_start_never_carries_dangerous_permissive_mode() {
     in_loop(|_| {
@@ -473,8 +446,7 @@ fn a_remote_start_never_carries_dangerous_permissive_mode() {
     });
 }
 
-/// The session itself refuses a switch to another agent or another profile, before anything
-/// stops: whoever asked, the agent and its process stay.
+/// The session itself refuses a switch to another agent or another profile, before anything.
 #[test]
 fn a_remote_session_never_switches_agent_or_profile() {
     in_loop(|_| {
@@ -514,8 +486,7 @@ fn a_remote_session_never_switches_agent_or_profile() {
     });
 }
 
-/// Images to Codex there are refused mid-turn as at a turn's start: never steered in as this
-/// machine's paths.
+/// Images to Codex there are refused mid-turn as at a turn's start.
 #[test]
 fn images_steered_into_a_remote_codex_turn_are_refused() {
     in_loop(|_| {
@@ -550,8 +521,7 @@ fn images_steered_into_a_remote_codex_turn_are_refused() {
     });
 }
 
-/// A machine removed from Settings is never reached again: the crash restart that follows is
-/// refused with the reason, and ssh does not run again.
+/// Checks that a restart after the machine is removed is refused.
 #[test]
 fn a_restart_after_the_machine_is_removed_is_refused() {
     in_loop(|ctx| {
@@ -578,7 +548,6 @@ fn a_restart_after_the_machine_is_removed_is_refused() {
             "it ran once"
         );
         assert_eq!(runs(tmp.path()), 1);
-        // Removed while its restart (2 s) is pending.
         listed.set(false);
         assert!(
             pump_until(ctx, 10, || has(&seen, |e| matches!(
@@ -628,8 +597,7 @@ fn an_allow_for_a_remote_codex_permission_request_is_answered_deny() {
     });
 }
 
-/// A session id or model the other machine reported holding a NUL or a control character is
-/// never kept, so no later start puts it on a command line.
+/// Checks that a remote session id or model with a control character is not kept.
 #[test]
 fn a_remote_session_id_or_model_with_a_control_character_is_never_kept() {
     in_loop(|_| {
@@ -661,8 +629,7 @@ fn a_remote_session_id_or_model_with_a_control_character_is_never_kept() {
     });
 }
 
-/// ssh stopping at a host key is not tried again unasked: the thread says why and the window
-/// is told to offer a terminal page there.
+/// ssh stopping at a host key is not tried again unasked.
 #[test]
 fn a_host_key_failure_is_not_retried_and_offers_a_terminal() {
     in_loop(|ctx| {
@@ -687,7 +654,6 @@ fn a_host_key_failure_is_not_retried_and_offers_a_terminal() {
             Some(("box".to_owned(), FOLDER.to_owned()))
         );
         assert_eq!(session.take_remote_needs_terminal(), None, "taken once");
-        // No retry was scheduled.
         assert!(!has(&seen, |e| matches!(
             e,
             Event::Notice { text } if text.contains("Trying again")
@@ -697,9 +663,7 @@ fn a_host_key_failure_is_not_retried_and_offers_a_terminal() {
     });
 }
 
-/// The agent there writing "Permission denied" or a host-key line to the same standard error
-/// before an exit 255 is not ssh stopping at a login: the thread is retried as usual, its reason
-/// is ssh's own word (none here), and no terminal page is offered.
+/// The agent there writing "Permission denied" or a host-key line to the same standard error.
 #[test]
 fn what_the_agent_there_writes_never_reads_as_ssh_stopping_at_a_login() {
     in_loop(|ctx| {
@@ -765,7 +729,6 @@ fn codex_there_takes_no_images_and_a_viewed_file_is_never_read_here() {
         assert!(claude.status().capabilities.image_input);
         assert_eq!(claude.status().images_refused, None);
 
-        // An image Codex viewed there, at a path this machine also has: never read here.
         let tmp = tempfile::tempdir().expect("tmp");
         let local = tmp.path().join("same.png");
         std::fs::write(&local, b"not read").expect("file");

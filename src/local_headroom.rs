@@ -1,12 +1,3 @@
-//! Each Local server's headroom probe ([`agent_core::headroom_probe`]), run at the cadence the app
-//! reads usage (the availability scan, and `cross_agent_capabilities` asking with `refresh`), off
-//! the main thread ([`agent_kit::headroom_probe::run`] in `gio::spawn_blocking`) and bounded by
-//! the probe's own time limit. What it read is kept per server profile id, reported as the
-//! profile's usage and written to `usage.json` for tools outside the app.
-//!
-//! Three states, never two: a reading under the threshold is `low`, at or over it `ok`; a probe
-//! that is invalid, fails, times out, prints no number or was read too long ago is `unknown`.
-
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -26,14 +17,10 @@ use crate::usage_file::HEADROOM_MAX_AGE;
 /// One server's probe and what it last read.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProbeReading {
-    /// The probe as last configured. A new command forgets what the old one read.
     pub probe: HeadroomProbe,
-    /// The last number read, with when.
     pub value: Option<f64>,
     pub read_at: Option<i64>,
-    /// The last attempt's end, successful or not: with `read_at`, the due clock.
     pub tried_at: Option<i64>,
-    /// The last attempt gave no reading.
     pub failed: bool,
     pub running: bool,
 }
@@ -51,8 +38,6 @@ impl ProbeReading {
     }
 
     /// The headroom this reading shows at `now` against the probe configured now.
-    /// A latest attempt that failed is `unknown` whatever an earlier one read: the server may
-    /// have become busy since, so the older number vouches for nothing (it stays recorded).
     pub fn headroom(&self, now: i64) -> Headroom {
         if self.failed || self.probe.validate().is_err() {
             return Headroom::Unknown;
@@ -80,9 +65,7 @@ pub fn configured<'a>(
         .collect()
 }
 
-/// A probed server's usage at `now`: its headroom, the load it implies (0 while `ok`, 1 while
-/// `low`, null while `unknown`), how old its reading is and whether the last attempt failed. A
-/// reading of another command than `probe`'s counts as none.
+/// A probed server's usage at `now`.
 pub fn usage(probe: &HeadroomProbe, reading: Option<&ProbeReading>, now: i64) -> UsageInfo {
     let reading = reading.filter(|r| r.probe.argv == probe.argv);
     let current = reading.map(|r| ProbeReading {
@@ -114,12 +97,12 @@ thread_local! {
 }
 
 impl LocalHeadroom {
-    /// The app-wide instance (one per main thread).
+    /// Returns the app-wide instance.
     pub fn shared() -> Rc<LocalHeadroom> {
         SHARED.with(Rc::clone)
     }
 
-    /// Calls `f` (on the main thread) after every change. The id disconnects it.
+    /// Calls `f` (on the main thread) after every change.
     pub fn connect_changed(&self, f: impl Fn() + 'static) -> u64 {
         self.listeners.add(f)
     }
@@ -144,8 +127,7 @@ impl LocalHeadroom {
         Some(usage(probe, self.reading(&profile.id).as_ref(), now))
     }
 
-    /// Keeps only the servers in `probes`, taking each one's probe as configured now (a new
-    /// command forgets the old one's reading). Whether anything changed.
+    /// Keeps only the servers in `probes`, taking each one's probe as configured now.
     fn sync(&self, probes: &[(String, HeadroomProbe)]) -> bool {
         let mut readings = self.readings.borrow_mut();
         let before = readings.len();
@@ -167,19 +149,17 @@ impl LocalHeadroom {
         changed
     }
 
-    /// The scan's clock: probes each server whose last reading or attempt is [`ACCOUNT_TTL`] old.
+    /// Refreshes the probes whose readings are older than the account TTL.
     pub fn refresh_if_due(self: &Rc<Self>, probes: &[(String, HeadroomProbe)], now: i64) {
         self.refresh_older_than(probes, ACCOUNT_TTL, now);
     }
 
-    /// Probes every server not being probed now (a settings change, Scan Now).
+    /// Probes every server not being probed now.
     pub fn refresh(self: &Rc<Self>, probes: &[(String, HeadroomProbe)]) {
         self.start(probes, |_| true);
     }
 
-    /// Probes the servers whose last reading or attempt is at least `floor` seconds old at
-    /// `now` (a failing probe is not restarted by every call). Returns the servers a caller may
-    /// wait for: those started and those already running.
+    /// Probes the servers whose last reading or attempt is at least `floor` seconds old at `now`.
     pub fn refresh_older_than(
         self: &Rc<Self>,
         probes: &[(String, HeadroomProbe)],
@@ -215,7 +195,6 @@ impl LocalHeadroom {
         if changed {
             self.listeners.notify();
         }
-        // Tests never run a command from the settings of this machine.
         if cfg!(test) {
             for (id, _) in &jobs {
                 self.finish(id, None, None, now_epoch());
@@ -241,8 +220,7 @@ impl LocalHeadroom {
         waiting
     }
 
-    /// A probe of server `id` ended at `now` with `value`. Dropped when the server's command
-    /// changed meanwhile (`argv`, when given, is the command that ran).
+    /// A probe of server `id` ended at `now` with `value`.
     fn finish(&self, id: &str, argv: Option<&[String]>, value: Option<f64>, now: i64) {
         {
             let mut readings = self.readings.borrow_mut();
@@ -267,9 +245,7 @@ impl LocalHeadroom {
         self.listeners.notify();
     }
 
-    /// [`Self::refresh_older_than`], then waits (on the main loop, never blocking it) until each
-    /// probe it may wait for has ended, or `timeout`. A probe still running then is left to
-    /// finish.
+    /// Refreshes as [`Self::refresh_older_than`] does, then waits for it.
     pub async fn refresh_and_wait(
         self: &Rc<Self>,
         probes: &[(String, HeadroomProbe)],
@@ -351,7 +327,6 @@ mod tests {
         assert_eq!(idle.headroom, Headroom::Ok);
         assert_eq!(idle.load, Some(0.0));
         assert!(idle.windows.is_empty() && !idle.signed_out);
-        // Never read, read too long ago, or by another command: unknown, never healthy.
         let never = usage(&p, None, NOW);
         assert_eq!((never.headroom, never.load), (Headroom::Unknown, None));
         let old = usage(
@@ -370,8 +345,6 @@ mod tests {
             NOW,
         );
         assert_eq!(other.headroom, Headroom::Unknown);
-        // A failed attempt after a good reading is unknown, never the old `ok`, and says it
-        // failed; the reading's age is still reported.
         let failed = ProbeReading {
             failed: true,
             ..read(p.clone(), Some(9000.0), Some(NOW - 10))
@@ -380,11 +353,9 @@ mod tests {
         assert_eq!((failing.headroom, failing.load), (Headroom::Unknown, None));
         assert!(failing.refresh_failed);
         assert_eq!(failing.age_s, Some(10));
-        // The threshold is the one configured now.
         let stricter = probe("probe-free", 10_000.0);
         let now_busy = usage(&stricter, Some(&read(p, Some(9000.0), Some(NOW))), NOW);
         assert_eq!(now_busy.headroom, Headroom::Low);
-        // An invalid probe never reads healthy.
         let broken = HeadroomProbe {
             timeout_s: 0,
             ..probe("probe-free", 1.0)
@@ -429,13 +400,11 @@ mod tests {
         st.sync(&[("a".into(), p.clone()), ("b".into(), p)]);
         st.finish("a", None, Some(5.0), NOW);
         assert_eq!(st.reading("a").and_then(|r| r.value), Some(5.0));
-        // A new threshold keeps the number; a new command drops it.
         assert!(st.sync(&[("a".into(), probe("probe-free", 9.0))]));
         assert_eq!(st.reading("a").and_then(|r| r.value), Some(5.0));
         assert!(st.reading("b").is_none(), "a server without a probe goes");
         st.sync(&[("a".into(), probe("other", 9.0))]);
         assert_eq!(st.reading("a").and_then(|r| r.value), None);
-        // A late answer from the old command is dropped.
         st.finish("a", Some(&["probe-free".to_owned()]), Some(7.0), NOW);
         assert_eq!(st.reading("a").and_then(|r| r.value), None);
     }
@@ -444,11 +413,9 @@ mod tests {
     fn probes_run_when_due_and_a_failure_keeps_the_last_reading() {
         let st = Rc::new(LocalHeadroom::default());
         let probes = [("a".to_owned(), probe("probe-free", 1.0))];
-        // In tests nothing runs: each started probe ends at once with no reading.
         assert_eq!(st.refresh_older_than(&probes, 60, NOW), ["a"]);
         let r = st.reading("a").expect("tried");
         assert!(r.failed && !r.running && r.tried_at.is_some());
-        // Tried just now: not due again within the floor.
         assert!(st.refresh_older_than(&probes, 60, now_epoch()).is_empty());
         st.finish("a", None, Some(3.0), NOW);
         st.finish("a", None, None, NOW + 5);

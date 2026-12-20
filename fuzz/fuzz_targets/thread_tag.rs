@@ -1,4 +1,3 @@
-//! A thread's tags: whatever is typed, an accepted tag is one short word redaction leaves alone.
 #![no_main]
 
 use agent_core::redact::redact;

@@ -1,9 +1,3 @@
-"""Shared helpers for the package and Codex probes: a private environment and a bounded run.
-
-The test suite itself runs through the Makefile (`make check`); this is only for the probes
-that start a built or packaged binary.
-"""
-
 import os
 from pathlib import Path
 import signal
@@ -62,7 +56,6 @@ def run_logged(command, log, env, timeout, cwd=ROOT):
                 try:
                     os.killpg(process.pid, signal.SIGKILL)
                 except ProcessLookupError:
-                    # It exited between wait's deadline and the signal.
                     pass
                 code = process.wait()
     return {

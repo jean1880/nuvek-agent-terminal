@@ -1,18 +1,3 @@
-//! The closing screen's animation: the app icon packing itself up.
-//!
-//! The three agent dots wait on the floor beside the chat bubble. One after another they crouch,
-//! hop up past its side and over its top edge, and drop into its screen (hidden for a moment
-//! behind the rim, as if through a slot), landing with a squash. Then the screen closes like a lid from the
-//! top down, swallowing them, and the bubble settles with a small bump. It holds shut, reopens
-//! empty, the dots pop back onto the floor, and the loop starts again.
-//!
-//! [`frame_at`] is the whole timeline as a pure function of the loop position, so it is tested
-//! without a display; [`PackAnimation`] draws it with cairo from a frame-clock tick callback. The
-//! geometry is the app icon's (`assets/ca.nuvek.AgentTerminal.svg`, a 128-unit square), drawn
-//! below a band of headroom for the hops and beside the dots' floor. The icon's colours are the brand's and stay fixed; the
-//! widget draws no background, so the page behind it follows the theme. With animations turned
-//! off (`gtk-enable-animations`), it shows the icon itself, still.
-
 use std::cell::{Cell, RefCell};
 use std::f64::consts::PI;
 use std::rc::Rc;
@@ -23,12 +8,8 @@ use gtk4::prelude::*;
 
 use crate::brand::animations_enabled;
 
-/// One loop, in seconds.
 pub const LOOP_SECS: f64 = 1.8;
 
-/// The canvas, in icon units: the bubble (x 12..116) and, to its lower right, the floor the dots
-/// wait on; from [`TOP`] (headroom for the hops) down to [`BOTTOM`] (the floor's shadows). Wide
-/// enough on both sides that the bubble itself is centred, over the step line.
 const RIGHT: f64 = 166.0;
 const LEFT: f64 = 64.0 - (RIGHT - 64.0);
 const TOP: f64 = -22.0;
@@ -36,27 +17,18 @@ const BOTTOM: f64 = 124.0;
 const WIDTH: f64 = RIGHT - LEFT;
 
 const DOT_R: f64 = 5.5;
-/// Where the dots wait (their centres' height: level with the tail's tip) and where they land.
 const FLOOR_Y: f64 = 112.0;
 const SLOT_Y: f64 = 66.0;
-/// The top of a hop.
 const PEAK_Y: f64 = -12.0;
-/// Beside the bubble, nearest first: a rising dot never passes in front of the screen.
 const FLOOR_X: [f64; 3] = [128.0, 142.0, 156.0];
 const SLOT_X: [f64; 3] = [64.0, 80.0, 96.0];
-/// How late in a hop the sideways move happens (`u^SIDEWAYS`): up beside the bubble first, then
-/// across over its top.
 const SIDEWAYS: f64 = 2.0;
 
-/// The screen (the bubble's dark face) and the bubble's top edge.
 const SCREEN: (f64, f64, f64, f64) = (18.0, 20.0, 92.0, 72.0);
 const SCREEN_R: f64 = 11.0;
 const RIM_TOP: f64 = 14.0;
-/// The point the bubble's settle bump scales around.
 const BUBBLE_CENTRE: (f64, f64) = (64.0, 60.0);
 
-// The timeline, as fractions of a loop.
-/// Dot `i` starts crouching at `HOP_START + i * HOP_STAGGER`.
 const HOP_START: f64 = 0.02;
 const HOP_STAGGER: f64 = 0.09;
 const CROUCH: f64 = 0.04;
@@ -65,7 +37,6 @@ const LAND: f64 = 0.06;
 const LID_CLOSE: (f64, f64) = (0.56, 0.68);
 const BUMP: (f64, f64) = (0.68, 0.76);
 const LID_OPEN: (f64, f64) = (0.80, 0.90);
-/// Dot `i` pops back onto the floor from `POP_START + i * POP_STAGGER`, over `POP`.
 const POP_START: f64 = 0.86;
 const POP_STAGGER: f64 = 0.03;
 const POP: f64 = 0.06;
@@ -73,14 +44,9 @@ const POP: f64 = 0.06;
 /// Where a dot is in its trip, which decides how it is drawn.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DotPlace {
-    /// Not drawn (packed away, before it pops back).
     Hidden,
-    /// On the floor or rising: drawn in front of everything.
     Outside,
-    /// Falling into the bubble: drawn only above the rim and inside the open screen, so it
-    /// disappears behind the rim's top edge on the way in.
     Entering,
-    /// In its slot on the screen: drawn under the lid.
     Packed,
 }
 
@@ -99,9 +65,7 @@ pub struct DotPose {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Frame {
     pub dots: [DotPose; 3],
-    /// How open the screen is: 1 open, 0 shut (the lid comes down from the top).
     pub openness: f64,
-    /// The bubble's scale around its centre (the settle bump after it shuts).
     pub bubble_scale: f64,
 }
 
@@ -175,7 +139,6 @@ fn dot_at(i: usize, t: f64) -> DotPose {
         scale: 1.0,
         place,
     };
-    // Squashed (flatter, wider) against the surface below it: the bottom stays put.
     let squashed = |x: f64, y: f64, s: f64, place| DotPose {
         x,
         y: y + DOT_R * s,
@@ -186,7 +149,6 @@ fn dot_at(i: usize, t: f64) -> DotPose {
     };
     let pop_at = POP_START + i as f64 * POP_STAGGER;
     if t >= pop_at {
-        // Back on the floor for the next loop.
         let scale = ease_out_back(progress(t, pop_at, pop_at + POP));
         return DotPose {
             scale,
@@ -214,7 +176,6 @@ fn dot_at(i: usize, t: f64) -> DotPose {
             let k = (u - apex) / (1.0 - apex);
             (PEAK_Y + (SLOT_Y - PEAK_Y) * k * k, DotPlace::Entering)
         };
-        // Stretched along the motion when fast (leaving and arriving), round at the top.
         let stretch = 0.18 * (1.0 - (PI * u).sin());
         return DotPose {
             x,
@@ -229,7 +190,6 @@ fn dot_at(i: usize, t: f64) -> DotPose {
         let s = squash(progress(t, land_at, land_at + LAND), 0.3);
         return squashed(SLOT_X[i], SLOT_Y, s, DotPlace::Packed);
     }
-    // Packed and gone: the screen reopens empty.
     DotPose {
         scale: 0.0,
         ..rest(SLOT_X[i], SLOT_Y, DotPlace::Hidden)
@@ -290,7 +250,6 @@ fn draw_dot(cr: &cairo::Context, i: usize, pose: &DotPose) {
     if pose.scale <= 0.001 || pose.place == DotPlace::Hidden {
         return;
     }
-    // The icon's agent accents, in slot order (Claude, agy, Codex: `Driver::ALL`).
     let Some(&driver) = agent_core::adapter::Driver::ALL.get(i) else {
         return;
     };
@@ -325,7 +284,6 @@ pub fn draw_frame(cr: &cairo::Context, width: f64, height: f64, frame: &Frame) {
     cr.scale(scale, scale);
     cr.translate(-LEFT, -TOP);
 
-    // Floor shadows, under dots near the floor (fading as they rise).
     for (i, pose) in frame.dots.iter().enumerate() {
         if pose.place != DotPlace::Outside || pose.scale <= 0.001 {
             continue;
@@ -344,14 +302,12 @@ pub fn draw_frame(cr: &cairo::Context, width: f64, height: f64, frame: &Frame) {
         let _ = cr.restore();
     }
 
-    // The bubble, with its settle bump.
     let _ = cr.save();
     let (bx, by) = BUBBLE_CENTRE;
     cr.translate(bx, by);
     cr.scale(frame.bubble_scale, frame.bubble_scale);
     cr.translate(-bx, -by);
 
-    // Depth: the same bubble, dropped and darkened.
     let _ = cr.save();
     cr.translate(0.0, 5.0);
     bubble_path(cr);
@@ -360,7 +316,6 @@ pub fn draw_frame(cr: &cairo::Context, width: f64, height: f64, frame: &Frame) {
     let _ = cr.fill();
     let _ = cr.restore();
 
-    // Body and rim.
     bubble_path(cr);
     let rim = cairo::LinearGradient::new(0.0, 14.0, 0.0, 117.0);
     let crate::palette::Rgb(r, g, b) = crate::palette::Rgb::from_hex(0xa08cff);
@@ -370,7 +325,6 @@ pub fn draw_frame(cr: &cairo::Context, width: f64, height: f64, frame: &Frame) {
     let _ = cr.set_source(&rim);
     let _ = cr.fill();
 
-    // The screen and what is on it, under the lid.
     let visible = open_screen(frame.openness);
     if visible.3 > 0.05 {
         let _ = cr.save();
@@ -384,11 +338,9 @@ pub fn draw_frame(cr: &cairo::Context, width: f64, height: f64, frame: &Frame) {
         screen.add_color_stop_rgb(1.0, r, g, b);
         let _ = cr.set_source(&screen);
         let _ = cr.fill();
-        // The soft highlight along the screen's top.
         rounded_rect(cr, (24.0, 23.0, 80.0, 2.0), 1.0);
         cr.set_source_rgba(1.0, 1.0, 1.0, 0.07);
         let _ = cr.fill();
-        // The prompt chevron.
         cr.move_to(34.0, 43.0);
         cr.line_to(50.0, 56.0);
         cr.line_to(34.0, 69.0);
@@ -404,7 +356,6 @@ pub fn draw_frame(cr: &cairo::Context, width: f64, height: f64, frame: &Frame) {
             }
         }
         let _ = cr.restore();
-        // The lid's edge while it moves: a faint light line where it meets the screen.
         if frame.openness < 0.999 {
             cr.rectangle(visible.0 + 4.0, visible.1 - 0.75, visible.2 - 8.0, 1.5);
             cr.set_source_rgba(0.85, 0.8, 1.0, 0.35);
@@ -413,8 +364,6 @@ pub fn draw_frame(cr: &cairo::Context, width: f64, height: f64, frame: &Frame) {
     }
     let _ = cr.restore();
 
-    // Dots in flight, in front of everything; one falling in shows only above the rim and
-    // inside the open screen, so it slips in behind the rim's edge.
     for (i, pose) in frame.dots.iter().enumerate() {
         match pose.place {
             DotPlace::Outside => draw_dot(cr, i, pose),
@@ -432,7 +381,6 @@ pub fn draw_frame(cr: &cairo::Context, width: f64, height: f64, frame: &Frame) {
     let _ = cr.restore();
 }
 
-/// The natural size: the bubble at 128 px, the icon's own size, where it is crisp.
 const NATURAL_WIDTH: i32 = WIDTH as i32;
 const NATURAL_HEIGHT: i32 = ((BOTTOM - TOP) * NATURAL_WIDTH as f64 / WIDTH) as i32;
 
@@ -443,7 +391,6 @@ pub struct PackAnimation {
 }
 
 struct State {
-    /// The frame clock's time of the first tick, in microseconds.
     started: Cell<Option<i64>>,
     frame: Cell<Frame>,
     tick: RefCell<Option<gtk4::TickCallbackId>>,
@@ -456,7 +403,6 @@ impl PackAnimation {
             .content_height(NATURAL_HEIGHT)
             .halign(gtk4::Align::Center)
             .valign(gtk4::Align::Center)
-            // Decorative: the status line below it says what is happening.
             .accessible_role(gtk4::AccessibleRole::Presentation)
             .build();
         let state = Rc::new(State {
@@ -507,7 +453,6 @@ impl PackAnimation {
             let stop = stop.clone();
             move |area| stop(area)
         });
-        // Turning animations off (or on) applies at once.
         if let Some(settings) = gtk4::Settings::default() {
             let weak = area.downgrade();
             let handler = settings.connect_gtk_enable_animations_notify(move |_| {
@@ -521,7 +466,6 @@ impl PackAnimation {
                     stop(&area);
                 }
             });
-            // The settings object lives for the app; the handler goes with the widget.
             let settings_weak = settings.downgrade();
             let handler = RefCell::new(Some(handler));
             area.connect_destroy(move |_| {
@@ -569,7 +513,6 @@ mod tests {
 
     #[test]
     fn the_loop_is_seamless() {
-        // Just before the wrap, everything is where the loop begins.
         let end = frame_at(LOOP_SECS - 1e-9);
         let start = frame_at(0.0);
         assert!(close(end.openness, start.openness));
@@ -578,7 +521,6 @@ mod tests {
             assert!((a.x - b.x).abs() < 1e-3 && (a.y - b.y).abs() < 1e-3);
             assert!((a.scale - b.scale).abs() < 1e-3, "{a:?} vs {b:?}");
         }
-        // And any number of loops later.
         let (a, b) = (frame_at(0.37), frame_at(0.37 + 3.0 * LOOP_SECS));
         assert!((a.openness - b.openness).abs() < 1e-6);
         for (a, b) in a.dots.iter().zip(b.dots.iter()) {
@@ -590,18 +532,15 @@ mod tests {
 
     #[test]
     fn the_dots_hop_one_after_another_and_drop_into_their_slots() {
-        // Dot 0 is in the air while dot 2 still waits on the floor.
         let f = at(HOP_START + CROUCH + FLIGHT * 0.3);
         assert!(f.dots[0].y < FLOOR_Y - 20.0, "{:?}", f.dots[0]);
         assert!(close(f.dots[2].y, FLOOR_Y));
-        // Every hop clears the bubble's top edge before it drops in.
         for i in 0..3 {
             let fly = HOP_START + i as f64 * HOP_STAGGER + CROUCH;
             let top = (0..=100)
                 .map(|k| at(fly + FLIGHT * k as f64 / 100.0).dots[i].y)
                 .fold(f64::INFINITY, f64::min);
             assert!(top < RIM_TOP - DOT_R, "dot {i} peaks at {top}");
-            // On the way down it is Entering (clipped by the rim), then lands Packed.
             let falling = at(fly + FLIGHT * 0.95).dots[i];
             assert_eq!(falling.place, DotPlace::Entering);
         }
@@ -632,7 +571,6 @@ mod tests {
         let land = HOP_START + CROUCH + FLIGHT;
         let d = at(land + LAND * 0.25).dots[0];
         assert!(d.sx > 1.0 && d.sy < 1.0, "{d:?}");
-        // The bottom of the squashed dot stays where a round one's would be.
         assert!(close(d.y + DOT_R * d.sy, SLOT_Y + DOT_R), "{d:?}");
         let settled = at(land + LAND + 0.01).dots[0];
         assert!(close(settled.sx, 1.0) && close(settled.sy, 1.0));
@@ -645,17 +583,14 @@ mod tests {
         assert!(half > 0.1 && half < 0.9, "{half}");
         assert!(close(at(LID_CLOSE.1 + 0.01).openness, 0.0));
         assert!(close(at(LID_OPEN.0 - 0.01).openness, 0.0));
-        // Shut, it bumps once and settles.
         assert!(at((BUMP.0 + BUMP.1) / 2.0).bubble_scale > 1.0);
         assert!(close(at(BUMP.1 + 0.01).bubble_scale, 1.0));
-        // Reopened, the slots are empty until the dots pop back onto the floor.
         let reopened = at(LID_OPEN.1 - 0.02);
         assert!(reopened.openness > 0.5);
         assert!(reopened
             .dots
             .iter()
             .all(|d| matches!(d.place, DotPlace::Hidden | DotPlace::Outside)));
-        // The lid only ever moves one way at a time.
         let mut last = 1.0;
         for k in 0..=100 {
             let t = LID_CLOSE.0 + (LID_CLOSE.1 - LID_CLOSE.0) * k as f64 / 100.0;
@@ -667,7 +602,6 @@ mod tests {
 
     #[test]
     fn the_animation_moves_smoothly() {
-        // No jump between neighbouring frames at 60 fps anywhere in the loop.
         let step = 1.0 / 60.0;
         let mut prev = frame_at(0.0);
         let mut t = step;

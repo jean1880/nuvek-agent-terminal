@@ -1,17 +1,8 @@
-//! A folder's whole thread list. Outside a search an expanded folder group in the sidebar lists
-//! only its newest threads (`FOLDER_ROWS_SHOWN`); its "Show all" row opens this dialog, which
-//! lists every thread of the folder, newest first, under a filter box. Picking one opens it, as a
-//! click on its sidebar row would, and closes the dialog.
-//!
-//! The list is what the sidebar was drawn from when the dialog opened (no store read): it does
-//! not follow later changes, which a dialog the user is reading should not do anyway.
-
 use super::*;
 use crate::window::sidebar_model::{group_rows, show_all_label, title_matches};
 
 impl AgentTerminalWindow {
-    /// The row under an expanded folder group that leaves threads out: a button that opens
-    /// [`Self::show_folder_threads`] for `folder`, saying how many threads it holds.
+    /// Builds the row that opens a folder group's full thread list.
     pub(super) fn show_all_row(&self, folder: &str, total: usize, home: &str) -> gtk4::ListBoxRow {
         let obj = self.obj();
         let label = show_all_label(total);
@@ -40,7 +31,7 @@ impl AgentTerminalWindow {
             .build()
     }
 
-    /// Every thread in `folder`'s sidebar group, newest first, in a dialog with a filter box.
+    /// Opens a dialog listing every thread in `folder`'s group.
     pub(super) fn show_folder_threads(&self, folder: &str) -> adw::Dialog {
         let obj = self.obj();
         let home = env::var("HOME").unwrap_or_default();
@@ -170,7 +161,6 @@ impl AgentTerminalWindow {
                 }
             }
         ));
-        // Enter in the filter opens the first thread it leaves.
         search.connect_activate(glib::clone!(
             #[strong]
             rows,

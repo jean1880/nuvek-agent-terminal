@@ -1,4 +1,3 @@
-//! Supervisor-owned delivery queues. Every write follows a durable reservation and a fresh authority check.
 use super::seam::{DelegatedInput, DelegatedOutcome, InputSource};
 use super::supervisor::{error, Supervisor};
 use agent_core::delegation::authority::{delivery_allowed, peer_capabilities_allowed};
@@ -14,27 +13,18 @@ use serde_json::Value;
 use std::rc::Rc;
 use tracing::{info, warn};
 
-/// The parent's report of a run cancelled before its task or message reached the agent.
 pub(super) const CANCELLED_BEFORE_ITS_TURN: &str =
     "Cancelled before its turn started: the agent was never given this work.";
 
-/// How long a steer may wait for the run's answer before its outcome is recorded unknown
-/// (see `arm_steer_settle`).
 pub(super) const STEER_SETTLE: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// The most overdue steers whose late answer is still awaited.
 pub(super) const LATE_STEERS: usize = 64;
 
-/// How many times the settle wait an overdue steer's late answer is still awaited (10 minutes
-/// by default). Past it the correlation is dropped and the outcome stays unknown, so a worker
-/// that never hears back can be paused again.
 const LATE_STEER_WINDOW: u32 = 20;
 
-/// How long a task handed to a child may wait for its turn to open (see `arm_task_start`).
 pub(super) const TASK_START_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// The run a delivery starts (`None` for a live write or steer, which start none), whether the
-/// delivery reserved it itself, and the process generation it was meant for.
+/// What a delivery starts: the run, who reserved it and the generation.
 struct Dispatch {
     run: Option<RunId>,
     fresh: bool,
@@ -57,7 +47,6 @@ impl Supervisor {
             .ok_or_else(|| error(ErrorCode::NotFound, "unknown worker"))?;
         Ok(TargetRuntime {
             driver: w.driver,
-            // agy and the Local runner take no input during a turn: it waits for the next.
             live_input: !matches!(
                 w.driver,
                 agent_core::adapter::Driver::Agy | agent_core::adapter::Driver::Local
@@ -146,8 +135,6 @@ impl Supervisor {
         } else {
             plan
         };
-        // From here to the delivery, the recipient is never paused to make room: the readiness
-        // read now must still hold once the acceptance is in. Dropped on every return.
         let _hold = (direction != Direction::ChildToParent).then(|| self.hold_delivery(&target));
         let needs_rebind = |sup: &Self| {
             let state = sup.state.borrow();
@@ -191,11 +178,9 @@ impl Supervisor {
             Accepted::New(a) => a,
         };
         self.notify_spoke(caller, &target);
-        // A wait in this tree may be for this message.
         self.state_changed(caller);
         if direction == Direction::ChildToParent {
             self.notify_reports(&target);
-            // Queued for the parent's mailbox, read when the parent asks.
             return Ok(a.receipt);
         }
         let id = a
@@ -222,8 +207,6 @@ impl Supervisor {
             policy: r.delivery,
             reserved: !needs_queue,
         };
-        // A recipient whose process went away during the acceptance anyway (it exited, or was
-        // stopped) is started again through the queue, never handed a write it cannot take.
         if needs_queue || needs_rebind(self) {
             self.state
                 .borrow_mut()
@@ -291,7 +274,6 @@ impl Supervisor {
                     let root = s
                         .delegation_root_of_worker(&worker)?
                         .ok_or(agent_kit::store::StoreError::WriterGone)?;
-                    // The authority moved on: refused as stale, never a storage failure.
                     if root.authority_epoch != epoch.0 as i64 {
                         return Ok(Err(error(
                             ErrorCode::StaleEpoch,
@@ -329,7 +311,6 @@ impl Supervisor {
             w.dispatching = true;
         }
         if !entry.reserved {
-            // A requeued refused steer is accepted again too: one reservation, with every check.
             let op = entry.input.operation.clone();
             match self
                 .services
@@ -358,7 +339,6 @@ impl Supervisor {
             self.fail_undispatched(&entry, error(ErrorCode::NotFound, "unknown worker"));
             return;
         };
-        // A sibling's close or exit while this waited moved the epoch on, and this with it.
         let reserved_run = match self
             .settled_delivery_epoch(&entry.input.from, &entry.worker, entry.input.epoch)
             .await
@@ -369,7 +349,6 @@ impl Supervisor {
             }
             Err(e) => Err(e),
         };
-        // The run this delivery starts, and whether it reserved that run itself.
         let used = match reserved_run {
             Ok(run) => Dispatch {
                 fresh: run.is_some() && run != prior,
@@ -402,7 +381,6 @@ impl Supervisor {
             DeliveryPlan::WriteLive { target } => target.as_ref(),
             _ => None,
         };
-        // No await from this check to the actual session write.
         if let Some(w) = self.state.borrow_mut().workers.get_mut(&entry.worker) {
             w.end_dispatch();
         }
@@ -530,7 +508,6 @@ impl Supervisor {
             }
             return;
         }
-        // An answer for a steer already recorded unknown: it settles it now.
         let late = {
             let mut state = self.state.borrow_mut();
             let at = state
@@ -545,8 +522,6 @@ impl Supervisor {
         };
         match &env.event {
             Event::ControlResult { ok: Some(_), .. } => self.confirm_late_steer(entry),
-            // Refused: never delivered, proven now. `auto` goes to the next turn; `this_run`
-            // stays unknown, as recorded.
             Event::ControlResult { error: Some(_), .. } if entry.policy == DeliveryPolicy::Auto => {
                 self.steer_refused(worker, entry)
             }
@@ -556,11 +531,7 @@ impl Supervisor {
             }
         }
     }
-    /// A steer the run refused: `auto` falls back to the next turn (`mailbox::on_steer_refused`):
-    /// the message waits for it again and its operation is accepted again, durably, before it is
-    /// queued, so the next delivery reserves it with every check and confirms it in the run it
-    /// reaches. That delivery is a new attempt with a correlation of its own: a late answer for
-    /// this one can never settle it. `this_run` has no next turn: it fails.
+    /// Handles a steer the run refused.
     fn steer_refused(self: &Rc<Self>, worker: &WorkerId, mut entry: Delivery) {
         if entry.policy != DeliveryPolicy::Auto {
             self.record_fact(
@@ -588,7 +559,6 @@ impl Supervisor {
             if let Err(e) = requeued {
                 warn!(%worker, %operation, "a refused steer could not be requeued");
                 sup.record_fact(operation, DispatchFact::Failed(e));
-                // What was queued behind it is not left waiting.
                 sup.drain_deferred(&worker);
                 return;
             }
@@ -599,15 +569,10 @@ impl Supervisor {
                 .entry(worker.clone())
                 .or_default()
                 .push_back(entry);
-            // The run that refused it may already be over: nothing else would drain it.
             sup.drain_deferred(&worker);
         });
     }
-    /// An `auto` steer or live write refused `stale_run` before anything was written (the run
-    /// it was planned for ended while it was accepted or reserved) was never given to the
-    /// agent: it takes a refused steer's way to the next turn ([`Self::steer_refused`]) and is
-    /// never failed. A worker being cancelled or closed is left to that path. Whether it was
-    /// requeued.
+    /// Moves an unwritten auto steer or live write to the next turn.
     fn unwritten_auto_to_next_turn(self: &Rc<Self>, entry: &Delivery, code: ErrorCode) -> bool {
         let live = matches!(
             entry.input.plan,
@@ -635,11 +600,7 @@ impl Supervisor {
         self.steer_refused(&entry.worker, entry.clone());
         true
     }
-    /// A steer's answer may come after its turn ended (the correlation outlives the turn). One
-    /// with no answer within [`STEER_SETTLE`] may yet have been taken: its outcome is recorded
-    /// `unknown` (a replay says so), it is never delivered again on a guess, and its correlation
-    /// is kept for a late answer, which settles it (`delivery_control`), for
-    /// [`LATE_STEER_WINDOW`] times the wait.
+    /// Arms the deadline after which an unanswered steer is recorded unknown.
     pub(super) fn arm_steer_settle(self: &Rc<Self>, worker: &WorkerId, tag: String) {
         let wait = self.state.borrow().steer_settle.unwrap_or(STEER_SETTLE);
         let weak = self.weak.clone();
@@ -664,7 +625,6 @@ impl Supervisor {
                 state.late_steers.push_back((tag.clone(), entry));
             }
             drop(sup);
-            // No answer at all: stop waiting, so the worker is not held up for ever.
             gtk4::glib::timeout_future(wait * LATE_STEER_WINDOW).await;
             let Some(sup) = weak.upgrade() else {
                 return;
@@ -675,7 +635,7 @@ impl Supervisor {
                 .retain(|(t, _)| t != &tag);
         });
     }
-    /// A late answer accepted an overdue steer: it was delivered, into the run it was pinned to.
+    /// Marks an overdue steer as accepted late.
     fn confirm_late_steer(&self, entry: Delivery) {
         let InputSource::Message { id, .. } = entry.input.source else {
             return;
@@ -692,8 +652,6 @@ impl Supervisor {
             });
     }
     fn confirm_delivery(&self, entry: Delivery) {
-        // A steer the provider took was taken into the run it was pinned to, even when its
-        // answer comes after that run ended; anything else, into the worker's current run.
         let run = match &entry.input.plan {
             DeliveryPlan::SteerNow(run) => Some(run.clone()),
             _ => self
@@ -759,25 +717,14 @@ impl Supervisor {
             }
         }
     }
-    /// A delivery that failed before anything reached the agent. Its operation fails, and the
-    /// run it would have started ends with it, in memory and in the store alike, so `list` (which
-    /// reads the store's run, as `cancel` does) never names a run that is already over. A spawn's
-    /// task that cannot be delivered leaves the worker nothing to do: the worker fails, saying why.
-    ///
-    /// The handling is scoped to the delivery's own run and process generation. If either moved
-    /// on, or the worker was closed, that path owns the outcome and nothing else is done. A
-    /// cancel that landed after the task left `pending` (so `cancel_bound_run` could not end it)
-    /// ends the run as interrupted, as a cancel does, and never turns into a worker failure.
+    /// Fails a delivery that failed before anything reached the agent.
     fn fail_dispatch(self: &Rc<Self>, entry: &Delivery, used: &Dispatch, e: ToolError) {
         self.end_failed_dispatch(entry, used, e);
-        // However it ended, the worker's next queued entry is not left behind it: nothing else
-        // would drain it. A spawn's undelivered task fails the worker instead.
         if !matches!(entry.input.source, InputSource::Task) {
             self.drain_deferred(&entry.worker);
         }
     }
-    /// Tests: fails `entry`'s delivery after it reserved `run` itself, in the worker's current
-    /// generation, as a write the session refused would.
+    /// Fails a delivery after it reserved a run itself, for tests.
     #[cfg(test)]
     pub(super) fn fail_reserved_delivery(self: &Rc<Self>, entry: &Delivery, run: RunId) {
         let Some(generation) = self
@@ -800,8 +747,7 @@ impl Supervisor {
             error(ErrorCode::ProviderUnavailable, "child session unavailable"),
         );
     }
-    /// A delivery that failed before it reserved a run: its operation fails, and the worker's
-    /// next queued entry is tried, as [`Self::fail_dispatch`] does.
+    /// Fails a delivery that failed before it reserved a run.
     fn fail_undispatched(self: &Rc<Self>, entry: &Delivery, e: ToolError) {
         self.record_fact(entry.input.operation.clone(), DispatchFact::Failed(e));
         if !matches!(entry.input.source, InputSource::Task) {
@@ -846,8 +792,6 @@ impl Supervisor {
             return;
         }
         let task = matches!(entry.input.source, InputSource::Task);
-        // Only a run this delivery owns (the task's, or one it reserved) and whose turn never
-        // opened is ended here; a cancel of a live turn ends that turn itself.
         if stopping && !(task || used.fresh) {
             fact_only(e);
             return;
@@ -862,11 +806,6 @@ impl Supervisor {
             fact_only(e);
             return;
         }
-        // A cancel that stopped it: the run ends interrupted as any cancelled run does, through
-        // the one completion (its end, the worker's state, the terminal event and links, the
-        // failed dispatch after the run's end, the parent's report), and the parent hears of it
-        // once that committed. A task never delivered leaves its child nothing to do: it is
-        // stopped then, never before, or a turn ending in flight would end the run first.
         if stopping {
             self.complete_run_with(
                 &entry.worker,
@@ -882,13 +821,9 @@ impl Supervisor {
             self.notify_registry();
             return;
         }
-        // Failed with the delivery. The run ends first, and the failed dispatch is recorded
-        // after it in the same transaction: recording the fact on a spawn's still-open run would
-        // otherwise end that run as `failed`. A run that already ended is left as it is.
         if let Some(w) = self.state.borrow_mut().workers.get_mut(&entry.worker) {
             w.last_run = w.run.take();
         }
-        // Its journal record, which also takes its start time.
         self.log_run_end(
             &entry.worker,
             &run,
@@ -904,17 +839,13 @@ impl Supervisor {
                 s.atomically(|s| {
                     let at = super::supervisor::now();
                     s.end_delegation_run_if_open(run.as_str(), "failed", Some(&reason), at)?;
-                    // As `record_fact` does: a fact already recorded is not recorded again.
                     s.record_delegation_dispatch_once(&operation, &fact)?;
                     Ok(())
                 })
             });
         self.notify_registry();
     }
-    /// A task handed to the agent must open its turn within the deadline, or the worker is
-    /// stalled: it fails with that reason (stopping its process and ending its run) rather than
-    /// staying `starting` with nothing to show. A run whose turn opened (`opened_run`), a run
-    /// that already ended, and a worker being cancelled or closed are left alone.
+    /// Arms the deadline within which a task must open its turn.
     fn arm_task_start(self: &Rc<Self>, worker: &WorkerId, run: &RunId) {
         let deadline = self
             .state
@@ -938,8 +869,6 @@ impl Supervisor {
             let Some(sup) = sup.upgrade() else {
                 return;
             };
-            // Evidence is per run: a follow-up inherits `waiting` or `failed` from the run
-            // before it until its own turn opens, so the worker's state proves nothing here.
             let stalled = sup.state.borrow().workers.get(&worker).is_some_and(|w| {
                 w.generation == generation
                     && w.run.as_ref() == Some(&run)

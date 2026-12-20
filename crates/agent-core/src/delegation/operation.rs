@@ -1,5 +1,3 @@
-//! Operations.
-
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -11,7 +9,7 @@ use crate::event::WorkerState;
 
 pub use super::wire::DispatchState as OperationState;
 
-/// What an operation does; idempotency is unique per principal, kind and key.
+/// What an operation does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum OperationKind {
@@ -23,7 +21,7 @@ pub enum OperationKind {
 }
 
 impl OperationKind {
-    /// The kind of a mutating request; `None` for reads, waits, lists and capabilities.
+    /// Returns the kind of a mutating request, if it is one.
     pub fn of(req: &ToolRequest) -> Option<Self> {
         match req {
             ToolRequest::Spawn(_) => Some(OperationKind::Spawn),
@@ -40,9 +38,7 @@ impl OperationKind {
     }
 }
 
-/// Legal: `Accepted → {DispatchReserved, Failed}`; `DispatchReserved → {Submitted, Confirmed,
-/// Failed, Unknown}`; `Submitted → {Confirmed, Failed, Unknown}`. `Accepted → Failed` is also
-/// the revocation path (`stale_epoch`).
+/// Returns the next state of an operation, or an error for an illegal step.
 pub fn operation_step(
     from: OperationState,
     to: OperationState,
@@ -64,11 +60,7 @@ pub fn operation_step(
     }
 }
 
-/// The one way back an operation may take: a send whose steer the run refused after it was
-/// written (`submitted`, or `unknown` once its answer was overdue), or that was reserved for a
-/// run that ended before it was written (`dispatch_reserved`), is accepted again, to be
-/// reserved and dispatched anew on the next turn. Not an [`operation_step`]: only the refused
-/// steer's own path takes it, on the run's own answer or its end.
+/// Returns the state an operation takes when a refused steer is requeued.
 pub fn requeue_refused_steer(from: OperationState) -> Result<OperationState, LifecycleError> {
     match from {
         OperationState::Submitted | OperationState::Unknown | OperationState::DispatchReserved => {
@@ -81,8 +73,7 @@ pub fn requeue_refused_steer(from: OperationState) -> Result<OperationState, Lif
     }
 }
 
-/// A steer whose answer was overdue (`unknown`) and then came, accepted: `confirmed`. Not an
-/// [`operation_step`]: only that late answer's own path takes it.
+/// Returns the confirmed state for a late accepted steer.
 pub fn confirm_late_steer(from: OperationState) -> Result<OperationState, LifecycleError> {
     match from {
         OperationState::Unknown => Ok(OperationState::Confirmed),
@@ -93,8 +84,7 @@ pub fn confirm_late_steer(from: OperationState) -> Result<OperationState, Lifecy
     }
 }
 
-/// After a restart, a reservation or submission whose outcome was not recorded is `Unknown`
-/// (never re-dispatched).
+/// Returns the state an operation takes after a restart.
 pub fn on_restart(state: OperationState) -> OperationState {
     match state {
         OperationState::DispatchReserved | OperationState::Submitted => OperationState::Unknown,
@@ -102,9 +92,7 @@ pub fn on_restart(state: OperationState) -> OperationState {
     }
 }
 
-/// Sorted-key JSON of the normalised, scrubbed request without its idempotency key and epoch:
-/// stored and compared byte for byte, never hashed. It holds the request's syntax, not its
-/// resolution (`"parent"` and `"HEAD"` stay as written).
+/// The canonical, scrubbed form of a request, used to compare replays.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct CanonicalRequest(String);
@@ -120,10 +108,9 @@ impl CanonicalRequest {
     }
 }
 
-/// The free-text fields `canonical_request` scrubs.
 const FREE_TEXT_FIELDS: [&str; 3] = ["name", "task", "text"];
 
-/// Builds the canonical request with `scrub` (the app passes `redact::redact`).
+/// Builds the canonical request.
 pub fn canonical_request(req: &ToolRequest, scrub: impl Fn(&str) -> String) -> CanonicalRequest {
     let mut args = req.normalised().args_value();
     if let Value::Object(map) = &mut args {
@@ -139,7 +126,7 @@ pub fn canonical_request(req: &ToolRequest, scrub: impl Fn(&str) -> String) -> C
     CanonicalRequest(canonical_json(&wrapped))
 }
 
-/// What a request resolved to, fixed at acceptance and never recomputed.
+/// What a request resolved to.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Resolution {
     pub target: Option<WorkerId>,
@@ -152,15 +139,11 @@ pub struct Resolution {
 pub struct StoredOperation {
     pub id: OperationId,
     pub kind: OperationKind,
-    /// The epoch it was accepted under.
     pub epoch: AuthorityEpoch,
     pub canonical: CanonicalRequest,
     pub resolution: Resolution,
-    /// The original success receipt, written once at acceptance.
     pub receipt: Option<Value>,
-    /// Current; updated separately from the receipt.
     pub dispatch: OperationState,
-    /// The scrubbed error of a `Failed` operation.
     pub error: Option<ToolError>,
 }
 
@@ -172,12 +155,7 @@ pub enum IdempotencyDecision {
     Conflict(OperationId),
 }
 
-/// The one replay precedence, for the supervisor and the store alike. A used key decides
-/// first, whatever the epochs: the identical canonical request is `Replay` (its stored outcome,
-/// a failure or an unknown delivery included, never a fresh success), a different one is
-/// `Conflict`. Only an unused key looks at the epoch: an `expected_epoch` that is not current is
-/// `Err(StaleEpoch)`, else it is `New`. A retry after an epoch bump therefore gets back what its
-/// first attempt did, and nothing is ever run twice.
+/// Decides how a request relates to an earlier use of its idempotency key.
 pub fn idempotency(
     existing: Option<&StoredOperation>,
     kind: OperationKind,
@@ -200,13 +178,9 @@ pub fn idempotency(
 /// What a replay returns.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ReplayOutcome {
-    /// The original receipt with `replayed: true` and `dispatch` = the current state.
     Receipt(Value),
-    /// The stored error with `details.operation_id` and `details.replayed: true`.
     Error(ToolError),
-    /// `delivery_unknown` with `details: {operation_id, receipt: <original receipt>}`.
     DeliveryUnknown(ToolError),
-    /// This instance is dispatching it: wait (bounded by the call timeout), then replay.
     WaitForDispatch,
 }
 
@@ -220,8 +194,7 @@ fn missing_receipt(op: &StoredOperation) -> ReplayOutcome {
     )
 }
 
-/// Replay rules. The stored receipt is refreshed in exactly two fields,
-/// `replayed` and `dispatch`; nothing else of it ever changes.
+/// Returns the stored operation replayed with its receipt refreshed.
 pub fn replay(op: &StoredOperation, dispatching_now: bool) -> ReplayOutcome {
     match op.dispatch {
         OperationState::Accepted | OperationState::Submitted | OperationState::Confirmed => {
@@ -241,8 +214,6 @@ pub fn replay(op: &StoredOperation, dispatching_now: bool) -> ReplayOutcome {
         OperationState::DispatchReserved if dispatching_now => ReplayOutcome::WaitForDispatch,
         OperationState::DispatchReserved | OperationState::Unknown => {
             let receipt = op.receipt.clone().unwrap_or(Value::Null);
-            // Every receipt is at most MAX_RECEIPT_BYTES by construction, so {operation_id,
-            // receipt} fits the details bound and the original is never cut or omitted.
             debug_assert!(super::error::details_within_bound(&serde_json::json!({
                 "operation_id": op.id.as_str(),
                 "receipt": receipt,
@@ -354,8 +325,6 @@ mod tests {
             ),
             Ok(IdempotencyDecision::Conflict(op_id()))
         );
-        // Stored under an older epoch, the identical request replays it, with or without an
-        // expected epoch, stale or current.
         for expected in [None, Some(AuthorityEpoch(2)), Some(AuthorityEpoch(3))] {
             assert_eq!(
                 idempotency(
@@ -368,7 +337,6 @@ mod tests {
                 Ok(IdempotencyDecision::Replay(op_id())),
                 "{expected:?}"
             );
-            // A changed body under the same key is a conflict, whatever the epochs.
             assert_eq!(
                 idempotency(
                     Some(&op),
@@ -381,12 +349,10 @@ mod tests {
                 "{expected:?}"
             );
         }
-        // Another kind under the same key is a conflict too.
         assert_eq!(
             idempotency(Some(&op), OperationKind::Spawn, &same, None, current),
             Ok(IdempotencyDecision::Conflict(op_id()))
         );
-        // Only an unused key is refused for a stale expected epoch.
         assert_eq!(
             idempotency(
                 None,
@@ -403,8 +369,7 @@ mod tests {
         );
     }
 
-    /// A replay never manufactures a success: a failed operation replays its failure and an
-    /// unknown one stays unknown, whichever epoch the retry carries.
+    /// Checks that a replay after an epoch bump keeps a failure or an unknown outcome.
     #[test]
     fn a_replay_after_an_epoch_bump_keeps_a_failure_or_an_unknown_delivery() {
         let mut failed = stored(OperationState::Failed);
@@ -459,8 +424,6 @@ mod tests {
         let c = canonical_request(&omitted, redact);
         assert_eq!(c, canonical_request(&explicit, redact));
         assert!(c.as_str().contains("\"HEAD\""));
-        // Scrubbed: two secrets that redact identically are the same request.
-        // Built at run time so no credential-shaped literal sits in the source.
         let secret = |c: &str| format!("key {}_{}WXYZ", "ghp", c.repeat(32));
         let s1 = req(
             ToolName::CrossAgentSend,
@@ -475,7 +438,6 @@ mod tests {
         let c1 = canonical_request(&s1, redact);
         assert_eq!(c1, canonical_request(&s2, redact));
         assert!(!c1.as_str().contains("aaaaaaaa"));
-        // Sorted keys.
         let idx = |k: &str| c.as_str().find(k).expect(k);
         assert!(idx("\"name\"") < idx("\"profile_id\""));
         assert!(idx("\"profile_id\"") < idx("\"task\""));
@@ -483,7 +445,6 @@ mod tests {
 
     #[test]
     fn replay_follows_the_contract_table() {
-        // accepted / submitted / confirmed: the original receipt, replayed, current dispatch.
         for state in [
             OperationState::Accepted,
             OperationState::Submitted,
@@ -500,12 +461,10 @@ mod tests {
             expected["dispatch"] = json!(state.as_str());
             assert_eq!(r, expected, "only replayed and dispatch change");
         }
-        // dispatch_reserved while this instance dispatches it: wait.
         assert_eq!(
             replay(&stored(OperationState::DispatchReserved), true),
             ReplayOutcome::WaitForDispatch
         );
-        // unknown, and a reservation found after a restart: delivery_unknown with the receipt.
         for (state, dispatching) in [
             (OperationState::Unknown, false),
             (OperationState::Unknown, true),
@@ -521,7 +480,6 @@ mod tests {
             assert_eq!(d["operation_id"], "op_aaaaaaaa");
             assert_eq!(Some(&d["receipt"]), op.receipt.as_ref());
         }
-        // failed: the stored error, with operation_id and replayed.
         let mut failed = stored(OperationState::Failed);
         failed.error = Some(ToolError::new(ErrorCode::StaleRun, "run ended"));
         let ReplayOutcome::Error(e) = replay(&failed, false) else {

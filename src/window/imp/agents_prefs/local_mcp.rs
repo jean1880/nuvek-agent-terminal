@@ -1,4 +1,3 @@
-//! Explicit Local MCP configuration. Constructing these rows never starts a process.
 use super::local_context::show_outcome;
 use super::*;
 use agent_core::local_mcp::{ApprovalPolicy, EnvironmentValue, McpServerConfig, McpToolPolicy};
@@ -150,7 +149,6 @@ impl AgentTerminalWindow {
                     }
                 }
                 if value == saved {
-                    // Nothing to save, or a revert's own notification.
                     return;
                 }
                 let outcome = imp.save_local_defaults(value);
@@ -340,7 +338,6 @@ impl AgentTerminalWindow {
                         }
                     }
                     if value == saved {
-                        // Nothing to save, or a revert's own notification.
                         return;
                     }
                     let outcome = imp.save_local_defaults(value);
@@ -491,7 +488,6 @@ impl AgentTerminalWindow {
                 else {
                     return;
                 };
-                // This button is explicit permission to start this one temporary discovery process.
                 server.enabled = true;
                 let clear = imp.config.borrow().clear_env.clone();
                 let path = folder.text().to_string();
@@ -812,8 +808,6 @@ mod tests {
         crate::testutil::in_loop(|_| {
             let app = crate::window::imp::test_support::test_app("org.test.LocalMcpRefused", false);
             let window = crate::window::AgentTerminalWindow::new(&app);
-            // Three definitions sharing a label: every save, and every removal of one of them,
-            // leaves a duplicate, so validation refuses it.
             for id in ["first", "second", "third"] {
                 let mut server = new_server(id);
                 server.label = "shared".into();
@@ -876,7 +870,6 @@ mod tests {
             );
             assert!(remove_row.has_css_class("error"));
             assert!(remove_row.subtitle().unwrap().contains("unique"));
-            // Once the saved state is valid again, the next accepted save clears the notice.
             for (index, server) in window
                 .imp()
                 .config

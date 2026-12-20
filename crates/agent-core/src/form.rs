@@ -1,12 +1,3 @@
-//! Forms an agent's tool server asks the user to fill in (MCP elicitation), and the checks an
-//! answer must pass before it is sent.
-//!
-//! A [`Form`] is either typed fields (MCP `requestedSchema`: text, number, true/false and choice
-//! fields) or a link the user is asked to open. An adapter builds one only if [`check_form`]
-//! accepts it. The view renders it and the adapter answers it with
-//! [`crate::adapter::Command::SubmitForm`]; both judge an answer with [`answer`], so the card
-//! never offers Submit for content the adapter would refuse to send.
-
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -14,12 +5,12 @@ use serde_json::{Map, Value};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Form {
-    /// Typed fields, in the order the server listed them.
-    Fields { fields: Vec<FormField> },
-    /// Open `url` (it passed [`openable_link`]) and say when done.
-    Link { url: String },
-    /// A form kind from a newer build, read from stored history: shown as expired, never
-    /// answered.
+    Fields {
+        fields: Vec<FormField>,
+    },
+    Link {
+        url: String,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -27,7 +18,6 @@ pub enum Form {
 /// One field of a [`Form::Fields`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FormField {
-    /// The key the answer uses.
     pub name: String,
     #[serde(default)]
     pub title: Option<String>,
@@ -39,8 +29,7 @@ pub struct FormField {
 }
 
 impl FormField {
-    /// The label shown for the field: its title, else its key read as words (`repo_name` and
-    /// `repoName` are "Repo name").
+    /// Returns the label shown for the field.
     pub fn label(&self) -> String {
         if let Some(title) = self.title.as_deref().filter(|t| !t.trim().is_empty()) {
             return title.trim().to_owned();
@@ -74,7 +63,6 @@ impl FormField {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FieldInput {
-    /// A string; lengths count characters, not bytes.
     Text {
         #[serde(default)]
         format: Option<TextFormat>,
@@ -85,9 +73,7 @@ pub enum FieldInput {
         #[serde(default)]
         default: Option<String>,
     },
-    /// A number (a JSON number answer).
     Number {
-        /// Whole numbers only (`"type": "integer"`).
         #[serde(default)]
         integer: bool,
         #[serde(default)]
@@ -97,27 +83,21 @@ pub enum FieldInput {
         #[serde(default)]
         default: Option<f64>,
     },
-    /// Yes or no (a JSON boolean answer).
     Boolean {
         #[serde(default)]
         default: Option<bool>,
     },
-    /// One or several of a fixed list of values.
     Choice {
-        /// Never empty, values unique ([`check_form`]).
         options: Vec<ChoiceOption>,
-        /// Several may be picked (an array answer); otherwise exactly one (a string answer).
         #[serde(default)]
         multi: bool,
         #[serde(default)]
         min_items: Option<u64>,
         #[serde(default)]
         max_items: Option<u64>,
-        /// The values picked at first. A single choice uses only the first.
         #[serde(default)]
         default: Vec<String>,
     },
-    /// A field kind from a newer build: a form holding one cannot be answered.
     #[serde(other)]
     Unknown,
 }
@@ -125,13 +105,11 @@ pub enum FieldInput {
 /// One option of a [`FieldInput::Choice`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ChoiceOption {
-    /// What the answer carries.
     pub value: String,
-    /// What the user sees.
     pub label: String,
 }
 
-/// A shape a text answer must have (MCP string `format`).
+/// A shape a text answer must have.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TextFormat {
@@ -147,25 +125,19 @@ pub enum TextFormat {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FormAction {
-    /// Submit the content (for a link: the user says they are done).
     Accept,
-    /// Refuse to give it; the agent carries on without it.
     Decline,
-    /// Dismiss it and stop the turn.
     Cancel,
 }
 
 /// One field's problem with an answer, worded for the user.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldError {
-    /// The field it concerns; empty when the answer as a whole is wrong (not an object).
     pub name: String,
     pub message: String,
 }
 
-/// Whether a form from an agent can be shown and answered: every field has a non-empty name no
-/// other field has, and every choice has at least one option and no two options share a value.
-/// An adapter declines a form that fails this, with the reason as a notice.
+/// Checks whether a form from an agent can be shown and answered.
 pub fn check_form(fields: &[FormField]) -> Result<(), String> {
     let mut names = std::collections::HashSet::new();
     for field in fields {
@@ -188,13 +160,7 @@ pub fn check_form(fields: &[FormField]) -> Result<(), String> {
     Ok(())
 }
 
-/// Checks `content` (a JSON object keyed by field name, or `null` for nothing filled in) against
-/// `fields` and returns exactly what may be sent: the answered fields, with `null`s dropped.
-/// Every problem is returned, in field order, so the card can mark each field at once. A key no
-/// field names is a problem too: nothing is sent that the form did not ask for. An empty text or
-/// an empty selection counts as not answered, so a required field needs a real answer. The
-/// card builds content only from its own fields, so the whole-answer and unknown-key messages
-/// reach the adapter's log, never a user.
+/// Checks `content` against `fields` and returns the answered fields to send.
 pub fn answer(
     fields: &[FormField],
     content: &Value,
@@ -239,7 +205,7 @@ pub fn answer(
     }
 }
 
-/// Not an answer: `null`, empty text, or an empty selection.
+/// Returns whether a value is null, empty text or an empty selection.
 fn blank(v: &Value) -> bool {
     match v {
         Value::Null => true,
@@ -249,7 +215,7 @@ fn blank(v: &Value) -> bool {
     }
 }
 
-/// The problem with one answered value, if any.
+/// Returns the problem with one answered value, if any.
 fn check(input: &FieldInput, value: &Value) -> Option<String> {
     match input {
         FieldInput::Text {
@@ -332,7 +298,7 @@ fn check(input: &FieldInput, value: &Value) -> Option<String> {
     }
 }
 
-/// A lenient shape check: enough to catch a slip, never a full grammar.
+/// Checks a text against a format leniently.
 fn check_format(format: TextFormat, text: &str) -> Option<String> {
     let ok = match format {
         TextFormat::Email => text.split_once('@').is_some_and(|(user, host)| {
@@ -368,7 +334,7 @@ fn check_format(format: TextFormat, text: &str) -> Option<String> {
     })
 }
 
-/// `YYYY-MM-DD` with a real month and a day that month can have.
+/// Returns whether `text` is `YYYY-MM-DD` with a real month and a day that month can have.
 fn is_date(text: &str) -> bool {
     let parts: Vec<&str> = text.split('-').collect();
     let [y, m, d] = parts.as_slice() else {
@@ -394,7 +360,7 @@ fn is_date(text: &str) -> bool {
     (1..=days).contains(&d)
 }
 
-/// A bound as the user would write it: `5`, not `5.0`.
+/// Formats a bound as the user would write it.
 fn number(n: f64) -> String {
     if n.fract() == 0.0 && n.abs() < 1e15 {
         format!("{}", n as i64)
@@ -403,18 +369,12 @@ fn number(n: f64) -> String {
     }
 }
 
-/// Whether `url` may be offered as a link to open ([`link_host`] finds its host).
+/// Returns whether `url` may be offered as a link to open.
 pub fn openable_link(url: &str) -> bool {
     link_host(url).is_some()
 }
 
-/// The host an openable link goes to, lowercased and without its port, for the card's
-/// "Opens <host>" line. `None` when the link may not be offered at all: not http or https, no
-/// host, credentials in it, a `\` anywhere (browsers read it as `/`, so the host a reader sees
-/// is not the one that opens), a `%` in the host (a browser decodes `%31%32%37.0.0.1` to
-/// `127.0.0.1`, so the host shown would not be the host opened), or anything but printable
-/// ASCII (no spaces, controls, bidi overrides or look-alike letters; an international host
-/// arrives in its `xn--` form). A trailing `.` on the host is dropped, as browsers do.
+/// Returns the lowercased host of an openable link, or `None` if it may not be offered.
 pub fn link_host(url: &str) -> Option<String> {
     if !url.bytes().all(|b| b.is_ascii_graphic()) || url.contains('\\') {
         return None;
@@ -428,8 +388,6 @@ pub fn link_host(url: &str) -> Option<String> {
         return None;
     }
     let host = match authority.strip_prefix('[') {
-        // An IPv6 literal keeps its brackets; its colons are not a port. It must close, hold
-        // only hex digits, `:` and `.` (an embedded IPv4), and be followed by nothing or a port.
         Some(v6) => {
             let (address, after) = v6.split_once(']')?;
             let port_ok = after.is_empty()
@@ -456,9 +414,7 @@ pub fn link_host(url: &str) -> Option<String> {
     (!bare.is_empty()).then_some(host)
 }
 
-/// What the user should know before opening an openable link, if anything: it is not
-/// encrypted, or it goes to this computer, the local network or a bare IP address (a local tool
-/// server's sign-in page can do that legitimately, so it is a warning, not a refusal).
+/// Returns what the user should know before opening a link, if anything.
 pub fn link_concern(url: &str) -> Option<&'static str> {
     let host = link_host(url)?;
     let local = host == "localhost"
@@ -494,16 +450,8 @@ pub fn link_concern(url: &str) -> Option<&'static str> {
     }
 }
 
-/// Whether a field asks for a password or another secret, judged from its key, title and
-/// description. A tool server must never ask for one in a form (MCP elicitation forbids it), and
-/// the answer would end up in the agent's context and history, so an adapter declines such a
-/// form.
-///
-/// This is a word list, so it is a backstop, not a control: a server can always word a request
-/// so it slips past (another language, look-alike letters). The form card therefore also tells
-/// the user, on every form with a text field, that agent-terminal never needs a secret there.
+/// Returns whether a field asks for a password or another secret.
 pub fn asks_for_secret(field: &FormField) -> bool {
-    /// Single words, compared after a plural `s` is dropped.
     const SECRET: &[&str] = &[
         "password",
         "passwd",
@@ -530,7 +478,6 @@ pub fn asks_for_secret(field: &FormField) -> bool {
         "authkey",
         "signingkey",
     ];
-    /// Two or three words read together.
     const PHRASES: &[&str] = &[
         "apikey",
         "accesskey",
@@ -566,7 +513,6 @@ pub fn asks_for_secret(field: &FormField) -> bool {
         for (i, &c) in chars.iter().enumerate() {
             let prev = i.checked_sub(1).map(|p| chars[p]);
             let next = chars.get(i + 1).copied();
-            // camelCase, and the end of an acronym: `OTPCode` is OTP + Code.
             let boundary = !c.is_alphanumeric()
                 || (c.is_uppercase()
                     && (prev.is_some_and(char::is_lowercase)
@@ -584,7 +530,6 @@ pub fn asks_for_secret(field: &FormField) -> bool {
         }
     }
     let singular = |w: &str| -> String {
-        // `passwords` is `password`; `access` and `pass` keep their `ss`.
         match w.strip_suffix('s') {
             Some(stem) if stem.chars().count() >= 3 && !stem.ends_with('s') => stem.to_owned(),
             _ => w.to_owned(),
@@ -639,7 +584,7 @@ mod tests {
         }
     }
 
-    /// [`answer`] when only the verdict matters.
+    /// Validates `content` against `fields`, returning only the verdict.
     fn validate(fields: &[FormField], content: &Value) -> Result<(), Vec<FieldError>> {
         answer(fields, content).map(drop)
     }
@@ -859,7 +804,7 @@ mod tests {
         assert_eq!(newer, Form::Unknown);
     }
 
-    /// The store keeps events as JSON: old rows, new rows and rows from a newer build all read.
+    /// Checks that form and question events read back from the store.
     #[test]
     fn form_and_question_events_survive_the_store() {
         use crate::adapter::Command;

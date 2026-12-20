@@ -1,10 +1,3 @@
-//! Managed agy registration. Blocking I/O: call on a worker, never from a GTK signal.
-//!
-//! Preview and apply are separate. The apply compares every preimage again under a private
-//! lock; undo compares every postimage. Unrelated JSON values are preserved, and conflicts,
-//! symlinks, oversized files and malformed input are refused. The private recovery journal
-//! holds original bytes and must never be logged or put in a thread store.
-
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
@@ -31,7 +24,7 @@ struct Edit {
     after: Option<String>,
 }
 
-/// Contains private preimages: deliberately has no Debug or public serialisation API.
+/// A reviewed plan holding private preimages.
 pub struct Preview {
     home: PathBuf,
     state: PathBuf,
@@ -54,12 +47,11 @@ pub struct Change {
 }
 
 impl Preview {
-    /// Safe to show: names and intended edits only, no existing file contents. One line per
-    /// [`Self::changes`] row.
+    /// Returns a summary safe to show.
     pub fn summary(&self) -> &str {
         &self.summary
     }
-    /// What applying does, target by target, in the order it does it. Safe to show.
+    /// Returns what applying does, target by target.
     pub fn changes(&self) -> &[Change] {
         &self.changes
     }
@@ -67,11 +59,11 @@ impl Preview {
     pub fn home(&self) -> &Path {
         &self.home
     }
-    /// Whether applying it would change anything: a file edit or a permission repair.
+    /// Returns whether applying would change anything.
     pub fn changed(&self) -> bool {
         !self.repairs.is_empty() || self.edits.iter().any(|e| e.before != e.after)
     }
-    /// The permission repairs applying it would make first (only from [`preview_repairing`]).
+    /// Returns the permission repairs applying would make first.
     pub fn repairs(&self) -> &[Repair] {
         &self.repairs
     }
@@ -133,8 +125,6 @@ fn validate_journal(home: &Path, journal: &mut Journal) -> Result<(), String> {
         }
     }
     if journal.version == 1 {
-        // The unreleased v1 format did not retain ownership before Remove. Only rules both
-        // recorded as ours and actually present in its preimage can be restored as ours.
         let before = object(journal.edits[1].before.as_deref())?;
         journal.previous_added_rules = journal
             .added_rules
@@ -159,8 +149,7 @@ fn fail(message: impl Into<String>) -> String {
     message.into()
 }
 
-/// A group- or world-writable directory or file on a registration path that the user owns, and
-/// that is neither a symlink nor hard-linked: the one unsafe condition a review may repair.
+/// A group- or world-writable path the user owns that a review may repair.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Repair {
     path: PathBuf,
@@ -168,7 +157,7 @@ pub struct Repair {
 }
 
 impl Repair {
-    /// The path and its permission change, e.g. `/home/u/.gemini: 775 → 755`.
+    /// Returns the path and its permission change as text.
     pub fn describe(&self) -> String {
         format!(
             "{}: {:o} → {:o}",
@@ -183,9 +172,7 @@ fn safe_path(home: &Path, path: &Path) -> Result<(), String> {
     check_path(home, path, None)
 }
 
-/// Every component from `home` down to `path` must be owned, not a symlink, not hard-linked and
-/// not group- or world-writable. With `repairs`, a writable but otherwise safe component is
-/// recorded there instead of refused. Messages name the path, never its contents.
+/// Checks a path and its parents are safe, recording safe writable ones as repairs.
 fn check_path(
     home: &Path,
     path: &Path,
@@ -251,9 +238,7 @@ fn check_path(
     Ok(())
 }
 
-/// Removes group and world write from each reviewed path, parents first, through a descriptor
-/// opened without following links. A path that is no longer the reviewed, owned file or
-/// directory with the reviewed mode is refused, not changed.
+/// Removes group and world write from each reviewed path.
 fn repair(repairs: &[Repair]) -> Result<(), String> {
     let mut ordered: Vec<_> = repairs.iter().collect();
     ordered.sort_by_key(|r| r.path.components().count());
@@ -356,8 +341,7 @@ fn subobject<'a>(
         .ok_or_else(|| fail(format!("{key} must be an object")))
 }
 
-/// Plans only the managed server and exact allow rules; no directories or files are written.
-/// Any unsafe path refuses the plan.
+/// Plans the managed server and allow rules without writing anything.
 pub fn preview(
     home: &Path,
     state: &Path,
@@ -367,9 +351,7 @@ pub fn preview(
     plan(home, state, command, action, false)
 }
 
-/// As [`preview`], but group- or world-writable paths that are otherwise safe are listed as
-/// repairs (see [`Preview::repairs`]) instead of refused. [`apply`] makes them first, then
-/// plans again strictly and refuses if that plan differs from this one.
+/// Plans like a preview, listing otherwise safe writable paths as repairs.
 pub fn preview_repairing(
     home: &Path,
     state: &Path,
@@ -487,7 +469,6 @@ fn plan(
             )
         }
     };
-    // A file whose value does not change keeps its exact bytes: formatting alone is no change.
     let after = |before: &Option<String>, value: &Value| -> Result<Option<String>, String> {
         match before {
             None if matches!(action, Action::Remove) => Ok(None),
@@ -497,7 +478,6 @@ fn plan(
     };
     let mcp_after = after(&mcp_before, &mcp)?;
     let settings_after = after(&settings_before, &settings)?;
-    // In the order apply makes them; a file that does not change gets no row.
     let mut changes: Vec<Change> = repairs
         .iter()
         .map(|r| Change {
@@ -524,7 +504,6 @@ fn plan(
                 (Some(_), None) => "Delete (it held only Agent Terminal's entries).".into(),
                 _ => what,
             };
-            // One row per target: a file that is also repaired says both, a line each, in order.
             match changes.iter_mut().find(|c| &c.target == path) {
                 Some(row) => row.change = format!("{}\n{what}", row.change),
                 None => changes.push(Change {
@@ -535,7 +514,6 @@ fn plan(
         }
     }
     if repairs.is_empty() && mcp_before == mcp_after && settings_before == settings_after {
-        // Nothing to apply: no journal either.
     } else {
         changes.push(Change {
             target: state.join(JOURNAL),
@@ -648,7 +626,6 @@ fn replace(
     safe_path(home, path)?;
     if let Some(after) = after {
         private_dirs(home, path.parent().ok_or_else(|| fail("missing parent"))?)?;
-        // Recheck after writing/syncing the candidate, immediately before its rename.
         crate::fsutil::write_private_atomic_checked(path, after.as_bytes(), |_| unchanged())
             .map_err(|_| {
                 fail("configuration changed or could not be written; recovery journal retained")
@@ -659,9 +636,7 @@ fn replace(
     }
 }
 
-/// Applies a reviewed preview. A crash or partial failure leaves the private journal for undo.
-/// Its permission repairs come first; the plan is then made again strictly and must match the
-/// reviewed one exactly.
+/// Applies a reviewed preview.
 pub fn apply(plan: Preview) -> Result<(), String> {
     let plan = if plan.repairs.is_empty() {
         plan
@@ -712,7 +687,6 @@ pub fn apply(plan: Preview) -> Result<(), String> {
             edit.before.as_deref(),
             edit.after.as_deref(),
         ) {
-            // Restore only files still equal to our own postimage. Never overwrite a later edit.
             for prior in &journal.edits {
                 if read(&plan.home, &prior.path, MAX_FILE).ok().flatten() == prior.after {
                     let _ = replace(
@@ -733,7 +707,7 @@ pub fn apply(plan: Preview) -> Result<(), String> {
     Ok(())
 }
 
-/// Restores only unchanged postimages. Refuses later user edits or a journal for another home.
+/// Restores the unchanged postimages.
 pub fn undo(home: &Path, state: &Path) -> Result<(), String> {
     let home = fs::canonicalize(home).map_err(|_| fail("cannot resolve the selected home"))?;
     let _lock = lock(&home, state)?;
@@ -768,8 +742,6 @@ pub fn undo(home: &Path, state: &Path) -> Result<(), String> {
         fs::remove_file(path)
             .map_err(|_| fail("restored configuration but could not remove the recovery journal"))
     } else {
-        // Keep the ownership ledger after undoing Remove/Repair; repeated Undo must not erase
-        // it. It is not another undoable mutation and never contains a recursive journal.
         for edit in &mut journal.edits {
             edit.after = edit.before.clone();
         }
@@ -788,18 +760,12 @@ pub fn undo(home: &Path, state: &Path) -> Result<(), String> {
 /// What [`remove_owned`] found.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Removal {
-    /// The registration and the allow rules the app added were removed.
     Removed,
-    /// Nothing of the app's was there to remove.
     NothingToRemove,
-    /// Left alone: no recovery journal proves the app made it (another tool, or the user, did).
     NotOurs,
 }
 
-/// Removes the managed agy registration for good (uninstall): the `agent_terminal` server and
-/// the allow rules the app added, keeping everything else. Acts only when the app's recovery
-/// journal in `state` exists, and takes the command from the registered entry, so a registration
-/// made by another binary path is still removed and one made by another tool never is.
+/// Removes the managed agy registration the app added.
 pub fn remove_owned(home: &Path, state: &Path) -> Result<Removal, String> {
     let canonical = fs::canonicalize(home).map_err(|_| fail("cannot resolve the selected home"))?;
     if read(&canonical, &state.join(JOURNAL), 16 * MAX_FILE)?.is_none() {
@@ -837,10 +803,7 @@ pub fn remove_owned(home: &Path, state: &Path) -> Result<Removal, String> {
     apply(plan).map(|()| Removal::Removed)
 }
 
-/// Non-quota diagnostic of the actual installed headless shim in the selected environment.
-/// Bindings are stripped after profile overrides: this proves the MCP lifecycle and expected
-/// unbound behaviour, not a provider's authentication, route admission or live capability.
-/// Blocking; all I/O is bounded and the process group is stopped on every outcome.
+/// Runs a non-quota diagnostic of the installed headless shim.
 pub fn bridge_diagnostic(
     command: &Path,
     env: &[(String, String)],
@@ -865,7 +828,6 @@ fn bridge_diagnostic_with_timeout(
     impl Drop for Process {
         fn drop(&mut self) {
             if let Ok(pid) = i32::try_from(self.0.id()) {
-                // SAFETY: the child created its own process group; negative pid targets only it.
                 unsafe { libc::kill(-pid, libc::SIGTERM) };
                 let until = Instant::now() + Duration::from_millis(100);
                 loop {
@@ -877,7 +839,6 @@ fn bridge_diagnostic_with_timeout(
                         _ => break,
                     }
                 }
-                // SAFETY: same child process group as above, never a name-based kill.
                 unsafe { libc::kill(-pid, libc::SIGKILL) };
             }
             let _ = self.0.kill();
@@ -919,8 +880,6 @@ fn bridge_diagnostic_with_timeout(
     std::thread::spawn(move || {
         let mut reader = std::io::BufReader::new(output);
         loop {
-            // `take` bounds a single read before allocation or JSON parsing. EOF mid-line is
-            // invalid, and the parent kills the group if it does not answer by the deadline.
             let mut line = Vec::new();
             let read = reader
                 .by_ref()
@@ -1129,7 +1088,6 @@ mod tests {
         let (_tmp, home, state) = paths();
         let mcp = home.join(".gemini/config/mcp_config.json");
         let settings = home.join(".gemini/antigravity-cli/settings.json");
-        // Registered by another tool (agent-sync, by hand): no journal, so never touched.
         let foreign =
             json!({"mcpServers":{"agent_terminal":{"command":"/opt/x","args":[BRIDGE_ARG]}}})
                 .to_string();
@@ -1138,8 +1096,6 @@ mod tests {
         assert_eq!(fs::read_to_string(&mcp).unwrap(), foreign);
         fs::remove_file(&mcp).unwrap();
 
-        // Ours, made by a binary at another path than this test's: still removed, with only the
-        // rules the app added; the user's own rule and server stay.
         put(
             &home,
             &settings,
@@ -1316,7 +1272,7 @@ mod tests {
         fs::symlink_metadata(path).unwrap().mode() & 0o777
     }
 
-    /// A umask-002 layout: owned, but group-writable directory and file.
+    /// Builds a umask-002 layout for tests.
     fn group_writable(home: &Path) -> (PathBuf, PathBuf) {
         let gemini = home.join(".gemini");
         let mcp = gemini.join("config/mcp_config.json");
@@ -1350,7 +1306,6 @@ mod tests {
             ]
         );
         assert!(plan.summary().contains("775 → 755"));
-        // Previewing changes nothing.
         assert_eq!((mode(&gemini), mode(&mcp)), (0o775, 0o664));
         apply(plan).unwrap();
         assert_eq!(mode(&gemini), 0o755);
@@ -1375,7 +1330,6 @@ mod tests {
         );
         let change = |i: usize| plan.changes()[i].change.clone();
         assert!(change(0).contains("775 → 755"), "{}", change(0));
-        // Repaired and edited: one row, saying both.
         assert!(change(1).contains("664 → 644"), "{}", change(1));
         assert!(
             change(1).contains("Add the agent_terminal MCP server"),
@@ -1391,7 +1345,6 @@ mod tests {
         assert_eq!(plan.summary().lines().count(), plan.changes().len());
         apply(plan).unwrap();
 
-        // Nothing left to do: no rows, not even the journal.
         assert!(preview(&home, &state, command, Action::Configure)
             .unwrap()
             .changes()
@@ -1418,7 +1371,6 @@ mod tests {
         fs::set_permissions(&mcp, fs::Permissions::from_mode(0o666)).unwrap();
         assert!(apply(plan).is_err());
         assert!(!state.join(JOURNAL).exists(), "nothing was registered");
-        // The parent was repaired before the changed file was refused; never widened.
         assert_eq!((mode(&gemini), mode(&mcp)), (0o755, 0o666));
     }
 
@@ -1511,8 +1463,6 @@ for line in sys.stdin:
         )
         .is_err());
         let pid = fs::read_to_string(pidfile).unwrap();
-        // SIGKILL is asynchronous: allow the kernel a moment to reap the group on a loaded
-        // runner before concluding the descendant survived.
         let gone = || {
             fs::read_to_string(format!("/proc/{}/stat", pid.trim())).map_or(true, |stat| {
                 stat.rsplit_once(')')

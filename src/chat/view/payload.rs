@@ -1,10 +1,3 @@
-//! Lenient readers for control-reply payloads and tool inputs (pure; no GTK).
-//!
-//! Agents answer the same control with different shapes (Claude `list_models` objects, agy's
-//! `{id, display}` rows from `agy models`), and those shapes drift between CLI versions. Every
-//! reader here accepts the known variants, ignores unknown fields and never fails: a payload it
-//! cannot read yields an empty list, and the panel falls back to showing the raw JSON.
-
 use std::borrow::Cow;
 
 use agent_core::event::{ItemKind, Question};
@@ -23,7 +16,7 @@ fn u64_field(v: &Value, keys: &[&str]) -> Option<u64> {
     })
 }
 
-/// The list in `v` itself, or under the first of `keys` that holds one.
+/// Returns the list in `v`, or under the first of `keys` that holds one.
 fn list<'a>(v: &'a Value, keys: &[&str]) -> &'a [Value] {
     if let Value::Array(a) = v {
         return a;
@@ -41,8 +34,7 @@ pub struct ModelEntry {
     pub description: Option<String>,
 }
 
-/// `list_models` (Claude: `{models:[{value, displayName, description}]}` or a bare list;
-/// agy: `[{id, display}]`).
+/// Parses a `list_models` payload into model entries.
 pub fn models(v: &Value) -> Vec<ModelEntry> {
     list(v, &["models", "availableModels", "items"])
         .iter()
@@ -134,7 +126,7 @@ mod local_budget_tests {
     }
 }
 
-/// `mcp_status` (Claude: `{mcpServers:[{name, status, serverInfo}]}`).
+/// Parses an `mcp_status` payload into MCP servers.
 pub fn mcp_servers(v: &Value) -> Vec<McpServer> {
     list(v, &["mcpServers", "servers", "mcp_servers"])
         .iter()
@@ -167,7 +159,7 @@ pub fn mcp_servers(v: &Value) -> Vec<McpServer> {
         .collect()
 }
 
-/// `file_suggestions`: a list of strings, or objects with a path, at the top or under a key.
+/// Parses a `file_suggestions` payload into paths.
 pub fn file_suggestions(v: &Value) -> Vec<String> {
     list(v, &["suggestions", "files", "items", "results"])
         .iter()
@@ -185,13 +177,11 @@ pub struct ContextBreakdown {
     pub used: Option<u64>,
     pub max: Option<u64>,
     pub auto_compact_at: Option<u64>,
-    /// The figures are the app's own estimate against a configured budget (the Local agent).
     pub estimated: bool,
     pub categories: Vec<(String, u64)>,
 }
 
-/// `get_context_usage` (Claude: `totalTokens`, `maxTokens`, `autoCompactThreshold`,
-/// `categories:[{name, tokens}]`; the Local agent adds `estimated: true`).
+/// Parses a `get_context_usage` payload.
 pub fn context_breakdown(v: &Value) -> ContextBreakdown {
     let categories = list(v, &["categories"])
         .iter()
@@ -211,17 +201,15 @@ pub fn context_breakdown(v: &Value) -> ContextBreakdown {
     }
 }
 
-/// The end of a background task's output (`get_task_output`).
+/// The end of a background task's output.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct TaskOutput {
     pub text: String,
-    /// The whole output's size; `None` when the reply does not say.
     pub total_bytes: Option<u64>,
-    /// `text` is only the end of a longer output.
     pub truncated: bool,
 }
 
-/// `get_task_output` (Claude: `output`, `total_bytes`, `truncated`).
+/// Parses a `get_task_output` payload.
 pub fn task_output(v: &Value) -> TaskOutput {
     TaskOutput {
         text: str_field(v, &["output", "text"])
@@ -232,8 +220,7 @@ pub fn task_output(v: &Value) -> TaskOutput {
     }
 }
 
-/// Flattens JSON into `(dotted.path, value)` rows for the read-only settings and usage views.
-/// Scalars render as JSON; empty containers as `{}` / `[]`. Long values are cut at `max_len`.
+/// Flattens JSON into dotted path and value rows.
 pub fn flatten(v: &Value, max_len: usize) -> Vec<(String, String)> {
     fn walk(prefix: &str, v: &Value, max_len: usize, out: &mut Vec<(String, String)>) {
         let key = |k: &str| {
@@ -272,16 +259,12 @@ pub fn flatten(v: &Value, max_len: usize) -> Vec<(String, String)> {
     out
 }
 
-/// The settings view prefers `effective` (Claude `get_settings` returns applied/effective/sources).
+/// Returns the `effective` settings when present.
 pub fn effective_settings(v: &Value) -> &Value {
     v.get("effective").unwrap_or(v)
 }
 
-/// A tool call's title in the one grammar every agent shares (`agent_core::tool_title`):
-/// `Read <path>`, `Search <pattern>`, `Run <command>`, `Edit <path>`, `Create <path>`,
-/// `Fetch <url>`, `<server>/<tool>`. The card header, the approval preview and the sub-agent
-/// shelf all take their text from here, so they always agree. Streamed input that is not
-/// parsed yet titles by the tool alone; the raw input stays under the card's details.
+/// Builds a tool call's title in the grammar every agent shares.
 pub fn tool_title(
     kind: ItemKind,
     raw_title: &str,
@@ -299,7 +282,7 @@ pub fn tool_title(
     agent_core::tool_title::classify(kind, raw_title, val)
 }
 
-/// [`tool_title`] as the card header's (action, target) pair.
+/// Returns the card header's (action, target) pair for a tool call.
 pub fn card_title_and_summary(
     kind: ItemKind,
     raw_title: &str,
@@ -310,8 +293,7 @@ pub fn card_title_and_summary(
     (title.action, title.target)
 }
 
-/// Pretty, human-readable input for a card body: command lines, clear action/target summaries,
-/// or indented JSON.
+/// Builds the readable input text for a card body.
 pub fn tool_input_text(kind: ItemKind, input: Option<&Value>, input_text: &str) -> String {
     match input {
         Some(v) if !v.is_null() => {
@@ -444,11 +426,8 @@ pub fn tool_input_text(kind: ItemKind, input: Option<&Value>, input_text: &str) 
     }
 }
 
-/// The last `max_lines` lines of `text` (tool output matters most at its end), never more than
-/// its last `max_chars` characters (a single line can be megabytes), with a note of how much was
-/// cut. Short text is returned unchanged.
+/// Returns the last lines of `text`, capped by line and character counts.
 pub fn cap_lines(text: &str, max_lines: usize, max_chars: usize) -> Cow<'_, str> {
-    // Counted and cut as bytes from the end: a long output is never split into all its lines.
     let breaks = text.bytes().filter(|b| *b == b'\n').count();
     let total = breaks + usize::from(!text.is_empty() && !text.ends_with('\n'));
     let lines = if total <= max_lines {
@@ -471,7 +450,6 @@ pub fn cap_lines(text: &str, max_lines: usize, max_chars: usize) -> Cow<'_, str>
             Cow::Borrowed(tail)
         }
     };
-    // The byte where the last `max_chars` characters start.
     let start = match max_chars.checked_sub(1) {
         Some(before) => lines
             .char_indices()
@@ -496,9 +474,7 @@ pub fn cap_lines(text: &str, max_lines: usize, max_chars: usize) -> Cow<'_, str>
     ))
 }
 
-/// The answers payload for `answer_questions`: `{question text: chosen label(s)}`, multiple
-/// labels joined with ", " (the shape Claude's AskUserQuestion takes). `selected[q]` holds the
-/// chosen option indices of question `q`. Returns `None` until every question has an answer.
+/// Builds the answers payload for `answer_questions`.
 pub fn answers(questions: &[Question], selected: &[Vec<usize>]) -> Option<Value> {
     let mut map = Map::new();
     for (i, q) in questions.iter().enumerate() {
@@ -520,12 +496,7 @@ pub fn answers(questions: &[Question], selected: &[Vec<usize>]) -> Option<Value>
     Some(Value::Object(map))
 }
 
-/// The annotations payload for `answer_questions`: `{question text: {"preview"?, "notes"?}}`.
-///
-/// A question has an entry only when its chosen option has a preview (single choice only: a
-/// preview belongs to the one option it is shown for) or `notes[q]` holds more than whitespace.
-/// The preview is the agent's own text given back, the note is the user's, trimmed. `None` when
-/// no question has an entry, so the agent is sent no `annotations` at all.
+/// Builds the annotations payload for `answer_questions`.
 pub fn annotations(
     questions: &[Question],
     selected: &[Vec<usize>],
@@ -631,7 +602,6 @@ mod tests {
         assert_eq!(c.auto_compact_at, Some(160_000));
         assert_eq!(c.categories, [("System prompt".to_owned(), 3_000)]);
         assert!(!c.estimated);
-        // The Local agent's answer says its figures are an estimate.
         let local = context_breakdown(&json!({
             "totalTokens": 9000, "maxTokens": 32768, "estimated": true, "categories": []
         }));
@@ -672,7 +642,6 @@ mod tests {
             tool_title(ItemKind::Command, "Bash", Some(&cmd), "").text(),
             "Run cargo test…"
         );
-        // Streamed input, parsed once whole; a fragment titles by the tool alone.
         assert_eq!(
             tool_title(
                 ItemKind::FileRead,
@@ -774,7 +743,6 @@ mod tests {
             "an MCP title is <server>/<tool>; arguments are details"
         );
 
-        // Codex's wrapped command shows as typed.
         let (action, target) = card_title_and_summary(
             ItemKind::Command,
             "/usr/bin/zsh -lc 'ls -la'",
@@ -830,7 +798,6 @@ mod tests {
         let (note, kept) = capped.split_once('\n').expect("a note");
         assert_eq!(note, "… 5226880 earlier characters not shown");
         assert_eq!(kept.len(), 16_000);
-        // Never inside a character.
         assert_eq!(
             cap_lines("ééé", 40, 2),
             "… 1 earlier characters not shown\néé"
@@ -878,22 +845,18 @@ mod tests {
         let none = |_: usize| String::new();
         let notes = |a: &str, b: &str| vec![a.to_owned(), b.to_owned()];
 
-        // Neither a preview nor a note: nothing to send.
         assert_eq!(
             annotations(&qs, &[vec![1], vec![0]], &[none(0), none(1)]),
             None
         );
-        // A chosen option's preview.
         assert_eq!(
             annotations(&qs, &[vec![0], vec![0]], &notes("", "")),
             Some(json!({"One?": {"preview": "┌──┐\n└──┘"}}))
         );
-        // A note alone, trimmed; whitespace is no note.
         assert_eq!(
             annotations(&qs, &[vec![1], vec![2]], &notes("  ", " keep it small \n")),
             Some(json!({"Plain?": {"notes": "keep it small"}}))
         );
-        // Both, on the same question.
         assert_eq!(
             annotations(&qs, &[vec![0], vec![0]], &notes("why", "")),
             Some(json!({"One?": {"preview": "┌──┐\n└──┘", "notes": "why"}}))

@@ -1,10 +1,3 @@
-//! Ask Several Agents (`F7`): `/ask` and Composer's "Ask Several Agents…" menu item.
-//!
-//! Forks the current thread into 2 to 4 parallel participant threads running different (or the
-//! same) agents/models/profiles on the same prompt, starting each participant in the background
-//! without stealing focus, and opens a [`CompareWindow`] to read all answers and diffs side by
-//! side, keep the best one (with Undo), or return its redacted brief back to the source thread.
-
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -41,7 +34,7 @@ use crate::window::sidebar_model::{display_title, RowKey};
 mod strip;
 pub(in crate::window) use strip::CompareStrip;
 
-/// Selectable `(driver, profile, model, effort)` target offered in the Ask Several dialog.
+/// A selectable target offered in the Ask Several dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TargetOption {
     label: String,
@@ -51,8 +44,7 @@ struct TargetOption {
     effort: Option<String>,
 }
 
-/// Weak widget handles for one participant row in the Ask Several dialog so signal closures never
-/// form strong reference cycles.
+/// Weak widget handles for one participant row in the Ask Several dialog.
 #[derive(Clone)]
 struct ParticipantRow {
     root: glib::WeakRef<gtk4::Box>,
@@ -62,7 +54,7 @@ struct ParticipantRow {
     remove: glib::WeakRef<gtk4::Button>,
 }
 
-/// A Group Keep that landed, for Undo and withdrawing any clean-worktree removal toasts.
+/// A Group Keep that landed.
 struct GroupKeepDone {
     group_id: String,
     kept: String,
@@ -80,7 +72,7 @@ fn unix_now_secs() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
-/// Redacts first so no secret crossing the preview boundary can survive as an unmasked fragment.
+/// Returns a redacted preview of a prompt.
 fn redacted_prompt_preview(prompt: &str) -> String {
     redact(prompt).chars().take(120).collect()
 }
@@ -96,8 +88,7 @@ fn left_behind_said(guards: &[LeftBehind], text: &str) -> String {
     parts.join("\n\n")
 }
 
-/// Builds the list of selectable `(driver, profile, model)` options for the Ask Several dialog
-/// from configured usable agents and cached catalogue models.
+/// Builds the selectable target options for the Ask Several dialog.
 fn target_options(
     config: &crate::config::TerminalConfig,
     usable: impl Fn(Driver) -> bool,
@@ -110,7 +101,6 @@ fn target_options(
             continue;
         }
         let models = catalog.models_for(spec.driver, spec.source.as_ref());
-        // Local model servers require a concrete model name when present in the catalogue.
         if !agent_core::provider::required(spec.driver) || models.is_empty() {
             out.push(TargetOption {
                 label: spec.name.clone(),
@@ -158,7 +148,7 @@ fn target_cost(
     (free, headroom)
 }
 
-/// Ensures two participant columns picking the same target option get distinct readable headings.
+/// Gives participants that pick the same target distinct headings.
 fn disambiguate_labels(choices: &mut [TargetSpec]) {
     let mut counts: HashMap<String, usize> = HashMap::new();
     for c in choices.iter() {
@@ -174,7 +164,7 @@ fn disambiguate_labels(choices: &mut [TargetSpec]) {
     }
 }
 
-/// Default initial indices into `options` preferring distinct drivers for the initial two rows.
+/// Returns the default option indices for the first two rows.
 fn default_option_indices(options: &[TargetOption]) -> Vec<u32> {
     if options.is_empty() {
         return Vec::new();
@@ -187,7 +177,7 @@ fn default_option_indices(options: &[TargetOption]) -> Vec<u32> {
     vec![first as u32, second as u32]
 }
 
-/// Summarises the last assistant reply from a participant's entries after its fork seq.
+/// Returns the last assistant reply of a participant after its fork.
 fn last_reply_text(column: &CompareColumn) -> String {
     column
         .entries
@@ -706,8 +696,6 @@ impl AgentTerminalWindow {
         let rows_cleanup = rows;
         let buffer_weak = buffer.downgrade();
         let collect_for_ask = collect_specs;
-        // Keep `add_row` and `revalidate` alive while the dialog is open, then clear row
-        // bookkeeping after reading selections (libadwaita emits `closed` before `response`).
         let keep_closures = (add_row, revalidate);
         self.ask(dialog, "ask", move |imp, go| {
             let _ = &keep_closures;
@@ -733,9 +721,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Creates the participant forks (plus isolated worktrees & git baseline when applicable),
-    /// stores the [`CompareGroup`], opens & starts all participants in the background without
-    /// stealing focus, and opens [`CompareWindow`].
+    /// Creates the participant forks and group, starts them and opens the compare window.
     fn launch_ask_several(&self, source_thread: String, prompt: String, choices: Vec<TargetSpec>) {
         if self.is_closing() {
             return;
@@ -795,8 +781,6 @@ impl AgentTerminalWindow {
             };
             drop(obj_up);
 
-            // Plan and create any requested isolated worktrees sequentially so branch names do not
-            // collide. Return already-created worktrees on partial error so guards warn accurately.
             let wt_flags: Vec<(String, bool)> = choices
                 .iter()
                 .map(|c| (c.label.clone(), c.worktree))
@@ -858,7 +842,6 @@ impl AgentTerminalWindow {
                 }
             };
 
-            // Arm LeftBehind guards immediately for every created worktree before any further await.
             let mut guards: Vec<LeftBehind> = worktrees
                 .iter()
                 .map(|m| {
@@ -954,7 +937,6 @@ impl AgentTerminalWindow {
                 let mut spec = NewThreadSpec::new(&cwd, choice.driver);
                 spec.title = thread_title.clone();
                 spec.model = choice.model.clone();
-                // A shared checkout is answer-only. Isolated worktrees carry the safe mode.
                 let mode = if choice.worktree { settings.mode } else { Some(agent_core::adapter::Mode::Plan) };
                 spec.mode = mode;
                 spec.handoff = handoff_spec;
@@ -1075,7 +1057,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Context menu action "Compare Group…" on `thread` (whether source or participant).
+    /// Opens the compare group for `thread`.
     pub(super) fn open_compare_group_for(&self, thread: &str) {
         let obj = self.obj().downgrade();
         let thread = thread.to_owned();
@@ -1365,8 +1347,6 @@ impl AgentTerminalWindow {
                 reread.now();
                 return;
             }
-            // Recheck the current identity immediately before queueing the write. The
-            // identity lock prevents a closed source from opening during either await.
             let reservation = if reservation.is_none() {
                 let current = super::threads::thread_owner(&group.source_thread)
                     .and_then(|w| w.imp().slot_of(&group.source_thread))
@@ -1401,8 +1381,6 @@ impl AgentTerminalWindow {
             let job = move |s: &agent_kit::store::Store| {
                 s.keep_compare_group_answer(&gid, &kept_id, source_seq, &events)
             };
-            // A Keep must use the actual receipt: releasing the source on a timeout could
-            // send its next prompt without the handoff that commits a moment later.
             drop(obj);
             let store = app_handle();
             let outcome = if let Some(writer) = store.writer() {
@@ -1414,8 +1392,6 @@ impl AgentTerminalWindow {
             } else {
                 store_job(job).await
             };
-            // The committed source/session state belongs to the source window, even when
-            // the window that initiated Keep disappeared while the writer was busy.
             if let Some(Ok(KeepGroupOutcome::Kept(done))) = &outcome {
                 if let Some(reservation) = &reservation {
                     reservation.adopt(handoff.clone(), &brief);
@@ -1514,8 +1490,6 @@ impl AgentTerminalWindow {
         let session = super::threads::thread_owner(&source)
             .and_then(|w| w.imp().slot_of(&source))
             .and_then(|s| s.get());
-        // A preparation may already hold an older history snapshot. Retain its source
-        // context rather than withdraw it only to have that snapshot restore it later.
         let reservation = session
             .as_ref()
             .filter(|_| !preparing)
@@ -1534,7 +1508,6 @@ impl AgentTerminalWindow {
                 gtk4::gio::spawn_blocking(move || receipt.recv().ok()).await.ok().flatten()
             } else { store_job(job).await };
             if !matches!(outcome, Some(Ok(_))) { keep.undone.set(false); }
-            // Withdrawal is receipt-dependent, not dependent on the initiating window.
             if matches!(outcome, Some(Ok(true))) {
                 if let Some(reserved) = &reservation { reserved.withdraw(&fence); }
                 if let Some(owner) = super::threads::thread_owner(&source) {
@@ -1701,7 +1674,6 @@ fn load_group_compare(window: &CompareWindow, group_id: String) {
                 empty: "None of the agents has replied yet.".to_owned(),
             },
         );
-        // Drop strong window handle before awaiting git work so closing the window releases it.
         drop(window);
 
         let changes = off_main("reading group file changes", move || {
@@ -1725,7 +1697,6 @@ fn load_group_compare(window: &CompareWindow, group_id: String) {
                 toplevels.push(top);
                 sides.push(c);
             }
-            // Shared if any two ready participants point at the same working tree.
             let mut seen = Vec::new();
             let mut shared = false;
             for top in toplevels.into_iter().flatten() {
@@ -1902,7 +1873,6 @@ pub(super) mod tests {
 
     #[test]
     fn prompt_preview_redacts_before_truncation() {
-        // Put a token starting before char 120 and spanning across char 120.
         let prefix = "x".repeat(110);
         let raw = format!("{prefix} ghp_1234567890abcdefghijklmnopqrstuvwx tail");
         let preview = redacted_prompt_preview(&raw);
@@ -2043,7 +2013,6 @@ pub(super) mod tests {
         assert!(open.grab_focus());
         let turn = Envelope::turn_completed(TurnState::Completed, None);
         store.append_event(one, None, &turn).unwrap();
-        // No change here says so: the poll finds it.
         assert!(pump_until(&ctx, 5, || said("One \u{b7} Done")));
         assert!(open.is_focus(), "the focused button is the same one");
         assert_eq!(button("Open"), Some(open.clone()));
@@ -2057,7 +2026,6 @@ pub(super) mod tests {
         let reads = strip.reads.get();
         assert!(!pump_until(&ctx, 3, || strip.reads.get() != reads));
 
-        // A change in the list is read at once, and only by a thread on screen.
         imp.refresh_sidebar();
         assert!(pump_until(&ctx, 5, || strip.reads.get() == reads + 1));
         preview.set_visible(false);
@@ -2202,7 +2170,6 @@ pub(super) mod tests {
         crate::testutil::settle(&ctx);
         crate::testutil::capture_window(&preview, "ask-several-source-strip");
 
-        // The window the strip's Keep opens refreshes and keeps like any other.
         find_button(view.upcast_ref(), "Keep")
             .expect("Keep")
             .emit_clicked();
@@ -2221,8 +2188,6 @@ pub(super) mod tests {
         assert_eq!(last_reply_text(&cols[0]), "Claude solution");
         assert_eq!(last_reply_text(&cols[1]), "Codex solution");
 
-        // No completed assistant output after the comparison point: the prompt alone is
-        // history, never an answer, and must not settle or archive anything.
         let mut empty = group.clone();
         empty.id = store.new_id().unwrap();
         for p in &mut empty.participants {
@@ -2378,7 +2343,6 @@ pub(super) mod tests {
         finish_old_build();
         preview.destroy();
 
-        // Clean up temporary test threads so callers inspecting store counts see no residue.
         store.delete_thread(&p1).expect("cleanup p1");
         store.delete_thread(&p2).expect("cleanup p2");
         store.delete_thread(&src).expect("cleanup src");

@@ -1,10 +1,3 @@
-//! Guards the bundled-icon contract: every symbolic icon name the code uses has an SVG in
-//! `assets/icons/`, every bundled SVG parses under GTK's strict vector parser, and the registered
-//! theme resolves them.
-//!
-//! This is its own test binary because GTK may only be initialised on one thread per process,
-//! and the window tests in the app already claim that for theirs.
-
 #[path = "../src/icons.rs"]
 mod icons;
 
@@ -89,7 +82,6 @@ fn every_symbolic_name_in_the_sources_is_bundled() {
 
 #[test]
 fn every_registry_brand_icon_is_bundled() {
-    // The names live in agent-core (not scanned above), so check them directly.
     let have = bundled();
     for driver in agent_core::adapter::Driver::ALL {
         let name = driver.info().brand_icon;
@@ -113,8 +105,6 @@ fn every_owned_icon_constant_has_a_file() {
 
 #[test]
 fn bundled_svgs_are_plain_enough_for_gtks_parser() {
-    // Clean, parseable files only: GTK's SVG parser rejects font/style/transform attributes
-    // and ignores <g>, and a rejected file silently takes a different render path.
     fn walk(dir: &Path, bad: &mut Vec<String>) {
         for entry in fs::read_dir(dir).expect("read assets/icons").flatten() {
             let path = entry.path();
@@ -122,7 +112,6 @@ fn bundled_svgs_are_plain_enough_for_gtks_parser() {
                 walk(&path, bad);
             } else if path.extension().is_some_and(|e| e == "svg") {
                 let text = fs::read_to_string(&path).expect("read an svg");
-                // The comment header is prose; judge only the markup after it.
                 let body = text.rsplit("-->").next().unwrap_or(&text);
                 for banned in [
                     "<g",
@@ -147,10 +136,6 @@ fn bundled_svgs_are_plain_enough_for_gtks_parser() {
 
 #[test]
 fn bundled_svgs_are_recognised_from_their_first_256_bytes() {
-    // gdk-pixbuf picks a loader by sniffing the start of the file. Older shared-mime-info
-    // (Ubuntu 24.04) looks for the `<svg` root only in the first 256 bytes; past that, the file
-    // is plain XML and fails to load as "Unrecognized image file format". A comment header goes
-    // inside the element, after the opening tag.
     const SNIFF: usize = 256;
     fn walk(dir: &Path, bad: &mut Vec<String>) {
         for entry in fs::read_dir(dir).expect("read assets").flatten() {
@@ -173,7 +158,6 @@ fn bundled_svgs_are_recognised_from_their_first_256_bytes() {
 
 #[test]
 fn registered_theme_resolves_bundled_icons() {
-    // The crate's `testutil` is not visible to an integration test: the same check, in short.
     assert!(
         std::env::var("AGENT_TERMINAL_TEST_DISPLAY").as_deref() == Ok("xvfb"),
         "GTK tests open windows: run them through `make test` / `make test-one T=...`, which use \
@@ -200,7 +184,6 @@ fn registered_theme_resolves_bundled_icons() {
     ] {
         assert!(theme.has_icon(name), "icon theme cannot resolve {name}");
     }
-    // Adwaita stays the theme: a name that is not bundled still resolves from it.
     assert!(theme.has_icon("edit-find-symbolic"), "system fallback lost");
 
     let label = gtk4::Label::new(None);

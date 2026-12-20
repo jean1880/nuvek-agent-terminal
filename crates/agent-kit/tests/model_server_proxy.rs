@@ -1,7 +1,3 @@
-//! A model server's requests carry its key, so they go to the address the user configured and
-//! never through a proxy named by the environment. Its own test binary: the proxy variables are
-//! process-wide, and no other test may run while they are set.
-
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::sync::mpsc;
@@ -10,8 +6,7 @@ use std::time::Duration;
 use agent_core::provider::{ModelProvider, ProviderKind};
 use agent_kit::local_agent::{ChatClient, HttpChat};
 
-/// Accepts connections on a loopback port for as long as the test runs, answering each request
-/// with `body` and reporting its request line.
+/// Serves `body` to every request on a loopback port and reports each request line.
 fn listen(body: &'static str) -> (String, mpsc::Receiver<String>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
@@ -77,7 +72,6 @@ fn model_server_requests_ignore_the_proxy_variables() {
     agent_kit::provider_models::fetch_info(&provider, Some("k-proxy"), "t").unwrap();
     assert!(direct.recv_timeout(Duration::from_secs(5)).is_ok());
 
-    // The Local agent's chat requests too. The reply is not a stream; only where it went matters.
     let mut chat = HttpChat::new(&server, Some("k-proxy".to_owned()), "t");
     let reply = chat.start(&serde_json::json!({ "model": "qwen3.5:9b", "messages": [] }));
     while reply.recv_timeout(Duration::from_secs(5)).is_ok() {}

@@ -1,18 +1,10 @@
-//! Minimal stub implementation of terminal types when the `terminal` feature (VTE4) is disabled.
-//!
-//! Provides a `gtk4::Box`-derived [`Terminal`] GObject and dummy VTE types so that the application
-//! compiles cleanly on macOS and other platforms where VTE4 is unavailable.
-
 use gtk4::gdk::RGBA;
 use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 
-pub mod prelude {
-    // Empty prelude for stub compatibility
-}
+pub mod prelude {}
 
-/// The VTE constants the app uses, with VTE's values.
 pub mod ffi {
     pub const VTE_SPAWN_NO_PARENT_ENVV: i32 = 33_554_432;
 }

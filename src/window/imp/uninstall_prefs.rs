@@ -1,8 +1,3 @@
-//! Settings → General → Uninstall: what an uninstall removes, the "Remove Configuration and
-//! Data" choice (on by default; off when another installed copy shares the data), and the
-//! confirmation. The work itself waits until every window
-//! has closed (`crate::uninstall::after_quit`), so no agent or store write outlives the data.
-
 use adw::prelude::*;
 use adw::subclass::prelude::*;
 use gtk4::glib;
@@ -36,8 +31,7 @@ impl AgentTerminalWindow {
         group
     }
 
-    /// Looks at what an uninstall would remove (off the main thread: it sources profile env
-    /// files and asks git and the package manager), then asks.
+    /// Reviews what an uninstall would remove, then asks.
     fn review_uninstall(&self, button: &gtk4::Button) {
         button.set_sensitive(false);
         let weak = self.obj().downgrade();
@@ -64,8 +58,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// `remove_data`: the switch's starting state, off when another installed copy that stays
-    /// uses the same data.
+    /// Asks the user to confirm the uninstall.
     fn confirm_uninstall(&self, summary: &str, remove_data: bool, anchor: &gtk4::Button) {
         let dialog = crate::dialogs::confirm_dialog(
             "Uninstall Agent Terminal?",
@@ -120,8 +113,6 @@ impl AgentTerminalWindow {
                         remove_data = data.is_active(),
                         "uninstall: confirmed in Settings, closing every window"
                     );
-                    // The dialog above already said running threads stop: no second question
-                    // that could leave the request waiting for an unrelated quit.
                     obj.imp().for_each_window(|window| {
                         window.close_confirmed.set(true);
                         window.obj().close();

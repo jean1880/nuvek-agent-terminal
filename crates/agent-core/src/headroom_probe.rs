@@ -1,35 +1,18 @@
-//! A Local server's headroom probe: a command the user sets per server that prints one number
-//! (the free memory of the GPU it runs on, say), read against a threshold the user sets too. A
-//! reading under the threshold means the server is busy (headroom `low`), so delegation routes
-//! work elsewhere; a reading at or over it is `ok`; no reading (the probe is missing, fails, times
-//! out or prints no number), or one too old, is `unknown`, never healthy.
-//!
-//! The command is run directly, never through a shell, so its arguments are taken as they are.
-//! Nothing here names a command or a unit: both are the user's.
-
 use serde::{Deserialize, Serialize};
 
 use crate::model_tags::Headroom;
 
-/// How long a probe may run when its setting names no time.
 pub const DEFAULT_TIMEOUT_S: u64 = 5;
-/// The longest a probe may be given.
 pub const MAX_TIMEOUT_S: u64 = 30;
-/// The most arguments a probe command may have, its program included.
 pub const MAX_ARGS: usize = 32;
-/// The longest one argument may be.
 pub const MAX_ARG_BYTES: usize = 4096;
-/// How much of a probe's output is read for its number.
 pub const MAX_OUTPUT_BYTES: usize = 4096;
 
-/// `Profile::headroom_probe`: the command and the reading under which the server counts as busy.
+/// A probe command and the reading under which a server counts as busy.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HeadroomProbe {
-    /// The program and its arguments, run directly (no shell).
     pub argv: Vec<String>,
-    /// A reading under this is headroom `low`; at or over it, `ok`.
     pub low_below: f64,
-    /// Seconds the probe may run before it is killed and read as no reading.
     #[serde(default = "default_timeout")]
     pub timeout_s: u64,
 }
@@ -38,7 +21,6 @@ fn default_timeout() -> u64 {
     DEFAULT_TIMEOUT_S
 }
 
-/// Compared by value, the threshold bit for bit (a valid one is finite, so this is equality).
 impl PartialEq for HeadroomProbe {
     fn eq(&self, other: &Self) -> bool {
         self.argv == other.argv
@@ -50,9 +32,7 @@ impl PartialEq for HeadroomProbe {
 impl Eq for HeadroomProbe {}
 
 impl HeadroomProbe {
-    /// Why this probe cannot run, if it cannot: no program, too many or too long arguments, a
-    /// NUL byte, a threshold that is not a finite number, or a time outside 1 to
-    /// [`MAX_TIMEOUT_S`] seconds. A probe that fails this is never run; its headroom is unknown.
+    /// Returns why this probe cannot run, if it cannot.
     pub fn validate(&self) -> Result<(), String> {
         match self.argv.first() {
             Some(program) if !program.trim().is_empty() => {}
@@ -82,8 +62,7 @@ impl HeadroomProbe {
         Ok(())
     }
 
-    /// The headroom a `reading` taken `age_s` seconds ago shows: `unknown` without a reading,
-    /// without an age, or with one past `max_age_s`.
+    /// Returns the headroom a reading taken `age_s` seconds ago shows.
     pub fn headroom(&self, reading: Option<f64>, age_s: Option<i64>, max_age_s: i64) -> Headroom {
         let fresh = age_s.is_some_and(|age| (0..=max_age_s).contains(&age));
         match reading {
@@ -99,9 +78,7 @@ impl HeadroomProbe {
     }
 }
 
-/// The load a probed server reports, to rank it among agents: none while `ok` (a free server
-/// costs nothing), full while `low` (busy: ranked last, and left out by routing), and null
-/// exactly when its headroom is `unknown`.
+/// Returns the load a probed server reports for ranking.
 pub fn load(headroom: Headroom) -> Option<f64> {
     match headroom {
         Headroom::Ok => Some(0.0),
@@ -110,9 +87,7 @@ pub fn load(headroom: Headroom) -> Option<f64> {
     }
 }
 
-/// A probe's reading from what it printed: the first line that is not blank, trimmed, as a
-/// finite number. Anything else (no such line, a word, `NaN`) is no reading. Only the first
-/// [`MAX_OUTPUT_BYTES`] are looked at.
+/// Reads a probe's number from what it printed.
 pub fn reading(stdout: &[u8]) -> Option<f64> {
     let head = &stdout[..stdout.len().min(MAX_OUTPUT_BYTES)];
     let text = String::from_utf8_lossy(head);
@@ -125,10 +100,7 @@ pub fn command_line(argv: &[String]) -> String {
     argv.join(" ")
 }
 
-/// What Settings stores for the command line `command` and the threshold `low`, keeping the
-/// time limit of the probe saved now: no probe when the command is blank, else the probe, or why
-/// the two cannot make one. The command is split on whitespace (a word with a space in it needs a
-/// small script of its own).
+/// Builds the probe Settings stores for a command line and threshold.
 pub fn edit(
     command: &str,
     low: &str,

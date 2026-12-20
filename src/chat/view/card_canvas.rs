@@ -1,11 +1,3 @@
-//! The surface of the activity panel (`activity_panel.rs`): real widgets for the cards, so each
-//! takes the keyboard and has a name, and under them only the lines that join them, drawn here.
-//! Where everything goes is [`agent_core::panel_layout`]'s.
-//!
-//! A message between two agents runs along their line as a short train of dots ([`Pulse`]), drawn
-//! on the frame clock only while one is on its way. With the desktop's animations off nothing
-//! moves: the line is lit for a moment, with an arrowhead at the end the message went to.
-
 use std::time::{Duration, Instant};
 
 use agent_core::panel_layout::{along, Layout, Metrics, Point, Tree};
@@ -13,8 +5,6 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use gtk4::subclass::prelude::*;
 
-/// The narrowest an agent's card gets while there is room, and the widest, in characters of the
-/// panel's own font, so both follow the text scale.
 const CARD_CHARS: (i32, i32) = (32, 44);
 const GAP: f64 = 10.0;
 const LEVEL: f64 = 24.0;
@@ -22,26 +12,18 @@ const LANE: f64 = 18.0;
 const INDENT: f64 = 18.0;
 const CORNER: f64 = 7.0;
 
-/// How long one dot takes from end to end, and how long after it the next one leaves.
 const TRAVEL: Duration = Duration::from_millis(700);
 const BEHIND: Duration = Duration::from_millis(90);
 const DOTS: u32 = 3;
-/// How long a line stays lit when nothing may move.
 const STILL: Duration = Duration::from_millis(1200);
-/// Messages the same way along the same line this close together are one pulse.
 const TOGETHER: Duration = Duration::from_millis(300);
-/// A message seen this shortly before the panel shows is shown then: the panel may be opening for
-/// the very agent it is about.
 const OPENING: Duration = Duration::from_millis(500);
-/// The most pulses at once; past it a message is not shown.
 const PULSES_MAX: usize = 48;
 
 /// Which way a message went along a card's line.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Way {
-    /// To the card, from the one that started it.
     Down,
-    /// From the card, back to the one that started it.
     Up,
 }
 
@@ -71,17 +53,11 @@ mod imp {
     pub struct CardCanvas {
         pub root: RefCell<Option<gtk4::Widget>>,
         pub cards: RefCell<Vec<gtk4::Widget>>,
-        /// Who started whom among the cards.
         pub tree: RefCell<Tree>,
-        /// As last allocated: what the lines are drawn from.
         pub layout: RefCell<Option<Layout>>,
         pub pulses: RefCell<Vec<Pulse>>,
-        /// Asked for while nothing showed: shown if that changes at once, else dropped.
         pub early: RefCell<Vec<Pulse>>,
-        /// Runs only while a pulse moves.
         pub tick: RefCell<Option<gtk4::TickCallbackId>>,
-        /// The height the canvas asks for when it has room, if more than its cards need: the
-        /// panel's chosen height. Only ever the natural height, so it is never a minimum size.
         pub natural_floor: std::cell::Cell<i32>,
     }
 
@@ -170,7 +146,6 @@ mod imp {
         }
 
         fn measure(&self, orientation: gtk4::Orientation, for_size: i32) -> (i32, i32, i32, i32) {
-            // The lane, and an outline's indents at their least.
             let narrowest = self.narrowest() + (LANE + INDENT).ceil() as i32;
             if orientation == gtk4::Orientation::Horizontal {
                 let natural = self.metrics().card_max.ceil() as i32;
@@ -203,7 +178,6 @@ mod imp {
                 let bounds =
                     gtk4::graphene::Rect::new(0.0, 0.0, obj.width() as f32, obj.height() as f32);
                 let cr = snapshot.append_cairo(&bounds);
-                // The style sheet's colour, so the lines follow every theme and high contrast.
                 let colour = obj.color();
                 cr.set_source_rgba(
                     f64::from(colour.red()),
@@ -212,7 +186,6 @@ mod imp {
                     f64::from(colour.alpha()),
                 );
                 cr.set_line_width(1.5);
-                // One path: where lines share a stretch a translucent colour stays even.
                 for line in &layout.lines {
                     trace(&cr, line);
                 }
@@ -233,7 +206,7 @@ mod imp {
             }
         }
 
-        /// Closed, or its page left: what was on its way is over.
+        /// Closed, or its page left.
         fn unmap(&self) {
             self.parent_unmap();
             self.pulses.borrow_mut().clear();
@@ -336,8 +309,7 @@ impl CardCanvas {
         this
     }
 
-    /// Shows exactly `cards`, in this order, joined as `tree` says. One already shown stays the
-    /// widget it is, so it keeps the keyboard focus.
+    /// Shows exactly `cards`, in this order, joined as `tree` says.
     pub fn set_cards(&self, cards: Vec<gtk4::Widget>, tree: Tree) {
         self.imp().tree.replace(tree);
         let old = self.imp().cards.replace(cards.clone());
@@ -352,16 +324,14 @@ impl CardCanvas {
         self.queue_resize();
     }
 
-    /// Asks for `floor` pixels of height when there is room for it, without needing them: the
-    /// panel's chosen height must never keep a window from getting smaller.
+    /// Asks for `floor` pixels of height when there is room for it.
     pub fn set_natural_floor(&self, floor: i32) {
         if self.imp().natural_floor.replace(floor) != floor {
             self.queue_resize();
         }
     }
 
-    /// Shows a message going along `card`'s line. Nothing while the panel is closed or its page
-    /// is not the one shown: it is never shown late.
+    /// Shows a message going along `card`'s line.
     pub fn pulse(&self, card: &gtk4::Widget, way: Way) {
         let imp = self.imp();
         let shows = self.is_mapped();
@@ -396,7 +366,6 @@ impl CardCanvas {
                 }
                 this.imp().tick.replace(None);
                 if left {
-                    // Animations were turned off while it moved: it is lit instead.
                     this.settle_later();
                 }
                 glib::ControlFlow::Break
@@ -415,7 +384,7 @@ impl CardCanvas {
         });
     }
 
-    /// Drops the pulses that are over and draws again. False once none is left.
+    /// Drops the pulses that are over and draws again.
     fn settle_pulses(&self) -> bool {
         let moving = crate::brand::animations_enabled();
         let mut pulses = self.imp().pulses.borrow_mut();
@@ -424,7 +393,7 @@ impl CardCanvas {
         !pulses.is_empty()
     }
 
-    /// The pulses shown now, and whether the frame clock runs for them (tests).
+    /// The pulses shown now, and whether the frame clock runs for them.
     #[cfg(test)]
     pub fn pulses(&self) -> (Vec<(gtk4::Widget, Way)>, bool) {
         let pulses = self.imp().pulses.borrow();
@@ -432,7 +401,7 @@ impl CardCanvas {
         (shown, self.imp().tick.borrow().is_some())
     }
 
-    /// Where the cards and lines last went (tests).
+    /// Where the cards and lines last went.
     #[cfg(test)]
     pub fn layout(&self) -> Option<Layout> {
         self.imp().layout.borrow().clone()

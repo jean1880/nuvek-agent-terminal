@@ -1,55 +1,29 @@
-//! Per-agent capability matrix. The UI greys out what an agent cannot do instead of failing.
-//! Values are the behaviour verified against the real CLIs.
-
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
-    /// `SetModel` applies to the next turn without a restart (Claude `set_model`, Codex
-    /// `turn/start`). False (agy) means the session restarts and resumes with the new model.
     pub model_switch_in_session: bool,
-    /// Changing mode through the adapter needs a process restart (agy).
     #[serde(default)]
     pub mode_change_restarts: bool,
-    /// Approvals can be answered live (Claude, Codex and the Local runner protocols).
     pub live_approvals: bool,
-    /// Interrupt keeps the process (Claude); false means the process exits (agy SIGINT).
     pub interrupt_keeps_process: bool,
-    /// `Control::FileSuggestions` is answered by the agent. False means the app's own workspace
-    /// index serves the `@` popover instead.
     pub file_suggestions: bool,
-    /// Native-panel controls the agent answers (`/mcp`, `/config`, `/model`, usage, context).
     pub mcp_panel: bool,
     pub settings_panel: bool,
     pub model_list: bool,
     pub context_usage: bool,
     pub usage: bool,
-    /// The agent compacts on `/compact` (Claude) or `/compress`-style command (`compact_command`).
     pub compact_command: Option<String>,
-    /// Streams assistant text token by token.
     pub streams_text: bool,
-    /// Streams reasoning text.
     pub streams_reasoning: bool,
-    /// Asks structured questions the UI answers (Claude AskUserQuestion).
     pub questions: bool,
-    /// Has a read-only planning mode (`Mode::Plan`).
     pub plan_mode: bool,
-    /// Passes forms from its tool servers (MCP elicitation) to the UI to fill in or decline.
     #[serde(default)]
     pub forms: bool,
-    /// Takes a message while a turn runs ([`crate::adapter::Command::Steer`]): Claude folds it
-    /// into the running turn, Codex through `turn/steer`. False (agy) keeps the app's queue: agy
-    /// runs a message written mid-turn as the next turn anyway (verified 2026-10-11).
     #[serde(default)]
     pub live_input: bool,
-    /// Reads a background shell task's output while it runs (`Control::TaskOutput`, Claude
-    /// `get_task_output`).
     #[serde(default)]
     pub task_output: bool,
-    /// Takes images with a prompt ([`crate::adapter::Command::Prompt`]`.attachments`): Claude as
-    /// base64 content blocks, Codex as `localImage` paths, the Local agent as `image_url` parts
-    /// (a model server still refuses them for a model without vision). False (agy): its stream
-    /// input is text only (live, 2026-11-02), so the adapter refuses a prompt that carries any.
     #[serde(default)]
     pub image_input: bool,
 }
@@ -83,14 +57,9 @@ impl Capabilities {
             streams_reasoning: true,
             questions: true,
             plan_mode: true,
-            // The stream-json control protocol raises no MCP elicitation the adapter maps.
             forms: false,
-            // A user line written mid-turn is folded into that turn: one `result`, no new
-            // `init` (probe, 2026-10-11).
             live_input: true,
-            // `get_task_output`: the last 8 KiB of a shell or Monitor task (CLI 2.1.296 schema).
             task_output: true,
-            // Base64 image content blocks on stream-json stdin (live, 2026-11-02).
             image_input: true,
         }
     }
@@ -107,68 +76,44 @@ impl Capabilities {
             model_list: true,
             context_usage: true,
             usage: true,
-            // No compact command: `/compact` continues in a new thread with a budgeted summary.
             compact_command: None,
             streams_text: true,
-            // One whole thought block per step, read from agy's on-disk transcript,
-            // never token by token.
             streams_reasoning: true,
             questions: false,
             plan_mode: true,
-            // Headless agy has no channel for a tool server's form.
             forms: false,
-            // A message written mid-turn waits and runs as the next turn (probe, 2026-10-11).
             live_input: false,
-            // agy reports no background tasks.
             task_output: false,
-            // "stream input content block type \"image\" is not supported (only \"text\")".
             image_input: false,
         }
     }
 
-    /// Verified against the upstream `app-server-protocol` source (see `codex.rs`) and live
-    /// against codex-cli 0.161.0.
+    /// Returns the capabilities of the Codex agent.
     pub fn codex() -> Self {
         Self {
-            // `turn/start` takes `model` and applies it to that turn and later ones.
             model_switch_in_session: true,
             mode_change_restarts: false,
-            // Approvals are server requests answered over the live connection.
             live_approvals: true,
-            // `turn/interrupt` ends the turn, not the `app-server` process.
             interrupt_keeps_process: true,
             file_suggestions: false,
             mcp_panel: false,
             settings_panel: false,
-            // `model/list`.
             model_list: true,
-            // `thread/tokenUsage/updated` carries the window size and occupancy.
             context_usage: true,
-            // No `Control::Usage` (the /usage panel). Its quota still shows in the header meter,
-            // fed by `account/rateLimits/updated`, which no flag gates.
             usage: false,
-            // `thread/compact/start`: the adapter encodes a `/compact` prompt as that request.
             compact_command: Some("/compact".to_owned()),
             streams_text: true,
-            // Reasoning *summaries* (`item/reasoning/summaryTextDelta`), requested per turn.
             streams_reasoning: true,
-            // `item/tool/requestUserInput` is a live server request answered by the question card.
             questions: true,
-            // Plan = read-only sandbox and never escalate (`codex.rs`, "Modes").
             plan_mode: true,
-            // `mcpServer/elicitation/request` is a live server request answered by the form card.
             forms: true,
-            // `turn/steer` (codex-cli 0.161.0's own schema).
             live_input: true,
-            // Its workers are sub-agents, shown in the sub-agent panel; no shell task to read.
             task_output: false,
-            // `localImage` inputs, read from any path in every sandbox (live, 2026-11-02).
             image_input: true,
         }
     }
 
-    /// The app's own runner (`crate::local_agent`): it takes the model, mode, approvals and interrupts
-    /// over its pipes; the model list comes from the server, read by the app.
+    /// Returns the capabilities of the Local agent.
     pub fn local() -> Self {
         Self {
             model_switch_in_session: true,
@@ -179,8 +124,6 @@ impl Capabilities {
             mcp_panel: true,
             settings_panel: false,
             model_list: true,
-            // The runner sends its estimate against the profile's budget after each request,
-            // and answers `/context` with the budget's parts.
             context_usage: true,
             usage: false,
             compact_command: None,
@@ -191,16 +134,12 @@ impl Capabilities {
             forms: false,
             live_input: false,
             task_output: false,
-            // `image_url` data URLs; a model without vision is refused by its server.
             image_input: true,
         }
     }
 }
 
-/// One capability fact, named so the UI can render it: a control when the agent has it, a greyed
-/// control or a notice (with [`Capabilities::unsupported_note`]) when it does not. There is one
-/// variant per [`Capabilities`] field; `supports` and the exhaustive-destructure test keep the
-/// two in step, so a field nothing reads cannot be added unnoticed.
+/// One capability fact the UI can render.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Feature {
     ModelSwitch,
@@ -247,8 +186,7 @@ impl Feature {
         Feature::ImageInput,
     ];
 
-    /// Where the app renders this fact (for people reading the contract test; the test checks
-    /// only that it is named).
+    /// Returns where the app renders this capability fact.
     pub fn surface(self) -> &'static str {
         match self {
             Feature::ModelSwitch => "model picker: applies at once, or restarts and resumes",
@@ -304,8 +242,7 @@ impl Capabilities {
         }
     }
 
-    /// The tooltip or notice for a greyed control: what `agent` (a display name) lacks and what
-    /// happens instead. `None` when the agent has the feature.
+    /// Returns the note for a greyed control, or `None` when the agent has the feature.
     pub fn unsupported_note(&self, feature: Feature, agent: &str) -> Option<String> {
         if self.supports(feature) {
             return None;
@@ -353,8 +290,7 @@ mod tests {
     use super::*;
     use crate::adapter::Driver;
 
-    /// Adding a field to `Capabilities` stops this compiling until it is named here; give it a
-    /// `Feature` variant, an `ALL` entry and a `supports` arm too.
+    /// Checks that every capability field has a feature.
     #[test]
     fn every_field_has_a_feature() {
         let Capabilities {
@@ -389,8 +325,7 @@ mod tests {
         assert_eq!(local.compact_command, None);
     }
 
-    /// `Feature::ALL` is hand-maintained. `next` has no wildcard, so a new variant does not
-    /// compile until it is chained in here; walking the chain must then give exactly `ALL`.
+    /// Checks that `Feature::ALL` lists every variant once, in order.
     #[test]
     fn feature_all_lists_every_variant_once_in_order() {
         use Feature::*;
@@ -455,9 +390,7 @@ mod tests {
             );
         }
         let agy = Capabilities::agy();
-        // Reasoning arrives as one whole block per step (from its transcript), not token by token.
         assert!(agy.supports(Feature::StreamsReasoning));
-        // Model switches restart and resume; compact continues in a new thread.
         assert!(!agy.supports(Feature::ModelSwitch));
         assert!(!agy.supports(Feature::Compact));
         let codex = Capabilities::codex();
@@ -467,9 +400,7 @@ mod tests {
                 .as_deref(),
             Some("Codex has no MCP panel.")
         );
-        // `usage` is the /usage panel; Codex's quota meter does not depend on it.
         assert!(!codex.supports(Feature::Usage));
-        // Only Codex passes on its tool servers' forms; the others say why there is no card.
         assert!(codex.supports(Feature::Forms));
         for (caps, agent) in [(Capabilities::claude(), "Claude"), (agy, "Antigravity")] {
             assert!(caps

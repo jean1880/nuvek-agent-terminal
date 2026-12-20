@@ -1,7 +1,3 @@
-//! An approval the app answers itself is answered before its card is emitted: nothing about it
-//! reaches the view, the sidebar, a notification or the screen reader. One whose answer cannot be
-//! sent is shown, so the user can still answer it.
-
 use super::*;
 
 /// Answers a first `command` card "Allow for session", so the session has a rule for it.
@@ -38,7 +34,6 @@ fn an_automatic_allow_is_answered_before_anything_is_shown() {
         assert!(allowed_unseen(&session, &seen, "r1"));
         assert!(session.inner.unseen.borrow().is_empty());
         assert!(session.inner.pending_rules.borrow().is_empty());
-        // A call no rule covers still asks.
         feed(&session, &can_use_tool("r2", "mkdir dd"));
         assert!(offered(&seen, "r2").contains(&Decision::Allow));
         assert_eq!(resolution(&seen, "r2"), None);
@@ -56,7 +51,6 @@ fn an_automatic_answer_that_cannot_be_sent_shows_the_card() {
             Box::new(agent_core::claude::ClaudeAdapter::new()),
         );
         allow_for_session(&session, &seen, "touch b.tmp");
-        // While a chosen answer is being saved, the session sends nothing.
         session.inner.answer_adopting.set(true);
         feed(&session, &can_use_tool("r1", "touch b.tmp"));
         session.inner.answer_adopting.set(false);

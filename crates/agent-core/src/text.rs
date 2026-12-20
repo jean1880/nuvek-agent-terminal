@@ -1,9 +1,4 @@
-//! Characters a reader cannot see or that change what they see: the one check every card that
-//! shows agent- or server-supplied text (paths, server names, reply options) relies on.
-
-/// Whether `c` is invisible, reorders text, or is a control or unusual space: zero-width and
-/// joiner characters, bidi marks, embeddings and isolates, tag characters, variation selectors,
-/// Hangul fillers, the Braille blank, the soft hyphen, and every space but the plain one.
+/// Whether `c` is invisible, reorders text, or is a control or unusual space.
 pub fn is_hidden(c: char) -> bool {
     matches!(c,
         '\u{00A0}' | '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{115F}' | '\u{1160}'
@@ -20,27 +15,25 @@ pub fn has_hidden(text: &str) -> bool {
     text.chars().any(is_hidden)
 }
 
-/// `text` without its [`is_hidden`] characters.
+/// Returns `text` without its [`is_hidden`] characters.
 pub fn without_hidden(text: &str) -> String {
     text.chars().filter(|c| !is_hidden(*c)).collect()
 }
 
-/// Whether `c` is a bidi control or a zero-width character: the narrow set a command card
-/// refuses, narrower than [`is_hidden`].
+/// Whether `c` is a bidi control or a zero-width character.
 pub fn is_bidi_or_zero_width(c: char) -> bool {
     matches!(c,
         '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2064}'
         | '\u{2066}'..='\u{2069}' | '\u{FEFF}' | '\u{E0000}'..='\u{E007F}')
 }
 
-/// Whether `s` holds a control character other than those in `allowed`, or an
-/// [`is_bidi_or_zero_width`] one: what makes a command line unsafe to show as text.
+/// Whether `s` holds a control character outside `allowed`, or a bidi or zero-width one.
 pub fn has_control_or_bidi(s: &str, allowed: &[char]) -> bool {
     s.chars()
         .any(|c| (c.is_control() && !allowed.contains(&c)) || is_bidi_or_zero_width(c))
 }
 
-/// `s` cut to at most `max` bytes at a character boundary.
+/// Returns `s` cut to at most `max` bytes at a character boundary.
 pub fn truncate_bytes(s: &str, max: usize) -> &str {
     if s.len() <= max {
         return s;
@@ -52,14 +45,12 @@ pub fn truncate_bytes(s: &str, max: usize) -> &str {
     &s[..end]
 }
 
-/// The length of `v` serialised as JSON, or `usize::MAX` if it cannot be: a size check then
-/// refuses what it could not measure.
+/// The length of `v` serialised as JSON, or `usize::MAX` if it cannot be.
 pub fn json_len<T: serde::Serialize + ?Sized>(v: &T) -> usize {
     serde_json::to_string(v).map_or(usize::MAX, |s| s.len())
 }
 
-/// `text` with CRLF and every other line separator a model may honour (`\r`, vertical tab,
-/// form feed, NEL, U+2028, U+2029) turned into `\n`, so a line check sees every line.
+/// Returns `text` with CRLF and every other line separator a model may honour normalised.
 pub fn normalise_line_breaks(text: &str) -> String {
     text.replace("\r\n", "\n")
         .chars()
@@ -70,8 +61,7 @@ pub fn normalise_line_breaks(text: &str) -> String {
         .collect()
 }
 
-/// `lines` joined with `\n`, each one `matches` accepts quoted with `> `. The caller picks the
-/// iterator (`lines()` or `split('\n')`), and so whether a trailing empty line is kept.
+/// Joins `lines` with `\n`, quoting each one `matches` accepts with `> `.
 pub fn quote_matching_lines<'a>(
     lines: impl Iterator<Item = &'a str>,
     matches: impl Fn(&str) -> bool,
@@ -88,12 +78,9 @@ pub fn quote_matching_lines<'a>(
         .join("\n")
 }
 
-/// The most of one streamed item an adapter keeps a second copy of, to send it again whole.
-/// Far past any real reply; an item longer than this keeps only what was streamed.
 pub const STREAM_COPY_BYTES: usize = 4 * 1024 * 1024;
 
-/// A copy of streamed text that is either whole or gone: past its bound it is dropped, so a
-/// part of a text is never taken for all of it.
+/// A copy of streamed text that is either whole or gone.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct BoundedText {
     text: String,
@@ -162,7 +149,6 @@ mod tests {
         ] {
             assert!(is_hidden(c), "{:x}", c as u32);
         }
-        // An emoji's own presentation selector is part of what is seen.
         assert!(!is_hidden('\u{FE0F}'));
         for c in ['a', ' ', 'é', 'а', '日', '/', '~'] {
             assert!(!is_hidden(c), "{c}");
@@ -178,7 +164,6 @@ mod tests {
         assert!(!has_control_or_bidi("a\tb\n", &['\n', '\t']));
         assert!(has_control_or_bidi("a\u{202E}b", &['\n', '\t']));
         assert!(has_control_or_bidi("\u{E0041}", &[]));
-        // Wider hidden characters are not this check's business.
         assert!(!has_control_or_bidi("a\u{00A0}b\u{3164}", &[]));
     }
 

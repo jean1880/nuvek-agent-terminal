@@ -1,12 +1,3 @@
-//! Codex MCP forms (`mcpServer/elicitation/request`), read into a [`Form`] or into the reason
-//! the adapter declines them.
-//!
-//! `mode: "form"` maps the MCP 2025-11-25 `requestedSchema` to [`Form::Fields`]; `mode: "url"`
-//! with a link [`form::link_host`] accepts becomes [`Form::Link`]. Everything else, and every
-//! form that is too large, unusable or asks for a secret, is declined with a reason the notice
-//! says in full. A field whose kind is not known becomes [`FieldInput::Unknown`]: the form still
-//! renders, and cannot be submitted while that field is required.
-
 use serde::de::{Deserializer, IgnoredAny, MapAccess, Visitor};
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -14,27 +5,18 @@ use serde_json::{Map, Value};
 use super::permissions::{clip, visible};
 use crate::form::{self, ChoiceOption, FieldInput, Form, FormField, TextFormat};
 
-/// A form with more fields than this is declined.
 pub(super) const MAX_FIELDS: usize = 20;
-/// A choice with more options than this is declined.
 pub(super) const MAX_OPTIONS: usize = 50;
-/// A message longer than this (in characters) is declined.
 pub(super) const MAX_MESSAGE: usize = 4_000;
-/// A field name or choice value longer than this is declined (the answer carries it whole).
 const MAX_KEY: usize = 200;
-/// Titles and option labels are cut to this many characters for display.
 const MAX_LABEL: usize = 200;
-/// Descriptions are cut to this many characters for display.
 const MAX_DESCRIPTION: usize = 1_000;
-/// Server names are cut to this many characters.
 const MAX_SERVER: usize = 64;
 
-/// Why a form that asks for a secret is declined.
 const SECRET: &str =
     "asks for a password or other secret; agent-terminal never passes secrets to tool servers";
 
-/// A string `format` that names a secret: `password` (JSON Schema's own) or any unknown format
-/// whose name reads as one.
+/// A string `format` that names a secret.
 fn secret_format(format: &str) -> bool {
     let f = format.to_ascii_lowercase();
     [
@@ -55,18 +37,17 @@ fn secret_format(format: &str) -> bool {
 /// What a request is read into.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) enum Elicitation {
-    /// Show it.
-    Show { message: String, form: Form },
-    /// Decline it; `reason` reads after "The <server> tool server". `link` is a refused link,
-    /// for the notice to show as text.
+    Show {
+        message: String,
+        form: Form,
+    },
     Decline {
         reason: String,
         link: Option<String>,
     },
 }
 
-/// The server's name, as the notice and card say it: hidden characters removed, at most
-/// [`MAX_SERVER`] characters.
+/// Returns the server's name for the notice and card.
 pub(super) fn server_name(params: &Value) -> String {
     let name = params
         .get("serverName")
@@ -79,8 +60,7 @@ pub(super) fn server_name(params: &Value) -> String {
     }
 }
 
-/// Reads a request's params. `order` is the server's own order of the schema's properties
-/// (`serde_json` keeps keys sorted), read from the raw frame by [`property_order`].
+/// Reads a request's params.
 pub(super) fn parse(params: &Value, order: Option<&[String]>) -> Elicitation {
     let decline = |reason: &str| Elicitation::Decline {
         reason: reason.to_owned(),
@@ -129,11 +109,9 @@ pub(super) fn parse(params: &Value, order: Option<&[String]>) -> Elicitation {
     if schema.get("type").and_then(Value::as_str) != Some("object") {
         return decline("sent a form agent-terminal could not read");
     }
-    // Before any per-field work: a hostile frame may carry any number of properties.
     if properties.len() > MAX_FIELDS {
         return decline("sent a form with more fields than agent-terminal shows (20)");
     }
-    // A text format that is itself a secret (`"format": "password"`), whatever the field's name.
     if properties.values().any(|p| {
         p.get("format")
             .and_then(Value::as_str)
@@ -183,7 +161,6 @@ pub(super) fn parse(params: &Value, order: Option<&[String]>) -> Elicitation {
     ) {
         return decline("offers more choices in one field than agent-terminal shows (50)");
     }
-    // Names and choice values are what the answer carries, so they cannot be shortened.
     let too_long = |s: &String| s.chars().count() > MAX_KEY;
     if fields.iter().any(|f| {
         too_long(&f.name)
@@ -218,8 +195,7 @@ fn field(name: &str, schema: &Value, required: bool) -> FormField {
     }
 }
 
-/// The field's input, or `None` (shown as [`FieldInput::Unknown`]) for a kind or a shape this
-/// build does not know.
+/// The field's input, or `None`.
 fn input(schema: &Map<String, Value>) -> Option<FieldInput> {
     let u32_of = |key| match schema.get(key) {
         None | Some(Value::Null) => Some(None),
@@ -359,7 +335,7 @@ fn strings(value: &Value) -> Option<Vec<String>> {
         .collect()
 }
 
-/// `[{const, title}]` options.
+/// Reads `[{const, title}]` options.
 fn titled(value: &Value) -> Option<Vec<ChoiceOption>> {
     value
         .as_array()?
@@ -373,8 +349,7 @@ fn titled(value: &Value) -> Option<Vec<ChoiceOption>> {
         .collect()
 }
 
-/// The order of `params.requestedSchema.properties` as the server wrote it, read from the raw
-/// frame (a `Value` keeps keys sorted). `None` when the frame has no such object.
+/// Reads the order of `params.requestedSchema.properties` from a line.
 pub(super) fn property_order(line: &str) -> Option<Vec<String>> {
     #[derive(Deserialize)]
     struct Frame {
@@ -691,8 +666,7 @@ mod tests {
         );
     }
 
-    /// 50 000 properties are refused at once, before any per-field work (it used to order them
-    /// with a quadratic scan on the UI thread).
+    /// 50 000 properties are refused at once, before any per-field work.
     #[test]
     fn a_huge_form_is_declined_before_it_is_read() {
         let mut props = Map::new();

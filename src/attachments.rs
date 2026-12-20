@@ -1,10 +1,3 @@
-//! Images in threads, on the app side: taking an image in (a file, a paste, an agent's tool
-//! result) off the main thread, and turning a stored one back into a texture for the view.
-//!
-//! The bytes live in `agent_kit::attachments::BlobStore` (content addressed, `0600`). Everything
-//! else carries an [`AttachmentRef`]. Decoding untrusted bytes is bounded there
-//! (`normalise`), and only its re-encoded output is ever shown.
-
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -23,8 +16,7 @@ pub fn blob_store() -> Option<BlobStore> {
     BlobStore::default_location().map(BlobStore::new)
 }
 
-/// An image taken in for a message, ready to send: built on a worker (so `Send`), turned into a
-/// [`PromptImage`] on the main thread.
+/// An image taken in for a message, ready to send.
 pub struct Staged {
     pub meta: AttachmentRef,
     pub path: String,
@@ -43,14 +35,11 @@ impl Staged {
 
 /// What the user gave the composer.
 pub enum Source {
-    /// A file they picked or dropped.
     File(PathBuf),
-    /// A pasted or dropped image, encoded on the worker (never on the main thread).
     Texture(gdk::Texture),
 }
 
-/// Takes `source` in on a worker: normalised (bounded decode, resized, metadata dropped), stored,
-/// and encoded for sending. The error is a sentence the user can read.
+/// Takes `source` in on a worker.
 pub async fn stage(source: Source) -> Result<Staged, String> {
     gio::spawn_blocking(move || stage_blocking(source))
         .await
@@ -62,7 +51,6 @@ fn stage_blocking(source: Source) -> Result<Staged, String> {
         blob_store().ok_or_else(|| "There is no data folder to keep images in.".to_owned())?;
     let normalised = match source {
         Source::File(path) => store.ingest_path(&path, Origin::User),
-        // Its pixels as they are, never through an encoded file whose size would be capped.
         Source::Texture(texture) => {
             let (width, height, rgba) = texture_rgba(&texture);
             store.ingest_rgba(width, height, rgba, None, Origin::User)
@@ -79,7 +67,7 @@ fn stage_blocking(source: Source) -> Result<Staged, String> {
     })
 }
 
-/// `texture`'s pixels as straight RGBA, rows packed: its width, height and bytes.
+/// Returns `texture`'s pixels as straight RGBA, rows packed.
 fn texture_rgba(texture: &gdk::Texture) -> (u32, u32, Vec<u8>) {
     let width = u32::try_from(texture.width()).unwrap_or(0);
     let height = u32::try_from(texture.height()).unwrap_or(0);
@@ -99,12 +87,7 @@ fn texture_rgba(texture: &gdk::Texture) -> (u32, u32, Vec<u8>) {
     (width, height, rgba)
 }
 
-/// Stores an image an agent's tool handed back ([`agent_core::event::Event::ToolImage`]) and
-/// returns its ref. Blocking: call it on a worker. A file (Codex `imageView`) is one the agent
-/// has already read and handed its model, so showing it discloses nothing new: it is read
-/// wherever it is (a relative path against the thread's folder `cwd`), as a file the user picks
-/// is (`BlobStore::ingest_path`: opened without blocking, regular only, under the size cap), and
-/// its bytes, like any, are decoded under the same bounds as the user's.
+/// Stores an image an agent's tool handed back.
 pub fn ingest_tool_image(
     image: ToolImageSource,
     origin: Origin,
@@ -141,10 +124,7 @@ struct TextureCache {
     pixels: usize,
 }
 
-/// What decoded images may hold in memory at once (RGBA): a long thread's images are decoded
-/// again when scrolled back to rather than all kept.
 const CACHE_BUDGET: usize = 64 * 1024 * 1024;
-/// The same for the tiles' small copies.
 const THUMB_BUDGET: usize = 48 * 1024 * 1024;
 
 fn pixel_bytes(texture: &gdk::Texture) -> usize {
@@ -185,7 +165,7 @@ thread_local! {
     static THUMBS: RefCell<TextureCache> = RefCell::default();
 }
 
-/// The stored bytes of `r`, checked against its content address; the error is a sentence.
+/// The stored bytes of `r`, checked against its content address.
 fn stored_bytes(r: &AttachmentRef) -> Result<Vec<u8>, String> {
     let store = blob_store().ok_or_else(|| "No data folder".to_owned())?;
     store.read(r).map_err(|e| match e.kind() {
@@ -194,17 +174,14 @@ fn stored_bytes(r: &AttachmentRef) -> Result<Vec<u8>, String> {
     })
 }
 
-/// What a load answers: the texture, or a sentence saying why there is none.
+/// What a load answers.
 type Loaded = Result<gdk::Texture, String>;
 
 thread_local! {
-    /// The loads being decoded now, by key, with everyone waiting for each.
     static LOADING: RefCell<HashMap<String, Vec<oneshot::Sender<Loaded>>>> = RefCell::default();
 }
 
-/// One decode for everyone asking for `key` while it runs: `decode` is run on a worker for the
-/// first of them, and `keep` sees what it made. Its task is its own, so a caller that goes
-/// takes nothing from the others, and a failure is kept by none.
+/// One decode for everyone asking for `key` while it runs.
 async fn shared_load(
     key: String,
     decode: impl FnOnce() -> Loaded + Send + 'static,
@@ -228,7 +205,6 @@ async fn shared_load(
             }
             let waiting = LOADING.with(|loading| loading.borrow_mut().remove(&key));
             for one in waiting.into_iter().flatten() {
-                // Gone meanwhile: nothing to tell.
                 let _ = one.send(loaded.clone());
             }
         });
@@ -236,8 +212,7 @@ async fn shared_load(
     answer.await.unwrap_or_else(|_| Err(unread()))
 }
 
-/// A small copy of the stored image of `r`, its short side at most `edge` pixels, to draw as a
-/// tile: [`texture`] would hold each at full size. Decoded on a worker, a few at a time.
+/// A small copy of the stored image of `r`, drawn as a tile.
 pub async fn thumbnail(r: &AttachmentRef, edge: u32) -> Result<gdk::Texture, String> {
     let key = format!("{}@{edge}", r.id);
     if let Some(t) = THUMBS.with(|c| c.borrow_mut().get(&key)) {
@@ -250,7 +225,6 @@ pub async fn thumbnail(r: &AttachmentRef, edge: u32) -> Result<gdk::Texture, Str
             let bytes = stored_bytes(&wanted)?;
             let (width, height, rgba) =
                 agent_kit::attachments::thumbnail(&bytes, edge).map_err(|e| e.to_string())?;
-            // Held by its edge, so it always fits; a wrong size is said, never a panic.
             let side = |v: u32| i32::try_from(v).map_err(|_| "The image is too large.".to_owned());
             let (w, h) = (side(width)?, side(height)?);
             Ok(gdk::MemoryTexture::new(
@@ -267,8 +241,7 @@ pub async fn thumbnail(r: &AttachmentRef, edge: u32) -> Result<gdk::Texture, Str
     .await
 }
 
-/// The stored image of `r` as a texture, whole: from the cache, or read (checked against its
-/// content address) and decoded on a worker. The error says why it is unavailable.
+/// The stored image of `r` as a texture, whole.
 pub async fn texture(r: &AttachmentRef) -> Result<gdk::Texture, String> {
     if let Some(t) = CACHE.with(|c| c.borrow_mut().get(&r.id)) {
         return Ok(t);
@@ -286,7 +259,7 @@ pub async fn texture(r: &AttachmentRef) -> Result<gdk::Texture, String> {
     .await
 }
 
-/// The stored image of `r` as `mime`: its own bytes, or PNG made from them. Blocking.
+/// The stored image of `r` as `mime`.
 fn image_as(r: &AttachmentRef, mime: &str) -> Result<Vec<u8>, String> {
     let bytes = stored_bytes(r)?;
     if mime == r.mime {
@@ -297,8 +270,7 @@ fn image_as(r: &AttachmentRef, mime: &str) -> Result<Vec<u8>, String> {
     Ok(texture.save_to_png_bytes().to_vec())
 }
 
-/// What a tile's image drags out as: read from the store only once a drop asks for it, so no
-/// tile holds the image for the drag it may never see.
+/// What a tile's image drags out as.
 pub fn drag_content(r: &AttachmentRef) -> gdk::ContentProvider {
     let content: StoredImageContent = glib::Object::new();
     content.imp().image.replace(Some(r.clone()));
@@ -335,7 +307,6 @@ mod content {
             let image = self.image.borrow();
             if let Some(own) = image.as_ref().map(|r| r.mime.as_str()) {
                 if own != "image/png" {
-                    // First, as the one that costs nothing to give.
                     mimes.insert(0, own);
                 }
             }
@@ -376,8 +347,7 @@ glib::wrapper! {
         @extends gdk::ContentProvider;
 }
 
-/// A private copy of `r` for another app to open (`$XDG_RUNTIME_DIR/agent-terminal/open/`), so an
-/// external editor can never change or delete the stored one. Blocking: call it on a worker.
+/// A private copy of `r` for another app to open.
 pub fn private_copy(r: &AttachmentRef) -> Result<PathBuf, String> {
     let store = blob_store().ok_or_else(|| "No data folder".to_owned())?;
     let bytes = store.read(r).map_err(|e| e.to_string())?;
@@ -385,7 +355,7 @@ pub fn private_copy(r: &AttachmentRef) -> Result<PathBuf, String> {
     agent_kit::attachments::write_private_copy(&dir, r, &bytes).map_err(|e| e.to_string())
 }
 
-/// Removes the private copies [`private_copy`] made (at quit).
+/// Removes the private copies [`private_copy`] made.
 pub fn remove_private_copies() {
     let dir = glib::user_runtime_dir().join("agent-terminal").join("open");
     agent_kit::attachments::remove_private_copies(&dir);
@@ -395,10 +365,7 @@ pub fn remove_private_copies() {
 mod tests {
     use super::*;
 
-    /// A file an agent's tool names (Codex `imageView`) is shown wherever it is: inside the
-    /// thread's folder, outside it (a temp folder), relative to the folder, or through a link.
-    /// What is not an image file is refused and says why: a folder, a file that does not
-    /// decode, a missing one, and a relative path with no folder. Inline bytes need no folder.
+    /// A file an agent's tool names.
     #[test]
     fn a_viewed_file_is_shown_wherever_it_is() {
         use std::os::unix::fs::symlink;
@@ -450,8 +417,7 @@ mod tests {
         assert!(ingest_tool_image(inline, Origin::ToolResult, "").is_ok());
     }
 
-    /// Loads of one key asked for together are one decode; one that goes leaves the others
-    /// theirs, and a failure is asked for again.
+    /// Loads of one key asked for together are one decode.
     #[test]
     fn simultaneous_loads_of_one_image_decode_once() {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -489,7 +455,6 @@ mod tests {
                     assert_eq!(first.expect("first"), second.expect("second"));
                     assert_eq!(decodes.load(Ordering::SeqCst), 1);
 
-                    // The caller that started the decode goes before it answers.
                     let gone = glib::spawn_future_local(load(false));
                     let stays = glib::spawn_future_local(load(false));
                     glib::timeout_future(std::time::Duration::ZERO).await;

@@ -1,8 +1,3 @@
-//! GTK-free git, checkpoint and session logic for agent-terminal.
-//!
-//! Blocking process and file I/O live here, never GTK: callers run the slow
-//! parts through `gio::spawn_blocking`. Redaction is in `agent-core`.
-
 pub mod attachments;
 pub mod codex_docs;
 pub mod commit;

@@ -1,11 +1,6 @@
-//! Two-answer questions, as the window asks them: a cancel and an accept response, Escape
-//! answering cancel.
-
 use adw::prelude::*;
 
-/// A question with a `cancel` and an `accept` response, each `(id, label)`. `look` styles the
-/// accept button; `default_accept` makes Enter accept rather than cancel. An empty `body` sets
-/// none.
+/// A question with a `cancel` and an `accept` response, each `(id, label)`.
 pub fn confirm_dialog(
     heading: &str,
     body: &str,
@@ -22,9 +17,7 @@ pub fn confirm_dialog(
     dialog
 }
 
-/// Makes every dialog `window` shows close on a press outside it ([`close_on_outside_click`]),
-/// hooked as each becomes its visible dialog: while a dialog is up, the window's own controllers
-/// do not see presses on it. For an `adw::Window` or `adw::ApplicationWindow` (`visible-dialog`).
+/// Makes every dialog `window` shows close on an outside press.
 pub fn close_dialogs_on_outside_click(window: &impl IsA<gtk4::Window>) {
     window.connect_notify_local(Some("visible-dialog"), |window, _| {
         if let Some(dialog) = window.property::<Option<adw::Dialog>>("visible-dialog") {
@@ -33,10 +26,7 @@ pub fn close_dialogs_on_outside_click(window: &impl IsA<gtk4::Window>) {
     });
 }
 
-/// Makes a press outside `dialog` (on the dimmed window around it) close it, as Escape does: an
-/// alert gives its close response (its cancel), and a dialog that refuses to close (`can-close`
-/// off) is asked, not forced. The press goes no further, so it never reaches what the dialog
-/// covers. Hooked once per dialog.
+/// Makes a press outside `dialog`.
 pub fn close_on_outside_click(dialog: &adw::Dialog) {
     const HOOKED: &str = "closes-on-outside-click";
     if dialog.has_css_class(HOOKED) {
@@ -63,9 +53,7 @@ pub fn close_on_outside_click(dialog: &adw::Dialog) {
     dialog.add_controller(click);
 }
 
-/// Whether a press at `(x, y)` (in `dialog`'s coordinates) closes it: on the dialog's own surface
-/// (`on_dialog`; a popover of it, such as a dropdown's list, is another surface and never does)
-/// and outside its content. Content not laid out yet has no bounds, and closes nothing on a guess.
+/// Whether a press at `(x, y)`.
 fn press_closes(dialog: &adw::Dialog, x: f64, y: f64, on_dialog: bool) -> bool {
     let Some(content) = dialog.child() else {
         return false;
@@ -76,7 +64,7 @@ fn press_closes(dialog: &adw::Dialog, x: f64, y: f64, on_dialog: bool) -> bool {
         })
 }
 
-/// Shows `dialog` over `parent` and waits for its answer: whether it was `accept_id`.
+/// Shows `dialog` over `parent` and waits for its answer.
 pub async fn confirmed(
     dialog: &adw::AlertDialog,
     parent: &impl IsA<gtk4::Widget>,
@@ -89,10 +77,7 @@ pub async fn confirmed(
 mod tests {
     use super::*;
 
-    /// On a window of its own, presented, with animations off (libadwaita then finishes them at
-    /// once, so nothing waits on a frame clock): the window hooks the alert it shows, once; a
-    /// press beside the alert's content closes it, one on its content or in a popover does not;
-    /// and closing it answers its cancel, as Escape does.
+    /// On a window of its own, presented, with animations off.
     #[test]
     #[ignore = "native GTK; run alone in an isolated display"]
     fn a_shown_dialog_closes_on_a_press_outside_it() {
@@ -148,7 +133,6 @@ mod tests {
             "a press in a popover of the dialog is not on the dimmed window"
         );
 
-        // What a press beside it does: close it, as Escape does.
         dialog.close();
         crate::testutil::settle(&ctx);
         assert_eq!(answer.borrow().as_deref(), Some("cancel"));
@@ -201,7 +185,7 @@ mod tests {
         crate::testutil::settle(&ctx);
         let focus = gtk4::prelude::GtkWindowExt::focus(&window).expect("dialog has initial focus");
         assert!(focus.is_ancestor(&dialog));
-        keyboard.tap(0xff1b, false); // Escape
+        keyboard.tap(0xff1b, false);
         crate::testutil::settle(&ctx);
         assert_eq!(answer.borrow().as_deref(), Some("cancel"));
         assert!(trigger.has_focus(), "focus returns to the trigger");

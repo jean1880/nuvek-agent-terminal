@@ -1,15 +1,3 @@
-//! One chat thread's backend: adapter + agent process + store + switching and handoff.
-//! Implements [`super::ChatBackend`].
-//!
-//! Everything runs on the GTK main thread. The session is shared as an `Rc`; every callback it
-//! hands out (process lines, process exit, approval envelopes, side-process results) holds a
-//! `Weak`, so dropping the session ends the process.
-//!
-//! No `RefCell` borrow is ever held across a call that can re-enter (the sink, an adapter call
-//! that emits, the process): the view may call straight back into the backend from the sink.
-//!
-//! Logging never includes prompt or frame bodies.
-
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -55,36 +43,23 @@ use crate::delegation::seam::{
 };
 use agent_core::delegation::ProcessGeneration;
 
-/// Process environment the adapter does not own: what the agent's profile adds (its env file)
-/// and what the app removes (`clear_env`, a launching agent session's markers).
+/// The process environment the agent's profile adds and the app removes.
 pub type LaunchEnv = AgentEnv;
 
-/// Everything a switch to another agent starts with. The window builds it from that agent's
-/// profile; this module does not know profiles.
+/// Everything a switch to another agent starts with.
 pub struct AgentLaunch {
     pub adapter: Box<dyn Adapter>,
-    /// The binary, resolved from the profile (absolute when detection found it).
     pub program: String,
-    /// The profile's own arguments.
     pub extra_args: Vec<String>,
-    /// The agent's configured default model, used when the switch names none.
     pub default_model: Option<String>,
-    /// The agent's configured default effort, used when the switch names none.
     pub default_effort: Option<String>,
     pub env: LaunchEnv,
-    /// The profile this launch moves the thread to (its id), when it is not the thread's own: the
-    /// window binds the thread to it once this process's session starts
-    /// ([`ChatSession::launched_profile`]), and never for another process.
     pub profile: Option<String>,
-    /// The model server the profile this was built from runs the agent on (`None`: its vendor),
-    /// as it was at launch ([`ChatSession::launched_server`]): whose usage limit the process hits.
     pub server: Option<agent_core::provider::ModelProvider>,
-    /// The profile this was built from is free to run (`config::profile_is_free`), as it was at
-    /// launch: the process's turns are stamped free.
     pub free: bool,
 }
 
-/// `Continued on <new model> (<old> was retired)`.
+/// Builds the notice that a thread continued on a replacement model.
 pub fn retired_notice(retired: &RetiredModel) -> String {
     format!(
         "Continued on {} ({} was retired)",
@@ -92,32 +67,24 @@ pub fn retired_notice(retired: &RetiredModel) -> String {
     )
 }
 
-/// A model its agent no longer offers, and where the thread goes instead.
+/// A model its agent no longer offers, and its replacement.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RetiredModel {
     pub model: String,
     pub replacement: Replacement,
 }
 
-/// Builds what another driver starts with (the window knows how; this module does not), on the
-/// profile a switch names (its id), or with `None` the thread's own for that driver. An `Err` is
-/// the reason the driver cannot be started (missing or switched off): the switch is refused with
-/// it and nothing changes.
+/// Builds what another driver starts with, or why it cannot be started.
 pub type AdapterFactory = Rc<dyn Fn(Driver, Option<&str>) -> Result<AgentLaunch, String>>;
 
-/// Another profile than the thread's own a switch moves it to (another model server, or the
-/// vendor from a server): always a new process continuing from a handoff, even on the same agent.
+/// Another profile that a switch moves a thread to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwitchTarget {
-    /// The profile's id, handed to the [`AdapterFactory`].
     pub profile: String,
-    /// What the thread's notice calls where it went (`Local Model Server on NAS`).
     pub label: String,
 }
 
-/// A process waiting for its provider key or delegation launch check: what was written to it meanwhile, in order,
-/// and the user messages behind those writes, as the user wrote them: a start that ends without
-/// a process (refused, failed to spawn, torn down) queues them again rather than dropping them.
+/// A process start waiting for its key or launch check, with the writes held for it.
 struct PendingStart {
     generation: u64,
     writes: Vec<String>,
@@ -140,8 +107,7 @@ fn delegation_redirect_names(spec: &SpawnSpec) -> Vec<String> {
     names.into_iter().collect()
 }
 
-/// The HOME a process launched with `env` set after `unset` sees: the last HOME it sets, else
-/// `inherited` (the app's) unless it unsets HOME.
+/// Returns the HOME a launched process sees.
 fn launch_home(
     env: &[(String, String)],
     unset: &[String],
@@ -158,15 +124,12 @@ fn launch_home(
         })
 }
 
-/// Room assumed for the user's next prompt when budgeting a handoff, in budget units.
 const HANDOFF_PROMPT_ALLOWANCE: usize = 2_048;
 
-/// The most open `show_image` calls a session remembers (an agent may run a few at once).
 const SHOW_IMAGE_CALLS_KEPT: usize = 16;
 
 struct State {
     model: Option<String>,
-    /// Reasoning effort of the running session (Claude `--effort`); `None` is the agent's own.
     effort: Option<String>,
     mode: Mode,
     running_turn: bool,
@@ -195,97 +158,52 @@ fn accepted_model_choice(driver: Driver, requested: Option<&str>, reported: &str
     alias.unwrap_or(reported).to_owned()
 }
 
-/// An open approval a rule can describe: the call, the working directory its rule is judged in,
-/// and the folder its card offered for "Allow for session" (pinned against a later re-resolve).
+/// An open approval a rule can describe, with its directory and offered folder.
 type PendingRule = (crate::always_allow::Action, Option<String>, Option<PathBuf>);
 
-/// How long a Claude tool approval waits before it is denied and its card expires.
 const DEFAULT_DEADLINE: Duration = Duration::from_secs(570);
 
-/// How long whoever asked for a control's answer itself waits for it.
 const REPLY_WAITS: Duration = Duration::from_secs(30);
 
 struct Inner {
-    /// Settings changes are adopted by a resumed Local generation at the next prompt boundary.
     pending_local_context:
         RefCell<Option<Result<agent_core::local_context::LocalLaunchContext, String>>>,
-    /// A pending Local context waits for this delegation root's sub-agents (said once).
     local_context_held: Cell<bool>,
     adapter: RefCell<Box<dyn Adapter>>,
     open: RefCell<OpenSession>,
-    /// Writes are queued to the store writer (never run on this thread); the reads that need
-    /// this session's own writes go through its barrier ([`StoreHandle::read`]).
     store: StoreHandle,
     thread: ThreadId,
     provider_thread: RefCell<ProviderThreadId>,
     sink: EnvelopeSink,
-    /// A start waiting for its provider key or delegation check, if any.
     starting: RefCell<Option<PendingStart>>,
     factory: RefCell<Option<AdapterFactory>>,
-    /// The profile the next [`Inner::switch`] moves the thread to ([`ChatSession::switch_to`]);
-    /// taken by that switch.
     switch_target: RefCell<Option<SwitchTarget>>,
-    /// The profile the installed agent was launched on by a switch ([`AgentLaunch::profile`]);
-    /// `None` for the thread's own. Replaced at every install, rollbacks included.
     launched_profile: RefCell<Option<String>>,
-    /// The model server the installed agent was launched on ([`AgentLaunch::server`]); replaced
-    /// at every install, rollbacks included.
     launched_server: RefCell<Option<agent_core::provider::ModelProvider>>,
-    /// The profile the installed agent was launched on is free to run ([`AgentLaunch::free`]):
-    /// its turns are stamped free. Replaced at every install, rollbacks included.
     launched_free: Cell<bool>,
     launch_env: RefCell<LaunchEnv>,
     proc: RefCell<Option<AgentProcess>>,
-    /// Holds back what of the streamed text could still be part of a secret ([`Self::emit_in`]).
     live: RefCell<LiveGate>,
     state: RefCell<State>,
-    /// A rendered, redacted handoff the new agent has not confirmed yet. Stored as
-    /// `Event::HandoffSeeded` too, so a restart re-arms it; spent only by a completed turn.
     pending_handoff: RefCell<Option<Handoff>>,
     answer_adopting: Cell<bool>,
-    /// The pending handoff went out with the prompt now running: not sent again unless that turn
-    /// ends without completing.
     handoff_in_flight: Cell<bool>,
-    /// Which turn the prompt carrying the handoff is in, while it is in flight
-    /// ([`handoff_turn_end`]).
     handoff_turn: Cell<HandoffTurn>,
-    /// The `result` being read ends a turn Claude ran itself for a finished background task
-    /// (`origin.kind` "task-notification"), not one a prompt of ours started.
     turn_from_task: Cell<bool>,
-    /// The agent a switch left, until the new one reports a session (see [`Previous`]).
     rollback: RefCell<Option<Previous>>,
-    /// The thread's model was retired by its agent: the next prompt first moves to this one.
     retired: RefCell<Option<RetiredModel>>,
-    /// The model the thread was last SET to (an alias where the agent has one), as opposed to the
-    /// resolved id its events report: what is stored and what retirement is judged on.
     selected: RefCell<Option<String>>,
     pending_model: RefCell<Option<PendingModel>>,
     ctl_seq: Cell<u64>,
-    /// Whoever asked for a control's answer itself, by its id: that answer goes only there. `None`
-    /// once it was given up on: what still comes is dropped, never shown to anyone else.
     control_replies: RefCell<HashMap<String, Option<crate::chat::ControlReply>>>,
-    /// Bumped on every (re)start and stop: callbacks of an older process are ignored.
     generation: Cell<u64>,
-    /// Deliberate teardown must not dispatch queued work from its closing envelopes.
     stopping: Cell<bool>,
-    /// Retirement can switch agents while dispatching; that switch must not pop another prompt.
     dispatching_queue: Cell<bool>,
-    /// Nested envelopes finish reaching the view before a queued prompt can start.
     delivering: Cell<bool>,
     queued_dispatch_pending: Cell<bool>,
-    /// Bumped when the adapter is replaced (a switch to another agent, a rollback); unlike
-    /// `generation`, a restart of the same agent keeps it. A side process (agy's usage or model
-    /// list) that finishes after a switch is answered with an error, never fed to the new agent.
     adapter_epoch: Cell<u64>,
-    /// The mode the user last chose. The running mode can differ (agy cannot
-    /// ask), and a switch to an agent that can honour it goes back to it.
     wanted_mode: Cell<Mode>,
-    /// The user's last choice other than [`Mode::Bypass`]: what is stored, and what a switch to
-    /// another agent goes back to, since dangerous permissive mode never outlives its agent.
     safe_mode: Cell<Mode>,
-    /// Open Claude and Codex approvals a rule can describe: the call and the working directory
-    /// its rule is judged in (`None`: relative paths never resolve), by request id, so "Allow for
-    /// session" / "Always allow" can record it.
     pending_rules: RefCell<HashMap<String, PendingRule>>,
     local_mcp_proposals: RefCell<
         HashMap<
@@ -297,249 +215,112 @@ struct Inner {
             ),
         >,
     >,
-    /// This thread's session rules, each tagged with its agent; kept through a same-agent
-    /// restart, cleared by a cross-agent switch.
     session_rules: crate::tool_policy::SessionRules,
-    /// The Always rules ([`crate::always_allow::path`]), cached and re-read when the file
-    /// changes; `None` offers no "Always".
     saved_rules: RefCell<Option<crate::always_allow::StoreCache>>,
-    /// The unusable-rules-file notice was already shown in this thread.
     rules_blocked_noticed: Cell<bool>,
-    /// Queued user prompts submitted while a turn is already running.
     queued_prompts: RefCell<std::collections::VecDeque<QueuedPrompt>>,
-    /// Already published input held when a startup retry waits for root rebinding. Its text
-    /// already includes any handoff, so it must not enter the ordinary prompt builder again.
     held_retries: RefCell<std::collections::VecDeque<Sent>>,
     launch_facts: RefCell<Option<DelegationLaunchFacts>>,
     weak_self: RefCell<Option<std::rc::Weak<Inner>>>,
     prompt_in_flight: Cell<bool>,
-    /// Schedule id of the active scheduled-prompt turn, if any.
     active_schedule: RefCell<Option<String>>,
-    /// Schedule ids interrupted by Stop, preserved until taken by the scheduler.
     stopped_schedules: RefCell<Vec<String>>,
-    /// Last step index enriched with thinking from Antigravity transcript, avoiding repeated disk reads,
-    /// and whether that read was an image read's final one ([`AgyEnrichJob::media`]).
     last_enriched_step: Cell<Option<(u64, bool)>>,
-    /// A new Codex thread id and its provider thread, not stored until a turn on it produces an
-    /// item or completes: Codex has no rollout before that, so a stored id could not be resumed.
     provisional_native: RefCell<Option<(ProviderThreadId, String)>>,
-    /// The process generation whose agy transcript read is in flight (off the main thread).
-    /// Lines that arrive meanwhile wait in `agy_hold`, so the adapter still sees them in order.
     agy_reading: Cell<Option<u64>>,
     agy_hold: RefCell<std::collections::VecDeque<(String, bool)>>,
-    /// The bytes of the lines in `agy_hold`, bounded by [`AGY_HOLD_BYTES`].
     agy_hold_bytes: Cell<usize>,
-    /// The step the read in flight is for, with the read's ticket: whichever of its answer, its
-    /// deadline or a full hold comes first takes it, and the others find nothing to do.
     agy_job: RefCell<Option<(u64, AgyEnrichJob)>>,
     agy_ticket: Cell<u64>,
-    /// Reads still running on a worker, answered in time or not. At [`AGY_MAX_READS`] no more
-    /// are started, so a wedged disk cannot fill the blocking pool or delay every step.
     agy_reads: Cell<u32>,
     agy_reader: RefCell<AgyReader>,
     agy_deadline: Cell<Duration>,
-    /// An exit that arrived during that read; handled once the held lines are in.
     agy_deferred_exit: Cell<Option<(u64, Option<i32>)>>,
-    /// How long a Claude permission request may wait before it is denied. Injectable for tests.
     approval_deadline: Cell<Duration>,
-    /// Claude's `--thinking-display summarized` for the running process.
     thinking: ThinkingFlag,
-    /// User input written before Claude's init, retained only for the thinking-flag retry.
     pre_init_prompts: RefCell<Vec<Sent>>,
-    /// Tool images shown in the running turn ([`agent_core::attachment::MAX_PER_TURN`]): a
-    /// count of its own for each turn, so an image stored late counts in the turn it came in.
     turn_images: RefCell<Rc<Cell<usize>>>,
-    /// The open calls to our own `show_image`, by item id, oldest first: where the images such
-    /// a call shows go ([`ChatSession::show_agent_images`]).
     show_image_calls: RefCell<std::collections::VecDeque<String>>,
-    /// Each top-level reply's text while it is open, for the local images it names.
     reply_texts: RefCell<std::collections::HashMap<String, String>>,
-    /// Queued messages with images the user was told this agent cannot take, so it is said once.
     image_waits_told: RefCell<std::collections::HashSet<String>>,
-    /// Open Codex permission requests, by request id: what the answer may be (see
-    /// [`Inner::gate_codex_permissions`]). Never a rule.
     codex_permissions: RefCell<HashMap<String, PermissionCard>>,
-    /// What Codex was allowed for its session (`scope: "session"`), said plainly; held by the
-    /// app-server process, so forgotten when it ends.
     codex_grants: RefCell<Vec<String>>,
-    /// Codex permission cards whose targets are being checked on disk (`hold_codex_permissions`).
     held_permissions: RefCell<HashSet<String>>,
-    /// Requests the app is answering itself before their card is out
-    /// ([`Inner::answer_before_shown`]): what is emitted about each meanwhile, held back.
     unseen: RefCell<HashMap<String, Vec<Envelope>>>,
-    /// Tests only: every card answered before it was shown, as it would have been emitted.
     #[cfg(test)]
     answered_unseen: RefCell<Vec<Envelope>>,
-    /// A Codex permission card shown again under a new id: adapter id → the id shown.
     codex_shown: RefCell<HashMap<String, String>>,
-    /// Where session grants let Codex write (resolved), for later rename checks.
     codex_grant_paths: RefCell<Vec<PathBuf>>,
-    /// Where this turn's grants let Codex write (resolved); cleared when the turn ends.
     codex_turn_grant_paths: RefCell<Vec<PathBuf>>,
-    /// What the current turn said, for the quick replies offered when it completes.
     reply_turn: RefCell<reply_questions::ReplyTurn>,
-    // ---- delegation ----
-    /// A bound root's or a supervised child's delegation hooks.
     hooks: Option<Rc<dyn DelegationHooks>>,
-    /// A supervised child's gate, publication boundary and fixed task mode.
     child: Option<ChildPolicy>,
-    /// The child's sandboxed commands were withdrawn from its adapter (for good).
     sandbox_withdrawn: Cell<bool>,
-    /// The contract's process generation: bumped only when a process starts (unlike
-    /// `generation`, which a stop bumps too).
     process_generation: Cell<u64>,
-    /// The last process generation closed out (`process_stopping` runs once per generation).
     stopped_generation: Cell<u64>,
-    /// Every started generation's exit watch, dropped only once it reports `Exited`.
     watches: RefCell<Vec<(u64, ExitWatch)>>,
-    /// A rebind stopped the process: nothing starts one until `rebind_start`.
     rebinding: Cell<bool>,
-    /// Why agy runs in dangerous permissive mode whatever the chosen mode; `None` for other
-    /// agents. Worked out again at every start (`launch_spec`).
     forced: RefCell<Option<String>>,
-    /// The view has been told `forced` once: the first launch always says it, so a reopened
-    /// thread whose stored history was forced is unlocked when its agent is not.
     forced_told: Cell<bool>,
-    /// Restarts made in a row after the agent exited on its own with a failure; reset once a
-    /// started agent reports its session.
     crash_restarts: Cell<u32>,
-    /// This process was interrupted (agy exits after one): its exit is not a crash.
     interrupted: Cell<bool>,
-    /// The native id of the running turn (Codex), which a delegated steer is pinned to.
     native_turn: RefCell<Option<String>>,
-    /// Open approval requests by the id the view knows them by, so revocation can end them.
     open_approvals: RefCell<Vec<String>>,
-    /// Original tool/input for a final authority check immediately before answering a card.
     approval_inputs: RefCell<HashMap<String, (String, serde_json::Value)>>,
-    /// Requests a child's gate let through only as a card with no grant (`AskOnly`).
     ask_only: RefCell<HashSet<String>>,
-    /// The worker this session is (a root principal or a child), named by the supervisor; the
-    /// recipient of every delegated message it is given.
     worker: RefCell<Option<agent_core::delegation::WorkerId>>,
-    /// This launch consumed a prepared binding; same-name user MCP servers confer no trust.
     bound_generation: Cell<bool>,
-    /// The process generation a binding was taken for whose process has not spawned yet. A
-    /// start that ends without one releases the binding (`DelegationHooks::launch_abandoned`).
     unspawned_binding: Cell<Option<u64>>,
-    /// Set while a busy switch or restart stops the process and carries its unfinished task to
-    /// the next one itself (the handoff and the continuation): a message still waiting in a
-    /// start that never spawned is part of that task, so it is not also queued again.
     carrying_task: Cell<bool>,
-    /// The stored messages such a switch took over, held until its continuation is sent (they
-    /// are in the transcript its handoff carries). A switch that sends none (it rolled back, or
-    /// the replacement is not running) queues them again.
     carried_unsent: RefCell<Vec<QueuedPrompt>>,
-    /// Set while a switch waits, off the main thread, for the store writer before it reads the
-    /// thread to hand it on ([`Inner::with_thread_handoff`]): prompts queue for the new process
-    /// meanwhile, and neither a wake nor a suspension cuts in.
     switch_reading: Cell<bool>,
-    /// Bumped by every switch and every stop: a read finishing under an older value is
-    /// overtaken and goes no further.
     switch_serial: Cell<u64>,
-    /// The agent the waiting switch goes to.
     switch_to: Cell<Option<Driver>>,
-    /// A waiting switch was dropped with messages queued for its new agent
-    /// (`QueuedPrompt::for_switch`): the queue is held, with a notice, until the user writes
-    /// again or takes them back, so they never go to the old agent unasked.
     switch_held: Cell<bool>,
-    /// The thread is closing ([`ChatSession::shutdown`]): a switch it drops says nothing.
     closing: Cell<bool>,
-    /// Bumped by every rollback of a switch's new agent to the old one (`roll_back`).
     rollbacks: Cell<u64>,
-    /// A switch installed its new agent, which has not reported that it started (no session
-    /// or turn yet): what was written for it may go to it, and stays marked until it starts.
     switch_confirming: Cell<Option<Driver>>,
-    /// That agent rolled back before it started: the marked messages are held, with a notice,
-    /// once they are back in the queue ([`Inner::announce_failed_switch`]).
     switch_failed: Cell<Option<Driver>>,
-    /// The current process generation is up: its adapter accepted the handshake's answer
-    /// ([`Adapter::handshake_answered`]), or it reported its session or started a turn.
-    /// Presentation only (reset by every start).
     reported: Cell<bool>,
-    /// The [`crate::chat::Lifecycle`] last given to `lifecycle_listener`.
     lifecycle_told: Cell<crate::chat::Lifecycle>,
-    /// Told whenever the lifecycle changes, with or without an envelope (a silent handshake
-    /// answer, a suspension). Set by the window; it must not call back into the session
-    /// synchronously.
     lifecycle_listener: RefCell<Option<crate::chat::LifecycleListener>>,
-    /// The running process has taken a prompt (reset by every start).
     prompted: Cell<bool>,
-    /// The user stopped this root: no usage-limit continuation or scheduled run starts until
-    /// the user speaks again.
     stopped_by_user: Cell<bool>,
-    /// The start generation whose process reported its native session (`Event::SessionStarted`):
-    /// a Codex prompt to that live process is written at once, never held in the adapter's own
-    /// queue. Cleared by every start and every teardown.
     provider_session_up: Cell<Option<u64>>,
-    /// The window waits for this thread's usage limit to reset (`continue_after_limit`): only
-    /// the continuation starts a turn meanwhile. Cleared by the window
-    /// (which ends its wait once a switch's new agent is up) and by the agent working again
-    /// ([`agent_core::limit_wait::limit_over`]); never by a switch alone, which may roll back.
     limit_waiting: Cell<bool>,
-    /// The continuation a busy switch owes its task ([`SwitchContinuation`]).
     switch_continuation: RefCell<Option<SwitchContinuation>>,
-    /// Bumped by every switch: a continuation an older switch armed is never sent.
     switch_revision: Cell<u64>,
-    /// A delegation root's rebind is about to stop the running turn for a switch
-    /// ([`ChatSession::note_switch_interrupts_turn`]): the switch that follows continues it, though
-    /// no turn runs by then. Taken by the next switch; a turn that ends on its own clears it.
     switch_interrupted: Cell<bool>,
-    /// The next switch to this agent continues the thread though no turn runs: "Continue in" after
-    /// a usage limit ([`ChatSession::continue_after_switch_to`]). Taken by the next switch.
     continue_on_switch_to: Cell<Option<(Driver, u64)>>,
-    /// Bumped by every "Continue in", which it names.
     continue_armed: Cell<u64>,
-    /// Bumped whenever the agent works again on its own ([`ChatSession::work_epoch`]).
     work_epoch: Cell<u64>,
-    /// The folder on another machine this thread's agent runs in, through `ssh`: fixed for the
-    /// session's life. `None`: a local thread.
     remote: Option<RemoteLaunch>,
-    /// Asked before every remote process: is its machine still listed.
     host_check: Option<HostCheck>,
-    /// The last lines the current remote `ssh` wrote to standard error (bounded, raw; redacted
-    /// when read), for why it failed.
     remote_stderr: RefCell<std::collections::VecDeque<String>>,
-    /// The last remote `ssh` stopped at something only a person can answer (a host key, a
-    /// password): taken once by the window, which offers a terminal page there.
     remote_needs_terminal: Cell<bool>,
-    /// Codex permission requests of a remote session, which can only be denied: an Allow sent
-    /// for one is answered Deny.
     remote_deny_only: RefCell<HashSet<String>>,
-    /// The thread has said that its remote agent reported dangerous permissive mode and was put
-    /// back in a safe one ([`REMOTE_BYPASS_REPORTED`]): said once a session.
     remote_bypass_told: Cell<bool>,
 }
 
-/// What a thread on another machine starts its agent with: the folder there and what the probe
-/// found (the CLI's absolute path and a login shell's `PATH`). Every process of the session is
-/// [`agent_core::remote::ssh_chat_argv`] of these, with nothing of this machine's environment,
-/// profile or delegation binding.
+/// What a thread on another machine starts its agent with.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteLaunch {
     pub folder: agent_core::remote::RemoteFolder,
     pub probe: agent_core::remote::RemoteProbe,
 }
 
-/// Whether a machine may be reached now: `Ok` while it is listed in Settings
-/// ([`agent_core::remote::listed`]), else why not. Asked before every process of a remote
-/// session (its first, a crash restart, an idle resume, a mode or model respawn), so removing a
-/// machine stops every later connection to it.
+/// Checks whether a machine may be reached now.
 pub type HostCheck = Rc<dyn Fn(&str) -> Result<(), String>>;
 
-/// The most of a remote session's `ssh` standard error kept, in lines and bytes a line: what
-/// says why ssh failed (a host key, a refused login), read once it exits.
 const REMOTE_STDERR_LINES: usize = 20;
 const REMOTE_STDERR_LINE_BYTES: usize = 512;
 
 #[cfg(test)]
 thread_local! {
-    /// The `ssh` a test's remote session runs in place of the real one (a recording fake), so
-    /// no test ever connects anywhere. Each test runs on its own thread.
     static TEST_SSH: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
-/// The program a remote session's `ssh` runs: `ssh` on `PATH`, or a test's fake. A test that
-/// set none gets `false`, which exits at once: no test can reach a real `ssh` by mistake.
+/// Returns the program a remote session's `ssh` runs.
 fn ssh_program() -> String {
     #[cfg(test)]
     {
@@ -553,12 +334,7 @@ fn ssh_program() -> String {
     }
 }
 
-/// A remote session's process: the local `ssh` running the adapter's `argv` there
-/// ([`agent_core::remote::ssh_chat_argv`], the probed CLI in place of the program), in the app's
-/// own environment minus `unset` (the configured `clear_env`) and every variable the app keeps
-/// from agents, plus nothing: no profile env file, no model provider, no key file, no approval
-/// socket, no delegation binding. No local working directory: the folder is the remote `cd`. An
-/// argv that cannot be built is empty, which refuses the spawn.
+/// Builds the process spec of a remote session's `ssh`.
 fn remote_spec(remote: &RemoteLaunch, argv: &[String], unset: &[String]) -> SpawnSpec {
     let args = argv.get(1..).unwrap_or_default();
     let argv = match agent_core::remote::ssh_chat_argv(&remote.folder, &remote.probe, args) {
@@ -590,8 +366,7 @@ fn remote_spec(remote: &RemoteLaunch, argv: &[String], unset: &[String]) -> Spaw
     }
 }
 
-/// Which value of `event` a remote agent reported that could not go on its command line again
-/// ([`agent_core::remote::plain_arg`]): a session id or a model.
+/// Returns which reported value could not go on a command line again.
 fn remote_unplain_field(event: &Event) -> Option<&'static str> {
     let plain = agent_core::remote::plain_arg;
     match event {
@@ -611,25 +386,19 @@ fn remote_unplain_field(event: &Event) -> Option<&'static str> {
     }
 }
 
-/// Why a thread on another machine refuses a switch to another agent or profile.
 pub(crate) const REMOTE_SWITCH_REFUSED: &str = "A thread on another machine keeps its agent: \
     start a new thread there for another agent.";
 
-/// Why a thread on another machine refuses dangerous permissive mode.
 pub(crate) const REMOTE_NO_BYPASS: &str = "Dangerous permissive mode is not available for a \
     thread on another machine: its approval cards are the only check on what it does there.";
 
-/// Said once when an agent on another machine reports it entered dangerous permissive mode on its
-/// own (its own settings there, say): the thread keeps a safe mode and tells the agent so.
 pub(crate) const REMOTE_BYPASS_REPORTED: &str = "The agent on the other machine reported \
     dangerous permissive mode; this thread keeps a safe mode there and asked the agent to return \
     to it.";
 
-/// The warning on a Codex permission card from another machine.
 const REMOTE_PERMISSIONS: &str = "Codex asks for these permissions on another machine, where \
     this app cannot check what they reach, so they can only be denied.";
 
-/// Said, not stored, in place of an image an agent on another machine viewed from a file.
 const REMOTE_TOOL_IMAGE: &str = "The agent viewed an image file on the other machine; it is not \
     shown here, since the file is there.";
 
@@ -639,68 +408,42 @@ pub(crate) fn set_test_ssh(program: &str) {
     TEST_SSH.with(|ssh| *ssh.borrow_mut() = Some(program.to_owned()));
 }
 
-/// The one continuation a busy switch sends its new process, once two things are true, in
-/// either order: the handoff is prepared (the switch read the thread and made the new process its
-/// own) and nothing holds the process any more (no delegation rebind, or `rebind_start` ran).
-/// Whichever comes second sends it, once. A later switch drops it, and a turn that ends on its
-/// own before the handoff is prepared drops it too (nothing is left to continue).
+/// The continuation a busy switch sends its new process once it is ready.
 struct SwitchContinuation {
-    /// The switch it belongs to (`switch_revision`).
     revision: u64,
-    /// The agent it continues on.
     driver: Driver,
     prepared: bool,
     ready: bool,
 }
 
-/// What the session decided about one Codex permission request, keyed by the id the view knows
-/// it by.
+/// What the session decided about one Codex permission request.
 #[derive(Debug, Clone)]
 struct PermissionCard {
-    /// The adapter's request id (the card's own id, unless it was shown again).
     wire: String,
-    /// The card as the adapter sent it, before any narrowing: what is checked again.
     original: Envelope,
-    /// What the disk check found when the card was shown; an answer is sent only if a fresh
-    /// check finds the same.
     verdict: codex_policy::Verdict,
-    /// An answer is being checked again.
     checking: bool,
-    /// How many times the card was shown again.
     round: u32,
-    /// Allow (this turn) may be sent: the card showed the request exactly.
     allow: bool,
-    /// Allow for session may be sent: nothing it reaches is too broad or sensitive.
     session_allowed: bool,
-    /// Why Allow for session is not offered, when it is not.
     warning: Option<String>,
-    /// What the request grants, for the session-grant notice.
     summary: String,
 }
 
-/// Whether the running Claude process got `--thinking-display summarized`, and how it took it.
-/// The flag is hidden, so a CLI that refuses it at start is retried once without it.
+/// Whether the Claude process got `--thinking-display summarized`.
 #[derive(Default)]
 struct ThinkingFlag {
-    /// The running process was started with the flag.
     passed: Cell<bool>,
-    /// It said on stderr that it does not take the flag.
     refused: Cell<bool>,
-    /// The one retry without the flag was spent: this thread never passes it again.
     retried: Cell<bool>,
-    /// The running process sent its `init`: it started, so a later exit is not the CLI refusing
-    /// the flag at start.
     init_seen: Cell<bool>,
 }
 
 struct QueuedPrompt {
     item_id: String,
     text: String,
-    /// The images sent with it; they wait with it, and go back to the composer with it.
     images: Vec<PromptImage>,
     stored: bool,
-    /// Written while a switch waited to read the thread: meant for its new agent, so held if
-    /// the switch does not go ahead ([`Inner::hold_for_switch`]).
     for_switch: bool,
 }
 
@@ -710,8 +453,7 @@ struct Sent {
     images: Vec<PromptImage>,
 }
 
-/// The session's machinery at work ([`Inner::work_in_flight`]), with the words each check
-/// that waits for it uses.
+/// The session's machinery at work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InFlight {
     Starting,
@@ -762,8 +504,7 @@ impl Drop for ScopedFlag<'_> {
     }
 }
 
-/// Whether `mode` is no wider than a supervised child's fixed task mode `ceiling`: Plan, then
-/// Ask, then Accept edits. Dangerous permissive mode is never within any child's.
+/// Returns whether `mode` is no wider than a child's task mode `ceiling`.
 fn mode_within(mode: Mode, ceiling: Mode) -> bool {
     fn rank(mode: Mode) -> u8 {
         match mode {
@@ -776,7 +517,6 @@ fn mode_within(mode: Mode, ceiling: Mode) -> bool {
     mode != Mode::Bypass && rank(mode) <= rank(ceiling)
 }
 
-/// agy runs in dangerous permissive mode only: the app binds it no approval hook.
 const AGY_PERMISSIVE_NOTICE: &str =
     "It runs in dangerous permissive mode: it runs commands and edits \
                               files without asking you first, whatever mode you choose, and the \
@@ -784,16 +524,14 @@ const AGY_PERMISSIVE_NOTICE: &str =
 
 pub(crate) const AGY_PERMISSIVE_ONLY: &str = "Antigravity runs only in dangerous permissive mode";
 
-/// The notice for agy: it never asks before acting.
+/// Returns the notice that agy acts without asking.
 fn agy_permissive_text() -> String {
     format!("Antigravity cannot ask you before acting. {AGY_PERMISSIVE_NOTICE}")
 }
 
-/// The most of a streaming reply kept to find the images its markdown names; an image named
-/// past it stays text.
 const REPLY_IMAGE_SCAN_BYTES: usize = 512 * 1024;
 
-/// Appends as much of `more` as keeps `head` within [`REPLY_IMAGE_SCAN_BYTES`].
+/// Appends as much of `more` as fits within the image scan limit.
 fn keep_reply_head(head: &mut String, more: &str) {
     let room = REPLY_IMAGE_SCAN_BYTES.saturating_sub(head.len());
     head.push_str(agent_core::text::truncate_bytes(more, room));
@@ -804,14 +542,10 @@ struct AgyEnrichJob {
     val: serde_json::Value,
     conv_id: String,
     step_index: u64,
-    /// The finished step may be an image read (a file read with no output on stdout): its result,
-    /// and the image agy gave its model, are only in the transcript, written about when the
-    /// step finishes, so the read waits briefly for it ([`AGY_MEDIA_WAITS`]).
     media: bool,
 }
 
-/// Whether an agy `step_update` is a finished file read stdout gave no output for, as an image
-/// read is (live, 2026-11-14: a text read says `42 lines, 6631 bytes`). Pure.
+/// Returns whether an agy `step_update` is a finished file read with no output.
 fn agy_may_be_image_read(step: &serde_json::Map<String, serde_json::Value>) -> bool {
     let info = step.get("tool_info");
     let name = step
@@ -825,22 +559,15 @@ fn agy_may_be_image_read(step: &serde_json::Map<String, serde_json::Value>) -> b
             .is_none_or(serde_json::Value::is_null)
 }
 
-/// How many times, [`AGY_MEDIA_WAIT`] apart, an image read's transcript is read again for its
-/// result's `media` line before the step is shown without an image.
 const AGY_MEDIA_WAITS: u32 = 5;
 const AGY_MEDIA_WAIT: std::time::Duration = std::time::Duration::from_millis(100);
 
-/// How long output waits for a transcript read before it is shown without what the transcript
-/// adds. Well past a slow read plus the media waits; an exit held behind reads waits at most
-/// [`AGY_MAX_READS`] of these.
 const AGY_READ_DEADLINE: Duration = Duration::from_secs(3);
-/// The most lines, and bytes of them, held behind one read; past either the read is given up
-/// and everything held is shown. No line is dropped.
 const AGY_HOLD_LINES: usize = 1024;
 const AGY_HOLD_BYTES: usize = 8 * 1024 * 1024;
 const AGY_MAX_READS: u32 = 2;
 
-/// [`agy_transcript::read_step`], replaceable so a test can make a read late or never answer.
+/// The reader of an agy transcript step.
 type AgyReader =
     std::sync::Arc<dyn Fn(&std::path::Path, &str, u64) -> agy_transcript::StepRecord + Send + Sync>;
 
@@ -849,12 +576,9 @@ pub struct ChatSession {
     inner: Rc<Inner>,
 }
 
-/// The store a session writes through, and the thread's active provider thread when its caller
-/// has already read it (off the main thread, after the store writer's barrier).
+/// The store a session writes through.
 pub struct SessionStore {
     pub handle: StoreHandle,
-    /// `Some(None)`: the thread has none yet (one is created). `None`: not read; the session
-    /// reads it itself, behind the barrier.
     pub provider: Option<Option<ProviderThreadId>>,
 }
 
@@ -873,21 +597,16 @@ impl From<Rc<Store>> for SessionStore {
     }
 }
 
-/// Where an agent's `show_image` call came in, taken before its files are read: another run or
-/// turn may have begun by the time they are ([`ChatSession::show_agent_images`]).
+/// Where an agent's `show_image` call came in.
 pub struct ShownFrom {
-    /// The item the call's invocation key names.
     exact: Option<String>,
-    /// The call's item as far as it was known then.
     item: Option<String>,
     scope: Option<agent_core::delegation::scope::Scope>,
-    /// The count of the turn it came in.
     used: Rc<Cell<usize>>,
 }
 
 impl ChatSession {
-    /// Where a `show_image` call arriving now belongs; `exact`: the item its invocation key
-    /// names.
+    /// Returns where a `show_image` call arriving now belongs.
     pub fn shown_from(&self, exact: Option<String>) -> ShownFrom {
         ShownFrom {
             item: self.inner.show_image_item(exact.clone()),
@@ -897,13 +616,7 @@ impl ChatSession {
         }
     }
 
-    /// Shows images an agent's `show_image` call read (already stored) on that call's own tool
-    /// item, persisted as [`Event::Attachments`]: the item its invocation key names when that is
-    /// an open `show_image` call, else the newest open one
-    /// ([`agent_core::delegation::correlation::show_image_item`]); once another run or turn has
-    /// begun, only the item known when the call came in, in the run it came in. They count
-    /// toward that turn's [`agent_core::attachment::MAX_PER_TURN`]; returns how many (the first
-    /// ones) were shown, or why none could be when there is no call to show them on.
+    /// Shows the images an agent's `show_image` call read on its tool item.
     pub fn show_agent_images(
         &self,
         from: ShownFrom,
@@ -913,7 +626,6 @@ impl ChatSession {
         let inner = &self.inner;
         let same_turn = Rc::ptr_eq(&from.used, &inner.turn_images.borrow())
             && inner.child_scope() == from.scope;
-        // The call's item may have been announced only while its files were read.
         let now = same_turn
             .then(|| inner.show_image_item(from.exact))
             .flatten();
@@ -935,9 +647,6 @@ impl ChatSession {
     }
 
     /// Starts the agent process and returns the live session.
-    ///
-    /// - The store's active provider thread for `thread` is used, or created from the adapter's
-    ///   driver and `open.model` when there is none.
     #[cfg(test)]
     pub fn new(
         adapter: Box<dyn Adapter>,
@@ -949,7 +658,7 @@ impl ChatSession {
         Self::with_env(adapter, open, store, thread, sink, LaunchEnv::default())
     }
 
-    /// [`Self::new`] with the profile's environment applied to every process it starts.
+    /// Builds a session with the profile's environment applied.
     #[cfg(test)]
     pub fn with_env(
         adapter: Box<dyn Adapter>,
@@ -970,12 +679,8 @@ impl ChatSession {
         )
     }
 
-    /// A thread on another machine: its agent runs there through `ssh`
-    /// ([`RemoteLaunch`]). No approval socket, no delegation hooks, no environment of this
-    /// machine's but `env.unset` (what the local `ssh` must not inherit). Claude and Codex only:
-    /// any other agent is refused with its reason, and nothing starts. `listed` is asked before
-    /// every process: a machine no longer listed is refused, never connected to.
-    #[allow(clippy::too_many_arguments)] // the session's parts, plus where and whether to go
+    /// Starts a session whose agent runs on another machine through `ssh`.
+    #[allow(clippy::too_many_arguments)]
     pub fn remote(
         adapter: Box<dyn Adapter>,
         open: OpenSession,
@@ -998,8 +703,7 @@ impl ChatSession {
         )
     }
 
-    /// Takes whether the last remote `ssh` stopped at a host key or a login only a terminal page
-    /// there can answer, with the machine and folder to open one on.
+    /// Takes whether the last remote `ssh` stopped at a prompt only a terminal can answer.
     pub fn take_remote_needs_terminal(&self) -> Option<(String, String)> {
         let remote = self.inner.remote.as_ref()?;
         self.inner.remote_needs_terminal.replace(false).then(|| {
@@ -1015,8 +719,8 @@ impl ChatSession {
         self.inner.remote.is_some()
     }
 
-    /// [`Self::with_env`] with delegation options installed before the first process starts.
-    #[allow(clippy::too_many_arguments)] // `with_env`'s seven, plus the options
+    /// Builds a session with delegation options installed.
+    #[allow(clippy::too_many_arguments)]
     fn build(
         adapter: Box<dyn Adapter>,
         open: OpenSession,
@@ -1029,8 +733,8 @@ impl ChatSession {
         Self::build_with(adapter, open, store, thread, sink, env, opts, None)
     }
 
-    /// [`Self::build`], on another machine when `remote` is given.
-    #[allow(clippy::too_many_arguments)] // `build`'s eight, plus the remote folder
+    /// Builds a session, on another machine when `remote` is given.
+    #[allow(clippy::too_many_arguments)]
     fn build_with(
         mut adapter: Box<dyn Adapter>,
         mut open: OpenSession,
@@ -1050,21 +754,15 @@ impl ChatSession {
             provider: known_provider,
         } = store;
         let driver = adapter.driver();
-        // A remote agent's refusal (agy, the Local agent) stops it here, before any process.
         let remote_refused = remote
             .as_ref()
             .and_then(|_| agent_core::remote::chat_cli(driver).err());
         if remote.is_some() {
-            // Sub-agents run on this machine: a remote thread is never a delegation root.
             opts.hooks = None;
             opts.child = None;
-            // The adapter's cwd would reach Codex's requests as a path there: the process
-            // starts in the folder instead (`cd --` in its command line).
             open.cwd = String::new();
         }
         if let Some(child) = &opts.child {
-            // A child requests a child's policies, starts in no mode wider than its task's, and
-            // its supported tool requests are judged by its gate first.
             adapter.supervise_as_child();
             if let Some(sandbox) = &child.sandboxed {
                 adapter.sandbox_child_commands(sandbox.commands);
@@ -1073,13 +771,9 @@ impl ChatSession {
                 open.mode = child.mode;
             }
         }
-        // No process starts in dangerous permissive mode, whatever asked for it (a stored
-        // choice, a fork, a profile default): it is only ever entered by the user, in-session.
         let wanted_mode = open.mode.session_safe();
         let hookless_agy = driver == Driver::Agy;
         open.mode = wanted_mode;
-        // Read by the caller off the main thread, after the writer's barrier, when it could;
-        // else here (behind the same barrier).
         let active = match known_provider {
             Some(known) => Ok(known),
             None => store
@@ -1088,7 +782,6 @@ impl ChatSession {
         };
         let provider_thread = match active {
             Ok(Some(p)) => p,
-            // Never a second provider thread for a thread whose own could not be read.
             Err(agent_kit::store::StoreError::Behind) => {
                 warn!("the store is behind; this session's events are stored without its agent");
                 String::new()
@@ -1245,11 +938,8 @@ impl ChatSession {
         });
         *inner.weak_self.borrow_mut() = Some(Rc::downgrade(&inner));
         if remote_refused.is_some() {
-            // Said by `start_process`, which refuses it at every start.
             warn!("a thread on another machine refused its agent");
         }
-        // Hookless agy runs forced into dangerous permissive mode: said every time the thread
-        // opens on it, whatever its mode, since nothing asks before it acts.
         if hookless_agy {
             inner.agy_permissive_notice();
         }
@@ -1257,14 +947,12 @@ impl ChatSession {
         Rc::new(Self { inner })
     }
 
-    /// Lets `switch` build an adapter for the other driver (needed for `CreateWithHandoff`).
+    /// Sets the factory that builds an adapter for another driver.
     pub fn set_adapter_factory(&self, factory: AdapterFactory) {
         *self.inner.factory.borrow_mut() = Some(factory);
     }
 
-    /// Switches to `driver` on `target`'s profile: as [`ChatBackend::switch`], but always onto a
-    /// new process on that profile continuing from a handoff, even on the same agent. Rolled back
-    /// to the thread's own profile if it never starts.
+    /// Switches to a driver on a target's profile through a new process.
     pub fn switch_to(
         &self,
         driver: Driver,
@@ -1281,28 +969,22 @@ impl ChatSession {
         self.inner.switch(driver, model, effort);
     }
 
-    /// The profile the running agent was launched on by a switch, `None` for the thread's own:
-    /// what a staged profile is committed against, so a process that never started on it (a
-    /// refused move, a restart of the old agent) cannot bind the thread to it.
+    /// Returns the profile the running agent was launched on by a switch.
     pub fn launched_profile(&self) -> Option<String> {
         self.inner.launched_profile.borrow().clone()
     }
 
-    /// The model server the installed agent was launched on (`None`: its vendor), from the
-    /// profile it was launched with, whatever Settings say of that profile since: whose usage
-    /// limit it hits. A restart of the same agent keeps it, as it keeps the launch.
+    /// Returns the model server the installed agent was launched on.
     pub fn launched_server(&self) -> Option<agent_core::provider::ModelProvider> {
         self.inner.launched_server.borrow().clone()
     }
 
-    /// The model server the first process was launched on (the window's own start, not a
-    /// switch's [`AgentLaunch`]): see [`Self::launched_server`].
+    /// Sets the model server the first process was launched on.
     pub fn set_launched_server(&self, server: Option<agent_core::provider::ModelProvider>) {
         *self.inner.launched_server.borrow_mut() = server;
     }
 
-    /// Whether the profile the first process was launched on is free to run (the window's own
-    /// start, or a delegated worker's): see [`AgentLaunch::free`].
+    /// Sets whether the profile the first process was launched on is free to run.
     pub fn set_launched_free(&self, free: bool) {
         self.inner.launched_free.set(free);
     }
@@ -1316,7 +998,6 @@ impl ChatSession {
         &self,
         context: Result<agent_core::local_context::LocalLaunchContext, String>,
     ) {
-        // A delegated child's context is the snapshot it was spawned with (no user MCP server).
         if self.inner.adapter.borrow().driver() != Driver::Local || self.inner.child.is_some() {
             return;
         }
@@ -1341,10 +1022,6 @@ impl ChatSession {
         let restart_pending = pending.is_some();
         *self.inner.pending_local_context.borrow_mut() = pending;
         if changed && restart_pending && restrictive {
-            // A narrowing never waits, not even for live sub-agents: it stops the root at once,
-            // and its exit revokes them. Said, so the user knows they went with it.
-            // `holds_restart` is also true for a root that is merely busy, so it cannot say
-            // whether sub-agents existed: a delegation root's notice names them as "any".
             let delegation_root = self.inner.hooks.is_some();
             self.inner.stop_current();
             self.note(if delegation_root {
@@ -1359,20 +1036,12 @@ impl ChatSession {
         }
     }
 
-    /// The mode the user chose, which the running one can differ from (agy without its hook
-    /// cannot ask), as a new process would get it (a fork, a handoff): never dangerous
-    /// permissive mode, which ends with its agent; the last safe choice instead.
+    /// Returns the mode the user chose, never dangerous permissive mode.
     pub fn wanted_mode(&self) -> Mode {
         self.inner.safe_mode.get()
     }
 
-    /// A delegation root is about to be stopped for a switch (its rebind): a turn running now
-    /// is interrupted by that switch, not finished, so the switch that follows continues it
-    /// once, as a busy switch does. Called before the stop.
-    ///
-    /// A new preparation also overtakes an earlier switch: one still reading the thread goes no
-    /// further, and the continuation it still owed (its turn was stopped, nothing continued it)
-    /// passes to the switch that follows, the newest choice.
+    /// Notes that a switch is about to interrupt a running turn.
     pub(crate) fn note_switch_interrupts_turn(&self) {
         let inner = &self.inner;
         inner.end_pending_switch();
@@ -1382,13 +1051,7 @@ impl ChatSession {
         }
     }
 
-    /// "Continue in" another agent: the next switch to `driver` hands the thread over and then
-    /// starts a turn with the handoff, as a busy switch does, though no turn runs now. Another
-    /// switch, or the user writing first, drops it.
-    ///
-    /// `since` is [`Self::work_epoch`] when the user asked (a question may have been open
-    /// since): if the agent has continued or completed a turn meanwhile, the work it was to
-    /// continue is done, and nothing is armed. False then.
+    /// Arms a "Continue in" for the next switch to `driver`.
     pub(crate) fn continue_after_switch_to(&self, driver: Driver, since: u64) -> bool {
         if self.inner.work_epoch.get() != since {
             return false;
@@ -1399,22 +1062,18 @@ impl ChatSession {
         true
     }
 
-    /// Stops the running turn for a switch the user confirmed ("Stop and Switch"): not a Stop of
-    /// the thread, so it is not held from continuing on its own (the switch's own continuation,
-    /// a later usage-limit continuation), as the user's Stop holds it.
+    /// Stops the running turn for a switch the user confirmed.
     pub(crate) fn interrupt_for_switch(&self) {
         self.inner.end_pending_switch();
         self.inner.command(Command::Interrupt);
     }
 
-    /// Bumped whenever the agent works again on its own: it continued after its usage limit,
-    /// or completed a turn after a prompt. What a "Continue in" asked at one value is for.
+    /// Returns the count that rises whenever the agent works again on its own.
     pub(crate) fn work_epoch(&self) -> u64 {
         self.inner.work_epoch.get()
     }
 
-    /// Which "Continue in" waits for the next switch, if one does: what a switch attempt that
-    /// may never reach the session takes back ([`Self::forget_continue_after_switch`]).
+    /// Returns which "Continue in" waits for the next switch, if any.
     pub(crate) fn continue_after_switch_armed(&self) -> Option<u64> {
         self.inner
             .continue_on_switch_to
@@ -1422,9 +1081,7 @@ impl ChatSession {
             .map(|(_, armed)| armed)
     }
 
-    /// The switch a "Continue in" was asked for will not happen (its question was cancelled,
-    /// its preparation failed): it is dropped. `armed` names the one to drop, so a later one
-    /// asked meanwhile stays; `None` drops whichever waits.
+    /// Drops a "Continue in" whose switch will not happen.
     pub(crate) fn forget_continue_after_switch(&self, armed: Option<u64>) {
         let current = self.inner.continue_on_switch_to.get();
         if armed.is_none() || current.map(|(_, a)| a) == armed {
@@ -1432,8 +1089,7 @@ impl ChatSession {
         }
     }
 
-    /// The window waits (or no longer waits) for this thread's usage limit to reset: while it
-    /// does, a scheduled run waits; only the continuation starts a turn.
+    /// Sets whether the window waits for the thread's usage limit to reset.
     pub(crate) fn set_limit_wait(&self, waiting: bool) {
         self.inner.limit_waiting.set(waiting);
     }
@@ -1460,8 +1116,7 @@ impl ChatSession {
         })
     }
 
-    /// Undo may retract only this idle, unsent answer. The reservation keeps a newly typed
-    /// message queued until the withdrawal has committed, exactly as adoption does.
+    /// Reserves an idle, unsent answer so it can be withdrawn.
     pub(crate) fn reserve_answer_withdrawal(&self, fence: &str) -> Option<AnswerAdoption> {
         let i = &self.inner;
         if i.answer_adopting.get()
@@ -1481,8 +1136,7 @@ impl ChatSession {
         Some(AnswerAdoption { inner: i.clone() })
     }
 
-    /// Re-arms a stored undelivered handoff on opening, without storing or announcing it again.
-    /// An invalid fence is never trusted.
+    /// Re-arms a stored undelivered handoff on opening.
     pub fn restore_handoff(&self, handoff: Handoff) {
         if !agent_core::handoff_budget::is_valid_fence(&handoff.fence) {
             warn!("ignoring a stored handoff with an invalid fence");
@@ -1492,22 +1146,18 @@ impl ChatSession {
         *self.inner.pending_handoff.borrow_mut() = Some(handoff);
     }
 
-    /// Marks the thread's model as retired (or clears it with `None`): the next prompt moves the
-    /// thread to the replacement first, through the ordinary same-agent switch, and says so. A
-    /// switch the user makes meanwhile replaces the whole question.
+    /// Marks the thread's model as retired, or clears it.
     pub fn set_retired(&self, retired: Option<RetiredModel>) {
-        // Judged by this machine's model list: never applied to an agent on another machine.
         let retired = retired.filter(|_| self.inner.remote.is_none());
         *self.inner.retired.borrow_mut() = retired;
     }
 
-    /// The model the thread was last set to (an alias where the agent has one); `None` is the
-    /// agent's own default.
+    /// Returns the model the thread was last set to.
     pub fn selected_model(&self) -> Option<String> {
         self.inner.selected.borrow().clone()
     }
 
-    /// The reasoning effort the session runs at; `None` is the agent's own default.
+    /// Returns the reasoning effort the session runs at.
     pub fn selected_effort(&self) -> Option<String> {
         self.inner.state.borrow().effort.clone()
     }
@@ -1517,9 +1167,7 @@ impl ChatSession {
         self.inner.notice(text);
     }
 
-    /// Records what a finished turn changed in the repository (stored and shown like any
-    /// event). Paths are redacted and at most [`agent_core::event::TURN_CHANGES_PATHS`] kept;
-    /// `after` is the turn's last top-level item, where its summary is shown.
+    /// Records what a finished turn changed in the repository.
     pub fn record_turn_changes(
         &self,
         files: u32,
@@ -1542,21 +1190,7 @@ impl ChatSession {
         }));
     }
 
-    /// Stops the agent on purpose and closes the thread's history out: open items end
-    /// Interrupted, pending approvals are cancelled, and a turn in flight is completed as
-    /// Interrupted, followed by the session's exit. Every envelope is persisted before it reaches
-    /// the sink (`Inner::emit`), so it lands in the store even when the view and window that
-    /// would show it are already gone. Call when the thread's page closes or the app quits;
-    /// dropping the session alone only kills the process and leaves the history open-ended.
-    /// A session with no process (already exited, or stopped before) is left alone.
-    ///
-    /// The closing events land after the thread's read mark, which would show every closed
-    /// thread as unread. `keep_read`: the thread was read before, so it is marked read again,
-    /// synchronously (a write queued for later may not finish before the process exits). A
-    /// thread that really was unread stays unread.
-    /// Messages written for a switch's new agent that are still unsent: the switch is waiting
-    /// for the thread, or did not go ahead and holds them. Closing the thread would lose them,
-    /// so the close asks first, as for an unsent draft.
+    /// Returns whether messages written for a switch's new agent are still unsent.
     pub(crate) fn has_unsent_held(&self) -> bool {
         let starting = self
             .inner
@@ -1568,7 +1202,6 @@ impl ChatSession {
     }
 
     pub fn shutdown(&self, keep_read: bool) {
-        // A switch this close drops is not news: the close already asked about what it held.
         self.inner.closing.set(true);
         if !self.inner.state.borrow().alive
             && self.inner.proc.borrow().is_none()
@@ -1582,25 +1215,21 @@ impl ChatSession {
                 warn!(error = %e, "could not keep the closed thread read");
             }
         }
-        // Queued after the closing events: the store's heal tails of this thread can go.
         self.inner.store.forget_thread(&self.inner.thread);
     }
 
-    /// Where the agent process is in its life, for the header and the sidebar (read-only).
+    /// Returns where the agent process is in its life.
     pub fn lifecycle(&self) -> crate::chat::Lifecycle {
         self.inner.lifecycle()
     }
 
-    /// Calls `listener` whenever [`Self::lifecycle`] changes, whether or not an envelope says
-    /// so (Codex's handshake answer carries none; a suspension is silent). It is called from
-    /// inside the session, so it must defer anything that calls back into it.
+    /// Sets the listener called whenever the lifecycle changes.
     pub fn set_lifecycle_listener(&self, listener: crate::chat::LifecycleListener) {
         self.inner.lifecycle_told.set(self.inner.lifecycle());
         *self.inner.lifecycle_listener.borrow_mut() = Some(listener);
     }
 
-    /// A watch on the running agent process, if one is alive: taken before [`Self::shutdown`],
-    /// it follows the process out (closing the window waits on it).
+    /// Returns a watch on the running agent process, if one is alive.
     pub fn exit_watch(&self) -> Option<crate::agent_proc::ExitWatch> {
         self.inner
             .proc
@@ -1610,8 +1239,7 @@ impl ChatSession {
             .map(AgentProcess::exit_watch)
     }
 
-    /// Safe facts of the last successfully spawned generation; never rebuilds a launch or
-    /// consumes its staged binding. No other environment values are retained here.
+    /// Returns the safe facts of the last spawned generation.
     pub(crate) fn delegation_launch_facts(&self) -> Option<DelegationLaunchFacts> {
         self.inner.launch_facts.borrow().clone()
     }
@@ -1641,8 +1269,7 @@ impl Inner {
         self.notice(text);
     }
 
-    /// Records whether the agent runs forced into dangerous permissive mode, and tells the view
-    /// when that changed (the picker locks or unlocks; the chosen mode is kept either way).
+    /// Records whether the agent runs forced into dangerous permissive mode.
     fn set_forced(&self, reason: Option<String>) {
         if self.forced_told.replace(true) && *self.forced.borrow() == reason {
             return;
@@ -1654,15 +1281,12 @@ impl Inner {
         self.emit(Envelope::new(Event::PermissionsForced { reason }));
     }
 
-    // ---- events ----
-
     /// Emits a [`Event::Notice`] reading `text`.
     fn notice(&self, text: impl Into<String>) {
         self.emit(Envelope::new(Event::Notice { text: text.into() }));
     }
 
-    /// Refuses a mode change: says why in `text`, and puts the picker back on the running mode.
-    /// `stored: false` only shows both (a suspended thread, whose history the refusal is not).
+    /// Refuses a mode change and puts the picker back on the running mode.
     fn refuse_mode(&self, text: &str, stored: bool) {
         let notice = Envelope::new(Event::Notice {
             text: text.to_owned(),
@@ -1682,8 +1306,7 @@ impl Inner {
         }
     }
 
-    /// Answers the agent's request `wire` Deny, telling it `message`; true when the adapter
-    /// took the answer.
+    /// Answers the agent's request Deny with a message.
     fn deny_request(self: &Rc<Self>, wire: impl Into<String>, message: impl Into<String>) -> bool {
         self.command(Command::Approve {
             request: wire.into(),
@@ -1693,23 +1316,18 @@ impl Inner {
         })
     }
 
-    /// Persists (under the current provider thread), updates the status, then delivers.
+    /// Persists an event, updates the status, then delivers it.
     fn emit(&self, env: Envelope) {
         self.emit_in(None, env);
     }
 
-    /// The delegated worker's run now, for what is emitted only once it has been prepared
-    /// ([`Self::emit_in`]); `None` for a thread of the user's.
+    /// Returns the delegated worker's current run, if this is a worker's thread.
     fn child_scope(&self) -> Option<agent_core::delegation::scope::Scope> {
         self.child.as_ref()?.publish.scope()
     }
 
-    /// [`Self::emit`] for an event of `origin`, the run a worker was in when it came, whatever
-    /// run it is in by now.
+    /// Emits an event for the run it came in.
     fn emit_in(&self, origin: Option<agent_core::delegation::scope::Scope>, mut env: Envelope) {
-        // About a request being answered before its card is out: the session's own bookkeeping
-        // runs (an answer clears what the card recorded, and keeps a Local MCP grant), but the
-        // event is held for `answer_before_shown`, which decides whether any of it is shown.
         if let Some(request) = env.request.clone() {
             if self.unseen.borrow().contains_key(&request) {
                 self.apply(&env);
@@ -1731,10 +1349,6 @@ impl Inner {
                 return;
             }
         }
-        // An agent on another machine never runs in dangerous permissive mode here, whatever it
-        // reports: the session keeps its safe mode (so no card is ever auto-answered and no
-        // respawn carries it), says so once, and tells the agent that mode once its handlers
-        // have returned.
         if self.remote.is_some() && matches!(env.event, Event::ModeChanged { mode: Mode::Bypass }) {
             let safe = self.safe_mode.get().session_safe();
             warn!("the remote agent reported dangerous permissive mode; kept in a safe mode");
@@ -1752,8 +1366,6 @@ impl Inner {
             });
         }
         if let Event::ToolImage { image } = env.event {
-            // A path from an agent on another machine names a file there: never read here (it
-            // would read whatever this machine has at that path).
             if self.remote.is_some()
                 && matches!(image, agent_core::attachment::ToolImageSource::File { .. })
             {
@@ -1765,9 +1377,6 @@ impl Inner {
             self.store_tool_image(env.item, image);
             return;
         }
-        // A session id or model the other machine reported goes back on its command line at the
-        // next start: one with a control, bidi or invisible character (a NUL above all) is
-        // refused here, never stored, so no later start can carry it.
         if self.remote.is_some() {
             if let Some(field) = remote_unplain_field(&env.event) {
                 warn!(
@@ -1791,8 +1400,6 @@ impl Inner {
         self.track_reply_images(&env);
         let delivery = ScopedFlag::set(&self.delivering);
         let env = self.route_codex_permission(env);
-        // A supervised child's events cross its publication boundary first: what it
-        // withholds goes nowhere, and what it passes is the sanitised envelope.
         let env = match &self.child {
             Some(child) => {
                 let generation = ProcessGeneration(self.process_generation.get());
@@ -1805,8 +1412,6 @@ impl Inner {
         };
         let pt = self.provider_thread.borrow().clone();
         let provider = (!pt.is_empty()).then_some(pt.as_str());
-        // A control reply answers a live request and replay drops it; storing it would also
-        // write a polled background task's output to the store once a second.
         let transient = matches!(env.event, Event::ControlResult { .. });
         if !transient {
             match &self.child {
@@ -1825,12 +1430,7 @@ impl Inner {
         }
         self.apply(&env);
         self.reply_turn.borrow_mut().observe(&env);
-        // Every event is masked on the way to the view (not only approvals: tool input and
-        // output, errors, notices and questions carry secrets too); the rules judged the real
-        // call.
         let turn_ended = matches!(env.event, Event::TurnCompleted { .. }).then(|| env.clone());
-        // Streamed text goes through the store's own gate, so a secret split across deltas is
-        // withheld until it can be judged whole. Passed before the sink, which may re-enter.
         let shown = self.live.borrow_mut().pass(env);
         for env in shown {
             (self.sink)(&crate::tool_policy::masked_for_view(env));
@@ -1839,14 +1439,11 @@ impl Inner {
             self.offer_reply_question(&ended);
         }
         drop(delivery);
-        // An exit, a failed spawn: whatever the envelope changed of the lifecycle.
         self.notify_lifecycle();
         self.flush_queued_dispatch();
     }
 
-    /// A completed turn carries the model it ran on and how it was paid for, from the agent's
-    /// own word and the profile its process was launched on (`spend::turn_billing`), so that
-    /// a profile changed later does not relabel it. Every other event passes as it is.
+    /// Stamps a completed turn with its model and billing.
     fn stamp_turn(&self, mut env: Envelope) -> Envelope {
         if let Event::TurnCompleted { model, billing, .. } = &mut env.event {
             if model.is_none() {
@@ -1861,13 +1458,12 @@ impl Inner {
         env
     }
 
-    /// Delivers without persisting, including transient queued-item state.
+    /// Delivers an event without persisting it.
     fn deliver(&self, env: &Envelope) {
         let delivery = ScopedFlag::set(&self.delivering);
         self.apply(env);
         (self.sink)(&crate::tool_policy::masked_for_view(env.clone()));
         drop(delivery);
-        // An exit, a failed spawn: whatever the envelope changed of the lifecycle.
         self.notify_lifecycle();
         self.flush_queued_dispatch();
     }
@@ -1883,8 +1479,6 @@ impl Inner {
     }
 
     fn apply(&self, env: &Envelope) {
-        // The agent works again: the thread no longer waits for its usage limit. The window ends
-        // its own wait on the same event, by the same test.
         if agent_core::limit_wait::limit_over(&env.event) {
             self.limit_waiting.set(false);
         }
@@ -1892,7 +1486,6 @@ impl Inner {
             Event::SessionStarted {
                 native_id, model, ..
             } => {
-                // The agent is up: a switch to it can no longer roll back.
                 *self.rollback.borrow_mut() = None;
                 self.provider_session_up.set(Some(self.generation.get()));
                 self.confirm_carried();
@@ -1900,8 +1493,6 @@ impl Inner {
                 self.mark_up();
                 if !native_id.is_empty() {
                     let pt = self.provider_thread.borrow().clone();
-                    // A resume that started a new native session leaves the old one behind:
-                    // it is this thread's history now, never a separate session to list.
                     let previous = self.state.borrow().native_id.clone();
                     let resumed = previous.as_deref() == Some(native_id.as_str());
                     if let Some(old) = previous.filter(|old| old != native_id) {
@@ -1910,11 +1501,9 @@ impl Inner {
                             warn!(error = %e, "could not record the replaced native session");
                         }
                     }
-                    // A new Codex thread stays provisional until a turn completes (2.5).
                     if self.adapter.borrow().driver() == Driver::Codex && !resumed {
                         *self.provisional_native.borrow_mut() = Some((pt, native_id.clone()));
                     } else if pt.is_empty() {
-                        // No provider thread to record it on (the store could not be read).
                     } else if let Err(e) = self.store.set_native_id(&pt, native_id) {
                         warn!(error = %e, "could not record the native session id");
                     }
@@ -1931,8 +1520,6 @@ impl Inner {
                 }
             }
             Event::TurnStarted { model } => {
-                // An agent that runs turns has started, whether or not it reported a session:
-                // an exit from here on is an ordinary one, not a failed switch.
                 *self.rollback.borrow_mut() = None;
                 self.confirm_carried();
                 self.confirm_switch();
@@ -1941,8 +1528,6 @@ impl Inner {
                     self.set_model(m);
                 }
                 self.state.borrow_mut().running_turn = true;
-                // The first turn to start after the prompt carrying the handoff went out is the
-                // one that may carry it ([`handoff_turn_end`] judges it as it ends).
                 if self.handoff_in_flight.get() && self.handoff_turn.get() == HandoffTurn::Waiting {
                     self.handoff_turn.set(HandoffTurn::Open { answered: false });
                 }
@@ -1970,13 +1555,10 @@ impl Inner {
                         TurnBoundary::Ended { state: *state },
                     );
                 }
-                // Codex's turn-scoped permission grants ended with the turn.
                 self.codex_turn_grant_paths.borrow_mut().clear();
                 if !self.stopping.get() {
                     self.turn_ended_on_its_own(*state);
                 }
-                // Only the turn of the prompt that carried the handoff spends it, and only when
-                // it completed with a top-level answer: see `handoff_turn_end`.
                 let end = handoff_turn_end(
                     self.handoff_in_flight.get(),
                     self.handoff_turn.get(),
@@ -1989,8 +1571,6 @@ impl Inner {
                     HandoffTurnEnd::Undelivered => self.handoff_in_flight.set(false),
                     HandoffTurnEnd::Delivered => {
                         self.handoff_in_flight.set(false);
-                        // Stored as delivered (a handoff carrying nothing withdraws it), so a
-                        // reopen never re-arms what this turn carried.
                         if self.pending_handoff.borrow_mut().take().is_some() {
                             self.emit(handoff_spent());
                         }
@@ -2003,12 +1583,7 @@ impl Inner {
                     self.queued_dispatch_pending.set(true);
                 }
             }
-            // The agent produced an item: Codex has recorded the turn, so the thread can be
-            // resumed even if this turn never completes (2.5).
             Event::ItemStarted { kind, parent, .. } if *kind != ItemKind::UserMessage => {
-                // A top-level answer in the turn that may carry the handoff. A background
-                // sub-agent's item (it has a parent, and outlives the turn that launched it) says
-                // nothing about our prompt.
                 if parent.is_none() {
                     if let HandoffTurn::Open { .. } = self.handoff_turn.get() {
                         self.handoff_turn.set(HandoffTurn::Open { answered: true });
@@ -2028,8 +1603,6 @@ impl Inner {
                 if accepted {
                     self.confirm_model_change(model);
                 } else {
-                    // An earlier request may succeed while a later one is pending. Preserve
-                    // that later request, but rollback/reopen must follow this actual success.
                     let requested = env
                         .request
                         .is_none()
@@ -2134,8 +1707,7 @@ impl Inner {
         self.open.borrow_mut().model = Some(model.to_owned());
     }
 
-    /// Stores a provisional Codex thread id once a turn on it produced an item or completed, if
-    /// its provider thread is still this thread's agent.
+    /// Stores a provisional Codex thread id once a turn on it produced something.
     fn confirm_provisional_native(&self) {
         let Some((pt, native)) = self.provisional_native.borrow_mut().take() else {
             return;
@@ -2151,8 +1723,7 @@ impl Inner {
         }
     }
 
-    /// Whether `env` starts a Codex thread other than the one this session asked to resume: the
-    /// adapter fell back to a new thread because the old one had no rollout.
+    /// Returns whether an event starts a Codex thread other than the one asked for.
     fn is_lost_codex_resume(&self, env: &Envelope) -> bool {
         let Event::SessionStarted { native_id, .. } = &env.event else {
             return false;
@@ -2167,8 +1738,7 @@ impl Inner {
                 .is_some_and(|old| old != native_id)
     }
 
-    /// The new Codex thread knows nothing of this one: its history rides on the next prompt,
-    /// like a switch's handoff, unless a handoff is already waiting.
+    /// Arranges for the history to ride on the next prompt of a new Codex thread.
     fn hand_off_to_fresh_codex_thread(&self) {
         if self.pending_handoff.borrow().is_some() {
             return;
@@ -2185,8 +1755,7 @@ impl Inner {
         }
     }
 
-    /// The thread's history, read from the store, as a handoff from `from`'s thread
-    /// ([`build_handoff`] redacts and budgets it).
+    /// Reads the thread's history from the store as a handoff.
     fn thread_handoff(&self, from: Driver) -> agent_kit::store::Result<Handoff> {
         let messages = self
             .store
@@ -2199,21 +1768,7 @@ impl Inner {
         format!("{} thread {}", from.info().long_label, self.thread)
     }
 
-    /// [`Self::thread_handoff`] for a switch, without blocking the main thread: the transcript
-    /// is read and the handoff built on the store writer's thread, in order after every write
-    /// queued so far, and waited for on a worker; `then` gets it. Meanwhile every message the
-    /// user writes (sent, steered or queued) is queued and marked as the new agent's
-    /// (`QueuedPrompt::for_switch`), and nothing wakes, suspends or restarts the session
-    /// (`switch_reading`). A marked message is sent only once the switch went ahead
-    /// ([`Self::switch_went_ahead`]) or the user released it; else it is held
-    /// ([`Self::hold_for_switch`]). The wait is keyed to this switch alone: a later switch, a
-    /// stop of the turn, or a process stopped or started meanwhile drops it
-    /// ([`Self::end_pending_switch`]) and `then` never runs. With no store writer (the in-memory
-    /// store) the read is made now. `to`: the agent it switches to.
-    ///
-    /// Residual cost: the read runs as a job in the writer's batch, so a very long transcript
-    /// delays the writes queued behind it (never the main loop). `StoreHandle` has no path for a
-    /// connection of its own.
+    /// Builds a switch's handoff off the main thread and passes it to `then`.
     fn with_thread_handoff(
         self: &Rc<Self>,
         from: Driver,
@@ -2241,7 +1796,7 @@ impl Inner {
             let read = gtk4::gio::spawn_blocking(move || read.recv_timeout(wait)).await;
             let Some(inner) = weak.upgrade() else { return };
             if inner.switch_serial.get() != serial {
-                return; // overtaken by a later switch, a stop or a process change
+                return;
             }
             inner.switch_reading.set(false);
             let handoff = match read {
@@ -2255,10 +1810,7 @@ impl Inner {
         });
     }
 
-    /// Drops a switch still waiting to read the thread ([`Self::with_thread_handoff`]): a later
-    /// switch, a stop of the turn, or a process stopped or started meanwhile (a reload,
-    /// a close). What the user queued for its new agent is held ([`Self::hold_for_switch`]);
-    /// a closing thread says nothing (its close asked first: [`ChatSession::has_unsent_held`]).
+    /// Drops a switch still waiting to read the thread.
     fn end_pending_switch(&self) {
         self.switch_serial
             .set(self.switch_serial.get().wrapping_add(1));
@@ -2271,7 +1823,7 @@ impl Inner {
         }
     }
 
-    /// The messages queued for a switch's new agent (`QueuedPrompt::for_switch`).
+    /// Returns the messages queued for a switch's new agent.
     fn switch_marked(&self) -> usize {
         self.queued_prompts
             .borrow()
@@ -2286,9 +1838,7 @@ impl Inner {
         self.release_switch_hold();
     }
 
-    /// The switch installed its new agent `to`, and started it: what was written for it may
-    /// go to it now, but stays marked until it reports that it started
-    /// ([`Self::confirm_switch`]); a rollback before then holds it ([`Self::roll_back`]).
+    /// Notes that a switch installed and started its new agent.
     fn switch_installed(&self, to: Driver) {
         self.switch_to.set(None);
         self.switch_held.set(false);
@@ -2296,23 +1846,20 @@ impl Inner {
         self.switch_confirming.set(Some(to));
     }
 
-    /// The new agent of a switch reported that it started (a session or a turn): nothing
-    /// written for it is held any more.
+    /// Notes that a switch's new agent reported that it started.
     fn confirm_switch(&self) {
         if self.switch_confirming.take().is_some() {
             self.release_switch_hold();
         }
     }
 
-    /// A switch's new agent rolled back before it started: once its marked messages are back
-    /// in the queue (at once, or when its unspawned start gives them back), they are held with
-    /// the notice. Called from both places; says it once.
+    /// Announces that a switch's new agent rolled back before it started.
     fn announce_failed_switch(&self) {
         let Some(to) = self.switch_failed.get() else {
             return;
         };
         if self.switch_marked() == 0 {
-            return; // not back yet: the start that never spawned gives them back
+            return;
         }
         self.switch_failed.set(None);
         self.hold_for_switch(Some(to), "failed");
@@ -2326,15 +1873,9 @@ impl Inner {
         }
     }
 
-    /// A switch to `to` did not go ahead (`what`: it "was cancelled", or "failed"). The
-    /// messages the user wrote for its new agent while it waited (sent, steered or queued) are
-    /// never sent to the agent the thread is still on unasked: the queue stays held, and the
-    /// user is told, until the user writes again or takes them back. One rule for every way a
-    /// switch does not happen.
+    /// Holds the messages written for a switch that did not go ahead.
     fn hold_for_switch(&self, to: Option<Driver>, what: &str) {
         self.switch_to.set(None);
-        // No new agent is waiting to report its start: nothing may release the hold but the
-        // user, whatever an earlier switch left.
         self.switch_confirming.set(None);
         let queued = self.switch_marked();
         if queued == 0 {
@@ -2343,8 +1884,6 @@ impl Inner {
         self.switch_held.set(true);
         let to = to.map_or("the new agent", |d| d.info().long_label);
         let current = match self.adapter.borrow().driver().info().long_label {
-            // The new agent may already be the one running (stopped after it was installed, or
-            // a move between profiles of one agent): name it once.
             label if label == to => "the agent this thread runs now",
             label => label,
         };
@@ -2383,8 +1922,6 @@ impl Inner {
         };
         self.state.borrow_mut().effort = pending.effort.clone();
         self.open.borrow_mut().effort = pending.effort;
-        // Known Claude aliases legitimately resolve to versioned ids. A different model
-        // reported by a resumed process or reroute must instead be what reopens.
         let stored = accepted_model_choice(
             self.adapter.borrow().driver(),
             Some(&pending.model),
@@ -2403,28 +1940,18 @@ impl Inner {
         self.state.borrow_mut().effort = pending.previous_effort;
     }
 
-    // ---- process ----
-
     fn launch_spec(&self) -> SpawnSpec {
-        // An agent on another machine starts in a safe mode, whatever led here (`set_mode`
-        // refuses Bypass; this is the floor for every respawn).
         if self.remote.is_some() && self.open.borrow().mode == Mode::Bypass {
             let safe = self.safe_mode.get().session_safe();
             self.open.borrow_mut().mode = safe;
             self.state.borrow_mut().mode = safe;
             self.wanted_mode.set(safe);
         }
-        // The delegation binding staged for exactly the next process generation; a start the
-        // supervisor did not stage takes none, so it gets no token (fail closed).
         let driver = self.adapter.borrow().driver();
-        // agy runs in dangerous permissive mode, and the thread says so on every start.
         let forced = (driver == Driver::Agy).then(|| AGY_PERMISSIVE_ONLY.to_owned());
-        // Its delegation binding remains protected by the workspace scan.
         self.open.borrow_mut().forced_permissive = forced.is_some();
         self.set_forced(forced);
         let next = ProcessGeneration(self.process_generation.get() + 1);
-        // A binding an earlier launch took and never spawned is released before another is
-        // taken.
         self.abandon_unspawned_binding();
         let binding = self.hooks.as_ref().and_then(|h| h.binding(driver, next));
         self.bound_generation.set(binding.is_some());
@@ -2435,14 +1962,8 @@ impl Inner {
         self.refresh_child_sandbox();
         let open = self.open.borrow();
         let mut argv = self.adapter.borrow().argv(&open);
-        // The Local runner takes this generation's binding into its startup frame (and nothing,
-        // when none was staged).
         self.adapter.borrow_mut().bind_launch(&open);
-        // A model server's Claude names this process's model in its settings overlay too.
         agent_core::provider::bind_thread_model_args(&mut argv, open.model.as_deref());
-        // Claude shares its thinking only with this hidden flag, so it goes only to a
-        // version known to take it (`claude_probe`), and never after the one retry without it.
-        // (Never to a remote one: the version probed is this machine's.)
         let thinking = self.adapter.borrow().driver() == Driver::Claude
             && self.remote.is_none()
             && !self.thinking.retried.get()
@@ -2458,16 +1979,11 @@ impl Inner {
                 argv.push("--replay-user-messages".to_owned());
             }
             argv.extend(binding.argv_tail.iter().cloned());
-            // A sandboxed Claude worker's `--settings` and its profile's (or its model server's
-            // overlay) become one, as Claude reads only the last. One that cannot be merged (a
-            // file) leaves the worker's own out: its startup check then finds no sandbox and
-            // stops it, rather than lose the profile's settings or run commands unsandboxed.
             if driver == Driver::Claude && binding.argv_tail.iter().any(|a| a == "--settings") {
                 match agent_core::provider::collapse_settings(argv.clone()) {
                     Ok(merged) => argv = merged,
                     Err(why) => {
                         warn!(%why, "a worker's sandbox settings could not be merged");
-                        // The worker's own is the last: it came with the binding, at the end.
                         if let Some(at) = argv.iter().rposition(|a| a == "--settings") {
                             argv.drain(at..(at + 2).min(argv.len()));
                         }
@@ -2479,17 +1995,12 @@ impl Inner {
         if let Some(remote) = &self.remote {
             return remote_spec(remote, &argv, &launch.unset);
         }
-        // The profile's environment first, so it cannot override the delegation binding.
         let mut env = launch.env.clone();
-        // A model server's Claude names this process's model for its own aliases and subagents:
-        // bound at every spawn, so a respawn on another model moves them with it.
         agent_core::provider::bind_thread_model(&mut env, open.model.as_deref());
         if let Some(binding) = binding {
             env.extend(binding.env);
         }
         let mut unset = launch.unset.clone();
-        // No inherited delegation credential or approval socket ever reaches an agent; its own
-        // values (above) are set after these are removed.
         for name in agent_core::delegation::env::STRIP_ON_SPAWN {
             if !unset.iter().any(|u| u == name) {
                 unset.push(name.to_owned());
@@ -2504,17 +2015,12 @@ impl Inner {
         }
     }
 
-    /// Starts the next process generation, with provider keys and delegation checked off the
-    /// main thread when required. Writes wait while that preparation is pending.
+    /// Starts the next process generation.
     fn start_process(self: &Rc<Self>) {
-        // An agent that cannot run on another machine (agy, the Local agent) never starts there.
-        // Nor on a machine no longer listed in Settings: asked at every start (the first, a
-        // crash restart, an idle resume, a mode or model respawn, a reload).
         if let Err(why) = self.remote_start_allowed() {
             self.error(why);
             return;
         }
-        // A new `ssh`: only what it writes says why it fails.
         self.remote_stderr.borrow_mut().clear();
         self.remote_needs_terminal.set(false);
         self.end_pending_switch();
@@ -2532,9 +2038,6 @@ impl Inner {
 
     fn spawn_generation(self: &Rc<Self>, generation: u64) {
         let spec = self.launch_spec();
-        // Building the launch can tell the sink something (`set_forced`), which may start, stop
-        // or replace this process: only a start still the session's spawns. (`stopping` is no
-        // test here: a restart made while stopping, the thinking retry's, is still its own.)
         if self.generation.get() != generation {
             return;
         }
@@ -2552,8 +2055,6 @@ impl Inner {
         writes: Vec<String>,
         prompts: Vec<QueuedPrompt>,
     ) {
-        // A model server's key never enters the agent's environment: it goes to a key file for
-        // this one process, written off the main thread before the spawn.
         if let Some(key) = crate::agent_proc::take_provider_key(&mut spec) {
             self.spawn_with_key_file(generation, spec, key, writes, prompts);
             return;
@@ -2569,8 +2070,6 @@ impl Inner {
         use agent_core::delegation::agy_guard::CONFIG_REDIRECT_VARS;
         let home = launch_home(&spec.env, &spec.unset, std::env::var_os("HOME"));
         let redirects = delegation_redirect_names(&spec);
-        // Freeze inherited safety inputs across the asynchronous guard. Redirects are never
-        // allowed by a delegated launch, so absence is fixed explicitly in the final spec.
         match &home {
             Some(home) => spec
                 .env
@@ -2657,8 +2156,6 @@ impl Inner {
                 Ok(()) => None,
             };
             if let Some(message) = refused {
-                // A switch's new agent refused here goes back to the old one, as one that could
-                // not be spawned does.
                 if inner.generation.get() == generation && inner.rollback.borrow().is_some() {
                     inner.not_spawned(message);
                     inner.keep_unsent_prompts(pending.prompts);
@@ -2676,9 +2173,7 @@ impl Inner {
         });
     }
 
-    /// Spawns `spec` once `key` is in a key file of its own ([`crate::agent_proc::write_key_file`]),
-    /// holding the start's writes meanwhile, as a hook check does. A start stopped or replaced
-    /// meanwhile is dropped (its file with it); one whose file cannot be written is refused.
+    /// Spawns a process once its key is in a key file of its own.
     fn spawn_with_key_file(
         self: &Rc<Self>,
         generation: u64,
@@ -2715,15 +2210,11 @@ impl Inner {
                 }
                 Err(reason) => {
                     let message = format!("The agent was not started: {reason}.");
-                    // A switch's new agent goes back to the old one, as one that could not be
-                    // spawned does, and the start's messages are kept for the agent that runs
-                    // next.
                     if inner.rollback.borrow().is_some() {
                         inner.not_spawned(message);
                         inner.flush_or_keep(generation, pending.writes, pending.prompts);
                         return;
                     }
-                    // Any other start ends as a refused one always has.
                     inner.error(message);
                     inner.finish_process(Some(1), false, None);
                     inner.keep_unsent_prompts(pending.prompts);
@@ -2732,9 +2223,7 @@ impl Inner {
         });
     }
 
-    /// After a held start's spawn: its writes go to the process, or, when it did not spawn (a
-    /// failed spawn may already have rolled back to the previous agent), the messages behind
-    /// them are queued again.
+    /// Sends a held start's writes to its process or queues their messages again.
     fn flush_or_keep(&self, generation: u64, writes: Vec<String>, prompts: Vec<QueuedPrompt>) {
         let spawned = self.generation.get() == generation
             && self.proc.borrow().as_ref().is_some_and(|p| p.is_alive());
@@ -2745,23 +2234,16 @@ impl Inner {
         }
     }
 
-    /// User messages that never reached an agent (its start was refused, did not spawn, or was
-    /// torn down by anything but the user's own stop): queued again, in order and ahead of
-    /// anything newer, as the user wrote them. Sent the ordinary way when the agent next starts,
-    /// so whichever agent and handoff are current then apply. The notice is said, not stored:
-    /// the queue lives in memory only, and a stored promise could outlast it.
+    /// Queues again the user messages that never reached an agent.
     fn keep_unsent_prompts(&self, prompts: Vec<QueuedPrompt>) {
         if prompts.is_empty() {
             return;
         }
         let kept = prompts.len();
-        // Their turn never opened: nothing is running, and the next message must queue behind.
         self.state.borrow_mut().running_turn = false;
         for queued in prompts.into_iter().rev() {
             self.hold_queued_prompt(queued);
         }
-        // Behind messages written for a switch's new agent, the queue is held, not sent when the
-        // agent next starts: the user is told that instead (once), and how to send them.
         if self.switch_marked() > 0 && self.switch_confirming.get().is_none() {
             if self.switch_failed.get().is_some() {
                 self.announce_failed_switch();
@@ -2782,12 +2264,10 @@ impl Inner {
                 )
             },
         }));
-        // Among them, any written for a switch whose new agent rolled back: held, and said so.
         self.announce_failed_switch();
     }
 
-    /// A binding taken for a start that ended without a process (refused, failed to spawn, or
-    /// stopped first) is released: no exit will ever be observed for it to end it otherwise.
+    /// Releases a binding taken for a start that ended without a process.
     fn abandon_unspawned_binding(&self) {
         if let Some(generation) = self.unspawned_binding.take() {
             if let Some(hooks) = &self.hooks {
@@ -2839,7 +2319,6 @@ impl Inner {
             Ok(proc) => {
                 let process_generation = self.process_generation.get() + 1;
                 self.process_generation.set(process_generation);
-                // Its binding reached a process, whose exit ends it.
                 self.unspawned_binding.set(None);
                 *self.launch_facts.borrow_mut() = facts;
                 let (pid, watch) = (proc.pid(), proc.exit_watch());
@@ -2874,20 +2353,16 @@ impl Inner {
         }
     }
 
-    /// A start that got no process (the spawn failed, or what it needed first could not be
-    /// made): no turn, and a switch's new agent goes back to the old one.
+    /// Handles a start that got no process.
     fn not_spawned(self: &Rc<Self>, e: String) {
         {
-            // No process, so no turn: a prompt written into the start opened none.
             let mut state = self.state.borrow_mut();
             state.alive = false;
             state.running_turn = false;
         }
         *self.active_schedule.borrow_mut() = None;
         self.abandon_unspawned_binding();
-        // Nothing will complete a turn: a pending handoff goes out with the next prompt.
         self.handoff_in_flight.set(false);
-        // A switch's new agent that cannot even be spawned: back to the old one.
         if self.rollback.borrow().is_some() {
             self.reject_model_change();
         }
@@ -2909,9 +2384,7 @@ impl Inner {
         }
     }
 
-    /// A switch's new agent that never started (not spawned, refused, or gone before it
-    /// started): back to the old one, saying `reason`. Whether there was a switch to undo. The
-    /// switch is taken first: `roll_back` starts a process, whose own failure lands back here.
+    /// Takes a switch's unstarted new agent back to the old one.
     fn roll_back_unstarted(self: &Rc<Self>, reason: &str) -> bool {
         let previous = self.rollback.borrow_mut().take();
         let Some(previous) = previous else {
@@ -2921,10 +2394,7 @@ impl Inner {
         true
     }
 
-    /// Whether an Antigravity `step_update` line needs its thinking (and tool-call args) read
-    /// from the native transcript. `agy` streams token usage over stdout but omits the raw
-    /// thinking block, persisting it to disk. Pure: the read itself is the caller's job, on a
-    /// worker thread.
+    /// Returns the job that reads an agy step's thinking from its transcript, if needed.
     fn agy_enrich_job(&self, line: &str) -> Option<AgyEnrichJob> {
         if self.adapter.borrow().driver() != Driver::Agy || !line.contains("\"step_update\"") {
             return None;
@@ -2965,8 +2435,6 @@ impl Inner {
         if generation != self.generation.get() {
             return;
         }
-        // A remote session's ssh writes why it failed to stderr: its last lines are kept,
-        // bounded, for its exit.
         if stderr && self.remote.is_some() {
             let mut tail = self.remote_stderr.borrow_mut();
             if tail.len() == REMOTE_STDERR_LINES {
@@ -2976,7 +2444,6 @@ impl Inner {
                 agent_core::text::truncate_bytes(line, REMOTE_STDERR_LINE_BYTES).to_owned(),
             );
         }
-        // Every raw line, in arrival order, before agy's hold (read-back; memory only).
         if let Some(hooks) = &self.hooks {
             hooks.line(
                 ProcessGeneration(self.process_generation.get()),
@@ -2984,21 +2451,19 @@ impl Inner {
                 stderr,
             );
             if generation != self.generation.get() {
-                return; // the hook stopped this process
+                return;
             }
         }
         self.on_line_in_order(generation, line, stderr);
     }
 
-    /// [`Self::on_line`] after the hooks saw it: a line held behind an agy transcript read
-    /// comes back here, so the hooks see each line once.
+    /// Handles a line after the hooks have seen it.
     fn on_line_in_order(self: &Rc<Self>, generation: u64, line: &str, stderr: bool) {
         if generation != self.generation.get() {
             return;
         }
         match self.agy_reading.get() {
             Some(reading) if reading == generation => {
-                // A transcript read is in flight: keep the order the adapter must see.
                 let bytes = self.agy_hold_bytes.get().saturating_add(line.len());
                 self.agy_hold_bytes.set(bytes);
                 let held = {
@@ -3018,13 +2483,11 @@ impl Inner {
                 }
                 return;
             }
-            // Left over from a replaced process.
             Some(_) => self.clear_agy_read(),
             None => {}
         }
         if !stderr && self.agy_reads.get() < AGY_MAX_READS {
             if let Some(job) = self.agy_enrich_job(line) {
-                // agy keeps its transcript under the HOME it runs with: the profile's, if set.
                 let home = {
                     let launch = self.launch_env.borrow();
                     launch_home(&launch.env, &launch.unset, std::env::var_os("HOME"))
@@ -3038,8 +2501,7 @@ impl Inner {
         self.dispatch_line(generation, line, stderr);
     }
 
-    /// Reads the transcript for `job` on a worker, holding the lines that follow until it
-    /// answers or [`AGY_READ_DEADLINE`] passes.
+    /// Starts reading the agy transcript for a job on a worker.
     fn start_agy_read(
         self: &Rc<Self>,
         generation: u64,
@@ -3084,9 +2546,7 @@ impl Inner {
         });
     }
 
-    /// Ends read `ticket` with what it found (nothing when given up): the step goes to the
-    /// adapter, then the lines held behind it, then a deferred exit. A read already ended, or
-    /// whose process is gone, does nothing.
+    /// Ends an agy transcript read with what it found.
     fn finish_agy_read(self: &Rc<Self>, ticket: u64, record: agy_transcript::StepRecord) {
         let job = {
             let mut pending = self.agy_job.borrow_mut();
@@ -3103,7 +2563,7 @@ impl Inner {
         self.dispatch_line(generation, &enriched, false);
         loop {
             if self.agy_reading.get().is_some() {
-                return; // a later line started its own read; it drains the rest
+                return;
             }
             let next = self.agy_hold.borrow_mut().pop_front();
             let Some((held, held_stderr)) = next else {
@@ -3118,8 +2578,7 @@ impl Inner {
         }
     }
 
-    /// Merges a transcript record into the step: its thinking, and its tool calls with args
-    /// decoded (`transcript_calls`), exposed for the card-title builder in agent-core.
+    /// Merges a transcript record into an agy step.
     fn apply_agy_record(&self, job: AgyEnrichJob, record: agy_transcript::StepRecord) -> String {
         let AgyEnrichJob {
             mut val,
@@ -3184,20 +2643,16 @@ impl Inner {
             && self.thinking.passed.get()
             && agent_core::claude::refuses_thinking_display(line)
         {
-            // Not the user's error: the exit that follows is retried without the flag.
             warn!("claude refused --thinking-display; retrying without it");
             self.thinking.refused.set(true);
             return;
         }
         if !stderr && line.contains("\"init\"") {
-            // What a Claude `init` says it is: the next launch's thinking-flag gate.
             if let Ok(frame) = serde_json::from_str::<serde_json::Value>(line) {
                 if frame["type"] == "system" && frame["subtype"] == "init" {
                     self.thinking.init_seen.set(true);
                     self.pre_init_prompts.borrow_mut().clear();
                 }
-                // A remote Claude's version is the other machine's: never recorded against a
-                // program name this machine's probe keys on.
                 if let Some(version) =
                     agent_core::claude::session_version(&frame).filter(|_| self.remote.is_none())
                 {
@@ -3205,9 +2660,6 @@ impl Inner {
                 }
             }
         }
-        // A turn Claude ran itself for a finished background task is not one our prompt
-        // started: its end never spends a handoff (`handoff_turn_end`). Read from the frame,
-        // which says where the turn came from; the TurnCompleted it becomes does not.
         self.turn_from_task.set(
             !stderr
                 && line.contains("task-notification")
@@ -3220,9 +2672,6 @@ impl Inner {
         } else {
             self.adapter.borrow_mut().feed(line)
         };
-        // The adapter accepted the agent's answer to its handshake: it is up. Claude reports its
-        // session only with the first prompt's turn, and Codex's reply carries no event, so
-        // neither `SessionStarted` nor any envelope can be waited for.
         if !self.reported.get() && self.adapter.borrow().handshake_answered() {
             self.mark_up();
         }
@@ -3233,21 +2682,19 @@ impl Inner {
         for env in envelopes {
             self.observe(&env);
             if generation != self.generation.get() {
-                return; // a hook stopped the process
+                return;
             }
             let Some(env) = self.gate_form(env) else {
-                continue; // declined before it was shown; the notice is out
+                continue;
             };
             let Some(env) = self.hold_codex_permissions(generation, env) else {
-                continue; // shown once its targets are checked on disk
+                continue;
             };
             let Some(env) = self.gate_child_approval(env) else {
-                continue; // denied by the child's inherited authority; the card is resolved
+                continue;
             };
             let (env, auto) = self.gate_approval(env);
             if auto {
-                // Answered before anything is shown: a card the app answers itself is never
-                // drawn, notified or announced.
                 let answered = self.answer_before_shown(env.clone(), |inner, request| {
                     inner.respond_approval(request, Decision::Allow);
                 });
@@ -3263,13 +2710,13 @@ impl Inner {
                 self.arm_approval_deadline(&env);
             }
             if generation != self.generation.get() {
-                return; // the process was replaced while handling this envelope
+                return;
             }
         }
         self.drain_outbox();
     }
 
-    /// The user's home, for the dotfile rule of the path check; none under test.
+    /// Returns the user's home directory.
     fn home() -> Option<PathBuf> {
         if cfg!(test) {
             return None;
@@ -3279,9 +2726,7 @@ impl Inner {
             .filter(|h| h.is_absolute())
     }
 
-    /// The thread's directory, and the working directory the call's rule is judged in: `cwd` in
-    /// its input, else the thread's; none for a Claude file call (Claude's own directory moves
-    /// with `cd`, so a relative path is never offered or matched).
+    /// Returns the thread's directory and the directory a call's rule is judged in.
     fn rule_dirs(
         &self,
         input: &serde_json::Value,
@@ -3308,15 +2753,12 @@ impl Inner {
         (PathBuf::from(open_cwd), cwd)
     }
 
-    /// Whether an Always rule allows `action`, from the cached store. An unusable file allows
-    /// nothing: saved rules are off, the notice names the file once per thread, and the file is
-    /// never touched.
+    /// Returns whether an Always rule allows an action.
     fn saved_allow(
         &self,
         action: &crate::always_allow::Action,
         ctx: &crate::always_allow::Context,
     ) -> bool {
-        // The cache borrow ends inside the helper, before any notice goes out.
         match crate::always_allow::saved_allow(&self.saved_rules, action, ctx) {
             Ok(allowed) => allowed,
             Err(notice) => {
@@ -3329,9 +2771,7 @@ impl Inner {
         }
     }
 
-    /// Codex fields an approval request is known to carry. Any other field with a
-    /// value (an escalation, extra permissions, a grant root) means the request is not the plain
-    /// call a rule was made for, so it is never auto-accepted.
+    /// Returns whether a Codex approval request is a plain call a rule may answer.
     fn codex_plain_request(tool: &str, input: &serde_json::Value) -> bool {
         const COMMAND: &[&str] = &[
             "kind",
@@ -3347,7 +2787,6 @@ impl Inner {
             "availableDecisions",
             "reason",
         ];
-        // `changes` is the adapter's own: the diff it takes from the item that started the patch.
         const FILE: &[&str] = &[
             "kind",
             "threadId",
@@ -3360,9 +2799,6 @@ impl Inner {
         let (known, kind) = match tool {
             "command_execution" => (COMMAND, "command"),
             "file_change" => (FILE, "fileChange"),
-            // An MCP tool-call approval carries the call's own arguments, which an MCP rule does
-            // not judge (it names the tool, whatever its arguments). The adapter names `mcp__`
-            // tools only for a request it tied to one open call (`on_mcp_tool_approval`).
             t if t.starts_with("mcp__") => return true,
             _ => return false,
         };
@@ -3379,21 +2815,12 @@ impl Inner {
                 .all(|(k, v)| known.contains(&k.as_str()) || v.is_null())
     }
 
-    /// The app's own approval gate for Claude and Codex (agy's is its socket). For an
-    /// `ApprovalRequested` envelope it sets the buttons that mean the same everywhere ("Allow for
-    /// session" only where a rule could match the call; "Always allow" also needs a rules file and
-    /// a kind it applies to: shell, a contained edit, an MCP tool), says what Always keeps,
-    /// records the call for the answer, and returns
-    /// whether a session rule of this agent or an Always rule already allows it. With saved rules
-    /// off ([`crate::always_allow::saved_rules_enabled`]) Always neither applies nor is offered.
+    /// Applies the app's approval gate to an approval envelope.
     fn gate_approval(&self, mut env: Envelope) -> (Envelope, bool) {
         let driver = self.adapter.borrow().driver();
         if driver == Driver::Agy {
             return (env, false);
         }
-        // A call on another machine: rules are judged against this machine's files, so none is
-        // offered, recorded or applied, and nothing answers the card but the user (Allow once or
-        // Deny), whatever the mode. A Codex permission request included.
         if self.remote.is_some() {
             if let Event::ApprovalRequested {
                 options, remembers, ..
@@ -3404,11 +2831,10 @@ impl Inner {
             }
             return (env, false);
         }
-        // A Codex permission request is never matched, answered or remembered by a rule.
         if matches!(&env.event, Event::ApprovalRequested { tool, .. }
             if tool == agent_core::codex::PERMISSIONS_TOOL)
         {
-            return (env, false); // narrowed by `hold_codex_permissions`
+            return (env, false);
         }
         let Some(request) = env.request.clone() else {
             return (env, false);
@@ -3446,9 +2872,6 @@ impl Inner {
             cwd: cwd.as_deref(),
             home: home.as_deref(),
         };
-        // In a supervised child, a rule applies, and a card offers to keep one, only where
-        // its gate says (inside its own lease, a writing mode within the parent's ceiling); a
-        // card the gate forced (`AskOnly`) offers none.
         let forced = self.ask_only.borrow().contains(&request);
         let rule_ok = !forced
             && action
@@ -3458,7 +2881,6 @@ impl Inner {
             && action
                 .as_ref()
                 .is_some_and(|a| crate::always_allow::offerable(a, &ctx));
-        // Automatic Pattern Approvals off: saved rules neither approve nor are offered.
         let saved_on = crate::always_allow::saved_rules_enabled();
         let always = offer
             && saved_on
@@ -3479,12 +2901,7 @@ impl Inner {
                 options.contains(&Decision::AllowAlways),
             )
         });
-        // A Codex request with a field a plain call does not carry (an escalation) is never
-        // answered by the app, by a rule or by Accept edits.
         let plain = driver != Driver::Codex || Self::codex_plain_request(tool, input);
-        // Codex Accept edits runs on `untrusted`: the app accepts edits whose every path is
-        // in the workspace and not sensitive; anything else, and every shell command, asks.
-        // A child's Accept edits auto also needs every target to be one its rules may cover.
         let codex_accept_edit = driver == Driver::Codex
             && tool == "file_change"
             && self.state.borrow().mode == Mode::AcceptEdits
@@ -3499,9 +2916,6 @@ impl Inner {
                         self.rule_may_apply(&edit, cwd.as_deref())
                     })
                 }));
-        // A Claude child runs `--permission-mode default`, so its CLI never accepts an edit
-        // itself and the gate sees every call. Its Accept edits is answered here: an edit whose
-        // target its rules may cover (inside its lease, not sensitive, within the ceiling).
         let claude_child_accept_edit = driver == Driver::Claude
             && self.child.is_some()
             && self.state.borrow().mode == Mode::AcceptEdits
@@ -3510,9 +2924,6 @@ impl Inner {
             && action
                 .as_ref()
                 .is_some_and(|a| self.rule_may_apply(a, cwd.as_deref()));
-        // A Local child asks before every edit (its runner's supervised gate), so its Accept
-        // edits is answered here, as a Claude child's is.
-        // The target the runner resolved (and will write) must be one its rules may cover too.
         let local_child_accept_edit = driver == Driver::Local
             && self.child.is_some()
             && self.state.borrow().mode == Mode::AcceptEdits
@@ -3531,11 +2942,6 @@ impl Inner {
                     self.rule_may_apply(&edit, cwd.as_deref())
                 });
         let accept_edit = codex_accept_edit || claude_child_accept_edit || local_child_accept_edit;
-        // Dangerous permissive mode: the agent's own bypass should leave nothing to ask, and
-        // whatever still arrives (escalations included) is approved, as the user agreed to. A
-        // supervised child never runs it, but while its root does, the child's own session
-        // answers what offers Allow (once, no rule; its authority re-checked at the answer)
-        // before the card is shown.
         let bypass = match &self.child {
             None => self.state.borrow().mode == Mode::Bypass,
             Some(child) => child.gate.root_bypass(),
@@ -3569,12 +2975,10 @@ impl Inner {
         } else {
             None
         };
-        // Never shown, so the journal is its only record: which tool, and what answered it.
         if let Some(why) = why {
             info!(tool = %tool, why, "the app answers this approval itself, unseen");
         }
         let auto = why.is_some();
-        // The folder the card offered (pinned: the answer keeps it only if it is still the same).
         let shown = action
             .as_ref()
             .filter(|_| options.contains(&Decision::AllowForSession))
@@ -3587,12 +2991,8 @@ impl Inner {
         (env, auto)
     }
 
-    /// Claude blocks on a `can_use_tool` request for as long as the app stays silent. A request
-    /// still unanswered at the deadline is denied with a notice (fail closed), as agy's socket
-    /// does. A request answered, cancelled or expired by then is no longer pending: nothing is
-    /// sent.
+    /// Arms the deadline after which an unanswered Claude request is denied.
     fn arm_approval_deadline(self: &Rc<Self>, env: &Envelope) {
-        // AskUserQuestion arrives as `QuestionRequested`, which is intentionally not timed.
         if self.adapter.borrow().driver() != Driver::Claude
             || !matches!(env.event, Event::ApprovalRequested { .. })
         {
@@ -3637,13 +3037,7 @@ impl Inner {
         }
     }
 
-    /// Runs the app's own answer to `card`'s request before the card is emitted. The session
-    /// records the card and the answer as an emitted one would (`apply`), but what the answer
-    /// emits about the request is held back: when it is an Allow, nothing about the request is
-    /// ever stored or delivered (no card, no notification, no announcement; the call's own item
-    /// still shows). Any other outcome (nothing sent, a denial by inherited authority, an
-    /// expiry) emits the card and then what the answer said, so the user sees it and can still
-    /// answer one left open. True when the request was answered unseen.
+    /// Runs the app's own answer to a card's request before the card is emitted.
     fn answer_before_shown(
         self: &Rc<Self>,
         card: Envelope,
@@ -3654,8 +3048,6 @@ impl Inner {
             return false;
         };
         self.unseen.borrow_mut().insert(request.clone(), Vec::new());
-        // What emitting the card would record (its input, for the answer's own re-check of a
-        // worker's authority), without storing or showing it.
         self.apply(&card);
         let generation = self.generation.get();
         answer(self, &request);
@@ -3665,8 +3057,6 @@ impl Inner {
             .remove(&request)
             .unwrap_or_default();
         if generation != self.generation.get() {
-            // The process went while it was answered: its request went with it, so there is
-            // nothing left to show or answer.
             return false;
         }
         if answered_allow(&held) {
@@ -3681,10 +3071,7 @@ impl Inner {
         false
     }
 
-    /// The rule "Allow for session" / "Always allow" would keep for a Claude or Codex call,
-    /// judged afresh by [`crate::always_allow::decide`] (the card's buttons are not trusted), with
-    /// what the user should know about it ([`crate::always_allow::Rule::warnings`]). Pure:
-    /// nothing is kept until the agent has taken the answer ([`Self::keep_rule`]).
+    /// Plans the rule an approval answer would keep.
     fn plan_rule(
         &self,
         pending: Option<&PendingRule>,
@@ -3718,9 +3105,7 @@ impl Inner {
         })
     }
 
-    /// Keeps `rule`: for the session at once, and for an Always answer also in the rules file,
-    /// written off the main thread (a failure is said in a notice; the session rule stands).
-    /// Nothing reaches the file while saved rules are off.
+    /// Keeps a rule for the session and, for Always, in the rules file.
     fn keep_rule(&self, rule: crate::always_allow::Rule, decision: Decision) {
         let path = self
             .saved_rules
@@ -3733,7 +3118,6 @@ impl Inner {
             let saved = rule.clone();
             glib::spawn_future_local(async move {
                 let target = path.clone();
-                // Checked again at the write: the switch may have turned off since the answer.
                 let result = gtk4::gio::spawn_blocking(move || {
                     crate::always_allow::AlwaysRules::remember_while(
                         &target,
@@ -3759,7 +3143,7 @@ impl Inner {
         self.session_rules.borrow_mut().add(rule);
     }
 
-    /// Ends this thread's session approvals (a cross-agent switch); returns how many.
+    /// Ends this thread's session approvals and returns how many.
     fn end_session_rules(&self) -> usize {
         self.local_mcp_proposals.borrow_mut().clear();
         self.pending_rules.borrow_mut().clear();
@@ -3774,7 +3158,6 @@ impl Inner {
             return;
         }
         if self.agy_reading.get() == Some(generation) {
-            // Lines are still waiting on the transcript read; they come before the exit.
             self.agy_deferred_exit.set(Some((generation, code)));
             return;
         }
@@ -3783,7 +3166,6 @@ impl Inner {
             return;
         }
         self.finish_process(code, false, None);
-        // A switch's new agent that died before it ever started: back to the old one.
         let reason = match code {
             Some(code) => format!("it exited (code {code}) before starting"),
             None => "it stopped before starting".to_owned(),
@@ -3795,13 +3177,12 @@ impl Inner {
         }
     }
 
-    /// Start `generation` is running but no longer takes what is written to it.
+    /// Handles a failed write to a start.
     fn on_write_failed(self: &Rc<Self>, generation: u64, why: &str) {
         self.give_up_on(generation, &format!("Could not send to the agent: {why}."));
     }
 
-    /// A frame of start `generation` was too long to read. It may be the very reply a turn or
-    /// the start waits for, which would then never end.
+    /// Handles a frame that was too long to read.
     fn on_frame_lost(self: &Rc<Self>, generation: u64) {
         if generation != self.generation.get() {
             return;
@@ -3810,7 +3191,6 @@ impl Inner {
             "The agent sent a line over {} MiB, which was skipped.",
             MAX_AGENT_LINE_BYTES >> 20
         );
-        // Codex is not ready for a prompt until its thread's reply, which names the session.
         let starting = !self.reported.get()
             || (self.adapter.borrow().driver() == Driver::Codex
                 && self.provider_session_up.get() != Some(generation));
@@ -3821,8 +3201,7 @@ impl Inner {
         }
     }
 
-    /// Start `generation` can no longer be relied on: an open turn fails for `why`, and it is
-    /// stopped, so the next message starts it again.
+    /// Gives up on a start and fails its open turn.
     fn give_up_on(self: &Rc<Self>, generation: u64, why: &str) {
         if generation != self.generation.get() {
             return;
@@ -3842,11 +3221,7 @@ impl Inner {
         }
     }
 
-    /// The agent exited on its own with a failure that nobody asked for: it is started again,
-    /// resuming its session, after 2, 10, then 30 seconds; past that the thread says so and the
-    /// next message starts it. Never after an interrupt (agy exits after one), never for a
-    /// delegated worker (its supervisor decides), never into anything that owns the next start
-    /// or while the thread waits for its usage limit.
+    /// Restarts an agent that exited with a failure nobody asked for.
     fn restart_after_crash(self: &Rc<Self>, code: Option<i32>) {
         const DELAYS: [u64; 3] = [2, 10, 30];
         let failed = code.is_some_and(|c| c != 0);
@@ -3859,9 +3234,6 @@ impl Inner {
             return;
         }
         let attempt = self.crash_restarts.get();
-        // ssh's own failure (255) on a remote thread is the machine out of reach, not the agent:
-        // said with ssh's reason (redacted, bounded). One only a person can answer (a host key,
-        // a password) is never tried again unasked: the window offers a terminal page there.
         let unreachable = match self
             .remote
             .as_ref()
@@ -3906,7 +3278,6 @@ impl Inner {
             delay,
             "the agent exited with an error; restarting it"
         );
-        // Read before anything is said: a sink may start or stop something meanwhile.
         let generation = self.generation.get();
         self.notice(match unreachable {
             Some(why) => format!("{why} Trying again in {delay} s."),
@@ -3919,8 +3290,6 @@ impl Inner {
         glib::spawn_future_local(async move {
             glib::timeout_future(Duration::from_secs(delay)).await;
             let Some(inner) = weak.upgrade() else { return };
-            // Anything that happened meanwhile (a start, a switch, a close, the user's Stop, a
-            // usage limit) owns it now.
             if inner.generation.get() == generation
                 && inner.startable_now()
                 && !inner.stopped_by_user.get()
@@ -3929,7 +3298,6 @@ impl Inner {
                 if inner.start_unasked() {
                     inner.dispatch_queue_after_restart();
                 } else {
-                    // Promised a restart: one its supervisor held back is said, not dropped.
                     inner.notice(
                         "The agent could not be started again yet; send a message to start it.",
                     );
@@ -3938,12 +3306,9 @@ impl Inner {
         });
     }
 
-    /// Claude exited refusing `--thinking-display`. Restarts it ONCE without the flag (the
-    /// session never fails to start over it) and shows the thread's reasoning as not shared.
-    /// False when this exit is anything else.
+    /// Restarts Claude once without `--thinking-display` when it refuses the flag.
     fn retry_without_thinking(self: &Rc<Self>, code: Option<i32>) -> bool {
         let flag = &self.thinking;
-        // Only a failed exit before the CLI ever started (no `init`) is the start-up refusal.
         let failed_at_start = code.is_some_and(|c| c != 0) && !flag.init_seen.get();
         if !(flag.passed.get() && flag.refused.get() && failed_at_start) || flag.retried.get() {
             return false;
@@ -3953,7 +3318,6 @@ impl Inner {
         let _stopping = ScopedFlag::set(&self.stopping);
         let program = self.open.borrow().program.clone();
         crate::claude_probe::note_thinking_refused(&program);
-        // The app restarts it, so the exit is not reported as a failure.
         self.finish_process(code, true, None);
         let id = format!("thinking-unavailable-{}", self.generation.get());
         for env in [
@@ -3984,31 +3348,20 @@ impl Inner {
         true
     }
 
-    /// Closes out the current process: adapter exit envelopes, status, pending approvals.
-    /// `deliberate`: the app stopped it (a switch or a close), so its exit is expected and an
-    /// open turn was interrupted, never failed.
-    /// `failed_turn`: the app gave up on the process, and an open turn failed for this reason.
+    /// Closes out the current process.
     fn finish_process(&self, code: Option<i32>, deliberate: bool, failed_turn: Option<&str>) {
-        // Whatever the gone process reported is not the next one's.
         self.provider_session_up.set(None);
-        // A start still waiting on its checks never spawns: its writes and delegation binding go,
-        // and its user messages queue again (unless the user's own stop cleared them first).
         let unsent = self.starting.borrow_mut().take().map(|p| {
             if !self.carrying_task.get() {
                 return p.prompts;
             }
-            // A busy switch is stopping this start: its stored messages are in the transcript
-            // the switch's handoff carries, so the switch holds them until its continuation is
-            // sent. One that could not be stored is not in it, and queues again.
             let (carried, rest): (Vec<_>, Vec<_>) = p.prompts.into_iter().partition(|q| q.stored);
             self.carried_unsent.borrow_mut().extend(carried);
             rest
         });
         self.abandon_unspawned_binding();
         let proc = self.proc.borrow_mut().take();
-        drop(proc); // terminates it when it is still running
-                    // Synthetic: `stop_current` gets here before the process is gone. The supervisor kills
-                    // the generation's token and ends its runs; only the exit watch reports the real exit.
+        drop(proc);
         let process_generation = self.process_generation.get();
         let closing = self.stopped_generation.replace(process_generation) < process_generation;
         if closing {
@@ -4029,21 +3382,15 @@ impl Inner {
             state.alive = false;
             state.running_turn = false;
         }
-        // What it had not answered it never will.
         for reply in self.control_replies.take().into_values().flatten() {
             reply(Err("the agent stopped".to_owned()));
         }
         self.prompt_in_flight.set(false);
         *self.active_schedule.borrow_mut() = None;
         self.pre_init_prompts.borrow_mut().clear();
-        // A dead process completed nothing: a pending handoff goes out with the next prompt,
-        // even when the exit raised no turn of its own (it died before one opened).
         self.handoff_in_flight.set(false);
-        // The final exit envelope repaints the header. Clear pending state first so a dead
-        // process cannot leave the chip claiming its model change is still in progress.
         self.reject_model_change();
         self.pending_rules.borrow_mut().clear();
-        // The app-server process held Codex's session grants; they ended with it.
         self.local_mcp_proposals.borrow_mut().clear();
         self.codex_permissions.borrow_mut().clear();
         self.held_permissions.borrow_mut().clear();
@@ -4053,7 +3400,6 @@ impl Inner {
         for env in envelopes {
             self.emit(env);
         }
-        // After the expiries above, which still need the ids cards were shown again under.
         self.codex_shown.borrow_mut().clear();
         self.open_approvals.borrow_mut().clear();
         self.approval_inputs.borrow_mut().clear();
@@ -4066,14 +3412,12 @@ impl Inner {
                     .cancel_generation(ProcessGeneration(process_generation));
             }
         }
-        // Last, once the exit has settled the turn: the start's messages wait for the next one.
         if let Some(unsent) = unsent {
             self.keep_unsent_prompts(unsent);
         }
     }
 
-    /// Forgets an in-flight agy transcript read, its held lines and a deferred exit: they belong
-    /// to a process that is gone, and its read's continuation then finds nothing to do.
+    /// Forgets an in-flight agy transcript read.
     fn clear_agy_read(&self) {
         self.agy_reading.set(None);
         self.agy_job.borrow_mut().take();
@@ -4082,9 +3426,8 @@ impl Inner {
         self.agy_deferred_exit.set(None);
     }
 
-    /// Stops the process on purpose; its own exit callback is then ignored.
+    /// Stops the process on purpose.
     fn stop_current(&self) {
-        // A switch still reading the thread was for this process: it goes no further.
         self.end_pending_switch();
         let _stopping = ScopedFlag::set(&self.stopping);
         self.queued_dispatch_pending.set(false);
@@ -4094,8 +3437,7 @@ impl Inner {
         self.finish_process(None, true, None);
     }
 
-    /// The session's own machinery at work (a start, a stop, a rebind, an event or the queue
-    /// going out), the first found: a wake ([`Self::wake_blocker`]) may not cut into it.
+    /// Returns the session machinery at work, if any.
     fn work_in_flight(&self) -> Option<InFlight> {
         [
             (self.starting.borrow().is_some(), InFlight::Starting),
@@ -4110,7 +3452,7 @@ impl Inner {
         .find_map(|(on, what)| on.then_some(what))
     }
 
-    /// Where the agent process is in its life ([`ChatSession::lifecycle`]).
+    /// Where the agent process is in its life.
     fn lifecycle(&self) -> crate::chat::Lifecycle {
         let alive = self.state.borrow().alive;
         let starting = alive && !self.reported.get();
@@ -4123,7 +3465,7 @@ impl Inner {
         self.notify_lifecycle();
     }
 
-    /// Tells the lifecycle listener when the lifecycle changed since it was last told.
+    /// Tells the lifecycle listener of a change.
     fn notify_lifecycle(&self) {
         let now = self.lifecycle();
         if self.lifecycle_told.replace(now) == now {
@@ -4135,9 +3477,7 @@ impl Inner {
         }
     }
 
-    /// No process, none starting, and nothing that owns the next start (a rebind, a switch reading the thread, a close, a delegated worker's supervisor): the app
-    /// may start the agent itself for what the user just asked of it, as a message would. Pure:
-    /// it asks the supervisor nothing ([`Self::start_unasked`] does, once it has decided).
+    /// Returns whether the app may start the agent itself now.
     fn startable_now(&self) -> bool {
         !self.state.borrow().alive
             && self.proc.borrow().is_none()
@@ -4149,10 +3489,7 @@ impl Inner {
             && self.child.is_none()
     }
 
-    /// Starts the stopped agent for something nobody typed a message for (a mode or model
-    /// pick, a crash restart). A delegation root first passes its supervisor's gate, which may
-    /// rebind it instead: that rebind then starts it. True only when this session now has a
-    /// process or a start of its own to write to.
+    /// Starts the stopped agent for something nobody typed a message for.
     fn start_unasked(self: &Rc<Self>) -> bool {
         if self.root_prompt_allowed() {
             self.ensure_alive();
@@ -4160,12 +3497,8 @@ impl Inner {
         self.state.borrow().alive || self.starting.borrow().is_some()
     }
 
-    /// A dead process (agy after an interrupt) is restarted resuming its native session.
+    /// Restarts a dead process, resuming its native session.
     fn ensure_alive(self: &Rc<Self>) {
-        // A rebind owns the next start: it waits for the old generation's exit and a staged
-        // binding, then calls `rebind_start`. A switch still reading the thread owns it too: it
-        // starts its new agent itself, so the outgoing one is not started again (a delegation
-        // root's `rebind_start` comes straight after the switch is asked for).
         if self.state.borrow().alive || self.rebinding.get() || self.switch_reading.get() {
             return;
         }
@@ -4178,9 +3511,7 @@ impl Inner {
         self.start_process();
     }
 
-    /// Starts a fresh agent process for this thread without creating a new provider
-    /// conversation. This lets process-start configuration, such as MCP registrations, take
-    /// effect without losing the thread.
+    /// Starts a fresh agent process without creating a new provider conversation.
     fn reload_session(self: &Rc<Self>) {
         if self.state.borrow().alive {
             self.stop_current();
@@ -4199,7 +3530,6 @@ impl Inner {
         }
         self.queued_dispatch_pending.set(true);
         if self.dispatching_queue.get() {
-            // A restart from the sink must let the interrupted dispatch requeue its item first.
             let weak = Rc::downgrade(self);
             let generation = self.generation.get();
             glib::spawn_future_local(async move {
@@ -4214,12 +3544,7 @@ impl Inner {
         }
     }
 
-    // ---- commands ----
-
-    /// A supervised child whose sandboxed commands no longer hold (the setting turned off, or
-    /// its worker narrowed) has them withdrawn from its adapter before its next start or command,
-    /// for good: Codex then requests the ordinary child policy, which asks for every command,
-    /// from its next turn.
+    /// Withdraws a child's sandboxed commands from its adapter when they no longer hold.
     fn refresh_child_sandbox(&self) {
         let Some(sandbox) = self.child.as_ref().and_then(|c| c.sandboxed.as_ref()) else {
             return;
@@ -4233,22 +3558,17 @@ impl Inner {
         info!("a worker's commands ask again: its sandbox was withdrawn");
     }
 
-    /// Encodes and carries out one command. False when the adapter refused it.
+    /// Encodes and carries out one command.
     fn command(self: &Rc<Self>, command: Command) -> bool {
         if self.answer_adopting.get() {
             self.error("Wait for the chosen answer to be saved before changing this session");
             return false;
         }
         let model_change = matches!(command, Command::SetModel { .. });
-        // What the user asks of a stopped agent starts it (as a message does), and is written to
-        // the new process once it is up. Answers to the old process's requests never do: they
-        // have no one left to answer.
         if matches!(command, Command::SetModel { .. } | Command::SetMode { .. })
             && self.startable_now()
             && !self.start_unasked()
         {
-            // Nothing started now (a delegation root's supervisor rebinds it first, and that
-            // rebind starts it): the choice is kept for that start, never written to no process.
             match &command {
                 Command::SetModel { model, effort } => self.apply_delta(&OpenSessionDelta {
                     model: Some(model.clone()),
@@ -4283,10 +3603,7 @@ impl Inner {
         }
     }
 
-    /// Carries out what the adapter produced on its own initiative (Codex: prompts queued until
-    /// its thread exists, replies to server requests, answers it can give itself): its actions
-    /// like an `encode`'s, its events like a `feed`'s. Called after every `encode`, `feed` and
-    /// `feed_side`. Bounded, because executing an action may make the adapter say more.
+    /// Carries out what the adapter produced on its own initiative.
     fn drain_outbox(self: &Rc<Self>) {
         for _ in 0..8 {
             let outbox = self.adapter.borrow_mut().drain_outbox();
@@ -4319,7 +3636,6 @@ impl Inner {
                                 }
                                 true
                             }
-                            // Held until the start's preparation finishes, then written in order.
                             (None, Some(pending)) => {
                                 pending.writes.extend(lines);
                                 true
@@ -4354,9 +3670,6 @@ impl Inner {
                         }
                         None => false,
                     };
-                    // A start still waiting on preparation ends the way an interrupted agy
-                    // does (it exits): what it held is dropped, its messages included (the user
-                    // stopped them), and the next prompt restarts it.
                     if !interrupted && self.starting.borrow().is_some() {
                         if let Some(pending) = self.starting.borrow_mut().as_mut() {
                             pending.prompts.clear();
@@ -4400,9 +3713,7 @@ impl Inner {
         });
     }
 
-    /// A side process's result, for the adapter that started it (`epoch`). The thread switched
-    /// agent meanwhile: its request is answered with an error (so nothing waits on it forever)
-    /// and the output is dropped, rather than fed to the new agent's adapter.
+    /// Finishes a side process's result for the adapter that started it.
     fn finish_side(self: &Rc<Self>, epoch: u64, id: &str, stdout: &str, ok: bool) {
         if epoch != self.adapter_epoch.get() {
             self.emit(
@@ -4421,8 +3732,7 @@ impl Inner {
         self.drain_outbox();
     }
 
-    /// Stops the process and starts a new one with `delta` applied (the adapter set
-    /// `resume` to the native id so history carries over).
+    /// Stops the process and starts a new one with `delta` applied.
     fn respawn(self: &Rc<Self>, delta: &OpenSessionDelta) {
         self.stop_current();
         if let Some(model) = &delta.model {
@@ -4432,7 +3742,6 @@ impl Inner {
                 .or_else(|| self.state.borrow().effort.clone());
             self.prepare_model_change(model.clone(), effort, true);
         }
-        // Without the hook agy cannot ask, so Ask is never put on its command line.
         let mode = delta.mode;
         let native = self.state.borrow().native_id.clone();
         {
@@ -4460,8 +3769,7 @@ impl Inner {
         self.start_process();
     }
 
-    /// Whether this agent's launch binds the thread's model into its environment (Claude on a
-    /// model server: `agent_core::provider::bind_thread_model`): its model changes are restarts.
+    /// Returns whether the launch binds the thread's model into its environment.
     fn binds_thread_model(&self) -> bool {
         self.launch_env
             .borrow()
@@ -4470,14 +3778,12 @@ impl Inner {
             .any(|(_, v)| v == agent_core::provider::THREAD_MODEL)
     }
 
-    /// agy with no approval handle: Plan and Accept edits go to its `--mode` flag, but it cannot
-    /// ask before acting.
+    /// Returns whether agy has no approval handle to ask with.
     fn ask_unavailable(&self) -> bool {
         self.adapter.borrow().driver() == Driver::Agy
     }
 
-    /// A first word like `/model` or `/compact`: a command for the agent, which it only
-    /// recognises at the start of the message.
+    /// Returns whether a message starts with a slash command.
     fn is_slash_command(text: &str) -> bool {
         text.split_whitespace().next().is_some_and(|w| {
             w.len() > 1
@@ -4488,8 +3794,7 @@ impl Inner {
         })
     }
 
-    /// A prompt must not start a turn on a retired model: move to its replacement first.
-    /// False if the notice's sink stopped or switched the replacement process.
+    /// Moves a thread off a retired model before a prompt starts a turn.
     fn apply_retired(self: &Rc<Self>) -> bool {
         let Some(retired) = self.retired.borrow_mut().take() else {
             return true;
@@ -4502,7 +3807,6 @@ impl Inner {
         );
         let generation = self.generation.get();
         self.notice(retired_notice(&retired));
-        // A switch still reading the thread sends the queue once its new process is up.
         generation == self.generation.get() && !self.switch_reading.get()
     }
 
@@ -4523,7 +3827,6 @@ impl Inner {
     }
 
     fn queue_input(self: &Rc<Self>, input: &PromptInput) {
-        // A message written first is what goes on, not a "Continue in" still waiting.
         self.continue_on_switch_to.set(None);
         let item = glib::uuid_string_random().to_string();
 
@@ -4544,13 +3847,7 @@ impl Inner {
         });
     }
 
-    /// A message written while a turn runs, sent at once to an agent that takes it then
-    /// (`Capabilities::live_input`: Claude folds it into the running turn, Codex steers it). It
-    /// shows as an ordinary message, not a queued one. Everything else goes the way it always
-    /// did: sent as a prompt if the turn ended meanwhile, else queued — an agent without live
-    /// input, a slash command (mid-turn it would stop being one), or a handoff still waiting to
-    /// ride on a real prompt. A write the adapter refuses turns the shown message into a queued
-    /// one, so it is never lost.
+    /// Sends a message written during a turn to the running turn, or queues it.
     fn steer_prompt(self: &Rc<Self>, text: &str) {
         self.steer_input(&PromptInput::text(text));
     }
@@ -4560,8 +3857,6 @@ impl Inner {
             return self.queue_input(input);
         }
         let text = input.text.as_str();
-        // Images an agent on another machine would read from this machine's paths: refused
-        // mid-turn as at a turn's start, never steered in.
         if !input.images.is_empty() {
             let driver = self.adapter.borrow().driver();
             if let Some(why) = self.remote_images_refused(driver) {
@@ -4570,12 +3865,9 @@ impl Inner {
             }
         }
         self.continue_on_switch_to.set(None);
-        // A switch waiting to read the thread: the message is for its new agent, never a live
-        // write into the outgoing one. It queues (and is held if the switch does not happen).
         if self.switch_reading.get() {
             return self.queue_input(input);
         }
-        // The user writes again after a dropped switch's notice: what it held goes as usual.
         self.release_switch_hold();
         if !self.root_prompt_allowed() {
             return self.queue_input(input);
@@ -4620,7 +3912,6 @@ impl Inner {
                 return;
             }
         }
-        // Refused: it waits for the turn to end, as a message sent mid-turn always did.
         self.deliver(&user_message_started(&item, true, &input.images));
         self.queued_prompts.borrow_mut().push_back(QueuedPrompt {
             item_id: item,
@@ -4639,17 +3930,12 @@ impl Inner {
         if self.answer_adopting.get() {
             return self.queue_input(input);
         }
-        // The user wrote before a "Continue in" switch was made: that message is what goes on.
         self.continue_on_switch_to.set(None);
         if self.rebinding.get() || self.switch_reading.get() {
-            // Nothing runs until the rebind starts the next generation, or the switch its new
-            // process, which then sends the queue.
             self.queue_input(input);
             return;
         }
         self.release_switch_hold();
-        // Anything already waiting goes first: queued messages, and prompts a refused or failed
-        // start kept (`held_retries`).
         let waiting =
             !self.queued_prompts.borrow().is_empty() || !self.held_retries.borrow().is_empty();
         if self.dispatching_queue.get()
@@ -4695,10 +3981,6 @@ impl Inner {
                 }
             };
 
-        // The handoff rides on the next real prompt: never on a slash command (it would stop
-        // being one), nor twice while the turn that carries it runs. It is spent only when that
-        // turn completes (`apply`): a prompt that never reached the agent, or a turn the agent
-        // died in, leaves it pending for the next one.
         let handoff = if Self::is_slash_command(text) || self.handoff_in_flight.get() {
             None
         } else {
@@ -4733,8 +4015,7 @@ impl Inner {
         }
     }
 
-    /// A user message just written into a start that has not spawned yet: kept with that start,
-    /// so one that ends without a process queues it again instead of dropping it.
+    /// Keeps a message written into a start that has not spawned yet.
     fn note_unspawned_prompt(&self, queued: QueuedPrompt) {
         if self.proc.borrow().as_ref().is_some_and(|p| p.is_alive()) {
             return;
@@ -4759,8 +4040,7 @@ impl Inner {
         self.deliver(&started);
     }
 
-    /// [`Self::dispatch_sent_prompt`], with a prompt counted in flight while it goes and no
-    /// longer once the adapter refused it.
+    /// Dispatches a prompt and counts it in flight until the adapter refuses it.
     fn dispatch_in_flight(
         self: &Rc<Self>,
         sent: &str,
@@ -4789,13 +4069,7 @@ impl Inner {
                         return false;
                     }
                 };
-                // A delegation root restarts for new settings only as a planned rotation (nothing
-                // revoked): never while its sub-agents are alive or busy, whose links the
-                // restart would cut. The settings then wait for them.
                 let alive = self.state.borrow().alive || self.proc.borrow().is_some();
-                // A refused rotation (anything a stop would cut, by the supervisor's own reckoning)
-                // defers the same way: the settings are kept for a later prompt, never applied by
-                // a stop the supervisor did not agree to, which would revoke the root's tree.
                 if let Some(hooks) = self.hooks.clone().filter(|_| alive) {
                     if hooks.holds_restart()
                         || !hooks.suspending(ProcessGeneration(self.process_generation.get()))
@@ -4827,15 +4101,13 @@ impl Inner {
         true
     }
 
-    /// Sends `sent` as a prompt; true when the adapter took it.
+    /// Sends `sent` as a prompt.
     fn dispatch_sent_prompt(
         self: &Rc<Self>,
         sent: &str,
         handoff: Option<Handoff>,
         images: &[PromptImage],
     ) -> bool {
-        // Images to an agent that would read them from a path on another machine: refused, never
-        // sent as this machine's paths (the composer keeps them back already; this is the floor).
         if !images.is_empty() {
             let driver = self.adapter.borrow().driver();
             if let Some(why) = self.remote_images_refused(driver) {
@@ -4843,10 +4115,7 @@ impl Inner {
                 return false;
             }
         }
-        // A new prompt: an earlier interrupt no longer explains an exit.
         self.interrupted.set(false);
-        // New Local settings first: their restart is a planned rotation for a delegation root,
-        // which the rebind gate below then binds again before the prompt goes.
         if !self.prepare_local_context() {
             return false;
         }
@@ -4857,8 +4126,6 @@ impl Inner {
         if !self.root_prompt_allowed() {
             return false;
         }
-        // A submitted/queued inference is already work: the user must be able to stop it
-        // while waiting for the backend's turn/started, not only after that reply arrives.
         let starts_turn =
             self.state.borrow().alive && self.adapter.borrow().prompt_starts_turn(sent);
         let was_running = self.state.borrow().running_turn;
@@ -4882,10 +4149,6 @@ impl Inner {
         }
         if accepted && handoff.is_some() {
             self.handoff_in_flight.set(true);
-            // The turn that carries it has not started yet. One already open is not taken as its
-            // own, even if it may fold the line in: Claude delivers a line written near a turn's
-            // end to the next turn (best effort), and nothing in its stream says which. Its end
-            // leaves the handoff in flight; the next turn to start can still spend it.
             self.handoff_turn.set(HandoffTurn::Waiting);
         }
         accepted
@@ -4925,8 +4188,6 @@ impl Inner {
         if self.stopping.get()
             || self.dispatching_queue.get()
             || self.switch_reading.get()
-            // Written for a switch's new agent: sent only to that agent once it is installed
-            // (`switch_confirming`), or once the user acts.
             || self.switch_marked() > 0 && self.switch_confirming.get().is_none()
             || self.state.borrow().running_turn
         {
@@ -4938,7 +4199,6 @@ impl Inner {
         }
         self.queued_dispatch_pending.set(false);
         let _dispatching = ScopedFlag::set(&self.dispatching_queue);
-        // Each pass removes one queued item; an empty queue ends the synchronous drain.
         loop {
             if self.queued_prompts.borrow().is_empty() && self.held_retries.borrow().is_empty() {
                 return;
@@ -4971,7 +4231,6 @@ impl Inner {
                 false,
                 &queued.images,
             ));
-            // The sink can close or switch this session. Keep the message unsent in that case.
             if generation != self.generation.get() || self.state.borrow().running_turn {
                 let started = user_message_started(&queued.item_id, true, &queued.images);
                 self.queued_prompts.borrow_mut().push_front(queued);
@@ -5014,18 +4273,13 @@ impl Inner {
                 return;
             }
             self.note_unspawned_prompt(queued);
-            // A local slash command can finish synchronously. Drain its next turn iteratively.
             if self.state.borrow().running_turn || !self.queued_dispatch_pending.replace(false) {
                 return;
             }
         }
     }
 
-    /// The first queued message the agent can take, out of the queue. One with images waits while
-    /// the agent cannot take them (it may have been written for another agent before a switch):
-    /// sending its words alone would lose them, and refusing it at every dispatch would hold up
-    /// every message behind it. The user is told once; Up takes it back, and a switch to an
-    /// agent that takes images sends it.
+    /// Takes the first queued message the agent can take out of the queue.
     fn next_sendable_queued(&self) -> Option<QueuedPrompt> {
         let takes_images = self.takes_images();
         let at = {
@@ -5076,7 +4330,6 @@ impl Inner {
 
     fn pop_queued_input(&self) -> Option<(String, PromptInput)> {
         let queued = self.queued_prompts.borrow_mut().pop_back()?;
-        // The last message a dropped switch held was taken back: nothing is held any more.
         if self.switch_marked() == 0 {
             self.switch_held.set(false);
         }
@@ -5089,10 +4342,7 @@ impl Inner {
         ))
     }
 
-    /// Stores the mode the user chose (`wanted_mode`), so a reopened thread starts from it on
-    /// whichever agent it is on, rather than from that agent's profile default: a thread switched
-    /// from Claude in Ask to an agent whose profile defaults to Accept edits must not reopen there.
-    /// Dangerous permissive mode is never stored: the last safe choice is.
+    /// Stores the mode the user chose.
     fn record_chosen_mode(&self) {
         self.emit(Envelope::new(Event::ModeChosen {
             mode: self.safe_mode.get(),
@@ -5110,8 +4360,7 @@ impl Inner {
         self.record_chosen_mode();
     }
 
-    /// Arms `handoff` for the next prompt and stores it (under the current provider thread), so
-    /// a restart before it is delivered re-arms it.
+    /// Arms a handoff for the next prompt and stores it.
     fn arm_handoff(&self, handoff: Handoff) {
         self.emit(handoff_seeded(&handoff));
         self.handoff_in_flight.set(false);
@@ -5122,9 +4371,7 @@ impl Inner {
         self.respond_approval_with_rule(request, decision, None);
     }
 
-    /// The answer and custom rule acted on with saved rules `saved_rules_on` or not
-    /// ([`crate::always_allow::kept_answer`]), and whether the answer was downgraded: a
-    /// downgraded "Always allow" is a one-off Allow and drops its custom rule.
+    /// Returns the answer and custom rule to act on under the saved-rules setting.
     fn answer_under_policy(
         decision: Decision,
         custom_rule: Option<crate::always_allow::Rule>,
@@ -5142,17 +4389,13 @@ impl Inner {
         decision: Decision,
         custom_rule: Option<crate::always_allow::Rule>,
     ) {
-        // Recheck inherited authority before every provider-specific answer path.
         let decision = self.child_answer(request, decision);
-        // A Codex permission request from another machine can only be denied (or its turn
-        // stopped), whatever answer came.
         let decision =
             if self.remote_deny_only.borrow_mut().remove(request) && decision != Decision::Cancel {
                 Decision::Deny
             } else {
                 decision
             };
-        // On another machine an answer keeps no rule, whatever asked for one: it is allowed once.
         let (decision, custom_rule) = match decision {
             Decision::AllowForSession | Decision::AllowAlways if self.remote.is_some() => {
                 (Decision::Allow, None)
@@ -5170,28 +4413,19 @@ impl Inner {
             self.respond_local_mcp(request, decision, custom_rule);
             return;
         }
-        // Authority may narrow while a human is reading a card. Re-check at the actual
-        // response boundary, including plain Allow; rule validation alone cannot protect it.
         let permission = self.codex_permissions.borrow().get(request).cloned();
         if let Some(card) = permission {
             self.respond_codex_permissions(request, decision, &card);
             return;
         }
-        // Automatic Pattern Approvals off: an "Always allow" (a card shown before the switch
-        // turned off) is allowed once, keeping nothing. agy's server applies the same itself.
         let (decision, custom_rule, saved_rules_off) = Self::answer_under_policy(
             decision,
             custom_rule,
             crate::always_allow::saved_rules_enabled(),
         );
-        // App-owned scope: the rule is recorded here; the agent only ever hears a plain
-        // allow (Claude without `updatedPermissions`, Codex `accept`). No rule, no claim of one:
-        // the card then says "Allowed".
         let pending = self.pending_rules.borrow_mut().remove(request);
         let plan =
             matches!(decision, Decision::AllowAlways | Decision::AllowForSession).then(|| {
-                // Re-checked at keep: a child keeps only a rule its gate lets cover this call,
-                // never a custom one (it could reach further than the call).
                 if self.child.is_some()
                     && !self.child_may_keep(request, pending.as_ref(), &custom_rule)
                 {
@@ -5203,10 +4437,6 @@ impl Inner {
             Some(Err(_)) => Decision::Allow,
             _ => decision,
         };
-        // Claude and Codex never acknowledge an answer, so once the adapter has accepted it and
-        // written it, the card is resolved here; otherwise it would sit at "Allow…" for good.
-        // A rule is kept only then: an answer the adapter refuses (the request was denied at its
-        // deadline, cancelled or expired) keeps nothing.
         let sent = self.command(Command::Approve {
             request: request.to_owned(),
             decision,
@@ -5300,14 +4530,9 @@ impl Inner {
             self.stopped_from_card();
             self.command(Command::Interrupt);
         }
-        // Local acknowledges the bound answer. Only that acknowledgement may keep a rule;
-        // a stale or expired card must never create an optimistic session or saved grant.
     }
 
-    /// The user chose "Stop turn" on a card: a stop of the turn, as the window's Stop is. A
-    /// delegation root's hooks are told (the window's Stop tells the supervisor itself), so
-    /// its sub-agents' news does not wake it again until the user speaks, and a switch still
-    /// reading the thread goes no further.
+    /// Handles the user choosing "Stop turn" on a card.
     fn stopped_from_card(&self) {
         self.end_pending_switch();
         if let Some(hooks) = &self.hooks {
@@ -5316,14 +4541,10 @@ impl Inner {
     }
 
     fn set_mode(self: &Rc<Self>, mode: Mode) {
-        // An agent on another machine never runs in dangerous permissive mode: nothing on this
-        // machine could see or bound what it does there, and its cards are the only gate.
         if self.remote.is_some() && mode == Mode::Bypass {
             self.refuse_mode(REMOTE_NO_BYPASS, true);
             return;
         }
-        // A supervised child runs within its fixed task mode, and never in dangerous permissive
-        // mode, whoever asks.
         if let Some(child) = &self.child {
             if !mode_within(mode, child.mode) {
                 self.refuse_mode(
@@ -5337,9 +4558,6 @@ impl Inner {
                 return;
             }
         }
-        // agy with no hook runs forced into dangerous permissive mode: nothing to tell the
-        // process. The choice is kept for the first start that proves the hook, and said so.
-        // Dangerous permissive mode itself is never kept as a choice (it is session-only).
         if self.ask_unavailable() {
             if mode == Mode::Bypass {
                 self.refuse_mode(
@@ -5360,9 +4578,6 @@ impl Inner {
             ));
             return;
         }
-        // Stopped (an exit, a failed start): nothing to tell, so the agent starts again in the
-        // chosen mode, as a message would start it. Never into dangerous permissive mode, which
-        // is entered on a running agent only.
         if self.startable_now() {
             if mode == Mode::Bypass {
                 self.refuse_mode(
@@ -5383,8 +4598,6 @@ impl Inner {
         }
         let restarts = self.adapter.borrow().capabilities().mode_change_restarts;
         let running = self.state.borrow().running_turn;
-        // Hookless agy's busy change was confirmed by the view. Carry the unfinished task
-        // as well as native history, since transport writes may not have reached the agent.
         let handoff = if restarts && running && mode != self.state.borrow().mode {
             match self.thread_handoff(Driver::Agy) {
                 Ok(handoff) => Some(handoff),
@@ -5398,13 +4611,10 @@ impl Inner {
         } else {
             None
         };
-        // Failed preflight leaves the chosen and persisted modes exactly as they were.
         self.choose_mode(mode);
         if restarts && mode == self.state.borrow().mode {
             return;
         }
-        // A restart that carries the unfinished task forward (the handoff below and its
-        // continuation) does not also queue a message still waiting in an unspawned start.
         let accepted = {
             let _carrying = handoff
                 .is_some()
@@ -5419,7 +4629,6 @@ impl Inner {
                 self.continue_after_switch(Driver::Agy);
             }
         } else {
-            // Refused: whatever a stop took over has no continuation to carry it.
             self.settle_carried(false);
         }
     }
@@ -5440,9 +4649,7 @@ impl Inner {
         }
     }
 
-    /// Asks the agent `control`. With a `reply` the answer, masked as the view's is, goes to it
-    /// alone: never to the view, a delegated worker's publisher or the store. It is always called,
-    /// once: with an error when the process ends first or does not answer in [`REPLY_WAITS`].
+    /// Sends the agent a control request and passes the reply to a callback.
     fn control_for(
         self: &Rc<Self>,
         control: Control,
@@ -5476,7 +4683,6 @@ impl Inner {
                 if !asked {
                     self.report(&e);
                 }
-                // The panel is waiting on this id.
                 self.emit(
                     Envelope::new(Event::ControlResult {
                         ok: None,
@@ -5488,8 +4694,6 @@ impl Inner {
         }
         id
     }
-
-    // ---- switching ----
 
     /// What a switch to `to` would cost, said before it happens: nothing for the same agent.
     fn switch_caveats(&self, to: Driver) -> Vec<String> {
@@ -5522,29 +4726,17 @@ impl Inner {
             self.error("Wait for the chosen answer to be saved before switching agents");
             return;
         }
-        // Another profile (`switch_to`): a new process there, whatever the agent.
         let target = self.switch_target.borrow_mut().take();
-        // An agent on another machine is never switched to another agent or profile: the probe
-        // found its own CLI there, and a profile's environment and model server are this
-        // machine's. Refused before anything stops; a model on its own agent goes on below.
         if self.remote.is_some() && (target.is_some() || driver != self.adapter.borrow().driver()) {
             self.continue_on_switch_to.set(None);
             self.notice(REMOTE_SWITCH_REFUSED);
             return;
         }
-        // The latest choice wins over a switch still reading the thread, and over the
-        // continuation an earlier switch still owes.
         self.end_pending_switch();
-        // And over an earlier switch's new agent still to report its start: what is written
-        // from now on is this switch's, and only its own new agent may release it.
         self.switch_confirming.set(None);
         let revision = self.switch_revision.get().wrapping_add(1);
         self.switch_revision.set(revision);
-        // What an overtaken switch still owed (its turn was stopped and nothing continued it)
-        // passes to this one, the newest choice: the task is continued once, here.
         let owed = self.switch_continuation.borrow_mut().take().is_some();
-        // A turn a delegation root's rebind stopped for this switch, or "Continue in": the switch
-        // continues the task as a busy one does, though no turn runs now.
         let interrupted = self.switch_interrupted.replace(false) || owed;
         let asked = self
             .continue_on_switch_to
@@ -5571,7 +4763,6 @@ impl Inner {
             )
         };
         let busy = running || interrupted || asked;
-        // No effort asked for on the same agent means "keep it", not "clear it".
         let effort = match (&effort, driver == current_driver) {
             (None, true) => current_effort.clone(),
             _ => effort,
@@ -5587,15 +4778,12 @@ impl Inner {
             workspace: workspace.clone(),
             capabilities: caps.clone(),
         };
-        // Another profile of the same agent is not "the same": nothing of its session carries.
         let same_driver = driver == current_driver && target.is_none();
         let target_model = match (&model, same_driver) {
             (Some(m), _) => m.clone(),
             (None, true) => status_model.unwrap_or_default(),
             (None, false) => String::new(),
         };
-        // The target's own capabilities are not known without its adapter; the policy only
-        // reads the live session's.
         let wanted = SessionState {
             selection: ModelSelection {
                 driver,
@@ -5613,8 +4801,6 @@ impl Inner {
             decide_transition(Some(&current), &wanted, true, Some(&plan))
         };
         debug!(?transition, "model switch");
-        // A choice made now settles any pending question about a retired model.
-        // Persistence follows backend acceptance, never a click or a failed request.
         *self.retired.borrow_mut() = None;
         if same_driver
             && busy
@@ -5623,17 +4809,9 @@ impl Inner {
                 Transition::SwitchModelInSession | Transition::RestartAndResume
             ) || (interrupted && matches!(transition, Transition::Reuse)))
         {
-            // The picker already confirmed Switch and Continue. A process replacement actually
-            // interrupts this turn and expires its questions/approvals before resuming.
-            // Transport writes are asynchronous: even a known native session might never
-            // have received the latest task. Carry bounded context as well as native history.
             self.arm_switch_continuation(revision, driver);
             let asked_model = model;
             self.with_thread_handoff(driver, driver, move |inner, handoff| {
-                // The turn ended on its own while the thread was read: nothing is left to
-                // continue, and a continuation would only redo finished work. The switch is an
-                // idle one now, and what was queued meanwhile goes on the new model once it is
-                // made.
                 if !inner.continuation_owed(revision) {
                     inner.switch_went_ahead();
                     inner.switch(driver, asked_model, effort);
@@ -5647,7 +4825,6 @@ impl Inner {
                             "Could not read the unfinished task to continue: {e}"
                         ));
                         inner.hold_for_switch(Some(driver), "failed");
-                        // A rebind that stopped the agent for this switch starts it again.
                         inner.ensure_alive();
                         return;
                     }
@@ -5665,8 +4842,6 @@ impl Inner {
                     let _carrying = ScopedFlag::set(&inner.carrying_task);
                     inner.respawn(&delta);
                 } else {
-                    // Stopped already (a delegation root's rebind): the next start takes the
-                    // choice. During the rebind that start is `rebind_start`'s, never one here.
                     inner.apply_delta(&delta);
                     inner.ensure_alive();
                 }
@@ -5677,8 +4852,6 @@ impl Inner {
             });
             return;
         }
-        // Stopped for a delegation root's rebind, same agent: no process to tell, and none may
-        // start before the rebind's own start, which launches with the choice.
         if self.rebinding.get() && same_driver && !self.state.borrow().alive {
             let native = self.state.borrow().native_id.clone();
             self.apply_delta(&OpenSessionDelta {
@@ -5691,10 +4864,6 @@ impl Inner {
         }
         match transition {
             Transition::Reuse => {}
-            // On a model server Claude Code refuses a live `set_model` to a model id it does not
-            // know ("Couldn't confirm model"), and its own model names were bound to the old
-            // model at the spawn: the switch is a restart resuming the same session, which
-            // passes `--model` and binds them again.
             Transition::SwitchModelInSession if self.binds_thread_model() => {
                 self.ensure_alive();
                 if !self.state.borrow().alive {
@@ -5714,8 +4883,6 @@ impl Inner {
                     return;
                 }
                 self.prepare_model_change(target_model.clone(), effort.clone(), false);
-                // The plan only picks this when the effort is unchanged, so passing the target's
-                // is the same as keeping it.
                 if !self.command(Command::SetModel {
                     model: target_model,
                     effort,
@@ -5733,13 +4900,9 @@ impl Inner {
                     model: target_model.clone(),
                     effort: effort.clone(),
                 });
-                // Bound first: a `Ref` temporary in the match arm would live through `respawn`,
-                // which borrows the state mutably.
                 let native = self.state.borrow().native_id.clone();
                 match result {
                     Ok(actions) => {
-                        // An adapter that applies the effort in session (Codex, per turn) asks
-                        // for no respawn; the status and the next launch still follow it.
                         self.execute(actions);
                         self.drain_outbox();
                     }
@@ -5756,7 +4919,6 @@ impl Inner {
                 }
             }
             Transition::CreateWithHandoff => {
-                // It ends the switch itself, once the thread is read.
                 if busy {
                     self.arm_switch_continuation(revision, driver);
                 }
@@ -5770,24 +4932,17 @@ impl Inner {
         }
     }
 
-    /// A confirmed busy switch continues the task once on the replacement process. The
-    /// provider's native history (or the pending handoff) supplies the original request;
-    /// replaying that request could repeat tool actions that already completed.
-    ///
-    /// Messages the switch took over from a start that never spawned (`carried_unsent`) are
-    /// settled here: carried by the continuation when it goes, queued again when it does not.
+    /// Continues the task once on the replacement process of a busy switch.
     fn continue_after_switch(self: &Rc<Self>, driver: Driver) {
         let sent = self.adapter.borrow().driver() == driver && self.state.borrow().alive;
         if sent {
-            // The user asked for the work to go on here: a stop the switch made is over.
             self.stopped_by_user.set(false);
             self.send_prompt_now(super::SWITCH_CONTINUATION);
         }
         self.settle_carried(sent);
     }
 
-    /// A busy switch (`revision`, to `driver`) owes its task a continuation. It is ready at once
-    /// unless a delegation rebind holds the process: then `rebind_start` makes it ready.
+    /// Arms the continuation a busy switch owes its task.
     fn arm_switch_continuation(&self, revision: u64, driver: Driver) {
         *self.switch_continuation.borrow_mut() = Some(SwitchContinuation {
             revision,
@@ -5797,8 +4952,7 @@ impl Inner {
         });
     }
 
-    /// Whether switch `revision` still owes a continuation: not overtaken by a later switch, nor
-    /// dropped by its turn ending on its own.
+    /// Returns whether a switch still owes a continuation.
     fn continuation_owed(&self, revision: u64) -> bool {
         self.switch_continuation
             .borrow()
@@ -5806,8 +4960,7 @@ impl Inner {
             .is_some_and(|c| c.revision == revision)
     }
 
-    /// Switch `revision` made its new process its own, with the handoff armed: its continuation
-    /// goes now if nothing holds the process, else when the rebind ends.
+    /// Sends a prepared switch's continuation once nothing holds the process.
     fn handoff_prepared(self: &Rc<Self>, revision: u64) {
         let due = match self.switch_continuation.borrow_mut().as_mut() {
             Some(c) if c.revision == revision => {
@@ -5821,9 +4974,7 @@ impl Inner {
         }
     }
 
-    /// A delegation rebind ended (`rebind_start`, after it started the next process): a busy
-    /// switch whose handoff is prepared continues now; one still reading the thread, when its
-    /// handoff is.
+    /// Continues a busy switch once a delegation rebind has ended.
     pub(super) fn rebind_ready(self: &Rc<Self>) {
         let due = match self.switch_continuation.borrow_mut().as_mut() {
             Some(c) => {
@@ -5845,10 +4996,7 @@ impl Inner {
         self.continue_after_switch(continuation.driver);
     }
 
-    /// A turn ended on its own (not stopped by the app), `state`: a switch about to continue it
-    /// has nothing left to continue, and a completed turn after a prompt is new work a "Continue
-    /// in" no longer applies to. Whether the thread still waits for its usage limit is
-    /// [`agent_core::limit_wait::limit_over`]'s, as the window judges it (see [`Self::apply`]).
+    /// Handles a turn that ended on its own.
     fn turn_ended_on_its_own(&self, state: TurnState) {
         self.switch_interrupted.set(false);
         let unprepared = self
@@ -5860,19 +5008,15 @@ impl Inner {
             self.switch_continuation.borrow_mut().take();
         }
         if state == TurnState::Completed {
-            // A completed turn proves the agent works: crash restarts count from zero again (a
-            // session start does not, since an agent may crash right after it).
             self.crash_restarts.set(0);
         }
         if state == TurnState::Completed && self.prompted.get() {
-            // The agent works again: a "Continue in" asked while it was stopped is moot.
             self.continue_on_switch_to.set(None);
             self.work_epoch.set(self.work_epoch.get().wrapping_add(1));
         }
     }
 
-    /// `delta` applied to what the next start launches, as [`Self::respawn`] does, without
-    /// stopping or starting anything: the process is already gone.
+    /// Applies a session delta to what the next start launches.
     fn apply_delta(&self, delta: &OpenSessionDelta) {
         if let Some(model) = &delta.model {
             let effort = delta
@@ -5901,12 +5045,7 @@ impl Inner {
         }
     }
 
-    /// Ends the switch's hold on `carried_unsent`: dropped when its continuation went (the
-    /// handoff carries them), queued again when it did not (they reached no agent).
-    ///
-    /// A replacement that can still roll back (it has not started: `rollback` is set) keeps the
-    /// hold: its rollback queues them again (the handoff goes with it), and its start lets them
-    /// go ([`Self::confirm_carried`]).
+    /// Ends the switch's hold on the messages it carried.
     fn settle_carried(&self, continued: bool) {
         if continued && self.rollback.borrow().is_some() {
             return;
@@ -5917,9 +5056,7 @@ impl Inner {
         }
     }
 
-    /// The user's Stop dropped the continuation of a switch to `to`: what it carried is queued
-    /// again, ahead of anything newer, and held with the notice ([`Self::hold_for_switch`]), so
-    /// the end of the stopped turn never sends it. The user's next message releases it.
+    /// Queues again and holds what a stopped switch's continuation carried.
     fn hold_carried_after_stop(&self, to: Driver) {
         let carried = self.carried_unsent.take();
         if carried.is_empty() {
@@ -5937,10 +5074,7 @@ impl Inner {
         self.carried_unsent.borrow_mut().clear();
     }
 
-    /// Moves the thread to a new agent process on `driver`, carrying its history as a handoff,
-    /// then ends the switch: `busy`, its continuation carries the unfinished task; idle, nothing
-    /// does, and a message still waiting is sent to the new agent. The thread is read without
-    /// blocking ([`Self::with_thread_handoff`]), so all of it may happen later.
+    /// Moves the thread to a new agent process carrying its history as a handoff.
     fn create_with_handoff(
         self: &Rc<Self>,
         driver: Driver,
@@ -5955,47 +5089,28 @@ impl Inner {
             self.end_switch(busy, revision);
             return;
         };
-        // Built from the store before anything is stopped, so a failure leaves the thread as it was.
         let from = self.adapter.borrow().driver();
         self.with_thread_handoff(from, driver, move |inner, handoff| {
-            // A turn that ended on its own while the thread was read has nothing left to
-            // continue: a continuation would only redo finished work, so the switch ends as an
-            // idle one.
             let busy = busy && inner.continuation_owed(revision);
             let switched = {
-                // Busy, a message still waiting in an unspawned start is the continuation's.
                 let _carrying = busy.then(|| ScopedFlag::set(&inner.carrying_task));
                 inner.hand_off_to(driver, model, effort, from, target, &factory, handoff)
             };
             if switched {
-                // Not yet "went ahead": its start may still fail (preparation still out, then
-                // a spawn that fails), so the marks stay until the agent reports it started.
                 inner.switch_installed(driver);
                 inner.end_switch(busy, revision);
                 return;
             }
-            // Failed or rolled back: what was written for the new agent is held, never sent
-            // to the agent the thread is on.
             inner.hold_for_switch(Some(driver), "failed");
-            // A delegation root's rebind left the outgoing agent stopped for the switch
-            // (its start waited for it): it is back as it was.
             inner.ensure_alive();
             if busy {
-                // The task never moved: its turn (another profile's of the same agent too) is
-                // still the old agent's, so no continuation goes into it, and what the switch
-                // took over from the old agent's unspawned start is queued again, for it.
                 inner.settle_carried(false);
             }
-            // Ended as an idle switch: the owed continuation is dropped, and the queue goes on to
-            // the old agent once nothing runs, unless something in it was written for the new
-            // agent: then all of it stays held, said so by `hold_for_switch`, until the user
-            // writes again or takes it back.
             inner.end_switch(false, revision);
         });
     }
 
-    /// The end of a switch: [`Self::create_with_handoff`]'s. Busy, its continuation goes once
-    /// nothing holds the new process ([`Self::handoff_prepared`]); idle, the queue does.
+    /// Ends a switch.
     fn end_switch(self: &Rc<Self>, busy: bool, revision: u64) {
         if busy {
             self.handoff_prepared(revision);
@@ -6035,8 +5150,6 @@ impl Inner {
             }
         };
         let model = model.or_else(|| launch.default_model.clone());
-        // An agent on a model server with no model known is not switched to: it would start on
-        // its own setting, a vendor model the server does not have.
         if model.is_none()
             && agent_core::provider::launch_on_server(&launch.extra_args, &launch.env.env)
         {
@@ -6048,8 +5161,6 @@ impl Inner {
             return false;
         }
         let effort = effort.or_else(|| launch.default_effort.clone());
-        // The new provider thread comes first: if the store refuses, the old agent keeps running.
-        // Queued to the store writer: a refusal there is reported by the writer, not here.
         let new_pt = match self.store.create_provider_thread(
             &self.thread,
             driver.info().key,
@@ -6061,7 +5172,6 @@ impl Inner {
                 return false;
             }
         };
-        // What this switch replaces, so a new agent that never starts can take the thread back.
         let previous = {
             let state = self.state.borrow();
             Previous {
@@ -6074,8 +5184,6 @@ impl Inner {
                 effort: state.effort.clone(),
             }
         };
-        // The old process's closing events still belong to the old provider thread, and its
-        // pending approvals expire on the old socket.
         self.stop_current();
         let (new_mode, mode_changed, hookless_agy) = self.install_agent(
             driver,
@@ -6089,7 +5197,6 @@ impl Inner {
             },
         );
         *self.rollback.borrow_mut() = Some(previous);
-        // Where it went: the agent, or the profile a switch named (another server of it).
         let place = target
             .as_ref()
             .map_or(driver.info().long_label, |t| t.label.as_str());
@@ -6098,7 +5205,6 @@ impl Inner {
         } else {
             handoff_notice(&format!("in {place}"), &handoff)
         };
-        // Session approvals belong to the agent session they were given to; Always rules carry.
         if from != driver || target.is_some() {
             let ended = self.end_session_rules();
             if ended > 0 {
@@ -6127,17 +5233,12 @@ impl Inner {
         if hookless_agy {
             self.agy_permissive_notice();
         }
-        // A new agent that cannot even be spawned rolls back to the old one right here
-        // (`roll_back`): that switch did not go ahead.
         let rollbacks = self.rollbacks.get();
         self.start_process();
         self.rollbacks.get() == rollbacks
     }
 
-    /// Makes `driver`, launched by `launch`, the thread's agent on provider thread `pt`, with
-    /// `installed`'s model, effort and native session (resumed when there is one). Its process is
-    /// not started. Returns the mode it runs in, whether that changed, and whether it is agy
-    /// without its hook. The caller has stopped the previous process.
+    /// Installs a driver as the thread's agent on a provider thread.
     fn install_agent(
         self: &Rc<Self>,
         driver: Driver,
@@ -6145,8 +5246,6 @@ impl Inner {
         launch: AgentLaunch,
         installed: Installed,
     ) -> (Mode, bool, bool) {
-        // A limit wait is not ended here: the window ends it (`set_limit_wait`) once the new
-        // agent is up, and a switch that rolls back keeps it.
         *self.provider_thread.borrow_mut() = pt;
         *self.launched_profile.borrow_mut() = launch.profile.clone();
         *self.launched_server.borrow_mut() = launch.server.clone();
@@ -6155,9 +5254,6 @@ impl Inner {
         *self.adapter.borrow_mut() = launch.adapter;
         self.adapter_epoch.set(self.adapter_epoch.get() + 1);
         *self.launch_env.borrow_mut() = launch.env;
-        // The user's own mode, as far as the new agent can honour it (agy without its hook
-        // cannot ask). A thread that went through hookless agy gets its Ask back here.
-        // Dangerous permissive mode ends with the agent it was entered on.
         if self.wanted_mode.get() == Mode::Bypass {
             self.wanted_mode.set(self.safe_mode.get());
             self.notice(format!(
@@ -6171,7 +5267,6 @@ impl Inner {
         let mode_changed = self.state.borrow().mode != new_mode;
         {
             let mut open = self.open.borrow_mut();
-            // The agent's own binary and arguments, from its profile.
             open.program = launch.program;
             open.extra_args = launch.extra_args;
             open.model = installed.model.clone();
@@ -6191,27 +5286,19 @@ impl Inner {
             state.mode = new_mode;
         }
         *self.selected.borrow_mut() = installed.selected;
-        // The user's choice, stored with the agent it now applies to (see record_chosen_mode).
         self.record_chosen_mode();
         (new_mode, mode_changed, hookless_agy)
     }
 
-    /// Takes the thread back to the agent a switch left, because the new one never started
-    /// (`reason`). The old provider thread is active again and its own session resumes, with a
-    /// fresh launch. The handoff the
-    /// new agent was owed is withdrawn: the old agent has the history in its own session.
+    /// Takes the thread back to the agent a switch left.
     fn roll_back(self: &Rc<Self>, previous: Previous, reason: &str) {
         self.rollbacks.set(self.rollbacks.get().wrapping_add(1));
-        // What was written for the agent that never started goes to neither: held, with the
-        // notice, once it is back in the queue (here, or as its unspawned start gives it back).
         if let Some(to) = self.switch_confirming.take() {
             self.switch_failed.set(Some(to));
         }
         let failed = self.adapter.borrow().driver().info().long_label;
         let back = previous.driver.info().long_label;
         let factory = self.factory.borrow().clone();
-        // The profile the agent it goes back to ran on (the thread's own unless a move launched
-        // it elsewhere): the one the switch tried is the one that failed.
         let launch = match factory.map(|f| f(previous.driver, previous.launched.as_deref())) {
             Some(Ok(launch)) => launch,
             Some(Err(why)) => {
@@ -6247,8 +5334,6 @@ impl Inner {
                 native_id: previous.native_id,
             },
         );
-        // A seeded handoff with nothing carried withdraws the one stored for the failed agent,
-        // so a reopen does not feed it to this one.
         self.handoff_in_flight.set(false);
         *self.pending_handoff.borrow_mut() = None;
         self.emit(handoff_spent());
@@ -6263,15 +5348,12 @@ impl Inner {
             self.agy_permissive_notice();
         }
         self.start_process();
-        // Messages the failed switch took over reached no agent, and its handoff is gone: the
-        // old agent gets them as they were written.
         let carried = self.carried_unsent.take();
         self.keep_unsent_prompts(carried);
         self.announce_failed_switch();
     }
 
-    /// Whether a process may start now for a remote session (always for a local one): its agent
-    /// is Claude or Codex and its machine is still listed.
+    /// Checks whether a process may start now for a remote session.
     fn remote_start_allowed(&self) -> Result<(), String> {
         let Some(remote) = &self.remote else {
             return Ok(());
@@ -6330,13 +5412,9 @@ impl Inner {
     }
 }
 
-/// What a cross-agent switch replaced, kept until the new agent reports a session: a new agent
-/// that cannot be spawned, or exits before it ever started (signed out, a broken install), takes
-/// the thread back to this one rather than stranding it with no agent.
+/// What a cross-agent switch replaced, kept until the new agent reports a session.
 struct Previous {
     driver: Driver,
-    /// The profile its process was launched on by a move ([`AgentLaunch::profile`]), so a
-    /// rollback returns to that process's profile, not to the one the thread was bound to before.
     launched: Option<String>,
     provider_thread: String,
     native_id: Option<String>,
@@ -6345,18 +5423,15 @@ struct Previous {
     effort: Option<String>,
 }
 
-/// The model, effort and native session an agent is installed with (see
-/// [`Inner::install_agent`]).
+/// The model, effort and native session an agent is installed with.
 struct Installed {
     model: Option<String>,
-    /// The model as last chosen (an alias where the agent has one).
     selected: Option<String>,
     effort: Option<String>,
-    /// The native session to resume; `None` starts a new one.
     native_id: Option<String>,
 }
 
-/// Holds prompt delivery during the atomic group/handoff write; failures release it too.
+/// A reservation that holds prompt delivery during a group and handoff write.
 pub(crate) struct AnswerAdoption {
     inner: Rc<Inner>,
 }
@@ -6412,32 +5487,18 @@ pub(crate) fn build_answer_handoff(messages: &[TranscriptMessage], source: &str)
 /// A handoff ready to ride on the next prompt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Handoff {
-    /// The fenced, redacted history (see `agent_core::handoff_budget`).
     pub summary: String,
-    /// The random marker its fences use; the prompt's user marker must use the same one.
     pub fence: String,
-    /// Messages carried, of `total` in the thread.
     pub carried: usize,
     pub total: usize,
 }
 
-// ---- Codex permission requests and MCP forms ----
-//
-// The adapter types each request; the session adds what only it knows: the home folder, the
-// sensitive-path list, Codex's own folder, what masking would change. Nothing here keeps or
-// matches an app rule.
-
-/// How long the on-disk check of a permission card may take (a hung network mount must not hide
-/// the card for ever).
 const PERMISSION_CHECK_DEADLINE: Duration = Duration::from_secs(3);
-/// Said on a card whose places could not be checked in time (when shown or when answered).
 const CHECK_FAILED: &str =
     "Could not check these places on disk in time, so it can only be denied.";
-/// Said on a card shown again because what it asks for changed while it waited for an answer.
 const CHECK_CHANGED: &str = "This request changed while it was waiting; check it again.";
 
-/// Runs `job` (a disk check) off the main thread, giving up after `deadline`. `None`: it did not
-/// finish in time, or panicked: nothing can be vouched for.
+/// Runs a disk check off the main thread with a deadline.
 async fn run_permission_check<F>(job: F, deadline: Duration) -> Option<codex_policy::Verdict>
 where
     F: FnOnce() -> codex_policy::Verdict + Send + 'static,
@@ -6448,7 +5509,7 @@ where
     }
 }
 
-/// [`run_permission_check`] of [`codex_policy::judge_check`] with the standard deadline.
+/// Runs the Codex permission check with the standard deadline.
 async fn check_permissions(check: codex_policy::Check) -> Option<codex_policy::Verdict> {
     run_permission_check(
         move || codex_policy::judge_check(&check),
@@ -6458,11 +5519,7 @@ async fn check_permissions(check: codex_policy::Check) -> Option<codex_policy::V
 }
 
 impl Inner {
-    /// What a card is judged against now: its input, the thread's folder, the Codex child's
-    /// homes, whether Codex may write the project unasked, and where grants already let it
-    /// write. Writability is the sandbox the running (or next) turn was sent, as the adapter
-    /// reports it (unknown counts as writable), or Accept edits chosen for later turns, where a
-    /// session grant still holds. Grants are this session's and this turn's write grants.
+    /// Builds what a permission card is judged against now.
     fn permission_check(&self, input: &serde_json::Value) -> codex_policy::Check {
         let live = self.adapter.borrow().workspace_writable().unwrap_or(true);
         let mut granted = self.codex_grant_paths.borrow().clone();
@@ -6479,12 +5536,7 @@ impl Inner {
         }
     }
 
-    /// Takes a Codex permission card out of the stream while its targets are checked on disk
-    /// (off the main thread, with a deadline), then shows it narrowed
-    /// ([`Self::show_codex_permissions`]). Returns the envelope to deliver now: anything else
-    /// unchanged, or a card with no request id narrowed to Deny and Stop turn (it cannot be
-    /// answered, but it must not offer what it could not grant). `None`: held, or a duplicate of
-    /// a card already held or shown.
+    /// Holds a Codex permission card while its targets are checked on disk.
     fn hold_codex_permissions(self: &Rc<Self>, generation: u64, env: Envelope) -> Option<Envelope> {
         let Event::ApprovalRequested { tool, input, .. } = &env.event else {
             return Some(env);
@@ -6492,11 +5544,7 @@ impl Inner {
         if tool != agent_core::codex::PERMISSIONS_TOOL {
             return Some(env);
         }
-        // Its targets are paths on another machine, which this one cannot check: it can only
-        // be denied (the remote gate then keeps Deny alone).
         if self.remote.is_some() {
-            // Recorded, so an answer other than Deny or Stop (sent by anything but the card) is
-            // still answered Deny.
             if let Some(request) = &env.request {
                 self.remote_deny_only.borrow_mut().insert(request.clone());
             }
@@ -6505,8 +5553,6 @@ impl Inner {
         let Some(request) = env.request.clone() else {
             return Some(Self::deny_only(env, None));
         };
-        // A child's inherited authority first: a denial is answered at once, and a forced card
-        // grants nothing for the session.
         match self.gate_verdict(tool, input, None) {
             Some(GateVerdict::Deny { reason }) => {
                 self.deny_by_gate(
@@ -6519,8 +5565,6 @@ impl Inner {
             Some(GateVerdict::AskOnly { .. }) => {
                 self.ask_only.borrow_mut().insert(request.clone());
             }
-            // Only a Claude worker's sandboxed command is allowed outright; a permission
-            // request is never one, so it is shown as any other.
             Some(GateVerdict::Defer | GateVerdict::Allow { .. }) | None => {}
         }
         let shown = self
@@ -6536,7 +5580,6 @@ impl Inner {
         glib::spawn_future_local(async move {
             let verdict = check_permissions(check).await;
             let Some(inner) = weak.upgrade() else { return };
-            // Answered by the agent, expired or replaced while it was checked: nothing to show.
             if inner.generation.get() != generation
                 || !inner.held_permissions.borrow_mut().remove(&request)
             {
@@ -6548,11 +5591,7 @@ impl Inner {
         None
     }
 
-    /// Shows a checked Codex permission card, or in dangerous permissive mode answers it Allow
-    /// before it is shown ([`Self::answer_before_shown`]): the targets were checked on disk just
-    /// now, so the answer sends that verdict without asking the disk again. Bypass grants only
-    /// what the checked card can show, for this turn; a deny-only card, and one that changed
-    /// repeatedly, are shown for the user to answer.
+    /// Shows a checked Codex permission card, or allows it in dangerous permissive mode.
     fn show_or_allow_codex_permissions(self: &Rc<Self>, env: Envelope, shown: &str) {
         let card = self
             .codex_permissions
@@ -6584,7 +5623,7 @@ impl Inner {
             && self.state.borrow().mode == Mode::Bypass
     }
 
-    /// `env` with only Deny and Stop turn offered, marked unrenderable, with `warning`.
+    /// Builds an envelope that offers only Deny and Stop turn.
     fn deny_only(mut env: Envelope, warning: Option<String>) -> Envelope {
         if let Event::ApprovalRequested { input, options, .. } = &mut env.event {
             options.retain(|d| matches!(d, Decision::Deny | Decision::Cancel));
@@ -6599,11 +5638,7 @@ impl Inner {
         env
     }
 
-    /// The card to show for `original` (the adapter's envelope) under the id `shown`, narrowed
-    /// by `verdict` (`None`: not checked in time, so Deny and Stop turn only), with `note` before
-    /// its warning; records what its answer may be. A card that masking would change (it shows
-    /// a secret) can only be denied: what is granted must be what is shown. Where an entry
-    /// really leads elsewhere, its target gains `"resolved"`.
+    /// Builds the narrowed card to show for a Codex permission request.
     fn show_codex_permissions(
         &self,
         original: &Envelope,
@@ -6665,7 +5700,6 @@ impl Inner {
                 (Self::deny_only(env, warning), card)
             }
             (None, Some(mut verdict)) => {
-                // A card a child's gate forced grants nothing for the session.
                 if self.ask_only.borrow().contains(&wire) {
                     verdict.session_allowed = false;
                 }
@@ -6718,10 +5752,7 @@ impl Inner {
         env
     }
 
-    /// Answers a Codex permission card shown as `shown`. Refused, with a notice and nothing
-    /// sent: Always allow (never offered), Allow for a card that can only be denied, Allow for
-    /// session where it was withheld. An Allow is checked on disk again first; if anything a
-    /// grant depends on moved, nothing is sent and the card is shown again with the new verdict.
+    /// Answers a Codex permission card.
     fn respond_codex_permissions(
         self: &Rc<Self>,
         shown: &str,
@@ -6755,7 +5786,7 @@ impl Inner {
             return;
         }
         if card.checking {
-            return; // the same answer is already being checked
+            return;
         }
         if let Some(open) = self.codex_permissions.borrow_mut().get_mut(shown) {
             open.checking = true;
@@ -6773,13 +5804,12 @@ impl Inner {
             let Some(inner) = weak.upgrade() else { return };
             let card = inner.codex_permissions.borrow().get(&shown).cloned();
             let Some(card) = card.filter(|_| inner.generation.get() == generation) else {
-                return; // expired or answered meanwhile
+                return;
             };
             if verdict.as_ref() == Some(&card.verdict) {
                 inner.send_codex_permissions(&shown, decision, &card);
                 return;
             }
-            // Something moved: nothing is sent; the card is shown again, as it is now.
             let round = card.round + 1;
             let again = format!("{}~{round}", card.wire);
             inner.codex_permissions.borrow_mut().remove(&shown);
@@ -6801,16 +5831,13 @@ impl Inner {
         });
     }
 
-    /// Sends a checked answer: the grant names literal paths by where they really lead (the
-    /// card showed both). A session grant is said in a notice and remembered until the Codex
-    /// process ends, with where it lets Codex write.
+    /// Sends a checked answer to a Codex permission request.
     fn send_codex_permissions(
         self: &Rc<Self>,
         shown: &str,
         decision: Decision,
         card: &PermissionCard,
     ) {
-        // The on-disk check awaited above; authority can change while it runs.
         let decision = self.child_answer(shown, decision);
         let allow = matches!(decision, Decision::Allow | Decision::AllowForSession);
         let renames = (allow && !card.verdict.renames.is_empty()).then(|| {
@@ -6837,7 +5864,6 @@ impl Inner {
         self.codex_permissions.borrow_mut().remove(shown);
         self.codex_shown.borrow_mut().remove(&card.wire);
         if decision == Decision::Allow {
-            // A later session grant beneath this turn's grant could be renamed through it.
             self.codex_turn_grant_paths
                 .borrow_mut()
                 .extend(card.verdict.writes.iter().cloned());
@@ -6859,8 +5885,7 @@ impl Inner {
         }
     }
 
-    /// The id the view knows a Codex permission card by, for an envelope that names the
-    /// adapter's request (the card may have been shown again under a new id).
+    /// Returns the envelope with the id the view knows a Codex permission card by.
     fn route_codex_permission(&self, mut env: Envelope) -> Envelope {
         if matches!(
             env.event,
@@ -6877,7 +5902,7 @@ impl Inner {
         env
     }
 
-    /// A mode change does not take back what Codex was allowed for its session: say so.
+    /// Says that a mode change leaves Codex's session grants in place.
     fn note_grants_outlive_mode(&self) {
         if self.adapter.borrow().driver() != Driver::Codex {
             return;
@@ -6893,9 +5918,7 @@ impl Inner {
         ));
     }
 
-    /// Declines, before it is shown, a Codex form whose link or field names masking would change
-    /// (they carry what looks like a secret: the card could not show what is answered). Returns
-    /// the envelope to deliver, or `None` when it was declined (the notice is out).
+    /// Declines a Codex form whose fields masking would change.
     fn gate_form(self: &Rc<Self>, env: Envelope) -> Option<Envelope> {
         let Event::FormRequested { server, form, .. } = &env.event else {
             return Some(env);
@@ -6941,14 +5964,10 @@ impl Inner {
     }
 }
 
-// ---- delegation: hooks and a supervised child's inherited authority ----
-
-/// Said when a supervised child's answer would keep a rule its gate does not allow.
 const CHILD_RULE_REFUSED: &str = "a delegated agent keeps rules only for files in its own worktree";
 
-/// A mode as the picker names it, for notices.
 impl Inner {
-    /// Revalidates a pending grant without retaining any borrow across the live gate callback.
+    /// Returns the decision a child gives to a request.
     fn child_answer(&self, request: &str, decision: Decision) -> Decision {
         if self.child.is_none()
             || !matches!(
@@ -6969,7 +5988,6 @@ impl Inner {
                 self.ask_only.borrow_mut().insert(request.to_owned());
                 Decision::Allow
             }
-            // A sandboxed command keeps no rule: allowed once.
             Some(GateVerdict::Allow { .. }) => Decision::Allow,
             Some(GateVerdict::Defer) | None => decision,
         }
@@ -6982,7 +6000,7 @@ impl Inner {
         }
     }
 
-    /// A supervised child's gate verdict on a tool call; `None` for a root.
+    /// Returns a supervised child's gate verdict on a tool call.
     fn gate_verdict(
         &self,
         tool: &str,
@@ -6994,16 +6012,14 @@ impl Inner {
             .map(|child| child.gate.judge(tool, input, cwd))
     }
 
-    /// Whether a session or Always rule may match `action` here: always in a root; in a
-    /// child, only where its gate says.
+    /// Returns whether a session or Always rule may match an action.
     fn rule_may_apply(&self, action: &crate::always_allow::Action, cwd: Option<&str>) -> bool {
         self.child
             .as_ref()
             .is_none_or(|child| child.gate.rule_may_apply(action, cwd))
     }
 
-    /// Whether a child may keep a rule for the request `request` (its gate allowed rules on the
-    /// call, the card was not forced, and no custom rule replaces the call's own).
+    /// Returns whether a child may keep a rule for a request.
     fn child_may_keep(
         &self,
         request: &str,
@@ -7015,19 +6031,16 @@ impl Inner {
             && pending.is_some_and(|(action, cwd, _)| self.rule_may_apply(action, cwd.as_deref()))
     }
 
-    /// The child's inherited authority on a Claude or Codex approval, before every auto-allow
-    /// path (Bypass, Accept edits, session and Always rules): a denial is answered at once and
-    /// its card shown resolved (`None` returned); a forced card (`AskOnly`) goes on with no
-    /// grant to offer. A root's approvals pass unchanged.
+    /// Applies a child's inherited authority to an approval.
     fn gate_child_approval(self: &Rc<Self>, env: Envelope) -> Option<Envelope> {
         if self.child.is_none() || self.adapter.borrow().driver() == Driver::Agy {
-            return Some(env); // agy runs forced; its own tool calls are not judged
+            return Some(env);
         }
         let Event::ApprovalRequested { tool, input, .. } = &env.event else {
             return Some(env);
         };
         if tool == agent_core::codex::PERMISSIONS_TOOL {
-            return Some(env); // judged by `hold_codex_permissions`
+            return Some(env);
         }
         let Some(request) = env.request.clone() else {
             return Some(env);
@@ -7045,9 +6058,6 @@ impl Inner {
                 self.ask_only.borrow_mut().insert(request);
                 Some(env)
             }
-            // A sandboxed worker's command that stays in its sandbox: allowed at once, with no
-            // card, offering and keeping no rule. Should the agent not take the answer (the
-            // request already gone), the card is shown as any other.
             Some(GateVerdict::Allow { .. }) => {
                 let sent = self.command(Command::Approve {
                     request,
@@ -7061,7 +6071,7 @@ impl Inner {
         }
     }
 
-    /// Shows `card` and answers its request Deny at once, saying why.
+    /// Shows a card and answers its request Deny at once.
     fn deny_by_gate(self: &Rc<Self>, card: Envelope, request: &str, reason: &str) {
         info!("a delegated agent's call was denied by its inherited authority");
         let mut card = card;
@@ -7098,16 +6108,7 @@ fn form_keys(fields: &[agent_core::form::FormField]) -> Vec<String> {
         .collect()
 }
 
-/// The handoff a thread still owes its current agent, from its stored history: the latest
-/// `HandoffSeeded` not yet delivered. `None` when there is none.
-///
-/// Delivery is the stored acknowledgement ([`handoff_spent`]: a `HandoffSeeded` carrying
-/// nothing), written once the turn that carried the handoff completed; it also withdraws one a
-/// switch rolled back. A completed turn alone proves nothing: Claude's prompt-less init turn
-/// completes before any prompt carried it. Nor does a native session id (agy reports one at
-/// spawn), nor the prompt having been written (the agent may have died reading it). Only a seed
-/// written before acknowledgements existed (`acknowledged: false`) is still spent by any
-/// completed turn after it, as it always was.
+/// Returns the handoff a thread still owes its current agent.
 pub(crate) fn undelivered_handoff<'a>(
     events: impl IntoIterator<Item = &'a Envelope>,
 ) -> Option<Handoff> {
@@ -7141,49 +6142,23 @@ pub(crate) fn undelivered_handoff<'a>(
     pending
 }
 
-/// Where the prompt carrying the handoff is, while it is in flight.
+/// Where the prompt carrying the handoff is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HandoffTurn {
-    /// Sent (or a turn ended that was not its own): no turn has started since.
     Waiting,
-    /// The first turn to start after it was sent, and whether that turn produced a top-level
-    /// item (an answer, a tool call; never a background sub-agent's).
     Open { answered: bool },
 }
 
 /// What a turn ending means for the handoff a prompt carried.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HandoffTurnEnd {
-    /// No handoff was in flight.
     NotCarried,
-    /// Not the turn that carried it: it stays in flight for the next turn to start.
     StillInFlight,
-    /// The next prompt carries it again.
     Undelivered,
-    /// The agent had it. Acknowledged ([`handoff_spent`]).
     Delivered,
 }
 
-/// [`HandoffTurnEnd`] for a turn ending in `state`, with a handoff `in_flight` whose prompt is
-/// `turn`; `from_task` when the agent ran the turn itself (Claude's task-notification turn).
-///
-/// The correlation: the first turn to start after the prompt went out is the one that reads it,
-/// and spends it only when it completes with a top-level item. A turn already open when it went
-/// out never spends it: Claude may fold the line into that turn or deliver it to the next one
-/// (best effort near a turn's end), and its stream gives no evidence of which (no echo of the
-/// user line), so that turn's end leaves it in flight. Dispatch is not held until a startup turn ends: a
-/// startup turn may wait for the prompt to end (it would never send), and a real Claude may run
-/// none (the W0 recording opens its first turn only after the prompt). Every case the stream
-/// cannot tie to our prompt
-/// keeps the handoff, deliberately preferring to send it again (a duplicate costs tokens) over
-/// spending it wrongly (the agent would lose the context):
-/// - no turn started since it was sent (a turn already open then, or a stray `result`): a
-///   completed one leaves it in flight, a failed one sends it again;
-/// - a completed turn with no top-level item (Claude's prompt-less startup turn): not ours,
-///   still in flight for the next turn to start;
-/// - a turn the agent ran itself (a task notification), which may have taken our prompt in or
-///   not: sent again with the next prompt;
-/// - failed or interrupted: sent again with the next prompt.
+/// Works out how a turn's end affects a handoff in flight.
 fn handoff_turn_end(
     in_flight: bool,
     turn: HandoffTurn,
@@ -7207,8 +6182,6 @@ fn handoff_turn_end(
     }
 }
 
-/// The stored `HandoffSeeded` for `handoff`: spent only by its acknowledgement
-/// ([`handoff_spent`]).
 impl Inner {
     /// The item of the `show_image` call `exact` names, else of the newest open one.
     fn show_image_item(&self, exact: Option<String>) -> Option<String> {
@@ -7216,8 +6189,7 @@ impl Inner {
         agent_core::delegation::correlation::show_image_item(exact, &open)
     }
 
-    /// Keeps [`Inner::show_image_calls`]: a `show_image` call's item while it is open (at most
-    /// [`SHOW_IMAGE_CALLS_KEPT`], newest kept), none past its turn.
+    /// Tracks the open `show_image` calls' items.
     fn track_show_image_calls(&self, env: &Envelope) {
         match (&env.event, env.item.as_ref()) {
             (
@@ -7249,8 +6221,7 @@ impl Inner {
         }
     }
 
-    /// Keeps each top-level reply's text while it streams ([`Inner::reply_texts`]); when it
-    /// completes (or its turn ends), the local images its markdown names are shown on it.
+    /// Tracks each top-level reply's text while it streams.
     fn track_reply_images(&self, env: &Envelope) {
         match (&env.event, env.item.as_ref()) {
             (
@@ -7302,12 +6273,7 @@ impl Inner {
         }
     }
 
-    /// Shows the local images a reply's markdown names (`![alt](path)`) on it, as images the
-    /// agent showed: each read off the main thread only when the Local agent's own read policy
-    /// would let it run without asking ([`agent_kit::local_tools::read_unasked`]: inside the
-    /// thread's folder, not a sensitive file, links judged where they lead), then stored. One
-    /// that would ask, is missing or is not an image stays the reply's text, unshown: a reply
-    /// never raises a question, and nothing is fetched from the network.
+    /// Shows the local images a reply's markdown names.
     fn show_reply_images(&self, item: String, text: &str) {
         let paths = agent_core::attachment::markdown_image_paths(text);
         if paths.is_empty() {
@@ -7342,10 +6308,7 @@ impl Inner {
         });
     }
 
-    /// An image a tool handed the agent ([`Event::ToolImage`]): stored off the main thread (a
-    /// bounded decode, re-encoded, never its raw bytes), then shown on its item as
-    /// [`Event::Attachments`], the form that is persisted. Past
-    /// [`agent_core::attachment::MAX_PER_TURN`] in a turn, the rest are counted in one notice.
+    /// Stores an image a tool handed the agent and shows it on its item.
     fn store_tool_image(
         &self,
         item: Option<String>,
@@ -7402,8 +6365,7 @@ impl Inner {
     }
 }
 
-/// Reads and stores the images `paths` name for a reply in `cwd` (blocking: on a worker). Only
-/// what the read policy lets run unasked is read; anything else is skipped, logged by count.
+/// Reads and stores the images a reply names, on a worker.
 fn capture_reply_images(cwd: &str, paths: &[String]) -> Vec<agent_core::attachment::AttachmentRef> {
     use agent_kit::local_tools::{read_unasked, Workspace};
     let Ok(ws) = Workspace::open(Path::new(cwd)) else {
@@ -7437,9 +6399,7 @@ fn capture_reply_images(cwd: &str, paths: &[String]) -> Vec<agent_core::attachme
     refs
 }
 
-/// A user message's `ItemStarted`, queued or not, with the refs of the images sent with it: the
-/// one shape the live path, the queue and the store all use, so the view has the images the
-/// first time it sees the item.
+/// Builds a user message's `ItemStarted` with the refs of its images.
 fn user_message_started(item: &str, queued: bool, images: &[PromptImage]) -> Envelope {
     let refs: Vec<_> = images.iter().map(|i| i.meta.clone()).collect();
     Envelope::new(Event::ItemStarted {
@@ -7465,8 +6425,7 @@ fn handoff_seeded(handoff: &Handoff) -> Envelope {
     })
 }
 
-/// A `HandoffSeeded` carrying nothing: the earlier one was delivered (the turn that carried it
-/// completed), or withdrawn (the switch it was for rolled back). Either way, nothing is owed.
+/// Builds a `HandoffSeeded` that carries nothing.
 fn handoff_spent() -> Envelope {
     Envelope::new(Event::HandoffSeeded {
         summary: String::new(),
@@ -7477,7 +6436,7 @@ fn handoff_spent() -> Envelope {
     })
 }
 
-/// The mode the user last chose in a thread, from its stored history (the latest `ModeChosen`).
+/// Returns the mode the user last chose in a thread.
 pub(crate) fn chosen_mode<'a>(events: impl IntoIterator<Item = &'a Envelope>) -> Option<Mode> {
     events
         .into_iter()
@@ -7488,10 +6447,7 @@ pub(crate) fn chosen_mode<'a>(events: impl IntoIterator<Item = &'a Envelope>) ->
         .last()
 }
 
-/// Whether a Codex patch approval only touches files Accept edits may write unasked: it names at
-/// least one change, and every target ([`crate::always_allow::codex_change_targets`]: each path
-/// and rename target) is inside `workspace`, with no `..` or symlink on the way, and not
-/// sensitive (agy's containment check). A missing or non-text target fails closed.
+/// Returns whether a Codex patch approval only touches files Accept edits may write.
 fn codex_edits_contained(input: &serde_json::Value, workspace: &Path, home: Option<&Path>) -> bool {
     crate::always_allow::codex_change_targets(input).is_some_and(|targets| {
         targets
@@ -7513,12 +6469,12 @@ fn answered_allow(held: &[Envelope]) -> bool {
     )
 }
 
-/// What the switch notice adds when session approvals end.
+/// Returns what the switch notice adds when session approvals end.
 fn session_rules_ended(n: usize) -> String {
     format!("Session approvals ({n}) ended.")
 }
 
-/// [`session_rules_ended`], said before the switch.
+/// Returns the notice for session approvals that ended.
 fn session_rules_end(n: usize) -> String {
     match n {
         1 => "Your session approval ends.".to_owned(),
@@ -7526,10 +6482,7 @@ fn session_rules_end(n: usize) -> String {
     }
 }
 
-/// What a NEW thread carrying `handoff` (a fork, compact-by-handoff, a continuation) is stored
-/// with: the `HandoffSeeded` its session re-arms from history ([`undelivered_handoff`]), then the
-/// notice saying what it carried, from `source`. Nothing when it carries nothing. Written with the
-/// thread itself, so a page closed before its session starts keeps the handoff.
+/// Builds the events a new thread carrying a handoff is stored with.
 pub(crate) fn seeded_handoff_events(handoff: &Handoff, source: &str) -> Vec<Envelope> {
     if handoff.carried == 0 {
         return Vec::new();
@@ -7542,9 +6495,7 @@ pub(crate) fn seeded_handoff_events(handoff: &Handoff, source: &str) -> Vec<Enve
     ]
 }
 
-/// What a thread switched in place to `driver` before any session ran it is stored with: the
-/// `HandoffSeeded` the new agent's session re-arms from history, then the same notice a live
-/// switch shows. Carrying nothing, only "Switched to <agent>".
+/// Builds the events a thread switched in place to `driver` is stored with.
 pub(crate) fn switched_handoff_events(handoff: &Handoff, driver: Driver) -> Vec<Envelope> {
     let label = driver.info().long_label;
     if handoff.carried == 0 {
@@ -7560,9 +6511,7 @@ pub(crate) fn switched_handoff_events(handoff: &Handoff, driver: Driver) -> Vec<
     ]
 }
 
-/// What a handoff carried, said plainly: all of the thread, or how much of it (the budget keeps
-/// the first request and the most recent work), and what never travels. `place` reads after
-/// "Continuing": "in Codex", "from “title”".
+/// Describes what a handoff carried.
 fn handoff_notice(place: &str, handoff: &Handoff) -> String {
     const NEVER: &str =
         "Reasoning and tool state are not carried, and long tool output is shortened.";
@@ -7582,15 +6531,12 @@ fn handoff_notice(place: &str, handoff: &Handoff) -> String {
     }
 }
 
-/// A fresh handoff fence: a random UUID without its dashes (32 hex digits), so carried text cannot
-/// guess it and forge a fence or the user marker.
+/// Returns a fresh random handoff fence.
 fn new_fence() -> String {
     glib::uuid_string_random().replace('-', "")
 }
 
-/// What a handoff carries of one item: a tool's opens with what it did ("command: Run cargo
-/// test"), so a command with no output, or an edit whose result says nothing of its target,
-/// still shows; its output (capped later, as tool output) follows.
+/// Returns what a handoff carries of one item.
 fn carried_text(message: &TranscriptMessage) -> String {
     if message.role != "tool" || message.title.trim().is_empty() {
         return message.text.clone();
@@ -7603,10 +6549,7 @@ fn carried_text(message: &TranscriptMessage) -> String {
     }
 }
 
-/// The budgeted, fenced and redacted handoff of a thread's history. Tool items are carried as
-/// tool output (capped, untrusted) under their title; items with nothing to say are skipped,
-/// and an item still open (its process died with it) is described as interrupted. The thread's
-/// inherited context (what a fork started from) is carried as one item.
+/// Builds the budgeted, fenced and redacted handoff of a thread's history.
 pub(crate) fn build_handoff(messages: &[TranscriptMessage], source: &str) -> Handoff {
     let history: Vec<HistoricalMessage> = messages
         .iter()
@@ -7629,7 +6572,6 @@ pub(crate) fn build_handoff(messages: &[TranscriptMessage], source: &str) -> Han
             },
         })
         .collect();
-    // A fresh session has used nothing; the window is unknown, so the budget is the default cap.
     let budget = handoff_budget(
         DEFAULT_HANDOFF_TOKEN_CAP,
         HANDOFF_PROMPT_ALLOWANCE,
@@ -7655,8 +6597,7 @@ pub(crate) fn build_handoff(messages: &[TranscriptMessage], source: &str) -> Han
 }
 
 impl ChatBackend for ChatSession {
-    /// The profile a switch launched the process on and the model server it runs on (its kind
-    /// and address, never its key's variable).
+    /// Returns the profile and model server the process was launched on.
     fn launch_source(&self) -> Option<String> {
         let server = self
             .launched_server()
@@ -7703,8 +6644,6 @@ impl ChatBackend for ChatSession {
     }
 
     fn interrupt(&self) {
-        // The user stopped this root, delegation or not: nothing continues it on its own (a
-        // usage-limit continuation, scheduled runs) until the user speaks again.
         if self.inner.child.is_none() {
             self.inner.stopped_by_user.set(true);
         }
@@ -7714,9 +6653,6 @@ impl ChatBackend for ChatSession {
                 stopped.push(schedule_id);
             }
         }
-        // The Stop wins over a switch's continuation still armed (one a rebind holds, say):
-        // nothing carries the task on, and what that switch took over is queued again, held as
-        // when a switch fails: the end of the stopped turn never sends it unasked.
         let owed = self
             .inner
             .switch_continuation
@@ -7750,8 +6686,6 @@ impl ChatBackend for ChatSession {
         answers: serde_json::Value,
         annotations: Option<serde_json::Value>,
     ) {
-        // No agent acknowledges an answer: once the adapter has accepted and written it,
-        // the card is resolved here, or it would sit at "Sending…" for good.
         if self.inner.command(Command::Answer {
             request: request.to_owned(),
             answers,
@@ -7768,9 +6702,6 @@ impl ChatBackend for ChatSession {
         action: agent_core::form::FormAction,
         content: Option<serde_json::Value>,
     ) -> bool {
-        // Like a question: nothing acknowledges the answer, so the card is resolved once the
-        // adapter has accepted and written it. A refused answer emits nothing and returns
-        // false, and the view reopens the card with a line saying so.
         let accepted = self.inner.command(Command::SubmitForm {
             request: request.to_owned(),
             action,
@@ -7816,8 +6747,7 @@ impl ChatBackend for ChatSession {
     }
 }
 
-/// Makes the exit envelopes end the open turn as failed for `why`: the adapter's own turn end
-/// when it reported one, else one added ahead of the exit for a turn only the session had open.
+/// Makes the exit envelopes end the open turn as failed.
 fn fail_open_turn(envelopes: &mut Vec<Envelope>, running: bool, why: &str) {
     let mut ended = false;
     for env in envelopes.iter_mut() {
@@ -7832,8 +6762,7 @@ fn fail_open_turn(envelopes: &mut Vec<Envelope>, running: bool, why: &str) {
     }
 }
 
-/// Rewrites an exit event for a stop the app asked for: the adapter cannot tell that from a
-/// crash, but the session can.
+/// Rewrites an exit event for a stop the app asked for.
 fn as_deliberate_stop(env: &mut Envelope) {
     match &mut env.event {
         Event::SessionExited { expected, .. } => *expected = true,
@@ -7930,7 +6859,6 @@ pub(crate) mod tests {
                         .open_approvals
                         .borrow()
                         .contains(&"r1".to_owned()));
-                    // A missing or stale action cannot grant, but refusal must still close it.
                     session.respond_approval("r1", decision);
                     assert!(!session
                         .inner
@@ -8145,7 +7073,6 @@ pub(crate) mod tests {
                     usize::from(answer == "matching"),
                     "{answer}"
                 );
-                // A duplicate or late acknowledgement cannot recreate a consumed proposal.
                 session.inner.apply(&env);
                 assert_eq!(
                     session.inner.session_rules.borrow().rules.len(),
@@ -8306,8 +7233,7 @@ pub(crate) mod tests {
         )
     }
 
-    /// A session on `adapter` and `open` for `thread` in `store`, with no approval socket, and
-    /// what it emits.
+    /// Builds a session on an adapter for a thread, with no approval socket.
     pub(super) fn harness<S: Clone + Into<SessionStore>>(
         adapter: Box<dyn Adapter>,
         open: OpenSession,
@@ -8330,8 +7256,7 @@ pub(crate) mod tests {
             .count()
     }
 
-    /// A shell "agent" in `dir`: logs its arguments and the approval env, reads one line, then
-    /// replays the recorded agy frames and exits.
+    /// Builds a shell agent that replays the recorded agy frames.
     fn fake_agy(dir: &Path) -> OpenSession {
         let frames: Vec<String> = FIXTURE
             .lines()
@@ -8340,8 +7265,6 @@ pub(crate) mod tests {
             .map(|v| v["frame"].to_string())
             .collect();
         std::fs::write(dir.join("frames.ndjson"), frames.join("\n") + "\n").expect("frames");
-        // The captured init omits a model. When this fake is launched with a selection,
-        // report it like the backend does so tests verify adoption rather than a click.
         let selected_frames: Vec<String> = frames
             .iter()
             .map(|line| {
@@ -8406,8 +7329,6 @@ pub(crate) mod tests {
                 &store,
                 &thread,
             );
-            // Without the hook agy cannot ask: it runs forced into dangerous permissive mode, the
-            // user is told, and Ask stays the thread's mode.
             assert!(has(
                 &seen,
                 |e| matches!(e, Event::Notice { text } if text.contains("cannot ask you before acting"))
@@ -8425,7 +7346,6 @@ pub(crate) mod tests {
             assert!(has(&seen, |e| matches!(e, Event::SessionStarted { .. })));
             assert!(has(&seen, |e| matches!(e, Event::TurnCompleted { .. })));
             assert!(has(&seen, |e| matches!(e, Event::ContentDelta { .. })));
-            // The user's own message is echoed first.
             assert!(matches!(
                 seen.borrow()
                     .iter()
@@ -8455,7 +7375,6 @@ pub(crate) mod tests {
             let msgs = store.transcript_messages(&thread).expect("msgs");
             assert_eq!(msgs[0].text, "add multiply");
 
-            // The process is dead: the next prompt restarts it resuming the native session.
             session.send_prompt("again");
             assert!(
                 pump_until(ctx, 15, || exited_count(&seen) == 2),
@@ -8468,7 +7387,6 @@ pub(crate) mod tests {
                 args[1].contains(&format!("--conversation {CONVERSATION}")),
                 "{args:?}"
             );
-            // Hookless, both launches run forced: the skip flag alone, no mode flag.
             assert!(
                 args.iter()
                     .all(|a| a.contains("--dangerously-skip-permissions")
@@ -8511,9 +7429,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// A Claude "agent" that takes the handshake, reports session `s1` (Claude's init opens a
-    /// turn) and ends that turn, then logs every line it is sent for as long as it runs,
-    /// completing a turn for each prompt.
+    /// Builds a Claude agent that logs every line it is sent and completes a turn for each.
     pub(crate) fn idle_claude(dir: &Path) -> OpenSession {
         scripted(
             dir,
@@ -8526,8 +7442,7 @@ pub(crate) mod tests {
         )
     }
 
-    /// [`idle_claude`] that answers each prompt as a real Claude does: an `init` opening the
-    /// turn, a line of text (a message of its own each time), then its result.
+    /// Builds an idle Claude agent that answers each prompt like a real one.
     fn answering_claude(dir: &Path) -> OpenSession {
         scripted(
             dir,
@@ -8543,8 +7458,7 @@ pub(crate) mod tests {
         )
     }
 
-    /// Every completed turn is stored with the model it ran on and how it was paid for: what
-    /// Claude says of its key, then the profile it was launched on (free to run costs nothing).
+    /// Checks that a completed turn is stored with its model and billing.
     #[test]
     fn a_completed_turn_is_stamped_with_its_model_and_billing() {
         in_loop(|ctx| {
@@ -8602,10 +7516,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// An agent counts as up only once its adapter accepted the answer to its handshake: blank,
-    /// malformed, foreign or refused replies leave it starting. The lifecycle listener hears the
-    /// change even when no envelope carries it (Codex's `initialize` result has none), so no
-    /// header or row is left on a stale "Starting…".
+    /// Checks that an agent is up only once its adapter accepts the handshake answer.
     #[test]
     fn an_agent_is_up_only_once_its_adapter_accepts_the_handshake_answer() {
         in_loop(|ctx| {
@@ -8683,7 +7594,6 @@ pub(crate) mod tests {
                 session.shutdown(false);
             }
 
-            // Output the adapter cannot accept, then an exit: never up, and told it ended.
             let tmp = tempfile::tempdir().expect("tmp");
             let store = Rc::new(Store::open_in_memory().expect("store"));
             let thread = fresh(&store, &tmp.path().to_string_lossy());
@@ -8718,10 +7628,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// A new thread's handoff is stored with the thread ([`seeded_handoff_events`]); its
-    /// session re-arms it from history. Claude's prompt-less init turn does not spend it: closed
-    /// and reopened after that turn, the thread still owes it, and the first prompt carries it
-    /// exactly once. The completed turn that carried it is stored as its delivery.
+    /// Checks that a new thread's stored handoff rides on the first prompt once.
     #[test]
     fn a_new_threads_stored_handoff_rides_on_the_first_prompt_once() {
         in_loop(|ctx| {
@@ -8782,7 +7689,6 @@ pub(crate) mod tests {
                 session
             };
 
-            // Opened, its init turn completes with no prompt, and it is closed again.
             let first = open();
             first.reload_session();
             assert!(
@@ -8796,7 +7702,6 @@ pub(crate) mod tests {
                 "a prompt-less turn carried nothing"
             );
 
-            // Reopened: the first prompt carries it, once.
             let second = open();
             second.send_prompt("first");
             assert!(pump_until(ctx, 10, || lines(
@@ -8816,7 +7721,6 @@ pub(crate) mod tests {
                 .iter()
                 .any(|l| l.contains("first") && l.contains("earlier context")));
             assert_eq!(carrying(), 1, "never stored twice");
-            // Its turn completed: stored as delivered, so a later reopen owes nothing.
             assert!(
                 pump_until(ctx, 10, || undelivered_handoff(&history()).is_none()),
                 "the delivery was not stored"
@@ -8960,11 +7864,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// A Claude that writes `before` (frames that open a turn, when not empty: the prompt is then
-    /// sent only once that turn is open), takes a prompt carrying the handoff, writes `turn` (the
-    /// rest of a turn that is not the prompt's own), then exits before answering the prompt.
-    /// Nothing may be acknowledged: a reopen still owes the handoff. `shown` must hold for one
-    /// event, so the fixture provably played its part.
+    /// Builds a Claude that exits before answering a prompt that carries the handoff.
     fn early_prompt_then_another_turn_then_exit(
         before: &str,
         turn: &str,
@@ -9059,8 +7959,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// (a) A background sub-agent's item (it has a parent) arrives in that startup turn: it is
-    /// no answer to our prompt.
+    /// Checks that a background child's item is no answer to the handoff.
     #[test]
     fn a_background_childs_item_is_no_answer_to_the_handoff() {
         let child = "echo '{\"type\":\"assistant\",\"uuid\":\"sub1\",\"parent_tool_use_id\":\"toolu_bg\",\"message\":{\"id\":\"m-sub1\",\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"toolu_child\",\"name\":\"Read\",\"input\":{\"file_path\":\"/x\"}}]}}'";
@@ -9079,8 +7978,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// (b) A turn Claude runs itself for a finished background task answers and completes while
-    /// the handoff is in flight: it is not our prompt's turn.
+    /// Checks that a task notification turn does not spend the handoff.
     #[test]
     fn a_task_notification_turn_does_not_spend_the_handoff() {
         let answer = "echo '{\"type\":\"assistant\",\"uuid\":\"u1\",\"parent_tool_use_id\":null,\"message\":{\"id\":\"m1\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"The task finished.\"}]}}'";
@@ -9092,10 +7990,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// A turn already open when the prompt goes out finishes with a top-level answer of its own
-    /// (buffered before it read the line) and a successful result; the agent exits before the
-    /// next turn would have read the prompt. Claude delivers a line written near a turn's end to
-    /// the next turn, so the open one proves nothing.
+    /// Checks that a turn open when the prompt went out does not spend the handoff.
     #[test]
     fn a_turn_open_when_the_prompt_went_out_does_not_spend_the_handoff() {
         let answer = "echo '{\"type\":\"assistant\",\"uuid\":\"u0\",\"parent_tool_use_id\":null,\"message\":{\"id\":\"m0\",\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"Done with the earlier request.\"}]}}'";
@@ -9116,14 +8011,10 @@ pub(crate) mod tests {
         let answered = Open { answered: true };
         let silent = Open { answered: false };
         assert_eq!(end(false, answered, Completed, false), E::NotCarried);
-        // Its own turn, answered and completed: delivered.
         assert_eq!(end(true, answered, Completed, false), E::Delivered);
-        // A turn with no top-level answer (a prompt-less startup turn): not its own.
         assert_eq!(end(true, silent, Completed, false), E::StillInFlight);
-        // No turn started since it was sent: a stray result.
         assert_eq!(end(true, Waiting, Completed, false), E::StillInFlight);
         assert_eq!(end(true, Waiting, Failed, false), E::Undelivered);
-        // A turn the agent ran itself: never spends it, sent again.
         assert_eq!(end(true, answered, Completed, true), E::Undelivered);
         assert_eq!(end(true, answered, Interrupted, false), E::Undelivered);
         assert_eq!(end(true, silent, Failed, false), E::Undelivered);
@@ -9158,9 +8049,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// Claude on a model server refuses a live `set_model` to an id it does not know, and its own
-    /// model names were bound to the old model: a model change restarts it on the new model
-    /// (resuming the session), bound again. Elsewhere the change stays a live `set_model`.
+    /// Checks that a model change on a model server restarts on the new model.
     #[test]
     fn a_model_change_on_a_model_server_restarts_on_the_new_model() {
         in_loop(|_| {
@@ -9208,7 +8097,6 @@ pub(crate) mod tests {
                 if model == "qwen3.5:9b")
             ));
 
-            // The vendor's Claude keeps its live switch.
             let thread = fresh(&store, "/w");
             let log: Log = Rc::default();
             let (session, _) = harness(
@@ -9250,13 +8138,11 @@ pub(crate) mod tests {
             assert!(set < prompt, "the turn must not start on the dead model");
             assert!(has(&seen, |e| matches!(e, Event::Notice { text }
                 if text == "Continued on SONNET (claude-sonnet-3-7 was retired)")));
-            // What a reopened thread resumes on is the replacement (an alias), not the dead id.
             session.inner.emit(Envelope::new(Event::ModelChanged {
                 model: "sonnet".into(),
             }));
             let pt = store.provider_threads(&thread).expect("pts");
             assert_eq!(pt[0].model, "sonnet");
-            // Asked once: the next prompt does not repeat it.
             let before = log.borrow().len();
             session.send_prompt("again");
             assert_eq!(log.borrow().len(), before + 1, "just the prompt");
@@ -9299,7 +8185,6 @@ pub(crate) mod tests {
                 ChatSession::new(Box::new(AgyAdapter::new("agy")), open, store, thread, sink);
             session.set_retired(Some(retired("gemini-2-pro-high", "gemini-4-pro-high")));
             session.send_prompt("hello");
-            // The restart put the replacement on argv and kept the conversation.
             let argv = session.launch_spec().argv;
             assert!(argv.iter().any(|a| a == "gemini-4-pro-high"), "{argv:?}");
             assert!(
@@ -9339,7 +8224,6 @@ pub(crate) mod tests {
                 e.request.as_deref() == Some("ctl-1")
                     && matches!(e.event, Event::ControlResult { error: Some(_), .. })
             }));
-            // Let the replay process finish so the test does not leave one behind.
             drop(session);
             let _ = ctx;
         });
@@ -9347,8 +8231,6 @@ pub(crate) mod tests {
 
     #[test]
     fn a_stop_the_app_asked_for_is_never_reported_as_a_crash() {
-        // The live bug: switching an idle Claude thread to agy showed "Turn failed: The agent
-        // exited unexpectedly" (Claude's `init` had opened a turn).
         let mut adapter = agent_core::claude::ClaudeAdapter::new();
         adapter.feed(
             r#"{"type":"system","subtype":"init","session_id":"s1","model":"opus","cwd":"/w"}"#,
@@ -9376,7 +8258,6 @@ pub(crate) mod tests {
 
     #[test]
     fn an_answer_the_adapter_accepts_resolves_the_card() {
-        // Claude never acknowledges an answer: without this the card sits at "Allow…" for good.
         in_loop(|_| {
             let store = Rc::new(Store::open_in_memory().expect("store"));
             let thread = fresh(&store, "/w");
@@ -9387,8 +8268,6 @@ pub(crate) mod tests {
                 &store,
                 &thread,
             );
-            // No card was seen for "r1", so there is nothing a rule could keep: "Allow for
-            // session" resolves as a plain Allow (never a claim of a rule that does not exist).
             session.respond_approval("r1", Decision::AllowForSession);
             assert!(seen.borrow().iter().any(|e| {
                 e.request.as_deref() == Some("r1")
@@ -9443,20 +8322,15 @@ pub(crate) mod tests {
         });
     }
 
-    // ---- handoff ----
-
     type Log = Rc<RefCell<Vec<Command>>>;
 
-    /// An adapter whose process is `cat` and which records every command it is asked to encode.
+    /// An adapter whose process is `cat` that records every command it encodes.
     struct FakeAdapter {
         driver: Driver,
         caps: Capabilities,
         log: Log,
-        /// `encode(SetModel)` answers Unsupported (an adapter that cannot restart itself).
         refuse_set_model: bool,
-        /// `on_exit` reports a turn that was still running, as a real adapter does mid-turn.
         open_turn: bool,
-        /// Its binary does not exist: spawning it fails.
         unspawnable: bool,
         write_commands: bool,
         refuse_steer: bool,
@@ -9487,7 +8361,7 @@ pub(crate) mod tests {
             })
         }
 
-        /// [`Self::boxed`], as a plain `fn` pointer.
+        /// Boxes an adapter as a plain `fn` pointer.
         fn unboxed_dyn(driver: Driver, log: &Log) -> Box<dyn Adapter> {
             Self::unboxed(driver, log)
         }
@@ -9583,8 +8457,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// An agent that stops reading its stdin but stays up never answers: the turn ends as failed,
-    /// and a late report from a start that is gone changes nothing.
+    /// Checks that a failed write ends the turn and a late one changes nothing.
     #[test]
     fn a_failed_write_ends_the_turn_and_a_late_one_changes_nothing() {
         in_loop(|ctx| {
@@ -9621,8 +8494,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// A credential split anywhere across two deltas never reaches the view, which ends up with
-    /// the text the store keeps.
+    /// Checks that a secret split across deltas never reaches the view.
     #[test]
     fn a_secret_split_across_deltas_never_reaches_the_view() {
         in_loop(|_| {
@@ -9678,8 +8550,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// A reply too long to read is a lost one: the turn it would have ended fails, and the next
-    /// message starts a fresh process on the same session.
+    /// Checks that a reply over the line cap fails the turn and the next message starts afresh.
     #[test]
     fn a_reply_over_the_line_cap_fails_the_turn_and_the_next_message_starts_afresh() {
         in_loop(|ctx| {
@@ -9718,8 +8589,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// A lost line costs an idle agent that has started nothing but a notice; one still starting
-    /// may have lost the answer it waits for, so it is stopped.
+    /// Checks that a lost line stops an agent only while something waits for it.
     #[test]
     fn a_lost_line_stops_an_agent_only_while_something_waits_for_it() {
         in_loop(|_| {
@@ -9772,7 +8642,6 @@ pub(crate) mod tests {
                 .any(|(_, e)| matches!(e.event, Event::SessionExited { .. })));
             assert!(has(&seen, |e| matches!(e, Event::SessionExited { .. })));
             assert!(!session.status().alive && !session.status().running_turn);
-            // A second call finds nothing to stop and writes nothing more.
             let before = store.events(&thread, None, 1000).expect("events").len();
             session.shutdown(false);
             let after = store.events(&thread, None, 1000).expect("events").len();
@@ -9804,15 +8673,12 @@ pub(crate) mod tests {
 
     #[test]
     fn shutdown_leaves_a_read_thread_read_and_an_unread_one_unread() {
-        // Without keep_read the closing events make a read thread unread (the bug).
         assert!(unread_after_shutdown(false, true));
         assert!(!unread_after_shutdown(true, true));
-        // Unread before: the caller passes keep_read false, and it stays unread.
         assert!(unread_after_shutdown(false, false));
     }
 
-    /// An adapter over `cat` whose outbox writes a line on every prompt and, when it sees that
-    /// line come back on stdout, another one: what Codex's queued prompts and replies need.
+    /// An adapter over `cat` whose outbox writes lines on every prompt.
     struct OutboxAdapter {
         caps: Capabilities,
         outbox: agent_core::adapter::Outbox,
@@ -9887,8 +8753,6 @@ pub(crate) mod tests {
                     |e| matches!(e, Event::Notice { text } if text == want),
                 )
             };
-            // The encode's outbox event is dispatched at once; its write reaches `cat`, which
-            // echoes it back through `feed`, whose own outbox write is then carried out too.
             assert!(notice("evt-encode"));
             assert!(
                 pump_until(ctx, 10, || notice("fed:from-feed")),
@@ -9912,8 +8776,7 @@ pub(crate) mod tests {
         })
     }
 
-    /// A switch to an agent on a model server with no model named and none known is refused: it
-    /// would start on its CLI's own setting, a vendor model. Named, it goes ahead.
+    /// Checks that a switch to a model server with no model is refused.
     #[test]
     fn a_switch_to_a_model_server_with_no_model_is_refused() {
         in_loop(|_| {
@@ -9992,7 +8855,6 @@ pub(crate) mod tests {
                     env: LaunchEnv {
                         env: vec![
                             ("FROM_ENV_FILE".into(), "1".into()),
-                            // A model server's: Claude's own model names follow the thread's.
                             (
                                 "ANTHROPIC_DEFAULT_HAIKU_MODEL".into(),
                                 agent_core::provider::THREAD_MODEL.into(),
@@ -10003,7 +8865,6 @@ pub(crate) mod tests {
                 })
             }));
 
-            // No model named: the agent's configured default.
             session.switch(Driver::Claude, None, None);
             assert_eq!(made.get(), 1);
             let spec = session.launch_spec();
@@ -10032,7 +8893,6 @@ pub(crate) mod tests {
             }));
             assert_eq!(session.status().model.as_deref(), Some("claude-sonnet-5-5"));
 
-            // A model picked from the catalogue wins over the default.
             session.switch(Driver::Agy, Some("gemini-3.1-pro-high".into()), None);
             session.switch(Driver::Claude, Some("claude-opus-5-5".into()), None);
             let spec = session.launch_spec();
@@ -10040,7 +8900,6 @@ pub(crate) mod tests {
                 .argv
                 .windows(2)
                 .any(|w| w == ["--model", "claude-opus-5-5"]));
-            // Bound again at this spawn: the helper models moved with the thread's.
             assert!(spec.env.contains(&(
                 "ANTHROPIC_DEFAULT_HAIKU_MODEL".into(),
                 "claude-opus-5-5".into()
@@ -10097,15 +8956,12 @@ pub(crate) mod tests {
     #[test]
     fn hookless_agy_keeps_the_chosen_mode_and_is_forced_until_you_leave_it() {
         in_loop(|_| {
-            // The chosen mode is kept, whatever it is.
             let log: Log = Rc::default();
             let (session, _) = claude_on(Mode::AcceptEdits, &log);
             session.switch(Driver::Agy, Some("gemini-flash".into()), None);
             assert_eq!(session.status().driver, Driver::Agy);
             assert_eq!(session.status().mode, Mode::AcceptEdits);
 
-            // Without the hook agy runs forced into dangerous permissive mode, and says so; Ask
-            // stays the user's choice.
             let log: Log = Rc::default();
             let (session, seen) = claude_on(Mode::Ask, &log);
             session.switch(Driver::Agy, Some("gemini-flash".into()), None);
@@ -10114,7 +8970,6 @@ pub(crate) mod tests {
                 &seen,
                 |e| matches!(e, Event::Notice { text } if text.contains("cannot ask you before acting"))
             ));
-            // Back on Claude, the thread is in Ask again (the live bug: it stayed in Plan).
             session.switch(Driver::Claude, Some("sonnet".into()), None);
             assert_eq!(session.status().driver, Driver::Claude);
             assert_eq!(session.status().mode, Mode::Ask);
@@ -10137,8 +8992,7 @@ pub(crate) mod tests {
             let store = Rc::new(Store::open_in_memory().expect("store"));
             let thread = fresh(&store, "/w");
             let first = pt_of(&store, &thread);
-            // History from the first agent, with a planted secret in the tool output.
-            let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123"; // gitleaks:allow
+            let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123";
             store
                 .append_user_message(&thread, Some(&first), "please list the repo")
                 .expect("user");
@@ -10179,7 +9033,6 @@ pub(crate) mod tests {
                 &store,
                 &thread,
             );
-            // Without a factory a cross-agent switch is refused, and nothing changes.
             session.switch(Driver::Claude, Some("opus".into()), None);
             assert!(has(&seen, |e| matches!(e, Event::Error { .. })));
             assert_eq!(session.status().driver, Driver::Agy);
@@ -10209,8 +9062,6 @@ pub(crate) mod tests {
                 Some(pts[1].id.clone())
             );
 
-            // The handoff rides on the next prompt only, and the store keeps the user's words.
-            // A slash command is never wrapped and does not spend the handoff.
             session.send_prompt("/model");
             session.send_prompt("now summarize");
             session.send_prompt("and again");
@@ -10225,7 +9076,6 @@ pub(crate) mod tests {
             );
             assert!(sent[0].contains("please list the repo"));
             assert!(sent[0].contains("Found three files"));
-            // The user's own words come last, after the fenced user marker.
             assert!(sent[0].ends_with("):\nnow summarize"), "{}", sent[0]);
             assert_eq!(sent[0].matches("\nUser message (HANDOFF-").count(), 1);
             assert!(!sent[0].contains(secret), "secret leaked into the handoff");
@@ -10234,12 +9084,9 @@ pub(crate) mod tests {
             let msgs = store.transcript_messages(&thread).expect("msgs");
             assert!(msgs.iter().any(|m| m.text == "now summarize"));
             assert!(!msgs.iter().any(|m| m.text.contains("Context handoff")));
-            // New events belong to the new provider thread.
             let all = store.events(&thread, None, 1000).expect("events");
             assert!(all.len() > 5);
 
-            // the handoff is stored, so a restart now (nothing completed yet)
-            // re-arms the very same one.
             let stored = |store: &Store| {
                 let events = store.events(&thread, None, 10_000).expect("events");
                 undelivered_handoff(events.iter().map(|(_, e)| e))
@@ -10257,7 +9104,6 @@ pub(crate) mod tests {
                     billing: None,
                 }));
             };
-            // The turn that carried it failed (the agent died reading it): it goes out again.
             turn_ends(TurnState::Failed);
             session.send_prompt("try once more");
             let sent = prompts(&log_claude);
@@ -10269,8 +9115,6 @@ pub(crate) mod tests {
             assert!(sent[3].ends_with("):\ntry once more"));
             assert!(stored(&store).is_some());
 
-            // The process dies before that turn even opened (no TurnCompleted at all): the
-            // handoff is not stuck "in flight", it goes out again with the next prompt.
             session.inner.finish_process(Some(1), false, None);
             session.send_prompt("after the crash");
             let sent = prompts(&log_claude);
@@ -10280,15 +9124,11 @@ pub(crate) mod tests {
                 sent[4]
             );
 
-            // A completed turn with no answer is not the one that carried it (Claude's
-            // prompt-less init turn): still owed.
             turn_ends(TurnState::Completed);
             assert!(
                 stored(&store).is_some(),
                 "an unanswered turn spends nothing"
             );
-            // The turn of that prompt, completed with an answer, spends it, in the session and
-            // in the store.
             session
                 .inner
                 .emit(Envelope::new(Event::TurnStarted { model: None }));
@@ -10311,8 +9151,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// The user's chosen mode is stored at every switch and on every choice, so a reopen starts
-    /// from it: Ask, not the Plan hookless agy ran, nor another agent's profile default.
+    /// Checks that the chosen mode is stored through switches and choices.
     #[test]
     fn the_chosen_mode_is_stored_through_switches_and_choices() {
         in_loop(|_| {
@@ -10364,7 +9203,6 @@ pub(crate) mod tests {
             assert_eq!(chosen(), Some(Mode::Ask));
             assert_eq!(session.inner.wanted_mode.get(), Mode::Ask);
             assert_eq!(session.inner.safe_mode.get(), Mode::Ask);
-            // Kept, not sent: the forced process runs the same whatever the mode.
             assert_eq!(session.status().mode, Mode::Ask);
             assert_eq!(session.inner.generation.get(), generation);
             assert_eq!(session.launch_spec().argv, argv);
@@ -10383,12 +9221,10 @@ pub(crate) mod tests {
         });
     }
 
-    /// Dangerous permissive mode is session-only: no process starts in it, it is never stored
-    /// as the thread's choice nor handed to a fork, and a switch to another agent ends it.
+    /// Checks that dangerous permissive mode is never stored and ends with its agent.
     #[test]
     fn dangerous_permissive_mode_is_never_stored_and_ends_with_its_agent() {
         in_loop(|_| {
-            // Asked to start in it (a hand-edited default, say): it starts in Ask.
             let log: Log = Rc::default();
             let (session, _) = claude_on(Mode::Bypass, &log);
             assert_eq!(session.status().mode, Mode::Ask);
@@ -10411,7 +9247,6 @@ pub(crate) mod tests {
                 .borrow()
                 .iter()
                 .any(|c| matches!(c, Command::SetMode { mode: Mode::Bypass })));
-            // The agent confirms it.
             session
                 .inner
                 .emit(Envelope::new(Event::ModeChanged { mode: Mode::Bypass }));
@@ -10433,8 +9268,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// Hookless agy already runs forced into dangerous permissive mode: picking it is refused (it
-    /// is never kept as a choice), and nothing is sent.
+    /// Checks that hookless agy refuses dangerous permissive mode.
     #[test]
     fn hookless_agy_refuses_dangerous_permissive_mode() {
         in_loop(|_| {
@@ -10453,8 +9287,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// A side process (agy's usage, say) that finishes after the thread switched agent answers
-    /// its request with an error; its output never reaches the new agent's adapter.
+    /// Checks that a side result from before a switch is answered, not fed to the new agent.
     #[test]
     fn a_side_result_from_before_a_switch_is_answered_not_fed_to_the_new_agent() {
         in_loop(|_| {
@@ -10478,15 +9311,13 @@ pub(crate) mod tests {
                 .finish_side(before, "ctl-old", "{\"usage\":1}", true);
             assert_eq!(errors("ctl-old"), 1, "the stale request is answered");
 
-            // A result for the current agent goes to its adapter as before (the fake adapter
-            // answers nothing).
             let now = session.inner.adapter_epoch.get();
             session.inner.finish_side(now, "ctl-new", "{}", true);
             assert_eq!(errors("ctl-new"), 0);
         });
     }
 
-    /// The notice says how much of the thread a handoff carried, and what never travels.
+    /// Checks that the notice says how much of the thread a handoff carried.
     #[test]
     fn a_handoff_notice_says_how_much_was_carried() {
         let h = |carried, total| Handoff {
@@ -10513,8 +9344,7 @@ pub(crate) mod tests {
         );
     }
 
-    /// An agy thread with one user message and a known native session, a sink, and logs of what
-    /// each agent was sent; the factory launches Claude with `claude` and agy with `agy`.
+    /// Builds an agy thread that switches to another agent, with logs of what each was sent.
     fn agy_thread_switching_to(
         claude: fn(Driver, &Log) -> Box<dyn Adapter>,
         agy: fn(Driver, &Log) -> Box<dyn Adapter>,
@@ -10544,7 +9374,6 @@ pub(crate) mod tests {
             &store,
             &thread,
         );
-        // agy is up, on its own native session.
         session.inner.emit(Envelope::new(Event::SessionStarted {
             native_id: "agy-conv-1".into(),
             model: None,
@@ -10558,8 +9387,7 @@ pub(crate) mod tests {
         (store, thread, first, session, seen, log_agy)
     }
 
-    /// A switch whose new agent never starts takes the thread back to the old one, resuming its
-    /// own session, with nothing left owed on reopen.
+    /// Checks that a switch whose new agent cannot spawn goes back to the old one.
     #[test]
     fn a_switch_whose_new_agent_cannot_spawn_goes_back_to_the_old_one() {
         in_loop(|_| {
@@ -10588,8 +9416,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// Neither agent can be spawned: the rollback reports both failures and stops there, with no
-    /// panic and no loop.
+    /// Checks that a rollback whose old agent fails too reports it and stops.
     #[test]
     fn a_rollback_whose_old_agent_fails_too_reports_it_and_stops() {
         in_loop(|_| {
@@ -10610,7 +9437,6 @@ pub(crate) mod tests {
     #[test]
     fn a_new_agent_that_exits_before_starting_rolls_back_but_not_once_it_started() {
         in_loop(|_| {
-            // It spawns, then exits before reporting a session (signed out, say).
             let (store, thread, first, session, _, _) =
                 agy_thread_switching_to(FakeAdapter::unboxed_dyn, FakeAdapter::unboxed_dyn);
             session.switch(Driver::Claude, Some("opus".into()), None);
@@ -10623,7 +9449,6 @@ pub(crate) mod tests {
                 Some(first)
             );
 
-            // Once the new agent reported its session, an exit is an ordinary one.
             let (_, _, _, session, _, _) =
                 agy_thread_switching_to(FakeAdapter::unboxed_dyn, FakeAdapter::unboxed_dyn);
             session.switch(Driver::Claude, Some("opus".into()), None);
@@ -10640,7 +9465,6 @@ pub(crate) mod tests {
 
     #[test]
     fn an_undelivered_handoff_is_the_latest_seeded_with_no_completed_turn_after_it() {
-        // Written before acknowledgements existed: any completed turn spends it.
         let seeded = |fence: &str| {
             Envelope::new(Event::HandoffSeeded {
                 summary: format!("summary {fence}"),
@@ -10671,8 +9495,6 @@ pub(crate) mod tests {
         assert_eq!(pending(&[]), None);
         assert_eq!(pending(&[seeded("a")]).as_deref(), Some("a"));
         assert_eq!(pending(&[seeded("a"), turn(TurnState::Completed)]), None);
-        // Written now: only its acknowledgement spends it, never a completed turn alone
-        // (Claude's prompt-less init turn carried nothing).
         let new = handoff_seeded(&handoff("n"));
         assert_eq!(
             pending(&[new.clone(), turn(TurnState::Completed)]).as_deref(),
@@ -10682,12 +9504,10 @@ pub(crate) mod tests {
             pending(&[new.clone(), turn(TurnState::Completed), handoff_spent()]),
             None
         );
-        // A legacy seed replaced by a new one follows the new one's rule.
         assert_eq!(
             pending(&[seeded("a"), new, turn(TurnState::Completed)]).as_deref(),
             Some("n")
         );
-        // A turn that did not complete proves nothing.
         assert_eq!(
             pending(&[
                 seeded("a"),
@@ -10697,22 +9517,17 @@ pub(crate) mod tests {
             .as_deref(),
             Some("a")
         );
-        // Switched again before anything completed: the newer handoff is the one owed.
         assert_eq!(pending(&[seeded("a"), seeded("b")]).as_deref(), Some("b"));
-        // A completed turn before the switch says nothing about the handoff after it.
         assert_eq!(
             pending(&[turn(TurnState::Completed), seeded("c")]).as_deref(),
             Some("c")
         );
-        // The full value comes back, not only the fence.
         let h = undelivered_handoff(&[seeded("d")]).expect("pending");
         assert_eq!(
             (h.summary.as_str(), h.carried, h.total),
             ("summary d", 2, 3)
         );
     }
-
-    // ---- process restarts and ordering ----
 
     /// A shell "agent" that logs its arguments and approval env, then runs `body`.
     fn scripted(dir: &Path, body: &str) -> OpenSession {
@@ -10731,9 +9546,7 @@ pub(crate) mod tests {
         )
     }
 
-    /// A Claude known to take `--thinking-display` gets it; one that exits at start with
-    /// an unknown-option error is restarted ONCE without it, its reasoning shows as not shared,
-    /// and the session starts with no error shown.
+    /// Checks that Claude refusing the thinking flag restarts once without it.
     #[test]
     fn claude_refusing_the_thinking_flag_restarts_once_without_it() {
         in_loop(|ctx| {
@@ -10753,7 +9566,6 @@ pub(crate) mod tests {
                  echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s1\",\"model\":\"m\",\"claude_code_version\":\"2.1.293\"}'\n\
                  exec sleep 30",
             );
-            // The probe said this binary is a version that takes the flag.
             crate::claude_probe::note_version(&open.program, "2.1.293 (Claude Code)");
             let session = ChatSession::new(
                 Box::new(agent_core::claude::ClaudeAdapter::new()),
@@ -10794,7 +9606,6 @@ pub(crate) mod tests {
                     .expect("read")
                     .expect("messages")
                     .iter()
-                    // The handoff armed before any message reads back as inherited context.
                     .filter(|m| m.role != agent_kit::store::INHERITED_ROLE)
                     .count(),
                 2,
@@ -10831,7 +9642,6 @@ pub(crate) mod tests {
                 "no error for the refused flag: {seen:?}"
             );
             drop(seen);
-            // Never passed again in this thread, and the binary is not offered it either.
             assert!(!session
                 .launch_spec()
                 .argv
@@ -10841,8 +9651,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// The retry is for a failed exit before the CLI started. A Claude that sent its
-    /// `init` and then exits, or one that exits 0, takes the normal path: no restart.
+    /// Checks that the thinking retry needs a failed exit before init.
     #[test]
     fn the_thinking_retry_needs_a_failed_exit_before_init() {
         for (case, body) in [
@@ -10877,7 +9686,6 @@ pub(crate) mod tests {
                         .any(|e| matches!(e.event, Event::SessionExited { .. }))),
                     "{case}: exit seen"
                 );
-                // Give a (wrong) restart the chance to happen.
                 pump_until(ctx, 1, || false);
                 let launches = std::fs::read_to_string(tmp.path().join("args.log")).expect("args");
                 assert_eq!(launches.lines().count(), 1, "{case}: no retry");
@@ -10903,7 +9711,6 @@ pub(crate) mod tests {
             let generation = session.inner.generation.get();
             assert_eq!(session.status().mode, Mode::Ask);
             assert!(!session.status().capabilities.live_approvals);
-            // Forced, a mode change is kept for later: it never restarts the running turn.
             session.set_mode(Mode::Plan);
             assert_eq!(session.inner.generation.get(), generation);
             session.set_mode(Mode::AcceptEdits);
@@ -10912,9 +9719,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// A message queued with images for an agent that takes none (agy, after a switch, say)
-    /// waits without holding up the messages behind it: they go, the user is told once, and Up
-    /// takes it back whole.
+    /// Checks that a queued image message never holds up an agent without images.
     #[test]
     fn a_queued_image_message_never_holds_up_the_queue_of_an_agent_without_images() {
         in_loop(|ctx| {
@@ -10950,7 +9755,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// A Claude script that exits on its first launch (`first_exit`) and stays up afterwards.
+    /// A Claude script that exits on its first launch and stays up afterwards.
     fn exits_once(dir: &Path, first_exit: i32) -> OpenSession {
         scripted(
             dir,
@@ -10969,8 +9774,7 @@ pub(crate) mod tests {
         )
     }
 
-    /// The agent exited on its own; the user then picks a mode. The agent starts again in it,
-    /// as a message would start it, and the thread never says "The agent is not running".
+    /// Checks that a mode picked on a stopped agent starts it in that mode.
     #[test]
     fn a_mode_picked_on_a_stopped_agent_starts_it_in_that_mode() {
         in_loop(|ctx| {
@@ -11002,8 +9806,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// An agent that exits with an error nobody asked for is started again on its own, resuming
-    /// its session, and the thread says so.
+    /// Checks that an agent that crashes is started again.
     #[test]
     fn an_agent_that_crashes_is_started_again() {
         in_loop(|ctx| {
@@ -11062,9 +9865,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// Hookless agy runs forced into dangerous permissive mode: every launch carries the skip
-    /// flag alone, a mode the user picks is kept (stored and shown) without a restart, and a
-    /// model switch keeps it.
+    /// Checks that hookless agy runs forced and keeps every mode the user picks.
     #[test]
     fn hookless_agy_runs_forced_and_keeps_every_mode_the_user_picks() {
         in_loop(|ctx| {
@@ -11093,7 +9894,6 @@ pub(crate) mod tests {
             }
             assert_eq!(lines(tmp.path().join("args.log")).len(), 1, "no restart");
 
-            // A model switch (respawn) keeps the mode, and the launch stays forced.
             session.switch(Driver::Agy, Some("gemini-flash".into()), None);
             assert_eq!(session.status().mode, Mode::Ask);
             assert!(pump_until(ctx, 10, || lines(tmp.path().join("args.log"))
@@ -11115,7 +9915,6 @@ pub(crate) mod tests {
             let store = Rc::new(Store::open_in_memory().expect("store"));
             let (sink, seen) = make_sink();
             let log: Log = Rc::default();
-            // A thread the store does not know: no provider thread can be created for it.
             let session = ChatSession::new(
                 FakeAdapter::boxed(Driver::Agy, &log),
                 OpenSession {
@@ -11277,13 +10076,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// A reply's local images are read only as the read policy allows without asking: one in
-    /// the thread's folder is stored as shown by the agent; one outside it, a link leading out,
-    /// a missing file and a file that is not an image are not, and nothing is asked.
+    /// Checks that a reply shows only the local images it may read unasked.
     #[test]
     fn a_reply_shows_only_the_local_images_it_may_read_unasked() {
         use std::os::unix::fs::symlink;
-        // A 1×1 PNG.
         let png = agent_kit::attachments::from_base64(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
         )
@@ -11313,8 +10109,7 @@ pub(crate) mod tests {
         assert_eq!((refs[0].width, refs[0].height), (1, 1));
     }
 
-    /// Images go to the adapter with their prompt, are stored by ref with the message (never
-    /// their bytes), wait with a queued message, and come back with it when it is pulled back.
+    /// Checks that images travel with their message and never enter the store as bytes.
     #[test]
     fn images_travel_with_their_message_and_never_into_the_store_as_bytes() {
         in_loop(|_| {
@@ -11346,7 +10141,6 @@ pub(crate) mod tests {
             assert_eq!(sent[0].1.len(), 1);
             assert_eq!(sent[0].1[0].meta.id, "a".repeat(64));
             assert_eq!(sent[0].1[0].path, "/data/a.png");
-            // The view saw the refs on the message's first start.
             assert!(has(
                 &seen,
                 |e| matches!(e, Event::ItemStarted { kind: ItemKind::UserMessage, input, .. }
@@ -11357,7 +10151,6 @@ pub(crate) mod tests {
             assert!(stored.contains(&"a".repeat(64)));
             assert!(!stored.contains("AAAA"), "image bytes reached the store");
 
-            // A turn is running: the next message waits, images and all, and comes back whole.
             session.queue_input(&PromptInput {
                 text: "and this".into(),
                 images: vec![staged('b'), staged('c')],
@@ -11406,10 +10199,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// A switch that hands the thread on reads it only once the store writer has caught up, and
-    /// waits for that off the main thread: a writer still busy with earlier writes never freezes
-    /// the window. Both a switch to another agent and a busy switch on the same agent; a prompt
-    /// sent meanwhile waits for the new process.
+    /// Checks that a handoff switch waits for the store writer off the main thread.
     #[test]
     fn a_handoff_switch_waits_for_the_store_writer_off_the_main_thread() {
         use agent_kit::store_writer::StoreWriter;
@@ -11454,7 +10244,6 @@ pub(crate) mod tests {
                     assert!(session.status().running_turn);
                 }
                 let generation = session.inner.generation.get();
-                // The writer is still busy with an earlier write for a while.
                 writer
                     .write("a slow write", None, |_| {
                         std::thread::sleep(Duration::from_millis(1500));
@@ -11577,7 +10366,7 @@ pub(crate) mod tests {
 
     #[test]
     fn build_handoff_redacts_skips_empty_items_and_marks_open_ones_interrupted() {
-        let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123"; // gitleaks:allow
+        let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123";
         let msg = |role: &str, kind: &str, text: &str, status: &str, id: &str| TranscriptMessage {
             role: role.into(),
             kind: kind.into(),
@@ -11600,21 +10389,16 @@ pub(crate) mod tests {
         assert!(summary.contains("****0123"));
         assert!(summary.contains("status=interrupted"));
         assert!(summary.contains("Claude thread t"));
-        // The tool's output is carried as a tool's, fenced with this handoff's own marker.
         assert!(agent_core::handoff_budget::is_valid_fence(&handoff.fence));
         assert!(summary.contains(&format!(
             "<<<HANDOFF-{} BEGIN role=tool kind=command",
             handoff.fence
         )));
         assert_eq!(build_handoff(&[], "x").carried, 0);
-        // Each handoff draws its own fence.
         assert_ne!(build_handoff(&history, "t").fence, handoff.fence);
     }
 
-    // ---- app-owned approval rules ----
-
-    /// A session on a real adapter whose process records what it is sent in `stdin.log`, with
-    /// its Always rules in `dir`.
+    /// Builds a session on a real adapter that records what it is sent.
     fn recording(
         ctx: &glib::MainContext,
         dir: &Path,
@@ -11628,7 +10412,7 @@ pub(crate) mod tests {
         (with_rules_in(ctx, dir, session), seen)
     }
 
-    /// `session` with its Always rules in `dir`, once its process is up.
+    /// Returns `session` with its Always rules in `dir`, once its process is up.
     fn with_rules_in(
         ctx: &glib::MainContext,
         dir: &Path,
@@ -11668,8 +10452,7 @@ pub(crate) mod tests {
             .and_then(|e| e.request.clone())
     }
 
-    /// `request` was answered Allow before its card was shown: nothing about it was emitted, so
-    /// nothing was drawn, notified or announced.
+    /// Returns whether a request was answered Allow before its card was shown.
     fn allowed_unseen(session: &ChatSession, seen: &Seen, request: &str) -> bool {
         let id = Some(request);
         session
@@ -11722,9 +10505,7 @@ pub(crate) mod tests {
         std::fs::read_to_string(dir.join("stdin.log")).unwrap_or_default()
     }
 
-    /// Live: after "Allow for session" on `touch b.tmp` with the user's exact pattern,
-    /// `touch b.tmp` is answered by the app, while `mkdir dd` and `touch b.tmp; rm x` ask; Claude
-    /// is never sent `updatedPermissions` and the mode stays Ask.
+    /// Checks that Claude's Allow for session is app-owned and exact.
     #[test]
     fn claude_allow_for_session_is_app_owned_and_exact() {
         in_loop(|ctx| {
@@ -11741,7 +10522,6 @@ pub(crate) mod tests {
             assert_eq!(resolution(&seen, "r1"), Some(Decision::AllowForSession));
             assert!(pump_until(ctx, 10, || stdin_log(tmp.path()).contains("\"r1\"")));
 
-            // These ask: fed first, so the auto-answer below proves they had their turn.
             feed(&session, &can_use_tool("r3", "mkdir dd"));
             feed(&session, &can_use_tool("r4", "touch b.tmp; rm x"));
             feed(&session, &can_use_tool("r2", "touch b.tmp"));
@@ -11763,9 +10543,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// A command carrying an `sk-` token reaches the view masked, in the title,
-    /// input and reason; it is offered neither "Allow for session" nor "Always allow"; the
-    /// user's prompt snapshot is masked too. The call the app answers is still the real one.
+    /// Checks that a secret in an approval or prompt reaches the view masked.
     #[test]
     fn a_secret_in_an_approval_or_prompt_reaches_the_view_masked() {
         in_loop(|ctx| {
@@ -11775,7 +10553,7 @@ pub(crate) mod tests {
                 tmp.path(),
                 Box::new(agent_core::claude::ClaudeAdapter::new()),
             );
-            let secret = "sk-abcdefghijklmnopqrstuvwxyz0123456789"; // gitleaks:allow
+            let secret = "sk-abcdefghijklmnopqrstuvwxyz0123456789";
             feed(
                 &session,
                 &can_use_tool(
@@ -11801,7 +10579,6 @@ pub(crate) mod tests {
             );
 
             session.send_prompt(&format!("use {secret} please"));
-            // Every other event kind is masked too, not only approvals.
             let leak = format!("key {secret} here");
             for event in [
                 Event::ItemStarted {
@@ -11857,9 +10634,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// `show_image`'s images go on the call's own tool item, as the agent's: the item its key
-    /// names when that is an open `show_image` call, else the newest open one (agy's id may carry
-    /// another prefix); a completed call or an ended turn takes none, and the turn's cap holds.
+    /// Checks that `show_image` attaches to its own tool item.
     #[test]
     fn show_image_attaches_to_its_own_tool_item() {
         use agent_core::attachment::{AttachmentRef, Origin, MAX_PER_TURN};
@@ -11915,9 +10690,7 @@ pub(crate) mod tests {
                     billing: None,
                 })
             };
-            // Nothing open yet: nowhere to show it.
             assert!(show(None, vec![image(9)]).is_err());
-            // A call whose item is announced only while its files are read.
             let early = session.shown_from(None);
             session
                 .inner
@@ -11931,7 +10704,6 @@ pub(crate) mod tests {
 
             assert_eq!(show(Some("toolu_a"), vec![image(1)]), Ok(1));
             assert_eq!(on("toolu_a"), vec![image(1).id]);
-            // A key naming no open call: the newest open call.
             assert_eq!(show(Some("00000000:step-7"), vec![image(2)]), Ok(1));
             assert_eq!(session.show_agent_images(early, vec![image(8)]), Ok(1));
             assert_eq!(on("toolu_b"), vec![image(2).id, image(8).id]);
@@ -11948,19 +10720,15 @@ pub(crate) mod tests {
             assert_eq!(show(None, vec![image(3)]), Ok(1));
             assert_eq!(on("toolu_a"), vec![image(1).id, image(3).id]);
 
-            // Past the turn's cap, only what fits is shown.
             session.inner.turn_images.borrow().set(MAX_PER_TURN - 1);
             let late = session.shown_from(Some("toolu_a".into()));
             let late_too = session.shown_from(None);
             assert_eq!(show(Some("toolu_a"), vec![image(4), image(5)]), Ok(1));
             assert_eq!(show(Some("toolu_a"), vec![image(6)]), Ok(0));
 
-            // An ended turn leaves no call open.
             session.inner.emit(turn_ended());
             assert!(show(None, vec![image(7)]).is_err());
 
-            // One read only once the next turn began stays the earlier turn's: on its own item,
-            // never the new turn's open call, and within the earlier turn's count.
             session
                 .inner
                 .emit(Envelope::new(Event::TurnStarted { model: None }));
@@ -11977,8 +10745,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// A Claude request nobody answers is denied at the deadline, with a deny frame to
-    /// the agent and a notice; one answered in time sends nothing more.
+    /// Checks that an unanswered Claude request is denied at the deadline.
     #[test]
     fn an_unanswered_claude_request_is_denied_at_the_deadline() {
         in_loop(|ctx| {
@@ -12025,8 +10792,7 @@ pub(crate) mod tests {
     const W0_CODEX_SHELL: &str =
         include_str!("../../tests/fixtures/real/codex/ask-shell-decline.jsonl");
 
-    /// The Codex frame: "Allow for session" sends a plain `accept` and records a rule; the
-    /// same command then auto-approves, `ls -la; id` asks.
+    /// Checks that Codex's Allow for session replays the recorded frame.
     #[test]
     fn codex_allow_for_session_replays_the_w0_frame() {
         in_loop(|ctx| {
@@ -12087,9 +10853,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// The 2026-10-11 Codex thread: "Allow for session" on `cat <repo>/AGENTS.md` asked again for
-    /// `cat AGENTS.md`. A read now keeps `cat …` for the workspace: the next `cat` of another
-    /// file, from a sub-folder, is answered; one outside the workspace still asks.
+    /// Checks that Allow for session on a read covers the next read of that program.
     #[test]
     fn codex_allow_for_session_on_a_read_covers_the_next_read_of_that_program() {
         in_loop(|ctx| {
@@ -12157,8 +10921,7 @@ pub(crate) mod tests {
     const W0_CODEX_ACCEPT_EDITS: &str =
         include_str!("../../tests/fixtures/real/codex/untrusted-workspacewrite.jsonl");
 
-    /// The frames of `fixture` whose method is one of `methods`, the recording's sandbox
-    /// replaced by `dir`.
+    /// Returns the recorded frames of a fixture whose method is among `methods`.
     fn w0_frames(fixture: &str, dir: &Path, methods: &[&str]) -> Vec<String> {
         let dir = dir.to_string_lossy();
         fixture
@@ -12277,10 +11040,7 @@ pub(crate) mod tests {
         .to_string()
     }
 
-    /// Session and Always are offered for a contained edit and for one MCP tool. A Codex
-    /// patch's path comes from its `item/started` frame (`ask-edit-decline.jsonl`).
-    /// The Always rule is matched by kind: a new Codex session and a Claude session both have
-    /// the same edit answered by the app. An edit outside the workspace is offered neither.
+    /// Checks that Always rules cover contained edits and MCP tools across agents.
     #[test]
     fn always_rules_cover_contained_edits_and_mcp_tools_across_agents() {
         let methods = ["item/started", "item/fileChange/requestApproval"];
@@ -12305,7 +11065,6 @@ pub(crate) mod tests {
             assert_eq!(saved.rules[0].origin, "codex");
             drop(session);
 
-            // A new Codex session: the same patch is accepted by the app.
             let (session, seen) = recording(ctx, tmp.path(), codex());
             for f in w0_frames(W0_CODEX_EDIT, tmp.path(), &methods) {
                 feed(&session, &f);
@@ -12314,7 +11073,6 @@ pub(crate) mod tests {
             assert!(allowed_unseen(&session, &seen, &again));
             drop(session);
 
-            // Claude editing the same file is matched by kind; an MCP tool can be Always too.
             let (session, seen) = recording(ctx, tmp.path(), claude());
             let input =
                 serde_json::json!({"file_path": target, "old_string": "a", "new_string": "b"});
@@ -12338,8 +11096,6 @@ pub(crate) mod tests {
                 &session,
                 &claude_tool("m3", "mcp__fs__delete", serde_json::json!({})),
             );
-            // Outside the workspace: offered all the same, the user's to choose (kept with a
-            // warning), and not answered by any rule yet.
             let outside = serde_json::json!({"file_path": "/etc/hosts", "old_string": "a", "new_string": "b"});
             feed(&session, &claude_tool("e2", "Edit", outside));
             let e2 = offered(&seen, "e2");
@@ -12357,8 +11113,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// Accept edits chosen while an Ask turn runs is deferred to the next turn,
-    /// so an edit that turn asks for is not answered by the app.
+    /// Checks that Accept edits chosen mid-turn does not auto-accept that turn.
     #[test]
     fn codex_accept_edits_chosen_mid_turn_does_not_auto_accept_that_turn() {
         in_loop(|ctx| {
@@ -12381,7 +11136,7 @@ pub(crate) mod tests {
                 .iter()
                 .position(|f| f.contains("item/fileChange/requestApproval"))
                 .expect("edit request");
-            feed(&session, &frames[0]); // the Ask turn starts
+            feed(&session, &frames[0]);
             session.set_mode(Mode::AcceptEdits);
             assert!(has(&seen, |e| matches!(
                 e,
@@ -12401,9 +11156,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// Replaying `codex/untrusted-workspacewrite.jsonl`: in Accept edits the
-    /// in-workspace edit is answered `accept` by the app and the shell `ls -la` shows a card. In
-    /// Ask, or for an edit outside the workspace, the edit asks too.
+    /// Checks that Accept edits auto-accepts workspace edits while shell commands still ask.
     #[test]
     fn codex_accept_edits_auto_accepts_workspace_edits_and_shell_still_asks() {
         let methods = [
@@ -12453,8 +11206,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// On Accept edits: the same in-workspace patch, carrying an escalation (a grant root),
-    /// is not accepted by the app.
+    /// Checks that Accept edits never accepts a request with an escalation.
     #[test]
     fn codex_accept_edits_never_accepts_a_request_with_an_escalation() {
         let methods = [
@@ -12483,8 +11235,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// On Accept edits: every target of a multi-change patch (paths and rename targets) must
-    /// pass the containment check; one outside, or one that is not text, makes it ask.
+    /// Checks that Accept edits checks every target of a patch.
     #[test]
     fn codex_accept_edits_checks_every_target_of_a_patch() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -12510,8 +11261,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// From the Codex frame: "Always allow" saved with the dialog's prefill (the
-    /// bare `ls -la`) is a rule a new session matches the same wrapped request with.
+    /// Checks that an Always rule from the prefill matches the recorded request.
     #[test]
     fn codex_always_rule_from_the_prefill_matches_the_w0_request_next_time() {
         in_loop(|ctx| {
@@ -12563,7 +11313,6 @@ pub(crate) mod tests {
             assert_eq!(saved.rules[0].detail(), "ls -la");
             drop(session);
 
-            // Next time: a new session, no session rules, only the saved one.
             let (session, seen) = recording(
                 ctx,
                 tmp.path(),
@@ -12575,9 +11324,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// Codex asks to approve an MCP tool call as a fieldless form. It is an approval card like
-    /// Claude's MCP calls: "Allow for session" keeps a rule that answers the next call of that
-    /// tool, and a request the adapter could not tie to one call is never answered by it.
+    /// Checks that a Codex MCP session rule answers the next call of that tool.
     #[test]
     fn a_codex_mcp_session_rule_answers_the_next_call_of_that_tool() {
         in_loop(|ctx| {
@@ -12632,7 +11379,6 @@ pub(crate) mod tests {
             let second = unseen_for(&session, "mcp__ollama__ollama_ps").expect("answered");
             assert!(allowed_unseen(&session, &seen, &second));
 
-            // A second request for the same call names no tool, so the rule cannot answer it.
             feed(&session, &ask(2));
             let (third, tool) = card(&seen, 1);
             assert_eq!(tool, agent_core::codex::MCP_UNRESOLVED_TOOL);
@@ -12641,8 +11387,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// An unusable rules file is kept byte-for-byte, saved rules are off with a notice
-    /// naming it, and "Always allow" still holds for the session.
+    /// Checks that a corrupt rules file is never overwritten and is named.
     #[test]
     fn a_corrupt_rules_file_is_never_overwritten_and_is_named() {
         in_loop(|ctx| {
@@ -12669,8 +11414,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// Session approvals end on a cross-agent switch (and the notice says how many),
-    /// survive a same-agent model switch, and an Always rule carries to the other agent by kind.
+    /// Checks that session rules end on a cross-agent switch and Always rules carry.
     #[test]
     fn session_rules_end_on_a_cross_agent_switch_and_always_rules_carry() {
         in_loop(|ctx| {
@@ -12697,7 +11441,6 @@ pub(crate) mod tests {
                 "a same-agent model switch keeps them"
             );
 
-            // Said before the switch, in the picker: nothing for the same agent.
             assert!(session.switch_caveats(Driver::Claude).is_empty());
             let said = session.switch_caveats(Driver::Agy);
             assert!(
@@ -12756,8 +11499,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// An answer that arrives after the deadline denied the request keeps no rule, whatever
-    /// the user's pattern.
+    /// Checks that a late answer after the deadline keeps no rule.
     #[test]
     fn a_late_answer_after_the_deadline_keeps_no_rule() {
         in_loop(|ctx| {
@@ -12777,7 +11519,6 @@ pub(crate) mod tests {
             let pattern = crate::always_allow::Rule::new("", "Bash", "ls *").expect("rule");
             session.respond_approval_with_rule("r1", Decision::AllowAlways, Some(pattern));
             assert!(session.inner.session_rules.borrow().rules.is_empty());
-            // Give a stray save every chance to land.
             for _ in 0..50 {
                 ctx.iteration(false);
             }
@@ -12785,9 +11526,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// With Automatic Pattern Approvals off, a saved rule approves nothing and no card offers
-    /// "Always allow"; an "Always allow" on a card shown before is allowed once and keeps
-    /// nothing, and session grants still approve. On again, the saved rule answers as before.
+    /// Checks that saved rules off neither approve, nor are offered, nor are written.
     #[test]
     fn saved_rules_off_neither_approve_nor_are_offered_nor_written() {
         in_loop(|ctx| {
@@ -12804,7 +11543,6 @@ pub(crate) mod tests {
             assert!(offered(&seen, "r1").contains(&Decision::AllowAlways));
             session.respond_approval("r1", Decision::AllowAlways);
             assert!(pump_until(ctx, 10, || saved() == 1));
-            // From here on only the saved rule could answer `ls -la`.
             session.inner.end_session_rules();
             feed(&session, &can_use_tool("r2", "ls -la"));
             assert!(allowed_unseen(&session, &seen, "r2"), "on: it applies");
@@ -12821,8 +11559,6 @@ pub(crate) mod tests {
             assert!(!offered(&seen, "r3").contains(&Decision::AllowAlways));
             session.respond_approval("r3", Decision::Deny);
 
-            // The earlier card's "Always allow" is allowed once: no rule, no session grant, and
-            // not the typed pattern either.
             let pattern = crate::always_allow::Rule::new("", "Bash", "touch *").expect("rule");
             session.respond_approval_with_rule("late", Decision::AllowAlways, Some(pattern));
             assert_eq!(resolution(&seen, "late"), Some(Decision::Allow));
@@ -12838,7 +11574,6 @@ pub(crate) mod tests {
                 !pump_until(ctx, 1, || resolution(&seen, "r4").is_some()),
                 "it asks again"
             );
-            // A session grant chosen now still answers.
             session.respond_approval("r4", Decision::AllowForSession);
             assert_eq!(resolution(&seen, "r4"), Some(Decision::AllowForSession));
             feed(&session, &can_use_tool("r5", "touch b.tmp"));
@@ -12872,8 +11607,7 @@ pub(crate) mod tests {
         assert!(custom.is_some(), "a session answer keeps its own pattern");
     }
 
-    /// Claude's working directory moves with `cd`, so a relative path is never offered a
-    /// rule; an absolute one inside the workspace is.
+    /// Checks that Claude's relative paths are never offered a rule.
     #[test]
     fn claude_relative_paths_are_never_offered_a_rule() {
         in_loop(|ctx| {
@@ -12902,8 +11636,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// In dangerous permissive mode a request that still reaches the app (Codex should send
-    /// none on `never`) is approved by it, an escalation included: the user agreed to all.
+    /// Checks that dangerous permissive mode approves whatever still asks.
     #[test]
     fn dangerous_permissive_mode_approves_whatever_still_asks() {
         in_loop(|ctx| {
@@ -12936,8 +11669,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// A Codex request carrying a field a plain call does not have (an escalation) is never
-    /// auto-accepted by a matching rule.
+    /// Checks that Codex requests with extra fields are never auto-accepted.
     #[test]
     fn codex_requests_with_extra_fields_are_never_auto_accepted() {
         in_loop(|ctx| {
@@ -13008,7 +11740,6 @@ pub(crate) mod tests {
             .join(".system_generated/logs");
         std::fs::create_dir_all(&logs_dir).expect("mkdir");
 
-        // Write a transcript entry containing a thinking block for step 2
         let transcript_line = serde_json::json!({
             "step_index": 2,
             "source": "MODEL",
@@ -13023,7 +11754,6 @@ pub(crate) mod tests {
         )
         .expect("write transcript");
 
-        // Set HOME temporarily so find_agy_thinking locates the test transcript
         let _home = HomeGuard::set(tmp.path());
 
         in_loop(|ctx| {
@@ -13039,7 +11769,6 @@ pub(crate) mod tests {
                 &thread,
             );
 
-            // AGY stdout frame without thinking
             let stdout_frame = serde_json::json!({
                 "event": "step_update",
                 "step_update": {
@@ -13060,8 +11789,6 @@ pub(crate) mod tests {
                 .inner
                 .on_line(session.inner.generation.get(), &stdout_frame, false);
 
-            // No file I/O on the main thread: on_line returns with the line held back, and the
-            // transcript is read on a worker before the adapter sees the step.
             let reasoning_started = || {
                 seen.borrow().iter().any(|env| {
                     matches!(
@@ -13078,7 +11805,6 @@ pub(crate) mod tests {
                 "the transcript read is in flight"
             );
             assert!(!reasoning_started(), "the step waits for the worker read");
-            // A line that arrives meanwhile queues behind it, keeping the adapter's order.
             session.inner.on_line(
                 session.inner.generation.get(),
                 r#"{"event":"unknown_marker"}"#,
@@ -13086,7 +11812,6 @@ pub(crate) mod tests {
             );
             assert_eq!(session.inner.agy_hold.borrow().len(), 1);
 
-            // The session emits a Reasoning ItemStarted + ContentDelta with the thinking text.
             assert!(
                 pump_until(ctx, 5, reasoning_started),
                 "expected ItemKind::Reasoning to be emitted"
@@ -13094,7 +11819,6 @@ pub(crate) mod tests {
             assert!(session.inner.agy_reading.get().is_none());
             assert!(session.inner.agy_hold.borrow().is_empty());
 
-            // Whole, as a snapshot: agy's thinking is never streamed for show.
             let reasoning_delta = seen.borrow().iter().find_map(|env| {
                 if let Event::ContentSnapshot {
                     stream: StreamKind::Reasoning,
@@ -13106,13 +11830,11 @@ pub(crate) mod tests {
                     None
                 }
             });
-            // Its last word could still be part of a secret: it follows when the step is done.
             assert_eq!(
                 reasoning_delta.as_deref(),
                 Some("Observing the file contents to see existing ")
             );
 
-            // Redundant DONE step update should not emit a second Reasoning ItemStarted
             let done_frame = serde_json::json!({
                 "event": "step_update",
                 "step_update": {
@@ -13170,10 +11892,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// An image read (live, 2026-11-14): the ACTIVE frame's read comes before agy writes the
-    /// result, so the DONE frame of a read with no output is read again, waiting for the
-    /// result's `media`, which goes on the step and comes out of the adapter as the image. A text
-    /// read's DONE frame (it has output) is not read again.
+    /// Checks that an agy image read is read again when done for its media.
     #[test]
     fn an_agy_image_read_is_read_again_when_done_for_its_media() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -13203,7 +11922,6 @@ pub(crate) mod tests {
                 &thread,
             );
             let inner = &session.inner;
-            // ACTIVE: only the call is written yet.
             std::fs::write(logs.join("transcript.jsonl"), format!("{call}\n")).expect("write");
             let job = inner
                 .agy_enrich_job(&frame("ACTIVE", None))
@@ -13213,12 +11931,10 @@ pub(crate) mod tests {
             assert!(record.media.is_empty());
             inner.apply_agy_record(job, record);
 
-            // A finished text read is not read again.
             assert!(inner
                 .agy_enrich_job(&frame("DONE", Some("42 lines, 6631 bytes")))
                 .is_none());
 
-            // A finished read with no output is, and its result's media goes on the step.
             std::fs::write(logs.join("transcript.jsonl"), format!("{call}\n{result}\n"))
                 .expect("write");
             let job = inner
@@ -13228,7 +11944,6 @@ pub(crate) mod tests {
             let record = agy_transcript::read_step(tmp.path(), "cv", 5);
             assert_eq!(record.media, std::slice::from_ref(&image));
             let line = inner.apply_agy_record(job, record);
-            // Once is enough: the same DONE frame again reads nothing.
             assert!(inner.agy_enrich_job(&frame("DONE", None)).is_none());
 
             let mut adapter = agent_core::agy::AgyAdapter::new("agy");
@@ -13246,8 +11961,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// An agy session on a transcript with thinking for step 2, and a first `step_update` for
-    /// that step already sent (so a read is in flight).
+    /// Builds an agy session with a transcript read in flight.
     fn agy_mid_read(tmp: &Path) -> (Rc<ChatSession>, Seen) {
         let logs = tmp.join(".gemini/antigravity-cli/brain/cv/.system_generated/logs");
         std::fs::create_dir_all(&logs).expect("mkdir");
@@ -13292,8 +12006,7 @@ pub(crate) mod tests {
 
     static HOME_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// Points `HOME` at a test directory for as long as it lives, one test at a time, and puts
-    /// it back on drop (removing it when it was unset), even if the test panics.
+    /// Points `HOME` at a test directory and puts it back on drop.
     struct HomeGuard {
         previous: Option<std::ffi::OsString>,
         _lock: std::sync::MutexGuard<'static, ()>,
@@ -13331,7 +12044,6 @@ pub(crate) mod tests {
                 .inner
                 .on_line(generation, r#"{"event":"held_marker"}"#, false);
             session.inner.on_exit(generation, Some(0));
-            // Deferred: nothing exited yet, the line and the exit wait behind the read.
             assert_eq!(exited_count(&seen), 0);
             assert!(session.inner.agy_deferred_exit.get().is_some());
 
@@ -13354,8 +12066,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// Replaces the transcript read with one that answers only once the returned sender says
-    /// so (or is dropped), for reads that come late or never.
+    /// Replaces the transcript read with one that answers only when told.
     fn blocked_reads(inner: &Inner, deadline: Duration) -> std::sync::mpsc::Sender<()> {
         let (release, gate) = std::sync::mpsc::channel::<()>();
         let gate = std::sync::Mutex::new(gate);
@@ -13440,7 +12151,6 @@ pub(crate) mod tests {
             let inner = &session.inner;
             let release = blocked_reads(inner, Duration::from_millis(20));
             let generation = inner.generation.get();
-            // Three steps: the third finds both reads still out and is not held at all.
             for step in [2, 4, 6] {
                 let frame = AGY_STEP.replace("\"step_index\":2", &format!("\"step_index\":{step}"));
                 inner.on_line(generation, &frame, false);
@@ -13518,8 +12228,7 @@ pub(crate) mod tests {
         assert!(!head.contains("b.png"));
     }
 
-    /// agy writes its transcript under the HOME it was started with: the profile's own when its
-    /// environment sets one, not the app's.
+    /// Checks that the agy transcript is read from the profile's home.
     #[test]
     fn the_agy_transcript_is_read_from_the_profiles_home() {
         let profile_home = tempfile::tempdir().expect("profile home");
@@ -13564,8 +12273,7 @@ pub(crate) mod tests {
         });
     }
 
-    /// The HOME a process launched with an environment sees: its own setting, else the app's
-    /// unless the launch unsets it.
+    /// Checks that the launch home is the profile's, then the app's, unless unset.
     #[test]
     fn the_launch_home_is_the_profiles_then_the_apps_unless_unset() {
         let env = |pairs: &[(&str, &str)]| -> Vec<(String, String)> {
@@ -13613,7 +12321,6 @@ pub(crate) mod tests {
                 ctx.iteration(false);
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
-            // The old read's result was dropped: no thinking, no held line, no second exit.
             assert!(!reasoning_started(&seen));
             assert!(!has(&seen, |e| matches!(e, Event::Unknown)));
             assert_eq!(exited_count(&seen), 1, "only the stop's own exit");

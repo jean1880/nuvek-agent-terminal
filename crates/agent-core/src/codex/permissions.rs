@@ -1,28 +1,3 @@
-//! Codex permission requests (`item/permissions/requestApproval`), read into a typed,
-//! display-ready model and the grant that model stands for.
-//!
-//! The view shows [`Parsed::input`]; the adapter answers Allow with [`Parsed::grant`], which is
-//! rebuilt from the same typed entries, never by echoing the request. So what is granted is
-//! exactly what was shown. Anything that cannot be typed exactly (an unknown special kind, an
-//! unknown access mode or field, a path or pattern with control, bidi or zero-width characters,
-//! a relative path with no usable `cwd`) makes the request unrenderable: it can only be denied.
-//!
-//! The `input` shape (the view lane renders it):
-//!
-//! ```json
-//! { "cwd": "<abs>", "reason": "…" | null, "renderable": true,
-//!   "entries": [ {"access": "read"|"write"|"deny",
-//!                 "target": {"kind": "path", "path": "<abs>"}
-//!                         | {"kind": "glob", "pattern": "<str>"}
-//!                         | {"kind": "special", "name": "project"|"temp"|"slash_tmp"|"root"|"minimal",
-//!                            "path": "<abs>" | null}} ],
-//!   "network": true | false | null, "session_allowed": true, "warning": null,
-//!   "requested": <the raw permissions object> }
-//! ```
-//!
-//! `session_allowed` and `warning` are the session's to narrow (it knows the home folder and the
-//! sensitive-path list); the adapter sets them to "allowed" and none for a renderable request.
-
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::{json, Map, Value};
@@ -30,13 +5,9 @@ use serde_json::{json, Map, Value};
 /// What a request is read into.
 #[derive(Debug, Clone, PartialEq)]
 pub(super) struct Parsed {
-    /// The card's title, composed from what is asked.
     pub title: String,
-    /// The display model (see the module docs).
     pub input: Value,
-    /// Every entry could be typed exactly.
     pub renderable: bool,
-    /// The `GrantedPermissionProfile` an Allow sends; `{}` when unrenderable.
     pub grant: Value,
 }
 
@@ -100,14 +71,11 @@ impl Special {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Target {
-    /// Absolute and lexically normal (relative paths resolved against `cwd`).
     Path(String),
     Glob(String),
     Special {
         kind: Special,
-        /// A `project_roots` subpath: relative, no `..` (checked).
         subpath: Option<String>,
-        /// Where it resolves, when known.
         path: Option<String>,
     },
 }
@@ -116,7 +84,6 @@ enum Target {
 struct Entry {
     access: Access,
     target: Target,
-    /// From the legacy `read` / `write` arrays: granted back in that form.
     legacy: bool,
 }
 
@@ -128,9 +95,7 @@ struct Typed {
     glob_depth: Option<u64>,
 }
 
-/// Reads a permission request's params. `workspace` is the thread's folder (the session's
-/// `cwd`): the only project root this app can name, so a `project_roots` entry is typeable
-/// only when the request's `cwd` is that folder.
+/// Reads a permission request's params.
 pub(super) fn parse(params: &Value, workspace: Option<&str>) -> Parsed {
     let requested = params.get("permissions").cloned().unwrap_or(Value::Null);
     let reason = params
@@ -149,8 +114,6 @@ pub(super) fn parse(params: &Value, workspace: Option<&str>) -> Parsed {
         .map(Path::new)
         .filter(|w| w.is_absolute())
         .map(normal);
-    // Codex applies `project_roots` to its own project root. The app knows only the thread's
-    // folder, so it vouches for that root only when the request was made from it.
     let project = cwd.clone().filter(|c| Some(c) == workspace.as_ref());
     let typed = typed(&requested, cwd.as_deref(), project.as_deref()).filter(consistent);
     let cwd_text = cwd
@@ -195,25 +158,21 @@ pub(super) fn parse(params: &Value, workspace: Option<&str>) -> Parsed {
     }
 }
 
-/// More entries than this make a request unrenderable: no card lists them all usefully.
 pub(super) const MAX_ENTRIES: usize = 64;
-/// The longest title shown; longer ones end in an ellipsis.
 const MAX_TITLE: usize = 300;
-/// The longest summary said in a notice.
 const MAX_SUMMARY: usize = 600;
 
-/// Text that reads as what it is: not empty, and nothing [`crate::text::is_hidden`] (which could
-/// make a path look like another).
+/// Text that reads as what it is.
 pub(super) fn displayable(text: &str) -> bool {
     !text.is_empty() && !crate::text::has_hidden(text)
 }
 
-/// `text` without hidden characters (see [`displayable`]), for a name shown as is.
+/// Returns `text` without hidden characters.
 pub(super) fn visible(text: &str) -> String {
     crate::text::without_hidden(text)
 }
 
-/// Whether `path` is absolute with no `.` or `..` component: it names one place as written.
+/// Whether `path` is absolute with no `.` or `..` component.
 pub fn is_plain_absolute(path: &Path) -> bool {
     path.is_absolute()
         && path
@@ -221,7 +180,7 @@ pub fn is_plain_absolute(path: &Path) -> bool {
             .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
 }
 
-/// `text` cut to `max` characters, ending in an ellipsis when cut.
+/// Returns `text` cut to `max` characters, ending in an ellipsis when cut.
 pub fn clip(text: &str, max: usize) -> String {
     match text.char_indices().nth(max) {
         None => text.to_owned(),
@@ -229,8 +188,7 @@ pub fn clip(text: &str, max: usize) -> String {
     }
 }
 
-/// `path` with `.` dropped and `..` applied lexically (`/a/b/../c` is `/a/c`; `..` at the root
-/// stays there). Only called on absolute paths.
+/// Returns `path` with `.` dropped and `..` applied lexically.
 fn normal(path: &Path) -> PathBuf {
     let mut out = PathBuf::from("/");
     for part in path.components() {
@@ -245,10 +203,8 @@ fn normal(path: &Path) -> PathBuf {
     out
 }
 
-/// No target is both denied and asked for: which one Codex would honour is not something the
-/// card can show, so such a request is unrenderable.
+/// No target is both denied and asked for.
 fn consistent(typed: &Typed) -> bool {
-    // Where a target lands: a path and a special place resolving to it are the same place.
     let place = |t: &Target| match t {
         Target::Path(p) => p.clone(),
         Target::Special { path: Some(p), .. } => p.clone(),
@@ -329,7 +285,7 @@ fn typed(requested: &Value, cwd: Option<&Path>, project: Option<&Path>) -> Optio
     Some(out)
 }
 
-/// The items of an optional array field: absent or `null` is none; anything else fails.
+/// The items of an optional array field.
 fn array(value: Option<&Value>) -> Option<&[Value]> {
     match value {
         None | Some(Value::Null) => Some(&[]),
@@ -376,8 +332,6 @@ fn sandbox_entry(entry: &Value, cwd: Option<&Path>, project: Option<&Path>) -> O
                 return None;
             }
             let pattern = path.get("pattern")?.as_str()?;
-            // Only an absolute pattern with no `..` says by itself where it reaches: `~` is
-            // the shell's, a relative one depends on what Codex anchors it to.
             if !displayable(pattern)
                 || !pattern.starts_with('/')
                 || pattern.split('/').any(|segment| segment == "..")
@@ -408,7 +362,6 @@ fn special(value: &Map<String, Value>, project: Option<&Path>) -> Option<Target>
         "slash_tmp" => Special::SlashTmp,
         "root" => Special::Root,
         "minimal" => Special::Minimal,
-        // `unknown` carries a free path Codex itself could not name: never typeable.
         _ => return None,
     };
     let subpath = if kind == Special::Project {
@@ -420,8 +373,6 @@ fn special(value: &Map<String, Value>, project: Option<&Path>) -> Option<Target>
             Some(v) => {
                 let sub = v.as_str()?;
                 let p = Path::new(sub);
-                // A subpath is shown resolved inside the project; one that climbs out of it or
-                // names an absolute path would grant somewhere other than what is shown.
                 if !displayable(sub)
                     || p.is_absolute()
                     || sub.starts_with('~')
@@ -439,7 +390,6 @@ fn special(value: &Map<String, Value>, project: Option<&Path>) -> Option<Target>
         None
     };
     let path = match kind {
-        // No project root the app can vouch for: not typeable (see `parse`).
         Special::Project => {
             let root = project?;
             let full = match &subpath {
@@ -470,8 +420,7 @@ fn entry_view(entry: &Entry) -> Value {
     json!({"access": entry.access.wire(), "target": target})
 }
 
-/// The grant for an Allow: the typed entries in the form each was asked in, the network flag
-/// and the glob depth. Paths are the resolved ones the card showed.
+/// The grant for an Allow.
 fn grant(typed: &Typed) -> Value {
     let mut fs = Map::new();
     for (key, access) in [("read", Access::Read), ("write", Access::Write)] {
@@ -524,13 +473,7 @@ fn grant(typed: &Typed) -> Value {
     Value::Object(grant)
 }
 
-/// `grant` with literal paths renamed to where they really lead: `paths` maps a path the grant
-/// holds (in `read`/`write` or a `path` entry) to an absolute path with no `.` or `..`. Only
-/// names change: a key the grant does not hold, or a target that is not a plain absolute path,
-/// is an error and nothing is rewritten. Globs and special places are never touched.
-///
-/// Only the session builds `paths`, from a verdict it re-verified on disk just before the
-/// answer; the view never supplies it.
+/// Returns `grant` with literal paths renamed to where they really lead.
 pub(super) fn rewrite_paths(grant: &Value, paths: &Value) -> Result<Value, String> {
     let paths = paths.as_object().ok_or("the path renames are not a map")?;
     for (from, to) in paths {
@@ -580,7 +523,7 @@ pub(super) fn rewrite_paths(grant: &Value, paths: &Value) -> Result<Value, Strin
     }
 }
 
-/// One target in words: its path, its pattern, or the special place's name.
+/// Returns one target in words.
 fn words(target: &Target) -> String {
     match target {
         Target::Path(path) => path.clone(),
@@ -618,8 +561,7 @@ pub fn sentence<S: AsRef<str>>(parts: &[S]) -> String {
     }
 }
 
-/// What a grant gives, entry by entry, for the session-grant notice: "write to /w/out, read
-/// files matching /data/*.csv and use the network". Deny entries grant nothing.
+/// What a grant gives, entry by entry, for the session-grant notice.
 fn summary(typed: &Typed) -> String {
     let mut parts: Vec<String> = typed
         .entries
@@ -639,8 +581,7 @@ fn summary(typed: &Typed) -> String {
     clip(&sentence(&parts), MAX_SUMMARY)
 }
 
-/// "Codex asks to write to 2 locations, read /etc/hosts and use the network". A read-only or
-/// network-only request never says "write"; deny entries are what stays blocked.
+/// "Codex asks to write to 2 locations, read /etc/hosts and use the network".
 fn title(typed: &Typed) -> String {
     let of = |access| {
         typed
@@ -866,7 +807,6 @@ mod tests {
         let p = parse(&params);
         assert!(p.renderable);
         assert_eq!(p.input["entries"][0]["target"]["path"], "/work/repo/src");
-        // An absolute path needs no cwd at all.
         params["cwd"] = Value::Null;
         params["permissions"] = json!({"fileSystem": {"read": ["/srv/x/../y"]}});
         let p = parse(&params);
@@ -919,8 +859,7 @@ mod tests {
         assert_eq!(p.input["glob_depth"], 4);
     }
 
-    /// SEC-02: `project_roots` is Codex's project root, which the app vouches for only as the
-    /// thread's folder, and only when the request came from there.
+    /// SEC-02: `project_roots` is Codex's project root.
     #[test]
     fn the_project_is_the_threads_folder_or_the_request_is_unrenderable() {
         let project = |sub: Value| {
@@ -937,14 +876,12 @@ mod tests {
         let mut no_cwd = project(Value::Null);
         no_cwd["cwd"] = json!("relative");
         assert!(!super::parse(&no_cwd, Some("/work/repo")).renderable);
-        // A plain path needs no project root.
         assert!(
             super::parse(&req(json!({"fileSystem": {"read": ["/etc/hosts"]}})), None).renderable
         );
     }
 
-    /// SEC-04 and SEC-07: a place both denied and asked for, and a glob that does not say by
-    /// itself where it reaches, cannot be shown exactly.
+    /// Checks that contradictions and unanchored globs are unrenderable.
     #[test]
     fn contradictions_and_unanchored_globs_are_unrenderable() {
         let glob = |pattern: &str| json!({"fileSystem": {"entries": [entry("read", json!({"type": "glob_pattern", "pattern": pattern}))]}});
@@ -976,7 +913,7 @@ mod tests {
         }
     }
 
-    /// The session may name a granted path by where it really leads; nothing else can change.
+    /// The session may name a granted path by where it really leads.
     #[test]
     fn a_grant_can_only_rename_the_paths_it_holds() {
         let p = parse(&req(json!({"fileSystem": {

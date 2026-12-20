@@ -1,33 +1,17 @@
-//! The environment a Codex thread runs in, and where Codex keeps its rules there (red-team
-//! #371, Codex peer #4).
-//!
-//! A Codex thread gets the app's environment minus `clear_env` (and any inherited approval
-//! socket), the user's shell `PATH` when it has been read, then the Codex profile's env file on
-//! top (`AgentEnv`). [`child_env`] rebuilds exactly that, and [`resolve`] reads `CODEX_HOME`
-//! (else `$HOME/.codex`) from it, so import, export and View Differences use the folder the
-//! threads load, and every `codex execpolicy check` runs in the same environment. Nothing here
-//! reads the process environment except [`process_env`]: callers pass it in, so tests never see
-//! the real one.
-
 use std::path::PathBuf;
 
-/// The variable Codex reads its home from.
 pub const VAR: &str = "CODEX_HOME";
 
 /// What a Codex thread's environment is built from.
 #[derive(Debug, Clone, Default)]
 pub struct Inputs {
-    /// The app's own environment ([`process_env`]).
     pub inherited: Vec<(String, String)>,
-    /// The user's shell `PATH`, once read (`utils::known_shell_path`).
     pub shell_path: Option<String>,
-    /// The Codex profile's env file variables.
     pub env_file: Vec<(String, String)>,
-    /// The `clear_env` patterns.
     pub clear: Vec<String>,
 }
 
-/// The app's own environment, lossy (a non-UTF-8 variable must not panic here).
+/// Returns the app's own environment, lossy.
 pub fn process_env() -> Vec<(String, String)> {
     std::env::vars_os()
         .map(|(k, v)| {
@@ -39,8 +23,7 @@ pub fn process_env() -> Vec<(String, String)> {
         .collect()
 }
 
-/// The environment a Codex thread gets, built as `AgentEnv` builds it: inherited minus
-/// `clear_env` and the app's own socket variables, then the shell `PATH`, then the env file.
+/// Builds the environment a Codex thread gets.
 pub fn child_env(inputs: &Inputs) -> Vec<(String, String)> {
     let mut block: Vec<String> = inputs
         .inherited
@@ -69,7 +52,7 @@ pub fn child_env(inputs: &Inputs) -> Vec<(String, String)> {
     env
 }
 
-/// The value of `key` in `env` (the last one wins), empty counting as unset.
+/// Returns the value of `key` in `env`, empty counting as unset.
 pub fn get<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
     env.iter()
         .rev()
@@ -78,9 +61,7 @@ pub fn get<'a>(env: &'a [(String, String)], key: &str) -> Option<&'a str> {
         .filter(|v| !v.is_empty())
 }
 
-/// The Codex home in a thread's environment ([`child_env`]): `CODEX_HOME`, else
-/// `$HOME/.codex`. `Err` says why it cannot be known (a relative value, which would depend on
-/// each thread's folder; no home folder).
+/// Resolves the Codex home in a thread's environment.
 pub fn resolve(env: &[(String, String)]) -> Result<PathBuf, String> {
     match get(env, VAR).map(PathBuf::from) {
         Some(path) if path.is_absolute() => Ok(path),
@@ -122,13 +103,11 @@ mod tests {
             ..Inputs::default()
         };
         assert_eq!(home_of(&plain), Ok(PathBuf::from("/home/u/.codex")));
-        // The GUI's value reaches the threads unless something overrides it.
         let inherited = Inputs {
             inherited: gui.clone(),
             ..Inputs::default()
         };
         assert_eq!(home_of(&inherited), Ok(PathBuf::from("/gui/codex")));
-        // The profile's env file wins, HOME included.
         let profile = Inputs {
             inherited: gui.clone(),
             env_file: env(&[(VAR, "/profile/codex")]),
@@ -141,7 +120,6 @@ mod tests {
             ..Inputs::default()
         };
         assert_eq!(home_of(&other_home), Ok(PathBuf::from("/srv/agent/.codex")));
-        // clear_env strips the GUI's value: the threads fall back to $HOME/.codex.
         for pattern in ["CODEX_*", VAR] {
             let cleared = Inputs {
                 inherited: gui.clone(),
@@ -152,7 +130,6 @@ mod tests {
             let child = child_env(&cleared);
             assert_eq!(get(&child, VAR), None, "the check runs without it too");
         }
-        // …and the env file is applied after clear_env; the shell PATH replaces the GUI's.
         let both = Inputs {
             inherited: gui,
             env_file: env(&[(VAR, "/profile/codex")]),
@@ -162,7 +139,6 @@ mod tests {
         let child = child_env(&both);
         assert_eq!(resolve(&child), Ok(PathBuf::from("/profile/codex")));
         assert_eq!(get(&child, "PATH"), Some("/shell/bin"));
-        // An inherited approval socket never reaches the child.
         let socket = Inputs {
             inherited: env(&[("AGENT_TERMINAL_APPROVAL_SOCKET", "/run/x"), ("HOME", "/h")]),
             ..Inputs::default()
@@ -171,7 +147,6 @@ mod tests {
             get(&child_env(&socket), "AGENT_TERMINAL_APPROVAL_SOCKET"),
             None
         );
-        // Empty counts as unset.
         let empty = Inputs {
             inherited: env(&[("HOME", "/home/u"), (VAR, "")]),
             ..Inputs::default()

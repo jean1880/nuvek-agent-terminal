@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Summarise frames.ndjson + mcp-server.ndjson compactly. usage: summ.py <outdir>"""
 import json
 import sys
 

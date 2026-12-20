@@ -1,6 +1,4 @@
 #!/usr/bin/env python3
-"""Parse a synthetic SSH config without connecting, and report ownership."""
-
 import json
 import os
 from pathlib import Path

@@ -1,14 +1,3 @@
-//! Uninstalling: `agent-terminal --uninstall`, and Settings → General → Uninstall.
-//!
-//! Both ask whether to remove the user's configuration and data too (yes by default), then
-//! remove the program the way it was installed. What is removed, and what never is, is
-//! `agent_kit::uninstall`'s; this module gathers its inputs (the environment and every agy and
-//! Codex profile's home) and talks to the user.
-//!
-//! The data goes only while the app is stopped: the CLI refuses while an instance runs, and
-//! Settings records the request ([`request`]), closes every window (agents stop, the store
-//! writer flushes) and [`after_quit`] does the work once `app.run()` has returned.
-
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -19,7 +8,6 @@ use agent_kit::uninstall::{self, Elevation, Install, Plan, Report};
 use gtk4::{gio, glib};
 use tracing::{info, warn};
 
-/// What Settings asked for: `Some(remove_data)` once the user confirmed.
 static REQUEST: Mutex<Option<bool>> = Mutex::new(None);
 
 const USAGE: &str = "\
@@ -35,9 +23,7 @@ Antigravity and Codex); the answer defaults to yes.
 Run it as yourself, not with sudo: it asks for your password when the package needs it.
 ";
 
-/// Why this process must not uninstall for the user, if it must not: run through sudo or pkexec
-/// (HOME is then root's, or the user's folders are not root's to judge), or with a home folder
-/// that belongs to someone else.
+/// Returns why this process must refuse to uninstall, if it must.
 fn refusal(euid: u32, elevated_by_tool: bool, home_owner: Option<u32>) -> Option<&'static str> {
     if euid == 0 && elevated_by_tool {
         return Some(
@@ -54,7 +40,7 @@ fn refusal(euid: u32, elevated_by_tool: bool, home_owner: Option<u32>) -> Option
     }
 }
 
-/// The CLI. `args` are the arguments after `--uninstall`.
+/// Runs the uninstall command line.
 pub fn cli(args: &[String]) -> glib::ExitCode {
     let mut answer = None;
     for arg in args {
@@ -95,7 +81,6 @@ pub fn cli(args: &[String]) -> glib::ExitCode {
     let remove_data = match answer {
         Some(answer) => answer,
         None if std::io::stdin().is_terminal() => {
-            // Another copy that stays shares the data: Enter keeps it.
             let shared = plan.shared_with.is_some();
             let question = if shared {
                 "Also remove your configuration and data? [y/N] "
@@ -137,7 +122,7 @@ pub fn cli(args: &[String]) -> glib::ExitCode {
     }
 }
 
-/// Reads a yes/no answer; Enter alone is `default`. `None` on end of input.
+/// Reads a yes/no answer.
 fn ask(question: &str, default: bool) -> Option<bool> {
     let stdin = std::io::stdin();
     loop {
@@ -153,8 +138,7 @@ fn ask(question: &str, default: bool) -> Option<bool> {
     }
 }
 
-/// `default` for Enter alone; `Some(true)` for y or yes, `Some(false)` for n or no (any case);
-/// `None` otherwise.
+/// Parses a yes/no answer, taking `default` for Enter alone.
 fn parse_answer(line: &str, default: bool) -> Option<bool> {
     match line.trim().to_lowercase().as_str() {
         "" => Some(default),
@@ -185,7 +169,7 @@ pub fn summary(plan: &Plan, home: &Path) -> String {
     out
 }
 
-/// Prints what was done; `true` when anything failed.
+/// Prints what was done.
 fn print_report(heading: &str, report: &Report) -> bool {
     for done in &report.done {
         println!("{heading}: {done}");
@@ -196,8 +180,7 @@ fn print_report(heading: &str, report: &Report) -> bool {
     !report.failed.is_empty()
 }
 
-/// Removes the program; `false` when that failed. A package goes through its manager, with
-/// `elevation` unless already root.
+/// Removes the program.
 fn remove_program(install: &Install, home: &Path, elevation: Elevation) -> bool {
     match install {
         Install::Local { files } => !print_report("Removed", &uninstall::remove_local(files, home)),
@@ -241,9 +224,7 @@ fn remove_program(install: &Install, home: &Path, elevation: Elevation) -> bool 
     }
 }
 
-/// Whether an instance of the app runs for this user: one owns its D-Bus name on this session
-/// bus, or (seen from another login, with another bus or none) a process of this user's is the
-/// app.
+/// Whether an instance of the app runs for this user.
 pub fn app_running() -> bool {
     if uninstall::other_instances(effective_uid()) > 0 {
         return true;
@@ -269,13 +250,12 @@ pub fn app_running() -> bool {
     .is_some_and(|(owned,)| owned)
 }
 
-/// The plan's inputs from this process's environment and the saved profiles. Blocking: a
-/// profile's env file is sourced by a shell.
+/// The plan's inputs from this process's environment and the saved profiles.
 pub fn inputs() -> uninstall::Inputs {
     inputs_with(&crate::config::TerminalConfig::load())
 }
 
-/// [`inputs`] for the settings `config`. Blocking, as [`inputs`].
+/// Returns the uninstall inputs for the settings `config`.
 fn inputs_with(config: &crate::config::TerminalConfig) -> uninstall::Inputs {
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let home = var("HOME")
@@ -339,23 +319,19 @@ fn inputs_with(config: &crate::config::TerminalConfig) -> uninstall::Inputs {
     }
 }
 
-/// Settings confirmed an uninstall: done by [`after_quit`] once every window has closed.
+/// Starts the uninstall that Settings confirmed.
 pub fn request(remove_data: bool) {
     if let Ok(mut pending) = REQUEST.lock() {
         *pending = Some(remove_data);
     }
 }
 
-/// Whether an uninstall is waiting for the app to quit. While it is, no window opens (a launch
-/// that reaches this instance is refused) and the last window closing quits the app, so the
-/// request can never wait for some later, unrelated quit.
+/// Whether an uninstall is waiting for the app to quit.
 pub fn pending() -> bool {
     REQUEST.lock().is_ok_and(|p| p.is_some())
 }
 
-/// Runs a confirmed Settings uninstall, after the application loop has ended: the agents are
-/// stopped and the store is closed by then. There is no window left, so everything is logged,
-/// and the package removal asks for the password through polkit.
+/// Runs a confirmed Settings uninstall, after the application loop has ended.
 pub fn after_quit() {
     let Some(remove_data) = REQUEST.lock().ok().and_then(|mut p| p.take()) else {
         return;
@@ -383,8 +359,7 @@ pub fn after_quit() {
 mod tests {
     use super::*;
 
-    /// Remote machines put nothing on this machine beyond the settings file, and nothing on the
-    /// other machine at all, so listing some changes nothing an uninstall looks at.
+    /// Checks that the uninstall plan is unchanged by remote hosts.
     #[test]
     fn uninstall_plan_unchanged_by_remote_hosts() {
         let plain = crate::config::TerminalConfig::default();
@@ -403,7 +378,6 @@ mod tests {
     fn sudo_pkexec_and_a_foreign_home_are_refused() {
         assert!(refusal(1000, false, Some(1000)).is_none());
         assert!(refusal(1000, false, None).is_none());
-        // Root itself (a container, a root login) uninstalls its own copy.
         assert!(refusal(0, false, Some(0)).is_none());
         assert!(refusal(0, true, Some(0)).is_some());
         assert!(refusal(0, false, Some(1000)).is_some());

@@ -1,23 +1,9 @@
-//! What a `git` or `gh` command line does, in words, for an approval card (pure: no I/O).
-//!
-//! [`describe`] reads an argv (already split by the app's fail-closed tokenizer, wrapper
-//! unwrapped) and names the operation: what kind it is, whether it stays in this repository or
-//! reaches a remote, the details worth reading (message, branch, remote, files) and any warning
-//! for an operation that loses work or rewrites history.
-//!
-//! It is a reading aid, never a gate: the card shows the command line as sent beneath it, and
-//! nothing here allows or refuses anything. Its ceilings are honest ones. An option it does not
-//! know marks the reading [`GitAction::uncertain`] (an unknown option may take the next word, so
-//! the positionals after it may be misread), and anything that is not plain text (a control,
-//! bidi or zero-width character) gives no reading at all.
-
 use crate::shell_words::basename;
 
 /// The program the command runs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
     Git,
-    /// The GitHub CLI.
     Gh,
 }
 
@@ -33,7 +19,6 @@ impl Tool {
 /// The family of operation, for the card's icon and badge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
-    /// Reads only: status, log, diff, show, `gh pr view`.
     Inspect,
     Stage,
     Commit,
@@ -60,7 +45,6 @@ pub enum Kind {
     Release,
     Repo,
     Workflow,
-    /// `gh api`: a raw GitHub API call.
     Api,
     Other,
 }
@@ -68,12 +52,8 @@ pub enum Kind {
 /// Where the operation's effects land.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reach {
-    /// Changes nothing.
     ReadOnly,
-    /// Changes this repository (working tree, index, refs) and nothing beyond it.
     Local,
-    /// Talks to a remote and may change it (a push, a pull request, a release), or brings its
-    /// changes in.
     Remote,
 }
 
@@ -88,7 +68,7 @@ impl Reach {
     }
 }
 
-/// One labelled fact about the operation ("Message", "Branch", …).
+/// One labelled fact about the operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Detail {
     pub label: &'static str,
@@ -100,13 +80,10 @@ pub struct Detail {
 pub struct GitAction {
     pub tool: Tool,
     pub kind: Kind,
-    /// What it does, as a short sentence ("Push feat/x to origin").
     pub title: String,
     pub reach: Reach,
     pub details: Vec<Detail>,
-    /// What it can lose or rewrite, in words. Non-empty: Allow is not the suggested button.
     pub warnings: Vec<String>,
-    /// Options it did not recognise, so the details may be incomplete or misread.
     pub uncertain: bool,
 }
 
@@ -149,14 +126,12 @@ impl GitAction {
     }
 }
 
-/// Whether `s` is safe to show as text: no control (a line break aside: commit messages have
-/// them), bidi or zero-width characters.
+/// Whether `s` is safe to show as text.
 fn plain(s: &str) -> bool {
     !crate::text::has_control_or_bidi(s, &['\n'])
 }
 
-/// Reads `argv` as a `git` or `gh` command. `None`: it is neither, names no subcommand, or holds
-/// text that is not plain.
+/// Reads `argv` as a `git` or `gh` command.
 pub fn describe(argv: &[String]) -> Option<GitAction> {
     if argv.iter().any(|a| !plain(a)) {
         return None;
@@ -169,10 +144,7 @@ pub fn describe(argv: &[String]) -> Option<GitAction> {
     }
 }
 
-// ---- the command line ----
-
-/// Reads a whole command line as a `git` or `gh` command: [`split`] it, unwrap one plain shell
-/// wrapper (`bash -lc '…'`, as Codex sends every command), then [`describe`].
+/// Reads a whole command line as a `git` or `gh` command.
 pub fn describe_command(command: &str) -> Option<GitAction> {
     let words = split(command)?;
     match words.as_slice() {
@@ -186,24 +158,11 @@ pub fn describe_command(command: &str) -> Option<GitAction> {
     }
 }
 
-/// Characters that end a reading when they appear outside quotes: separators and pipes,
-/// substitution, escapes, redirection, subshells, braces, `~`, globs and line breaks.
 const UNQUOTED_SYNTAX: &[char] = &[
     ';', '&', '|', '`', '$', '\\', '<', '>', '(', ')', '{', '}', '~', '*', '?', '[', '\n', '\r',
 ];
 
-/// Splits a command line into words exactly as a POSIX shell would, or `None` for anything
-/// whose words a shell could make differently: any shell syntax outside quotes (separators,
-/// substitution, redirection, globs; see [`UNQUOTED_SYNTAX`]), a `$` or backtick inside double
-/// quotes, a comment, a leading `NAME=value`, unbalanced quotes, or a control character (a line
-/// break is allowed inside quotes only).
-///
-/// One substitution is read, because agents write every multi-line commit message with it:
-/// `"$(cat <<'EOF'` … `EOF` `)"`, a heredoc with a quoted delimiter, whose body the shell
-/// passes on literally.
-///
-/// For display only: unlike the approval rules' parser it accepts quoted parentheses and
-/// semicolons (`-m "feat(ui): x"`), which change nothing about what runs.
+/// Splits a command line into words as a POSIX shell would.
 pub fn split(command: &str) -> Option<Vec<String>> {
     if command
         .chars()
@@ -258,7 +217,6 @@ pub fn split(command: &str) -> Option<Vec<String>> {
                 }
             }
             '#' if !in_word => return None,
-            // A shell expands `~` only at a word's start: `HEAD~3` is literal.
             '~' if in_word => word.push('~'),
             c if UNQUOTED_SYNTAX.contains(&c) => return None,
             c => {
@@ -279,9 +237,7 @@ pub fn split(command: &str) -> Option<Vec<String>> {
     (!assignment).then_some(words)
 }
 
-/// At `chars[at]`, inside double quotes: `$(cat <<'DELIM'⏎body⏎DELIM⏎)`, the body (which the
-/// shell passes on as written) and the index after the `)`. Only a quoted delimiter qualifies:
-/// an unquoted one would expand `$` in the body.
+/// Reads a quoted heredoc substitution at `chars[at]` inside double quotes.
 fn quoted_heredoc(chars: &[char], at: usize) -> Option<(String, usize)> {
     let rest: String = chars[at..].iter().collect();
     let after = rest
@@ -304,16 +260,10 @@ fn quoted_heredoc(chars: &[char], at: usize) -> Option<(String, usize)> {
         )
     };
     let consumed = rest.chars().count() - tail.chars().count();
-    // `$(…)` drops trailing newlines from what it captured; the heredoc's own is the last.
     Some((body.trim_end_matches('\n').to_owned(), at + consumed))
 }
 
-// ---- options ----
-
-/// The options a subcommand knows: those that take a value, and plain flags. Short options are
-/// written `-m`, long ones `--message`. A flag also accepts `--flag=value` (git's optional
-/// values: `--force-with-lease=main`); `optional` shorts take the rest of their cluster
-/// (`-Skey`, `-uno`) but never the next word.
+/// The options a subcommand knows.
 #[derive(Clone, Copy)]
 struct Spec<'a> {
     values: &'a [&'a str],
@@ -327,14 +277,12 @@ const NO_OPTIONS: Spec<'static> = Spec {
     optional: &[],
 };
 
-/// An argv split into the options it set (in order, with their values), its positionals, and
-/// what followed `--`.
+/// An argv split into the options it set.
 #[derive(Default)]
 struct Args {
     opts: Vec<(String, Option<String>)>,
     positionals: Vec<String>,
     paths: Vec<String>,
-    /// Options the spec does not know.
     unknown: Vec<String>,
 }
 
@@ -401,7 +349,6 @@ fn parse(args: &[String], spec: Spec<'_>) -> Args {
             continue;
         }
         if arg.len() > 1 && arg.starts_with('-') {
-            // A cluster of shorts: `-am msg`, `-fd`, `-mmsg`, `-Skey`.
             let chars: Vec<char> = arg[1..].chars().collect();
             let mut j = 0;
             while j < chars.len() {
@@ -435,7 +382,7 @@ fn parse(args: &[String], spec: Spec<'_>) -> Args {
     out
 }
 
-/// `-1`, `-20`: a count (`git log -3`), not an option cluster.
+/// Returns whether `s` is a count such as `-1` or `-20`, not an option cluster.
 fn is_number(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
@@ -455,9 +402,6 @@ fn quoted(s: &str) -> String {
     format!("“{s}”")
 }
 
-// ---- git ----
-
-/// Git's global options that take a value.
 const GIT_GLOBAL_VALUES: &[&str] = &[
     "-C",
     "-c",
@@ -470,7 +414,6 @@ const GIT_GLOBAL_VALUES: &[&str] = &[
 ];
 
 fn git(args: &[String]) -> Option<GitAction> {
-    // Global options come before the subcommand.
     let mut i = 0;
     let mut globals: Vec<(String, Option<String>)> = Vec::new();
     while let Some(arg) = args.get(i) {
@@ -623,9 +566,6 @@ fn git_sub(sub: &str, rest: &[String]) -> GitAction {
             };
             let args = parse(rest, spec);
             a.list("Of", &args.targets());
-            // `--output` writes a file; `--ext-diff`/`--textconv` run configured programs.
-            // `git grep -O`/`--open-files-in-pager` opens the matches in a program. Git takes
-            // any unambiguous prefix of a long option.
             let opens_pager = sub == "grep" && args.opts.iter().any(|(n, _)| n == "-O");
             if opens_pager
                 || args.opts.iter().any(|(n, _)| {
@@ -801,7 +741,7 @@ fn git_commit(rest: &[String]) -> GitAction {
     a
 }
 
-/// One refspec of a push: what it does to the remote.
+/// One refspec of a push.
 fn refspec_words(spec: &str) -> (String, bool, bool) {
     let (forced, spec) = match spec.strip_prefix('+') {
         Some(rest) => (true, rest),
@@ -1164,7 +1104,6 @@ fn git_branch(rest: &[String]) -> GitAction {
     a
 }
 
-/// `git grep`'s options that take a value, so a pattern such as `-O` is not read as an option.
 const GREP_VALUES: Spec<'static> = Spec {
     values: &[
         "-e",
@@ -1186,14 +1125,13 @@ const GREP_VALUES: Spec<'static> = Spec {
     optional: &[],
 };
 
-/// Whether `name` (`--x`, as parsed) is `--x` for an `x` that is at least three characters and
-/// a prefix of one of `full`: git accepts any unambiguous abbreviation of a long option.
+/// Whether `name` (`--x`, as parsed) is `--x` for an `x` that is at least three characters.
 fn long_option_is(name: &str, full: &[&str]) -> bool {
     name.strip_prefix("--")
         .is_some_and(|x| x.len() >= 3 && full.iter().any(|f| f.starts_with(x)))
 }
 
-/// A word that cannot be taken for a revision: `.`, or anything with a `/` or an extension.
+/// A word that cannot be taken for a revision.
 fn looks_like_path(word: &str) -> bool {
     word.contains('/') || word.contains('.')
 }
@@ -1244,8 +1182,6 @@ fn git_checkout(rest: &[String]) -> GitAction {
         || args.positionals.iter().any(|p| p == ".")
     {
         a.kind = Kind::Restore;
-        // Without `--`, two or more positionals are `<rev> <file>...`, unless the first looks
-        // like a path (`.`, `src/`, `a.rs`): git then takes every word as a pathspec.
         let first_is_path = args.positionals.first().is_some_and(|p| looks_like_path(p));
         let source = (!args.paths.is_empty() || (args.positionals.len() >= 2 && !first_is_path))
             .then(|| args.positionals.first().cloned())
@@ -1339,7 +1275,7 @@ fn git_switch(rest: &[String]) -> GitAction {
     a
 }
 
-/// An in-progress operation's control (`--abort`, `--continue`, …), if `args` is one.
+/// Returns the verb for an in-progress operation's control flag.
 fn sequencer_step(args: &Args) -> Option<&'static str> {
     [
         ("--abort", "Abort"),
@@ -2018,9 +1954,6 @@ fn git_remote(rest: &[String]) -> GitAction {
     a
 }
 
-// ---- gh ----
-
-/// `gh`'s options that take a value, wherever they appear.
 const GH_VALUES: &[&str] = &[
     "-R",
     "--repo",
@@ -2133,8 +2066,7 @@ const GH_FLAGS: &[&str] = &[
     "--debug",
 ];
 
-/// Short options that are plain flags in one gh subcommand and take a value in others
-/// (`-r` is `--reviewer <login>` in `pr create`, `--rebase` in `pr merge`).
+/// Short options that are plain flags in one gh subcommand and take a value in others.
 fn gh_short_flags(group: &str, verb: &str) -> &'static [&'static str] {
     match (group, verb) {
         ("pr", "create" | "new") => &["-d", "-w", "-f"],
@@ -2487,7 +2419,6 @@ fn gh(args: &[String]) -> Option<GitAction> {
         }
         "api" => {
             a.kind = Kind::Api;
-            // `gh api <endpoint> [flags]`: the endpoint is the verb slot.
             let parsed = gh_parse(args.get(1..).unwrap_or_default(), "api", "");
             let endpoint = parsed.positionals.first().cloned().unwrap_or_default();
             let fields = parsed.has(&["-f", "--raw-field", "-F", "--field", "--input"]);
@@ -2607,7 +2538,6 @@ mod tests {
             r"x\y",
             "an ordinary backslash stays"
         );
-        // Anything a shell could word differently, or that runs something else, is no reading.
         for bad in [
             "git status; rm -rf x",
             "git status && git push",
@@ -2646,8 +2576,6 @@ mod tests {
             a.title,
             "Commit the staged changes: “feat(ui): add \"Open a PR\"”"
         );
-        // An unquoted delimiter expands the body, and anything after the `)` but inside the
-        // quotes is still read.
         assert_eq!(split("git commit -m \"$(cat <<EOF\nx\nEOF\n)\""), None);
         assert_eq!(
             words("git commit -m \"$(cat <<'EOF'\nx\nEOF\n) tail\"")[3],
@@ -2676,7 +2604,6 @@ mod tests {
         assert!(describe(&["git".to_owned()]).is_none());
         assert!(describe(&["git".to_owned(), "-C".to_owned(), "/x".to_owned()]).is_none());
         assert!(describe(&["gh".to_owned(), "--version".to_owned()]).is_none());
-        // A bidi override could make the card say something the command does not.
         assert!(describe(&[
             "git".to_owned(),
             "commit".to_owned(),
@@ -2697,7 +2624,6 @@ mod tests {
         assert!(!a.destructive());
         assert!(!a.uncertain);
 
-        // `-am msg`: a cluster whose last short takes the next word.
         let a = read(&["git", "commit", "-am", "wip"]);
         assert_eq!(a.title, "Commit every tracked change: “wip”");
         let a = read(&["git", "commit", "-mattached"]);
@@ -2976,7 +2902,6 @@ mod tests {
         assert_eq!(detail(&a, "Files"), Some("a.rs, b.rs"));
         assert_eq!(a.kind, Kind::Restore);
         assert!(a.destructive());
-        // `-b` keeps its meaning: the second positional is a start point only.
         let a = read(&["git", "checkout", "-b", "n", "main"]);
         assert_eq!(a.kind, Kind::Switch);
         assert!(!a.destructive());
@@ -2995,7 +2920,6 @@ mod tests {
             assert_eq!(detail(&a, "Files"), Some(files), "{words:?}");
             assert!(a.destructive(), "{words:?}");
         }
-        // A bare word stays a revision, with the note that it might be a file.
         let a = read(&["git", "checkout", "main", "a.rs"]);
         assert_eq!(detail(&a, "Files"), Some("a.rs"));
         assert!(detail(&a, "Note").is_some());

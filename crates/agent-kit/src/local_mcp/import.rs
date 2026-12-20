@@ -1,8 +1,3 @@
-//! One-shot import of explicitly selected Codex stdio definitions. No discovery or spawning.
-//!
-//! Raw TOML and credential literals never become part of an import preview. The caller reads
-//! only on an explicit import action, previews this result, then consumes selected rows.
-
 use agent_core::local_mcp::{ApprovalPolicy, EnvironmentValue, McpServerConfig, McpToolPolicy};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
@@ -13,7 +8,7 @@ use std::path::{Path, PathBuf};
 pub const MAX_IMPORT_BYTES: usize = 1024 * 1024;
 pub type ImportError = &'static str;
 
-/// All fields are names or fixed explanations; never source values or parser diagnostics.
+/// A problem found while importing, described by names only.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImportIssue {
     pub server_id: Option<String>,
@@ -26,8 +21,7 @@ pub struct ImportPreview {
     pub issues: Vec<ImportIssue>,
 }
 
-/// A row contains a private launch candidate, but its public surface and Debug are names only.
-/// Sensitive environment literals have already been discarded, not merely masked.
+/// A previewed server row whose public surface holds names only.
 #[derive(Clone)]
 pub struct ServerPreview {
     pub id: String,
@@ -67,7 +61,7 @@ impl std::fmt::Debug for ImportPreview {
 }
 
 impl ImportPreview {
-    /// Ready means reviewed and convertible without additional credential mapping, not connected.
+    /// Returns the ids of the rows that are ready.
     pub fn ready_ids(&self) -> Vec<&str> {
         self.servers
             .iter()
@@ -120,9 +114,7 @@ impl ServerPreview {
         self.reviewed && self.required_env_refs.is_empty()
     }
 
-    /// Consume only a row the user selected. Each map key is this server's environment name;
-    /// its value is a variable NAME in the Local profile's effective environment, not a secret.
-    /// Existing references may be remapped too. Unreviewed rows always remain disabled.
+    /// Turns a selected row into a server configuration.
     pub fn into_config(
         mut self,
         mappings: &BTreeMap<String, String>,
@@ -148,7 +140,6 @@ impl ServerPreview {
                 },
             );
         }
-        // Public preview fields are presentation, never an authority to enable the candidate.
         self.candidate
             .validate()
             .map_err(|_| "Imported MCP definition did not pass configuration validation.")?;
@@ -156,7 +147,7 @@ impl ServerPreview {
     }
 }
 
-/// The caller supplies its environment paths; this function reads no process environment.
+/// Returns the default path of the Codex configuration.
 pub fn default_codex_path(
     codex_home: Option<&Path>,
     home: Option<&Path>,
@@ -170,9 +161,7 @@ pub fn default_codex_path(
     }
 }
 
-/// Blocking I/O: call off the UI thread. The selected path may be a projection symlink, but
-/// regular-file and length checks apply to the opened descriptor. Nonblocking open rejects
-/// FIFOs/devices without waiting, and a capped descriptor read catches subsequent file growth.
+/// Reads and parses a Codex configuration file.
 pub fn read_codex(path: &Path) -> Result<ImportPreview, ImportError> {
     let file = OpenOptions::new()
         .read(true)
@@ -199,9 +188,7 @@ fn read_selected(file: File) -> Result<String, ImportError> {
     String::from_utf8(bytes).map_err(|_| "The selected Codex configuration is not UTF-8.")
 }
 
-/// Pure parser. It never follows includes, expands variables, sources shells or reads secrets.
-/// Only the top-level mcp_servers table is considered; profiles and other harness sections
-/// are not merged. Malformed TOML errors deliberately discard the parser's source excerpts.
+/// Parses the MCP servers of a Codex configuration text.
 pub fn parse_codex(text: &str) -> Result<ImportPreview, ImportError> {
     if text.len() > MAX_IMPORT_BYTES {
         return Err("The selected Codex configuration exceeds 1 MiB.");
@@ -243,8 +230,6 @@ pub fn parse_codex(text: &str) -> Result<ImportPreview, ImportError> {
     if servers.len() > 64 {
         return Err("The Codex configuration contains more than 64 MCP definitions.");
     }
-    // Parser-local only: catch opaque credentials copied into otherwise innocent fields.
-    // The one-MiB source cap bounds this scan; no literal is carried into the preview.
     let mut known_literals: Vec<&str> = servers
         .values()
         .filter_map(toml::Value::as_table)
@@ -503,7 +488,6 @@ fn parse_server(
             Vec::new(),
         ));
     }
-    // Codex starts a server with no `cwd` in the session's folder: the thread's, here.
     let cwd = match fields.get("cwd") {
         Some(v) => {
             let cwd = v.as_str().ok_or((INVALID, vec!["cwd".into()]))?;
@@ -579,7 +563,6 @@ fn parse_server(
                 || agent_core::redact::redact(value) != value
                 || contains_literal(value, known_literals)
             {
-                // The value is intentionally neither retained nor included in an error.
                 required_env_refs.push(name.clone());
             } else {
                 env.insert(name.clone(), EnvironmentValue::Literal(value.into()));
@@ -694,9 +677,7 @@ fn boolean(fields: &toml::Table, key: &str, default: bool) -> Result<bool, ()> {
         .map_or(Ok(default), |v| v.as_bool().ok_or(()))
 }
 
-/// A Codex timeout in whole seconds, rounded up. As Codex reads them: `<key>_sec` is an integer
-/// or a float of seconds, and `<key>_ms` (startup only) an integer of milliseconds that counts
-/// only when `<key>_sec` is absent.
+/// Reads a Codex timeout as whole seconds, rounded up.
 fn seconds(
     fields: &toml::Table,
     key: &str,
@@ -705,14 +686,12 @@ fn seconds(
     max: u64,
 ) -> Result<u64, ()> {
     let millis = millis.and_then(|m| fields.get(m));
-    // Codex refuses its whole file for a `_ms` that is not a whole number, even beside `_sec`.
     if millis.is_some_and(|v| v.as_integer().is_none_or(|v| v < 0)) {
         return Err(());
     }
     let value = match (fields.get(key), millis) {
         (Some(toml::Value::Integer(v)), _) => u64::try_from(*v).map_err(|_| ())?,
         (Some(toml::Value::Float(v)), _) if v.is_finite() && *v >= 0.0 => {
-            // Bounded before the cast, so it never saturates into range.
             if v.ceil() > max as f64 {
                 return Err(());
             }
@@ -826,8 +805,7 @@ fn interpreter_code(command: &str, args: &[String]) -> bool {
     })
 }
 
-/// `npx -c`/`--call` (and the same flag on its bun and pnpm equivalents) hands the rest of the
-/// line to a shell: indirection, not a direct executable.
+/// Returns whether a package runner hands the command line to a shell.
 fn package_runner_shell(command: &str, args: &[String]) -> bool {
     matches!(command, "npx" | "bunx" | "pnpx")
         && args.iter().any(|arg| {
@@ -874,7 +852,6 @@ tool_timeout_sec = 90
             .into_config(&BTreeMap::new())
             .unwrap();
         assert!(config.enabled);
-        // No `cwd`: the thread's folder at launch, as Codex uses its session's.
         assert_eq!(config.cwd, "$WORKSPACE");
         assert_eq!(
             only("[mcp_servers.docs]\ncommand='docs-server'\ncwd='/srv/docs'")
@@ -910,7 +887,6 @@ tool_timeout_sec = 90
             ("startup_timeout_sec = 0.2", (1, 60)),
             ("startup_timeout_ms = 2500", (3, 60)),
             ("startup_timeout_ms = 1000", (1, 60)),
-            // `_sec` wins over `_ms`, as in Codex.
             (
                 "startup_timeout_sec = 30\nstartup_timeout_ms = 2500",
                 (30, 60),

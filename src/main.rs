@@ -1,8 +1,3 @@
-//! Agent Terminal
-//!
-//! A standalone GTK4 terminal purpose-built for driving an AI coding CLI
-//! (Claude, Antigravity/`agy`, or Gemini) in a focused, tabbed window.
-
 use gtk4::prelude::*;
 use gtk4::{gdk, gio, glib, CssProvider, STYLE_PROVIDER_PRIORITY_APPLICATION};
 use std::io::IsTerminal;
@@ -54,8 +49,6 @@ mod uninstall;
 mod usage_file;
 mod utils;
 mod window;
-// The GTK-free logic lives in `agent-kit`; these imports keep the
-// `crate::git::…` style paths used throughout the app.
 use agent_kit::{diff, git, handoff, restore, worktree};
 use window::AgentTerminalWindow;
 
@@ -66,7 +59,6 @@ fn main() -> glib::ExitCode {
     if std::env::args().nth(1).as_deref() == Some(agent_kit::mcp_guardian::GUARDIAN_FLAG) {
         return glib::ExitCode::from(agent_kit::mcp_guardian::main() as u8);
     }
-    // A stdio MCP server has no GTK, display or GApplication lifecycle.
     if std::env::args().nth(1).as_deref() == Some(agent_core::delegation::BRIDGE_ARG) {
         return match cross_agent_mcp::run() {
             Ok(()) => glib::ExitCode::SUCCESS,
@@ -76,7 +68,6 @@ fn main() -> glib::ExitCode {
             }
         };
     }
-    // The Local agent's runner: a pipe-driven agent loop, before logging or any GTK setup.
     if std::env::args().nth(1).as_deref() == Some(agent_core::local_agent::RUNNER_FLAG) {
         let rest: Vec<String> = std::env::args().skip(2).collect();
         let code = agent_kit::local_agent::main(
@@ -85,29 +76,22 @@ fn main() -> glib::ExitCode {
         );
         return glib::ExitCode::from(code.clamp(0, 255) as u8);
     }
-    // An agy hook a user registered for an earlier build may still run this: it has no gate to
-    // reach now, so it says nothing and exits, never starting the app.
     if std::env::args().nth(1).as_deref() == Some("--approval-hook") {
         return glib::ExitCode::SUCCESS;
     }
-    // A terminal conversation, not an instance: before logging, so the journal's lines do not
-    // interleave with its questions.
     if std::env::args().nth(1).as_deref() == Some("--uninstall") {
         let rest: Vec<String> = std::env::args().skip(2).collect();
         return uninstall::cli(&rest);
     }
-    // The user's model tags, read and edited from a terminal: no window, no logging setup.
     if std::env::args().nth(1).as_deref() == Some("tags") {
         let rest: Vec<String> = std::env::args().skip(2).collect();
         return glib::ExitCode::from(tags_cli::main(&rest).clamp(0, 255) as u8);
     }
     init_logging();
 
-    // Hidden: a window holding only the chat view on a scripted backend (screenshots, review).
     if std::env::args().skip(1).any(|a| a == "--chat-demo") {
         return chat::view::demo::run();
     }
-    // Hidden: the startup splash and skeleton of a launch that never finishes, on a loop.
     if std::env::args().skip(1).any(|a| a == "--loading-demo") {
         return window::loading_demo();
     }
@@ -116,14 +100,10 @@ fn main() -> glib::ExitCode {
         "Starting Agent Terminal (v{})...",
         env!("CARGO_PKG_VERSION")
     );
-    // HANDLES_COMMAND_LINE so `--resume` reaches the *running* instance: a second
-    // launch forwards its arguments over D-Bus and exits, and the tab opens in
-    // the window that is already there.
     let app = adw::Application::builder()
         .application_id(APP_ID)
         .flags(gio::ApplicationFlags::HANDLES_COMMAND_LINE)
         .build();
-    // `--help` names the build: the log line above reaches stderr only on a terminal.
     app.set_option_context_summary(Some(&format!(
         "Agent Terminal v{}",
         env!("CARGO_PKG_VERSION")
@@ -144,7 +124,6 @@ fn main() -> glib::ExitCode {
         "Directory to resume in (default: where the session was recorded)",
         Some("DIR"),
     );
-    // Listed for --help only: `main` handles it before the application starts.
     app.add_main_option(
         "uninstall",
         glib::Char::from(b'\0'),
@@ -166,7 +145,6 @@ fn main() -> glib::ExitCode {
         diff_tool::sweep_stale();
         agent_proc::sweep_stale_key_files();
 
-        // Add "New Window" action
         let new_window_action = gtk4::gio::SimpleAction::new("new-window", None);
         new_window_action.connect_activate(glib::clone!(
             #[weak]
@@ -177,9 +155,6 @@ fn main() -> glib::ExitCode {
         ));
         app.add_action(&new_window_action);
 
-        // Targets of the out-of-quota notification. App-level, because a
-        // notification is delivered to the application, not to a window: each
-        // asks every window until the one holding the tab answers.
         let show_tab = gtk4::gio::SimpleAction::new("show-tab", Some(&u64::static_variant_type()));
         show_tab.connect_activate(glib::clone!(
             #[weak]
@@ -213,35 +188,25 @@ fn main() -> glib::ExitCode {
         ));
         app.add_action(&continue_tab_in);
 
-        // Every shortcut is an application accelerator bound to a window action, so it is
-        // caught before VTE sees the key press (see `accels`).
         accels::apply(app);
     });
 
-    // The old side of any file opened in an external diff tool is deleted with the app, and no
-    // agent outlives it.
     app.connect_shutdown(|_| {
         let started = std::time::Instant::now();
         diff_tool::remove_own();
-        // The copies "Open in Image Viewer" handed to another app.
         attachments::remove_private_copies();
         let _ = delegation::shutdown_all();
         delegation::settle_shutdown(std::time::Duration::from_secs(3));
         delegation::final_cleanup();
         agent_proc::terminate_all();
-        // A key file whose removal was queued may still be there: none outlives the app.
         agent_proc::remove_own_key_files();
         tracing::debug!(
             ms = started.elapsed().as_millis(),
             "shutdown: agents stopped"
         );
-        // After the agents: their last events are queued by now. A window waits for the queue
-        // before it goes (`closing`), so this normally finds it empty.
         window::close_store_writer(std::time::Duration::from_secs(5));
     });
 
-    // A Settings uninstall quits as soon as its last window has gone: a background hold must not
-    // keep the process (and the request) alive until some unrelated later quit.
     app.connect_window_removed(|app, _| {
         if uninstall::pending() && app.windows().is_empty() {
             info!("uninstall: last window closed, quitting");
@@ -264,25 +229,18 @@ fn main() -> glib::ExitCode {
     info!("Running application loop...");
     let exit_code = app.run();
     info!("Application loop exited with code: {:?}", exit_code);
-    // A Settings uninstall: every window has closed, the agents and the store with them.
     uninstall::after_quit();
     exit_code
 }
 
-/// The application's terminal windows.
+/// Returns the application's terminal windows.
 fn windows(app: &adw::Application) -> impl Iterator<Item = AgentTerminalWindow> {
     app.windows()
         .into_iter()
         .filter_map(|w| w.downcast::<AgentTerminalWindow>().ok())
 }
 
-/// Validates the options in the *launching* process, before they are forwarded.
-///
-/// Doing it here means a bad ID or directory is reported on the terminal that
-/// typed it. The primary instance's stderr may be nowhere, and printing to the
-/// caller from there (`g_application_command_line_printerr`) would need GLib
-/// 2.80. It's also the one place where a relative `--dir` still means the
-/// caller's directory, so it's made absolute here.
+/// Validates the launch options in the launching process.
 fn check_local_options(
     _app: &adw::Application,
     options: &glib::VariantDict,
@@ -294,7 +252,6 @@ fn check_local_options(
         Break(glib::ExitCode::from(USAGE_ERROR))
     };
 
-    // Reaching here means it was not first, and `main` only takes it there.
     if options.contains("uninstall") {
         return usage_error("--uninstall must be the first argument".to_string());
     }
@@ -328,12 +285,7 @@ fn check_local_options(
     Continue(())
 }
 
-/// Handles a launch's command line, in the primary instance.
-///
-/// With no options this is a plain activation, a new window as before. With
-/// `--resume`, the tab opens in the active window, or in a new window when
-/// there isn't one. The options were checked by [`check_local_options`], but
-/// the ID is re-checked: anything on the session bus can send a command line.
+/// Handles a launch's command line in the primary instance.
 fn handle_command_line(
     app: &adw::Application,
     cmdline: &gio::ApplicationCommandLine,
@@ -354,9 +306,6 @@ fn handle_command_line(
             return glib::ExitCode::FAILURE;
         }
     };
-    // check_local_options made this absolute and checked it. A forwarded value
-    // that isn't both came from somewhere else, so drop it and fall back to
-    // the session-store lookup rather than guess what it was relative to.
     let dir = options
         .lookup::<String>("dir")
         .ok()
@@ -374,7 +323,6 @@ fn handle_command_line(
     let window = app
         .active_window()
         .and_downcast::<AgentTerminalWindow>()
-        // A window that is closing takes no new thread.
         .filter(|w| !w.is_closing())
         .unwrap_or_else(|| AgentTerminalWindow::new(app));
     window.resume_session(session_id, dir);
@@ -382,25 +330,16 @@ fn handle_command_line(
     glib::ExitCode::SUCCESS
 }
 
-/// Initializes logging.
-///
-/// Prefers the systemd journal so a desktop-launched session is discoverable
-/// with `journalctl --user -t agent-terminal -b`, and falls back to
-/// stderr (used by `make start-local`) when the journal is unavailable. Level
-/// defaults to `info` and is overridable via `RUST_LOG`. Also installs a panic
-/// hook so a crash lands in the log instead of vanishing with the process.
+/// Initialises logging and the panic hook.
 fn init_logging() {
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
-    // Also log to the terminal when one is attached (e.g. `make start-local`).
     let stderr_layer = std::io::stderr()
         .is_terminal()
         .then(|| fmt::layer().with_writer(std::io::stderr));
 
     #[cfg(feature = "journald")]
     {
-        // Send everything to the journal for desktop-launched sessions. Option<Layer>
-        // is itself a no-op Layer, so a missing journal just drops this layer.
         let journald_layer = tracing_journald::layer()
             .map(|layer| layer.with_syslog_identifier("agent-terminal".to_string()))
             .map_err(|err| eprintln!("journald unavailable ({err}); relying on stderr"))
@@ -424,8 +363,7 @@ fn init_logging() {
     install_panic_hook();
 }
 
-/// Routes panics through `tracing` (so they reach the journal) before running
-/// the default hook, which still prints the message and any backtrace.
+/// Routes panics through `tracing` before running the default hook.
 fn install_panic_hook() {
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -440,19 +378,14 @@ fn install_panic_hook() {
             .or_else(|| info.payload().downcast_ref::<String>().map(String::as_str))
             .unwrap_or("<non-string panic payload>");
         tracing::error!(panic.location = %location, "panic: {}", message);
-        // The thread store's queued writes (the last of every open conversation) get a moment
-        // to land before the process may go down.
         window::flush_store_for_panic(std::time::Duration::from_secs(1));
         default_hook(info);
     }));
 }
 
-/// Loads global application styles. Their colours are names (`@at_bg`, `@at_accent`…) that
-/// `palette::apply` defines for the chosen theme; the window applies it before it draws.
+/// Loads the global application styles.
 fn load_css() {
-    // Until a window applies the configured theme: the app's own, so a name never misses.
     palette::apply(config::ThemeChoice::default(), config::ThemePair::default());
-    // The agents' colours (`@brand_claude`…), which no theme changes.
     brand::install();
     let provider = CssProvider::new();
     provider.load_from_data(&[GLOBAL_CSS, &palette::tag_chip_css(), &palette::kind_css()].concat());
@@ -463,7 +396,6 @@ fn load_css() {
     );
 }
 
-/// The app's global stylesheet, which [`load_css`] loads with the tag chips' colours.
 pub(crate) const GLOBAL_CSS: &str = "
         window {
             background-color: @at_bg;
@@ -762,9 +694,7 @@ pub(crate) const GLOBAL_CSS: &str = "
 mod brand_css_tests {
     use super::*;
 
-    /// Needs a display and the brand CSS loaded process-wide, so it is not part of the window
-    /// smoke test. Run it on a private display (an isolated Broadway or Xvfb session) with the test
-    /// binary and `coloured_buttons_keep_their_text_colour --ignored --nocapture`.
+    /// Checks that coloured buttons keep their text colour.
     #[test]
     #[ignore = "loads the brand CSS on a display; run on a private display"]
     fn coloured_buttons_keep_their_text_colour() {

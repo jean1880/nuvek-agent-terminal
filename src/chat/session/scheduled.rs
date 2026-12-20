@@ -1,11 +1,3 @@
-//! Running a scheduled or repeating prompt on an idle thread (`crates/agent-core/src/schedule.rs`).
-//!
-//! Scheduled runs never call `user_spoke()`, never queue behind user input, never run in
-//! `Mode::Bypass` (including forced-permissive hookless `agy`), and allow `Driver::Agy` only in an
-//! isolated worktree. Unlike a wake turn, a scheduled run restarts an idle or suspended process and
-//! carries any pending cross-agent handoff, storing a `scheduled` user-message item marked via
-//! [`agent_core::schedule::scheduled_input`].
-
 use std::rc::Rc;
 
 use agent_core::adapter::{Driver, Mode};
@@ -17,20 +9,16 @@ use tracing::{info, warn};
 use super::delegated::TurnPurpose;
 use super::{ChatSession, Inner};
 
-/// Outcome of attempting to start a scheduled prompt turn via [`ChatSession::send_scheduled`].
+/// Outcome of attempting to start a scheduled prompt turn via.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScheduledOutcome {
-    /// The scheduled turn started and its marked user message was recorded.
     Started,
-    /// Temporarily blocked (running turn, open approval, usage-limit wait, etc.): defer within grace.
     Busy(&'static str),
-    /// Disallowed by invariant (empty prompt, delegated child, remote thread, Bypass, hookless/non-worktree agy, stopped thread).
     Refused(&'static str),
 }
 
 impl ChatSession {
-    /// Dispatches a scheduled prompt if permitted and the session is idle, restarting a stopped or
-    /// suspended local process when needed.
+    /// Dispatches a scheduled prompt if permitted and the session is idle.
     pub(crate) fn send_scheduled(
         &self,
         schedule_id: &str,
@@ -47,7 +35,7 @@ impl ChatSession {
         self.inner.turn_blocker(TurnPurpose::Scheduled)
     }
 
-    /// Whether the user stopped this thread and has not spoken since.
+    /// Whether the user stopped this thread and has not spoken.
     pub(crate) fn is_stopped_by_user(&self) -> bool {
         self.inner.stopped_by_user.get()
     }
@@ -64,7 +52,7 @@ impl ChatSession {
             || !self.inner.held_permissions.borrow().is_empty()
     }
 
-    /// Returns and clears every schedule id interrupted by Stop since the last poll.
+    /// Returns and clears every schedule id interrupted by Stop.
     pub(crate) fn take_stopped_schedules(&self) -> Vec<String> {
         std::mem::take(&mut *self.inner.stopped_schedules.borrow_mut())
     }
@@ -134,9 +122,6 @@ impl Inner {
             return ScheduledOutcome::Busy("the agent process is not ready");
         }
 
-        // Scheduled runs are autonomous: never call `user_spoke()` or reset `unattended_runs`.
-        // Cancel any deferred "Continue in" target now that this turn moved forward,
-        // while preserving any unconsumed `stopped_schedules` records for the scheduler.
         self.continue_on_switch_to.set(None);
         self.work_epoch.set(self.work_epoch.get().wrapping_add(1));
         *self.active_schedule.borrow_mut() = Some(schedule_id.to_owned());

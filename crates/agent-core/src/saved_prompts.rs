@@ -1,17 +1,3 @@
-//! Saved prompts: named prompt bodies the composer's `/` typeahead expands into the draft.
-//!
-//! Pure: no GTK, no I/O. The app reads the prompts from its settings and the values (the thread's
-//! folder, a file, a selection) from its widgets, and hands both here. Expanding never sends
-//! anything: the result goes into the composer, where the user reads and edits it.
-//!
-//! A body may hold placeholders: `{file}`, `{branch}`, `{selection}` and `{folder}`. `{{` and `}}`
-//! are literal braces, and any other `{word}` stays as it is. A placeholder with no value is left
-//! in place, never blanked, and reported so the composer can select it for the user to fill.
-//!
-//! Every value is redacted ([`crate::redact::redact`]) as it is given to [`Values`], before it
-//! is cut to a cap, so no text reaches a draft through a placeholder unmasked. The body itself
-//! is the user's own words and is kept exactly.
-
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -20,39 +6,25 @@ use serde::{Deserialize, Serialize};
 use crate::commands::{Builtin, CompletionItem, CompletionKind};
 use crate::redact::redact;
 
-/// The most saved prompts that are offered; any past it are reported and ignored.
 pub const MAX_PROMPTS: usize = 200;
-/// The longest body, in bytes.
 pub const MAX_BODY_BYTES: usize = 16 * 1024;
-/// The longest name, in characters.
 pub const MAX_NAME_CHARS: usize = 48;
-/// The most a `{selection}` puts in a draft, in bytes (after redaction).
 pub const SELECTION_MAX_BYTES: usize = 8 * 1024;
-/// The longest description the typeahead shows (the body's first line), in characters.
 const DESCRIPTION_CHARS: usize = 80;
 
 /// One saved prompt as the settings file keeps it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SavedPrompt {
-    /// A stable identity for an editor; may be empty in a hand-written file.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub id: String,
-    /// What follows the `/`. Compared without regard to case.
     pub name: String,
-    /// The text the prompt expands to.
     pub body: String,
-    /// Offered only in threads whose folder is this one or inside it. `None`: everywhere.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub folder: Option<String>,
 }
 
-// ---------------------------------------------------------------------------------------------
-// Validation
-// ---------------------------------------------------------------------------------------------
-
-/// Why `name` cannot name a saved prompt, if it cannot. `builtins` are the app's own commands:
-/// a name or alias of one is refused, since a saved prompt never stands in for a built-in.
+/// Returns why a name cannot name a saved prompt, if it cannot.
 pub fn validate_name(name: &str, builtins: &[Builtin]) -> Result<(), String> {
     let name = name.trim();
     if name.is_empty() {
@@ -97,8 +69,7 @@ pub fn validate_body(body: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Why `folder` cannot limit a prompt, if it cannot. It must be an absolute path (a leading
-/// `~/` is the caller's to expand before this is asked).
+/// Returns why a folder cannot limit a prompt, if it cannot.
 pub fn validate_folder(folder: &str) -> Result<(), String> {
     if folder.trim().is_empty() || !folder.starts_with('/') {
         return Err("The folder must be an absolute path".to_owned());
@@ -106,9 +77,7 @@ pub fn validate_folder(folder: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Each prompt's problem, in order: `None` for one that is offered. A later prompt with the
-/// same name and folder as an earlier one is the duplicate, and prompts past [`MAX_PROMPTS`]
-/// are refused. `expand` turns a stored folder into an absolute path (`~/` expanded).
+/// Returns each prompt's problem, in order.
 pub fn problems(
     prompts: &[SavedPrompt],
     builtins: &[Builtin],
@@ -141,8 +110,7 @@ pub fn problems(
         .collect()
 }
 
-/// What two prompts clash on: the name without regard to case, and the folder (expanded) by its
-/// path components, so `/a/b` and `/a/b/` are one folder. A blank folder is none.
+/// Returns the key two prompts clash on.
 fn scope_key(
     name: &str,
     folder: Option<&str>,
@@ -155,9 +123,7 @@ fn scope_key(
     (name.trim().to_ascii_lowercase(), folder)
 }
 
-/// Why the prompt at `index` (`None`: a new one) cannot be named `name` with the scope `folder`
-/// because another prompt already is: the same name for the same folder, or for every folder.
-/// A prompt of that name for another folder is no clash (the nearer folder's wins).
+/// Returns why a name and folder clash with another prompt.
 pub fn clash(
     prompts: &[SavedPrompt],
     index: Option<usize>,
@@ -177,8 +143,7 @@ pub fn clash(
     })
 }
 
-/// Why the prompt at `index` (`None`: a new one) cannot take the name `name`, keeping the scope
-/// `folder`: an invalid name ([`validate_name`]) or a [`clash`].
+/// Returns why a prompt cannot take a name.
 pub fn name_problem(
     prompts: &[SavedPrompt],
     index: Option<usize>,
@@ -192,8 +157,7 @@ pub fn name_problem(
         .or_else(|| clash(prompts, index, name, folder, expand))
 }
 
-/// Why the prompt at `index` (`None`: a new one), named `name`, cannot be limited to `folder`
-/// (`None` or blank: every folder): a folder that is not absolute once expanded, or a [`clash`].
+/// Returns why a prompt cannot be limited to a folder.
 pub fn folder_problem(
     prompts: &[SavedPrompt],
     index: Option<usize>,
@@ -207,8 +171,7 @@ pub fn folder_problem(
         .or_else(|| clash(prompts, index, name, folder, expand))
 }
 
-/// Why `candidate` cannot be added to `prompts` (or, with `index`, stand in for the prompt
-/// there): its name, its text, its folder, or one more than [`MAX_PROMPTS`].
+/// Returns why a candidate cannot be added to the prompts.
 pub fn candidate_problem(
     prompts: &[SavedPrompt],
     index: Option<usize>,
@@ -226,11 +189,9 @@ pub fn candidate_problem(
         .or_else(|| folder_problem(prompts, index, &candidate.name, folder, &expand))
 }
 
-/// A name for a copy of the prompt named `name` that no prompt has: `name-copy`, then
-/// `name-copy-2` and on, shortened to fit [`MAX_NAME_CHARS`].
+/// Returns a name for a copy of a prompt that no prompt has.
 pub fn copy_name(prompts: &[SavedPrompt], name: &str) -> String {
     let base = name.trim().to_ascii_lowercase();
-    // A name that breaks the rules (a hand edit) would make a copy that breaks them too.
     let well_formed = base
         .chars()
         .next()
@@ -263,16 +224,12 @@ pub fn copy_name(prompts: &[SavedPrompt], name: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Whether a prompt limited to `folder` is offered in a thread in `dir`: `dir` is `folder` or
-/// inside it, compared by whole path components (so `/a/b` does not cover `/a/bc`).
+/// Returns whether a prompt limited to a folder is offered in a directory.
 pub fn scope_matches(folder: &Path, dir: &Path) -> bool {
     folder.is_absolute() && dir.starts_with(folder)
 }
 
-/// The prompts offered in a thread in `dir`, in the order the typeahead lists them: every valid
-/// one in scope, a folder's own before a global one, and of several with one name only the
-/// first (so a folder's prompt stands in for the global one of its name). `dir` is `None` when
-/// the thread has no folder: only global prompts apply.
+/// Returns the prompts offered in a directory, in typeahead order.
 pub fn offered<'a>(
     prompts: &'a [SavedPrompt],
     builtins: &[Builtin],
@@ -296,7 +253,6 @@ pub fn offered<'a>(
             }
         }
     }
-    // The deepest folder first, so the nearest scope wins a name.
     scoped.sort_by_key(|p| {
         std::cmp::Reverse(
             p.folder
@@ -317,8 +273,7 @@ pub fn offered<'a>(
     out
 }
 
-/// A prompt as a typeahead row: its name, and its body's first non-blank line as the
-/// description.
+/// Returns a prompt as a typeahead row.
 pub fn completion_item(prompt: &SavedPrompt) -> CompletionItem {
     let name = prompt.name.trim().to_ascii_lowercase();
     let first = prompt
@@ -340,25 +295,16 @@ pub fn completion_item(prompt: &SavedPrompt) -> CompletionItem {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Placeholders
-// ---------------------------------------------------------------------------------------------
-
 /// A value a body can ask for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Placeholder {
-    /// The first `@path` in the draft, else the file in focus in the diff panel.
     File,
-    /// The current branch of the thread's folder.
     Branch,
-    /// The text selected in the thread's transcript, else in the composer.
     Selection,
-    /// The thread's folder.
     Folder,
 }
 
 impl Placeholder {
-    /// Every placeholder, in the order the documentation lists them.
     pub const ALL: [Placeholder; 4] = [
         Placeholder::File,
         Placeholder::Branch,
@@ -384,13 +330,11 @@ impl Placeholder {
 /// A piece of a parsed body.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Segment {
-    /// Literal text, escapes already undone.
     Text(String),
     Placeholder(Placeholder),
 }
 
-/// `body` as literal text and placeholders. `{{` is `{` and `}}` is `}`; a `{word}` that names
-/// no placeholder, and a brace that opens nothing, stay literal.
+/// Parses a body into literal text and placeholders.
 pub fn parse(body: &str) -> Vec<Segment> {
     let mut out: Vec<Segment> = Vec::new();
     let mut text = String::new();
@@ -428,9 +372,7 @@ pub fn parse(body: &str) -> Vec<Segment> {
     out
 }
 
-/// The values placeholders are filled with. Each is stripped of control, bidi and zero-width
-/// characters (a selection keeps its line breaks and tabs) and redacted when it is set, so
-/// nothing given here reaches a draft unmasked or hidden; a blank value counts as none.
+/// The values placeholders are filled with.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Values {
     file: Option<String>,
@@ -457,19 +399,18 @@ impl Values {
         self
     }
 
-    /// The selection, redacted and then cut to [`SELECTION_MAX_BYTES`] (see [`cap_selection`]).
+    /// Sets the selection, redacted and cut.
     pub fn with_selection(mut self, raw: &str) -> Self {
         let raw = visible(raw, true);
         let (text, cut) = cap_selection(&raw, SELECTION_MAX_BYTES);
         let kept = !text.trim().is_empty();
         self.selection_cut = cut && kept;
-        // Cut to nothing (one unbroken run past the bound): not filled, but the caller is told.
         self.selection_dropped = cut && !kept;
         self.selection = kept.then_some(text);
         self
     }
 
-    /// The value for `p`, if there is one.
+    /// Returns the value for a placeholder, if any.
     pub fn get(&self, p: Placeholder) -> Option<&str> {
         match p {
             Placeholder::File => self.file.as_deref(),
@@ -486,10 +427,7 @@ fn prepared(value: &str) -> Option<String> {
     (!value.is_empty()).then(|| redact(value))
 }
 
-/// `value` without what a reader of the draft could not see or that would reorder it: control
-/// characters (but line breaks and tabs when `lines`), bidi controls and zero-width characters.
-/// A file name, a folder or a branch can hold any of them; a draft shows them as nothing, or
-/// shows the text around them in another order.
+/// Returns the value without what a reader of a draft could not see.
 fn visible(value: &str, lines: bool) -> String {
     value
         .chars()
@@ -504,7 +442,6 @@ fn visible(value: &str, lines: bool) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unresolved {
     pub placeholder: Placeholder,
-    /// Byte range of `{name}` in [`Resolved::text`].
     pub range: Range<usize>,
 }
 
@@ -512,19 +449,13 @@ pub struct Unresolved {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Resolved {
     pub text: String,
-    /// Byte offset for the cursor: the first unresolved placeholder, else the end.
     pub cursor: usize,
-    /// Placeholders with no value, in order, still written as `{name}`.
     pub unresolved: Vec<Unresolved>,
-    /// Whether a `{selection}` was filled with a selection cut to its cap.
     pub selection_cut: bool,
-    /// Whether a `{selection}` was left unfilled because nothing of the selection could be kept
-    /// whole: one run with no blank or line break, past four times the cap.
     pub selection_dropped: bool,
 }
 
-/// Fills `segments` from `values`. A value goes in as it is: it is never scanned for
-/// placeholders again. One with no value is written back as `{name}` and reported.
+/// Fills the segments from the values.
 pub fn resolve(segments: &[Segment], values: &Values) -> Resolved {
     let mut text = String::new();
     let mut unresolved = Vec::new();
@@ -562,20 +493,19 @@ pub fn resolve(segments: &[Segment], values: &Values) -> Resolved {
     }
 }
 
-/// [`parse`] then [`resolve`].
+/// Parses a body and resolves it.
 pub fn expand(body: &str, values: &Values) -> Resolved {
     resolve(&parse(body), values)
 }
 
-/// Whether `body` asks for `p` at all (so a caller can skip reading a value nobody uses).
+/// Returns whether a body asks for a placeholder.
 pub fn uses(body: &str, p: Placeholder) -> bool {
     parse(body)
         .iter()
         .any(|s| matches!(s, Segment::Placeholder(q) if *q == p))
 }
 
-/// The first `@path` mention in `draft`: an `@` at the start or after a blank, followed by a
-/// path, without the punctuation a sentence puts after it.
+/// Returns the first `@path` mention in a draft.
 pub fn first_file_mention(draft: &str) -> Option<String> {
     draft.split_whitespace().find_map(|word| {
         let path = word
@@ -585,13 +515,7 @@ pub fn first_file_mention(draft: &str) -> Option<String> {
     })
 }
 
-/// `raw` as a selection may go into a draft: redacted, and its head kept to at most `cap` bytes.
-/// Returns the text and whether anything was cut.
-///
-/// Redaction sees whole lines: before it runs, text past four times the cap is dropped back to
-/// the last line break (or, on one long line, the last blank), so no secret is cut in half
-/// where its pattern could no longer be recognised. The cap then cuts the redacted text, at a
-/// character boundary and never inside a mask.
+/// Returns a selection redacted and cut to a byte cap, and whether anything was cut.
 pub fn cap_selection(raw: &str, cap: usize) -> (String, bool) {
     let mut cut = false;
     let bound = cap.saturating_mul(4);
@@ -624,8 +548,7 @@ fn floor_boundary(s: &str, at: usize) -> usize {
     at
 }
 
-/// `end`, moved back to the start of a mask it would cut (`****` and up to four more characters
-/// on its line, or a PEM marker), so a kept head never ends with half a mask.
+/// Returns the end moved back to the start of a mask it would cut.
 fn before_mask(text: &str, end: usize) -> usize {
     const PEM: &str = "[REDACTED PEM BLOCK]";
     let window = end.saturating_sub(PEM.len() + 8);
@@ -685,14 +608,12 @@ mod tests {
                 Segment::Placeholder(Placeholder::Folder),
             ]
         );
-        // Escaped braces are literal, and so is a word that names no placeholder.
         assert_eq!(
             parse("{{x}} {{file}} {nope} {File} { file } {"),
             vec![Segment::Text("{x} {file} {nope} {File} { file } {".into())]
         );
         assert_eq!(parse("a }b"), vec![Segment::Text("a }b".into())]);
         assert_eq!(parse(""), Vec::<Segment>::new());
-        // Multibyte text around a placeholder.
         assert_eq!(
             parse("é{file}日"),
             vec![
@@ -714,11 +635,9 @@ mod tests {
         assert_eq!(r.cursor, first.range.start);
         assert_eq!(r.unresolved[1].placeholder, Placeholder::Branch);
         assert_eq!(&r.text[r.unresolved[1].range.clone()], "{branch}");
-        // Everything filled: the cursor goes to the end and nothing is reported.
         let r = expand("{folder}", &values);
         assert_eq!((r.text.as_str(), r.cursor), ("/w/app", 6));
         assert!(r.unresolved.is_empty());
-        // A blank value is no value: nothing is silently blanked.
         let r = expand("{file}", &Values::default().with_file("   "));
         assert_eq!(r.text, "{file}");
     }
@@ -745,33 +664,28 @@ mod tests {
         assert!(!r.text.contains(secret), "{}", r.text);
         assert!(!r.text.contains("ghp_abcd"), "{}", r.text);
         assert_eq!(r.text.matches("****6789").count(), 4, "{}", r.text);
-        // The body is the user's own text and is kept as written.
         let r = expand(&format!("{secret} {{folder}}"), &Values::default());
         assert!(r.text.starts_with(secret));
     }
 
     #[test]
     fn a_selection_is_capped_at_8_kb_after_redaction() {
-        // Under the cap: kept whole, not reported as cut.
         let small = "line one\nline two";
         let r = expand("{selection}", &Values::default().with_selection(small));
         assert_eq!(r.text, small);
         assert!(!r.selection_cut);
 
-        // Over it: the head is kept, within the cap, and the cut is reported.
         let big = "word ".repeat(4_000);
         let r = expand("Q: {selection}", &Values::default().with_selection(&big));
         assert!(r.selection_cut);
         assert!(r.text.len() <= "Q: ".len() + SELECTION_MAX_BYTES);
         assert!(r.text.starts_with("Q: word word"));
 
-        // A cut never splits a character.
         let wide = "日".repeat(SELECTION_MAX_BYTES);
         let (text, cut) = cap_selection(&wide, SELECTION_MAX_BYTES);
         assert!(cut);
         assert!(text.len() <= SELECTION_MAX_BYTES && text.chars().all(|c| c == '日'));
 
-        // One unbroken run past the bound keeps nothing: left unfilled, and said to be.
         let run = "x".repeat(SELECTION_MAX_BYTES * 4 + 1);
         assert_eq!(
             cap_selection(&run, SELECTION_MAX_BYTES),
@@ -785,7 +699,6 @@ mod tests {
         let r = expand("{selection}", &Values::default().with_selection(small));
         assert!(!r.selection_dropped);
 
-        // Not asked for: a cut selection is not reported.
         let r = expand("{folder}", &Values::default().with_selection(&big));
         assert!(!r.selection_cut);
     }
@@ -793,7 +706,6 @@ mod tests {
     #[test]
     fn a_capped_selection_never_keeps_part_of_a_secret() {
         let secret = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
-        // A secret straddling the cap: masked first, and the mask is not cut in half.
         let filler = "a".repeat(SELECTION_MAX_BYTES - 6);
         let raw = format!("{filler} {secret} tail");
         let (text, cut) = cap_selection(&raw, SELECTION_MAX_BYTES);
@@ -801,15 +713,12 @@ mod tests {
         assert!(!text.contains("ghp_"), "{}", &text[text.len() - 20..]);
         assert!(!text.ends_with('*'), "{}", &text[text.len() - 20..]);
 
-        // A secret past the raw bound on one long line: dropped back to a blank, never kept as
-        // a fragment redaction could no longer recognise.
         let pad = "b".repeat(SELECTION_MAX_BYTES * 4 - 20);
         let raw = format!("{pad} {secret}");
         let (text, cut) = cap_selection(&raw, SELECTION_MAX_BYTES);
         assert!(cut);
         assert!(!text.contains("ghp_"));
 
-        // The same past a line break: the partial line goes.
         let lines = format!("{}\nkey {secret}", "c".repeat(SELECTION_MAX_BYTES * 4 - 10));
         let (text, _) = cap_selection(&lines, SELECTION_MAX_BYTES);
         assert!(!text.contains("ghp_"));
@@ -834,12 +743,10 @@ mod tests {
             assert!(validate_name(bad, b).is_err(), "{bad:?}");
         }
         assert!(validate_name(&"x".repeat(MAX_NAME_CHARS + 1), b).is_err());
-        // A built-in's name or alias, in any case.
         for taken in ["model", "MODEL", "compress", "new", "Help"] {
             let err = validate_name(taken, b).expect_err(taken);
             assert!(err.contains("app's own command"), "{err}");
         }
-        // Duplicates are the later row's problem, by name and folder, regardless of case.
         let prompts = [
             prompt("review", "a", None),
             prompt("Review", "b", None),
@@ -855,7 +762,6 @@ mod tests {
             "{p:?}"
         );
         assert!(p[3].is_some() && p[4].is_some() && p[5].is_some(), "{p:?}");
-        // One folder however it is written: a trailing slash, a `.`, or `~/` once expanded.
         let folders = [
             prompt("fix", "a", Some("/a/b")),
             prompt("fix", "b", Some("/a/b/")),
@@ -867,7 +773,6 @@ mod tests {
         assert!(p[0].is_none() && p[4].is_none(), "{p:?}");
         assert!(p[1..4].iter().all(Option::is_some), "{p:?}");
         assert!(validate_body(&"x".repeat(MAX_BODY_BYTES + 1)).is_err());
-        // Past the count cap.
         let many: Vec<SavedPrompt> = (0..=MAX_PROMPTS)
             .map(|i| prompt(&format!("p{i}"), "x", None))
             .collect();
@@ -884,12 +789,10 @@ mod tests {
             prompt("review", "b", Some("/w")),
             prompt("notes", "c", Some("/w/")),
         ];
-        // A row keeps its own name: it is never its own duplicate.
         assert_eq!(
             name_problem(&prompts, Some(0), "Review", None, b, same),
             None
         );
-        // Another row's name and scope, in any case and however the folder is written.
         let taken = name_problem(&prompts, Some(2), "REVIEW", Some("/w/"), b, same);
         assert!(
             taken.as_deref().is_some_and(|e| e.contains("this folder")),
@@ -900,16 +803,13 @@ mod tests {
             taken.as_deref().is_some_and(|e| e.contains("every folder")),
             "{taken:?}"
         );
-        // The same name for another folder is allowed.
         assert_eq!(
             name_problem(&prompts, None, "review", Some("/x"), b, same),
             None
         );
-        // A built-in's name, or one that is not a name, is refused before any clash.
         for bad in ["model", "two words", ""] {
             assert!(name_problem(&prompts, None, bad, None, b, same).is_some());
         }
-        // A folder: absolute once expanded, and not one where its name is taken.
         assert!(folder_problem(&prompts, Some(0), "review", Some("rel"), same).is_some());
         assert!(folder_problem(&prompts, Some(0), "review", Some("/w"), same).is_some());
         assert_eq!(
@@ -917,10 +817,8 @@ mod tests {
                 .replacen('~', "/h", 1)),
             None
         );
-        // A blank folder is every folder: row 1 may not move there while row 0 is.
         assert!(folder_problem(&prompts, Some(1), "review", Some("  "), same).is_some());
         assert_eq!(folder_problem(&prompts, Some(2), "notes", None, same), None);
-        // A whole new prompt: name, text, folder, and the count cap.
         let ok = prompt("tidy", "Tidy {file}", Some("/w"));
         assert_eq!(candidate_problem(&prompts, None, &ok, b, same), None);
         let empty = prompt("tidy", " \n", None);
@@ -946,7 +844,6 @@ mod tests {
             values.get(Placeholder::Selection),
             Some("line one\n\tline two")
         );
-        // Nothing left but what was hidden: no value.
         let hidden = Values::default().with_branch("\u{200B}\u{202E}");
         assert_eq!(hidden.get(Placeholder::Branch), None);
     }
@@ -964,7 +861,6 @@ mod tests {
         assert_eq!(copy.chars().count(), MAX_NAME_CHARS);
         assert!(copy.ends_with("-copy"));
         assert!(validate_name(&copy, builtins()).is_ok());
-        // A name a hand edit left invalid: the copy gets a valid one.
         for bad in ["", "two words", "-lead", "é"] {
             let copy = copy_name(&prompts, bad);
             assert_eq!(copy, "prompt-copy", "{bad:?}");
@@ -1002,7 +898,6 @@ mod tests {
         assert_eq!(body(Some("/w/app")), ["here", "global tidy"]);
         assert_eq!(body(Some("/w")), ["global", "global tidy"]);
         assert_eq!(body(None), ["global", "global tidy"]);
-        // `~/` folders are the caller's to expand.
         let home = [prompt("h", "home", Some("~/w"))];
         let expanded = offered(&home, builtins(), Some(Path::new("/home/u/w")), |f| {
             f.replacen('~', "/home/u", 1)

@@ -1,14 +1,3 @@
-//! The Map's live cards (`activity_map.rs`), under its rows: one for each branch at work and each
-//! background task. A card glows in its kind's colour while it runs, with the activity panel's
-//! classes and colour names (`at_glow_agent`, `at_glow_task`); its state is also said in words, in
-//! its accessible name. A card waiting on the user does not glow and says so.
-//!
-//! As in the panel, a new card bubbles in, and one whose branch or task has finished shows how it
-//! ended for a beat ([`BEAT`]) before bubbling out (at once with the desktop's animations off).
-//! A card waiting on the user never leaves. The focus on a card that leaves moves to a neighbour.
-//!
-//! Only these cards leave: the rows above are the history, and nothing here takes from them.
-
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::rc::Rc;
@@ -25,17 +14,15 @@ use super::activity_panel::{
 use super::background::kind_text;
 use super::model::task_name;
 
-/// How a finished card ended, for its outline.
+/// How a finished card ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum End {
     Well,
     Badly,
-    /// Stopped, closed, or not reported.
     Other,
 }
 
 impl End {
-    /// The stylesheet's classes, as the activity panel outlines a finished card.
     const CLASSES: [(Self, &'static str); 3] = [
         (Self::Well, "ended-well"),
         (Self::Badly, "ended-badly"),
@@ -47,30 +34,23 @@ impl End {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Spec {
     pub key: Key,
-    /// Choosing it shows something.
     pub openable: bool,
-    /// What the card shows.
     pub line: String,
-    /// Its accessible name: who, and the state in words.
     pub name: String,
-    /// What it does now.
     pub description: String,
-    /// At work.
     pub live: bool,
     pub waiting: bool,
-    /// Finished and not asked about: it leaves after its beat.
     pub end: Option<End>,
 }
 
 impl Spec {
-    /// Whether the card glows: at work, and not waiting on the user.
+    /// Returns whether the card glows.
     pub fn glows(&self) -> bool {
         self.live && !self.waiting
     }
 }
 
-/// Whether branch `t` waits on the user: a request of its own is open, or the view says so
-/// (`waiting`: sub-agents' and workers' ids).
+/// Returns whether branch `t` waits on the user.
 fn waits(a: &Activity, t: TrackId, waiting: &HashSet<String>) -> bool {
     waiting.contains(&a.tracks[t].key) || a.open_needs().any(|(_, n)| n.track == t)
 }
@@ -94,7 +74,6 @@ fn track_spec(a: &Activity, t: TrackId, waiting: &HashSet<String>) -> Spec {
     let end = match track.state {
         _ if waiting => None,
         TrackState::Running => None,
-        // Uncollected is a worker that completed; only its result is still to be taken.
         TrackState::Joined(_) | TrackState::Uncollected => Some(End::Well),
         TrackState::Ended(EndKind::Failed) => Some(End::Badly),
         TrackState::Ended(EndKind::Stopped | EndKind::Closed) => Some(End::Other),
@@ -120,7 +99,7 @@ fn track_spec(a: &Activity, t: TrackId, waiting: &HashSet<String>) -> Spec {
     }
 }
 
-/// `live`: still listed. One that no longer is has finished; how is not reported.
+/// Builds the card spec for a background task.
 fn task_spec(listed: &PanelTask, live: bool) -> Spec {
     let who = task_name(&listed.task);
     let kind = kind_text(listed.task.kind);
@@ -141,9 +120,7 @@ fn task_spec(listed: &PanelTask, live: bool) -> Spec {
     }
 }
 
-/// The cards there are now: the branches at work, in the order they started, then the background
-/// tasks, then those of `gone` (tasks no longer listed). A finished branch or task has one only
-/// while its card is `held`: what finished before it had a card never gets one.
+/// Returns the cards there are now.
 pub(super) fn specs(
     a: &Activity,
     tasks: &[PanelTask],
@@ -164,8 +141,7 @@ pub(super) fn specs(
         .collect()
 }
 
-/// One card: a button that opens what it stands for, or, when there is nothing to open, a plain
-/// card that still takes the focus.
+/// One card, a button or a plain card.
 pub(super) struct LiveCard {
     pub key: Key,
     openable: bool,
@@ -225,8 +201,7 @@ impl LiveCard {
         })
     }
 
-    /// Draws `spec`. True when the card just became finished, and its beat begins. One that no
-    /// longer is takes back a bubble-out that had begun.
+    /// Draws `spec` and returns whether the card just finished.
     fn fill(&self, spec: &Spec) -> bool {
         if self.label.text() != spec.line {
             self.label.set_label(&spec.line);
@@ -254,18 +229,12 @@ impl LiveCard {
 }
 
 pub(super) struct LiveCards {
-    /// What the Map packs under its rows.
     pub root: gtk4::Box,
     pub cards: RefCell<Vec<Rc<LiveCard>>>,
-    /// What runs in the background.
     tasks: RefCell<Vec<PanelTask>>,
-    /// Background tasks that were listed and no longer are, until their cards have left.
     gone: RefCell<Vec<PanelTask>>,
-    /// How long a finished card stays.
     pub beat: Cell<Duration>,
-    /// Where the focus goes when the last card leaves with it.
     fallback: Box<dyn Fn()>,
-    /// The sub-agents and workers the view knows to wait on the user.
     waiting: RefCell<HashSet<String>>,
     events: Rc<dyn Fn(MapEvent)>,
 }
@@ -274,7 +243,6 @@ impl LiveCards {
     pub fn new(events: Rc<dyn Fn(MapEvent)>, fallback: Box<dyn Fn()>) -> Rc<Self> {
         let root = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
-            // Room for each card's glow.
             .spacing(10)
             .margin_start(12)
             .margin_end(12)
@@ -293,7 +261,7 @@ impl LiveCards {
         })
     }
 
-    /// Keeps the background tasks for the next [`Self::update`]. True when they changed.
+    /// Keeps the background tasks and returns whether they changed.
     pub fn set_tasks(&self, tasks: Vec<PanelTask>) -> bool {
         if *self.tasks.borrow() == tasks {
             return false;
@@ -307,12 +275,12 @@ impl LiveCards {
         true
     }
 
-    /// A background task that is no longer listed and still has its card.
+    /// Returns a background task that is no longer listed and still has its card.
     pub fn ended_task(&self, key: &TaskKey) -> Option<PanelTask> {
         self.gone.borrow().iter().find(|t| t.key() == *key).cloned()
     }
 
-    /// Keeps who waits on the user for the next [`Self::update`]. True when that changed.
+    /// Keeps who waits on the user and returns whether that changed.
     pub fn set_waiting(&self, waiting: HashSet<String>) -> bool {
         if *self.waiting.borrow() == waiting {
             return false;
@@ -321,12 +289,10 @@ impl LiveCards {
         true
     }
 
-    /// Draws the cards there are now. One already shown stays the widget it is, so it keeps the
-    /// focus and its glow does not start over.
+    /// Draws the cards there are now.
     pub fn update(self: &Rc<Self>, a: &Activity) {
         let old = self.cards.borrow().clone();
         let held: HashSet<Key> = old.iter().map(|c| c.key.clone()).collect();
-        // One that went before it had a card never gets one.
         self.gone
             .borrow_mut()
             .retain(|t| held.contains(&Key::Task(t.key())));
@@ -366,7 +332,6 @@ impl LiveCards {
             before = Some(card.widget.clone());
         }
         self.cards.replace(cards.clone());
-        // Before anything is taken off, so the focus is never on a widget that is gone.
         if let Some(at) = focused.filter(|&at| !stays[at]) {
             match cards.iter().find(|c| c.key == old[at].key) {
                 Some(card) => {
@@ -385,8 +350,7 @@ impl LiveCards {
         }
     }
 
-    /// Moves the focus from card `at` of `cards`, which is leaving, to the one before it, else
-    /// the one after, else wherever the Map says.
+    /// Moves the focus off the leaving card at `at`.
     fn focus_neighbour(&self, cards: &[Rc<LiveCard>], at: usize) {
         let gone: Vec<bool> = (0..cards.len()).map(|i| i == at).collect();
         match focus_after_removal(&gone, at) {
@@ -397,7 +361,7 @@ impl LiveCards {
         }
     }
 
-    /// Takes a finished card off; the ones under it close up.
+    /// Takes a finished card off.
     fn retire(&self, card: &LiveCard) {
         let cards = self.cards.borrow().clone();
         let Some(at) = cards.iter().position(|c| std::ptr::eq(c.as_ref(), card)) else {
@@ -477,7 +441,6 @@ mod tests {
         assert_eq!(glow_class(&cards[2].key), "glow-task");
         assert!(matches!(&cards[2].key, Key::Task(TaskKey { id, .. }) if id == "t"));
 
-        // Waiting on the user: said in words, and no glow.
         let asks = HashSet::from(["s2".to_owned()]);
         let cards = specs(&a, &[], &[], &asks, &held);
         assert_eq!(cards[1].name, "S2 (Port), waiting on you");
@@ -485,8 +448,7 @@ mod tests {
         assert!(cards[0].glows());
     }
 
-    /// What finished has a card only while it had one, says how it ended, and is not counting
-    /// down while it waits on the user.
+    /// Checks that a finished card says how it ended and a waiting one is not counted down.
     #[test]
     fn a_finished_card_says_how_it_ended_and_a_waiting_one_is_not_counted_down() {
         let mut a = Activity::new();
@@ -538,8 +500,7 @@ mod tests {
         assert_eq!(cards[1].end, None);
     }
 
-    /// A running branch's card glows in its kind's colour on the Map, with its state in its
-    /// name; the rows above keep its history when it ends.
+    /// Checks that a running branch's card glows on the Map.
     #[test]
     #[ignore = "native GTK layout; run alone in an isolated display"]
     fn native_a_running_branch_glows_on_the_map() {
@@ -559,7 +520,6 @@ mod tests {
             tasks: vec![task("t").task],
         }));
         inner.show_map(true);
-        // Looked at as soon as they are made: the class goes again after a moment.
         assert!(crate::testutil::pump_until(&ctx, 5, || {
             inner.map.live.cards.borrow().len() == 2
         }));
@@ -606,7 +566,6 @@ mod tests {
             inner.map.shown_rows()
         );
 
-        // The task goes: its card says so, then leaves too.
         view.apply(&Envelope::new(Event::BackgroundTasks { tasks: Vec::new() }));
         assert!(
             crate::testutil::pump_until(&ctx, 5, || shell.has_css_class("ended")),
@@ -616,7 +575,6 @@ mod tests {
             inner.map.live.cards.borrow().is_empty()
         }));
 
-        // A finished task's card still opens it once the panel has dropped its own copy.
         view.apply(&Envelope::new(Event::BackgroundTasks {
             tasks: vec![task("u").task],
         }));
@@ -634,7 +592,7 @@ mod tests {
         window.destroy();
     }
 
-    /// The desktop's animations off until dropped, a failed test included.
+    /// Turns the desktop's animations off until dropped.
     struct AnimationsOff(gtk4::Settings, bool);
 
     impl AnimationsOff {
@@ -652,8 +610,7 @@ mod tests {
         }
     }
 
-    /// The focus on a card that leaves moves to the one before it, else the one after, else to
-    /// the rows; a card waiting on the user stays, and with animations off nothing bubbles.
+    /// Checks that a leaving card hands its focus on and a waiting one stays.
     #[test]
     #[ignore = "native GTK; run alone in an isolated display"]
     fn native_a_leaving_map_card_hands_its_focus_on_and_a_waiting_one_stays() {
@@ -688,7 +645,6 @@ mod tests {
             assert!(!widget(i).has_css_class("bubble-out"), "no bubble");
         };
 
-        // s3 asks, then finishes: it stays through its beat.
         map.set_waiting(HashSet::from(["s3".to_owned()]));
         finish("s3");
         widget(1).grab_focus();
@@ -700,7 +656,6 @@ mod tests {
         assert!(widget(2).has_focus(), "else the one after it");
         assert!(widget(2).has_css_class("waiting"));
 
-        // Answered: now it counts down, and the focus goes to the rows.
         map.set_waiting(HashSet::new());
         left(2);
         let focused = gtk4::prelude::RootExt::focus(&window).expect("focus");

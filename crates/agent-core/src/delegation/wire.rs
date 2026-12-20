@@ -1,6 +1,3 @@
-//! The tool wire format: request and response structs, the mutation
-//! receipt envelope, and the output budget.
-
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
@@ -22,18 +19,11 @@ use crate::adapter::Driver;
 use crate::event::{WorkerOrigin, WorkerState};
 use crate::text::json_len;
 
-/// "Output budget": `structuredContent` plus the same JSON as an escaped text
-/// block, measured on the real serialisation.
 pub const OUTPUT_BUDGET: usize = 786_432;
-/// A serialised `WorkerSummary`.
 pub const MAX_SUMMARY_BYTES: usize = 48 * 1024;
-/// Holds `delivery_unknown.details.receipt` of a maximal receipt.
 pub const MAX_ERROR_DETAILS_BYTES: usize = 64 * 1024;
-/// Any `MutationReceipt`-based output, worst-case escaping.
 pub const MAX_RECEIPT_BYTES: usize = 48 * 1024;
-/// Read's `ack` object.
 pub const MAX_ACK_BYTES: usize = 64 * 1024;
-/// An encoded JSON-RPC id (the bridge checks it before dispatch).
 pub const MAX_REQUEST_ID_BYTES: usize = 256;
 
 /// The workspace a spawn asks for, tagged by `kind`.
@@ -42,8 +32,6 @@ pub const MAX_REQUEST_ID_BYTES: usize = 256;
 pub enum WorkspaceRequest {
     SharedReadOnly,
     IsolatedWorktree {
-        /// A commit-ish; `HEAD` of the caller's tree by default. Resolved to a commit at
-        /// acceptance and stored with the operation; the request keeps the syntax.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base: Option<String>,
     },
@@ -58,7 +46,6 @@ impl WorkspaceRequest {
     }
 }
 
-/// The documented default of `workspace.base`.
 pub const DEFAULT_WORKTREE_BASE: &str = "HEAD";
 
 /// A workspace kind, as reported in outputs.
@@ -117,11 +104,8 @@ impl DispatchState {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThisRunSupport {
-    /// The provider fences the run (Codex `turn/steer` `expectedTurnId`).
     Strict,
-    /// Written while the run is live; the record says `misdelivered` if it lands later (Claude).
     BestEffort,
-    /// agy.
     Unsupported,
 }
 
@@ -142,9 +126,7 @@ pub enum StateRef {
     Run(RunState),
 }
 
-/// Most warnings in one receipt.
 pub const MAX_WARNINGS: usize = 8;
-/// Longest warning code and message, in bytes.
 pub const MAX_WARNING_CODE_BYTES: usize = 64;
 pub const MAX_WARNING_MESSAGE_BYTES: usize = 512;
 
@@ -156,7 +138,7 @@ pub struct Warning {
 }
 
 impl Warning {
-    /// Bounded to the contract's field limits.
+    /// Builds a warning with its fields bounded.
     pub fn new(code: &str, message: &str) -> Self {
         Self {
             code: super::error::truncate_bytes(code, MAX_WARNING_CODE_BYTES).to_owned(),
@@ -165,14 +147,11 @@ impl Warning {
     }
 }
 
-/// The envelope every mutating tool's output starts with,
-/// flattened into the tool's output object. Frozen at acceptance: a replay refreshes only
-/// `replayed` and `dispatch`.
+/// The envelope every mutating tool's output starts with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MutationReceipt {
     pub api_version: u32,
     pub operation_id: OperationId,
-    /// The epoch the operation was accepted under.
     pub authority_epoch: u64,
     pub replayed: bool,
     pub dispatch: DispatchState,
@@ -180,8 +159,7 @@ pub struct MutationReceipt {
     pub warnings: Vec<Warning>,
 }
 
-/// A worker's delegation status, the same 6 codes in the store, on the wire and
-/// here.
+/// A worker's delegation status code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DelegationStatusCode {
@@ -203,7 +181,7 @@ impl DelegationStatusCode {
         DelegationStatusCode::Unavailable,
     ];
 
-    /// Only `rebind_required` is left by an automatic rebind.
+    /// Returns whether an automatic rebind leaves this status.
     pub fn auto_rebind(self) -> bool {
         match self {
             DelegationStatusCode::RebindRequired => true,
@@ -216,21 +194,16 @@ impl DelegationStatusCode {
     }
 }
 
-/// Longest `DelegationStatus.reason`, in bytes.
 pub const MAX_STATUS_REASON_BYTES: usize = 256;
-/// Most `DelegationStatus.paths`, and the longest one, in bytes.
 pub const MAX_STATUS_PATHS: usize = 16;
 pub const MAX_STATUS_PATH_BYTES: usize = 256;
 
-/// `WorkerSummary.delegation`.
+/// The `delegation` part of `WorkerSummary`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DelegationStatus {
     pub code: DelegationStatusCode,
-    /// Scrubbed, at most [`MAX_STATUS_REASON_BYTES`].
     #[serde(default)]
     pub reason: Option<String>,
-    /// L2 offenders only: at most [`MAX_STATUS_PATHS`] relative paths of at most
-    /// [`MAX_STATUS_PATH_BYTES`] each.
     #[serde(default)]
     pub paths: Vec<String>,
 }
@@ -264,14 +237,12 @@ pub struct ModeAdmission {
     pub task_mode: TaskMode,
     pub route_status: RouteStatus,
     pub route_blockers: Vec<String>,
-    /// What the route admits but cannot supervise (`route::RouteCaveat` names). Absent when
-    /// empty, so a reader of the earlier shape sees nothing new.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub route_caveats: Vec<String>,
     pub child_bridge: ChildBridge,
 }
 
-/// `"parent"` or a worker handle.
+/// A target: `"parent"` or a worker handle.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum Target {
     Parent,
@@ -303,22 +274,17 @@ impl Target {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Requests
-// ---------------------------------------------------------------------------------------------
-
-/// `cross_agent_capabilities` input.
+/// The input of `cross_agent_capabilities`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CapabilitiesRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_id: Option<ProfileId>,
-    /// Read usage again before answering (at most once a minute per agent).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub refresh: bool,
 }
 
-/// `cross_agent_spawn` input.
+/// The input of `cross_agent_spawn`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SpawnRequest {
@@ -326,8 +292,6 @@ pub struct SpawnRequest {
     pub name: String,
     pub task: String,
     pub task_mode: TaskMode,
-    /// What the child may do beyond reading; `None`: the task mode alone decides. Sorted, no
-    /// duplicates ([`super::authority::normalize_capabilities`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<Vec<super::authority::Capability>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -340,7 +304,7 @@ pub struct SpawnRequest {
     pub idempotency_key: IdempotencyKey,
 }
 
-/// `cross_agent_send` input.
+/// The input of `cross_agent_send`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SendRequest {
@@ -357,7 +321,7 @@ pub struct SendRequest {
     pub idempotency_key: IdempotencyKey,
 }
 
-/// `cross_agent_read` input.
+/// The input of `cross_agent_read`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReadRequest {
@@ -377,7 +341,7 @@ pub struct ReadRequest {
     pub expected_authority_epoch: Option<u64>,
 }
 
-/// `cross_agent_wait` input.
+/// The input of `cross_agent_wait`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WaitRequest {
@@ -395,7 +359,7 @@ pub struct WaitRequest {
     pub max_bytes: Option<u32>,
 }
 
-/// `cross_agent_list` input.
+/// The input of `cross_agent_list`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ListRequest {
@@ -407,7 +371,7 @@ pub struct ListRequest {
     pub limit: Option<u32>,
 }
 
-/// `cross_agent_cancel` input.
+/// The input of `cross_agent_cancel`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CancelRequest {
@@ -419,7 +383,7 @@ pub struct CancelRequest {
     pub idempotency_key: IdempotencyKey,
 }
 
-/// `cross_agent_close` input.
+/// The input of `cross_agent_close`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CloseRequest {
@@ -433,13 +397,12 @@ pub struct CloseRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ImageSpec {
-    /// Absolute, or relative to the caller's working folder.
     pub path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caption: Option<String>,
 }
 
-/// `show_image` input.
+/// The input of `show_image`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ShowImageRequest {
@@ -633,8 +596,7 @@ fn parse_workspace(v: &Value) -> Result<WorkspaceRequest, ToolError> {
     }
 }
 
-/// `show_image`'s `images`: an array of `{path, caption?}` objects. Bounds are
-/// [`ToolRequest::validate`]'s.
+/// Parses `show_image`'s `images` array.
 fn parse_images(v: &Value) -> Result<Vec<ImageSpec>, ToolError> {
     let items = v
         .as_array()
@@ -671,9 +633,7 @@ fn parse_images(v: &Value) -> Result<Vec<ImageSpec>, ToolError> {
         .collect()
 }
 
-/// Parses one tool's arguments: shape, types and formats here, then
-/// [`ToolRequest::validate`] for bounds and cross-field rules. Every refusal is
-/// `invalid_argument` with `details.field` (or the code `validate` names).
+/// Parses one tool's arguments into a request.
 pub fn parse_request(
     tool: ToolName,
     args: &Value,
@@ -848,7 +808,7 @@ fn check_count<T>(field: &str, v: Option<&Vec<T>>, max: u32) -> Result<(), ToolE
     }
 }
 
-/// A commit-ish: no leading `-` (never an option to git), no whitespace or control characters.
+/// Checks that a base is a plain commit-ish.
 fn check_base(base: &str, limits: &Limits) -> Result<(), ToolError> {
     check_bytes("workspace.base", base, 1, limits.max_base_bytes)?;
     if base.starts_with('-') || base.chars().any(|c| c.is_whitespace() || c.is_control()) {
@@ -857,12 +817,10 @@ fn check_base(base: &str, limits: &Limits) -> Result<(), ToolError> {
     Ok(())
 }
 
-/// How long a bridge waits on the supervisor for any call but a wait.
 pub const CALL_TIMEOUT_MS: u64 = 30_000;
-/// What a wait's own timeout is given on top, for the supervisor's answer to arrive.
 pub const CALL_SLACK_MS: u64 = 2_000;
 
-/// [`ToolRequest::call_timeout_ms`]: the one deadline every delegation client gives a call.
+/// Returns the call deadline for a request.
 pub fn call_timeout_ms(request: &ToolRequest) -> u64 {
     request.call_timeout_ms()
 }
@@ -882,8 +840,7 @@ impl ToolRequest {
         }
     }
 
-    /// Bounds and cross-field rules: a spawn's workspace for its mode, a send's
-    /// kind for its direction, read's `idempotency_key` iff `acknowledge`.
+    /// Checks a request's bounds and cross-field rules.
     pub fn validate(&self, limits: &Limits) -> Result<(), ToolError> {
         match self {
             ToolRequest::Capabilities(_) => Ok(()),
@@ -951,7 +908,6 @@ impl ToolRequest {
                     limits.page_bytes_max,
                 )?;
                 check_count("acknowledge", r.acknowledge.as_ref(), limits.ack_batch_max)?;
-                // Present means 1..=100 entries: `idempotency_key` is required iff it is.
                 if r.acknowledge.as_ref().is_some_and(Vec::is_empty) {
                     return Err(ToolError::invalid("acknowledge", "empty"));
                 }
@@ -989,7 +945,6 @@ impl ToolRequest {
                 }
                 for image in &r.images {
                     check_bytes("images.path", &image.path, 1, MAX_IMAGE_PATH_BYTES as u32)?;
-                    // A NUL ends a path at the system call: never a name the user was shown.
                     if image.path.contains('\0') {
                         return Err(ToolError::invalid("images.path", "invalid_format"));
                     }
@@ -1006,7 +961,7 @@ impl ToolRequest {
         }
     }
 
-    /// Mutations: spawn, send, cancel, close, and read only with a non-empty `acknowledge`.
+    /// Returns whether the request mutates state.
     pub fn is_mutating(&self) -> bool {
         match self {
             ToolRequest::Spawn(_)
@@ -1021,8 +976,7 @@ impl ToolRequest {
         }
     }
 
-    /// How long a bridge waits on the supervisor for this request: a wait's own timeout (its
-    /// documented default when it names none) plus [`CALL_SLACK_MS`], else [`CALL_TIMEOUT_MS`].
+    /// Returns how long a bridge waits on the supervisor for this request.
     pub fn call_timeout_ms(&self) -> u64 {
         match self.normalised() {
             ToolRequest::Wait(WaitRequest {
@@ -1033,7 +987,7 @@ impl ToolRequest {
         }
     }
 
-    /// A canonical request with every omitted optional field's documented default filled in.
+    /// Returns the canonical request with documented defaults filled in.
     pub fn normalised(&self) -> ToolRequest {
         let mut out = self.clone();
         match &mut out {
@@ -1077,9 +1031,6 @@ impl ToolRequest {
             ToolRequest::Close(r) => serde_json::to_value(r),
             ToolRequest::ShowImage(r) => serde_json::to_value(r),
         };
-        // These structs hold only strings, numbers, booleans and string maps: serialising
-        // them cannot fail. Null would only make attestation and idempotency comparisons
-        // fail closed.
         v.unwrap_or(Value::Null)
     }
 }
@@ -1123,17 +1074,10 @@ fn write_canonical(v: &Value, out: &mut String) {
     }
 }
 
-// ---------------------------------------------------------------------------------------------
-// Outputs
-// ---------------------------------------------------------------------------------------------
-
-/// A model a profile offers (advisory). `tags`, `tier` and `best_for` come from the tag file
-/// ([`crate::model_tags`]); with none, `tags` is empty and the other two are absent.
+/// A model a profile offers.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelInfo {
-    /// The value to pass as `cross_agent_spawn.model`.
     pub id: String,
-    /// At most [`MAX_MODEL_BYTES`].
     #[serde(default)]
     pub display: String,
     pub efforts: Vec<String>,
@@ -1145,11 +1089,8 @@ pub struct ModelInfo {
     pub best_for: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier: Option<String>,
-    /// The effort to spawn this model with per task tier, under the tag file's
-    /// `effort_policy` ([`crate::model_tags::effort_for`]); null when there is no policy.
     #[serde(default)]
     pub effort_for: Option<crate::model_tags::EffortFor>,
-    /// Which layer `tags`, `tier` and `best_for` came from; null when the model has no entry.
     #[serde(default)]
     pub tags_source: Option<crate::model_tags::TagSource>,
 }
@@ -1158,20 +1099,14 @@ pub struct ModelInfo {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Cost {
-    /// Nothing per token and no quota to burn (a model on the user's own server).
     Free,
-    /// Quota or money per token.
     #[default]
     Metered,
 }
 
-/// Quota windows reported per profile, at most this many.
 pub const MAX_USAGE_WINDOWS: usize = 16;
-/// A window's `group` or `label`, in bytes.
 pub const MAX_WINDOW_NAME_BYTES: usize = 64;
-/// A window's `resets_at`, in bytes (RFC 3339 is far shorter).
 pub const MAX_RESETS_AT_BYTES: usize = 64;
-/// `capabilities.tags_status`, in bytes.
 pub const MAX_TAGS_STATUS_BYTES: usize = 256;
 
 /// One plan-quota window of `usage.windows`.
@@ -1180,16 +1115,13 @@ pub struct UsageWindow {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<String>,
     pub label: String,
-    /// Share used, 0.0–1.0.
     pub used: f64,
-    /// RFC 3339.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at: Option<String>,
 }
 
 impl UsageWindow {
-    /// The window within its byte bounds (cut on a character boundary); a non-finite share
-    /// reads as 0 so the JSON stays valid.
+    /// Returns the window cut to its byte bounds.
     pub fn bounded(
         group: Option<&str>,
         label: &str,
@@ -1205,17 +1137,13 @@ impl UsageWindow {
     }
 }
 
-/// `capabilities.profiles[].usage`: how much of the agent's plan is left. Never the account.
+/// How much of the agent's plan is left.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageInfo {
     pub headroom: crate::model_tags::Headroom,
-    /// The fullest window's share used, 0.0–1.0, to rank agents by; null exactly when
-    /// `headroom` is `unknown` ([`crate::model_tags::load`]).
     #[serde(default)]
     pub load: Option<f64>,
-    /// At most [`MAX_USAGE_WINDOWS`].
     pub windows: Vec<UsageWindow>,
-    /// Seconds since the last successful reading; absent when never read.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub age_s: Option<i64>,
     pub refresh_failed: bool,
@@ -1223,8 +1151,7 @@ pub struct UsageInfo {
 }
 
 impl UsageInfo {
-    /// The usage of a [`Cost::Free`] profile: no quota to burn, so `ok` with no load and no
-    /// window, whatever any reading of its agent's vendor says.
+    /// Returns the usage of a free profile.
     pub fn free() -> UsageInfo {
         UsageInfo {
             headroom: crate::model_tags::Headroom::Ok,
@@ -1237,22 +1164,21 @@ impl UsageInfo {
     }
 }
 
-/// `capabilities.profiles[].delivery`.
+/// The `delivery` part of `capabilities.profiles[]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DeliverySupport {
     pub this_run: ThisRunSupport,
     pub next_turn: bool,
 }
 
-/// `capabilities.profiles[].controls`.
+/// The `controls` part of `capabilities.profiles[]`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProfileControls {
     pub cancel: bool,
     pub close: bool,
 }
 
-/// One profile in the capabilities catalogue. Its identity, status and usage fields are never
-/// dropped or shortened by truncation; only `models` is cut.
+/// One profile in the capabilities catalogue.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ProfileCapabilities {
     pub profile_id: ProfileId,
@@ -1260,8 +1186,6 @@ pub struct ProfileCapabilities {
     pub driver: Driver,
     pub available: bool,
     pub reason: Option<String>,
-    /// `free` for a profile on a model server the user runs (unless the profile says otherwise),
-    /// `metered` for a vendor's.
     #[serde(default)]
     pub cost: Cost,
     pub modes: Vec<ModeAdmission>,
@@ -1269,25 +1193,23 @@ pub struct ProfileCapabilities {
     pub workspaces: Vec<WorkspaceKind>,
     pub delivery: DeliverySupport,
     pub controls: ProfileControls,
-    /// The agent's plan usage; absent when the app has no reading slot for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<UsageInfo>,
 }
 
-/// `capabilities.limits`.
+/// The `limits` part of `capabilities`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapabilityLimits {
     pub max_task_bytes: u32,
     pub max_message_bytes: u32,
     pub max_page_events: u32,
     pub max_page_bytes: u32,
-    /// Agent processes delegated workers hold now, idle ones included. Never capped.
     #[serde(default)]
     pub live_processes: u32,
 }
 
 impl CapabilityLimits {
-    /// The limits, with no processes counted ([`Self::live_processes`] is the caller's).
+    /// Builds the limits with no processes counted.
     pub fn from_limits(l: &Limits) -> Self {
         Self {
             max_task_bytes: l.max_task_bytes,
@@ -1306,15 +1228,12 @@ pub struct Omitted {
     pub models: u32,
 }
 
-/// `capabilities.delegation_scope`: limits apply to agents started through agent-terminal
-/// ([`super::tools::DELEGATION_SCOPE_TEXT`] explains it).
 pub const DELEGATION_SCOPE_SUPERVISED: &str = "supervised";
 
-/// `cross_agent_capabilities` output.
+/// The output of `cross_agent_capabilities`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CapabilitiesResponse {
     pub api_version: u32,
-    /// Live: recomputed on every call.
     pub caller: Principal,
     pub authority_epoch: u64,
     pub delegation_scope: String,
@@ -1322,14 +1241,10 @@ pub struct CapabilitiesResponse {
     pub limits: CapabilityLimits,
     pub truncated: bool,
     pub omitted: Omitted,
-    /// What each model tag means (from the tag file); empty without one.
     #[serde(default)]
     pub tag_vocabulary: std::collections::BTreeMap<String, String>,
-    /// Why models carry no tags (no tag file, or one that was refused); absent when tags loaded.
-    /// At most [`MAX_TAGS_STATUS_BYTES`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tags_status: Option<String>,
-    /// The tag file's effort policy, when it has one: what `models[].effort_for` follows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort_policy: Option<crate::model_tags::EffortPolicy>,
 }
@@ -1347,13 +1262,11 @@ pub enum SpawnState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceInfo {
     pub kind: WorkspaceKind,
-    /// Display path, home shown as `~`, at most 1 KiB (shortened in the middle).
     pub path: Option<String>,
-    /// At most 64 bytes.
     pub base_commit: Option<String>,
 }
 
-/// `cross_agent_spawn` output's `authority`.
+/// The `authority` part of the `cross_agent_spawn` output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnAuthority {
     pub task_mode: TaskMode,
@@ -1362,7 +1275,7 @@ pub struct SpawnAuthority {
     pub depth: u8,
 }
 
-/// `cross_agent_spawn` output.
+/// The output of `cross_agent_spawn`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SpawnReceipt {
     #[serde(flatten)]
@@ -1374,15 +1287,13 @@ pub struct SpawnReceipt {
     pub authority: SpawnAuthority,
 }
 
-/// `cross_agent_send` output, frozen at acceptance.
+/// The output of `cross_agent_send`, frozen at acceptance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendReceipt {
     #[serde(flatten)]
     pub receipt: MutationReceipt,
     pub message_id: MessageId,
-    /// The state at acceptance.
     pub delivery: DeliveryState,
-    /// The run this delivery was aimed at when accepted; `None` for `next_turn` and queued.
     pub target_run_id: Option<RunId>,
 }
 
@@ -1395,7 +1306,7 @@ pub enum CancelState {
     Stopped,
 }
 
-/// `cross_agent_cancel` output.
+/// The output of `cross_agent_cancel`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CancelReceipt {
     #[serde(flatten)]
@@ -1413,7 +1324,7 @@ pub enum CloseState {
     Closed,
 }
 
-/// `cross_agent_close` output.
+/// The output of `cross_agent_close`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CloseReceipt {
     #[serde(flatten)]
@@ -1429,7 +1340,7 @@ pub struct AckRejection {
     pub code: ErrorCode,
 }
 
-/// Read's `ack` object.
+/// The `ack` object of a read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AckOutcome {
     #[serde(flatten)]
@@ -1438,7 +1349,7 @@ pub struct AckOutcome {
     pub rejected: Vec<AckRejection>,
 }
 
-/// `PageEvent.category`.
+/// The category of a `PageEvent`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EventCategory {
@@ -1451,7 +1362,6 @@ pub enum EventCategory {
 }
 
 impl EventCategory {
-    /// Every category, in declaration order (the store's CHECK list is compared with it).
     pub const ALL: [EventCategory; 6] = [
         EventCategory::Lifecycle,
         EventCategory::Activity,
@@ -1462,21 +1372,17 @@ impl EventCategory {
     ];
 }
 
-/// The tokens and cost of one finished turn. Each is null where the agent gave no number (and,
-/// for the cost, where it is not trusted), never zero in its place.
+/// The tokens and cost of one finished turn.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct TurnUsage {
-    /// Cache reads and writes included.
     pub input_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
-    /// Reasoning included.
     pub output_tokens: Option<u64>,
     pub reasoning_tokens: Option<u64>,
     pub cost_usd: Option<f64>,
 }
 
-/// A worker's usage summed over every turn it has completed, across process generations. A
-/// count sums the turns that reported it and is null when none did.
+/// A worker's usage summed over every turn it has completed.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WorkerUsage {
     #[serde(flatten)]
@@ -1490,13 +1396,10 @@ pub struct PageEvent {
     pub seq: u64,
     pub worker_id: WorkerId,
     pub run_id: Option<RunId>,
-    /// RFC 3339.
     pub at: String,
     pub category: EventCategory,
     pub state: Option<StateRef>,
-    /// Scrubbed, at most 2 KiB, never token streams.
     pub summary: String,
-    /// On a completed turn's event only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TurnUsage>,
 }
@@ -1510,10 +1413,8 @@ pub struct PageMessage {
     pub to: WorkerId,
     pub kind: MessageKind,
     pub reply_to: Option<MessageId>,
-    /// Scrubbed, at most 16 KiB.
     pub text: String,
     pub delivery: DeliveryState,
-    /// The run it was delivered into; `None` while queued or when pulled from a mailbox.
     pub recipient_run_id: Option<RunId>,
     pub acknowledged: bool,
     pub at: String,
@@ -1536,22 +1437,15 @@ pub struct WorkerSummary {
     pub task_mode: Option<TaskMode>,
     pub workspace: WorkspaceInfo,
     pub delegation: DelegationStatus,
-    /// Scrubbed, at most 512 bytes.
     pub last_activity: Option<String>,
-    /// Whether the worker has a request open that only the user can answer (an approval, a
-    /// question or a form): its state is then `waiting` while it still has a current run. A
-    /// stored summary from before this field reads as `false`.
     #[serde(default)]
     pub waiting_on_user: bool,
-    /// What the worker's turns used so far. `list` and `read` report it for a supervised
-    /// worker; absent elsewhere.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<WorkerUsage>,
-    /// RFC 3339.
     pub updated_at: String,
 }
 
-/// `cross_agent_read` output.
+/// The output of `cross_agent_read`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Page {
     pub api_version: u32,
@@ -1564,7 +1458,7 @@ pub struct Page {
     pub ack: Option<AckOutcome>,
 }
 
-/// `cross_agent_wait` output: a page (with `ack: null`) and whether it timed out.
+/// The output of `cross_agent_wait`: a page (with `ack: null`) and whether it timed out.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WaitPage {
     #[serde(flatten)]
@@ -1572,7 +1466,7 @@ pub struct WaitPage {
     pub timed_out: bool,
 }
 
-/// `cross_agent_list` output.
+/// The output of `cross_agent_list`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ListPage {
     pub api_version: u32,
@@ -1581,11 +1475,6 @@ pub struct ListPage {
     pub truncated: bool,
 }
 
-// ---------------------------------------------------------------------------------------------
-// Output bounds
-// ---------------------------------------------------------------------------------------------
-
-/// Field bounds of a `WorkerSummary`.
 pub const MAX_NAME_CHARS: usize = 80;
 pub const MAX_MODEL_BYTES: usize = 128;
 pub const MAX_EFFORT_BYTES: usize = 32;
@@ -1593,7 +1482,7 @@ pub const MAX_PATH_BYTES: usize = 1024;
 pub const MAX_BASE_COMMIT_BYTES: usize = 64;
 pub const MAX_LAST_ACTIVITY_BYTES: usize = 512;
 
-/// `s` cut to `max` bytes by removing its middle, marked with `…`.
+/// Shortens `s` to `max` bytes by removing its middle, marked with `…`.
 pub(crate) fn shorten_middle(s: &mut String, max: usize) {
     const MARK: &str = "…";
     if s.len() <= max {
@@ -1632,9 +1521,7 @@ fn fit_value(v: &mut super::identity::ValueProvenance, max: usize) {
     }
 }
 
-/// Brings a summary within its field bounds, shortening `workspace.path` in the middle; then,
-/// should the whole still exceed [`MAX_SUMMARY_BYTES`], shortens the path, then
-/// `last_activity`, then the status paths, until it fits.
+/// Brings a summary within its field bounds.
 pub fn fit_summary(s: &mut WorkerSummary) {
     cut_chars(&mut s.name, MAX_NAME_CHARS);
     if let Some(id) = &mut s.identity {
@@ -1664,8 +1551,7 @@ pub fn fit_summary(s: &mut WorkerSummary) {
     }
 }
 
-/// `len(json(output)) + len(json_string(json(output)))`: the `structuredContent` plus the same
-/// JSON as an escaped text block.
+/// Returns the size of an output as structured content plus a text block.
 pub fn transport_cost(output: &Value) -> usize {
     let Ok(json) = serde_json::to_string(output) else {
         return usize::MAX;
@@ -1678,15 +1564,12 @@ pub(crate) fn escaped_len(s: &str) -> usize {
     serde_json::to_string(s).map_or(usize::MAX, |e| e.len())
 }
 
-/// The encoded JSON-RPC id is at most [`MAX_REQUEST_ID_BYTES`]. `false` → `-32600` with id
-/// null, the id never echoed.
+/// Returns whether an encoded JSON-RPC id is within its size limit.
 pub fn request_id_ok(encoded_id: &str) -> bool {
     encoded_id.len() <= MAX_REQUEST_ID_BYTES
 }
 
-/// The final guard: an over-budget output becomes `internal_error` with
-/// `details.reason: "output_budget"` (and `details.operation_id` when one exists). It only
-/// changes what is sent, never the stored operation.
+/// Replaces an over-budget output with an `internal_error`.
 pub fn guard_output(output: Value, operation: Option<&OperationId>) -> Result<Value, ToolError> {
     if transport_cost(&output) <= OUTPUT_BUDGET {
         return Ok(output);
@@ -1706,12 +1589,11 @@ fn cost_of(resp: &CapabilitiesResponse) -> usize {
     serde_json::to_value(resp).map_or(usize::MAX, |v| transport_cost(&v))
 }
 
-/// The transport cost of removing `v` (and one separating comma) from the serialisation.
+/// Returns the transport cost of removing `v` from the serialisation.
 fn removal_cost<T: Serialize>(v: &T, with_comma: bool) -> usize {
     let Ok(json) = serde_json::to_string(v) else {
         return 0;
     };
-    // Escaping is per character, so a piece costs its own escaped length (less the quotes).
     let mut c = json.len() + escaped_len(&json).saturating_sub(2);
     if with_comma {
         c += 2;
@@ -1719,8 +1601,7 @@ fn removal_cost<T: Serialize>(v: &T, with_comma: bool) -> usize {
     c
 }
 
-/// One deterministic truncation step; returns the cost it removed, or `None` when nothing
-/// more may go (only the first profile, with no models, is left).
+/// Performs one truncation step and returns the cost it removed.
 fn truncation_step(resp: &mut CapabilitiesResponse) -> Option<usize> {
     if let Some(pi) = resp.profiles.iter().rposition(|p| !p.models.is_empty()) {
         let models = &mut resp.profiles[pi].models;
@@ -1737,18 +1618,12 @@ fn truncation_step(resp: &mut CapabilitiesResponse) -> Option<usize> {
     None
 }
 
-/// Deterministic: keeps Settings and catalogue order; drops the last model of the last
-/// profile that still lists one until it fits, and only then whole profiles from the end (never
-/// a profile's `usage`, nor the bounded `tag_vocabulary`);
-/// never the first profile; never shortens a profile's identity or status fields. Sets
-/// `truncated` and `omitted`. Post-condition: the response's `transport_cost` is at most
-/// [`OUTPUT_BUDGET`].
+/// Truncates a capabilities response until it fits the budget.
 pub fn truncate_capabilities(resp: &mut CapabilitiesResponse) {
     if cost_of(resp) <= OUTPUT_BUDGET {
         return;
     }
     resp.truncated = true;
-    // Exact up to the digits of the `omitted` counters, which the measured pass below settles.
     let mut estimate = cost_of(resp);
     while estimate > OUTPUT_BUDGET {
         match truncation_step(resp) {
@@ -1763,13 +1638,12 @@ pub fn truncate_capabilities(resp: &mut CapabilitiesResponse) {
     }
 }
 
-/// Worst-case values at every field bound, for the output-budget tests.
 #[cfg(test)]
 pub(crate) mod fixtures {
     use super::*;
     use crate::delegation::identity::{Provenance, ValueProvenance};
 
-    /// `bytes` bytes of `c` (rounded down to whole characters).
+    /// Returns `bytes` bytes of the character `c`.
     pub(crate) fn text(c: char, bytes: usize) -> String {
         std::iter::repeat_n(c, bytes / c.len_utf8()).collect()
     }
@@ -1937,7 +1811,7 @@ pub(crate) mod fixtures {
         }
     }
 
-    /// 32 profiles, 64 models each with 8 efforts, every string at its byte cap.
+    /// Builds a capabilities response with every field at its cap.
     pub(crate) fn maximal_catalogue(c: char) -> CapabilitiesResponse {
         let modes: Vec<ModeAdmission> = TaskMode::ALL
             .into_iter()
@@ -1945,7 +1819,6 @@ pub(crate) mod fixtures {
                 task_mode,
                 route_status: RouteStatus::Unverified,
                 route_blockers: vec![text(c, 64); 16],
-                // Every caveat at once: an enum, so its real names are its largest values.
                 route_caveats: super::super::route::RouteCaveat::ALL
                     .map(|caveat| caveat.as_str().to_owned())
                     .to_vec(),
@@ -1996,7 +1869,6 @@ pub(crate) mod fixtures {
             refresh_failed: true,
             signed_out: true,
         };
-        // Distinct keys at the byte cap: a numbered prefix, then the fill.
         let tag_vocabulary = (0..MAX_VOCABULARY)
             .map(|i| {
                 let key = format!("{i:02}{}", text(c, MAX_TAG_BYTES - 2));
@@ -2055,8 +1927,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// One deadline for every client: a wait's own timeout (its default when it names none)
-    /// plus the slack, everything else the fixed call deadline.
+    /// Tests that a call waits its own timeout plus the slack.
     #[test]
     fn a_call_waits_its_own_timeout_plus_the_slack() {
         let limits = Limits::default();
@@ -2109,8 +1980,7 @@ mod tests {
         );
     }
 
-    /// `EventCategory::ALL` is hand-maintained: `next` has no wildcard, so a new category does not
-    /// compile until it is walked, and the walk must equal `ALL`.
+    /// Tests that `EventCategory::ALL` matches the variants.
     #[test]
     fn event_category_all_is_exhaustive() {
         use EventCategory::*;
@@ -2300,7 +2170,6 @@ mod tests {
         for (tool, v) in cases {
             let req = parse(tool, v.clone()).unwrap_or_else(|e| panic!("{tool:?} {v}: {e}"));
             assert_eq!(req.tool(), tool);
-            // The typed request serialises back to exactly the arguments given.
             assert_eq!(req.args_value(), v, "{tool:?}");
         }
     }
@@ -2325,7 +2194,6 @@ mod tests {
             }
             other => panic!("{other:?}"),
         }
-        // Too many, none, or not a list.
         let mut six = five;
         six.push(json!({"path": "x.png"}));
         assert_invalid(t, json!({ "images": six }), "images");
@@ -2333,7 +2201,6 @@ mod tests {
         assert_invalid(t, json!({"images": "chart.png"}), "images");
         assert_invalid(t, json!({}), "images");
         assert_invalid(t, json!({"images": ["chart.png"]}), "images");
-        // A path that is not a non-empty string of at most 4096 bytes, or holds a NUL.
         for bad in [json!(7), json!(null), json!(["a.png"])] {
             assert_invalid(t, json!({"images": [{"path": bad}]}), "images.path");
         }
@@ -2350,7 +2217,6 @@ mod tests {
             json!({"images": [{"path": "a".repeat(4097)}]}),
             "images.path",
         );
-        // A caption of at most 500 characters, as a string.
         assert_invalid(
             t,
             json!({"images": [{"path": "a.png", "caption": "x".repeat(501)}]}),
@@ -2366,7 +2232,6 @@ mod tests {
             json!({"images": [{"path": "a.png", "alt": "x"}]}),
             "images.alt",
         );
-        // The schema says the same bounds.
         let s = t.input_schema();
         assert_eq!(s["properties"]["images"]["minItems"], 1);
         assert_eq!(s["properties"]["images"]["maxItems"], 5);
@@ -2563,7 +2428,6 @@ mod tests {
             Some(vec![super::super::authority::Capability::Network])
         );
         assert_eq!(caps(spawn(json!([]))), Some(vec![]));
-        // A plan child cannot be given edits or commands.
         let e = spawn(json!(["exec"])).expect_err("plan with exec");
         assert_eq!(e.code, ErrorCode::InvalidArgument);
         assert_eq!(field_of(&e).as_deref(), Some("capabilities"));
@@ -2578,7 +2442,6 @@ mod tests {
 
     #[test]
     fn cross_field_rules() {
-        // A writer on the shared tree.
         let e = parse(
             ToolName::CrossAgentSpawn,
             with(spawn_example(), "task_mode", json!("ask")),
@@ -2586,9 +2449,6 @@ mod tests {
         .expect_err("writer on shared");
         assert_eq!(e.code, ErrorCode::UnsupportedWorkspace);
         assert_eq!(field_of(&e).as_deref(), Some("workspace"));
-        // Kinds by direction: `target: "parent"` is statically child→parent (never instruction);
-        // `target: "w_..."` may be a child or a peer, so direction-specific kinds are checked
-        // once the tree relationship is resolved.
         assert!(parse(
             ToolName::CrossAgentSend,
             with(send_example(), "kind", json!("report")),
@@ -2603,7 +2463,6 @@ mod tests {
             ),
             "kind",
         );
-        // idempotency_key iff acknowledge.
         assert_invalid(
             ToolName::CrossAgentRead,
             json!({"acknowledge": ["m_abcdefgh"]}),
@@ -2614,7 +2473,6 @@ mod tests {
             json!({"idempotency_key": "k"}),
             "idempotency_key",
         );
-        // Present means 1..=100 entries, with or without a key.
         assert_invalid(
             ToolName::CrossAgentRead,
             json!({"acknowledge": []}),
@@ -2674,8 +2532,7 @@ mod tests {
         r.profiles.iter().map(|p| p.models.len()).sum()
     }
 
-    /// The real MCP response: a JSON-RPC result carrying `structuredContent` and the same JSON
-    /// as a text block, under the largest allowed request id.
+    /// Returns the length of the real MCP response for an output.
     fn mcp_response_len(output: &Value) -> usize {
         let text = serde_json::to_string(output).expect("ser");
         let id = "i".repeat(MAX_REQUEST_ID_BYTES - 2);
@@ -2751,7 +2608,6 @@ mod tests {
                     "six-fold escaping drops whole profiles"
                 );
             }
-            // With profile_id: a single maximal profile, the same rule.
             let mut single = original.clone();
             single.profiles.truncate(1);
             let single_original = single.clone();
@@ -2759,7 +2615,6 @@ mod tests {
             check_truncation(&single_original, &single);
             assert_eq!(single.profiles.len(), 1);
         }
-        // Under the budget: untouched.
         let mut small = fixtures::maximal_catalogue('a');
         small.profiles.truncate(2);
         let copy = small.clone();
@@ -2844,7 +2699,6 @@ mod tests {
             details["operation_id"],
             json!(fixtures::operation().as_str())
         );
-        // Byte for byte against the stored receipt (`receipt_json` as the store holds it).
         let stored = serde_json::to_string(&op.receipt).expect("ser");
         assert!(
             serde_json::to_string(&details["receipt"]).expect("ser") == stored,
@@ -2863,14 +2717,12 @@ mod tests {
         assert_eq!(s256.len(), 256);
         assert!(request_id_ok(&s256));
         assert!(!request_id_ok(&encoded(json!("s".repeat(255)))));
-        // Escaped characters count as encoded: 42 × 6 + 2 quotes + 2 = 256.
         let esc = encoded(json!(format!("{}ab", "\u{1}".repeat(42))));
         assert_eq!(esc.len(), 256);
         assert!(request_id_ok(&esc));
         let esc257 = encoded(json!(format!("{}abc", "\u{1}".repeat(42))));
         assert_eq!(esc257.len(), 257);
         assert!(!request_id_ok(&esc257));
-        // A number id as received (any length of digits).
         assert!(request_id_ok(&"9".repeat(256)));
         assert!(!request_id_ok(&"9".repeat(257)));
         assert!(request_id_ok(&encoded(json!(7))));
@@ -2942,7 +2794,6 @@ mod tests {
             dispatch: DispatchState::Accepted,
             error: None,
         };
-        // The message later lands in another run: a fact on the message record only.
         let record = delivery_step(DeliveryState::Submitted, DeliveryState::Misdelivered);
         assert_eq!(record, Ok(DeliveryState::Misdelivered));
         op.dispatch = DispatchState::Confirmed;

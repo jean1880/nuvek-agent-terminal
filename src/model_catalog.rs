@@ -1,24 +1,3 @@
-//! The live model catalog behind the unified model picker.
-//!
-//! Three sources feed it, all asynchronously on the GTK main loop and never blocking it:
-//! - agy: `agy models` through [`run_side`] (`id<TAB>Display` lines);
-//! - Claude: the shared [`crate::claude_probe`] (an `initialize` control request and no prompt,
-//!   so no turn and no cost); the `models` of its response are read;
-//! - Codex: the shared [`crate::codex_probe`] (`initialize` then `model/list` on a throwaway
-//!   `codex app-server`; no thread or turn is ever started).
-//!
-//! Every probe runs in the environment its agent's threads get (see [`ProbeTargets`]).
-//!
-//! The last good lists are persisted at `$XDG_CACHE_HOME/agent-terminal/models.json` (0600,
-//! atomic write) so the picker is populated the instant the app starts, with the time of each
-//! list's last successful fetch. A failed refresh keeps the previous list for that agent.
-//! Failures are logged without any frame or output body.
-//!
-//! When to fetch: once per agent per run (the start-up round), then only when due
-//! ([`crate::freshness::MODEL_TTL`] in the background, [`crate::freshness::MODEL_PICKER_AGE`]
-//! when the picker opens), when an agent comes back from missing, or when the user asks.
-//! Regaining focus alone never spawns a fetch.
-
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -36,29 +15,19 @@ use crate::freshness::{
 };
 use crate::probe::{join_n, ListenerSet, ProbeTargets};
 
-// ---------------------------------------------------------------------------------------------
-// Pure pieces
-// ---------------------------------------------------------------------------------------------
-
-/// `<cache dir>/agent-terminal/models.json`, from the values of `XDG_CACHE_HOME` and `HOME`
-/// (passed in, so tests never read the real environment). A relative or empty value is ignored,
-/// per the XDG spec.
+/// Returns the path of the models cache file.
 pub fn cache_path(xdg_cache_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
     cache_file(xdg_cache_home, home, "models.json")
 }
 
-/// `<cache dir>/agent-terminal/<name>`, by the same rules as [`cache_path`].
+/// Returns the path of a named file in the cache directory.
 pub fn cache_file(xdg_cache_home: Option<&str>, home: Option<&str>, name: &str) -> Option<PathBuf> {
     let absolute = |v: Option<&str>| v.filter(|s| Path::new(s).is_absolute()).map(PathBuf::from);
     let base = absolute(xdg_cache_home).or_else(|| absolute(home).map(|h| h.join(".cache")))?;
     Some(base.join("agent-terminal").join(name))
 }
 
-/// A model server as the catalogue keys its list: the server, and the environment file of the
-/// profile that runs on it, which is where the key its list is read with comes from. Two profiles
-/// on one server with the same key variable but different environment files may hold different
-/// keys, and so see different models: each has a list of its own. It reads as its server
-/// (`Deref`), which is what a fetch and the picker need of it.
+/// A model server as the catalogue keys its list.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServerSource {
     #[serde(flatten)]
@@ -68,7 +37,7 @@ pub struct ServerSource {
 }
 
 impl ServerSource {
-    /// `provider` as `profile` runs it (its environment file; a blank one is none).
+    /// Builds the source for `provider` as `profile` runs it.
     pub fn new(
         provider: agent_core::provider::ModelProvider,
         profile: &crate::config::Profile,
@@ -79,8 +48,7 @@ impl ServerSource {
         }
     }
 
-    /// The model server `profile` runs `driver` on, as its list is keyed; `None`: the vendor's
-    /// own (agy never runs on one).
+    /// Returns the model server a profile runs a driver on, if any.
     pub fn of(profile: &crate::config::Profile, driver: Driver) -> Option<Self> {
         crate::config::profile_provider(profile, driver)
             .filter(|_| agent_core::provider::supports(driver))
@@ -88,7 +56,6 @@ impl ServerSource {
     }
 }
 
-/// A server with no environment file.
 impl From<agent_core::provider::ModelProvider> for ServerSource {
     fn from(provider: agent_core::provider::ModelProvider) -> Self {
         Self {
@@ -106,8 +73,6 @@ impl std::ops::Deref for ServerSource {
     }
 }
 
-/// The cache's format. Its sources became [`ServerSource`]s in 2: an older file's lists from a
-/// model server are dropped (and fetched again), since their key may have been another profile's.
 const CACHE_VERSION: u32 = 2;
 
 #[derive(Debug, Default, Serialize, Deserialize, PartialEq)]
@@ -122,20 +87,15 @@ struct CacheFile {
     codex: Vec<CatalogModel>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     local: Vec<CatalogModel>,
-    /// When each list was last fetched successfully (epoch seconds), so a restart cannot make an
-    /// old list look new. A file from before this field reads as never fetched: Expired.
     #[serde(default)]
     read_at: ReadAt,
-    /// The model server each list came from; an agent not named here was listed by its vendor.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     sources: Vec<(Driver, ServerSource)>,
-    /// The lists of the sources other profiles use ([`OtherList`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     others: Vec<OtherList>,
 }
 
-/// The models of a source another profile of an agent uses than the agent's own profile:
-/// another model server, or (`source: None`) the vendor while the agent's own is on a server.
+/// The models of a source another profile uses.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 struct OtherList {
     driver: Driver,
@@ -143,16 +103,12 @@ struct OtherList {
     source: Option<ServerSource>,
     #[serde(default)]
     models: Vec<CatalogModel>,
-    /// When the list was last fetched successfully (epoch seconds), for the picker's footer.
     #[serde(default)]
     read_at: Option<i64>,
-    /// Fetched in this run (a cached one is not): what retirement may be judged on.
     #[serde(skip)]
     fresh: bool,
-    /// The last fetch in this run failed (or listed nothing).
     #[serde(skip)]
     failed: bool,
-    /// The `read_at` last written to (or read from) the cache.
     #[serde(skip)]
     saved_at: Option<i64>,
 }
@@ -160,7 +116,6 @@ struct OtherList {
 fn decode_cache(text: &str) -> CacheFile {
     let mut file: CacheFile = serde_json::from_str(text).unwrap_or_default();
     if file.version < CACHE_VERSION {
-        // The vendors' lists stand; every list a model server gave goes.
         for (driver, _) in std::mem::take(&mut file.sources) {
             file.read_at.set(driver, None);
             match driver {
@@ -170,22 +125,17 @@ fn decode_cache(text: &str) -> CacheFile {
                 Driver::Local => file.local.clear(),
             }
         }
-        // Another profile's vendor list (no source) stands too.
         file.others.retain(|o| o.source.is_none());
     }
     file
 }
 
-/// Writes the cache off the main thread (an fsync can stall). Writes are numbered so a slow,
-/// older one never lands over a newer one *of the same file*; each is the shared private (0600)
-/// atomic write. Per file: a newer write of another file (another catalog, a parallel test) is
-/// no reason to drop this one, and dropping it lost the last list from the cache.
+/// Writes the cache off the main thread.
 fn write_cache(path: PathBuf, bytes: Vec<u8>) {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let generation = NEXT.fetch_add(1, Ordering::Relaxed);
     let write = move || write_numbered(&path, &bytes, generation);
-    // Unit tests read the file straight back and run without a main loop: write in place.
     if cfg!(test) {
         write();
     } else {
@@ -193,7 +143,7 @@ fn write_cache(path: PathBuf, bytes: Vec<u8>) {
     }
 }
 
-/// Writes `bytes` to `path` unless a newer write (`generation`) of that same file already landed.
+/// Writes `bytes` to `path` if no newer write of that file landed.
 fn write_numbered(path: &std::path::Path, bytes: &[u8], generation: u64) {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
@@ -204,7 +154,7 @@ fn write_numbered(path: &std::path::Path, bytes: &[u8], generation: u64) {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let last = written.entry(path.to_path_buf()).or_insert(0);
     if *last > generation {
-        return; // a newer write of this file already landed
+        return;
     }
     if let Err(e) = agent_kit::fsutil::write_private_atomic(path, bytes) {
         warn!(error = %e, "could not write the model cache");
@@ -212,55 +162,29 @@ fn write_numbered(path: &std::path::Path, bytes: &[u8], generation: u64) {
     *last = generation;
 }
 
-// ---------------------------------------------------------------------------------------------
-// The catalog
-// ---------------------------------------------------------------------------------------------
-
 pub struct ModelCatalog {
     claude: RefCell<Vec<CatalogModel>>,
     agy: RefCell<Vec<CatalogModel>>,
     codex: RefCell<Vec<CatalogModel>>,
     local: RefCell<Vec<CatalogModel>>,
-    /// The agents whose list was fetched in this run (not just read from the cache).
     fresh: RefCell<Vec<Driver>>,
-    /// The agents whose fetch in this run has finished, whether or not it succeeded.
     attempted: RefCell<Vec<Driver>>,
     listeners: ListenerSet,
-    /// Told when a fetch starts or ends, or fails: the picker's footer. Separate from
-    /// `listeners`, which mean "the lists changed" and re-judge every thread's model.
     status_listeners: ListenerSet,
     cache: Option<PathBuf>,
     refreshing: Cell<bool>,
-    /// Each list's last successful fetch (persisted with the lists).
     read_at: Cell<ReadAt>,
-    /// The times last written to (or read from) the cache: an unchanged list is written again
-    /// only when its time moved by [`MODEL_PICKER_AGE`] or more.
     saved_at: Cell<ReadAt>,
-    /// A forced fetch asked for while another ran: run once that one ends, so a Settings change
-    /// (another command or env file) is never left on the old profile's list.
     queued: Cell<bool>,
-    /// Each agent's last finished fetch in this run, successful or not: the due clock, so a
-    /// failing agent is not fetched again on every check.
     tried_at: Cell<ReadAt>,
-    /// The agents whose last fetch failed (no list, an error or a timeout).
     failed: RefCell<Vec<Driver>>,
-    /// Agents to fetch at the next check whatever their clock says (missing, now found).
     forced: RefCell<Vec<Driver>>,
-    /// The probe targets of the last scan, for a refresh the picker asks for.
     targets: RefCell<ProbeTargets>,
-    /// A picker requested a refresh before targets were known: true preserves a forced fetch.
     picker_wanted: Cell<Option<bool>>,
-    /// The model server each list came from (persisted with the lists): a list from another
-    /// source than the agent's current one is dropped ([`Self::adopt_sources`]).
     sources: RefCell<Vec<(Driver, ServerSource)>>,
-    /// The lists of the sources other profiles use (persisted, not fresh until fetched).
     others: RefCell<Vec<OtherList>>,
-    /// The other sources whose fetch was started in this run, successful or not.
     others_tried: RefCell<Vec<(Driver, Option<ServerSource>)>>,
-    /// The other sources whose fetch in this run has finished, successful or not.
     others_settled: RefCell<Vec<(Driver, Option<ServerSource>)>>,
-    /// The sources (an agent's own, or another profile's) whose last fetch answered with no model
-    /// the agent can use, as opposed to failing: what the picker says of an empty group.
     answered_empty: RefCell<Vec<(Driver, Option<ServerSource>)>>,
 }
 
@@ -272,13 +196,12 @@ thread_local! {
 }
 
 impl ModelCatalog {
-    /// The app-wide catalog (one per main thread), seeded from the cache file.
+    /// Returns the app-wide catalog.
     pub fn shared() -> Rc<ModelCatalog> {
         SHARED.with(Rc::clone)
     }
 
-    /// A catalog persisting to `cache` (`None`: memory only). The cache is read here, once:
-    /// a few KiB at start-up, which is the point of having it.
+    /// Builds a catalog persisting to `cache`.
     pub(crate) fn with_cache(cache: Option<PathBuf>) -> Self {
         let loaded = cache
             .as_deref()
@@ -321,8 +244,7 @@ impl ModelCatalog {
         }
     }
 
-    /// Whether the fetch in this run of the list a profile on `source` sees ([`Self::models_for`])
-    /// has finished, successfully or not: past this point waiting longer gains nothing.
+    /// Returns whether the fetch for a source's list has finished.
     pub fn is_settled_for(&self, driver: Driver, source: Option<&ServerSource>) -> bool {
         if self.source(driver).as_ref() == source {
             return self.is_settled(driver);
@@ -333,9 +255,7 @@ impl ModelCatalog {
             .any(|(d, s)| *d == driver && s.as_ref() == source)
     }
 
-    /// `driver`'s models as a profile on `source` (`None`: the vendor) sees them: the agent's own
-    /// list when that is the source it was read from, else the list of that source, if one was
-    /// read (empty otherwise).
+    /// Returns a driver's models as a profile on `source` sees them.
     pub fn models_for(&self, driver: Driver, source: Option<&ServerSource>) -> Vec<CatalogModel> {
         if self.source(driver).as_ref() == source {
             return self.models_of(driver);
@@ -348,8 +268,7 @@ impl ModelCatalog {
             .unwrap_or_default()
     }
 
-    /// Whether [`Self::models_for`]'s list was fetched in this run: the only grounds for calling a
-    /// model retired.
+    /// Returns whether the list for `source` was fetched in this run.
     pub fn is_fresh_for(&self, driver: Driver, source: Option<&ServerSource>) -> bool {
         if self.source(driver).as_ref() == source {
             return self.is_fresh(driver);
@@ -360,8 +279,7 @@ impl ModelCatalog {
             .any(|o| o.driver == driver && o.source.as_ref() == source && o.fresh)
     }
 
-    /// Every agent's models as one profile sees them, Claude's first, then agy's, then Codex's:
-    /// `source_of` names the source that profile runs each agent on.
+    /// Returns every agent's models as one profile sees them.
     pub fn models_with(
         &self,
         source_of: impl Fn(Driver) -> Option<ServerSource>,
@@ -372,13 +290,12 @@ impl ModelCatalog {
             .collect()
     }
 
-    /// Whether the scan still wants the list of `source` for another profile of `driver`.
+    /// Returns whether the scan still wants the list of `source` for another profile.
     fn wants_other(&self, driver: Driver, source: Option<&ServerSource>) -> bool {
         self.targets.borrow().uses_other(driver, source)
     }
 
-    /// A fetch of another profile's source answered: `models`, or nothing usable (`None`, or
-    /// empty), which drops what was listed for it. An answer the scan no longer wants is dropped.
+    /// Applies the answer of a fetch of another profile's source.
     fn land_other(
         &self,
         driver: Driver,
@@ -421,9 +338,6 @@ impl ModelCatalog {
             let o = &mut others[i];
             let now = now_epoch();
             let changed = o.models != models || o.fresh != listed || position.is_none();
-            // The time is what keeps an old list from looking fresh after a restart: an unchanged
-            // list is still saved, once its stored time is MODEL_PICKER_AGE behind (as the
-            // agent's own lists are).
             let time_due = listed
                 && o.saved_at
                     .is_none_or(|s| now.saturating_sub(s) >= MODEL_PICKER_AGE);
@@ -440,11 +354,10 @@ impl ModelCatalog {
         if changed {
             self.listeners.notify();
         }
-        // The footer of a picker showing this list says how it went.
         self.status_listeners.notify();
     }
 
-    /// The model server `driver`'s list came from; `None`: its vendor.
+    /// Returns the model server a driver's list came from.
     fn source(&self, driver: Driver) -> Option<ServerSource> {
         self.sources
             .borrow()
@@ -453,9 +366,7 @@ impl ModelCatalog {
             .map(|(_, p)| p.clone())
     }
 
-    /// Takes each ready agent's model server from `targets`: a list read from another source
-    /// (the vendor before a provider was set, another server, a cache from before a change) is
-    /// dropped, not fresh, and due, so no model is picked from it or judged retired against it.
+    /// Takes each ready agent's model server from `targets`.
     fn adopt_sources(&self, targets: &ProbeTargets) {
         let mut changed = false;
         for driver in Driver::ALL
@@ -481,8 +392,6 @@ impl ModelCatalog {
             self.mark_due(driver);
             changed = true;
         }
-        // The lists of sources no other profile uses now (the profile went, or moved to its
-        // agent's own source) go too.
         {
             let mut others = self.others.borrow_mut();
             let before = others.len();
@@ -495,8 +404,7 @@ impl ModelCatalog {
         }
     }
 
-    /// The current snapshot, Claude's models first, then agy's, then Codex's. Empty until the
-    /// cache or a refresh lands.
+    /// Returns the current snapshot of models.
     pub fn models(&self) -> Vec<CatalogModel> {
         let mut all = self.claude.borrow().clone();
         all.extend(self.agy.borrow().iter().cloned());
@@ -505,7 +413,7 @@ impl ModelCatalog {
         all
     }
 
-    /// Calls `f` (on the main thread) every time the snapshot changes. The id disconnects it.
+    /// Calls `f` every time the snapshot changes.
     pub fn connect_changed(&self, f: impl Fn() + 'static) -> u64 {
         self.listeners.add(f)
     }
@@ -514,25 +422,22 @@ impl ModelCatalog {
         self.listeners.remove(id);
     }
 
-    /// Tells the listeners the snapshot, or what filters it (availability), changed.
+    /// Tells the listeners the snapshot changed.
     pub fn notify(&self) {
         self.listeners.notify();
     }
 
-    /// One agent's models (the cache or the last fetch), whatever the agent's availability.
+    /// Returns one agent's models, whatever its availability.
     pub fn models_of(&self, driver: Driver) -> Vec<CatalogModel> {
         self.slot(driver).borrow().clone()
     }
 
-    /// Whether `driver`'s list came from a fetch in this run. The cache alone is not enough to
-    /// call a model retired: a list that has not been refreshed yet may be out of date. This is
-    /// the only predicate argv decisions use; how old a list *looks* is [`Self::status`]'s job.
+    /// Returns whether a driver's list came from a fetch in this run.
     pub fn is_fresh(&self, driver: Driver) -> bool {
         self.fresh.borrow().contains(&driver)
     }
 
-    /// Whether `driver`'s fetch in this run has finished, successfully or not: past this point
-    /// waiting longer for a fresh list gains nothing.
+    /// Returns whether a driver's fetch in this run has finished.
     pub fn is_settled(&self, driver: Driver) -> bool {
         self.is_fresh(driver) || self.attempted.borrow().contains(&driver)
     }
@@ -551,15 +456,14 @@ impl ModelCatalog {
         }
     }
 
-    /// A fetch in this run finishing with `models` (tests elsewhere in the crate).
+    /// Lands a finished fetch, for tests.
     #[cfg(test)]
     pub(crate) fn land_fetch(&self, driver: Driver, models: Vec<CatalogModel>) {
         self.set(driver, models);
         self.mark_attempted(driver);
     }
 
-    /// `driver`'s own list read from the model server `provider` in this run (tests elsewhere in
-    /// the crate).
+    /// Lands a driver's list read from a model server, for tests.
     #[cfg(test)]
     pub(crate) fn land_source(
         &self,
@@ -577,7 +481,7 @@ impl ModelCatalog {
         self.land_fetch(driver, models);
     }
 
-    /// Records a failed fetch: the list stays, and is shown as not refreshed.
+    /// Records a failed fetch.
     fn mark_failed(&self, driver: Driver) {
         self.note_empty(driver, self.source(driver), false);
         let mut failed = self.failed.borrow_mut();
@@ -586,8 +490,7 @@ impl ModelCatalog {
         }
     }
 
-    /// Records whether `source`'s last fetch for `driver` answered with no usable model (`empty`)
-    /// rather than failing or listing some.
+    /// Records whether a source's last fetch answered with no usable model.
     fn note_empty(&self, driver: Driver, source: Option<ServerSource>, empty: bool) {
         let mut answered = self.answered_empty.borrow_mut();
         answered.retain(|(d, s)| !(*d == driver && *s == source));
@@ -596,8 +499,7 @@ impl ModelCatalog {
         }
     }
 
-    /// What the picker can say of `driver`'s list as a profile on `source` sees it: listed (even
-    /// from the cache), not read yet, answered with no usable model, or not reachable.
+    /// Returns what the picker can say of a driver's list for a source.
     pub fn list_state(
         &self,
         driver: Driver,
@@ -620,7 +522,7 @@ impl ModelCatalog {
         }
     }
 
-    /// Fetch `driver` at the next check whatever its clock says (it was missing and is back).
+    /// Marks a driver's list to be fetched at the next check.
     pub fn mark_due(&self, driver: Driver) {
         let mut forced = self.forced.borrow_mut();
         if !forced.contains(&driver) {
@@ -628,9 +530,7 @@ impl ModelCatalog {
         }
     }
 
-    /// Whether `driver`'s list should be fetched at `now` by a background check: forced, not yet
-    /// fetched in this run (the one start-up round), or older than `ttl` since its last success
-    /// or attempt. An empty list is retried after [`MODEL_PICKER_AGE`] instead of `ttl`.
+    /// Returns whether a driver's list should be fetched at `now`.
     fn is_due(&self, driver: Driver, now: i64, ttl: i64) -> bool {
         if self.forced.borrow().contains(&driver) || !self.attempted.borrow().contains(&driver) {
             return true;
@@ -647,13 +547,12 @@ impl ModelCatalog {
         is_due(last, now, ttl)
     }
 
-    /// The footer's view of the lists of the `shown` agents.
+    /// Returns the footer's view of the lists of the shown agents.
     pub fn status_of(&self, shown: impl Fn(Driver) -> bool) -> CatalogStatus {
         self.status_with(shown, |d| self.source(d))
     }
 
-    /// [`Self::status_of`] for the lists one profile sees ([`Self::models_with`]): `source_of`
-    /// names the source it runs each agent on, so the footer speaks of the rows it sits under.
+    /// Returns the footer's view of the lists one profile sees.
     pub fn status_with(
         &self,
         shown: impl Fn(Driver) -> bool,
@@ -661,8 +560,6 @@ impl ModelCatalog {
     ) -> CatalogStatus {
         let read_at = self.read_at.get();
         let mut failed = false;
-        // The oldest read among the shown lists; one with no list, or a list without a time,
-        // was not read, which makes the whole footer "not read".
         let mut oldest: Option<Option<i64>> = None;
         for d in Driver::ALL.into_iter().filter(|d| shown(*d)) {
             let source = source_of(d);
@@ -693,7 +590,7 @@ impl ModelCatalog {
         }
     }
 
-    /// Calls `f` when a fetch starts or ends; the id disconnects it ([`Self::disconnect_status`]).
+    /// Calls `f` when a fetch starts or ends.
     pub fn connect_status_changed(&self, f: impl Fn() + 'static) -> u64 {
         self.status_listeners.add(f)
     }
@@ -711,9 +608,7 @@ impl ModelCatalog {
         }
     }
 
-    /// Replaces one agent's list with a fetched one. An empty list is a failed fetch, not "no
-    /// models": the previous list stays (and stays unfresh). Persists the list and the time of
-    /// this success, and notifies on a change or when the list first becomes fresh.
+    /// Replaces one agent's list with a fetched one.
     fn set(&self, driver: Driver, models: Vec<CatalogModel>) {
         self.set_at(driver, models, now_epoch());
     }
@@ -721,7 +616,6 @@ impl ModelCatalog {
     fn set_at(&self, driver: Driver, models: Vec<CatalogModel>, now: i64) {
         if models.is_empty() {
             self.mark_failed(driver);
-            // It answered: with nothing usable, which the picker says apart from a failure.
             self.note_empty(driver, self.source(driver), true);
             return;
         }
@@ -743,8 +637,6 @@ impl ModelCatalog {
         if changed {
             *slot.borrow_mut() = models;
         }
-        // The time is what keeps an old list from looking Fresh after a restart, so an unchanged
-        // list is still saved, but only once its stored time is MODEL_PICKER_AGE behind.
         let stored = self.saved_at.get().get(driver);
         if changed || stored.is_none_or(|s| now.saturating_sub(s) >= MODEL_PICKER_AGE) {
             self.save();
@@ -754,9 +646,7 @@ impl ModelCatalog {
         }
     }
 
-    /// A model server listed nothing usable for `driver`: its list is emptied (persisted too, so
-    /// a restart does not bring the old one back), marked failed and not fresh, so nothing listed
-    /// before can be picked and no thread's model is called retired on it.
+    /// Empties a driver's list after its model server listed nothing usable.
     fn clear_unlisted(&self, driver: Driver) {
         self.mark_failed(driver);
         self.fresh.borrow_mut().retain(|d| *d != driver);
@@ -795,10 +685,7 @@ impl ModelCatalog {
         }
     }
 
-    /// Re-fetches every ready agent's list in the background, whatever its clock says (Settings
-    /// changed the agent, or the user asked). Returns at once; asked while a fetch runs, it runs
-    /// once more when that one ends, with these targets. No program is given a prompt, and each
-    /// runs in the environment its threads get.
+    /// Re-fetches every ready agent's list in the background.
     pub fn refresh(self: &Rc<Self>, targets: &ProbeTargets) {
         *self.targets.borrow_mut() = targets.clone();
         self.adopt_sources(targets);
@@ -817,14 +704,13 @@ impl ModelCatalog {
         self.fetch(targets, &all);
     }
 
-    /// The background check (a scan on focus, the periodic timer): fetches only the lists that
-    /// are due at `now` against [`MODEL_TTL`] ([`Self::is_due`]). Nothing due: nothing spawns.
+    /// Fetches only the lists that are due at `now`.
     pub fn refresh_if_due(self: &Rc<Self>, targets: &ProbeTargets, now: i64) {
         *self.targets.borrow_mut() = targets.clone();
         self.adopt_sources(targets);
         if self.picker_wanted.get().is_some() && targets.count() > 0 {
             if self.refreshing.get() {
-                return; // keep the picker request until this fetch ends
+                return;
             }
             let force = self.picker_wanted.take().unwrap_or(false);
             if force {
@@ -837,14 +723,12 @@ impl ModelCatalog {
         }
     }
 
-    /// The probe targets of the window's last availability scan (empty before the first): what
-    /// an on-demand usage refresh probes.
+    /// Returns the probe targets of the last availability scan.
     pub fn last_targets(&self) -> ProbeTargets {
         self.targets.borrow().clone()
     }
 
-    /// The picker opened: lists older than [`MODEL_PICKER_AGE`] are fetched in the background
-    /// while the cached ones show. With `force` (its Refresh button) every ready list is.
+    /// Fetches the lists older than the picker age in the background.
     pub fn refresh_for_picker(self: &Rc<Self>, force: bool, now: i64) {
         if self.targets.borrow().count() == 0 {
             self.picker_wanted
@@ -871,9 +755,7 @@ impl ModelCatalog {
         self.fetch(&targets, &due);
     }
 
-    /// Whether another profile's source of `driver` has not been fetched in this run yet (a
-    /// profile just added, or moved to another server): fetched with the agent's list at the next
-    /// check, whatever the agent's own clock says. Once tried, it follows the agent's clock.
+    /// Returns whether another profile's source of `driver` has not been fetched yet.
     fn has_untried_other(&self, targets: &ProbeTargets, driver: Driver) -> bool {
         let tried = self.others_tried.borrow();
         targets.other_sources().iter().any(|o| {
@@ -884,10 +766,10 @@ impl ModelCatalog {
         })
     }
 
-    /// Fetches `drivers`' lists (each must have a target).
+    /// Fetches the lists of `drivers`.
     fn fetch(self: &Rc<Self>, targets: &ProbeTargets, drivers: &[Driver]) {
         if drivers.is_empty() {
-            return; // nothing is ready or due: nothing is spawned
+            return;
         }
         if self.refreshing.replace(true) {
             debug!("model catalog refresh already running");
@@ -895,7 +777,6 @@ impl ModelCatalog {
         }
         self.forced.borrow_mut().retain(|d| !drivers.contains(d));
         self.status_listeners.notify();
-        // The sources other profiles of these agents use, fetched with them.
         let other_jobs: Vec<_> = targets
             .other_sources()
             .iter()
@@ -908,8 +789,6 @@ impl ModelCatalog {
             join_n(jobs, move || {
                 me.refreshing.set(false);
                 me.status_listeners.notify();
-                // A forced refresh asked for meanwhile: its drivers were marked due, with the
-                // targets it brought.
                 if me.queued.replace(false) {
                     me.fetch_due(now_epoch(), MODEL_TTL);
                 }
@@ -950,8 +829,6 @@ impl ModelCatalog {
                         done();
                     });
                 }
-                // The vendor's list, for a profile on it while the agent's own is on a server:
-                // probed with that profile's own binary and environment (its account).
                 None => {
                     crate::probe::read_shared(driver, &target, move |result| {
                         me.land_other(driver, None, result.ok().map(|r| r.models.clone()));
@@ -962,12 +839,10 @@ impl ModelCatalog {
         }
         for &driver in drivers {
             let Some(target) = targets.get(driver) else {
-                finish(); // cannot happen (callers filter), but never leave the join hanging
+                finish();
                 continue;
             };
             let (me, done) = (self.clone(), finish.clone());
-            // An agent on a model server lists the server's models: its own probe would list its
-            // vendor's, which the thread cannot reach.
             if let Some((provider, key)) = targets.provider(driver) {
                 let (provider, key) = (provider.clone(), key.value().map(str::to_owned));
                 let asked = provider.clone();
@@ -978,7 +853,6 @@ impl ModelCatalog {
                     .await
                     .unwrap_or_else(|_| Err("the model list fetch panicked".to_owned()));
                     match fetched {
-                        // The agent moved to another source meanwhile: this answer is not its.
                         _ if me.source(driver).as_ref() != Some(&asked) => {
                             debug!(
                                 "{} model list from a superseded server dropped",
@@ -993,8 +867,6 @@ impl ModelCatalog {
                             );
                             me.set(driver, models);
                         }
-                        // No list, or an empty one: what was listed before (the vendor's, another
-                        // server's) is not on offer here, so it is dropped, not kept.
                         fetched => {
                             let answered = fetched.is_ok();
                             match fetched {
@@ -1006,7 +878,6 @@ impl ModelCatalog {
                                 }
                             }
                             me.clear_unlisted(driver);
-                            // It answered, with nothing to chat with: not "not reachable".
                             if answered {
                                 me.note_empty(driver, Some(asked), true);
                             }
@@ -1018,7 +889,6 @@ impl ModelCatalog {
                 continue;
             }
             match driver {
-                // `agy models`: `id<TAB>Display` lines.
                 Driver::Agy => {
                     let target = target.clone();
                     glib::spawn_future_local(async move {
@@ -1044,13 +914,9 @@ impl ModelCatalog {
                         done();
                     });
                 }
-                // One Claude process, or one `codex app-server` asked for models and the account
-                // and never a turn, serves this and the usage indicator (see `claude_probe` and
-                // `codex_probe`).
                 Driver::Claude | Driver::Codex => {
                     crate::probe::read_shared(driver, target, move |result| {
                         match result {
-                            // The agent moved to a model server meanwhile: not its list now.
                             Ok(_) if me.source(driver).is_some() => {
                                 debug!("{} vendor model list dropped", driver.info().key);
                             }
@@ -1068,8 +934,6 @@ impl ModelCatalog {
                         done();
                     });
                 }
-                // Its list always comes from its server (above); with no server known there is
-                // no vendor to ask.
                 Driver::Local => {
                     me.mark_failed(driver);
                     me.mark_attempted(driver);
@@ -1080,22 +944,16 @@ impl ModelCatalog {
     }
 }
 
-/// The User-Agent of a model server request.
 pub(crate) const USER_AGENT: &str = concat!("agent-terminal/", env!("CARGO_PKG_VERSION"));
 
-/// What a model that the server says cannot call tools is described as in the picker.
 const NO_TOOLS: &str = "Cannot call tools: answers without reading or changing files";
 
-/// Whether the server said this model cannot call tools (a Local server that reports what its
-/// models can do). `false` when it said it can, or said nothing. Read from the typed fact, never
-/// from the description shown for it.
+/// Returns whether the server said this model cannot call tools.
 pub(crate) fn cannot_call_tools(model: &agent_core::catalog::CatalogModel) -> bool {
     model.tools == Some(false)
 }
 
-/// Reads `provider`'s models for `driver`, off the main thread (blocking). The Local agent asks
-/// the server what each model can do ([`agent_kit::provider_models::fetch_info`]); Claude and
-/// Codex on a server take its list as it is.
+/// Reads a provider's models for a driver, blocking.
 fn fetch_listed(
     driver: Driver,
     provider: &agent_core::provider::ModelProvider,
@@ -1112,8 +970,7 @@ fn fetch_listed(
     Ok(provider_models(driver, provider, infos))
 }
 
-/// `driver`'s catalogue entries for the models `provider` serves: shown by id, as reached
-/// through the server, with no effort levels (a server reports none).
+/// Builds a driver's catalogue entries for the models a provider serves.
 fn provider_models(
     driver: Driver,
     provider: &agent_core::provider::ModelProvider,
@@ -1121,8 +978,6 @@ fn provider_models(
 ) -> Vec<CatalogModel> {
     infos
         .into_iter()
-        // The Local agent only chats: an embedding model the server also lists is not offered.
-        // (Claude and Codex on a server keep the server's whole list, as before.)
         .filter(|m| !driver.is_built_in() || m.chat)
         .map(|m| CatalogModel {
             driver,
@@ -1137,8 +992,7 @@ fn provider_models(
         .collect()
 }
 
-/// What an in-thread banner says about a model its agent no longer offers: `None` when nothing is
-/// wrong. `agent` is the agent's name.
+/// Returns what an in-thread banner says about a retired model.
 pub fn retirement_banner(agent: &str, notice: &agent_core::catalog::ModelNotice) -> Option<String> {
     use agent_core::catalog::ModelNotice;
     match notice {
@@ -1159,36 +1013,26 @@ pub fn retirement_banner(agent: &str, notice: &agent_core::catalog::ModelNotice)
     }
 }
 
-/// `models` without those of agents that are not `ready`. The catalogue keeps (and caches) every
-/// agent's list; the pickers show only what can be used right now.
+/// Returns `models` without those of agents that are not ready.
 pub fn only_ready(models: Vec<CatalogModel>, ready: impl Fn(Driver) -> bool) -> Vec<CatalogModel> {
     models.into_iter().filter(|m| ready(m.driver)).collect()
 }
 
-/// One group a thread's picker offers: an agent as one profile runs it, on its vendor or on a
-/// model server ([`agent_core::catalog::SourceGroup`] without its models, which the catalogue
-/// fills in).
+/// One group a thread's picker offers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PickerSpec {
     pub driver: Driver,
-    /// The profile's id; `None`: the thread's own for `driver` (no profile is set up for it).
     pub profile: Option<String>,
     pub name: String,
     pub detail: Option<String>,
-    /// Where its models are read: `None`, the vendor.
     pub source: Option<ServerSource>,
-    /// The thread runs on this profile now.
     pub current: bool,
 }
 
-/// What lists a thread's picker groups ([`PickerSpec`]), asked at every read.
+/// Lists the groups a thread's picker offers.
 pub type PickerSpecs = Rc<dyn Fn() -> Vec<PickerSpec>>;
 
-/// One thread's picker rows: each agent's models as the thread's profile runs it (its own model
-/// server, another profile's, or the vendor), from the app-wide catalogue. `source_of` names the
-/// source the thread runs an agent on; it is asked at every read, so a Settings change shows.
-/// With `specs`, the picker shows one group per profile they list (every model server its own
-/// group), each with that source's models.
+/// One thread's picker rows.
 pub struct ProfileModels {
     catalog: Rc<ModelCatalog>,
     source_of: Rc<dyn Fn(Driver) -> Option<ServerSource>>,
@@ -1196,7 +1040,7 @@ pub struct ProfileModels {
 }
 
 impl ProfileModels {
-    #[cfg(test)] // the app groups by profile (`grouped`)
+    #[cfg(test)]
     pub fn new(
         catalog: Rc<ModelCatalog>,
         source_of: Rc<dyn Fn(Driver) -> Option<ServerSource>>,
@@ -1208,7 +1052,7 @@ impl ProfileModels {
         })
     }
 
-    /// [`Self::new`], grouping the picker by the profiles `specs` lists.
+    /// Builds the picker rows grouped by the profiles `specs` lists.
     pub fn grouped(
         catalog: Rc<ModelCatalog>,
         source_of: Rc<dyn Fn(Driver) -> Option<ServerSource>>,
@@ -1222,8 +1066,7 @@ impl ProfileModels {
     }
 }
 
-/// The picker's groups for `specs` from `catalog`, leaving out agents `ready` refuses: each
-/// profile's source's models, and what is known of a source with none.
+/// Builds the picker's groups for `specs` from `catalog`.
 pub fn picker_groups(
     catalog: &ModelCatalog,
     specs: Vec<PickerSpec>,
@@ -1245,7 +1088,7 @@ pub fn picker_groups(
 }
 
 impl ModelSource for ProfileModels {
-    /// The picker's rows: agents that are not ready are left out, cached models or not.
+    /// Returns the picker's rows, leaving out agents that are not ready.
     fn models(&self) -> Vec<CatalogModel> {
         let availability = crate::availability::AgentAvailability::shared();
         only_ready(self.catalog.models_with(|d| (self.source_of)(d)), |d| {
@@ -1277,8 +1120,7 @@ impl ModelSource for ProfileModels {
         self.catalog.disconnect(id);
     }
 
-    /// The footer covers the lists this picker shows: the ready agents', each from the source
-    /// the thread's profile runs it on.
+    /// Returns the footer status for the lists this picker shows.
     fn status(&self) -> Option<CatalogStatus> {
         let availability = crate::availability::AgentAvailability::shared();
         Some(
@@ -1301,7 +1143,7 @@ impl ModelSource for ProfileModels {
 }
 
 impl ModelSource for ModelCatalog {
-    /// The picker's rows: agents that are not ready are left out, cached models or not.
+    /// Returns the picker's rows, leaving out agents that are not ready.
     fn models(&self) -> Vec<CatalogModel> {
         let availability = crate::availability::AgentAvailability::shared();
         only_ready(ModelCatalog::models(self), |d| availability.is_ready(d))
@@ -1315,7 +1157,7 @@ impl ModelSource for ModelCatalog {
         ModelCatalog::disconnect(self, id);
     }
 
-    /// The footer covers the agents the picker shows (the ready ones).
+    /// Returns the footer status for the agents the picker shows.
     fn status(&self) -> Option<CatalogStatus> {
         let availability = crate::availability::AgentAvailability::shared();
         Some(self.status_of(|d| availability.is_ready(d)))
@@ -1401,11 +1243,9 @@ mod tests {
         cat.set(Driver::Claude, vec![model(Driver::Claude, "opus")]);
         assert!(cat.is_fresh(Driver::Claude));
         assert!(!cat.is_fresh(Driver::Agy));
-        // The same list read back from the cache is known but not fresh.
         let again = ModelCatalog::with_cache(Some(path));
         assert_eq!(again.models_of(Driver::Claude).len(), 1);
         assert!(!again.is_fresh(Driver::Claude));
-        // Fetching the same list again makes it fresh, and tells the listeners once.
         let hits = Rc::new(Cell::new(0));
         let h = hits.clone();
         again.connect_changed(move || h.set(h.get() + 1));
@@ -1413,10 +1253,8 @@ mod tests {
         again.set(Driver::Claude, vec![model(Driver::Claude, "opus")]);
         assert!(again.is_fresh(Driver::Claude));
         assert_eq!(hits.get(), 1);
-        // A failed (empty) fetch changes nothing.
         again.set(Driver::Agy, vec![]);
         assert!(!again.is_fresh(Driver::Agy));
-        // A finished fetch settles the wait even when it failed, without making the list fresh.
         assert!(!again.is_settled(Driver::Agy));
         again.mark_attempted(Driver::Agy);
         assert!(again.is_settled(Driver::Agy));
@@ -1436,7 +1274,6 @@ mod tests {
             p(None, Some("/home/u")),
             expect("/home/u/.cache/agent-terminal/models.json")
         );
-        // Relative or empty XDG values are ignored.
         assert_eq!(
             p(Some("rel"), Some("/home/u")),
             expect("/home/u/.cache/agent-terminal/models.json")
@@ -1492,8 +1329,7 @@ mod tests {
         assert_eq!(decode_cache("{}"), CacheFile::default());
     }
 
-    /// A cache from before lists were keyed by environment file keeps its vendors' lists, and
-    /// drops every list a model server gave, which may have been read with another profile's key.
+    /// Checks that an older cache's server lists are dropped and its vendor lists kept.
     #[test]
     fn an_older_caches_server_lists_are_dropped_and_its_vendor_lists_kept() {
         let old = serde_json::json!({
@@ -1507,7 +1343,6 @@ mod tests {
                 "models": [model(Driver::Codex, "qwen3-coder")],
                 "read_at": 1_700_000_200,
             }, {
-                // Claude's own is on a server: a vendor profile's list of its vendor.
                 "driver": "claude",
                 "source": null,
                 "models": [model(Driver::Claude, "opus")],
@@ -1525,8 +1360,7 @@ mod tests {
         assert_eq!(file.read_at.codex, Some(1_700_000_100));
     }
 
-    /// Two profiles on one server with one key variable read from different environment files
-    /// may hold different keys: each sees the list read with its own.
+    /// Checks that a server read with another env file is another list.
     #[test]
     fn a_server_read_with_another_env_file_is_another_list() {
         let gateway = agent_core::provider::ModelProvider {
@@ -1541,7 +1375,6 @@ mod tests {
         let work = ServerSource::of(&profile(Some("/p/work.env")), Driver::Codex).unwrap();
         let home = ServerSource::of(&profile(Some("/p/home.env")), Driver::Codex).unwrap();
         assert_ne!(work, home);
-        // A blank file is none.
         assert_eq!(
             ServerSource::of(&profile(Some("  ")), Driver::Codex),
             ServerSource::of(&profile(None), Driver::Codex)
@@ -1571,9 +1404,7 @@ mod tests {
         assert!(!cat.is_fresh_for(Driver::Codex, Some(&home)));
     }
 
-    /// Regression: the newest-write guard was shared by every file, so a newer write of another
-    /// cache (a parallel test's) dropped this one, and the beta build's gate failed on a cache
-    /// missing its last list. An older write is skipped only for the same file.
+    /// Checks that an older write is skipped only for the same file.
     #[test]
     fn an_older_write_is_skipped_only_for_the_same_file() {
         let dir = tempfile::tempdir().unwrap();
@@ -1604,25 +1435,21 @@ mod tests {
         cat.set(Driver::Claude, vec![model(Driver::Claude, "opus")]);
         cat.set(Driver::Codex, vec![model(Driver::Codex, "gpt")]);
         assert_eq!(hits.get(), 3);
-        // Unchanged and empty (failed) lists neither notify nor clobber.
         cat.set(Driver::Agy, vec![model(Driver::Agy, "g")]);
         cat.set(Driver::Agy, vec![]);
         assert_eq!(hits.get(), 3);
         let ids: Vec<_> = cat.models().into_iter().map(|m| m.id).collect();
         assert_eq!(ids, ["opus", "g", "gpt"], "Claude first, Codex last");
 
-        // The cache is private (the shared helper is tested in agent-kit).
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
 
-        // A fresh catalog is populated from the file straight away.
         let again = ModelCatalog::with_cache(Some(path));
         let ids: Vec<_> = again.models().into_iter().map(|m| m.id).collect();
         assert_eq!(ids, ["opus", "g", "gpt"]);
     }
 
-    /// A model server that lists nothing (or cannot be reached) leaves nothing pickable from the
-    /// list before it (the vendor's), on disk too, and no model is judged retired against it.
+    /// Checks that a model server listing nothing drops the list before it.
     #[test]
     fn a_model_server_that_lists_nothing_drops_the_list_before_it() {
         let dir = tempfile::tempdir().unwrap();
@@ -1641,13 +1468,11 @@ mod tests {
         assert!(ModelCatalog::with_cache(Some(path))
             .models_of(Driver::Claude)
             .is_empty());
-        // Already empty: nothing to say.
         cat.clear_unlisted(Driver::Claude);
         assert_eq!(hits.get(), 1);
     }
 
-    /// An agent moved to a model server (or another one, or back) drops the list read from its
-    /// old source at once, on disk too, and a fetch answered for the old source is not applied.
+    /// Checks that a list from another source is dropped when the agent moves.
     #[test]
     fn a_list_from_another_source_is_dropped_when_the_agent_moves() {
         use agent_core::provider::{ModelProvider, ProviderKind};
@@ -1659,7 +1484,6 @@ mod tests {
         cat.adopt_sources(&vendor);
         cat.set(Driver::Claude, vec![model(Driver::Claude, "opus")]);
         assert!(cat.is_fresh(Driver::Claude));
-        // Unchanged source: the list stays.
         cat.adopt_sources(&vendor);
         assert_eq!(cat.models_of(Driver::Claude).len(), 1);
 
@@ -1677,18 +1501,16 @@ mod tests {
         );
         assert_eq!(cat.source(Driver::Claude), Some(ollama.clone()));
         assert!(cat.is_due(Driver::Claude, NOW, MODEL_TTL));
-        // A restart remembers where the (now server's) list came from.
         cat.set(Driver::Claude, vec![model(Driver::Claude, "qwen3.5:9b")]);
         let again = ModelCatalog::with_cache(Some(path));
         assert_eq!(again.source(Driver::Claude), Some(ollama));
         assert_eq!(again.models_of(Driver::Claude).len(), 1);
-        // Back on the vendor: the server's list goes.
         again.adopt_sources(&vendor);
         assert!(again.models_of(Driver::Claude).is_empty());
         assert_eq!(again.source(Driver::Claude), None);
     }
 
-    /// Another profile's use of `source` for `driver` (no key, a blank target).
+    /// Builds another profile's use of `source` for `driver`.
     fn other(driver: Driver, source: Option<ServerSource>) -> crate::probe::OtherSource {
         crate::probe::OtherSource {
             driver,
@@ -1698,9 +1520,7 @@ mod tests {
         }
     }
 
-    /// A second profile of an agent on another source (a server, or the vendor while the agent's
-    /// own is on a server) gets that source's list: kept apart, persisted, fresh only once fetched
-    /// in this run, dropped when no profile uses it, and never set by a superseded answer.
+    /// Checks that another profile's source has its own list.
     #[test]
     fn another_profiles_source_has_its_own_list() {
         use agent_core::provider::{ModelProvider, ProviderKind};
@@ -1717,7 +1537,6 @@ mod tests {
         cat.set(Driver::Claude, vec![model(Driver::Claude, "opus")]);
         assert!(cat.has_untried_other(&targets, Driver::Claude));
 
-        // Nothing read for the server yet: no list, not fresh.
         assert!(cat.models_for(Driver::Claude, Some(&ollama)).is_empty());
         assert!(!cat.is_fresh_for(Driver::Claude, Some(&ollama)));
         cat.land_other(
@@ -1731,14 +1550,12 @@ mod tests {
             ["qwen3-coder"]
         );
         assert!(cat.is_fresh_for(Driver::Claude, Some(&ollama)));
-        // The agent's own list is untouched, and each profile sees its own.
         assert_eq!(ids(cat.models_for(Driver::Claude, None)), ["opus"]);
         assert_eq!(
             ids(cat.models_with(|d| (d == Driver::Claude).then(|| ollama.clone()))),
             ["qwen3-coder"]
         );
         assert_eq!(ids(cat.models_with(|_| None)), ["opus"]);
-        // A source no profile asked for is never set, and has no list.
         cat.land_other(
             Driver::Claude,
             Some(lm.clone()),
@@ -1746,7 +1563,6 @@ mod tests {
         );
         assert!(cat.models_for(Driver::Claude, Some(&lm)).is_empty());
 
-        // Persisted, but not fresh after a restart.
         let again = ModelCatalog::with_cache(Some(path));
         assert_eq!(
             ids(again.models_for(Driver::Claude, Some(&ollama))),
@@ -1754,12 +1570,10 @@ mod tests {
         );
         assert!(!again.is_fresh_for(Driver::Claude, Some(&ollama)));
 
-        // A failed fetch leaves no list to pick from.
         cat.land_other(Driver::Claude, Some(ollama.clone()), None);
         assert!(cat.models_for(Driver::Claude, Some(&ollama)).is_empty());
         assert!(!cat.is_fresh_for(Driver::Claude, Some(&ollama)));
 
-        // No profile uses the server now: its list goes.
         cat.land_other(
             Driver::Claude,
             Some(ollama.clone()),
@@ -1772,8 +1586,7 @@ mod tests {
         assert!(!cat.has_untried_other(&without, Driver::Claude));
     }
 
-    /// A picker group with no models says why: not read yet, answered with no usable model, or
-    /// not reachable; and each server's group lists that server's models.
+    /// Checks that each source's group has its own models and says why one is empty.
     #[test]
     fn each_sources_group_has_its_own_models_and_says_why_one_is_empty() {
         use agent_core::catalog::SourceState;
@@ -1837,7 +1650,6 @@ mod tests {
         assert_eq!(groups[2].state, SourceState::Unreachable);
         assert!(picker_groups(&cat, vec![spec(&desk, "Desk")], |_| false).is_empty());
 
-        // An answer with nothing to chat with is not a failure.
         cat.land_other(Driver::Local, Some(nas.clone()), Some(Vec::new()));
         assert_eq!(state(&nas), SourceState::NoChatModel);
         cat.land_fetch(Driver::Local, Vec::new());
@@ -1850,8 +1662,7 @@ mod tests {
         assert_eq!(state(&nas), SourceState::Unreachable);
     }
 
-    /// An unchanged refresh of another profile's list still moves its stored time, once it is
-    /// MODEL_PICKER_AGE behind, so a restart does not show an older read than the last.
+    /// Checks that an unchanged other list keeps its read time on disk.
     #[test]
     fn an_unchanged_other_list_keeps_its_read_time_on_disk() {
         let ollama = ServerSource::from(agent_core::provider::ModelProvider::new(
@@ -1867,7 +1678,6 @@ mod tests {
         cat.adopt_sources(&targets);
         let list = || Some(vec![model(Driver::Claude, "qwen3-coder")]);
         cat.land_other(Driver::Claude, Some(ollama.clone()), list());
-        // As if that write were long ago, and the list unchanged since.
         let old = now_epoch() - MODEL_PICKER_AGE - 10;
         for o in cat.others.borrow_mut().iter_mut() {
             o.read_at = Some(old);
@@ -1906,7 +1716,6 @@ mod tests {
         let ids = |m: Vec<CatalogModel>| m.into_iter().map(|m| m.id).collect::<Vec<_>>();
         assert_eq!(ids(ModelSource::models(&*local)), ["qwen3-coder"]);
         assert_eq!(ids(ModelSource::models(&*cloud)), ["opus"]);
-        // Each footer speaks of the list under it: the server's failing leaves the cloud fine.
         let status = |s: &Rc<ProfileModels>| ModelSource::status(&**s).unwrap();
         assert!(!status(&local).failed && status(&local).read_at.is_some());
         cat.land_other(Driver::Claude, Some(ollama), None);
@@ -1932,7 +1741,6 @@ mod tests {
             ("qwen3.5:9b", Some("Ollama"))
         );
         assert!(models[0].efforts.is_empty());
-        // The Local agent is offered only what it can chat with, and told which cannot use tools.
         let infos = || {
             vec![
                 ModelInfo {
@@ -1962,8 +1770,6 @@ mod tests {
         assert_eq!(local[1].description.as_deref(), Some(NO_TOOLS));
         assert!(cannot_call_tools(&local[1]));
         assert!(!cannot_call_tools(&local[0]));
-        // The fact, never its wording: a model described otherwise is still known not to call
-        // tools, and one merely described so is not.
         let reworded = agent_core::catalog::CatalogModel {
             description: Some("No tools.".into()),
             ..local[1].clone()
@@ -1980,7 +1786,7 @@ mod tests {
 
     const NOW: i64 = 1_800_000_000;
 
-    /// A catalog whose Claude list was fetched (in this run) at `at`.
+    /// Builds a catalog whose Claude list was fetched at `at`.
     fn fetched_at(at: i64) -> ModelCatalog {
         let cat = ModelCatalog::with_cache(None);
         cat.set_at(Driver::Claude, vec![model(Driver::Claude, "opus")], at);
@@ -1991,18 +1797,14 @@ mod tests {
     #[test]
     fn a_list_is_due_once_per_run_then_by_its_clock() {
         let cat = ModelCatalog::with_cache(None);
-        // Never fetched in this run: due (the start-up round).
         assert!(cat.is_due(Driver::Claude, NOW, MODEL_TTL));
         let cat = fetched_at(NOW);
         assert!(!cat.is_due(Driver::Claude, NOW + 60, MODEL_TTL), "fresh");
         assert!(!cat.is_due(Driver::Claude, NOW + MODEL_TTL - DUE_SLACK - 1, MODEL_TTL));
         assert!(cat.is_due(Driver::Claude, NOW + MODEL_TTL, MODEL_TTL));
-        // The picker's shorter age.
         assert!(!cat.is_due(Driver::Claude, NOW + 60, MODEL_PICKER_AGE));
         assert!(cat.is_due(Driver::Claude, NOW + MODEL_PICKER_AGE, MODEL_PICKER_AGE));
-        // A timestamp in the future (the clock moved back) is due.
         assert!(cat.is_due(Driver::Claude, NOW - 3600, MODEL_TTL));
-        // Back from missing: due whatever the clock says, until a fetch starts.
         cat.mark_due(Driver::Claude);
         assert!(cat.is_due(Driver::Claude, NOW + 60, MODEL_TTL));
     }
@@ -2010,7 +1812,6 @@ mod tests {
     #[test]
     fn a_failed_fetch_restarts_the_clock_but_keeps_the_list_and_says_so() {
         let cat = fetched_at(NOW);
-        // A failed fetch at NOW + TTL: not retried on the next check, and the list stays.
         cat.set_at(Driver::Claude, vec![], NOW + MODEL_TTL);
         cat.mark_attempted_at(Driver::Claude, NOW + MODEL_TTL);
         assert!(!cat.is_due(Driver::Claude, NOW + MODEL_TTL + 60, MODEL_TTL));
@@ -2018,12 +1819,10 @@ mod tests {
         let st = cat.status_of(|d| d == Driver::Claude);
         assert!(st.failed);
         assert_eq!(st.read_at, Some(NOW), "age counts from the last success");
-        // An empty list is retried after the picker's age, not the full TTL.
         let empty = ModelCatalog::with_cache(None);
         empty.mark_attempted_at(Driver::Agy, NOW);
         assert!(!empty.is_due(Driver::Agy, NOW + 60, MODEL_TTL));
         assert!(empty.is_due(Driver::Agy, NOW + MODEL_PICKER_AGE, MODEL_TTL));
-        // The next success clears the failure.
         cat.set_at(
             Driver::Claude,
             vec![model(Driver::Claude, "opus")],
@@ -2036,7 +1835,6 @@ mod tests {
     fn an_old_cache_without_times_reads_as_expired_and_due() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("models.json");
-        // The format before read times were stored.
         let old = serde_json::json!({ "claude": [model(Driver::Claude, "opus")] });
         std::fs::write(&path, old.to_string()).unwrap();
         let cat = ModelCatalog::with_cache(Some(path));
@@ -2060,7 +1858,6 @@ mod tests {
         let path = dir.path().join("models.json");
         let cat = ModelCatalog::with_cache(Some(path.clone()));
         cat.set_at(Driver::Claude, vec![model(Driver::Claude, "opus")], NOW);
-        // The same list again an hour later: unchanged, but its time is saved.
         cat.set_at(
             Driver::Claude,
             vec![model(Driver::Claude, "opus")],
@@ -2072,7 +1869,6 @@ mod tests {
             Some(NOW + 3600)
         );
         assert!(!again.is_fresh(Driver::Claude), "cached is not this run");
-        // The oldest shown list sets the footer's age.
         again.set_at(Driver::Codex, vec![model(Driver::Codex, "gpt")], NOW + 7200);
         assert_eq!(
             again
@@ -2080,7 +1876,6 @@ mod tests {
                 .read_at,
             Some(NOW + 3600)
         );
-        // A shown agent with no list at all was not read: the footer cannot say "Updated".
         assert_eq!(again.status_of(|_| true).read_at, None);
     }
 
@@ -2093,14 +1888,11 @@ mod tests {
         let opus = || vec![model(Driver::Claude, "opus")];
         cat.set_at(Driver::Claude, opus(), NOW);
         assert_eq!(stored().get(Driver::Claude), Some(NOW));
-        // Refetched a few minutes later, unchanged: not written again.
         cat.set_at(Driver::Claude, opus(), NOW + 300);
         assert_eq!(stored().get(Driver::Claude), Some(NOW));
         assert_eq!(cat.read_at.get().get(Driver::Claude), Some(NOW + 300));
-        // Far enough on, the time is saved.
         cat.set_at(Driver::Claude, opus(), NOW + MODEL_PICKER_AGE);
         assert_eq!(stored().get(Driver::Claude), Some(NOW + MODEL_PICKER_AGE));
-        // A changed list is always written.
         cat.set_at(
             Driver::Claude,
             vec![model(Driver::Claude, "sonnet")],
@@ -2123,7 +1915,6 @@ mod tests {
                 .unwrap_or(0)
         };
         in_loop(|ctx| {
-            // One fetch alone, to learn how many processes a probe starts.
             let once = Rc::new(ModelCatalog::with_cache(None));
             once.refresh(&targets);
             assert!(pump_until(ctx, 15, || !once.refreshing.get()));
@@ -2134,7 +1925,6 @@ mod tests {
             let cat = Rc::new(ModelCatalog::with_cache(None));
             cat.refresh(&targets);
             assert!(cat.refreshing.get());
-            // Settings changed the agent meanwhile: not dropped, queued.
             cat.refresh(&targets);
             assert!(
                 pump_until(ctx, 15, || starts() >= 2 * per_fetch),
@@ -2146,7 +1936,7 @@ mod tests {
         });
     }
 
-    /// A fake `claude` that leaves a mark each time it is started.
+    /// Builds a fake `claude` that leaves a mark each time it starts.
     fn marking_claude(dir: &std::path::Path) -> (ProbeTargets, std::path::PathBuf) {
         let (target, mark) = crate::probe::fixtures::marking_target(dir);
         (ProbeTargets::new(vec![(Driver::Claude, target)]), mark)
@@ -2159,12 +1949,10 @@ mod tests {
         let (targets, mark) = marking_claude(dir.path());
         in_loop(|ctx| {
             let cat = Rc::new(fetched_at(NOW));
-            // Focus a minute later: the list is fresh, so nothing is spawned.
             cat.refresh_if_due(&targets, NOW + 60);
             assert!(!cat.refreshing.get(), "no fetch started");
             pump_until(ctx, 1, || false);
             assert!(!mark.exists(), "focus with fresh data spawned an agent");
-            // An hour later it is due: the probe runs (and fails: the list stays).
             cat.refresh_if_due(&targets, NOW + MODEL_TTL);
             assert!(cat.refreshing.get());
             assert!(pump_until(ctx, 15, || !cat.refreshing.get()));
@@ -2174,8 +1962,7 @@ mod tests {
         });
     }
 
-    /// The vendor's list for another profile (the agent's own is on a server) is probed with
-    /// that profile's own binary and environment, never the agent's own profile's.
+    /// Checks that another profile's vendor list is probed as that profile.
     #[test]
     fn another_profiles_vendor_list_is_probed_as_that_profile() {
         use crate::testutil::{in_loop, pump_until};
@@ -2219,15 +2006,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let (targets, mark) = marking_claude(dir.path());
         in_loop(|ctx| {
-            // Already fetched this run: startup alone is due even on the old code. The list
-            // is due only by the picker's shorter age while scan targets are unavailable.
             let now = now_epoch();
             let cat = Rc::new(fetched_at(now - MODEL_PICKER_AGE));
             cat.refresh_for_picker(false, now);
             cat.refresh_if_due(&ProbeTargets::default(), now);
             assert!(!cat.refreshing.get());
             assert!(!mark.exists());
-            // A refresh already running must not consume a request it cannot honour yet.
             cat.refreshing.set(true);
             cat.refresh_if_due(&targets, now);
             assert_eq!(cat.picker_wanted.get(), Some(false));
@@ -2261,7 +2045,6 @@ mod tests {
             let now = now_epoch();
             let cat = Rc::new(fetched_at(now));
             cat.refresh_for_picker(true, now);
-            // Opening again must not downgrade the pending Refresh button to an age check.
             cat.refresh_for_picker(false, now);
             assert_eq!(cat.picker_wanted.get(), Some(true));
             cat.refresh_if_due(&ProbeTargets::default(), now);

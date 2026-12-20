@@ -1,48 +1,29 @@
-//! Two to four transcripts read side by side, with no GTK and no I/O: what the compare window
-//! draws. It knows nothing of how the transcripts came to be (two forks of one thread, or one
-//! prompt sent to several agents): each column is a list of [`Entry`]s, already sliced to the
-//! part worth comparing and already scrubbed by the store.
-//!
-//! Columns are lined up by turn ([`table`]): a turn is a prompt and everything up to the next
-//! one, so row *k* holds the *k*-th turn of every column. Entries before a column's first
-//! prompt (a turn that was still running where the comparison starts) make an [`RowKind::Earlier`]
-//! row of their own, first.
-
 use std::borrow::Cow;
 
 use crate::text::truncate_bytes;
 
-/// Fewest columns a comparison has.
 pub const MIN_COLUMNS: usize = 2;
-/// Most columns a comparison has.
 pub const MAX_COLUMNS: usize = 4;
-/// Most rows [`table`] lays out (the first ones); the rest are counted in [`Table::more`].
 pub const MAX_ROWS: usize = 100;
-/// Most bytes of one entry's text shown ([`clip`]).
 pub const MAX_ENTRY_BYTES: usize = 16 * 1024;
 
-/// One column of a comparison, as read from the store: a thread and the sequence number after
-/// which its items are shown (0: all of them).
+/// One column of a comparison.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Side {
     pub thread: String,
     pub after: i64,
 }
 
-/// What an [`Entry`] is.
+/// The role of an [`Entry`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Role {
-    /// The user's message: it starts a turn.
     Prompt,
-    /// The agent's reply text.
     Reply,
-    /// A tool call, by its title (`Run cargo test`, `Edit src/lib.rs`).
     Tool,
 }
 
 impl Role {
-    /// The role of a folded transcript item (`user`, `assistant`, `tool`); `None` for anything
-    /// else (inherited context, notices), which a comparison leaves out.
+    /// The role of a folded transcript item.
     pub fn of(role: &str) -> Option<Self> {
         match role {
             "user" => Some(Self::Prompt),
@@ -53,20 +34,17 @@ impl Role {
     }
 }
 
-/// One item of a column: a prompt, a reply or a tool call.
+/// One item of a column.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Entry {
     pub role: Role,
-    /// The message's text; for a tool, its title.
     pub text: String,
-    /// `open`, `completed`, `failed`, `declined` or `interrupted`.
     pub status: String,
-    /// The sequence number of the stored event the item began at.
     pub seq: i64,
 }
 
 impl Entry {
-    /// The item ended without doing what it set out to.
+    /// Returns whether the item ended in failure.
     pub fn failed(&self) -> bool {
         matches!(self.status.as_str(), "failed" | "declined" | "interrupted")
     }
@@ -82,8 +60,7 @@ pub fn valid_columns(n: usize) -> bool {
     (MIN_COLUMNS..=MAX_COLUMNS).contains(&n)
 }
 
-/// `entries` split into what came before the first prompt (empty when it starts with one) and
-/// its turns, each starting at a prompt.
+/// Splits `entries` into what came before the first prompt and its turns.
 pub fn turns(entries: &[Entry]) -> (&[Entry], Vec<&[Entry]>) {
     let first = entries
         .iter()
@@ -107,14 +84,12 @@ pub fn turns(entries: &[Entry]) -> (&[Entry], Vec<&[Entry]>) {
 /// What a [`Row`] holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RowKind {
-    /// What came before the first prompt of a column.
     Earlier,
-    /// The turn of that number in every column, from 1.
     Turn(usize),
 }
 
 impl RowKind {
-    /// The row's heading.
+    /// Returns the row's heading.
     pub fn label(self) -> String {
         match self {
             Self::Earlier => "Before the first message".to_owned(),
@@ -123,24 +98,21 @@ impl RowKind {
     }
 }
 
-/// One row of a comparison: a cell per column, empty where that column has no such turn.
+/// One row of a comparison.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row<'a> {
     pub kind: RowKind,
     pub cells: Vec<&'a [Entry]>,
 }
 
-/// The rows of a comparison ([`table`]).
+/// The rows of a comparison.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Table<'a> {
     pub rows: Vec<Row<'a>>,
-    /// Rows past [`MAX_ROWS`], not laid out.
     pub more: usize,
 }
 
-/// `columns` lined up by turn: an [`RowKind::Earlier`] row when any column has entries before
-/// its first prompt, then one row per turn, as many as the longest column has. At most
-/// [`MAX_ROWS`] rows; the others are counted.
+/// Lines `columns` up by turn.
 pub fn table(columns: &[Vec<Entry>]) -> Table<'_> {
     let split: Vec<(&[Entry], Vec<&[Entry]>)> = columns.iter().map(|c| turns(c)).collect();
     let mut rows = Vec::new();
@@ -171,13 +143,11 @@ pub struct Totals {
     pub prompts: usize,
     pub replies: usize,
     pub tools: usize,
-    /// Tool calls that failed, were declined or were interrupted.
     pub failed_tools: usize,
-    /// Something is still running (an item not finished).
     pub running: bool,
 }
 
-/// `entries`, counted.
+/// Counts what `entries` holds.
 pub fn totals(entries: &[Entry]) -> Totals {
     let mut t = Totals::default();
     for e in entries {
@@ -200,8 +170,7 @@ fn count(n: usize, one: &str, many: &str) -> String {
     format!("{n} {}", if n == 1 { one } else { many })
 }
 
-/// A column's one-line summary: "2 messages · 3 replies · 5 tool calls (1 failed)", "still
-/// running" when it is, and "Nothing yet" for an empty column.
+/// Returns a column's one-line summary.
 pub fn summary(t: &Totals) -> String {
     if *t == Totals::default() {
         return "Nothing yet".to_owned();
@@ -222,8 +191,7 @@ pub fn summary(t: &Totals) -> String {
     out
 }
 
-/// `text` as shown: at most [`MAX_ENTRY_BYTES`], cut at a character boundary, saying how much
-/// was left out.
+/// Cuts `text` to the length shown.
 pub fn clip(text: &str) -> Cow<'_, str> {
     if text.len() <= MAX_ENTRY_BYTES {
         return Cow::Borrowed(text);

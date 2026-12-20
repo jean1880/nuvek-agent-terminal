@@ -1,9 +1,3 @@
-//! A bounded, multiplexed client of the app's delegation socket: the stdio bridge's
-//! (`agent-terminal --cross-agent-mcp`) and the Local runner's own. A dropped request releases
-//! its supervisor wait via `CancelOnDrop`; it never retries a mutation after losing the
-//! transport.
-//!
-//! Nothing it holds (the capability above all) is logged or printed.
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -28,15 +22,13 @@ pub fn unavailable(reason: &str) -> ToolError {
     ToolError::new(ErrorCode::RuntimeUnavailable, reason)
 }
 
-// Deliberately no Debug: this holds the capability for the single reconnect.
 pub struct Config {
     endpoint: PathBuf,
     hello: Hello,
 }
 
 impl Config {
-    /// A client of `endpoint` that presents `cap` for app instance `instance`, as process
-    /// `pid` running this build.
+    /// A client of `endpoint` that presents `cap` for app instance `instance`.
     pub fn new(endpoint: PathBuf, instance: InstanceNonce, cap: CapabilityToken, pid: u32) -> Self {
         Self {
             endpoint,
@@ -63,7 +55,7 @@ enum State {
     Degraded(ToolError),
 }
 
-/// Where a client stands, for a caller that cannot await (the Local runner's offers).
+/// Where a client stands, for a caller that cannot await.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Status {
     Connecting,
@@ -86,8 +78,7 @@ pub struct Client {
 }
 
 impl Client {
-    /// Starts the connection actor on the current tokio runtime. `started` opens the welcome
-    /// deadline.
+    /// Starts the connection actor on the current tokio runtime.
     pub fn start(config: Result<Config, ToolError>, started: Instant) -> Self {
         let (commands, receiver) = mpsc::channel(COMMAND_QUEUE);
         let (state_tx, state) = watch::channel(State::Connecting);
@@ -110,7 +101,7 @@ impl Client {
         self.next.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Where it stands now, without waiting.
+    /// Returns the connection's current status.
     pub fn status(&self) -> Status {
         match self.state.borrow().clone() {
             State::Connecting => Status::Connecting,
@@ -134,8 +125,6 @@ impl Client {
     }
 
     pub async fn call(&self, call: Call) -> Result<CallOutcome, ToolError> {
-        // Tokio timers cannot schedule arbitrarily far into the future; waits longer than a year
-        // rely on the supervisor's own timer and cancel-on-drop rather than a local timer.
         const MAX_CLIENT_TIMEOUT_MS: u64 = 365 * 24 * 3600 * 1000;
         let timeout_ms = call.timeout_ms;
         let run = async {
@@ -153,7 +142,6 @@ impl Client {
                 armed: true,
             };
             let outcome = result.await.map_err(|_| lost());
-            // Answered: there is nothing left to cancel.
             cancel.armed = false;
             outcome?
         };
@@ -172,8 +160,7 @@ impl Client {
     }
 }
 
-/// Cancels its call at the supervisor when the wait for it is dropped before the answer came
-/// (a deadline, the caller giving up); disarmed once answered.
+/// Cancels its call at the supervisor when the wait for it is dropped before.
 struct CancelOnDrop {
     id: u64,
     commands: mpsc::Sender<Command>,
@@ -185,8 +172,6 @@ impl Drop for CancelOnDrop {
         if !self.armed {
             return;
         }
-        // At most four calls are admitted; the bounded 16-entry queue has room for their
-        // cancellation notices even while a frame write is in progress.
         let _ = self.commands.try_send(Command::Cancel(self.id));
     }
 }
@@ -241,11 +226,8 @@ async fn actor(
             }
         };
         state.send_replace(State::Ready);
-        // Agy's capability is single use: spent by this hello, it can never
-        // authenticate again, so a reconnect would only present a used credential to be refused.
         let single_use = welcome.principal.driver == agent_core::adapter::Driver::Agy;
         let max_inflight = (welcome.limits.max_inflight as usize).min(MAX_INFLIGHT);
-        // Checked by `connect`: within MAX_FRAME.
         let max_frame = welcome.limits.max_frame as usize;
         let (mut reader, mut writer) = socket.into_split();
         let (incoming_tx, mut incoming) = mpsc::channel(1);
@@ -290,7 +272,6 @@ async fn actor(
                         if let Some(reply) = pending.remove(&result.id) {
                             let _ = reply.send(Ok(result.outcome));
                         } else {
-                            // A result for an unrecognised id is a protocol violation.
                             break;
                         }
                     }
@@ -321,8 +302,6 @@ async fn actor(
             )));
             return;
         }
-        // One reconnect, counted here only: the supervisor does not count them (it allows one
-        // live connection per token, and a Local one only from its runner's own process).
         if reconnect_used {
             state.send_replace(State::Degraded(unavailable(
                 "the delegation connection was lost after its one reconnect",
@@ -335,10 +314,9 @@ async fn actor(
     }
 }
 
-/// The length prefix of a frame.
 const LENGTH_BYTES: usize = 4;
 
-/// One frame of at most `max_frame` bytes: [`MAX_FRAME`] until the welcome names the limit.
+/// One frame of at most `max_frame` bytes.
 async fn read_frame(
     reader: &mut (impl AsyncRead + Unpin),
     max_frame: usize,
@@ -368,8 +346,7 @@ async fn write_frame(
         .map_err(|_| lost())
 }
 
-/// A [`Client`] on a runtime thread of its own, for a synchronous caller (the Local runner).
-/// Dropping it ends the connection.
+/// A [`Client`] on a runtime thread of its own, for a synchronous caller.
 pub struct Blocking {
     handle: tokio::runtime::Handle,
     shutdown: Option<oneshot::Sender<()>>,
@@ -380,7 +357,6 @@ pub struct Blocking {
 /// How a blocking call ended.
 pub enum Waited {
     Done(Result<CallOutcome, ToolError>),
-    /// `stop` said to stop first; the call was dropped, so the supervisor was told to cancel it.
     Stopped,
 }
 
@@ -427,8 +403,7 @@ impl Blocking {
         self.client.status()
     }
 
-    /// Waits until the connection is ready or has failed, at most `limit`, on the client's own
-    /// state channel.
+    /// Waits until the connection is ready or has failed, at most `limit`.
     pub fn wait_ready(&self, limit: Duration) -> Status {
         let (tx, rx) = std::sync::mpsc::channel();
         let client = self.client.clone();
@@ -444,9 +419,7 @@ impl Blocking {
         self.client.next_id()
     }
 
-    /// Runs `call`: its answer ends the wait at once, and `stop` is looked at every 20 ms
-    /// until then. A stop drops the call, which cancels it at the supervisor (accepted
-    /// mutations are unchanged).
+    /// Runs `call`.
     pub fn call(&self, call: Call, stop: &mut dyn FnMut() -> bool) -> Waited {
         let (tx, rx) = std::sync::mpsc::channel();
         let client = self.client.clone();
@@ -474,7 +447,6 @@ impl Drop for Blocking {
         if let Some(shutdown) = self.shutdown.take() {
             let _ = shutdown.send(());
         }
-        // The runtime's shutdown is bounded (200 ms), so this join is too.
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }

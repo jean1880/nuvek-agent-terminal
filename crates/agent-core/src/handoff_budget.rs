@@ -1,51 +1,19 @@
-//! Budgeted transcript handoff into a new agent session.
-//!
-//! Port of T3 Code (MIT, see `THIRD_PARTY.md`) `ContextHandoffBudget.ts` (`handoffBudget`,
-//! `selectHistory`, `historyCost`, `renderHistory`, `handoffCoverage`) and
-//! `providerMessageWithContextHandoff` from `ContextHandoffService.ts`.
-//!
-//! Everything returned for injection into another agent goes through
-//! [`redact`](crate::redact::redact): a handoff replays old command output, and that is exactly
-//! where credentials hide. The caller's own `user_text` is the exception: it is the user's live
-//! prompt and is passed through verbatim.
-//!
-//! The history lands inside the new agent's *user* turn, so text from it must not be able to pass
-//! for the user. Every item is fenced between `<<<HANDOFF-{fence} BEGIN …>>>` and
-//! `<<<HANDOFF-{fence} END>>>`, where the fence is a random marker the caller draws per handoff
-//! (this crate does no I/O), and only the text after `User message (HANDOFF-{fence}):` is the
-//! user's. Lines inside an item that could pass for a fence or a header are escaped, tool output
-//! is capped, and a web page carries its title only: fetched content is the classic injection.
-//!
-//! Differences from T3: no wire-format (`historyResponseItems`) cost, since we only inject text;
-//! history rows carry no thread, run or provider-thread ids; the coverage text does not point at
-//! a thread-read tool, which we do not have.
-
 use serde::{Deserialize, Serialize};
 
 use crate::redact::redact;
 
-/// Default cap on imported history, in budget units (one per UTF-8 byte).
 pub const DEFAULT_HANDOFF_TOKEN_CAP: usize = 16_000;
-/// Hard ceiling on imported history, independent of attachments and the current text.
 const HANDOFF_BYTE_CAP: usize = 64_000;
-/// Floor for a configured cap.
 const MIN_TOKEN_CAP: usize = 1_024;
-/// Window assumed when neither the model nor the agent reports one.
 const UNKNOWN_WINDOW: usize = 128_000;
-/// Room kept for tools, instructions and later work, at least this much.
 const RESERVE_FLOOR: usize = 16_000;
-/// Slack added to every history cost for wrapper text.
 const COST_SLACK: usize = 256;
-/// JSON-escaped separator (`\n\n`) plus slack charged per rendered message.
 const MESSAGE_OVERHEAD: usize = 4;
-/// Lines of one tool item's output carried: half from the start, half from the end.
 const TOOL_LINE_CAP: usize = 40;
-/// Bytes of one tool item's output carried, after the line cap.
 const TOOL_BYTE_CAP: usize = 4_096;
-/// Shortest fence accepted: shorter is guessable.
 const MIN_FENCE_LEN: usize = 16;
 
-/// Clamps a configured token cap to `[1024, 64000]` (T3 `handoffTokenCapConfig`).
+/// Clamps a configured token cap to its allowed range.
 pub fn clamp_token_cap(value: usize) -> usize {
     value.clamp(MIN_TOKEN_CAP, HANDOFF_BYTE_CAP)
 }
@@ -56,10 +24,7 @@ pub fn clamp_token_cap(value: usize) -> usize {
 pub enum Role {
     User,
     Assistant,
-    /// A tool's output (a command, a file read, a web page): untrusted data, capped when carried.
     Tool,
-    /// The context a thread was created with (a fork's or a compaction's handoff): an earlier
-    /// handoff's rendered history, carried as one item inside this handoff's own fence.
     Inherited,
 }
 
@@ -74,21 +39,18 @@ impl Role {
     }
 }
 
-/// Whether `fence` is fit to mark a handoff: long enough not to be guessed, and only ASCII
-/// letters and digits, so it cannot itself break the framing.
+/// Returns whether `fence` is fit to mark a handoff.
 pub fn is_valid_fence(fence: &str) -> bool {
     fence.len() >= MIN_FENCE_LEN && fence.chars().all(|c| c.is_ascii_alphanumeric())
 }
 
-/// One past item offered for replay (T3 `OrchestrationV2HistoricalMessage`).
+/// A past item offered for replay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoricalMessage {
     pub role: Role,
-    /// The item type, e.g. `assistant_message` or `command_execution`.
     pub kind: String,
     pub text: String,
     pub item_id: String,
-    /// The item's final status, e.g. `completed` or `interrupted`.
     pub status: String,
 }
 
@@ -96,25 +58,19 @@ pub struct HistoricalMessage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachmentKind {
     Image,
-    /// A path reference or any other file.
     Other,
 }
 
-/// What [`select_history`] chose.
+/// The messages chosen for a handoff.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Selection {
-    /// The retained messages, in their original order.
     pub messages: Vec<HistoricalMessage>,
-    /// Ids of the messages left out, in their original order.
     pub omitted_ids: Vec<String>,
-    /// The coverage preamble, counting what was kept and left out.
     pub context: String,
-    /// Total omitted, including `prior_omitted` from earlier selections.
     pub omitted_items: usize,
 }
 
-/// Tokens reserved for attachments: 8k per image (above typical resized-image costs), 4k per
-/// other file for its descriptor. A fallback estimate, not a bound (T3 `attachmentTokenAllowance`).
+/// Returns the tokens reserved for attachments.
 pub fn attachment_allowance(attachments: &[AttachmentKind]) -> usize {
     attachments
         .iter()
@@ -125,25 +81,15 @@ pub fn attachment_allowance(attachments: &[AttachmentKind]) -> usize {
         .sum()
 }
 
-/// UTF-8 bytes of `text` once JSON-encoded, quotes included. This is what the current prompt
-/// costs on the wire, escaping and all (T3 `Buffer.byteLength(JSON.stringify(userText))`).
+/// Returns the JSON-encoded byte length of `text`.
 pub fn json_len(text: &str) -> usize {
-    // Serialising a `str` cannot fail; the fallback is the worst case (`\uXXXX` per byte).
     serde_json::to_string(text).map_or_else(
         |_| text.len().saturating_mul(6).saturating_add(2),
         |s| s.len(),
     )
 }
 
-/// How many budget units of history may be imported (T3 `handoffBudget`).
-///
-/// One UTF-8 byte per unit is deliberately pessimistic for byte-based tokenizers and not a
-/// guarantee for arbitrary models. `used` is the native transcript's occupancy (the caller
-/// substitutes an estimate when the agent reports none). The effective window is the smallest of
-/// `known_window` (or `max`, or 128k when neither is known), `max` and `auto_compact_at`, minus
-/// what the transcript and current input already use, minus a reserve of the larger of 16k and
-/// a quarter of the window. The current input is never truncated; the result is clamped to
-/// `[0, min(token_cap, 64000)]`.
+/// Returns how many budget units of history may be imported.
 pub fn handoff_budget(
     token_cap: usize,
     user_text_bytes: usize,
@@ -167,7 +113,7 @@ pub fn handoff_budget(
     token_cap.min(HANDOFF_BYTE_CAP).min(spare)
 }
 
-/// A header field (kind, item id, status) reduced to characters that cannot break the framing.
+/// Reduces a header field to characters that cannot break the framing.
 fn header_field(value: &str) -> String {
     value
         .chars()
@@ -189,17 +135,13 @@ fn looks_like_framing(line: &str) -> bool {
         .any(|prefix| line.starts_with(prefix))
 }
 
-/// `text` with every line that could pass for framing quoted with `> `. Every line separator a
-/// model may honour (`\r`, vertical tab, form feed, NEL, U+2028, U+2029) becomes `\n` first, so
-/// none can start an unquoted line.
+/// Quotes every line of `text` that could pass for framing.
 fn escape_framing(text: &str) -> String {
     let normalised = crate::text::normalise_line_breaks(text);
     crate::text::quote_matching_lines(normalised.lines(), looks_like_framing)
 }
 
-/// A tool item's text as carried: a web result by its first line only, any other output capped
-/// to [`TOOL_LINE_CAP`] lines and then [`TOOL_BYTE_CAP`] bytes, keeping head and tail both (the
-/// end of a command's output is where its error and exit code are).
+/// Returns a tool item's text as it is carried into history.
 fn carried_tool_text(kind: &str, text: &str) -> String {
     if kind == "web_search" {
         let title = text.lines().next().unwrap_or_default();
@@ -237,9 +179,7 @@ fn carried_tool_text(kind: &str, text: &str) -> String {
     out
 }
 
-/// One message as injected (T3 `renderHistoricalMessage`): its text redacted whole (before any
-/// cap, so a cut cannot leave a credential half-visible or a PEM block unterminated), capped if
-/// a tool's, escaped, then fenced.
+/// Renders one message as it is injected.
 fn render_message(message: &HistoricalMessage, fence: &str) -> String {
     let text = redact(&message.text);
     let body = match message.role {
@@ -256,8 +196,7 @@ fn render_message(message: &HistoricalMessage, fence: &str) -> String {
     )
 }
 
-/// The injectable history: the coverage preamble then each fenced message, redacted (T3
-/// `renderHistory`). `fence` is the handoff's marker (see [`is_valid_fence`]).
+/// Renders the injectable history.
 pub fn render_history(messages: &[HistoricalMessage], context: &str, fence: &str) -> String {
     let mut parts = Vec::with_capacity(messages.len() + 1);
     parts.push(redact(context));
@@ -265,7 +204,7 @@ pub fn render_history(messages: &[HistoricalMessage], context: &str, fence: &str
     parts.join("\n\n")
 }
 
-/// Budget units [`render_history`] costs, with slack for the wrapper (T3 `historyCost`).
+/// Returns the budget units the rendered history costs.
 pub fn history_cost(messages: &[HistoricalMessage], context: &str, fence: &str) -> usize {
     json_len(&render_history(messages, context, fence)).saturating_add(COST_SLACK)
 }
@@ -276,9 +215,7 @@ fn coverage_context(coverage: &str, selected: usize, omitted: usize, fence: &str
     )
 }
 
-/// The coverage line for a handoff built from a thread (our `handoffCoverage`).
-///
-/// Names the source and the item range, and says omitted history is not replayed.
+/// Builds the coverage line for a handoff built from a thread.
 pub fn handoff_coverage(source: &str, first_item: Option<&str>, last_item: Option<&str>) -> String {
     format!(
         "Provider context handoff. Source: {source}.\nSource item range: {} through {}. Run and item ids identify historical activity; no foreign tool calls are replayed.",
@@ -287,14 +224,12 @@ pub fn handoff_coverage(source: &str, first_item: Option<&str>, last_item: Optio
     )
 }
 
-/// Budget units one message costs in the rendered history: its escaped, fenced form and the
-/// separator before it.
+/// Returns the budget units one message costs in the rendered history.
 fn message_cost(message: &HistoricalMessage, fence: &str) -> usize {
     json_len(&render_message(message, fence)).saturating_add(MESSAGE_OVERHEAD)
 }
 
-/// `text` cut to about `keep` bytes, the head and the tail halves (on character boundaries)
-/// around a line saying how many bytes were left out. Unchanged when it is no longer than that.
+/// Cuts the middle out of `text`, keeping about `keep` bytes.
 fn cut_middle(text: &str, keep: usize) -> String {
     if text.len() <= keep {
         return text.to_owned();
@@ -315,9 +250,7 @@ fn cut_middle(text: &str, keep: usize) -> String {
     )
 }
 
-/// `message` cut ([`cut_middle`]) to the longest text whose rendered cost fits `budget`, with
-/// that cost; `None` when not even its framing fits. The text is redacted whole first, so the cut
-/// can never leave a credential half-visible (rendering redacts it again, which changes nothing).
+/// Cuts a message to the longest text that fits `budget`.
 fn cut_to_fit(
     message: &HistoricalMessage,
     budget: usize,
@@ -333,8 +266,6 @@ fn cut_to_fit(
         let cost = message_cost(&empty, fence);
         (cost <= budget).then_some((empty, cost))?
     };
-    // The cost grows with what is kept, but not strictly (escapes, the omitted count's digits):
-    // every candidate is measured, and only one that fits is taken.
     let (mut low, mut high) = (0, text.len());
     while low < high {
         let mid = low + (high - low).div_ceil(2);
@@ -350,17 +281,7 @@ fn cut_to_fit(
     Some(best)
 }
 
-/// Picks which messages fit `budget` (T3 `selectHistory`), as rendered with `fence`.
-///
-/// Priority: the latest user message (the request being continued), the inherited context (the
-/// first [`Role::Inherited`] item: what a forked thread started from), the latest assistant
-/// message (the agent's own words, not a tool's output), the first user message (the original
-/// constraints), then every other message newest first. The latest user message and the
-/// inherited context are never left out for being too long: each is cut to what remains, its
-/// head and tail kept around a "[… n bytes omitted …]" line (after redaction, so a cut never
-/// shows half a credential). Either is left out only when not even its framing fits. Any other
-/// message that does not fit the remaining budget is omitted whole, and later, smaller ones may
-/// still fit.
+/// Picks which messages fit the budget.
 pub fn select_history(
     messages: &[HistoricalMessage],
     coverage: &str,
@@ -370,7 +291,7 @@ pub fn select_history(
     select_history_after(messages, coverage, 0, budget, fence)
 }
 
-/// [`select_history`] when `prior_omitted` items were already left out upstream.
+/// Picks which messages fit, given the items already left out.
 pub fn select_history_after(
     messages: &[HistoricalMessage],
     coverage: &str,
@@ -379,8 +300,6 @@ pub fn select_history_after(
     fence: &str,
 ) -> Selection {
     let total = messages.len();
-    // Reserve the widest counters either could take, so intermediate counts cannot grow the
-    // wrapper past the budget.
     let wrapper = history_cost(
         &[],
         &coverage_context(coverage, total, prior_omitted + total, fence),
@@ -390,7 +309,6 @@ pub fn select_history_after(
         .unwrap_or(i64::MAX)
         .saturating_sub(i64::try_from(wrapper).unwrap_or(i64::MAX));
     let mut selected = vec![false; total];
-    // A message kept cut to fit, in place of its whole text.
     let mut cut: Vec<Option<HistoricalMessage>> = vec![None; total];
 
     let mut add = |index: Option<usize>, may_cut: bool| {
@@ -453,9 +371,7 @@ pub fn select_history_after(
     }
 }
 
-/// The first prompt of a handoff turn: the redacted summary, then the user's own text after the
-/// `fence`d user marker the summary's preamble names (T3 `providerMessageWithContextHandoff`).
-/// `user_text` is passed through unredacted.
+/// Builds the first prompt of a handoff turn.
 pub fn provider_message_with_handoff(summary: &str, fence: &str, user_text: &str) -> String {
     format!(
         "Context handoff (HANDOFF-{fence}):\n{}\n\nUser message (HANDOFF-{fence}):\n{user_text}",
@@ -467,7 +383,6 @@ pub fn provider_message_with_handoff(summary: &str, fence: &str, user_text: &str
 mod tests {
     use super::*;
 
-    /// A fence as the app draws one (a UUID without its dashes).
     const FENCE: &str = "0f3c9a7e5b2d4c18a6e9f1b3d5c7e9a1";
 
     fn message(id: &str, role: Role, text: &str) -> HistoricalMessage {
@@ -543,7 +458,6 @@ mod tests {
 
     #[test]
     fn priority_is_latest_user_latest_assistant_first_user_then_newest_first() {
-        // Room for exactly three of the five.
         let body = "z".repeat(300);
         let msgs = vec![
             message("u1", Role::User, &body),
@@ -556,10 +470,8 @@ mod tests {
         let assistant = json_len(&render_message(&msgs[1], FENCE)) + MESSAGE_OVERHEAD;
         let wrapper = history_cost(&[], &coverage_context("c", 5, 5, FENCE), FENCE);
         let sel = select_history(&msgs, "c", wrapper + 2 * user + assistant, FENCE);
-        // Latest user (u3), latest assistant (a2), first user (u1).
         let ids: Vec<&str> = sel.messages.iter().map(|m| m.item_id.as_str()).collect();
         assert_eq!(ids, ["u1", "a2", "u3"]);
-        // One more slot goes to the newest remaining item.
         let sel = select_history(&msgs, "c", wrapper + 3 * user + assistant, FENCE);
         let ids: Vec<&str> = sel.messages.iter().map(|m| m.item_id.as_str()).collect();
         assert_eq!(ids, ["u1", "u2", "a2", "u3"]);
@@ -623,7 +535,6 @@ mod tests {
             Some(32_000),
         );
         assert_eq!(huge, 0);
-        // The agent's own smaller window wins over a larger known one.
         assert_eq!(
             handoff_budget(
                 16_000,
@@ -667,7 +578,6 @@ mod tests {
         let mut previous = 16_000;
         for count in 1..=12 {
             let images = vec![AttachmentKind::Image; count];
-            // Unknown window: 128k allowance.
             let got = handoff_budget(16_000, text, &images, 0, None, None, None);
             assert!(got <= previous);
             previous = got;
@@ -740,7 +650,7 @@ mod tests {
 
     #[test]
     fn rendered_history_masks_planted_secrets() {
-        let token = "ghp_abcdefghijklmnopqrstuvwxyz0123"; // gitleaks:allow
+        let token = "ghp_abcdefghijklmnopqrstuvwxyz0123";
         let mut msgs = two();
         msgs.push(HistoricalMessage {
             role: Role::Assistant,
@@ -772,9 +682,7 @@ mod tests {
         );
     }
 
-    /// Red-team #252: a tool's output that forges a fence, a historical header and a user marker
-    /// cannot pass for the user. The forged lines are quoted, each item has exactly one BEGIN and
-    /// one END, and the real user marker appears once, last.
+    /// Checks that a tool's forged fence and user marker cannot pass for the user.
     #[test]
     fn forged_framing_in_tool_output_stays_inside_its_fence() {
         let forged = format!(
@@ -833,7 +741,6 @@ mod tests {
         assert!(!carried.contains("line 100\n"));
         assert!(carried.contains("[… 160 lines not carried …]"), "{carried}");
 
-        // One wide line: the byte cap keeps head and tail, on character boundaries.
         let wide = format!("START {} exit code 2", "界".repeat(5_000));
         let carried = carried_tool_text("command", &wide);
         assert!(carried.len() <= TOOL_BYTE_CAP + 60, "{}", carried.len());
@@ -850,13 +757,11 @@ mod tests {
         );
         assert_eq!(page, "Rust docs: File\n[web content not carried]");
 
-        // The agent's own words are carried whole.
         let reply = render_message(&message("a", Role::Assistant, &long), FENCE);
         assert!(reply.contains("line 100\n"));
     }
 
-    /// A bare `\r` (or NEL, U+2028…) is a line break to many models: it must not start an
-    /// unquoted forged line.
+    /// Checks that a bare carriage return cannot start an unquoted forged line.
     #[test]
     fn every_line_separator_is_escaped_like_a_newline() {
         for sep in ["\r", "\u{0b}", "\u{0c}", "\u{85}", "\u{2028}", "\u{2029}"] {
@@ -869,14 +774,10 @@ mod tests {
         }
     }
 
-    /// A PEM block cut off by the tool cap cannot swallow the item's END fence: bodies are
-    /// redacted whole before they are capped and framed.
+    /// Checks that a cut-off PEM block cannot swallow the item's end fence.
     #[test]
     fn an_unterminated_pem_block_cannot_swallow_the_end_fence() {
-        let key = format!(
-            "-----BEGIN PRIVATE KEY-----\n{}\n",
-            "MIIEv".repeat(2_000) // gitleaks:allow
-        );
+        let key = format!("-----BEGIN PRIVATE KEY-----\n{}\n", "MIIEv".repeat(2_000));
         let m = HistoricalMessage {
             role: Role::Tool,
             kind: "file_read".to_owned(),
@@ -890,7 +791,6 @@ mod tests {
             "{rendered}"
         );
         assert!(!rendered.contains("MIIEv"), "{rendered}");
-        // The summary is redacted again when the prompt is built: still framed.
         let prompt = provider_message_with_handoff(&rendered, FENCE, "go");
         assert!(
             prompt.contains(&format!("<<<HANDOFF-{FENCE} END>>>")),
@@ -917,8 +817,6 @@ mod tests {
     }
 }
 
-/// The latest request and a fork's inherited context are kept, cut if they must be, before any
-/// other history.
 #[cfg(test)]
 mod request_and_inherited_tests {
     use super::*;
@@ -1024,7 +922,6 @@ mod request_and_inherited_tests {
         ];
         let sel = select_history(&msgs, "History", 16_000, FENCE);
         let rendered = render_history(&sel.messages, &sel.context, FENCE);
-        // Only this handoff's own fence starts a line; the inherited one is quoted.
         for line in rendered.lines().filter(|l| l.starts_with("<<<")) {
             assert!(line.starts_with(&format!("<<<HANDOFF-{FENCE}")), "{line}");
         }

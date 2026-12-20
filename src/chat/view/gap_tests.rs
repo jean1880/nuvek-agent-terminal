@@ -1,7 +1,3 @@
-//! Native tests for the cross-agent gaps the app polyfills: `@` files for every agent and the
-//! context gauge. They build real views, so they are `#[ignore]`d and run under a display by
-//! `make test-display` (part of `make check`).
-
 use super::tests::{native_init as init, pump_until, StubBackend};
 use super::*;
 use agent_core::event::{Decision, ItemKind};
@@ -19,7 +15,6 @@ fn native_at_popover_lists_files_for_all_three_drivers() {
     for driver in Driver::ALL {
         let backend = StubBackend::fixed(driver);
         let view = ChatView::new(backend.clone());
-        // The popup needs a toplevel to open on.
         let window = gtk4::Window::new();
         window.set_default_size(560, 700);
         window.set_child(Some(&view));
@@ -30,7 +25,6 @@ fn native_at_popover_lists_files_for_all_three_drivers() {
         inner.composer.set_text("look at @alp");
 
         if backend.status().capabilities.file_suggestions {
-            // The agent answers (Claude): hand the view its reply.
             assert!(
                 pump_until(&ctx, || backend
                     .asked(|c| matches!(c, Control::FileSuggestions { .. }))
@@ -98,8 +92,6 @@ fn native_the_context_gauge_is_polled_after_a_turn_for_agents_that_do_not_push_i
                 .is_some()
         };
         if matches!(driver, Driver::Codex | Driver::Local) {
-            // Codex pushes `thread/tokenUsage/updated` itself; the Local agent's runner sends
-            // its estimate after every request.
             for _ in 0..50 {
                 ctx.iteration(false);
             }
@@ -113,10 +105,7 @@ fn native_the_context_gauge_is_polled_after_a_turn_for_agents_that_do_not_push_i
     }
 }
 
-/// The activity panel has a card for every background task that is not a sub-agent it already
-/// shows, under whoever started it once that is known; a shell task opens its output, read from the agent
-/// once a second (escapes stripped) until it ends, then once more, and never again after that.
-/// A sub-agent task whose item is not in the thread has nothing to open, and no button.
+/// Checks that the activity panel has a card for every background task.
 #[test]
 #[ignore = "native GTK; run alone in an isolated display"]
 fn native_background_tasks_are_listed_and_a_shell_task_shows_its_output() {
@@ -154,15 +143,12 @@ fn native_background_tasks_are_listed_and_a_shell_task_shows_its_output() {
     ]);
     assert!(panel.state().0, "shown for background tasks alone");
     assert!(panel.widget().is_visible());
-    // A running card says it by its glow and its description, not a word on its face.
     let running = |name: &str, opens| (name.to_owned(), String::new(), opens);
     assert_eq!(
         panel.listed(),
         [running("cargo test", true), running("Review", false)]
     );
 
-    // Its starter is not known yet: the session. Once the call is known to be a sub-agent's, it
-    // hangs from that one, also when only the agent's list names the call.
     let card = activity_panel::Key::Task(activity_panel::TaskKey {
         worker: None,
         id: "b1".to_owned(),
@@ -201,7 +187,6 @@ fn native_background_tasks_are_listed_and_a_shell_task_shows_its_output() {
     assert_eq!(panel.starter(&card).as_deref(), Some("this session"));
     tasks(vec![shell.clone()]);
     assert_eq!(panel.starter(&card).as_deref(), Some("Explore"));
-    // A task that is a sub-agent with a card is not shown again.
     tasks(vec![
         shell.clone(),
         BackgroundTask {
@@ -255,7 +240,6 @@ fn native_background_tasks_are_listed_and_a_shell_task_shows_its_output() {
     reply(&reads()[1], "ok\nmore\n");
     assert_eq!(output.shown().0, "ok\nmore\n");
 
-    // The task ends: one last read, whose empty answer (the file is gone) keeps what was shown.
     tasks(Vec::new());
     assert_eq!(
         panel.listed(),
@@ -281,9 +265,7 @@ fn native_background_tasks_are_listed_and_a_shell_task_shows_its_output() {
     assert_eq!(reads().len(), 3, "no read after the last");
 }
 
-/// The three request cards (a permission grant, a form, a link) in a real narrow window at a
-/// normal and a large text size: they wrap rather than widen the thread, none takes keyboard
-/// focus from the composer when it appears, and Enter in the last field sends a valid answer.
+/// Checks the three request cards in a narrow window at normal and large text sizes.
 #[test]
 #[ignore = "native GTK; run alone in an isolated display"]
 fn native_request_cards_wrap_and_never_take_focus() {
@@ -292,9 +274,6 @@ fn native_request_cards_wrap_and_never_take_focus() {
 
     let ctx = init();
     let warnings = crate::testutil::GtkWarningCapture::start();
-    // A new card is measured before it has a width. Flow boxes of buttons or chips that are
-    // aligned (rather than left to fill) then have their children measured at 0 px. Checked
-    // once everything in a window has settled, and again at the end.
     let no_flow_warnings = |what: &str| {
         let warned = warnings.take();
         assert!(
@@ -307,8 +286,6 @@ fn native_request_cards_wrap_and_never_take_focus() {
         let backend = StubBackend::fixed(Driver::Codex);
         let view = ChatView::new(backend.clone());
         view.set_text_scale(scale);
-        // As the layout matrix hosts a view: in a pane that may shrink it, so the assertions are
-        // about the rows not being clipped, not about the header's own minimum.
         let side = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         side.set_visible(false);
         let pane = gtk4::Paned::builder()
@@ -407,8 +384,6 @@ fn native_request_cards_wrap_and_never_take_focus() {
             })
             .request("l"),
         );
-        // The other chip rows: the agent's own question with choices, and quick replies under
-        // a finished reply.
         let option = |label: &str| agent_core::event::QuestionOption {
             label: label.into(),
             description: None,
@@ -496,10 +471,8 @@ fn native_request_cards_wrap_and_never_take_focus() {
                 "{width}px scale {scale}: {id} is clipped: {bounds:?} in {viewport}px"
             );
         }
-        // Appearing took no focus from where the user was typing.
         assert_eq!(GtkWindowExt::focus(&window), focused_before);
 
-        // Enter in the last field of a valid form answers it.
         let entry = inner
             .transcript
             .with_row("form:f", |row| match row {
@@ -533,7 +506,6 @@ fn native_request_cards_wrap_and_never_take_focus() {
                 Some(json!({"flavour": "v0", "repo_name": "octo"}))
             )]
         );
-        // Let what the interactions set off settle, then close the window with its view.
         crate::testutil::settle(&ctx);
         window.destroy();
         crate::testutil::settle(&ctx);

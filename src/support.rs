@@ -1,18 +1,13 @@
-//! Where to support the project. The menu's "Support Agent Terminal…" entry hands one of these
-//! fixed URLs to the browser on a user action; the app makes no request to them itself.
-
-/// The project's GitHub Sponsors page. `None` hides its entry in the UI.
 pub const GITHUB_SPONSORS: Option<&str> = None;
 
-/// The Ko-fi page. `None` hides its entry in the UI.
 pub const KO_FI: Option<&str> = Some("https://ko-fi.com/jean1880");
 
-/// The (label, url) pairs the UI offers, each only when it is set.
+/// Returns the label and URL pairs the UI offers.
 pub fn links() -> Vec<(&'static str, &'static str)> {
     links_with(GITHUB_SPONSORS, KO_FI)
 }
 
-/// [`links`] for given values, so the rule is testable without editing the consts.
+/// Returns the links for given values.
 fn links_with(
     sponsors: Option<&'static str>,
     ko_fi: Option<&'static str>,
@@ -27,8 +22,7 @@ fn links_with(
     links
 }
 
-/// The chooser names its responses `link-N`, N being the index into `links`. The URL a response
-/// stands for, or `None` for the dismiss response, a malformed id or an index out of range.
+/// Returns the URL a chooser response stands for, if any.
 pub fn url_for_response(
     links: &[(&'static str, &'static str)],
     response: &str,

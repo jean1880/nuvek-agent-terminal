@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""Opt-in Linux Codex sandbox compatibility check; no agent turn or network.
-
-The direct parse represents executing the same approved command outside the
-Codex sandbox. This script never changes permissions or reads real SSH settings.
-"""
-
 import argparse
 import json
 from pathlib import Path
@@ -16,7 +10,7 @@ import qa_env
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description="Opt-in Linux Codex sandbox compatibility check; no agent turn or network.")
     parser.add_argument("--codex", default="codex")
     args = parser.parse_args()
     artifacts = qa_env.ROOT / "target/qa-codex-ssh"
@@ -24,7 +18,6 @@ def main():
     codex = shutil.which(args.codex)
     if not codex:
         parser.error("Codex CLI is required; unavailable is not a compatibility pass")
-    # Current Codex refuses helper binaries under /tmp; use disposable repo build output.
     with tempfile.TemporaryDirectory(prefix="probe-", dir=artifacts) as temporary:
         home = Path(temporary)
         env = qa_env.isolated_env(home)
@@ -50,7 +43,6 @@ def main():
                 summary["steps"].append(result)
                 if result["exit_code"] or result["timed_out"]:
                     raise ValueError(f"{label} failed; see {artifacts / result['log']}")
-            # Codex can write its own diagnostics before the command output.
             records = []
             for label in ("outside", "inside"):
                 lines = (artifacts / f"{label}.log").read_text().splitlines()

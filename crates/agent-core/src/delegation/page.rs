@@ -1,6 +1,3 @@
-//! Page cursors and page assembly by bytes (page rules, "Selection, then
-//! measurement").
-
 use serde_json::Value;
 
 use super::error::{ErrorCode, ToolError};
@@ -14,9 +11,7 @@ use crate::text::json_len;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PageFilter {
     pub caller: WorkerId,
-    /// `read.target` or `list.target`.
     pub target: Option<WorkerId>,
-    /// `wait.workers` (order does not matter).
     pub workers: Vec<WorkerId>,
     pub mailbox: bool,
 }
@@ -37,9 +32,7 @@ fn push_field(buf: &mut Vec<u8>, s: &str) {
     buf.extend_from_slice(s.as_bytes());
 }
 
-/// A 128-bit digest of the filter, independent of the order of `workers` (hand-written
-/// FNV-1a over a length-prefixed encoding; it detects reuse with another filter and is not a
-/// secret).
+/// A 128-bit digest of the filter, independent of the order of `workers`.
 pub fn filter_digest(f: &PageFilter) -> [u8; 16] {
     let mut workers: Vec<&str> = f.workers.iter().map(WorkerId::as_str).collect();
     workers.sort_unstable();
@@ -61,12 +54,11 @@ pub fn filter_digest(f: &PageFilter) -> [u8; 16] {
     fnv1a_128(&buf).to_be_bytes()
 }
 
-/// The cursor for `p`: base64url of a versioned binary record, at most 102 bytes.
+/// Returns the cursor for `p`.
 pub fn encode_cursor(p: &CursorPayload) -> Cursor {
     let root = p.root.as_str().as_bytes();
     let mut buf = Vec::with_capacity(2 + root.len() + 32);
     buf.push(CURSOR_VERSION);
-    // A handle is at most 44 bytes.
     buf.push(root.len() as u8);
     buf.extend_from_slice(root);
     buf.extend_from_slice(&p.stream_epoch.to_be_bytes());
@@ -100,9 +92,7 @@ fn parse_cursor(c: &Cursor) -> Option<CursorPayload> {
     })
 }
 
-/// `InvalidArgument` (field `after`) for a malformed cursor or one issued for another filter;
-/// `CursorExpired` for another stream epoch (re-read with no cursor). The caller checks the
-/// root.
+/// Decodes a cursor, refusing it with `InvalidArgument` when it does not fit.
 pub fn decode_cursor(
     c: &Cursor,
     f: &PageFilter,
@@ -118,14 +108,14 @@ pub fn decode_cursor(
     Ok(p)
 }
 
-/// One unit per seq: a message seq is a message only, never also an event.
+/// One unit per seq.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnitKind {
     Event,
     Message,
 }
 
-/// An upper bound of what a unit or envelope costs; never claimed to be exact.
+/// An upper bound of what a unit or envelope costs.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Reservation {
     pub json: usize,
@@ -133,8 +123,7 @@ pub struct Reservation {
 }
 
 impl Reservation {
-    /// `json = len(json(v))`; `transport = len(json(v)) + len(json_string(json(v))) + 4`
-    /// (a separator and slack in both copies).
+    /// Returns the reservation for `v`, sized as `json = len(json(v))`.
     pub fn unit(v: &Value) -> Reservation {
         let Ok(json) = serde_json::to_string(v) else {
             return Reservation {
@@ -151,8 +140,7 @@ impl Reservation {
         }
     }
 
-    /// The page with empty unit arrays and every variable envelope field at its maximum
-    /// (snapshot, ack, a 256-byte cursor, all flags).
+    /// The page with empty unit arrays and every variable envelope field at its maximum.
     pub fn max_envelope(page_with_empty_units: &Value) -> Reservation {
         Reservation {
             json: json_len(page_with_empty_units),
@@ -161,8 +149,7 @@ impl Reservation {
     }
 }
 
-/// Step 1, reservation: units in seq order while `json(snapshot + units) <= max_bytes` and
-/// `envelope + units <= budget`. Always takes the first unit if there is one; never skips.
+/// Reserves units within the budget, as step 1 of paging.
 pub fn reserve(
     envelope: Reservation,
     snapshot_json: usize,
@@ -211,9 +198,7 @@ fn settle_n(
     }
 }
 
-/// Steps 2–4: `build(n)` serialises the real page with the first `n` units, and its measured
-/// `transport_cost` decides. Drops the last unit while over budget, never below one. `true`
-/// when a unit was dropped. `InternalError` only if the one-unit page is over budget (a bug).
+/// Drops units from the page until its measured transport cost fits the budget.
 pub fn settle(
     taken: usize,
     budget: usize,
@@ -227,7 +212,6 @@ pub fn settle(
 pub struct PageUnit {
     pub seq: u64,
     pub kind: UnitKind,
-    /// The serialised `PageEvent` or `PageMessage`.
     pub value: Value,
 }
 
@@ -237,9 +221,7 @@ pub struct PageParts<'a> {
     pub snapshot: Option<&'a Value>,
     pub events: Vec<&'a Value>,
     pub messages: Vec<&'a Value>,
-    /// The seq `next_cursor` resumes after; `None` if no unit is in the page.
     pub last_seq: Option<u64>,
-    /// More units were available.
     pub truncated: bool,
 }
 
@@ -252,10 +234,7 @@ pub struct Assembled {
     pub truncated: bool,
 }
 
-/// "Selection, then measurement" for a read or wait page. The snapshot is always
-/// in and counts first; units are whole and in seq order; the first unit is always taken;
-/// `render` builds the real page (cursor from `last_seq`, `truncated`) and its measured size
-/// decides.
+/// "Selection, then measurement" for a read or wait page.
 pub fn assemble(
     envelope: Reservation,
     snapshot: Option<&Value>,
@@ -306,9 +285,7 @@ pub fn assemble(
     })
 }
 
-/// The same reservation and measurement over `WorkerSummary` values for `list` (at least one
-/// worker when any is available). `render(workers, truncated)` builds the real page, whose
-/// `next_cursor` resumes at the first worker not taken.
+/// The same reservation and measurement over `WorkerSummary` values for `list`.
 pub fn assemble_list(
     envelope: Reservation,
     workers: &[Value],
@@ -375,7 +352,6 @@ mod tests {
         assert_eq!(decode_cursor(&c, &f, 8), Err(ErrorCode::CursorExpired));
         let junk = Cursor::parse("not-a-cursor").expect("syntax");
         assert_eq!(decode_cursor(&junk, &f, 7), Err(ErrorCode::InvalidArgument));
-        // The longest handle still fits.
         let long = CursorPayload {
             root: WorkerId::parse(&format!("w_{}", "z".repeat(40))).expect("valid"),
             stream_epoch: u64::MAX,
@@ -452,7 +428,6 @@ mod tests {
         assert_eq!(a.page["snapshot"], snapshot);
         assert!(a.truncated);
         assert_eq!(a.last_seq, Some(2));
-        // The next page starts at the event after the message: nothing is skipped.
         let rest: Vec<PageUnit> = units.iter().filter(|u| u.seq > 2).cloned().collect();
         let b = assemble(
             env,
@@ -465,7 +440,6 @@ mod tests {
         )
         .expect("page");
         assert_eq!(seqs(&b.page), vec![3]);
-        // The snapshot counts first against max_bytes, but the first unit is always taken.
         let big = unit(9, UnitKind::Message, &"x".repeat(5_000));
         let c = assemble(
             env,
@@ -479,12 +453,10 @@ mod tests {
         .expect("page");
         assert_eq!(c.taken, 1);
         assert!(c.truncated);
-        // Everything fits: not truncated.
         let d = assemble(env, None, &units, 100, 65_536, OUTPUT_BUDGET, render).expect("page");
         assert_eq!(d.taken, 4);
         assert!(!d.truncated);
         assert_eq!(d.page["snapshot"], Value::Null);
-        // No units: an empty page.
         let e = assemble(
             env,
             Some(&snapshot),
@@ -544,7 +516,6 @@ mod tests {
         let snapshot = serde_json::to_value(fixtures::worst_summary('\u{1}')).expect("ser");
         let env = envelope(Some(&snapshot), Some(&ack));
         for c in ['a', '\u{1}', 'é'] {
-            // A first unit of about 100 KiB of JSON.
             let per = serde_json::to_string(&c.to_string()).expect("ser").len() - 2;
             let first = PageUnit {
                 seq: 1,
@@ -576,8 +547,6 @@ mod tests {
 
     #[test]
     fn conservative_reservation_still_advances() {
-        // The reservation assumes a 64 KiB ack and a 256-byte cursor; the real page has
-        // neither, so it stops earlier than what would fit, but always advances.
         let ack = serde_json::to_value(fixtures::worst_ack('\u{1}')).expect("ser");
         let env = envelope(None, Some(&ack));
         let units: Vec<PageUnit> = (1..=60)
@@ -594,7 +563,6 @@ mod tests {
         assert_eq!(a.last_seq, Some(a.taken as u64));
         let cost = transport_cost(&a.page);
         assert!(cost <= OUTPUT_BUDGET);
-        // One more unit would really have fitted: the stop was conservative.
         let refs: Vec<&Value> = units[..=a.taken].iter().map(|u| &u.value).collect();
         let real_next = render(&PageParts {
             snapshot: None,

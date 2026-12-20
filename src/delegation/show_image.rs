@@ -1,13 +1,3 @@
-//! `show_image`: an agent shows the user image files in its own thread.
-//!
-//! A path is read as the Local agent reads without asking (`agent_kit::local_tools::
-//! read_unasked`): resolved once against the caller's working folder, read only when it leads
-//! inside it to a file that is neither sensitive nor hard-linked, opened from the pinned folder
-//! without following a link, never a pipe or a device. Nothing here can ask the user, so a path
-//! a read would ask about is refused with that reason. The bytes are normalised and stored off
-//! the main thread, and the images go on the call's own tool item as `Event::Attachments`
-//! (`Origin::AgentShown`). The model is told only a line per image, never its bytes.
-
 use std::path::Path;
 use std::rc::Rc;
 
@@ -26,13 +16,11 @@ use super::supervisor::{error, Supervisor};
 /// What became of one image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Outcome {
-    /// Stored; `file` is the file's name as the result line says it.
     Stored { meta: AttachmentRef, file: String },
-    /// Not shown: a sentence saying why.
     Failed(String),
 }
 
-/// Reads and stores each image `images` names, relative to `cwd`. Blocking: run it on a worker.
+/// Reads and stores each image a call names.
 pub(super) fn read_images(
     cwd: &Path,
     images: &[ImageSpec],
@@ -98,7 +86,7 @@ pub(super) fn result_line(outcome: &Outcome) -> String {
     }
 }
 
-/// The tool's output: how many were shown, and a line per image, in order.
+/// Returns the tool's output.
 pub(super) fn output(outcomes: &[Outcome]) -> Value {
     let shown = outcomes
         .iter()
@@ -123,8 +111,7 @@ pub(super) fn keep_first(outcomes: &mut [Outcome], kept: usize, why: &str) {
 }
 
 impl Supervisor {
-    /// `show_image` for `worker`: read in its working folder off the main thread, then shown on
-    /// the call's own item in its thread. Its authority is checked again after the read.
+    /// Reads the images a worker names and shows them on the call's item.
     pub(super) async fn show_images(
         self: &Rc<Self>,
         conn: ConnId,
@@ -143,7 +130,6 @@ impl Supervisor {
             .get(worker)
             .map(|w| w.cwd.clone())
             .ok_or_else(|| error(ErrorCode::NotFound, "caller not found"))?;
-        // Where the call belongs, before anything waits: its run may be over once it is read.
         let from = session_of().map(|s| s.shown_from(invocation.map(item_id)));
         let images = req.images;
         let mut outcomes = gio::spawn_blocking(move || {
@@ -182,7 +168,7 @@ mod tests {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
 
-    /// A 1×1 PNG.
+    /// Returns a 1×1 PNG.
     fn png() -> Vec<u8> {
         agent_kit::attachments::from_base64(
             "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=",
@@ -197,8 +183,7 @@ mod tests {
         }
     }
 
-    /// Inside the folder is read and stored as the agent's; outside, a link out, a pipe and a
-    /// file that is no image are refused with a sentence; each image has its own line.
+    /// Checks that images inside the folder are shown and the rest refused with a sentence.
     #[test]
     fn images_inside_the_folder_are_shown_and_the_rest_refused_with_a_reason() {
         let work = tempfile::tempdir().expect("tempdir");
@@ -215,7 +200,6 @@ mod tests {
         .unwrap();
         let fifo = work.path().join("pipe.png");
         let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        // SAFETY: a valid path string; makes a FIFO in the test's own folder.
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         let outside = elsewhere.path().join("out.png");
         let images = [
@@ -234,12 +218,10 @@ mod tests {
             Outcome::Stored { meta, .. } => {
                 assert_eq!(meta.origin, Origin::AgentShown);
                 assert_eq!(meta.name.as_deref(), Some("chart.png"));
-                // Stored, and read back by its content address.
                 assert!(store.read(meta).is_ok());
             }
             other => panic!("{other:?}"),
         }
-        // A caption names the image; the model is still told the file's name.
         assert_eq!(lines[1], "Shown to the user: chart.png (1×1)");
         match &outcomes[1] {
             Outcome::Stored { meta, .. } => {
@@ -255,7 +237,6 @@ mod tests {
                 outside.display()
             )
         );
-        // A link inside the folder is judged where it leads: outside.
         assert!(lines[3].contains("outside it: link.png"), "{}", lines[3]);
         assert!(lines[4].contains("not a regular file"), "{}", lines[4]);
         assert!(
@@ -263,12 +244,10 @@ mod tests {
             "{}",
             lines[5]
         );
-        // Only short text reaches the model.
         let out = output(&outcomes);
         assert_eq!(out["shown"], 2);
         assert_eq!(out["results"].as_array().map(Vec::len), Some(6));
         assert!(out.to_string().len() < 2048);
-        // Without a data folder nothing is stored.
         let none = read_images(work.path(), &images[..1], None);
         assert!(matches!(&none[0], Outcome::Failed(why) if why.contains("no data folder")));
     }

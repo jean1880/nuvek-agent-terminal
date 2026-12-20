@@ -1,9 +1,3 @@
-//! Compiles `assets/icons/` into a GResource that `src/icons.rs` registers at startup.
-//!
-//! The resource manifest is generated from the directory contents rather than hand-listed, so
-//! dropping an SVG under `assets/icons/scalable/<context>/` is all it takes to bundle it.
-//! Needs `glib-compile-resources` (Debian: `libglib2.0-dev-bin`).
-
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::{env, fs};
@@ -24,13 +18,10 @@ fn main() {
     for rel in &files {
         let _ = writeln!(xml, "    <file>{rel}</file>");
     }
-    // The full-colour app icon by name too (`APP_ICON_COLOUR`), for the About dialog, which
-    // takes an icon name and would otherwise upscale the 16 px symbolic glyph.
     xml.push_str(
         "    <file alias=\"scalable/apps/ca.nuvek.AgentTerminal.svg\">ca.nuvek.AgentTerminal.svg</file>\n",
     );
     xml.push_str("  </gresource>\n");
-    // The full-colour app icon, for hero use (`APP_ART` in src/icons.rs).
     xml.push_str("  <gresource prefix=\"/ca/nuvek/AgentTerminal/art\">\n");
     xml.push_str("    <file>ca.nuvek.AgentTerminal.svg</file>\n  </gresource>\n</gresources>\n");
 

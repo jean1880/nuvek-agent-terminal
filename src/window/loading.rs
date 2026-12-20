@@ -1,36 +1,17 @@
-//! What the window shows while it starts: the animated app icon and name first, then, if the
-//! wait goes on, a skeleton of the UI that is coming.
-//!
-//! The skeletons copy the real layout's geometry (the split view's sidebar bounds, the sidebar's
-//! search row and thread rows, the thread header, the 860 px transcript column, the composer),
-//! so when the real widgets land they fill the shapes the user is already looking at instead
-//! of snapping in. Every animation is CSS, so it stops when GTK animations are switched off.
-
 use adw::prelude::*;
 use gtk4::{glib, Align, Box, Label, Orientation};
 use std::cell::Cell;
 
 const STYLE: &str = include_str!("loading.css");
 
-/// How long the splash is shown before a startup that is still waiting moves on to the skeleton:
-/// long enough for its intro (`loading.css`) to play out.
 pub(super) const SKELETON_AFTER_MS: u64 = 2200;
-/// The splash always plays this long (its intro, `loading.css`, settles by then), even when the
-/// window is ready sooner; the `skip_load_animation` setting drops it.
 pub(super) const SPLASH_MIN_MS: u64 = 2000;
-/// Every loading-to-loaded swap crossfades for this long.
 pub(super) const CROSSFADE_MS: u32 = crate::brand::CROSSFADE_MS;
 
-/// The app icon's size on the splash. Its cursor dots are laid over it in its own units.
 const ICON_PX: i32 = 128;
-/// The icon's three cursor dots (`assets/ca.nuvek.AgentTerminal.svg`): centre x, and the
-/// agent accent each one is drawn in. All sit at y = 66 with r = 5.5 on the 128 px canvas;
-/// `icons::tests` fails if the art moves them.
 const DOTS: [(i32, &str); 3] = [(64, "claude"), (80, "agy"), (96, "codex")];
 const DOT_CY: i32 = 66;
 const DOT_PX: i32 = 12;
-// The dots are laid out by their top-left corner, so they must be even-sized to centre exactly
-// on the art's, and they must fit inside the icon.
 const _: () = {
     assert!(DOT_PX % 2 == 0);
     assert!(DOT_CY - DOT_PX / 2 >= 0 && DOT_CY + DOT_PX / 2 <= ICON_PX);
@@ -41,14 +22,12 @@ thread_local! {
     static STYLE_LOADED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Loads the stylesheet once per process (above the brand CSS, like the chat view's).
+/// Loads the stylesheet once per process.
 fn load_style() {
     crate::style::install_once(&STYLE_LOADED, STYLE);
 }
 
-/// The splash: the app icon bubbling up, its cursor dots popping in and bouncing, the app's
-/// name folding down beneath it, and `status` (what it is waiting for), which fades in only once
-/// the wait is long enough to read it. The choreography is in `loading.css`.
+/// Builds the splash.
 pub(super) fn splash(status: &str) -> gtk4::Widget {
     load_style();
     let root = Box::builder()
@@ -101,9 +80,7 @@ pub(super) fn splash(status: &str) -> gtk4::Widget {
     clipped(&root)
 }
 
-/// `child` in a frame that asks for no size of its own: a placeholder must never be what holds
-/// the window open (or pushes the header out of it). In a window smaller than the placeholder's
-/// layout, it is clipped. It never scrolls: it is not interactive.
+/// Wraps `child` in a frame that asks for no size of its own.
 fn clipped(child: &impl IsA<gtk4::Widget>) -> gtk4::Widget {
     gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::External)
@@ -116,8 +93,7 @@ fn clipped(child: &impl IsA<gtk4::Widget>) -> gtk4::Widget {
         .upcast()
 }
 
-/// One skeleton block. `delay` (0–3) staggers its pulse, so the blocks shimmer as a wave down
-/// the page rather than blinking together.
+/// Builds one skeleton block.
 fn bone(width: i32, height: i32, delay: u8) -> Box {
     Box::builder()
         .width_request(width)
@@ -127,8 +103,7 @@ fn bone(width: i32, height: i32, delay: u8) -> Box {
         .build()
 }
 
-/// A line of text: fills the row, short of its end by `short_by` px, so it reads as a ragged
-/// paragraph at any width instead of a fixed bar that overflows a narrow window.
+/// Builds a skeleton line of text.
 fn text_line(height: i32, short_by: i32, delay: u8) -> Box {
     let line = bone(-1, height, delay);
     line.set_hexpand(true);
@@ -136,8 +111,7 @@ fn text_line(height: i32, short_by: i32, delay: u8) -> Box {
     line
 }
 
-/// The sidebar's thread list while it loads: folder headings with thread rows under them, in
-/// the real rows' paddings (dot, title, age). Used as the list's placeholder.
+/// The sidebar's thread list while it loads.
 pub(super) fn sidebar_rows() -> gtk4::Widget {
     load_style();
     let root = Box::builder()
@@ -147,7 +121,6 @@ pub(super) fn sidebar_rows() -> gtk4::Widget {
         .margin_end(6)
         .css_classes(["skeleton"])
         .build();
-    // (folder heading width, thread title widths)
     let groups: [(i32, &[i32]); 2] = [(96, &[132, 104, 150]), (120, &[118, 86])];
     let mut delay = 0u8;
     for (folder, titles) in groups {
@@ -180,8 +153,7 @@ pub(super) fn sidebar_rows() -> gtk4::Widget {
     root.upcast()
 }
 
-/// A thread page while its history is read and its view built: the thread header (agent and
-/// mode pills, status and context gauge), a few turns in the transcript column, the composer.
+/// A thread page while its history is read and its view built.
 pub(super) fn chat() -> gtk4::Widget {
     load_style();
     let root = Box::builder()
@@ -217,8 +189,6 @@ pub(super) fn chat() -> gtk4::Widget {
         .margin_start(24)
         .margin_end(24)
         .build();
-    // A user's message (right), the agent's answer (ragged lines and a tool card), and the
-    // next message.
     column.append(&user_bubble(240, 0));
     for (short_by, delay) in [(40, 1), (110, 1), (70, 2), (260, 2)] {
         column.append(&text_line(11, short_by, delay));
@@ -257,7 +227,7 @@ fn user_bubble(width: i32, delay: u8) -> Box {
     bubble
 }
 
-/// In the transcript's column: the same clamp as the chat view's.
+/// Clamps `child` to the transcript's column.
 fn clamped(child: &impl IsA<gtk4::Widget>, vexpand: bool) -> adw::Clamp {
     adw::Clamp::builder()
         .maximum_size(860)
@@ -268,9 +238,7 @@ fn clamped(child: &impl IsA<gtk4::Widget>, vexpand: bool) -> adw::Clamp {
         .build()
 }
 
-/// The whole shell while startup is still finding the agents: the sidebar (if the user keeps it
-/// shown) beside a thread page, in a split view with the real one's bounds (`sidebar_width`, the
-/// width it was dragged to, if it was).
+/// Builds the whole shell while startup is still finding the agents.
 pub(super) fn shell(show_sidebar: bool, sidebar_width: Option<u32>) -> gtk4::Widget {
     load_style();
     let split = adw::OverlaySplitView::builder()
@@ -317,13 +285,12 @@ pub(super) fn shell(show_sidebar: bool, sidebar_width: Option<u32>) -> gtk4::Wid
     clipped(&split)
 }
 
-/// Stops a skeleton's pulse (it is not loading any more, say a read that failed) without
-/// moving anything.
+/// Stops a skeleton's pulse.
 pub(super) fn settle(skeleton: &gtk4::Widget) {
     skeleton.add_css_class("skeleton-idle");
 }
 
-/// Undoes [`settle`]: loading again.
+/// Undoes [`settle`].
 pub(super) fn unsettle(skeleton: &gtk4::Widget) {
     skeleton.remove_css_class("skeleton-idle");
 }
@@ -334,8 +301,7 @@ pub(super) fn reveal(widget: &impl IsA<gtk4::Widget>) {
     widget.add_css_class("loaded-in");
 }
 
-/// `agent-terminal --loading-demo`: the startup sequence of a launch that never finishes
-/// detecting, on a loop (splash, then the shell skeleton), for screenshots and review.
+/// Runs the loading demo.
 pub(crate) fn demo() -> glib::ExitCode {
     const LOOP_MS: u64 = 7000;
     let app = adw::Application::builder()
@@ -361,7 +327,6 @@ pub(crate) fn demo() -> glib::ExitCode {
             .build();
         window.present();
 
-        // One run of the sequence; fresh widgets each time, so the entrance animations replay.
         let play = move |stack: &gtk4::Stack| {
             while let Some(child) = stack.first_child() {
                 stack.remove(&child);
@@ -394,7 +359,6 @@ pub(crate) fn demo() -> glib::ExitCode {
             ),
         );
     });
-    // GApplication must not see `--loading-demo` (it would reject an unknown option).
     let argv0 = std::env::args()
         .next()
         .unwrap_or_else(|| "agent-terminal".into());
@@ -405,8 +369,7 @@ pub(crate) fn demo() -> glib::ExitCode {
 mod tests {
     use super::*;
 
-    /// Every class the builders give a bone has a rule (a renamed class would leave a bare,
-    /// invisible box).
+    /// Checks that every class the builders give a bone has a rule.
     #[test]
     fn every_bone_class_is_styled() {
         for class in [

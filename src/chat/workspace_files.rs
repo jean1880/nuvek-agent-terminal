@@ -1,27 +1,13 @@
-//! The app's own file index for the composer's `@` popover.
-//!
-//! Claude answers `Control::FileSuggestions` itself; agy and Codex do not, so for them (and
-//! only them, `Capabilities::file_suggestions == false`) the app lists the thread's folder. The
-//! listing is blocking process and file I/O: callers run [`suggest`] on a worker thread
-//! (`gio::spawn_blocking`). [`rank`] is pure.
-
 use std::path::Path;
 
-/// What the popover can show: `payload::file_suggestions` keeps this many.
 pub const MAX_SUGGESTIONS: usize = 50;
-/// The walk fallback (no git) stops here, so a huge folder cannot stall the worker.
 const MAX_WALKED: usize = 20_000;
 const MAX_DEPTH: usize = 8;
-/// The most paths kept from git's listing, and the most of its output parsed. `git_raw` has
-/// already buffered the whole of stdout by then: this bounds the candidates kept (and so the
-/// memory the index holds and re-ranks), not what git prints.
 const MAX_LISTED: usize = 50_000;
 const MAX_LISTING_BYTES: usize = 8 * 1024 * 1024;
-/// Never descended into by the walk fallback; git's own listing already honours .gitignore.
 const SKIP_DIRS: &[&str] = &["node_modules", "target", "dist", "build", "__pycache__"];
 
-/// Every file under `root` (relative paths), tracked and untracked-but-not-ignored when `root`
-/// is in a git repository, else a bounded walk. Secret-looking paths are never listed.
+/// Lists every file under `root` as a relative path.
 pub fn list(root: &Path) -> Vec<String> {
     let mut files = match crate::git::git_raw(
         root,
@@ -38,15 +24,13 @@ pub fn list(root: &Path) -> Vec<String> {
         Ok(out) => parse_listing(&out),
         Err(_) => walk(root),
     };
-    // `ls-files --cached` still names a tracked file that was deleted from the working tree.
     files.retain(|f| {
         !crate::git::is_secret_path(Path::new(f)) && root.join(f).symlink_metadata().is_ok()
     });
     files
 }
 
-/// The paths in a `ls-files -z` listing: at most [`MAX_LISTED`] of them, from at most
-/// [`MAX_LISTING_BYTES`] of output (a huge repository must not fill memory with candidates).
+/// Parses a `ls-files -z` listing into bounded paths.
 fn parse_listing(out: &[u8]) -> Vec<String> {
     let out = &out[..out.len().min(MAX_LISTING_BYTES)];
     out.split(|b| *b == 0)
@@ -72,7 +56,6 @@ fn walk(root: &Path) -> Vec<String> {
                 continue;
             };
             if kind.is_dir() {
-                // Hidden folders (.git, .cache, ...) and build output are not worth listing.
                 if depth < MAX_DEPTH
                     && !name.starts_with('.')
                     && !SKIP_DIRS.contains(&name.as_str())
@@ -89,10 +72,7 @@ fn walk(root: &Path) -> Vec<String> {
     out
 }
 
-/// The paths that match `query`, best first, at most [`MAX_SUGGESTIONS`]. A match is the query's
-/// characters in order (case-insensitive) in the path; a file-name match beats a directory
-/// match, a prefix beats a substring, and shorter paths come first. An empty query lists the
-/// shallowest files.
+/// Returns the paths that match a query, best first.
 pub fn rank(files: &[String], query: &str) -> Vec<String> {
     let query = query.to_lowercase();
     let mut scored: Vec<(u32, usize, &String)> = files
@@ -107,10 +87,9 @@ pub fn rank(files: &[String], query: &str) -> Vec<String> {
         .collect()
 }
 
-/// Lower is better; `None` is no match.
+/// Scores a path against a query.
 fn score(path: &str, query: &str) -> Option<u32> {
     if query.is_empty() {
-        // Shallow files first.
         return Some(u32::try_from(path.matches('/').count()).unwrap_or(u32::MAX));
     }
     let lower = path.to_lowercase();
@@ -135,13 +114,12 @@ fn in_order(haystack: &str, needle: &str) -> bool {
     needle.chars().all(|c| rest.any(|h| h == c))
 }
 
-/// The popover's list for `query` in `root`: [`list`], then [`rank`].
+/// Returns the popover's list for a query in `root`.
 #[cfg(test)]
 pub fn suggest(root: &Path, query: &str) -> Vec<String> {
     rank(&list(root), query)
 }
 
-/// How long a folder's file list is reused before git is asked again.
 pub const INDEX_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// One folder's file list and when it was taken.
@@ -155,7 +133,7 @@ pub struct Index {
 }
 
 impl Index {
-    /// The cached list for `root`, if it is younger than [`INDEX_TTL`].
+    /// Returns the cached list for `root` if it is fresh.
     pub fn fresh(&self, root: &Path) -> Option<std::sync::Arc<Vec<String>>> {
         let (at, dir, files) = self.taken.as_ref()?;
         (dir == root && at.elapsed() < INDEX_TTL).then(|| files.clone())
@@ -187,7 +165,6 @@ mod tests {
             ["session.rs", "src/chat/session.rs", "docs/session-notes.md"]
         );
         assert_eq!(rank(&all, "SRC/M"), ["src/main.rs"]);
-        // Characters in order, anywhere.
         assert_eq!(rank(&all, "smr"), ["src/main.rs"]);
         assert!(rank(&all, "zzz").is_empty());
     }
@@ -198,8 +175,6 @@ mod tests {
             .flat_map(|i| format!("f{i}\0").into_bytes())
             .collect();
         assert_eq!(parse_listing(&many).len(), MAX_LISTED);
-        // 1000-byte paths: the byte cap, not the path cap, ends the listing, mid-way through
-        // the last path.
         let entry = [vec![b'a'; 1000], vec![0]].concat();
         let huge: Vec<u8> = entry
             .iter()

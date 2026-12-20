@@ -1,34 +1,17 @@
-//! A thread's tags: what the user types, made into the one form that is stored, shown and
-//! searched for (`#name` in the sidebar's search, [`crate::search_query::SearchQuery`]).
-//!
-//! A tag is one word: no whitespace, comma or control character, at most [`MAX_TAG_CHARS`]
-//! characters, lowercased, with any leading `#` dropped. A thread holds at most [`MAX_TAGS`].
-//! A tag that redaction would change is refused, never stored masked: a tag is shown on every
-//! row, so it must never be a secret. A tag may have one of the theme's colours
-//! ([`TagColour`]), named by its token so every colour scheme, the desktop's own included,
-//! draws it in its own shade.
-
 use std::fmt;
 
 use crate::redact::redact;
 
-/// Most characters a tag keeps.
 pub const MAX_TAG_CHARS: usize = 32;
-/// Most tags a thread holds.
 pub const MAX_TAGS: usize = 8;
 
-/// Why a tag (or a set of them) was refused.
+/// Why a tag, or a set of them, was refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TagError {
-    /// Nothing left once trimmed and stripped of `#`.
     Empty,
-    /// Longer than [`MAX_TAG_CHARS`] (the tag, as typed, for the message).
     TooLong(String),
-    /// Holds whitespace, a comma or a control character.
     Invalid(String),
-    /// Redaction would change it: it looks like a secret. Never echoed.
     LooksLikeSecret,
-    /// More than [`MAX_TAGS`].
     TooMany(usize),
 }
 
@@ -36,7 +19,6 @@ impl fmt::Display for TagError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Empty => write!(f, "A tag needs at least one character."),
-            // The text is masked again here: a message never shows what redaction would hide.
             Self::TooLong(tag) => {
                 write!(
                     f,
@@ -62,13 +44,12 @@ impl fmt::Display for TagError {
 
 impl std::error::Error for TagError {}
 
-/// Whether `c` may never be part of a tag.
+/// Returns whether `c` is forbidden in a tag.
 fn forbidden(c: char) -> bool {
     c.is_whitespace() || c.is_control() || c == ','
 }
 
-/// Whether redaction would change `typed`: whole, lowercased, or any run of it between the
-/// characters a tag cannot have (a secret with a stray comma or control character in it).
+/// Returns whether redaction would change `typed`.
 fn looks_like_secret(typed: &str) -> bool {
     let changes = |s: &str| redact(s) != s;
     changes(typed)
@@ -79,10 +60,7 @@ fn looks_like_secret(typed: &str) -> bool {
             .any(|part| changes(part) || changes(&part.to_lowercase()))
 }
 
-/// `input` as a stored tag: trimmed, any leading `#` dropped, lowercased. Refused when nothing
-/// is left, when redaction would change it ([`TagError::LooksLikeSecret`], checked first, so no
-/// other refusal ever echoes a secret), when it holds whitespace, a comma or a control
-/// character, or when it is too long.
+/// Normalises `input` into a stored tag, or says why it is refused.
 pub fn normalize_tag(input: &str) -> Result<String, TagError> {
     let typed = input.trim().trim_start_matches('#');
     if typed.is_empty() {
@@ -101,10 +79,7 @@ pub fn normalize_tag(input: &str) -> Result<String, TagError> {
     Ok(tag)
 }
 
-/// What the user typed into the tags entry: tags separated by commas, spaces or new lines, each
-/// normalised ([`normalize_tag`]), the first of each name kept. A lone `#` is skipped. Refused
-/// at the first bad tag; a list longer than [`MAX_TAGS`] is not refused here ([`tag_set`]
-/// checks the whole set).
+/// Parses the tags typed into the tags entry.
 pub fn parse_tags(input: &str) -> Result<Vec<String>, TagError> {
     let mut tags: Vec<String> = Vec::new();
     for piece in input.split(|c: char| c == ',' || c.is_whitespace()) {
@@ -119,8 +94,7 @@ pub fn parse_tags(input: &str) -> Result<Vec<String>, TagError> {
     Ok(tags)
 }
 
-/// `tags` as a thread's set: each normalised, the first of each name kept, sorted, at most
-/// [`MAX_TAGS`]. What the store writes, so whatever reaches it is checked again.
+/// Normalises `tags` into a thread's set.
 pub fn tag_set<S: AsRef<str>>(tags: &[S]) -> Result<Vec<String>, TagError> {
     let mut set: Vec<String> = Vec::new();
     for tag in tags {
@@ -136,8 +110,7 @@ pub fn tag_set<S: AsRef<str>>(tags: &[S]) -> Result<Vec<String>, TagError> {
     Ok(set)
 }
 
-/// A tag's colour: one of the theme's tokens, never a literal colour, so the desktop's own
-/// colours (`ThemeChoice::System`) draw it too.
+/// A tag's colour, one of the theme's tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum TagColour {
     Accent,
@@ -147,10 +120,9 @@ pub enum TagColour {
 }
 
 impl TagColour {
-    /// Every colour, in the order a picker lists them (after "No colour").
     pub const ALL: [TagColour; 4] = [Self::Accent, Self::Success, Self::Warning, Self::Danger];
 
-    /// The token name: what is stored, and the CSS class suffix (`tag-<key>`).
+    /// Returns the token name.
     pub fn key(self) -> &'static str {
         match self {
             Self::Accent => "accent",
@@ -160,7 +132,7 @@ impl TagColour {
         }
     }
 
-    /// What a picker calls it.
+    /// Returns the name a picker shows.
     pub fn label(self) -> &'static str {
         match self {
             Self::Accent => "Accent",
@@ -170,7 +142,7 @@ impl TagColour {
         }
     }
 
-    /// The colour stored as `key`; `None` for anything else.
+    /// Returns the colour stored as `key`, if any.
     pub fn from_key(key: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|c| c.key() == key)
     }
@@ -222,7 +194,6 @@ mod tests {
 
     #[test]
     fn a_tag_that_redaction_would_change_is_refused() {
-        // A key that redaction masks, short enough to be a tag.
         let secret = "AKIAIOSFODNN7EXAMPLE";
         assert_ne!(
             redact(secret),
@@ -239,8 +210,6 @@ mod tests {
             !TagError::LooksLikeSecret.to_string().contains(secret),
             "the message never echoes it"
         );
-        // With a character a tag cannot have, before, inside or after it, it is still refused as
-        // a secret, never as an invalid tag that would echo it.
         for (case, typed) in [
             format!("{secret},"),
             format!("{secret}\u{7}"),
@@ -250,7 +219,6 @@ mod tests {
         .iter()
         .enumerate()
         {
-            // The message names the case, never the fixture.
             assert_eq!(
                 normalize_tag(typed),
                 Err(TagError::LooksLikeSecret),
@@ -262,7 +230,6 @@ mod tests {
                 .find(secret)
                 .is_none());
         }
-        // Every message is masked, whatever reaches it.
         for error in [
             TagError::Invalid(format!("{secret}\u{7}")),
             TagError::TooLong(format!("{secret}{}", "x".repeat(40))),
@@ -272,7 +239,6 @@ mod tests {
                 "an error message echoes the fixture"
             );
         }
-        // Plain words are kept.
         for word in ["review", "token", "password", "secret", "key"] {
             assert_eq!(normalize_tag(word).as_deref(), Ok(word));
         }
@@ -280,7 +246,6 @@ mod tests {
 
     #[test]
     fn every_colour_round_trips_through_its_key() {
-        // A new colour fails to compile here until it has a place in ALL.
         let place = |c: TagColour| match c {
             TagColour::Accent => 0,
             TagColour::Success => 1,

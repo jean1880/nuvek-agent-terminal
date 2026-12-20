@@ -1,13 +1,10 @@
-//! Startup reconciliation never dispatches or signals an old pid.
 use super::services::AppServices;
 use super::supervisor::Supervisor;
 use agent_core::delegation::authority::WorkspaceScope;
 use agent_core::delegation::ToolError;
 use agent_core::delegation::{ProcessGeneration, RunId, WorkerId};
 use std::path::PathBuf;
-/// The capabilities a child's launch record declared: none when it declared nothing (a child
-/// started before they existed included). A declaration that no longer reads is kept as the
-/// strictest one, nothing beyond reading, rather than dropped.
+/// The capabilities a child's launch record declared.
 fn stored_capabilities(
     launch: &serde_json::Value,
 ) -> Option<Vec<agent_core::delegation::authority::Capability>> {
@@ -27,7 +24,7 @@ pub(super) async fn startup(services: &AppServices) -> Result<(), ToolError> {
 }
 
 impl Supervisor {
-    /// Restores descriptions and native resume ids, never a pending dispatch or process.
+    /// Restores descriptions and native resume ids.
     pub(super) async fn restore_children(&self, root: &WorkerId) {
         let rows = {
             let state = self.state.borrow();
@@ -38,7 +35,6 @@ impl Supervisor {
                     &w.root == root
                         && w.row.parent_id.is_some()
                         && w.session.is_none()
-                        // A closed worker never starts again.
                         && w.row.state != "closed"
                 })
                 .map(|(id, w)| (id.clone(), w.row.clone()))
@@ -96,9 +92,6 @@ impl Supervisor {
                     root: cwd.to_string_lossy().into_owned(),
                 });
             let capabilities = stored_capabilities(&launch);
-            // Restored in a new app process: decided again from the setting as it is now, and
-            // from the profile's own arguments and the environment it would start with, as they
-            // are now.
             let env = (self.services.resolve)(&profile).map(|r| r.env);
             let sandboxed = super::child::sandboxed_for(
                 (self.services.sandboxed_commands)(),

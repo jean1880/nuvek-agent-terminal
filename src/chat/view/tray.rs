@@ -1,9 +1,3 @@
-//! The composer's attachment tray: the images staged with the next message, above the field.
-//!
-//! An image is taken in off the main thread (`crate::attachments::stage`), shown as a spinner tile
-//! meanwhile, then as a thumbnail with a remove button. The tray is hidden when empty. A failure
-//! goes to the host as a toast naming the image; nothing is dropped silently.
-
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -15,10 +9,9 @@ use super::cards::label;
 use crate::attachments::Source;
 use crate::chat::PromptImage;
 
-/// A tile's side in the tray.
 const TILE: i32 = 56;
 
-/// Called when the tray's contents change.
+/// A callback for changes to the tray's contents.
 type Changed = Rc<dyn Fn()>;
 /// Called with a sentence for the user.
 type Notify = Rc<dyn Fn(&str)>;
@@ -36,9 +29,7 @@ pub struct Tray {
     hint: gtk4::Label,
     entries: RefCell<Vec<Entry>>,
     next: Cell<u64>,
-    /// Told when the tray's contents change (the composer refreshes its placeholder and Send).
     changed: RefCell<Option<Changed>>,
-    /// Told a sentence the user should see (a toast).
     notify: RefCell<Option<Notify>>,
 }
 
@@ -120,8 +111,7 @@ impl Tray {
             .collect()
     }
 
-    /// The fit warning under the tray ("Antigravity can't take images."), shown only while
-    /// images are staged.
+    /// Sets the fit warning shown under the tray.
     pub fn set_note(&self, note: Option<&str>) {
         let text = note.unwrap_or("");
         if self.note.text() != text {
@@ -142,7 +132,7 @@ impl Tray {
         }
     }
 
-    /// Empties the tray (the message was sent).
+    /// Empties the tray.
     pub fn clear(&self) {
         for e in self.entries.borrow_mut().drain(..) {
             self.row.remove(&e.widget);
@@ -150,7 +140,7 @@ impl Tray {
         self.changed();
     }
 
-    /// Puts `images` back (a queued message pulled back to edit).
+    /// Puts images back in the tray.
     pub fn set_images(self: &Rc<Self>, images: Vec<PromptImage>) {
         self.clear();
         for image in images {
@@ -172,8 +162,7 @@ impl Tray {
         key
     }
 
-    /// Takes `source` in: a spinner tile now, the thumbnail once it is stored. Past
-    /// [`MAX_PER_MESSAGE`] it is refused with a toast.
+    /// Takes an image source in as a spinner tile.
     pub fn add(self: &Rc<Self>, source: Source, what: String) {
         if self.entries.borrow().len() >= MAX_PER_MESSAGE {
             self.tell(&format!("Up to {MAX_PER_MESSAGE} images per message"));
@@ -195,7 +184,6 @@ impl Tray {
                 return;
             };
             let at = tray.entries.borrow().iter().position(|e| e.key == key);
-            // Removed while it was being prepared: nothing to fill in.
             let Some(at) = at else {
                 return;
             };
@@ -247,7 +235,6 @@ impl Tray {
             None,
         );
         tile.add_css_class("tray-tile");
-        // The viewer opens on every staged image, starting at this one.
         let remove = gtk4::Button::from_icon_name("at-window-close-symbolic");
         remove.add_css_class("circular");
         remove.add_css_class("osd");
@@ -279,7 +266,7 @@ impl Tray {
     }
 }
 
-/// A tile while its image is taken in.
+/// A tile for an image being taken in.
 fn pending_tile(what: &str) -> gtk4::Overlay {
     let tile = gtk4::Overlay::new();
     tile.add_css_class("image-tile");

@@ -1,9 +1,3 @@
-//! The nine tools: names, descriptions and JSON Schemas. Eight delegate; `show_image` shows the
-//! user an image file and needs no delegation.
-//!
-//! The schemas describe what [`super::wire::parse_request`] enforces; rmcp does not validate
-//! `inputSchema`, so the parser is the check and these are the documentation the model sees.
-
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
@@ -29,18 +23,12 @@ pub enum ToolName {
     ShowImage,
 }
 
-/// What degraded mode serves: `show_image` needs no delegation to be healthy.
 pub const DEGRADED_TOOLS: [ToolName; 2] = [ToolName::CrossAgentCapabilities, ToolName::ShowImage];
 
-/// The most images one `show_image` call names.
 pub const MAX_SHOW_IMAGES: usize = 5;
-/// The longest `show_image` path, in bytes.
 pub const MAX_IMAGE_PATH_BYTES: usize = 4096;
-/// The longest `show_image` caption, in characters.
 pub const MAX_CAPTION_CHARS: usize = 500;
 
-/// Shown in Settings → Agents and as `capabilities.delegation_scope`'s
-/// explanation.
 pub const DELEGATION_SCOPE_TEXT: &str = "Mode limits apply to agents started through agent-terminal; how many run and how deep a tree goes are not limited. \
     A writing Claude child may use Claude's own sub-agent tool, whose tool calls are judged like the child's own; \
     a plan Claude child and agy children cannot start sub-agents, and no child may launch an agent CLI by shell command; a Codex child's native workers run \
@@ -78,9 +66,7 @@ impl ToolName {
         Self::ALL.into_iter().find(|t| t.as_str() == s)
     }
 
-    /// Spawn, send, cancel and close. Read mutates only with `acknowledge`
-    /// ([`super::wire::ToolRequest::is_mutating`]). Attestation is not limited to these: for
-    /// agy every tool is attested.
+    /// Spawn, send, cancel and close.
     pub fn is_mutating(self) -> bool {
         match self {
             ToolName::CrossAgentSpawn
@@ -95,7 +81,7 @@ impl ToolName {
         }
     }
 
-    /// Self-explanatory: Claude may defer the tool behind ToolSearch, where only this is seen.
+    /// Returns the tool's description.
     pub fn description(self) -> &'static str {
         match self {
             ToolName::CrossAgentCapabilities => {
@@ -189,13 +175,12 @@ impl ToolName {
         }
     }
 
-    /// The input schema: `additionalProperties: false`, field bounds (default
-    /// limits).
+    /// Returns the input schema.
     pub fn input_schema(self) -> Value {
         input_schema_with(self, &Limits::default())
     }
 
-    /// The output schema (`structuredContent`).
+    /// Returns the output schema.
     pub fn output_schema(self) -> Value {
         match self {
             ToolName::CrossAgentCapabilities => capabilities_output(),
@@ -510,14 +495,13 @@ fn enum_of<T: serde::Serialize>(items: &[T]) -> Value {
     json!({"type": "string", "enum": names(items)})
 }
 
-/// The same, or null.
+/// Returns a string-enum schema that also allows null.
 fn nullable_enum_of<T: serde::Serialize>(items: &[T]) -> Value {
     let mut values = names(items);
     values.push(Value::Null);
     json!({"type": ["string", "null"], "enum": values})
 }
 
-/// Every `WorkerState` wire name (the enum has no `ALL`).
 const WORKER_STATES: [&str; 9] = [
     "starting",
     "running",
@@ -637,7 +621,7 @@ fn worker_summary() -> Value {
     })
 }
 
-/// `StateRef`, or null: the value's enum follows its domain.
+/// Returns the schema for `StateRef`, or null.
 fn state_ref() -> Value {
     json!({"oneOf": [
         {"type": "object", "properties": {"domain": {"const": "worker"},
@@ -700,8 +684,7 @@ fn page_output(wait: bool) -> Value {
     json!({"type": "object", "properties": props, "required": required})
 }
 
-/// Optional: absent when a route has none. Each name's meaning goes in the description, since
-/// the parent reads this schema rather than the app's source.
+/// Optional: absent when a route has none.
 fn route_caveats() -> Value {
     use super::route::RouteCaveat;
     let explained: Vec<String> = RouteCaveat::ALL
@@ -719,7 +702,7 @@ fn route_caveats() -> Value {
     })
 }
 
-/// `profiles[].usage`: the plan's quota windows and the headroom they leave. Never the account.
+/// Returns the schema for `profiles[].usage`.
 fn usage_schema() -> Value {
     json!({"type": "object", "properties": {
         "headroom": {"type": "string", "enum": ["ok", "low", "exhausted", "unknown"],
@@ -743,7 +726,7 @@ fn usage_schema() -> Value {
         "required": ["headroom", "windows", "refresh_failed", "signed_out"]})
 }
 
-/// `profiles[].models[]`.
+/// Returns the schema for `profiles[].models[]`.
 fn model_schema() -> Value {
     let tier_effort = json!({"type": ["string", "null"]});
     json!({"type": "object", "properties": {
@@ -766,7 +749,7 @@ fn model_schema() -> Value {
         "required": ["id", "efforts"]})
 }
 
-/// `effort_policy`: the tag file's effort ladder, per-tier efforts and reserved efforts.
+/// Returns the schema for `effort_policy`.
 fn effort_policy_schema() -> Value {
     let tier_effort = json!({"type": ["string", "null"]});
     json!({"type": "object", "properties": {
@@ -842,8 +825,7 @@ fn capabilities_output() -> Value {
 mod tests {
     use super::*;
 
-    /// `ALL` is hand-maintained: `next` has no wildcard, so a new tool does not compile until
-    /// it is chained in, and the walk must equal `ALL`.
+    /// Checks that `ALL` lists every tool once, in order.
     #[test]
     fn all_lists_every_tool_once_in_order() {
         use ToolName::*;
@@ -875,7 +857,6 @@ mod tests {
             assert!(t.description().contains("agent-terminal"));
         }
         assert_eq!(ToolName::parse("cross_agent_nope"), None);
-        // Showing an image needs no delegation: degraded mode serves it too.
         assert_eq!(DEGRADED_TOOLS, [CrossAgentCapabilities, ShowImage]);
         let mutating: Vec<ToolName> = ToolName::ALL
             .into_iter()
@@ -906,10 +887,7 @@ mod tests {
         }
     }
 
-    /// A small validator for exactly the JSON Schema subset these schemas use. An unknown
-    /// keyword or pattern is an error, so the subset cannot silently grow. Every object schema
-    /// with `properties` is treated as closed: an output field the schema does not describe
-    /// fails.
+    /// A small validator for exactly the JSON Schema subset these schemas use.
     fn validate(schema: &Value, v: &Value, path: &str) -> Result<(), String> {
         const KEYWORDS: [&str; 17] = [
             "type",
@@ -1160,7 +1138,6 @@ mod tests {
     fn the_schemas_refuse_wrong_enums_and_missing_fields() {
         use crate::delegation::wire::fixtures;
         use crate::event::WorkerState;
-        // WORKER_STATES names every WorkerState once (WorkerState has no ALL).
         let decoded: Vec<WorkerState> = WORKER_STATES
             .iter()
             .map(|s| serde_json::from_value(json!(s)).expect("state"))
@@ -1198,7 +1175,6 @@ mod tests {
             m.remove("path");
         }
         assert!(validate(&schema, &page(no_path), "list").is_err());
-        // A StateRef's value follows its domain: "interrupted" is a run state only.
         let read = ToolName::CrossAgentRead.output_schema();
         let state_schema = &read["properties"]["events"]["items"]["properties"]["state"];
         assert!(validate(
@@ -1222,7 +1198,7 @@ mod tests {
         assert!(validate(state_schema, &Value::Null, "s").is_ok());
     }
 
-    /// `show_image` answers in short lines, one per image, never the image itself.
+    /// Checks that `show_image` answers in short lines, one per image.
     #[test]
     fn show_image_output_is_lines_of_text() {
         let lines: Vec<String> = (0..MAX_SHOW_IMAGES)

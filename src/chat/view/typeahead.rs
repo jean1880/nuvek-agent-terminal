@@ -1,16 +1,10 @@
-//! Typeahead logic for the composer (pure; no GTK).
-//!
-//! The popover itself is a plain `gtk4::Popover` (see `composer.rs`); everything it decides is
-//! here so it can be tested without a display: key handling, applying a completion to the
-//! buffer text, recognising a typed built-in command line, and discarding stale `@file` replies.
-
 use std::ops::Range;
 
 use agent_core::adapter::{Driver, Mode};
 use agent_core::caps::Capabilities;
 use agent_core::commands::{resolve_alias, Builtin};
 
-/// Keys the typeahead cares about; anything else is `Other`.
+/// The keys the typeahead handles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Key {
     Up,
@@ -23,13 +17,9 @@ pub enum Key {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyOutcome {
-    /// Not for the popup: the composer handles the key as usual.
     NotHandled,
-    /// The selection moved; the key is consumed.
     Moved(usize),
-    /// Accept this row; the key is consumed.
     Accept(usize),
-    /// The popup closed; the key is consumed.
     Dismiss,
 }
 
@@ -39,7 +29,6 @@ pub struct Popup {
     len: usize,
     selected: usize,
     open: bool,
-    /// Esc closes the popup until the trigger text changes.
     dismissed_for: Option<String>,
 }
 
@@ -48,13 +37,12 @@ impl Popup {
         self.open && self.len > 0
     }
 
-    #[cfg_attr(not(test), allow(dead_code))] // exercised by tests; kept as API
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn selected(&self) -> usize {
         self.selected
     }
 
-    /// New candidate list for `token` (the trigger text, sigil included). Selection resets.
-    /// Returns whether the popup should be shown.
+    /// Sets the candidate list for a token and returns whether to show the popup.
     pub fn set_items(&mut self, len: usize, token: &str) -> bool {
         self.len = len;
         self.selected = 0;
@@ -69,7 +57,7 @@ impl Popup {
         self.open = false;
     }
 
-    /// Mouse selection.
+    /// Selects an item by mouse.
     pub fn select(&mut self, index: usize) {
         if index < self.len {
             self.selected = index;
@@ -100,8 +88,7 @@ impl Popup {
     }
 }
 
-/// Replaces `range` (byte offsets) of `text` with `insert`. Returns the new text and the cursor
-/// byte offset just after the insertion. An invalid range leaves the text alone.
+/// Replaces a range of `text` with `insert`.
 pub fn apply_completion(text: &str, range: Range<usize>, insert: &str) -> (String, usize) {
     if range.start > range.end
         || range.end > text.len()
@@ -118,15 +105,14 @@ pub fn apply_completion(text: &str, range: Range<usize>, insert: &str) -> (Strin
     (out, cursor)
 }
 
-/// A whole prompt that is a built-in command (`/model`, `/mode plan`), run locally on send.
+/// A prompt that is a built-in command line.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandLine {
     pub builtin: &'static Builtin,
     pub args: String,
 }
 
-/// Recognises a prompt that is a built-in command line. Agent commands are not matched: those
-/// are sent as text.
+/// Recognises a prompt that is a built-in command line.
 pub fn parse_command_line(text: &str, caps: &Capabilities) -> Option<CommandLine> {
     let text = text.trim();
     let rest = text.strip_prefix('/')?;
@@ -144,8 +130,7 @@ pub fn parse_command_line(text: &str, caps: &Capabilities) -> Option<CommandLine
     })
 }
 
-/// `/mode` argument → mode. Accepts the Claude names too. Dangerous permissive mode still asks
-/// for confirmation, however it is picked.
+/// Reads a `/mode` argument as a mode.
 pub fn parse_mode(arg: &str) -> Option<Mode> {
     match arg.trim().to_lowercase().replace(['_', ' '], "-").as_str() {
         "plan" => Some(Mode::Plan),
@@ -158,7 +143,7 @@ pub fn parse_mode(arg: &str) -> Option<Mode> {
     }
 }
 
-/// `/handoff` argument → agent.
+/// Parses a `/handoff` argument into an agent.
 pub fn parse_driver(arg: &str) -> Option<Driver> {
     match arg.trim().to_lowercase().as_str() {
         "claude" => Some(Driver::Claude),
@@ -168,8 +153,7 @@ pub fn parse_driver(arg: &str) -> Option<Driver> {
     }
 }
 
-/// Whether a chosen built-in runs at once (`/model`) or first needs an argument typed after it
-/// (`/mode plan`, `/handoff agy`).
+/// Returns whether a built-in runs at once without an argument.
 pub fn runs_immediately(builtin: &Builtin) -> bool {
     builtin.hint.is_none()
 }
@@ -186,7 +170,7 @@ impl LatestRequest {
         self.pending = Some(id);
     }
 
-    /// Whether a reply with `id` is the one we are waiting for; consumes it if so.
+    /// Returns whether a reply with `id` is the one awaited.
     pub fn accept(&mut self, id: &str) -> bool {
         if self.pending.as_deref() == Some(id) {
             self.pending = None;
@@ -247,10 +231,8 @@ mod tests {
         p.set_items(3, "/m");
         assert_eq!(p.key(Key::Escape, "/m"), KeyOutcome::Dismiss);
         assert!(!p.is_open());
-        // Same token (e.g. the cursor moved): stays closed, and Enter goes to the composer.
         assert!(!p.set_items(3, "/m"));
         assert_eq!(p.key(Key::Enter, "/m"), KeyOutcome::NotHandled);
-        // Typing reopens it.
         assert!(p.set_items(1, "/mo"));
     }
 
@@ -274,7 +256,6 @@ mod tests {
             apply_completion("/mo", 0..3, "/model "),
             ("/model ".to_owned(), 7)
         );
-        // Bad ranges leave the text unchanged.
         assert_eq!(apply_completion("é", 1..2, "x"), ("é".to_owned(), 2));
         assert_eq!(apply_completion("ab", 1..9, "x"), ("ab".to_owned(), 2));
     }
@@ -293,7 +274,6 @@ mod tests {
         );
         assert!(parse_command_line("hello /model", &caps).is_none());
         assert!(parse_command_line("/", &caps).is_none());
-        // Hidden for this agent: sent as text instead.
         assert!(parse_command_line("/mcp", &Capabilities::agy()).is_none());
     }
 

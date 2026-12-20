@@ -1,9 +1,3 @@
-//! CRUD and run-state updates for scheduled prompts (`schedules` table, schema v11).
-//!
-//! Prompts are always redacted before touching SQLite, `Bypass` mode is refused both in Rust and
-//! by schema `CHECK`, and `agy` new-thread schedules require `worktree = 1`. Writes go through
-//! [`crate::store_writer::StoreHandle`] on the single writer thread; reads go through `store_job`.
-
 use agent_core::adapter::{Driver, Mode};
 use agent_core::schedule::{
     validate_ends, validate_prompt, validate_rule, validate_target, Ends, LastOutcome,
@@ -306,7 +300,7 @@ impl Store {
         self.query_schedules(&sql, params![])
     }
 
-    /// Schedules attached to `thread_id`.
+    /// Returns the schedules attached to `thread_id`.
     pub fn schedules_for_thread(&self, thread_id: &str) -> Result<Vec<ScheduleRecord>> {
         let sql = format!(
             "SELECT {SELECT_COLUMNS} FROM schedules
@@ -326,8 +320,7 @@ impl Store {
         self.query_schedules(&sql, params![now])
     }
 
-    /// Pause active schedules when a real-money spending warning is reached. Existing user,
-    /// ended and safety pauses are retained. Returns only transitions, for visible feedback.
+    /// Pauses active schedules when a real-money spending warning is reached.
     pub fn pause_schedules_for_budget(&self) -> Result<Vec<ScheduleRecord>> {
         self.atomically(|s| {
             let records = s
@@ -351,8 +344,7 @@ impl Store {
         })
     }
 
-    /// Update a new-thread target alongside its editable timing fields. Validation is shared
-    /// with creation; an invalid target leaves every stored field unchanged.
+    /// Updates a new-thread target alongside its editable timing fields.
     pub fn update_schedule_target(&self, id: &str, target: &Target) -> Result<()> {
         let (thread, folder, driver, profile, mode, model, worktree) = target_columns(target)?;
         let tx = self.write_txn()?;
@@ -390,8 +382,7 @@ impl Store {
         Ok(out)
     }
 
-    /// Updates a schedule's prompt, rule, missed policy, end condition and next due timestamp,
-    /// resetting `unattended_runs` to 0 and clearing any pause.
+    /// Updates a schedule's prompt, rule, missed policy, end condition and next due time.
     pub fn update_schedule(
         &self,
         id: &str,

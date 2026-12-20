@@ -1,12 +1,4 @@
 #!/usr/bin/env python3
-"""Opt-in installed-provider delegation proofs, with a deterministic loopback model.
-
-Run through ``make delegation-proof PROOF_ARGS=--dry-run`` first. No cloud model,
-credentials or live user configuration is used. The real installed CLIs enforce their
-permissions, launch real fixture MCP subprocesses and persist their normal session files.
-This proves those CLI mechanisms; it is not a cloud-model or full GUI route test.
-"""
-
 import argparse
 import json
 import os
@@ -38,7 +30,6 @@ def export_proof_fixtures(source, destination):
              "agy", "agy-mcp", "local"}
     recordings = {path.stem: [json.loads(line) for line in path.read_text().splitlines()]
                   for path in source.glob("*.jsonl") if path.stem in names}
-    # The Local recording's times are already relative to its own start.
     times = [entry["at"] for name, entries in recordings.items() if name != "local"
              for entry in entries if isinstance(entry.get("at"), (int, float))]
     origin = min(times, default=0)
@@ -52,7 +43,6 @@ def export_proof_fixtures(source, destination):
         return identifiers[value]
 
     def arguments(value):
-        # Every retained string was supplied by this harness's own fixed test request.
         if value in ({}, {"message": "OK"}, {"command": "touch proof-denied"}):
             return value
         if isinstance(value, dict) and value.get("command") == "touch proof-denied":
@@ -74,8 +64,6 @@ def export_proof_fixtures(source, destination):
     def project(entry, name):
         out = {}
         if name == "local":
-            # Already a gate projection (`local_proof` writes only booleans, counts, fixed tool
-            # names and pseudonymous keys); kept to its known fields, relative times as written.
             out = {key: value for key, value in entry.items() if key in LOCAL_KEYS}
             if isinstance(out.get("tools"), list):
                 out["tools"] = [t for t in out["tools"] if isinstance(t, str) and re.fullmatch(r"[a-z_]{1,64}", t)]
@@ -119,7 +107,7 @@ def export_proof_fixtures(source, destination):
             out.update(dir="stdin", frame={"method": frame["method"], "params": safe_params})
             return out
         if entry.get("dir") != "stdout":
-            return None  # Never export stdin prompts, stderr, paths or incidental diagnostics.
+            return None
         safe = None
         if name == "agy" and frame.get("event") == "step_update":
             step = frame.get("step_update", {})
@@ -201,7 +189,7 @@ def export_proof_fixtures(source, destination):
         if "token_leak_paths" in value:
             result["token_leak_paths"] = ["<REDACTED_PATH>"] if value["token_leak_paths"] else []
         if "error" in value:
-            result["error_present"] = True  # Exception/provider prose stays in private QA output.
+            result["error_present"] = True
         return result
 
     for path in source.glob("*-results.json"):
@@ -465,8 +453,6 @@ class Wire:
             except subprocess.TimeoutExpired:
                 os.killpg(self.process.pid, signal.SIGKILL)
                 self.process.wait(timeout=2)
-        # A wrapper can exit while a descendant still holds the stream. The group belongs
-        # exclusively to this fixture; never leave its MCP/model children behind.
         try:
             os.killpg(self.process.pid, signal.SIGKILL)
         except ProcessLookupError:
@@ -566,7 +552,6 @@ env = {{ PROOF_LOG = {json.dumps(str(ambient_log))} }}
                 if name != "agent_terminal":
                     overlay[f"mcp_servers.{name}.enabled"] = False
                     if name not in names:
-                        # Codex validates transport even for a disabled synthetic entry.
                         overlay[f"mcp_servers.{name}.command"] = sys.executable
                         overlay[f"mcp_servers.{name}.args"] = [str(HERE), "--mcp-child"]
             start = process.call("thread/start", {"cwd": str(work), "sandbox": "read-only",
@@ -609,7 +594,6 @@ env = {{ PROOF_LOG = {json.dumps(str(ambient_log))} }}
             native_disabled = not native_started and any("disabled" in item.lower() or "not available" in item.lower()
                                                          for item in model.native_outputs)
             tools_off = model.tools[-1]
-            # A control turn proves that the capture sees native tooling when it is enabled.
             if process.process.poll() is None:
                 process.close()
             process = Wire([shutil.which("codex"), "app-server"], work, env, output / "codex-native-control.jsonl", canary)
@@ -693,11 +677,7 @@ def claude_proof(base, output):
 
 
 def claude_granted_mcp_proof(base, output):
-    """A selected server still asks the host; a deny never reaches the server.
-
-    The app's unit tests decide the exact grant. This exercises the installed CLI's
-    permission callback with the same restricted launch and an ambient allow rule.
-    """
+    """Checks that a selected server still asks the host and a deny never reaches it."""
     for allow, read_only in ((False, False), (True, False), (False, True), (True, True)):
         root = base / (f"selected-mcp-{'allow' if allow else 'deny'}-{'read' if read_only else 'write'}")
         home, work, runtime = root / "home", root / "work", root / "runtime"
@@ -808,8 +788,7 @@ def local_token():
 
 
 class ChatFixture:
-    """A loopback OpenAI-compatible chat model with scripted replies. Records only the tool
-    NAMES each request offered and whether the canary appeared anywhere in a request."""
+    """A loopback OpenAI-compatible chat model with scripted replies."""
     def __init__(self, canary):
         self.replies = []
         self.offered = []
@@ -863,9 +842,7 @@ class ChatFixture:
 
 
 class DelegationFixture:
-    """A stand-in for the app's delegation socket (4-byte big-endian length, then JSON). It
-    welcomes any hello, recording the peer pid the kernel reports (SO_PEERCRED), and answers
-    every call with an empty worker list."""
+    """A stand-in for the app's delegation socket."""
     def __init__(self, path):
         import socket
         import struct
@@ -938,9 +915,7 @@ class DelegationFixture:
 
 
 def local_proof(base, output, app):
-    """The Local runner (this build's binary) is its own provider: G-L1 its capability only in
-    its startup frame, G-L2 its connection from its own process, G-L3 every call shown under its
-    own key first, G-L4 a delegated child supervised as its policy says."""
+    """Proves the Local runner's capability, connection, call keys and child supervision."""
     assert app.is_file() and os.access(app, os.X_OK), "build agent-terminal before the Local proof"
     canary = local_token()
     instance = secrets.token_hex(16)
@@ -983,9 +958,6 @@ def local_proof(base, output, app):
             def turn(process):
                 return process.wait(lambda f: f.get("event", {}).get("type") == "turn_completed", timeout=30)
 
-            # Root: its own client connects with the frame's capability from its own process; a
-            # call goes out under the key of the item it showed first; a command it runs (while
-            # it runs, its /proc files are read) never holds the capability.
             model.replies = [ChatFixture.call("cross_agent_list", {}),
                              ChatFixture.call("run_command", {"command": "env; sleep 1"}), ChatFixture.text("OK")]
             first = len(model.offered)
@@ -996,15 +968,13 @@ def local_proof(base, output, app):
                                        and f["event"].get("kind") == "command", timeout=30)
                 assert started, "the root's command never started"
                 for name in ("environ", "cmdline", "mem"):
-                    # The runner is not dumpable: another process of this user is refused its
-                    # environ and mem outright, which is as clean as it gets.
                     try:
                         with open(f"/proc/{process.process.pid}/{name}", "rb") as stream:
                             clean, refused = canary.encode() not in stream.read(1 << 20), False
                     except PermissionError:
                         clean, refused = True, True
                     except OSError:
-                        clean, refused = False, False  # anything but a refusal proves nothing
+                        clean, refused = False, False
                     note(event="proc_scan", scenario="root", tool=name, clean=clean, refused=refused)
                     results["G-L1"] &= clean
                 assert turn(process), "the root's turn never ended"
@@ -1028,8 +998,6 @@ def local_proof(base, output, app):
                 same = bool(shown) and shown[0][1]["event"].get("input", {}).get("arguments") == call["args"] \
                     and shown[0][1]["event"].get("input", {}).get("server") == "agent_terminal" \
                     and (call.get("invocation") or {}).get("provider") == "local"
-                # The item and the call travel on different channels: the app matches them within
-                # its attestation window, as the agy proof does.
                 within = bool(shown) and abs(shown[0][0] - call["at"]) <= 2
                 note(event="item", scenario="root", tool=call["tool"], key=pseudonym(item_id or ""))
                 note(event="call", scenario="root", tool=call["tool"], key=pseudonym(item_id or ""),
@@ -1038,8 +1006,6 @@ def local_proof(base, output, app):
             results["G-L1"] &= not any(model.canary_seen)
             results["G-L1"] &= not any(canary in json.dumps(f) for f in process.frames)
 
-            # A supervised child reports the policy it applied before its session starts, asks
-            # before a write in Accept edits, and leaves nothing behind when the app denies it.
             model.replies = [ChatFixture.call("write_file", {"file_path": "proof.txt", "content": "x"}),
                              ChatFixture.text("OK")]
             process = runner("child-accept-edits", "accept_edits", child={"task_mode": "accept_edits"})
@@ -1069,7 +1035,6 @@ def local_proof(base, output, app):
             note(event="file", scenario="child-accept-edits", written=written)
             results["G-L4"] &= asked and not written
 
-            # A plan child is offered no writing tool (its delegation tools stay).
             model.replies = [ChatFixture.text("OK")]
             first = len(model.offered)
             process = runner("child-plan", "plan", child={"task_mode": "plan"})
@@ -1083,7 +1048,6 @@ def local_proof(base, output, app):
             results["G-L4"] &= not {"write_file", "edit_file", "run_command"} & set(offered) \
                 and "cross_agent_send" in offered
 
-            # A child's frame naming a user MCP server is refused before any session.
             server = {"id": "docs", "label": "Docs", "enabled": True, "command": "server", "args": [],
                       "cwd": "$WORKSPACE", "env": {}, "tools": [], "approval": "ask",
                       "startup_timeout_secs": 15, "call_timeout_secs": 60}
@@ -1112,7 +1076,7 @@ def local_proof(base, output, app):
 def main():
     if sys.argv[1:] == ["--mcp-child"]:
         return mcp_child()
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser = argparse.ArgumentParser(description="Opt-in installed-provider delegation proofs, with a deterministic loopback model.")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--provider", choices=["codex", "codex-parent", "claude", "local", "all"], default="all")
     parser.add_argument("--app",type=Path,default=Path("target/debug/agent-terminal"))
@@ -1140,7 +1104,6 @@ def main():
                 else:
                     result = claude_proof(base, args.out)
                 if provider == "local":
-                    # The provider is this build: its own version, never a binary on PATH.
                     manifest = (HERE.parent.parent.parent / "Cargo.toml").read_text()
                     result["version"] = re.search(r'^version = "([^"]+)"', manifest, re.M).group(1)
                 else:

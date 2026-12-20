@@ -198,6 +198,10 @@ docs(readme): describe first start and setup troubleshooting
 Commit messages, pull request descriptions and code comments state facts about the code.
 Don't point to notes, chats or documents a reader cannot open.
 
+The only comment code may carry is one line directly above a function or type saying what it
+does or what it is. Reasons, trade-offs and history go in the commit message. `make lint`
+checks this (`tools/comment_rule.py`).
+
 ## Pull requests
 
 1. **Run `make check`** and make sure it passes.

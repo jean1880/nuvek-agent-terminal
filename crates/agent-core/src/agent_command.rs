@@ -1,20 +1,3 @@
-//! An agent CLI launched from a shell command, recognised for what it is (pure: no I/O).
-//!
-//! An agent that runs `cross-agent claude "review this"`, `claude -p …`, `codex exec …` or
-//! `agy -p …` through its shell tool starts a sub-agent that no delegation tool announced.
-//! [`parse`] reads a command line and names the first such launch; [`from_tool_input`] does the
-//! same for the input of the three drivers' shell tools.
-//!
-//! Like [`crate::git_command`] it is a reading aid, never a gate: it says what the command
-//! looks like, and nothing here allows or refuses anything by itself. The shell is read the way
-//! a shell would split it, but not executed or expanded. Chains (`&&`, `;`, `|`, newlines),
-//! subshells, redirections and heredoc bodies are separated out, and wrappers (`sudo`, `env`,
-//! `timeout 600`, `nohup`, `bash -c '…'`, leading `NAME=value`) are looked through. A word that
-//! merely mentions an agent (`echo "claude -p"`, `grep codex exec file`, `which claude`) is not
-//! a launch. Its ceilings are honest ones: an option it does not know is read as a flag, so a
-//! value-taking option it has not heard of may be misread as the prompt, and a command built by
-//! expansion (`$AGENT -p x`) is not seen.
-
 use serde_json::Value;
 
 use crate::adapter::Driver;
@@ -23,26 +6,19 @@ use crate::shell_words::{basename, is_assignment};
 /// How the agent was reached.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Via {
-    /// Through the `cross-agent` delegation CLI.
     CrossAgent,
-    /// By running the agent's own CLI headless (`claude -p`, `codex exec`, `agy -p`).
     Direct,
 }
 
 /// One recognised agent launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentCommand {
-    /// The agent that was launched.
     pub driver: Driver,
     pub via: Via,
-    /// The prompt argument, when it is on the command line as plain text (not read from a file or
-    /// stdin).
     pub task: Option<String>,
-    /// The model it was asked to use (`-m` / `--model`), if any.
     pub model: Option<String>,
 }
 
-/// How many `bash -c '…'` layers are looked through.
 const MAX_DEPTH: usize = 4;
 
 /// The first agent launch in `command`, or `None` when it holds none.
@@ -50,16 +26,12 @@ pub fn parse(command: &str) -> Option<AgentCommand> {
     parse_at(command, 0)
 }
 
-/// The first agent launch in an already-split command (`["bash", "-lc", "claude -p x"]`).
+/// The first agent launch in an already-split command.
 pub fn parse_argv(argv: &[String]) -> Option<AgentCommand> {
     from_words(argv, 0)
 }
 
 /// The agent launch in a driver's shell-tool call, or `None` for any other tool or command.
-///
-/// `tool` is the provider's tool name: Claude `Bash` or `Monitor` (`{command}`), Codex `command_execution`
-/// (`{command}`, a string or an argv array), agy `run_command` (`{CommandLine}`). The command is
-/// read from the first non-empty of `CommandLine`, `command` and `cmd`, as the approval rules do.
 pub fn from_tool_input(tool: &str, input: &Value) -> Option<AgentCommand> {
     if !matches!(
         tool,
@@ -70,9 +42,7 @@ pub fn from_tool_input(tool: &str, input: &Value) -> Option<AgentCommand> {
     from_command_input(input)
 }
 
-/// The agent launch in the input of a call already known to be a shell command (an
-/// `ItemKind::Command` item, whichever driver's tool it was): [`from_tool_input`] without the
-/// tool name.
+/// The agent launch in the input of a call already known to be a shell command.
 pub fn from_command_input(input: &Value) -> Option<AgentCommand> {
     for key in ["CommandLine", "command", "cmd"] {
         match input.get(key) {
@@ -101,11 +71,8 @@ fn parse_at(command: &str, depth: usize) -> Option<AgentCommand> {
         .or_else(|| subs.iter().find_map(|sub| parse_at(sub, depth + 1)))
 }
 
-// ---- reading the command line ----
-
 struct Lexer {
     out: Vec<Vec<String>>,
-    /// Command substitutions found inside double quotes, each a command line of its own.
     subs: Vec<String>,
     marks: Vec<(usize, char)>,
     words: Vec<String>,
@@ -134,8 +101,7 @@ impl Lexer {
     }
 }
 
-/// A shell word starting at `chars[i]`, with its quotes removed, and the index after it. Used for
-/// what follows a redirection, which is not a command word.
+/// A shell word starting at `chars[i]`, with its quotes removed, and the index after it.
 fn plain_word(chars: &[char], mut i: usize) -> (String, usize) {
     let mut word = String::new();
     while let Some(&c) = chars.get(i) {
@@ -170,8 +136,7 @@ fn plain_word(chars: &[char], mut i: usize) -> (String, usize) {
     (word, i)
 }
 
-/// Skips the bodies of the heredocs opened on the line just ended: every line up to and
-/// including the one that is only the delimiter. Returns the index after them.
+/// Skips the bodies of the heredocs opened on the line just ended.
 fn skip_heredocs(chars: &[char], mut i: usize, delimiters: &[String]) -> usize {
     for delimiter in delimiters {
         while i < chars.len() {
@@ -230,7 +195,6 @@ fn lex(command: &str) -> Lexer {
                 lx.marks.push((lx.out.len(), c));
             }
             '&' if chars.get(i) == Some(&'>') => {
-                // `&>file`: a redirection of both streams.
                 lx.end_word();
                 i += 1;
                 if chars.get(i) == Some(&'>') {
@@ -240,7 +204,6 @@ fn lex(command: &str) -> Lexer {
             }
             '&' => lx.end_segment(),
             '<' | '>' => {
-                // `2>file`: the descriptor is part of the redirection, not a word.
                 if lx.in_word && lx.word.bytes().all(|b| b.is_ascii_digit()) {
                     lx.word.clear();
                     lx.in_word = false;
@@ -301,8 +264,6 @@ fn lex(command: &str) -> Lexer {
                             Some('\n') => i += 1,
                             _ => lx.word.push('\\'),
                         },
-                        // A substitution runs its command even inside double quotes; its text
-                        // stays in the word and is read again as a command line of its own.
                         '$' | '`' if q == '`' || chars.get(i) == Some(&'(') => {
                             let (open, close) = if q == '`' {
                                 (None, '`')
@@ -334,7 +295,6 @@ fn lex(command: &str) -> Lexer {
                 }
             }
             '$' if chars.get(i) == Some(&'\'') => {
-                // `$'…\n…'`: C-style escapes.
                 lx.in_word = true;
                 i += 1;
                 while let Some(&q) = chars.get(i) {
@@ -369,18 +329,13 @@ fn skip_blanks(chars: &[char], mut i: usize) -> usize {
     i
 }
 
-// ---- reading one simple command ----
-
-/// Reserved words and groupers that can open a simple command.
 const OPENERS: &[&str] = &[
     "if", "then", "else", "elif", "do", "while", "until", "{", "!",
 ];
 
-/// Shells whose `-c` argument is another command line.
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash", "fish"];
 
-/// Skips a wrapper's options. `with_value` lists the options (exact words) that take the next
-/// word; any other `-x` or `--x` is a flag.
+/// Skips a wrapper's options.
 fn skip_options(words: &[String], mut i: usize, with_value: &[&str]) -> usize {
     while let Some(w) = words.get(i) {
         if w == "--" {
@@ -428,7 +383,6 @@ fn from_words(words: &[String], depth: usize) -> Option<AgentCommand> {
             }
             "timeout" => {
                 let j = skip_options(words, i + 1, &["-s", "-k", "--signal", "--kill-after"]);
-                // The duration.
                 j + usize::from(words.get(j).is_some())
             }
             "nice" => skip_options(words, i + 1, &["-n", "--adjustment"]),
@@ -455,7 +409,7 @@ fn from_words(words: &[String], depth: usize) -> Option<AgentCommand> {
     }
 }
 
-/// The command a shell is told to run: the word after its `-c` option (`-c`, `-lc`, `-ec`, …).
+/// The command a shell is told to run.
 fn shell_body(args: &[String]) -> Option<String> {
     let mut i = 0;
     while let Some(a) = args.get(i) {
@@ -467,7 +421,6 @@ fn shell_body(args: &[String]) -> Option<String> {
             if cluster.contains('c') {
                 return args.get(i + 1).cloned();
             }
-            // `-o option` and `-O option` take a word.
             i += if cluster.ends_with(['o', 'O']) { 2 } else { 1 };
         } else {
             i += 1;
@@ -476,10 +429,7 @@ fn shell_body(args: &[String]) -> Option<String> {
     None
 }
 
-// ---- options ----
-
-/// An argument list split into its options and positionals. Option names are kept without their
-/// dashes (`-m` is `m`, `--model` is `model`).
+/// An argument list split into its options and positionals.
 struct Scan {
     opts: Vec<(String, Option<String>)>,
     positionals: Vec<String>,
@@ -500,10 +450,7 @@ impl Scan {
     }
 }
 
-/// Scans `args`. `values` lists the options (dashless) that take a value; every other option is
-/// a flag. With `go`, a single dash starts a whole option name (`-model x`), as Go's flag
-/// package reads it; otherwise `-m` starts a cluster of shorts and a value-taking short takes the
-/// rest of its word (`-mfast`) or the next one.
+/// Scans `args`.
 fn scan(args: &[String], values: &[&str], go: bool) -> Scan {
     let mut out = Scan {
         opts: Vec::new(),
@@ -563,8 +510,7 @@ fn scan(args: &[String], values: &[&str], go: bool) -> Scan {
     out
 }
 
-/// Text that is safe to show: no control (a line break and tab aside), bidi or zero-width
-/// character.
+/// Text that is safe to show.
 fn plain(s: &str) -> bool {
     !crate::text::has_control_or_bidi(s, &['\n', '\t'])
 }
@@ -576,8 +522,6 @@ fn shown(text: Option<String>) -> Option<String> {
 fn asks_for_help(scan: &Scan) -> bool {
     scan.has(&["help", "h", "version", "V"])
 }
-
-// ---- the four programs ----
 
 fn cross_agent(rest: &[String]) -> Option<AgentCommand> {
     let (sub, rest) = rest.split_first()?;
@@ -608,7 +552,6 @@ fn cross_agent(rest: &[String]) -> Option<AgentCommand> {
         return None;
     }
     let from_file = args.has(&["prompt-file"]);
-    // Without a prompt there is nothing to run.
     if !from_file && args.positionals.is_empty() {
         return None;
     }
@@ -625,7 +568,6 @@ fn cross_agent(rest: &[String]) -> Option<AgentCommand> {
     })
 }
 
-/// `claude` subcommands: none of these launches an agent.
 const CLAUDE_SUBCOMMANDS: &[&str] = &[
     "mcp",
     "config",
@@ -733,10 +675,7 @@ fn codex(rest: &[String]) -> Option<AgentCommand> {
         return None;
     }
     let (sub, tail) = args.positionals.split_first()?;
-    // `codex review` is the non-interactive review; `codex exec` and its alias `e` run a prompt.
     let task = match (sub.as_str(), tail.first().map(String::as_str)) {
-        // `exec resume [ID] [PROMPT]`, `exec fork [ID] [PROMPT]`: the prompt is the last word,
-        // and only when it is not the session id.
         ("exec" | "e", Some("resume" | "fork")) => {
             let after = tail.get(1..).unwrap_or_default();
             let has_id = !args.has(&["last"]);
@@ -764,7 +703,6 @@ fn codex(rest: &[String]) -> Option<AgentCommand> {
     })
 }
 
-/// `agy` subcommands: none of these runs a prompt.
 const AGY_SUBCOMMANDS: &[&str] = &[
     "agent",
     "agents",
@@ -808,8 +746,6 @@ fn agy(rest: &[String]) -> Option<AgentCommand> {
         .positionals
         .first()
         .is_some_and(|p| AGY_SUBCOMMANDS.contains(&p.as_str()));
-    // `-p` / `--print` / `--prompt` run one prompt and print the reply; without them agy opens
-    // its interactive session.
     if !args.has(&["p", "print", "prompt"]) || asks_for_help(&args) || subcommand {
         return None;
     }
@@ -821,9 +757,7 @@ fn agy(rest: &[String]) -> Option<AgentCommand> {
     })
 }
 
-/// `agent-terminal --local-agent …`: the app's own Local runner started by hand, outside the
-/// app's supervision. Its prompts arrive on stdin, so it names no task. The app's other roles
-/// (its window, `--cross-agent-mcp` with no capability, `--version`) are not agent launches.
+/// Reads `agent-terminal --local-agent …` as an agent command.
 fn local_runner(rest: &[String]) -> Option<AgentCommand> {
     if rest.first().map(String::as_str) != Some(crate::local_agent::RUNNER_FLAG) {
         return None;
@@ -1019,7 +953,6 @@ mod tests {
             Some("go"),
             None,
         );
-        // The prompt arrives on stdin.
         want("claude -p", Driver::Claude, Via::Direct, None, None);
         want(
             "git diff | claude -p --model sonnet",
@@ -1382,7 +1315,6 @@ mod tests {
             Some("x"),
             None,
         );
-        // An unterminated quote still reads what is there.
         want(
             "claude -p \"never closed",
             Driver::Claude,
@@ -1390,7 +1322,6 @@ mod tests {
             Some("never closed"),
             None,
         );
-        // A prompt that is itself a command line stays one word.
         want(
             "cross-agent claude \"run claude -p inside; and && more\"",
             Driver::Claude,
@@ -1490,7 +1421,6 @@ mod tests {
         assert_eq!(from_tool_input("Bash", &json!({"command": 4})), None);
         assert_eq!(from_tool_input("Bash", &json!(null)), None);
         assert_eq!(from_tool_input("Bash", &json!({"command": "ls"})), None);
-        // The first non-empty key is the command, as the approval rules read it.
         let both = json!({"CommandLine": "  ", "cmd": "codex exec x"});
         assert_eq!(
             from_tool_input("run_command", &both).map(|c| c.driver),

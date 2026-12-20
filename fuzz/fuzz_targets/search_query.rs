@@ -1,4 +1,3 @@
-//! The sidebar search: no input may make parsing or the FTS5 compile panic.
 #![no_main]
 
 use libfuzzer_sys::fuzz_target;

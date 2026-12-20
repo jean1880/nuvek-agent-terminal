@@ -1,13 +1,3 @@
-//! The Running Agents window: every live thread and delegated worker of every app window, by
-//! project folder ([`super::agents_model`]). A window of its own, modelled on the compare window:
-//! it only reads, and holds itself until closed or destroyed with the window that opened it.
-//!
-//! Nothing polls. The supervisor tells it of each registry change
-//! ([`crate::delegation::supervisor::Supervisor::watch_registry`]) and a window's sidebar
-//! refresh of each thread change ([`changed`]); either schedules one redraw, which touches only
-//! the rows that differ. A one-second tick runs only while the window is shown and a run is being
-//! timed, to move the time labels.
-
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
@@ -40,23 +30,17 @@ struct Inner {
     content: gtk4::Box,
     groups: RefCell<HashMap<String, GroupWidgets>>,
     rows: RefCell<HashMap<RowId, RowWidgets>>,
-    /// The window that opened this one, where a thread open nowhere else is shown.
     opener: glib::WeakRef<AgentTerminalWindow>,
-    /// A redraw is scheduled.
     dirty: Cell<bool>,
     tick: RefCell<Option<glib::SourceId>>,
-    /// What the supervisor calls; it holds this weakly.
     watcher: RefCell<Option<Rc<dyn Fn()>>>,
-    /// The window's own hold on itself, let go once it is closed or destroyed.
     kept: RefCell<Option<Rc<Inner>>>,
-    /// How many rows were made or rewritten.
     #[cfg(test)]
     draws: Cell<usize>,
 }
 
 thread_local! {
     static OPEN: RefCell<Weak<Inner>> = const { RefCell::new(Weak::new()) };
-    /// Workers a test lists, as the supervisor would.
     #[cfg(test)]
     pub(super) static TEST_WORKERS: RefCell<Vec<model::Worker>> = const { RefCell::new(Vec::new()) };
 }
@@ -74,8 +58,7 @@ pub(super) fn show(opener: &AgentTerminalWindow) {
     inner.window.present();
 }
 
-/// Something listed may have changed: redraws an open window, once for all that changes before
-/// the main loop is next idle.
+/// Redraws an open window after something listed changed.
 pub(super) fn changed() {
     let Some(inner) = OPEN.with(|o| o.borrow().upgrade()) else {
         return;
@@ -127,7 +110,6 @@ impl Inner {
             _ => glib::Propagation::Proceed,
         });
         window.add_controller(keys);
-        // The window that opened this one closing takes it with it.
         let watch = RefCell::new(Some(opener.connect_destroy(glib::clone!(
             #[weak]
             window,
@@ -201,7 +183,6 @@ impl Inner {
         glib::spawn_future_local(async move {
             if let Some(supervisor) = crate::delegation::ready().await {
                 supervisor.watch_registry(weak);
-                // Changes made while it started were not told.
                 changed();
             }
         });
@@ -238,7 +219,6 @@ impl Inner {
             .flat_map(|g| g.rows.iter().map(move |r| (&r.id, g.folder.as_str())))
             .collect();
         let mut lost_focus = false;
-        // Rows gone, or now under another folder.
         rows.retain(|id, w| {
             let Some(list) = w.row.parent().and_downcast::<gtk4::ListBox>() else {
                 return false;
@@ -298,7 +278,6 @@ impl Inner {
                 }
             }
         }
-        // The focused agent ended: the first row takes the focus.
         if lost_focus {
             if let Some(first) = groups.first().and_then(|g| g.rows.first()) {
                 if let Some(w) = rows.get(&first.id) {
@@ -492,7 +471,7 @@ mod tests {
         }
     }
 
-    /// Empty, listed, updated by change notifications alone, activated, and emptied again.
+    /// Checks that the window follows changes and opens agents.
     #[test]
     #[ignore = "presents windows; run on a private display"]
     fn running_agents_window_follows_changes_and_opens_agents() {
@@ -500,7 +479,6 @@ mod tests {
         crate::testutil::adw_init().unwrap();
         let test = crate::window::imp::test_support::test_app("ca.nuvek.AgentsWindowTest", true);
         let ctx = glib::MainContext::default();
-        // No agent is Ready, so no thread starts a process.
         for driver in Driver::ALL {
             AgentAvailability::shared().set(driver, Availability::Missing);
         }
@@ -545,7 +523,6 @@ mod tests {
             "Codex · model-x · Running"
         );
 
-        // A thread's row brings its page forward; a worker's asks its view to inspect it.
         let tabs = window.imp().tab_view.borrow().clone().unwrap();
         assert_eq!(tabs.selected_page().as_ref(), Some(&second));
         assert!(WidgetExt::activate(&first_row));

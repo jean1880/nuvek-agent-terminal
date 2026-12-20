@@ -1,5 +1,3 @@
-//! A worker's model and effort, and the provenance of each observation.
-
 use serde::{Deserialize, Serialize};
 
 use super::ids::ProfileId;
@@ -9,16 +7,10 @@ use crate::adapter::Driver;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Provenance {
-    /// The provider named the effective value (`effective` is set).
     ProviderReported,
-    /// The provider ran a turn with the requested value without refusing it; `effective` stays
-    /// `None`. Never an identity attestation.
     ProviderAccepted,
-    /// We passed it; nothing came back.
     LaunchConfigured,
-    /// The provider refused the value.
     Unsupported,
-    /// Nothing is known, or a value from a newer build.
     #[serde(other)]
     Unknown,
 }
@@ -75,14 +67,11 @@ impl Identity {
 /// What the supervisor saw that bears on identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdentityObservation {
-    /// The process was launched with these values.
     Launched {
         model: Option<String>,
         effort: Option<String>,
     },
-    /// Claude `assistant.message.model` / `modelUsage` key, per turn.
     ReportedModel(String),
-    /// Claude result ok / Codex turn completed / agy result ok.
     TurnSucceeded,
     TurnFailed {
         unsupported_model: bool,
@@ -93,11 +82,8 @@ pub enum IdentityObservation {
 /// How one value's provenance can advance for a driver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProvenanceRule {
-    /// The provider names the effective value on every turn (it may change between turns).
     ReportedPerTurn,
-    /// A successful turn makes it `ProviderAccepted`, with `effective` still `None`.
     AcceptedOnSuccess,
-    /// It stays `LaunchConfigured`.
     ConfiguredOnly,
 }
 

@@ -1,4 +1,3 @@
-//! Hooks hold only a weak supervisor; no session/runtime ownership cycle.
 use super::seam::{DelegationHooks, LaunchBinding, TurnBoundary};
 use super::supervisor::{GenRt, Supervisor, TokenSlot};
 use crate::agent_proc::{ExitWatch, StopPhase};
@@ -52,14 +51,10 @@ impl DelegationHooks for Hooks {
             if driver != Driver::Agy {
                 return Ok(());
             }
-            // Disabling delegation does not disable the user's ordinary root session.
-            // There is no bound capability; children and opted-in roots still fail closed.
             if unbound_root && !sup.profile_available(&worker) {
                 return Ok(());
             }
             let generation = facts.generation;
-            // A revocation still settling (the exit of the process this start replaces) is
-            // waited for, briefly, rather than failing the start: it ends on its own.
             let started = std::time::Instant::now();
             let epoch = loop {
                 let changed = sup.changed(&worker);
@@ -94,9 +89,6 @@ impl DelegationHooks for Hooks {
                 sup.fail_worker(&worker, e.clone());
                 return Err(e.message);
             }
-            // Re-read after the proof: a sibling's close or exit moved the epoch on and
-            // re-stamped this worker's token with it; a revocation covering this worker killed
-            // the token or fenced it, and the launch is refused.
             let epoch = sup
                 .settled_epoch_for(&worker, epoch)
                 .await
@@ -135,7 +127,6 @@ impl DelegationHooks for Hooks {
         let Some(sup) = self.supervisor.upgrade() else {
             return false;
         };
-        // Only with nothing delegated live below it: a rotation must not cut work short.
         let (child, thread) = {
             let state = sup.state.borrow();
             let Some(w) = state.workers.get(&self.worker) else {
@@ -152,9 +143,6 @@ impl DelegationHooks for Hooks {
                     .map(|r| r.row.root_thread_id.clone()),
             )
         };
-        // A child rotates only when the supervisor finds it idle too (no run, no pending input,
-        // nothing put to the user, no live descendant): the same rotation as a root's, so its
-        // authority and epoch stay as they are.
         if child {
             if !sup.child_rotatable(&self.worker) {
                 return false;
@@ -165,8 +153,6 @@ impl DelegationHooks for Hooks {
         let Some(thread) = thread else {
             return false;
         };
-        // Busy work, and also idle sub-agents whose processes are up: a rotation cuts the
-        // root's live link to them.
         if sup.root_busy(&thread) || sup.root_has_live_children(&thread) {
             return false;
         }
@@ -196,7 +182,6 @@ impl DelegationHooks for Hooks {
         let Some(sup) = self.supervisor.upgrade() else {
             return;
         };
-        // Roots only: a child's own card stops its own turn, not its root.
         let thread = {
             let state = sup.state.borrow();
             let Some(w) = state.workers.get(&self.worker) else {
@@ -219,9 +204,6 @@ impl DelegationHooks for Hooks {
         let epoch = sup.epoch(&self.worker).ok()?;
         let mut state = sup.state.borrow_mut();
         let w = state.workers.get_mut(&self.worker)?;
-        // The launch is the truth: a root started on another agent than its record names (a
-        // switch that never told the supervisor) runs that agent, unbound, and is judged as it
-        // from now on, never by the rules of the agent it left.
         if w.driver != driver && w.row.parent_id.is_none() {
             tracing::warn!(worker = %self.worker, recorded = ?w.driver, launched = ?driver,
                 "a root launched another agent than its record; it starts unbound");
@@ -251,8 +233,6 @@ impl DelegationHooks for Hooks {
         let prep = w.staged.take()?;
         w.token = Some(TokenSlot::new(epoch, generation, prep.token.clone(), None));
         *w.child_mcp.borrow_mut() = prep.child_mcp;
-        // The watch is attached only after a successful spawn. Keep the overlay until then. One
-        // still pending belongs to an earlier start that never spawned: nothing else removes it.
         let stale = std::mem::replace(&mut w.pending_overlay, prep.overlay);
         w.row.delegation_status = "available".into();
         w.observed = ObservedCalls::new(sup.salt, sup.limits.observed_calls as usize);
@@ -261,12 +241,6 @@ impl DelegationHooks for Hooks {
             gio::spawn_blocking(move || super::launch::unlink_overlay(&path));
         }
         let mut launch = prep.launch;
-        // The one final snapshot of the worker's sandboxed commands, taken as its process is about
-        // to start (the session withdraws its adapter's sandbox right after, from the same state):
-        // the setting may have been turned off, Claude's sandbox found broken, or the session's
-        // environment found to load plugins or settings (`build_child`), while the launch was
-        // prepared. Then the launch, the startup check and the record all ask for every
-        // command, rather than read back a sandbox the process was never given.
         let prepared_sandboxed = state
             .workers
             .get(&self.worker)
@@ -287,13 +261,11 @@ impl DelegationHooks for Hooks {
                 w.readback.drop_sandbox();
             }
             if driver == Driver::Claude {
-                // The binding's own `--settings` is the sandbox block, and nothing else.
                 if let Some(at) = launch.argv_tail.iter().position(|a| a == "--settings") {
                     launch
                         .argv_tail
                         .drain(at..(at + 2).min(launch.argv_tail.len()));
                 }
-                // A plan worker's `Bash` came with its sandbox, and goes with it.
                 if let (Some(mode), Some(at)) =
                     (mode, launch.argv_tail.iter().position(|a| a == "--tools"))
                 {
@@ -316,11 +288,9 @@ impl DelegationHooks for Hooks {
             let Some(w) = state.workers.get_mut(&self.worker) else {
                 return;
             };
-            // A generation that did start reports its own exit; only an unspawned one is ours.
             if w.generations.contains_key(&generation) {
                 return;
             }
-            // Its token was never presented by a process: nothing can still be using it.
             if w.token
                 .as_ref()
                 .is_some_and(|t| t.generation == generation && t.pid.is_none())
@@ -385,7 +355,6 @@ impl DelegationHooks for Hooks {
                 std::time::Duration::from_millis(sup.limits.agy_hello_window_ms),
             );
         }
-        // An agy child takes its task only now that its process exists (`Readback::started`).
         let step = sup
             .state
             .borrow_mut()
@@ -454,11 +423,9 @@ impl DelegationHooks for Hooks {
             let note = w.readback.take_note().zip(w.session());
             (step, note)
         };
-        // Before the step stops the process, and outside the borrow its publication takes.
         if let Some((text, session)) = note {
             session.note(text);
         }
-        // A call this line showed may be awaited by its attestation.
         sup.state_changed(&self.worker);
         sup.readback_step(&self.worker, step);
         sup.delivery_echo(&self.worker, &v);
@@ -477,8 +444,6 @@ impl DelegationHooks for Hooks {
                 let model = match w.driver {
                     Driver::Claude => v.pointer("/message/model").and_then(Value::as_str),
                     Driver::Agy => v.get("model").and_then(Value::as_str),
-                    // Codex and the Local runner name no effective model per turn: a turn that
-                    // succeeds on the requested one accepts it.
                     Driver::Codex | Driver::Local => None,
                 };
                 if let Some(model) = model.filter(|m| !m.is_empty() && *m != "unrecognized_model") {
@@ -539,14 +504,11 @@ impl DelegationHooks for Hooks {
             match boundary {
                 TurnBoundary::Ended { state } => w.readback.ended(state),
                 TurnBoundary::Started { native_turn } => {
-                    // Canonical envelopes provide authoritative turn identity; this callback
-                    // is only a lifecycle hint and may precede that envelope.
                     let _ = native_turn;
                     super::readback::Step::Wait
                 }
             }
         };
-        // A bootstrap completion is published before the real task begins.
         let worker = self.worker.clone();
         let later = sup.clone();
         glib::spawn_future_local(async move {
@@ -630,8 +592,7 @@ impl Supervisor {
             }
         });
     }
-    /// Same authority, fresh process credentials. A real concurrent revocation still latches
-    /// the tree and makes the later authority check fail.
+    /// Rotates a worker's process credentials without changing its authority.
     pub(super) fn rotate_before_stop(&self, worker: &WorkerId, generation: ProcessGeneration) {
         let (conn, session) = {
             let mut state = self.state.borrow_mut();
@@ -671,7 +632,6 @@ impl Supervisor {
             let Some(g) = w.generations.remove(&generation) else {
                 return;
             };
-            // An exit with no `SessionExited` envelope still takes its requests with it.
             w.open_requests.clear_generation(generation);
             let unexpected = w.token.as_ref().is_some_and(|t| t.generation == generation);
             if unexpected {
@@ -776,8 +736,6 @@ fn observe_calls(
         Driver::Agy => {
             let p = v.get("step_update").unwrap_or(v);
             let params = p.pointer("/tool_info/parameters");
-            // agy builds have spelt these parameters in more than one case; any of them is the
-            // same call, still only ever read from agy's own stream.
             let param = |names: &[&str]| -> Option<&Value> {
                 let params = params?;
                 names.iter().find_map(|n| params.get(*n))
@@ -806,9 +764,6 @@ fn observe_calls(
                 );
             }
         }
-        // The runner's own canonical item for a delegation call, shown before the call is sent:
-        // its item id (minted by the runner, never the model) is the key, with exactly the
-        // arguments sent. Only an item naming the app's own server counts.
         Driver::Local => {
             if v.pointer("/event/type").and_then(Value::as_str) != Some("item_started") {
                 return;
@@ -877,9 +832,7 @@ mod tests {
         calls.len()
     }
 
-    /// The Local runner's own item for a delegation call is observed under its item id, and
-    /// attests exactly that call; an MCP item of another server, a malformed id, a model's own
-    /// tool card or a withheld argument list never is.
+    /// Checks that the Local runner's items are observed under its own key.
     #[test]
     fn local_items_are_observed_under_the_runners_own_key() {
         let limits = agent_core::delegation::Limits::default();
@@ -927,8 +880,7 @@ mod tests {
         );
     }
 
-    /// The same call is observed whichever case agy spells its parameters in, and a call to
-    /// another server never is.
+    /// Checks that agy calls are observed in every parameter spelling.
     #[test]
     fn agy_calls_are_observed_in_every_parameter_spelling() {
         let args = json!({"after": "c1"});

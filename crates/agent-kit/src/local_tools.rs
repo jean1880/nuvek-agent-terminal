@@ -1,21 +1,3 @@
-//! The Local agent's tools (`agent_core::local_agent::Tool`), run by its runner in the thread's
-//! folder. Blocking; each is bounded (file sizes, result counts, a command's time).
-//!
-//! What may run without asking is decided before a tool runs (`agent_core::local_agent::gate`),
-//! and [`must_ask`] tells it whether a call reaches past that: its path is resolved once through
-//! any symbolic link ([`target`]), so a link pointing out of the folder counts as outside, and a
-//! link that cannot be resolved (a dangling one) does too; a write of a sensitive or hard-linked
-//! file asks as a write outside does.
-//!
-//! A call is then bound to what was judged, however long its approval took ([`run_judged`]): a
-//! path that leads elsewhere by then is refused, and its folders are opened one at a time from
-//! the thread's folder (or `/` for an approved call outside it) without following any link
-//! (`O_NOFOLLOW`), and the file is opened in the last of them the same way. A folder swapped for
-//! a link meanwhile fails the call instead of redirecting it, and a write judged inside never
-//! lands outside. A write replaces the file whole (a new file beside it, then `renameat`). Files
-//! are opened without blocking and read only when they are regular files, at most a fixed size:
-//! a pipe or a device is refused.
-
 use std::ffi::{CString, OsStr};
 use std::io::Read;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -27,11 +9,8 @@ use std::time::Duration;
 use agent_core::local_agent::Tool;
 use serde_json::Value;
 
-/// The largest file read whole.
 const MAX_READ_BYTES: u64 = 4 * 1024 * 1024;
-/// The most of a command's output kept (each of stdout and stderr); the rest is drained unseen.
 const MAX_COMMAND_OUTPUT: usize = 256 * 1024;
-/// Lines shown by a read with no limit.
 const DEFAULT_READ_LINES: usize = 2000;
 const MAX_LIST: usize = 1000;
 const MAX_MATCHES: usize = 200;
@@ -39,7 +18,6 @@ const MAX_SEARCH_FILE: u64 = 2 * 1024 * 1024;
 const MAX_MATCH_LINE: usize = 300;
 const DEFAULT_COMMAND_SECS: u64 = 120;
 const MAX_COMMAND_SECS: u64 = 600;
-/// Folders a search never walks into: generated or vendored trees.
 const SKIPPED_DIRS: [&str; 6] = [
     ".git",
     "target",
@@ -49,7 +27,7 @@ const SKIPPED_DIRS: [&str; 6] = [
     ".cache",
 ];
 
-/// `path` made absolute against `cwd`, with `.` and `..` resolved by name.
+/// Makes `path` absolute against `cwd`, resolving `.` and `..` by name.
 pub fn absolute(cwd: &Path, path: &str) -> PathBuf {
     let joined = if Path::new(path).is_absolute() {
         PathBuf::from(path)
@@ -69,15 +47,11 @@ pub fn absolute(cwd: &Path, path: &str) -> PathBuf {
     out
 }
 
-/// `path` with its deepest existing ancestor resolved through symbolic links, so a link that
-/// leaves a folder is seen to leave it. `None` when it cannot be told where the path leads: a
-/// component that is a link to nothing (it would be followed to wherever it names), or an
-/// ancestor that cannot be resolved.
+/// Resolves a path's deepest existing ancestor through symbolic links.
 fn resolved(path: &Path) -> Option<PathBuf> {
     let mut existing = path.to_path_buf();
     let mut rest = Vec::new();
     while !existing.exists() {
-        // A dangling link: `exists` follows it and says no, but writing through it would not.
         if std::fs::symlink_metadata(&existing).is_ok() {
             return None;
         }
@@ -94,27 +68,17 @@ fn resolved(path: &Path) -> Option<PathBuf> {
     Some(out)
 }
 
-/// The thread's folder, pinned when the agent starts: the path it was given, where that led
-/// then, and the folder itself, open. Writes and commands are anchored to the open folder, so
-/// the folder renamed or replaced by a link later never moves them, and a path that no longer
-/// leads into it is outside.
+/// The thread's pinned folder.
 #[derive(Debug)]
 pub struct Workspace {
-    /// As given: relative tool paths are joined to it.
     cwd: PathBuf,
-    /// Where it led when opened.
     root: PathBuf,
     folder: OwnedFd,
-    /// The user's homes, resolved, for the dotfile rule of [`read_must_ask`]: `$HOME` and the
-    /// account's own, which an environment may not agree on. Empty when neither resolves, and
-    /// then every dot-named path asks and so does every search.
     homes: Vec<PathBuf>,
 }
 
 /// The account's home from the password database, whatever `$HOME` says.
 fn account_home() -> Option<PathBuf> {
-    // SAFETY: getpwuid_r writes only into `pwd` and `buf`, both owned here and sized as given;
-    // `pw_dir` points into `buf`, read before `buf` is dropped.
     unsafe {
         let mut pwd: libc::passwd = std::mem::zeroed();
         let mut buf = vec![0 as libc::c_char; 16 * 1024];
@@ -135,13 +99,13 @@ fn account_home() -> Option<PathBuf> {
 }
 
 impl Workspace {
-    /// [`Self::open_with_homes`] with `$HOME` and the account's home.
+    /// Opens the workspace with `$HOME` and the account's home.
     pub fn open(cwd: &Path) -> Result<Self, String> {
         let env = std::env::var_os("HOME").map(PathBuf::from);
         Self::open_with_homes(cwd, env.iter().cloned().chain(account_home()))
     }
 
-    /// [`Self::open_with_homes`] with only `home` (none: home unknown).
+    /// Opens the workspace with only `home` as the known home.
     pub fn open_with_home(cwd: &Path, home: Option<&Path>) -> Result<Self, String> {
         Self::open_with_homes(cwd, home.map(Path::to_path_buf))
     }
@@ -176,7 +140,7 @@ impl Workspace {
         })
     }
 
-    /// The homes `dir` (resolved) is, or is above.
+    /// Returns the homes `dir` is, or is above.
     fn homes_under<'a>(&'a self, dir: &'a Path) -> impl Iterator<Item = &'a Path> {
         self.homes
             .iter()
@@ -184,8 +148,7 @@ impl Workspace {
             .filter(move |h| h.starts_with(dir))
     }
 
-    /// Whether `target` is a top-level dotfile or dot-folder (or below one) of a home that
-    /// `dir` holds, or, with no home known, has a dot-named component below `dir`.
+    /// Returns whether `target` is a dotfile or dot-folder of a home under `dir`.
     fn home_dotfile(&self, dir: &Path, target: &Path) -> bool {
         let first_is_dot = |rel: &Path| {
             lowered(rel)
@@ -202,9 +165,7 @@ impl Workspace {
             .any(|home| target.strip_prefix(home).is_ok_and(first_is_dot))
     }
 
-    /// Whether `target` (resolved, inside the folder) is sensitive: a name
-    /// `agent_core::sensitive` lists below the folder, or, when the folder holds a home, a
-    /// top-level dotfile or dot-folder of that home.
+    /// Returns whether `target` is a sensitive file.
     fn sensitive(&self, target: &Path) -> bool {
         target
             .strip_prefix(&self.root)
@@ -217,14 +178,12 @@ impl Workspace {
     }
 }
 
-/// Whether `path` (relative to the thread's folder or absolute) is inside the folder as it was
-/// pinned, links followed. Anything that cannot be resolved is outside: it asks.
+/// Returns whether `path` is inside the pinned folder.
 pub fn inside(ws: &Workspace, path: &str) -> bool {
     resolved(&absolute(&ws.cwd, path)).is_some_and(|p| p.starts_with(&ws.root))
 }
 
-/// The path a read-only `tool` call names: `file_path` for a read, `path` for a listing, and
-/// for a search its `path` or the folder itself.
+/// Returns the path a read-only tool call names.
 fn read_path(tool: Tool, input: &Value) -> Option<&str> {
     let key = if tool == Tool::ReadFile {
         "file_path"
@@ -237,7 +196,7 @@ fn read_path(tool: Tool, input: &Value) -> Option<&str> {
         .or((tool == Tool::Search).then_some("."))
 }
 
-/// `rel`'s component names, lowercased, as the sensitive list compares them.
+/// Returns `rel`'s component names, lowercased, as the sensitive list compares them.
 fn lowered(rel: &Path) -> Vec<String> {
     rel.components()
         .filter_map(|c| match c {
@@ -247,23 +206,18 @@ fn lowered(rel: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Whether a file has a second hard link, which may name it from outside the folder.
+/// Returns whether a file has a second hard link.
 fn hard_linked(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     meta.is_file() && meta.nlink() > 1
 }
 
-/// Whether a read-only `tool` call must ask, on the lines of the agy hook's read policy: its
-/// path leads outside the folder (links followed, so one that stays inside is judged where it
-/// leads; one that cannot be resolved counts as outside), names a sensitive file
-/// ([`Workspace::sensitive`]) or a file with a second hard link, or, for a search, is a home or
-/// above one (any search, when no home is known). Anything it cannot tell asks.
+/// Returns whether a read-only tool call must ask first.
 pub fn read_must_ask(ws: &Workspace, tool: Tool, input: &Value) -> bool {
     must_ask(ws, tool, target(ws, tool, input).as_deref())
 }
 
-/// The path a file `tool` call names, as written: `file_path` for a write or an edit,
-/// [`read_path`] for a read. `None` for a command.
+/// Returns the path a file tool call names, as written.
 pub(crate) fn named_path(tool: Tool, input: &Value) -> Option<&str> {
     match tool {
         Tool::RunCommand => None,
@@ -272,16 +226,12 @@ pub(crate) fn named_path(tool: Tool, input: &Value) -> Option<&str> {
     }
 }
 
-/// Where the path a file `tool` call names leads now, links followed: what the call is judged
-/// on ([`must_ask`]), shown with on its card, and then bound to when it runs ([`run_judged`]).
-/// `None` for a command, or for a path it cannot be told where it leads (a link to nothing).
+/// Returns where the path a file tool call names leads now.
 pub fn target(ws: &Workspace, tool: Tool, input: &Value) -> Option<PathBuf> {
     named_path(tool, input).and_then(|p| resolved(&absolute(&ws.cwd, p)))
 }
 
-/// What a card for a file `tool` call adds to the path it names: where it leads (`target`), when
-/// that is not the path itself, so the card shows what was judged and is what runs; and, for a
-/// write of a file with a second hard link, that only this name gets the new content.
+/// Returns the note a file tool call's card adds to its path.
 pub fn card_note(
     ws: &Workspace,
     tool: Tool,
@@ -289,7 +239,6 @@ pub fn card_note(
     target: Option<&Path>,
 ) -> Option<String> {
     let named = absolute(&ws.cwd, named_path(tool, input)?);
-    // The folder's own path, given through a link, is not worth a note.
     let named = match named.strip_prefix(&ws.cwd) {
         Ok(rel) => ws.root.join(rel),
         Err(_) => named,
@@ -311,12 +260,7 @@ pub fn card_note(
     (!notes.is_empty()).then(|| notes.join(". "))
 }
 
-/// Whether a file `tool` call, judged at `target` (what [`target`] gave), reaches past what may
-/// run unasked. A write: outside the folder, a sensitive file ([`Workspace::sensitive`], the
-/// same list the agy hook's Accept edits asks about, a home's dotfiles included when the folder
-/// is that home or above it), or a file with a second hard link, which may name it from
-/// elsewhere. A read: as [`read_must_ask`] says. A command never: the gate decides it. Anything
-/// it cannot tell (no target) asks.
+/// Returns whether a file tool call reaches past what may run unasked.
 pub fn must_ask(ws: &Workspace, tool: Tool, target: Option<&Path>) -> bool {
     if tool == Tool::RunCommand {
         return false;
@@ -333,10 +277,7 @@ pub fn must_ask(ws: &Workspace, tool: Tool, target: Option<&Path>) -> bool {
     tool == Tool::Search && (ws.homes.is_empty() || ws.homes_under(target).next().is_some())
 }
 
-/// Opens `target` (resolved) inside the pinned folder, one component at a time from the folder
-/// opened when the agent started and never through a link (`O_NOFOLLOW`): the path was judged
-/// with every link resolved, so a component that became a link since fails the open instead of
-/// redirecting it. `None` when `target` is not inside the folder.
+/// Opens `target` inside the pinned folder without following links.
 fn open_inside(
     ws: &Workspace,
     target: &Path,
@@ -350,9 +291,7 @@ fn open_inside(
     )
 }
 
-/// Opens `rel` below the open folder `base`, one component at a time and never through a link
-/// (`O_NOFOLLOW`); its folders are only passed through (`O_PATH`), and its last component is
-/// opened with `leaf`. `rel` empty opens `base` itself.
+/// Opens `rel` below `base` one component at a time without following links.
 pub(crate) fn open_below(base: OwnedFd, rel: &Path, leaf: libc::c_int) -> std::io::Result<OwnedFd> {
     let names: Vec<_> = rel.components().map(|c| c.as_os_str().to_owned()).collect();
     let Some((last, folders)) = names.split_last() else {
@@ -373,9 +312,7 @@ pub(crate) fn open_below(base: OwnedFd, rel: &Path, leaf: libc::c_int) -> std::i
     open_at(Some(&dir), &name, leaf | libc::O_NOFOLLOW, 0)
 }
 
-/// Opens what a read was judged to reach, `target` (resolved): inside the folder, bound to the
-/// folder ([`open_inside`]); outside it (an approved read), from `/` the same way, so a link
-/// that appeared on the way since fails it instead of leading somewhere else.
+/// Opens what a read was judged to reach.
 fn open_for_read(
     ws: &Workspace,
     shown: &Path,
@@ -405,7 +342,7 @@ fn open_for_read(
     })
 }
 
-/// What an entry of a folder is, never following a link.
+/// The kind of a folder entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Folder,
@@ -413,24 +350,17 @@ enum Kind {
     Other,
 }
 
-/// The entries of an open folder (`.` and `..` left out), read from the folder itself, so
-/// neither its path nor `/proc` is needed.
+/// Returns the entries of an open folder.
 fn entries_of(dir: &OwnedFd) -> std::io::Result<Vec<(std::ffi::OsString, Kind)>> {
     let dup = dir.try_clone()?;
-    // SAFETY: on success fdopendir owns `dup`'s descriptor, released by closedir below; on
-    // failure it owns nothing and `dup` closes it.
     let stream = unsafe { libc::fdopendir(dup.as_raw_fd()) };
     if stream.is_null() {
         return Err(std::io::Error::last_os_error());
     }
     std::mem::forget(dup);
-    // A duplicate shares its position with the folder it came from (the pinned folder among
-    // them, listed again and again): always read from the start.
-    // SAFETY: `stream` is open.
     unsafe { libc::rewinddir(stream) };
     let mut out = Vec::new();
     let result = loop {
-        // SAFETY: `stream` is open; errno is reset so an end can be told from a failure.
         let ent = unsafe {
             *libc::__errno_location() = 0;
             libc::readdir(stream)
@@ -443,8 +373,6 @@ fn entries_of(dir: &OwnedFd) -> std::io::Result<Vec<(std::ffi::OsString, Kind)>>
                 Err(err)
             };
         }
-        // SAFETY: readdir returned an entry valid until the next call; its name is
-        // NUL-terminated, and the name is copied before that call.
         let (name, d_type) = unsafe {
             (
                 std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()).to_owned(),
@@ -458,8 +386,6 @@ fn entries_of(dir: &OwnedFd) -> std::io::Result<Vec<(std::ffi::OsString, Kind)>>
             libc::DT_DIR => Kind::Folder,
             libc::DT_REG => Kind::File,
             libc::DT_UNKNOWN => {
-                // SAFETY: an all-zero stat is valid for fstatat to fill; `name` is
-                // NUL-terminated and `dir` an open folder.
                 let mut st: libc::stat = unsafe { std::mem::zeroed() };
                 let r = unsafe {
                     libc::fstatat(
@@ -480,7 +406,6 @@ fn entries_of(dir: &OwnedFd) -> std::io::Result<Vec<(std::ffi::OsString, Kind)>>
         };
         out.push((OsStr::from_bytes(name.as_bytes()).to_owned(), kind));
     };
-    // SAFETY: `stream` is open and closed once, here.
     unsafe { libc::closedir(stream) };
     result.map(|()| out)
 }
@@ -492,7 +417,7 @@ fn text<'a>(input: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("{key} is required"))
 }
 
-/// [`run_judged`], judged where the call's path leads now.
+/// Runs like [`run_judged`], judged where the call's path leads now.
 pub fn run(
     tool: Tool,
     input: &Value,
@@ -504,15 +429,7 @@ pub fn run(
     run_judged(tool, input, ws, may_leave, judged.as_deref(), cancel)
 }
 
-/// Runs `tool` with `input` in the thread's folder: what the model is told, or why it failed.
-/// `judged` is where its path led when it was judged and shown ([`target`]): resolved once more
-/// now, a path that leads anywhere else is refused, and what runs is opened at `judged`, one
-/// component at a time without following a link. `may_leave` says a call [`must_ask`] asks for
-/// was approved (or every request is: Bypass): a write outside the folder or of a sensitive or
-/// hard-linked file, or such a read. Without it such a call is refused, and a write or read is
-/// opened bound to the folder ([`open_inside`]), a file with a second hard link refused. A
-/// search never reads a sensitive file, approved or not. `cancel` stops a running command (its
-/// whole process group) or a search, when it is set.
+/// Runs a tool with `input` in the thread's folder and returns what the model is told.
 pub fn run_judged(
     tool: Tool,
     input: &Value,
@@ -561,7 +478,7 @@ fn cstring(part: &OsStr) -> Result<CString, String> {
     CString::new(part.as_bytes()).map_err(|_| "The path holds a NUL byte".to_owned())
 }
 
-/// `openat(2)` relative to `dir` (the process's folder when `None`), close-on-exec.
+/// Calls `openat(2)` relative to `dir`, close-on-exec.
 pub(crate) fn open_at(
     dir: Option<&OwnedFd>,
     name: &CString,
@@ -569,23 +486,19 @@ pub(crate) fn open_at(
     mode: libc::c_uint,
 ) -> std::io::Result<OwnedFd> {
     let base = dir.map_or(libc::AT_FDCWD, AsRawFd::as_raw_fd);
-    // SAFETY: `name` is a valid NUL-terminated string and `base` an open folder (or AT_FDCWD).
     let fd = unsafe { libc::openat(base, name.as_ptr(), flags | libc::O_CLOEXEC, mode) };
     if fd < 0 {
         return Err(std::io::Error::last_os_error());
     }
-    // SAFETY: `fd` was just opened here and is owned by nothing else.
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
-/// The open text of a regular file, at most `max` bytes: a folder, a pipe or a device is
-/// refused (it was opened without blocking, so a pipe never hangs the open), and the read itself
-/// is bounded, whatever the file's size said.
+/// Reads the text of an open regular file, at most `max` bytes.
 fn read_open(fd: OwnedFd, shown: &Path, max: u64) -> Result<String, String> {
     read_open_bytes(fd, shown, max).map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
 }
 
-/// [`read_open`]'s bytes, as they are.
+/// Reads [`read_open`]'s bytes as they are.
 fn read_open_bytes(fd: OwnedFd, shown: &Path, max: u64) -> Result<Vec<u8>, String> {
     let file = std::fs::File::from(fd);
     let meta = file
@@ -614,11 +527,7 @@ fn read_open_bytes(fd: OwnedFd, shown: &Path, max: u64) -> Result<Vec<u8>, Strin
     Ok(bytes)
 }
 
-/// The folder a write of `shown` lands in, and the file's name in it, for the `target` it was
-/// judged to reach ([`target`]): each folder from the pinned thread folder (or from `/`, only
-/// when `may_leave`) is opened in turn without following a link, made when `create` and
-/// missing. A folder that became a link, or a path that leads outside when it may not (the
-/// thread's folder itself replaced included), fails it.
+/// Returns the folder a write lands in and the file's name in it.
 fn write_target(
     ws: &Workspace,
     shown: &Path,
@@ -633,7 +542,6 @@ fn write_target(
             shown.display()
         )
     };
-    // Inside: from the folder opened when the agent started, never from its path again.
     let (base, rel) = match target.strip_prefix(&ws.root) {
         Ok(rel) => (ws.folder.try_clone().map_err(changed)?, rel.to_path_buf()),
         Err(_) if may_leave => (
@@ -664,7 +572,6 @@ fn write_target(
         let next = match open_at(Some(&dir), &name, folder_flags, 0) {
             Ok(fd) => fd,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {
-                // SAFETY: `dir` is an open folder and `name` a valid NUL-terminated string.
                 if unsafe { libc::mkdirat(dir.as_raw_fd(), name.as_ptr(), 0o777) } != 0 {
                     let e = std::io::Error::last_os_error();
                     if e.kind() != std::io::ErrorKind::AlreadyExists {
@@ -683,10 +590,8 @@ fn write_target(
     Ok((dir, cstring(last)?))
 }
 
-/// `fstatat(2)` of `name` in `dir`, never following a link.
+/// Calls `fstatat(2)` on `name` in `dir`.
 fn stat_at(dir: &OwnedFd, name: &CString) -> std::io::Result<libc::stat> {
-    // SAFETY: `st` is written by fstatat only; `dir` is an open folder and `name` a valid
-    // NUL-terminated string.
     unsafe {
         let mut st: libc::stat = std::mem::zeroed();
         if libc::fstatat(
@@ -702,9 +607,6 @@ fn stat_at(dir: &OwnedFd, name: &CString) -> std::io::Result<libc::stat> {
     }
 }
 
-/// What a file being written beside its target is named: a dot file that says it is the app's,
-/// the start of the target's name (at most [`TEMP_NAME_KEPT`] bytes, so the name stays short),
-/// this process and a counter. A stale one left by a crash reads as what it is.
 const TEMP_MARK: &str = ".agent-terminal-write";
 const TEMP_NAME_KEPT: usize = 64;
 
@@ -720,8 +622,7 @@ fn temp_name(target: &CString) -> CString {
     CString::new(name).unwrap_or_default()
 }
 
-/// Whether a failed replace of a file is one an in-place write can do instead: its folder may
-/// not be written (`EACCES`, `EPERM`), or it is a mount point of its own (`EBUSY`, `EXDEV`).
+/// Returns whether a failed replace can be done as an in-place write.
 fn replace_refused(e: &std::io::Error) -> bool {
     matches!(
         e.raw_os_error(),
@@ -729,9 +630,8 @@ fn replace_refused(e: &std::io::Error) -> bool {
     )
 }
 
-/// `fstat(2)` of an open file.
+/// Calls `fstat(2)` on an open file.
 fn stat_fd(fd: &OwnedFd) -> std::io::Result<libc::stat> {
-    // SAFETY: `st` is written by fstat only; `fd` is an open file descriptor.
     unsafe {
         let mut st: libc::stat = std::mem::zeroed();
         if libc::fstat(fd.as_raw_fd(), &mut st) != 0 {
@@ -741,7 +641,7 @@ fn stat_fd(fd: &OwnedFd) -> std::io::Result<libc::stat> {
     }
 }
 
-/// Whether `now` is still the regular file `was` describes, with one link.
+/// Returns whether `now` is still the regular single-link file `was` describes.
 fn same_single_file(now: &libc::stat, was: &libc::stat) -> bool {
     now.st_mode & libc::S_IFMT == libc::S_IFREG
         && now.st_dev == was.st_dev
@@ -749,12 +649,7 @@ fn same_single_file(now: &libc::stat, was: &libc::stat) -> bool {
         && now.st_nlink == 1
 }
 
-/// Writes `content` over the file `name` in `dir` in place: the old way, for a file that cannot
-/// be replaced. Nothing is opened for writing before it is known what it is: the name is first
-/// opened only as a reference (`O_PATH`, never following a link, which opens no device and no
-/// pipe) and checked to be the regular file `was` describes with one link; only that file is
-/// then opened for writing, through `/proc/self/fd`, and checked again. Without `/proc` it is
-/// refused rather than opened blind.
+/// Writes `content` over the file `name` in place.
 fn write_in_place(
     dir: &OwnedFd,
     name: &CString,
@@ -764,7 +659,7 @@ fn write_in_place(
     write_in_place_via(dir, name, was, content, "/proc/self/fd")
 }
 
-/// [`write_in_place`], with the folder of the process's open files given (`/proc/self/fd`).
+/// Writes in place using the given folder of open files.
 fn write_in_place_via(
     dir: &OwnedFd,
     name: &CString,
@@ -798,25 +693,15 @@ fn write_in_place_via(
     file.sync_all()
 }
 
-/// Gives the open file `file` the owner and group `uid` and `gid` (`fchown(2)`).
+/// Gives the open file the owner and group `uid` and `gid`.
 fn chown_file(file: &std::fs::File, uid: libc::uid_t, gid: libc::gid_t) -> std::io::Result<()> {
-    // SAFETY: `file` is an open file descriptor.
     if unsafe { libc::fchown(file.as_raw_fd(), uid, gid) } != 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
 
-/// Writes `content` as the file `name` in the open folder `dir`, whole or not at all: it is
-/// written to a new file beside it, which then replaces it (`renameat`), so no reader ever sees
-/// a part and a failed write leaves the old file as it was. What is there must be a regular file
-/// (a link is never followed nor replaced, a pipe is never opened) and, unless `approved`, have
-/// no second hard link (with one, only this name gets the new content). The new file keeps the
-/// old one's permissions, owner and group. A file with one link that cannot be replaced (its
-/// folder read-only to us, or a mount of its own), or whose owner or group the new file could
-/// not take, is written in place instead ([`write_in_place`]); a file with a second link whose
-/// owner or group cannot be kept is replaced readable by its new owner only. The new file is
-/// removed on every failure.
+/// Writes `content` as the file `name` whole or not at all.
 fn write_at(
     dir: &OwnedFd,
     name: &CString,
@@ -827,7 +712,7 @@ fn write_at(
     write_at_with(dir, name, shown, content, approved, chown_file)
 }
 
-/// [`write_at`], with `chown` giving the new file its owner and group.
+/// Writes a file with `chown` giving the new file its owner and group.
 fn write_at_with(
     dir: &OwnedFd,
     name: &CString,
@@ -856,7 +741,6 @@ fn write_at_with(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(fail(e)),
     };
-    // In place only for a file with one link: with two, the card said the other keeps its content.
     let single = existing.filter(|st| st.st_nlink == 1);
     let in_place = |st: &libc::stat| write_in_place(dir, name, st, content).map_err(fail);
     let refused = |e: std::io::Error| match &single {
@@ -871,17 +755,14 @@ fn write_at_with(
         existing.map_or(0o666, |_| 0o600),
     ) {
         Ok(fd) => fd,
-        // Nothing was made: a folder we may not write in.
         Err(e) => return refused(e),
     };
     let file = std::fs::File::from(fd);
-    // Whether the new file took the old one's owner and group.
     let mut owned = true;
     let written = (|| {
         (&file).write_all(content.as_bytes())?;
         if let Some(st) = &existing {
             owned = chown(&file, st.st_uid, st.st_gid).is_ok();
-            // Never more readable than meant: without its group, only its new owner reads it.
             let mode = if owned {
                 st.st_mode & 0o777
             } else {
@@ -893,20 +774,16 @@ fn write_at_with(
     })();
     drop(file);
     let remove_temp = || {
-        // SAFETY: `dir` is an open folder and `temp` a valid NUL-terminated string; removes
-        // only the file made here.
         unsafe { libc::unlinkat(dir.as_raw_fd(), temp.as_ptr(), 0) };
     };
     if let Err(e) = written {
         remove_temp();
         return Err(fail(e));
     }
-    // The owner or group could not be kept: the file itself is written, keeping both.
     if let (false, Some(st)) = (owned, &single) {
         remove_temp();
         return in_place(st);
     }
-    // SAFETY: `dir` is an open folder; `temp` and `name` are valid NUL-terminated strings.
     let renamed = unsafe {
         libc::renameat(
             dir.as_raw_fd(),
@@ -918,7 +795,6 @@ fn write_at_with(
     if renamed != 0 {
         let e = std::io::Error::last_os_error();
         remove_temp();
-        // Only a refused replace may fall back to writing in place.
         return refused(e);
     }
     Ok(())
@@ -927,19 +803,11 @@ fn write_at_with(
 /// Why [`read_unasked`] read nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UnaskedRead {
-    /// The read must ask ([`must_ask`]): `target` (where the path leads) is outside the folder
-    /// (`outside`), or is a sensitive file or one with a second hard link inside it.
     MustAsk { target: PathBuf, outside: bool },
-    /// The file could not be read: a sentence naming the path.
     Failed(String),
 }
 
-/// Reads the file `path` names (absolute, or relative to the folder) as a read-only call that
-/// may run without asking, at most `max` bytes, judged and opened as the Local agent's own reads
-/// are: resolved once ([`target`]), refused when it [`must_ask`], then opened inside the pinned
-/// folder one component at a time without following a link ([`open_inside`]), without
-/// blocking, and read only when it is a regular file with one link. Returns where it led and
-/// its bytes. A link inside the folder is judged, and read, where it leads.
+/// Reads a file as a read-only call that may run without asking.
 pub fn read_unasked(
     ws: &Workspace,
     path: &str,
@@ -984,7 +852,7 @@ pub fn read_unasked(
     Ok((judged, bytes))
 }
 
-/// `approved`: the read was allowed past the folder, so a second hard link does not refuse it.
+/// Reads a file for a tool call, allowing it past the folder when approved.
 fn read_file(
     input: &Value,
     ws: &Workspace,
@@ -1012,7 +880,6 @@ fn read_file(
         .and_then(Value::as_u64)
         .map_or(DEFAULT_READ_LINES, |l| l.max(1) as usize);
     let total = content.lines().count();
-    // The model picks both: neither may overflow, whatever it sends.
     let start = (offset - 1).min(total);
     let end = start.saturating_add(limit).min(total);
     let mut out: String = content
@@ -1063,14 +930,7 @@ fn list_dir(ws: &Workspace, path: &Path, target: &Path) -> Result<String, String
     })
 }
 
-/// Walks the folder a search names (bound to the thread's folder when inside it, see
-/// [`open_for_read`]) from open folders only, never following a link. Whether or not it was
-/// approved, it never reads a sensitive file, a file with a second hard link, nor a home's
-/// dotfiles: inside the thread's folder as [`Workspace::sensitive`] judges them (with names
-/// below the search's root, and home's dotfiles when the search starts at a home or above);
-/// outside it, by the whole resolved path, wherever the search started. A read by name, which
-/// asks, is the way to see one. A folder is opened only when its turn comes, so the open
-/// folders never outnumber the depth; what could not be opened or read is counted and said.
+/// Searches a folder from open folders without following links.
 fn search(
     input: &Value,
     ws: &Workspace,
@@ -1115,13 +975,11 @@ fn search(
         real_root,
         libc::O_DIRECTORY | libc::O_RDONLY,
     )?);
-    // Its own folder unreadable is an error, never an empty result.
     let top_entries = listed(&top).map_err(|e| format!("Cannot list {}: {e}", root.display()))?;
     let mut matches = Vec::new();
     let mut unread = 0usize;
     let mut withheld = 0usize;
     let mut more = false;
-    // Folders to visit: the open folder they are in, their name, and where they are.
     let mut stack: Vec<(Rc<OwnedFd>, std::ffi::OsString, PathBuf)> = Vec::new();
     let mut current = Some((top, PathBuf::new(), top_entries));
     'walk: loop {
@@ -1152,7 +1010,6 @@ fn search(
                 return Err("Stopped by the user.".to_owned());
             }
             let rel = dir_rel.join(&name);
-            // Generated trees go unremarked; anything else withheld is counted and said.
             if kind == Kind::Folder && SKIPPED_DIRS.iter().any(|s| name == *s) {
                 continue;
             }
@@ -1160,7 +1017,6 @@ fn search(
                 withheld += 1;
                 continue;
             }
-            // Not followed: a link, a pipe or a device is never read.
             match kind {
                 Kind::Folder => {
                     folders.push((dir.clone(), name, rel));
@@ -1169,8 +1025,6 @@ fn search(
                 Kind::Other => continue,
                 Kind::File => {}
             }
-            // Opened in its folder without following a link or blocking, read only if still a
-            // regular file with no second hard link.
             let flags = libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW;
             let Some(fd) = cstring(&name)
                 .ok()
@@ -1191,13 +1045,12 @@ fn search(
                 continue;
             }
             let path = root.join(&rel);
-            // Too large, or no longer a regular file: not searched, and said so.
             let Ok(content) = read_open(fd, &path, MAX_SEARCH_FILE) else {
                 unread += 1;
                 continue;
             };
             if content.bytes().take(8192).any(|b| b == 0) {
-                continue; // binary
+                continue;
             }
             let shown = rel.display().to_string();
             for (i, line) in content.lines().enumerate() {
@@ -1211,7 +1064,6 @@ fn search(
                 }
             }
         }
-        // Visited in name order: the stack takes the last first.
         stack.extend(folders.into_iter().rev());
     }
     let mut out = if matches.is_empty() {
@@ -1272,7 +1124,6 @@ fn edit_file(
     if old == new {
         return Err("old_string and new_string are the same".to_owned());
     }
-    // Read and written through the same folder, opened without following links.
     let (dir, name) = write_target(ws, path, target, may_leave, false)?;
     let fd = open_at(
         Some(&dir),
@@ -1281,7 +1132,6 @@ fn edit_file(
         0,
     )
     .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-    // Edited as text only when it is text: a lossy reading would rewrite every other byte.
     let content = String::from_utf8(read_open_bytes(fd, path, MAX_READ_BYTES)?).map_err(|_| {
         format!(
             "{} is not UTF-8 text, so it cannot be edited; nothing was changed",
@@ -1317,10 +1167,7 @@ fn edit_file(
     ))
 }
 
-/// Runs a command line with `sh -c` in `cwd`, in a process group of its own so a timeout or a
-/// Stop (`cancel`) ends it and everything it started. Each output is kept up to
-/// [`MAX_COMMAND_OUTPUT`]; past that it is read and dropped, so the command never blocks on a
-/// full pipe and never fills memory.
+/// Runs a command line with `sh -c` in `cwd` in its own process group.
 fn run_command(input: &Value, ws: &Workspace, cancel: &AtomicBool) -> Result<String, String> {
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
@@ -1341,9 +1188,6 @@ fn run_command(input: &Value, ws: &Workspace, cancel: &AtomicBool) -> Result<Str
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0);
-    // SAFETY: only `fchdir`, async-signal-safe, between fork and exec; `folder` stays open in
-    // the child until exec (it closes there: the descriptor is close-on-exec). It runs in the
-    // folder opened when the agent started, never wherever its path leads now.
     unsafe {
         cmd.pre_exec(move || {
             if libc::fchdir(folder) == 0 {
@@ -1357,11 +1201,6 @@ fn run_command(input: &Value, ws: &Workspace, cancel: &AtomicBool) -> Result<Str
         .spawn()
         .map_err(|e| format!("Could not run the command: {e}"))?;
     let group = child.id() as libc::pid_t;
-    // Each pipe drains on its own thread into a shared, capped buffer and says when it ended.
-    // The result never waits on them past a short grace: a descendant that left the group
-    // (`setsid`) and kept a pipe open would otherwise hold the call open forever. The drains poll
-    // in short slices and stop once the call returns (`stop`), closing their end of the pipe, so
-    // nothing is left behind either.
     type Drained = (
         std::sync::Arc<std::sync::Mutex<(Vec<u8>, usize)>>,
         std::sync::mpsc::Receiver<()>,
@@ -1387,7 +1226,6 @@ fn run_command(input: &Value, ws: &Workspace, cancel: &AtomicBool) -> Result<Str
                         events: libc::POLLIN,
                         revents: 0,
                     };
-                    // SAFETY: a valid pollfd; `fd` stays open while `pipe` (owned here) lives.
                     match unsafe { libc::poll(&mut ready, 1, 100) } {
                         0 => continue,
                         n if n < 0 => {
@@ -1432,15 +1270,10 @@ fn run_command(input: &Value, ws: &Workspace, cancel: &AtomicBool) -> Result<Str
         (Box::new(p) as Box<dyn Read + Send>, fd)
     }));
     let kill_group = || {
-        // SAFETY: killpg with the group this child leads; at worst it names no process.
         unsafe { libc::killpg(group, libc::SIGKILL) };
     };
-    // Whether the shell has exited, left unreaped: its pid, and so the group's id, stays taken
-    // until it is reaped, so `kill_group` can never reach a group that reused the id.
     let exited = || -> std::io::Result<bool> {
-        // SAFETY: an all-zero siginfo_t is a valid value for waitid to fill.
         let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: `group` is this child's pid; WNOHANG never blocks, WNOWAIT reaps nothing.
         let r = unsafe {
             libc::waitid(
                 libc::P_PID,
@@ -1452,7 +1285,6 @@ fn run_command(input: &Value, ws: &Workspace, cancel: &AtomicBool) -> Result<Str
         if r != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        // SAFETY: waitid filled `info`; si_pid is 0 when the child has not exited.
         Ok(unsafe { info.si_pid() } != 0)
     };
     let deadline = Instant::now() + Duration::from_secs(secs);
@@ -1473,7 +1305,6 @@ fn run_command(input: &Value, ws: &Workspace, cancel: &AtomicBool) -> Result<Str
             }
             Ok(false) => std::thread::sleep(Duration::from_millis(50)),
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            // Reaped by someone else: its id may be another process's group already.
             Err(e) if e.raw_os_error() == Some(libc::ECHILD) => {
                 let _ = child.wait();
                 return Err(format!("Could not wait for the command: {e}"));
@@ -1485,9 +1316,6 @@ fn run_command(input: &Value, ws: &Workspace, cancel: &AtomicBool) -> Result<Str
             }
         }
     }
-    // A background job it left in its group would keep the drains reading: end the group while
-    // the shell still holds its id, then reap it and take what the pipes gave within a short
-    // grace.
     kill_group();
     let status = child
         .wait()
@@ -1534,7 +1362,7 @@ mod tests {
         Workspace::open(cwd).expect("workspace")
     }
 
-    /// The note a search ends with when it withheld `n` files or folders.
+    /// Returns the note a search ends with when it withheld `n` entries.
     fn withheld(n: usize) -> String {
         format!(
             "\n… {n} sensitive or hard-linked files or folders were not searched; read one by \
@@ -1542,7 +1370,7 @@ mod tests {
         )
     }
 
-    /// [`run`] with no Stop, and no write outside approved.
+    /// Runs like [`run`] with no Stop, and no write outside approved.
     fn go(tool: Tool, input: &Value, cwd: &Path) -> Result<String, String> {
         run(tool, input, &ws(cwd), false, &AtomicBool::new(false))
     }
@@ -1554,7 +1382,6 @@ mod tests {
         std::fs::create_dir(&cwd).unwrap();
         let pinned = ws(&cwd);
         let outside = dir();
-        // Judged inside, then the whole folder renamed and its path made a link out.
         assert!(inside(&pinned, "x.txt"));
         std::fs::rename(&cwd, parent.path().join("moved")).unwrap();
         std::os::unix::fs::symlink(outside.path(), &cwd).unwrap();
@@ -1569,7 +1396,6 @@ mod tests {
         assert!(err.contains("nothing was written"), "{err}");
         assert!(!outside.path().join("x.txt").exists());
         assert!(!inside(&pinned, "x.txt"), "it now leads outside: it asks");
-        // A command still runs in the folder that was pinned.
         run(
             Tool::RunCommand,
             &json!({"command": "touch made"}),
@@ -1587,7 +1413,6 @@ mod tests {
         let d = dir();
         let fifo = d.path().join("pipe");
         let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        // SAFETY: a valid path string; makes a FIFO in the test's own folder.
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         let started = std::time::Instant::now();
         let err = go(
@@ -1612,7 +1437,6 @@ mod tests {
         let cwd = d.path();
         let outside = dir();
         std::fs::create_dir(cwd.join("sub")).unwrap();
-        // Judged inside (no approval needed), then swapped while the card was open.
         assert!(inside(&ws(cwd), "sub/x.txt"));
         std::fs::remove_dir(cwd.join("sub")).unwrap();
         std::os::unix::fs::symlink(outside.path(), cwd.join("sub")).unwrap();
@@ -1624,7 +1448,6 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("nothing was written"), "{err}");
         assert!(!outside.path().join("x.txt").exists());
-        // The same for an edit.
         std::fs::write(outside.path().join("y.txt"), "old").unwrap();
         let err = go(
             Tool::EditFile,
@@ -1637,7 +1460,6 @@ mod tests {
             std::fs::read_to_string(outside.path().join("y.txt")).unwrap(),
             "old"
         );
-        // An approved write outside goes where it was shown to go.
         let target = outside.path().join("approved.txt");
         run(
             Tool::WriteFile,
@@ -1655,7 +1477,6 @@ mod tests {
         let d = dir();
         let fifo = d.path().join("pipe");
         let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        // SAFETY: a valid path string; makes a FIFO in the test's own folder.
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         std::fs::write(d.path().join("a.rs"), "needle\n").unwrap();
         let err = go(Tool::ReadFile, &json!({"file_path": "pipe"}), d.path()).unwrap_err();
@@ -1691,11 +1512,9 @@ mod tests {
         let d = dir();
         let cwd = d.path();
         let other = dir();
-        // A dangling link to a file not made yet, in a folder outside: outside, so it asks.
         std::os::unix::fs::symlink(other.path().join("absent"), cwd.join("dangling")).unwrap();
         assert!(!inside(&ws(cwd), "dangling"));
         assert!(!inside(&ws(cwd), "dangling/below"));
-        // Even approved, a write never follows a link at its last component.
         let err = go(
             Tool::WriteFile,
             &json!({"file_path": "dangling", "content": "x"}),
@@ -1704,7 +1523,6 @@ mod tests {
         .unwrap_err();
         assert!(err.contains("nothing was written"), "{err}");
         assert!(!other.path().join("absent").exists());
-        // A device is not read, whatever its size says, even approved.
         let err = run(
             Tool::ReadFile,
             &json!({"file_path": "/dev/zero"}),
@@ -1731,7 +1549,6 @@ mod tests {
         .unwrap();
         assert!(out.len() < MAX_COMMAND_OUTPUT + 200, "{}", out.len());
         assert!(out.contains("more bytes of output not kept"));
-        // A child left running in the background is ended with its shell.
         let cancel = std::sync::Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let cwd = d.path().to_path_buf();
@@ -1849,8 +1666,6 @@ mod tests {
             &json!({"pattern": "x"})
         ));
 
-        // Unapproved, a read that must ask is refused even if the gate was passed somehow;
-        // approved, it runs.
         let unapproved = |input: &Value| {
             run(
                 Tool::ReadFile,
@@ -1873,7 +1688,6 @@ mod tests {
         );
         assert!(approved.unwrap().contains("secret"));
 
-        // A search skips sensitive files, approved or not: a read by name is the way to one.
         let search = |approved: bool| {
             run(
                 Tool::Search,
@@ -1938,7 +1752,6 @@ mod tests {
         let other = dir();
         let secret = other.path().join("credentials");
         std::fs::write(&secret, "private\n").unwrap();
-        // Same filesystem: both are temp folders.
         if std::fs::hard_link(&secret, d.path().join("innocent.txt")).is_err() {
             return;
         }
@@ -2002,7 +1815,6 @@ mod tests {
         for path in ["src/main.rs", ".gitignore", "README.md"] {
             assert!(!write_asks(&pinned, path), "{path}");
         }
-        // The folder is the home, or above it: the home's dotfiles ask, the rest does not.
         for cwd in [home.clone(), root.path().to_owned()] {
             let pinned = Workspace::open_with_home(&cwd, Some(&home)).unwrap();
             let at = |rel: &str| home.join(rel).to_string_lossy().into_owned();
@@ -2010,7 +1822,6 @@ mod tests {
             assert!(write_asks(&pinned, &at(".config/autostart/x")), "{cwd:?}");
             assert!(!write_asks(&pinned, &at("projects/x/a.rs")), "{cwd:?}");
         }
-        // Unasked, a write to one is refused, whatever the gate said.
         let err = go(
             Tool::WriteFile,
             &json!({"file_path": ".git/hooks/pre-commit", "content": "x"}),
@@ -2054,7 +1865,6 @@ mod tests {
             &AtomicBool::new(false),
         );
         assert!(err.unwrap_err().contains("nothing was written"));
-        // Judged before the second link was made: still refused when it runs.
         std::fs::write(d.path().join("g.txt"), "old").unwrap();
         let input = json!({"file_path": "g.txt", "content": "new"});
         let judged = target(&pinned, Tool::WriteFile, &input);
@@ -2073,7 +1883,6 @@ mod tests {
             std::fs::read_to_string(other.path().join("g2")).unwrap(),
             "old"
         );
-        // Approved, it is written.
         run(
             Tool::WriteFile,
             &input,
@@ -2097,7 +1906,6 @@ mod tests {
         let second = dir();
         std::os::unix::fs::symlink(first.path(), cwd.join("l")).unwrap();
         let pinned = ws(cwd);
-        // An approved write outside, shown leading to the first folder.
         let input = json!({"file_path": "l/x.txt", "content": "x"});
         let judged = target(&pinned, Tool::WriteFile, &input);
         assert_eq!(
@@ -2118,7 +1926,6 @@ mod tests {
         assert!(err.contains("nothing was written"), "{err}");
         assert!(!second.path().join("x.txt").exists());
         assert!(!first.path().join("x.txt").exists());
-        // An unapproved read judged at a plain file, then pointed at a sensitive one.
         std::fs::create_dir(cwd.join(".git")).unwrap();
         std::fs::write(cwd.join(".git/config"), "secret\n").unwrap();
         std::fs::write(cwd.join("plain.txt"), "plain\n").unwrap();
@@ -2138,7 +1945,6 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("nothing was read"), "{err}");
-        // An approved read outside is opened where it was judged to lead, never through a link.
         std::fs::write(first.path().join("r.txt"), "first\n").unwrap();
         std::fs::write(second.path().join("r.txt"), "second\n").unwrap();
         let input = json!({"file_path": "l/r.txt"});
@@ -2201,16 +2007,13 @@ mod tests {
         let file = d.path().join("f.txt");
         std::fs::write(&file, "old").unwrap();
         let (folder, name, was) = opened(&file);
-        // A pipe swapped in: never opened for writing, so nothing waits for a reader.
         std::fs::remove_file(&file).unwrap();
         let path = CString::new(file.as_os_str().as_bytes()).unwrap();
-        // SAFETY: a valid path string; makes a FIFO in the test's own folder.
         assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
         let started = std::time::Instant::now();
         let err = write_in_place(&folder, &name, &was, "new").unwrap_err();
         assert!(err.to_string().contains("changed"), "{err}");
         assert!(started.elapsed() < Duration::from_secs(2));
-        // The same file, but no folder to reopen it through: refused, left as it was.
         std::fs::remove_file(&file).unwrap();
         std::fs::write(&file, "old").unwrap();
         let (folder, name, was) = opened(&file);
@@ -2240,7 +2043,6 @@ mod tests {
         );
         assert_eq!(meta.permissions().mode() & 0o777, 0o640);
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "new");
-        // With a second link it cannot be written in place: its replacement is the owner's alone.
         let other = d.path().join("g.txt");
         std::fs::hard_link(&file, &other).unwrap();
         write_at_with(&folder, &name, &file, "newer", true, refuse).unwrap();
@@ -2289,14 +2091,12 @@ mod tests {
         let note = card_note(&pinned, Tool::WriteFile, &input, judged.as_deref()).unwrap();
         assert!(note.contains("other link keeps the old content"));
         assert!(!note.contains("Leads to"));
-        // A read of it, or a write of a file with one link, adds nothing.
         let read = json!({"file_path": "f.txt"});
         let judged = target(&pinned, Tool::ReadFile, &read);
         assert_eq!(
             card_note(&pinned, Tool::ReadFile, &read, judged.as_deref()),
             None
         );
-        // Approved, only this name gets the new content, as the card said.
         run(
             Tool::WriteFile,
             &input,
@@ -2318,7 +2118,6 @@ mod tests {
         let file = d.path().join("f.sh");
         std::fs::write(&file, "old").unwrap();
         std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o750)).unwrap();
-        // A reader that opened the file before keeps the whole old one: never a part.
         let mut before = std::fs::File::open(&file).unwrap();
         go(
             Tool::WriteFile,
@@ -2341,7 +2140,6 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "edited content");
         let mode = std::fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o750);
-        // No temporary file is left beside it, after a write or a refused one.
         std::fs::create_dir(d.path().join("folder")).unwrap();
         assert!(go(
             Tool::WriteFile,
@@ -2367,7 +2165,6 @@ mod tests {
         std::fs::write(other.path().join("a.txt"), "outside\n").unwrap();
         let pinned = Workspace::open_with_home(cwd, None).unwrap();
         let target = resolved(&cwd.join("sub/a.txt")).unwrap();
-        // Judged inside, then the folder on the way becomes a link out.
         std::fs::rename(cwd.join("sub"), cwd.join("moved")).unwrap();
         std::os::unix::fs::symlink(other.path(), cwd.join("sub")).unwrap();
         let opened = open_inside(&pinned, &target, libc::O_RDONLY).expect("inside");
@@ -2397,7 +2194,6 @@ mod tests {
                 &AtomicBool::new(false),
             )
             .unwrap();
-            // It says what it withheld, so "no line" is never taken for "not there".
             assert!(
                 found.starts_with("No line contains") && found.ends_with(&withheld(1)),
                 "{root:?}: {found}"
@@ -2408,7 +2204,6 @@ mod tests {
     #[test]
     fn a_search_wider_than_the_open_file_limit_misses_nothing() {
         let d = dir();
-        // More sibling folders than a default soft limit of 1024 open files.
         for i in 0..2500 {
             std::fs::create_dir(d.path().join(format!("f{i:04}"))).unwrap();
         }
@@ -2434,7 +2229,6 @@ mod tests {
             )
             .unwrap()
         };
-        // The pinned folder's own handle is listed each time: never from where it last stopped.
         assert_eq!(list("."), "alias\nsub/");
         assert_eq!(list("."), "alias\nsub/");
         assert_eq!(list("alias"), "a.txt");
@@ -2453,14 +2247,12 @@ mod tests {
             Tool::Search,
             &json!({"pattern": "x"})
         ));
-        // A home that does not resolve is not known either.
         let gone = Workspace::open_with_home(d.path(), Some(Path::new("/no/such/home"))).unwrap();
         assert!(read_must_ask(
             &gone,
             Tool::ReadFile,
             &json!({"file_path": ".ssh/id"})
         ));
-        // The account's own home is found whatever `$HOME` says.
         assert!(account_home().is_some());
     }
 
@@ -2469,7 +2261,6 @@ mod tests {
         let home = dir();
         std::fs::create_dir_all(home.path().join(".ssh")).unwrap();
         std::fs::create_dir_all(home.path().join("projects/app")).unwrap();
-        // The thread's folder is home itself.
         let at_home = Workspace::open_with_home(home.path(), Some(home.path())).unwrap();
         let read =
             |w: &Workspace, p: &str| read_must_ask(w, Tool::ReadFile, &json!({"file_path": p}));
@@ -2486,7 +2277,6 @@ mod tests {
             Tool::ListDir,
             &json!({"path": ".ssh"})
         ));
-        // Approved, a search of all of home still never reads its dotfiles.
         std::fs::write(home.path().join(".ssh/id_ed25519"), "PRIVATE KEY\n").unwrap();
         std::fs::write(home.path().join("projects/app/notes.md"), "PRIVATE KEY\n").unwrap();
         let found = run(
@@ -2501,7 +2291,6 @@ mod tests {
             found,
             format!("projects/app/notes.md:1: PRIVATE KEY{}", withheld(1))
         );
-        // The same from a folder outside it, approved to search home.
         let elsewhere = dir();
         let outside = Workspace::open_with_home(elsewhere.path(), Some(home.path())).unwrap();
         let found = run(
@@ -2516,7 +2305,6 @@ mod tests {
             found,
             format!("projects/app/notes.md:1: PRIVATE KEY{}", withheld(1))
         );
-        // A project below home is not exposed to home's dotfiles.
         let below = home.path().join("projects/app");
         let project = Workspace::open_with_home(&below, Some(home.path())).unwrap();
         std::fs::write(below.join(".prettierrc"), "{}").unwrap();
@@ -2539,8 +2327,6 @@ mod tests {
             .trim()
             .parse()
             .unwrap();
-        // The job it left behind was ended with its group (only a zombie may remain). The kill
-        // is delivered asynchronously, so give it a moment.
         let alive = || {
             std::fs::read_to_string(format!("/proc/{pid}/stat"))
                 .unwrap_or_default()
@@ -2653,8 +2439,7 @@ mod tests {
         assert!(failed.contains("oops") && failed.contains("(exit code 3)"));
     }
 
-    /// A read that may not ask reads only what a read would without asking: inside the folder,
-    /// a link judged where it leads, and never a pipe, a sensitive or a hard-linked file.
+    /// Checks that an unasked read reads only what may be read without asking.
     #[test]
     fn an_unasked_read_reads_only_what_may_be_read_without_asking() {
         let d = dir();
@@ -2673,14 +2458,12 @@ mod tests {
             read_unasked(&w, abs.to_str().unwrap(), 1024).unwrap().1,
             b"nested"
         );
-        // A link inside the folder to a file inside it is read where it leads.
         std::os::unix::fs::symlink(d.path().join("sub/a.png"), d.path().join("in.png")).unwrap();
         assert_eq!(
             read_unasked(&w, "in.png", 1024).unwrap(),
             (real.join("sub/a.png"), b"nested".to_vec())
         );
 
-        // Outside: asked for, so never read here; a link inside leading out is judged there.
         let out = outside.path().join("secret.png");
         let outside_real = outside.path().canonicalize().unwrap().join("secret.png");
         for path in [out.to_str().unwrap().to_owned(), "../x.png".to_owned()] {
@@ -2701,7 +2484,6 @@ mod tests {
             })
         );
 
-        // Inside but asked for: a sensitive file, or one with a second hard link.
         std::fs::create_dir(d.path().join(".git")).unwrap();
         std::fs::write(d.path().join(".git/x.png"), b"git").unwrap();
         std::fs::hard_link(d.path().join("chart.png"), d.path().join("twin.png")).unwrap();
@@ -2715,11 +2497,8 @@ mod tests {
             );
         }
 
-        // A pipe is refused at once, never waited on; a folder, a missing file and an
-        // over-long one fail with a sentence naming them.
         let fifo = d.path().join("pipe");
         let name = CString::new(fifo.as_os_str().as_bytes()).unwrap();
-        // SAFETY: a valid path string; makes a FIFO in the test's own folder.
         assert_eq!(unsafe { libc::mkfifo(name.as_ptr(), 0o600) }, 0);
         let started = std::time::Instant::now();
         match read_unasked(&w, "pipe", 1024) {

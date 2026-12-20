@@ -1,11 +1,4 @@
 #!/usr/bin/env bash
-# Installs a built package with its distribution's package manager in a clean container of that
-# distribution, then checks the result runs: every library the binary links resolves, and
-# `agent-terminal --help` exits 0. The package manager pulls the runtime dependencies the package
-# declares, so a missing or misnamed one fails here. Last, `agent-terminal --uninstall --yes`
-# must remove a user's data and the package.
-#
-#   bash packaging/smoke-install.sh <package file>
 set -euo pipefail
 
 if [[ -d "$1" ]]; then
@@ -29,7 +22,6 @@ case "$pkg" in
         dnf install -y --setopt=install_weak_deps=False "$pkg" python3
         ;;
     *.pkg.tar.zst)
-        # A full upgrade first: -Sy alone is a partial upgrade (new GTK on the image's old glib).
         pacman -Syu --noconfirm --needed python
         pacman -U --noconfirm "$pkg"
         ;;
@@ -48,10 +40,6 @@ python3 tests/qa/delegation_smoke.py /usr/bin/agent-terminal
 test -f /usr/share/applications/ca.nuvek.AgentTerminal.desktop
 test -f /usr/share/icons/hicolor/scalable/apps/ca.nuvek.AgentTerminal.svg
 
-# The uninstall, through the app itself as a user runs it: this user's data goes, a neighbour's
-# folder stays, and the package is removed with its own manager (root here, so no sudo). A home
-# of its own, owned by root, and no sudo variables: the uninstall refuses to run for a user
-# through sudo (package-smoke.yml starts this script with sudo).
 user_home="$(mktemp -d)"
 data=("$user_home/.config/agent-terminal" "$user_home/.local/state/agent-terminal" "$user_home/.cache/agent-terminal")
 mkdir -p "${data[@]}" "$user_home/.config/smoke-neighbour"

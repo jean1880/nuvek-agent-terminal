@@ -1,12 +1,3 @@
-//! Machines reached with the user's own `ssh`: Settings → General → Remote Machines (the list,
-//! each machine's Check and Remove), New Terminal Thread on Another Machine… (the dialog that
-//! opens a terminal page there) and New Thread on Another Machine… (Claude or Codex there).
-//!
-//! Nothing here connects on its own. A check runs only when its button is pressed, a page
-//! connects only when the user opens it (or presses Reconnect on it), a thread there is checked
-//! only when the user presses Create and its agent starts only when the user opens it, and
-//! neither remote pages nor remote threads are reopened at launch, so no `ssh` starts then.
-
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -18,12 +9,9 @@ use gtk4::glib;
 
 use super::{AgentTerminalWindow, RemoteTab};
 
-/// Seconds the whole check may take: ssh's own `ConnectTimeout=10`, plus the remote `true`.
 const CHECK_TIMEOUT_SECS: u64 = 20;
 
-/// Whether `alias` answers: `ssh` with [`remote::CHECK_OPTIONS`] running `true` there, never a
-/// prompt, through the timeout runner, in exactly `env` (`KEY=value` entries: the environment a
-/// remote page gets, `clear_env` removed). Blocking: call it off the main thread.
+/// Returns whether `alias` answers over `ssh`.
 fn check_reachable(alias: &str, env: &[String]) -> RemoteCheck {
     let argv = match remote::ssh_check_argv(alias) {
         Ok(argv) => argv,
@@ -38,8 +26,7 @@ fn check_reachable(alias: &str, env: &[String]) -> RemoteCheck {
     }
 }
 
-/// Shows `problem` (or, with none, `help`) under `row` and marks `entry` invalid or valid, for
-/// the eye and for a screen reader.
+/// Shows `problem` or `help` under `row` and marks `entry` valid or invalid.
 pub(super) fn mark_entry(
     entry: &gtk4::Entry,
     row: &adw::ActionRow,
@@ -98,7 +85,7 @@ pub(super) fn entry_row(
     (row, entry)
 }
 
-/// Marks a folder row invalid (with `problem`) or valid, for the eye and a screen reader.
+/// Marks a folder row valid or invalid.
 fn mark_folder(row: &adw::EntryRow, problem: Option<&str>) {
     match problem {
         Some(problem) => {
@@ -119,11 +106,7 @@ fn mark_folder(row: &adw::EntryRow, problem: Option<&str>) {
 const ALIAS_HELP: &str = "A Host from your ssh configuration, a host name, or user@host";
 const LABEL_HELP: &str = "How Agent Terminal names it; blank shows the ssh name";
 
-/// The Remote Machines group while Settings is open: its rows, rebuilt when a machine is added
-/// or removed, and what each machine's last check said (this session only, never saved).
-///
-/// Owned only by the add row's handlers, and holding the group and that row weakly, so closing
-/// Settings frees it with them.
+/// The Remote Machines group while Settings is open.
 struct Machines {
     window: glib::WeakRef<crate::window::AgentTerminalWindow>,
     group: glib::WeakRef<adw::PreferencesGroup>,
@@ -199,9 +182,6 @@ impl Machines {
         let (label_row, label_entry) = entry_row("Label", LABEL_HELP, &host.label, &host.alias);
         row.add_row(&alias_row);
         row.add_row(&label_row);
-        // The alias this row stands for: a commit arriving after the list changed under it (a
-        // focus leaving while rows are rebuilt) finds another machine at `index`, and does
-        // nothing.
         let current = Rc::new(RefCell::new(host.alias.clone()));
         let still_here = {
             let current = Rc::clone(&current);
@@ -215,7 +195,6 @@ impl Machines {
         };
         let still_here = Rc::new(still_here);
 
-        // The alias: checked as typed, saved only when committed and valid.
         alias_entry.connect_changed(glib::clone!(
             #[weak]
             alias_row,
@@ -249,8 +228,6 @@ impl Machines {
                     }
                     let text = alias_entry.text().to_string();
                     let old = alias_current.borrow().clone();
-                    // A rename while something runs there would leave it connected to a
-                    // machine the list no longer names: refused, naming what runs.
                     if text.trim() != old {
                         let uses = imp.remote_machine_in_use(&old);
                         if let Some(why) = in_use_refusal("rename", &old, &uses) {
@@ -262,8 +239,6 @@ impl Machines {
                     match result {
                         Ok(false) => {}
                         Ok(true) => {
-                            // A new name is a new machine as far as the check knows, and the
-                            // agents found under the old name are found again under the new.
                             this.checks.borrow_mut().remove(&old);
                             agent_kit::remote::forget(&old);
                             imp.schedule_config_save();
@@ -282,7 +257,6 @@ impl Machines {
             ),
         );
 
-        // The label: the same rule.
         label_entry.connect_changed(glib::clone!(
             #[weak]
             label_row,
@@ -378,7 +352,6 @@ impl Machines {
                 this.checks.borrow_mut().remove(&host.alias);
                 agent_kit::remote::forget(&host.alias);
                 imp.schedule_config_save();
-                // Rebuilt after this handler returns, since it removes this very button's row.
                 let this = Rc::clone(&this);
                 glib::idle_add_local_once(move || this.rebuild());
             }
@@ -393,7 +366,6 @@ impl Machines {
             .borrow_mut()
             .insert(alias.clone(), RemoteCheck::Checking);
         row.set_subtitle(&glib::markup_escape_text(&RemoteCheck::Checking.describe()));
-        // The same environment a page on that machine gets.
         let env = self.window().map(|w| w.imp().ssh_env()).unwrap_or_default();
         let this = Rc::downgrade(self);
         let row = row.downgrade();
@@ -410,7 +382,6 @@ impl Machines {
             let Some(this) = this.upgrade() else {
                 return;
             };
-            // Kept only while the machine is still listed under that name.
             let listed = this.window().is_some_and(|w| {
                 w.imp()
                     .config
@@ -431,9 +402,7 @@ impl Machines {
     }
 }
 
-/// Why Settings refuses to `action` ("remove" or "rename") the machine `alias` while `uses`
-/// (what still connects there, [`AgentTerminalWindow::remote_machine_in_use`]) is not empty;
-/// `None` when nothing does.
+/// Returns why Settings refuses to remove or rename a machine that is in use.
 fn in_use_refusal(action: &str, alias: &str, uses: &[String]) -> Option<String> {
     let (last, rest) = uses.split_last()?;
     let named = if rest.is_empty() {
@@ -447,8 +416,7 @@ fn in_use_refusal(action: &str, alias: &str, uses: &[String]) -> Option<String> 
     ))
 }
 
-/// Whether a thread in `folder` may run `driver`: Claude or Codex, on a machine still listed in
-/// Settings ([`remote::listed`]). Checked when the thread is made and again at every start.
+/// Returns whether a thread in `folder` may run `driver`.
 pub(super) fn remote_thread_allowed(
     config: &crate::config::TerminalConfig,
     folder: &remote::RemoteFolder,
@@ -458,14 +426,12 @@ pub(super) fn remote_thread_allowed(
     remote::listed(&config.remote_hosts, folder.alias())
 }
 
-/// The agents a thread on another machine can run, in the dialog's order.
 const REMOTE_AGENTS: [agent_core::adapter::Driver; 2] = [
     agent_core::adapter::Driver::Claude,
     agent_core::adapter::Driver::Codex,
 ];
 
-/// Asks `alias` where `driver`'s CLI is and what `dir` is there, with the user's `ssh` in batch
-/// mode (`env`: the environment a remote page gets). Blocking: call it off the main thread.
+/// Asks `alias` where `driver`'s CLI is and what `dir` is there.
 fn check_remote_thread(
     alias: &str,
     dir: &str,
@@ -489,8 +455,7 @@ fn check_remote_thread(
 }
 
 impl AgentTerminalWindow {
-    /// Creates a thread on another machine in `folder` (already checked there) on `driver`
-    /// (else the default agent, when Claude or Codex, else Claude), opened once stored.
+    /// Creates a thread on another machine and opens it once stored.
     pub(super) fn new_remote_chat_thread(
         &self,
         driver: Option<agent_core::adapter::Driver>,
@@ -508,8 +473,7 @@ impl AgentTerminalWindow {
         self.store_new_thread(super::threads::NewThread::new(driver), folder.cwd());
     }
 
-    /// Offers, in a toast, a terminal page on `alias` in `dir`: where the user answers what a
-    /// batch `ssh` cannot (a host key to accept, a password).
+    /// Offers a toast with a terminal page on `alias` in `dir`.
     pub(super) fn offer_remote_terminal(&self, alias: &str, dir: &str) {
         let remote = RemoteTab {
             alias: alias.to_owned(),
@@ -547,9 +511,7 @@ impl AgentTerminalWindow {
         dialog.present(Some(&*obj));
     }
 
-    /// New Thread on Another Machine…: a listed machine, a folder there and Claude or Codex.
-    /// Create asks the machine (off the main thread, `ssh` in batch mode) where the agent is
-    /// and what the folder is canonically, then makes the thread; nothing connects before.
+    /// Opens the New Thread on Another Machine dialog.
     pub(super) fn show_remote_thread_dialog(&self) {
         let obj = self.obj();
         let hosts = self.config.borrow().remote_hosts.clone();
@@ -645,8 +607,7 @@ impl AgentTerminalWindow {
         dialog.present(Some(&*obj));
     }
 
-    /// Checks `dir` and the agent on `alias` off the main thread, then makes the thread, or says
-    /// why not (offering a terminal page there when one would get past it).
+    /// Checks `dir` and the agent on `alias`, then makes the thread or says why not.
     fn create_remote_thread(
         &self,
         alias: String,
@@ -729,7 +690,6 @@ impl AgentTerminalWindow {
             add,
             move |entry| {
                 let text = entry.text();
-                // An empty entry is not an error yet, only nothing to add.
                 let problem = (!text.trim().is_empty())
                     .then(|| remote::validate_alias(text.trim()).err())
                     .flatten();
@@ -737,7 +697,6 @@ impl AgentTerminalWindow {
                 add.set_sensitive(!text.trim().is_empty() && problem.is_none());
             }
         ));
-        // Added on Enter or the Add button only: leaving the entry keeps the draft.
         let commit = Rc::new(glib::clone!(
             #[weak]
             add_entry,
@@ -769,8 +728,7 @@ impl AgentTerminalWindow {
         group
     }
 
-    /// New Terminal Thread on Another Machine…: pick a listed machine and a folder there, then
-    /// open a terminal page on it. With none listed, says so and offers Settings.
+    /// Opens the New Terminal Thread on Another Machine dialog.
     pub(super) fn show_remote_terminal_dialog(&self) {
         let obj = self.obj();
         let hosts = self.config.borrow().remote_hosts.clone();
@@ -857,9 +815,7 @@ impl AgentTerminalWindow {
 pub(super) mod tests {
     use super::*;
 
-    /// The Remote Machines group, driven as a user drives it: an alias is saved only when it is
-    /// valid and committed, a refusal is shown on the field and saves nothing, and Remove takes
-    /// the machine off the list. No check runs. Run from the window test.
+    /// Tests that the Remote Machines group saves only valid aliases.
     pub(in crate::window) fn the_remote_machines_group_saves_only_valid_aliases(
         window: &crate::window::AgentTerminalWindow,
     ) {
@@ -896,7 +852,6 @@ pub(super) mod tests {
         );
         assert_eq!(add.text(), "", "the add field is cleared");
 
-        // The machine's own row: alias, label, then the add row's entry.
         let fields = entries();
         assert_eq!(fields.len(), 3);
         let alias = fields
@@ -904,7 +859,6 @@ pub(super) mod tests {
             .find(|e| e.text() == "box")
             .cloned()
             .expect("the alias field");
-        // The label field's placeholder is the alias it falls back to.
         let label = fields
             .iter()
             .find(|e| e.placeholder_text().as_deref() == Some("box"))
@@ -918,8 +872,6 @@ pub(super) mod tests {
         );
         assert!(alias.has_css_class("error"));
 
-        // A terminal page there (started with no ssh): the machine is neither renamed nor
-        // removed while it is open, and the refusal names it.
         let trash = || {
             crate::testutil::descendants(group.upcast_ref())
                 .into_iter()
@@ -976,7 +928,6 @@ pub(super) mod tests {
         commit(&label, "Build box");
         assert_eq!(hosts()[0].label, "Build box");
 
-        // Every icon-only button says what it does.
         let buttons: Vec<gtk4::Button> = crate::testutil::descendants(group.upcast_ref())
             .into_iter()
             .filter_map(|w| w.downcast::<gtk4::Button>().ok())

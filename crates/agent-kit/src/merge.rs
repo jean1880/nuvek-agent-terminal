@@ -1,27 +1,3 @@
-//! Merge back from a worktree thread: the worktree's branch merged into its base branch, in the
-//! checkout that has the base checked out, after a preview the user confirms.
-//!
-//! With the diff panel's commit (`commit`), this is the only place the app writes the user's
-//! branch, index or working tree, and it shares nothing with checkpoints. [`preflight`] only
-//! reads: it records the base checkout, both tips, how far each side is ahead, a conflict
-//! prediction (`git merge-tree --write-tree`, which writes objects only) and every reason the
-//! merge cannot run. [`commands`] is the one list both the preview and [`merge`] use, so what is
-//! shown is what runs.
-//!
-//! [`merge`] reads everything again first and refuses if either tip, the base branch or the
-//! state of either checkout moved since the preview, then merges the exact commit the preview
-//! read. It never forces, never skips a hook and never picks a side (`--force`, `--no-verify`,
-//! `-X`, `-s` are never passed). Exit 0 is checked too: only a new commit whose parents are the
-//! two shown counts as merged. A merge git recorded as in progress (`MERGE_HEAD`) that stops
-//! part-way is undone with `git merge --abort`, and with nothing else: in every other failure the
-//! checkout is left exactly as git left it (nothing can tell what git wrote from changes the user
-//! made meanwhile), and the message says what state it is in and what the user can run. The
-//! branch and the worktree are never deleted.
-//!
-//! Each step runs in a process group of its own, so a timeout ends the hooks git started too.
-//!
-//! Blocking: run everything here off the main thread.
-
 use crate::commit::{in_progress_op, InProgress};
 use crate::git::{
     discover, failure_message, git_output, git_output_in_group, git_raw, QUERY_TIMEOUT_SECS,
@@ -31,10 +7,8 @@ use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-/// Timeout for the merge and for undoing it: the user's hooks run.
 pub const MERGE_TIMEOUT_SECS: u64 = 120;
 
-/// The hooks a merge commit can run, in the order git runs them.
 pub const MERGE_HOOKS: [&str; 4] = [
     "pre-merge-commit",
     "prepare-commit-msg",
@@ -42,7 +16,6 @@ pub const MERGE_HOOKS: [&str; 4] = [
     "post-merge",
 ];
 
-/// Hooks that run during a squash merge and commit in the base checkout.
 pub const SQUASH_HOOKS: [&str; 5] = [
     "pre-commit",
     "prepare-commit-msg",
@@ -51,7 +24,6 @@ pub const SQUASH_HOOKS: [&str; 5] = [
     "post-merge",
 ];
 
-/// Hooks that run in the worktree during `git rebase`.
 pub const REBASE_WORKTREE_HOOKS: [&str; 7] = [
     "pre-rebase",
     "post-checkout",
@@ -62,36 +34,25 @@ pub const REBASE_WORKTREE_HOOKS: [&str; 7] = [
     "post-rewrite",
 ];
 
-/// Hooks that run in the base checkout during `git merge --ff-only`.
 pub const REBASE_BASE_HOOKS: [&str; 1] = ["post-merge"];
 
-/// What `git merge-tree --write-tree` says merging would do. Three states, never two: a
-/// prediction git could not make is never "no conflicts".
+/// What merging would do, as `git merge-tree` predicts it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Prediction {
     Clean,
-    /// The files that would conflict.
     Conflicts(Vec<String>),
-    /// This git cannot predict (older than 2.38), or the prediction failed.
     Unknown,
 }
 
 /// Why the merge cannot run now.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Refusal {
-    /// The worktree has uncommitted or untracked files: they would not be merged.
     WorktreeChanges,
-    /// The base checkout has a detached HEAD.
     BaseDetached,
-    /// The base checkout has another branch checked out.
     BaseElsewhere(String),
-    /// The base checkout has uncommitted changes to tracked files.
     BaseChanges,
-    /// The base checkout is in the middle of a merge, rebase, cherry-pick or revert.
     BaseInProgress(InProgress),
-    /// The branch has no commit the base does not have.
     NothingToMerge,
-    /// Merging would conflict in these files.
     Conflicts(Vec<String>),
 }
 
@@ -127,7 +88,6 @@ impl Refusal {
     }
 }
 
-/// At most this many conflicting files are named; the rest are counted.
 const LISTED_CONFLICTS: usize = 8;
 
 fn file_list(files: &[String]) -> String {
@@ -152,17 +112,13 @@ fn file_list(files: &[String]) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MergeMethod {
-    /// Merge commit preserving branch history (`git merge --no-ff`).
     #[default]
     Merge,
-    /// Squash branch commits into a single commit on base (`git merge --squash` + `git commit`).
     Squash,
-    /// Rebase branch commits onto base tip in the worktree, then fast-forward base (`git merge --ff-only`).
     Rebase,
 }
 
 impl MergeMethod {
-    /// Every supported method in display order.
     pub const ALL: [MergeMethod; 3] =
         [MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase];
 
@@ -178,50 +134,28 @@ impl MergeMethod {
 /// What merging a worktree's branch back would do, read before anything runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergePlan {
-    /// The worktree whose branch is merged.
     pub info: WorktreeInfo,
-    /// The worktree's branch.
     pub branch: String,
-    /// The branch it is merged into.
     pub base: String,
-    /// Where the merge runs: the checkout that has `base` checked out.
     pub base_dir: PathBuf,
-    /// The base's commit when the plan was read.
     pub base_tip: String,
-    /// The branch's commit when the plan was read.
     pub branch_tip: String,
-    /// Default commit message offered when squashing commits.
     pub squash_message: String,
-    /// Commits on the branch that the base does not have.
     pub ahead: u32,
-    /// Commits on the base that the branch does not have.
     pub behind: u32,
     pub prediction: Prediction,
-    /// The merge hooks that will run in the base checkout.
     pub hooks: Vec<String>,
-    /// The folder they run from: a merge that finds another (`core.hooksPath` changed) does
-    /// nothing.
     pub hooks_dir: Option<PathBuf>,
-    /// Commit hooks in the base checkout that will run for a squash commit.
     pub squash_hooks: Vec<String>,
-    /// Hooks in the worktree (`info.path`) that will run during `git rebase`.
     pub rebase_worktree_hooks: Vec<String>,
-    /// The worktree's own hooks folder when rebasing.
     pub rebase_worktree_hooks_dir: Option<PathBuf>,
-    /// Hooks in the base checkout that will run during `git merge --ff-only`.
     pub rebase_base_hooks: Vec<String>,
-    /// Every linked worktree of the repository (this one included), as git lists them: a folder
-    /// inside one of them is not in the base checkout even when it is inside its folder.
     pub worktrees: Vec<PathBuf>,
-    /// Whether `branch` still has a registered worktree at `info.path` (false when merging a
-    /// branch whose clean worktree was already removed, e.g. a closed delegated worker).
     pub has_worktree: bool,
-    /// Every reason the merge cannot run; empty when it can.
     pub refusals: Vec<Refusal>,
 }
 
-/// The linked worktrees `git worktree list --porcelain` lists: every one after the first (the
-/// main working tree).
+/// Lists the linked worktrees in `git worktree list --porcelain` output.
 pub fn linked_worktrees(porcelain: &str) -> Vec<PathBuf> {
     porcelain
         .lines()
@@ -243,14 +177,11 @@ impl MergePlan {
 pub struct GitStep {
     pub dir: PathBuf,
     pub args: Vec<String>,
-    /// Settings for this one command (key, value), passed through git's configuration
-    /// environment ([`config_env`]), which takes any key, `=` in a branch name included.
     pub config: Vec<(String, String)>,
 }
 
 impl GitStep {
-    /// The step as the preview shows it: the directory, the settings it runs with, then the
-    /// command as a POSIX shell would read it back.
+    /// Returns the step as the preview shows it.
     pub fn shown(&self) -> String {
         let mut text = format!("In {}:\n", self.dir.display());
         if !self.config.is_empty() {
@@ -277,10 +208,7 @@ impl GitStep {
     }
 }
 
-/// `settings` as git's configuration environment: `GIT_CONFIG_COUNT`, then a
-/// `GIT_CONFIG_KEY_<n>`/`GIT_CONFIG_VALUE_<n>` pair each. These override every configuration
-/// file but are themselves overridden by `git -c` options inherited in `GIT_CONFIG_PARAMETERS`,
-/// so that is set empty: nothing from the app's own environment changes what was shown.
+/// Turns git settings into git's configuration environment.
 pub fn config_env(settings: &[(String, String)]) -> Vec<(String, String)> {
     let mut env = vec![
         ("GIT_CONFIG_PARAMETERS".to_owned(), String::new()),
@@ -293,11 +221,7 @@ pub fn config_env(settings: &[(String, String)]) -> Vec<(String, String)> {
     env
 }
 
-/// The settings that would make the merge something other than what the preview shows, turned
-/// off for that one command: `branch.<base>.mergeOptions` (a `--no-commit`, `--squash`, `-s`
-/// there), `merge.ff` (already overridden by `--no-ff`), `merge.log` (which would append a log
-/// to the shown message) and `merge.autoStash`. Hooks and signing are not touched: they run as
-/// at any `git merge`.
+/// Returns the git settings turned off for the merge command.
 pub fn merge_config(base: &str) -> Vec<(String, String)> {
     vec![
         (format!("branch.{base}.mergeOptions"), String::new()),
@@ -307,10 +231,7 @@ pub fn merge_config(base: &str) -> Vec<(String, String)> {
     ]
 }
 
-/// The arguments of the merge of `tip`, the commit the preview read as `branch`'s: always a
-/// merge commit with the message git itself gives a branch merge (one `-m` value), and the exact
-/// commit after `--`, so no name is ever read as an option, no tag of the same name and no
-/// commit made on the branch since the preview is merged in its place.
+/// Builds the arguments of the merge of `tip`.
 pub fn merge_args(branch: &str, tip: &str) -> Vec<String> {
     vec![
         "merge".to_owned(),
@@ -329,7 +250,7 @@ pub fn abort_args() -> Vec<String> {
     ["merge", "--abort"].map(str::to_owned).to_vec()
 }
 
-/// The commands the merge runs, in order: what the preview shows, and what [`merge`] runs.
+/// Lists the commands the merge runs, in order.
 pub fn commands(plan: &MergePlan) -> Vec<GitStep> {
     vec![GitStep {
         dir: plan.base_dir.clone(),
@@ -338,8 +259,7 @@ pub fn commands(plan: &MergePlan) -> Vec<GitStep> {
     }]
 }
 
-/// Config overrides for `git merge --squash`: ignores branch merge options, forces `merge.ff=true`
-/// so a user's `merge.ff=false` or `merge.ff=only` never breaks `--squash`, and disables log/stash.
+/// Returns the configuration overrides for `git merge --squash`.
 pub fn squash_config(base: &str) -> Vec<(String, String)> {
     [
         (format!("branch.{base}.mergeOptions"), ""),
@@ -352,8 +272,7 @@ pub fn squash_config(base: &str) -> Vec<(String, String)> {
     .collect()
 }
 
-/// Config overrides for `git merge --ff-only`: ignores branch merge options and disables auto-stash,
-/// while requiring fast-forward instead of `--no-ff`.
+/// Returns the configuration overrides for `git merge --ff-only`.
 pub fn ff_only_config(base: &str) -> Vec<(String, String)> {
     [
         (format!("branch.{base}.mergeOptions"), ""),
@@ -408,8 +327,7 @@ pub fn ff_only_args(tip: &str) -> Vec<String> {
     ]
 }
 
-/// The commands [`merge_with_method`] runs for `method`. For `Rebase`, the second step takes the
-/// commit SHA produced by step 1, shown here as `<resulting rebased commit>`.
+/// Lists the commands `merge_with_method` runs for a method.
 pub fn commands_for(
     plan: &MergePlan,
     method: MergeMethod,
@@ -451,16 +369,12 @@ pub fn commands_for(
     }
 }
 
-/// Reads what merging `info`'s branch into its base would do. Reads only. `Err` when there is
-/// nothing to plan against: the names cannot be passed to git, the worktree is no longer on
-/// its branch, or a branch is gone.
+/// Reads what merging a worktree's branch into its base would do.
 pub fn preflight(info: &WorktreeInfo) -> Result<MergePlan, String> {
     preflight_with(info, &[])
 }
 
-/// Preflight for merging `branch` into `base` (or `main_toplevel`'s current branch when `None`),
-/// using `worktree` when it is still registered and falling back to branch-only preflight if the
-/// worktree was already cleaned up.
+/// Reads what merging a branch into a base would do.
 pub fn preflight_branch(
     main_toplevel: &Path,
     branch: &str,
@@ -498,7 +412,6 @@ fn preflight_core(
     let main = info.main_toplevel.as_path();
     let base = match info.base.as_deref().map(str::trim) {
         Some(base) if !base.is_empty() => base.to_owned(),
-        // A worktree made before its base was recorded: the main checkout's branch.
         _ => crate::worktree::current_branch(main).ok_or_else(|| {
             format!(
                 "{} has a detached HEAD, so there is no branch to merge {branch} into",
@@ -689,7 +602,7 @@ fn tip(repo: &Path, name: &str, env: &[(&str, &OsStr)]) -> Result<String, String
     }
 }
 
-/// `rev-list --left-right --count` output: the left count, then the right.
+/// Reads the `rev-list --left-right --count` output: the left count, then the right.
 fn read_counts(out: &[u8]) -> Option<(u32, u32)> {
     let text = String::from_utf8_lossy(out);
     let mut parts = text.split_whitespace();
@@ -718,9 +631,7 @@ fn predict(repo: &Path, base_tip: &str, branch_tip: &str, env: &[(&str, &OsStr)]
     }
 }
 
-/// Reads `git merge-tree --write-tree --name-only --no-messages -z`: exit 0 is a clean merge, 1
-/// one with conflicts (the tree, then each conflicted path, NUL-terminated, then an empty
-/// field). Anything else, an older git's usage error included, is [`Prediction::Unknown`].
+/// Reads the output of `git merge-tree` as a prediction.
 pub fn read_prediction(code: Option<i32>, stdout: &[u8]) -> Prediction {
     match code {
         Some(0) => Prediction::Clean,
@@ -745,8 +656,7 @@ pub fn read_prediction(code: Option<i32>, stdout: &[u8]) -> Prediction {
     }
 }
 
-/// The folder `dir`'s repository runs hooks from (`core.hooksPath` honoured), and the executable
-/// hooks among `names` installed there.
+/// Returns the hooks folder of a repository and the installed hooks among `names`.
 fn hooks_for_dir(
     dir: &Path,
     names: &[&str],
@@ -781,21 +691,16 @@ fn hooks_for_dir(
 /// A merge that was made.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Merged {
-    /// The base's commit before the merge, abbreviated.
     pub before: String,
-    /// The merge commit, abbreviated.
     pub after: String,
 }
 
-/// Merges `plan`'s branch into its base, after reading everything again: a plan with a refusal,
-/// or one whose tips, base branch or checkouts moved since it was read, does nothing. Git's (and
-/// a hook's) message on failure, masked, saying whether the merge was undone.
+/// Merges a plan's branch into its base after reading everything again.
 pub fn merge(plan: &MergePlan) -> Result<Merged, String> {
     merge_with(plan, &[], MERGE_TIMEOUT_SECS)
 }
 
-/// Executes `method` (`Merge`, `Squash`, or `Rebase`) on `plan` after re-validating every tip,
-/// branch, checkout and hook against when the preview was read.
+/// Merges a plan's branch into its base by the chosen method.
 pub fn merge_with_method(
     plan: &MergePlan,
     method: MergeMethod,
@@ -899,7 +804,6 @@ fn merge_method_with(
             agent_core::redact::redact(&refusal.reason(&now))
         ));
     }
-    // Before anything is written, a rebase's rewrite of the branch included.
     refuse_overwrite(plan, env)?;
     match method {
         MergeMethod::Merge => execute(plan, env, timeout_secs),
@@ -908,9 +812,7 @@ fn merge_method_with(
     }
 }
 
-/// Refuses a merge that would write over a file git does not track in the base checkout, an
-/// ignored one above all. `--no-overwrite-ignore` only holds for a fast-forward: a true merge,
-/// squash included, replaces an ignored file without a word.
+/// Refuses a merge that would overwrite an untracked file in the base checkout.
 fn refuse_overwrite(plan: &MergePlan, env: &[(&str, &OsStr)]) -> Result<(), String> {
     let failed = |why: String| {
         format!(
@@ -918,7 +820,6 @@ fn refuse_overwrite(plan: &MergePlan, env: &[(&str, &OsStr)]) -> Result<(), Stri
             agent_core::redact::redact(&why)
         )
     };
-    // The tree the merge would make; with a git too old to say, the branch's own.
     let predicted = git_output(
         &plan.base_dir,
         [
@@ -956,8 +857,6 @@ fn refuse_overwrite(plan: &MergePlan, env: &[(&str, &OsStr)]) -> Result<(), Stri
         QUERY_TIMEOUT_SECS,
     )
     .map_err(failed)?;
-    // What is on disk where the merge would write: the path itself, or a file standing where it
-    // needs a folder.
     let mut there = std::collections::BTreeSet::new();
     for path in added.split(|b| *b == 0).filter(|p| !p.is_empty()) {
         let path = Path::new(OsStr::from_bytes(path));
@@ -1163,8 +1062,6 @@ fn recover_squash(
         let safe_to_reset = if !squash_msg.exists() {
             false
         } else if let Some(expected) = expected_tree {
-            // Step 1 finished with staged tree `expected`: only reset if the index tree still
-            // equals `expected` AND there are no unstaged tracked edits made meanwhile.
             let tree_now = git_raw(&plan.base_dir, ["write-tree"], env, QUERY_TIMEOUT_SECS)
                 .ok()
                 .map(|out| String::from_utf8_lossy(&out).trim().to_owned());
@@ -1177,8 +1074,6 @@ fn recover_squash(
             .is_ok_and(|out| out.is_empty());
             tree_now.as_deref() == Some(expected) && unstaged_clean
         } else {
-            // Step 1 itself stopped (conflict/abort) and created SQUASH_MSG: only reset when it
-            // actually wrote unmerged conflict entries in the index.
             git_raw(
                 &plan.base_dir,
                 ["ls-files", "--unmerged"],
@@ -1280,8 +1175,6 @@ fn execute_rebase(
         ));
     }
 
-    // Re-validate base checkout immediately before fast-forwarding: another process may have
-    // switched branch, committed, dirtied files, or changed hooks while rebase ran.
     let Some(base_now) = discover(&plan.base_dir).ok().flatten() else {
         return Err(format!(
             "{} was rebased in {}, while {} could not be read back; nothing was fast-forwarded.",
@@ -1428,7 +1321,7 @@ fn recover_rebase_worktree(plan: &MergePlan, env: &[(&str, &OsStr)], timeout_sec
     )
 }
 
-/// Runs [`commands`], undoing the merge if it stops part-way.
+/// Runs the merge commands and reports the result.
 fn execute(plan: &MergePlan, env: &[(&str, &OsStr)], timeout_secs: u64) -> Result<Merged, String> {
     for step in commands(plan) {
         let settings = step.env();
@@ -1458,8 +1351,6 @@ fn execute(plan: &MergePlan, env: &[(&str, &OsStr)], timeout_secs: u64) -> Resul
         message.push_str(&recover(plan, env, timeout_secs));
         return Err(message);
     }
-    // Exit 0 is not proof of a merge commit: configuration or a hook can stop short of one
-    // (`--no-commit` from somewhere, a merge left in progress) or make something else.
     if let Err(why) = check_merged(plan, env) {
         return Err(format!("{why}\n\n{}", recover(plan, env, timeout_secs)));
     }
@@ -1477,9 +1368,7 @@ fn execute(plan: &MergePlan, env: &[(&str, &OsStr)], timeout_secs: u64) -> Resul
     })
 }
 
-/// Whether the base checkout now holds exactly the merge the preview showed: nothing in
-/// progress, still on the base, and HEAD a new commit whose parents are the base's old commit
-/// and the merged one.
+/// Checks that the base checkout holds exactly the merge the preview showed.
 fn check_merged(plan: &MergePlan, env: &[(&str, &OsStr)]) -> Result<(), String> {
     let not = |what: &str| {
         Err(format!(
@@ -1518,8 +1407,7 @@ fn check_merged(plan: &MergePlan, env: &[(&str, &OsStr)]) -> Result<(), String> 
     Ok(())
 }
 
-/// Whether a git in `git_dir` left its index lock behind (killed mid-write, for one). With
-/// `GIT_OPTIONAL_LOCKS=0`, `git status` succeeds regardless, so this is looked for itself.
+/// Returns whether git left its index lock behind.
 fn index_locked(git_dir: &Path) -> bool {
     std::fs::symlink_metadata(git_dir.join("index.lock")).is_ok()
 }
@@ -1545,11 +1433,9 @@ fn short(sha: &str) -> String {
 
 /// How the base checkout stands after a failed merge.
 struct Standing {
-    /// HEAD is the base's old commit, on the base branch.
     at_base: bool,
     merging: bool,
     locked: bool,
-    /// The tracked files that differ from HEAD (staged or not), as `git status` names them.
     changed: Vec<String>,
 }
 
@@ -1576,8 +1462,7 @@ fn standing(plan: &MergePlan, env: &[(&str, &OsStr)]) -> Option<Standing> {
     })
 }
 
-/// The commands the user may run in `dir` when the app leaves a checkout as git left it:
-/// what it shows, and what puts the tracked files back (said to discard changes).
+/// Builds the commands the user may run when a checkout is left as git left it.
 fn left_as_is(dir: &Path) -> String {
     let git = |args: &[&str]| {
         let mut all = vec!["-C".to_owned(), dir.to_string_lossy().into_owned()];
@@ -1593,11 +1478,7 @@ fn left_as_is(dir: &Path) -> String {
     )
 }
 
-/// After a merge that failed: undoes it with `git merge --abort`, and only when git recorded a
-/// merge in progress (`MERGE_HEAD`). In every other case the checkout is left exactly as git
-/// left it, since nothing can tell what git wrote from changes of the user's made meanwhile: it
-/// says what state it is in and what the user can run. Says whether the base checkout is
-/// exactly as it was.
+/// Recovers from a failed merge and describes the checkout's state.
 fn recover(plan: &MergePlan, env: &[(&str, &OsStr)], timeout_secs: u64) -> String {
     let dir = plan.base_dir.display();
     let base = &plan.base;
@@ -1614,8 +1495,6 @@ fn recover(plan: &MergePlan, env: &[(&str, &OsStr)], timeout_secs: u64) -> Strin
             left_as_is(&plan.base_dir)
         );
     };
-    // A lock left behind by a git that was stopped: an undo would only fail on it, and the
-    // checkout cannot be read as settled until the user removes it.
     if now.locked {
         return locked_words;
     }
@@ -1748,7 +1627,6 @@ mod tests {
         for branch in ["feat/x", "-f", "--no-verify"] {
             let args = merge_args(branch, &tip);
             let split = args.iter().position(|a| a == "--").unwrap();
-            // Every argument before `--` is an option of ours, except the message after `-m`.
             let options: Vec<&str> = args[..split]
                 .iter()
                 .enumerate()
@@ -1769,7 +1647,6 @@ mod tests {
                 ]
             );
             assert_eq!(args[5], format!("Merge branch '{branch}'"));
-            // The exact commit the preview read, never a name.
             assert_eq!(&args[split + 1..], std::slice::from_ref(&tip));
         }
         assert_eq!(abort_args(), ["merge", "--abort"]);
@@ -1777,7 +1654,6 @@ mod tests {
 
     #[test]
     fn the_overrides_go_through_the_config_environment_whatever_the_branch_name() {
-        // A base named with `=`: a `-c` option would split its key there.
         let config = merge_config("a=b");
         assert_eq!(
             config,
@@ -1826,7 +1702,6 @@ mod tests {
             read_prediction(Some(1), b"abc\0a.txt\0b dir/c.txt\0a.txt\0\0"),
             Prediction::Conflicts(vec!["a.txt".into(), "b dir/c.txt".into()])
         );
-        // An older git: `merge-tree --write-tree` is a usage error.
         assert_eq!(
             read_prediction(Some(129), b"usage: git merge-tree"),
             Prediction::Unknown
@@ -1856,7 +1731,6 @@ mod tests {
         ]
         .iter()
         .map(|r| {
-            // Exhaustive: a new refusal fails to compile until it is worded.
             match r {
                 Refusal::WorktreeChanges
                 | Refusal::BaseDetached
@@ -1886,7 +1760,6 @@ mod tests {
         assert_eq!(err, Refusal::BaseChanges.reason(&p));
     }
 
-    /// Against real repositories, with a hermetic config. Skipped when git is not installed.
     mod repo {
         use super::*;
         use crate::test_support::{git as sh, git_or_skip, git_output as sh_output, init_repo_at};
@@ -1902,7 +1775,7 @@ mod tests {
             ENV.iter().map(|(k, v)| (*k, OsStr::new(v))).collect()
         }
 
-        /// `<tmp>/main` on `main`, and a worktree on `feat` with one commit of its own.
+        /// A fixture of `<tmp>/main` on `main` and a worktree on `feat` with one commit.
         struct Fixture {
             tmp: tempfile::TempDir,
             main: PathBuf,
@@ -2007,7 +1880,6 @@ mod tests {
             assert_eq!(p.worktrees, vec![f.wt.clone()]);
             let done = run(&p).unwrap();
             assert!(before.starts_with(&done.before));
-            // A merge commit even where a fast-forward was possible.
             assert_eq!(sh(&f.main, &["rev-parse", "HEAD^1"]), before);
             assert_eq!(sh(&f.main, &["rev-parse", "HEAD^2"]), p.branch_tip);
             assert_eq!(
@@ -2015,11 +1887,9 @@ mod tests {
                 "Merge branch 'feat'"
             );
             assert!(f.main.join("new.txt").exists());
-            // Never deleted: the branch, and its worktree.
             assert!(branch_exists(&f.main, "feat"));
             assert!(f.wt.exists());
             assert_eq!(crate::worktree::is_registered(&f.info), Ok(true));
-            // And the removal mandate still holds: a dirty worktree is refused.
             fs::write(f.wt.join("dirty.txt"), "x\n").unwrap();
             assert!(crate::worktree::remove(&f.main, &f.wt).is_err());
             assert!(f.wt.exists());
@@ -2028,7 +1898,6 @@ mod tests {
         #[test]
         fn a_tag_named_like_the_branch_is_never_merged_in_its_place() {
             let Some(f) = fixture() else { return };
-            // A tag `feat` on the base's commit: by name alone git would take the tag.
             sh(&f.main, &["tag", "feat", "main"]);
             let p = plan_of(&f);
             run(&p).unwrap();
@@ -2078,7 +1947,6 @@ mod tests {
             assert_eq!(p.refusals, vec![Refusal::BaseChanges]);
             assert!(run(&p).is_err());
             assert_eq!(state(&f.main), before);
-            // An untracked file in the base checkout is not in the way of the plan.
             sh(&f.main, &["checkout", "-q", "--", "b.txt"]);
             fs::write(f.main.join("mine.txt"), "x\n").unwrap();
             assert!(plan_of(&f).ready());
@@ -2121,7 +1989,6 @@ mod tests {
             assert!(run(&p).unwrap_err().contains("changed since the preview"));
             assert_eq!(state(&f.main), before);
 
-            // The main checkout switched branch, on a worktree with no recorded base.
             let info = WorktreeInfo {
                 base: None,
                 ..f.info.clone()
@@ -2152,7 +2019,6 @@ mod tests {
             conflict_on_base(&f);
             fs::write(f.main.join("mine.txt"), "untracked, kept\n").unwrap();
             let before = state(&f.main);
-            // As if the prediction had missed it: run the steps themselves.
             let mut p = plan_of(&f);
             p.refusals.clear();
             let err = execute(&p, &env(), MERGE_TIMEOUT_SECS).unwrap_err();
@@ -2179,7 +2045,6 @@ mod tests {
             run(&p).unwrap();
             assert!(f.main.join(".git/post-merge-ran").exists(), "the hook ran");
 
-            // Another commit to merge, and a hook that refuses it.
             fs::write(f.wt.join("next.txt"), "next\n").unwrap();
             sh(&f.wt, &["add", "next.txt"]);
             sh(&f.wt, &["commit", "-q", "-m", "next"]);
@@ -2197,7 +2062,7 @@ mod tests {
             assert_eq!(in_progress_op(&f.main.join(".git")), None, "{err}");
         }
 
-        /// Whether process `pid` is gone (or only a zombie waiting to be reaped).
+        /// Returns whether process `pid` is gone.
         fn gone(pid: &str) -> bool {
             match fs::read_to_string(format!("/proc/{}/stat", pid.trim())) {
                 Err(_) => true,
@@ -2239,9 +2104,6 @@ mod tests {
             for pid in &pids {
                 assert!(gone(pid), "process {} outlived the timeout", pid.trim());
             }
-            // The hook runs before git records the merge: no MERGE_HEAD, HEAD unmoved, and the
-            // merged files in the index and tree. Nothing is undone (the app cannot tell them
-            // from the user's own changes); the message says so and what the user can run.
             assert_eq!(head(&f.main), before.0, "HEAD never moved");
             assert_eq!(in_progress_op(&f.main.join(".git")), None);
             assert!(err.contains("left exactly as they are"), "{err}");
@@ -2259,12 +2121,10 @@ mod tests {
         fn a_change_staged_after_the_last_check_is_never_lost() {
             let Some(f) = fixture() else { return };
             let p = plan_of(&f);
-            // The user stages a change between the re-check and git starting.
             fs::write(f.main.join("b.txt"), "mine, staged\n").unwrap();
             sh(&f.main, &["add", "b.txt"]);
             let before = state(&f.main);
             let result = execute(&p, &env(), MERGE_TIMEOUT_SECS);
-            // Whatever git did, the user's change is still there and still staged.
             assert_eq!(
                 fs::read_to_string(f.main.join("b.txt")).unwrap(),
                 "mine, staged\n",
@@ -2276,8 +2136,6 @@ mod tests {
                     assert!(!err.contains("undone"), "nothing was undone: {err}");
                 }
                 Ok(_) => {
-                    // A merge git made with it is checked like any other: exactly the two
-                    // parents shown.
                     assert_eq!(sh(&f.main, &["rev-parse", "HEAD^2"]), p.branch_tip);
                 }
             }
@@ -2287,7 +2145,6 @@ mod tests {
         fn mergeoptions_of_a_base_named_with_an_equals_sign_are_turned_off() {
             let Some(f) = fixture() else { return };
             sh(&f.main, &["branch", "-m", "main", "a=b"]);
-            // `-s ours` would make a merge commit that takes nothing from the branch.
             sh(&f.main, &["config", "branch.a=b.mergeOptions", "-s ours"]);
             let info = WorktreeInfo {
                 base: Some("a=b".into()),
@@ -2325,8 +2182,6 @@ mod tests {
         #[test]
         fn configured_merge_options_never_change_what_runs() {
             let Some(f) = fixture() else { return };
-            // Each of these would make `git merge` stop short of the merge commit shown, or
-            // change its message.
             sh(
                 &f.main,
                 &["config", "branch.main.mergeOptions", "--no-commit"],
@@ -2351,7 +2206,6 @@ mod tests {
             let Some(f) = fixture() else { return };
             let before = state(&f.main);
             let p = plan_of(&f);
-            // What a git that exits 0 short of the commit leaves behind.
             sh(
                 &f.main,
                 &["merge", "-q", "--no-ff", "--no-commit", &p.branch_tip],
@@ -2365,7 +2219,6 @@ mod tests {
             let said = recover(&p, &env(), MERGE_TIMEOUT_SECS);
             assert!(said.contains("undone with `git merge --abort`"), "{said}");
             assert_eq!(state(&f.main), before);
-            // And a commit that is not the merge shown is never taken for it.
             fs::write(f.main.join("b.txt"), "other\n").unwrap();
             sh(&f.main, &["commit", "-q", "-am", "not a merge"]);
             assert!(check_merged(&p, &env())
@@ -2387,8 +2240,6 @@ mod tests {
         fn the_commit_shown_is_the_one_merged_even_if_the_branch_moves() {
             let Some(f) = fixture() else { return };
             let p = plan_of(&f);
-            // A commit lands on the branch after the preview, past the re-check: the merge
-            // still takes only the commit that was shown.
             fs::write(f.wt.join("late.txt"), "late\n").unwrap();
             sh(&f.wt, &["add", "late.txt"]);
             sh(&f.wt, &["commit", "-q", "-m", "late"]);
@@ -2454,7 +2305,6 @@ mod tests {
         fn base_checked_out_in_linked_worktree_is_found_without_refusal() {
             let Some(f) = fixture() else { return };
             let other_base = f.wt.parent().unwrap().join("main-wt");
-            // Move main checkout away from `main` and check `main` out in a linked worktree.
             sh(&f.main, &["checkout", "-q", "-b", "other"]);
             sh(
                 &f.main,
@@ -2532,7 +2382,6 @@ mod tests {
         #[test]
         fn no_method_overwrites_an_ignored_file_with_an_incoming_one() {
             for method in [MergeMethod::Merge, MergeMethod::Squash, MergeMethod::Rebase] {
-                // A file in the incoming path's own place, and one where it needs a folder.
                 for (ignored, incoming) in [("secret", "secret"), ("dir", "dir/secret")] {
                     let Some(f) = fixture() else { return };
                     let exclude = f.main.join(".git/info/exclude");
@@ -2542,7 +2391,6 @@ mod tests {
                     fs::write(f.wt.join(incoming), "theirs\n").unwrap();
                     sh(&f.wt, &["add", "-f", incoming]);
                     sh(&f.wt, &["commit", "-q", "-m", "track it"]);
-                    // The base has moved on, so a rebase would rewrite the branch.
                     sh(
                         &f.main,
                         &["commit", "-q", "--allow-empty", "-m", "upstream"],
@@ -2589,7 +2437,7 @@ mod tests {
             if fs::symlink_metadata(locked.join("new"))
                 .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
             {
-                return; // root looks inside anyway, so the check cannot be made to fail
+                return;
             }
             let before = head(&f.main);
 
@@ -2654,9 +2502,6 @@ mod tests {
         fn failed_squash_never_discards_concurrently_staged_user_file() {
             let Some(f) = fixture() else { return };
             let p = plan_of(&f);
-            // User creates and stages `new.txt` (touched by `feat`) AFTER preflight:
-            // `git merge --squash` refuses without creating SQUASH_MSG, so recovery must leave
-            // the staged user file completely intact.
             fs::write(f.main.join("new.txt"), "important\n").unwrap();
             sh(&f.main, &["add", "new.txt"]);
             let err = execute_squash(&p, "feat: squash", &env(), MERGE_TIMEOUT_SECS).unwrap_err();
@@ -2701,7 +2546,6 @@ mod tests {
         #[test]
         fn rebase_detects_worktree_hookspath_and_reports_post_merge_timeout_truthfully() {
             let Some(f) = fixture() else { return };
-            // Worktree-specific hooksPath overrides repo hooks during rebase.
             let wt_hooks = f.tmp.path().join("wt-hooks");
             fs::create_dir_all(&wt_hooks).unwrap();
             let post_checkout = wt_hooks.join("post-checkout");
@@ -2731,8 +2575,6 @@ mod tests {
                 wt_hooks.canonicalize().ok()
             );
 
-            // A slow post-merge hook in base_dir times out AFTER fast-forward already moved HEAD:
-            // error must report that base DID advance, never falsely claim it stayed untouched.
             hook(&f.main, "post-merge", "sleep 5\n");
             let p = plan_of(&f);
             let err = merge_method_with(&p, MergeMethod::Rebase, None, &env(), 1).unwrap_err();
@@ -2744,8 +2586,6 @@ mod tests {
         #[test]
         fn failed_commit_hook_never_discards_concurrently_staged_user_edit() {
             let Some(f) = fixture() else { return };
-            // Install a pre-commit hook that edits & stages an unrelated file (`b.txt`) AFTER
-            // `git merge --squash` has already succeeded and created SQUASH_MSG, then aborts commit.
             let p = plan_of(&f);
             hook(
                 &f.main,
@@ -2768,16 +2608,13 @@ mod tests {
         #[test]
         fn preflight_branch_merges_after_clean_worktree_removal() {
             let Some(f) = fixture() else { return };
-            // Commit on the feature branch, then remove its clean worktree while keeping branch.
             crate::worktree::remove(&f.main, &f.wt).unwrap();
             assert!(!f.wt.exists());
-            // Regular preflight requires the worktree, whereas preflight_branch falls back.
             assert!(preflight_with(&f.info, &env()).is_err());
             let p = preflight_branch_with(&f.info, &env()).unwrap();
             assert!(!p.has_worktree);
             assert!(p.refusals.is_empty());
             assert!(p.ahead >= 1);
-            // Rebase is refused without a checked-out worktree, whereas Merge succeeds.
             let rebase_err =
                 merge_method_with(&p, MergeMethod::Rebase, None, &env(), MERGE_TIMEOUT_SECS)
                     .unwrap_err();
@@ -2795,7 +2632,6 @@ mod tests {
             let preview = preflight_branch_with(&f.info, &env()).unwrap();
             assert!(!preview.has_worktree);
 
-            // Re-check out the branch in a worktree with uncommitted changes after preview.
             let new_wt = f.wt.parent().unwrap().join("rechecked-wt");
             sh(
                 &f.main,
@@ -2818,7 +2654,6 @@ mod tests {
             )
             .unwrap_err();
             assert!(err.contains("changed since the preview"), "{err}");
-            // And a fresh branch preflight now sees that worktree and refuses WorktreeChanges.
             let fresh = preflight_branch_with(&f.info, &env()).unwrap();
             assert!(fresh.has_worktree);
             assert!(fresh.refusals.contains(&Refusal::WorktreeChanges));

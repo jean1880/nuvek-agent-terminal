@@ -1,32 +1,4 @@
 #!/usr/bin/env python3
-"""Opt-in live smoke: assert the protocol behaviour of a real agent CLI.
-
-  python3 tests/qa/live_smoke.py --agent claude|codex|agy [--dry-run]
-
-QUOTA WARNING. Every run without --dry-run spends REAL model turns (claude 2, codex 2,
-agy 1) on the user's subscription. Get the user's approval per run. --dry-run prints the
-exact commands and the turn plan and runs nothing.
-
-Stdlib only, Python 3.11+. The CLI is driven inside a throwaway sandbox repo under the
-temp dir (never $HOME; the cwd is passed explicitly and asserted). Spawning, framing and
-scrubbing come from tests/qa/record_frames.py, so every frame is masked before it is
-stored and the checks run on the same JSONL shape as tests/fixtures/real/*. The check
-functions are pure over that shape; test_live_smoke.py proves them against the recorded
-fixtures without spending quota.
-
-Contract facts asserted:
-  claude  `--thinking-display summarized` starts without error and yields non-empty
-          thinking; a `can_use_tool` request for `touch x.tmp` arrives and a deny
-          control_response lets the turn continue.
-  codex   `item/commandExecution/requestApproval` carries a wrapped command and
-          `commandActions`; an unoffered `decline` is accepted (item ends `declined`, turn
-          continues); on `untrusted` + `workspaceWrite` an edit asks and `accept` applies it.
-  agy     `step_update` tool events carry `tool_name` and `tool_info.parameters`; the
-          reported cwd is the sandbox.
-
-Exit status: 0 all checks passed, 1 a check or a run failed, 2 bad usage or sandbox guard.
-"""
-
 import argparse
 import json
 import os
@@ -61,11 +33,9 @@ class SandboxError(Exception):
     pass
 
 
-# ---------------------------------------------------------------- sandbox guard
 
 def assert_sandbox(path):
-    """Refuse any cwd that is not a live-smoke sandbox under the temp dir. Returns the
-    resolved path. The guard is what keeps a slip (a recorded agy run used $HOME) from happening."""
+    """Refuses any cwd that is not a live-smoke sandbox and returns the resolved path."""
     if not path or not os.path.isabs(str(path)):
         raise SandboxError(f"sandbox must be an absolute path, got {str(path)!r}")
     real = Path(path).resolve()
@@ -94,7 +64,6 @@ def make_workdir():
     return work, sandbox, frames
 
 
-# ---------------------------------------------------------------- plan
 
 def _ns(**kw):
     base = dict(program=None, extra_arg=[], model=None, thinking_display=None,
@@ -105,8 +74,7 @@ def _ns(**kw):
 
 
 def build_plan(agent, program, model, timeout, sandbox, frames):
-    """The ordered scenarios for an agent. Each: name, kind, argv, prompts, decisions, ns,
-    out. `sandbox` and `frames` are paths (placeholders in --dry-run)."""
+    """Returns the ordered scenarios for an agent."""
     sandbox = str(sandbox)
     frames = Path(frames)
 
@@ -156,11 +124,9 @@ def render_plan(agent, plan, sandbox):
     return "\n".join(lines)
 
 
-# ---------------------------------------------------------------- frame helpers
 
 def load_entries(path):
-    """JSONL → list of {dir, frame} entries. Recorder files already have that shape; any
-    other line (an agy event) becomes {"dir": "out", "frame": line}."""
+    """Loads a JSONL file as a list of direction and frame entries."""
     entries = []
     for line in Path(path).read_text().splitlines():
         if not line.strip():
@@ -196,7 +162,6 @@ def check(name, ok, detail=""):
     return (name, bool(ok), detail)
 
 
-# ---------------------------------------------------------------- claude checks
 
 def claude_checks(entries, sandbox=None):
     out = _frames(entries, "out")
@@ -240,7 +205,6 @@ def claude_checks(entries, sandbox=None):
     return results
 
 
-# ---------------------------------------------------------------- codex checks
 
 def _codex_approval(entries, method):
     at = _index(entries, lambda d, f: d == "out" and f.get("method") == method)
@@ -330,7 +294,6 @@ def codex_edit_checks(entries, sandbox=None):
     return results
 
 
-# ---------------------------------------------------------------- agy checks
 
 def agy_checks(entries, sandbox=None):
     events = [f for f in _frames(entries, "out") if "event" in f]
@@ -359,7 +322,6 @@ CHECKS = {"claude-thinking-deny": claude_checks, "codex-shell-decline": codex_sh
           "codex-edit-accept": codex_edit_checks, "agy-view-file": agy_checks}
 
 
-# ---------------------------------------------------------------- running
 
 def run_agy(scenario):
     ns = scenario["ns"]

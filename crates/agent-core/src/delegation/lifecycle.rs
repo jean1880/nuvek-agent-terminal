@@ -1,10 +1,3 @@
-//! Worker and run reducers, and cancel completion.
-//!
-//! Invariants: `Closed` is absorbing; a worker goes `Stopping → Stopped` only on an observed
-//! exit; `Stopping` plus an interrupted turn with the process alive gives `Waiting` (run
-//! `Interrupted`); `RestartReconciled` maps every non-terminal run to `Unknown`, never to
-//! `Running`.
-
 use serde::{Deserialize, Serialize};
 
 use super::ids::RunId;
@@ -15,23 +8,13 @@ use crate::event::{TurnState, WorkerState};
 pub enum WorkerInput {
     ProcessStarted,
     TurnStarted(RunId),
-    /// The run is blocked on an approval or a question.
     InputRequired,
     InputResolved,
-    TurnEnded {
-        run: RunId,
-        state: TurnState,
-    },
-    /// A cancel was dispatched; `bound` is the target's run bound at acceptance, if any.
-    CancelRequested {
-        bound: Option<RunId>,
-    },
-    ProcessExited {
-        expected: bool,
-    },
+    TurnEnded { run: RunId, state: TurnState },
+    CancelRequested { bound: Option<RunId> },
+    ProcessExited { expected: bool },
     CloseRequested,
     Revoked,
-    /// The app restarted and reconciled its stored state.
     RestartReconciled,
 }
 
@@ -55,12 +38,8 @@ impl WorkerInput {
 /// Why a reducer refused an input.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LifecycleError {
-    /// The input names a run that is not the active one.
     StaleRun,
-    /// The worker is closed.
     Closed,
-    /// Not a legal transition. For the run, operation and delivery reducers `from` is
-    /// `WorkerState::Unknown` and `input` names the reducer and input.
     Illegal {
         from: WorkerState,
         input: &'static str,
@@ -79,7 +58,6 @@ pub fn worker_state_after(turn: TurnState) -> WorkerState {
     match turn {
         TurnState::Completed => WorkerState::Completed,
         TurnState::Failed => WorkerState::Failed,
-        // The process is alive (an exit is a separate input): idle, not stopped.
         TurnState::Interrupted => WorkerState::Waiting,
     }
 }
@@ -148,7 +126,6 @@ pub fn worker_step(
                 S::Running | S::Waiting | S::Starting | S::Stopping => Ok(S::Stopping),
                 _ => Err(illegal(state, input)),
             },
-            // An idle target: only its descendants are interrupted.
             None => Ok(state),
         },
         WorkerInput::ProcessExited { expected } => match state {
@@ -196,7 +173,7 @@ impl RunState {
         RunState::Unknown,
     ];
 
-    /// Completed, interrupted or failed. `Unknown` (after a restart) is not terminal.
+    /// Returns whether the run is completed, interrupted or failed.
     pub fn is_terminal(self) -> bool {
         match self {
             RunState::Completed | RunState::Interrupted | RunState::Failed => true,
@@ -220,7 +197,6 @@ fn run_illegal(input: &WorkerInput) -> LifecycleError {
 pub fn run_step(state: RunState, input: &WorkerInput) -> Result<RunState, LifecycleError> {
     use RunState as R;
     if state.is_terminal() {
-        // A bound run that has already ended is a no-op for a cancel, a close or a revocation.
         return match input {
             WorkerInput::CancelRequested { .. }
             | WorkerInput::CloseRequested
@@ -252,7 +228,6 @@ pub fn run_step(state: RunState, input: &WorkerInput) -> Result<RunState, Lifecy
         WorkerInput::CancelRequested { .. }
         | WorkerInput::CloseRequested
         | WorkerInput::Revoked => match state {
-            // Never started: nothing to interrupt.
             R::Reserved => Ok(R::Interrupted),
             _ => Ok(R::Stopping),
         },
@@ -269,8 +244,7 @@ pub fn cancel_complete(bound: &[(RunId, RunState)]) -> bool {
     bound.iter().all(|(_, s)| s.is_terminal())
 }
 
-/// The bound set: the target's current run (if any) plus every active descendant run. Empty
-/// means `idle`, with no dispatch; an idle target with active descendants is non-empty.
+/// Returns the runs a cancel is bound to.
 pub fn cancel_bound_set(target_run: Option<&RunId>, active_descendants: &[RunId]) -> Vec<RunId> {
     let mut out: Vec<RunId> = target_run.cloned().into_iter().collect();
     for r in active_descendants {
@@ -377,7 +351,6 @@ mod tests {
             state: TurnState::Failed,
         };
         assert_eq!(worker_step(s, Some(&run), &failed), Ok(S::Failed));
-        // A completed worker takes its next turn.
         assert_eq!(
             worker_step(S::Completed, None, &WorkerInput::TurnStarted(r("bbbbbbbb"))),
             Ok(S::Running)
@@ -585,7 +558,6 @@ mod tests {
             run_step(s, &WorkerInput::ProcessExited { expected: false }),
             Ok(RunState::Failed)
         );
-        // A cancel of a run that already ended is a no-op; a new turn on it is refused.
         assert_eq!(
             run_step(
                 RunState::Completed,

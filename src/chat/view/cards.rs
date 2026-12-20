@@ -5578,7 +5578,7 @@ pub(crate) mod tests {
         assert!(card.places.body.text().lines().count() <= APPROVAL_VISIBLE_LINES);
     }
 
-    /// Buttons wrap instead of setting the transcript's minimum width.
+    /// Checks that approval buttons wrap.
     pub(crate) fn approval_buttons_wrap() {
         let (card, _) = codex_card(
             "command_execution",

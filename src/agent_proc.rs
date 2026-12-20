@@ -1175,7 +1175,7 @@ mod tests {
         });
     }
 
-    /// A NUL anywhere gio would make a C string of.
+    /// Checks that a NUL in the command line is an error, not a panic.
     #[test]
     fn a_nul_in_the_command_line_is_an_error_not_a_panic() {
         in_loop(|_| {
@@ -1311,7 +1311,7 @@ mod tests {
         assert_eq!(out.trim(), "unset:kept");
     }
 
-    /// agy, signed out, prints its login prompt on stderr and waits.
+    /// Checks that a timed-out side process keeps what it printed.
     #[test]
     fn a_timed_out_side_process_keeps_what_it_printed() {
         in_loop(|ctx| {

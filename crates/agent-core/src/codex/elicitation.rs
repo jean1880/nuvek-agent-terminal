@@ -47,7 +47,7 @@ pub(super) enum Elicitation {
     },
 }
 
-/// The server's name, as the notice and card say it.
+/// Returns the server's name for the notice and card.
 pub(super) fn server_name(params: &Value) -> String {
     let name = params
         .get("serverName")

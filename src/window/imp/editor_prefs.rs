@@ -241,7 +241,7 @@ impl AgentTerminalWindow {
 pub(super) mod tests {
     use super::*;
 
-    /// The Editor group, driven as a user drives it.
+    /// Checks that the Editor group saves only valid values and applies them live.
     pub(in crate::window) fn the_group_saves_only_what_is_valid_and_applies_live(
         window: &crate::window::AgentTerminalWindow,
     ) {

@@ -573,7 +573,7 @@ mod tests {
         assert_eq!(find_session_dir("/nonexistent/store", "abc"), None);
     }
 
-    /// Writes a transcript and backdates it.
+    /// Writes a backdated transcript file.
     fn transcript(dir: &std::path::Path, id: &str, body: &str, age_secs: u64) {
         let path = dir.join(format!("{id}.jsonl"));
         std::fs::write(&path, body).unwrap();

@@ -1,7 +1,7 @@
 use crate::git::{git_output, git_raw, QUERY_TIMEOUT_SECS};
 use std::path::{Path, PathBuf};
 
-/// A worktree a tab was opened in.
+/// A worktree opened by a tab.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WorktreeInfo {
     pub path: PathBuf,
@@ -50,7 +50,7 @@ pub fn precheck_name(name: &str, what: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The main working tree of the repository `dir` is in.
+/// Returns the main working tree of the repository containing `dir`.
 pub fn main_toplevel(dir: &Path) -> Result<PathBuf, String> {
     let out = git_raw(
         dir,
@@ -316,7 +316,7 @@ pub fn checkout_of(main_toplevel: &Path, branch: &str) -> Result<Option<PathBuf>
     Ok(worktree_for_branch(&String::from_utf8_lossy(&out), branch))
 }
 
-/// Why removing the worktree `info` would not be offered, or `None` when it may be.
+/// Returns why removing the worktree `info` is not offered, if it is not.
 pub fn removal_blocker(info: &WorktreeInfo) -> Option<String> {
     match is_registered(info) {
         Ok(true) => {}
@@ -869,7 +869,7 @@ mod tests {
         }
     }
 
-    /// Checks that a snapshot is of the planned commit only.
+    /// Checks that a snapshot taken after HEAD moved is refused.
     #[test]
     fn a_snapshot_taken_after_head_moved_is_refused() {
         let plan = ForkPlan {

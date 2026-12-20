@@ -91,7 +91,7 @@ fn strict_wrapper_body_with<'a>(tokens: &'a [String], login: &[PathBuf]) -> Opti
         .then_some(body.as_str())
 }
 
-/// The account's login shell from passwd, and the file it leads to.
+/// Returns the account's login shell from passwd and its target file.
 fn login_shells() -> &'static [PathBuf] {
     static SHELLS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
     SHELLS.get_or_init(|| {
@@ -138,7 +138,7 @@ fn unwrap_shell_wrapper_with(command: &str, login: &[PathBuf]) -> Option<String>
     (!is_wrapped(&inner)).then(|| body.to_owned())
 }
 
-/// The argv a command line is matched by.
+/// Returns the argv a command line is matched by.
 pub fn command_tokens(command: &str) -> Option<Vec<String>> {
     command_tokens_with(command, login_shells())
 }
@@ -596,7 +596,7 @@ impl PartialEq for FolderHandle {
 
 impl Eq for FolderHandle {}
 
-/// `/`, the home folder, or a folder above it.
+/// Whether `folder` is `/`, the home folder, or above it.
 fn folder_too_broad(folder: &Path, home: &Path) -> bool {
     let real_home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_owned());
     folder.parent().is_none() || home.starts_with(folder) || real_home.starts_with(folder)
@@ -794,7 +794,7 @@ fn argv_text(argv: &[String]) -> String {
         .join(" ")
 }
 
-/// What an action does, whichever agent names it.
+/// The kind of an action, whichever agent names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActionKind {
@@ -1473,7 +1473,7 @@ impl Rule {
         }
     }
 
-    /// The same permission, whichever agent created it.
+    /// Whether two rules grant the same permission.
     pub fn same_as(&self, other: &Self) -> bool {
         self.workspace == other.workspace
             && self.cwd == other.cwd
@@ -1639,7 +1639,7 @@ pub fn confirm_rule_modification() -> bool {
     CONFIRM_RULE_MODIFICATION.load(Ordering::Relaxed)
 }
 
-/// The answer a gate acts on for `decision` when saved rules are `saved_rules_on` or not.
+/// Returns the answer a gate acts on for `decision`.
 pub fn kept_answer(decision: Decision, saved_rules_on: bool) -> Decision {
     match decision {
         Decision::AllowAlways if !saved_rules_on => Decision::Allow,
@@ -2405,7 +2405,7 @@ fn system_executable(path: &Path, program: &str, home: Option<&Path>) -> Result<
     })
 }
 
-/// Whether every folder above `path`, up to `/`, is root-owned and neither group- nor.
+/// Whether every folder above `path` is root-owned and not group- or world-writable.
 fn ancestors_safe(path: &Path, stat: &dyn Fn(&Path) -> Option<(u32, u32)>) -> Result<(), String> {
     for dir in path.ancestors().skip(1) {
         let (uid, mode) =
@@ -2532,7 +2532,7 @@ fn user_name(uid: u32) -> Option<String> {
     passwd_field(uid, |pw| pw.pw_name)
 }
 
-/// The login shell of `uid` as passwd records it.
+/// Returns the login shell of `uid` from passwd.
 fn login_shell(uid: u32) -> Option<String> {
     passwd_field(uid, |pw| pw.pw_shell)
 }

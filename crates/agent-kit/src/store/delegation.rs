@@ -214,7 +214,7 @@ BEGIN SELECT RAISE(ABORT, 'only an accepted delegation operation carries an epoc
 
 const V8_CARRIED_EPOCH_PREFIX: &str = "delegation_operation_epoch:";
 
-/// Moves the carried epochs kept in `meta` before v9 into.
+/// Moves the carried epochs kept in `meta` before v9 into the delegation tables.
 pub(crate) fn migrate_v9_carried_epochs(conn: &rusqlite::Connection) -> Result<()> {
     let rows: Vec<(String, String)> = {
         let mut stmt = conn.prepare(

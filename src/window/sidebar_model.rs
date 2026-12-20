@@ -128,7 +128,7 @@ impl ChildAsks {
         self.asks.retain(|(w, _)| w != worker);
     }
 
-    /// Keeps only what the listed sub-agents wait on.
+    /// Keeps only the waits of the listed sub-agents.
     pub fn retain_workers(&mut self, active: &[&str]) {
         self.asks.retain(|(w, _)| active.contains(&w.as_str()));
     }
@@ -167,7 +167,7 @@ pub fn busy_reason(
     Some(format!("{}.", reasons.join(". ")))
 }
 
-/// Where an open thread's agent process is, as the sidebar shows it.
+/// Where an open thread's agent process is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadActivity {
     Starting,
@@ -227,7 +227,7 @@ pub fn empty_sidebar_text(query: &SearchQuery) -> (&'static str, &'static str) {
 
 pub const MAX_CHIPS: usize = 2;
 
-/// A tag as a row shows it.
+/// A tag as a sidebar row shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowTag {
     pub name: String,
@@ -815,7 +815,7 @@ pub fn sidebar_sections(
 
 pub const FOLDER_ROWS_SHOWN: usize = 5;
 
-/// A folder group as the sidebar draws it.
+/// A folder group of sidebar rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderGroup {
     pub folder: String,
@@ -1016,7 +1016,7 @@ pub fn stored_model(model: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// The agent a handoff with no named target goes to.
+/// Returns the agent a handoff with no named target goes to.
 pub fn handoff_target(from: Driver, usable: impl Fn(Driver) -> bool) -> Option<Driver> {
     let all = Driver::ALL;
     let at = all.iter().position(|d| *d == from)?;
@@ -1030,7 +1030,7 @@ pub fn forbids_unasked_edits(wanted: Option<Mode>) -> bool {
     wanted != Some(Mode::AcceptEdits)
 }
 
-/// The agent an automatic handoff from `from` lands on.
+/// Returns the agent an automatic handoff from `from` lands on.
 pub fn safe_handoff_target(
     from: Driver,
     usable: impl Fn(Driver) -> bool,
@@ -1062,7 +1062,7 @@ pub fn continue_label(target: Driver, unasked: bool) -> String {
     }
 }
 
-/// What a thread-menu entry does.
+/// An action a thread-menu entry performs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreadAction {
     ContinueIn {

@@ -16,7 +16,7 @@ fn launch(cli: &str) -> RemoteLaunch {
     }
 }
 
-/// A fake `ssh` in `dir` that writes what it was started with.
+/// Writes a fake `ssh` in `dir` that records its arguments.
 fn fake_ssh(dir: &Path, code: i32) -> std::path::PathBuf {
     fake_ssh_saying(dir, code, "")
 }

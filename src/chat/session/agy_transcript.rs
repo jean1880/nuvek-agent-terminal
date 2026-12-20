@@ -216,7 +216,7 @@ mod tests {
         assert_eq!(record.calls[0].args["toolSummary"], "View /etc/hostname");
     }
 
-    /// An image read, in the shape agy records it.
+    /// Checks that an image read takes its media from the result step.
     #[test]
     fn find_step_takes_an_image_reads_media_from_its_result_step() {
         const MEDIA: &str =

@@ -1208,7 +1208,7 @@ fn do_checkpoint(store: &Store, wal_reported: &mut i64) {
     }
 }
 
-/// Bytes `env` encodes to.
+/// Returns the bytes `env` encodes to.
 fn encoded_len(env: &Envelope) -> usize {
     struct Count(usize);
     impl std::io::Write for Count {
@@ -1244,7 +1244,7 @@ impl From<Rc<Store>> for StoreHandle {
 }
 
 impl StoreHandle {
-    /// The connection reads run on.
+    /// Returns the connection reads run on.
     pub fn reader(&self) -> &Store {
         match self {
             Self::Inline(store) => store,
@@ -1373,7 +1373,7 @@ impl StoreHandle {
         Ok(())
     }
 
-    /// Appends a user message with the refs of the images sent with it.
+    /// Appends a user message together with its image refs.
     pub fn append_user_input(
         &self,
         thread: &str,
@@ -2715,7 +2715,7 @@ mod tests {
         );
     }
 
-    /// `meta(key)` as another connection sees it.
+    /// Reads `meta(key)` as another connection sees it.
     fn committed_meta(path: &Path, key: &str) -> Option<String> {
         let conn =
             rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)

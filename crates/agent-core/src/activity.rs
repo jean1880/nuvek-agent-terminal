@@ -144,7 +144,7 @@ impl StepSort {
         }
     }
 
-    /// Its name as a heading or tooltip says it.
+    /// Returns the heading or tooltip name of the sort.
     pub fn title(self) -> &'static str {
         match self {
             Self::Read => "Read",
@@ -547,7 +547,7 @@ impl Activity {
         self.needs.iter().enumerate().filter(|(_, n)| n.open)
     }
 
-    /// One envelope of the main thread's stream, seen at `at`.
+    /// Applies one envelope of the main thread's stream.
     pub fn apply_root(&mut self, env: &Envelope, at: Option<u64>) {
         self.apply_on(MAIN, env, at);
     }
@@ -583,7 +583,7 @@ impl Activity {
         self.apply_worker(worker, &env, at);
     }
 
-    /// A worker as the supervisor's registry lists it.
+    /// Records a worker from the supervisor's registry.
     pub fn set_worker(&mut self, w: &WorkerFacts<'_>, at: Option<u64>) {
         let parent = w
             .parent
@@ -722,7 +722,7 @@ impl Activity {
         Some(id)
     }
 
-    /// The track a root item belongs to.
+    /// Returns the track a root item belongs to.
     fn track_of_parent(&self, track: TrackId, parent: Option<&str>) -> TrackId {
         let Some(parent) = parent else { return track };
         match self.folds[track].items.get(parent) {
@@ -732,7 +732,7 @@ impl Activity {
         }
     }
 
-    /// The track an item id already belongs to.
+    /// Returns the item an id already names on a track.
     fn item(&self, stream: TrackId, id: &str) -> Option<ItemRef> {
         self.folds[stream].items.get(id).copied()
     }

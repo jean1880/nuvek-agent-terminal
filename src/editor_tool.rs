@@ -42,7 +42,7 @@ impl EditorTools {
         self.listeners.notify();
     }
 
-    /// Calls `f` whenever the editor changes and returns an id to disconnect it.
+    /// Registers `f` to run when the editor changes and returns its id.
     pub fn connect_changed(&self, f: impl Fn() + 'static) -> u64 {
         self.listeners.add(f)
     }
@@ -193,7 +193,7 @@ where
     run(req, confirmed).await
 }
 
-/// Opens the file in the configured editor, else in the system's handler for it.
+/// Opens the file in the configured editor, or the system handler.
 pub async fn open_file(req: OpenRequest, parent: Option<gtk4::Widget>) -> Result<(), String> {
     let tool = EditorTools::shared().get();
     open_with(

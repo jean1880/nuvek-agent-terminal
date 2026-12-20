@@ -23,7 +23,7 @@ Antigravity and Codex); the answer defaults to yes.
 Run it as yourself, not with sudo: it asks for your password when the package needs it.
 ";
 
-/// Why this process must not uninstall for the user, if it must not.
+/// Returns why this process must refuse to uninstall, if it must.
 fn refusal(euid: u32, elevated_by_tool: bool, home_owner: Option<u32>) -> Option<&'static str> {
     if euid == 0 && elevated_by_tool {
         return Some(

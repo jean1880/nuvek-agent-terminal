@@ -269,7 +269,7 @@ pub fn validate_paths(paths: &[String]) -> Result<(), String> {
     }
 }
 
-/// Refuses a request git should.
+/// Refuses a request that git should not be given.
 pub fn validate(request: &CommitRequest) -> Result<(), String> {
     if request.message.trim().is_empty() {
         return Err("Write a commit message first".into());
@@ -886,7 +886,7 @@ mod tests {
             Some(dir)
         }
 
-        /// A request as the dialog builds it.
+        /// Builds a commit request as the dialog does.
         fn asked(dir: &Path, message: &str, paths: &[&str]) -> CommitRequest {
             let mut req = request(message, paths);
             req.expected = context_with(dir, &req.paths, &env()).unwrap().expected();

@@ -51,7 +51,7 @@ const MAX_BRIDGE_NOTICE_KEYS: usize = 32;
 
 const RECONNECT_NOTICE_SLACK: Duration = Duration::from_secs(2);
 
-/// A Local runner's hello is accepted only from the process its token was issued to.
+/// Whether a Local runner's hello comes from the process its token was issued to.
 fn local_peer_ok(token_pid: Option<u32>, peer_pid: Option<u32>, hello_pid: u32) -> bool {
     token_pid.is_some() && token_pid == peer_pid && token_pid == Some(hello_pid)
 }
@@ -2131,7 +2131,7 @@ impl Supervisor {
             });
     }
 }
-/// A page filter as the caller wrote it.
+/// Describes a page filter in words.
 fn describe_filter(f: &PageFilter) -> String {
     let mut parts = Vec::new();
     if let Some(t) = &f.target {
@@ -2147,7 +2147,7 @@ fn describe_filter(f: &PageFilter) -> String {
 fn filter_json(f: &PageFilter) -> Value {
     json!({"target": f.target, "workers": f.workers, "mailbox": f.mailbox})
 }
-/// The home an agent launched with `env` sees, as its approval socket proves it.
+/// Returns the home an agent launched with `env` has.
 fn agent_home(env: &crate::agent_proc::AgentEnv) -> Result<std::path::PathBuf, ToolError> {
     crate::agent_home::effective_home(env)
         .ok_or_else(|| error(ErrorCode::WorkspaceUntrusted, "agent home unavailable"))

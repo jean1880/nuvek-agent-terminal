@@ -17,7 +17,7 @@ pub fn confirm_dialog(
     dialog
 }
 
-/// Makes every dialog `window` shows close on a press outside it.
+/// Makes every dialog `window` shows close on an outside press.
 pub fn close_dialogs_on_outside_click(window: &impl IsA<gtk4::Window>) {
     window.connect_notify_local(Some("visible-dialog"), |window, _| {
         if let Some(dialog) = window.property::<Option<adw::Dialog>>("visible-dialog") {

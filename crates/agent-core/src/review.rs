@@ -97,7 +97,7 @@ pub struct ReviewComment {
     pub checked: Option<Checked>,
 }
 
-/// The file lines a new-side quote stands for.
+/// Returns the file lines a new-side quote stands for.
 fn new_side_rows(quoted: &[String]) -> Vec<(char, &str)> {
     quoted
         .iter()

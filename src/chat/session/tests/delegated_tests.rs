@@ -1521,7 +1521,7 @@ fn a_codex_ask_child_requests_workspace_write_and_reads_it_back() {
     });
 }
 
-/// A child's turn, model change and usage reach its own sink and publisher only.
+/// Checks that a child's turn, model change and usage never touch the root.
 #[test]
 fn a_child_turn_model_change_and_usage_never_touch_the_root() {
     in_loop(|ctx| {
@@ -1877,7 +1877,7 @@ fn hooks_see_raw_lines_and_turn_boundaries_with_the_native_turn() {
     });
 }
 
-/// "Stop turn" on an approval card stops a root as the window's Stop does.
+/// Checks that Stop turn on an approval card tells the hooks the root stopped.
 #[test]
 fn an_approval_cards_stop_turn_tells_the_hooks_the_root_stopped() {
     in_loop(|ctx| {

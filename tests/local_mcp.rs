@@ -828,8 +828,7 @@ fn runner_stop_restarts_a_fresh_generation_and_stdin_eof_awaits_cleanup() {
     );
 }
 
-/// Processes other than `except` whose command line names `marker`: (pid, process group),
-/// read from `/proc`.
+/// Processes other than `except` whose command line names `marker`:, read from `/proc`.
 fn processes_naming(marker: &str, except: u32) -> Vec<(i32, i32)> {
     let Ok(entries) = std::fs::read_dir("/proc") else {
         return Vec::new();
@@ -858,10 +857,7 @@ fn processes_naming(marker: &str, except: u32) -> Vec<(i32, i32)> {
 
 use agent_kit::test_support::ScriptedModel;
 
-/// The real agent-terminal runner over its pipes, with the production client and guardian, in
-/// a private environment: temporary `HOME` and XDG folders, and `PATH` alone passed through
-/// (the installed server's `node` shebang needs it). Dropping it ends the runner, bounded,
-/// before the folders it ran in go.
+/// The real agent-terminal runner over its pipes.
 struct LiveRunner {
     child: std::process::Child,
     input: Option<std::process::ChildStdin>,
@@ -937,8 +933,7 @@ impl LiveRunner {
         let mut input = self.input.as_ref().expect("the runner is still running");
         writeln!(input, "{}", serde_json::to_string(command).unwrap()).unwrap();
     }
-    /// Closes stdin, waits up to ten seconds for the runner's own exit, kills and reaps it
-    /// otherwise, then joins the reader. `Some` is the runner's own exit status.
+    /// Closes stdin, waits up to ten seconds for the runner's own exit.
     fn shutdown(&mut self) -> Option<std::process::ExitStatus> {
         self.input.take();
         let until = Instant::now() + Duration::from_secs(10);
@@ -965,7 +960,7 @@ impl LiveRunner {
             .recv_timeout(Duration::from_secs(60))
             .expect("the runner went quiet")
     }
-    /// The turn's events up to its completion; `on_card` answers each approval card.
+    /// The turn's events up to its completion.
     fn turn(
         &self,
         text: &str,
@@ -1005,10 +1000,7 @@ impl Drop for LiveRunner {
     }
 }
 
-/// Opt-in: the official filesystem MCP server, already installed and pinned by whoever runs
-/// this, named by `LOCAL_MCP_TEST_COMMAND`. Nothing is downloaded, and no real home folder is
-/// read: the server's only allowed directory, the thread folder and the state folder are
-/// temporary. Unset, the test passes without running.
+/// Checks the real stdio filesystem MCP server.
 #[test]
 fn local_mcp_real_stdio() {
     use agent_core::{

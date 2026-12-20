@@ -105,10 +105,7 @@ fn native_the_context_gauge_is_polled_after_a_turn_for_agents_that_do_not_push_i
     }
 }
 
-/// The activity panel has a card for every background task that is not a sub-agent it already
-/// shows, under whoever started it once that is known; a shell task opens its output, read from the agent
-/// once a second (escapes stripped) until it ends, then once more, and never again after that.
-/// A sub-agent task whose item is not in the thread has nothing to open, and no button.
+/// Checks that the activity panel has a card for every background task.
 #[test]
 #[ignore = "native GTK; run alone in an isolated display"]
 fn native_background_tasks_are_listed_and_a_shell_task_shows_its_output() {
@@ -268,9 +265,7 @@ fn native_background_tasks_are_listed_and_a_shell_task_shows_its_output() {
     assert_eq!(reads().len(), 3, "no read after the last");
 }
 
-/// The three request cards (a permission grant, a form, a link) in a real narrow window at a
-/// normal and a large text size: they wrap rather than widen the thread, none takes keyboard
-/// focus from the composer when it appears, and Enter in the last field sends a valid answer.
+/// Checks the three request cards in a narrow window at normal and large text sizes.
 #[test]
 #[ignore = "native GTK; run alone in an isolated display"]
 fn native_request_cards_wrap_and_never_take_focus() {

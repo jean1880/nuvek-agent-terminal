@@ -20,7 +20,7 @@ pub fn headroom_of(snap: &Snapshot, now: i64) -> Headroom {
     headroom(&snap.windows, age_of(snap.read_at, now), HEADROOM_MAX_AGE)
 }
 
-/// The load `snap` shows at `now` (`None` when its headroom is unknown).
+/// The load `snap` shows at `now`.
 pub fn load_of(snap: &Snapshot, now: i64) -> Option<f64> {
     load(&snap.windows, age_of(snap.read_at, now), HEADROOM_MAX_AGE)
 }
@@ -43,7 +43,7 @@ pub struct AgentEntry {
     pub windows: Vec<WindowEntry>,
 }
 
-/// A Local server's headroom probe, as last read ([`crate::local_headroom`]).
+/// A Local server's headroom probe.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct LocalEntry {
     pub headroom: Headroom,
@@ -91,8 +91,7 @@ pub fn local_entries(
         .collect()
 }
 
-/// The file's contents for `snapshots` and the Local probe readings `local` at `now`. Only
-/// windows, probe numbers and timestamps are copied.
+/// The file's contents for `snapshots` and the Local probe readings `local` at `now`.
 pub fn document(
     snapshots: &[(Driver, Snapshot)],
     local: &[(String, crate::local_headroom::ProbeReading)],
@@ -136,7 +135,7 @@ fn key(driver: Driver) -> &'static str {
     driver.info().key
 }
 
-/// `<cache dir>/agent-terminal/usage.json`.
+/// Returns the path of the usage file.
 pub fn usage_path(xdg_cache_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
     crate::model_catalog::cache_file(xdg_cache_home, home, "usage.json")
 }
@@ -145,8 +144,7 @@ thread_local! {
     static INSTALLED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Keeps the file in step with [`AccountStatus::shared`] for the rest of the process: once per
-/// process, however many windows call it.
+/// Keeps the file in step with [`AccountStatus::shared`] for the rest of the process.
 pub fn install() {
     if INSTALLED.with(|i| i.replace(true)) {
         return;
@@ -189,8 +187,7 @@ type Written = std::collections::BTreeMap<String, AgentEntry>;
 /// The Local servers last written.
 type WrittenLocal = std::collections::BTreeMap<String, LocalEntry>;
 
-/// [`same_as_written`] for the Local servers: the same servers and entries, `read_at` moving by
-/// less than [`READ_AT_STEP`] aside.
+/// Returns whether the Local servers match what was last written.
 pub(crate) fn same_local_as_written(last: &WrittenLocal, new: &WrittenLocal) -> bool {
     last.len() == new.len()
         && last.iter().zip(new).all(|((ka, a), (kb, b))| {
@@ -207,12 +204,10 @@ pub(crate) fn same_local_as_written(last: &WrittenLocal, new: &WrittenLocal) -> 
         })
 }
 
-/// The probe readings the file is written from.
+/// The probe readings the file is written.
 type LocalSource = Rc<dyn Fn() -> Vec<(String, crate::local_headroom::ProbeReading)>>;
 
-/// Whether `new` says nothing `last` did not: the same agents and entries, except for `read_at`
-/// moving by less than [`READ_AT_STEP`] (a live agent re-read every turn need not rewrite the
-/// file each time, but external readers must not see it go stale).
+/// Whether `new` says nothing `last` did not.
 pub(crate) fn same_as_written(last: &Written, new: &Written) -> bool {
     last.len() == new.len()
         && last.iter().zip(new).all(|((ka, a), (kb, b))| {
@@ -231,9 +226,7 @@ pub(crate) fn same_as_written(last: &Written, new: &Written) -> bool {
 
 const READ_AT_STEP: i64 = 60;
 
-/// Writes the file, one write at a time: a change while a write runs is written once it ends,
-/// so an older write can never land over a newer one. A failed write is not remembered as
-/// written, so the next change or reading retries it.
+/// Writes the file, one write at a time.
 pub(crate) struct Writer {
     path: PathBuf,
     snapshots: Rc<dyn Fn() -> Vec<(Driver, Snapshot)>>,
@@ -261,7 +254,7 @@ impl Writer {
         })
     }
 
-    /// Writes within [`COALESCE`] (probes report in bursts).
+    /// Schedules a write within the coalescing window.
     pub(crate) fn schedule(self: &Rc<Self>) {
         if self.scheduled.replace(true) {
             return;
@@ -274,8 +267,7 @@ impl Writer {
         });
     }
 
-    /// Writes the current state now unless it was written already; while a write runs, marks it
-    /// to run again once that one ends.
+    /// Writes the current state now.
     pub(crate) async fn flush(self: &Rc<Self>) {
         if self.in_flight.replace(true) {
             self.dirty.set(true);
@@ -378,8 +370,7 @@ mod tests {
         );
     }
 
-    /// A probed Local server is listed by profile id with its headroom, number, threshold and
-    /// when it was read; never its command.
+    /// Checks that a probed Local server is listed by profile id with its headroom, number.
     #[test]
     fn a_probed_local_server_is_listed_by_profile_id() {
         use crate::local_headroom::ProbeReading;
@@ -548,8 +539,7 @@ mod tests {
             .expect("used")
     }
 
-    /// One write at a time, and a change during a write is written after it: the file always
-    /// ends on the newest state.
+    /// Checks that writes run one at a time and a change during a write is written after it.
     #[test]
     fn writes_are_serialized_and_the_last_state_wins() {
         use crate::testutil::{in_loop, pump_until};
@@ -583,7 +573,7 @@ mod tests {
         });
     }
 
-    /// A failed write is not taken as written: the next flush retries it.
+    /// Checks that a failed write is not taken as written.
     #[test]
     fn a_failed_write_is_retried() {
         use crate::testutil::in_loop;

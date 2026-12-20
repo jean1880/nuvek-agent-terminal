@@ -1,7 +1,6 @@
 use adw::prelude::*;
 
-/// Names the increase and decrease buttons inside `spin` after what it sets, such as
-/// "Text Scale". GTK gives them no accessible name of their own.
+/// Names the increase and decrease buttons inside `spin` after what it sets.
 pub fn name_spin_buttons(spin: &gtk4::SpinButton, what: &str) {
     let mut child = spin.first_child();
     while let Some(widget) = child {
@@ -21,9 +20,6 @@ pub fn name_spin_buttons(spin: &gtk4::SpinButton, what: &str) {
 }
 
 /// Whether `widget` is an entry row's apply button, on any libadwaita the app supports.
-/// libadwaita 1.9 gives it an `apply-button` style class; 1.5 has only `suggested-action` and
-/// `circular`, so there it is the row's round accent button that is not one of the row's
-/// prefixes or suffixes (which hold the app's own widgets).
 pub fn is_apply_button(widget: &gtk4::Widget) -> bool {
     if !widget.is::<gtk4::Button>() {
         return false;
@@ -47,9 +43,7 @@ pub fn is_apply_button(widget: &gtk4::Widget) -> bool {
     false
 }
 
-/// Names the checkmark button an entry row has (it is built with the row and shown once the
-/// text has been edited). Found by what it is, not where it sits: libadwaita 1.5 puts it
-/// beside the editable area, 1.9 inside it.
+/// Names the checkmark button an entry row has.
 pub fn name_apply_button(row: &adw::EntryRow) {
     let mut stack = vec![row.clone().upcast::<gtk4::Widget>()];
     while let Some(widget) = stack.pop() {

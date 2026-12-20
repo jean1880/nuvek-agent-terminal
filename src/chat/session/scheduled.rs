@@ -9,7 +9,7 @@ use tracing::{info, warn};
 use super::delegated::TurnPurpose;
 use super::{ChatSession, Inner};
 
-/// Outcome of attempting to start a scheduled prompt turn via [`ChatSession::send_scheduled`].
+/// Outcome of attempting to start a scheduled prompt turn via.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScheduledOutcome {
     Started,
@@ -18,8 +18,7 @@ pub(crate) enum ScheduledOutcome {
 }
 
 impl ChatSession {
-    /// Dispatches a scheduled prompt if permitted and the session is idle, restarting a stopped or
-    /// suspended local process when needed.
+    /// Dispatches a scheduled prompt if permitted and the session is idle.
     pub(crate) fn send_scheduled(
         &self,
         schedule_id: &str,
@@ -36,7 +35,7 @@ impl ChatSession {
         self.inner.turn_blocker(TurnPurpose::Scheduled)
     }
 
-    /// Whether the user stopped this thread and has not spoken since.
+    /// Whether the user stopped this thread and has not spoken.
     pub(crate) fn is_stopped_by_user(&self) -> bool {
         self.inner.stopped_by_user.get()
     }
@@ -53,7 +52,7 @@ impl ChatSession {
             || !self.inner.held_permissions.borrow().is_empty()
     }
 
-    /// Returns and clears every schedule id interrupted by Stop since the last poll.
+    /// Returns and clears every schedule id interrupted by Stop.
     pub(crate) fn take_stopped_schedules(&self) -> Vec<String> {
         std::mem::take(&mut *self.inner.stopped_schedules.borrow_mut())
     }

@@ -29,22 +29,17 @@ const STALL: Duration = Duration::from_secs(600);
 const MAX_TRANSCRIPT_BYTES: u64 = 64 * 1024 * 1024;
 const RETAIN_BUDGET: usize = 1_600_000;
 
-/// One line of a streamed reply, or why the reply failed. The channel closing is its end.
+/// One line of a streamed reply, or why the reply failed.
 pub type ReplyLine = Result<String, String>;
 
-/// What the runner needs from a server: one streamed chat request. The reply arrives on the
-/// channel line by line, read elsewhere, so the runner can see a Stop while the server is silent.
-/// [`ChatClient::cancel`] ends the request in flight, whatever it is waiting on.
+/// What the runner needs from a server.
 pub trait ChatClient {
     fn start(&mut self, body: &Value) -> Receiver<ReplyLine>;
     /// Ends the request [`ChatClient::start`] began, if it is still going.
     fn cancel(&mut self) {}
 }
 
-/// The real client: `POST <server>/v1/chat/completions` with `ureq`, no redirects, read on a
-/// thread of its own. Each request has an agent of its own, so cancelling one closes its
-/// connection (`Agent::shutdown`), which wakes a read the server left waiting and tells the
-/// server to stop generating.
+/// The real client.
 pub struct HttpChat {
     url: String,
     key: Option<String>,
@@ -155,8 +150,7 @@ impl ChatClient for HttpChat {
     }
 }
 
-/// A transport error as the user reads it: never a URL with credentials (there are none, the
-/// address is validated) and never the key (it is not in the error).
+/// A transport error as the user reads it.
 fn plain_error(e: &ureq::Error) -> String {
     match e {
         ureq::Error::Timeout(_) => "it did not answer in time".to_owned(),
@@ -211,8 +205,7 @@ struct Transcript {
     messages: Vec<ChatMessage>,
 }
 
-/// Where the Local agent keeps its conversations: `<state>/agent-terminal/local`, inside the
-/// folder the app's uninstall removes.
+/// Where the Local agent keeps its conversations.
 pub fn sessions_dir(xdg_state: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
     let base = match xdg_state.filter(|s| Path::new(s).is_absolute()) {
         Some(state) => PathBuf::from(state),
@@ -221,8 +214,7 @@ pub fn sessions_dir(xdg_state: Option<&str>, home: Option<&str>) -> Option<PathB
     Some(base.join("agent-terminal").join("local"))
 }
 
-/// `agent-terminal --local-agent …`: parses the arguments, reads the key from its variable, and
-/// runs until stdin closes. The exit code is the process's.
+/// Runs the Local agent runner.
 pub fn main(args: &[String], user_agent: &str) -> i32 {
     if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
         eprintln!("agent-terminal --local-agent: cannot protect this process's memory");
@@ -262,7 +254,7 @@ pub fn main(args: &[String], user_agent: &str) -> i32 {
     runner.run(&commands)
 }
 
-/// Local stdin transport, keeping malformed frames out of the canonical command protocol.
+/// Local stdin transport, keeping malformed frames out of the canonical command.
 #[derive(Debug)]
 pub enum RunnerInput {
     Command(Command),
@@ -270,8 +262,7 @@ pub enum RunnerInput {
     Invalid(&'static str),
 }
 
-/// Reads stdin on its own thread: each line a command (`Closed` once stdin closes), so a turn can
-/// look for an interrupt or an answer while it waits on the server. Invalid input is terminal.
+/// Reads stdin on its own thread.
 pub fn read_commands(input: impl std::io::Read + Send + 'static) -> Receiver<RunnerInput> {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -444,8 +435,7 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
         }
     }
 
-    /// Starts this process's own delegation client with `bridge`, and waits (bounded by the
-    /// welcome deadline) until it is connected or has failed.
+    /// Starts this process's own delegation client with `bridge`.
     fn connect_bridge(&mut self, bridge: agent_core::delegation::launch::LocalBridge) {
         self.bridge_secret = Some(bridge.token.expose_secret().to_owned());
         let masks = std::mem::take(&mut self.masks);
@@ -471,7 +461,7 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
         }
     }
 
-    /// `mode`, never wider than a child's task mode.
+    /// Returns `mode` narrowed to the child's task mode.
     fn within_policy(&self, mode: Mode) -> Mode {
         match &self.child {
             Some(policy) => narrower(mode, policy.mode()),
@@ -479,7 +469,7 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
         }
     }
 
-    /// The built-ins offered now: the mode's, and for a child also within its policy.
+    /// The built-ins offered now.
     fn offered_builtins(&self) -> Vec<Tool> {
         match &self.child {
             Some(policy) => child_tools(policy, self.mode),
@@ -531,10 +521,7 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
         }
     }
 
-    /// An image a tool call's result showed (`item` is the call's). Emitted without credential
-    /// masking, which would corrupt its base64: it is binary content the server produced, shown
-    /// only to the user (`agent_core::local_mcp::scrub_outside_image_data`). The runner never
-    /// keeps it; the app stores it and puts refs in its place.
+    /// An image a tool call's result showed.
     fn emit_tool_image(&mut self, item: &str, image: ToolImageSource) {
         if let Ok(value) =
             serde_json::to_value(Envelope::new(Event::ToolImage { image }).item(item))
@@ -576,7 +563,7 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
         format!("{what}-{}-{}", self.generation, self.next_id)
     }
 
-    /// Runs until stdin closes; 0 then, 1 for failed startup or invalid command input.
+    /// Runs until stdin closes.
     pub fn run(&mut self, commands: &Receiver<RunnerInput>) -> i32 {
         let code = self.run_inner(commands);
         self.stop_mcp();
@@ -690,7 +677,7 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
         }
     }
 
-    /// Reads the conversation of a resumed session; a new one starts empty.
+    /// Reads the conversation of a resumed session.
     fn load(&mut self) -> Result<(), String> {
         if self.args.resume.is_none() {
             return Ok(());
@@ -720,9 +707,7 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
         Ok(())
     }
 
-    /// Writes the conversation, every text in it redacted as the thread store's events are: a
-    /// secret read from a file or typed in a prompt is never kept in the clear. The live
-    /// conversation is left as it is, so this turn's next request still has it.
+    /// Writes the conversation, every text in it redacted as the thread store's events.
     fn save(&mut self) {
         drop_oldest_until(&mut self.messages, |kept| {
             kept.iter().map(message_size).sum::<usize>() <= RETAIN_BUDGET
@@ -934,8 +919,7 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
         status
     }
 
-    /// Last discovered metadata with current lease liveness. No actor request is queued behind
-    /// a potentially long call, and neither status nor an unavailable cache starts a server.
+    /// Last discovered metadata with current lease liveness.
     fn cached_mcp_status(&self) -> Value {
         let rows: Vec<_> = self
             .context
@@ -972,8 +956,7 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
         self.decorate_mcp_status(serde_json::json!({"mcpServers":rows}))
     }
 
-    /// Controls that cannot safely wait beyond the panel's response deadline. Widening is
-    /// refused while busy rather than executing later after the UI has reported a timeout.
+    /// Controls that cannot safely wait beyond the panel's response deadline.
     fn handle_busy_control(&mut self, command: &Command) -> bool {
         use agent_core::adapter::Control;
         let Command::Control { id, control } = command else {
@@ -1005,9 +988,7 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
         self.poll_commands_narrowing(commands).0
     }
 
-    /// [`Self::poll_commands`], also saying whether a mode it applied narrowed what may run
-    /// unasked (out of Bypass, or into Plan). A mode change is applied as soon as it arrives,
-    /// never held for the turn's end: the next gate and the next request see it.
+    /// Polls commands and says whether an applied mode narrowed what may run.
     fn poll_commands_narrowing(
         &mut self,
         commands: &Receiver<RunnerInput>,
@@ -1025,7 +1006,7 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
         (stop, narrowed)
     }
 
-    /// Applies `mode` and says so; whether it narrowed what may run unasked.
+    /// Applies `mode` and says so.
     fn set_mode(&mut self, mode: Mode) -> bool {
         let mode = self.within_policy(mode);
         let narrowed = self.mode == Mode::Bypass && mode != Mode::Bypass
@@ -1035,7 +1016,7 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
         narrowed
     }
 
-    /// One turn: the prompt, then model requests and tool calls until the model answers.
+    /// Runs one turn.
     fn turn(
         &mut self,
         text: String,
@@ -1189,9 +1170,7 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
         }
     }
 
-    /// A prompt's attachments as the user message's images, each with its bytes for this turn:
-    /// the base64 the app sent, or (when it sent none) its blob read back. A malformed one
-    /// fails the turn, saying which; it is never sent as text alone.
+    /// A prompt's attachments as the user message's images.
     fn prompt_images(
         &self,
         attachments: Vec<PromptAttachment>,
@@ -1251,9 +1230,7 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
         Ok(images)
     }
 
-    /// Plans the next request ([`agent_core::local_context::plan_request_with`]) over the
-    /// conversation: replayed images are read back from their blobs (once a turn), and with
-    /// [`Self::no_images`] every image goes as its placeholder.
+    /// Plans the next request over the conversation.
     fn plan(
         &mut self,
         model: &str,
@@ -1536,10 +1513,7 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
         Ok(StepEnd::Continue)
     }
 
-    /// Streams one reply, showing its reasoning and text as they come. Also says whether the
-    /// reply ended as the server meant it to (a finish reason or `[DONE]`), and whether a Stop
-    /// (or stdin closing) ended it first: that is seen within a tenth of a second even while the
-    /// server is silent.
+    /// Streams one reply, showing its reasoning and text as they come.
     fn stream(
         &mut self,
         model: &str,
@@ -1664,12 +1638,7 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
         Ok((reply, ended, None))
     }
 
-    /// After each request: how much of the profile's context budget it held, for the header's
-    /// gauge. The server's own prompt tokens when it reported them, else the planner's estimate
-    /// of the request actually answered (the retry without tools, when there was one) for a
-    /// request the server answered; a request stopped or failed before any reply says nothing.
-    /// Always marked as an estimate, since the window is the budget set in Settings, not the
-    /// model's own size.
+    /// Reports the context reading after a request.
     fn report_context(&mut self, answered: bool) {
         let used = match self.request_prompt_tokens.take() {
             Some(reported) => reported,
@@ -1685,8 +1654,7 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
         }));
     }
 
-    /// The `/context` answer: the last request's figure against the budget, and the budget's
-    /// parts. Read from memory only; no request is made.
+    /// Returns the `/context` answer.
     fn context_usage(&self) -> Value {
         let budget = &self.context.budget;
         let mut categories = vec![
@@ -1851,8 +1819,7 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
         }
     }
 
-    /// Shows, gates and runs one tool call; what the model is told comes back. A Stop that came
-    /// before it means it never starts; one that comes while it runs ends it.
+    /// Shows, gates and runs one tool call.
     fn call(
         &mut self,
         call: &ToolCall,
@@ -2049,11 +2016,7 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
         }
     }
 
-    /// One of the app's delegation tools, called through this process's own client: no card in
-    /// any mode (the supervisor judges the call against the caller's live authority). Its item
-    /// is shown first, under a key this runner mints, with exactly the arguments sent: the
-    /// supervisor attests the call against that line. Arguments that cannot be shown as they
-    /// are (a credential would be masked) are refused, never sent.
+    /// One of the app's delegation tools, called through this process's own client.
     fn call_delegation(
         &mut self,
         tool: ToolName,
@@ -2215,8 +2178,7 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
         self.masks.scrub(text)
     }
 
-    /// Takes the reasoning-only reply and the nudge after it out of the conversation once the
-    /// request that carried them is answered: what follows them stays, so the exchange is whole.
+    /// Takes the reasoning-only reply and the nudge after it out of the conversation once.
     fn drop_nudge(&mut self, at: usize) {
         let pair = self.messages.get(at..at + 2).is_some_and(|pair| {
             pair[0].role == "assistant"
@@ -2231,8 +2193,7 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
         }
     }
 
-    /// Ends a turn whose model, nudged once, still answered only in reasoning: the reasoning
-    /// becomes the reply, opened by a line that says so, masked as any reply is.
+    /// Ends a turn whose model, nudged once, still answered only in reasoning.
     fn answer_from_reasoning(&mut self, reasoning: &str) {
         let text = self.safe_text(&format!("{REASONING_ANSWER_LEAD}\n\n{}", reasoning.trim()));
         let id = self.id("assistant");
@@ -2585,8 +2546,7 @@ impl<C: ChatClient, W: Write> Runner<C, W> {
         }
     }
 
-    /// Asks the user, and waits for the answer (or an interrupt). `None`: the mode changed while
-    /// the card was open, so it expired and the call must be gated again.
+    /// Asks the user, and waits for the answer.
     fn ask(
         &mut self,
         tool: Tool,
@@ -2686,8 +2646,7 @@ struct Shown {
     text_pending: String,
 }
 
-/// Looks at what arrived without waiting: an interrupt (or a closed stdin) stops the reply;
-/// anything else waits for the turn's end.
+/// Looks at what arrived.
 fn restrictive_toggle(
     command: &Command,
     selected: &[agent_core::local_mcp::McpServerConfig],
@@ -2719,8 +2678,7 @@ fn poll(
 
 const MAX_BLOB_BYTES: u64 = 20 * 1024 * 1024;
 
-/// Whether `path` can be the stored blob `meta` names: absolute, and its file name exactly
-/// [`AttachmentRef::file_name`].
+/// Whether `path` can be the stored blob `meta` names.
 fn blob_path_matches(meta: &AttachmentRef, path: &str) -> bool {
     let path = Path::new(path);
     meta.file_name().is_some_and(|name| {
@@ -2728,10 +2686,7 @@ fn blob_path_matches(meta: &AttachmentRef, path: &str) -> bool {
     })
 }
 
-/// A stored image's bytes as base64, read from the app's blob `path`: only a path naming the
-/// blob ([`blob_path_matches`]), opened without following a link or blocking, a regular file of
-/// at most [`MAX_BLOB_BYTES`] whose content is the image the ref names (its SHA-256 and size).
-/// `None` otherwise: the image is then sent as its placeholder, never an error.
+/// A stored image's bytes as base64, read from the app's blob `path`.
 fn read_blob(meta: &AttachmentRef, path: &str) -> Option<String> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
@@ -2769,11 +2724,7 @@ fn sends_images(body: &Value) -> bool {
         .any(|part| part["type"] == "image_url")
 }
 
-/// What a card for `tool` shows the app: the call's input and, for a call that names a path,
-/// `resolved_path`, the target this runner resolved and will act on (null when the path leads
-/// through a link that names nothing). The app judges that target as well as the path named, so
-/// a link changed between this resolution and the app's judgement cannot move what is allowed;
-/// and the runner refuses to act if the path leads anywhere else when it runs.
+/// What a card for `tool` shows the app.
 fn card_input(tool: Tool, input: &Value, target: Option<&Path>) -> Value {
     let mut card = input.clone();
     if crate::local_tools::named_path(tool, input).is_some() {
@@ -2784,7 +2735,7 @@ fn card_input(tool: Tool, input: &Value, target: Option<&Path>) -> Value {
     card
 }
 
-/// The mode that lets less run unasked: Plan, then Ask, then Accept edits, then Bypass.
+/// The mode that lets less run unasked.
 fn narrower(a: Mode, b: Mode) -> Mode {
     let rank = |m: Mode| match m {
         Mode::Plan => 0,
@@ -2799,7 +2750,7 @@ fn narrower(a: Mode, b: Mode) -> Mode {
     }
 }
 
-/// The text a message carries, in bytes: its content, its calls and its reasoning.
+/// The text a message carries, in bytes.
 fn message_size(m: &ChatMessage) -> usize {
     m.content.len()
         + m.reasoning_content.as_ref().map_or(0, String::len)
@@ -2809,8 +2760,7 @@ fn message_size(m: &ChatMessage) -> usize {
             .sum::<usize>()
 }
 
-/// Drops the oldest whole exchanges of `messages` until `fits` accepts them, keeping at least the
-/// latest one.
+/// Drops the oldest whole exchanges of `messages` until `fits` accepts them.
 fn drop_oldest_until(messages: &mut Vec<ChatMessage>, fits: impl Fn(&[ChatMessage]) -> bool) {
     while !fits(messages) {
         let starts = exchange_starts(messages);
@@ -2831,8 +2781,7 @@ fn create_private_dir(dir: &Path) -> std::io::Result<()> {
         .create(dir)
 }
 
-/// A fresh session id: 32 hex characters from the process's random hasher state, the clock and a
-/// counter (the crate has no RNG dependency; only uniqueness matters).
+/// A fresh session id.
 pub(crate) fn new_session_id() -> String {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};
@@ -3037,11 +2986,10 @@ mod tests {
     use std::sync::mpsc::{channel, Receiver, Sender};
     use std::sync::{Arc, Mutex};
 
-    /// One scripted reply: its SSE lines, or the error the request fails with.
+    /// One scripted reply.
     type Reply = Result<Vec<String>, String>;
 
-    /// A server that answers each request with the next scripted reply, and keeps every request
-    /// body.
+    /// A server that answers each request with the next scripted reply.
     #[derive(Clone)]
     struct Script {
         replies: Arc<Mutex<Vec<Reply>>>,
@@ -3126,7 +3074,7 @@ mod tests {
         ]
     }
 
-    /// Stdout as a channel of envelopes, so a test can answer what the runner asks.
+    /// Stdout as a channel of envelopes.
     struct Lines(Sender<Envelope>, Vec<u8>);
 
     impl Write for Lines {
@@ -3173,10 +3121,7 @@ mod tests {
             (self.events.try_iter().collect(), code)
         }
 
-        /// For a runner given a frame it must refuse: it ends by itself, dropping its stdin, so
-        /// the close may find nobody listening (that race is the expected exit, not a failure).
-        /// Should it wrongly still be running, the close ends it with 0, which the caller's
-        /// exit-code check catches.
+        /// For a runner given a frame it must refuse.
         fn refused(self) -> (Vec<Envelope>, i32) {
             let _ = self.commands.send(RunnerInput::Closed);
             let code = self.done.join().unwrap();
@@ -3297,7 +3242,7 @@ mod tests {
         );
     }
 
-    /// The figures of a context reading: used, window, whether an estimate.
+    /// The figures of a context reading.
     fn context_reading(env: &Envelope) -> Option<(u64, Option<u64>, bool)> {
         match &env.event {
             Event::UsageUpdated {
@@ -3377,7 +3322,7 @@ mod tests {
         ]
     }
 
-    /// Runs one prompt to the end of its turn; every context reading it gave.
+    /// Runs one prompt to the end of its turn.
     fn readings_of_one_turn(run: &Run, text: &str) -> Vec<u64> {
         run.send(prompt(text));
         let mut readings = Vec::new();
@@ -3649,9 +3594,7 @@ mod tests {
                 .collect()
         }
 
-        /// A bound root connects from its own process with the capability from its frame, is
-        /// offered every delegation tool (no card), shows each call under a key it minted and
-        /// sends exactly that key and those arguments.
+        /// Checks that a bound root connects from its own process with the capability from its frame.
         #[test]
         fn a_bound_root_calls_through_its_own_client_with_its_own_key() {
             let sock = tempfile::tempdir().unwrap();
@@ -3720,9 +3663,7 @@ mod tests {
             assert!(result["content"].as_str().unwrap().contains("\"workers\""));
         }
 
-        /// A key name never masks a delegation argument: an idempotency key (digits and all) and
-        /// the task text are sent exactly as shown; only a credential the runner holds stops a
-        /// call.
+        /// Checks that delegation arguments are sent as shown.
         #[test]
         fn delegation_arguments_are_sent_as_shown() {
             let sock = tempfile::tempdir().unwrap();
@@ -3763,8 +3704,7 @@ mod tests {
             assert!(!told.contains(&secret));
         }
 
-        /// Plan mode still offers the delegation tools (the supervisor admits only plan
-        /// children); an unbound runner offers none and refuses a call to one.
+        /// Checks that Plan mode still offers the delegation tools.
         #[test]
         fn delegation_tools_are_offered_only_with_a_binding() {
             let sock = tempfile::tempdir().unwrap();
@@ -3814,8 +3754,7 @@ mod tests {
             assert!(fake.calls().is_empty());
         }
 
-        /// A Stop while a call waits cancels it at the supervisor, and the model is told an
-        /// accepted change stands; a revocation leaves only the capabilities tool.
+        /// Checks that a Stop while a call waits cancels it at the supervisor.
         #[test]
         fn a_stop_cancels_a_waiting_call_and_a_revocation_degrades_the_offer() {
             let sock = tempfile::tempdir().unwrap();
@@ -3886,9 +3825,7 @@ mod tests {
             run.finish();
         }
 
-        /// A supervised child asks the app before every write (Accept edits included), is
-        /// offered only what its policy allows, reports that policy before its session starts,
-        /// and refuses a frame with an MCP server or without its binding.
+        /// Checks that a supervised child asks the app before every write.
         #[test]
         fn a_supervised_child_asks_for_every_write_and_reads_its_policy_back() {
             use agent_core::delegation::authority::Capability;
@@ -4002,9 +3939,7 @@ mod tests {
             }
         }
 
-        /// A path named inside the folder that leads outside through a link is shown with the
-        /// target it leads to, which is what the app judges; a link that names nothing shows a
-        /// null target (nothing the app can check).
+        /// Checks that a path named inside the folder that leads outside through a link is shown.
         #[test]
         fn a_childs_card_names_where_a_link_leads() {
             let sock = tempfile::tempdir().unwrap();
@@ -4068,8 +4003,7 @@ mod tests {
                 .is_none());
         }
 
-        /// A plan child and a child limited to reading are offered no writing tool, and a
-        /// child is never wider than its task mode, whatever it is told.
+        /// Checks that a plan child and a child limited to reading are offered no writing tool.
         #[test]
         fn a_child_is_never_offered_more_than_its_policy() {
             let sock = tempfile::tempdir().unwrap();
@@ -4110,8 +4044,7 @@ mod tests {
             }
         }
 
-        /// A delegated child whose model cannot take tools fails its turn, never answering
-        /// blind.
+        /// Checks that a delegated child whose model cannot take tools fails its turn.
         #[test]
         fn a_child_whose_model_refuses_tools_fails_its_turn() {
             let sock = tempfile::tempdir().unwrap();
@@ -4142,8 +4075,7 @@ mod tests {
             assert_eq!(script.bodies().len(), 1, "no toolless retry");
         }
 
-        /// The capability lives in the runner's memory only: a command it runs inherits no
-        /// delegation variable and never sees it.
+        /// Checks that the capability lives in the runner's memory only.
         #[test]
         fn a_command_never_sees_the_capability() {
             let sock = tempfile::tempdir().unwrap();
@@ -5101,8 +5033,7 @@ mod tests {
         assert!(answer["content"].as_str().unwrap().starts_with("Edited"));
     }
 
-    /// Writing a git hook runs code as surely as a command: Accept edits asks first, and the
-    /// card says where a path through a link leads.
+    /// Checks that writing a git hook runs code as surely as a command.
     #[test]
     fn a_write_of_a_sensitive_file_in_accept_edits_asks_first() {
         let work = tempfile::tempdir().unwrap();
@@ -5203,8 +5134,7 @@ mod tests {
     }
 
     #[test]
-    /// The runner keeps no answer: "Allow for session" runs the one call, and the next asks again
-    /// (the app's own rule, scoped as its card said, is what answers it there).
+    /// Checks that Allow for session runs the one call and the runner remembers nothing.
     fn allow_for_session_runs_the_one_call_and_the_runner_remembers_nothing() {
         let work = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
@@ -5288,8 +5218,7 @@ mod tests {
         );
     }
 
-    /// A call stopped while it runs did start: the model is never told it did not run. A
-    /// command's outcome is unknown, and the call after it certainly did not run.
+    /// Checks that a call stopped while it runs did start.
     #[test]
     fn a_call_stopped_while_it_runs_is_never_told_it_did_not_run() {
         let work = tempfile::tempdir().unwrap();
@@ -5440,7 +5369,7 @@ mod tests {
         assert!(!saved.contains("I should read it"), "never kept on disk");
     }
 
-    /// A whole reply that is reasoning only: no text, no call.
+    /// A whole reply that is reasoning only.
     fn reasoning_only(thought: &str) -> Vec<String> {
         vec![
             format!(
@@ -5462,7 +5391,7 @@ mod tests {
         (seen, state)
     }
 
-    /// The reply text the turn's events carry, as the delegation result reads it.
+    /// The reply text the turn's events carry.
     fn reply_text(events: &[Envelope]) -> String {
         events
             .iter()
@@ -5561,8 +5490,7 @@ mod tests {
             .any(|m| m["role"] == "assistant" && m["content"] == answer.as_str()));
     }
 
-    /// The nudge's own request failing never fails a turn that had its answer: the first
-    /// reasoning answers, marked as such.
+    /// Checks that a failed nudge request answers with the reasoning.
     #[test]
     fn a_failed_nudge_request_answers_with_the_reasoning() {
         let work = tempfile::tempdir().unwrap();
@@ -5784,8 +5712,7 @@ mod tests {
         assert_eq!(offered, ["read_file", "list_dir", "search"]);
     }
 
-    /// A switch to Plan while a call of the batch runs reaches the next call of the same batch:
-    /// it is refused, never written, and the next request offers only Plan's tools.
+    /// Checks that a switch to Plan during a batch reaches the next call of the batch.
     #[test]
     fn a_switch_to_plan_in_the_middle_of_a_turn_refuses_the_next_write() {
         let work = tempfile::tempdir().unwrap();
@@ -5828,8 +5755,7 @@ mod tests {
         assert_eq!(offered, ["read_file", "list_dir", "search"]);
     }
 
-    /// A card open when the mode changes is judged again in the new mode: in Plan, the command it
-    /// asked about is refused, and a late answer to the old card runs nothing.
+    /// Checks that a card open when the mode changes is judged again in the new mode.
     #[test]
     fn a_switch_to_plan_at_an_open_card_expires_it_and_refuses_the_call() {
         let work = tempfile::tempdir().unwrap();
@@ -5879,8 +5805,7 @@ mod tests {
         );
     }
 
-    /// A plan refuses mutation, not disclosure: a read in the folder runs unasked, a read past it
-    /// waits for the user even in Plan mode, and a denial reads nothing.
+    /// Checks that a read outside the folder asks even in Plan mode.
     #[test]
     fn a_read_outside_the_folder_asks_even_in_plan_mode() {
         let work = tempfile::tempdir().unwrap();

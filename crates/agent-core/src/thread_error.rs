@@ -2,7 +2,7 @@ use crate::event::{Event, TurnState};
 
 const MAX_REASON: usize = 160;
 
-/// Why a thread's work ended on an error, as far as its events say; the default is none.
+/// Why a thread's work ended on an error.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ErrorMark {
     pub turn: Option<String>,
@@ -36,8 +36,7 @@ impl ErrorMark {
         }
     }
 
-    /// What went wrong, as one plain, redacted line for a tooltip or a screen reader; `None`
-    /// when the thread is not marked.
+    /// What went wrong.
     pub fn reason(&self) -> Option<String> {
         let text = match (&self.turn, &self.exit) {
             (Some(error), _) if !error.trim().is_empty() => format!("Turn failed: {error}"),

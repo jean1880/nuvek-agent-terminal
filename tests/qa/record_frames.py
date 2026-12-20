@@ -67,9 +67,7 @@ def store(raw):
 
 
 def rescrub(paths):
-    """Re-apply the current drop and scrub rules to existing fixtures, in place. Recorder
-    fixtures ({seq, dir, frame} lines) are renumbered; any other JSONL (an agy transcript
-    excerpt) is scrubbed line by line. No agent is run."""
+    """Reapplies the drop and scrub rules to existing fixtures in place."""
     for path in paths:
         kept = []
         for line in Path(path).read_text().splitlines():

@@ -48,7 +48,7 @@ fn resolve_workspaces(
     configs
 }
 
-/// Bounded discovery data, frozen at the turn boundary. Never contains resolved environment.
+/// Bounded discovery data, frozen at the turn boundary.
 #[derive(Default)]
 pub struct Discovery {
     pub servers: Vec<ServerDiscovery>,
@@ -380,8 +380,7 @@ enum Request {
     },
 }
 
-/// One dedicated current-thread runtime per Local session. All cross-thread queues are
-/// bounded; the blocking runner polls its own commands while a discovery is outstanding.
+/// One dedicated current-thread runtime per Local session.
 pub struct Session {
     masks: process::Scrubber,
     tx: tokio::sync::mpsc::Sender<Request>,
@@ -479,7 +478,7 @@ impl Session {
             .map_err(|_| "MCP runtime is busy or unavailable.")?;
         Ok(receiver)
     }
-    /// Reads current state only. This never starts a configured server.
+    /// Reads current state only.
     pub fn status(&self) -> Result<std::sync::mpsc::Receiver<serde_json::Value>, String> {
         let (reply, receiver) = std::sync::mpsc::sync_channel(1);
         self.tx
@@ -487,7 +486,7 @@ impl Session {
             .map_err(|_| "MCP runtime is busy or unavailable.")?;
         Ok(receiver)
     }
-    /// Explicitly reconnect one enabled selected definition; never starts its siblings.
+    /// Explicitly reconnect one enabled selected definition.
     pub fn reconnect(
         &self,
         server_id: String,
@@ -512,9 +511,7 @@ impl Session {
     pub fn masks(&self) -> process::Scrubber {
         self.masks.clone()
     }
-    /// Low-level single request, for an already authorised frozen-registry entry. The Local
-    /// model loop checks authority and converts results before and after this call.
-    /// No MRTR follow-up, reconnect or replay is performed after an ambiguous outcome.
+    /// Low-level single request, for an already authorised frozen-registry entry.
     pub fn call_discovered(
         &self,
         server_id: String,

@@ -7,7 +7,7 @@ fn delivery(s: &Store, m: &MessageId) -> (String, Option<String>) {
     (row.delivery_state, row.recipient_run_id)
 }
 
-/// An instruction from `principal` to `child` under `policy`, accepted aimed at `target_run`.
+/// An instruction from `principal` to `child` under `policy`.
 fn send_with(
     s: &Store,
     principal: &WorkerId,
@@ -582,9 +582,7 @@ fn a_cancel_before_the_turn_opened_ends_the_run_before_its_dispatch_fails() {
         .any(|l| l.worker_id == child.as_str() && l.run_id.as_deref() == Some(run.as_str())));
 }
 
-/// A refused auto steer requeued, then `event` before its next turn: the accepted-again
-/// operation fails with the revocation and its message is cancelled; a retry replays the
-/// failure, never a success.
+/// Requeues a refused auto steer, then applies `event`.
 fn requeued_then(event: impl Fn(&WorkerId) -> RevocationEvent) {
     let f = fx();
     let op = spawn(&f.s, &f.root.worker, "k1");
@@ -672,8 +670,7 @@ fn a_requeued_steer_fails_with_a_reason_after_a_restart() {
     assert!(error.contains("restarted"), "{error}");
 }
 
-/// A requeued steer is reserved again with every check: its worker closed meanwhile (with no
-/// revocation seen yet), the reservation refuses it.
+/// Checks that a requeued steer is reserved again with every check.
 #[test]
 fn a_requeued_steer_is_reserved_again_with_the_closed_target_check() {
     let f = fx();
@@ -697,7 +694,7 @@ fn a_requeued_steer_is_reserved_again_with_the_closed_target_check() {
     assert_eq!(op_state(&f.s, &auto.operation), "failed");
 }
 
-/// A message pinned to a run is confirmed only in a run: never with none named.
+/// Checks that a message pinned to a run is confirmed only in a run.
 #[test]
 fn a_targeted_strict_message_is_never_confirmed_without_a_run() {
     let f = fx();
@@ -741,9 +738,7 @@ fn carried(s: &Store, op: &OperationId) -> Option<String> {
         .map(|e| e.to_string())
 }
 
-/// Only work that was current is carried to the new epoch, and the carried epoch goes once
-/// the operation leaves `accepted`, whichever way: reserved, failed directly, revoked,
-/// abandoned by a restart, or deleted.
+/// Checks that only work that was current is carried to the new epoch.
 #[test]
 fn a_carried_epoch_is_kept_only_for_current_work_and_dropped_whenever_it_leaves_accepted() {
     let f = fx();
@@ -858,8 +853,7 @@ fn a_carried_epoch_is_kept_only_for_current_work_and_dropped_whenever_it_leaves_
     assert_eq!(carried(&s, &kept.operation), None, "deleted");
 }
 
-/// A child's report is done once stored: a later exit of that child never turns it into a
-/// failure, and a retry replays its receipt.
+/// Checks that a child's report is done once stored.
 #[test]
 fn a_childs_report_is_done_at_acceptance_and_survives_its_exit() {
     let f = fx();
@@ -877,8 +871,7 @@ fn a_childs_report_is_done_at_acceptance_and_survives_its_exit() {
     assert_eq!(replayed["replayed"], json!(true));
 }
 
-/// Deleting a child's thread keeps its parent's spawn of it: a retry of that spawn is replayed,
-/// never run again.
+/// Checks that deleting a child's thread keeps its parent's spawn of it.
 #[test]
 fn a_spawn_outlives_the_child_it_started_and_its_retry_is_replayed() {
     let f = fx();
@@ -917,7 +910,7 @@ fn a_spawn_outlives_the_child_it_started_and_its_retry_is_replayed() {
     }
 }
 
-/// An accepted operation whose target was deleted is never reserved: it fails as closed.
+/// Checks that an accepted operation whose target was deleted.
 #[test]
 fn an_operation_whose_target_was_deleted_fails_as_closed() {
     let f = fx();
@@ -961,7 +954,7 @@ fn an_operation_whose_target_was_deleted_fails_as_closed() {
     assert_eq!(op_state(&f.s, &queued.operation), "failed");
 }
 
-/// A worker whose run cannot be read is never taken for one with no run: the delete is refused.
+/// Checks that a worker whose run cannot be read.
 #[test]
 fn an_unreadable_run_refuses_the_delete() {
     let f = fx();
@@ -981,9 +974,7 @@ fn an_unreadable_run_refuses_the_delete() {
     assert!(f.s.delegation_worker(worker.as_str()).expect("q").is_some());
 }
 
-/// A peer send between siblings is accepted as a dispatched delivery (never complete_now),
-/// requeues on steer refusal, and is cancelled when either the recipient or the sender is
-/// closed or revoked.
+/// Checks that a peer send between siblings is accepted as a dispatched delivery.
 #[test]
 fn peer_send_store_lifecycle_and_revocation_on_either_side() {
     let f = fx();
@@ -1034,9 +1025,7 @@ fn peer_send_store_lifecycle_and_revocation_on_either_side() {
     assert_eq!(delivery(&f.s, &cb_msg).0, "cancelled");
 }
 
-/// A grandchild sending to its non-root grandparent is a `Peer` dispatched delivery (not
-/// `ChildToParent` mailbox data): `is_dispatched_delivery` matches it for steer requeue and
-/// revocation cancellation.
+/// Checks that a grandchild sending to its non-root grandparent is a `Peer` dispatched delivery.
 #[test]
 fn grandchild_to_non_root_grandparent_is_a_dispatched_delivery() {
     let f = fx();

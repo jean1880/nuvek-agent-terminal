@@ -4,8 +4,7 @@ use gtk4::subclass::prelude::ObjectSubclassIsExt;
 
 use crate::window::AgentTerminalWindow;
 
-/// A registered, non-unique application, with `XDG_CONFIG_HOME` on a temporary folder that
-/// outlives it. Fields drop in order: the hold, the application, then the folder.
+/// A registered, non-unique application.
 pub(crate) struct TestApp {
     _hold: Option<gtk4::gio::ApplicationHoldGuard>,
     app: adw::Application,
@@ -13,7 +12,7 @@ pub(crate) struct TestApp {
 }
 
 impl TestApp {
-    /// The temporary config home.
+    /// Returns the temporary config home.
     pub(crate) fn config_dir(&self) -> &std::path::Path {
         self.config.path()
     }
@@ -27,8 +26,7 @@ impl std::ops::Deref for TestApp {
     }
 }
 
-/// The application `id`, registered, held when `hold` (so its windows' lifecycle does not
-/// depend on how many are open).
+/// The application `id`, registered, held when `hold`.
 pub(crate) fn test_app(id: &str, hold: bool) -> TestApp {
     let config = tempfile::tempdir().unwrap();
     std::env::set_var("XDG_CONFIG_HOME", config.path());
@@ -44,8 +42,7 @@ pub(crate) fn test_app(id: &str, hold: bool) -> TestApp {
     }
 }
 
-/// The button under `root` that reads `label`, as its own label or a label inside it (an
-/// AlertDialog's response buttons hold theirs in a child).
+/// The button under `root` that reads `label`.
 pub(crate) fn button_labelled(root: &gtk4::Widget, label: &str) -> Option<gtk4::Button> {
     crate::testutil::descendants(root)
         .into_iter()
@@ -61,7 +58,7 @@ pub(crate) fn button_labelled(root: &gtk4::Widget, label: &str) -> Option<gtk4::
         })
 }
 
-/// A new window of `app`, once its tab view exists (at most 5 s of `ctx`).
+/// A new window of `app`, once its tab view exists.
 pub(crate) fn test_window(app: &adw::Application, ctx: &glib::MainContext) -> AgentTerminalWindow {
     let window = AgentTerminalWindow::new(app);
     assert!(crate::testutil::pump_until(ctx, 5, || window

@@ -7,23 +7,19 @@ use crate::agent_proc::AgentEnv;
 
 const MAX_WARNING: usize = 600;
 
-/// The folders the Codex child sees, as far as they can be known. `None` is "cannot tell":
-/// no session grant is offered then.
+/// The folders the Codex child sees.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ChildHomes {
     pub home: Option<PathBuf>,
     pub codex: Option<PathBuf>,
 }
 
-/// `path` when it names one place as written ([`agent_core::codex::is_plain_absolute`]).
+/// Returns `path` when it names one place as written.
 fn plain_absolute(path: PathBuf) -> Option<PathBuf> {
     agent_core::codex::is_plain_absolute(&path).then_some(path)
 }
 
-/// `HOME` and `CODEX_HOME` as the Codex child sees them, through the one resolver the rules
-/// lane uses too ([`crate::codex_home`]): `inherited` is the app's own environment, `env` the
-/// thread's (its profile's variables and what `clear_env` removes). A relative value, or one
-/// with `.` or `..`, is unknown; `CODEX_HOME` unset is `$HOME/.codex`.
+/// Returns `HOME` and `CODEX_HOME` as the Codex child sees them.
 pub(super) fn child_homes(env: &AgentEnv, inherited: Vec<(String, String)>) -> ChildHomes {
     let child = crate::codex_home::child_env(&crate::codex_home::Inputs {
         inherited,
@@ -38,8 +34,7 @@ pub(super) fn child_homes(env: &AgentEnv, inherited: Vec<(String, String)>) -> C
     ChildHomes { home, codex }
 }
 
-/// What a card is judged against: the card's `input` (the adapter's shape) and the thread as
-/// it is now.
+/// What a card is judged against.
 #[derive(Debug, Clone)]
 pub(super) struct Check {
     pub input: Value,
@@ -49,8 +44,7 @@ pub(super) struct Check {
     pub granted: Vec<PathBuf>,
 }
 
-/// What [`judge`] decided for one card. Two verdicts for the same card compare equal only if
-/// nothing a grant depends on moved in between (see the answer-time re-check).
+/// What [`judge`] decided for one card.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(super) struct Verdict {
     pub session_allowed: bool,
@@ -61,9 +55,7 @@ pub(super) struct Verdict {
     pub writes: Vec<PathBuf>,
 }
 
-/// `path` with every symlink resolved: the nearest existing ancestor is canonicalised and the
-/// missing rest appended. `None` when that fails for any reason but "not found", or when a
-/// component exists but cannot be followed (a dangling or looping link).
+/// Returns `path` with every symlink resolved.
 pub(super) fn real(path: &Path) -> Option<PathBuf> {
     let mut existing = path.to_path_buf();
     let mut rest: Vec<OsString> = Vec::new();
@@ -85,15 +77,14 @@ pub(super) fn real(path: &Path) -> Option<PathBuf> {
     }
 }
 
-/// The folder an absolute glob starts from: everything up to the last `/` before its first
-/// wildcard.
+/// The folder an absolute glob starts.
 fn glob_base(pattern: &str) -> PathBuf {
     let fixed = &pattern[..pattern.find(['*', '?', '[', '{']).unwrap_or(pattern.len())];
     let dir = fixed.rfind('/').map_or("/", |i| &fixed[..=i]);
     PathBuf::from(if dir.is_empty() { "/" } else { dir })
 }
 
-/// The literal (wildcard-free) segments of a glob, as one path, for the sensitive-name check.
+/// The literal segments of a glob.
 fn glob_literals(pattern: &str) -> PathBuf {
     let mut out = PathBuf::from("/");
     for segment in pattern.split('/') {
@@ -104,8 +95,7 @@ fn glob_literals(pattern: &str) -> PathBuf {
     out
 }
 
-/// Collects what withholds Allow for session: `danger` (places too broad or sensitive to grant
-/// even once without a warning) and `scope` (places a session grant is not given for).
+/// Collects what withholds Allow for session.
 #[derive(Default)]
 struct Findings {
     danger: Vec<String>,
@@ -120,9 +110,7 @@ const SETTINGS_WARNING: &str = "This includes the project's own settings and his
 
 const MAX_LISTED: usize = 10_000;
 
-/// Whether `dir`'s own entries include a name the sensitive list holds (`.git`, `.github`,
-/// agent instruction files, tool configs) or an `.env` file. `None` when it cannot be listed in
-/// full.
+/// Whether `dir`'s own entries include a name the sensitive list holds or an `.env`.
 fn holds_settings(dir: &Path) -> Option<bool> {
     let mut listed = 0;
     for entry in std::fs::read_dir(dir).ok()? {
@@ -192,10 +180,7 @@ const RENAME_NOTE: &str =
     "Codex could rename this place later, so it is allowed for this turn only.";
 const LINKED_NOTE: &str = "This file has other names elsewhere on disk.";
 
-/// Where the card's own write entries would let Codex write, judged before any target (Codex
-/// peer check): a literal path or the project covers itself (as written and as resolved), a
-/// write glob covers the folder it starts from, a special place covers its folder. A special
-/// place with no known folder covers everything (`true`).
+/// Where the card's own write entries would let Codex write, judged before any target.
 fn card_writes(entries: &[Value]) -> (Vec<PathBuf>, bool) {
     let mut covered = Vec::new();
     for entry in entries {
@@ -232,8 +217,7 @@ pub(super) fn judge(input: &Value, workspace: &Path, homes: &ChildHomes) -> Verd
     })
 }
 
-/// Judges a card. Blocking: it reads the filesystem, in the app's own mount namespace, which is
-/// assumed to be the one Codex sees (both run as the same user on the same machine).
+/// Judges a card.
 pub(super) fn judge_check(check: &Check) -> Verdict {
     let mut f = Findings::default();
     let entries = check
@@ -462,7 +446,7 @@ mod tests {
         assert!(v.session_allowed, "network only");
     }
 
-    /// Red-team #382: a link inside the project that leads to `~/.ssh` is judged where it leads.
+    /// Checks that a symlink is judged by where it leads and shown resolved.
     #[test]
     fn a_symlink_is_judged_by_where_it_leads_and_shown_resolved() {
         let (_dir, home, project) = tree();
@@ -495,7 +479,7 @@ mod tests {
             .is_some_and(|w| w.contains("could not be checked")));
     }
 
-    /// Red-team #384, Codex peer #3/#8: only literal, contained targets get a session grant.
+    /// Checks that globs, specials and folders outside the project are turn-only.
     #[test]
     fn globs_specials_and_folders_outside_the_project_are_turn_only() {
         let (_dir, home, project) = tree();
@@ -580,8 +564,7 @@ mod tests {
         assert!(judge(&one("deny", path(Path::new("/"))), &project, &h).session_allowed);
     }
 
-    /// A folder grant takes in everything below it: the project root, or any folder whose own
-    /// entries hold its settings or history, is for this turn only.
+    /// Checks that a folder grant takes in everything below it.
     #[test]
     fn folders_holding_the_projects_settings_are_turn_only() {
         let (_dir, home, project) = tree();
@@ -636,7 +619,7 @@ mod tests {
         }
     }
 
-    /// Codex peer #4, red-team #391: the child's environment decides, not the app's.
+    /// Checks that the child's home and Codex home are resolved like its environment.
     #[test]
     fn the_childs_home_and_codex_home_are_resolved_like_its_environment() {
         let env = |pairs: &[(&str, &str)], unset: &[&str]| AgentEnv {
@@ -706,7 +689,7 @@ mod tests {
         }
     }
 
-    /// Red-team #400: a hard-linked file names the same data as another path.
+    /// Checks that a hard-linked file is turn-only.
     #[test]
     fn a_hard_linked_file_is_turn_only() {
         let (_dir, home, project) = tree();
@@ -724,9 +707,7 @@ mod tests {
         );
     }
 
-    /// Red-team #399: Codex re-resolves a granted name on every later command, so a name in a
-    /// folder Codex may write (Accept edits in the project, or an earlier session grant) could
-    /// be swapped for a link later.
+    /// Checks that a name Codex could rename is turn-only.
     #[test]
     fn a_name_codex_could_rename_is_turn_only() {
         let (_dir, home, project) = tree();
@@ -751,7 +732,7 @@ mod tests {
         assert!(judge_check(&network).session_allowed);
     }
 
-    /// A literal path that leads elsewhere is granted by where it leads.
+    /// Checks that a literal path that leads elsewhere is granted by where it leads.
     #[test]
     fn a_path_through_a_link_is_renamed_to_where_it_leads() {
         let (_dir, home, project) = tree();
@@ -772,8 +753,7 @@ mod tests {
         assert_eq!(v.writes, [real_x]);
     }
 
-    /// A folder's link count changes with its sub-folders: it is not part of the verdict, so a
-    /// sub-folder made in a granted folder does not count as the place changing.
+    /// Checks that a folder's link count changes with its sub-folders.
     #[test]
     fn a_new_sub_folder_does_not_change_a_folders_verdict() {
         let (_dir, home, project) = tree();
@@ -787,8 +767,7 @@ mod tests {
         assert!(matches!(before.marks[0], Some((_, _, 0))));
     }
 
-    /// Codex peer check: a write on the same card lets Codex replace the names below it, so
-    /// those names are turn-only even in Ask mode with no earlier grant.
+    /// Checks that a write on the same card makes the names below it turn-only.
     #[test]
     fn a_write_on_the_same_card_makes_the_names_below_it_turn_only() {
         let (_dir, home, project) = tree();

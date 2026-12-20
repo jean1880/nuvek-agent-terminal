@@ -25,7 +25,7 @@ const JPEG_QUALITY: u8 = 85;
 const TEMP_PREFIX: &str = ".attach-";
 const TEMP_SUFFIX: &str = ".tmp";
 
-/// Why an image was not taken. Its text is shown to the user as is.
+/// Why an image was not taken.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AttachError {
     NotAnImage,
@@ -66,7 +66,7 @@ impl From<ImageError> for AttachError {
     }
 }
 
-/// A normalised image: its ref and the bytes to store.
+/// A normalised image.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Normalised {
     pub meta: AttachmentRef,
@@ -108,9 +108,7 @@ impl Drop for DecodeSlot {
     }
 }
 
-/// Reads `input` as an image, scales it to fit [`MAX_EDGE`] and encodes it again (PNG, or JPEG
-/// when the PNG is over [`MAX_PNG_BYTES`]). `name` is the original file name, kept redacted and
-/// reduced to its last component; `origin` says who put the image in the thread.
+/// Reads `input` as an image, scales it to fit [`MAX_EDGE`] and encodes it again.
 pub fn normalise(
     input: &[u8],
     name: Option<&str>,
@@ -130,9 +128,7 @@ pub fn normalise(
     finish(decode(input, format)?, name, origin)
 }
 
-/// [`normalise`] for pixels the app already holds decoded (a pasted or dropped image): `rgba` is
-/// `width`×`height` RGBA, rows packed. Nothing is decoded, so the encoded-size cap does not
-/// apply; the side cap does.
+/// [`normalise`] for pixels the app already holds decoded.
 pub fn normalise_rgba(
     width: u32,
     height: u32,
@@ -174,8 +170,7 @@ fn finish(
     })
 }
 
-/// Decodes the first frame under the limits, upright (an EXIF orientation is applied, since the
-/// tag itself does not survive).
+/// Decodes the first frame under the limits, upright.
 fn decode(input: &[u8], format: ImageFormat) -> Result<DynamicImage, AttachError> {
     let mut limits = Limits::default();
     limits.max_image_width = Some(MAX_SIDE);
@@ -195,9 +190,7 @@ fn decode(input: &[u8], format: ImageFormat) -> Result<DynamicImage, AttachError
     Ok(image)
 }
 
-/// A small copy of a stored image's `bytes` to draw as a tile: its width, height and straight
-/// RGBA, decoded under the same limits. Its short side is at most `edge` (so it still fills a
-/// square tile that size), its long side at most four times that; never enlarged.
+/// A small copy of a stored image's `bytes` to draw as a tile.
 pub fn thumbnail(bytes: &[u8], edge: u32) -> Result<(u32, u32, Vec<u8>), AttachError> {
     let format = image::guess_format(bytes).map_err(|_| AttachError::NotAnImage)?;
     let _slot = DecodeSlot::take();
@@ -216,9 +209,7 @@ pub fn thumbnail(bytes: &[u8], edge: u32) -> Result<(u32, u32, Vec<u8>), AttachE
     Ok((small.width(), small.height(), small.into_rgba8().into_raw()))
 }
 
-/// Scales `image` down so its long edge is at most [`MAX_EDGE`], keeping its aspect. A very
-/// large image is first averaged down to twice that (cheap, and no large float buffer), then
-/// filtered to size.
+/// Scales `image` down so its long edge is at most [`MAX_EDGE`], keeping its aspect.
 fn fit(image: DynamicImage) -> DynamicImage {
     let long = image.width().max(image.height());
     if long <= MAX_EDGE {
@@ -232,7 +223,7 @@ fn fit(image: DynamicImage) -> DynamicImage {
     image.resize(MAX_EDGE, MAX_EDGE, FilterType::Lanczos3)
 }
 
-/// The stored bytes and their type: PNG when it fits [`MAX_PNG_BYTES`], else JPEG on white.
+/// The stored bytes and their type.
 fn encode(image: DynamicImage) -> Result<(Vec<u8>, &'static str), AttachError> {
     let image = match image {
         DynamicImage::ImageLuma8(_)
@@ -261,7 +252,7 @@ fn encode(image: DynamicImage) -> Result<(Vec<u8>, &'static str), AttachError> {
     Ok((jpeg, "image/jpeg"))
 }
 
-/// `image` composited onto white: JPEG has no alpha.
+/// Composites `image` onto white.
 fn on_white(image: &DynamicImage) -> RgbImage {
     let rgba = image.to_rgba8();
     RgbImage::from_fn(rgba.width(), rgba.height(), |x, y| {
@@ -272,8 +263,7 @@ fn on_white(image: &DynamicImage) -> RgbImage {
     })
 }
 
-/// The name kept for an image: the last component of `name`, redacted, without control
-/// characters; `None` when nothing is left.
+/// The name kept for an image.
 fn display_name(name: &str) -> Option<String> {
     let last = name.rsplit('/').next().unwrap_or("");
     let redacted = agent_core::redact::redact(last);
@@ -288,7 +278,7 @@ fn display_name(name: &str) -> Option<String> {
     (!clean.is_empty() && clean != "." && clean != "..").then(|| clean.to_owned())
 }
 
-/// Lowercase hex SHA-256 of `bytes`: an attachment's id.
+/// Lowercase hex SHA-256 of `bytes`.
 pub fn hex_sha256(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
@@ -296,7 +286,7 @@ pub fn hex_sha256(bytes: &[u8]) -> String {
         .collect()
 }
 
-/// Whether `name` is one of the store's blobs: `<64 hex>.png` or `<64 hex>.jpg`. The id, if so.
+/// Whether `name` is one of the store's blobs.
 fn blob_id(name: &str) -> Option<&str> {
     let (id, ext) = name.split_once('.')?;
     (AttachmentRef::valid_id(id) && matches!(ext, "png" | "jpg")).then_some(id)
@@ -321,9 +311,7 @@ pub struct BlobStore {
 }
 
 impl BlobStore {
-    /// `$XDG_DATA_HOME/agent-terminal/attachments`, falling back to
-    /// `~/.local/share/agent-terminal/attachments`, from this process's environment. `None` with
-    /// no usable home.
+    /// Returns the default folder of stored attachments.
     pub fn default_location() -> Option<PathBuf> {
         Self::location_for(
             std::env::var("XDG_DATA_HOME").ok().as_deref(),
@@ -331,9 +319,7 @@ impl BlobStore {
         )
     }
 
-    /// [`BlobStore::default_location`] for the given values, so tests never read the real home.
-    /// Like the thread store, only an absolute `xdg_data_home` counts (empty and relative values
-    /// are ignored, as the XDG spec requires).
+    /// Returns the default location for the given values.
     pub fn location_for(xdg_data_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
         let base = match xdg_data_home.filter(|v| Path::new(v).is_absolute()) {
             Some(xdg) => PathBuf::from(xdg),
@@ -350,8 +336,7 @@ impl BlobStore {
         &self.dir
     }
 
-    /// Creates the folder (`0700`) when missing and checks it is a real folder owned by this
-    /// user, never a link; an existing one is narrowed to `0700`.
+    /// Creates the folder when missing and checks it is a real folder owned by this user.
     fn ensure_dir(&self) -> io::Result<()> {
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -365,7 +350,7 @@ impl BlobStore {
         Ok(())
     }
 
-    /// Refuses a folder that is a link, not a folder, or owned by someone else.
+    /// Refuses a folder that is a link.
     fn check_dir(&self) -> io::Result<()> {
         let meta = std::fs::symlink_metadata(&self.dir)?;
         if meta.file_type().is_symlink() || !meta.is_dir() {
@@ -386,10 +371,7 @@ impl BlobStore {
         Ok(())
     }
 
-    /// Stores `n` as `<id>.<ext>`: written to a new private temp file, synced, then renamed into
-    /// place, over any blob already there: the new copy is the one known to match the id, and its
-    /// time starts the sweep's grace over (it judges a blob by when it was last written, and a
-    /// message holding it may not be stored yet).
+    /// Stores `n` as `<id>.<ext>`.
     pub fn put(&self, n: &Normalised) -> io::Result<PathBuf> {
         let target = self.path_of(&n.meta).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "not a stored image type")
@@ -430,13 +412,12 @@ impl BlobStore {
         result.map(|()| target)
     }
 
-    /// Where `r` is stored; `None` when it is not a ref the store wrote.
+    /// Where `r` is stored.
     pub fn path_of(&self, r: &AttachmentRef) -> Option<PathBuf> {
         r.file_name().map(|name| self.dir.join(name))
     }
 
-    /// The stored bytes of `r`, checked against its id. A link, a non-regular file, one over
-    /// [`MAX_INPUT_BYTES`] or one whose hash differs is an error.
+    /// The stored bytes of `r`, checked against its id.
     pub fn read(&self, r: &AttachmentRef) -> io::Result<Vec<u8>> {
         let path = self
             .path_of(r)
@@ -452,7 +433,7 @@ impl BlobStore {
         Ok(bytes)
     }
 
-    /// `r` ready to hand to an adapter: its checked bytes as base64, and its path.
+    /// Returns `r` ready to hand to an adapter.
     pub fn prompt_attachment(&self, r: &AttachmentRef) -> io::Result<PromptAttachment> {
         use base64::Engine as _;
         let bytes = self.read(r)?;
@@ -466,8 +447,7 @@ impl BlobStore {
         })
     }
 
-    /// Reads a file the user chose (a link is followed: the user picked it), normalises it under
-    /// its file name and stores it. Never for a path an agent supplied.
+    /// Reads a file the user chose, normalises it under its file name and stores it.
     pub fn ingest_path(&self, path: &Path, origin: Origin) -> Result<Normalised, AttachError> {
         let bytes = read_regular(path, 0).map_err(|e| match e.kind() {
             io::ErrorKind::FileTooLarge => AttachError::TooLarge,
@@ -490,7 +470,7 @@ impl BlobStore {
         Ok(n)
     }
 
-    /// [`normalise_rgba`] then [`Self::put`]: an image the app holds as pixels.
+    /// Normalises RGBA pixels and stores them.
     pub fn ingest_rgba(
         &self,
         width: u32,
@@ -505,9 +485,7 @@ impl BlobStore {
         Ok(n)
     }
 
-    /// Removes every blob not in `referenced` (ids) and older than `grace`, and this module's
-    /// temp files older than `grace`. Only names the store writes are looked at, only regular
-    /// files (never a link, never a folder), and only in the folder itself.
+    /// Removes every blob not in `referenced` and older than `grace`.
     pub fn sweep(&self, referenced: &HashSet<String>, grace: Duration) -> io::Result<SweepReport> {
         let mut report = SweepReport::default();
         match self.check_dir() {
@@ -553,14 +531,13 @@ impl BlobStore {
     }
 }
 
-/// `bytes` as standard base64 (what Claude's image blocks and a `data:` URL carry).
+/// Encodes `bytes` as standard base64.
 pub fn to_base64(bytes: &[u8]) -> String {
     use base64::Engine as _;
     base64::engine::general_purpose::STANDARD.encode(bytes)
 }
 
-/// Standard base64 back to bytes, refusing anything that would decode past
-/// [`MAX_INPUT_BYTES`] before decoding it.
+/// Decodes standard base64 into bytes.
 pub fn from_base64(text: &str) -> Result<Vec<u8>, String> {
     use base64::Engine as _;
     let text = text.trim();
@@ -572,9 +549,7 @@ pub fn from_base64(text: &str) -> Result<Vec<u8>, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Writes a copy of `r`'s checked `bytes` as `dir/<name>` for another app to open (`0700` folder,
-/// `0600` file, never through a link), so it can never change the stored blob. The name is the
-/// image's own (reduced to a file name) or its id, with the stored extension. Returns the path.
+/// Writes a copy of `r`'s checked `bytes` as `dir/<name>` for another app to open.
 pub fn write_private_copy(dir: &Path, r: &AttachmentRef, bytes: &[u8]) -> io::Result<PathBuf> {
     if hex_sha256(bytes) != r.id {
         return Err(io::Error::new(
@@ -619,8 +594,7 @@ pub fn write_private_copy(dir: &Path, r: &AttachmentRef, bytes: &[u8]) -> io::Re
     Ok(path)
 }
 
-/// Removes the regular files [`write_private_copy`] left in `dir`, then `dir` if it is empty.
-/// Never follows a link, never recurses.
+/// Removes the regular files [`write_private_copy`] left in `dir`.
 pub fn remove_private_copies(dir: &Path) {
     let Ok(meta) = std::fs::symlink_metadata(dir) else {
         return;
@@ -639,9 +613,7 @@ pub fn remove_private_copies(dir: &Path) {
     let _ = std::fs::remove_dir(dir);
 }
 
-/// Reads `path` whole when it is a regular file of at most [`MAX_INPUT_BYTES`], opened without
-/// blocking (a FIFO never stalls the read) and with `flags` added. Over the cap is
-/// `ErrorKind::FileTooLarge`.
+/// Reads `path` whole when it is a regular file of at most [`MAX_INPUT_BYTES`], opened.
 fn read_regular(path: &Path, flags: libc::c_int) -> io::Result<Vec<u8>> {
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -682,7 +654,7 @@ mod tests {
         out
     }
 
-    /// Pseudo-random bytes (an LCG): an image that compresses badly.
+    /// Returns a noisy PNG of the given size.
     fn noise_png(w: u32, h: u32) -> Vec<u8> {
         let mut s: u32 = 0x1234_5678;
         let img = RgbaImage::from_fn(w, h, |_, _| {
@@ -722,7 +694,7 @@ mod tests {
         c
     }
 
-    /// A PNG whose header claims `w`×`h`: decoding must refuse it before allocating.
+    /// A PNG whose header claims `w`×`h`.
     fn png_claiming(w: u32, h: u32) -> Vec<u8> {
         let mut ihdr = w.to_be_bytes().to_vec();
         ihdr.extend_from_slice(&h.to_be_bytes());
@@ -813,8 +785,7 @@ mod tests {
         assert_eq!(small.meta.name, None);
     }
 
-    /// Pixels the app already holds (a paste) are fitted and encoded with no encoded-size cap;
-    /// a mismatched buffer and an over-wide image are refused.
+    /// Checks that pixels the app already holds are fitted and encoded with no encoded-size cap.
     #[test]
     fn pasted_pixels_are_fitted_and_encoded_without_a_file_cap() {
         let rgba = vec![200u8; 4096 * 1024 * 4];

@@ -22,14 +22,12 @@ thread_local! {
     static STYLE_LOADED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Loads the stylesheet once per process (above the brand CSS, like the chat view's).
+/// Loads the stylesheet once per process.
 fn load_style() {
     crate::style::install_once(&STYLE_LOADED, STYLE);
 }
 
-/// The splash: the app icon bubbling up, its cursor dots popping in and bouncing, the app's
-/// name folding down beneath it, and `status` (what it is waiting for), which fades in only once
-/// the wait is long enough to read it. The choreography is in `loading.css`.
+/// Builds the splash.
 pub(super) fn splash(status: &str) -> gtk4::Widget {
     load_style();
     let root = Box::builder()
@@ -82,9 +80,7 @@ pub(super) fn splash(status: &str) -> gtk4::Widget {
     clipped(&root)
 }
 
-/// `child` in a frame that asks for no size of its own: a placeholder must never be what holds
-/// the window open (or pushes the header out of it). In a window smaller than the placeholder's
-/// layout, it is clipped. It never scrolls: it is not interactive.
+/// Wraps `child` in a frame that asks for no size of its own.
 fn clipped(child: &impl IsA<gtk4::Widget>) -> gtk4::Widget {
     gtk4::ScrolledWindow::builder()
         .hscrollbar_policy(gtk4::PolicyType::External)
@@ -97,8 +93,7 @@ fn clipped(child: &impl IsA<gtk4::Widget>) -> gtk4::Widget {
         .upcast()
 }
 
-/// One skeleton block. `delay` (0–3) staggers its pulse, so the blocks shimmer as a wave down
-/// the page rather than blinking together.
+/// One skeleton block.
 fn bone(width: i32, height: i32, delay: u8) -> Box {
     Box::builder()
         .width_request(width)
@@ -108,8 +103,7 @@ fn bone(width: i32, height: i32, delay: u8) -> Box {
         .build()
 }
 
-/// A line of text: fills the row, short of its end by `short_by` px, so it reads as a ragged
-/// paragraph at any width instead of a fixed bar that overflows a narrow window.
+/// Builds a skeleton line of text.
 fn text_line(height: i32, short_by: i32, delay: u8) -> Box {
     let line = bone(-1, height, delay);
     line.set_hexpand(true);
@@ -117,8 +111,7 @@ fn text_line(height: i32, short_by: i32, delay: u8) -> Box {
     line
 }
 
-/// The sidebar's thread list while it loads: folder headings with thread rows under them, in
-/// the real rows' paddings (dot, title, age). Used as the list's placeholder.
+/// The sidebar's thread list while it loads.
 pub(super) fn sidebar_rows() -> gtk4::Widget {
     load_style();
     let root = Box::builder()
@@ -160,8 +153,7 @@ pub(super) fn sidebar_rows() -> gtk4::Widget {
     root.upcast()
 }
 
-/// A thread page while its history is read and its view built: the thread header (agent and
-/// mode pills, status and context gauge), a few turns in the transcript column, the composer.
+/// A thread page while its history is read and its view built.
 pub(super) fn chat() -> gtk4::Widget {
     load_style();
     let root = Box::builder()
@@ -235,7 +227,7 @@ fn user_bubble(width: i32, delay: u8) -> Box {
     bubble
 }
 
-/// In the transcript's column: the same clamp as the chat view's.
+/// Clamps `child` to the transcript's column.
 fn clamped(child: &impl IsA<gtk4::Widget>, vexpand: bool) -> adw::Clamp {
     adw::Clamp::builder()
         .maximum_size(860)
@@ -246,9 +238,7 @@ fn clamped(child: &impl IsA<gtk4::Widget>, vexpand: bool) -> adw::Clamp {
         .build()
 }
 
-/// The whole shell while startup is still finding the agents: the sidebar (if the user keeps it
-/// shown) beside a thread page, in a split view with the real one's bounds (`sidebar_width`, the
-/// width it was dragged to, if it was).
+/// The whole shell while startup is still finding the agents.
 pub(super) fn shell(show_sidebar: bool, sidebar_width: Option<u32>) -> gtk4::Widget {
     load_style();
     let split = adw::OverlaySplitView::builder()
@@ -295,13 +285,12 @@ pub(super) fn shell(show_sidebar: bool, sidebar_width: Option<u32>) -> gtk4::Wid
     clipped(&split)
 }
 
-/// Stops a skeleton's pulse (it is not loading any more, say a read that failed) without
-/// moving anything.
+/// Stops a skeleton's pulse.
 pub(super) fn settle(skeleton: &gtk4::Widget) {
     skeleton.add_css_class("skeleton-idle");
 }
 
-/// Undoes [`settle`]: loading again.
+/// Undoes [`settle`].
 pub(super) fn unsettle(skeleton: &gtk4::Widget) {
     skeleton.remove_css_class("skeleton-idle");
 }
@@ -312,8 +301,7 @@ pub(super) fn reveal(widget: &impl IsA<gtk4::Widget>) {
     widget.add_css_class("loaded-in");
 }
 
-/// `agent-terminal --loading-demo`: the startup sequence of a launch that never finishes
-/// detecting, on a loop (splash, then the shell skeleton), for screenshots and review.
+/// Runs the loading demo.
 pub(crate) fn demo() -> glib::ExitCode {
     const LOOP_MS: u64 = 7000;
     let app = adw::Application::builder()
@@ -381,8 +369,7 @@ pub(crate) fn demo() -> glib::ExitCode {
 mod tests {
     use super::*;
 
-    /// Every class the builders give a bone has a rule (a renamed class would leave a bare,
-    /// invisible box).
+    /// Checks that every class the builders give a bone has a rule.
     #[test]
     fn every_bone_class_is_styled() {
         for class in [

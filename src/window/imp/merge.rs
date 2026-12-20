@@ -11,8 +11,7 @@ use super::threads::{off_main, store_job};
 use super::{present_message_over, AgentTerminalWindow, CHECKPOINT_QUIET};
 use crate::chat::ChatBackend;
 
-/// An open tab, or a live delegated sub-agent, as read on the main thread: where it works and
-/// whether it is working. Placed against the plan's folders off the main thread ([`blockers`]).
+/// An open tab, or a live delegated sub-agent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Seen {
     pub title: String,
@@ -22,7 +21,7 @@ pub(super) struct Seen {
     pub own_child: bool,
 }
 
-/// Something in the base checkout or this worktree, as the dialog names it.
+/// Something in the base checkout or this worktree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct BaseTab {
     pub title: String,
@@ -30,9 +29,7 @@ pub(super) struct BaseTab {
     pub own_child: bool,
 }
 
-/// Where each [`Seen`] works, against the plan: in the base checkout, in this worktree, or
-/// elsewhere (another worktree, nested in the base checkout's folder or not, counts as
-/// elsewhere). Paths are compared resolved (links followed), and as given when they cannot be.
+/// Where each [`Seen`] works, against the plan.
 pub(super) fn place(plan: &MergePlan, seen: &[Seen]) -> (Vec<BaseTab>, Vec<BaseTab>) {
     let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let base = canon(&plan.base_dir);
@@ -63,8 +60,7 @@ pub(super) fn place(plan: &MergePlan, seen: &[Seen]) -> (Vec<BaseTab>, Vec<BaseT
     (in_base, in_here)
 }
 
-/// What stops the merge and what to know first, from what works in the base checkout and in this
-/// worktree, and whether this tab itself is working.
+/// What stops the merge and what to know first.
 pub(super) fn tab_lines(
     base_dir: &Path,
     in_base: &[BaseTab],
@@ -116,15 +112,13 @@ pub(super) fn tab_lines(
     lines
 }
 
-/// [`place`], then [`tab_lines`]: everything open that stops the merge or should be known first.
-/// Reads the file system: run off the main thread.
+/// Returns the lines of what blocks the merge.
 pub(super) fn blockers(plan: &MergePlan, seen: &[Seen], own_busy: bool) -> TabLines {
     let (in_base, in_here) = place(plan, seen);
     tab_lines(&plan.base_dir, &in_base, &in_here, own_busy)
 }
 
-/// What a press of Merge says instead of merging when something now stops it (a turn started,
-/// or a tab opened, while the dialog was up).
+/// What a press of Merge says.
 pub(super) fn click_refusal(lines: &TabLines) -> Option<String> {
     lines
         .refusals
@@ -146,8 +140,7 @@ fn commits(n: u32) -> String {
     }
 }
 
-/// What the dialog says the merge involves: how far each side is ahead, the prediction, the
-/// hooks and the base's commit now.
+/// What the dialog says the merge involves.
 pub(super) fn plan_lines(plan: &MergePlan) -> Vec<String> {
     let (base, branch) = (&plan.base, &plan.branch);
     let mut lines = Vec::new();
@@ -183,8 +176,7 @@ pub(super) fn plan_lines(plan: &MergePlan) -> Vec<String> {
     lines
 }
 
-/// The commands the merge runs, each with the directory it runs in: built from the very list
-/// the merge runs.
+/// The commands the merge runs, each with the directory it runs.
 #[cfg(test)]
 pub(super) fn shown_steps(plan: &MergePlan) -> String {
     shown_steps_for(plan, agent_kit::merge::MergeMethod::Merge, None)
@@ -203,8 +195,7 @@ pub(super) fn shown_steps_for(
         .join("\n")
 }
 
-/// The command that deletes the branch, for the user to run once its worktree is removed. The
-/// app never runs it.
+/// The command that deletes the branch.
 pub(super) fn delete_branch_command(plan: &MergePlan) -> String {
     shown_command(&[
         "-C".to_owned(),
@@ -216,8 +207,7 @@ pub(super) fn delete_branch_command(plan: &MergePlan) -> String {
     ])
 }
 
-/// The success dialog's words, before and after the delete command (shown on its own, in a
-/// label that can be selected and copied).
+/// The success dialog's words, before and after the delete command.
 pub(super) fn merged_words(plan: &MergePlan, done: &Merged) -> (String, String) {
     (
         format!(
@@ -314,14 +304,13 @@ fn method_note(method: agent_kit::merge::MergeMethod, branch: &str) -> String {
     }
 }
 
-/// Builds the dialog for `plan`, with what the tabs in the base checkout add. Merge is offered
-/// only when nothing refuses it; Cancel is the default and what a press outside answers.
+/// Builds the dialog for `plan`, with what the tabs in the base checkout add.
 #[cfg(test)]
 pub(super) fn merge_dialog(plan: &MergePlan, tabs: &TabLines) -> MergeDialog {
     merge_dialog_with(plan, tabs, agent_kit::merge::MergeMethod::Merge)
 }
 
-/// [`merge_dialog`] starting on `initial`.
+/// Creates the merge dialog starting on `initial`.
 #[cfg(test)]
 pub(super) fn merge_dialog_with(
     plan: &MergePlan,
@@ -339,8 +328,7 @@ pub(super) fn merge_dialog_with(
     )
 }
 
-/// [`merge_dialog`] with full follow-up action support (`Ask Agent` on predicted conflicts,
-/// `Commit First…` on dirty worktree, and branch-only method filtering when `has_worktree` is false).
+/// [`merge_dialog`] with full follow-up action support.
 pub(super) fn merge_dialog_full(
     plan: &MergePlan,
     tabs: &TabLines,
@@ -607,9 +595,7 @@ fn wrapped(text: &str) -> gtk4::Label {
         .build()
 }
 
-/// Whether `tab`'s terminal (a terminal page, or a thread's drawer) is at work: it changed on
-/// screen just now, or a job other than its shell holds the terminal. A quiet build, a `sleep`
-/// before a commit or an editor shows nothing for a while, but owns the foreground.
+/// Whether `tab`'s terminal is at work.
 fn terminal_busy(tab: &super::TabState) -> bool {
     let recent = tab
         .terminal_output
@@ -618,9 +604,7 @@ fn terminal_busy(tab: &super::TabState) -> bool {
     recent || super::terminal_runs_a_job(&tab.terminal)
 }
 
-/// Whether the terminal `fd` is the controlling terminal of has a foreground process group other
-/// than its session leader's (the shell VTE started): a job the shell is running. Two `ioctl`s,
-/// which never block. Unknown (either fails) counts as no job.
+/// Whether the terminal `fd` is the controlling terminal of has a foreground process.
 #[cfg_attr(
     not(feature = "terminal"),
     expect(dead_code, reason = "a build without terminals has no pty to ask")
@@ -694,9 +678,7 @@ impl PreflightSpec {
 }
 
 impl AgentTerminalWindow {
-    /// Every open tab other than the one whose panel is `own` (in every window) and every live
-    /// delegated sub-agent, with where it works and whether it is working; and whether the
-    /// tab whose panel is `own` is working itself. Read on the main thread, placed off it.
+    /// Every open tab other than the one whose panel is `own` and every live delegated.
     fn seen_for_merge(
         &self,
         own: Option<&gtk4::Box>,
@@ -749,8 +731,7 @@ impl AgentTerminalWindow {
         (found, own_busy.get())
     }
 
-    /// Where the outcome of a merge from the panel at `panel_root` is shown: over the panel while
-    /// its tab is open, else over this window.
+    /// Where the outcome of a merge from the panel at `panel_root` is shown.
     fn merge_result_parent(
         &self,
         panel_root: &gtk4::Box,
@@ -763,10 +744,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// "Merge into …" in the diff panel behind `panel_root`: reads the plan and what is open
-    /// off the main thread, then shows it with the exact command, unless the tab closed
-    /// meanwhile. The panel's button stays off until the dialog is up or the reason it is not
-    /// has been said.
+    /// "Merge into …" in the diff panel behind `panel_root`.
     pub(super) fn merge_from_panel(&self, panel_root: &gtk4::Box) {
         let Some((page, panel, worktree)) = self.tab_by_panel(panel_root, |t| {
             (t.page.clone(), t.diff_panel.clone(), t.worktree.clone())
@@ -816,7 +794,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// "Merge Branch…" from a delegated worker inspector card (`isolated_worktree`).
+    /// "Merge Branch…" from a delegated worker inspector card.
     pub(super) fn merge_worker_branch(&self, parent_thread: String, worker_id: String) {
         let parent_widget: gtk4::Widget = self.obj().clone().upcast();
         let wid = match agent_core::delegation::WorkerId::parse(&worker_id) {
@@ -1153,8 +1131,7 @@ impl AgentTerminalWindow {
         owner.imp().show_changes(&page);
     }
 
-    /// Runs `choice` on `plan` once what is open is checked again: a turn may have
-    /// started, or a tab opened, while the dialog was up.
+    /// Runs `choice` on `plan` once what is open is checked again.
     fn run_merge(
         &self,
         target: &MergeTarget,
@@ -1274,7 +1251,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Says the merge is made, how to delete the branch, and optionally offers to close `page`.
+    /// Says the merge is made, how to delete the branch.
     fn merged(
         &self,
         page: Option<&adw::TabPage>,
@@ -1304,8 +1281,7 @@ impl AgentTerminalWindow {
     }
 }
 
-/// The success dialog: what moved, and the command that deletes the kept branch in a label that
-/// can be selected and copied. Done is the default and what a close answers.
+/// Builds the success dialog.
 #[cfg(test)]
 pub(super) fn merged_dialog(plan: &MergePlan, done: &Merged) -> adw::AlertDialog {
     merged_dialog_with(plan, done, true)
@@ -1389,8 +1365,7 @@ pub(super) mod tests {
         }
     }
 
-    /// A base checkout with a worktree nested inside its folder, this worktree beside it, and a
-    /// link to the base checkout, on disk so paths resolve.
+    /// A base checkout with a worktree nested inside its folder, this worktree beside it.
     struct Folders {
         _tmp: tempfile::TempDir,
         base: PathBuf,
@@ -1642,8 +1617,7 @@ pub(super) mod tests {
         );
     }
 
-    /// GTK: run from the window's construction test. Merge is offered only with nothing
-    /// refusing it, Cancel is the default, and the commands are the ones that run.
+    /// Checks that the merge dialog refuses what it must.
     pub(crate) fn the_merge_dialog_refuses_what_it_must() {
         let p = plan();
         let parts = merge_dialog(&p, &TabLines::default());

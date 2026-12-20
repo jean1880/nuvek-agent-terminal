@@ -10,36 +10,35 @@ use super::{
     THREAD_FORK_PREFIX,
 };
 
-/// What [`Store::keep_fork`] did.
+/// What keeping a fork did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeptFork {
     pub notice: String,
     pub worktree: Option<crate::worktree::WorktreeInfo>,
 }
 
-/// [`Store::keep_fork`]'s answer.
+/// The answer to keeping a fork.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeepOutcome {
     Kept(KeptFork),
     Refused(String),
 }
 
-/// What [`Store::keep_compare_group`] did.
+/// What keeping a compare group did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeptGroup {
     pub archived: Vec<String>,
     pub worktrees: Vec<(String, crate::worktree::WorktreeInfo)>,
 }
 
-/// [`Store::keep_compare_group`]'s answer.
+/// The answer to keeping a compare group.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeepGroupOutcome {
     Kept(KeptGroup),
     Refused(String),
 }
 
-/// The notice Keep This One writes into the kept thread, naming the archived one by its stored
-/// (already scrubbed) title.
+/// The notice Keep This One writes into the kept thread.
 pub fn kept_notice(other_title: &str) -> String {
     let title = other_title.trim();
     if title.is_empty() {
@@ -49,15 +48,14 @@ pub fn kept_notice(other_title: &str) -> String {
     }
 }
 
-/// One column of a comparison ([`Store::compare_columns`]).
+/// One column of a comparison.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompareColumn {
     pub summary: Option<ThreadSummary>,
     pub entries: Vec<Entry>,
 }
 
-/// A fork comparison's two columns and the baseline each is compared against
-/// ([`Store::fork_columns`]).
+/// A fork comparison's two columns and the baseline each is compared against.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForkColumns {
     pub columns: Vec<CompareColumn>,
@@ -74,8 +72,7 @@ const COMPARE_SOURCES_SQL: &str = "SELECT value FROM meta
      ORDER BY rowid DESC LIMIT 4096";
 
 impl Store {
-    /// Where `thread` was forked from, if it is a fork. A malformed value is ignored (with a
-    /// warning): the thread is then compared with nothing through it.
+    /// Where `thread` was forked from, if it is a fork.
     pub fn fork_link(&self, thread: &str) -> Result<Option<ForkLink>> {
         Ok(self.meta(&thread_fork_key(thread))?.and_then(|json| {
             let link = ForkLink::parse(&json);
@@ -109,9 +106,7 @@ impl Store {
         Ok(out)
     }
 
-    /// The threads `thread` can be compared with ([`agent_core::fork_compare::pairings`]): its
-    /// source, its forks and its source's other forks, archived or not, but only those that
-    /// still exist and are not a delegated worker's hidden thread.
+    /// The threads `thread` can be compared.
     pub fn fork_pairings(&self, thread: &str) -> Result<Vec<Pairing>> {
         let snapshot = self.scope(rusqlite::TransactionBehavior::Deferred)?;
         let own = self.fork_link(thread)?;
@@ -134,7 +129,7 @@ impl Store {
         }))
     }
 
-    /// The sequence number of `thread`'s last stored event (`0` if empty).
+    /// The sequence number of `thread`'s last stored event.
     pub fn max_seq(&self, thread: &str) -> Result<i64> {
         Ok(self.conn.query_row(
             "SELECT COALESCE(MAX(seq), 0) FROM events WHERE thread_id = ?1",
@@ -143,9 +138,7 @@ impl Store {
         )?)
     }
 
-    /// `thread`'s transcript (what a fork's hand-off is built from) and the sequence number of
-    /// its last stored event, read together: the fork point is exactly where the transcript
-    /// ends.
+    /// Returns `thread`'s transcript and the sequence number of its last stored event.
     pub fn transcript_at_fork(&self, thread: &str) -> Result<(Vec<TranscriptMessage>, i64)> {
         let snapshot = self.scope(rusqlite::TransactionBehavior::Deferred)?;
         let messages = self.transcript_messages(thread)?;
@@ -154,8 +147,7 @@ impl Store {
         Ok((messages, last))
     }
 
-    /// Each side's thread summary and its items after the side's point, all read in one
-    /// snapshot. A thread that is gone or hidden has no summary and no items.
+    /// Each side's thread summary and its items after the side's point.
     pub fn compare_columns(&self, sides: &[Side]) -> Result<Vec<CompareColumn>> {
         let snapshot = self.scope(rusqlite::TransactionBehavior::Deferred)?;
         let mut out = Vec::with_capacity(sides.len());
@@ -175,10 +167,7 @@ impl Store {
         Ok(out)
     }
 
-    /// What a comparison of `thread` with `pairing`'s other thread reads, in one snapshot: each
-    /// side's column ([`Self::compare_columns`] of [`Pairing::sides`]) and the baseline tree it
-    /// is compared against ([`Pairing::bases`]), in the same order, and which one was kept
-    /// ([`Pairing::kept`]).
+    /// What a comparison of `thread` with `pairing`'s other thread reads, in one snapshot.
     pub fn fork_columns(&self, thread: &str, pairing: &Pairing) -> Result<ForkColumns> {
         let snapshot = self.scope(rusqlite::TransactionBehavior::Deferred)?;
         let columns = self.compare_columns(&pairing.sides(thread))?;
@@ -193,14 +182,7 @@ impl Store {
         })
     }
 
-    /// Keep This One: keeps `kept` over `other`, its fork, source or sibling fork, in one
-    /// transaction. `other` is archived (never deleted), the pair's links record the choice
-    /// ([`settle`]), and, with `write_notice`, the kept thread gets a notice saying so, through
-    /// the store's scrubbing like any event (without it, the caller's live session writes
-    /// [`KeptFork::notice`] itself, after this transaction). Everything is checked again inside
-    /// the transaction, and [`KeepOutcome::Refused`], writing nothing, when the two are no pair,
-    /// either is archived already, the pair is settled already, or a link would lose another
-    /// pair's record. A thread that is gone (or hidden) is [`StoreError::NotFound`].
+    /// Keeps one thread over another and archives the other.
     pub fn keep_fork(&self, kept: &str, other: &str, write_notice: bool) -> Result<KeepOutcome> {
         self.atomically(|s| {
             let summary = |thread: &str| -> Result<ThreadSummary> {
@@ -248,9 +230,7 @@ impl Store {
         })
     }
 
-    /// Who, other than thread `except`, works in the folder `path` or below it: any thread,
-    /// archived or not, and a delegated sub-agent's hidden one too, paths compared once links
-    /// are resolved. Its title (or what it is, for one with none), or `None`.
+    /// Who, other than thread `except`, works in the folder `path` or below it.
     pub fn worktree_occupant(&self, path: &Path, except: &str) -> Result<Option<String>> {
         let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
         let root = canonical(path);
@@ -282,8 +262,7 @@ impl Store {
         Ok(None)
     }
 
-    /// Undoes [`Self::keep_fork`] of `kept` over `other`: brings `other` back and clears the
-    /// record from the links that still hold it. The notice stays in the kept thread's history.
+    /// Undoes [`Self::keep_fork`] of `kept` over `other`.
     pub fn undo_keep_fork(&self, kept: &str, other: &str) -> Result<()> {
         self.atomically(|s| {
             s.set_archived(other, false)?;
@@ -296,7 +275,7 @@ impl Store {
         })
     }
 
-    /// `thread`'s prompts, replies and tool calls whose first event came after `after`.
+    /// Returns `thread`'s entries that began after `after`.
     fn compare_entries(&self, thread: &str, after: i64) -> Result<Vec<Entry>> {
         Ok(self
             .transcript_items(thread, FoldOptions::default())?
@@ -319,8 +298,7 @@ impl Store {
             .collect())
     }
 
-    /// Saves `group` under `compare_group:<id>` (redacted on write) and links every participant
-    /// thread via `compare_of:<thread_id>` in a single transaction.
+    /// Saves `group` under `compare_group:<id>` and links every participant thread via.
     pub fn save_compare_group(&self, group: &agent_core::ask_several::CompareGroup) -> Result<()> {
         let mut scrubbed = group.clone();
         scrubbed.prompt_preview = agent_core::redact::redact(&scrubbed.prompt_preview);
@@ -343,7 +321,7 @@ impl Store {
         })
     }
 
-    /// Reads the [`agent_core::ask_several::CompareGroup`] recorded under `group_id`, if valid.
+    /// Reads the [`agent_core::ask_several::CompareGroup`] recorded under `group_id`.
     pub fn compare_group(
         &self,
         group_id: &str,
@@ -365,7 +343,7 @@ impl Store {
         self.compare_group(&group_id)
     }
 
-    /// Leave an answer as an ordinary thread. Historical comparisons keep their other sides.
+    /// Leave an answer as an ordinary thread.
     pub fn detach_compare_participant(&self, group_id: &str, thread: &str) -> Result<()> {
         self.atomically(|s| {
             let Some(mut group) = s.compare_group(group_id)? else {
@@ -387,10 +365,7 @@ impl Store {
         })
     }
 
-    /// Takes a thread about to be deleted out of the comparisons, inside the delete's
-    /// transaction: detached from the group it is a side of
-    /// ([`Store::detach_compare_participant`], which drops a group left with no sides), and
-    /// every group it is the source of dropped, with its sides' links.
+    /// Takes a thread about to be deleted out of the comparisons.
     pub(super) fn forget_compare_thread(&self, thread: &str) -> Result<()> {
         use agent_core::ask_several::{group_meta_key, participant_meta_key};
         if let Some(group_id) = self.meta(&participant_meta_key(thread))? {
@@ -432,7 +407,6 @@ impl Store {
     }
 
     /// Sidebar comparison parents in one bounded meta scan, with no query per thread.
-    /// Ceiling: the newest 4096 stored group rows; malformed rows are ignored.
     pub fn compare_sources(&self) -> Result<std::collections::HashMap<String, String>> {
         let mut statement = self.conn.prepare(COMPARE_SOURCES_SQL)?;
         let mut groups = Vec::new();
@@ -451,7 +425,7 @@ impl Store {
         Ok(parents)
     }
 
-    /// Records `kept_thread` as the chosen participant of `group_id`. Refuses if already settled.
+    /// Records `kept_thread` as the chosen participant of `group_id`.
     pub fn mark_compare_group_kept(&self, group_id: &str, kept_thread: &str) -> Result<()> {
         let key = agent_core::ask_several::group_meta_key(group_id);
         self.atomically(|s| {
@@ -480,8 +454,7 @@ impl Store {
         })
     }
 
-    /// Keep and persist the source's next-prompt handoff together. A source that changed
-    /// during preparation, or still owes a handoff, leaves the entire group untouched.
+    /// Keep and persist the source's next-prompt handoff together.
     pub fn keep_compare_group_answer(
         &self,
         group_id: &str,
@@ -529,10 +502,7 @@ impl Store {
         })
     }
 
-    /// Atomically keeps `kept_thread` in `group_id`: verifies the group is still unsettled, the
-    /// winner exists and is not archived, archives every remaining live non-archived participant,
-    /// records `kept_thread`, and appends `notice_text` to `source_thread` when
-    /// `write_source_notice` is set.
+    /// Atomically keeps `kept_thread` in `group_id`.
     pub fn keep_compare_group(
         &self,
         group_id: &str,
@@ -622,9 +592,7 @@ impl Store {
         })
     }
 
-    /// Undo a specific Keep, withdrawing its handoff only if it still waits unsent under the
-    /// same fence. A newer handoff, a prompt already sent, or a different settled choice wins.
-    /// `withdraw` is false when a live source could not be reserved for withdrawal.
+    /// Undo a specific Keep, withdrawing its handoff only if it still waits unsent under.
     pub fn undo_compare_group_answer(
         &self,
         group_id: &str,
@@ -709,8 +677,7 @@ impl Store {
         })
     }
 
-    /// Reverses [`Self::keep_compare_group`]: unarchives `archived` participants and clears
-    /// `kept_thread` on `group_id`.
+    /// Reverses [`Self::keep_compare_group`].
     pub fn undo_keep_compare_group(&self, group_id: &str, archived: &[String]) -> Result<()> {
         let key = agent_core::ask_several::group_meta_key(group_id);
         self.atomically(|s| {

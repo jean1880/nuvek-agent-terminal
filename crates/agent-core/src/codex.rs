@@ -24,7 +24,7 @@ use crate::event::{
 };
 use crate::text::{BoundedText, STREAM_COPY_BYTES};
 
-/// A Codex reasoning item's state: Codex shares a summary of its reasoning (label "summary").
+/// A Codex reasoning item's state.
 fn reasoning_state(state: ReasoningState) -> Envelope {
     Envelope::new(Event::Reasoning {
         state,
@@ -57,7 +57,7 @@ const QUIET: &[&str] = &[
     "item/autoApprovalReview/completed",
 ];
 
-/// A user message on its way to Codex: its text and images.
+/// A user message on its way to Codex.
 #[derive(Debug, Clone, PartialEq)]
 struct UserInput {
     text: String,
@@ -65,9 +65,7 @@ struct UserInput {
 }
 
 impl UserInput {
-    /// `turn/start` / `turn/steer` `input`: a `localImage` per image (Codex reads the file, from
-    /// any path in every sandbox: live, 2026-11-02), then the text, left out when it is empty and
-    /// images carry the message.
+    /// Builds the `input` of a `turn/start` or `turn/steer` request.
     fn json(&self) -> Value {
         let mut items: Vec<Value> = self
             .attachments
@@ -96,7 +94,7 @@ enum Pending {
     Models(String),
 }
 
-/// The selection actually written to one `turn/start`, independent of later picker changes.
+/// The selection actually written to one `turn/start`.
 #[derive(Debug, Clone)]
 struct SubmittedModel {
     model: Option<String>,
@@ -121,8 +119,7 @@ struct PendingApproval {
     form: bool,
 }
 
-/// An open `mcpToolCall` item: Codex starts it before it asks to approve the call, and the
-/// approval form names no item, so the card and the app's rules take the tool from here.
+/// An open `mcpToolCall` item.
 #[derive(Debug, Clone)]
 struct McpCall {
     thread: Option<String>,
@@ -131,7 +128,7 @@ struct McpCall {
     arguments: Value,
 }
 
-/// What an approval card shows besides its options, which come from its [`PendingApproval`].
+/// What an approval card shows besides its options.
 struct ApprovalCard {
     tool: String,
     title: Option<String>,
@@ -140,7 +137,7 @@ struct ApprovalCard {
     remembers: Option<String>,
 }
 
-/// An unanswered MCP form (`mcpServer/elicitation/request`).
+/// An unanswered MCP form.
 #[derive(Debug, Clone)]
 struct PendingForm {
     rpc_id: Value,
@@ -288,8 +285,7 @@ impl CodexAdapter {
         }
     }
 
-    /// The `approvalPolicy` value sent for `approval`: a child that inherited MCP servers asks
-    /// about their calls where its policy would have had Codex refuse them unasked.
+    /// The `approvalPolicy` value sent for `approval`.
     fn child_approval(&self, approval: &str) -> Value {
         if self.child && self.inherits_mcp && approval == "never" {
             codex_plan_mcp_approval()
@@ -298,8 +294,7 @@ impl CodexAdapter {
         }
     }
 
-    /// The `(approvalPolicy, sandboxPolicy)` this adapter sends for `mode`: a root's
-    /// [`mode_policy`], or a supervised child's [`child_mode_policy`].
+    /// Returns the approval and sandbox policy this adapter sends for `mode`.
     fn policy(&self, mode: Mode) -> (&'static str, Value) {
         if self.child {
             child_mode_policy(mode, self.child_sandbox)
@@ -308,14 +303,13 @@ impl CodexAdapter {
         }
     }
 
-    /// Sets the thread id directly (used by transcript importers).
+    /// Sets the thread id directly.
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_thread_id(&mut self, thread_id: String) {
         self.thread_id = Some(thread_id);
     }
 
-    /// The version reported in `initialize`'s `clientInfo` (default: this crate's version; the
-    /// app passes its own).
+    /// The version reported in `initialize`'s `clientInfo`.
     pub fn client_version(mut self, version: impl Into<String>) -> Self {
         self.client_version = version.into();
         self
@@ -455,8 +449,7 @@ impl CodexAdapter {
         self.finish_effective_mode(out);
     }
 
-    /// Verified against the installed app-server schema: operation statuses and agent statuses
-    /// are different enums. Preserve worker ids/statuses even when no nickname was reported.
+    /// Verified against the installed app-server schema.
     fn track_collaboration(&mut self, item: &Value, completed: bool, out: &mut Vec<Envelope>) {
         if s(item, "type") != Some("collabAgentToolCall") {
             return;
@@ -503,8 +496,7 @@ impl CodexAdapter {
         }
     }
 
-    /// Child notifications cannot change the main thread's turn id, reasoning or quota. Scope
-    /// child metadata by a verified parent id (including nested workers) or a known receiver.
+    /// Child notifications cannot change the main thread's turn id, reasoning or quota.
     fn worker_notification(
         &mut self,
         method: &str,
@@ -1340,8 +1332,7 @@ impl CodexAdapter {
         self.finish_effective_mode(out);
     }
 
-    /// Expire this turn's requests and patch metadata, including entries whose turn was not
-    /// reported. Turnless MCP forms are separate and survive a turn ending.
+    /// Expire this turn's requests and patch metadata.
     fn retire_turn_requests(&mut self, scope: RequestScope, out: &mut Vec<Envelope>) {
         let retires = |pending: &RequestScope| {
             pending.thread == scope.thread && (pending.turn == scope.turn || pending.turn.is_none())
@@ -1377,8 +1368,7 @@ impl CodexAdapter {
         self.settled_requests.retain(|_, settled| *settled != scope);
     }
 
-    /// Expires the open forms `which` picks, in key order: each card closes as cancelled, and
-    /// nothing is sent (the server has resolved it, or the connection is gone).
+    /// Expires the open forms `which` picks, in key order.
     fn expire_forms(&mut self, which: impl Fn(&PendingForm) -> bool, out: &mut Vec<Envelope>) {
         for (key, form) in take_sorted_where(&mut self.forms, which) {
             self.remember_settled_request(key.clone(), form.scope);
@@ -1444,9 +1434,7 @@ impl CodexAdapter {
         }));
     }
 
-    /// Remembers an answered or expired request so a retransmission cannot revive it. A turn's
-    /// requests are forgotten when the turn retires; a turnless one (a form with no `turnId`)
-    /// never retires, so only the latest [`TURNLESS_SETTLED_LIMIT`] are kept.
+    /// Remembers an answered or expired request so a retransmission cannot revive it.
     fn remember_settled_request(&mut self, key: String, scope: RequestScope) {
         if scope.turn.is_none() {
             self.turnless_settled.push_back(key.clone());
@@ -1509,9 +1497,7 @@ impl CodexAdapter {
                 .is_some_and(|(requested, active)| requested != active)
     }
 
-    /// RPC ids belong to one app-server connection and restart at zero. The transcript
-    /// persists across connections, so its request identity must also name the native
-    /// turn/item. Keep the original typed RPC id separately for responses and resolution.
+    /// RPC ids belong to one app-server connection and restart at zero.
     fn server_request_key(&self, id: &Value, method: &str, params: &Value) -> String {
         let scope = self.request_scope(params);
         format!(
@@ -1750,8 +1736,7 @@ impl CodexAdapter {
         self.publish_approval(key, pending, card, out);
     }
 
-    /// Registers `pending` under `key` and shows its card, which offers exactly the options the
-    /// pending request accepts. The caller has worked out the options and validated the request.
+    /// Registers `pending` under `key` and shows its card.
     fn publish_approval(
         &mut self,
         key: String,
@@ -1777,7 +1762,7 @@ impl CodexAdapter {
         );
     }
 
-    /// `item/permissions/requestApproval`: a card the user answers (see the module docs).
+    /// Handles an `item/permissions/requestApproval` request.
     fn on_permissions_request(
         &mut self,
         id: &Value,
@@ -1819,7 +1804,7 @@ impl CodexAdapter {
         self.publish_approval(key, pending, card, out);
     }
 
-    /// `mcpServer/elicitation/request`: a form card, or a decline with a notice.
+    /// Handles an `mcpServer/elicitation/request` request.
     fn on_elicitation(
         &mut self,
         id: &Value,
@@ -1898,17 +1883,7 @@ impl CodexAdapter {
         }
     }
 
-    /// An MCP tool-call approval (see [`is_mcp_tool_approval`]): an approval card, like a
-    /// command's, so the app's rules can answer it. The tool comes from the one open
-    /// `mcpToolCall` item of that thread and server whose tool the message names in Codex's own
-    /// words. With none or several, or a second request for the same item, the card carries
-    /// [`MCP_UNRESOLVED_TOOL`], which no rule matches.
-    ///
-    /// Codex asks once per call, before the server runs it, but a tool server can send a form
-    /// with the same `_meta` while its call runs. A call names the tool of one approval only, so
-    /// a later one is shown unresolved. One a server sends in Codex's exact words during a call
-    /// Codex did not ask about (its approval mode or annotations let it run) is still named, and
-    /// a rule for that tool accepts it: an empty accept, to a server the rule already lets run.
+    /// Handles an approval request for an MCP tool call.
     fn on_mcp_tool_approval(
         &mut self,
         id: &Value,
@@ -1962,8 +1937,7 @@ impl CodexAdapter {
         self.publish_approval(key, pending, card, out);
     }
 
-    /// `turn/interrupt` for the active turn, when `scope` is that turn; `None` otherwise (a
-    /// request of another thread, a turnless form, or no turn running).
+    /// Returns the `turn/interrupt` for the active turn when `scope` is that turn.
     fn interrupt_scope(&mut self, scope: &RequestScope) -> Option<String> {
         let thread = self.thread_id.clone()?;
         let turn = self.turn_id.clone()?;
@@ -1983,7 +1957,7 @@ impl CodexAdapter {
         ))
     }
 
-    /// `Command::SubmitForm`: checked in full before anything is removed or written.
+    /// Handles a `Command::SubmitForm`.
     fn submit_form(
         &mut self,
         request: String,
@@ -2037,8 +2011,7 @@ impl CodexAdapter {
         ))
     }
 
-    /// The reply to server request `rpc_id`, followed, when `interrupt` is set, by a
-    /// `turn/interrupt` of `scope`'s turn if that is the active one (never another turn).
+    /// The reply to server request `rpc_id`, followed, when `interrupt` is set.
     fn scoped_reply(
         &mut self,
         rpc_id: &Value,
@@ -2372,8 +2345,7 @@ impl CodexAdapter {
         }
     }
 
-    /// Sends the `thread/start` or `thread/resume` a launch configuration was read for. A
-    /// resume keeps a fresh-start copy of `params`, used if Codex kept nothing to resume.
+    /// Sends the `thread/start` or `thread/resume` a launch configuration was read.
     fn launch_configured_thread(&mut self, method: &str, params: Value) {
         if method == "thread/resume" {
             let mut fallback = params.clone();
@@ -2432,8 +2404,7 @@ impl Adapter for CodexAdapter {
         &self.caps
     }
 
-    /// `<program> <extra_args> app-server`. The session is remembered for [`Adapter::handshake`]
-    /// and every later `turn/start` (cwd, model, mode, resume id).
+    /// Returns the command line that starts the Codex app-server.
     fn argv(&self, session: &OpenSession) -> Vec<String> {
         *self.session() = Some(session.clone());
         let mut argv = vec![session.program.clone()];
@@ -2997,8 +2968,7 @@ impl Adapter for CodexAdapter {
         std::mem::take(&mut self.outbox)
     }
 
-    /// The `sandboxPolicy` sent on the active or pending `turn/start` (else the one the next
-    /// turn gets): `workspaceWrite` lets Codex write, and so rename, inside the workspace.
+    /// The `sandboxPolicy` sent on the active or pending `turn/start`.
     fn workspace_writable(&self) -> Option<bool> {
         let mode = self.effective_mode.unwrap_or(self.mode);
         let sandbox = self.policy(mode).1;
@@ -3034,19 +3004,14 @@ pub const PERMISSIONS_TOOL: &str = "codex_permissions";
 
 pub const MCP_UNRESOLVED_TOOL: &str = "codex_mcp_tool_call";
 
-/// Codex's question for a tool server's call (codex-rs `build_mcp_tool_approval_fallback_message`).
-/// A connector or a message template words it otherwise; such a request is shown unresolved.
+/// Codex's question for a tool server's call.
 fn mcp_approval_question(server: &str, tool: &str) -> String {
     format!("Allow the {server} MCP server to run tool \"{tool}\"?")
 }
 
 const MCP_TITLE_MAX: usize = 300;
 
-/// Codex asks to approve an MCP tool call with an `mcpServer/elicitation/request` of its own
-/// (codex-rs `mcp_tool_call.rs`, `build_mcp_tool_approval_elicitation_request`): a form with
-/// no fields whose `_meta.codex_approval_kind` is `mcp_tool_call`. One with fields stays a form.
-/// Codex does not strip that key from a form a tool server sends itself (`codex-mcp`
-/// `elicitation.rs`); see [`CodexAdapter::on_mcp_tool_approval`] for how that is contained.
+/// Codex asks to approve an MCP tool call with an `mcpServer/elicitation/request`.
 fn is_mcp_tool_approval(params: &Value) -> bool {
     s(params, "mode") == Some("form")
         && params
@@ -3059,9 +3024,7 @@ fn is_mcp_tool_approval(params: &Value) -> bool {
             .is_some_and(Map::is_empty)
 }
 
-/// The notice for a link a tool server asked the user to open that is not offered: the server,
-/// why, the link as inert text (anything but printable ASCII escaped, at most 300 characters),
-/// and what the user can do.
+/// The notice for a link a tool server asked the user to open that is not offered.
 pub fn refused_link_notice(server: &str, why: &str, url: &str) -> String {
     use std::fmt::Write as _;
     let mut shown = String::new();
@@ -3089,9 +3052,7 @@ const ALL_DECISIONS: [Decision; 5] = [
     Decision::Cancel,
 ];
 
-/// Removes the entries of `pending` that `matches` picks and returns them in key order, so what
-/// they emit is deterministic. What the caller then does with them (tombstones, which forms a
-/// scope covers) is its own policy.
+/// Removes the entries of `pending` that `matches` picks and returns them in key order.
 fn take_sorted_where<T>(
     pending: &mut HashMap<String, T>,
     matches: impl Fn(&T) -> bool,
@@ -3123,8 +3084,7 @@ fn remember_bounded<T: Clone + Eq + std::hash::Hash>(
     }
 }
 
-/// `approvalPolicy` and `sandboxPolicy` for a mode (see the module's mode table). Public so the
-/// delegation read-back compares against exactly what a launch requests.
+/// Returns the `approvalPolicy` and `sandboxPolicy` for a mode.
 pub fn mode_policy(mode: Mode) -> (&'static str, Value) {
     match mode {
         Mode::Ask => ("untrusted", json!({"type": "readOnly"})),
@@ -3134,8 +3094,7 @@ pub fn mode_policy(mode: Mode) -> (&'static str, Value) {
     }
 }
 
-/// Every server any layer of a `config/read` result names, one Codex has not loaded included,
-/// and whether one of them reaches it by URL.
+/// Every server any layer of a `config/read` result names.
 fn codex_layer_servers(result: &Value) -> BTreeMap<String, bool> {
     let mut all = BTreeMap::new();
     for servers in result
@@ -3157,8 +3116,7 @@ fn plain_server_name(name: &str) -> bool {
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-/// Moves every dotted `mcp_servers.<name>.<field>` override into one `mcp_servers` table, the
-/// only form that can name a server whose name holds a dot. Every dotted name here is plain.
+/// Moves every dotted `mcp_servers.<name>.<field>` override into one `mcp_servers`.
 fn nest_mcp_servers(config: &mut Map<String, Value>) {
     let dotted: Vec<String> = config
         .keys()
@@ -3184,7 +3142,7 @@ fn nest_mcp_servers(config: &mut Map<String, Value>) {
     config.insert("mcp_servers".into(), Value::Object(servers));
 }
 
-/// Says how many of the user's servers a worker did not get, never which or what they run.
+/// Says how many of the user's servers a worker did not get.
 fn skipped_mcp_notices(shared: &CodexChildMcp, out: &mut Vec<Envelope>) {
     let mut note = |text: String| out.push(Envelope::new(Event::Notice { text }));
     if shared.skipped_invalid_names > 0 {
@@ -3209,16 +3167,7 @@ fn skipped_mcp_notices(shared: &CodexChildMcp, out: &mut Vec<Envelope>) {
     }
 }
 
-/// `approvalPolicy` and `sandboxPolicy` for a supervised delegation child. Unlike a
-/// root's Ask, a child's Ask and Accept edits write inside the sandbox (its cwd is its own
-/// worktree lease) while every write and command still asks (`untrusted`). A worker that runs
-/// its commands sandboxed (`sandbox`, [`crate::delegation::sandbox::sandboxed_commands`]) is
-/// `on-request` instead: Codex runs what stays in the sandbox itself and asks only to leave it,
-/// with network only when its parent declared it. Plan is read-only: a plan worker that runs
-/// its commands sandboxed is `never`, so it runs any command inside the read-only sandbox and
-/// never asks to leave it (network as declared); otherwise `untrusted`, so its commands ask,
-/// and the gate refuses them. A child never runs Bypass; asked anyway, it gets Plan's policy,
-/// never full access.
+/// Returns the `approvalPolicy` and `sandboxPolicy` for a supervised delegation child.
 pub fn child_mode_policy(
     mode: Mode,
     sandbox: Option<crate::delegation::sandbox::SandboxedCommands>,
@@ -3237,7 +3186,7 @@ pub fn child_mode_policy(
     }
 }
 
-/// The `thread/start` `sandbox` mode name of a `sandboxPolicy` (`readOnly` is `read-only`).
+/// The `thread/start` `sandbox` mode name of a `sandboxPolicy`.
 fn sandbox_mode_name(policy: &Value) -> Option<&'static str> {
     match policy.get("type").and_then(Value::as_str)? {
         "readOnly" => Some("read-only"),
@@ -3247,7 +3196,7 @@ fn sandbox_mode_name(policy: &Value) -> Option<&'static str> {
     }
 }
 
-/// The wire name of a decision (`CommandExecutionApprovalDecision` / `FileChangeApprovalDecision`).
+/// The wire name of a decision.
 fn decision_wire(decision: Decision) -> &'static str {
     match decision {
         Decision::Allow | Decision::AllowForSession | Decision::AllowAlways => "accept",
@@ -3256,8 +3205,7 @@ fn decision_wire(decision: Decision) -> &'static str {
     }
 }
 
-/// The plain decisions the app maps from `availableDecisions`. `acceptForSession` is not one:
-/// session scope is the app's, and it is never sent.
+/// The plain decisions the app maps from `availableDecisions`.
 fn decision_of(wire: &str) -> Option<Decision> {
     match wire {
         "accept" => Some(Decision::Allow),
@@ -3267,7 +3215,7 @@ fn decision_of(wire: &str) -> Option<Decision> {
     }
 }
 
-/// Items the app already shows itself (its own prompt) or that have no card.
+/// Items the app already shows itself or that have no card.
 fn is_silent_item(item: &Value) -> bool {
     matches!(s(item, "type"), Some("userMessage" | "contextCompaction"))
 }
@@ -3338,8 +3286,7 @@ fn item_info(item: &Value) -> (ItemKind, String, Option<Value>) {
     }
 }
 
-/// A web-search item's action moved from the legacy top-level `query` to `action` in newer
-/// Codex app-server schemas. Normalise either form so the card names the actual operation.
+/// A web-search item's action moved from the legacy top-level `query` to `action`.
 fn web_search_details(item: &Value) -> (String, Option<Value>) {
     let action = item.get("action").filter(|a| a.is_object());
     let source = action.unwrap_or(item);
@@ -3499,7 +3446,7 @@ fn set_worker_state(worker: &mut WorkerSnapshot, state: WorkerState) {
     }
 }
 
-/// The `text` of each element of a content array, joined; `None` when there is none.
+/// The `text` of each element of a content array, joined.
 fn content_text(content: Option<&Value>) -> Option<String> {
     let text: Vec<&str> = content?
         .as_array()?
@@ -3509,8 +3456,7 @@ fn content_text(content: Option<&Value>) -> Option<String> {
     (!text.is_empty()).then(|| text.join("\n"))
 }
 
-/// One selectable model from `model/list` (`Model` in `v2/model.rs`). Shaped for the catalogue
-/// (id, display, description, efforts); the model catalogue maps it onto `catalog::CatalogModel`.
+/// One selectable model from `model/list`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct CodexModel {
     pub id: String,
@@ -3521,7 +3467,7 @@ pub struct CodexModel {
     pub is_default: bool,
 }
 
-/// `model/list` result → the visible models (`hidden: true` rows are left out).
+/// Reads a `model/list` result into the visible models.
 pub fn parse_codex_models(result: &Value) -> Vec<CodexModel> {
     result
         .get("data")
@@ -3558,8 +3504,7 @@ fn models_of(result: &Value) -> Value {
     serde_json::to_value(parse_codex_models(result)).unwrap_or(Value::Null)
 }
 
-/// Answers use the shown text. Reserve original texts too, so a suffix cannot take the key of
-/// a later question already named, for example, "Continue? (2)".
+/// Makes question texts unique so answers can be keyed by them.
 fn disambiguate_question_texts(questions: &mut [Question]) {
     let originals: HashSet<String> = questions.iter().map(|q| q.question.clone()).collect();
     let mut shown = HashSet::new();
@@ -3579,8 +3524,7 @@ fn disambiguate_question_texts(questions: &mut [Question]) {
     }
 }
 
-/// A `TokenUsageBreakdown`: `inputTokens` includes cached input and `outputTokens` includes
-/// reasoning output (OpenAI convention), which is the canonical convention too.
+/// Converts a `TokenUsageBreakdown` into usage.
 fn usage_of(breakdown: &Value) -> Usage {
     Usage {
         input_tokens: num(breakdown, "inputTokens"),
@@ -3590,7 +3534,7 @@ fn usage_of(breakdown: &Value) -> Usage {
     }
 }
 
-/// The base of a thread no earlier process ran a turn of.
+/// The base of a thread no earlier process ran a turn.
 fn nothing_counted() -> Usage {
     Usage {
         input_tokens: Some(0),
@@ -3600,8 +3544,7 @@ fn nothing_counted() -> Usage {
     }
 }
 
-/// What a thread's cumulative `total` was before the model call `last`; a count either of them
-/// lacks is unknown.
+/// What a thread's cumulative `total` was before the model call `last`.
 fn before_call(total: &Usage, last: &Usage) -> Usage {
     let less = |t: Option<u64>, l: Option<u64>| t.zip(l).map(|(t, l)| t.saturating_sub(l));
     Usage {
@@ -3656,7 +3599,7 @@ mod tests {
         }
     }
 
-    /// A started adapter: argv and handshake done, the thread/start response fed.
+    /// Returns an adapter that has started and finished its handshake.
     fn started(mode: Mode) -> CodexAdapter {
         let mut a = CodexAdapter::new().client_version("0.1.0");
         a.argv(&session(mode, None));
@@ -3685,7 +3628,7 @@ mod tests {
         w.remove(0)
     }
 
-    /// The one line a prompt writes. Encodes only: nothing is fed or drained.
+    /// The one line a prompt writes.
     fn prompt(adapter: &mut CodexAdapter, text: &str) -> Value {
         one_write(
             adapter
@@ -3697,7 +3640,7 @@ mod tests {
         )
     }
 
-    /// Frames follow the installed app-server JSON schema; no provider prompt is needed.
+    /// Checks that frames follow the installed app-server JSON schema.
     #[test]
     fn deltas_and_items_of_a_finished_turn_are_not_shown_under_the_next() {
         let mut a = started(Mode::Ask);
@@ -3936,10 +3879,7 @@ mod tests {
         assert_eq!(writes(&a.drain_outbox().actions)[0]["id"], 55);
     }
 
-    /// A message during a turn goes into it through `turn/steer`, pinned to that turn (frames
-    /// follow codex-cli 0.161.0's schema: threadId, expectedTurnId, input). Refused because the
-    /// turn ended first, it starts a turn of its own with a notice; with no turn running, a steer
-    /// is a prompt.
+    /// Checks that a message during a turn goes into it through `turn/steer`, pinned to that turn.
     #[test]
     fn a_message_mid_turn_steers_it_and_a_refused_steer_starts_a_turn() {
         let mut a = started(Mode::Ask);
@@ -4010,9 +3950,7 @@ mod tests {
         }
     }
 
-    /// Images go as `localImage` paths ahead of the text (live, 2026-11-02), on `turn/start`, on
-    /// `turn/steer`, and on the turn a refused steer starts instead; an image alone has no text
-    /// item, and a slash command never carries one.
+    /// Checks that images go as `localImage` paths ahead of the text, on `turn/start`.
     #[test]
     fn images_go_as_local_image_paths_on_every_input() {
         let mut a = started(Mode::Ask);
@@ -4060,8 +3998,7 @@ mod tests {
             .is_err());
     }
 
-    /// An image Codex looked at (`imageView`, an absolute path: live, 2026-11-02) is a transient
-    /// `ToolImage` naming the file, on the item's own card.
+    /// Checks that an image Codex looked at is a transient `ToolImage` naming the file.
     #[test]
     fn an_image_view_names_its_file_for_the_app_to_read() {
         let mut a = started(Mode::Ask);
@@ -4080,8 +4017,7 @@ mod tests {
         );
     }
 
-    /// A delegated steer is pinned to the turn it names and never falls back: accepted, it is an
-    /// `ok` for its tag; refused, it is an `error` for its tag, and no turn is started.
+    /// Checks that a delegated steer is pinned to the turn it names.
     #[test]
     fn a_delegated_steer_reports_its_outcome_and_a_refusal_starts_no_turn() {
         let mut a = started(Mode::Ask);
@@ -4158,8 +4094,7 @@ mod tests {
         ));
     }
 
-    /// A supervised Ask or Accept-edits child writes inside its sandbox and still asks;
-    /// Plan is read-only, and Bypass never gives a child full access. Roots are unchanged.
+    /// Checks that a supervised Ask or Accept-edits child writes inside its sandbox and still asks.
     #[test]
     fn child_mode_policy_maps_ask_and_accept_edits_to_workspace_write() {
         use crate::delegation::sandbox::SandboxedCommands;
@@ -4251,8 +4186,7 @@ mod tests {
         assert_eq!(root.workspace_writable(), Some(false));
     }
 
-    /// A worker that runs its commands sandboxed asks for `on-request` at thread start and on
-    /// every turn, with the network its parent declared; one that does not keeps `untrusted`.
+    /// Checks that a worker that runs its commands sandboxed asks for `on-request` at thread start.
     #[test]
     fn a_sandboxed_child_requests_on_request_with_its_network() {
         use crate::delegation::sandbox::SandboxedCommands;
@@ -4308,10 +4242,7 @@ mod tests {
         assert!(start["params"].get("approvalPolicy").is_none());
     }
 
-    /// A plan worker that runs its commands sandboxed asks for `never` with a `readOnly`
-    /// sandbox at thread start and on every turn, its turns carrying the declared network; with
-    /// the sandbox withdrawn, its next turn asks for every command (`untrusted`), still
-    /// read-only.
+    /// Checks that a sandboxed plan worker gets `never` and a read-only sandbox.
     #[test]
     fn a_sandboxed_plan_child_requests_never_with_a_read_only_sandbox() {
         use crate::delegation::sandbox::SandboxedCommands;
@@ -4412,8 +4343,7 @@ mod tests {
         }
     }
 
-    /// A sharing child's `config/read` answer: the user's `mine` (with a pre-approved tool),
-    /// `shared`, which the worktree also defines, and the worktree's own `planted`.
+    /// Builds a sharing child's `config/read` answer.
     fn layered_config(id: &Value, extra: &str) -> String {
         let mine = json!({"command": "/m", "env": {"KEY": "super-secret-env"},
             "tools": {"write.note": {"approval_mode": "approve"}}});
@@ -4445,8 +4375,7 @@ mod tests {
         .to_string()
     }
 
-    /// A sharing child taken as far as its `thread/start`: the handshake lines, the events of
-    /// the configuration answer, and the start.
+    /// A sharing child taken as far as its `thread/start`.
     fn sharing_child(
         mode: Mode,
         resume: Option<&str>,
@@ -4511,7 +4440,7 @@ mod tests {
         assert!(!shown.contains("super-secret-env"), "{shown}");
     }
 
-    /// What codex-cli 0.161.0 echoed for the plan policy is what the launch asks for.
+    /// Checks that what codex-cli 0.161.0 echoed for the plan policy is what the launch asks.
     #[test]
     fn the_plan_approval_policy_is_the_one_codex_echoes() {
         let echoed = include_str!(
@@ -4683,8 +4612,7 @@ mod tests {
         assert!(events.is_empty(), "{events:?}");
     }
 
-    /// An untrusted project's servers are not in the effective configuration, but its layer is
-    /// listed, and a writable `thread/start` trusts the folder.
+    /// Checks that an untrusted project's servers are not in the effective configuration.
     #[test]
     fn a_child_disables_the_servers_of_a_layer_codex_has_not_loaded() {
         let mut child = CodexAdapter::new();
@@ -4951,8 +4879,7 @@ mod tests {
         }
     }
 
-    /// Replays the fixture: `out` frames are fed; each `in` frame must be exactly what the adapter
-    /// wrote at that point (handshake, the queued prompt, the approval answer).
+    /// Replays the fixture.
     fn replay(fixture: &str) -> Vec<Envelope> {
         let mut a = CodexAdapter::new().client_version("0.1.0");
         a.argv(&session(Mode::Ask, None));
@@ -5185,9 +5112,7 @@ mod tests {
         );
     }
 
-    /// A resume of a thread that never completed a turn finds no rollout. The adapter
-    /// starts a new thread with the same settings (and says so) instead of failing, and a prompt
-    /// queued meanwhile goes to the new thread. Any other resume error still fails startup.
+    /// Checks that resuming a thread with no rollout starts a new thread.
     #[test]
     fn a_resume_with_no_rollout_starts_a_new_thread() {
         let mut a = CodexAdapter::new();
@@ -6052,9 +5977,7 @@ mod tests {
             .to_string()
     }
 
-    /// (`codex/ask-shell-decline.jsonl`): the server offers `accept`, an execpolicy amendment
-    /// and `cancel`, never `acceptForSession`. "Allow for session" and "Always allow" are offered
-    /// by the app and both go out as a plain `accept`; the amendment is never sent.
+    /// Checks that the session and always choices answer with a plain accept.
     #[test]
     fn w0_session_and_always_answer_a_plain_accept() {
         let frame = w0_request(W0_SHELL, "item/commandExecution/requestApproval");
@@ -6171,8 +6094,7 @@ mod tests {
         assert_eq!(w, json!({"id": 5, "result": {"decision": "decline"}}));
     }
 
-    /// A patch whose item never completes (the turn was interrupted or failed, or the process
-    /// exited) leaves no stored change behind for a later approval to borrow.
+    /// Checks that file changes of items cut short are dropped.
     #[test]
     fn file_changes_of_items_cut_short_are_dropped() {
         let begin = |a: &mut CodexAdapter, id: &str| {
@@ -6237,8 +6159,7 @@ mod tests {
         );
     }
 
-    /// Codex 0.161.0 with a loopback fixture model: the native child is announced through
-    /// subAgentActivity, without thread/started. Only its lane and those announcements are kept.
+    /// Checks that Codex 0.161.0 with a loopback fixture model.
     #[test]
     fn native_child_patch_replays_the_recorded_transport_order() {
         let mut a = in_turn();
@@ -6546,10 +6467,7 @@ mod tests {
         native_child_patch_retirement("thread/closed");
     }
 
-    /// The frames from a fixture, replayed: server frames are fed (collecting the events),
-    /// the recorded prompt is encoded so the turn/start reply matches, and the replay stops
-    /// after the first frame with method `until`. Returns the adapter, the events up to there
-    /// and the server frames after it.
+    /// The frames from a fixture, replayed.
     fn w0_replay(fixture: &str, until: &str) -> (CodexAdapter, Vec<Envelope>, Vec<String>) {
         let mut a = CodexAdapter::new().client_version("0.1.0");
         a.argv(&session(Mode::Ask, None));
@@ -6594,10 +6512,7 @@ mod tests {
         frames.iter().flat_map(|f| a.feed(f)).collect()
     }
 
-    /// `ask-shell-decline.jsonl` and `ask-edit-decline.jsonl`: Deny sends
-    /// `decline` though neither request offers it, the item ends `declined` and the turn goes
-    /// on to complete; Stop turn sends `cancel`. The patch approval, which names no file,
-    /// shows the change its `item/started` frame carried.
+    /// Checks that Deny sends decline and Stop sends cancel.
     #[test]
     fn w0_deny_sends_decline_and_stop_sends_cancel() {
         for (fixture, method) in [
@@ -7528,9 +7443,7 @@ mod tests {
                 && e.item.as_deref() == Some("rs2")));
     }
 
-    /// The recorded command item carries its `commandActions` on, and titles through the shared
-    /// grammar: the wrapped `/usr/bin/zsh -lc 'ls -la'` is `Run ls -la` (its one `listFiles`
-    /// action has no path); a `read` action titles `Read <path>`.
+    /// Checks that the recorded command item carries its `commandActions`.
     #[test]
     fn w0_command_items_title_through_the_shared_grammar() {
         let item = records(W0_SHELL, Malformed::Skip)
@@ -7610,8 +7523,7 @@ mod tests {
         ));
     }
 
-    /// A resumed thread's total holds earlier processes' turns: none of them is counted again,
-    /// whether the total is first read before the turn or during it.
+    /// Checks that a resumed thread's total holds earlier processes' turns.
     #[test]
     fn a_resumed_threads_earlier_usage_is_not_counted_again() {
         let usage = |turn: &str, total: u64, last: u64| {
@@ -7649,8 +7561,7 @@ mod tests {
         assert_eq!(counted(&mut a), fifty);
     }
 
-    /// Without the call's own count, what a resumed thread held before it cannot be told: the
-    /// turn's count is unknown, not the whole history, and the next turn counts again.
+    /// Checks that a resumed thread's earlier total cannot be told without the call's own count.
     #[test]
     fn a_resumed_thread_without_its_last_call_reports_no_count() {
         let mut a = CodexAdapter::new().client_version("0.1.0");
@@ -8251,8 +8162,7 @@ mod tests {
         assert!(long.contains("a…\n"), "the link is cut at 300 characters");
     }
 
-    /// A form nobody will see (its turn ended, or its worker closed) is still answered, so the
-    /// tool call that raised it does not wait for its own timeout.
+    /// Checks that a form nobody will see is still answered.
     #[test]
     fn a_form_for_an_ended_turn_is_declined_not_dropped() {
         let mut a = in_turn();
@@ -8267,7 +8177,7 @@ mod tests {
         );
     }
 
-    /// Turnless forms never retire with a turn, so their settled keys are bounded.
+    /// Checks that settled turnless forms are bounded.
     #[test]
     fn settled_turnless_forms_are_bounded() {
         use crate::form::FormAction;
@@ -8285,8 +8195,7 @@ mod tests {
             .is_empty());
     }
 
-    /// The session sends a granted path by where it really leads (`updated_input`); a rename the
-    /// grant does not hold is refused and the request stays answerable.
+    /// Checks that the session sends a granted path by where it really leads.
     #[test]
     fn an_allow_can_name_a_granted_path_by_where_it_leads() {
         let mut a = in_turn();
@@ -8315,8 +8224,7 @@ mod tests {
         );
     }
 
-    /// The session judges renames against the sandbox the running turn was sent, not the mode
-    /// picked since: a switch mid-turn applies from the next turn.
+    /// Checks that the session judges renames against the sandbox the running turn was sent.
     #[test]
     fn workspace_writability_follows_the_live_turns_sandbox() {
         let mut a = started(Mode::Ask);
@@ -8403,9 +8311,7 @@ mod tests {
         )
     }
 
-    /// The recorded run: the item starts, then Codex asks with a fieldless form. It is an
-    /// approval card named like Claude's MCP calls, never a form, and Allow (whatever its
-    /// scope) answers exactly what the recorded run sent.
+    /// Checks that a recorded MCP tool approval is an approval card for the call.
     #[test]
     fn a_recorded_mcp_tool_approval_is_an_approval_card_for_the_call() {
         for decision in [
@@ -8462,10 +8368,7 @@ mod tests {
         assert_eq!(w[1]["method"], "turn/interrupt");
     }
 
-    /// The tool is named only from the one open call of that server whose tool the message
-    /// names in Codex's words: none, several, another tool, other words, a server name a rule
-    /// could not split, or a second request for the same call leave it unresolved, shown with
-    /// the form's own parameters and matched by no rule.
+    /// Checks that the tool is named only from the one open call of that server.
     #[test]
     fn an_mcp_tool_approval_names_its_tool_only_when_one_call_is_certain() {
         let unresolved = |a: &mut CodexAdapter, frame: &str| {

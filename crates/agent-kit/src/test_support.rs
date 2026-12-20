@@ -15,8 +15,6 @@ const HERMETIC: [&str; 10] = [
 ];
 
 /// Runs hermetic git in `dir` and returns its output, whatever the exit status.
-///
-/// Panics only if git cannot be started at all.
 pub fn git_output(dir: &Path, args: &[&str]) -> Output {
     Command::new("git")
         .args(HERMETIC)
@@ -28,8 +26,7 @@ pub fn git_output(dir: &Path, args: &[&str]) -> Output {
         .unwrap_or_else(|e| panic!("git {args:?}: {e}"))
 }
 
-/// Runs hermetic git in `dir`, asserts it succeeded, and returns its trimmed stdout
-/// (decoded lossily).
+/// Runs hermetic git in `dir`, asserts it succeeded, and returns its trimmed stdout.
 pub fn git(dir: &Path, args: &[&str]) -> String {
     let output = git_output(dir, args);
     assert!(
@@ -40,8 +37,7 @@ pub fn git(dir: &Path, args: &[&str]) -> String {
     String::from_utf8_lossy(&output.stdout).trim().to_string()
 }
 
-/// Initialises a repository in the existing directory `dir`, writes `files` (relative paths,
-/// parents created) and commits them all as `init`.
+/// Initialises a repository in the existing directory `dir`.
 pub fn init_repo_at(dir: &Path, files: &[(&str, &[u8])]) {
     git(dir, &["init", "-q"]);
     for (name, body) in files {
@@ -55,8 +51,7 @@ pub fn init_repo_at(dir: &Path, files: &[(&str, &[u8])]) {
     git(dir, &["commit", "-q", "-m", "init"]);
 }
 
-/// Whether git is installed; says so on stderr when it is not, so a repository test that
-/// returns early shows why it was skipped.
+/// Whether git is installed.
 pub fn git_or_skip() -> bool {
     let installed = crate::git::git_installed();
     if !installed {
@@ -69,8 +64,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// A loopback OpenAI-compatible chat endpoint that answers each request with the next scripted
-/// SSE reply (a plain answer once the script runs out) and records every request body.
+/// A loopback OpenAI-compatible chat endpoint that answers each request with the next.
 pub struct ScriptedModel {
     pub base: String,
     pub address: std::net::SocketAddr,
@@ -85,8 +79,7 @@ impl ScriptedModel {
         Self::start_with(move |_| replies.pop_front().unwrap_or_else(Self::answer))
     }
 
-    /// Answers each request with what `reply` makes of its body: a script that acts on what
-    /// it was told, as a model does.
+    /// Answers each request with what `reply` makes of its body.
     pub fn start_with(
         mut reply: impl FnMut(&serde_json::Value) -> String + Send + 'static,
     ) -> Self {
@@ -145,12 +138,12 @@ impl ScriptedModel {
         }
     }
 
-    /// A plain final answer.
+    /// Returns a plain final answer.
     pub fn answer() -> String {
         Self::text("done")
     }
 
-    /// A final answer saying `text`.
+    /// Returns a final answer saying `text`.
     pub fn text(text: &str) -> String {
         format!(
             "data: {}\n\ndata: [DONE]\n\n",
@@ -179,7 +172,7 @@ impl ScriptedModel {
 }
 
 impl Drop for ScriptedModel {
-    /// Stops the listener thread: a last connection wakes `accept`, which then sees the flag.
+    /// Stops the listener thread.
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
         let _ = std::net::TcpStream::connect_timeout(&self.address, Duration::from_secs(2));
@@ -189,7 +182,7 @@ impl Drop for ScriptedModel {
     }
 }
 
-/// What a [`FakeDelegation`] answers a call with: `None` holds it until it is cancelled.
+/// What a [`FakeDelegation`] answers a call.
 pub type Answer = Box<
     dyn Fn(&agent_core::delegation::ipc::Call) -> Option<agent_core::delegation::ipc::CallOutcome>
         + Send
@@ -199,9 +192,7 @@ pub type Answer = Box<
 /// A hello the fake received, and the pid `SO_PEERCRED` gave for its connection.
 pub type SeenHello = (agent_core::delegation::ipc::Hello, Option<u32>);
 
-/// A stand-in for the app's delegation socket: welcomes any hello (recording it and the
-/// connecting process's pid from `SO_PEERCRED`), answers calls through `answer`, records
-/// cancellations, and revokes the live connection on request.
+/// A stand-in for the app's delegation socket.
 pub struct FakeDelegation {
     pub path: std::path::PathBuf,
     pub hellos: Arc<Mutex<Vec<SeenHello>>>,
@@ -407,8 +398,7 @@ impl FakeDelegation {
         }
     }
 
-    /// Revokes the live connection, returning once `Revoked` was sent and the socket shut (or
-    /// after five seconds, if no connection is live): whether it was.
+    /// Revokes the live connection, returning once `Revoked` was sent and the socket shut.
     pub fn revoke(&self) -> bool {
         self.revoke.store(true, Ordering::SeqCst);
         let until = std::time::Instant::now() + Duration::from_secs(5);

@@ -2,9 +2,7 @@ use super::supervisor::{Supervisor, WorkerRt};
 use agent_core::delegation::WorkerId;
 
 impl Supervisor {
-    /// Releases what `root`'s tree no longer needs. Nothing while a revocation is being
-    /// committed, and nothing of a worker whose process has not been seen to exit, so it is
-    /// called again as each of those ends.
+    /// Releases what `root`'s tree no longer needs.
     pub(super) fn release_closed(&self, root: &WorkerId) {
         let mut sessions = Vec::new();
         {

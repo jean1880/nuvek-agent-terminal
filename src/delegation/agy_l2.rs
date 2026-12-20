@@ -8,7 +8,7 @@ use agent_core::delegation::agy_guard::{
 };
 use agent_core::delegation::Limits;
 
-/// One agy launch, as L2 judges it: the final argv and environment and the physical cwd.
+/// One agy launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct L2Input {
     pub argv: Vec<String>,
@@ -17,10 +17,10 @@ pub(crate) struct L2Input {
     pub verified_home: PathBuf,
 }
 
-/// The git toplevel of a directory: `Ok(None)` outside a repository.
+/// The git toplevel of a directory.
 type Discover<'a> = &'a dyn Fn(&Path) -> Result<Option<PathBuf>, String>;
 
-/// Where the walk may go. The app walks the real filesystem; tests bound it to a temp tree.
+/// Where the walk may go.
 struct Bounds<'a> {
     discover: Discover<'a>,
     stop_at: Option<&'a Path>,
@@ -30,7 +30,7 @@ fn real_discover(dir: &Path) -> Result<Option<PathBuf>, String> {
     agent_kit::git::discover(dir).map(|repo| repo.map(|r| r.toplevel))
 }
 
-/// `Ok` only when every L2 check passes; else why delegation is withheld.
+/// Scans a launch against every L2 check.
 pub(crate) fn scan(input: &L2Input, limits: &Limits) -> Result<(), L2Refusal> {
     scan_with(
         input,
@@ -56,8 +56,7 @@ fn scan_with(input: &L2Input, limits: &Limits, bounds: &Bounds<'_>) -> Result<()
     Ok(())
 }
 
-/// The environment's `HOME` (the last one wins, as in a spawn), canonicalised, is the verified
-/// home.
+/// The environment's `HOME`, canonicalised, is the verified home.
 fn check_home(input: &L2Input) -> Result<(), L2Refusal> {
     let home = input
         .env
@@ -77,8 +76,7 @@ fn check_home(input: &L2Input) -> Result<(), L2Refusal> {
     }
 }
 
-/// Git: the cwd up to its toplevel. Non-git: the cwd and every ancestor up to `/` (or the test
-/// bound). A failed discovery withholds.
+/// Returns the directories to search.
 fn searched_directories(cwd: &Path, bounds: &Bounds<'_>) -> Result<Vec<PathBuf>, L2Refusal> {
     if !cwd.is_absolute() {
         return Err(L2Refusal::DiscoveryFailed);
@@ -100,7 +98,7 @@ fn searched_directories(cwd: &Path, bounds: &Bounds<'_>) -> Result<Vec<PathBuf>,
     Ok(dirs)
 }
 
-/// `path` for a refusal: relative to the cwd, through `..` for an ancestor. Never a value.
+/// Returns `path` as shown in a refusal.
 fn shown(path: &Path, cwd: &Path) -> String {
     if let Ok(rel) = path.strip_prefix(cwd) {
         return rel.to_string_lossy().into_owned();
@@ -117,7 +115,7 @@ fn shown(path: &Path, cwd: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-/// `lstat`: `Ok(false)` only for "not there"; any other error withholds.
+/// Reports whether `path` exists by `lstat`.
 fn present(path: &Path, cwd: &Path) -> Result<bool, L2Refusal> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -130,7 +128,7 @@ fn is_source_name(name: &OsStr) -> bool {
     WORKSPACE_SOURCE_NAMES.iter().any(|n| OsStr::new(n) == name)
 }
 
-/// One searched directory: `hooks/hooks.json`, then a recursive scan of `.agents`.
+/// One searched directory.
 fn scan_directory(dir: &Path, cwd: &Path, limits: &Limits) -> Result<(), L2Refusal> {
     let hooks = dir.join("hooks/hooks.json");
     if present(&hooks, cwd)? {
@@ -148,9 +146,7 @@ fn scan_directory(dir: &Path, cwd: &Path, limits: &Limits) -> Result<(), L2Refus
     scan_tree(&agents, cwd, limits)
 }
 
-/// The recursive `.agents` scan: any entry with a source name, at any depth, withholds. Linked
-/// directories are followed (canonicalised); a directory already seen by `(dev, ino)` is a cycle
-/// and is not entered again. Bounded by depth and by entries.
+/// The recursive `.agents` scan.
 fn scan_tree(agents: &Path, cwd: &Path, limits: &Limits) -> Result<(), L2Refusal> {
     let unreadable = |p: &Path| L2Refusal::Unreadable(shown(p, cwd));
     let root_meta = std::fs::metadata(agents).map_err(|_| unreadable(agents))?;

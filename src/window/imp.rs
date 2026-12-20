@@ -827,14 +827,17 @@ fn note_session_worktrees(
     });
 }
 
+/// One other worktree of a session with its first baseline and its last finished turn's start and end trees.
+type OtherWorktree = (
+    agent_core::session_worktrees::SessionWorktree,
+    Option<String>,
+    Option<(String, String)>,
+);
+
 /// Diffs each of the session's other worktrees for `base` against its own baseline; blocking.
 fn diff_others(
     own: &std::path::Path,
-    others: Vec<(
-        agent_core::session_worktrees::SessionWorktree,
-        Option<String>,
-        Option<String>,
-    )>,
+    others: Vec<OtherWorktree>,
     base: crate::diff::DiffBase,
 ) -> Vec<super::diff_panel::WorktreeSection> {
     others
@@ -853,7 +856,9 @@ fn diff_others(
                     &worktree.path,
                     base,
                     baseline.as_deref(),
-                    last_turn.as_deref(),
+                    last_turn
+                        .as_ref()
+                        .map(|(from, to)| (from.as_str(), to.as_str())),
                 ),
                 merge: section_merge(&worktree.path),
                 path: worktree.path,

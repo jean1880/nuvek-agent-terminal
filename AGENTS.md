@@ -214,6 +214,12 @@ Architectural mandates, standards, and workflows for this codebase.
     a thread's subtitle its branch, shown only for a repository on GitHub),
     `handoff` (hand-off briefs, session readers, quota detection),
     `sessions` (`SessionFormat`, session IDs, transcript lookup and listing),
+    `session_worktrees` (every worktree a thread's session touched: its own folder, the repo's
+    linked worktrees, its workers' lease worktrees, folders its edits and `git worktree add`
+    commands named and Claude's isolation worktrees, from `Store::session_worktree_inputs`; only
+    existing git top folders are kept; the rule for reading a command is `agent_core`'s
+    `session_worktrees`; the Changes panel lists each as its own collapsible section, diffed
+    against its first baseline, with its own actions),
     `paths` (`~` expansion), `provider_models` (a model server's model list), `local_agent` and
     `local_tools` (the Local agent's runner: its chat client, loop, transcript and tools),
     `local_instructions` (its bounded instruction-file discovery and reads), `mcp_transport`
@@ -645,7 +651,10 @@ Architectural mandates, standards, and workflows for this codebase.
   whose names look like secrets are never captured. A fork's baseline is such a snapshot,
   recorded as `refs/agent-terminal/fork/<thread>` (empty old value), spared by checkpoint
   pruning and deleted with its fork; `git::fork::tests` prove it leaves the user's state alone
-  and skips secret-looking files. A fork in its own worktree starts its new branch at the
+  and skips secret-looking files. A session's other worktree's first baseline is such a
+  snapshot too, kept by `refs/agent-terminal/worktree-base/*` (empty old value) and pruned by
+  age like a checkpoint; its turn-start and turn-end snapshots are bare trees with no ref,
+  held only in memory (`git::worktree_base`). A fork in its own worktree starts its new branch at the
   source's HEAD commit, never at that snapshot commit, and gets the snapshot only as uncommitted
   changes in the new worktree (`worktree::add_fork`, `git::lay_in_fork_worktree`): nothing the
   app authored lands on a branch that Open a PR or Merge into could publish.

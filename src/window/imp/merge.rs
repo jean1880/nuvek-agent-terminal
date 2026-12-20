@@ -631,6 +631,13 @@ enum MergeTarget {
         parent_thread: String,
         lease: crate::delegation::WorktreeLease,
     },
+    Section {
+        panel_root: gtk4::Box,
+        page: adw::TabPage,
+        panel: Box<crate::window::diff_panel::DiffPanel>,
+        title: String,
+        info: agent_kit::worktree::WorktreeInfo,
+    },
 }
 
 #[derive(Clone)]
@@ -644,7 +651,7 @@ impl MergeTarget {
     fn worktree_info(&self) -> Option<&agent_kit::worktree::WorktreeInfo> {
         match self {
             Self::WorktreeTab { info, .. } | Self::ThreadMenu { info, .. } => Some(info),
-            Self::WorkerBranch { .. } => None,
+            Self::WorkerBranch { .. } | Self::Section { .. } => None,
         }
     }
 
@@ -652,9 +659,15 @@ impl MergeTarget {
         match self {
             Self::WorktreeTab { info, .. } => PreflightSpec::Worktree(info.clone()),
             Self::ThreadMenu { info, .. } => PreflightSpec::Branch(info.clone()),
+            Self::Section { info, .. } => section_spec(info),
             Self::WorkerBranch { lease, .. } => PreflightSpec::Lease(lease.clone()),
         }
     }
+}
+
+/// A section's preflight: the worktree must still be registered on the branch its section showed, and its state is read whole.
+fn section_spec(info: &agent_kit::worktree::WorktreeInfo) -> PreflightSpec {
+    PreflightSpec::Worktree(info.clone())
 }
 
 impl PreflightSpec {
@@ -763,6 +776,31 @@ impl AgentTerminalWindow {
         });
     }
 
+    /// "Merge into …" on another worktree's section of the diff panel behind `panel_root`: the same preview and merge, for that worktree's branch.
+    pub(super) fn merge_section_from_panel(
+        &self,
+        panel_root: &gtk4::Box,
+        ask: crate::window::diff_panel::SectionMergeAsk,
+    ) {
+        let Some((page, panel)) =
+            self.tab_by_panel(panel_root, |t| (t.page.clone(), t.diff_panel.clone()))
+        else {
+            return;
+        };
+        self.present_merge_flow(MergeTarget::Section {
+            panel_root: panel_root.clone(),
+            page,
+            panel: Box::new(panel),
+            title: ask.title,
+            info: agent_kit::worktree::WorktreeInfo {
+                path: ask.path,
+                branch: ask.merge.branch,
+                main_toplevel: ask.merge.main_toplevel,
+                base: Some(ask.merge.base),
+            },
+        });
+    }
+
     /// "Merge into <base>…" from a sidebar thread row's context menu.
     pub(super) fn merge_worktree_thread(&self, thread: &str) {
         let obj = self.obj().downgrade();
@@ -825,10 +863,12 @@ impl AgentTerminalWindow {
     fn present_merge_flow(&self, target: MergeTarget) {
         let obj = self.obj().downgrade();
         glib::MainContext::default().spawn_local(async move {
-            let done_preparing = |target: &MergeTarget| {
-                if let MergeTarget::WorktreeTab { panel, .. } = target {
-                    panel.set_merge_preparing(false);
+            let done_preparing = |target: &MergeTarget| match target {
+                MergeTarget::WorktreeTab { panel, .. } => panel.set_merge_preparing(false),
+                MergeTarget::Section { panel, info, .. } => {
+                    panel.set_section_busy(&info.path, false)
                 }
+                MergeTarget::ThreadMenu { .. } | MergeTarget::WorkerBranch { .. } => {}
             };
             let read = {
                 let spec = target.spec();
@@ -840,7 +880,8 @@ impl AgentTerminalWindow {
             };
             let imp = obj.imp();
             let still_open = match &target {
-                MergeTarget::WorktreeTab { panel_root, .. } => {
+                MergeTarget::WorktreeTab { panel_root, .. }
+                | MergeTarget::Section { panel_root, .. } => {
                     imp.tab_by_panel(panel_root, |_| ()).is_some()
                 }
                 MergeTarget::ThreadMenu { thread, .. } => imp.summary_of(thread).is_some(),
@@ -854,6 +895,9 @@ impl AgentTerminalWindow {
                 match target {
                     MergeTarget::WorktreeTab {
                         panel_root, panel, ..
+                    }
+                    | MergeTarget::Section {
+                        panel_root, panel, ..
                     } => imp.merge_result_parent(panel_root, &panel.dialog_parent()),
                     MergeTarget::ThreadMenu { .. } | MergeTarget::WorkerBranch { .. } => {
                         obj.clone().upcast()
@@ -862,9 +906,9 @@ impl AgentTerminalWindow {
             };
             let err_title = match &target {
                 MergeTarget::WorkerBranch { .. } => "Can't Merge Worker Branch",
-                MergeTarget::WorktreeTab { .. } | MergeTarget::ThreadMenu { .. } => {
-                    "Can't Merge This Worktree"
-                }
+                MergeTarget::WorktreeTab { .. }
+                | MergeTarget::ThreadMenu { .. }
+                | MergeTarget::Section { .. } => "Can't Merge This Worktree",
             };
             let plan = match read {
                 Ok(plan) => plan,
@@ -879,7 +923,9 @@ impl AgentTerminalWindow {
                     imp.seen_for_merge(Some(panel_root), None)
                 }
                 MergeTarget::ThreadMenu { thread, .. } => imp.seen_for_merge(None, Some(thread)),
-                MergeTarget::WorkerBranch { .. } => imp.seen_for_merge(None, None),
+                MergeTarget::WorkerBranch { .. } | MergeTarget::Section { .. } => {
+                    imp.seen_for_merge(None, None)
+                }
             };
             let expected_info = target.worktree_info().cloned();
             let check = {
@@ -900,7 +946,8 @@ impl AgentTerminalWindow {
                 return;
             };
             let still_open = match &target {
-                MergeTarget::WorktreeTab { panel_root, .. } => {
+                MergeTarget::WorktreeTab { panel_root, .. }
+                | MergeTarget::Section { panel_root, .. } => {
                     imp.tab_by_panel(panel_root, |_| ()).is_some()
                 }
                 MergeTarget::ThreadMenu { thread, .. } => imp.summary_of(thread).is_some(),
@@ -917,7 +964,7 @@ impl AgentTerminalWindow {
                     .tab_by_panel(panel_root, |t| t.chat.as_ref().map(|c| c.thread.clone()))
                     .flatten(),
                 MergeTarget::ThreadMenu { thread, .. } => Some(thread.clone()),
-                MergeTarget::WorkerBranch { .. } => None,
+                MergeTarget::WorkerBranch { .. } | MergeTarget::Section { .. } => None,
             };
             let options = MergeDialogOptions {
                 initial,
@@ -925,6 +972,11 @@ impl AgentTerminalWindow {
                 can_commit_first: matches_thread_wt,
             };
             let parts = merge_dialog_full(&plan, &lines, options);
+            if let MergeTarget::Section { title, info, .. } = &target {
+                parts
+                    .dialog
+                    .set_body(&format!("{title}: {}", info.path.display()));
+            }
             parts.dialog.present(Some(&parent));
             done_preparing(&target);
 
@@ -989,7 +1041,7 @@ impl AgentTerminalWindow {
                 self.seen_for_merge(Some(panel_root), None)
             }
             MergeTarget::ThreadMenu { thread, .. } => self.seen_for_merge(None, Some(thread)),
-            MergeTarget::WorkerBranch { .. } => return,
+            MergeTarget::WorkerBranch { .. } | MergeTarget::Section { .. } => return,
         };
         let Some(expected_info) = target.worktree_info().cloned() else {
             return;
@@ -1125,7 +1177,7 @@ impl AgentTerminalWindow {
                 };
                 (owner, page, panel)
             }
-            MergeTarget::WorkerBranch { .. } => return,
+            MergeTarget::WorkerBranch { .. } | MergeTarget::Section { .. } => return,
         };
         panel.select_uncommitted();
         owner.imp().show_changes(&page);
@@ -1148,7 +1200,9 @@ impl AgentTerminalWindow {
                 self.seen_for_merge(Some(panel_root), None)
             }
             MergeTarget::ThreadMenu { thread, .. } => self.seen_for_merge(None, Some(thread)),
-            MergeTarget::WorkerBranch { .. } => self.seen_for_merge(None, None),
+            MergeTarget::WorkerBranch { .. } | MergeTarget::Section { .. } => {
+                self.seen_for_merge(None, None)
+            }
         };
         enum After {
             WorktreeTab {
@@ -1159,6 +1213,12 @@ impl AgentTerminalWindow {
             Thread {
                 thread: String,
                 offer_close: bool,
+            },
+            Section {
+                panel_root: gtk4::Box,
+                page: adw::TabPage,
+                panel: Box<crate::window::diff_panel::DiffPanel>,
+                path: PathBuf,
             },
         }
         let after = match target {
@@ -1180,12 +1240,26 @@ impl AgentTerminalWindow {
                 thread: parent_thread.clone(),
                 offer_close: false,
             },
+            MergeTarget::Section {
+                panel_root,
+                page,
+                panel,
+                info,
+                ..
+            } => After::Section {
+                panel_root: panel_root.clone(),
+                page: page.clone(),
+                panel: panel.clone(),
+                path: info.path.clone(),
+            },
         };
         let parent = parent.clone();
         let obj = self.obj().downgrade();
         glib::MainContext::default().spawn_local(async move {
-            if let After::WorktreeTab { panel, .. } = &after {
-                panel.set_merging(true);
+            match &after {
+                After::WorktreeTab { panel, .. } => panel.set_merging(true),
+                After::Section { panel, path, .. } => panel.set_section_busy(path, true),
+                After::Thread { .. } => {}
             }
             let done = {
                 let plan = plan.clone();
@@ -1203,13 +1277,15 @@ impl AgentTerminalWindow {
                 })
                 .await
             };
-            if let After::WorktreeTab { panel, .. } = &after {
-                panel.set_merging(false);
+            match &after {
+                After::WorktreeTab { panel, .. } => panel.set_merging(false),
+                After::Section { panel, path, .. } => panel.set_section_busy(path, false),
+                After::Thread { .. } => {}
             }
             let Some(obj) = obj.upgrade() else { return };
             let imp = obj.imp();
             let shown_over = match &after {
-                After::WorktreeTab { panel_root, .. } => {
+                After::WorktreeTab { panel_root, .. } | After::Section { panel_root, .. } => {
                     imp.merge_result_parent(panel_root, &parent)
                 }
                 After::Thread { .. } => parent.clone(),
@@ -1223,6 +1299,7 @@ impl AgentTerminalWindow {
                         After::WorktreeTab { page, .. } => {
                             imp.merged(Some(page), &shown_over, &plan, &done);
                         }
+                        After::Section { .. } => imp.merged(None, &shown_over, &plan, &done),
                         After::Thread {
                             thread,
                             offer_close,
@@ -1241,7 +1318,9 @@ impl AgentTerminalWindow {
                 }
             }
             match &after {
-                After::WorktreeTab { page, .. } => imp.refresh_diff(page),
+                After::WorktreeTab { page, .. } | After::Section { page, .. } => {
+                    imp.refresh_diff(page)
+                }
                 After::Thread { thread, .. } => {
                     if let Some(page) = imp.page_of_thread(thread) {
                         imp.refresh_diff(&page);
@@ -1325,6 +1404,52 @@ pub(super) mod tests {
     use agent_kit::merge::Refusal;
     use agent_kit::worktree::WorktreeInfo;
     use std::path::PathBuf;
+
+    #[test]
+    fn a_sections_merge_reads_the_worktree_and_refuses_a_branch_it_no_longer_has() {
+        use agent_kit::test_support::{git, git_or_skip, init_repo_at};
+        if !git_or_skip() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let main = root.path().join("main");
+        std::fs::create_dir(&main).unwrap();
+        init_repo_at(&main, &[("a.rs", b"a\n")]);
+        let wt = root.path().join("wt");
+        git(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/x",
+                wt.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(wt.join("b.rs"), "b\n").unwrap();
+        git(&wt, &["add", "b.rs"]);
+        git(&wt, &["commit", "-q", "-m", "b"]);
+        let info = WorktreeInfo {
+            path: wt.clone(),
+            branch: "feat/x".into(),
+            main_toplevel: main.clone(),
+            base: Some("main".into()),
+        };
+
+        let plan = section_spec(&info).preflight().unwrap();
+        assert!(plan.has_worktree);
+        assert!(plan.refusals.is_empty(), "{:?}", plan.refusals);
+
+        std::fs::write(wt.join("b.rs"), "dirty\n").unwrap();
+        let plan = section_spec(&info).preflight().unwrap();
+        assert!(plan.refusals.contains(&Refusal::WorktreeChanges));
+        git(&wt, &["checkout", "-q", "--", "b.rs"]);
+
+        git(&wt, &["checkout", "-q", "-b", "feat/y"]);
+        let why = section_spec(&info).preflight().unwrap_err();
+        assert!(why.contains("feat/x"), "{why}");
+    }
 
     pub(crate) fn plan() -> MergePlan {
         MergePlan {

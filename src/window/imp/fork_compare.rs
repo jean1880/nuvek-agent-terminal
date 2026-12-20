@@ -1588,7 +1588,7 @@ pub(super) mod tests {
         assert!(
             crate::testutil::pump_until(&ctx, 20, || git(
                 dir,
-                &["for-each-ref", "refs/agent-terminal"]
+                &["for-each-ref", "refs/agent-terminal/fork"]
             )
             .is_some_and(|s| s.is_empty())),
             "the baseline went with its fork"
@@ -1981,7 +1981,7 @@ pub(super) mod tests {
         assert!(
             crate::testutil::pump_until(&ctx, 20, || git(
                 &main,
-                &["for-each-ref", "refs/agent-terminal"]
+                &["for-each-ref", "refs/agent-terminal/fork"]
             )
             .is_some_and(|s| s.is_empty())),
             "the baseline went with its fork"

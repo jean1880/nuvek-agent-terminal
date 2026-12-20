@@ -333,7 +333,13 @@ pub(super) fn commit_dialog(
     draft: &str,
     can_draft: bool,
 ) -> CommitDialog {
-    let dialog = adw::AlertDialog::new(Some("Commit Changes"), None);
+    let dialog = match &ask.worktree {
+        Some(section) => adw::AlertDialog::new(
+            Some(&format!("Commit Changes in {}", section.title)),
+            Some(&ask.repo.display().to_string()),
+        ),
+        None => adw::AlertDialog::new(Some("Commit Changes"), None),
+    };
     let column = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
 
     if let Some(warning) = ctx.branch_warning() {
@@ -544,6 +550,42 @@ fn connect_reply_button(
     });
 }
 
+/// Refuses unless `repo` is still the toplevel of the checkout whose git directory is `git_dir`: a worktree removed, or made again in its place, is not the one its section showed. Blocking.
+pub(super) fn same_checkout(
+    repo: &std::path::Path,
+    git_dir: &std::path::Path,
+) -> Result<(), String> {
+    let gone = || {
+        format!(
+            "{} is no longer the worktree its section showed. Nothing was committed: refresh the \
+             Changes panel and try again.",
+            repo.display()
+        )
+    };
+    let found = agent_kit::git::discover(repo)?.ok_or_else(gone)?;
+    let same = |a: &std::path::Path, b: &std::path::Path| {
+        a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    };
+    if same(&found.toplevel, repo) && same(&found.git_dir, git_dir) {
+        Ok(())
+    } else {
+        Err(gone())
+    }
+}
+
+/// Waits for a section's preparation `read`, then ends the wait on its buttons; `None` when the reply is no longer wanted: its tab closed (`open` false) or its section is no longer on show as it was.
+pub(super) async fn section_reply<T>(
+    panel: &DiffPanel,
+    repo: &std::path::Path,
+    git_dir: &std::path::Path,
+    open: impl Fn() -> bool,
+    read: impl std::future::Future<Output = Result<T, String>>,
+) -> Option<Result<T, String>> {
+    let read = read.await;
+    panel.set_section_busy(repo, false);
+    (open() && panel.shows_section(repo, git_dir)).then_some(read)
+}
+
 impl AgentTerminalWindow {
     /// Opens the commit dialog for the diff panel behind `panel_root`.
     pub(super) fn commit_from_panel(&self, panel_root: &gtk4::Box, ask: CommitAsk) {
@@ -559,21 +601,57 @@ impl AgentTerminalWindow {
         };
         let parent = panel.dialog_parent();
         let paths = ask_paths(&ask);
+        let checkout = ask.worktree.as_ref().map(|w| w.git_dir.clone());
+        let section = checkout.is_some();
+        let (view, thread) = if section {
+            (None, None)
+        } else {
+            (view, thread)
+        };
+        let done_preparing = {
+            let (panel, repo) = (panel.clone(), ask.repo.clone());
+            move || {
+                if section {
+                    panel.set_section_busy(&repo, false);
+                } else {
+                    panel.set_preparing(false);
+                }
+            }
+        };
         if let Err(why) = agent_kit::commit::validate_paths(&paths) {
-            panel.set_preparing(false);
+            done_preparing();
             present_message_over(&parent, "Can't Commit These Files Here", &redact(&why));
             return;
         }
         let obj = self.obj().downgrade();
         glib::MainContext::default().spawn_local(async move {
             let read = {
-                let (repo, paths) = (ask.repo.clone(), paths.clone());
+                let (repo, paths, checkout) = (ask.repo.clone(), paths.clone(), checkout.clone());
                 off_main("reading the repository", move || {
+                    if let Some(git_dir) = &checkout {
+                        same_checkout(&repo, git_dir)?;
+                    }
                     agent_kit::commit::commit_context(&repo, &paths)
                 })
-                .await
             };
-            panel.set_preparing(false);
+            let read = match &checkout {
+                Some(git_dir) => {
+                    let (root, open) = (panel.root.clone(), obj.clone());
+                    let still_open = move || {
+                        open.upgrade()
+                            .is_some_and(|o| o.imp().tab_by_panel(&root, |_| ()).is_some())
+                    };
+                    match section_reply(&panel, &ask.repo, git_dir, still_open, read).await {
+                        Some(read) => read,
+                        None => return,
+                    }
+                }
+                None => {
+                    let read = read.await;
+                    done_preparing();
+                    read
+                }
+            };
             let Some(obj) = obj.upgrade() else { return };
             let ctx = match read {
                 Ok(ctx) => ctx,
@@ -587,7 +665,12 @@ impl AgentTerminalWindow {
                 return;
             }
             let expected = ctx.expected();
-            let parts = commit_dialog(&ctx, &ask, &panel.commit_draft(), view.is_some());
+            let draft = if section {
+                String::new()
+            } else {
+                panel.commit_draft()
+            };
+            let parts = commit_dialog(&ctx, &ask, &draft, view.is_some());
             let whole = whole_paths(&ask);
             let patches = ask.patches.clone();
             let repo = ask.repo.clone();
@@ -635,7 +718,9 @@ impl AgentTerminalWindow {
             let obj = obj.downgrade();
             parts.dialog.connect_response(None, move |_, response| {
                 let text = text_of(&message);
-                panel.set_commit_draft(&text);
+                if !section {
+                    panel.set_commit_draft(&text);
+                }
                 let Some(obj) = obj.upgrade() else { return };
                 match response {
                     "draft" => {
@@ -663,7 +748,7 @@ impl AgentTerminalWindow {
                             expected: expected.clone(),
                         };
                         obj.imp()
-                            .confirm_and_commit(&page, &panel, &parent, repo.clone(), request);
+                            .confirm_and_commit(&page, &panel, &parent, repo.clone(), request, checkout.clone());
                     }
                     _ => {}
                 }
@@ -679,7 +764,9 @@ impl AgentTerminalWindow {
         parent: &gtk4::Widget,
         repo: std::path::PathBuf,
         request: PartialCommitRequest,
+        checkout: Option<std::path::PathBuf>,
     ) {
+        let section = checkout.is_some();
         let (page, panel, parent) = (page.clone(), panel.clone(), parent.clone());
         let obj = self.obj().downgrade();
         glib::MainContext::default().spawn_local(async move {
@@ -697,18 +784,33 @@ impl AgentTerminalWindow {
                     return;
                 }
             }
-            panel.set_committing(true);
-            let done = off_main("the commit", move || {
-                agent_kit::commit::commit_partial(&repo, &request)
-            })
-            .await;
-            panel.set_committing(false);
+            let busy = |on: bool| {
+                if section {
+                    panel.set_section_busy(&repo, on);
+                } else {
+                    panel.set_committing(on);
+                }
+            };
+            busy(true);
+            let done = {
+                let repo = repo.clone();
+                off_main("the commit", move || {
+                    if let Some(git_dir) = &checkout {
+                        same_checkout(&repo, git_dir)?;
+                    }
+                    agent_kit::commit::commit_partial(&repo, &request)
+                })
+                .await
+            };
+            busy(false);
             let Some(obj) = obj.upgrade() else { return };
             match done {
                 Ok(done) => {
                     info!("committed from the diff panel");
-                    panel.set_commit_draft("");
-                    panel.clear_draft_request();
+                    if !section {
+                        panel.set_commit_draft("");
+                        panel.clear_draft_request();
+                    }
                     obj.imp().show_toast(&if done.short.is_empty() {
                         "Committed".to_owned()
                     } else {
@@ -728,7 +830,9 @@ impl AgentTerminalWindow {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::window::diff_panel::CommitFile;
+    use crate::window::diff_panel::{
+        section_commit_ask, CommitFile, SectionCheckout, WorktreeSection,
+    };
     use agent_core::event::{Envelope, Event, ItemKind, ItemStatus, StreamKind, TurnState};
     use std::path::PathBuf;
 
@@ -958,7 +1062,294 @@ pub(super) mod tests {
                 .collect(),
             patches: Vec::new(),
             listed,
+            worktree: None,
         }
+    }
+
+    #[test]
+    fn a_sections_commit_stages_only_its_worktree_and_leaves_the_own_index_alone() {
+        use agent_kit::test_support::{git, git_or_skip, init_repo_at};
+        if !git_or_skip() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let own = root.path().join("own");
+        std::fs::create_dir(&own).unwrap();
+        init_repo_at(
+            &own,
+            &[("a.rs", b"a\n"), ("b.rs", b"b\n"), ("c.rs", b"c\n")],
+        );
+        for (key, value) in [
+            ("user.name", "t"),
+            ("user.email", "t@t"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git(&own, &["config", key, value]);
+        }
+        let other = root.path().join("other");
+        git(
+            &own,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/x",
+                other.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(own.join("a.rs"), "own staged\n").unwrap();
+        git(&own, &["add", "a.rs"]);
+        std::fs::write(own.join("b.rs"), "own unstaged\n").unwrap();
+        std::fs::write(other.join("b.rs"), "other\n").unwrap();
+        std::fs::write(other.join("c.rs"), "other too\n").unwrap();
+        let own_index = git(&own, &["diff", "--cached", "--name-only"]);
+        let own_head = git(&own, &["rev-parse", "HEAD"]);
+
+        let Ok(crate::git::DiffOutcome::Ready(diff)) =
+            agent_kit::git::worktree_diff(&other, crate::diff::DiffBase::Uncommitted, None, None)
+        else {
+            panic!("the other worktree's diff");
+        };
+        let git_dir = agent_kit::git::discover(&other).unwrap().unwrap().git_dir;
+        let section = WorktreeSection {
+            path: other.clone(),
+            title: "other".into(),
+            detail: "linked worktree".into(),
+            outcome: Ok(crate::git::DiffOutcome::Ready(diff.clone())),
+            merge: None,
+            git_dir: Some(git_dir.clone()),
+        };
+        let mut ask = section_commit_ask(&section, &diff).expect("files to commit");
+        ask.files.retain(|f| f.path == "b.rs");
+        same_checkout(&ask.repo, &git_dir).unwrap();
+        let whole = whole_paths(&ask);
+        assert_eq!(whole, ["b.rs"]);
+        let ctx = agent_kit::commit::commit_context(&ask.repo, &whole).unwrap();
+        assert!(ctx.in_progress.is_none());
+        agent_kit::commit::commit_partial(
+            &ask.repo,
+            &PartialCommitRequest {
+                message: "Change b".into(),
+                paths: whole,
+                patches: Vec::new(),
+                expected: ctx.expected(),
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            git(&other, &["log", "-1", "--format=%s", "feat/x"]),
+            "Change b"
+        );
+        assert_eq!(
+            git(&other, &["show", "--name-only", "--format=", "HEAD"]),
+            "b.rs"
+        );
+        assert_eq!(git(&other, &["status", "--porcelain"]), "M c.rs");
+        assert_eq!(git(&own, &["diff", "--cached", "--name-only"]), own_index);
+        assert_eq!(git(&own, &["rev-parse", "HEAD"]), own_head);
+        assert_eq!(git(&own, &["diff", "--name-only"]), "b.rs");
+    }
+
+    fn hermetic_repo(dir: &std::path::Path) {
+        use agent_kit::test_support::{git, init_repo_at};
+        init_repo_at(dir, &[("a.rs", b"a\n"), ("b.rs", b"b\n")]);
+        for (key, value) in [
+            ("user.name", "t"),
+            ("user.email", "t@t"),
+            ("commit.gpgsign", "false"),
+            ("core.hooksPath", "/dev/null"),
+        ] {
+            git(dir, &["config", key, value]);
+        }
+    }
+
+    #[test]
+    fn a_worktree_removed_and_its_folder_made_again_is_not_committed_to() {
+        use agent_kit::test_support::{git, git_or_skip};
+        if !git_or_skip() {
+            return;
+        }
+        let root = tempfile::tempdir().unwrap();
+        let own = root.path().join("own");
+        std::fs::create_dir(&own).unwrap();
+        hermetic_repo(&own);
+        let nested = own.join("nested");
+        git(
+            &own,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "feat/x",
+                nested.to_str().unwrap(),
+            ],
+        );
+        let git_dir = agent_kit::git::discover(&nested).unwrap().unwrap().git_dir;
+        same_checkout(&nested, &git_dir).unwrap();
+        let other_root = tempfile::tempdir().unwrap();
+        assert!(same_checkout(&nested, &other_root.path().join(".git")).is_err());
+
+        git(&own, &["worktree", "remove", nested.to_str().unwrap()]);
+        std::fs::create_dir(&nested).unwrap();
+        std::fs::write(nested.join("a.rs"), "stale\n").unwrap();
+        std::fs::write(own.join("a.rs"), "own work\n").unwrap();
+        let head = git(&own, &["rev-parse", "HEAD"]);
+        let refused = same_checkout(&nested, &git_dir).unwrap_err();
+        assert!(refused.contains("no longer the worktree"), "{refused}");
+        assert_eq!(
+            agent_kit::git::discover(&nested).unwrap().unwrap().toplevel,
+            agent_kit::git::discover(&own).unwrap().unwrap().toplevel,
+            "the folder now resolves to the main checkout"
+        );
+        assert_eq!(git(&own, &["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&own, &["diff", "--cached", "--name-only"]), "");
+    }
+
+    type Got = std::rc::Rc<std::cell::RefCell<Option<Option<Result<u8, String>>>>>;
+
+    struct Reply {
+        ctx: glib::MainContext,
+        panel: DiffPanel,
+        open: std::rc::Rc<std::cell::Cell<bool>>,
+        send: Option<tokio::sync::oneshot::Sender<Result<u8, String>>>,
+        got: Got,
+    }
+
+    impl Reply {
+        fn start(sections: Vec<WorktreeSection>) -> Self {
+            crate::testutil::adw_init().unwrap();
+            let ctx = glib::MainContext::default();
+            let panel = DiffPanel::new(&crate::theme::Theme::diff_colours(Default::default()));
+            let generation = panel.begin();
+            panel.show_others(generation, sections, None);
+            let repo = std::path::PathBuf::from("/w/one");
+            panel.set_section_busy(&repo, true);
+            let (send, answer) = tokio::sync::oneshot::channel();
+            let open = std::rc::Rc::new(std::cell::Cell::new(true));
+            let got = std::rc::Rc::new(std::cell::RefCell::new(None));
+            let (p, o, g) = (panel.clone(), open.clone(), got.clone());
+            ctx.spawn_local(async move {
+                let read = async move { answer.await.unwrap_or_else(|_| Err("no reply".into())) };
+                let reply = section_reply(
+                    &p,
+                    &repo,
+                    std::path::Path::new("/w/one/.git"),
+                    move || o.get(),
+                    read,
+                )
+                .await;
+                *g.borrow_mut() = Some(reply);
+            });
+            while ctx.iteration(false) {}
+            Self {
+                ctx,
+                panel,
+                open,
+                send: Some(send),
+                got,
+            }
+        }
+
+        fn refresh(&self, sections: Vec<WorktreeSection>) {
+            let generation = self.panel.begin();
+            self.panel.show_others(generation, sections, None);
+        }
+
+        fn finish(&mut self, reply: Option<Result<u8, String>>) -> Option<Result<u8, String>> {
+            assert!(self.got.borrow().is_none(), "the reply is awaited");
+            match reply {
+                Some(reply) => self.send.take().unwrap().send(reply).unwrap(),
+                None => drop(self.send.take()),
+            }
+            while self.ctx.iteration(false) {}
+            self.got.borrow_mut().take().expect("the wait ends")
+        }
+
+        fn busy(&self) -> bool {
+            self.panel
+                .sections_busy_for_test(std::path::Path::new("/w/one"))
+        }
+    }
+
+    fn one(path: &str, git_dir: &str) -> WorktreeSection {
+        let numstat = b"1\t0\tb.rs\0".to_vec();
+        WorktreeSection {
+            path: std::path::PathBuf::from(path),
+            title: path.into(),
+            detail: "linked worktree".into(),
+            outcome: Ok(crate::git::DiffOutcome::Ready(crate::git::TabDiff {
+                stats: crate::diff::parse_numstat(&numstat),
+                text: String::new(),
+                omitted_lines: 0,
+                too_large: false,
+                undo_to: None,
+                from: "HEAD".into(),
+                to_checkpoint: None,
+            })),
+            merge: None,
+            git_dir: Some(std::path::PathBuf::from(git_dir)),
+        }
+    }
+
+    #[test]
+    fn a_sections_late_reply_opens_only_while_its_section_is_on_show() {
+        let mut same = Reply::start(vec![one("/w/one", "/w/one/.git")]);
+        assert!(same.busy());
+        same.refresh(vec![one("/w/one", "/w/one/.git")]);
+        assert_eq!(
+            same.finish(Some(Ok(1))),
+            Some(Ok(1)),
+            "a refresh that keeps it"
+        );
+        assert!(!same.busy());
+
+        let mut gone = Reply::start(vec![one("/w/one", "/w/one/.git")]);
+        gone.refresh(Vec::new());
+        assert_eq!(gone.finish(Some(Ok(1))), None, "its section is gone");
+        assert!(!gone.busy());
+
+        let mut remade = Reply::start(vec![one("/w/one", "/w/one/.git")]);
+        remade.refresh(vec![one("/w/one", "/r/.git")]);
+        assert_eq!(
+            remade.finish(Some(Ok(1))),
+            None,
+            "another checkout there now"
+        );
+
+        let mut never = Reply::start(vec![one("/w/one", "/w/one/.git")]);
+        assert_eq!(
+            never.finish(None),
+            Some(Err("no reply".into())),
+            "a reply that never comes ends the wait with a failure"
+        );
+        assert!(!never.busy());
+
+        let mut closed = Reply::start(vec![one("/w/one", "/w/one/.git")]);
+        closed.open.set(false);
+        assert_eq!(closed.finish(Some(Ok(1))), None, "its tab is gone");
+        assert!(!closed.busy());
+    }
+
+    #[test]
+    fn a_sections_commit_dialog_names_its_worktree() {
+        let mut a = ask(&[("a.rs", None)], 1);
+        a.worktree = Some(SectionCheckout {
+            title: "feature".into(),
+            git_dir: std::path::PathBuf::from("/r/.git/worktrees/feature"),
+        });
+        a.repo = std::path::PathBuf::from("/w/feature");
+        crate::testutil::adw_init().unwrap();
+        let parts = commit_dialog(&ctx(Some("feat/x"), &[]), &a, "", false);
+        assert_eq!(
+            parts.dialog.heading().as_deref(),
+            Some("Commit Changes in feature")
+        );
+        assert_eq!(parts.dialog.body(), "/w/feature");
+        assert!(!parts.dialog.has_response("draft"));
     }
 
     fn ctx(branch: Option<&str>, staged: &[&str]) -> CommitContext {

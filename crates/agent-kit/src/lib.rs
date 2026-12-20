@@ -31,6 +31,7 @@ pub mod remote;
 pub mod restore;
 pub mod review_check;
 pub mod search_backfill;
+pub mod session_worktrees;
 pub mod sessions;
 pub mod store;
 pub mod store_writer;

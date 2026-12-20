@@ -436,6 +436,7 @@ struct TabState {
     discovered_repo: Option<String>,
     in_repo: Option<bool>,
     session_stat: Option<crate::git::SessionStat>,
+    session_uncounted: usize,
     panel_choice: Option<bool>,
     session_gen: u64,
     remote: Option<RemoteTab>,
@@ -568,7 +569,20 @@ pub(super) fn sidebar_badge(
     }
 }
 
-fn changes_button_words(stat: Option<crate::git::SessionStat>) -> ChangesButtonWords {
+fn changes_button_words(
+    stat: Option<crate::git::SessionStat>,
+    uncounted: usize,
+) -> ChangesButtonWords {
+    let mut words = counted_button_words(stat);
+    if let Some(left) = super::diff_panel::uncounted_words(uncounted).filter(|_| stat.is_some()) {
+        words.name = format!("{}, {left}", words.name);
+        words.tooltip = format!("{}, {left}", words.tooltip);
+    }
+    words
+}
+
+/// The Changes button's words for a session total that leaves nothing out.
+fn counted_button_words(stat: Option<crate::git::SessionStat>) -> ChangesButtonWords {
     const SHORTCUT: &str = "(Ctrl+Shift+D)";
     match stat {
         Some(stat) if stat.files > 0 => {
@@ -628,6 +642,183 @@ async fn repo_present(dir: String, thread: Option<String>) -> Option<bool> {
         return Some(false);
     };
     thread_enclosing_repo(tid).await.map(|repo| repo.is_some())
+}
+
+/// The heading over the thread's own folder when other worktrees are listed.
+fn own_title(dir: &std::path::Path) -> String {
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| dir.display().to_string());
+    format!("{name} · this thread's folder")
+}
+
+/// The session's worktrees other than `own`, each with its worker lease's base commit if any, and whether the list may be incomplete.
+async fn session_others(
+    thread: String,
+    own: std::path::PathBuf,
+) -> (
+    Vec<(
+        agent_core::session_worktrees::SessionWorktree,
+        Option<String>,
+    )>,
+    bool,
+) {
+    use agent_core::session_worktrees::Source;
+    let Some(Ok(inputs)) =
+        threads::store_job(move |s| s.session_worktree_inputs(&thread, 2000)).await
+    else {
+        return (Vec::new(), false);
+    };
+    let found = gtk4::gio::spawn_blocking(move || {
+        let own_top = agent_kit::git::discover(&own)
+            .ok()
+            .flatten()
+            .map(|r| r.toplevel)
+            .unwrap_or_else(|| own.clone());
+        let set = agent_kit::session_worktrees::resolve(&own, &inputs);
+        let others = set
+            .list
+            .into_iter()
+            .filter(|w| !w.sources.contains(&Source::Own) && w.path != own_top)
+            .map(|w| {
+                let lease = w.sources.iter().find_map(|s| match s {
+                    Source::Worker { base_commit, .. } => base_commit.clone(),
+                    _ => None,
+                });
+                (w, lease)
+            })
+            .collect();
+        (others, set.incomplete)
+    })
+    .await;
+    found.unwrap_or_default()
+}
+
+/// Records a baseline for each newly found worktree, then refreshes the page's changes once they are taken.
+fn note_session_worktrees(
+    diffs: &std::rc::Rc<diffs::ThreadDiffs>,
+    found: &[(
+        agent_core::session_worktrees::SessionWorktree,
+        Option<String>,
+    )],
+    child: gtk4::Widget,
+) {
+    let before = diffs.known_worktrees().len();
+    diffs.note_worktrees(
+        found
+            .iter()
+            .map(|(w, lease)| (w.path.clone(), lease.clone()))
+            .collect(),
+    );
+    if diffs.known_worktrees().len() == before {
+        return;
+    }
+    let settled = diffs.worktree_bases_settled();
+    glib::MainContext::default().spawn_local(async move {
+        settled.await;
+        let Some(obj) = window_of(&child) else {
+            return;
+        };
+        let page = obj
+            .imp()
+            .tabs
+            .borrow()
+            .iter()
+            .find(|t| t.page.child() == child)
+            .map(|t| t.page.clone());
+        if let Some(page) = page {
+            obj.imp().refresh_diff(&page);
+        }
+    });
+}
+
+/// One other worktree of a session with its first baseline and its last finished turn's start and end trees.
+type OtherWorktree = (
+    agent_core::session_worktrees::SessionWorktree,
+    Option<String>,
+    Option<(String, String)>,
+);
+
+/// Diffs each of the session's other worktrees for `base` against its own baseline; blocking.
+fn diff_others(
+    own: &std::path::Path,
+    others: Vec<OtherWorktree>,
+    base: crate::diff::DiffBase,
+) -> Vec<super::diff_panel::WorktreeSection> {
+    others
+        .into_iter()
+        .map(|(worktree, baseline, last_turn)| {
+            let detail = worktree
+                .sources
+                .first()
+                .map(agent_core::session_worktrees::source_words)
+                .unwrap_or_default()
+                .to_owned();
+            super::diff_panel::WorktreeSection {
+                title: agent_core::session_worktrees::label(&worktree, own),
+                detail,
+                outcome: agent_kit::git::worktree_diff(
+                    &worktree.path,
+                    base,
+                    baseline.as_deref(),
+                    last_turn
+                        .as_ref()
+                        .map(|(from, to)| (from.as_str(), to.as_str())),
+                ),
+                merge: section_merge(&worktree.path),
+                git_dir: section_git_dir(&worktree.path),
+                path: worktree.path,
+            }
+        })
+        .collect()
+}
+
+/// The git directory of the checkout whose toplevel is `path`; `None` when `path` is not one's toplevel. Blocking.
+fn section_git_dir(path: &std::path::Path) -> Option<std::path::PathBuf> {
+    let repo = agent_kit::git::discover(path).ok().flatten()?;
+    same_path(&repo.toplevel, path).then_some(repo.git_dir)
+}
+
+/// Whether two paths name the same place, links followed where they resolve.
+fn same_path(a: &std::path::Path, b: &std::path::Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Where the linked worktree at `path` merges back: its branch into the branch its main checkout has out. `None` for a main checkout, a detached HEAD on either side, or the same branch; blocking.
+fn section_merge(path: &std::path::Path) -> Option<super::diff_panel::SectionMerge> {
+    let top = agent_kit::git::discover(path).ok().flatten()?.toplevel;
+    let main = crate::worktree::main_toplevel(&top).ok()?;
+    if same_path(&main, &top) {
+        return None;
+    }
+    let branch = crate::worktree::current_branch(&top)?;
+    let base = crate::worktree::current_branch(&main)?;
+    (branch != base).then_some(super::diff_panel::SectionMerge {
+        branch,
+        base,
+        main_toplevel: main,
+    })
+}
+
+/// Adds each other worktree's count since its baseline to the own folder's, `None` when any count is unknown; blocking.
+fn add_other_stats(
+    own: Option<crate::git::SessionStat>,
+    others: &[(std::path::PathBuf, String)],
+) -> Option<crate::git::SessionStat> {
+    let mut total = own?;
+    for (path, baseline) in others {
+        if !path.exists() {
+            continue;
+        }
+        let stat = agent_kit::git::worktree_stat(path, baseline).ok()??;
+        total = crate::git::SessionStat {
+            files: total.files + stat.files,
+            added: total.added + stat.added,
+            deleted: total.deleted + stat.deleted,
+        };
+    }
+    Some(total)
 }
 
 /// Finds the repository the files a thread's edits touched are in.
@@ -3580,6 +3771,7 @@ impl AgentTerminalWindow {
             discovered_repo: None,
             in_repo: remote.as_ref().map(|_| false),
             session_stat: None,
+            session_uncounted: 0,
             panel_choice: None,
             session_gen: 0,
             remote: remote.clone(),
@@ -6226,6 +6418,13 @@ impl AgentTerminalWindow {
             }
         });
 
+        let root = panel.root.clone();
+        panel.connect_section_merge(move |ask| {
+            if let Some(obj) = window_of(&root) {
+                obj.imp().merge_section_from_panel(&root, ask);
+            }
+        });
+
         let weak_root = panel.root.downgrade();
         panel.connect_review_check(move |asks, done| {
             let place = weak_root.upgrade().and_then(|root| {
@@ -6367,7 +6566,7 @@ impl AgentTerminalWindow {
 
     /// Recomputes `page`'s diff off the main thread, if its panel is showing.
     fn refresh_diff(&self, page: &adw::TabPage) {
-        let Some((dir, key, thread_id, panel, worktree)) = self
+        let Some((dir, key, thread_id, panel, worktree, diffs)) = self
             .with_page_tab(page, |t| {
                 t.remote.is_none().then(|| {
                     (
@@ -6379,6 +6578,7 @@ impl AgentTerminalWindow {
                             branch: w.branch.clone(),
                             base: w.base.clone(),
                         }),
+                        t.chat.as_ref().map(|c| c.diffs.clone()),
                     )
                 })
             })
@@ -6386,9 +6586,17 @@ impl AgentTerminalWindow {
         else {
             return;
         };
+        let session_thread = thread_id.clone();
         self.refresh_session_stat(page);
         if !panel.is_shown() {
             self.refresh_branch(page);
+            if let (Some(thread), Some(diffs)) = (session_thread, diffs) {
+                let child = page.child();
+                glib::MainContext::default().spawn_local(async move {
+                    let (found, _) = session_others(thread, dir.into()).await;
+                    note_session_worktrees(&diffs, &found, child);
+                });
+            }
             return;
         }
         if let Some(thread) = thread_id.as_deref() {
@@ -6449,9 +6657,33 @@ impl AgentTerminalWindow {
             if let Some(obj) = obj.upgrade() {
                 obj.imp().show_branch(&page, pr.as_ref());
             }
-            panel.show_commit(generation, in_repo.then_some(repo_dir), op);
+            panel.set_own_title(&own_title(&repo_dir));
+            panel.show_commit(generation, in_repo.then_some(repo_dir.clone()), op);
             panel.show_pr(generation, pr);
             panel.show_merge(generation, worktree.filter(|_| in_repo));
+            let (Some(thread), Some(diffs)) = (session_thread, diffs) else {
+                return;
+            };
+            let (found, incomplete) = session_others(thread, repo_dir.clone()).await;
+            note_session_worktrees(&diffs, &found, page.child());
+            let others: Vec<_> = found
+                .into_iter()
+                .map(|(w, lease)| {
+                    let start = lease.or_else(|| diffs.worktree_start(&w.path));
+                    let last_turn = diffs.worktree_last_turn(&w.path);
+                    (w, start, last_turn)
+                })
+                .collect();
+            let sections = if others.is_empty() {
+                Vec::new()
+            } else {
+                blocking_or(move || diff_others(&repo_dir, others, base), Vec::new()).await
+            };
+            panel.show_others(
+                generation,
+                sections,
+                incomplete.then_some(super::diff_panel::INCOMPLETE_WORDS),
+            );
         });
     }
 
@@ -6613,14 +6845,19 @@ impl AgentTerminalWindow {
     /// Shows the selected page's session count in the Changes button.
     fn sync_diff_badge(&self) {
         let Some((stat, shown)) = self.selected_page().and_then(|page| {
-            self.with_page_tab(&page, |t| (t.session_stat, t.diff_panel.is_shown()))
+            self.with_page_tab(&page, |t| {
+                (
+                    (t.session_stat, t.session_uncounted),
+                    t.diff_panel.is_shown(),
+                )
+            })
         }) else {
             if let Some(badge) = self.diff_badge.borrow().as_ref() {
                 badge.set_visible(false);
             }
             return;
         };
-        let words = changes_button_words(stat);
+        let words = changes_button_words(stat.0, stat.1);
         if let Some(badge) = self.diff_badge.borrow().as_ref() {
             match words.badge.as_deref().filter(|_| !shown) {
                 Some(text) => {
@@ -6638,11 +6875,46 @@ impl AgentTerminalWindow {
 
     /// Counts what `page`'s session has changed and shows it.
     pub(super) fn refresh_session_stat(&self, page: &adw::TabPage) {
-        let Some((dir, key, start, generation)) = self
+        let Some((dir, key, start, generation, others, pending, uncounted)) = self
             .with_page_tab_mut(page, |t| {
                 t.remote.is_none().then(|| {
                     t.session_gen += 1;
-                    (t.repo_dir(), t.key, page_session_start(t), t.session_gen)
+                    let others: Vec<(std::path::PathBuf, String)> = t
+                        .chat
+                        .as_ref()
+                        .map(|c| {
+                            c.diffs
+                                .known_worktrees()
+                                .into_iter()
+                                .filter_map(|p| c.diffs.worktree_start(&p).map(|b| (p, b)))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let pending = t.chat.as_ref().is_some_and(|c| {
+                        c.diffs
+                            .known_worktrees()
+                            .iter()
+                            .any(|p| c.diffs.worktree_base_pending(p))
+                    });
+                    let uncounted = t.chat.as_ref().map_or(0, |c| {
+                        c.diffs
+                            .known_worktrees()
+                            .iter()
+                            .filter(|p| {
+                                !c.diffs.worktree_base_pending(p)
+                                    && c.diffs.worktree_start(p).is_none()
+                            })
+                            .count()
+                    });
+                    (
+                        t.repo_dir(),
+                        t.key,
+                        page_session_start(t),
+                        t.session_gen,
+                        others,
+                        pending,
+                        uncounted,
+                    )
                 })
             })
             .flatten()
@@ -6652,7 +6924,25 @@ impl AgentTerminalWindow {
         let child = page.child();
         glib::MainContext::default().spawn_local(async move {
             let read = blocking_or(
-                move || crate::git::session_stat(std::path::Path::new(&dir), key, &start),
+                move || {
+                    if pending {
+                        return Ok(None);
+                    }
+                    let path = std::path::Path::new(&dir);
+                    let own = match crate::git::session_stat(path, key, &start)? {
+                        None if !others.is_empty()
+                            && matches!(agent_kit::git::discover(path), Ok(None)) =>
+                        {
+                            Some(crate::git::SessionStat {
+                                files: 0,
+                                added: 0,
+                                deleted: 0,
+                            })
+                        }
+                        own => own,
+                    };
+                    Ok(add_other_stats(own, &others))
+                },
                 Err("the session count panicked".to_owned()),
             )
             .await;
@@ -6674,7 +6964,8 @@ impl AgentTerminalWindow {
                 .find(|t| t.page.child() == child)
                 .map(|t| t.page.clone());
             if let Some(page) = page {
-                obj.imp().apply_session_stat(&page, generation, stat);
+                obj.imp()
+                    .apply_session_stat(&page, generation, stat, uncounted);
             }
         });
     }
@@ -6684,29 +6975,33 @@ impl AgentTerminalWindow {
         page: &adw::TabPage,
         generation: u64,
         stat: Option<crate::git::SessionStat>,
+        uncounted: usize,
     ) {
         let Some(stat) = stat else {
             return;
         };
-        let Some(Some((before, panel, choice))) = self.with_page_tab_mut(page, |t| {
-            (t.session_gen == generation).then(|| {
-                (
-                    t.session_stat.replace(stat),
-                    t.diff_panel.clone(),
-                    t.panel_choice,
-                )
+        let Some(Some((before, uncounted_before, panel, choice))) =
+            self.with_page_tab_mut(page, |t| {
+                (t.session_gen == generation).then(|| {
+                    (
+                        t.session_stat.replace(stat),
+                        std::mem::replace(&mut t.session_uncounted, uncounted),
+                        t.diff_panel.clone(),
+                        t.panel_choice,
+                    )
+                })
             })
-        }) else {
+        else {
             return;
         };
-        panel.set_session_stat(Some(stat));
+        panel.set_session_stat(Some(stat), uncounted);
         if opens_on_first_change(before, stat, panel.is_shown(), choice == Some(false))
             && !self.changes_overlaid_now().unwrap_or(false)
         {
             panel.set_shown(true);
             self.refresh_diff(page);
         }
-        if before != Some(stat) {
+        if before != Some(stat) || uncounted_before != uncounted {
             self.sync_diff_badge();
             self.refresh_sidebar();
         }
@@ -6884,9 +7179,13 @@ impl AgentTerminalWindow {
             self.show_toast(crate::diff_tool::NO_TOOL_HINT);
             return;
         };
-        let Some(dir) = self.tab_by_panel(panel_root, TabState::repo_dir) else {
+        let Some(own) = self.tab_by_panel(panel_root, TabState::repo_dir) else {
             return;
         };
+        let dir = file
+            .worktree
+            .as_ref()
+            .map_or(own, |w| w.to_string_lossy().into_owned());
         let new_side = match file.to_checkpoint {
             Some(rev) => crate::diff_tool::NewSide::Rev(rev),
             None => crate::diff_tool::NewSide::Working,
@@ -6915,11 +7214,15 @@ impl AgentTerminalWindow {
         if self.refuse_remote_panel(panel_root) {
             return;
         }
-        let Some((folder, repo, parent)) = self.tab_by_panel(panel_root, |t| {
+        let Some((folder, own, parent)) = self.tab_by_panel(panel_root, |t| {
             (t.dir.clone(), t.repo_dir(), t.diff_panel.dialog_parent())
         }) else {
             return;
         };
+        let repo = file
+            .worktree
+            .as_ref()
+            .map_or(own, |w| w.to_string_lossy().into_owned());
         let obj = self.obj().downgrade();
         glib::MainContext::default().spawn_local(async move {
             let top = blocking_or(
@@ -8246,7 +8549,7 @@ mod tests {
 
     #[test]
     fn the_changes_button_counts_what_the_session_changed_and_names_it() {
-        let words = changes_button_words(Some(stat(3)));
+        let words = changes_button_words(Some(stat(3)), 0);
         assert_eq!(words.badge.as_deref(), Some("3"));
         assert_eq!(
             words.name,
@@ -8254,19 +8557,35 @@ mod tests {
         );
         assert!(words.tooltip.contains("+10 −2"), "{}", words.tooltip);
         assert_eq!(
-            changes_button_words(Some(stat(1))).name,
+            changes_button_words(Some(stat(1)), 0).name,
             "Show or hide changes, 1 file changed this session"
         );
         assert_eq!(
-            changes_button_words(Some(stat(250))).badge.as_deref(),
+            changes_button_words(Some(stat(250)), 0).badge.as_deref(),
             Some("99+")
         );
-        let none = changes_button_words(Some(stat(0)));
+        let none = changes_button_words(Some(stat(0)), 0);
         assert_eq!(none.badge, None);
         assert!(none.name.ends_with("no files changed this session"));
-        let unknown = changes_button_words(None);
+        let unknown = changes_button_words(None, 0);
         assert_eq!(unknown.badge, None);
         assert_eq!(unknown.name, "Show or hide changes");
+    }
+
+    #[test]
+    fn a_total_that_leaves_worktrees_out_says_how_many() {
+        let partial = changes_button_words(Some(stat(0)), 2);
+        assert_eq!(
+            partial.name,
+            "Show or hide changes, no files changed this session, 2 other worktrees not counted"
+        );
+        assert!(partial.tooltip.ends_with("2 other worktrees not counted"));
+        assert_eq!(changes_button_words(None, 2).name, "Show or hide changes");
+        assert_eq!(
+            super::super::diff_panel::uncounted_words(1).as_deref(),
+            Some("1 other worktree not counted")
+        );
+        assert_eq!(super::super::diff_panel::uncounted_words(0), None);
     }
 
     #[test]

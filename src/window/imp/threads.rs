@@ -6045,6 +6045,7 @@ impl AgentTerminalWindow {
             discovered_repo: None,
             in_repo: None,
             session_stat: None,
+            session_uncounted: 0,
             panel_choice: None,
             session_gen: 0,
             remote,

@@ -1715,27 +1715,40 @@ impl Supervisor {
             *slot = Some(marks);
         }
     }
-    /// The caller has its page: its messages are marked presented.
+    /// The caller has its page: its messages are marked presented, and once that is written the
+    /// root's count of messages it has not been shown is read again.
     fn mark_page(self: &Rc<Self>, marks: PageMarks) {
         let PageMarks { caller, presented } = marks;
+        if presented.is_empty() {
+            return;
+        }
+        let worker = caller.clone();
         let job =
             move |s: &agent_kit::store::Store| s.mark_delegation_presented(&caller, &presented);
         let report = self.services.report.clone();
         let failed = move |e| report(&format!("Cannot mark delegation messages presented: {e}"));
         let Some(writer) = self.services.handle.writer() else {
-            if let Err(e) = self.services.handle.reader().atomically(job) {
-                failed(e);
+            match self.services.handle.reader().atomically(job) {
+                Ok(newly) if !newly.is_empty() => self.notify_reports(&worker),
+                Ok(_) => {}
+                Err(e) => failed(e),
             }
             return;
         };
         // Queued now, ahead of whatever the caller asks next (an acknowledgement of these).
         let receipt = writer.durable_receipt("present delegation messages", job);
+        let this = Rc::downgrade(self);
         glib::spawn_future_local(async move {
-            if let Err(e) = receipt
+            match receipt
                 .await
                 .unwrap_or(Err(agent_kit::store::StoreError::WriterGone))
             {
-                failed(e);
+                Ok(newly) => {
+                    if let Some(this) = this.upgrade().filter(|_| !newly.is_empty()) {
+                        this.notify_reports(&worker);
+                    }
+                }
+                Err(e) => failed(e),
             }
         });
     }

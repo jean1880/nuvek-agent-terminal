@@ -4402,6 +4402,114 @@ mod tests {
 
     // ---- mailbox ----
 
+    /// The root thread's unread count, as the sidebar's summary query reads it.
+    fn unread_reports(s: &Store, thread: &str) -> u32 {
+        s.list_threads(true)
+            .expect("list")
+            .into_iter()
+            .find(|t| t.id == thread)
+            .expect("the root thread is listed")
+            .unread_reports
+    }
+
+    #[test]
+    fn a_root_counts_its_workers_messages_it_was_not_shown_and_no_others() {
+        let f = fx();
+        let first = spawn(&f.s, &f.root.worker, "k1").worker.expect("w");
+        let second = spawn(&f.s, &f.root.worker, "k2").worker.expect("w");
+        assert_eq!(unread_reports(&f.s, &f.root_thread), 0);
+        // Each report raises the count by one, with no read by the root.
+        let one = new_op(send(&f.s, &first, "parent", "report", "one", "r1"))
+            .message
+            .expect("m");
+        assert_eq!(unread_reports(&f.s, &f.root_thread), 1);
+        let two = new_op(send(&f.s, &second, "parent", "question", "two?", "r2"))
+            .message
+            .expect("m");
+        assert_eq!(unread_reports(&f.s, &f.root_thread), 2);
+        // The root's own message to a child, and a worker's to a peer, are not the root's.
+        let _ = send(
+            &f.s,
+            &f.root.worker,
+            first.as_str(),
+            "instruction",
+            "go",
+            "s1",
+        );
+        let _ = send(&f.s, &first, second.as_str(), "question", "ready?", "p1");
+        assert_eq!(unread_reports(&f.s, &f.root_thread), 2);
+        // A worker reading its own mailbox shows the root nothing.
+        f.s.read_and_present_delegation_page(&query(
+            &f.root.worker,
+            &first,
+            vec![first.clone()],
+            None,
+        ))
+        .expect("s")
+        .expect("page");
+        assert_eq!(unread_reports(&f.s, &f.root_thread), 2);
+        // A page that shows the root its messages lowers the count to match.
+        let page =
+            f.s.read_and_present_delegation_page(&query(
+                &f.root.worker,
+                &f.root.worker,
+                vec![f.root.worker.clone()],
+                None,
+            ))
+            .expect("s")
+            .expect("page");
+        assert!(page.presented.contains(&one) && page.presented.contains(&two));
+        assert_eq!(unread_reports(&f.s, &f.root_thread), 0);
+        // Acknowledging what was shown changes nothing more; a new report raises it again.
+        f.s.acknowledge_delegation_messages(&AckRequest {
+            principal: f.root.worker.clone(),
+            request: ack_req(&[&one, &two], "a1"),
+        })
+        .expect("s")
+        .expect("ack");
+        assert_eq!(unread_reports(&f.s, &f.root_thread), 0);
+        let _ = new_op(send(&f.s, &first, "parent", "report", "three", "r3"));
+        assert_eq!(unread_reports(&f.s, &f.root_thread), 1);
+    }
+
+    #[test]
+    fn the_unread_count_is_read_from_stored_state_after_a_restart() {
+        let f = fx();
+        let Fx {
+            _dir,
+            path,
+            s,
+            root,
+            root_thread,
+        } = f;
+        let child = spawn(&s, &root.worker, "k1").worker.expect("w");
+        let _ = new_op(send(&s, &child, "parent", "report", "one", "r1"));
+        s.read_and_present_delegation_page(&query(
+            &root.worker,
+            &root.worker,
+            vec![root.worker.clone()],
+            None,
+        ))
+        .expect("s")
+        .expect("page");
+        let _ = new_op(send(&s, &child, "parent", "report", "two", "r2"));
+        assert_eq!(unread_reports(&s, &root_thread), 1);
+        drop(s);
+        let s = open(&path);
+        assert_eq!(unread_reports(&s, &root_thread), 1);
+    }
+
+    #[test]
+    fn a_thread_that_is_no_root_has_no_unread_count() {
+        let f = fx();
+        let other = f.s.create_thread("/w", Some("plain")).expect("thread");
+        let child = spawn(&f.s, &f.root.worker, "k1").worker.expect("w");
+        let _ = new_op(send(&f.s, &child, "parent", "report", "done", "r1"));
+        // Counted on the root's own row, and on no other.
+        assert_eq!(unread_reports(&f.s, &f.root_thread), 1);
+        assert_eq!(unread_reports(&f.s, &other), 0);
+    }
+
     #[test]
     fn an_ack_rejects_bad_entries_alone_and_consumes_the_rest() {
         let f = fx();

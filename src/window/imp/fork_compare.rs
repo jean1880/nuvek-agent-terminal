@@ -1002,6 +1002,7 @@ pub(super) mod tests {
             pin_rank: None,
             tags: Vec::new(),
             error: Default::default(),
+            unread_reports: 0,
         }
     }
 

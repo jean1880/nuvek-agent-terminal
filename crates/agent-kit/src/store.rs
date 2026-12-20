@@ -332,6 +332,12 @@ pub struct ThreadSummary {
     /// Whether the thread's work ended on an error since the user last dismissed one
     /// ([`agent_core::thread_error`], [`Store::dismiss_error`]).
     pub error: agent_core::thread_error::ErrorMark,
+    /// For a delegation root's thread: how many messages from its workers no read or wait of
+    /// the root has shown it yet (`presented_at` unset; every delivery state counts, as the
+    /// root's mailbox page lists them all). Not acknowledgement: roots rarely acknowledge, so
+    /// that count would stay up on every root that ever delegated. Read from the stored
+    /// messages, never stored itself; 0 for any other thread.
+    pub unread_reports: u32,
 }
 
 /// [`Store::meta`] key of the tags' colours: a JSON object from tag to colour token
@@ -4840,7 +4846,11 @@ const SUMMARY_SQL: &str = "SELECT t.id, t.title, t.cwd, t.updated_at,
                AND (json_extract(e.envelope_json, '$.event.type') = 'session_started'
                     OR json_extract(e.envelope_json, '$.event.expected') = 0)
                AND e.seq > COALESCE(CAST(d.value AS INTEGER), 0)
-             ORDER BY e.seq DESC LIMIT 1)
+             ORDER BY e.seq DESC LIMIT 1),
+            (SELECT COUNT(*) FROM delegation_roots r
+             JOIN delegation_messages m ON m.recipient_worker_id = r.root_worker_id
+                                       AND m.root_id = r.id
+             WHERE r.root_thread_id = t.id AND m.presented_at IS NULL)
      FROM threads t
      LEFT JOIN provider_threads p ON p.id = COALESCE(
          t.active_provider_thread,
@@ -4874,6 +4884,7 @@ fn summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ThreadSummary> {
             tags
         },
         error: error_mark(&[r.get(10)?, r.get(11)?]),
+        unread_reports: r.get(12)?,
     })
 }
 

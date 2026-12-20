@@ -3651,6 +3651,10 @@ fn describe_row(widget: &gtk4::ListBoxRow, row: &SidebarRow, now: i64) {
     if row.compare_source.is_some() {
         state.push_str(", comparison participant");
     }
+    if let Some((_, description)) = crate::window::sidebar_model::reports_marker(row.unread_reports)
+    {
+        state = format!("{state}, {description}");
+    }
     if let Some(schedule) = row.schedule {
         state = format!(
             "{state}, {}",
@@ -4582,6 +4586,7 @@ impl AgentTerminalWindow {
                         .and_then(|t| t.session_stat)
                         .map_or(0, |stat| stat.files),
                     error,
+                    unread_reports: s.unread_reports,
                 }
             })
             .collect();
@@ -4612,6 +4617,7 @@ impl AgentTerminalWindow {
                 compare_source: None,
                 changed_files: tab.session_stat.map_or(0, |stat| stat.files),
                 error: None,
+                unread_reports: 0,
             });
         }
         rows
@@ -5340,6 +5346,17 @@ impl AgentTerminalWindow {
                 .build();
             marker.update_property(&[gtk4::accessible::Property::Label(&description)]);
             line.append(&marker);
+        }
+        if let Some((text, description)) =
+            crate::window::sidebar_model::reports_marker(row.unread_reports)
+        {
+            let badge = Label::builder()
+                .label(&text)
+                .css_classes(["panel-count-badge", "attention", "thread-reports"])
+                .tooltip_text(&description)
+                .build();
+            badge.update_property(&[gtk4::accessible::Property::Label(&description)]);
+            line.append(&badge);
         }
         if let Some(schedule) = row.schedule {
             let description =
@@ -13748,6 +13765,7 @@ pub(super) mod tests {
                 pin_rank: None,
                 tags: Vec::new(),
                 error: Default::default(),
+                unread_reports: 0,
             })
             .collect();
         *imp.summaries.borrow_mut() = Some(list);

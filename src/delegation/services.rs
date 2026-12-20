@@ -30,6 +30,10 @@ pub(crate) struct AppServices {
     /// Told of every event a worker's store receipt committed (its no-op sink reaches no
     /// window): what the window watches for there, such as a metered turn's cost.
     pub committed: Rc<dyn Fn(&agent_core::event::Event)>,
+    /// A root's messages from its workers that it has not been shown may have changed in
+    /// number (one committed, or a page showed some): the sidebars read the count again. Only
+    /// a hint, at most once per pass of the main loop; never a turn, notice or prompt.
+    pub reports_changed: Rc<dyn Fn()>,
     /// Settings → Agents → "Run worker commands without asking inside their sandbox", as it
     /// is now: read when a worker is spawned or restored.
     pub sandboxed_commands: Rc<dyn Fn() -> bool>,

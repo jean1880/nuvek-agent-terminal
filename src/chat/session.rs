@@ -367,7 +367,7 @@ struct Inner {
     /// Requests the app is answering itself before their card is out
     /// ([`Inner::answer_before_shown`]): what is emitted about each meanwhile, held back.
     unseen: RefCell<HashMap<String, Vec<Envelope>>>,
-    /// Every card answered before it was shown, as it would have been emitted (tests).
+    /// Tests only: every card answered before it was shown, as it would have been emitted.
     #[cfg(test)]
     answered_unseen: RefCell<Vec<Envelope>>,
     /// A Codex permission card shown again under a new id: adapter id → the id shown.
@@ -3249,7 +3249,6 @@ impl Inner {
                 // Answered before anything is shown: a card the app answers itself is never
                 // drawn, notified or announced.
                 let answered = self.answer_before_shown(env.clone(), |inner, request| {
-                    info!("auto-approving a call allowed by the session's policy");
                     inner.respond_approval(request, Decision::Allow);
                 });
                 if !answered {
@@ -3544,17 +3543,37 @@ impl Inner {
         let bridge = self.bound_generation.get()
             && !forced
             && self.adapter.borrow().is_own_bridge_approval(&request);
-        let auto = options.contains(&Decision::Allow)
-            && (bridge
-                || bypass
-                || plain
-                    && (accept_edit
-                        || rule_ok
-                            && action.as_ref().is_some_and(|a| {
-                                let in_session =
-                                    self.session_rules.borrow().matches_session(a, &ctx);
-                                in_session || saved_on && self.saved_allow(a, &ctx)
-                            })));
+        let rule = || {
+            action.as_ref().and_then(|a| {
+                if self.session_rules.borrow().matches_session(a, &ctx) {
+                    Some("a session rule")
+                } else if saved_on && self.saved_allow(a, &ctx) {
+                    Some("a saved rule")
+                } else {
+                    None
+                }
+            })
+        };
+        let why = if !options.contains(&Decision::Allow) {
+            None
+        } else if bridge {
+            Some("the delegation bridge")
+        } else if bypass {
+            Some("dangerous permissive mode")
+        } else if !plain {
+            None
+        } else if accept_edit {
+            Some("Accept edits")
+        } else if rule_ok {
+            rule()
+        } else {
+            None
+        };
+        // Never shown, so the journal is its only record: which tool, and what answered it.
+        if let Some(why) = why {
+            info!(tool = %tool, why, "the app answers this approval itself, unseen");
+        }
+        let auto = why.is_some();
         // The folder the card offered (pinned: the answer keeps it only if it is still the same).
         let shown = action
             .as_ref()
@@ -3638,12 +3657,18 @@ impl Inner {
         // What emitting the card would record (its input, for the answer's own re-check of a
         // worker's authority), without storing or showing it.
         self.apply(&card);
+        let generation = self.generation.get();
         answer(self, &request);
         let held = self
             .unseen
             .borrow_mut()
             .remove(&request)
             .unwrap_or_default();
+        if generation != self.generation.get() {
+            // The process went while it was answered: its request went with it, so there is
+            // nothing left to show or answer.
+            return false;
+        }
         if answered_allow(&held) {
             #[cfg(test)]
             self.answered_unseen.borrow_mut().push(card);
@@ -7475,7 +7500,6 @@ fn codex_edits_contained(input: &serde_json::Value, workspace: &Path, home: Opti
     })
 }
 
-/// What the switch notice adds when session approvals end.
 /// Whether what was emitted about a request answered before it was shown is exactly its Allow.
 fn answered_allow(held: &[Envelope]) -> bool {
     matches!(
@@ -7489,6 +7513,7 @@ fn answered_allow(held: &[Envelope]) -> bool {
     )
 }
 
+/// What the switch notice adds when session approvals end.
 fn session_rules_ended(n: usize) -> String {
     format!("Session approvals ({n}) ended.")
 }

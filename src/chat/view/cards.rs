@@ -3431,6 +3431,80 @@ pub(super) fn option_content(text: &str, description: Option<&str>) -> gtk4::Box
     inner
 }
 
+/// The hint under a single-choice question and under a multiple-choice one. The two differ in
+/// words as well as in the mark on each option, so the kind never rests on colour or shape alone.
+pub(super) const CHOOSE_ONE: &str = "Choose one";
+pub(super) const CHOOSE_ANY: &str = "Choose any";
+
+/// One answer option of a question: a toggle that reads to assistive technology as a radio
+/// button (single choice) or a check box (multiple choice), with its checked state kept in step
+/// by [`set_choice_checked`].
+fn choice_button(multi: bool) -> gtk4::ToggleButton {
+    let role = if multi {
+        gtk4::AccessibleRole::Checkbox
+    } else {
+        gtk4::AccessibleRole::Radio
+    };
+    let b = gtk4::ToggleButton::builder().accessible_role(role).build();
+    b.add_css_class("option-button");
+    b.update_state(&[gtk4::accessible::State::Checked(
+        gtk4::AccessibleTristate::False,
+    )]);
+    b
+}
+
+/// The mark in front of an option: a ring with a dot for one choice, a square with a tick for
+/// any number. Drawn by the style sheet and the bundled tick, never by a system icon; hidden
+/// from assistive technology, since the option's role and state say it.
+fn choice_indicator(multi: bool) -> gtk4::Box {
+    let mark = gtk4::Box::builder()
+        .accessible_role(gtk4::AccessibleRole::Presentation)
+        .valign(gtk4::Align::Start)
+        .halign(gtk4::Align::Center)
+        .build();
+    mark.add_css_class("choice-indicator");
+    mark.add_css_class(if multi {
+        "choice-check"
+    } else {
+        "choice-radio"
+    });
+    let inner: gtk4::Widget = if multi {
+        gtk4::Image::builder()
+            .icon_name("at-object-select-symbolic")
+            .pixel_size(12)
+            .accessible_role(gtk4::AccessibleRole::Presentation)
+            .build()
+            .upcast()
+    } else {
+        let dot = gtk4::Box::builder()
+            .accessible_role(gtk4::AccessibleRole::Presentation)
+            .build();
+        dot.add_css_class("choice-dot");
+        dot.upcast()
+    };
+    inner.set_visible(false);
+    mark.append(&inner);
+    mark
+}
+
+/// Brings an option's mark and accessible checked state to what its toggle says.
+fn set_choice_checked(b: &gtk4::ToggleButton, indicator: &gtk4::Box) {
+    let on = b.is_active();
+    if let Some(inner) = indicator.first_child() {
+        inner.set_visible(on);
+    }
+    if on {
+        indicator.add_css_class("checked");
+    } else {
+        indicator.remove_css_class("checked");
+    }
+    b.update_state(&[gtk4::accessible::State::Checked(if on {
+        gtk4::AccessibleTristate::True
+    } else {
+        gtk4::AccessibleTristate::False
+    })]);
+}
+
 pub struct QuestionCardWidget {
     root: gtk4::Box,
     submit: gtk4::Button,
@@ -3462,18 +3536,28 @@ impl QuestionCardWidget {
             let text = content_label(&q.question, &["question-text"]);
             wrapping(&text);
             qbox.append(&text);
-            if q.multi_select {
-                qbox.append(&label("Choose any", &["question-hint"]));
-            }
+            qbox.append(&label(
+                if q.multi_select {
+                    CHOOSE_ANY
+                } else {
+                    CHOOSE_ONE
+                },
+                &["question-hint"],
+            ));
             let flow = chip_flow(4);
             let mut group: Option<gtk4::ToggleButton> = None;
             for (oi, opt) in q.options.iter().enumerate() {
-                let b = gtk4::ToggleButton::new();
-                b.add_css_class("option-button");
-                b.set_child(Some(&option_content(
-                    &opt.label,
-                    opt.description.as_deref(),
-                )));
+                let b = choice_button(q.multi_select);
+                let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+                let indicator = choice_indicator(q.multi_select);
+                row.append(&indicator);
+                row.append(&option_content(&opt.label, opt.description.as_deref()));
+                b.set_child(Some(&row));
+                b.connect_toggled(glib::clone!(
+                    #[weak]
+                    indicator,
+                    move |b| set_choice_checked(b, &indicator)
+                ));
                 if !q.multi_select {
                     if let Some(first) = &group {
                         b.set_group(Some(first));

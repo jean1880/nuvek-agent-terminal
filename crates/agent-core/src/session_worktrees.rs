@@ -1,8 +1,7 @@
-use crate::agent_command::segments;
+use crate::agent_command::scoped_segments;
 use crate::shell_words::{basename, is_assignment};
 use std::path::{Component, Path, PathBuf};
 
-/// How many worktrees one thread lists.
 pub const MAX_WORKTREES: usize = 32;
 
 const MAX_DEPTH: usize = 4;
@@ -117,47 +116,72 @@ pub fn source_words(source: &Source) -> &'static str {
     }
 }
 
-/// The paths the `git worktree add` commands in `command` create, read as a shell would, from `cwd`.
+/// The paths the `git worktree add` commands in a shell command line create, from `cwd`.
 pub fn worktree_add_targets(command: &str, cwd: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    collect(command, cwd, 0, &mut out);
+    collect(command, Some(cwd), 0, &mut out);
     out
 }
 
-fn collect(command: &str, cwd: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+/// The paths a `git worktree add` argv (or a shell's `-c` argv) creates, from `cwd`.
+pub fn worktree_add_targets_argv(argv: &[String], cwd: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    run_words(argv, &mut Some(cwd.to_path_buf()), 0, &mut out);
+    out
+}
+
+fn collect(command: &str, cwd: Option<&Path>, depth: usize, out: &mut Vec<PathBuf>) {
     if depth > MAX_DEPTH {
         return;
     }
-    let (commands, _) = segments(command);
-    let mut here = cwd.to_path_buf();
-    for words in &commands {
-        let mut i = 0;
-        while words.get(i).is_some_and(|w| is_assignment(w)) {
-            i += 1;
+    let (commands, marks) = scoped_segments(command);
+    let mut here = cwd.map(Path::to_path_buf);
+    let mut saved: Vec<Option<PathBuf>> = Vec::new();
+    let mut next = 0;
+    for (k, words) in commands.iter().enumerate() {
+        while let Some(&(_, c)) = marks.get(next).filter(|(at, _)| *at <= k) {
+            next += 1;
+            if c == '(' {
+                saved.push(here.clone());
+            } else if let Some(before) = saved.pop() {
+                here = before;
+            }
         }
-        let Some(program) = words.get(i) else {
-            continue;
-        };
-        match basename(program) {
-            "cd" => {
-                if let Some(dir) = words.get(i + 1).and_then(|d| resolve(&here, d)) {
-                    here = dir;
-                }
-            }
-            "git" => {
-                if let Some(target) = git_add_target(&words[i + 1..], &here) {
-                    if !out.contains(&target) {
-                        out.push(target);
-                    }
-                }
-            }
-            shell if ["sh", "bash", "zsh", "dash", "ksh", "ash"].contains(&shell) => {
-                if let Some(body) = shell_body(&words[i + 1..]) {
-                    collect(body, &here, depth + 1, out);
-                }
-            }
-            _ => {}
+        run_words(words, &mut here, depth, out);
+    }
+}
+
+fn run_words(words: &[String], here: &mut Option<PathBuf>, depth: usize, out: &mut Vec<PathBuf>) {
+    let mut i = 0;
+    while words.get(i).is_some_and(|w| is_assignment(w)) {
+        i += 1;
+    }
+    let Some(program) = words.get(i) else {
+        return;
+    };
+    let args = &words[i + 1..];
+    match basename(program) {
+        "cd" => {
+            let dir = args
+                .iter()
+                .find(|a| !matches!(a.as_str(), "-P" | "-L" | "-e" | "-@" | "--"));
+            *here = dir
+                .filter(|d| d.as_str() != "-")
+                .and_then(|d| resolve(here.as_deref(), d));
         }
+        "git" => {
+            if let Some(target) = git_add_target(args, here.as_deref()) {
+                if !out.contains(&target) {
+                    out.push(target);
+                }
+            }
+        }
+        shell if ["sh", "bash", "zsh", "dash", "ksh", "ash"].contains(&shell) => {
+            if let Some(body) = shell_body(args) {
+                collect(body, here.as_deref(), depth + 1, out);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -168,14 +192,30 @@ fn shell_body(args: &[String]) -> Option<&str> {
     args.get(at + 1).map(String::as_str)
 }
 
-fn git_add_target(args: &[String], cwd: &Path) -> Option<PathBuf> {
-    let mut here = cwd.to_path_buf();
+const GIT_OPTIONS_WITH_OPERAND: &[&str] = &[
+    "-c",
+    "--config-env",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--super-prefix",
+    "--attr-source",
+];
+
+fn git_add_target(args: &[String], cwd: Option<&Path>) -> Option<PathBuf> {
+    let mut here = cwd.map(Path::to_path_buf);
     let mut i = 0;
     while let Some(word) = args.get(i) {
         if word == "-C" {
-            here = resolve(&here, args.get(i + 1)?)?;
+            let dir = args.get(i + 1)?;
+            if !dir.is_empty() {
+                here = resolve(here.as_deref(), dir);
+            }
             i += 2;
-        } else if word == "-c" || word == "--git-dir" || word == "--work-tree" {
+        } else if let Some(dir) = word.strip_prefix("-C") {
+            here = resolve(here.as_deref(), dir);
+            i += 1;
+        } else if GIT_OPTIONS_WITH_OPERAND.contains(&word.as_str()) {
             i += 2;
         } else if word.starts_with('-') {
             i += 1;
@@ -201,14 +241,17 @@ fn git_add_target(args: &[String], cwd: &Path) -> Option<PathBuf> {
             break;
         }
     }
-    resolve(&here, path?)
+    resolve(here.as_deref(), path?)
 }
 
-fn resolve(base: &Path, word: &str) -> Option<PathBuf> {
+fn resolve(base: Option<&Path>, word: &str) -> Option<PathBuf> {
     if word.is_empty() || word.contains(['$', '`']) || word.starts_with('~') {
         return None;
     }
-    Some(normalise(&base.join(word)))
+    if word.starts_with('/') {
+        return Some(normalise(Path::new(word)));
+    }
+    base.map(|b| normalise(&b.join(word)))
 }
 
 fn normalise(path: &Path) -> PathBuf {
@@ -239,10 +282,12 @@ pub fn claude_isolation_paths(text: &str) -> Vec<PathBuf> {
             .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'))
             .map_or(text.len(), |n| tail + n);
         let start = text[..mark]
-            .rfind(|c: char| {
+            .char_indices()
+            .rev()
+            .find(|(_, c)| {
                 c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '=' | ':' | '(' | ',')
             })
-            .map_or(0, |n| n + 1);
+            .map_or(0, |(n, c)| n + c.len_utf8());
         let path = PathBuf::from(&text[start..end]);
         if path.is_absolute() && !out.contains(&path) {
             out.push(path);
@@ -428,6 +473,96 @@ mod tests {
         assert!(targets("git worktree add `mktemp -d`").is_empty());
         assert!(targets("git worktree add ~/wt").is_empty());
         assert!(targets("git worktree add").is_empty());
+    }
+
+    #[test]
+    fn add_targets_read_attached_empty_and_global_option_forms() {
+        assert_eq!(
+            targets("git -C/srv/app worktree add ../wt"),
+            [PathBuf::from("/srv/wt")]
+        );
+        assert_eq!(
+            targets("git -C '' worktree add wt"),
+            [PathBuf::from("/repo/wt")]
+        );
+        for global in [
+            "--config-env core.x=VAR",
+            "--git-dir /x/.git",
+            "--git-dir=/x/.git",
+            "--work-tree /x",
+            "--namespace ns",
+            "-c core.a=b",
+            "--no-pager",
+        ] {
+            assert_eq!(
+                targets(&format!("git {global} worktree add wt")),
+                [PathBuf::from("/repo/wt")],
+                "{global}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unknown_folder_skips_relative_targets_until_a_known_cd() {
+        assert!(targets("cd \"$DIR\" && git worktree add wt").is_empty());
+        assert!(targets("cd && git worktree add wt").is_empty());
+        assert!(targets("cd - && git worktree add wt").is_empty());
+        assert_eq!(
+            targets("cd $DIR && git worktree add /abs/wt"),
+            [PathBuf::from("/abs/wt")]
+        );
+        assert_eq!(
+            targets("cd $DIR; cd /srv; git worktree add wt"),
+            [PathBuf::from("/srv/wt")]
+        );
+        assert!(targets("git -C \"$X\" worktree add wt").is_empty());
+    }
+
+    #[test]
+    fn a_subshell_keeps_its_cd_to_itself() {
+        assert_eq!(
+            targets("(cd /srv && git worktree add a); git worktree add b"),
+            [PathBuf::from("/srv/a"), PathBuf::from("/repo/b")]
+        );
+        assert_eq!(
+            targets("(cd $X; git worktree add a) && git worktree add b"),
+            [PathBuf::from("/repo/b")]
+        );
+    }
+
+    #[test]
+    fn argv_commands_keep_their_words_whole() {
+        let argv = |words: &[&str]| -> Vec<String> { words.iter().map(|w| (*w).into()).collect() };
+        assert_eq!(
+            worktree_add_targets_argv(
+                &argv(&["git", "worktree", "add", "/tmp/with space"]),
+                Path::new("/repo")
+            ),
+            [PathBuf::from("/tmp/with space")]
+        );
+        assert_eq!(
+            worktree_add_targets_argv(
+                &argv(&["bash", "-lc", "git worktree add '/tmp/b c'"]),
+                Path::new("/repo")
+            ),
+            [PathBuf::from("/tmp/b c")]
+        );
+    }
+
+    #[test]
+    fn isolation_paths_survive_unicode_delimiters() {
+        assert_eq!(
+            claude_isolation_paths("\u{2003}/repo/.claude/worktrees/agent-a"),
+            [PathBuf::from("/repo/.claude/worktrees/agent-a")]
+        );
+        assert_eq!(
+            claude_isolation_paths("\u{e9}\u{1f600}\u{3000}/r/.claude/worktrees/agent-b\u{2003}x"),
+            [PathBuf::from("/r/.claude/worktrees/agent-b")]
+        );
+        assert_eq!(
+            claude_isolation_paths("é/.claude/worktrees/agent-c"),
+            Vec::<PathBuf>::new()
+        );
     }
 
     #[test]

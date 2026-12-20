@@ -459,16 +459,24 @@ impl ThreadDiffs {
             SnapshotJob::First(top) => {
                 (top.clone(), self.worktree_bases.borrow().get(top).cloned())
             }
-            SnapshotJob::TurnStart(top, _) | SnapshotJob::TurnEnd(top, _) => (
-                top.clone(),
-                self.turn_snapshots.borrow().get(top).map(|entry| {
-                    if matches!(job, SnapshotJob::TurnStart(..)) {
-                        entry.current.start.clone()
+            SnapshotJob::TurnStart(top, epoch) | SnapshotJob::TurnEnd(top, epoch) => {
+                let now = self.turn_epoch.get();
+                let slot = self.turn_snapshots.borrow().get(top).and_then(|entry| {
+                    let record = if *epoch == now {
+                        Some(&entry.current)
+                    } else if epoch.checked_add(1) == Some(now) {
+                        entry.last.as_ref()
                     } else {
-                        entry.current.end.clone()
-                    }
-                }),
-            ),
+                        None
+                    }?;
+                    Some(if matches!(job, SnapshotJob::TurnStart(..)) {
+                        record.start.clone()
+                    } else {
+                        record.end.clone()
+                    })
+                });
+                (top.clone(), slot)
+            }
         };
         let Some(slot) = slot else {
             self.finish_snapshot();
@@ -1306,6 +1314,35 @@ mod tests {
         let entries = d.turn_snapshots.borrow();
         let record = &entries[Path::new("/w/0")].current;
         assert!(!record.start.pending() && record.start.ready().is_none());
+    }
+
+    #[test]
+    fn a_previous_turns_jobs_released_late_leave_the_next_turns_record_alone() {
+        let d = diffs();
+        let gates = Rc::new(Gates::default());
+        gates.install(&d);
+        lease(&d, &["/w/0"]);
+        d.note_worktrees(noted(&["/w/1", "/w/2", "/w/3", "/w/4"]));
+        settle();
+        d.turn_started(false);
+        d.turn_ended();
+        d.turn_started(false);
+        settle();
+        assert_eq!(gates.asked().len(), 4, "every turn job waits for a place");
+        gates.answer("/w/1", Ok(Some("b1".into())));
+        assert_eq!(
+            gates.asked().last(),
+            Some(&PathBuf::from("/w/0")),
+            "only the second turn's start ran"
+        );
+        assert_eq!(gates.asked().len(), 5);
+        gates.answer("/w/0", Ok(Some("s2".into())));
+        d.turn_ended();
+        settle();
+        gates.answer("/w/1", Ok(Some("late".into())));
+        assert_eq!(gates.asked().last(), Some(&PathBuf::from("/w/0")));
+        gates.answer("/w/0", Ok(Some("e2".into())));
+        assert_eq!(last_turn(&d, "/w/0"), pair("s2", "e2"));
     }
 
     #[test]

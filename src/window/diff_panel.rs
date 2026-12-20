@@ -2480,11 +2480,12 @@ impl DiffPanel {
     /// Lays out the own folder beside the other worktrees, its status inline once there are others.
     fn sync_sections(&self) {
         let others = self.other_count.get() > 0;
+        let noted = self.others_noted.get();
         self.own_heading.set_visible(others);
-        self.others.set_visible(others || self.others_noted.get());
+        self.others.set_visible(others || noted);
         let message = self.own_message.borrow().clone();
         match message {
-            Some(message) if others => {
+            Some(message) if others || noted => {
                 while let Some(child) = self.files.first_child() {
                     self.files.remove(&child);
                 }
@@ -3831,6 +3832,27 @@ pub(crate) mod tests {
         assert!(panel.others.is_visible());
         panel.show_others(generation, Vec::new(), None);
         assert!(!panel.others.is_visible());
+    }
+
+    #[test]
+    fn a_clean_own_folder_still_shows_the_caption_of_an_incomplete_session() {
+        crate::testutil::adw_init().unwrap();
+        let panel = DiffPanel::new(&crate::theme::Theme::diff_colours(Default::default()));
+        let generation = panel.begin();
+        panel.show(generation, ready(&[]));
+        panel.show_others(generation, Vec::new(), Some(INCOMPLETE_WORDS));
+        assert_eq!(panel.stack.visible_child_name().as_deref(), Some("diff"));
+        assert!(panel.others.is_visible());
+        assert!(panel.own_status.is_visible());
+        panel.show_others(
+            generation,
+            vec![section("/w/clean", ready(&[]))],
+            Some(INCOMPLETE_WORDS),
+        );
+        assert_eq!(panel.stack.visible_child_name().as_deref(), Some("diff"));
+        assert_eq!(panel.other_captions(), [INCOMPLETE_WORDS]);
+        panel.show_others(generation, Vec::new(), None);
+        assert_eq!(panel.stack.visible_child_name().as_deref(), Some("status"));
     }
 
     #[test]

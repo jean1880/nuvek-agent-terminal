@@ -107,6 +107,7 @@ struct Lexer {
     out: Vec<Vec<String>>,
     /// Command substitutions found inside double quotes, each a command line of its own.
     subs: Vec<String>,
+    marks: Vec<(usize, char)>,
     words: Vec<String>,
     word: String,
     in_word: bool,
@@ -188,14 +189,24 @@ fn skip_heredocs(chars: &[char], mut i: usize, delimiters: &[String]) -> usize {
     i
 }
 
-/// Splits a command line into simple commands, each as its words with quotes removed. Operators
-/// that end a command (`;`, `&`, `|`, `(`, `)`, a backtick, a newline) split it; redirections,
-/// comments and heredoc bodies are dropped. Nothing is expanded.
-pub(crate) fn segments(command: &str) -> (Vec<Vec<String>>, Vec<String>) {
+/// A command line's simple commands as their unquoted words, and its command substitutions.
+fn segments(command: &str) -> (Vec<Vec<String>>, Vec<String>) {
+    let lx = lex(command);
+    (lx.out, lx.subs)
+}
+
+/// A command line's simple commands, with each `(` or `)` and the number of commands before it.
+pub(crate) fn scoped_segments(command: &str) -> (Vec<Vec<String>>, Vec<(usize, char)>) {
+    let lx = lex(command);
+    (lx.out, lx.marks)
+}
+
+fn lex(command: &str) -> Lexer {
     let chars: Vec<char> = command.chars().collect();
     let mut lx = Lexer {
         out: Vec::new(),
         subs: Vec::new(),
+        marks: Vec::new(),
         words: Vec::new(),
         word: String::new(),
         in_word: false,
@@ -213,7 +224,11 @@ pub(crate) fn segments(command: &str) -> (Vec<Vec<String>>, Vec<String>) {
                     i = skip_heredocs(&chars, i, &std::mem::take(&mut heredocs));
                 }
             }
-            ';' | '|' | '(' | ')' | '`' => lx.end_segment(),
+            ';' | '|' | '`' => lx.end_segment(),
+            '(' | ')' => {
+                lx.end_segment();
+                lx.marks.push((lx.out.len(), c));
+            }
             '&' if chars.get(i) == Some(&'>') => {
                 // `&>file`: a redirection of both streams.
                 lx.end_word();
@@ -344,7 +359,7 @@ pub(crate) fn segments(command: &str) -> (Vec<Vec<String>>, Vec<String>) {
         }
     }
     lx.end_segment();
-    (lx.out, lx.subs)
+    lx
 }
 
 fn skip_blanks(chars: &[char], mut i: usize) -> usize {

@@ -24,7 +24,9 @@ pub use fork::{
     lay_in_fork_worktree, take_fork_baseline, BaselineOutcome, ForkBaseline, ForkChanges, LaidIn,
     FORK_REF_ROOT,
 };
-pub use worktree_base::{take_worktree_baseline, worktree_diff, worktree_stat};
+pub use worktree_base::{
+    take_worktree_baseline, worktree_base_ref, worktree_diff, worktree_stat, WORKTREE_BASE_REF_ROOT,
+};
 
 /// Timeout for read-only queries.
 pub const QUERY_TIMEOUT_SECS: u64 = 5;
@@ -1106,7 +1108,6 @@ pub fn session_stat(
     numstat_totals(&repo, &from, &to).map(Some)
 }
 
-/// What a diff says when someone holds `index.lock`.
 const GIT_BUSY: &str = "Git is busy in this repository; refresh in a moment";
 
 /// Snapshots the working tree through a private index unique to this call; `None` when git is busy.
@@ -1196,8 +1197,6 @@ pub fn tab_diff(
     let checkpoints = checkpoint_commits(&repo, key)?;
     let mut outcome = diff_against(&repo, base, start, &checkpoints, &format!("diff-{key}"))?;
     if let DiffOutcome::Ready(diff) = &mut outcome {
-        // Undo goes back to the diff's left side. Not offered for Uncommitted or TargetBranch,
-        // where that would throw away unstaged or branch work.
         diff.undo_to = (base != DiffBase::Uncommitted && base != DiffBase::TargetBranch)
             .then(|| diff.from.clone());
     }

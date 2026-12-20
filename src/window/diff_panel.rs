@@ -1082,6 +1082,9 @@ pub struct DiffPanel {
     focused: Rc<RefCell<Option<String>>>,
     own_heading: gtk4::Label,
     own_status: gtk4::Label,
+    own_actions: gtk4::Box,
+    own_retry: gtk4::Button,
+    own_uncommitted: gtk4::Button,
     own_message: Rc<RefCell<Option<String>>>,
     others: gtk4::Box,
     other_count: Rc<Cell<usize>>,
@@ -1184,9 +1187,9 @@ fn quiet_words(count: usize) -> String {
     }
 }
 
-/// Whether a section has files to list.
-fn section_has_changes(outcome: &Result<DiffOutcome, String>) -> bool {
-    matches!(outcome, Ok(DiffOutcome::Ready(diff)) if !diff.stats.is_empty())
+/// Whether a section was read and has nothing to show.
+fn section_is_quiet(outcome: &Result<DiffOutcome, String>) -> bool {
+    matches!(outcome, Ok(DiffOutcome::Ready(diff)) if diff.stats.is_empty())
 }
 
 impl DiffPanel {
@@ -1379,6 +1382,32 @@ impl DiffPanel {
             .css_classes(["dim-label"])
             .visible(false)
             .build();
+        let own_retry = gtk4::Button::builder()
+            .label("Retry")
+            .css_classes(["pill"])
+            .visible(false)
+            .build();
+        let own_uncommitted = gtk4::Button::builder()
+            .label("Show Uncommitted")
+            .css_classes(["pill"])
+            .visible(false)
+            .build();
+        let own_actions = gtk4::Box::builder()
+            .orientation(gtk4::Orientation::Horizontal)
+            .spacing(6)
+            .margin_start(6)
+            .margin_end(6)
+            .margin_top(4)
+            .visible(false)
+            .build();
+        own_actions.append(&own_retry);
+        own_actions.append(&own_uncommitted);
+        {
+            let retry = retry.clone();
+            own_retry.connect_clicked(move |_| retry.emit_clicked());
+            let show_uncommitted = show_uncommitted.clone();
+            own_uncommitted.connect_clicked(move |_| show_uncommitted.emit_clicked());
+        }
         let others = gtk4::Box::builder()
             .orientation(gtk4::Orientation::Vertical)
             .spacing(2)
@@ -1392,6 +1421,7 @@ impl DiffPanel {
         let column = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
         column.append(&own_heading);
         column.append(&own_status);
+        column.append(&own_actions);
         column.append(&files);
         column.append(&note);
         column.append(&others);
@@ -1595,6 +1625,9 @@ impl DiffPanel {
             focused: Rc::new(RefCell::new(None)),
             own_heading,
             own_status,
+            own_actions,
+            own_retry,
+            own_uncommitted,
             own_message: Rc::new(RefCell::new(None)),
             others,
             other_count: Rc::new(Cell::new(0)),
@@ -2382,6 +2415,7 @@ impl DiffPanel {
                     false,
                 );
                 self.show_uncommitted.set_visible(session);
+                self.sync_sections();
             }
             Ok(DiffOutcome::Ready(diff)) if diff.stats.is_empty() => {
                 self.show_status("at-object-select-symbolic", "No changes", "", false)
@@ -2429,13 +2463,22 @@ impl DiffPanel {
                 self.note.set_visible(false);
                 self.own_status.set_text(&message);
                 self.own_status.set_visible(true);
+                let retry = self.retry.is_visible();
+                let uncommitted = self.show_uncommitted.is_visible();
+                self.own_retry.set_visible(retry);
+                self.own_uncommitted.set_visible(uncommitted);
+                self.own_actions.set_visible(retry || uncommitted);
                 self.stack.set_visible_child_name("diff");
             }
             Some(_) => {
                 self.own_status.set_visible(false);
+                self.own_actions.set_visible(false);
                 self.stack.set_visible_child_name("status");
             }
-            None => self.own_status.set_visible(false),
+            None => {
+                self.own_status.set_visible(false);
+                self.own_actions.set_visible(false);
+            }
         }
     }
 
@@ -2457,7 +2500,7 @@ impl DiffPanel {
         let total = sections.len();
         let shown: Vec<WorktreeSection> = sections
             .into_iter()
-            .filter(|s| section_has_changes(&s.outcome) || s.outcome.is_err())
+            .filter(|s| !section_is_quiet(&s.outcome))
             .collect();
         for section in &shown {
             self.others.append(&self.section_widget(section));
@@ -3519,11 +3562,17 @@ pub(crate) mod tests {
         let mut on_branch = section("/w/branch", ready(&["b.rs", "c.rs"]));
         on_branch.merge = Some(merge.clone());
         let detached = section("/w/detached", ready(&["d.rs"]));
+        let mut unavailable = section("/w/gone", Ok(DiffOutcome::Unavailable("gone".into())));
+        unavailable.merge = Some(merge.clone());
 
         let generation = panel.begin();
         assert_eq!(panel.base(), DiffBase::Uncommitted);
         panel.show(generation, ready(&["a.rs"]));
-        panel.show_others(generation, vec![on_branch.clone(), detached.clone()]);
+        panel.show_others(
+            generation,
+            vec![on_branch.clone(), detached.clone(), unavailable],
+        );
+        assert_eq!(panel.section_actions("/w/gone"), (None, None));
         let (commit, merge_button) = panel.section_actions("/w/branch");
         let commit = commit.expect("a Commit on the Uncommitted base");
         let merge_button = merge_button.expect("a Merge for a worktree on a branch");
@@ -3599,7 +3648,7 @@ pub(crate) mod tests {
                 section("/w/broken", Err("bad object".into())),
             ],
         );
-        assert_eq!(panel.other_sections(), 2);
+        assert_eq!(panel.other_sections(), 3);
         assert!(panel.own_heading.is_visible());
         assert!(!panel.own_status.is_visible());
         assert_eq!(panel.stack.visible_child_name().as_deref(), Some("diff"));
@@ -3620,6 +3669,7 @@ pub(crate) mod tests {
         assert_eq!(panel.stack.visible_child_name().as_deref(), Some("diff"));
         assert!(panel.own_status.is_visible());
         assert_eq!(panel.own_status.text(), "No changes");
+        assert!(!panel.own_actions.is_visible());
 
         let next = panel.begin();
         panel.show_others(generation, Vec::new());
@@ -3627,6 +3677,24 @@ pub(crate) mod tests {
         panel.show(next, ready(&["a.rs"]));
         assert!(!panel.own_status.is_visible());
         assert_eq!(panel.stack.visible_child_name().as_deref(), Some("diff"));
+    }
+
+    #[test]
+    fn an_inline_own_status_keeps_its_retry() {
+        crate::testutil::adw_init().unwrap();
+        let panel = DiffPanel::new(&crate::theme::Theme::diff_colours(Default::default()));
+        let generation = panel.begin();
+        panel.show(generation, Err("index.lock exists".into()));
+        panel.show_others(generation, vec![section("/w/one", ready(&["b.rs"]))]);
+        assert_eq!(panel.stack.visible_child_name().as_deref(), Some("diff"));
+        assert!(panel.own_actions.is_visible());
+        assert!(panel.own_retry.is_visible());
+        assert!(!panel.own_uncommitted.is_visible());
+        let pressed = Rc::new(Cell::new(false));
+        let seen = pressed.clone();
+        panel.retry.connect_clicked(move |_| seen.set(true));
+        panel.own_retry.emit_clicked();
+        assert!(pressed.get());
     }
 
     fn ready(paths: &[&str]) -> Result<DiffOutcome, String> {

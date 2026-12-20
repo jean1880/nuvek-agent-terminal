@@ -18,11 +18,13 @@ use std::time::Duration;
 use tracing::{debug, info, warn};
 
 mod fork;
+mod worktree_base;
 pub use fork::{
     drop_fork_baseline, fork_changes, fork_ref, is_fork_ref, keep_fork_baseline,
     lay_in_fork_worktree, take_fork_baseline, BaselineOutcome, ForkBaseline, ForkChanges, LaidIn,
     FORK_REF_ROOT,
 };
+pub use worktree_base::{take_worktree_baseline, worktree_diff, worktree_stat};
 
 /// Timeout for read-only queries.
 pub const QUERY_TIMEOUT_SECS: u64 = 5;
@@ -1086,11 +1088,8 @@ pub fn session_stat(
         return Ok(None);
     };
     let checkpoints = checkpoint_commits(&repo, key)?;
-    static STAT_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let call = STAT_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let current = match snapshot_tree(&repo, &format!("stat-{key}-{call}"))? {
-        SnapshotOutcome::Taken(snapshot) => snapshot.tree,
-        SnapshotOutcome::Busy => return Ok(None),
+    let Some(current) = fresh_snapshot(&repo, &format!("stat-{key}"))? else {
+        return Ok(None);
     };
     let empty = empty_tree(&repo)?;
     let Ok((from, to)) = crate::diff::diff_range(
@@ -1104,19 +1103,37 @@ pub fn session_stat(
     ) else {
         return Ok(None);
     };
+    numstat_totals(&repo, &from, &to).map(Some)
+}
+
+/// What a diff says when someone holds `index.lock`.
+const GIT_BUSY: &str = "Git is busy in this repository; refresh in a moment";
+
+/// Snapshots the working tree through a private index unique to this call; `None` when git is busy.
+fn fresh_snapshot(repo: &RepoInfo, purpose: &str) -> Result<Option<String>, String> {
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Ok(match snapshot_tree(repo, &format!("{purpose}-{call}"))? {
+        SnapshotOutcome::Taken(snapshot) => Some(snapshot.tree),
+        SnapshotOutcome::Busy => None,
+    })
+}
+
+/// Files, lines added and lines deleted from `from` to `to`, from numstat alone.
+fn numstat_totals(repo: &RepoInfo, from: &str, to: &str) -> Result<SessionStat, String> {
     let numstat = git_raw(
         &repo.toplevel,
-        DIFF.iter().copied().chain(["--numstat", "-z", &from, &to]),
+        DIFF.iter().copied().chain(["--numstat", "-z", from, to]),
         &[],
         SNAPSHOT_TIMEOUT_SECS,
     )?;
     let stats = crate::diff::parse_numstat(&numstat);
     let (files, added, deleted) = crate::diff::totals(&stats);
-    Ok(Some(SessionStat {
+    Ok(SessionStat {
         files,
         added,
         deleted,
-    }))
+    })
 }
 
 /// What changed in the repository at `toplevel` since `rev` (a commit or tree: a turn's
@@ -1129,11 +1146,8 @@ pub fn changes_since(
     let Some(repo) = discover(toplevel)? else {
         return Ok(None);
     };
-    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let current = match snapshot_tree(&repo, &format!("turn-end-{call}"))? {
-        SnapshotOutcome::Taken(snapshot) => snapshot.tree,
-        SnapshotOutcome::Busy => return Ok(None),
+    let Some(current) = fresh_snapshot(&repo, "turn-end")? else {
+        return Ok(None);
     };
     let numstat = git_raw(
         &repo.toplevel,
@@ -1174,44 +1188,51 @@ pub fn tab_diff(
     base: crate::diff::DiffBase,
     start: &crate::diff::SessionStart,
 ) -> Result<DiffOutcome, String> {
-    use crate::diff::{DiffBase, Unavailable};
+    use crate::diff::DiffBase;
 
     let Some(repo) = discover(dir)? else {
         return Ok(DiffOutcome::NotRepo);
     };
     let checkpoints = checkpoint_commits(&repo, key)?;
+    let mut outcome = diff_against(&repo, base, start, &checkpoints, &format!("diff-{key}"))?;
+    if let DiffOutcome::Ready(diff) = &mut outcome {
+        // Undo goes back to the diff's left side. Not offered for Uncommitted or TargetBranch,
+        // where that would throw away unstaged or branch work.
+        diff.undo_to = (base != DiffBase::Uncommitted && base != DiffBase::TargetBranch)
+            .then(|| diff.from.clone());
+    }
+    Ok(outcome)
+}
 
-    // A fresh snapshot stands in for "the working tree now". Its private
-    // index is unique to this call: refreshes can overlap (a base change
-    // while a checkpoint's refresh runs), and one finishing would otherwise
-    // delete the index from under the other, leaving it an empty index and a
-    // tree of untracked files only. Its objects are unreferenced and go at
-    // the user's next `git gc`.
-    static DIFF_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let call = DIFF_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+/// The diff in `repo` for `base` from the left side `start` and `checkpoints` place, offering no Undo.
+fn diff_against(
+    repo: &RepoInfo,
+    base: crate::diff::DiffBase,
+    start: &crate::diff::SessionStart,
+    checkpoints: &[crate::diff::CheckpointCommit],
+    purpose: &str,
+) -> Result<DiffOutcome, String> {
+    use crate::diff::{DiffBase, Unavailable};
+
     let current = if base == DiffBase::LastTurn {
         String::new()
     } else {
-        match snapshot_tree(&repo, &format!("diff-{key}-{call}"))? {
-            SnapshotOutcome::Taken(snapshot) => snapshot.tree,
-            SnapshotOutcome::Busy => {
-                return Ok(DiffOutcome::Unavailable(
-                    "Git is busy in this repository; refresh in a moment".to_string(),
-                ))
-            }
+        match fresh_snapshot(repo, purpose)? {
+            Some(tree) => tree,
+            None => return Ok(DiffOutcome::Unavailable(GIT_BUSY.to_string())),
         }
     };
     let target_branch = if base == DiffBase::TargetBranch {
-        find_target_branch(&repo)
+        find_target_branch(repo)
     } else {
         None
     };
-    let empty = empty_tree(&repo)?;
+    let empty = empty_tree(repo)?;
     let (from, to) = match crate::diff::diff_range(
         base,
         start,
         repo.head.as_deref(),
-        &checkpoints,
+        checkpoints,
         &current,
         &empty,
         target_branch.as_deref(),
@@ -1229,12 +1250,8 @@ pub fn tab_diff(
         }
     };
 
-    let mut diff = diff_trees(&repo, &from, &to)?;
-    // Undo goes back to the diff's left side. Not offered for Uncommitted or TargetBranch,
-    // where that would throw away unstaged or branch work.
-    diff.undo_to =
-        (base != DiffBase::Uncommitted && base != DiffBase::TargetBranch).then(|| from.clone());
-    diff.to_checkpoint = (base == DiffBase::LastTurn).then(|| to.clone());
+    let mut diff = diff_trees(repo, &from, &to)?;
+    diff.to_checkpoint = (base == DiffBase::LastTurn).then_some(to);
     Ok(DiffOutcome::Ready(diff))
 }
 

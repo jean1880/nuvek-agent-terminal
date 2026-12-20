@@ -68,7 +68,7 @@ impl Reach {
     }
 }
 
-/// One labelled fact about the operation ("Message", "Branch", …).
+/// One labelled fact about the operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Detail {
     pub label: &'static str,
@@ -126,14 +126,12 @@ impl GitAction {
     }
 }
 
-/// Whether `s` is safe to show as text: no control (a line break aside: commit messages have
-/// them), bidi or zero-width characters.
+/// Whether `s` is safe to show as text.
 fn plain(s: &str) -> bool {
     !crate::text::has_control_or_bidi(s, &['\n'])
 }
 
-/// Reads `argv` as a `git` or `gh` command. `None`: it is neither, names no subcommand, or holds
-/// text that is not plain.
+/// Reads `argv` as a `git` or `gh` command.
 pub fn describe(argv: &[String]) -> Option<GitAction> {
     if argv.iter().any(|a| !plain(a)) {
         return None;
@@ -146,8 +144,7 @@ pub fn describe(argv: &[String]) -> Option<GitAction> {
     }
 }
 
-/// Reads a whole command line as a `git` or `gh` command: [`split`] it, unwrap one plain shell
-/// wrapper (`bash -lc '…'`, as Codex sends every command), then [`describe`].
+/// Reads a whole command line as a `git` or `gh` command.
 pub fn describe_command(command: &str) -> Option<GitAction> {
     let words = split(command)?;
     match words.as_slice() {
@@ -165,18 +162,7 @@ const UNQUOTED_SYNTAX: &[char] = &[
     ';', '&', '|', '`', '$', '\\', '<', '>', '(', ')', '{', '}', '~', '*', '?', '[', '\n', '\r',
 ];
 
-/// Splits a command line into words exactly as a POSIX shell would, or `None` for anything
-/// whose words a shell could make differently: any shell syntax outside quotes (separators,
-/// substitution, redirection, globs; see [`UNQUOTED_SYNTAX`]), a `$` or backtick inside double
-/// quotes, a comment, a leading `NAME=value`, unbalanced quotes, or a control character (a line
-/// break is allowed inside quotes only).
-///
-/// One substitution is read, because agents write every multi-line commit message with it:
-/// `"$(cat <<'EOF'` … `EOF` `)"`, a heredoc with a quoted delimiter, whose body the shell
-/// passes on literally.
-///
-/// For display only: unlike the approval rules' parser it accepts quoted parentheses and
-/// semicolons (`-m "feat(ui): x"`), which change nothing about what runs.
+/// Splits a command line into words as a POSIX shell would.
 pub fn split(command: &str) -> Option<Vec<String>> {
     if command
         .chars()
@@ -251,9 +237,7 @@ pub fn split(command: &str) -> Option<Vec<String>> {
     (!assignment).then_some(words)
 }
 
-/// At `chars[at]`, inside double quotes: `$(cat <<'DELIM'⏎body⏎DELIM⏎)`, the body (which the
-/// shell passes on as written) and the index after the `)`. Only a quoted delimiter qualifies:
-/// an unquoted one would expand `$` in the body.
+/// Reads a quoted heredoc substitution at `chars[at]` inside double quotes.
 fn quoted_heredoc(chars: &[char], at: usize) -> Option<(String, usize)> {
     let rest: String = chars[at..].iter().collect();
     let after = rest
@@ -279,10 +263,7 @@ fn quoted_heredoc(chars: &[char], at: usize) -> Option<(String, usize)> {
     Some((body.trim_end_matches('\n').to_owned(), at + consumed))
 }
 
-/// The options a subcommand knows: those that take a value, and plain flags. Short options are
-/// written `-m`, long ones `--message`. A flag also accepts `--flag=value` (git's optional
-/// values: `--force-with-lease=main`); `optional` shorts take the rest of their cluster
-/// (`-Skey`, `-uno`) but never the next word.
+/// The options a subcommand knows.
 #[derive(Clone, Copy)]
 struct Spec<'a> {
     values: &'a [&'a str],
@@ -296,8 +277,7 @@ const NO_OPTIONS: Spec<'static> = Spec {
     optional: &[],
 };
 
-/// An argv split into the options it set (in order, with their values), its positionals, and
-/// what followed `--`.
+/// An argv split into the options it set.
 #[derive(Default)]
 struct Args {
     opts: Vec<(String, Option<String>)>,
@@ -761,7 +741,7 @@ fn git_commit(rest: &[String]) -> GitAction {
     a
 }
 
-/// One refspec of a push: what it does to the remote.
+/// One refspec of a push.
 fn refspec_words(spec: &str) -> (String, bool, bool) {
     let (forced, spec) = match spec.strip_prefix('+') {
         Some(rest) => (true, rest),
@@ -1145,14 +1125,13 @@ const GREP_VALUES: Spec<'static> = Spec {
     optional: &[],
 };
 
-/// Whether `name` (`--x`, as parsed) is `--x` for an `x` that is at least three characters and
-/// a prefix of one of `full`: git accepts any unambiguous abbreviation of a long option.
+/// Whether `name` (`--x`, as parsed) is `--x` for an `x` that is at least three characters.
 fn long_option_is(name: &str, full: &[&str]) -> bool {
     name.strip_prefix("--")
         .is_some_and(|x| x.len() >= 3 && full.iter().any(|f| f.starts_with(x)))
 }
 
-/// A word that cannot be taken for a revision: `.`, or anything with a `/` or an extension.
+/// A word that cannot be taken for a revision.
 fn looks_like_path(word: &str) -> bool {
     word.contains('/') || word.contains('.')
 }
@@ -1296,7 +1275,7 @@ fn git_switch(rest: &[String]) -> GitAction {
     a
 }
 
-/// An in-progress operation's control (`--abort`, `--continue`, …), if `args` is one.
+/// An in-progress operation's control.
 fn sequencer_step(args: &Args) -> Option<&'static str> {
     [
         ("--abort", "Abort"),
@@ -2087,8 +2066,7 @@ const GH_FLAGS: &[&str] = &[
     "--debug",
 ];
 
-/// Short options that are plain flags in one gh subcommand and take a value in others
-/// (`-r` is `--reviewer <login>` in `pr create`, `--rebase` in `pr merge`).
+/// Short options that are plain flags in one gh subcommand and take a value in others.
 fn gh_short_flags(group: &str, verb: &str) -> &'static [&'static str] {
     match (group, verb) {
         ("pr", "create" | "new") => &["-d", "-w", "-f"],

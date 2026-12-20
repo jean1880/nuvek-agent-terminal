@@ -5,7 +5,7 @@ pub const DEFAULT_PAGE_BYTES: u32 = 64 * 1024;
 pub const DEFAULT_WAIT_TIMEOUT_MS: u64 = 10_000;
 pub const DEFAULT_LIST_LIMIT: u32 = 50;
 
-/// Resource limits. Time values are milliseconds; sizes are bytes.
+/// Resource limits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Limits {
     pub ipc_preauth: u32,
@@ -143,8 +143,7 @@ pub fn admit_connection(l: &Limits, u: &Usage) -> bool {
     u.preauth_connections < l.ipc_preauth
 }
 
-/// A read or wait page's `(max_events, max_bytes)`: defaults when omitted, `invalid_argument`
-/// out of range.
+/// A read or wait page's `(max_events, max_bytes)`.
 pub fn clamp_page(
     l: &Limits,
     max_events: Option<u32>,

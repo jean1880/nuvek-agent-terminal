@@ -25,8 +25,7 @@ impl EditorTools {
         SHARED.with(std::rc::Rc::clone)
     }
 
-    /// The editor to open files in, when one is configured and valid. One that fails validation
-    /// (a hand edit) reads as none: the buttons fall back to the system handler rather than fail.
+    /// The editor to open files in, when one is configured and valid.
     pub fn get(&self) -> Option<EditorTool> {
         self.current
             .borrow()
@@ -43,7 +42,7 @@ impl EditorTools {
         self.listeners.notify();
     }
 
-    /// Calls `f` (on the main thread) whenever the editor changes; the id disconnects it.
+    /// Calls `f` whenever the editor changes and returns an id to disconnect it.
     pub fn connect_changed(&self, f: impl Fn() + 'static) -> u64 {
         self.listeners.add(f)
     }
@@ -53,7 +52,7 @@ impl EditorTools {
     }
 }
 
-/// The button label: "Open in Zed".
+/// The button label.
 pub fn open_label(tool: &EditorTool) -> String {
     format!("Open in {}", tool.name)
 }
@@ -74,7 +73,7 @@ pub struct OpenRequest {
 }
 
 impl OpenRequest {
-    /// A request for `location` (as a reply, a card or a link named it) in `folder`.
+    /// A request for `location`.
     pub fn at(folder: impl Into<PathBuf>, location: editor::Location) -> Self {
         Self {
             folder: folder.into(),
@@ -91,7 +90,7 @@ const SENSITIVE: &str = "That file holds configuration an agent's edits always a
 const NOT_CONFIRMED: &str =
     "That file is outside this thread's folder and was not confirmed, so it is not opened";
 
-/// Resolves the request's file and refuses a sensitive one, inside the folder or out. Blocking.
+/// Resolves the request's file and refuses a sensitive one, inside the folder or out.
 pub fn judge(req: &OpenRequest) -> Result<Target, String> {
     let target = editor::resolve_target(&req.folder, &req.path)?;
     if target.sensitive {
@@ -100,8 +99,7 @@ pub fn judge(req: &OpenRequest) -> Result<Target, String> {
     Ok(target)
 }
 
-/// [`judge`], then refuses a file outside the folder unless `confirmed` is exactly the file it
-/// resolves to now: a link moved after the question was asked opens nothing. Blocking.
+/// [`judge`], then refuses a file outside the folder.
 pub fn contain(req: &OpenRequest, confirmed: Option<&Path>) -> Result<Target, String> {
     let target = judge(req)?;
     if !target.inside && confirmed != Some(target.abs.as_path()) {
@@ -110,11 +108,7 @@ pub fn contain(req: &OpenRequest, confirmed: Option<&Path>) -> Result<Target, St
     Ok(target)
 }
 
-/// Everything short of starting the process: confines the file, finds the program, and fills
-/// the argv. `confirmed` is the file outside the folder the user agreed to open, if any.
-/// Blocking.
-///
-/// `locate` is `SystemProbe::locate`; only an absolute answer is used.
+/// Everything short of starting the process.
 pub fn prepare(
     tool: &EditorTool,
     req: &OpenRequest,
@@ -151,7 +145,7 @@ pub fn prepare(
     })
 }
 
-/// The whole open, blocking: [`prepare`] then start it.
+/// The whole open, blocking.
 pub fn open_blocking(
     tool: &EditorTool,
     req: &OpenRequest,
@@ -162,8 +156,7 @@ pub fn open_blocking(
     launch::spawn_detached("editor", &tool.name, &prepared)
 }
 
-/// The question asked before a file outside the thread's folder opens: its heading and body.
-/// The body names the file the path resolved to (where a link leads, not the link).
+/// The question asked before a file outside the thread's folder opens.
 pub fn outside_question(abs: &Path) -> (&'static str, String) {
     (
         "Open a File Outside This Folder?",
@@ -175,10 +168,7 @@ pub fn outside_question(abs: &Path) -> (&'static str, String) {
     )
 }
 
-/// The steps of an open, with the question and the opening supplied: resolves and judges the
-/// file off the main thread, asks `confirm` when it is outside the folder (on every open: no
-/// answer is remembered), then calls `run` with the confirmed file, if any. A cancelled
-/// question opens nothing and reports nothing.
+/// The steps of an open, with the question and the opening supplied.
 pub async fn open_with<C, CF, R, RF>(req: OpenRequest, confirm: C, run: R) -> Result<(), String>
 where
     C: FnOnce(PathBuf) -> CF,
@@ -203,9 +193,7 @@ where
     run(req, confirmed).await
 }
 
-/// Opens the file in the configured editor, else in the system's handler for it. A file outside
-/// the folder is asked about first, over `parent` (else the active window). Failures are the
-/// toast text. Everything that touches the disk or a process runs off the main thread.
+/// Opens the file in the configured editor, else in the system's handler for it.
 pub async fn open_file(req: OpenRequest, parent: Option<gtk4::Widget>) -> Result<(), String> {
     let tool = EditorTools::shared().get();
     open_with(
@@ -221,8 +209,7 @@ pub async fn open_file(req: OpenRequest, parent: Option<gtk4::Widget>) -> Result
     .await
 }
 
-/// Asks whether to open `abs`, outside the thread's folder. Cancel is the default, and Escape or
-/// a press outside the question answers it. With no window to ask over, the answer is no.
+/// Asks whether to open `abs`, outside the thread's folder.
 async fn confirm_outside(parent: Option<gtk4::Widget>, abs: PathBuf) -> bool {
     let parent = parent.filter(|p| p.root().is_some()).or_else(|| {
         gio::Application::default()
@@ -259,7 +246,7 @@ async fn open_in(
     .unwrap_or_else(|_| Err("opening the editor panicked".to_owned()))
 }
 
-/// The system's handler: no line to jump to.
+/// The system's handler.
 async fn open_default(req: OpenRequest, confirmed: Option<PathBuf>) -> Result<(), String> {
     let target = gio::spawn_blocking(move || contain(&req, confirmed.as_deref()))
         .await
@@ -272,8 +259,7 @@ async fn open_default(req: OpenRequest, confirmed: Option<PathBuf>) -> Result<()
     }
 }
 
-/// The presets that are installed, by index into [`editor::PRESETS`], found off the main thread
-/// (the probe may start the user's shell). Only absolute locations count.
+/// The presets that are installed, by index into [`editor::PRESETS`], found off the main.
 pub async fn installed_presets() -> Vec<bool> {
     let (path, home, shell) = launch::probe_env();
     gio::spawn_blocking(move || {
@@ -287,8 +273,7 @@ pub async fn installed_presets() -> Vec<bool> {
     .unwrap_or_default()
 }
 
-/// Runs `open_file` for `req` on the main context (asking about a file outside the folder over
-/// `parent`) and toasts a failure with `toast`.
+/// Runs `open_file` for `req` on the main context.
 pub fn open_with_toast(
     req: OpenRequest,
     parent: Option<gtk4::Widget>,
@@ -349,7 +334,7 @@ mod tests {
         }
     }
 
-    /// The recorder's log once it has written one (it runs detached), within five seconds.
+    /// The recorder's log once it has written one.
     fn wait_for_log(log: &Path) -> Option<String> {
         for _ in 0..100 {
             if let Ok(text) = std::fs::read_to_string(log) {
@@ -495,10 +480,7 @@ mod tests {
         assert!(!f.log.exists(), "nothing was started");
     }
 
-    /// The whole flow with the question answered by a stand-in: a file inside the folder is never
-    /// asked about; one outside is asked about on every open, Cancel opens nothing, Open starts
-    /// the editor on the file the question named; and a link moved after the answer opens
-    /// nothing.
+    /// The whole flow with the question answered by a stand-in.
     #[test]
     fn a_file_outside_the_folder_is_asked_about_on_every_open() {
         use std::cell::{Cell, RefCell};

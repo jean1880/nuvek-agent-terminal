@@ -10,8 +10,7 @@ use std::time::Duration;
 const EXIT_GRACE: Duration = Duration::from_secs(5);
 const REAP_WAIT: Duration = Duration::from_secs(10);
 
-/// Waits for `watch`'s process to be seen exiting, killing it after [`EXIT_GRACE`]. False when
-/// it still has not been [`REAP_WAIT`] later: nothing may then take it to be gone.
+/// Waits for `watch`'s process to be seen exiting, killing it after [`EXIT_GRACE`].
 #[must_use]
 pub(super) async fn wait_exit(watch: &ExitWatch) -> bool {
     if watch.phase() == StopPhase::Exited {
@@ -39,8 +38,7 @@ pub(super) async fn wait_exit(watch: &ExitWatch) -> bool {
     watch.phase() == StopPhase::Exited
 }
 
-/// Runs `release` on the supervisor's state now, or, if that is borrowed (a guard dropped
-/// inside a borrow), as soon as the main context is free: a guard never leaks its claim.
+/// Runs `release` on the supervisor's state now, or, if that is borrowed.
 fn release(sup: &Weak<Supervisor>, release: impl FnOnce(&Supervisor) + 'static) {
     let Some(s) = sup.upgrade() else {
         return;
@@ -57,9 +55,7 @@ fn release(sup: &Weak<Supervisor>, release: impl FnOnce(&Supervisor) + 'static) 
     });
 }
 
-/// One process slot admitted for a launch and not yet holding a process. Counted as a process
-/// in [`Supervisor::usage`] until dropped; once [`Self::bind`] names the worker it launches, it
-/// is counted at most once with that worker's own process or start.
+/// One process slot admitted for a launch and not yet holding a process.
 pub(super) struct LaunchSlot {
     sup: Weak<Supervisor>,
     id: u64,
@@ -83,7 +79,7 @@ impl Drop for LaunchSlot {
     }
 }
 
-/// A delivery on its way to a worker: it is never rotated under it ([`Supervisor::hold_delivery`]).
+/// A delivery on its way to a worker.
 pub(super) struct DeliveryHold {
     sup: Weak<Supervisor>,
     worker: WorkerId,
@@ -104,8 +100,7 @@ impl Drop for DeliveryHold {
 }
 
 impl WorkerRt {
-    /// Something of the worker's is under way: a run, input waiting for or on its way to the
-    /// process, a binding being prepared, or a request put to the user.
+    /// Something of the worker's is under way.
     pub(super) fn at_work(&self) -> bool {
         self.run.is_some()
             || self.pending.is_some()
@@ -160,7 +155,7 @@ impl Supervisor {
             .map(|w| w.generations.len() as u32)
             .sum()
     }
-    /// Takes one process slot for a launch, counted from now ([`LaunchSlot`]).
+    /// Takes one process slot for a launch, counted from now.
     pub(super) fn reserve_launch(&self) -> LaunchSlot {
         let mut state = self.state.borrow_mut();
         let id = state.next_launch_slot;
@@ -171,8 +166,7 @@ impl Supervisor {
             id,
         }
     }
-    /// Keeps `worker` from being rotated while a delivery is on its way to it, until the hold
-    /// is dropped.
+    /// Keeps `worker` from being rotated.
     pub(super) fn hold_delivery(&self, worker: &WorkerId) -> DeliveryHold {
         *self
             .state
@@ -185,7 +179,7 @@ impl Supervisor {
             worker: worker.clone(),
         }
     }
-    /// Whether a worker below `worker` is still alive: its process up, or work under way.
+    /// Whether a worker below `worker` is still alive.
     fn has_live_descendant(&self, worker: &WorkerId) -> bool {
         let below: Vec<WorkerId> = {
             let state = self.state.borrow();
@@ -203,10 +197,7 @@ impl Supervisor {
         };
         below.iter().any(|id| self.visible(worker, id, false))
     }
-    /// Whether the supervisor may agree to a planned rotation of `worker`'s process (a restart
-    /// for new settings): a delegated worker, not closed or failed, with its process up and
-    /// started, nothing of its at work, no input queued or on its way to it, no steer still
-    /// awaiting its answer, and no live descendant (whose link through it a stop would cut).
+    /// Whether the supervisor may agree to a planned rotation of `worker`'s process.
     pub(super) fn child_rotatable(&self, worker: &WorkerId) -> bool {
         {
             let state = self.state.borrow();

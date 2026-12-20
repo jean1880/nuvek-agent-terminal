@@ -27,10 +27,7 @@ impl StepRecord {
     }
 }
 
-/// The transcript stores each arg value as a JSON-encoded string (`"\"/etc/hostname\""`, with
-/// the quotes inside). This returns `args` with those values decoded to what the agent meant:
-/// a string, object or array. Plain strings that are not JSON, numbers, booleans and
-/// non-string values are left alone. Titles are built elsewhere; this only exposes the values.
+/// The transcript stores each arg value as a JSON-encoded string.
 pub fn decode_args(args: &Value) -> Value {
     let Some(map) = args.as_object() else {
         return args.clone();
@@ -71,8 +68,7 @@ fn transcript_path(home: &Path, conv_id: &str) -> Option<std::path::PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Reads what the transcript tail records for `target_index` (or the step before it, where the
-/// planner response that carries the thinking sits). Blocking file I/O.
+/// Reads what the transcript tail records for `target_index`.
 pub fn read_step(home: &Path, conv_id: &str, target_index: u64) -> StepRecord {
     let Some(path) = transcript_path(home, conv_id) else {
         return StepRecord::default();
@@ -91,8 +87,7 @@ pub fn read_step(home: &Path, conv_id: &str, target_index: u64) -> StepRecord {
     record
 }
 
-/// A `media` entry's file, when it is a plain `file://` path directly inside `folder` (the
-/// conversation's own `logs/media`); anything else is refused. Pure.
+/// A `media` entry's file, when it is a plain `file://` path directly inside `folder`.
 fn media_path(uri: &str, folder: &Path) -> Option<PathBuf> {
     let path = Path::new(uri.strip_prefix("file://")?);
     if !path.is_absolute() || uri.contains('%') || path.parent()? != folder {
@@ -116,8 +111,7 @@ fn read_tail(path: &Path) -> Option<String> {
     Some(String::from_utf8_lossy(&buf).into_owned())
 }
 
-/// Pure: the newest thinking and the newest non-empty tool calls for `target_index`, and the
-/// `media` URIs recorded for `target_index` itself (the step that is the call's result).
+/// Returns the newest thinking and tool calls for `target_index`.
 fn find_step(text: &str, target_index: u64) -> (StepRecord, Vec<String>) {
     let mut record = StepRecord::default();
     let mut media = Vec::new();
@@ -222,8 +216,7 @@ mod tests {
         assert_eq!(record.calls[0].args["toolSummary"], "View /etc/hostname");
     }
 
-    /// An image read, in the shape agy records it (live, 2026-11-14): the call is one step, its
-    /// result (`GENERIC`, with `media`) the next, which is the index stdout reports for the tool.
+    /// An image read, in the shape agy records it.
     #[test]
     fn find_step_takes_an_image_reads_media_from_its_result_step() {
         const MEDIA: &str =

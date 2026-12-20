@@ -9,8 +9,7 @@ pub enum RowKey {
     Terminal(u64),
 }
 
-/// A row's state badge. Only one shows, chosen by [`badge_for`]; the Active section lists its
-/// rows in this order, so a thread that ended on an error sits just under one waiting for you.
+/// A row's state badge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Badge {
     NeedsApproval,
@@ -45,9 +44,7 @@ impl Badge {
     }
 }
 
-/// The badge for a thread's state, or none. `background`: background tasks still run. `failed`:
-/// its work ended on an error; work running again (or a limit wait) shows instead, the mark
-/// coming back if that ends without a completed turn.
+/// The badge for a thread's state, or none.
 pub fn badge_for(
     running: bool,
     background: bool,
@@ -71,8 +68,7 @@ pub fn badge_for(
 const TOOLTIP_TASKS: usize = 5;
 const TOOLTIP_TASK_CHARS: usize = 60;
 
-/// A row's tooltip for its background work: "N background tasks running" and their names (the
-/// first few, each cut short). Empty when nothing runs.
+/// A row's tooltip for its background work.
 pub fn background_tooltip(descriptions: &[String]) -> String {
     let head = match descriptions.len() {
         0 => return String::new(),
@@ -95,21 +91,17 @@ pub fn background_tooltip(descriptions: &[String]) -> String {
     }
 }
 
-/// Whether `row` glows: it waits for an approval and you are not looking at it (another thread
-/// is shown, or the window is not focused).
+/// Whether `row` glows.
 pub fn needs_attention(row: &SidebarRow, shown: Option<&RowKey>, window_focused: bool) -> bool {
     row.badge == Some(Badge::NeedsApproval) && (shown != Some(&row.key) || !window_focused)
 }
 
-/// Whether closing a thread would cut work short: a turn running, background work (sub-agents,
-/// background commands) still going, or an answer awaited.
+/// Whether closing a thread would cut work short.
 pub fn is_busy(running: bool, background: bool, approval: bool) -> bool {
     running || background || approval
 }
 
-/// Approvals, questions and forms that delegated sub-agents wait on, per sub-agent, so the
-/// root thread asks for the user as it would for its own. A resolution names its request when it
-/// has one; without one, everything that sub-agent waits on is withdrawn.
+/// Approvals, questions and forms that delegated sub-agents wait on, per sub-agent.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ChildAsks {
     asks: std::collections::HashSet<(String, String)>,
@@ -131,12 +123,12 @@ impl ChildAsks {
         }
     }
 
-    /// The sub-agent's turn or process ended: nothing it asked can still be answered.
+    /// The sub-agent's turn or process ended.
     pub fn worker_ended(&mut self, worker: &str) {
         self.asks.retain(|(w, _)| w != worker);
     }
 
-    /// Keeps only what the listed (still active) sub-agents wait on.
+    /// Keeps only what the listed sub-agents wait on.
     pub fn retain_workers(&mut self, active: &[&str]) {
         self.asks.retain(|(w, _)| active.contains(&w.as_str()));
     }
@@ -146,8 +138,7 @@ impl ChildAsks {
     }
 }
 
-/// Why a switch must ask before it stops this thread's work. `delegated`: sub-agents the
-/// thread started through delegation are still at work.
+/// Why a switch must ask before it stops this thread's work.
 pub fn busy_reason(
     running: bool,
     background: usize,
@@ -176,8 +167,7 @@ pub fn busy_reason(
     Some(format!("{}.", reasons.join(". ")))
 }
 
-/// Where an open thread's agent process is, as the sidebar shows it. Presentation only, derived
-/// by [`thread_activity`] from state the window and session already hold; nothing decides on it.
+/// Where an open thread's agent process is, as the sidebar shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadActivity {
     Starting,
@@ -194,10 +184,7 @@ impl ThreadActivity {
     }
 }
 
-/// The activity of a thread's agent. `preparing`: the window is building the page or starting
-/// its session; `alive` and `starting`: what the session says of its process (both false with
-/// no session). `None`: no agent to speak of (a closed or unbuilt page, an agent that is not
-/// installed, a process that exited).
+/// The activity of a thread's agent.
 pub fn thread_activity(preparing: bool, alive: bool, starting: bool) -> Option<ThreadActivity> {
     if preparing || (alive && starting) {
         Some(ThreadActivity::Starting)
@@ -208,8 +195,7 @@ pub fn thread_activity(preparing: bool, alive: bool, starting: bool) -> Option<T
     }
 }
 
-/// The empty state's offer to reopen the `n` threads open when the app last closed, or `None`
-/// when there are none to reopen.
+/// Returns the empty state's offer to reopen `n` threads.
 pub fn reopen_offer(n: usize) -> Option<String> {
     match n {
         0 => None,
@@ -218,8 +204,7 @@ pub fn reopen_offer(n: usize) -> Option<String> {
     }
 }
 
-/// What the sidebar says when it lists nothing: the title and hint for an empty list, for a
-/// search that matched nothing, or for a `#tag` filter no thread passes.
+/// What the sidebar says when it lists nothing.
 pub fn empty_sidebar_text(query: &SearchQuery) -> (&'static str, &'static str) {
     if query.is_empty() {
         (
@@ -242,7 +227,7 @@ pub fn empty_sidebar_text(query: &SearchQuery) -> (&'static str, &'static str) {
 
 pub const MAX_CHIPS: usize = 2;
 
-/// A tag as a row shows it: its name and its colour, if it has one.
+/// A tag as a row shows it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RowTag {
     pub name: String,
@@ -262,13 +247,13 @@ pub fn row_tags(
         .collect()
 }
 
-/// The chips a row draws ([`MAX_CHIPS`] at most) and how many tags it leaves to `+N`.
+/// The chips a row draws.
 pub fn shown_chips(tags: &[RowTag]) -> (&[RowTag], usize) {
     let shown = tags.len().min(MAX_CHIPS);
     (&tags[..shown], tags.len() - shown)
 }
 
-/// Every tag of a row, for its tooltip and screen-reader description: `#a #b #c`.
+/// Every tag of a row, for its tooltip and screen-reader description.
 pub fn tags_text(tags: &[RowTag]) -> String {
     tags.iter()
         .map(|t| format!("#{}", t.name))
@@ -276,8 +261,7 @@ pub fn tags_text(tags: &[RowTag]) -> String {
         .join(" ")
 }
 
-/// The search text after a click on the chip of `tag`: `#tag` added to what is typed, unless
-/// it is already one of its tag terms.
+/// The search text after a click on the chip of `tag`.
 pub fn with_tag_term(current: &str, tag: &str) -> String {
     if SearchQuery::parse(current).tags.iter().any(|t| t == tag) {
         return current.to_owned();
@@ -288,8 +272,7 @@ pub fn with_tag_term(current: &str, tag: &str) -> String {
     }
 }
 
-/// The Tags dialog's rows: every tag a thread holds (`known`, with how many hold it) and the
-/// thread's own (`current`), each once and sorted, ticked when the thread holds it.
+/// The Tags dialog's rows.
 pub fn tag_choices(known: &[(String, usize)], current: &[String]) -> Vec<(String, bool)> {
     let mut names: Vec<String> = known.iter().map(|(t, _)| t.clone()).collect();
     names.extend(current.iter().cloned());
@@ -304,30 +287,28 @@ pub fn tag_choices(known: &[(String, usize)], current: &[String]) -> Vec<(String
         .collect()
 }
 
-/// What the Tags dialog's colour dropdown lists: "No colour", then every [`TagColour`].
+/// What the Tags dialog's colour dropdown lists.
 pub fn colour_choices() -> Vec<&'static str> {
     std::iter::once("No colour")
         .chain(TagColour::ALL.iter().map(|c| c.label()))
         .collect()
 }
 
-/// The colour at dropdown position `index` ([`colour_choices`]); `None` for "No colour" or one
-/// out of range.
+/// The colour at dropdown position `index`.
 pub fn colour_at(index: u32) -> Option<TagColour> {
     (index as usize)
         .checked_sub(1)
         .and_then(|i| TagColour::ALL.get(i).copied())
 }
 
-/// The dropdown position of `colour` ([`colour_choices`]).
+/// The dropdown position of `colour`.
 pub fn colour_index(colour: Option<TagColour>) -> u32 {
     colour
         .and_then(|c| TagColour::ALL.iter().position(|x| *x == c))
         .map_or(0, |i| i as u32 + 1)
 }
 
-/// The thread's tags once the Tags dialog is saved: the ticked rows and what is typed in its
-/// entry (commas, spaces or new lines between tags), checked as the store checks them.
+/// The thread's tags once the Tags dialog is saved.
 pub fn chosen_tags<'a>(
     ticked: impl IntoIterator<Item = &'a str>,
     typed: &str,
@@ -357,8 +338,7 @@ fn threads_count(n: usize) -> String {
     }
 }
 
-/// The line under "In Messages": why there is nothing to show, or that the index is still being
-/// built (`indexing` threads to go), so the hits may be partial. `None` when the hits say it all.
+/// The line under "In Messages".
 pub fn message_status(found: MessageSearch, indexing: usize) -> Option<String> {
     let building = (indexing > 0).then(|| format!("Indexing {}…", threads_count(indexing)));
     match (found, building) {
@@ -387,8 +367,7 @@ pub fn hit_role_label(role: &str) -> &'static str {
     }
 }
 
-/// A snippet character as it is shown: line breaks and other control characters as spaces (a
-/// snippet is one run of text, and some control characters are not valid in markup).
+/// A snippet character as it is shown.
 fn shown_char(c: char) -> char {
     if c.is_control() {
         ' '
@@ -397,7 +376,7 @@ fn shown_char(c: char) -> char {
     }
 }
 
-/// A hit's snippet as plain text: the match markers dropped.
+/// A hit's snippet as plain text.
 pub fn snippet_plain(snippet: &str) -> String {
     use agent_kit::store::{SNIPPET_CLOSE, SNIPPET_OPEN};
     snippet
@@ -407,9 +386,7 @@ pub fn snippet_plain(snippet: &str) -> String {
         .collect()
 }
 
-/// A hit's snippet as Pango markup: every character of the text escaped, so nothing the thread
-/// said is read as markup, and only the match markers made emphasis. A stray close marker is
-/// dropped and an open one left unclosed is closed at the end, so the markup always parses.
+/// A hit's snippet as Pango markup.
 pub fn snippet_markup(snippet: &str) -> String {
     use agent_kit::store::{SNIPPET_CLOSE, SNIPPET_OPEN};
     let mut out = String::with_capacity(snippet.len() + 16);
@@ -453,7 +430,7 @@ pub struct MessageHitRow {
 }
 
 impl MessageHitRow {
-    /// What a screen reader says for the row: who, in which thread, when, and the text.
+    /// What a screen reader says for the row.
     pub fn accessible_label(&self, now_ms: i64) -> String {
         let age = match relative_time(now_ms, self.at) {
             now if now == "now" => "just now".to_owned(),
@@ -469,8 +446,7 @@ impl MessageHitRow {
     }
 }
 
-/// The rows for `hits`, in the order the index ranked them, titled from the loaded thread list
-/// `threads`. A hit whose thread is not in it (deleted since) is left out.
+/// The rows for `hits`, in the order the index ranked them, titled from the loaded thread.
 pub fn message_hit_rows(
     hits: Vec<agent_kit::store::SearchHit>,
     threads: &[agent_kit::store::ThreadSummary],
@@ -492,8 +468,7 @@ pub fn message_hit_rows(
         .collect()
 }
 
-/// The toast after the agents' own recent sessions were listed as threads: how many, and from
-/// which agents (each named once, in the order first met). `None` when none were added.
+/// The toast after the agents' own recent sessions were listed as threads.
 pub fn sessions_added_toast(drivers: &[Driver]) -> Option<String> {
     let mut names: Vec<&str> = Vec::new();
     for d in drivers {
@@ -530,22 +505,17 @@ impl OpenState {
     }
 }
 
-/// Whether a finished turn means the thread is finished: nothing left in the background. A
-/// turn that ends with background work still going is not announced; the turn Claude runs to
-/// read that work's result is.
+/// Whether a finished turn means the thread is finished.
 pub fn turn_finishes_thread(background: bool) -> bool {
     !background
 }
 
-/// Whether a finish held back by [`turn_finishes_thread`] is due now: the background work is
-/// gone and no turn runs. Claude usually runs a turn to read the results (which clears the hold
-/// and finishes the thread itself), but not always: a failed or stopped turn, or a background
-/// command it does not report on, leaves only this.
+/// Whether a finish held back by [`turn_finishes_thread`] is due now.
 pub fn held_finish_due(held: bool, running: bool, background: bool) -> bool {
     held && !running && !background
 }
 
-/// The tooltip of a spinning row: its badge's, plus what runs in the background.
+/// The tooltip of a spinning row.
 pub fn row_tooltip(badge: Badge, background: &[String]) -> String {
     match (badge, background.is_empty()) {
         (Badge::Background, true) => badge.tooltip().to_owned(),
@@ -555,8 +525,7 @@ pub fn row_tooltip(badge: Badge, background: &[String]) -> String {
     }
 }
 
-/// What a row's badge says (its tooltip, and its state to a screen reader): an error mark says
-/// what went wrong, the rest [`row_tooltip`]. `None` without a badge.
+/// What a row's badge says.
 pub fn badge_text(row: &SidebarRow) -> Option<String> {
     let badge = row.badge?;
     Some(match (badge, &row.error) {
@@ -588,9 +557,7 @@ pub struct Reaction {
     pub notify: bool,
 }
 
-/// The reaction to `event` on a thread that is `shown` (selected) in a window that is
-/// `focused`. Looking at it means both; anything else needs a trace. A request for the user is
-/// always announced when they are not looking, a finished turn only when `notify_on_bell`.
+/// The reaction to `event` on a thread that is `shown`.
 pub fn react(event: Attention, shown: bool, focused: bool, notify_on_bell: bool) -> Reaction {
     let looking = shown && focused;
     match event {
@@ -609,8 +576,7 @@ pub fn react(event: Attention, shown: bool, focused: bool, notify_on_bell: bool)
     }
 }
 
-/// A schedule's independent clock badge; it never replaces an approval or activity badge.
-/// `None` on a row means no schedule, while `Unknown` means the store could not be read.
+/// A schedule's independent clock badge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScheduleBadge {
     Next(i64),
@@ -641,7 +607,7 @@ pub struct SidebarRow {
 }
 
 impl SidebarRow {
-    /// Whether both draw the same widget, apart from the age label, which follows the clock.
+    /// Whether both draw the same widget, apart from the age label.
     pub fn looks_like(&self, other: &Self) -> bool {
         self == other
             || Self {
@@ -651,8 +617,7 @@ impl SidebarRow {
     }
 }
 
-/// An open thread's "changed this session" marker: its text and what it says to a screen
-/// reader. `None` while nothing is known to have changed.
+/// An open thread's "changed this session" marker.
 pub fn changes_marker(files: usize) -> Option<(String, String)> {
     (files > 0).then(|| {
         let noun = if files == 1 { "file" } else { "files" };
@@ -663,9 +628,7 @@ pub fn changes_marker(files: usize) -> Option<(String, String)> {
     })
 }
 
-/// A delegation root's unread badge: its text, the bare count (a row has little room), and its
-/// tooltip and accessible name in words. `None` while the root has been shown every message
-/// from its workers.
+/// A delegation root's unread badge.
 pub fn reports_marker(count: u32) -> Option<(String, String)> {
     (count > 0).then(|| {
         let noun = if count == 1 { "message" } else { "messages" };
@@ -676,8 +639,7 @@ pub fn reports_marker(count: u32) -> Option<(String, String)> {
     })
 }
 
-/// Whether `row` passes `query`: its plain text (case-insensitive) is in the title, the folder
-/// or a tag, and the row holds every one of its `#tag` terms.
+/// Whether `row` passes `query`.
 fn row_matches(row: &SidebarRow, text: &str, tags: &[String]) -> bool {
     let text_ok = text.is_empty()
         || row.title.to_lowercase().contains(text)
@@ -689,9 +651,7 @@ fn row_matches(row: &SidebarRow, text: &str, tags: &[String]) -> bool {
             .all(|want| row.tags.iter().any(|t| t.name == *want))
 }
 
-/// Rows matching `query` ([`row_matches`]), grouped by folder. Groups are ordered by their
-/// newest row and rows newest first, so the folder being worked in is on top. Archived rows are
-/// left out unless `show_archived` (or the thread is open in this window).
+/// Rows matching `query`.
 pub fn group_rows(
     rows: Vec<SidebarRow>,
     query: &SearchQuery,
@@ -754,7 +714,7 @@ pub fn group_rows(
     groups
 }
 
-/// Keep comparison children beside their source without losing rows to corrupt cycles.
+/// Keeps comparison children beside their source.
 fn order_comparisons(rows: &mut Vec<SidebarRow>) {
     let positions: std::collections::HashMap<_, _> = rows
         .iter()
@@ -793,9 +753,7 @@ fn order_comparisons(rows: &mut Vec<SidebarRow>) {
         .collect();
 }
 
-/// Whether a row is live work or needs you: a turn running, background work going, an approval
-/// waiting, a rate limit holding it, or its work ended on an error. These sit in the sidebar's own
-/// "Active" section.
+/// Whether a row is live work or needs you.
 pub fn is_active(row: &SidebarRow) -> bool {
     matches!(
         row.badge,
@@ -809,7 +767,7 @@ pub fn is_active(row: &SidebarRow) -> bool {
     )
 }
 
-/// The sidebar's three sections ([`sidebar_sections`]).
+/// The sidebar's three sections.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct SidebarSections {
     pub pinned: Vec<SidebarRow>,
@@ -818,19 +776,13 @@ pub struct SidebarSections {
 }
 
 impl SidebarSections {
-    /// How many pinned threads are active: they are not in the active section, so its header
-    /// counts them.
+    /// How many pinned threads are active.
     pub fn pinned_active(&self) -> usize {
         self.pinned.iter().filter(|r| is_active(r)).count()
     }
 }
 
-/// The sidebar's three sections: the pinned threads in the user's order; then the active threads
-/// ([`is_active`]) on their own, most urgent first (an approval, a rate limit, then working, then
-/// background work) and newest within each; then every other thread grouped by folder as
-/// [`group_rows`] does, ordered by the newest of what is left. The same search and archive filter
-/// applies to all three (an archived pinned thread shows only with `show_archived` or while it is
-/// open), and a thread is listed once: pinned first, else active, else in its folder.
+/// The sidebar's three sections.
 pub fn sidebar_sections(
     rows: Vec<SidebarRow>,
     query: &SearchQuery,
@@ -863,7 +815,7 @@ pub fn sidebar_sections(
 
 pub const FOLDER_ROWS_SHOWN: usize = 5;
 
-/// A folder group as the sidebar draws it: its header, and the rows under it.
+/// A folder group as the sidebar draws it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FolderGroup {
     pub folder: String,
@@ -884,8 +836,7 @@ impl FolderGroup {
     }
 }
 
-/// The folder dialog's filter: whether the shown form of `title` holds `text` (already
-/// lowercased); nothing typed keeps every thread.
+/// The folder dialog's filter.
 pub fn title_matches(title: &str, text: &str) -> bool {
     text.is_empty() || display_title(title).to_lowercase().contains(text)
 }
@@ -895,10 +846,7 @@ pub fn show_all_label(total: usize) -> String {
     format!("Show All {total} Threads…")
 }
 
-/// Folds the folder groups: each is collapsed unless the user expanded it (`expanded`) or a
-/// search is on (its matches must be seen). An expanded group outside a search draws only its
-/// [`FOLDER_ROWS_SHOWN`] newest rows. Either way the group still draws the `selected` row, so
-/// the thread on screen never vanishes from the list.
+/// Folds the folder groups.
 pub fn fold_groups(
     groups: Vec<(String, Vec<SidebarRow>)>,
     expanded: &std::collections::HashSet<String>,
@@ -933,8 +881,7 @@ pub fn fold_groups(
         .collect()
 }
 
-/// Everything one sidebar redraw depends on, apart from the clock: the sections, which row is
-/// shown, whether the window has focus (it decides which rows glow) and the search text.
+/// Everything one sidebar redraw depends on, apart from the clock.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SidebarModel {
     pub pinned: Vec<SidebarRow>,
@@ -947,8 +894,7 @@ pub struct SidebarModel {
 }
 
 impl SidebarModel {
-    /// The rows in the order the list draws them: the pinned section, the active section, then
-    /// each folder group.
+    /// The rows in the order the list draws them.
     pub fn rows(&self) -> impl Iterator<Item = &SidebarRow> {
         self.pinned
             .iter()
@@ -1013,8 +959,7 @@ pub fn relative_time(now_ms: i64, then_ms: i64) -> String {
     }
 }
 
-/// A thread title from its first message: the first non-blank line, at most 60 characters.
-/// The name a thread is shown under: its title, or "New thread" while it has none.
+/// A thread title from its first message.
 pub fn display_title(title: &str) -> &str {
     if title.is_empty() {
         "New thread"
@@ -1023,8 +968,7 @@ pub fn display_title(title: &str) -> &str {
     }
 }
 
-/// The title of a thread whose first message is an image alone: its file name, else "Image".
-/// The first message with words replaces it.
+/// The title of a thread whose first message is an image alone.
 pub fn image_title(image: &agent_core::attachment::AttachmentRef) -> String {
     image
         .name
@@ -1048,9 +992,7 @@ pub fn thread_title(text: &str) -> String {
     format!("{}…", cut.trim_end())
 }
 
-/// What a resumed native session becomes. A Claude or agy session is resumed as a chat
-/// thread whose provider thread carries the native id; any other CLI's session can only be
-/// resumed in a terminal page.
+/// What a resumed native session becomes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResumeAs {
     Chat { driver: Driver, native_id: String },
@@ -1067,16 +1009,14 @@ pub fn resume_as(driver: Option<Driver>, session_id: &str) -> ResumeAs {
     }
 }
 
-/// The store's provider-thread model, where `"default"` means "the CLI's own default".
+/// The store's provider-thread model.
 pub fn stored_model(model: Option<&str>) -> Option<String> {
     model
         .filter(|m| !m.is_empty() && *m != "default")
         .map(str::to_owned)
 }
 
-/// The agent a handoff with no named target goes to: the next one after `from` in
-/// [`Driver::ALL`] order (wrapping) that `usable` accepts. `None` when there is no other usable
-/// agent.
+/// The agent a handoff with no named target goes to.
 pub fn handoff_target(from: Driver, usable: impl Fn(Driver) -> bool) -> Option<Driver> {
     let all = Driver::ALL;
     let at = all.iter().position(|d| *d == from)?;
@@ -1085,19 +1025,12 @@ pub fn handoff_target(from: Driver, usable: impl Fn(Driver) -> bool) -> Option<D
         .find(|d| usable(*d))
 }
 
-/// Whether a thread whose user chose `wanted` (unknown: `None`) forbids edits nobody approved.
-/// Only Accept edits allows them; Ask and Plan (read-only, as far as the user is concerned) both
-/// forbid them, and an unknown mode is treated as forbidding them, the safe guess.
+/// Whether a thread whose user chose `wanted`.
 pub fn forbids_unasked_edits(wanted: Option<Mode>) -> bool {
     wanted != Some(Mode::AcceptEdits)
 }
 
-/// The agent an automatic handoff from `from` lands on (a rate-limit or unavailable banner, a
-/// bare `/handoff`), and whether it would edit files unasked. While `agy_cannot_ask` (the thread
-/// forbids unasked edits, see [`forbids_unasked_edits`], and agy cannot ask before acting),
-/// agy is skipped: it would apply edits on its own, in every mode, Plan included. It is still
-/// returned, flagged, when no other agent is usable, so the caller can say so and confirm rather
-/// than offer nothing.
+/// The agent an automatic handoff from `from` lands on.
 pub fn safe_handoff_target(
     from: Driver,
     usable: impl Fn(Driver) -> bool,
@@ -1111,8 +1044,7 @@ pub fn safe_handoff_target(
 
 pub use agent_core::limit_wait::limit_over;
 
-/// The wait banner's title while a thread waits for `driver`'s usage limit to reset; `clock`:
-/// the reset's local time, when known.
+/// The wait banner's title.
 pub fn limit_wait_text(driver: Driver, clock: Option<&str>) -> String {
     let label = driver.info().label;
     match clock {
@@ -1130,8 +1062,7 @@ pub fn continue_label(target: Driver, unasked: bool) -> String {
     }
 }
 
-/// What a thread-menu entry does. Encoded into one string target of the `win.thread-menu`
-/// action ([`ThreadAction::encode`]), so the menu holds data and no closures.
+/// What a thread-menu entry does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ThreadAction {
     ContinueIn {
@@ -1173,7 +1104,7 @@ pub enum ThreadAction {
 const SEP: char = '\u{1f}';
 
 impl ThreadAction {
-    /// `kind SEP thread [SEP driver SEP model SEP effort]`; an absent model or effort is empty.
+    /// `kind SEP thread [SEP driver SEP model SEP effort]`.
     pub fn encode(&self) -> String {
         let simple = |kind: &str, thread: &str| format!("{kind}{SEP}{thread}");
         let full = |kind: &str,
@@ -1226,7 +1157,7 @@ impl ThreadAction {
         }
     }
 
-    /// The inverse of [`Self::encode`]; `None` for anything else.
+    /// The inverse of [`Self::encode`].
     pub fn decode(text: &str) -> Option<Self> {
         let mut parts = text.split(SEP);
         let kind = parts.next()?;
@@ -1330,9 +1261,7 @@ pub const REMOTE_MENU_NOTE: &str = "This thread is on another machine: it keeps 
      has no folder here to open or review. Fork and Compact make a new thread in the same folder \
      there.";
 
-/// The agents a menu offers: every driver `usable` accepts (see `availability`), in registry
-/// order, each with the catalogue models listed for it. A cached model list of an agent that is
-/// not usable is kept in the catalogue but never shown.
+/// The agents a menu offers.
 pub fn menu_agents(
     catalog: &[agent_core::catalog::CatalogModel],
     usable: impl Fn(Driver) -> bool,
@@ -1351,8 +1280,7 @@ pub fn menu_agents(
         .collect()
 }
 
-/// The model and effort to hand to `switch` for a catalogue row at `effort`: agy folds the effort
-/// into the model id, the others take it separately.
+/// The model and effort to hand to `switch` for a catalogue row at `effort`.
 fn model_choice(
     model: &agent_core::catalog::CatalogModel,
     effort: Option<&str>,
@@ -1361,8 +1289,7 @@ fn model_choice(
     (Some(model.model_id_for(effort)), effort.map(str::to_owned))
 }
 
-/// An agent's submenu: its default model first, then every model (a model with efforts is a
-/// submenu of them, the model's own default marked).
+/// An agent's submenu.
 fn agent_entries(
     agent: &MenuAgent,
     enabled: bool,
@@ -1410,8 +1337,7 @@ fn agent_entries(
     entries
 }
 
-/// The right-click menu of a thread: continue it in another agent (a new thread), switch it in
-/// place, then rename / archive / delete, then open its folder and copy its id.
+/// The right-click menu of a thread.
 pub fn thread_menu(input: &ThreadMenuInput) -> Vec<MenuEntry> {
     let by_agent =
         |label: &str,
@@ -1964,8 +1890,7 @@ mod tests {
         assert!(!needs_attention(&row("n", "/w", 1), None, false));
     }
 
-    /// Folder groups start collapsed; an expanded one, or any during a search, lists every row,
-    /// and a collapsed one keeps only the thread on screen, counting the rest as hidden.
+    /// Folder groups start collapsed.
     #[test]
     fn folder_groups_start_collapsed_but_keep_the_shown_thread() {
         let groups = group_rows(
@@ -2022,8 +1947,7 @@ mod tests {
         );
     }
 
-    /// An expanded folder lists only its newest few threads, plus the shown one when it is
-    /// older; the rest are counted for its "Show all" row. A search lists every match.
+    /// An expanded folder lists only its newest few threads, plus the shown one when it is older.
     #[test]
     fn an_expanded_folder_lists_its_newest_threads_and_counts_the_rest() {
         let many: Vec<_> = (0..12).map(|i| row(&format!("t{i}"), "/w", i)).collect();
@@ -2082,9 +2006,7 @@ mod tests {
         assert!(!title_matches("Fix the Sidebar", "dialog"));
     }
 
-    /// Active threads get their own section, most urgent first, and leave their folder group;
-    /// a folder left empty disappears, and the rest re-order by what is left in them. Search and
-    /// the archive toggle apply to both sections.
+    /// Active threads get their own section, most urgent first, and leave their folder group.
     #[test]
     fn active_threads_get_their_own_section() {
         let id = |r: &SidebarRow| match &r.key {
@@ -2245,7 +2167,7 @@ mod tests {
         }
     }
 
-    /// An error mark's badge says what went wrong; a retry running over it says it works.
+    /// Checks that an error mark's badge says what went wrong.
     #[test]
     fn an_error_badge_says_what_went_wrong() {
         let mut r = row("x", "/w", 1);
@@ -2284,8 +2206,7 @@ mod tests {
         assert_eq!(offered(&errored), Some(0));
     }
 
-    /// A thread on another machine greys out what needs a local folder or another agent, and
-    /// keeps Fork, Compact, Export and the rest.
+    /// Checks that a remote thread's menu greys out switching and local-folder items.
     #[test]
     fn a_remote_threads_menu_greys_out_switching_and_its_local_folder() {
         let remote = ThreadMenuInput {
@@ -2328,7 +2249,7 @@ mod tests {
             .any(|(l, _, on)| l == "Open folder" && *on));
     }
 
-    /// Every item reachable in a submenu, depth first, as (label, action).
+    /// Every item reachable in a submenu, depth first.
     fn items(entries: &[MenuEntry]) -> Vec<(String, ThreadAction, bool)> {
         entries
             .iter()
@@ -2990,8 +2911,7 @@ mod tests {
         assert_eq!(ThreadAction::decode("export\u{1f}t\u{1f}x"), None);
     }
 
-    /// Compare with Fork… is offered only for a thread with a fork relation, right after Fork
-    /// thread, for the clicked thread, whether or not it has messages of its own yet.
+    /// Compare with Fork… is offered only for a thread with a fork relation, right after Fork.
     #[test]
     fn compare_appears_only_for_threads_with_a_fork_relation() {
         let compare = |menu: &[MenuEntry]| {
@@ -3239,8 +3159,7 @@ mod tests {
         assert_eq!(display_title("Fix the build"), "Fix the build");
     }
 
-    /// The 2026-10-11 sequence: the limit, then a turn Claude started itself (no output), then a
-    /// retry the limit refused. None of those ends the limit; an answer does.
+    /// The 2026-10-11 sequence.
     #[test]
     fn only_an_answer_ends_a_rate_limit() {
         use agent_core::event::{Event, ItemKind, TurnState, Usage};
@@ -3304,8 +3223,7 @@ mod tests {
         assert_eq!(handoff_target(Agy, |_| false), None);
     }
 
-    /// A thread that forbids unasked edits is not handed to an agy that would edit unasked,
-    /// unless nothing else is usable, and then it says so.
+    /// A thread that forbids unasked edits is not handed to an agy that would edit unasked.
     #[test]
     fn an_automatic_handoff_skips_an_agy_that_would_edit_unasked() {
         use Driver::{Agy, Claude, Codex};

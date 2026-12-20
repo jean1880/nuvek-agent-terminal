@@ -1,8 +1,7 @@
 use crate::git::{git_output, git_raw, QUERY_TIMEOUT_SECS};
 use std::path::{Path, PathBuf};
 
-/// A worktree a tab was opened in. Kept beside its thread in the store (as JSON), so a
-/// reopened worktree thread still knows it is one.
+/// A worktree a tab was opened in.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WorktreeInfo {
     pub path: PathBuf,
@@ -12,18 +11,12 @@ pub struct WorktreeInfo {
     pub base: Option<String>,
 }
 
-/// A branch name as a directory name: `feat/x` becomes `feat-x`.
+/// A branch name as a directory name.
 pub fn branch_dir_name(branch: &str) -> String {
     branch.trim().replace('/', "-")
 }
 
 /// Where a worktree for `branch` goes.
-///
-/// By default it is a hidden sibling of the main working tree,
-/// `<parent>/.<repo>.worktrees/<branch>`. Hidden, because anything that
-/// indexes every project directory beside the repository would otherwise
-/// index the worktree as a second copy of it. `root`, when configured
-/// (already `~`-expanded), replaces that with `<root>/<repo>/<branch>`.
 pub fn default_path(main_toplevel: &Path, branch: &str, root: Option<&Path>) -> PathBuf {
     let repo = main_toplevel
         .file_name()
@@ -40,8 +33,7 @@ pub fn default_path(main_toplevel: &Path, branch: &str, root: Option<&Path>) -> 
     }
 }
 
-/// A problem with a name that can be told without asking git. A leading `-`
-/// would reach git as an option.
+/// A problem with a name that can be told.
 pub fn precheck_name(name: &str, what: &str) -> Result<(), String> {
     let name = name.trim();
     if name.is_empty() {
@@ -58,8 +50,7 @@ pub fn precheck_name(name: &str, what: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The main working tree of the repository `dir` is in: the directory that
-/// holds the common `.git`, whichever worktree `dir` itself is in.
+/// The main working tree of the repository `dir` is in.
 pub fn main_toplevel(dir: &Path) -> Result<PathBuf, String> {
     let out = git_raw(
         dir,
@@ -103,9 +94,7 @@ pub enum HeadBranch {
     Unknown,
 }
 
-/// The branch `dir` has checked out, or why there is none. Blocking (one `git symbolic-ref`,
-/// through [`git_output`]: redirecting variables removed, no optional locks); call it off the
-/// main thread.
+/// The branch `dir` has checked out, or why there is none.
 pub fn head_branch(dir: &Path) -> HeadBranch {
     let Ok(out) = git_output(
         dir,
@@ -154,8 +143,7 @@ pub fn check_new_branch(repo: &Path, branch: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// The commit `base` names, so the worktree starts from exactly what was
-/// checked.
+/// The commit `base` names.
 pub fn resolve_base(repo: &Path, base: &str) -> Result<String, String> {
     precheck_name(base, "base")?;
     let out = git_output(
@@ -179,9 +167,7 @@ pub fn resolve_base(repo: &Path, base: &str) -> Result<String, String> {
     Ok(commit)
 }
 
-/// The local branch a worktree started from `start` (as typed: `HEAD`, a branch, a tag or a
-/// commit) is based on: `start` itself when it names a local branch, the main checkout's branch
-/// for `HEAD`, and `None` otherwise.
+/// The local branch a worktree started from `start`.
 pub fn base_branch(repo: &Path, start: &str) -> Option<String> {
     let start = start.trim();
     if start == "HEAD" {
@@ -205,8 +191,7 @@ pub fn base_branch(repo: &Path, start: &str) -> Option<String> {
     out.status.success().then(|| start.to_owned())
 }
 
-/// Creates `branch` at `base` (a commit id from [`resolve_base`]) in a new
-/// worktree at `path`, which must not exist yet.
+/// Creates `branch` at `base`.
 pub fn add(main_toplevel: &Path, branch: &str, path: &Path, base: &str) -> Result<(), String> {
     if path.exists() {
         return Err(format!("{} already exists", path.display()));
@@ -228,8 +213,7 @@ pub fn add(main_toplevel: &Path, branch: &str, path: &Path, base: &str) -> Resul
 
 const WORKTREE_TIMEOUT_SECS: u64 = 120;
 
-/// Adds what to do when git was stopped part-way, which can leave a
-/// half-made worktree registered.
+/// Adds what to do when git was stopped part-way.
 fn with_prune_hint(err: String) -> String {
     if err.contains("did not finish within") {
         format!(
@@ -242,12 +226,7 @@ fn with_prune_hint(err: String) -> String {
     }
 }
 
-/// Whether the worktree at `path` holds nothing that removing it would lose:
-/// nothing uncommitted, nothing untracked, and no ignored files either.
-/// `git worktree remove` refuses the first two itself, but deletes ignored
-/// files — a `node_modules`, a `.env`, build output — without asking, and a
-/// fresh worktree has none, so any there were made in it. `Err` when git
-/// cannot say, which is never taken as clean.
+/// Whether the worktree at `path` holds nothing that removing it would lose.
 pub fn is_clean(path: &Path) -> Result<bool, String> {
     let status = git_raw(
         path,
@@ -273,10 +252,7 @@ pub fn is_clean(path: &Path) -> Result<bool, String> {
     Ok(ignored.is_empty())
 }
 
-/// Whether `info` is still a worktree of its main checkout, on its branch: what a worktree read
-/// back from the store must be before its removal is offered (it may have been removed, moved
-/// or switched to another branch by hand since). `Err` when git cannot say, which is never
-/// taken as registered.
+/// Whether `info` is still a worktree of its main checkout, on its branch.
 pub fn is_registered(info: &WorktreeInfo) -> Result<bool, String> {
     let out = git_raw(
         &info.main_toplevel,
@@ -329,8 +305,7 @@ pub(crate) fn worktree_for_branch(porcelain: &str, branch: &str) -> Option<PathB
     })
 }
 
-/// Returns the working-tree path that currently has `branch` checked out, if any checkout in the
-/// repository holds it. `Err` if `git worktree list` fails.
+/// Returns the working-tree path that currently has `branch` checked out, if any.
 pub fn checkout_of(main_toplevel: &Path, branch: &str) -> Result<Option<PathBuf>, String> {
     let out = git_raw(
         main_toplevel,
@@ -341,10 +316,7 @@ pub fn checkout_of(main_toplevel: &Path, branch: &str) -> Result<Option<PathBuf>
     Ok(worktree_for_branch(&String::from_utf8_lossy(&out), branch))
 }
 
-/// Why removing the worktree `info` would not be offered, or `None` when it may be: it must still
-/// be registered on its branch ([`is_registered`]) and hold nothing that removing it would lose
-/// ([`is_clean`]). A question git cannot answer is a reason too, never taken as clean. Whether a
-/// tab or another thread is in it is the caller's to ask.
+/// Why removing the worktree `info` would not be offered, or `None` when it may be.
 pub fn removal_blocker(info: &WorktreeInfo) -> Option<String> {
     match is_registered(info) {
         Ok(true) => {}
@@ -361,17 +333,14 @@ pub fn removal_blocker(info: &WorktreeInfo) -> Option<String> {
     }
 }
 
-/// Whether any of `dirs` (the open tabs' folders, say) is `root` or inside it, every link
-/// resolved on both sides (a folder that cannot be resolved is compared as it is). Blocking: it
-/// asks the filesystem; run it off the main thread, in the same step as what it guards.
+/// Whether any of `dirs`.
 pub fn any_inside(dirs: &[PathBuf], root: &Path) -> bool {
     let canonical = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let root = canonical(root);
     dirs.iter().any(|dir| canonical(dir).starts_with(&root))
 }
 
-/// Where a fork in its own worktree goes ([`plan_fork`]), shown before it is made
-/// ([`add_fork`]).
+/// Where a fork in its own worktree goes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForkPlan {
     pub main_toplevel: PathBuf,
@@ -385,8 +354,7 @@ pub struct ForkPlan {
 
 const MAX_FORK_NAMES: u32 = 99;
 
-/// The first `fork/<slug>-<n>` that names no branch and whose folder does not exist, and that
-/// folder.
+/// Returns the first free `fork/<slug>-<n>` branch name and folder.
 fn free_fork_name(
     main: &Path,
     slug: &str,
@@ -405,10 +373,7 @@ fn free_fork_name(
     ))
 }
 
-/// Where a fork of the thread in `source` would go in a worktree of its own: the first
-/// `fork/<slug>-<n>` (`slug` from [`agent_core::fork_compare::branch_slug`]) that names no branch
-/// and whose folder (under `root`, else beside the repository) does not exist, starting at the
-/// source's HEAD commit. Refused before the repository's first commit. Read-only.
+/// Where a fork of the thread in `source` would go in a worktree of its own.
 pub fn plan_fork(source: &Path, slug: &str, root: Option<&Path>) -> Result<ForkPlan, String> {
     let main = main_toplevel(source)?;
     let repo =
@@ -438,8 +403,7 @@ pub struct ForkWorktree {
     pub from_head: Vec<String>,
 }
 
-/// Refuses `baseline` unless HEAD, read again once the snapshot was taken, is still the commit
-/// `plan` starts the fork's branch at.
+/// Refuses `baseline`.
 fn snapshot_of_plan(baseline: &crate::git::ForkBaseline, plan: &ForkPlan) -> Result<(), String> {
     if baseline.head.as_deref() == Some(plan.head.as_str()) {
         Ok(())
@@ -452,15 +416,7 @@ fn snapshot_of_plan(baseline: &crate::git::ForkBaseline, plan: &ForkPlan) -> Res
     }
 }
 
-/// Makes the worktree `plan` names for a fork of the thread in `source`. The source must still be
-/// at the HEAD commit and branch planned (else refused, nothing made); a branch name taken since
-/// is planned again once (the next free name). Then a snapshot of the source's working tree is
-/// taken ([`crate::git::take_fork_baseline`]: tracked changes and untracked files, less
-/// secret-looking, oversized and nested ones; the user's index, HEAD, working tree and stash
-/// untouched), [`add`] puts the new branch at the source's HEAD commit in a new worktree, and the
-/// snapshot is laid in as uncommitted changes only ([`crate::git::lay_in_fork_worktree`]), so the
-/// fork starts with the source's uncommitted work and nothing the app made lands on the branch.
-/// The returned baseline is the tree laid in and its commit, never the raw snapshot. Blocking.
+/// Makes the worktree `plan` names for a fork of the thread in `source`.
 pub fn add_fork(source: &Path, plan: &ForkPlan) -> Result<ForkWorktree, String> {
     let repo = crate::git::discover(source)?
         .ok_or("The thread's folder is no longer in a git repository")?;
@@ -529,9 +485,7 @@ pub fn add_fork(source: &Path, plan: &ForkPlan) -> Result<ForkWorktree, String> 
     })
 }
 
-/// Removes the worktree at `path`. Never forced: git refuses one with uncommitted or untracked
-/// files, but deletes ignored files without asking, so a caller checks [`removal_blocker`]
-/// first, in the same step. The branch is kept.
+/// Removes the worktree at `path`.
 pub fn remove(main_toplevel: &Path, path: &Path) -> Result<(), String> {
     let args: Vec<std::ffi::OsString> = vec![
         "worktree".into(),
@@ -616,11 +570,7 @@ mod tests {
         );
     }
 
-    /// `<tmp>/work/main` with a commit and work in progress of every kind: a staged edit edited
-    /// again, an unstaged edit, a deleted tracked file, an untracked file, an untracked secret, a
-    /// tracked `.env` marked assume-unchanged and edited, a tracked key edited, a new key staged,
-    /// an assume-unchanged and a skip-worktree file edited, an ignored file, a subfolder, and a
-    /// stash entry of the user's.
+    /// `<tmp>/work/main` with a commit and work in progress of every kind.
     fn repo_with_work() -> Option<(tempfile::TempDir, PathBuf)> {
         use crate::test_support::{git as sh, git_or_skip, init_repo_at};
         use std::fs;
@@ -796,8 +746,7 @@ mod tests {
         assert!(check_new_branch(&main, &stale.branch).is_ok());
     }
 
-    /// A submodule (a gitlink) the source hides from git keeps HEAD's entry in the fork, never
-    /// dropped: the fork shows no change to it.
+    /// A submodule (a gitlink) the source hides from git keeps HEAD's entry in the fork, never.
     #[test]
     fn fork_worktree_keeps_a_hidden_submodule_as_head_has_it() {
         use crate::test_support::{git as sh, git_or_skip, init_repo_at};
@@ -851,8 +800,7 @@ mod tests {
         assert!(status.contains("a.txt"), "{status}");
     }
 
-    /// Hundreds of paths hidden from git (a sparse checkout, say) cost a bounded number of git
-    /// processes, never two a path.
+    /// Hundreds of paths hidden from git.
     #[test]
     fn a_fork_with_many_hidden_paths_copies_them_in_a_bounded_number_of_git_calls() {
         use crate::test_support::{git as sh, git_or_skip, init_repo_at};
@@ -893,8 +841,7 @@ mod tests {
         assert_eq!(sh(wt, &["status", "--porcelain"]), "", "nothing changed");
     }
 
-    /// Laying a fork's work in writes only a worktree of its own: a folder inside the user's
-    /// checkout, or the checkout itself, is refused before anything is written.
+    /// Laying a fork's work in writes only a worktree of its own.
     #[test]
     fn laying_a_forks_work_in_refuses_anything_but_a_worktree_of_its_own() {
         use crate::test_support::git as sh;
@@ -922,7 +869,7 @@ mod tests {
         }
     }
 
-    /// A snapshot is of the planned commit only while HEAD is still that commit once it is taken.
+    /// Checks that a snapshot is of the planned commit only.
     #[test]
     fn a_snapshot_taken_after_head_moved_is_refused() {
         let plan = ForkPlan {
@@ -1029,7 +976,7 @@ mod tests {
         use crate::test_support::{git as sh, git_or_skip, init_repo_at};
         use std::fs;
 
-        /// `<tmp>/work/main` with one commit, so worktrees land in `<tmp>/work`.
+        /// `<tmp>/work/main` with one commit.
         fn new_repo() -> Option<(tempfile::TempDir, PathBuf)> {
             if !git_or_skip() {
                 return None;

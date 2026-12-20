@@ -54,9 +54,7 @@ async fn accept(listener: &UnixListener) -> UnixStream {
     socket
 }
 
-/// A socket for the app's side of the IPC and a client started at `started` that dials it.
-/// Nothing is answered: each test accepts (and says hello back) itself. The folder holding the
-/// socket lives as long as the returned guard.
+/// Builds a listening socket and a client started at `started`.
 fn listening_client(started: Instant) -> (tempfile::TempDir, UnixListener, Client) {
     let temp = tempfile::tempdir().expect("temp");
     let path = temp.path().join("ipc.sock");
@@ -68,8 +66,7 @@ fn listening_client(started: Instant) -> (tempfile::TempDir, UnixListener, Clien
 type PeerReader = BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>;
 type PeerWriter = tokio::io::WriteHalf<tokio::io::DuplexStream>;
 
-/// Serves `bridge` over an in-memory pipe and returns the serving task and the MCP client's
-/// ends of the pipe. Nothing is sent: each test drives the lifecycle itself.
+/// Serves `bridge` over an in-memory pipe and returns the serving task and the MCP client's.
 fn serve_bridge(bridge: Bridge) -> (tokio::task::JoinHandle<impl Sized>, PeerReader, PeerWriter) {
     let (server, peer) = tokio::io::duplex(MAX_FRAME);
     let (read, write) = tokio::io::split(server);
@@ -250,8 +247,7 @@ fn losing_a_call_never_replays_it_and_reconnects_only_once() {
     });
 }
 
-/// agy's capability is spent by its first hello: a lost connection degrades the bridge at once
-/// and never presents that used credential again.
+/// agy's capability is spent by its first hello.
 #[test]
 fn an_agy_bridge_never_reconnects_with_its_spent_capability() {
     runtime().block_on(async {

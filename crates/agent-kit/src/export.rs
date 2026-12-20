@@ -5,7 +5,7 @@ use agent_core::export::{render, ExportItem, ExportMeta, ExportOptions};
 use crate::fsutil::write_private_atomic;
 use crate::store::{FoldOptions, Store, StoreError, TranscriptItem, NOTICE_ROLE};
 
-/// Why an export did not happen. Nothing is written for any of them.
+/// Why an export did not happen.
 #[derive(Debug)]
 pub enum ExportError {
     NotFound,
@@ -27,15 +27,14 @@ impl std::fmt::Display for ExportError {
 
 impl std::error::Error for ExportError {}
 
-/// What was read of a thread: its details and its items, ready to render.
+/// What was read of a thread.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportSource {
     pub meta: ExportMeta,
     pub items: Vec<ExportItem>,
 }
 
-/// Reads `thread` through [`Store::transcript_items`], keeping the reasoning only when
-/// `options` ask and always the notices (they become dividers).
+/// Reads `thread` and its items, keeping the reasoning on request.
 pub fn read_thread(
     store: &Store,
     thread: &str,
@@ -89,9 +88,7 @@ fn export_item(item: TranscriptItem, fallback_agent: Option<&str>) -> ExportItem
     }
 }
 
-/// Renders `source` (its last step redacts the whole document) and writes it to `target` (`0600`, through a
-/// temp file beside it, so a link at `target` is replaced, never written through). A source with
-/// no items writes nothing.
+/// Renders `source`.
 pub fn write_export(
     source: &ExportSource,
     options: &ExportOptions,

@@ -13,7 +13,7 @@ use serde_json::{json, Value};
 
 type Judge = dyn Fn(&str, &Value) -> GateVerdict;
 
-/// A child gate whose verdicts the test sets; it logs every call, in order.
+/// A child gate whose verdicts the test sets.
 struct TestGate {
     verdict: Box<Judge>,
     rules: Cell<bool>,
@@ -52,8 +52,7 @@ impl ApprovalGate for TestGate {
     }
 }
 
-/// For a Plan child: only reads pass to the existing policy; every edit, command
-/// and unknown tool is denied. The classification here stands in for `authority::effect`.
+/// For a Plan child.
 fn plan_gate() -> Rc<TestGate> {
     const READS: &[&str] = &["Read", "Glob", "Grep", "LS", "view_file", "list_dir"];
     TestGate::new(
@@ -338,8 +337,7 @@ fn codex_child_with(
     }
 }
 
-/// A supervised Claude child whose fake process records its stdin in `stdin.log`, with its
-/// Always rules in its directory.
+/// Starts a supervised Claude child whose fake process records its stdin.
 fn claude_child(
     ctx: &glib::MainContext,
     dir: &Path,
@@ -389,9 +387,7 @@ fn stdin_has(ctx: &glib::MainContext, dir: &Path, needle: &str) -> bool {
     pump_until(ctx, 10, || stdin_log(dir).contains(needle))
 }
 
-/// A task starts a turn as a stored `DelegatedMessage` (never a `UserMessage`), labelled
-/// for the agent as coming from another agent, through the child's publication boundary
-/// (never `store.append_event`), and never through the session's own queue.
+/// A task starts a turn as a stored `DelegatedMessage`.
 #[test]
 fn a_delegated_task_starts_a_labelled_turn_and_is_never_a_user_message_or_queued() {
     in_loop(|ctx| {
@@ -445,8 +441,7 @@ fn a_delegated_task_starts_a_labelled_turn_and_is_never_a_user_message_or_queued
     });
 }
 
-/// An image is stored off the main thread: it belongs to the run it came in, though the
-/// worker's next one began meanwhile.
+/// An image is stored off the main thread.
 #[test]
 fn a_workers_image_belongs_to_the_run_it_came_in() {
     in_loop(|ctx| {
@@ -498,9 +493,7 @@ fn a_workers_image_belongs_to_the_run_it_came_in() {
     });
 }
 
-/// A sandboxed Codex worker asks for `on-request` until its sandbox stops holding (the setting
-/// turned off): from its very next turn, in the same process, it asks for every command
-/// (`untrusted`), and it never goes back even if the sandbox would hold again.
+/// A sandboxed Codex worker asks for `on-request` until its sandbox stops holding.
 #[test]
 fn a_codex_worker_whose_sandbox_is_withdrawn_asks_again_from_its_next_turn() {
     in_loop(|ctx| {
@@ -579,9 +572,7 @@ fn a_codex_worker_whose_sandbox_is_withdrawn_asks_again_from_its_next_turn() {
     });
 }
 
-/// Delegated input is refused, never queued in the session, when it cannot be written now:
-/// a turn already running, a plan the session does not own, a delivery the agent cannot take,
-/// or a session with no worker named.
+/// Delegated input is refused.
 #[test]
 fn delegated_input_that_cannot_be_written_now_is_refused_and_never_queued() {
     in_loop(|ctx| {
@@ -634,9 +625,7 @@ fn delegated_input_that_cannot_be_written_now_is_refused_and_never_queued() {
     });
 }
 
-/// A Codex strict steer is pinned to the running turn. Accepted, its tag gets an `ok`;
-/// refused, its tag gets an `error`, and NO new turn starts (the user steer's fallback is not
-/// taken).
+/// A Codex strict steer is pinned to the running turn.
 #[test]
 fn a_refused_strict_steer_starts_no_new_turn() {
     in_loop(|ctx| {
@@ -702,9 +691,7 @@ fn a_refused_strict_steer_starts_no_new_turn() {
     });
 }
 
-/// The gate judges first. A denial is answered at once even when an Always rule
-/// matches the call; with the gate deferring but forbidding rules, the rule neither applies
-/// nor is offered; only when the gate allows rules does the Always rule answer the call.
+/// The gate judges first.
 #[test]
 fn the_gate_runs_before_an_always_rule() {
     in_loop(|ctx| {
@@ -759,8 +746,7 @@ fn the_gate_runs_before_an_always_rule() {
     });
 }
 
-/// An `AskOnly` verdict forces a card with no grant to offer, never auto-allowed, even in
-/// Accept edits with a matching session rule.
+/// An `AskOnly` verdict forces a card with no grant to offer.
 #[test]
 fn an_ask_only_card_offers_no_grant_and_is_never_auto_allowed() {
     in_loop(|ctx| {
@@ -787,8 +773,7 @@ fn an_ask_only_card_offers_no_grant_and_is_never_auto_allowed() {
     });
 }
 
-/// A background task's output goes to whoever asked and nowhere else; a worker whose process is
-/// gone is neither asked nor started for it, and one that goes answers with an error.
+/// A background task's output goes to whoever asked and nowhere else.
 #[test]
 fn a_workers_task_output_reaches_only_the_one_who_asked() {
     in_loop(|ctx| {
@@ -849,8 +834,7 @@ done"#;
     });
 }
 
-/// An `Allow` verdict (a sandboxed worker's command that stays in its sandbox) is answered allow
-/// at once, with no card shown and no rule kept; a `Defer` beside it still shows its card.
+/// An `Allow` verdict.
 #[test]
 fn an_allow_verdict_is_answered_without_a_card_or_a_rule() {
     in_loop(|ctx| {
@@ -888,10 +872,7 @@ fn an_allow_verdict_is_answered_without_a_card_or_a_rule() {
     });
 }
 
-/// While its root is in dangerous permissive mode, a worker's own session answers its approval
-/// Allow before the card is shown: nothing about the request is emitted or published (no shelf
-/// card, sidebar ask, notification or toast), and no rule is kept. A denial by its inherited
-/// authority is still shown, resolved; with the root out of the mode the worker asks again.
+/// Checks that a worker's request is allowed unseen while its root is in bypass.
 #[test]
 fn a_workers_request_is_allowed_unseen_while_its_root_is_in_dangerous_permissive_mode() {
     in_loop(|ctx| {
@@ -941,9 +922,7 @@ fn a_workers_request_is_allowed_unseen_while_its_root_is_in_dangerous_permissive
     });
 }
 
-/// A Claude child runs `--permission-mode default`, so the app answers its Accept edits: an edit
-/// its rules may cover is allowed at once; one they may not, an edit in Ask and a command in
-/// Accept edits still ask.
+/// A Claude child runs `--permission-mode default`.
 #[test]
 fn a_claude_child_in_accept_edits_is_allowed_its_contained_edits_only() {
     fn edit(id: &str, path: &str) -> String {
@@ -978,8 +957,7 @@ fn a_claude_child_in_accept_edits_is_allowed_its_contained_edits_only() {
     });
 }
 
-/// A rule the card offered is checked again when the answer comes; if the gate
-/// no longer allows it, the call is allowed once and nothing is kept, with a notice.
+/// A rule the card offered is checked again when the answer comes.
 #[test]
 fn a_rule_is_rechecked_when_it_would_be_kept() {
     in_loop(|ctx| {
@@ -998,7 +976,7 @@ fn a_rule_is_rechecked_when_it_would_be_kept() {
     });
 }
 
-/// A plain Allow is also a grant: authority revoked while the card waits must win.
+/// Checks that a plain Allow is also a grant.
 #[test]
 fn a_stale_plain_allow_is_denied_for_claude_and_codex() {
     in_loop(|ctx| {
@@ -1043,8 +1021,7 @@ fn a_stale_plain_allow_is_denied_for_claude_and_codex() {
     });
 }
 
-/// PR44 roots may fall back hookless, but a supervised agy child must never do so: Plan
-/// without a hook can still edit files. The fresh per-start proof is mandatory in every mode.
+/// PR44 roots may fall back hookless.
 #[test]
 fn agy_final_launch_guard_holds_writes_and_records_only_actual_generation_facts() {
     for outcome in [0, 1, 2] {
@@ -1170,8 +1147,7 @@ fn agy_final_launch_refusal_exposes_no_process_or_successful_facts() {
     });
 }
 
-/// A message sent into a start whose launch is then refused is kept, said so, and goes first
-/// when the agent next starts: never dropped with the refused start's writes.
+/// A message sent into a start whose launch is then refused is kept, said so, and goes first.
 #[test]
 fn a_refused_launch_keeps_its_message_and_sends_it_first_next_time() {
     in_loop(|ctx| {
@@ -1222,8 +1198,7 @@ fn a_refused_launch_keeps_its_message_and_sends_it_first_next_time() {
     });
 }
 
-/// An agy session with delegation hooks, for the tests below; `program` replaces the shell
-/// that runs the scripted agent (a missing one fails every spawn, the first included).
+/// An agy session with delegation hooks, for the tests below.
 fn held_agy(
     tmp: &std::path::Path,
     hooks: &Rc<TestHooks>,
@@ -1252,8 +1227,7 @@ fn held_agy(
     (session, seen)
 }
 
-/// A start torn down while its check runs (the supervisor failing the worker shuts the session
-/// down; a switch stops it) queues its message again; the user's own stop drops it.
+/// A start torn down.
 #[test]
 fn a_torn_down_start_keeps_its_message_and_a_user_stop_drops_it() {
     in_loop(|ctx| {
@@ -1303,8 +1277,7 @@ fn a_torn_down_start_keeps_its_message_and_a_user_stop_drops_it() {
     });
 }
 
-/// A start that fails to spawn opens no turn: its message is queued, and a newer one waits
-/// behind it rather than starting the next process ahead of it.
+/// A start that fails to spawn opens no turn.
 #[test]
 fn a_failed_spawn_keeps_its_message_ahead_of_newer_ones() {
     in_loop(|ctx| {
@@ -1405,8 +1378,7 @@ fn root_prompt_gate_holds_direct_and_automatic_queued_input_without_losing_it() 
     }
 }
 
-/// Claude: a Plan child's edit, command and unknown tool are denied before any
-/// card or rule; a read passes to the existing policy.
+/// Claude: a Plan child's edit, command and unknown tool are denied before any card or rule.
 #[test]
 fn plan_denies_edit_exec_and_unknown_for_claude() {
     in_loop(|ctx| {
@@ -1439,8 +1411,7 @@ fn plan_denies_edit_exec_and_unknown_for_claude() {
     });
 }
 
-/// Codex: a Plan child's patch, command, permission request and unresolved MCP
-/// call (unknown) are all declined at once, before any card can be answered.
+/// Codex: a Plan child's patch, command, permission request and unresolved MCP call.
 #[test]
 fn plan_denies_edit_exec_and_unknown_for_codex() {
     let unknown = format!(
@@ -1550,8 +1521,7 @@ fn a_codex_ask_child_requests_workspace_write_and_reads_it_back() {
     });
 }
 
-/// A child's turn, model change and usage reach its own sink and publisher only; the
-/// root session's state, sink and store are untouched.
+/// A child's turn, model change and usage reach its own sink and publisher only.
 #[test]
 fn a_child_turn_model_change_and_usage_never_touch_the_root() {
     in_loop(|ctx| {
@@ -1627,9 +1597,7 @@ fn a_child_turn_model_change_and_usage_never_touch_the_root() {
     });
 }
 
-/// One watch per generation, kept until that generation is seen to exit; `process_stopping`
-/// (the synthetic stop) runs once per generation, before the exit, and frees nothing; a rebind
-/// starts nothing until `rebind_start`, and the next generation asks for its own binding.
+/// One watch per generation, kept until that generation is seen to exit.
 #[test]
 fn every_generation_keeps_its_exit_watch_until_it_has_exited() {
     in_loop(|ctx| {
@@ -1701,9 +1669,7 @@ fn every_generation_keeps_its_exit_watch_until_it_has_exited() {
     });
 }
 
-/// A binding taken for a start that never spawned is released (its token and overlay file
-/// would otherwise outlive it), and only then: a start that spawns keeps its binding until
-/// the process's own exit ends it.
+/// Checks that a refused launch releases its binding and a spawned one keeps it.
 #[test]
 fn a_refused_launch_releases_its_binding_and_a_spawned_one_keeps_it() {
     in_loop(|ctx| {
@@ -1757,9 +1723,7 @@ fn a_refused_launch_releases_its_binding_and_a_spawned_one_keeps_it() {
     });
 }
 
-/// `launch_spec`: the binding staged for the next generation is taken once: its argv tail
-/// follows the adapter's argv, its environment follows the profile's, and every inherited
-/// delegation variable is removed first. A start nothing was staged for gets no binding.
+/// `launch_spec`: the binding staged for the next generation is taken once: its argv tail.
 #[test]
 fn the_staged_binding_is_used_once_and_inherited_credentials_are_stripped() {
     in_loop(|ctx| {
@@ -1862,7 +1826,7 @@ fn only_a_bound_dynamic_bridge_is_auto_allowed_and_the_child_gate_still_wins() {
     }
 }
 
-/// Revocation ends every open approval: Claude's are answered Deny with the reason.
+/// Checks that revocation ends every open approval.
 #[test]
 fn expiring_approvals_denies_every_open_claude_request() {
     in_loop(|ctx| {
@@ -1879,8 +1843,7 @@ fn expiring_approvals_denies_every_open_claude_request() {
     });
 }
 
-/// Hooks see every raw line, including a tool-server status frame mid-turn, and the turn
-/// boundaries with the native turn id.
+/// Hooks see every raw line, including a tool-server status frame mid-turn, and the turn.
 #[test]
 fn hooks_see_raw_lines_and_turn_boundaries_with_the_native_turn() {
     in_loop(|ctx| {
@@ -1914,8 +1877,7 @@ fn hooks_see_raw_lines_and_turn_boundaries_with_the_native_turn() {
     });
 }
 
-/// "Stop turn" on an approval card stops a root as the window's Stop does: its hooks are told,
-/// from agy's hook card and from Claude's, answered or not, and only for Stop turn.
+/// "Stop turn" on an approval card stops a root as the window's Stop does.
 #[test]
 fn an_approval_cards_stop_turn_tells_the_hooks_the_root_stopped() {
     in_loop(|ctx| {
@@ -1955,9 +1917,7 @@ fn an_approval_cards_stop_turn_tells_the_hooks_the_root_stopped() {
     });
 }
 
-/// A delegation root's switch: the window stops it for the rebind, asks for the switch, then
-/// ends the rebind straight away. A switch still reading the thread then is not cancelled by
-/// that restart, nor is the outgoing agent started again: the switch starts its new agent.
+/// A delegation root's switch.
 #[test]
 fn a_rebind_around_a_roots_switch_lets_the_switch_start_the_new_agent() {
     use agent_kit::store_writer::StoreWriter;
@@ -2024,9 +1984,7 @@ fn a_rebind_around_a_roots_switch_lets_the_switch_start_the_new_agent() {
     });
 }
 
-/// Continuing after a usage limit: sent with its notice when idle, never into a running turn,
-/// the process started again (same session) when it is gone, and never into a root the user
-/// stopped or a delegated worker.
+/// Continuing after a usage limit.
 #[test]
 fn a_thread_continues_after_its_limit_only_when_idle_and_restarts_a_gone_agent() {
     use crate::chat::session::ContinueOutcome;
@@ -2090,8 +2048,7 @@ fn a_thread_continues_after_its_limit_only_when_idle_and_restarts_a_gone_agent()
     });
 }
 
-/// A continuation that reached no process takes back only the copy it kept for
-/// Claude's pre-init replay: a user's prompt kept there with the very same text stays.
+/// A continuation that reached no process takes back only the copy it kept for Claude's.
 #[test]
 fn a_dropped_continuation_takes_back_only_its_own_kept_copy() {
     use crate::chat::session::limit::CONTINUE_PROMPT;

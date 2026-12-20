@@ -16,8 +16,7 @@ const MAX_SERVER: usize = 64;
 const SECRET: &str =
     "asks for a password or other secret; agent-terminal never passes secrets to tool servers";
 
-/// A string `format` that names a secret: `password` (JSON Schema's own) or any unknown format
-/// whose name reads as one.
+/// A string `format` that names a secret.
 fn secret_format(format: &str) -> bool {
     let f = format.to_ascii_lowercase();
     [
@@ -48,8 +47,7 @@ pub(super) enum Elicitation {
     },
 }
 
-/// The server's name, as the notice and card say it: hidden characters removed, at most
-/// [`MAX_SERVER`] characters.
+/// The server's name, as the notice and card say it.
 pub(super) fn server_name(params: &Value) -> String {
     let name = params
         .get("serverName")
@@ -62,8 +60,7 @@ pub(super) fn server_name(params: &Value) -> String {
     }
 }
 
-/// Reads a request's params. `order` is the server's own order of the schema's properties
-/// (`serde_json` keeps keys sorted), read from the raw frame by [`property_order`].
+/// Reads a request's params.
 pub(super) fn parse(params: &Value, order: Option<&[String]>) -> Elicitation {
     let decline = |reason: &str| Elicitation::Decline {
         reason: reason.to_owned(),
@@ -198,8 +195,7 @@ fn field(name: &str, schema: &Value, required: bool) -> FormField {
     }
 }
 
-/// The field's input, or `None` (shown as [`FieldInput::Unknown`]) for a kind or a shape this
-/// build does not know.
+/// The field's input, or `None`.
 fn input(schema: &Map<String, Value>) -> Option<FieldInput> {
     let u32_of = |key| match schema.get(key) {
         None | Some(Value::Null) => Some(None),
@@ -353,8 +349,7 @@ fn titled(value: &Value) -> Option<Vec<ChoiceOption>> {
         .collect()
 }
 
-/// The order of `params.requestedSchema.properties` as the server wrote it, read from the raw
-/// frame (a `Value` keeps keys sorted). `None` when the frame has no such object.
+/// Reads the order of `params.requestedSchema.properties` from a line.
 pub(super) fn property_order(line: &str) -> Option<Vec<String>> {
     #[derive(Deserialize)]
     struct Frame {
@@ -671,8 +666,7 @@ mod tests {
         );
     }
 
-    /// 50 000 properties are refused at once, before any per-field work (it used to order them
-    /// with a quadratic scan on the UI thread).
+    /// 50 000 properties are refused at once, before any per-field work.
     #[test]
     fn a_huge_form_is_declined_before_it_is_read() {
         let mut props = Map::new();

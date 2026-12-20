@@ -17,12 +17,7 @@ pub const SHELL_SYNTAX: &[char] = &[
 
 const GLOB: &[char] = &['*', '?', '['];
 
-/// The argv of a simple command, or `None` (so it asks) for anything else: any of
-/// [`SHELL_SYNTAX`], a control character or any whitespace other than the ASCII space anywhere
-/// (a no-break or line separator space must not split or join words differently from a shell);
-/// an unquoted glob, comment or leading `=` (zsh expands `=sh` to a path); unbalanced quotes; a
-/// leading `NAME=value` environment prefix; or nothing at all. Single and double quotes group
-/// words; with `$`, backticks and `\` refused outright, both are literal.
+/// The argv of a simple command, or `None`.
 pub fn simple_command_tokens(command: &str) -> Option<Vec<String>> {
     if command
         .chars()
@@ -75,7 +70,7 @@ pub fn simple_command_tokens(command: &str) -> Option<Vec<String>> {
     Some(tokens)
 }
 
-/// A shell given a command line to run (`bash -c …`, `zsh -lc …`, `sh -ec …`).
+/// A shell given a command line to run.
 fn is_wrapped(tokens: &[String]) -> bool {
     tokens
         .first()
@@ -85,9 +80,7 @@ fn is_wrapped(tokens: &[String]) -> bool {
         })
 }
 
-/// The quoted body of the one wrapper shape that is unwrapped
-/// ([`agent_core::tool_title::is_strict_wrapper`], shared with the card titles, or the account's
-/// own login shell, [`login_shells`]), then exactly one argument.
+/// The quoted body of the one wrapper shape that is unwrapped.
 fn strict_wrapper_body_with<'a>(tokens: &'a [String], login: &[PathBuf]) -> Option<&'a str> {
     let [shell, flag, body] = tokens else {
         return None;
@@ -98,11 +91,7 @@ fn strict_wrapper_body_with<'a>(tokens: &'a [String], login: &[PathBuf]) -> Opti
         .then_some(body.as_str())
 }
 
-/// The account's login shell from passwd, and the file it leads to: the shells outside `/bin`
-/// and `/usr/bin` whose `-c`/`-lc` wrapper is unwrapped, because Codex wraps every command in
-/// the user's own shell (`/home/linuxbrew/.linuxbrew/bin/zsh -lc '…'`, Nix's
-/// `/run/current-system/sw/bin/bash -lc '…'`). Matched by exact absolute path only: a command
-/// naming some other `…/bash` is not the user's shell. Read once; empty under test.
+/// The account's login shell from passwd, and the file it leads to.
 fn login_shells() -> &'static [PathBuf] {
     static SHELLS: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
     SHELLS.get_or_init(|| {
@@ -116,8 +105,7 @@ fn login_shells() -> &'static [PathBuf] {
     })
 }
 
-/// [`login_shells`] for a passwd shell: it and its canonical file, each kept only when absolute
-/// and named `sh`, `bash` or `zsh` (the shells Codex wraps with `-c`/`-lc`).
+/// [`login_shells`] for a passwd shell.
 fn trusted_login_shells(shell: &Path) -> Vec<PathBuf> {
     let posix = |p: &Path| {
         p.is_absolute()
@@ -137,19 +125,12 @@ fn trusted_login_shells(shell: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// The command line a strict shell wrapper runs (`/usr/bin/zsh -lc 'ls -la'` gives `ls -la`), or
-/// `None` when `command` is not exactly that shape. The one unwrap: rules are created from it
-/// (the approval dialog's prefill) and matched through it ([`command_tokens`]), so a saved rule
-/// matches the request it was made from.
-///
-/// The body must itself pass [`simple_command_tokens`] (so the B2/B3 checks, a leading `=` and
-/// non-ASCII whitespace, apply inside the quotes too) and may not be a wrapper; otherwise `None`,
-/// and the dialog never prefills a command no rule could hold.
+/// The command line a strict shell wrapper runs.
 pub fn unwrap_shell_wrapper(command: &str) -> Option<String> {
     unwrap_shell_wrapper_with(command, login_shells())
 }
 
-/// [`unwrap_shell_wrapper`] with `login` as the account's login shells ([`login_shells`]).
+/// [`unwrap_shell_wrapper`] with `login` as the account's login shells.
 fn unwrap_shell_wrapper_with(command: &str, login: &[PathBuf]) -> Option<String> {
     let tokens = simple_command_tokens(command)?;
     let body = strict_wrapper_body_with(&tokens, login)?;
@@ -157,15 +138,12 @@ fn unwrap_shell_wrapper_with(command: &str, login: &[PathBuf]) -> Option<String>
     (!is_wrapped(&inner)).then(|| body.to_owned())
 }
 
-/// The argv a command line is matched by: [`simple_command_tokens`], with the one strict wrapper
-/// shape unwrapped ([`unwrap_shell_wrapper`]; its body must pass the same check, and may not be
-/// a wrapper itself). Any other wrapped command (`bash -c "…"` with options, `sh -ec`, a wrapper
-/// inside a wrapper) is `None`: it never auto-matches.
+/// The argv a command line is matched by.
 pub fn command_tokens(command: &str) -> Option<Vec<String>> {
     command_tokens_with(command, login_shells())
 }
 
-/// [`command_tokens`] with `login` as the account's login shells ([`login_shells`]).
+/// [`command_tokens`] with `login` as the account's login shells.
 fn command_tokens_with(command: &str, login: &[PathBuf]) -> Option<Vec<String>> {
     let tokens = simple_command_tokens(command)?;
     if !is_wrapped(&tokens) {
@@ -179,9 +157,7 @@ pub fn has_secret(text: &str) -> bool {
     agent_core::redact::redact(text) != text
 }
 
-/// Whether an argv carries a secret: in any one token, once the tokens are joined (quotes can
-/// split a credential's prefix from its body in the raw text: `'sk-'abcd…`), or in an option
-/// that carries a credential ([`credential_option`]).
+/// Whether an argv carries a secret.
 pub fn argv_has_secret(argv: &[String]) -> bool {
     argv.iter().any(|t| has_secret(t))
         || has_secret(&argv.join(" "))
@@ -199,11 +175,7 @@ fn url_with_password(word: &str) -> bool {
     })
 }
 
-/// The first argument that carries a credential: one the shared parser
-/// ([`agent_core::redact::credential_args`], the same one the live masking uses) finds for this
-/// program (curl's user/password, bearer and credential headers, short-option clusters
-/// included; wget's passwords; `mysql`/`mariadb -p…`; `sshpass -p`), or any URL with
-/// `user:password@`. A rule never holds such a command and never matches it.
+/// The first argument that carries a credential.
 pub fn credential_option(argv: &[String]) -> Option<&str> {
     let program = argv.first()?;
     let words: Vec<&str> = argv[1..].iter().map(String::as_str).collect();
@@ -299,8 +271,7 @@ const PREFIX_GIT: &[&str] = &[
     "rev-parse",
 ];
 
-/// A program that runs its own arguments as code: a shell, a wrapper, an interpreter, or a
-/// program named by path.
+/// A program that runs its own arguments as code.
 fn runs_its_arguments(word: &str) -> bool {
     let name = basename(word);
     word.contains('/')
@@ -309,14 +280,12 @@ fn runs_its_arguments(word: &str) -> bool {
         || WRAPPERS.contains(&name)
 }
 
-/// A runner, wrapper, interpreter or path-named program (what "Always allow" never keeps).
+/// A runner, wrapper, interpreter or path-named program.
 fn runs_code(word: &str) -> bool {
     runs_its_arguments(word) || RUNNERS.contains(&basename(word))
 }
 
-/// Whether a `*` pattern may widen into `argv`: an allowlisted read-only program, or git with an
-/// allowlisted subcommand right after it (a global option before the subcommand, `-c…`, `-C…`,
-/// `--exec-path…`, never widens).
+/// Whether a `*` pattern may widen into `argv`.
 fn prefix_extends(argv: &[String]) -> bool {
     match argv.first().map(|w| basename(w)) {
         Some("git") => argv
@@ -327,10 +296,7 @@ fn prefix_extends(argv: &[String]) -> bool {
     }
 }
 
-/// Options that make a search read past what its words name and past its own default skips:
-/// grep's recursion (it skips nothing: `.env`, `.git`, and with `-R` links out), and rg's
-/// hidden, ignored and symlinked files. A call with one is never covered by a session read
-/// pattern ([`Context::args_contained`]).
+/// Options that make a search read past what its words name and past its own default skips.
 fn unrestricted_traversal(argv: &[String]) -> bool {
     let program = argv.first().map(|w| basename(w));
     let words = argv.iter().skip(1).map(String::as_str);
@@ -400,14 +366,7 @@ const GREP_LONG_VALUE: &[&str] = &[
     "binary-files",
 ];
 
-/// Whether a `grep` call has an option outside [`GREP_SHORT_FLAGS`], [`GREP_SHORT_VALUE`],
-/// [`GREP_LONG_FLAGS`] and [`GREP_LONG_VALUE`]: recursion (`-r`, `--rec…`), directory or device
-/// actions, or an option this does not know. Such a call is never covered by a session read
-/// pattern ([`Context::args_contained`]).
-///
-/// Read left to right as grep does: an option whose value is the next word takes that word,
-/// whatever it is, before a `--` could end the options (`grep -e -- --rec .` searches for `--`,
-/// recursively). `--color`/`--colour` take only an attached value.
+/// Whether a `grep` call has an option outside [`GREP_SHORT_FLAGS`], [`GREP_SHORT_VALUE`].
 fn grep_option_unlisted(argv: &[String]) -> bool {
     if argv.first().map(|w| basename(w)) != Some("grep") {
         return false;
@@ -482,23 +441,7 @@ const RG_FLAGS_LONG: &[&str] = &[
     "stats",
 ];
 
-/// Whether an `rg` call may search a folder: rg recurses into every directory it is given, and
-/// into the working directory when it is given no path, reading secret-named files that are not
-/// hidden or ignored (`credentials.json`, `prod.key`). Such a call is never covered by a session
-/// read pattern ([`Context::args_contained`]); only a search of named regular files is.
-///
-/// An allowlist, so that no option can take the next word as its value: every option word before
-/// `--` is flags known to take none ([`RG_FLAGS_SHORT`], [`RG_FLAGS_LONG`], `--color=…`), or a
-/// pattern with its value attached (`-eneedle`, `-ie…`, `-f…`, `--regexp=…`, `--file=…`). Any
-/// other option (`-g '!x'`, `-t rust`, `-m 1`, `-e needle`) may make the next word its value, the
-/// path after it the pattern, and the cwd the search, so it counts as searching a folder.
-///
-/// Since no listed option takes the next word, a `--` here is never an option's value
-/// (`rg -e -- -u .` asks at `-e`), so it always ends the options.
-///
-/// The words left (those not starting with `-`, and every word after `--`) are then exactly
-/// rg's positionals: the first is the pattern unless an option gave one, and every other one must
-/// name a regular file (`is_file`).
+/// Whether an `rg` call may search a folder.
 fn rg_searches_a_folder(argv: &[String], is_file: impl Fn(&str) -> bool) -> bool {
     if argv.first().map(|w| basename(w)) != Some("rg") {
         return false;
@@ -542,11 +485,7 @@ fn rg_searches_a_folder(argv: &[String], is_file: impl Fn(&str) -> bool) -> bool
     paths.is_empty() || !paths.iter().all(|p| is_file(p))
 }
 
-/// The pattern a plain "Allow for session" keeps for a read-only command [`prefix_extends`]
-/// allows: its program (`cat`), or `git` and its subcommand (`git diff`), as a prefix. Such a
-/// rule holds anywhere in the workspace, but only for a call whose working directory and every
-/// argument pass the containment check ([`Context::args_contained`]). `None` for any other
-/// command, which is kept exactly.
+/// The pattern a plain "Allow for session" keeps for a read-only command [`prefix_extends`].
 pub fn session_pattern(argv: &[String]) -> Option<Vec<String>> {
     if !prefix_extends(argv) || exec_option(argv).is_some() || argv_has_secret(argv) {
         return None;
@@ -555,11 +494,7 @@ pub fn session_pattern(argv: &[String]) -> Option<Vec<String>> {
     Some(argv[..head].to_vec())
 }
 
-/// The session read pattern a plain "Allow for session" keeps for `action` in `ctx`
-/// ([`session_pattern`]), or `None` when it keeps the exact call: only a read-only command with
-/// no secret whose own folder and paths stay in the workspace ([`Context::args_contained`]), so
-/// the call that made it is one it covers. What [`decide`] widens and the card says, from one
-/// place.
+/// The session read pattern a plain "Allow for session" keeps for `action` in `ctx`.
 pub fn session_widening(action: &Action, ctx: &Context) -> Option<Vec<String>> {
     let Action::Shell { command } = action else {
         return None;
@@ -572,20 +507,7 @@ pub fn session_widening(action: &Action, ctx: &Context) -> Option<Vec<String>> {
     ctx.args_contained(&argv).then_some(head)
 }
 
-/// The folder a plain "Allow for session" keeps for an edit: the edited file's own folder and
-/// everything below it, so the next edit there does not ask again. `None` (the exact file is kept,
-/// as before) when:
-/// - the path carries a secret or `..`, or the home folder is not known (fail closed: the
-///   home-dotfile protections need it);
-/// - the folder is too broad: `/`, the home folder or above it ([`folder_too_broad`]);
-/// - the folder is outside the thread's workspace and not at least two levels inside home: a
-///   project folder elsewhere in home (`~/scripts/crates/x/src`) widens, while `~/git` (every
-///   repository), `~/bin` (on PATH), `/tmp`, `/etc` and `/run` never do;
-/// - this call itself is not one a folder rule may match (a sensitive file or a link out:
-///   [`crate::tool_policy::folder_auto_matchable`]), so the call that makes the rule is
-///   always one it covers.
-///
-/// What [`decide`] keeps and the card says, from one place.
+/// The folder a plain "Allow for session" keeps for an edit.
 pub fn session_folder(action: &Action, ctx: &Context) -> Option<PathBuf> {
     let Action::Edit { path } = action else {
         return None;
@@ -621,9 +543,7 @@ pub fn session_folder(action: &Action, ctx: &Context) -> Option<PathBuf> {
     .then_some(folder)
 }
 
-/// The device and inode of `folder`, when it is a real directory whose path resolves to itself
-/// (no component a symlink); `None` otherwise. A folder grant keeps it and matches only while it
-/// is unchanged ([`Target::Dir`]).
+/// Returns the device and inode of `folder`, if it is a real directory.
 fn folder_identity(folder: &Path) -> Option<[u64; 2]> {
     use std::os::unix::fs::MetadataExt;
     if std::fs::canonicalize(folder).ok()? != folder {
@@ -633,8 +553,7 @@ fn folder_identity(folder: &Path) -> Option<[u64; 2]> {
     meta.is_dir().then(|| [meta.dev(), meta.ino()])
 }
 
-/// The folder opened (`O_DIRECTORY | O_NOFOLLOW`) and its identity as that handle sees it, when
-/// [`folder_identity`] takes one and the handle is the same folder.
+/// The folder opened.
 fn open_folder(folder: &Path) -> Option<([u64; 2], FolderHandle)> {
     use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let identity = folder_identity(folder)?;
@@ -648,8 +567,7 @@ fn open_folder(folder: &Path) -> Option<([u64; 2], FolderHandle)> {
     (held == identity).then(|| (identity, FolderHandle(Some(std::sync::Arc::new(file)))))
 }
 
-/// Whether a folder grant still holds: the identity of its held handle, of its path now, and
-/// the one kept at grant time are all known and equal.
+/// Whether a folder grant still holds.
 fn folder_still_granted(
     handle: Option<[u64; 2]>,
     path: Option<[u64; 2]>,
@@ -658,10 +576,7 @@ fn folder_still_granted(
     kept.is_some() && handle == kept && path == kept
 }
 
-/// An open handle on a granted folder, held for the grant's lifetime so its inode cannot be
-/// freed and reused by another folder while the grant exists. Never serialised: a grant read
-/// back has none, and grants nothing. Ignored by equality (the folder and identity say which
-/// grant it is).
+/// An open handle on a granted folder, held for the grant's lifetime.
 #[derive(Debug, Clone, Default)]
 pub struct FolderHandle(Option<std::sync::Arc<std::fs::File>>);
 
@@ -681,19 +596,18 @@ impl PartialEq for FolderHandle {
 
 impl Eq for FolderHandle {}
 
-/// `/`, the home folder, or a folder above it: never a folder grant, typed or not.
+/// `/`, the home folder, or a folder above it.
 fn folder_too_broad(folder: &Path, home: &Path) -> bool {
     let real_home = std::fs::canonicalize(home).unwrap_or_else(|_| home.to_owned());
     folder.parent().is_none() || home.starts_with(folder) || real_home.starts_with(folder)
 }
 
-/// Whether `folder` (canonical) is the thread's workspace or inside it.
+/// Whether `folder` is the thread's workspace or inside it.
 pub(crate) fn folder_in_workspace(folder: &Path, ctx: &Context) -> bool {
     folder.starts_with(ctx.workspace) || folder.starts_with(ctx.workspace_key())
 }
 
-/// Whether a `*` pattern made of `argv` can widen at all: an allowlisted program, `git` alone, or
-/// git with an allowlisted subcommand.
+/// Whether a `*` pattern made of `argv` can widen at all.
 fn prefix_pattern_allowed(argv: &[String]) -> bool {
     match argv.first().map(|w| basename(w)) {
         Some("git") if argv.len() == 1 => true,
@@ -735,9 +649,7 @@ const EXEC_LONG: &[(&str, &str)] = &[
     ("git", "--show-signature"),
 ];
 
-/// Whether a git `--format`/`--pretty` value asks for signature data (`%G…`), which runs
-/// gpg.program, in any form (`--format=%G?`, `--pretty=format:%GS`, `tformat:`, or the value as
-/// the next word).
+/// Whether a git `--format`/`--pretty` value asks for signature data.
 fn git_signature_format(argv: &[String]) -> Option<&str> {
     let words = &argv[1..];
     words.iter().enumerate().find_map(|(i, w)| {
@@ -768,29 +680,14 @@ const FIND_PROGRAM: &str = "find";
 
 const FIND_ACTIONS: &[&str] = &["-exec", "-ok", "-delete", "-fprint", "-fls"];
 
-/// Whether [`exec_option`] guards `program` at match time ([`EXEC_LONG`], [`EXEC_SHORT`] or
-/// [`FIND_ACTIONS`] name it). A Codex prefix rule cannot carry those checks, so such a program
-/// never exports there: derived from the tables, never a second list.
+/// Whether [`exec_option`] guards `program` at match time.
 fn has_option_checks(program: &str) -> bool {
     program == FIND_PROGRAM
         || EXEC_LONG.iter().any(|(p, _)| *p == program)
         || EXEC_SHORT.iter().any(|(p, _)| *p == program)
 }
 
-/// The first option in `argv` that lets its program run other code: [`EXEC_LONG`],
-/// [`EXEC_SHORT`] letters in any cluster (and tar's dashless first argument), [`FIND_ACTIONS`],
-/// or a git format asking for signatures ([`git_signature_format`]). A denylist, so its ceiling
-/// is the programs and options it names; it guards the programs a pattern may widen
-/// ([`PREFIX_PROGRAMS`]) and every exact rule.
-///
-/// git can also run programs its configuration names (`gpg.program` with
-/// `log.showSignature`, `diff.external`, textconv and diff drivers, pagers). Those are not
-/// options this can see: the widening of `git log`/`diff`/`show` relies on the configuration
-/// being out of the agent's reach. Every such program is defined in `.git/config` or the home
-/// dotfiles (`~/.gitconfig`, `~/.config/git`; a `.gitattributes` file only selects a driver
-/// defined there), and those are sensitive edit targets
-/// ([`crate::tool_policy::path_auto_matchable`]): only a rule the user chose, warned that
-/// the file is sensitive, lets an edit of one through unasked.
+/// The first option in `argv` that lets its program run other code.
 pub fn exec_option(argv: &[String]) -> Option<&str> {
     let program = basename(argv.first()?);
     if program == "git" {
@@ -850,9 +747,7 @@ pub fn exec_option(argv: &[String]) -> Option<&str> {
         })
 }
 
-/// An argv "Always allow" may keep (exact or as a prefix): no runner, wrapper, interpreter or
-/// path-named program, no exec-capable option, only safe git subcommands. Ceiling: an exact argv
-/// is trusted again, so a program the model rewrote between two runs still runs.
+/// An argv "Always allow" may keep.
 pub fn rememberable_argv(argv: &[String]) -> bool {
     let Some(first) = argv.first() else {
         return false;
@@ -866,7 +761,7 @@ pub fn rememberable_argv(argv: &[String]) -> bool {
             .is_some_and(|sub| GIT_SAFE.contains(&sub.as_str()))
 }
 
-/// [`rememberable_argv`] of a command line (tests).
+/// [`rememberable_argv`] of a command line.
 #[cfg(test)]
 pub fn rememberable_command(command: &str) -> bool {
     command_tokens(command).is_some_and(|argv| rememberable_argv(&argv))
@@ -878,9 +773,7 @@ fn canonical_or_raw(path: &str) -> String {
         .unwrap_or_else(|_| path.to_owned())
 }
 
-/// Argv as one line a shell and [`simple_command_tokens`] read back the same way: a token with
-/// a single quote goes in double quotes, any other token that needs quoting in single quotes
-/// (`'\''` for a token holding both kinds, display only).
+/// Argv as one line a shell and [`simple_command_tokens`] read back the same way.
 fn argv_text(argv: &[String]) -> String {
     argv.iter()
         .map(|t| {
@@ -901,7 +794,7 @@ fn argv_text(argv: &[String]) -> String {
         .join(" ")
 }
 
-/// What an action does, whichever agent names it: rules match across agents by kind.
+/// What an action does, whichever agent names it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActionKind {
@@ -921,7 +814,7 @@ impl ActionKind {
         }
     }
 
-    /// The kind of a provider's tool name (agy, Claude or Codex), if it is one rules cover.
+    /// The kind of a provider's tool name.
     pub fn of_tool(tool: &str) -> Option<Self> {
         use crate::tool_policy::{classify, ToolClass};
         match tool {
@@ -951,11 +844,7 @@ pub enum Action {
     LocalMcp { grant: agent_core::local_mcp::Grant },
 }
 
-/// Every path a Codex patch approval writes (its `changes`, which the adapter takes from the item
-/// that started it): each change's `path` and, for a rename, its `kind.move_path`. `None` when
-/// there are no changes or any target is missing or not text (fails closed). The one reading of
-/// a patch's targets: rule creation ([`Action::of`]) and the session's Accept-edits auto-accept
-/// both use it.
+/// Every path a Codex patch approval writes.
 pub fn codex_change_targets(input: &Value) -> Option<Vec<&str>> {
     let changes = input.get("changes")?.as_array()?;
     if changes.is_empty() {
@@ -972,8 +861,7 @@ pub fn codex_change_targets(input: &Value) -> Option<Vec<&str>> {
     Some(targets)
 }
 
-/// The one file a Codex patch approval changes, for a rule: exactly one change and not a rename
-/// (a rename writes two paths, which one path rule cannot describe).
+/// The one file a Codex patch approval changes, for a rule.
 fn codex_change_path(input: &Value) -> Option<String> {
     let changes = input.get("changes")?.as_array()?;
     match (changes.len(), codex_change_targets(input)?.as_slice()) {
@@ -998,10 +886,7 @@ impl Action {
         }
     }
 
-    /// The action an approval request describes (`tool` and `input` as the agent sent them), or
-    /// `None` when no rule can describe it. A file call must name exactly one path, counting
-    /// every path argument the call carries ([`crate::tool_policy::named_paths`] plus
-    /// `notebook_path`): two different paths, a non-text path value or none at all is `None`.
+    /// The action an approval request describes.
     pub fn of(tool: &str, input: &Value) -> Option<Self> {
         if tool == agent_core::local_mcp::APPROVAL_TOOL {
             let card: agent_core::local_mcp::ApprovalCard =
@@ -1059,9 +944,7 @@ impl Action {
     }
 }
 
-/// Where a request is judged: its agent, the thread's workspace, the call's working directory
-/// (`None`: relative paths are never resolved), and the user's home (for the dotfile rule of the
-/// containment check).
+/// Where a request is judged.
 #[derive(Debug, Clone, Copy)]
 pub struct Context<'a> {
     pub driver: &'a str,
@@ -1070,9 +953,7 @@ pub struct Context<'a> {
     pub home: Option<&'a Path>,
 }
 
-/// One request, prepared once for matching against many rules: canonical keys, the argv a
-/// command matches by (`None` when it is not a simple command), the canonical path of a file
-/// call (`None` when it cannot be made absolute).
+/// One request, prepared once for matching against many rules.
 struct Probe {
     local: bool,
     workspace_key: String,
@@ -1089,7 +970,7 @@ impl Context<'_> {
         canonical_or_raw(&self.workspace.to_string_lossy())
     }
 
-    /// `path` made absolute against the call's working directory; `None` when it cannot be.
+    /// `path` made absolute against the call's working directory.
     fn absolute(&self, path: &str) -> Option<PathBuf> {
         let p = Path::new(path);
         if p.is_absolute() {
@@ -1104,16 +985,7 @@ impl Context<'_> {
         crate::tool_policy::path_auto_matchable(path, self.workspace, self.home)
     }
 
-    /// Whether a read command stays in the workspace, as far as its words say: its working
-    /// directory and every path it names pass [`crate::tool_policy::read_auto_matchable`]
-    /// (inside, no `..`, no symlink, not a secret, not under `.git`, not a home dotfile). A path
-    /// is a plain argument, the value of `--opt=value`, the rest of a short option cluster
-    /// (`-f.env`), and the path part of a git `<rev>:<path>` (no hidden part at all there).
-    /// Fails closed on what the shell would expand (`~…`), on [`unrestricted_traversal`] and on
-    /// an `rg` that may search a folder ([`rg_searches_a_folder`]).
-    ///
-    /// Ceiling: what a program selects by itself is not a word here. `git diff`/`show`/`log -p`
-    /// print the files git tracks.
+    /// Whether a read command stays in the workspace, as far as its words say.
     fn args_contained(&self, argv: &[String]) -> bool {
         let Some(cwd) = self.cwd else {
             return false;
@@ -1240,10 +1112,7 @@ pub struct Rule {
 }
 
 impl Rule {
-    /// The rule the user typed in the approval dialog: `pattern` for `tool` (a provider tool
-    /// name), in `workspace` (empty: the thread's; `*`: all). A shell pattern may end in `*` (the
-    /// command starts with these words). `Err` says why the pattern cannot be a rule, so the
-    /// dialog can show it inline before anything is sent.
+    /// The rule the user typed in the approval dialog.
     pub fn new(
         workspace: impl AsRef<str>,
         tool: impl AsRef<str>,
@@ -1334,10 +1203,7 @@ impl Rule {
         })
     }
 
-    /// The rule a plain "Always allow" makes for `action`, and "Allow for session" before
-    /// [`Self::widen_read`]: exactly this call (argv, path or MCP tool) here. Refused when the action carries a secret, a command is
-    /// not a simple one, or a path is outside the workspace or sensitive. What may be kept for a
-    /// scope is [`Self::check`]'s.
+    /// The rule a plain "Always allow" makes for `action`, and "Allow for session" before.
     pub fn from_action(action: &Action, ctx: &Context) -> Result<Self, String> {
         if matches!(action, Action::LocalMcp { .. }) && ctx.driver != "local" {
             return Err("Local MCP grants require the Local agent".into());
@@ -1398,8 +1264,7 @@ impl Rule {
         })
     }
 
-    /// An exact workspace command rule for a read-only command, made the session read pattern
-    /// ([`session_pattern`]): `cat *` in any folder of the workspace. Anything else is unchanged.
+    /// An exact workspace command rule for a read-only command, made the session read pattern.
     fn widen_read(mut self) -> Self {
         if let Target::Argv {
             argv,
@@ -1418,7 +1283,7 @@ impl Rule {
         self
     }
 
-    /// An exact edit rule made the session folder rule for `folder` ([`session_folder`]).
+    /// An exact edit rule made the session folder rule for `folder`.
     fn into_folder(mut self, folder: &Path) -> Self {
         let (identity, handle) =
             open_folder(folder).map_or((None, FolderHandle::default()), |(id, h)| (Some(id), h));
@@ -1430,9 +1295,7 @@ impl Rule {
         self
     }
 
-    /// A user's rule ([`Self::new`]) made concrete for the request it answers: the thread's
-    /// canonical workspace (unless global), the request's canonical working directory for a shell
-    /// rule, a canonical path (wherever it is), and the agent it is created on.
+    /// A user's rule ([`Self::new`]) made concrete for the request it answers: the thread's.
     pub fn complete(mut self, ctx: &Context) -> Result<Self, String> {
         self.origin = ctx.driver.to_owned();
         if self.workspace != "*" {
@@ -1473,11 +1336,7 @@ impl Rule {
         Ok(self)
     }
 
-    /// What may be kept for `scope`, judged on the rule itself (never on which button was
-    /// shown). A shell rule: no secret, no exec-capable option, a working directory when it is
-    /// tied to a workspace; "Always allow" only for an argv [`rememberable_argv`] keeps; "Allow
-    /// for session" on a runner, wrapper or interpreter only as the exact command, never a
-    /// pattern.
+    /// What may be kept for `scope`, judged on the rule itself.
     pub fn check(&self, scope: Scope) -> Result<(), String> {
         if let Target::LocalMcp { grant } = &self.target {
             return if grant.valid() && self.kind == ActionKind::Mcp {
@@ -1511,11 +1370,7 @@ impl Rule {
         Ok(())
     }
 
-    /// What the user should know about keeping this rule for `scope`, said when it is kept; never
-    /// a reason to refuse it (the user decides what they approve). A command: an option that can
-    /// make it run other code, a `*` on a program that is not a read-only one, "Always allow" on
-    /// a program that runs code. A path: one outside the workspace or sensitive (`ctx`, when
-    /// known).
+    /// What the user should know about keeping this rule for `scope`, said when it is kept.
     pub fn warnings(&self, scope: Scope, ctx: Option<&Context>) -> Vec<String> {
         let mut out = Vec::new();
         match &self.target {
@@ -1557,9 +1412,7 @@ impl Rule {
         out
     }
 
-    /// Whether this rule allows `action` in `ctx`, as the rule says: a command that is not a
-    /// simple one or a working-directory mismatch is no match; a session read pattern also needs
-    /// the call to stay in the workspace with no secret or exec-capable option.
+    /// Whether this rule allows `action` in `ctx`, as the rule says.
     pub fn matches(&self, action: &Action, ctx: &Context) -> bool {
         self.matches_probe(action, &ctx.probe(action))
     }
@@ -1620,7 +1473,7 @@ impl Rule {
         }
     }
 
-    /// The same permission, whichever agent created it (its origin aside).
+    /// The same permission, whichever agent created it.
     pub fn same_as(&self, other: &Self) -> bool {
         self.workspace == other.workspace
             && self.cwd == other.cwd
@@ -1628,7 +1481,7 @@ impl Rule {
             && self.target == other.target
     }
 
-    /// The rule's subject alone: the command line, the path, or `server/tool`.
+    /// The rule's subject alone.
     pub fn detail(&self) -> String {
         match &self.target {
             Target::Argv { argv, prefix } => {
@@ -1660,11 +1513,7 @@ impl Rule {
     }
 }
 
-/// What the approval rule dialog starts from for a request (`tool` and `input` as the agent sent
-/// them): the bare command (a strict `zsh -lc '…'` wrapper unwrapped by
-/// [`unwrap_shell_wrapper`], the same function matching uses, so the saved rule matches this
-/// request again), the one edited or read path, or `server/tool`. Anything else is empty: the
-/// card's note (`remembers`) is a sentence for the user, never a pattern.
+/// What the approval rule dialog starts from for a request.
 pub fn dialog_prefill(tool: &str, input: &Value) -> String {
     match Action::of(tool, input) {
         Some(Action::Shell { command }) => unwrap_shell_wrapper(&command).unwrap_or(command),
@@ -1676,7 +1525,7 @@ pub fn dialog_prefill(tool: &str, input: &Value) -> String {
     }
 }
 
-/// The notice for a rule kept with `warnings` ([`Rule::warnings`]); `None` when there are none.
+/// The notice for a rule kept with `warnings`.
 pub fn kept_with_warnings(rule: &Rule, warnings: &[String]) -> Option<String> {
     (!warnings.is_empty()).then(|| {
         format!(
@@ -1687,10 +1536,7 @@ pub fn kept_with_warnings(rule: &Rule, warnings: &[String]) -> Option<String> {
     })
 }
 
-/// Whether "Allow for session" (and, with [`always_offerable`], "Always allow") may be offered
-/// for `action`: whenever a rule can describe it (a simple command, a path that can be made
-/// absolute, a named MCP tool) and would not have to store a secret. What it is does not
-/// decide: the user does, warned by [`Rule::warnings`].
+/// Whether "Allow for session".
 pub fn offerable(action: &Action, ctx: &Context) -> bool {
     if has_secret(&action.text()) {
         return false;
@@ -1703,8 +1549,7 @@ pub fn offerable(action: &Action, ctx: &Context) -> bool {
     }
 }
 
-/// Whether "Always allow" may be offered for `action`, once [`offerable`] holds: the same, since
-/// what is kept for good is the user's choice too ([`Rule::warnings`] says what it allows).
+/// Whether "Always allow" may be offered for `action`, once [`offerable`] holds.
 pub fn always_offerable(action: &Action) -> bool {
     match action {
         Action::Shell { command } => {
@@ -1715,14 +1560,7 @@ pub fn always_offerable(action: &Action) -> bool {
     }
 }
 
-/// The rule "Allow for session" or "Always allow" keeps for one answered request, judged afresh
-/// whatever the card offered: the call must be one a rule can describe, the user's pattern
-/// (`custom`) or the exact call becomes the rule (for a session, a read-only command that stays
-/// in the workspace becomes its [`session_pattern`]), and [`Rule::check`] decides what `scope`
-/// may keep. `Err` says why
-/// nothing is kept (the call is then allowed once).
-///
-/// Trusts the folder as resolved now; the app answers cards through [`decide_as_shown`].
+/// The rule "Allow for session" or "Always allow" keeps for one answered request, judged.
 #[cfg(test)]
 pub fn decide(
     action: Option<&Action>,
@@ -1734,10 +1572,7 @@ pub fn decide(
     decide_as_shown(action, custom, scope, ctx, shown.as_deref())
 }
 
-/// [`decide`] for an answer to a card: a folder is kept only when it is the one the card showed
-/// (`shown`, [`session_folder`] when the card was built). Paths are resolved again at the click,
-/// and a link swapped in meanwhile could name a different folder; the grant is then the exact
-/// file, never wider than what the user was told.
+/// [`decide`] for an answer to a card.
 pub fn decide_as_shown(
     action: Option<&Action>,
     custom: Option<Rule>,
@@ -1780,15 +1615,12 @@ thread_local! {
     static TEST_POLICY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
-/// Whether saved "Always allow" rules approve matching requests (Settings → Agents,
-/// `pattern_auto_approval`). Set by the window from the config at startup and on change.
+/// Whether saved "Always allow" rules approve matching requests.
 pub fn set_saved_rules_enabled(on: bool) {
     SAVED_RULES_ENABLED.store(on, Ordering::Relaxed);
 }
 
-/// [`set_saved_rules_enabled`]'s value; `true` until set. Off: a saved rule never approves a
-/// call, no card offers "Always allow", and an "Always allow" answer is allowed once, keeping
-/// nothing ([`kept_answer`]). Session grants hold either way.
+/// [`set_saved_rules_enabled`]'s value.
 pub fn saved_rules_enabled() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_POLICY.with(std::cell::Cell::get) {
@@ -1797,22 +1629,17 @@ pub fn saved_rules_enabled() -> bool {
     SAVED_RULES_ENABLED.load(Ordering::Relaxed)
 }
 
-/// Whether "Always allow" first shows the confirm-and-customise dialog
-/// (`confirm_rule_modification`), read instead of loading the config file.
+/// Whether "Always allow" first shows the confirm-and-customise dialog.
 pub fn set_confirm_rule_modification(on: bool) {
     CONFIRM_RULE_MODIFICATION.store(on, Ordering::Relaxed);
 }
 
-/// [`set_confirm_rule_modification`]'s value; until set, the config's default (`true`).
+/// [`set_confirm_rule_modification`]'s value.
 pub fn confirm_rule_modification() -> bool {
     CONFIRM_RULE_MODIFICATION.load(Ordering::Relaxed)
 }
 
-/// The answer a gate acts on for `decision` when saved rules are `saved_rules_on` or not: with
-/// them off, "Always allow" (a card shown before the switch turned off) is a one-off Allow. It
-/// never becomes a session grant, which could keep a whole folder or a widened read where the
-/// card promised one exact rule, and nothing is written to the rules file. Pure: the switch is
-/// passed in.
+/// The answer a gate acts on for `decision` when saved rules are `saved_rules_on` or not.
 pub fn kept_answer(decision: Decision, saved_rules_on: bool) -> Decision {
     match decision {
         Decision::AllowAlways if !saved_rules_on => Decision::Allow,
@@ -1823,8 +1650,7 @@ pub fn kept_answer(decision: Decision, saved_rules_on: bool) -> Decision {
 pub const ALLOWED_ONCE_SAVED_RULES_OFF: &str =
     "Allowed once; no rule was kept: Automatic Pattern Approvals is off.";
 
-/// Holds this test thread's [`saved_rules_enabled`] at a value, and restores the previous one on
-/// drop; the process-wide switch is never touched.
+/// Holds this test thread's [`saved_rules_enabled`] at a value, and restores the previous.
 #[cfg(test)]
 pub struct PolicyGuard(Option<bool>);
 
@@ -1842,7 +1668,7 @@ impl Drop for PolicyGuard {
     }
 }
 
-/// Why the rules file cannot be used (it is then never overwritten), or why a write failed.
+/// Why the rules file cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreError {
     Unreadable(String),
@@ -1890,7 +1716,7 @@ pub struct AlwaysRules {
     pub rules: Vec<Rule>,
 }
 
-/// The file's bytes as read (`None`: no file), for the save-race check.
+/// The file's bytes as read.
 type Snapshot = Option<Vec<u8>>;
 
 impl AlwaysRules {
@@ -1916,22 +1742,17 @@ impl AlwaysRules {
         Ok((Self { rules: file.rules }, Some(bytes)))
     }
 
-    /// The rules on disk. A missing file is no rules; anything else that is not a readable file
-    /// of this schema is an error, and the file must then be left as it is.
+    /// The rules on disk.
     pub fn open(path: &Path) -> Result<Self, StoreError> {
         Self::read(path).map(|(rules, _)| rules)
     }
 
-    /// [`Self::open`] for display: an unusable file shows no rules (and still cannot be
-    /// overwritten: [`Self::save`] refuses).
+    /// [`Self::open`] for display.
     pub fn load(path: &Path) -> Self {
         Self::open(path).unwrap_or_default()
     }
 
-    /// Writes the rules atomically (temp file, `sync_all`, rename), `0600`, provided the file
-    /// still holds `expected` (the bytes this edit started from): an unusable file, or one
-    /// another writer changed meanwhile, is left byte-for-byte as it is. Ceiling: the check runs
-    /// just before the atomic write, not inside the rename.
+    /// Writes the rules atomically.
     fn save_over(&self, path: &Path, expected: &Snapshot) -> Result<(), StoreError> {
         let (_, now) = Self::read(path)?;
         if &now != expected {
@@ -1949,7 +1770,7 @@ impl AlwaysRules {
             .map_err(|e| StoreError::Write(e.to_string()))
     }
 
-    /// Replaces the rules file with these rules (tests). Refuses an unusable file.
+    /// Replaces the rules file with these rules.
     #[cfg(test)]
     pub fn save(&self, path: &Path) -> Result<(), StoreError> {
         with_store_lock(path, || {
@@ -1958,18 +1779,13 @@ impl AlwaysRules {
         })
     }
 
-    /// Adds `rule` to the file at `path` (read, add, save), holding the store lock throughout,
-    /// so two quick answers are applied one after the other. `Ok(false)`: it was already there.
-    /// Blocking file I/O: run it off the main thread. The app saves through
-    /// [`Self::remember_while`].
+    /// Adds `rule` to the file at `path`.
     #[cfg(test)]
     pub fn remember(path: &Path, rule: Rule) -> Result<bool, StoreError> {
         Self::remember_while(path, rule, &|| true)
     }
 
-    /// [`Self::remember`] only if `enabled` still holds once the store lock is taken, right
-    /// before the write: the answer's own check may be stale by then (the switch turned off while
-    /// the save waited for its worker). `Ok(false)`: nothing was written.
+    /// [`Self::remember`] only if `enabled` still holds once the store lock is taken, right.
     pub fn remember_while(
         path: &Path,
         rule: Rule,
@@ -1988,8 +1804,7 @@ impl AlwaysRules {
         })
     }
 
-    /// Removes the first rule equal to `rule` from the file (read, remove, save), holding the
-    /// store lock. `Ok(false)`: it was not there.
+    /// Removes the first rule equal to `rule` from the file.
     pub fn forget(path: &Path, rule: &Rule) -> Result<bool, StoreError> {
         with_store_lock(path, || {
             let (mut rules, snapshot) = Self::read(path)?;
@@ -2011,8 +1826,7 @@ impl AlwaysRules {
         true
     }
 
-    /// Any rule allows `action` (Always rules: whichever agent created them, by kind). The
-    /// request is prepared once, not per rule.
+    /// Any rule allows `action`.
     pub fn matches_any(&self, action: &Action, ctx: &Context) -> bool {
         let probe = ctx.probe(action);
         self.rules
@@ -2021,7 +1835,7 @@ impl AlwaysRules {
             .any(|r| r.matches_probe(action, &probe))
     }
 
-    /// A rule created on this agent allows `action` (session rules are per agent).
+    /// A rule created on this agent allows `action`.
     pub fn matches_session(&self, action: &Action, ctx: &Context) -> bool {
         let probe = ctx.probe(action);
         self.rules
@@ -2029,14 +1843,7 @@ impl AlwaysRules {
             .any(|r| r.origin == ctx.driver && r.matches_probe(action, &probe))
     }
 
-    /// Imports permission rules from available agent configuration files:
-    /// 1. each of `sources` (the user's permission sources, `permissions.toml` form)
-    /// 2. Codex's rules folder, when `codex` is available ([`Self::import_codex_rules_with`])
-    /// 3. `~/.claude/settings.json`
-    /// 4. `~/.gemini/antigravity-cli/settings.json`
-    ///
-    /// Every entry a rule can hold is imported as written ([`Rule::check`] with
-    /// [`Scope::Always`]: no secret, a simple command); the rest are skipped and counted.
+    /// Imports permission rules from available agent configuration files.
     pub fn import_agent_permissions(
         &mut self,
         home: Option<&Path>,
@@ -2046,8 +1853,7 @@ impl AlwaysRules {
         self.import_all(home, sources, codex, true)
     }
 
-    /// [`Self::import_agent_permissions`]; `codex_check`: run Codex's own parser on Codex's
-    /// rules first (an actual import does; a Settings status refresh does not).
+    /// [`Self::import_agent_permissions`].
     fn import_all(
         &mut self,
         home: Option<&Path>,
@@ -2076,11 +1882,7 @@ impl AlwaysRules {
         imported
     }
 
-    /// Exports global shell and MCP rules to the same files, one way: never alters the rules
-    /// file. These become standing grants in each agent's own configuration, which removing the
-    /// rule here does not revoke ([`EXPORT_WARNING`]). Codex's rules folder, when `codex` is
-    /// available, gets [`codex_rules::EXPORT_FILE`] rewritten whole ([`Self::export_codex`],
-    /// checked by the real Codex parser when one is found).
+    /// Exports global shell and MCP rules to the same files, one way.
     pub fn export_agent_permissions(
         &self,
         home: Option<&Path>,
@@ -2105,8 +1907,7 @@ impl AlwaysRules {
         exported
     }
 
-    /// Imports the agent configurations' rules into the rules file at `path` (read, import, save,
-    /// under the store lock). An unusable file is an error and is left untouched. Blocking I/O.
+    /// Imports the agent configurations' rules into the rules file at `path`.
     pub fn import_into(
         path: &Path,
         sources: &[PathBuf],
@@ -2122,9 +1923,7 @@ impl AlwaysRules {
         })
     }
 
-    /// Exports the global rules of the file at `path` ([`Self::export_agent_permissions`]), under
-    /// the store lock (Codex's file is written under it too); an unusable rules file is an
-    /// error, never "nothing to export". Blocking I/O.
+    /// Exports the global rules of the file at `path`.
     pub fn export_from(
         path: &Path,
         sources: &[PathBuf],
@@ -2150,8 +1949,7 @@ impl AlwaysRules {
         targets
     }
 
-    /// Rules here not yet exported to some available agent configuration, described. The
-    /// configuration files are read once.
+    /// Rules here not yet exported to some available agent configuration, described.
     pub fn collect_unexported_rules(
         &self,
         home: Option<&Path>,
@@ -2212,8 +2010,7 @@ impl AlwaysRules {
         }
     }
 
-    /// Rules export may write: global (`*`) shell and MCP rules only. A rule tied to one
-    /// workspace never leaves agent-terminal (it would become a grant in every project).
+    /// Rules export may write.
     fn exportable(&self) -> impl Iterator<Item = &Rule> {
         self.rules.iter().filter(|r| {
             r.workspace == "*" && matches!(r.target, Target::Argv { .. } | Target::Mcp { .. })
@@ -2320,8 +2117,7 @@ impl AlwaysRules {
         })
     }
 
-    /// One imported entry: added as the user's own configuration says when a rule can hold it,
-    /// else skipped (a credential in it, or shell syntax no rule can express).
+    /// One imported entry.
     fn import_one(&mut self, origin: &str, tool: &str, pattern: &str) -> Imported {
         let rule = Rule::parse("*", tool, pattern).and_then(|mut rule| {
             rule.origin = origin.to_owned();
@@ -2339,9 +2135,7 @@ impl AlwaysRules {
         }
     }
 
-    /// Parses allow rules from `permissions.toml` (`shell` prefixes, `shell_glob` patterns
-    /// ending in `*`, `shell_exact` lines, `mcp` tools; TOML basic strings, escapes decoded).
-    /// Entries no rule can hold are skipped.
+    /// Parses allow rules from `permissions.toml`.
     pub fn import_permissions_toml(&mut self, content: &str) -> Imported {
         let mut count = Imported::default();
         let mut in_allow = false;
@@ -2381,7 +2175,7 @@ impl AlwaysRules {
         count
     }
 
-    /// Parses allow rules from Claude `settings.json` (`Bash(cmd:*)`, `Bash(cmd)`, `mcp__s__t`).
+    /// Parses allow rules from Claude `settings.json`.
     pub fn import_claude_settings(&mut self, content: &str) -> Imported {
         let mut count = Imported::default();
         for s in allow_list(content) {
@@ -2398,8 +2192,7 @@ impl AlwaysRules {
         count
     }
 
-    /// Parses allow rules from Antigravity `settings.json`: `command(prefix)` and
-    /// `mcp(server/tool)` (what [`Self::sync_agy_settings`] writes, so a sync reads back clean).
+    /// Parses allow rules from Antigravity `settings.json`.
     pub fn import_agy_settings(&mut self, content: &str) -> Imported {
         let mut count = Imported::default();
         for s in allow_list(content) {
@@ -2413,9 +2206,7 @@ impl AlwaysRules {
     }
 }
 
-/// What an import did: rules added, entries skipped because no rule can hold them, Codex
-/// allows kept out because a Codex rule asks about or forbids what they cover, and why Codex's
-/// rules were not imported at all, if they were not.
+/// What an import did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Imported {
     pub added: usize,
@@ -2473,8 +2264,7 @@ impl std::ops::AddAssign for Imported {
     }
 }
 
-/// Where Codex keeps its rules, resolved through the environment a Codex thread gets
-/// ([`crate::codex_home`]), never the GUI process's own.
+/// Where Codex keeps its rules, resolved through the environment a Codex thread gets.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CodexTarget {
     pub home: PathBuf,
@@ -2488,12 +2278,7 @@ impl CodexTarget {
         crate::codex_home::get(&self.env, "HOME").map(PathBuf::from)
     }
 
-    /// The absolute paths Codex may run for the bare name `program`, for its
-    /// `host_executable` line: the first match on Codex's `PATH` and its canonical path. Each
-    /// must be a root-owned executable regular file, not group- or world-writable, in a
-    /// root-owned folder that is not group- or world-writable, outside the home folder, and named
-    /// `program` (Codex refuses any other basename). `Err` says why the program is not pinned
-    /// (it is then not exported). Blocking: a few `stat`s.
+    /// The absolute paths Codex may run for the bare name `program`, for its `host_executable`.
     pub fn host_paths(&self, program: &str) -> Result<Vec<String>, String> {
         if let Some(problem) = self.path_problem() {
             return Err(problem);
@@ -2519,7 +2304,7 @@ impl CodexTarget {
         Ok(out)
     }
 
-    /// `<codex_home>/rules`, every `.rules` file of which Codex loads.
+    /// The folder `<codex_home>/rules`.
     pub fn rules_dir(&self) -> PathBuf {
         self.home.join("rules")
     }
@@ -2529,13 +2314,12 @@ impl CodexTarget {
         self.rules_dir().join(codex_rules::EXPORT_FILE)
     }
 
-    /// Whether Codex is a source and target at all: its home is a folder (its rules folder is
-    /// then read when present, and created on export when not). Blocking: a `stat`.
+    /// Whether Codex is a source and target at all.
     pub fn available(&self) -> bool {
         self.home.is_dir()
     }
 
-    /// What Settings says about this folder. Blocking: a `stat` or two.
+    /// What Settings says about this folder.
     pub fn describe(&self) -> String {
         let rules = tilde(&self.rules_dir());
         if !self.available() {
@@ -2570,9 +2354,7 @@ impl CodexTarget {
         out
     }
 
-    /// Why export cannot pin programs in Codex's environment: no `PATH`, or an empty or
-    /// relative entry in it (a bare command would then run a program that depends on the folder
-    /// it runs in).
+    /// Why export cannot pin programs in Codex's environment.
     pub fn path_problem(&self) -> Option<String> {
         let Some(path) = crate::codex_home::get(&self.env, "PATH") else {
             return Some("Codex's environment has no PATH".to_owned());
@@ -2589,7 +2371,7 @@ impl CodexTarget {
     }
 }
 
-/// `path` with the home folder shown as `~` (the full path under test, where there is none).
+/// `path` with the home folder shown as `~`.
 fn tilde(path: &Path) -> String {
     match home_dir(None) {
         Some(home) => agent_kit::paths::tilde(path, &home),
@@ -2597,7 +2379,7 @@ fn tilde(path: &Path) -> String {
     }
 }
 
-/// Whether `path` is a program Codex may be pinned to (see [`CodexTarget::host_paths`]).
+/// Whether `path` is a program Codex may be pinned to.
 fn system_executable(path: &Path, program: &str, home: Option<&Path>) -> Result<(), String> {
     use std::os::unix::fs::MetadataExt;
     let shown = path.display();
@@ -2623,10 +2405,7 @@ fn system_executable(path: &Path, program: &str, home: Option<&Path>) -> Result<
     })
 }
 
-/// Whether every folder above `path`, up to `/`, is root-owned and neither group- nor
-/// world-writable (a sticky `/tmp`-like folder included): otherwise someone else could swap
-/// the program, or a folder on the way to it. `stat` gives a folder's owner and mode (`None`:
-/// cannot be read, or not a folder).
+/// Whether every folder above `path`, up to `/`, is root-owned and neither group- nor.
 fn ancestors_safe(path: &Path, stat: &dyn Fn(&Path) -> Option<(u32, u32)>) -> Result<(), String> {
     for dir in path.ancestors().skip(1) {
         let (uid, mode) =
@@ -2647,8 +2426,7 @@ const CODEX_TOTAL_CAP: u64 = 4 << 20;
 const CODEX_FILES_CAP: usize = 256;
 const CODEX_PATTERNS_CAP: usize = 2_000;
 
-/// The rules Codex loads (every `.rules` file; the allows of [`codex_rules::EXPORT_FILE`]
-/// left out), read in full.
+/// The rules Codex loads.
 #[derive(Debug, Default)]
 struct CodexRead {
     allow: Vec<Vec<String>>,
@@ -2668,8 +2446,7 @@ impl CodexRead {
     }
 }
 
-/// Whether a linked rules file or folder may be trusted: owned by the user or root, and
-/// neither group- nor world-writable.
+/// Whether a linked rules file or folder may be trusted.
 fn owned_safely(meta: &std::fs::Metadata) -> bool {
     use std::os::unix::fs::MetadataExt;
     let (me, my_gid) = unsafe { (libc::geteuid(), libc::getgid()) };
@@ -2686,10 +2463,7 @@ fn owned_safely(meta: &std::fs::Metadata) -> bool {
         )
 }
 
-/// Whether group write on a file of group `gid` is still the user's alone: the group is the
-/// user's own primary group (`my_gid`, a user-private group as Ubuntu makes them, so `0664` is
-/// normal) and lists no member but the user. `members` is `None` when the group could not be
-/// looked up, and `me` when the user's name could not: both refuse.
+/// Whether group write on a file of group `gid` is still the user's alone.
 fn group_write_ok(gid: u32, my_gid: u32, members: Option<&[String]>, me: Option<&str>) -> bool {
     let (Some(members), Some(me)) = (members, me) else {
         return false;
@@ -2697,8 +2471,7 @@ fn group_write_ok(gid: u32, my_gid: u32, members: Option<&[String]>, me: Option<
     gid == my_gid && members.iter().all(|m| m == me)
 }
 
-/// The names `getgrgid_r` lists as members of group `gid` (`None`: no such group, or the
-/// lookup failed).
+/// The names `getgrgid_r` lists as members of group `gid`.
 fn group_members(gid: u32) -> Option<Vec<String>> {
     let mut size = 16 * 1024;
     loop {
@@ -2730,8 +2503,7 @@ fn group_members(gid: u32) -> Option<Vec<String>> {
     }
 }
 
-/// One string field of `uid`'s passwd entry, picked by `field` (`None`: the lookup failed or
-/// the field is empty).
+/// One string field of `uid`'s passwd entry, picked by `field`.
 fn passwd_field(uid: u32, field: fn(&libc::passwd) -> *mut libc::c_char) -> Option<String> {
     let mut size = 16 * 1024;
     loop {
@@ -2755,22 +2527,17 @@ fn passwd_field(uid: u32, field: fn(&libc::passwd) -> *mut libc::c_char) -> Opti
     }
 }
 
-/// The user name of `uid` (`None`: the lookup failed).
+/// The user name of `uid`.
 fn user_name(uid: u32) -> Option<String> {
     passwd_field(uid, |pw| pw.pw_name)
 }
 
-/// The login shell of `uid` as passwd records it (`None`: the lookup failed).
+/// The login shell of `uid` as passwd records it.
 fn login_shell(uid: u32) -> Option<String> {
     passwd_field(uid, |pw| pw.pw_shell)
 }
 
-/// Where a `.rules` entry (or the rules folder, `dir`) leads: the entry itself when it is not a
-/// symbolic link (a folder must then pass [`owned_safely`] here; a file is checked on its open
-/// descriptor by [`read_bounded`]), else the canonical path it resolves to, which must be a
-/// regular file (or, for `dir`, a folder) that [`owned_safely`] accepts and, for a file, is not
-/// agent-terminal's own export. A dangling link, a loop, or a link to a FIFO, a device or a
-/// file others can write is refused, named.
+/// Where a `.rules` entry.
 fn follow_rules_link(path: &Path, dir: bool) -> Result<PathBuf, String> {
     let name = path.file_name().unwrap_or_default().to_string_lossy();
     let own =
@@ -2815,10 +2582,7 @@ fn follow_rules_link(path: &Path, dir: bool) -> Result<PathBuf, String> {
     Ok(real)
 }
 
-/// `file`'s text, read without following a link or blocking on a FIFO: the opened descriptor
-/// must be a regular file (and, with `owner_checked`, one [`owned_safely`] accepts, so a file
-/// swapped after [`follow_rules_link`] checked it is still refused), and at most `cap` bytes
-/// are taken. Blocking I/O.
+/// `file`'s text, read.
 fn read_bounded(file: &Path, cap: u64, owner_checked: bool) -> Result<String, String> {
     use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
@@ -2848,14 +2612,7 @@ fn read_bounded(file: &Path, cap: u64, owner_checked: bool) -> Result<String, St
     String::from_utf8(bytes).map_err(|_| format!("{name} is not UTF-8 text"))
 }
 
-/// Reads Codex's own rules in `target`'s folder, all or nothing (Codex 0.161 drops its whole
-/// rules policy when any file fails to load, so one file the reader cannot vouch for may be
-/// restricting the others): every `.rules` file Codex loads, agent-terminal's own included
-/// (its prompt and forbidden rules restrict; its allows are never imported), sorted, within
-/// [`CODEX_FILES_CAP`], [`CODEX_FILE_CAP`], [`CODEX_TOTAL_CAP`] and [`CODEX_PATTERNS_CAP`],
-/// with nothing but comments and `prefix_rule`/`host_executable` calls the reader understands
-/// in full. When a codex binary is known, Codex's own parser must load the same set. `Err`
-/// names why nothing is imported. A missing folder holds nothing. Blocking I/O.
+/// Reads Codex's own rules in `target`'s folder, all or nothing.
 fn read_codex_rules(target: &CodexTarget, codex_check_set: bool) -> Result<CodexRead, String> {
     let dir = target.rules_dir();
     if std::fs::symlink_metadata(&dir).is_err() {
@@ -2933,8 +2690,7 @@ fn read_codex_rules(target: &CodexTarget, codex_check_set: bool) -> Result<Codex
     Ok(read)
 }
 
-/// What export would write to Codex, and what it leaves out (each rule counted once, for the
-/// first reason that applies).
+/// What export would write to Codex, and what it leaves out.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CodexPlan {
     pub rules: Vec<Vec<String>>,
@@ -2946,7 +2702,7 @@ pub struct CodexPlan {
 }
 
 impl CodexPlan {
-    /// The left-out counts as a sentence fragment (`None`: nothing left out).
+    /// The left-out counts as a sentence fragment.
     fn left_out(&self) -> Option<String> {
         let mut parts = Vec::new();
         if self.exact > 0 {
@@ -3022,8 +2778,7 @@ impl CodexExported {
     }
 }
 
-/// What an export did: entries added to the other agents' files, and Codex's outcome when
-/// Codex is a target.
+/// What an export did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Exported {
     pub added: usize,
@@ -3045,8 +2800,7 @@ impl Exported {
     }
 }
 
-/// The export confirmation's text: [`EXPORT_WARNING`], then, only when Codex is a target, what
-/// Codex would get and what that means.
+/// The export confirmation's text.
 pub fn export_warning(codex: Option<(&CodexTarget, &CodexPlan)>) -> String {
     let Some((target, plan)) = codex else {
         return EXPORT_WARNING.to_owned();
@@ -3078,11 +2832,7 @@ pub fn export_warning(codex: Option<(&CodexTarget, &CodexPlan)>) -> String {
 }
 
 impl AlwaysRules {
-    /// What a Codex export writes: global prefix shell rules that pass [`Rule::check`] for
-    /// "Always allow", whose program has no match-time option checks ([`has_option_checks`]:
-    /// a Codex prefix rule would allow `find . -exec …` or `rg --pre …`), with printable-ASCII
-    /// words only, each program pinned by `pin` (its `host_executable` paths; `Err`: not
-    /// pinned, so not exported). `pin` runs once per program.
+    /// What a Codex export writes.
     pub fn codex_plan(&self, pin: &dyn Fn(&str) -> Result<Vec<String>, String>) -> CodexPlan {
         let mut plan = CodexPlan::default();
         let mut pins: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
@@ -3130,8 +2880,7 @@ impl AlwaysRules {
         plan
     }
 
-    /// The export confirmation for these rules: Codex's part (with this export's counts, its
-    /// programs pinned through Codex's `PATH`) only when `codex` is available. Blocking I/O.
+    /// The export confirmation for these rules.
     pub fn export_warning_for(&self, codex: Option<&CodexTarget>) -> String {
         match codex.filter(|t| t.available()) {
             Some(target) => {
@@ -3142,18 +2891,13 @@ impl AlwaysRules {
         }
     }
 
-    /// [`Self::import_codex_rules_with`], Codex's own check included (tests).
+    /// [`Self::import_codex_rules_with`], Codex's own check included.
     #[cfg(test)]
     fn import_codex_rules(&mut self, target: &CodexTarget) -> Imported {
         self.import_codex_rules_with(target, true)
     }
 
-    /// Imports Codex's `allow` rules from `target`'s folder (every `.rules` file; the allows of
-    /// agent-terminal's own came from here and are not imported), all or nothing
-    /// ([`read_codex_rules`]; `codex_check`: run Codex's own parser on the set first, as an
-    /// import does and a status refresh does not). Each distinct pattern becomes the prefix
-    /// rule `<words> *` through [`Self::import_one`]; one overlapping a `prompt` or `forbidden`
-    /// pattern is kept out (the app would allow what Codex asks about). Blocking I/O.
+    /// Imports Codex's `allow` rules from `target`'s folder.
     fn import_codex_rules_with(&mut self, target: &CodexTarget, codex_check: bool) -> Imported {
         let read = match read_codex_rules(target, codex_check) {
             Ok(read) => read,
@@ -3180,8 +2924,7 @@ impl AlwaysRules {
         imported
     }
 
-    /// Writes [`codex_rules::EXPORT_FILE`] from [`Self::codex_plan`] (programs pinned by
-    /// `pin`), checked by `validate` before it replaces anything ([`write_codex_rules`]).
+    /// Writes [`codex_rules::EXPORT_FILE`] from [`Self::codex_plan`].
     fn export_codex(
         &self,
         target: &CodexTarget,
@@ -3230,8 +2973,7 @@ impl AlwaysRules {
         }
     }
 
-    /// How agent-terminal's Codex file differs from what export would write, described for
-    /// View Differences. Blocking I/O.
+    /// How agent-terminal's Codex file differs from what export would write, described for View.
     fn codex_differences(&self, target: &CodexTarget) -> Vec<String> {
         let plan = self.codex_plan(&|p| target.host_paths(p));
         let file = target.export_file();
@@ -3278,12 +3020,7 @@ impl AlwaysRules {
     }
 }
 
-/// Replaces `target`'s [`codex_rules::EXPORT_FILE`] with `content`, atomically: a `0600` temp
-/// file beside it (named so Codex never loads it), `sync_all`, `validate` (Codex's own parser),
-/// then a rename. The rules folder is created `0700` only when absent; a symbolic link (the
-/// folder or the file) or anything that is not a folder or regular file is refused. A failed
-/// check leaves the old file as it was. `Ok(false)`: the file already held `content`.
-/// Blocking I/O.
+/// Replaces `target`'s [`codex_rules::EXPORT_FILE`] with `content`, atomically.
 fn write_codex_rules(
     target: &CodexTarget,
     content: &str,
@@ -3345,11 +3082,7 @@ fn write_codex_rules(
 
 const CODEX_CHECK_TIMEOUT_SECS: u64 = 15;
 
-/// Codex's own parser on a set of rules files: `codex execpolicy check --rules <file>… -- true`,
-/// run in exactly the environment a Codex thread gets ([`CodexTarget::env`], nothing else
-/// inherited; `CODEX_HOME` set to the target). It parses and evaluates; it writes no rules. No
-/// codex binary: nothing to check against (callers say so). Blocking: it runs a process, with
-/// a timeout.
+/// Codex's own parser on a set of rules files.
 fn codex_check(target: &CodexTarget, files: &[PathBuf]) -> Result<(), String> {
     let Some(program) = &target.program else {
         return Ok(());
@@ -3387,9 +3120,7 @@ fn codex_check(target: &CodexTarget, files: &[PathBuf]) -> Result<(), String> {
     })
 }
 
-/// Runs `f` holding an exclusive advisory lock on `<path>.lock` (beside the rules file; the
-/// file itself is replaced by each atomic write, so it cannot carry the lock), so a whole
-/// read-modify-write is never interleaved with another thread's or process's.
+/// Runs `f` holding an exclusive advisory lock on `<path>.lock`.
 fn with_store_lock<T>(
     path: &Path,
     f: impl FnOnce() -> Result<T, StoreError>,
@@ -3418,7 +3149,7 @@ pub const EXPORT_WARNING: &str = "Export writes your global rules into permissio
     Claude's and Antigravity's own settings files. There they are standing grants that \
     agent-terminal does not manage: removing a rule here does not remove it there.";
 
-/// A TOML basic string: quotes, backslashes and control characters escaped.
+/// A TOML basic string.
 fn toml_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -3437,7 +3168,7 @@ fn toml_string(s: &str) -> String {
     out
 }
 
-/// The TOML basic string `text` starts with, decoded; `None` when it is not one.
+/// The TOML basic string `text` starts with, decoded.
 fn toml_basic_string(text: &str) -> Option<String> {
     let mut chars = text.strip_prefix('"')?.chars();
     let mut out = String::new();
@@ -3462,7 +3193,7 @@ fn toml_basic_string(text: &str) -> Option<String> {
     None
 }
 
-/// A prefix entry as a pattern (`cargo test` → `cargo test *`).
+/// A prefix entry as a pattern.
 fn with_star(prefix: &str) -> String {
     if prefix.ends_with('*') {
         prefix.to_owned()
@@ -3513,13 +3244,12 @@ impl PermissionSyncStatus {
         self.unimported_count > 0 || self.unexported_count > 0
     }
 
-    /// Whether Codex's own rules could not be read, so the import side is unchecked: neither
-    /// in sync nor out of it.
+    /// Whether Codex's own rules could not be read.
     pub fn is_unknown(&self) -> bool {
         self.codex_refused.is_some()
     }
 
-    /// Whether the user should be told something: a difference, or something unchecked.
+    /// Whether the user should be told something.
     pub fn needs_attention(&self) -> bool {
         self.is_out_of_sync() || self.is_unknown()
     }
@@ -3560,9 +3290,7 @@ impl PermissionSyncStatus {
     }
 }
 
-/// The Always rules held in memory: re-read only when the file's modification time or size
-/// changed (one `stat` per approval instead of a read and parse), so the agent's own writes and
-/// another thread's are both picked up.
+/// The Always rules held in memory.
 #[derive(Debug)]
 pub struct StoreCache {
     path: PathBuf,
@@ -3607,10 +3335,7 @@ impl StoreCache {
     }
 }
 
-/// Whether an Always rule in `cache` allows `action`. `Err` is the notice naming an unusable
-/// rules file (saved rules are then off). The cache borrow ends before this returns, so the
-/// caller can emit the notice without holding it. The one lookup the session and agy's server
-/// share.
+/// Whether an Always rule in `cache` allows `action`.
 pub fn saved_allow(
     cache: &std::cell::RefCell<Option<StoreCache>>,
     action: &Action,
@@ -3627,15 +3352,13 @@ pub fn saved_allow(
     }
 }
 
-/// `$XDG_STATE_HOME/agent-terminal/approval-rules.json` (else `~/.local/state/…`); takes the
-/// values so tests never read the real environment.
+/// `$XDG_STATE_HOME/agent-terminal/approval-rules.json`.
 pub fn default_path(xdg_state_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
     agent_kit::store::default_path(xdg_state_home, home)
         .and_then(|db| db.parent().map(|dir| dir.join(FILE_NAME)))
 }
 
-/// [`default_path`] from this process's environment; `None` under test, so no test reads or
-/// writes the real rules.
+/// [`default_path`] from this process's environment.
 pub fn path() -> Option<PathBuf> {
     if cfg!(test) {
         return None;
@@ -3658,8 +3381,7 @@ mod tests {
         }
     }
 
-    /// The Local runner's whole-file write is an edit of the file it names, as its `edit_file`
-    /// is: a delegated child's Accept edits and a root's rules read it as one.
+    /// Checks that the Local runner's writes are edits.
     #[test]
     fn the_local_runners_writes_are_edits() {
         for tool in ["write_file", "edit_file"] {
@@ -3809,7 +3531,7 @@ mod tests {
         }
     }
 
-    /// Only the ASCII space separates words; any other whitespace fails closed.
+    /// Checks that only the ASCII space separates words.
     #[test]
     fn unicode_whitespace_fails_closed() {
         for c in ['\u{00A0}', '\u{2028}', '\u{3000}', '\u{2009}', '\u{FEFF}'] {
@@ -3827,7 +3549,7 @@ mod tests {
         assert!(!r.matches(&shell("ls\u{3000}-la"), &c));
     }
 
-    /// Zsh expands an unquoted `=word` to a path, so it never matches a quoted `'=word'`.
+    /// Checks that an unquoted `=word` does not match a quoted `'=word'`.
     #[test]
     fn a_leading_equals_is_refused_unquoted_even_in_a_wrapper() {
         assert_eq!(simple_command_tokens("printf %s =sh"), None);
@@ -3862,8 +3584,7 @@ mod tests {
         assert!(custom.map_or(true, |r| r.check(Scope::Session).is_err()));
     }
 
-    /// A prefix (or exact) rule never covers an option that runs other code, and never
-    /// extends a program that runs its own arguments.
+    /// Checks that options able to run other code never match a rule.
     #[test]
     fn exec_capable_options_never_match() {
         let c = ctx("agy", Path::new("/w"), Some("/w"));
@@ -3951,8 +3672,7 @@ mod tests {
         assert!(exec_option(&argv(&["tar", "xzf", "a.tar"])).is_none());
     }
 
-    /// The user's `*` pattern is kept and matches as written, whatever the program; one that is
-    /// not a read-only program is kept with a warning, never refused or narrowed.
+    /// The user's `*` pattern is kept and matches as written, whatever the program.
     #[test]
     fn a_users_star_pattern_holds_as_written_and_warns_beyond_reads() {
         let c = ctx("claude", Path::new("/w"), Some("/w"));
@@ -3998,10 +3718,7 @@ mod tests {
         assert!(make.matches(&shell("make test"), &c));
     }
 
-    /// What the app's own read pattern ([`session_pattern`]) widens into: programs whose
-    /// options write or execute are not reads; git's short global letters count only before
-    /// the subcommand; jq's program file and module path run code. A user's rule covers all of
-    /// these as written.
+    /// What the app's own read pattern.
     #[test]
     fn round_four_allowlist_git_letters_and_jq() {
         let c = ctx("claude", Path::new("/w"), Some("/w"));
@@ -4081,9 +3798,7 @@ mod tests {
         assert!(credential_option(&argv(&["curl", "-u", "alice", "https://x"])).is_none());
     }
 
-    /// Jq's long module path, rg's hostname program and git's signature output run code,
-    /// so the app's own read pattern never covers them; plain git log/show formats are reads. A
-    /// user's `jq *`, `rg *` or `git *` covers all of them as written.
+    /// Jq's long module path, rg's hostname program and git's signature output run code.
     #[test]
     fn final_batch_option_denials() {
         let c = ctx("claude", Path::new("/w"), Some("/w"));
@@ -4125,8 +3840,7 @@ mod tests {
         }
     }
 
-    /// These run code. "Always allow" is the user's choice for them too, kept with
-    /// a warning that says so; the session keeps their exact command.
+    /// These run code.
     #[test]
     fn runners_and_wrappers_are_kept_always_with_a_warning() {
         let c = ctx("codex", Path::new("/w"), Some("/w"));
@@ -4184,7 +3898,7 @@ mod tests {
         );
     }
 
-    /// A command carrying a credential in an option is never offered, kept or matched.
+    /// Checks that a command carrying a credential in an option is not offered.
     #[test]
     fn credential_options_are_never_remembered_or_matched() {
         let c = ctx("claude", Path::new("/w"), Some("/w"));
@@ -4219,8 +3933,7 @@ mod tests {
         assert!(credential_option(&argv(&["mysql", "-u", "root", "db"])).is_none());
     }
 
-    /// Concurrent saves under the store lock lose nothing and never report a spurious
-    /// "changed while saving".
+    /// Checks that concurrent saves are serialised by the store lock.
     #[test]
     fn concurrent_saves_are_serialised_by_the_store_lock() {
         let dir = tempfile::tempdir().expect("tmp");
@@ -4246,9 +3959,7 @@ mod tests {
         assert_eq!(AlwaysRules::open(&path).expect("open").rules.len(), 8);
     }
 
-    /// As warnings: a runner, wrapper, interpreter, path-named program or unsafe git command
-    /// is kept by "Always allow", by the button or by the user's own pattern, and the user is
-    /// told it runs code; "Allow for session" keeps the exact command unless the user typed more.
+    /// Checks that runners are the user's to keep and are warned about.
     #[test]
     fn runners_are_the_users_to_keep_and_are_warned_about() {
         let c = ctx("claude", Path::new("/w"), Some("/w"));
@@ -4295,10 +4006,7 @@ mod tests {
         assert!(decide(Some(&ls), None, Scope::Session, &nocwd).is_err());
     }
 
-    /// A plain "Allow for session" on a read-only command keeps the program (`git` with its
-    /// subcommand) for any folder of the workspace, and matches only calls whose folder and
-    /// every argument stay inside it and away from sensitive places. Other commands, and
-    /// "Always allow", stay exact.
+    /// A plain "Allow for session" on a read-only command keeps the program.
     #[test]
     fn allow_for_session_on_a_read_widens_to_the_program_inside_the_workspace() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -4400,8 +4108,7 @@ mod tests {
         }
     }
 
-    /// The Codex review of the session read pattern: what a call names through an attached
-    /// option value, a recursive search or a git revision is judged like any other path.
+    /// The Codex review of the session read pattern.
     #[test]
     fn a_session_read_pattern_judges_every_path_a_call_names() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -4456,9 +4163,7 @@ mod tests {
         }
     }
 
-    /// rg searches a folder recursively, secret-named files included (`.env` is skipped only when
-    /// it is hidden or ignored; `credentials.json`, `id_ed25519` and `prod.key` are not). A
-    /// session `rg` pattern therefore covers only a search of named files, never `rg x .`.
+    /// rg searches a folder recursively, secret-named files included.
     #[test]
     fn a_session_rg_pattern_never_covers_a_recursive_search() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -4535,8 +4240,7 @@ mod tests {
         assert!(matches!(&widened.target, Target::Argv { prefix: true, .. }));
     }
 
-    /// A session folder rule is judged on the path the agent named as well as on the file it
-    /// reaches: a `.claude` that is a symlink inside the folder still asks.
+    /// Checks that a session folder grant does not follow a replaced folder.
     #[test]
     fn a_session_folder_grant_does_not_follow_a_replaced_folder() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -4577,10 +4281,7 @@ mod tests {
         assert!(covered.is_empty(), "covered unasked: {covered:?}");
     }
 
-    /// A folder grant holds its folder open, so the inode cannot be recycled while it lives, and
-    /// matches only while that handle, the path and the identity kept at grant time agree. A
-    /// grant without its handle (one read back from JSON) or for a folder that is not there yet
-    /// grants nothing.
+    /// A folder grant holds its folder open.
     #[test]
     fn a_session_folder_grant_is_bound_to_an_open_handle() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -4629,8 +4330,7 @@ mod tests {
         assert!(problems.is_empty(), "{problems:?}");
     }
 
-    /// The comparison a folder grant makes: the held handle, the path now and the identity kept
-    /// at grant time must all be known and agree.
+    /// The comparison a folder grant makes.
     #[test]
     fn a_folder_grant_needs_handle_path_and_identity_to_agree() {
         let id = Some([1, 2]);
@@ -4650,8 +4350,7 @@ mod tests {
         }
     }
 
-    /// GNU grep and git take any unambiguous prefix of a long option, so an abbreviation is the
-    /// option itself: `grep --rec` recurses, `git diff --ext` runs the external diff.
+    /// GNU grep and git take any unambiguous prefix of a long option.
     #[test]
     fn a_session_read_pattern_asks_for_abbreviated_options() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -4739,9 +4438,7 @@ mod tests {
         assert!(rule.matches(&edit(&cfg.join("settings.json")), &c));
     }
 
-    /// Codex wraps commands in the user's own login shell, wherever it lives (Linuxbrew, Nix,
-    /// `/usr/local`). That exact shell, from passwd, and the file it leads to unwrap like a
-    /// system shell; any other path ending in `bash` or `zsh` still does not, so it never matches.
+    /// Codex wraps commands in the user's own login shell, wherever it lives.
     #[test]
     fn the_accounts_own_login_shell_unwraps_wherever_it_lives() {
         let brew = vec![PathBuf::from("/home/linuxbrew/.linuxbrew/bin/zsh")];
@@ -4792,7 +4489,7 @@ mod tests {
         }
     }
 
-    /// The real lookup reads this account's passwd entry (read-only).
+    /// The real lookup reads this account's passwd entry.
     #[test]
     fn the_login_shell_comes_from_passwd() {
         let uid = unsafe { libc::getuid() };
@@ -4800,9 +4497,7 @@ mod tests {
         assert_eq!(login_shell(u32::MAX - 7), None, "no such user");
     }
 
-    /// The one unwrap (`unwrap_shell_wrapper`, which `dialog_prefill` and `command_tokens`
-    /// share) applies the equals-expansion and whitespace checks to the quoted body: no prefill and no match for a body a
-    /// rule could never hold.
+    /// The one unwrap (`unwrap_shell_wrapper`, which `dialog_prefill` and `command_tokens`.
     #[test]
     fn the_one_unwrap_applies_the_body_checks() {
         for refused in [
@@ -4828,8 +4523,7 @@ mod tests {
         assert_eq!(dialog_prefill("command_execution", &plain), "ls -la");
     }
 
-    /// A read prefills its path, never the card's note: the dialog once opened on
-    /// "“Always allow” saves: /…/ci.yml", a pattern no rule can hold.
+    /// A read prefills its path.
     #[test]
     fn read_prefills_its_path_not_the_card_note() {
         let path = "/home/u/git/p/.github/workflows/ci.yml";
@@ -4839,8 +4533,7 @@ mod tests {
         assert_eq!(dialog_prefill("NoSuchTool", &serde_json::json!({})), "");
     }
 
-    /// Through the shared re-check: Always keeps an edit wherever it is (outside
-    /// the workspace or sensitive: kept with a warning), one MCP tool, and a read.
+    /// Through the shared re-check.
     #[test]
     fn always_for_edits_and_mcp_goes_through_decide() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -4919,9 +4612,7 @@ mod tests {
         );
     }
 
-    /// "Allow for session" on an edit keeps the file's folder: the next edit there (or below it)
-    /// does not ask, while a sibling folder, a link out, git and agent config still do. Never for
-    /// good, never wider than a folder a grant may name, and the card says it before the click.
+    /// "Allow for session" on an edit keeps the file's folder.
     #[test]
     fn session_edit_keeps_its_folder_and_nothing_more() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -5062,8 +4753,7 @@ mod tests {
             .is_err());
     }
 
-    /// The exact #310 payloads: a compound or expanding command is not the command a rule names,
-    /// so every one asks. Paths are kept as the user chooses, with warnings.
+    /// The exact #310 payloads.
     #[test]
     fn issue_310_payloads_never_auto_match() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -5176,7 +4866,7 @@ mod tests {
         assert_eq!(Action::of("edit_file", &odd), None);
     }
 
-    /// A read that names a second path (a search directory) never rides on a one-path rule.
+    /// Checks that a read naming a second path does not match a one-path rule.
     #[test]
     fn every_named_path_counts() {
         let tmp = tempfile::tempdir().expect("tmp");
@@ -5203,8 +4893,7 @@ mod tests {
         );
     }
 
-    /// A rule never stores a secret; a user's rule still matches a call that carries one (the
-    /// secret is in the call, not the rule). The app's own read pattern never covers it.
+    /// Checks that secrets are never remembered.
     #[test]
     fn secrets_are_never_remembered() {
         let ws = Path::new("/w");
@@ -5394,7 +5083,7 @@ mod tests {
         assert!(cache.rules().is_err());
     }
 
-    /// An unparseable or newer file is never overwritten and saved rules are off.
+    /// Checks that an unparseable or newer file is not overwritten.
     #[test]
     fn a_corrupt_or_newer_file_is_kept_byte_for_byte() {
         let dir = tempfile::tempdir().expect("tmp");
@@ -5489,8 +5178,7 @@ mod tests {
     }
 
     #[test]
-    /// Every imported entry a rule can hold is kept as written; only a credential or a pattern
-    /// no rule can express is skipped and counted.
+    /// Every imported entry a rule can hold is kept as written.
     fn import_permissions_from_toml_and_json() {
         let toml_sample = r#"
 [allow]
@@ -5763,8 +5451,7 @@ mcp = [
         assert!(summary.contains("unknown"), "{summary}");
     }
 
-    /// A Codex home in a temp folder (never the user's `~/.codex`), with no binary to check
-    /// against unless a test sets one.
+    /// A Codex home in a temp folder.
     fn codex_home(dir: &Path) -> CodexTarget {
         let home = dir.join("codex-home");
         std::fs::create_dir_all(&home).expect("home");
@@ -5815,9 +5502,7 @@ mcp = [
         Ok(vec![format!("/usr/bin/{program}")])
     }
 
-    /// Every imported Codex rule becomes `<words> *`, kept as written; an allow that overlaps the
-    /// user's own prompt or forbidden rule is kept out and counted on its own; nothing outside
-    /// the `.rules` files and agent-terminal's own file is read.
+    /// Every imported Codex rule becomes `<words> *`, kept as written.
     #[test]
     fn codex_rules_import_through_the_always_checks() {
         let dir = tempfile::tempdir().expect("tmp");
@@ -5890,8 +5575,7 @@ host_executable(name="ls", paths=["/bin/ls"])
         );
     }
 
-    /// Red-team #397: with an empty or relative entry on Codex's PATH, what a bare command runs
-    /// depends on the folder it runs in, so export refuses (and says so) and writes nothing.
+    /// Red-team #397: with an empty or relative entry on Codex's PATH, what a bare command runs.
     #[test]
     fn export_refuses_a_codex_path_with_relative_entries() {
         let dir = tempfile::tempdir().expect("tmp");
@@ -5964,9 +5648,7 @@ host_executable(name="ls", paths=["/bin/ls"])
         );
     }
 
-    /// Codex loads agent-terminal's own file like any other: it is validated with the set (a
-    /// broken one stops the import, and Codex's parser sees it), and its prompt and forbidden
-    /// rules restrict; only its allows are not imported.
+    /// Codex loads agent-terminal's own file like any other.
     #[test]
     fn our_own_file_is_validated_and_restricts_like_the_others() {
         let dir = tempfile::tempdir().expect("tmp");
@@ -6023,8 +5705,7 @@ host_executable(name="ls", paths=["/bin/ls"])
         );
     }
 
-    /// Every folder above a pinned program, up to `/`, must be root-owned and not group- or
-    /// world-writable (a sticky /tmp included), for the found and the canonical path alike.
+    /// Checks that a pinned program needs a root-owned chain of folders.
     #[test]
     fn a_pinned_program_needs_a_root_owned_chain() {
         let stat = |chain: &'static [(&'static str, u32, u32)]| {
@@ -6125,7 +5806,7 @@ host_executable(name="ls", paths=["/bin/ls"])
         }
     }
 
-    /// A Settings status refresh never runs codex; an import does.
+    /// Checks that a Settings status refresh does not run codex.
     #[test]
     fn only_an_import_runs_the_codex_check() {
         let dir = tempfile::tempdir().expect("tmp");
@@ -6157,8 +5838,7 @@ host_executable(name="ls", paths=["/bin/ls"])
             .contains("Codex itself checks the rules on import and export"));
     }
 
-    /// Group write on a linked rules file is safe only for the user's own private group
-    /// (Ubuntu's `0664` default); another group, other members, or a failed lookup refuse.
+    /// Group write on a linked rules file is safe only for the user's own private group.
     #[test]
     fn group_write_is_safe_only_in_a_private_group() {
         use std::os::unix::fs::MetadataExt;
@@ -6227,8 +5907,7 @@ host_executable(name="ls", paths=["/bin/ls"])
         }
     }
 
-    /// SEC-05: Codex takes the strictest decision, so an allow beside a forbid of the same
-    /// prefix (or a broader or narrower one) imports nothing for that program.
+    /// SEC-05: Codex takes the strictest decision, so an allow beside a forbid of the same.
     #[test]
     fn a_codex_forbid_keeps_the_matching_allow_out() {
         let dir = tempfile::tempdir().expect("tmp");
@@ -6252,8 +5931,7 @@ host_executable(name="ls", paths=["/bin/ls"])
         assert!(rules.matches_any(&shell("wc -l x"), &c));
     }
 
-    /// Codex drops its whole policy when any file fails to load, so one file the reader cannot
-    /// vouch for (or one over a limit) imports nothing at all, and the toast says why.
+    /// Codex drops its whole policy when any file fails to load.
     #[test]
     fn codex_import_fails_closed_on_the_whole_set() {
         let dir = tempfile::tempdir().expect("tmp");
@@ -6393,7 +6071,6 @@ host_executable(name="ls", paths=["/bin/ls"])
     }
 
     /// Red-team #364: only prefix rules whose program has no match-time option checks export.
-    /// The exclusion is derived from EXEC_LONG, EXEC_SHORT and FIND_ACTIONS, never hand-listed.
     #[test]
     fn codex_export_eligibility_is_derived_from_the_option_tables() {
         let mut guarded: Vec<&str> = EXEC_LONG
@@ -6486,9 +6163,7 @@ host_executable(name="ls", paths=["/bin/ls"])
         assert_eq!(rules.export_warning_for(Some(&nowhere)), EXPORT_WARNING);
     }
 
-    /// Red-team #385: an exported program is pinned to where Codex's PATH finds it (and its
-    /// canonical path), only in root-owned system folders, never in the home folder or a folder
-    /// the user can write.
+    /// Checks that exported programs are pinned to system paths.
     #[test]
     fn exported_programs_are_pinned_to_system_paths() {
         let dir = tempfile::tempdir().expect("tmp");
@@ -6528,8 +6203,7 @@ host_executable(name="ls", paths=["/bin/ls"])
         assert!(target.host_paths("cat").is_err());
     }
 
-    /// The file holds the header and one prefix_rule per rule, `0600` in a `0700` folder made
-    /// only when absent; an export with nothing eligible rewrites it to the header alone.
+    /// The file holds the header and one prefix_rule per rule, `0600` in a `0700` folder made.
     #[test]
     fn codex_export_writes_its_own_file_and_empties_to_the_header() {
         let dir = tempfile::tempdir().expect("tmp");
@@ -6610,8 +6284,7 @@ host_executable(name="ls", paths=["/bin/ls"])
         );
     }
 
-    /// Export never writes through a symbolic link: not a linked rules folder, not a linked
-    /// file. The link's target is left alone.
+    /// Export never writes through a symbolic link: not a linked rules folder, not a linked file.
     #[test]
     fn codex_export_refuses_symlinks() {
         let dir = tempfile::tempdir().expect("tmp");
@@ -6644,7 +6317,7 @@ host_executable(name="ls", paths=["/bin/ls"])
         assert!(out.summary().starts_with("Codex rules were not written"));
     }
 
-    /// A file Codex's parser rejects never replaces the old one, and leaves no temp file.
+    /// Checks that a file Codex's parser rejects does not replace the old one.
     #[test]
     fn a_failed_codex_check_keeps_the_old_file() {
         let dir = tempfile::tempdir().expect("tmp");
@@ -6748,8 +6421,7 @@ host_executable(name="ls", paths=["/bin/ls"])
             .find(|p| p.is_file())
     }
 
-    /// What `codex execpolicy check` decides for `command` under `rules` (`None`: no rule
-    /// matched).
+    /// What `codex execpolicy check` decides for `command` under `rules`.
     fn codex_decides(codex: &Path, home: &Path, rules: &Path, command: &[&str]) -> Option<String> {
         let mut cmd = std::process::Command::new(codex);
         cmd.args([
@@ -6772,11 +6444,7 @@ host_executable(name="ls", paths=["/bin/ls"])
         value["decision"].as_str().map(str::to_owned)
     }
 
-    /// The generated file against the REAL Codex parser (skipped when codex is not on PATH):
-    /// it parses; an exported rule allows its command at the pinned system path; a planted
-    /// program of the same name does not match (red-team #385); nothing lets `find -exec`,
-    /// `rg --pre` or `git log --output` through. A file the parser rejects is never installed,
-    /// and the user's own rules import only once the real parser has loaded them.
+    /// The generated file against the REAL Codex parser.
     #[test]
     fn exported_rules_pass_the_real_codex_parser() {
         let Some(codex) = codex_on_path() else {

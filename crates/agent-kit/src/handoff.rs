@@ -38,14 +38,11 @@ fn cap(text: &str, max: usize) -> String {
 }
 
 /// Reads up to `window` bytes from `start`, lossily decoded, one line per item.
-/// A read that starts mid-file drops its first, partial line; a failed read is empty.
 fn read_lines(file: &mut std::fs::File, start: u64, window: u64) -> Vec<String> {
     crate::sessions::read_line_window(file, start, window, start > 0).unwrap_or_default()
 }
 
-/// A user message as the person typed it, or `None` for records that only
-/// look like one: tool results, and harness-injected text (slash-command
-/// echoes, reminders), which starts with a tag.
+/// A user message as the person typed it, or `None` for records that only look like one.
 fn user_prompt(record: &serde_json::Value) -> Option<String> {
     if record.get("isMeta").and_then(serde_json::Value::as_bool) == Some(true) {
         return None;
@@ -68,8 +65,7 @@ fn user_prompt(record: &serde_json::Value) -> Option<String> {
     (!text.is_empty() && !text.starts_with('<')).then(|| text.to_string())
 }
 
-/// Reads a Claude-format transcript's first request, latest requests, last
-/// reply and edited files.
+/// Reads a Claude-format transcript's first request, latest requests, last reply and edited.
 pub fn read_jsonl_conversation(path: &Path) -> Conversation {
     let mut conversation = Conversation::default();
     let Ok(mut file) = std::fs::File::open(path) else {
@@ -131,8 +127,7 @@ pub fn read_jsonl_conversation(path: &Path) -> Conversation {
     conversation
 }
 
-/// Reads an AGY session's requests from its history log. AGY keeps replies in
-/// a database this does not read, so the brief carries requests only.
+/// Reads an AGY session's requests from its history log.
 pub fn read_agy_conversation(history: &str, session_id: &str) -> Conversation {
     let rows = match read_agy_history(history) {
         Ok(rows) => rows,
@@ -154,8 +149,7 @@ pub fn read_agy_conversation(history: &str, session_id: &str) -> Conversation {
     conversation
 }
 
-/// Keeps the latest prompts (minus a repeat of the first) and files. Text
-/// sizes are capped when the brief is rendered.
+/// Keeps the latest prompts.
 fn finish(conversation: &mut Conversation, mut prompts: Vec<String>) {
     if !prompts.is_empty() && prompts.first() == conversation.first_prompt.as_ref() {
         prompts.remove(0);
@@ -169,8 +163,7 @@ fn finish(conversation: &mut Conversation, mut prompts: Vec<String>) {
     conversation.touched_files.drain(..skip);
 }
 
-/// The newest AGY session recorded in `dir` at or after `since_ms`, for a tab
-/// whose session ID the terminal could not choose up front.
+/// The newest AGY session recorded in `dir` at or after `since_ms`, for a tab whose session.
 pub fn latest_agy_session_in(history: &str, dir: &str, since_ms: u64) -> Option<String> {
     read_agy_history(history)
         .ok()?
@@ -206,7 +199,7 @@ fn git(dir: &str, args: &[&str]) -> Result<String, String> {
     Ok(kept)
 }
 
-/// Reads `dir`'s git status, diff summary and latest commits. Blocking.
+/// Reads `dir`'s git status, diff summary and latest commits.
 pub fn read_working_tree(dir: &str) -> WorkingTree {
     let status = match git(dir, &["status", "--short", "--branch"]) {
         Ok(status) => status,
@@ -322,8 +315,7 @@ pub fn render_brief(input: &BriefInput) -> String {
     }
 }
 
-/// Gathers a brief's inputs from disk: the transcript if the session is
-/// known, else the screen, plus the working tree. Blocking.
+/// Gathers a brief's inputs from disk.
 pub fn gather_conversation(
     format: SessionFormat,
     store: Option<&str>,
@@ -354,13 +346,7 @@ pub fn handoff_prompt(from: &str, brief: &Path) -> String {
     )
 }
 
-/// Where briefs are kept: `$XDG_STATE_HOME/agent-terminal/handoffs`, falling
-/// back to `~/.local/state/…`. Outside every project, so a brief never lands in
-/// a work tree or a commit.
-///
-/// Like the thread store, only an absolute `XDG_STATE_HOME` counts (empty,
-/// relative and `~` values are ignored, as the XDG spec requires), and with no
-/// usable home there is no directory: `None`, never a shared `/tmp`.
+/// Where briefs are kept.
 pub fn briefs_dir_checked(xdg_state_home: Option<&str>, home: Option<&str>) -> Option<PathBuf> {
     let base = match xdg_state_home.filter(|s| Path::new(s).is_absolute()) {
         Some(state) => PathBuf::from(state),
@@ -369,19 +355,13 @@ pub fn briefs_dir_checked(xdg_state_home: Option<&str>, home: Option<&str>) -> O
     Some(base.join("agent-terminal").join("handoffs"))
 }
 
-/// The older form of [`briefs_dir_checked`], kept for existing callers: the
-/// same XDG rule, but with no usable home it still falls back to `/tmp`.
-/// Prefer [`briefs_dir_checked`].
+/// The older form of [`briefs_dir_checked`], kept for existing callers.
 pub fn briefs_dir(xdg_state_home: Option<&str>, home: Option<&str>) -> PathBuf {
     briefs_dir_checked(xdg_state_home, home)
         .unwrap_or_else(|| PathBuf::from("/tmp/.local/state/agent-terminal/handoffs"))
 }
 
 /// Writes a brief atomically, readable by its owner only, and prunes old ones.
-///
-/// The directory is created `0700` and the file `0600` at creation — never
-/// widened then narrowed — because a brief quotes a transcript, which may hold
-/// what redaction missed.
 pub fn write_brief(dir: &Path, stem: &str, content: &str) -> Result<PathBuf, String> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
@@ -482,7 +462,7 @@ fn prune_briefs(dir: &Path, older_than: std::time::Duration) {
     }
 }
 
-/// A file-name-safe stem: time, then source and target profile.
+/// A file-name-safe stem.
 pub fn brief_stem(unix_secs: u64, from: &str, to: &str) -> String {
     let safe = |s: &str| -> String {
         s.chars()
@@ -498,8 +478,7 @@ pub fn brief_stem(unix_secs: u64, from: &str, to: &str) -> String {
     format!("{unix_secs}-{}-to-{}", safe(from), safe(to))
 }
 
-/// Whether a session can still make progress. Three states: a transcript
-/// that cannot be read, or has no reply yet, is `Unknown` — never `Available`.
+/// Whether a session can still make progress.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuotaState {
     Available,
@@ -507,9 +486,7 @@ pub enum QuotaState {
     Unknown,
 }
 
-/// Reads the quota state from a Claude-format transcript: exhausted when the
-/// latest assistant record is a `rate_limit` API error. A later successful
-/// reply means the quota came back. Blocking.
+/// Reads the quota state from a Claude-format transcript.
 pub fn transcript_quota_state(path: &Path) -> QuotaState {
     let Ok(mut file) = std::fs::File::open(path) else {
         return QuotaState::Unknown;
@@ -539,9 +516,7 @@ pub fn transcript_quota_state(path: &Path) -> QuotaState {
 
 const MARKER_LINES: usize = 12;
 
-/// The line near the bottom of `screen` containing one of `markers`
-/// (case-insensitive), if any. The fallback for a CLI with no structured
-/// quota signal.
+/// The line near the bottom of `screen` containing one of `markers`.
 pub fn screen_quota_line(screen: &str, markers: &[String]) -> Option<String> {
     let markers: Vec<String> = markers
         .iter()
@@ -609,8 +584,7 @@ mod tests {
         assert_eq!(c.touched_files, ["/p/src/b.rs", "/p/src/a.rs"]);
     }
 
-    /// A prompt sent with an image (as Claude records it) carries `[image]`; an image alone is
-    /// still a request; a tool result's image is not one.
+    /// A prompt sent with an image.
     #[test]
     fn a_prompt_with_an_image_says_so_in_the_brief() {
         let dir = tempdir().unwrap();

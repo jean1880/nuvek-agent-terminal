@@ -7,7 +7,7 @@ use agent_core::context_meter::{ActionRow, MeterAction};
 
 use super::cards::wrapped_text;
 
-/// What the user pressed: an action, or Dismiss (`None`).
+/// What the user pressed.
 type PickHandler = Rc<dyn Fn(Option<MeterAction>)>;
 
 pub struct ContextOffer {
@@ -115,7 +115,7 @@ impl ContextOffer {
         }
     }
 
-    /// Called with what the user pressed (`None`: Dismiss).
+    /// Called with what the user pressed.
     pub fn connect_pick(&self, f: impl Fn(Option<MeterAction>) + 'static) {
         *self.handler.borrow_mut() = Some(Rc::new(f));
     }
@@ -128,15 +128,14 @@ impl ContextOffer {
         self.revealer.set_reveal_child(true);
     }
 
-    /// Updates what an offer already shown says (a newer reading), without showing a hidden one.
+    /// Updates what an offer already shown says.
     pub fn refresh(&self, text: &str) {
         if self.is_shown() {
             self.text.set_text(text);
         }
     }
 
-    /// Takes the offer down. Its buttons go dead at once, not when it has slid away, so a
-    /// second press during the slide never acts again.
+    /// Takes the offer down.
     pub fn hide(&self) {
         self.revealer.set_sensitive(false);
         self.revealer.set_reveal_child(false);
@@ -146,8 +145,7 @@ impl ContextOffer {
         self.revealer.reveals_child()
     }
 
-    /// The buttons as the agent allows them now (Compact only where it has its own command;
-    /// both off, with the reason, while a turn runs).
+    /// The buttons as the agent allows them now.
     pub fn set_actions(&self, rows: &[ActionRow]) {
         let mut reason = None;
         for (action, button) in &self.buttons {
@@ -167,7 +165,7 @@ impl ContextOffer {
         self.reason.set_visible(reason.is_some());
     }
 
-    /// What the offer says while shown, and each visible button's label and sensitivity (tests).
+    /// What the offer says.
     #[cfg(test)]
     pub fn shown(&self) -> Option<(String, Vec<(String, bool)>)> {
         self.is_shown().then(|| {
@@ -182,7 +180,7 @@ impl ContextOffer {
         })
     }
 
-    /// Presses the button for `action` (`None`: Dismiss), as a click would (tests).
+    /// Presses the button for `action`.
     #[cfg(test)]
     pub fn press(&self, action: Option<MeterAction>) {
         match action {

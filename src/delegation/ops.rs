@@ -51,13 +51,12 @@ const MAX_BRIDGE_NOTICE_KEYS: usize = 32;
 
 const RECONNECT_NOTICE_SLACK: Duration = Duration::from_secs(2);
 
-/// A Local runner's hello is accepted only from the process its token was issued to: the
-/// kernel's peer pid (`SO_PEERCRED`) and the pid the hello names are both that generation's.
+/// A Local runner's hello is accepted only from the process its token was issued to.
 fn local_peer_ok(token_pid: Option<u32>, peer_pid: Option<u32>, hello_pid: u32) -> bool {
     token_pid.is_some() && token_pid == peer_pid && token_pid == Some(hello_pid)
 }
 
-/// True when `id` is gone, closed, restricted, or fenced by a revocation without a newer token.
+/// True when `id` is gone, closed, restricted, or fenced by a revocation.
 fn worker_closed_or_revoked(state: &super::supervisor::Runtime, id: &WorkerId) -> bool {
     match state.workers.get(id) {
         None => true,
@@ -607,8 +606,7 @@ impl Supervisor {
         });
         Ok(a.receipt)
     }
-    /// Records the cancel `op` confirmed once none of the `bound` runs is open, or unknown
-    /// when one still is after `within`.
+    /// Records the cancel `op` confirmed.
     pub(super) async fn confirm_cancel(
         &self,
         op: OperationId,
@@ -862,8 +860,7 @@ impl Supervisor {
             sup.close_worker_call(&caller, r).await
         });
     }
-    /// Runs `act` for the user, as `worker`'s parent, under a fresh `human-<uuid>` key, and
-    /// reports a refusal. A worker with no parent (a root) is left alone.
+    /// Runs `act` for the user as `worker`'s parent.
     pub(super) fn act_as_parent<F, Fut>(self: &Rc<Self>, worker: &WorkerId, act: F)
     where
         F: FnOnce(Rc<Self>, WorkerId, WorkerId, agent_core::delegation::IdempotencyKey) -> Fut
@@ -891,9 +888,7 @@ impl Supervisor {
             }
         });
     }
-    /// Posts a throttled notice to `worker`'s thread (the root's session or the child's backing
-    /// thread) when its delegation bridge is refused or lost. Repeats of the same notice within
-    /// [`BRIDGE_NOTICE_COOLDOWN`] are dropped so a flapping bridge cannot flood the thread or store.
+    /// Posts a throttled notice to `worker`'s thread.
     pub(super) fn note_bridge_issue(self: &Rc<Self>, worker: &WorkerId, text: String) {
         let text = agent_core::redact::redact(&text);
         let target = {
@@ -1019,8 +1014,7 @@ impl Supervisor {
         }
         result
     }
-    /// Refuses `worker` if the agy bridge that presented its capability no longer passes the
-    /// process census. A capability not yet presented has no bridge to check.
+    /// Checks that the agy bridge that presented `worker`'s capability still passes.
     async fn bridge_census_unchanged(&self, worker: &WorkerId) -> Result<(), ToolError> {
         let peer_info = {
             let state = self.state.borrow();
@@ -1252,8 +1246,7 @@ impl Supervisor {
             }
         }
     }
-    /// Whether an agy profile's managed MCP registration would let a child launch: the same
-    /// check `check_agy` makes before every agy spawn, run off the main thread.
+    /// Whether an agy profile's managed MCP registration would let a child launch.
     async fn agy_registration(&self, profile: &str) -> Result<(), ToolError> {
         let profile = (self.services.profiles)()
             .into_iter()
@@ -1273,9 +1266,7 @@ impl Supervisor {
             )
         })?
     }
-    /// Why an opted-in Antigravity root could not be bound now (its managed registration is
-    /// missing or unsafe), or `None` when it can, or when the profile is not an opted-in agy one.
-    /// Such a root starts unbound, like an opted-out one, rather than not at all.
+    /// Why an opted-in Antigravity root could not be bound now.
     pub(crate) async fn agy_root_problem(
         &self,
         profile: &crate::config::Profile,
@@ -1289,9 +1280,7 @@ impl Supervisor {
             .err()
             .map(|e| e.message)
     }
-    /// The caller checks `handle_call` makes before dispatch, and again after any `await`: the
-    /// connection still holds the worker's live capability, the worker's root epoch is current,
-    /// and a child's credential belongs to that epoch. Returns the current epoch.
+    /// The caller checks `handle_call` makes before dispatch, and again after any `await`.
     pub(super) fn still_authorized(
         &self,
         conn: ConnId,
@@ -1491,10 +1480,7 @@ impl Supervisor {
         }
         false
     }
-    /// `target` names the subtree root, which is never listed itself: a worker with no
-    /// children lists `[]`. Each worker's run is the store's active run, the same one `cancel`
-    /// checks, so a listed `run_id` is one `cancel(expected_run_id)` accepts (barring a real race
-    /// with the run's end, which `cancel` reports as `stale_run`).
+    /// `target` names the subtree root.
     async fn list_workers(&self, caller: &WorkerId, r: ListRequest) -> Result<Value, ToolError> {
         let target = r.target.clone().unwrap_or_else(|| caller.clone());
         if !self.visible(caller, &target, true) {
@@ -1637,14 +1623,13 @@ impl Supervisor {
         };
         Ok((out.page, marks))
     }
-    /// Keeps `marks` for the call to deliver, unless it was cancelled or its connection closed.
+    /// Keeps `marks` for the call to deliver.
     fn hold_marks(&self, conn: ConnId, id: u64, marks: PageMarks) {
         if let Some(slot) = self.state.borrow_mut().pages.get_mut(&(conn, id)) {
             *slot = Some(marks);
         }
     }
-    /// The caller has its page: its messages are marked presented, and once that is written the
-    /// root's count of messages it has not been shown is read again.
+    /// The caller has its page.
     fn mark_page(self: &Rc<Self>, marks: PageMarks) {
         let PageMarks { caller, presented } = marks;
         if presented.is_empty() {
@@ -1679,10 +1664,7 @@ impl Supervisor {
             }
         });
     }
-    /// What a page request can be refused for before anything is read or written: a target or
-    /// waited worker the caller cannot see, or a cursor issued for another filter or root.
-    /// `read` checks it before applying its acknowledgement, so a refused request records no
-    /// idempotency key and a corrected retry with the same key is not a conflict.
+    /// What a page request can be refused for before anything is read or written.
     fn check_page(
         &self,
         caller: &WorkerId,
@@ -1713,10 +1695,7 @@ impl Supervisor {
             _ => Ok(()),
         }
     }
-    /// Decodes a cursor for `filter`. One issued for another filter is refused naming that
-    /// filter when it is one this caller could have used (no target or one target, no waited
-    /// workers, one, all its children or all its descendants, either mailbox setting), so the
-    /// caller can repeat it; otherwise the error says it matches none of them.
+    /// Decodes a cursor for `filter`.
     pub(super) fn check_cursor(
         &self,
         caller: &WorkerId,
@@ -1769,8 +1748,7 @@ impl Supervisor {
             .with_detail("reason", "filter")
             .with_detail("expected", filter_json(filter)))
     }
-    /// The filters this caller could have been issued a cursor for, as far as they can be
-    /// enumerated (a wait over an arbitrary set of workers cannot).
+    /// Returns the filters this caller could have been issued a cursor for.
     fn cursor_candidates(&self, caller: &WorkerId) -> Vec<PageFilter> {
         let state = self.state.borrow();
         let mut seen = state
@@ -1956,8 +1934,7 @@ impl Supervisor {
             false
         })
     }
-    /// `request` from `caller`, ready for [`Self::accept`]: the limits and the operations
-    /// being dispatched are read now.
+    /// `request` from `caller`, ready for [`Self::accept`].
     pub(super) fn accept_request(
         &self,
         caller: &WorkerId,
@@ -2092,11 +2069,7 @@ impl Supervisor {
         }
         Ok(())
     }
-    /// The epoch work for `worker` that captured `captured` goes on under: the current one,
-    /// unless a revocation since then covered `worker` (its subtree's close or exit, or a
-    /// root-wide event: see `latch_revoke`'s fences), which fails it with `stale_epoch`. A
-    /// revocation of a sibling only moves the epoch on, and the work with it. Refused while a
-    /// revocation is being committed (see [`Self::settled_epoch_for`]).
+    /// The epoch work for `worker` that captured `captured` goes on under.
     pub(super) fn epoch_for(
         &self,
         worker: &WorkerId,
@@ -2120,9 +2093,7 @@ impl Supervisor {
         }
         Ok(now)
     }
-    /// [`Self::epoch_for`], after waiting (at most [`REVOCATION_SETTLE`]) for a revocation of
-    /// `worker`'s tree being committed: work resumed after an `await` re-reads its epoch only
-    /// once the bump it may have missed is known, rather than failing on the bump itself.
+    /// [`Self::epoch_for`], after waiting.
     pub(super) async fn settled_epoch_for(
         &self,
         worker: &WorkerId,
@@ -2132,10 +2103,7 @@ impl Supervisor {
             .await;
         self.epoch_for(worker, captured)
     }
-    /// The epoch a delivery from `from` to `target` that captured `captured` goes on under,
-    /// once a revocation being committed is known: both ends are checked against what was
-    /// captured, so a revocation covering either (the target's own exit while its parent stays
-    /// current, say) fails it before the delivery is moved on to the new epoch.
+    /// The epoch a delivery from `from` to `target` that captured `captured` goes on under, once.
     pub(super) async fn settled_delivery_epoch(
         &self,
         from: &WorkerId,
@@ -2163,7 +2131,7 @@ impl Supervisor {
             });
     }
 }
-/// A page filter as the caller wrote it: `target`, `workers` and `mailbox`.
+/// A page filter as the caller wrote it.
 fn describe_filter(f: &PageFilter) -> String {
     let mut parts = Vec::new();
     if let Some(t) = &f.target {
@@ -2179,9 +2147,7 @@ fn describe_filter(f: &PageFilter) -> String {
 fn filter_json(f: &PageFilter) -> Value {
     json!({"target": f.target, "workers": f.workers, "mailbox": f.mailbox})
 }
-/// The home an agent launched with `env` sees, as its approval socket proves it
-/// ([`crate::agent_home::effective_home`]). A home it cannot prove (none, relative, with `..`)
-/// refuses the check.
+/// The home an agent launched with `env` sees, as its approval socket proves it.
 fn agent_home(env: &crate::agent_proc::AgentEnv) -> Result<std::path::PathBuf, ToolError> {
     crate::agent_home::effective_home(env)
         .ok_or_else(|| error(ErrorCode::WorkspaceUntrusted, "agent home unavailable"))
@@ -2222,12 +2188,7 @@ pub(super) fn replay_value(r: ReplayOutcome) -> Result<Value, ToolError> {
     }
 }
 
-/// Once a closed worker's processes have exited, asks whether a tab is open in its worktree and
-/// dispatches the removal with that answer in the same main-loop turn (no await between the two),
-/// so a tab opened during the wait keeps the worktree. The removal then runs off the main thread
-/// and re-checks the lease and cleanliness; a tab opened after the dispatch, before
-/// `git worktree remove` finishes, is the one window left: the tab's owner has no way to see the
-/// removal in progress from here.
+/// Once a closed worker's processes have exited, asks.
 async fn cleanup_after_exit<R, F: std::future::Future<Output = R>>(
     exited: impl std::future::Future<Output = ()>,
     open_in: impl Fn() -> bool,

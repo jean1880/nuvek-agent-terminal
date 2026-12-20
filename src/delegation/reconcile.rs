@@ -4,9 +4,7 @@ use agent_core::delegation::authority::WorkspaceScope;
 use agent_core::delegation::ToolError;
 use agent_core::delegation::{ProcessGeneration, RunId, WorkerId};
 use std::path::PathBuf;
-/// The capabilities a child's launch record declared: none when it declared nothing (a child
-/// started before they existed included). A declaration that no longer reads is kept as the
-/// strictest one, nothing beyond reading, rather than dropped.
+/// The capabilities a child's launch record declared.
 fn stored_capabilities(
     launch: &serde_json::Value,
 ) -> Option<Vec<agent_core::delegation::authority::Capability>> {
@@ -26,7 +24,7 @@ pub(super) async fn startup(services: &AppServices) -> Result<(), ToolError> {
 }
 
 impl Supervisor {
-    /// Restores descriptions and native resume ids, never a pending dispatch or process.
+    /// Restores descriptions and native resume ids.
     pub(super) async fn restore_children(&self, root: &WorkerId) {
         let rows = {
             let state = self.state.borrow();

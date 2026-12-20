@@ -15,7 +15,7 @@ pub const NEEDS_MAX: usize = 2_000;
 pub const ITEMS_MAX: usize = 200_000;
 const RUN_SEP: char = '\u{1f}';
 
-/// A track's index in [`Activity::tracks`]. The main thread is always 0.
+/// A track's index in [`Activity::tracks`].
 pub type TrackId = usize;
 
 pub const MAIN: TrackId = 0;
@@ -48,7 +48,7 @@ impl JoinKind {
     }
 }
 
-/// How a branch ended without being collected.
+/// How a branch ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EndKind {
     Failed,
@@ -119,7 +119,7 @@ impl StepSort {
         }
     }
 
-    /// One word and its plural, for counts ("3 reads").
+    /// One word and its plural, for counts.
     pub fn noun(self, n: usize) -> String {
         let (one, many) = match self {
             Self::Read => ("read", "reads"),
@@ -144,7 +144,7 @@ impl StepSort {
         }
     }
 
-    /// Its name as a heading or tooltip says it ("Shell command").
+    /// Its name as a heading or tooltip says it.
     pub fn title(self) -> &'static str {
         match self {
             Self::Read => "Read",
@@ -309,7 +309,7 @@ pub struct Row {
     pub changed: u64,
 }
 
-/// Where an item lives: which track, and which step or sub-agent it is.
+/// Where an item lives.
 #[derive(Debug, Clone, Copy)]
 enum ItemRef {
     Step(usize),
@@ -471,7 +471,7 @@ fn target_of(
     }
 }
 
-/// The workers a `cross_agent_wait` (`workers`) or `cross_agent_read` (`target`) names.
+/// The workers a wait or read call names.
 fn named_workers(input: &Value) -> Vec<String> {
     let mut names: Vec<String> = input
         .get("workers")
@@ -547,14 +547,12 @@ impl Activity {
         self.needs.iter().enumerate().filter(|(_, n)| n.open)
     }
 
-    /// One envelope of the main thread's stream, seen at `at` (milliseconds since the epoch;
-    /// `None` for replayed history).
+    /// One envelope of the main thread's stream, seen at `at`.
     pub fn apply_root(&mut self, env: &Envelope, at: Option<u64>) {
         self.apply_on(MAIN, env, at);
     }
 
-    /// One envelope of a worker's stream (`worker`: its id), seen at `at`. A worker not seen
-    /// before gets a branch of its own, off the main thread.
+    /// One envelope of a worker's stream.
     pub fn apply_worker(&mut self, worker: &str, env: &Envelope, at: Option<u64>) {
         let Some(track) = self.ensure_track(worker, TrackOrigin::Supervised, MAIN, at) else {
             return;
@@ -562,8 +560,7 @@ impl Activity {
         self.apply_on(track, env, at);
     }
 
-    /// One envelope of a worker's run: `run` names the process and run it came from, so ids
-    /// a worker reuses in a later run never meet an earlier run's.
+    /// One envelope of a worker's run.
     pub fn apply_worker_in(&mut self, worker: &str, run: &str, env: &Envelope, at: Option<u64>) {
         if run.is_empty() {
             return self.apply_worker(worker, env, at);
@@ -586,8 +583,7 @@ impl Activity {
         self.apply_worker(worker, &env, at);
     }
 
-    /// A worker as the supervisor's registry lists it (never the root itself): its branch made
-    /// under its parent's when new, then its name, agent, state and doing brought up to date.
+    /// A worker as the supervisor's registry lists it.
     pub fn set_worker(&mut self, w: &WorkerFacts<'_>, at: Option<u64>) {
         let parent = w
             .parent
@@ -672,14 +668,14 @@ impl Activity {
         }
     }
 
-    /// Ends the track's open phase (a fork, join, reply or turn boundary).
+    /// Ends the track's open phase.
     fn close_phase(&mut self, track: TrackId) {
         if let Some(f) = self.folds.get_mut(track) {
             f.open_phase = None;
         }
     }
 
-    /// The track for `key`, made (with a fork row on `parent`) when new.
+    /// Returns the track for `key`, making it when new.
     fn ensure_track(
         &mut self,
         key: &str,
@@ -726,8 +722,7 @@ impl Activity {
         Some(id)
     }
 
-    /// The track a root item belongs to: a sub-agent's when its parent is a sub-agent call (or
-    /// one of its steps), else `track`.
+    /// The track a root item belongs to.
     fn track_of_parent(&self, track: TrackId, parent: Option<&str>) -> TrackId {
         let Some(parent) = parent else { return track };
         match self.folds[track].items.get(parent) {
@@ -737,8 +732,7 @@ impl Activity {
         }
     }
 
-    /// The track an item id already belongs to (a sub-agent's step completes under the root's
-    /// stream, so the lookup goes through the root's fold, then its sub-agents').
+    /// The track an item id already belongs to.
     fn item(&self, stream: TrackId, id: &str) -> Option<ItemRef> {
         self.folds[stream].items.get(id).copied()
     }
@@ -1192,8 +1186,7 @@ impl Activity {
         self.touch();
     }
 
-    /// A finished `cross_agent_wait` or `cross_agent_read` collects every branch of its track
-    /// that finished and was not collected yet.
+    /// A finished `cross_agent_wait` or `cross_agent_read` collects every branch of its track.
     fn collect_after(&mut self, s: usize, at: Option<u64>) {
         let step = &self.steps[s];
         if step.status != StepStatus::Completed {
@@ -1213,7 +1206,7 @@ impl Activity {
         self.collect_named(parent, how, None, at);
     }
 
-    /// Joins `parent`'s finished branches: those `named` (worker ids), or every one.
+    /// Joins `parent`'s finished branches.
     fn collect_named(
         &mut self,
         parent: TrackId,
@@ -1356,7 +1349,7 @@ impl Activity {
         (counts, failed)
     }
 
-    /// What a phase row says: `Explored · 4 reads, 2 searches · src/chat`.
+    /// What a phase row says.
     pub fn phase_text(&self, phase: &Phase) -> String {
         let (counts, failed) = self.phase_counts(phase);
         let parts: Vec<String> = StepSort::ALL
@@ -1375,8 +1368,7 @@ impl Activity {
         text
     }
 
-    /// The one thing a phase was about, when there is one: its only target, or the folder its
-    /// files share.
+    /// The one thing a phase was about, when there is one.
     pub fn phase_focus(&self, phase: &Phase) -> Option<String> {
         let steps: Vec<&Step> = phase
             .steps
@@ -1420,7 +1412,7 @@ impl Activity {
         (!joined.is_empty() && joined != "/").then_some(joined)
     }
 
-    /// Turn `index`'s steps, counted by sort (the session strip).
+    /// Turn `index`'s steps, counted by sort.
     pub fn turn_counts(&self) -> Vec<[usize; 8]> {
         let mut turns = vec![[0usize; 8]; self.turn + 1];
         for s in &self.steps {
@@ -1431,7 +1423,7 @@ impl Activity {
         turns
     }
 
-    /// Every file a step named, by folder: how often it was read and changed.
+    /// Every file a step named, by folder.
     pub fn footprint(&self) -> Footprint {
         let mut files: BTreeMap<String, FileUse> = BTreeMap::new();
         let mut unreported = 0;
@@ -1569,8 +1561,7 @@ impl McpServerUse {
     }
 }
 
-/// One row's gutter: the lane its track runs in, the lanes passing through it, and the branch
-/// it forks or joins.
+/// One row's gutter.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Lanes {
     pub lane: usize,
@@ -1588,8 +1579,7 @@ pub struct Layout {
     pub track_lanes: Vec<Option<usize>>,
 }
 
-/// Lanes like a git graph: the main thread in lane 0, a branch in the lowest lane free when it
-/// forks, freed once it joins or ends, so later branches reuse it.
+/// Lanes like a git graph.
 fn layout(a: &Activity) -> Layout {
     let mut lane_of: Vec<Option<usize>> = vec![None; a.tracks.len()];
     lane_of[MAIN] = Some(0);
@@ -1676,8 +1666,7 @@ fn take_lane(used: &mut Vec<bool>) -> usize {
     }
 }
 
-/// Fuzzing entry over text: one envelope's JSON per line, a worker's prefixed with its id and a
-/// tab; a line that does not parse is skipped. Each line's number is its time.
+/// Fuzzing entry over text.
 pub fn fold_lines(text: &str) -> Activity {
     let envs: Vec<(Option<String>, Envelope, Option<u64>)> = text
         .lines()

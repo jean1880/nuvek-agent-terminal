@@ -11,8 +11,7 @@ pub const COMMIT_TIMEOUT_SECS: u64 = 120;
 pub const MAX_PATHS: usize = 1_000;
 pub const MAX_PATH_BYTES: usize = 64 * 1024;
 
-/// An operation git has left half done, during which the panel offers no commit: finishing it
-/// is the user's, in a terminal.
+/// An operation git has left half done, during.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InProgress {
     Merge,
@@ -52,7 +51,7 @@ impl InProgress {
     }
 }
 
-/// The operation `git_dir` (a worktree's own git directory) is in the middle of, if any.
+/// The operation `git_dir` is in the middle of, if any.
 pub fn in_progress_op(git_dir: &Path) -> Option<InProgress> {
     InProgress::ALL.into_iter().find(|op| {
         op.markers()
@@ -61,8 +60,7 @@ pub fn in_progress_op(git_dir: &Path) -> Option<InProgress> {
     })
 }
 
-/// The operation `dir`'s repository (its worktree) is in the middle of, if any. `Ok(None)` too
-/// when `dir` is in no repository.
+/// The operation `dir`'s repository.
 pub fn in_progress(dir: &Path) -> Result<Option<InProgress>, String> {
     Ok(crate::git::discover(dir)?.and_then(|repo| in_progress_op(&repo.git_dir)))
 }
@@ -80,8 +78,7 @@ pub struct CommitContext {
 }
 
 impl CommitContext {
-    /// A warning for committing here, when one is due: on a detached HEAD, or on the default
-    /// branch. Neither is refused.
+    /// A warning for committing here, when one is due.
     pub fn branch_warning(&self) -> Option<String> {
         match &self.branch {
             None => Some(
@@ -96,7 +93,7 @@ impl CommitContext {
         }
     }
 
-    /// What the commit must still find when it runs: the branch and HEAD shown here.
+    /// What the commit must still find when it runs.
     pub fn expected(&self) -> Expected {
         Expected {
             branch: self.branch.clone(),
@@ -105,15 +102,14 @@ impl CommitContext {
     }
 }
 
-/// The branch and HEAD the user saw in the dialog. A commit that finds either moved does
-/// nothing: what the dialog warned about (or did not) would no longer be true.
+/// The branch and HEAD the user saw in the dialog.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Expected {
     pub branch: Option<String>,
     pub head: Option<String>,
 }
 
-/// Reads what committing `chosen` in `dir`'s repository would involve. Reads only.
+/// Reads what committing `chosen` in `dir`'s repository would involve.
 pub fn commit_context(dir: &Path, chosen: &[String]) -> Result<CommitContext, String> {
     context_with(dir, chosen, &[])
 }
@@ -159,8 +155,7 @@ fn repository(dir: &Path) -> Result<RepoInfo, String> {
     crate::git::discover(dir)?.ok_or_else(|| "This folder is not inside a git repository".into())
 }
 
-/// The repository's default branch, by its short name: the branch its `origin` remote's `HEAD`
-/// names, else `main` or `master`, whichever exists here.
+/// The repository's default branch, by its short name.
 fn default_branch(top: &Path, env: &[(&str, &OsStr)]) -> Option<String> {
     let line = |args: &[&str]| {
         git_output(top, args, env, QUERY_TIMEOUT_SECS)
@@ -180,8 +175,7 @@ fn default_branch(top: &Path, env: &[(&str, &OsStr)]) -> Option<String> {
         .find(|b| line(&["rev-parse", "--verify", "-q", &format!("refs/heads/{b}")]).is_some())
 }
 
-/// The paths `git status --porcelain=v2 -z` reports as staged (their index differs from HEAD),
-/// each with the path it was renamed from, if it was.
+/// The paths `git status --porcelain=v2 -z` reports as staged.
 pub fn staged_paths(status: &[u8]) -> Vec<(String, Option<String>)> {
     let mut out = Vec::new();
     let mut records = status.split(|b| *b == 0).filter(|r| !r.is_empty());
@@ -244,8 +238,7 @@ pub struct Committed {
     pub short: String,
 }
 
-/// Whether a path, as the diff named it, can be committed from the panel. A name that is not
-/// valid UTF-8 reached the panel decoded lossily (with U+FFFD) and would name another file.
+/// Whether a path, as the diff named it, can be committed from the panel.
 pub fn committable_path(path: &str) -> bool {
     let p = Path::new(path);
     !path.is_empty()
@@ -256,7 +249,7 @@ pub fn committable_path(path: &str) -> bool {
             .any(|c| c.is_control() || c == char::REPLACEMENT_CHARACTER)
 }
 
-/// Refuses paths git should never see: none, too many, or one [`committable_path`] refuses.
+/// Refuses paths git should never see.
 pub fn validate_paths(paths: &[String]) -> Result<(), String> {
     if paths.is_empty() {
         return Err("Choose at least one file to commit".into());
@@ -276,8 +269,7 @@ pub fn validate_paths(paths: &[String]) -> Result<(), String> {
     }
 }
 
-/// Refuses a request git should never see: an empty message, or paths [`validate_paths`]
-/// refuses.
+/// Refuses a request git should.
 pub fn validate(request: &CommitRequest) -> Result<(), String> {
     if request.message.trim().is_empty() {
         return Err("Write a commit message first".into());
@@ -285,9 +277,7 @@ pub fn validate(request: &CommitRequest) -> Result<(), String> {
     validate_paths(&request.paths)
 }
 
-/// Refuses a chosen path that is a folder on disk, unless it is a submodule (a gitlink in the
-/// index). Such a path is a tracked file replaced by a folder: `git add -A` would take it for a
-/// folder and stage everything in it, files the panel never listed included. Nothing is staged.
+/// Refuses a chosen path that is a folder on disk.
 fn refuse_folders(top: &Path, paths: &[String], env: &[(&str, &OsStr)]) -> Result<(), String> {
     for path in paths {
         let is_dir = std::fs::symlink_metadata(top.join(path)).is_ok_and(|m| m.is_dir());
@@ -314,7 +304,7 @@ fn refuse_folders(top: &Path, paths: &[String], env: &[(&str, &OsStr)]) -> Resul
     Ok(())
 }
 
-/// Refuses a commit whose branch or HEAD moved since the dialog showed them.
+/// Refuses a commit whose branch or HEAD moved.
 fn check_expected(repo: &RepoInfo, expected: &Expected) -> Result<(), String> {
     if repo.branch != expected.branch || repo.head != expected.head {
         let now = repo.branch.as_deref().unwrap_or("a detached HEAD");
@@ -326,8 +316,7 @@ fn check_expected(repo: &RepoInfo, expected: &Expected) -> Result<(), String> {
     Ok(())
 }
 
-/// The arguments of the `git add` that stages the chosen paths: every change to them, new and
-/// deleted files included, and nothing else.
+/// The arguments of the `git add` that stages the chosen paths.
 pub fn add_args(paths: &[String]) -> Vec<String> {
     let mut args: Vec<String> = ["--literal-pathspecs", "add", "-A", "--"]
         .map(str::to_owned)
@@ -338,8 +327,7 @@ pub fn add_args(paths: &[String]) -> Vec<String> {
 
 pub const MESSAGE_ARG: usize = 3;
 
-/// The arguments of the `git commit` that commits exactly the chosen paths. The message is one
-/// `-m` value, so whatever it says (a leading `-` included) is never read as an option.
+/// The arguments of the `git commit` that commits exactly the chosen paths.
 pub fn commit_args(request: &CommitRequest) -> Vec<String> {
     let mut args: Vec<String> = vec![
         "--literal-pathspecs".to_owned(),
@@ -352,9 +340,7 @@ pub fn commit_args(request: &CommitRequest) -> Vec<String> {
     args
 }
 
-/// Commits `request` in `dir`'s repository: stages the chosen paths, then commits them alone.
-/// The user's hooks and signing run; a hook that fails leaves HEAD where it was (the paths stay
-/// staged). Git's message on failure, with anything secret-shaped in it masked.
+/// Commits `request` in `dir`'s repository.
 pub fn commit_paths(dir: &Path, request: &CommitRequest) -> Result<Committed, String> {
     commit_with(dir, request, &[], COMMIT_TIMEOUT_SECS)
 }
@@ -366,8 +352,7 @@ pub fn apply_cached_args() -> Vec<String> {
         .to_vec()
 }
 
-/// Arguments passed to `git commit` when committing a temporary index built from whole paths and
-/// partial patches (`--only <paths>` cannot be used because it ignores `--cached` hunks).
+/// Arguments passed to `git commit` when committing a temporary index built from whole paths.
 pub fn index_commit_args(message: &str) -> Vec<String> {
     [
         "--literal-pathspecs".to_owned(),
@@ -378,9 +363,7 @@ pub fn index_commit_args(message: &str) -> Vec<String> {
     .to_vec()
 }
 
-/// Commits a mix of whole-file `paths` and partial-hunk `patches`. When `patches` is empty, runs
-/// [`commit_paths`]; otherwise stages into a private temporary index (`GIT_INDEX_FILE`), commits
-/// with user hooks and signing, and refreshes only the committed paths in the real index.
+/// Commits a mix of whole-file `paths` and partial-hunk `patches`.
 pub fn commit_partial(dir: &Path, request: &PartialCommitRequest) -> Result<Committed, String> {
     commit_partial_with(dir, request, &[], COMMIT_TIMEOUT_SECS)
 }
@@ -598,9 +581,7 @@ fn split_raw_diff_hunks(raw: &[u8]) -> Option<(Vec<u8>, Vec<&[u8]>)> {
     Some((header, hunks))
 }
 
-/// Resolves exact patch bytes for `git apply --cached`. When the UI-derived `patch.patch` contains
-/// UTF-8 replacement characters (`'\u{FFFD}'`) from lossy diff decoding, re-reads raw diff bytes
-/// from `HEAD` and selects the matching hunks verbatim so non-UTF-8 bytes are preserved untouched.
+/// Resolves exact patch bytes for `git apply --cached`.
 fn raw_patch_bytes(
     top: &Path,
     patch: &HunkPatch,
@@ -696,9 +677,7 @@ fn commit_with(
     Ok(Committed { short })
 }
 
-/// Added to a failure after the files were staged: what the user's index now holds, and how to
-/// unstage one. Before the first commit there is no HEAD to restore from, so `git restore
-/// --staged` fails there; `git rm --cached` unstages and leaves the file on disk.
+/// Added to a failure after the files were staged.
 pub fn still_staged(unborn: bool) -> String {
     let unstage = if unborn {
         "git rm --cached -- <file>"
@@ -711,8 +690,7 @@ pub fn still_staged(unborn: bool) -> String {
     )
 }
 
-/// What the user is told when a step fails: git's (and a hook's) own words, masked, with what a
-/// timeout means.
+/// What the user is told when a step fails.
 fn failure(why: &str, timeout_secs: u64) -> String {
     let why = agent_core::redact::redact(why);
     if why.contains(&format!("did not finish within {timeout_secs}s")) {
@@ -908,7 +886,7 @@ mod tests {
             Some(dir)
         }
 
-        /// A request as the dialog builds it: expecting the branch and HEAD it read.
+        /// A request as the dialog builds it.
         fn asked(dir: &Path, message: &str, paths: &[&str]) -> CommitRequest {
             let mut req = request(message, paths);
             req.expected = context_with(dir, &req.paths, &env()).unwrap().expected();
@@ -924,7 +902,7 @@ mod tests {
             )
         }
 
-        /// Whether process `pid` is gone (or only a zombie waiting to be reaped).
+        /// Whether process `pid` is gone.
         fn gone(pid: &str) -> bool {
             match fs::read_to_string(format!("/proc/{}/stat", pid.trim())) {
                 Err(_) => true,

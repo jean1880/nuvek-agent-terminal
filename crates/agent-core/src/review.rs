@@ -19,7 +19,7 @@ pub enum Side {
 impl Side {
     pub const ALL: [Side; 2] = [Side::Old, Side::New];
 
-    /// The name the store keeps (`review_drafts.side`).
+    /// The name the store keeps.
     pub fn as_str(self) -> &'static str {
         match self {
             Side::Old => "old",
@@ -47,8 +47,7 @@ impl Located {
 
 pub const CARD_BASE: &str = "turn";
 
-/// Why a comment's lines could not be checked against the working file. Never taken for "still
-/// there": the message says the lines were not checked, and why.
+/// Why a comment's lines could not be checked against the working file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Unchecked {
     Outside,
@@ -65,7 +64,7 @@ impl Unchecked {
         Unchecked::NoRepository,
     ];
 
-    /// The reason as the message (and the review bar) gives it.
+    /// The reason as the message.
     pub fn words(self) -> &'static str {
         match self {
             Unchecked::Outside => "the file is outside the thread's folder",
@@ -76,8 +75,7 @@ impl Unchecked {
     }
 }
 
-/// Where a comment's new-side lines are in the working file when the review is sent
-/// ([`locate`]).
+/// Where a comment's new-side lines are in the working file when the review is sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Checked {
     Exact,
@@ -99,8 +97,7 @@ pub struct ReviewComment {
     pub checked: Option<Checked>,
 }
 
-/// The file lines a new-side quote stands for: its context and added rows, each with its prefix
-/// (`' '` or `'+'`) and its text. Removed rows are not in the file.
+/// The file lines a new-side quote stands for.
 fn new_side_rows(quoted: &[String]) -> Vec<(char, &str)> {
     quoted
         .iter()
@@ -115,16 +112,7 @@ fn new_side_rows(quoted: &[String]) -> Vec<(char, &str)> {
         .collect()
 }
 
-/// Where a new-side comment's lines (`start..=end`, quoted as `quoted`: the diff rows, prefixes
-/// kept and redacted as the draft keeps them) are in `file`, the working file's text now.
-///
-/// The recorded lines are tried first: when they still read as the quote, [`Checked::Exact`].
-/// Else the quote is looked for as one block anywhere in the file: found once, it has
-/// [`Checked::Moved`]; not found, or found more than once, [`Checked::Gone`]. A file line is
-/// compared with its diff prefix put back, as the quote was redacted with it, and redacted when
-/// it does not match as it is. A quote whose rows are not one block of the file (the selection
-/// crossed a hunk header) is [`Unchecked::Split`]; so is a quote with no new-side row, which only
-/// an old-side comment has, and those are never relocated.
+/// Where a new-side comment's lines.
 pub fn locate(file: &str, start: u32, end: u32, quoted: &[String]) -> Checked {
     let want = new_side_rows(quoted);
     let span = end
@@ -196,8 +184,7 @@ fn cut(text: &str, max: usize) -> &str {
     &text[..end]
 }
 
-/// A path as it may be shown: redacted, and with no control character (a newline in a file name
-/// would otherwise start a line of the message).
+/// A path as it may be shown.
 fn shown_path(path: &str) -> String {
     redact(path)
         .chars()
@@ -222,7 +209,7 @@ fn side_words(side: Side) -> &'static str {
     }
 }
 
-/// The quote, redacted whole, then cut to its caps, then fenced; and what was left out.
+/// The quote, redacted whole, then cut to its caps, then fenced.
 fn quote_block(quoted: &[String]) -> String {
     let redacted = redact(&quoted.join("\n"));
     let lines: Vec<&str> = redacted.lines().collect();
@@ -279,10 +266,7 @@ fn entry(n: usize, c: &ReviewComment) -> String {
     )
 }
 
-/// The review message for `comments`, in their order: the lead line, then each comment's place,
-/// fenced quote and note. Comments are added while the message stays within [`REVIEW_BUDGET`]
-/// (the first one always); [`Composed::included`] says how many went in. Everything is redacted:
-/// each quote whole before it is cut, each note, each path, and the message again at the end.
+/// The review message for `comments`, in their order.
 pub fn compose(comments: &[ReviewComment]) -> Composed {
     let entries: Vec<String> = comments
         .iter()

@@ -214,11 +214,7 @@ BEGIN SELECT RAISE(ABORT, 'only an accepted delegation operation carries an epoc
 
 const V8_CARRIED_EPOCH_PREFIX: &str = "delegation_operation_epoch:";
 
-/// Moves the carried epochs kept in `meta` before v9 into `delegation_operations.carried_epoch`:
-/// only an accepted operation's (anything else was stale, and is never read), then every such
-/// row goes, orphans included. An accepted operation whose value is not an epoch is left with
-/// none, and said so in the log: it is then held to its acceptance epoch, so it fails as stale
-/// when it is dispatched, rather than one row keeping the whole store from opening.
+/// Moves the carried epochs kept in `meta` before v9 into.
 pub(crate) fn migrate_v9_carried_epochs(conn: &rusqlite::Connection) -> Result<()> {
     let rows: Vec<(String, String)> = {
         let mut stmt = conn.prepare(
@@ -450,21 +446,20 @@ pub struct RunRow {
     pub updated_at: i64,
 }
 
-/// A stored enum value read leniently: one this build cannot read is `None`.
+/// A stored enum value read leniently.
 fn lenient_enum<T: serde::de::DeserializeOwned>(s: &str) -> Option<T> {
     serde_json::from_value(serde_json::Value::String(s.to_owned())).ok()
 }
 
 impl RootRow {
-    /// The authority epoch as a typed value; a negative stored epoch reads as 0.
+    /// The authority epoch as a typed value.
     pub fn epoch(&self) -> AuthorityEpoch {
         AuthorityEpoch(self.authority_epoch.max(0) as u64)
     }
 }
 
 impl WorkerRow {
-    /// The parent worker's handle: `None` for the root worker, and for a stored id that is not a
-    /// valid handle.
+    /// The parent worker's handle.
     pub fn parent(&self) -> Option<WorkerId> {
         self.parent_id
             .as_deref()
@@ -483,9 +478,7 @@ impl WorkerRow {
 }
 
 impl RunRow {
-    /// Whether the run has ended, as far as ending it again is concerned: `completed`,
-    /// `interrupted`, `failed` or `unknown`. Unlike `RunState::is_terminal`, `unknown` (a run
-    /// recovery could not account for) counts as ended, so nothing overwrites it.
+    /// Whether the run has ended, as far as ending it again is concerned.
     pub fn settled(&self) -> bool {
         matches!(
             self.state.as_str(),
@@ -538,7 +531,7 @@ pub struct MessageRow {
     pub event_seq: Option<i64>,
 }
 
-/// One `delegation_event_links` row: event `event_seq` concerns `worker_id`.
+/// One `delegation_event_links` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventLinkRow {
     pub event_seq: i64,
@@ -550,7 +543,7 @@ pub struct EventLinkRow {
     pub process_generation: i64,
 }
 
-/// One `delegation_native_aliases` row: a provider's native worker id → an app worker handle.
+/// One `delegation_native_aliases` row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeAliasRow {
     pub provider_thread_id: String,
@@ -700,9 +693,7 @@ fn scrubbed_json(text: &str) -> Result<String> {
     Ok(serde_json::to_string(&super::scrub_value(None, value))?)
 }
 
-/// Refuses a value that is not one of the enum values (`operations.kind` and
-/// `messages.delivery_policy` carry only length CHECKs in SQL, so a later rename never forces a
-/// table rebuild; the value set is enforced here, on write).
+/// Refuses a value that is not one of the enum values.
 fn known<T: serde::de::DeserializeOwned>(what: &str, value: &str) -> Result<()> {
     serde_json::from_value::<T>(serde_json::Value::String(value.to_owned()))
         .map(drop)
@@ -710,10 +701,7 @@ fn known<T: serde::de::DeserializeOwned>(what: &str, value: &str) -> Result<()> 
 }
 
 impl Store {
-    /// Creates a root and its root worker as one unit (contract: the root row first, then its
-    /// worker, both links checked before the unit is released). The root's deferred link to its
-    /// worker is checked here, not left to the outer COMMIT, so inside a writer batch a broken
-    /// pair fails alone instead of taking the whole batch down.
+    /// Creates a root and its root worker as one unit.
     pub fn insert_delegation_root(&self, root: &RootRow, root_worker: &WorkerRow) -> Result<()> {
         if root_worker.origin != "root" || root_worker.id != root.root_worker_id {
             return Err(StoreError::Failed(
@@ -764,7 +752,7 @@ impl Store {
         Ok(())
     }
 
-    /// Inserts one worker. A supervised child's backing thread must already exist.
+    /// Inserts one worker.
     pub fn insert_delegation_worker(&self, w: &WorkerRow) -> Result<()> {
         self.conn.execute(
             &format!(
@@ -868,8 +856,7 @@ impl Store {
         super::require_row(n, id)
     }
 
-    /// Records identity observations without changing launch configuration or authority.
-    /// Caller uses the store writer; every string is scrubbed before persistence.
+    /// Records identity observations.
     pub fn set_delegation_worker_identity(
         &self,
         id: &str,
@@ -884,8 +871,7 @@ impl Store {
         super::require_row(n, id)
     }
 
-    /// Rebinds a principal to its selected profile. Identity observations from the previous
-    /// provider are invalidated; native IDs and credentials are never supplied here.
+    /// Rebinds a principal to its selected profile.
     pub fn set_delegation_worker_profile(
         &self,
         id: &str,
@@ -900,8 +886,7 @@ impl Store {
         super::require_row(n, id)
     }
 
-    /// Updates a worker's delegation status (one of the 6 codes), its reason and its paths (a
-    /// JSON array of at most 16 relative paths).
+    /// Updates a worker's delegation status.
     pub fn set_delegation_worker_status(
         &self,
         id: &str,
@@ -919,8 +904,7 @@ impl Store {
         super::require_row(n, id)
     }
 
-    /// Inserts a run. A second active run of the same worker is refused by
-    /// `delegation_runs_one_active` (a constraint error).
+    /// Inserts a run.
     pub fn insert_delegation_run(&self, run: &RunRow) -> Result<()> {
         self.conn.execute(
             &format!(
@@ -955,10 +939,7 @@ impl Store {
             .optional()?)
     }
 
-    /// The run named by `worker`'s newest event stored in `thread` whose run row still exists,
-    /// leaving out images (one may be stored once a later run began). Walks
-    /// `delegation_event_links_worker` newest first, so it usually reads one row, never the
-    /// whole transcript.
+    /// The run named by `worker`'s newest event stored in `thread` whose run row still exists.
     pub fn last_delegation_run_in(&self, worker: &str, thread: &str) -> Result<Option<RunRow>> {
         let mut stmt = self.conn.prepare_cached(
             "SELECT l.run_id, e.envelope_json FROM delegation_event_links l
@@ -988,9 +969,7 @@ impl Store {
         Ok(None)
     }
 
-    /// `worker`'s links to events stored in `thread` up to `through`, by event: its process
-    /// generation and run there. One walk down `delegation_event_links_worker`, in place of a
-    /// query per event.
+    /// `worker`'s links to events stored in `thread` up to `through`, by event.
     pub fn delegation_links_in(
         &self,
         worker: &str,
@@ -1008,7 +987,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
-    /// The worker's active run ([`ACTIVE_RUN_STATES`]), if any.
+    /// The worker's active run.
     pub fn active_delegation_run(&self, worker: &str) -> Result<Option<RunRow>> {
         Ok(self
             .conn
@@ -1023,7 +1002,7 @@ impl Store {
             .optional()?)
     }
 
-    /// Moves a run to `state`. A terminal run never changes again (trigger).
+    /// Moves a run to `state`.
     pub fn set_delegation_run_state(
         &self,
         id: &str,
@@ -1051,9 +1030,7 @@ impl Store {
         super::require_row(n, id)
     }
 
-    /// Ends run `id` as `state` with `reason`, unless it is missing or already ended
-    /// ([`RunRow::settled`]), so whichever ending comes first wins. Returns whether it ended it
-    /// here. Run it inside the caller's transaction so the check and the write are one step.
+    /// Ends run `id` as `state` with `reason`.
     pub fn end_delegation_run_if_open(
         &self,
         id: &str,
@@ -1068,8 +1045,7 @@ impl Store {
         Ok(true)
     }
 
-    /// Inserts an accepted operation. The same (principal, kind, key) twice is a constraint error:
-    /// look it up first with [`Store::delegation_operation_by_key`].
+    /// Inserts an accepted operation.
     pub fn insert_delegation_operation(&self, op: &OperationRow) -> Result<()> {
         known::<OperationKind>("operation kind", &op.kind)?;
         self.conn.execute(
@@ -1129,9 +1105,7 @@ impl Store {
             .optional()?)
     }
 
-    /// Records a dispatch fact. The receipt and request are frozen (trigger); only the dispatch
-    /// state, the error of a `failed` operation and a not-yet-set run may change. Any state but
-    /// `accepted` drops a carried epoch in the same statement (the schema refuses one there).
+    /// Records a dispatch fact.
     pub fn set_delegation_dispatch_state(
         &self,
         id: &str,
@@ -1151,8 +1125,7 @@ impl Store {
         super::require_row(n, id)
     }
 
-    /// Carries an accepted operation to `epoch`, the one a revocation that did not cover it moved
-    /// its tree to. Refused by the schema unless the operation is `accepted`.
+    /// Carries an accepted operation to `epoch`.
     pub fn set_delegation_carried_epoch(&self, id: &str, epoch: i64) -> Result<()> {
         let n = self.conn.execute(
             "UPDATE delegation_operations SET carried_epoch = ?2 WHERE id = ?1",
@@ -1161,8 +1134,7 @@ impl Store {
         super::require_row(n, id)
     }
 
-    /// The epoch an operation holds now: the one it was carried to while accepted, else the one
-    /// it was accepted under. `None` when there is no such operation.
+    /// The epoch an operation holds now.
     pub fn delegation_operation_epoch(&self, id: &str) -> Result<Option<i64>> {
         Ok(self
             .conn
@@ -1219,8 +1191,7 @@ impl Store {
             .optional()?)
     }
 
-    /// Records a delivery fact: the new state, and the run consumption was observed in (set once;
-    /// a different run later is refused by the trigger).
+    /// Records a delivery fact.
     pub fn set_delegation_message_delivery(
         &self,
         id: &str,
@@ -1242,7 +1213,7 @@ impl Store {
         super::require_row(n, id)
     }
 
-    /// Marks a message presented to its recipient (the first time only); whether this call did.
+    /// Marks a message presented to its recipient.
     pub fn mark_delegation_message_presented(&self, id: &str, at: i64) -> Result<bool> {
         let n = self.conn.execute(
             "UPDATE delegation_messages SET presented_at = ?2, updated_at = ?2
@@ -1252,8 +1223,7 @@ impl Store {
         Ok(n == 1)
     }
 
-    /// Last committed transcript event, for a replay/live subscription fence. The caller must
-    /// read behind the writer's barrier; new events have strictly greater sequence numbers.
+    /// Last committed transcript event, for a replay/live subscription fence.
     pub fn delegation_event_high_water(&self) -> Result<i64> {
         Ok(self
             .conn
@@ -1387,8 +1357,7 @@ mod tests {
         }
     }
 
-    /// A store with a root (`ro`, thread `root_thread`) and one supervised child `w_child` backed
-    /// by `child_thread`.
+    /// A store with a root.
     struct Tree {
         s: Store,
         root_thread: String,
@@ -1866,8 +1835,7 @@ mod tests {
             .any(|l| l.process_generation == 8));
     }
 
-    /// The last run is the newest linked event's in the worker's own thread, skipping images
-    /// and links whose run is gone, and is read without walking the transcript.
+    /// Checks that the last run is read from the newest link that names one.
     #[test]
     fn the_last_run_is_read_from_the_newest_link_that_names_one() {
         let Tree {
@@ -2040,8 +2008,7 @@ mod tests {
         assert!(s.delete_thread(&root_thread).is_err());
     }
 
-    /// A worker's hidden backing thread is never offered for comparison: not as a fork of a
-    /// visible thread, not as the source of one, not as a sibling.
+    /// Checks that a hidden child thread is not offered for comparison.
     #[test]
     fn a_hidden_child_thread_is_never_offered_for_comparison() {
         use agent_core::fork_compare::{ForkLink, Relation};

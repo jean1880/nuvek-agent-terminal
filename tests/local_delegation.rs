@@ -34,8 +34,7 @@ fn tree_text(dir: &Path) -> String {
     out
 }
 
-/// The runner is not dumpable: a command it runs cannot read its environment (where the model
-/// server's key was given) nor its memory, and neither can any other process of this user.
+/// The runner is not dumpable.
 #[test]
 fn a_command_cannot_read_the_runners_environment_or_memory() {
     if unsafe { libc::geteuid() } == 0 {

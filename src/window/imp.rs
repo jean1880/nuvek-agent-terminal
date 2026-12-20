@@ -747,19 +747,22 @@ fn own_title(dir: &std::path::Path) -> String {
     format!("{name} · this thread's folder")
 }
 
-/// The session's worktrees other than `own`, each with its worker lease's base commit if any.
+/// The session's worktrees other than `own`, each with its worker lease's base commit if any, and whether the list may be incomplete.
 async fn session_others(
     thread: String,
     own: std::path::PathBuf,
-) -> Vec<(
-    agent_core::session_worktrees::SessionWorktree,
-    Option<String>,
-)> {
+) -> (
+    Vec<(
+        agent_core::session_worktrees::SessionWorktree,
+        Option<String>,
+    )>,
+    bool,
+) {
     use agent_core::session_worktrees::Source;
     let Some(Ok(inputs)) =
         threads::store_job(move |s| s.session_worktree_inputs(&thread, 2000)).await
     else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let found = gtk4::gio::spawn_blocking(move || {
         let own_top = agent_kit::git::discover(&own)
@@ -768,7 +771,8 @@ async fn session_others(
             .map(|r| r.toplevel)
             .unwrap_or_else(|| own.clone());
         let set = agent_kit::session_worktrees::resolve(&own, &inputs);
-        set.list
+        let others = set
+            .list
             .into_iter()
             .filter(|w| !w.sources.contains(&Source::Own) && w.path != own_top)
             .map(|w| {
@@ -778,7 +782,8 @@ async fn session_others(
                 });
                 (w, lease)
             })
-            .collect()
+            .collect();
+        (others, set.incomplete)
     })
     .await;
     found.unwrap_or_default()
@@ -7458,7 +7463,7 @@ impl AgentTerminalWindow {
             if let (Some(thread), Some(diffs)) = (session_thread, diffs) {
                 let child = page.child();
                 glib::MainContext::default().spawn_local(async move {
-                    let found = session_others(thread, dir.into()).await;
+                    let (found, _) = session_others(thread, dir.into()).await;
                     note_session_worktrees(&diffs, &found, child);
                 });
             }
@@ -7532,7 +7537,7 @@ impl AgentTerminalWindow {
             let (Some(thread), Some(diffs)) = (session_thread, diffs) else {
                 return;
             };
-            let found = session_others(thread, repo_dir.clone()).await;
+            let (found, incomplete) = session_others(thread, repo_dir.clone()).await;
             note_session_worktrees(&diffs, &found, page.child());
             let others: Vec<_> = found
                 .into_iter()
@@ -7547,7 +7552,11 @@ impl AgentTerminalWindow {
             } else {
                 blocking_or(move || diff_others(&repo_dir, others, base), Vec::new()).await
             };
-            panel.show_others(generation, sections);
+            panel.show_others(
+                generation,
+                sections,
+                incomplete.then_some(super::diff_panel::INCOMPLETE_WORDS),
+            );
         });
     }
 

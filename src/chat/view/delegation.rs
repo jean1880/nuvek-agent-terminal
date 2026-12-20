@@ -2637,10 +2637,11 @@ pub(crate) mod tests {
                 .filter(|w| w.has_css_class("gallery-context"))
                 .filter_map(|w| w.downcast::<gtk4::Button>().ok())
                 .collect();
+            // The grid recycles its tiles, so their order in the widget tree is not the page's:
+            // sort by where each is drawn, row by row.
             links.sort_by_key(|b| {
-                b.ancestor(gtk4::FlowBoxChild::static_type())
-                    .and_downcast::<gtk4::FlowBoxChild>()
-                    .map_or(-1, |c| c.index())
+                b.compute_point(&gallery, &gtk4::graphene::Point::new(0.0, 0.0))
+                    .map_or((i32::MAX, i32::MAX), |p| (p.y() as i32, p.x() as i32))
             });
             links
         };

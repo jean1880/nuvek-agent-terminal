@@ -844,10 +844,30 @@ fn diff_others(
                 title: agent_core::session_worktrees::label(&worktree, own),
                 detail,
                 outcome: agent_kit::git::worktree_diff(&worktree.path, base, baseline.as_deref()),
+                merge: section_merge(&worktree.path),
                 path: worktree.path,
             }
         })
         .collect()
+}
+
+/// Where the linked worktree at `path` merges back: its branch into the branch its main checkout has out. `None` for a main checkout, a detached HEAD on either side, or the same branch; blocking.
+fn section_merge(path: &std::path::Path) -> Option<super::diff_panel::SectionMerge> {
+    let top = agent_kit::git::discover(path).ok().flatten()?.toplevel;
+    let main = crate::worktree::main_toplevel(&top).ok()?;
+    let same = |a: &std::path::Path, b: &std::path::Path| {
+        a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    };
+    if same(&main, &top) {
+        return None;
+    }
+    let branch = crate::worktree::current_branch(&top)?;
+    let base = crate::worktree::current_branch(&main)?;
+    (branch != base).then_some(super::diff_panel::SectionMerge {
+        branch,
+        base,
+        main_toplevel: main,
+    })
 }
 
 /// Adds each other worktree's count since its baseline to the own folder's, `None` when any count is unknown; blocking.
@@ -7243,6 +7263,13 @@ impl AgentTerminalWindow {
             }
         });
 
+        let root = panel.root.clone();
+        panel.connect_section_merge(move |ask| {
+            if let Some(obj) = window_of(&root) {
+                obj.imp().merge_section_from_panel(&root, ask);
+            }
+        });
+
         // Before a review is composed, each comment's lines are looked for in the working file,
         // off the main thread: only files inside the thread's folder, against the panel's repo for
         // diff-panel comments and the thread's folder/repo for file-change-card comments.
@@ -8007,9 +8034,13 @@ impl AgentTerminalWindow {
             self.show_toast(crate::diff_tool::NO_TOOL_HINT);
             return;
         };
-        let Some(dir) = self.tab_by_panel(panel_root, TabState::repo_dir) else {
+        let Some(own) = self.tab_by_panel(panel_root, TabState::repo_dir) else {
             return;
         };
+        let dir = file
+            .worktree
+            .as_ref()
+            .map_or(own, |w| w.to_string_lossy().into_owned());
         let new_side = match file.to_checkpoint {
             Some(rev) => crate::diff_tool::NewSide::Rev(rev),
             None => crate::diff_tool::NewSide::Working,
@@ -8041,11 +8072,15 @@ impl AgentTerminalWindow {
         if self.refuse_remote_panel(panel_root) {
             return;
         }
-        let Some((folder, repo, parent)) = self.tab_by_panel(panel_root, |t| {
+        let Some((folder, own, parent)) = self.tab_by_panel(panel_root, |t| {
             (t.dir.clone(), t.repo_dir(), t.diff_panel.dialog_parent())
         }) else {
             return;
         };
+        let repo = file
+            .worktree
+            .as_ref()
+            .map_or(own, |w| w.to_string_lossy().into_owned());
         let obj = self.obj().downgrade();
         glib::MainContext::default().spawn_local(async move {
             let top = blocking_or(

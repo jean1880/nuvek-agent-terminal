@@ -14,7 +14,7 @@
 //!   own edit (labelled so) rather than a checkpoint diff.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::Duration;
@@ -97,6 +97,53 @@ impl BaseSlot {
 
 type Toast = Rc<dyn Fn(&str)>;
 
+/// How many worktree baselines are taken at once.
+const WORKTREE_BASES_AT_ONCE: usize = 4;
+
+/// Worktrees waiting for a baseline, started at most a bounded number at a time.
+#[derive(Debug)]
+struct BaselineQueue {
+    waiting: VecDeque<PathBuf>,
+    running: usize,
+    limit: usize,
+}
+
+impl BaselineQueue {
+    /// An empty queue running at most `limit` at once.
+    fn new(limit: usize) -> Self {
+        Self {
+            waiting: VecDeque::new(),
+            running: 0,
+            limit: limit.max(1),
+        }
+    }
+
+    /// Queues `path` and returns those that may start now.
+    fn push(&mut self, path: PathBuf) -> Vec<PathBuf> {
+        self.waiting.push_back(path);
+        self.startable()
+    }
+
+    /// Marks one baseline finished and returns those that may start now.
+    fn finished(&mut self) -> Vec<PathBuf> {
+        self.running = self.running.saturating_sub(1);
+        self.startable()
+    }
+
+    /// Takes waiting paths while there is room, counting them as running.
+    fn startable(&mut self) -> Vec<PathBuf> {
+        let mut start = Vec::new();
+        while self.running < self.limit {
+            let Some(path) = self.waiting.pop_front() else {
+                break;
+            };
+            self.running += 1;
+            start.push(path);
+        }
+        start
+    }
+}
+
 /// The diff plumbing of one thread.
 pub(super) struct ThreadDiffs {
     dir: String,
@@ -108,6 +155,10 @@ pub(super) struct ThreadDiffs {
     /// The session's baseline: the first turn's that could be taken. Never a checkpoint, so
     /// none taken, skipped or pruned moves it.
     session: RefCell<Option<Rc<BaseSlot>>>,
+    /// Each other worktree the session touched, with the baseline first taken for it.
+    worktree_bases: RefCell<HashMap<PathBuf, Rc<BaseSlot>>>,
+    /// Worktrees whose baseline is still to be taken.
+    worktree_queue: RefCell<BaselineQueue>,
     in_turn: Cell<bool>,
     toast: Toast,
     /// Itself, so the async halves of the [`DiffSource`] methods can keep it alive.
@@ -129,6 +180,8 @@ impl ThreadDiffs {
             bases: RefCell::default(),
             current: RefCell::default(),
             session: RefCell::default(),
+            worktree_bases: RefCell::default(),
+            worktree_queue: RefCell::new(BaselineQueue::new(WORKTREE_BASES_AT_ONCE)),
             in_turn: Cell::new(false),
             toast,
             remote: agent_core::remote::is_remote_cwd(dir),
@@ -217,6 +270,86 @@ impl ThreadDiffs {
             Some(base) => crate::diff::SessionStart::At(base.rev),
             None => crate::diff::SessionStart::NotStarted,
         }
+    }
+
+    /// Records a baseline for each worktree not yet known: a lease's base commit at once, otherwise a snapshot taken off the main thread.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn note_worktrees(&self, worktrees: Vec<(PathBuf, Option<String>)>) {
+        if self.remote {
+            return;
+        }
+        let mut start = Vec::new();
+        let mut seen = HashSet::new();
+        for (toplevel, commit) in worktrees {
+            if !seen.insert(toplevel.clone())
+                || self.worktree_bases.borrow().contains_key(&toplevel)
+            {
+                continue;
+            }
+            let slot = Rc::new(BaseSlot::default());
+            if let Some(rev) = commit {
+                *slot.state.borrow_mut() = BaseState::Ready(TurnBase {
+                    toplevel: toplevel.clone(),
+                    rev,
+                });
+                self.worktree_bases.borrow_mut().insert(toplevel, slot);
+            } else {
+                self.worktree_bases
+                    .borrow_mut()
+                    .insert(toplevel.clone(), slot);
+                start.extend(self.worktree_queue.borrow_mut().push(toplevel));
+            }
+        }
+        for toplevel in start {
+            self.take_worktree_base(toplevel);
+        }
+    }
+
+    /// Takes one worktree's baseline off the main thread, then starts the next one waiting.
+    fn take_worktree_base(&self, toplevel: PathBuf) {
+        let Some(me) = self.me.upgrade() else { return };
+        glib::MainContext::default().spawn_local(async move {
+            let dir = toplevel.clone();
+            let taken =
+                gtk4::gio::spawn_blocking(move || agent_kit::git::take_worktree_baseline(&dir))
+                    .await;
+            let state = match taken {
+                Ok(Ok(Some(rev))) => BaseState::Ready(TurnBase {
+                    toplevel: toplevel.clone(),
+                    rev,
+                }),
+                Ok(Ok(None)) | Err(_) => BaseState::Unavailable,
+                Ok(Err(why)) => {
+                    warn!("could not record {}'s state: {why}", toplevel.display());
+                    BaseState::Unavailable
+                }
+            };
+            if let Some(slot) = me.worktree_bases.borrow().get(&toplevel) {
+                *slot.state.borrow_mut() = state;
+            }
+            let next = me.worktree_queue.borrow_mut().finished();
+            for toplevel in next {
+                me.take_worktree_base(toplevel);
+            }
+        });
+    }
+
+    /// The baseline recorded for the worktree at `toplevel`, once it is ready.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn worktree_start(&self, toplevel: &Path) -> Option<String> {
+        self.worktree_bases
+            .borrow()
+            .get(toplevel)
+            .and_then(|slot| slot.ready())
+            .map(|base| base.rev)
+    }
+
+    /// Every worktree noted so far, whether or not its baseline is ready.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) fn known_worktrees(&self) -> Vec<PathBuf> {
+        let mut known: Vec<PathBuf> = self.worktree_bases.borrow().keys().cloned().collect();
+        known.sort();
+        known
     }
 
     /// The item's baseline, once it is known (waits for one still being taken).
@@ -459,6 +592,54 @@ mod tests {
             toasts.borrow().as_slice(),
             [agent_core::remote::NOT_ON_REMOTE]
         );
+    }
+
+    #[test]
+    fn the_baseline_queue_runs_at_most_its_limit_and_starts_the_next_as_one_ends() {
+        let mut queue = BaselineQueue::new(2);
+        let p = |n: &str| PathBuf::from(format!("/w/{n}"));
+        assert_eq!(queue.push(p("a")), vec![p("a")]);
+        assert_eq!(queue.push(p("b")), vec![p("b")]);
+        assert!(queue.push(p("c")).is_empty());
+        assert!(queue.push(p("d")).is_empty());
+        assert_eq!(queue.finished(), vec![p("c")]);
+        assert_eq!(queue.finished(), vec![p("d")]);
+        assert!(queue.finished().is_empty());
+        assert!(queue.finished().is_empty());
+        assert_eq!(queue.running, 0);
+        assert_eq!(queue.push(p("e")), vec![p("e")]);
+        assert_eq!(BaselineQueue::new(0).limit, 1);
+    }
+
+    #[test]
+    fn a_lease_base_is_ready_at_once_and_a_worktree_is_never_rebaselined() {
+        let d = diffs();
+        let lease = PathBuf::from("/w/lease");
+        d.note_worktrees(vec![(lease.clone(), Some("abc123".into()))]);
+        assert_eq!(d.worktree_start(&lease).as_deref(), Some("abc123"));
+        d.note_worktrees(vec![(lease.clone(), Some("def456".into()))]);
+        d.turn_started(true);
+        d.turn_ended();
+        assert_eq!(d.worktree_start(&lease).as_deref(), Some("abc123"));
+        assert_eq!(d.known_worktrees(), vec![lease.clone()]);
+        assert_eq!(d.worktree_start(Path::new("/w/unknown")), None);
+    }
+
+    #[test]
+    fn worktree_baselines_queue_beyond_the_limit_and_a_remote_thread_notes_none() {
+        let d = diffs();
+        let paths: Vec<PathBuf> = (0..6).map(|n| PathBuf::from(format!("/w/{n}"))).collect();
+        let mut noted: Vec<_> = paths.iter().map(|p| (p.clone(), None)).collect();
+        noted.push((paths[0].clone(), None));
+        d.note_worktrees(noted);
+        assert_eq!(d.known_worktrees(), paths);
+        assert_eq!(d.worktree_queue.borrow().running, WORKTREE_BASES_AT_ONCE);
+        assert_eq!(d.worktree_queue.borrow().waiting.len(), 2);
+        assert!(paths.iter().all(|p| d.worktree_start(p).is_none()));
+
+        let remote = ThreadDiffs::new("ssh://box/repo", 1, "test", Rc::new(|_| {}));
+        remote.note_worktrees(vec![(PathBuf::from("/w/x"), Some("abc".into()))]);
+        assert!(remote.known_worktrees().is_empty());
     }
 
     #[test]

@@ -44,7 +44,7 @@ use super::delegation::{
 use super::spend::turn_usage;
 use super::{Result, Store, StoreError};
 
-/// A contract refusal: committed as far as it records anything, and returned to the caller.
+/// A contract refusal.
 pub type Verdict<T> = std::result::Result<T, ToolError>;
 
 pub const MAX_EVENT_SUMMARY_BYTES: usize = 2 * 1024;
@@ -60,7 +60,7 @@ pub enum DurableOutcome<T> {
 }
 
 impl<T> DurableOutcome<T> {
-    /// Classifies a `durable_call` answer (the receiver's `recv()`).
+    /// Classifies a `durable_call` answer.
     pub fn from_answer(answer: std::result::Result<Result<T>, std::sync::mpsc::RecvError>) -> Self {
         match answer {
             Ok(Ok(value)) => DurableOutcome::Committed(value),
@@ -83,7 +83,7 @@ fn name_of<T: Serialize>(v: &T) -> String {
     agent_core::serde_name::name_of(v).unwrap_or_else(|| "unknown".to_owned())
 }
 
-/// A stored enum value read back; a value this build cannot read is an error, never a guess.
+/// A stored enum value read back.
 fn parse_name<T: DeserializeOwned>(what: &str, s: &str) -> Result<T> {
     agent_core::serde_name::parse_strict(s)
         .map_err(|_| StoreError::Failed(format!("stored {what} `{s}` is not one this build knows")))
@@ -97,7 +97,7 @@ fn parse_id<T>(
     parse(s).map_err(|e| StoreError::Failed(format!("stored {what} `{s}` is not a handle: {e}")))
 }
 
-/// A stored worker id read back as a handle; a malformed one is an error, never a guess.
+/// A stored worker id read back as a handle.
 pub fn worker_id(s: &str) -> Result<WorkerId> {
     parse_id("worker", s, WorkerId::parse)
 }
@@ -122,8 +122,7 @@ fn rfc3339_ms(ms: i64) -> String {
     agent_core::quota::epoch_to_rfc3339(ms.div_euclid(1000))
 }
 
-/// The idempotency key and expected epoch of a mutating request: spawn, send, cancel, close,
-/// and a read that acknowledges with a key. `None` for anything else.
+/// The idempotency key and expected epoch of a mutating request.
 pub fn key_and_epoch(req: &ToolRequest) -> Option<(&IdempotencyKey, Option<u64>)> {
     match req {
         ToolRequest::Spawn(r) => Some((&r.idempotency_key, r.expected_authority_epoch)),
@@ -146,8 +145,7 @@ fn u64_of(v: i64) -> u64 {
     u64::try_from(v).unwrap_or(0)
 }
 
-/// An operation row read back typed, for the idempotency check. A stored value this build cannot
-/// read is an error, never a guess.
+/// An operation row read back typed, for the idempotency check.
 pub fn stored_operation(row: &OperationRow) -> Result<StoredOperation> {
     Ok(StoredOperation {
         id: operation_id(&row.id)?,
@@ -193,7 +191,7 @@ pub struct SpawnPlan {
     pub process_generation: u64,
 }
 
-/// What a send records at acceptance (the plan from `mailbox::plan_delivery`).
+/// What a send records at acceptance.
 #[derive(Debug, Clone)]
 pub struct SendPlan {
     pub initial: DeliveryState,
@@ -239,7 +237,7 @@ pub enum Accepted {
     Replay(ReplayOutcome),
 }
 
-/// A reserved dispatch: exactly what to dispatch, from the store.
+/// A reserved dispatch.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Reserved {
     pub operation: StoredOperation,
@@ -257,7 +255,7 @@ pub enum DispatchFact {
     Unknown,
 }
 
-/// One link of a published event: event `seq` concerns `worker`.
+/// One link of a published event.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinkSpec {
     pub worker: WorkerId,
@@ -366,7 +364,7 @@ pub enum AckResult {
     Replay(ReplayOutcome),
 }
 
-/// What startup reconciliation changed. Nothing in it is ever retried automatically.
+/// What startup reconciliation changed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Reconciled {
     pub abnormal: bool,
@@ -386,7 +384,7 @@ enum Front {
     Done(Verdict<ReplayOutcome>),
 }
 
-/// One of an event's links as a page unit reads it: with its worker's depth.
+/// One of an event's links as a page unit reads it.
 struct UnitLink {
     worker_id: String,
     run_id: Option<String>,
@@ -395,8 +393,7 @@ struct UnitLink {
 }
 
 impl Store {
-    /// The operation `principal_worker` stored under an idempotency key for `kind`, across all
-    /// epochs, read back typed ([`stored_operation`]).
+    /// Returns the operation stored under an idempotency key for `kind`, read back typed.
     pub fn delegation_stored_operation_by_key(
         &self,
         principal_worker: &str,
@@ -408,7 +405,7 @@ impl Store {
             .transpose()
     }
 
-    /// A fresh random handle suffix (24 hex digits): no table, no lock.
+    /// A fresh random handle suffix.
     fn handle_suffix(&self) -> Result<String> {
         Ok(self
             .conn
@@ -453,7 +450,7 @@ impl Store {
         self.delegation_root(&row.root_id)
     }
 
-    /// The thread a worker's events are stored in: its hidden backing thread, else the root's.
+    /// The thread a worker's events are stored in.
     fn event_thread(&self, w: &WorkerRow) -> Result<String> {
         match &w.backing_thread_id {
             Some(t) => Ok(t.clone()),
@@ -479,8 +476,7 @@ impl Store {
         out.iter().map(|s| worker_id(s)).collect()
     }
 
-    /// Creates a root and its root worker through the checked insert
-    /// ([`Store::insert_delegation_root`]): the pair commits together or fails alone.
+    /// Creates a root and its root worker through the checked insert.
     pub fn create_delegation_root(&self, r: &NewRoot) -> Result<RootHandle> {
         if self.is_hidden_child_thread(&r.thread)? {
             return Err(StoreError::Failed(
@@ -582,12 +578,7 @@ impl Store {
         }
     }
 
-    /// The persisted epoch, the capacity counters and
-    /// idempotency are checked; then the operation (canonical scrubbed request, frozen
-    /// resolution, the receipt stored as its serialised JSON exactly as returned), the worker,
-    /// message or run reservation, and the audit event with its links are inserted together.
-    ///
-    /// A replay uses the stored dispatch state.
+    /// The persisted epoch, the capacity counters and idempotency are checked.
     pub fn accept_delegation(&self, a: &Accept) -> Result<Verdict<Accepted>> {
         self.atomically(|s| s.accept_in_txn(a))
     }
@@ -1095,8 +1086,7 @@ impl Store {
         }))
     }
 
-    /// Inserts a message and its `DelegatedMessage` event (in the child's thread), linked to the
-    /// sender and the recipient, in the caller's transaction.
+    /// Inserts a message and its `DelegatedMessage` event.
     fn insert_message_and_event(
         &self,
         row: &MessageRow,
@@ -1180,8 +1170,7 @@ impl Store {
         )
     }
 
-    /// One message transition, through `delivery_step`; `false` (and nothing changed) when it is
-    /// not a legal step from the message's current state.
+    /// One message transition, through `delivery_step`.
     fn try_step_message(
         &self,
         m: &str,
@@ -1200,8 +1189,7 @@ impl Store {
         Ok(true)
     }
 
-    /// Whether `m` is a delivery dispatched to a worker (parent→child or peer), as opposed to
-    /// child→parent mailbox data.
+    /// Whether `m` is a delivery dispatched to a worker.
     fn is_dispatched_delivery(&self, m: &str) -> Result<bool> {
         Ok(self.conn.query_row(
             "SELECT EXISTS (SELECT 1 FROM delegation_messages m
@@ -1213,8 +1201,7 @@ impl Store {
         )?)
     }
 
-    /// The epoch an accepted operation holds now: the one a revocation that did not cover it
-    /// carried it to, else the one it was accepted under.
+    /// The epoch an accepted operation holds now.
     fn operation_epoch(&self, row: &OperationRow) -> Result<i64> {
         self.delegation_operation_epoch(&row.id)?
             .ok_or_else(|| StoreError::NotFound(row.id.clone()))
@@ -1228,8 +1215,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
     }
 
-    /// Fails a not-yet-reserved operation with `error`: its queued message is cancelled, and a
-    /// reserved run (and the starting worker of a spawn) fails with it.
+    /// Fails a not-yet-reserved operation with `error`.
     fn invalidate_operation(
         &self,
         row: &OperationRow,
@@ -1239,8 +1225,7 @@ impl Store {
         self.end_undispatched(row, error, DeliveryState::Cancelled, now)
     }
 
-    /// [`Self::invalidate_operation`], its queued parent→child message moving to `message`
-    /// (`cancelled` by a revocation, `failed` when it was abandoned).
+    /// [`Self::invalidate_operation`], its queued parent→child message moving to `message`.
     fn end_undispatched(
         &self,
         row: &OperationRow,
@@ -1286,10 +1271,7 @@ impl Store {
         Ok(cancelled)
     }
 
-    /// Reserves the dispatch of an accepted operation, after rechecking
-    /// the persisted epoch and the target. A stale epoch or a closed target fails the operation
-    /// (committed) and is returned as the refusal. After this commits, recovery is conservative:
-    /// a restart makes it `unknown`, never re-dispatched.
+    /// Reserves the dispatch of an accepted operation.
     pub fn reserve_delegation_dispatch(&self, op: &OperationId) -> Result<Verdict<Reserved>> {
         self.atomically(|s| s.reserve_in_txn(op))
     }
@@ -1343,10 +1325,7 @@ impl Store {
         }))
     }
 
-    /// [`Store::record_delegation_dispatch`], unless the operation's dispatch state already is
-    /// the one `fact` leads to (`submitted`, `confirmed`, `unknown` or `failed`): a fact already
-    /// recorded is not recorded again. Returns whether it recorded it. One unit, so it may run
-    /// inside the caller's [`Store::atomically`].
+    /// [`Store::record_delegation_dispatch`].
     pub fn record_delegation_dispatch_once(
         &self,
         op: &OperationId,
@@ -1369,9 +1348,7 @@ impl Store {
         })
     }
 
-    /// Records an observed dispatch fact. A send's message follows
-    /// (`submitted`, `failed`, `unknown`) where `delivery_step` allows; a spawn's reserved run
-    /// fails or becomes `unknown` with it. Never translates a pipe write into "consumed".
+    /// Records an observed dispatch fact.
     pub fn record_delegation_dispatch(
         &self,
         op: &OperationId,
@@ -1437,9 +1414,7 @@ impl Store {
         })
     }
 
-    /// Records a delivery fact for a message through `delivery_step`. `misdelivered` needs the
-    /// run it was observed in, which must differ from the run it targeted; `provider_confirmed`
-    /// of a targeted message must be in that run (else it is `misdelivered`).
+    /// Records a delivery fact for a message through `delivery_step`.
     pub fn record_delegation_delivery(
         &self,
         m: &MessageId,
@@ -1483,18 +1458,7 @@ impl Store {
         })
     }
 
-    /// An `auto` parent→child message whose steer the recipient's run refused after it was
-    /// written (`submitted`), or that was reserved for a run that ended before it could be
-    /// written (`dispatch_reserved`), waits for the recipient's next turn again
-    /// (`queued_next_turn`), and its operation is `accepted` again, in the same transaction: from
-    /// here it is any accepted send, so its next dispatch is reserved with every check (the
-    /// epoch, a closed target), and a revocation or a restart fails it like any other. Its epoch
-    /// is the root's current one (it was current, being in flight). The only way back from
-    /// `submitted` or `dispatch_reserved`, for either
-    /// (`mailbox::requeue_refused_steer`, `operation::requeue_refused_steer`); any other message,
-    /// or one in any other state, is refused and nothing changes. The run it was aimed at stays
-    /// recorded as accepted (a frozen fact), and a confirmation in a later run is its delivery
-    /// ([`Store::record_delegation_delivery`]).
+    /// An `auto` parent to child message whose steer the recipient's run refused.
     pub fn requeue_refused_delegation_steer(&self, m: &MessageId) -> Result<DeliveryState> {
         self.atomically(|s| {
             let row = s
@@ -1526,9 +1490,7 @@ impl Store {
         })
     }
 
-    /// A steer whose answer was overdue (its operation and message `unknown`) was accepted
-    /// after all: the message is delivered, in `run` (a run of its recipient) when named, and
-    /// the operation confirmed, together. Anything not in that state is refused unchanged.
+    /// A steer whose answer was overdue.
     pub fn confirm_late_delegation_steer(&self, m: &MessageId, run: Option<&RunId>) -> Result<()> {
         self.atomically(|s| {
             let row = s
@@ -1562,7 +1524,7 @@ impl Store {
         })
     }
 
-    /// Moves a run on (never out of a terminal state, never back to `reserved`).
+    /// Moves a run on to a later state.
     pub fn advance_delegation_run(
         &self,
         run: &RunId,
@@ -1582,9 +1544,7 @@ impl Store {
         })
     }
 
-    /// The run's terminal state, the worker's state,
-    /// the terminal event with its links, and the parent's mailbox notification (a `report`
-    /// carrying the bounded, scrubbed result) with its own event and links.
+    /// Writes a run's terminal state, the worker's state and the parent's notification.
     pub fn complete_delegation_run(&self, c: &Completion) -> Result<Completed> {
         self.atomically(|s| {
             if !c.state.is_terminal() {
@@ -1673,14 +1633,7 @@ impl Store {
         })
     }
 
-    /// Bumps the root's authority epoch when the event revokes, releases the continuation
-    /// reservation, marks out-of-ceiling workers `restricted` and closes a closed subtree. Within
-    /// the event's scope (`RevocationEffect::scope`: the whole tree for a stop, a restriction or
-    /// a shutdown; the named worker's subtree for a close or an exit) every not-yet-reserved
-    /// operation fails with a reason and every queued parent→child send is cancelled. Outside
-    /// it, accepted operations are carried to the new epoch and queued sends stay queued: closing
-    /// or losing one worker never cancels its siblings' work. The returned effect names the tokens
-    /// to kill and the processes to stop (the caller does that, in memory).
+    /// Bumps the root's authority epoch when an event revokes and closes a closed subtree.
     pub fn revoke_delegation(
         &self,
         root_worker: &WorkerId,
@@ -1845,7 +1798,7 @@ impl Store {
         Ok(out)
     }
 
-    /// The user's next turn after a Stop: the root task is active again.
+    /// The user's next turn after a Stop.
     pub fn resume_delegation_root(&self, root_worker: &WorkerId) -> Result<()> {
         let now = self.now();
         self.conn.execute(
@@ -1856,9 +1809,7 @@ impl Store {
         Ok(())
     }
 
-    /// Appends one authoritative event with **all** of its links, worker and run state updates
-    /// and native aliases in one transaction, and returns its seq only after that commits. A
-    /// root reader can therefore never advance past an event whose membership appears later.
+    /// Appends one authoritative event with all of its links and state updates in one transaction.
     pub fn publish_delegation_event(&self, e: &PublishEvent) -> Result<Published> {
         self.atomically(|s| s.publish_in_txn(e))
     }
@@ -1903,7 +1854,7 @@ impl Store {
         }
     }
 
-    /// `run` exists, belongs to a worker of `root`, and (when given) to `worker` itself.
+    /// Checks that `run` exists and belongs to a worker of `root`.
     fn check_run_of(&self, run: &RunId, worker: Option<&WorkerId>, root: &RootRow) -> Result<()> {
         let Some(row) = self.delegation_run(run.as_str())? else {
             return Err(StoreError::NotFound(run.to_string()));
@@ -2031,10 +1982,7 @@ impl Store {
         })
     }
 
-    /// Historical relinking: the backfilled links and aliases and a
-    /// stream-epoch bump in one transaction, so every cursor issued before it expires
-    /// (`cursor_expired`) instead of silently missing membership behind it. Returns the new
-    /// stream epoch.
+    /// Historical relinking.
     pub fn relink_delegation_history(
         &self,
         root_worker: &WorkerId,
@@ -2097,15 +2045,7 @@ impl Store {
         })
     }
 
-    /// One read or wait page: units in committed seq order, one per seq (a
-    /// message's seq is a message only), selected by agent_core's reservation and measured by its
-    /// settle step, cursor bound to the filter and the stream epoch. Read-only, in one read
-    /// snapshot, so it runs on any connection and never waits on the writer.
-    ///
-    /// `PageOut::presented` lists the messages this page returns to their recipient that were
-    /// never presented before; ACK eligibility needs them marked
-    /// ([`Store::mark_delegation_presented`]), or use
-    /// [`Store::read_and_present_delegation_page`] on the writer to do both at once.
+    /// One read or wait page.
     pub fn read_delegation_page(&self, q: &PageQuery) -> Result<Verdict<PageOut>> {
         let tx = self.scope(rusqlite::TransactionBehavior::Deferred)?;
         let out = self.page_in_txn(q)?;
@@ -2113,8 +2053,7 @@ impl Store {
         Ok(out)
     }
 
-    /// [`Store::read_delegation_page`] and the presentation marks of its messages, in one
-    /// transaction: what the writer runs for a real read or wait.
+    /// Reads a delegation page and the presentation marks of its messages in one transaction.
     pub fn read_and_present_delegation_page(&self, q: &PageQuery) -> Result<Verdict<PageOut>> {
         self.atomically(|s| {
             let mut out = match s.page_in_txn(q)? {
@@ -2126,8 +2065,7 @@ impl Store {
         })
     }
 
-    /// Marks messages presented to `caller` (only those it is the recipient of, the first time
-    /// only); returns the ones this call marked.
+    /// Marks messages presented to `caller`.
     pub fn mark_delegation_presented(
         &self,
         caller: &WorkerId,
@@ -2280,8 +2218,7 @@ impl Store {
         }))
     }
 
-    /// The page's worker summary with its usage, read in the page's own transaction so it
-    /// counts every turn the page can show.
+    /// The page's worker summary with its usage.
     fn snapshot_with_usage(&self, snapshot: &Value) -> Result<Value> {
         let Ok(mut summary) = serde_json::from_value::<WorkerSummary>(snapshot.clone()) else {
             return Ok(snapshot.clone());
@@ -2395,10 +2332,7 @@ impl Store {
         }))
     }
 
-    /// A durable ACK: idempotent on its key (a retry replays the stored outcome and
-    /// never consumes newer messages). Each id is judged alone by `ack_eligible`: an invisible or
-    /// unknown id is `not_found`, one not yet presented is `invalid_argument`
-    /// (`not_presented`), and a rejected id consumes nothing else.
+    /// A durable ACK: idempotent on its key.
     pub fn acknowledge_delegation_messages(&self, a: &AckRequest) -> Result<Verdict<AckResult>> {
         self.atomically(|s| s.ack_in_txn(a))
     }
@@ -2508,17 +2442,12 @@ impl Store {
         Ok(Ok(AckResult::New(receipt)))
     }
 
-    /// Marks a clean shutdown (the last delegation write of a closing app).
+    /// Marks a clean shutdown.
     pub fn mark_delegation_clean_shutdown(&self) -> Result<()> {
         self.set_meta(CLEAN_SHUTDOWN_KEY, "1")
     }
 
-    /// Startup reconciliation, in one transaction, before any delegation work: every
-    /// non-terminal run and every live worker state becomes `unknown`, every reserved or
-    /// submitted operation (`on_restart`) and message becomes `unknown`, continuation
-    /// reservations are released, and after an abnormal restart (no clean-shutdown mark) every
-    /// root gets a new stream epoch, so no old cursor skips a rolled-back tail. Nothing is ever
-    /// retried.
+    /// Startup reconciliation, in one transaction, before any delegation work.
     pub fn reconcile_delegation_after_restart(&self) -> Result<Reconciled> {
         self.atomically(|s| {
             let abnormal = s.meta(CLEAN_SHUTDOWN_KEY)?.is_none();
@@ -2616,9 +2545,7 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<String>>>()?)
     }
 
-    /// Records a supervised child's native session id on its hidden backing thread's provider
-    /// thread, so the native import (which skips a session some thread already holds) never
-    /// lists the child's session as a visible thread. Returns the provider thread.
+    /// Records a supervised child's native session id on its backing thread's provider thread.
     pub fn record_child_native_session(
         &self,
         worker: &WorkerId,
@@ -2654,11 +2581,7 @@ impl Store {
         })
     }
 
-    /// Closes and revokes what deleting `thread` would take away, so the delete can proceed:
-    /// for a root thread a Root Stop (epoch bump) and every descendant closed; for a child's
-    /// backing thread a Close of its subtree. Active runs of those workers end `interrupted`.
-    /// The caller stops their processes first (an observed exit); the store cannot.
-    /// `None` when the thread has no delegation rows.
+    /// Closes and revokes what deleting `thread` would take away.
     pub fn close_and_revoke_for_delete(&self, thread: &str) -> Result<Option<Revoked>> {
         self.atomically(|s| {
             let now = s.now();
@@ -2708,10 +2631,7 @@ impl Store {
         })
     }
 
-    /// A page's candidate seqs after `last`, ascending, at most `limit`: each scope worker's links
-    /// and (with `mailbox_of`) that caller's incoming messages, merged without duplicates. Each
-    /// source is read through its own index in seq order and stops at `limit`, so the work is
-    /// bounded by the scope's size and the limit, never by the history before `last`.
+    /// A page's candidate seqs after `last`, ascending, at most `limit`.
     fn page_seqs(
         &self,
         root: &str,
@@ -2758,15 +2678,7 @@ impl Store {
         id.map(|id| self.worker_row(&worker_id(&id)?)).transpose()
     }
 
-    /// Called by `delete_thread` inside its transaction: refuses while any delegated worker the
-    /// delete would take is live (not closed, or with an active run), else removes that subtree's
-    /// workers (for a root, its root row). Their messages and every reply chained to them go
-    /// first, in one statement; the schema's cascades take the rest they own: runs, their own
-    /// operations, links and aliases, and the links and aliases of the deleted threads' events
-    /// and provider threads with those. An operation of a principal outside the subtree (the
-    /// parent's spawn of it) stays, without its target and run, so its key still replays.
-    /// Returns the other hidden backing threads that go with it, for the caller to delete too (so
-    /// none is left to surface in the sidebar).
+    /// Called by `delete_thread` inside its transaction.
     pub(crate) fn release_delegation_for_delete(&self, thread: &str) -> Result<Vec<String>> {
         let (workers, root_case, root) =
             if let Some(root) = self.delegation_root_of_thread(thread)? {
@@ -2900,8 +2812,7 @@ const PAGE_MAILBOX_SQL: &str = "SELECT event_seq FROM delegation_messages
      ORDER BY event_seq
      LIMIT ?4";
 
-/// A `ToolError` with every string in it scrubbed, recursively (message and nested details,
-/// sensitive keys masked whole), the way stored envelopes are.
+/// A `ToolError` with every string in it scrubbed, recursively.
 fn scrub_tool_error(e: &ToolError) -> Result<ToolError> {
     let v = serde_json::to_value(e)?;
     let mut scrubbed: ToolError = serde_json::from_value(super::scrub_value(None, v))?;
@@ -2910,8 +2821,7 @@ fn scrub_tool_error(e: &ToolError) -> Result<ToolError> {
     Ok(scrubbed)
 }
 
-/// A page event's summary and state: scrubbed, at most [`MAX_EVENT_SUMMARY_BYTES`], never a
-/// token stream.
+/// A page event's summary and state.
 fn event_summary(env: &Envelope) -> (String, Option<StateRef>) {
     let one_line = matches!(
         env.event,
@@ -3014,8 +2924,7 @@ fn event_summary(env: &Envelope) -> (String, Option<StateRef>) {
 
 const MAX_ACTIVITY_SUMMARY_BYTES: usize = 240;
 
-/// `text`'s first non-empty line, cut on a character boundary to `max` bytes with the cut (or
-/// any dropped lines) marked by `…`.
+/// `text`'s first non-empty line, cut on a character boundary to `max` bytes with the cut.
 fn first_line(text: &str, max: usize) -> String {
     const MARK: &str = "…";
     let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
@@ -3028,9 +2937,7 @@ fn first_line(text: &str, max: usize) -> String {
     format!("{room}{MARK}")
 }
 
-/// `text` cut to at most `max` bytes on a character boundary, and never inside a redaction
-/// marker (`****` and up to four characters after it): a cut that would split one drops the
-/// whole marker, so no half of a mask is left to read as something else.
+/// `text` cut to at most `max` bytes on a character boundary.
 fn truncate_whole_marker(text: &str, max: usize) -> &str {
     const OPEN: &str = "****";
     let cut = truncate_bytes(text, max);
@@ -3180,7 +3087,7 @@ mod tests {
         }
     }
 
-    /// A spawned child of `principal` (accepted only).
+    /// A spawned child of `principal`.
     fn spawn(s: &Store, principal: &WorkerId, key: &str) -> AcceptedOp {
         new_op(accept(
             s,
@@ -4726,8 +4633,7 @@ mod tests {
             .is_err());
     }
 
-    /// A resume of a child's native session never surfaces its hidden backing thread: it is
-    /// refused, and no visible duplicate is made.
+    /// A resume of a child's native session.
     #[test]
     fn resuming_a_childs_native_session_is_refused() {
         let f = fx();
@@ -4791,8 +4697,7 @@ mod tests {
         }
     }
 
-    /// A reply chain between the root and `child`, longer than SQLite's limit on nested
-    /// foreign-key actions (1000): deleting it must never depend on a cascade per link.
+    /// A reply chain between the root and `child`, longer than SQLite's foreign-key action limit.
     fn long_reply_chain(f: &Fx, child: &WorkerId) {
         let mut prev: Option<String> = None;
         for i in 0..1100 {
@@ -4831,9 +4736,7 @@ mod tests {
         assert_eq!(left, 0);
     }
 
-    /// Deleting a delegation root folds its own turns and its workers' (their hidden threads go
-    /// with it) into the spending ledger: the workers' under the root's folder, marked delegated,
-    /// with their own profile.
+    /// Deleting a delegation root folds its own turns and its workers'.
     #[test]
     fn a_deleted_root_keeps_its_workers_cost_under_its_folder() {
         use agent_core::event::{Envelope, Event, TurnState};
@@ -5438,8 +5341,7 @@ mod tests {
             .expect("its own run");
     }
 
-    /// VM steps (SQLITE_STMTSTATUS_VM_STEP, the counter `sqlite3_progress_handler` ticks on)
-    /// and full-scan steps of one page's candidate read (`page_seqs`), run to completion.
+    /// The VM steps and full-scan steps of one page's candidate read.
     fn page_cost(
         s: &Store,
         root: &str,

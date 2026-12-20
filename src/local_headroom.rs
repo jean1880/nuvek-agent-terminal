@@ -38,8 +38,6 @@ impl ProbeReading {
     }
 
     /// The headroom this reading shows at `now` against the probe configured now.
-    /// A latest attempt that failed is `unknown` whatever an earlier one read: the server may
-    /// have become busy since, so the older number vouches for nothing (it stays recorded).
     pub fn headroom(&self, now: i64) -> Headroom {
         if self.failed || self.probe.validate().is_err() {
             return Headroom::Unknown;
@@ -67,9 +65,7 @@ pub fn configured<'a>(
         .collect()
 }
 
-/// A probed server's usage at `now`: its headroom, the load it implies (0 while `ok`, 1 while
-/// `low`, null while `unknown`), how old its reading is and whether the last attempt failed. A
-/// reading of another command than `probe`'s counts as none.
+/// A probed server's usage at `now`.
 pub fn usage(probe: &HeadroomProbe, reading: Option<&ProbeReading>, now: i64) -> UsageInfo {
     let reading = reading.filter(|r| r.probe.argv == probe.argv);
     let current = reading.map(|r| ProbeReading {
@@ -101,12 +97,12 @@ thread_local! {
 }
 
 impl LocalHeadroom {
-    /// The app-wide instance (one per main thread).
+    /// The app-wide instance.
     pub fn shared() -> Rc<LocalHeadroom> {
         SHARED.with(Rc::clone)
     }
 
-    /// Calls `f` (on the main thread) after every change. The id disconnects it.
+    /// Calls `f` (on the main thread) after every change.
     pub fn connect_changed(&self, f: impl Fn() + 'static) -> u64 {
         self.listeners.add(f)
     }
@@ -131,8 +127,7 @@ impl LocalHeadroom {
         Some(usage(probe, self.reading(&profile.id).as_ref(), now))
     }
 
-    /// Keeps only the servers in `probes`, taking each one's probe as configured now (a new
-    /// command forgets the old one's reading). Whether anything changed.
+    /// Keeps only the servers in `probes`, taking each one's probe as configured now.
     fn sync(&self, probes: &[(String, HeadroomProbe)]) -> bool {
         let mut readings = self.readings.borrow_mut();
         let before = readings.len();
@@ -154,19 +149,17 @@ impl LocalHeadroom {
         changed
     }
 
-    /// The scan's clock: probes each server whose last reading or attempt is [`ACCOUNT_TTL`] old.
+    /// The scan's clock.
     pub fn refresh_if_due(self: &Rc<Self>, probes: &[(String, HeadroomProbe)], now: i64) {
         self.refresh_older_than(probes, ACCOUNT_TTL, now);
     }
 
-    /// Probes every server not being probed now (a settings change, Scan Now).
+    /// Probes every server not being probed now.
     pub fn refresh(self: &Rc<Self>, probes: &[(String, HeadroomProbe)]) {
         self.start(probes, |_| true);
     }
 
-    /// Probes the servers whose last reading or attempt is at least `floor` seconds old at
-    /// `now` (a failing probe is not restarted by every call). Returns the servers a caller may
-    /// wait for: those started and those already running.
+    /// Probes the servers whose last reading or attempt is at least `floor` seconds old at `now`.
     pub fn refresh_older_than(
         self: &Rc<Self>,
         probes: &[(String, HeadroomProbe)],
@@ -227,8 +220,7 @@ impl LocalHeadroom {
         waiting
     }
 
-    /// A probe of server `id` ended at `now` with `value`. Dropped when the server's command
-    /// changed meanwhile (`argv`, when given, is the command that ran).
+    /// A probe of server `id` ended at `now` with `value`.
     fn finish(&self, id: &str, argv: Option<&[String]>, value: Option<f64>, now: i64) {
         {
             let mut readings = self.readings.borrow_mut();
@@ -253,9 +245,7 @@ impl LocalHeadroom {
         self.listeners.notify();
     }
 
-    /// [`Self::refresh_older_than`], then waits (on the main loop, never blocking it) until each
-    /// probe it may wait for has ended, or `timeout`. A probe still running then is left to
-    /// finish.
+    /// [`Self::refresh_older_than`], then waits.
     pub async fn refresh_and_wait(
         self: &Rc<Self>,
         probes: &[(String, HeadroomProbe)],

@@ -21,7 +21,7 @@ use serde_json::Value;
 
 use crate::agent_proc::{AgentEnv, ExitWatch};
 
-/// A future on the GTK main context (never `Send`).
+/// A future on the GTK main context.
 pub(crate) type LocalFuture<T> = Pin<Box<dyn Future<Output = T>>>;
 
 /// One IPC connection, unique for the app's life.
@@ -40,7 +40,7 @@ pub(crate) enum Role {
 pub(crate) struct RuntimeDir(PathBuf);
 
 impl RuntimeDir {
-    /// Only `rundir::verified()` and tests call this: it asserts the checks were made.
+    /// Only `rundir::verified()` and tests call this.
     pub(crate) fn from_verified(path: PathBuf) -> Self {
         Self(path)
     }
@@ -50,8 +50,7 @@ impl RuntimeDir {
     }
 }
 
-/// What one process start of a session receives. Debug never prints values (agy's env holds the
-/// token).
+/// What one process start of a session receives.
 #[derive(Clone, Default)]
 pub(crate) struct LaunchBinding {
     pub open: Option<DelegationBinding>,
@@ -72,8 +71,7 @@ impl std::fmt::Debug for LaunchBinding {
     }
 }
 
-/// Where a Claude child's inherited MCP servers are read from (off the main thread, inside
-/// `prepare_binding`).
+/// Where a Claude child's inherited MCP servers are read from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InheritMcpSource {
     pub claude_json: Option<PathBuf>,
@@ -82,7 +80,7 @@ pub(crate) struct InheritMcpSource {
     pub repo_root: Option<PathBuf>,
 }
 
-/// Input of `launch::prepare_binding` (blocking; run in `gio::spawn_blocking`).
+/// Input of `launch::prepare_binding`.
 #[derive(Debug, Clone)]
 pub(crate) struct BindingRequest {
     pub driver: Driver,
@@ -101,7 +99,7 @@ pub(crate) struct BindingRequest {
     pub sandboxed: Option<SandboxedCommands>,
 }
 
-/// A fully prepared, immutable binding: token minted, Claude overlay already written.
+/// A fully prepared, immutable binding.
 #[derive(Debug, Clone)]
 pub(crate) struct PreparedBinding {
     pub worker: WorkerId,
@@ -113,8 +111,7 @@ pub(crate) struct PreparedBinding {
     pub notices: Vec<String>,
 }
 
-/// A child profile resolved for launch (from the window's cached detection). `env.unset` already
-/// holds the profile's `clear_env`; the child factory adds `STRIP_ON_SPAWN` to it.
+/// A child profile resolved for launch.
 #[derive(Clone)]
 pub(crate) struct ResolvedChild {
     pub program: String,
@@ -127,13 +124,13 @@ pub(crate) struct ResolvedChild {
     pub local_context: Option<agent_core::local_context::LocalLaunchContext>,
 }
 
-/// The peer of a Unix connection (`SO_PEERCRED` through `gio::Credentials`).
+/// The peer of a Unix connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) struct PeerFacts {
     pub pid: Option<u32>,
 }
 
-/// What the IPC server asks of the supervisor. Every method runs on the main context.
+/// What the IPC server asks of the supervisor.
 pub(crate) trait CallDispatcher {
     fn authenticate(
         &self,
@@ -145,11 +142,11 @@ pub(crate) trait CallDispatcher {
     /// The result of call `id` was written to the connection.
     fn delivered(&self, conn: ConnId, id: u64);
     fn cancel(&self, conn: ConnId, id: u64);
-    /// The connection is gone: release its waits. Accepted mutations carry on.
+    /// The connection is gone.
     fn closed(&self, conn: ConnId);
 }
 
-/// `/proc` facts for L3 and the census. `ipc::peer::RealProc` reads `/proc`; tests inject a fake.
+/// `/proc` facts for L3 and the census.
 pub(crate) trait ProcFacts {
     fn stat(&self, pid: u32) -> Option<String>;
     fn exe_id(&self, pid: u32) -> Option<(u64, u64)>;
@@ -186,14 +183,12 @@ pub(crate) struct LiveAuthority {
     pub root_bypass: bool,
 }
 
-/// Inherited authority, applied before every auto-allow path (Bypass, Accept edits, session and
-/// Always rules).
+/// Inherited authority, applied before every auto-allow path.
 pub(crate) trait ApprovalGate {
     fn judge(&self, tool: &str, input: &Value, cwd: Option<&str>) -> GateVerdict;
-    /// Whether a session or Always rule may match `action` in this child, and whether a card may
-    /// offer to keep one.
+    /// Whether a session or Always rule may match `action` in this child.
     fn rule_may_apply(&self, action: &crate::always_allow::Action, cwd: Option<&str>) -> bool;
-    /// Whether the root thread is in dangerous permissive mode now ([`LiveAuthority::root_bypass`]).
+    /// Whether the root thread is in dangerous permissive mode now.
     fn root_bypass(&self) -> bool {
         false
     }
@@ -219,8 +214,7 @@ pub(crate) enum TurnBoundary<'a> {
     Ended { state: TurnState },
 }
 
-/// Installed in a root or child `ChatSession`. Called on the main thread with no `RefCell` borrow
-/// held.
+/// Installed in a root or child `ChatSession`.
 #[derive(Clone)]
 pub(crate) struct DelegationLaunchFacts {
     pub generation: ProcessGeneration,
@@ -234,43 +228,29 @@ pub(crate) trait DelegationHooks {
     fn before_spawn(&self, _facts: DelegationLaunchFacts) -> LocalFuture<Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
-    /// Immediately before a root prompt can reach its adapter. False holds it unsent while
-    /// the supervisor rebinds; children use their separate typed dispatch boundary.
+    /// Immediately before a root prompt can reach its adapter.
     fn before_root_prompt(&self) -> bool {
         true
     }
-    /// Takes the binding staged for exactly this generation. Never blocks, never does I/O.
-    /// `None`: no token.
+    /// Takes the binding staged for exactly this generation.
     fn binding(&self, driver: Driver, generation: ProcessGeneration) -> Option<LaunchBinding>;
-    /// After a successful spawn: the supervisor keeps `watch` until it reports
-    /// `StopPhase::Exited`.
+    /// After a successful spawn.
     fn process_started(&self, generation: ProcessGeneration, pid: Option<i32>, watch: ExitWatch);
-    /// The binding taken for `generation` will never reach a process: its launch was refused,
-    /// failed to spawn, or was stopped first. No exit will ever be observed for it, so what
-    /// [`Self::binding`] issued (its token, its overlay file) is released now. Never blocks.
+    /// The binding taken for `generation` will.
     fn launch_abandoned(&self, _generation: ProcessGeneration) {}
-    /// The session closed this generation out (`finish_process`, which also runs for a deliberate
-    /// stop). This is NOT an observed exit: kill the token and end runs, but free no process slot
-    /// and unlink nothing.
+    /// The session closed this generation out.
     fn process_stopping(&self, generation: ProcessGeneration);
-    /// The session wants to restart this idle generation (new Local settings). True: the stop is
-    /// a planned rotation (the token ends, nothing is revoked) and the next start rebinds. False
-    /// (the default, and with any delegated work live): the session keeps its process and the
-    /// change waits.
+    /// The session wants to restart this idle generation.
     fn suspending(&self, _generation: ProcessGeneration) -> bool {
         false
     }
-    /// A root has sub-agents alive or work under way that a restart of its process would cut
-    /// (its Local settings then wait). A child never holds one (the default).
+    /// A root has sub-agents alive or work under way that a restart of its process would cut.
     fn holds_restart(&self) -> bool {
         false
     }
-    /// The user stopped the turn from inside the session (an approval card's "Stop turn"), not
-    /// through the window's Stop, which tells the supervisor itself. A root then hears no more
-    /// of its sub-agents' news until the user speaks to it again; a child ignores it (the
-    /// default does nothing). Called with no session borrow held.
+    /// The user stopped the turn from inside the session.
     fn root_stopped(&self) {}
-    /// Every raw provider line, before the adapter. Memory only: never logged, never stored.
+    /// Every raw provider line, before the adapter.
     fn line(&self, generation: ProcessGeneration, line: &str, stderr: bool);
     /// Every adapter envelope before masking and persistence.
     fn observed(&self, generation: ProcessGeneration, env: &Envelope);
@@ -278,8 +258,7 @@ pub(crate) trait DelegationHooks {
     fn mode_changed(&self, effective: Mode);
 }
 
-/// A child's publication boundary; replaces `store.append_event` in `Inner::emit` for that
-/// session.
+/// A child's publication boundary.
 pub(crate) trait ChildPublish {
     fn publish(&self, generation: ProcessGeneration, env: Envelope) -> Option<Envelope>;
     fn persist(&self, thread: &str, provider: Option<&str>, env: &Envelope);
@@ -287,8 +266,7 @@ pub(crate) trait ChildPublish {
     fn scope(&self) -> Option<Scope> {
         None
     }
-    /// [`Self::persist`] for an event that belongs to `scope`, the run it came in, though
-    /// another may have begun since (an image stored off the main thread).
+    /// [`Self::persist`] for an event that belongs to `scope`.
     fn persist_in(&self, _scope: &Scope, thread: &str, provider: Option<&str>, env: &Envelope) {
         self.persist(thread, provider, env);
     }
@@ -328,7 +306,7 @@ pub(crate) enum InputSource {
     },
 }
 
-/// One execution-driving delivery, already reserved durably and checked against the current authority by the caller.
+/// One execution-driving delivery, already reserved and checked.
 #[derive(Debug, Clone)]
 pub(crate) struct DelegatedInput {
     pub operation: OperationId,
@@ -360,12 +338,10 @@ pub(crate) trait WorkerSubscriber {
     fn replayed(&self, env: &ScopedEnvelope) {
         self.scoped(env);
     }
-    /// All of the history has been replayed: what it left open and nothing alive will finish
-    /// can now be settled.
+    /// All of the history has been replayed.
     fn replay_finished(&self) {}
     fn registry(&self, root_thread: &str, workers: &[WorkerSummary]);
-    /// `from` just sent `to` a task or a message: one of them started the other. Said once, as it
-    /// is accepted, and never for history.
+    /// `from` just sent `to` a task or a message.
     fn spoke(&self, _from: &WorkerId, _to: &WorkerId) {}
 }
 

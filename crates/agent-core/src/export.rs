@@ -32,7 +32,7 @@ impl ExportFormat {
         }
     }
 
-    /// The file extension, without its dot.
+    /// The file extension.
     pub fn extension(self) -> &'static str {
         match self {
             ExportFormat::Markdown => "md",
@@ -86,18 +86,18 @@ impl ExportItem {
     }
 }
 
-/// An agent's name as the document shows it: the driver's label, else the key as stored.
+/// An agent's name as the document shows it.
 pub fn agent_label(key: &str) -> String {
     Driver::from_key(key).map_or_else(|| key.to_owned(), |d| d.info().label.to_owned())
 }
 
-/// `secs` since the Unix epoch as `yyyy-mm-dd` (UTC).
+/// Formats `secs` since the Unix epoch as `yyyy-mm-dd`.
 pub fn utc_date(secs: i64) -> String {
     let (y, m, d) = civil_from_days(secs.div_euclid(86_400));
     format!("{y:04}-{m:02}-{d:02}")
 }
 
-/// `secs` since the Unix epoch as `yyyy-mm-ddThh:mm:ssZ` (UTC).
+/// Formats `secs` since the Unix epoch as `yyyy-mm-ddThh:mm:ssZ`.
 pub fn utc_timestamp(secs: i64) -> String {
     let rem = secs.rem_euclid(86_400);
     format!(
@@ -109,7 +109,7 @@ pub fn utc_timestamp(secs: i64) -> String {
     )
 }
 
-/// The proleptic Gregorian date of a day count since 1970-01-01.
+/// The proleptic Gregorian date of a day count.
 fn civil_from_days(days: i64) -> (i64, i64, i64) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
@@ -123,8 +123,7 @@ fn civil_from_days(days: i64) -> (i64, i64, i64) {
     (y, m, d)
 }
 
-/// A file name for a thread: the title as lowercase words joined by `-`, at most 48 characters,
-/// `thread` when nothing usable is left.
+/// A file name for a thread.
 pub fn file_slug(title: &str) -> String {
     let mut slug = String::new();
     for c in title.chars() {
@@ -145,7 +144,7 @@ pub fn file_slug(title: &str) -> String {
     }
 }
 
-/// `text` cut to at most `cap` characters. The second value is how many were left out.
+/// `text` cut to at most `cap` characters.
 fn capped(text: &str, cap: usize) -> (&str, usize) {
     match text.char_indices().nth(cap) {
         Some((at, _)) => (&text[..at], text[at..].chars().count()),
@@ -168,13 +167,12 @@ fn code_span(text: &str) -> String {
     format!("{ticks} {text} {ticks}")
 }
 
-/// `text` as one italic line (`*…*`), its own asterisks escaped.
+/// `text` as one italic line.
 fn italic(text: &str) -> String {
     format!("*{}*", one_line(text).replace('*', "\\*"))
 }
 
-/// The agent of each item: its own, else the last one seen (a notice or a held item may carry
-/// none).
+/// The agent of each item.
 fn resolved_agents(items: &[&ExportItem]) -> Vec<Option<String>> {
     let mut last: Option<String> = None;
     items
@@ -199,7 +197,7 @@ fn agents_used(agents: &[Option<String>]) -> Vec<String> {
     out
 }
 
-/// The items a document holds under `options`: reasoning only when asked, empty reasoning never.
+/// The items a document holds under `options`.
 fn kept<'a>(items: &'a [ExportItem], options: &ExportOptions) -> Vec<&'a ExportItem> {
     items
         .iter()
@@ -353,11 +351,7 @@ struct JsonDocument {
     items: Vec<JsonItem>,
 }
 
-/// The JSON document: every text field redacted first, so the whole-document pass can never be
-/// what breaks the syntax; the whole is then redacted once more, and kept only if it still parses.
-/// A secret that only a whole-document pass can see (a PEM block split across two items) is
-/// caught only by that pass, which is discarded when it breaks the JSON: an accepted limit, since
-/// each item's own text is already redacted.
+/// The JSON document.
 fn render_json(meta: &ExportMeta, items: &[ExportItem], options: &ExportOptions) -> String {
     let items = kept(items, options);
     let agents = resolved_agents(&items);

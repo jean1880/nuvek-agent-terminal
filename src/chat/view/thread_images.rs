@@ -39,7 +39,7 @@ pub(super) struct ThreadImages {
     context: RefCell<Option<Rc<StoredContext>>>,
 }
 
-/// A part of the stored history on its own: its own reducer, never the thread's.
+/// A part of the stored history on its own.
 struct StoredContext {
     panel: Rc<SubagentPanel>,
     model: RefCell<Transcript>,
@@ -62,7 +62,7 @@ impl StoredContext {
 }
 
 impl ThreadImages {
-    /// The last list read, unless an image came since.
+    /// The last list read.
     fn fresh(&self) -> Option<Rc<[ThreadImage]>> {
         let list = self.list.borrow();
         let (events, images) = list.as_ref()?;
@@ -90,8 +90,7 @@ fn brings_image(env: &Envelope) -> bool {
     }
 }
 
-/// A stored image as the view lists it. The transcript names the provider's own sub-agent an
-/// image of this thread came from, for the part of the history it holds.
+/// A stored image as the view lists it.
 fn listed(stored: StoredImage, model: &Transcript) -> ThreadImage {
     let within = match (&stored.worker, &stored.item) {
         (Some(worker), _) => Some(worker.name.clone()),
@@ -130,7 +129,7 @@ impl ChatView {
         }
     }
 
-    /// The thread's images for the Changes panel's Images page: built once.
+    /// The thread's images for the Changes panel's Images page.
     pub fn image_gallery(&self) -> Option<gtk4::Widget> {
         let inner = self.inner()?;
         let built = inner.images.page.borrow().clone();
@@ -157,7 +156,7 @@ impl ChatView {
 }
 
 impl Inner {
-    /// The images dialog, while it is open.
+    /// The images dialog.
     pub(super) fn images_dialog(&self) -> Option<adw::Dialog> {
         self.images.dialog.upgrade()
     }
@@ -200,8 +199,7 @@ impl Inner {
         gallery
     }
 
-    /// Notes an event of this thread or of one of its workers: an image in it makes the list
-    /// stale, and a gallery on show reads again shortly.
+    /// Notes an event of this thread or of one of its workers.
     pub(super) fn note_image(self: &Rc<Self>, env: &Envelope) {
         if !brings_image(env) {
             return;
@@ -281,7 +279,7 @@ impl Inner {
         self.draw(&list);
     }
 
-    /// The whole list: the last one read while nothing came since, else read now.
+    /// The whole list: the last one read while nothing came.
     async fn read_images(self: &Rc<Self>) -> Result<Rc<[ThreadImage]>, String> {
         let source = self.images.source.borrow().clone();
         let Some(source) = source else {
@@ -312,9 +310,7 @@ impl Inner {
         }
     }
 
-    /// The viewer on image `image` of the item at `place` (of a worker's conversation, or this one),
-    /// with every image of the thread and its sub-agents a Left or Right away. While the list
-    /// cannot be read in time, what the transcript holds; an image in neither is shown alone.
+    /// The viewer on image `image` of the item at `place`.
     pub(super) fn open_image(
         self: &Rc<Self>,
         from: &gtk4::Widget,
@@ -379,9 +375,7 @@ impl Inner {
         images::open_viewer(from, viewed, index, Some(jump));
     }
 
-    /// Goes to where `t` sits: its message or step in this conversation, or its worker's
-    /// inspector at the step. When the history loaded here does not reach it, the stored
-    /// conversation around it opens instead.
+    /// Goes to where `t` sits.
     pub(super) fn show_image_context(self: &Rc<Self>, t: &ThreadImage) {
         let Some(item) = t.item.as_deref() else {
             return;
@@ -511,8 +505,7 @@ impl Inner {
         }
     }
 
-    /// A card of the stored part was used: it folds and shows its images; nothing in it is
-    /// answered, and no file is opened from it.
+    /// A card of the stored part was used.
     fn stored_context_row(self: &Rc<Self>, context: &Rc<StoredContext>, event: RowEvent) {
         const NO_FILES: &str = "Files are not opened from an earlier part of the history.";
         match event {
@@ -546,7 +539,7 @@ impl Inner {
         }
     }
 
-    /// The open stored part's panel, if one is (tests).
+    /// The open stored part's panel, if one is.
     #[cfg(test)]
     pub(super) fn stored_context(&self) -> Option<Rc<SubagentPanel>> {
         self.images

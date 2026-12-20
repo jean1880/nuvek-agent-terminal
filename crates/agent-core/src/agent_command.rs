@@ -26,16 +26,12 @@ pub fn parse(command: &str) -> Option<AgentCommand> {
     parse_at(command, 0)
 }
 
-/// The first agent launch in an already-split command (`["bash", "-lc", "claude -p x"]`).
+/// The first agent launch in an already-split command.
 pub fn parse_argv(argv: &[String]) -> Option<AgentCommand> {
     from_words(argv, 0)
 }
 
 /// The agent launch in a driver's shell-tool call, or `None` for any other tool or command.
-///
-/// `tool` is the provider's tool name: Claude `Bash` or `Monitor` (`{command}`), Codex `command_execution`
-/// (`{command}`, a string or an argv array), agy `run_command` (`{CommandLine}`). The command is
-/// read from the first non-empty of `CommandLine`, `command` and `cmd`, as the approval rules do.
 pub fn from_tool_input(tool: &str, input: &Value) -> Option<AgentCommand> {
     if !matches!(
         tool,
@@ -46,9 +42,7 @@ pub fn from_tool_input(tool: &str, input: &Value) -> Option<AgentCommand> {
     from_command_input(input)
 }
 
-/// The agent launch in the input of a call already known to be a shell command (an
-/// `ItemKind::Command` item, whichever driver's tool it was): [`from_tool_input`] without the
-/// tool name.
+/// The agent launch in the input of a call already known to be a shell command.
 pub fn from_command_input(input: &Value) -> Option<AgentCommand> {
     for key in ["CommandLine", "command", "cmd"] {
         match input.get(key) {
@@ -106,8 +100,7 @@ impl Lexer {
     }
 }
 
-/// A shell word starting at `chars[i]`, with its quotes removed, and the index after it. Used for
-/// what follows a redirection, which is not a command word.
+/// A shell word starting at `chars[i]`, with its quotes removed, and the index after it.
 fn plain_word(chars: &[char], mut i: usize) -> (String, usize) {
     let mut word = String::new();
     while let Some(&c) = chars.get(i) {
@@ -142,8 +135,7 @@ fn plain_word(chars: &[char], mut i: usize) -> (String, usize) {
     (word, i)
 }
 
-/// Skips the bodies of the heredocs opened on the line just ended: every line up to and
-/// including the one that is only the delimiter. Returns the index after them.
+/// Skips the bodies of the heredocs opened on the line just ended.
 fn skip_heredocs(chars: &[char], mut i: usize, delimiters: &[String]) -> usize {
     for delimiter in delimiters {
         while i < chars.len() {
@@ -161,9 +153,7 @@ fn skip_heredocs(chars: &[char], mut i: usize, delimiters: &[String]) -> usize {
     i
 }
 
-/// Splits a command line into simple commands, each as its words with quotes removed. Operators
-/// that end a command (`;`, `&`, `|`, `(`, `)`, a backtick, a newline) split it; redirections,
-/// comments and heredoc bodies are dropped. Nothing is expanded.
+/// Splits a command line into simple commands, each as its words with quotes removed.
 fn segments(command: &str) -> (Vec<Vec<String>>, Vec<String>) {
     let chars: Vec<char> = command.chars().collect();
     let mut lx = Lexer {
@@ -328,8 +318,7 @@ const OPENERS: &[&str] = &[
 
 const SHELLS: &[&str] = &["sh", "bash", "zsh", "dash", "ksh", "ash", "fish"];
 
-/// Skips a wrapper's options. `with_value` lists the options (exact words) that take the next
-/// word; any other `-x` or `--x` is a flag.
+/// Skips a wrapper's options.
 fn skip_options(words: &[String], mut i: usize, with_value: &[&str]) -> usize {
     while let Some(w) = words.get(i) {
         if w == "--" {
@@ -403,7 +392,7 @@ fn from_words(words: &[String], depth: usize) -> Option<AgentCommand> {
     }
 }
 
-/// The command a shell is told to run: the word after its `-c` option (`-c`, `-lc`, `-ec`, …).
+/// The command a shell is told to run.
 fn shell_body(args: &[String]) -> Option<String> {
     let mut i = 0;
     while let Some(a) = args.get(i) {
@@ -423,8 +412,7 @@ fn shell_body(args: &[String]) -> Option<String> {
     None
 }
 
-/// An argument list split into its options and positionals. Option names are kept without their
-/// dashes (`-m` is `m`, `--model` is `model`).
+/// An argument list split into its options and positionals.
 struct Scan {
     opts: Vec<(String, Option<String>)>,
     positionals: Vec<String>,
@@ -445,10 +433,7 @@ impl Scan {
     }
 }
 
-/// Scans `args`. `values` lists the options (dashless) that take a value; every other option is
-/// a flag. With `go`, a single dash starts a whole option name (`-model x`), as Go's flag
-/// package reads it; otherwise `-m` starts a cluster of shorts and a value-taking short takes the
-/// rest of its word (`-mfast`) or the next one.
+/// Scans `args`.
 fn scan(args: &[String], values: &[&str], go: bool) -> Scan {
     let mut out = Scan {
         opts: Vec::new(),
@@ -508,8 +493,7 @@ fn scan(args: &[String], values: &[&str], go: bool) -> Scan {
     out
 }
 
-/// Text that is safe to show: no control (a line break and tab aside), bidi or zero-width
-/// character.
+/// Text that is safe to show.
 fn plain(s: &str) -> bool {
     !crate::text::has_control_or_bidi(s, &['\n', '\t'])
 }
@@ -756,9 +740,7 @@ fn agy(rest: &[String]) -> Option<AgentCommand> {
     })
 }
 
-/// `agent-terminal --local-agent …`: the app's own Local runner started by hand, outside the
-/// app's supervision. Its prompts arrive on stdin, so it names no task. The app's other roles
-/// (its window, `--cross-agent-mcp` with no capability, `--version`) are not agent launches.
+/// `agent-terminal --local-agent …`.
 fn local_runner(rest: &[String]) -> Option<AgentCommand> {
     if rest.first().map(String::as_str) != Some(crate::local_agent::RUNNER_FLAG) {
         return None;

@@ -42,9 +42,7 @@ pub(super) const CLAUDE_SANDBOX_BROKEN_NOTICE: &str =
     "Claude's command sandbox cannot run on this system, so Claude sub-agents' commands ask \
      again, and Claude plan sub-agents' commands are refused.";
 
-/// [`ChildSpec::sandboxed`] for a worker, from the setting as it is now, the arguments its
-/// profile adds and the environment it starts with (`None` when that cannot be resolved: not
-/// eligible).
+/// Returns [`ChildSpec::sandboxed`] for a worker from the setting and its profile.
 pub(super) fn sandboxed_for(
     setting: bool,
     driver: Driver,
@@ -65,22 +63,19 @@ pub(super) fn sandboxed_for(
     .filter(|_| env.is_some_and(|env| env_keeps_sandbox(driver, env, inherited_var)))
 }
 
-/// Whether the last read of the machine's managed settings rules a Claude plan worker's
-/// sandboxed commands out (`managed`).
+/// Whether the last read of the machine's managed settings rules out a plan worker's sandbox.
 pub(super) fn managed_rules_out(driver: Driver, mode: TaskMode) -> bool {
     driver == Driver::Claude
         && mode == TaskMode::Plan
         && super::managed::claude_managed_blocked().is_some()
 }
 
-/// The app's own value of `name`, which a child inherits unless its environment unsets it.
+/// The app's own value of `name`.
 fn inherited_var(name: &str) -> Option<String> {
     std::env::var_os(name).map(|v| v.to_string_lossy().into_owned())
 }
 
-/// Whether the environment a worker's process gets (`inherited`, the app's own, less what `env`
-/// unsets, plus what it sets, the last value winning) leaves its sandbox alone
-/// ([`agent_core::delegation::sandbox::env_blocks_sandbox`]).
+/// Whether the environment a worker's process gets.
 pub(super) fn env_keeps_sandbox(
     driver: Driver,
     env: &crate::agent_proc::AgentEnv,
@@ -105,10 +100,7 @@ pub(super) fn env_keeps_sandbox(
     blocking.is_none()
 }
 impl Supervisor {
-    /// Makes `worker` ready to take `input`, starting a new generation when it has no live
-    /// process. Every await re-reads `input.epoch` (`settled_delivery_epoch`): a sibling's close or
-    /// exit moves it on to the new epoch, and only a revocation covering the sender or this worker
-    /// fails the delivery.
+    /// Makes `worker` ready to take `input`, starting a new generation if needed.
     pub(super) async fn ensure_child(
         self: &Rc<Self>,
         worker: &WorkerId,
@@ -672,8 +664,7 @@ impl Supervisor {
         self.notify_registry();
         Ok(accepted.receipt)
     }
-    /// The root thread's folder, where an inherited MCP server that names none starts: never
-    /// the worker's worktree, which the worker writes. `None` when it is not known.
+    /// The root thread's folder.
     pub(super) fn root_folder(&self, root: &WorkerId) -> Option<String> {
         let state = self.state.borrow();
         let cwd = state.workers.get(root)?.cwd.to_str()?;
@@ -703,8 +694,7 @@ impl Supervisor {
             .and_then(|w| w.project_instructions.clone())
     }
 
-    /// The supervisor's record of the worktree a worker runs in: its own lease, or that of the
-    /// worker whose tree it shares.
+    /// The supervisor's record of the worktree a worker runs in.
     fn lease_holding(&self, spec: &ChildSpec) -> Option<super::workspace::WorktreeLease> {
         spec.lease.clone().or_else(|| {
             self.state
@@ -717,9 +707,7 @@ impl Supervisor {
         })
     }
 
-    /// Reads a Codex worker's repository instruction files, which its Codex will not load from
-    /// the untrusted folder it runs in, for the process about to start: from the root thread's
-    /// checkout, never a worktree a worker writes.
+    /// Reads a Codex worker's repository instruction files.
     pub(super) async fn load_project_instructions(&self, spec: &ChildSpec) {
         if spec.driver != Driver::Codex {
             return;
@@ -1046,11 +1034,7 @@ impl Supervisor {
             (self.services.report)("Delegated worker stopped, but its failure state could not be committed. Its durable outcome remains unknown.");
         }
     }
-    /// Ends the open run of each stopped worker as interrupted, unless it already ended. Call
-    /// after their sessions shut down: a turn in flight was ended as interrupted then, but a stop
-    /// that landed after the task was dispatched and before its turn opened had no turn to end,
-    /// and would leave the run open for good (a parent waiting on it would wait out its
-    /// deadline). In the writer's order, so whichever ending comes first wins.
+    /// Ends the open run of each stopped worker as interrupted.
     pub(super) fn interrupt_open_runs(self: &Rc<Self>, workers: &[WorkerId]) {
         let ended: Vec<_> = {
             let mut state = self.state.borrow_mut();
@@ -1099,8 +1083,7 @@ impl Supervisor {
             }
         });
     }
-    /// Tells `worker`'s read-back that its session withdrew its sandbox. When the state is
-    /// borrowed elsewhere, it is told as soon as the main loop is free, before the next line.
+    /// Tells `worker`'s read-back that its session withdrew its sandbox.
     pub(super) fn sandbox_withdrawn(&self, worker: &WorkerId) -> Rc<dyn Fn()> {
         let weak = self.weak.clone();
         let worker = worker.clone();
@@ -1133,11 +1116,7 @@ impl Supervisor {
         })
     }
 
-    /// Whether `worker`'s sandboxed commands still hold, read live by its gate and its session:
-    /// the setting on and not turned off since the worker's were decided, and its spec still
-    /// sandboxed (a relaunch may have narrowed it). The spec is not read while the supervisor's
-    /// state is borrowed elsewhere; the setting and the count, which narrow every worker, still
-    /// are.
+    /// Whether `worker`'s sandboxed commands still hold, read live by its gate and its session.
     pub(super) fn sandbox_live(&self, worker: &WorkerId) -> Rc<dyn Fn() -> bool> {
         let weak = self.weak.clone();
         let worker = worker.clone();
@@ -1154,17 +1133,12 @@ impl Supervisor {
         })
     }
 
-    /// The setting is on, and has not been turned off since `since`
-    /// ([`super::authority::sandbox_withdrawals`]).
+    /// The setting is on, and has not been turned off.
     pub(super) fn sandbox_setting_holds(&self, since: u64) -> bool {
         (self.services.sandboxed_commands)() && super::authority::sandbox_withdrawals() == since
     }
 
-    /// Before a worker's next process: its sandboxed commands are taken away (never given) when
-    /// the setting was turned off since they were decided, Claude's sandbox was found not to run
-    /// here, its profile adds settings or options beyond display and model choices, or the
-    /// environment it would start with loads plugins or settings or turns permission checks off.
-    /// The launch, the startup check and the gate then agree that every command asks.
+    /// Before a worker's next process.
     pub(super) fn narrow_sandbox(&self, spec: &mut ChildSpec) {
         if spec.sandboxed.is_none() {
             return;
@@ -1193,9 +1167,7 @@ impl Supervisor {
         }
     }
 
-    /// A Claude plan worker's sandboxed commands, kept only while the machine's managed
-    /// settings leave its read-only sandbox alone (read now, off the main thread); otherwise
-    /// `None`, and the root's thread is told once why.
+    /// A Claude plan worker's sandboxed commands, if managed settings allow them.
     pub(super) async fn managed_keeps(
         &self,
         root: &WorkerId,
@@ -1215,8 +1187,7 @@ impl Supervisor {
         }
     }
 
-    /// Tells `root`'s thread, once per reason, that managed settings refuse its Claude plan
-    /// workers' commands.
+    /// Tells `root`'s thread that managed settings refuse plan workers' commands.
     fn managed_notice(&self, root: &WorkerId, why: &str) {
         let Some(text) = super::managed::notice(root.as_str(), why) else {
             return;
@@ -1233,10 +1204,6 @@ impl Supervisor {
     }
 
     /// A command result of `worker` says Claude's command sandbox cannot run on this system.
-    /// For a sandboxed Claude worker, the sandbox is marked broken for the rest of the app's
-    /// process (every Claude worker's commands ask again, and a Claude plan worker's are
-    /// refused), and the first time, its root's thread is told once. Nothing ran: such a command
-    /// fails closed.
     pub(super) fn claude_sandbox_failed(self: &Rc<Self>, worker: &WorkerId) {
         let root_session = {
             let state = self.state.borrow();
@@ -1336,9 +1303,7 @@ impl Supervisor {
     }
 }
 
-/// Whether a Codex child inherits the user's MCP servers: its profile shares them and its
-/// parent did not declare it without the network. A server, and the resources Codex reads from
-/// it unasked, is network the gate could not withhold once it runs.
+/// Whether a Codex child inherits the user's MCP servers.
 fn shares_codex_mcp(
     driver: Driver,
     mode: TaskMode,
@@ -1351,7 +1316,6 @@ fn shares_codex_mcp(
 }
 
 /// Validates and freezes the explicit child MCP grants for one Claude child generation.
-/// Non-Claude drivers always receive an empty grant set.
 fn snapshot_child_mcp(
     driver: Driver,
     profile: &Profile,
@@ -1365,8 +1329,7 @@ fn snapshot_child_mcp(
     .map_err(|reason| error(ErrorCode::InvalidArgument, &reason))
 }
 
-/// Resolves the Claude configuration JSON path (`$CLAUDE_CONFIG_DIR/.claude.json` when
-/// `CLAUDE_CONFIG_DIR` is set in the child environment, otherwise `$HOME/.claude.json`).
+/// Resolves the Claude configuration JSON path.
 pub(super) fn claude_json_path(env: &crate::agent_proc::AgentEnv) -> Option<PathBuf> {
     let child = crate::agent_home::child_env(env);
     claude_json_path_in_child(&child)
@@ -1383,15 +1346,12 @@ fn claude_json_path_in_child(child: &[(String, String)]) -> Option<PathBuf> {
     crate::agent_home::home_in_child(child).map(|home| home.join(".claude.json"))
 }
 
-/// The home whose dotfiles a child's authority keeps out of automatic grants: the one its
-/// approval socket proves ([`crate::agent_home::effective_home`]), else the raw value it is
-/// given, so a home that cannot be proven never turns the protection off.
+/// The home whose dotfiles a child's authority keeps out of automatic grants.
 fn authority_home(env: &crate::agent_proc::AgentEnv) -> Option<PathBuf> {
     crate::agent_home::effective_home(env).or_else(|| raw_home(env, std::env::var_os("HOME")))
 }
 
-/// The child's `HOME` as given: the profile's last value, else `inherited` unless the profile
-/// unsets it.
+/// The child's `HOME` as given.
 fn raw_home(
     env: &crate::agent_proc::AgentEnv,
     inherited: Option<std::ffi::OsString>,
@@ -1430,9 +1390,7 @@ mod tests {
         assert_eq!(authority_home(&proven), Some("/profile/home".into()));
     }
 
-    /// A Claude worker is judged on the environment its process gets: a plugin folder its profile
-    /// sets, or one the app inherited and does not unset, keeps it asking; an unrelated
-    /// variable, an unset inherited one or an empty profile value does not.
+    /// A Claude worker is judged on the environment its process gets.
     #[test]
     fn a_claude_worker_is_judged_on_the_environment_it_starts_with() {
         let plugins = "CLAUDE_CODE_PLUGIN_DIRS";

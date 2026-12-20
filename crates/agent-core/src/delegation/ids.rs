@@ -88,8 +88,7 @@ macro_rules! checked_string {
     };
 }
 
-/// A handle: a [`checked_string!`] whose check is [`parse_handle`] with its prefix, plus the
-/// prefix and a constructor from the random suffix.
+/// A handle string checked by [`parse_handle`] with its prefix.
 macro_rules! handle {
     ($(#[$doc:meta])* $name:ident, $prefix:literal) => {
         checked_string!($(#[$doc])* $name, |s| parse_handle(s, $prefix));
@@ -97,7 +96,7 @@ macro_rules! handle {
         impl $name {
             pub const PREFIX: &'static str = $prefix;
 
-            /// The handle with this random suffix (the app draws it; 8..=40 alphanumerics).
+            /// The handle with this random suffix.
             pub fn from_suffix(suffix: &str) -> Result<Self, IdError> {
                 Self::parse(&format!("{}{}", Self::PREFIX, suffix))
             }
@@ -130,7 +129,7 @@ fn bounded(s: &str, max: usize, ok: impl Fn(u8) -> bool) -> Result<(), IdError> 
 checked_string!(Cursor, |s| bounded(s, MAX_CURSOR_BYTES, |b| (0x21..0x7f)
     .contains(&b)));
 impl Cursor {
-    /// A cursor `page::encode_cursor` built: base64url, well under 256 bytes.
+    /// A cursor `page::encode_cursor` built.
     pub(crate) fn from_encoded(s: String) -> Self {
         Self(s)
     }
@@ -146,15 +145,14 @@ checked_string!(ProfileId, |s| bounded(s, MAX_PROFILE_ID_BYTES, |b| b
     || b.is_ascii_digit()
     || b == b'-'));
 
-/// A root tree's authority epoch. Every revocation bumps it once.
+/// A root tree's authority epoch.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
 #[serde(transparent)]
 pub struct AuthorityEpoch(pub u64);
 
-/// A worker's process generation: one OS process for Claude and agy, one
-/// `thread/start` or `thread/resume` for Codex.
+/// A worker's process generation.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize,
 )]
@@ -162,7 +160,7 @@ pub struct AuthorityEpoch(pub u64);
 pub struct ProcessGeneration(pub u64);
 
 impl AuthorityEpoch {
-    /// The epoch a store row holds: a negative value (never written) reads as 0.
+    /// The epoch a store row holds.
     pub fn from_stored(stored: i64) -> Self {
         Self(stored.max(0) as u64)
     }
@@ -174,7 +172,7 @@ impl ProcessGeneration {
         Self(self.0 + 1)
     }
 
-    /// The generation a store row holds: a negative value (never written) reads as 0.
+    /// The generation a store row holds.
     pub fn from_stored(stored: i64) -> Self {
         Self(stored.max(0) as u64)
     }

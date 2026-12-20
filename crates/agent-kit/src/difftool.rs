@@ -64,15 +64,13 @@ impl Preset {
         self.argv[0]
     }
 
-    /// Whether the program is installed. `locate` is the app's `SystemProbe::locate`; only an
-    /// absolute answer counts (a bare name would be looked up again at launch, by whatever PATH
-    /// the process has then).
+    /// Whether the program is installed.
     pub fn is_installed(&self, locate: impl Fn(&str) -> Option<String>) -> bool {
         locate(self.program()).is_some_and(|p| Path::new(&p).is_absolute())
     }
 }
 
-/// The index of the preset whose argv is exactly `tool`'s, if any (the dropdown's selection).
+/// The index of the preset whose argv is exactly `tool`'s, if any.
 pub fn preset_index(tool: &DiffTool) -> Option<usize> {
     PRESETS.iter().position(|p| {
         p.argv
@@ -89,12 +87,12 @@ pub(crate) enum Piece<'a> {
     Holder(&'a str),
 }
 
-/// Splits `element` into literal text and placeholders. `Err` names the problem.
+/// Splits `element` into literal text and placeholders.
 fn pieces(element: &str) -> Result<Vec<Piece<'_>>, String> {
     pieces_with(element, &PLACEHOLDERS)
 }
 
-/// [`pieces`] for a tool that has its own placeholder names (the editor's).
+/// [`pieces`] for a tool that has its own placeholder names.
 pub(crate) fn pieces_with<'a>(
     element: &'a str,
     names: &[&'static str],
@@ -139,9 +137,7 @@ pub(crate) fn pieces_with<'a>(
     Ok(out)
 }
 
-/// Checks a tool as it is typed: a name, a program, no placeholder in the program, only known
-/// placeholders elsewhere, and at least one of `{old}`/`{new}`/`{path}`/`{rev}` so the tool is
-/// told which file it is opening.
+/// Checks a tool as it is typed.
 pub fn validate(tool: &DiffTool) -> Result<(), String> {
     if tool.name.trim().is_empty() {
         return Err("Give the tool a name".to_owned());
@@ -184,8 +180,7 @@ pub struct Values {
     pub rev: String,
 }
 
-/// The argv for `tool` with its placeholders filled, element by element. The program is
-/// returned as given (see the module docs). Refuses a value that could be read as an option.
+/// The argv for `tool` with its placeholders filled, element by element.
 pub fn substitute(tool: &DiffTool, values: &Values) -> Result<Vec<OsString>, String> {
     validate(tool)?;
     let absolute = |name: &str, v: &OsString| -> Result<(), String> {

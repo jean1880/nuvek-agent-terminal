@@ -57,7 +57,7 @@ pub(super) struct PendingScheduled {
     pub manual: bool,
 }
 
-/// Starts the application-wide scheduler (2 s catch-up check, then every 60 s).
+/// Starts the application-wide scheduler.
 pub(in crate::window) fn start_scheduler(app: &adw::Application) {
     let started = SCHEDULER_STARTED.with(|flag| flag.replace(true));
     if started {
@@ -210,8 +210,7 @@ fn tick(app: &adw::Application) {
     });
 }
 
-/// Re-check the current warning state rather than the notification latch. A restarted app or
-/// an explicitly resumed schedule must not silently bypass a still-reached spending warning.
+/// Re-checks the current warning state rather than the notification latch.
 async fn check_schedule_budget(window: &AgentTerminalWindow) -> bool {
     let budget = window.imp().config.borrow().spend_budget();
     let result = write_job("check scheduled prompt spending", move |store: &Store| {
@@ -272,8 +271,7 @@ async fn budget_allows_resume(window: &AgentTerminalWindow) -> bool {
     }
 }
 
-/// Automatic outcomes are app notices, never user messages. Unopened targets retain the
-/// notice in the store; live sessions deliver and persist it through their ordinary sink.
+/// Automatic outcomes are app notices.
 async fn schedule_feedback(window: &AgentTerminalWindow, record: &ScheduleRecord, text: &str) {
     schedule_feedback_inner(window, record, text, false).await;
 }
@@ -359,7 +357,6 @@ fn after_fire_schedule(
 }
 
 /// Inspects one due schedule, advancing skipped occurrences or dispatching a due turn.
-/// Returns `true` if a dispatch was initiated (counts toward [`MAX_FIRES_PER_TICK`]).
 async fn evaluate_and_maybe_fire(
     _app: &adw::Application,
     window: &AgentTerminalWindow,
@@ -830,7 +827,7 @@ async fn spawn_new_scheduled_thread(
     }
 }
 
-/// Dispatches a pending scheduled prompt onto an active [`ChatSession`] and persists its outcome.
+/// Dispatches a pending scheduled prompt onto an active [`ChatSession`].
 pub(super) fn dispatch_on_session(
     window: &AgentTerminalWindow,
     session: &Rc<ChatSession>,
@@ -901,8 +898,7 @@ async fn automatic_delivery_allowed(
     }
 }
 
-/// Waits for the actual committed writer receipt, without a UI timeout dropping the receiver.
-/// The wait is blocking only on a GIO worker; the in-flight guard remains until it answers.
+/// Waits for the actual committed writer receipt.
 async fn schedule_write_receipt<T: Send + 'static>(
     what: &'static str,
     job: impl FnOnce(&Store) -> agent_kit::store::Result<T> + Send + 'static,
@@ -1103,8 +1099,7 @@ fn preferred_schedule<'a>(
 }
 
 impl super::AgentTerminalWindow {
-    /// Reload header state through the store barrier. Errors remain visibly unknown rather
-    /// than clearing a previously shown clock. Also called when a thread is first built.
+    /// Reload header state through the store barrier.
     pub(super) fn refresh_schedule_status(&self) {
         let generation = STATUS_GENERATION.with(crate::window::Generation::next);
         let weak = self.obj().downgrade();

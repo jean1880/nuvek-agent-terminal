@@ -6,8 +6,7 @@ use super::cards::{content_label, label, wrapping};
 
 const DETAIL_CHARS: usize = 600;
 
-/// The reading of an approval for `tool` with `input`, when it is a shell command that runs git
-/// or gh.
+/// The reading of an approval for `tool` when it is a shell command that runs git or gh.
 pub(super) fn reading(tool: &str, input: &Value) -> Option<GitAction> {
     match crate::always_allow::Action::of(tool, input)? {
         crate::always_allow::Action::Shell { command } => git_command::describe_command(&command),
@@ -46,7 +45,7 @@ fn cut(value: &str) -> String {
     }
 }
 
-/// What [`GitSummary::shown`] reads back: title, badges, `(label, value)` details, warning.
+/// What [`GitSummary::shown`] reads back.
 #[cfg(test)]
 pub(super) type Shown = (String, String, Vec<(String, String)>, String);
 
@@ -166,7 +165,7 @@ impl GitSummary {
         self.uncertain.set_visible(action.uncertain);
     }
 
-    /// What the section shows (tests): the title, the badges, each detail and the warning.
+    /// What the section shows.
     #[cfg(test)]
     pub fn shown(&self) -> Option<Shown> {
         if !self.root.is_visible() {

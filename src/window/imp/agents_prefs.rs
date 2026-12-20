@@ -18,7 +18,7 @@ const MODES: [Mode; 3] = [Mode::Ask, Mode::AcceptEdits, Mode::Plan];
 
 const FALLBACK_EFFORTS: [&str; 3] = ["low", "medium", "high"];
 
-/// The Account row's text for `driver`, and whether it is signed out (which shows the button).
+/// The Account row's text for `driver`, and whether it is signed out.
 fn account_text(driver: Driver, snap: &crate::account_status::Snapshot) -> (String, bool) {
     if snap.signed_out {
         return (
@@ -35,9 +35,7 @@ fn account_text(driver: Driver, snap: &crate::account_status::Snapshot) -> (Stri
     }
 }
 
-/// The setup summary line for the agents that are `ready` (installed, enabled, and shown to be
-/// signed in), and whether it is a warning. While `checking` (a scan or an account probe is
-/// out), an empty list is not yet a verdict and a short one may grow.
+/// The setup summary line for the agents that are `ready`.
 fn ready_summary(ready: &[&str], checking: bool) -> (String, bool) {
     if !ready.is_empty() {
         let more = if checking {
@@ -75,7 +73,7 @@ const PROVIDER_KEY_HELP: &str =
     "The name of the environment variable (from the environment file or your session) holding \
      the server's API key, e.g. LITELLM_API_KEY. Never the key itself. Blank: no key";
 
-/// The Account row's text for an agent on `provider`: its threads use no vendor account.
+/// The Account row's text for an agent on `provider`.
 fn provider_account_text(provider: &ModelProvider) -> String {
     match provider.base() {
         Ok(base) => format!(
@@ -86,7 +84,7 @@ fn provider_account_text(provider: &ModelProvider) -> String {
     }
 }
 
-/// What the Server URL row does with `text` (blank is the server's default), against `saved`.
+/// What the Server URL row does with `text`.
 fn provider_url_edit(text: &str, saved: Option<&str>, commit: bool) -> FieldChange<Option<String>> {
     let text = text.trim();
     let parsed = if text.is_empty() {
@@ -97,7 +95,7 @@ fn provider_url_edit(text: &str, saved: Option<&str>, commit: bool) -> FieldChan
     crate::config::field_change(parsed, &saved.map(str::to_owned), commit)
 }
 
-/// What the API Key Variable row does with `text` (blank is no key), against `saved`.
+/// What the API Key Variable row does with `text`.
 fn provider_key_edit(text: &str, saved: Option<&str>, commit: bool) -> FieldChange<Option<String>> {
     let text = text.trim();
     let parsed = if text.is_empty() {
@@ -118,9 +116,7 @@ const PERMISSION_SOURCES_HELP: &str =
     "Extra permissions.toml files to import from and export to, separated by ':' (absolute or \
      ~/ paths to existing files). Blank: none";
 
-/// One commit-only row's uncommitted edit: held until a commit ([`Self::flush`]) saves it, or
-/// dropped ([`Self::cancel`]) when the text turns invalid. The window keeps every live one so
-/// closing flushes them ([`AgentTerminalWindow::flush_agent_edits`]).
+/// One commit-only row's uncommitted edit.
 #[derive(Default)]
 pub(super) struct EditDebounce {
     pending: RefCell<Option<std::boxed::Box<dyn FnOnce()>>>,
@@ -138,14 +134,13 @@ impl EditDebounce {
         }
     }
 
-    /// Keeps `then` until [`Self::flush`] (a commit, the dialog or the window closing).
+    /// Keeps `then` until [`Self::flush`].
     fn hold(&self, then: impl FnOnce() + 'static) {
         self.cancel();
         *self.pending.borrow_mut() = Some(std::boxed::Box::new(then));
     }
 
-    /// The row's window became active (`true`) or stopped being so: a held edit commits when
-    /// the window loses focus, so a valid edit left in a focused row survives a crash.
+    /// The row's window became active.
     fn window_focus_changed(&self, active: bool) {
         if !active {
             self.flush();
@@ -153,9 +148,7 @@ impl EditDebounce {
     }
 }
 
-/// What an agent's Detected row last found for the saved command, shared with its Enabled row
-/// so the two rows never contradict each other ([`enabled_subtitle`]).
-/// Both answers are stamped on one clock, so the newer one speaks.
+/// What an agent's Detected row last found for the saved command.
 #[derive(Default)]
 struct DetectedLink {
     clock: std::cell::Cell<u64>,
@@ -171,9 +164,7 @@ impl DetectedLink {
         now
     }
 
-    /// When this agent's latest scan result (number `scans`, [`AgentAvailability::scanned`])
-    /// was first seen: a new stamp for every new result, the same Ready path again included, but
-    /// not when the signal fires for another agent's scan.
+    /// When this agent's latest scan result.
     fn scanned_at(&self, scans: u64, state: &Availability) -> u64 {
         let mut scan = self.scan.borrow_mut();
         match scan.as_ref() {
@@ -228,8 +219,7 @@ fn validation_row() -> adw::ActionRow {
         .build()
 }
 
-/// Older GTK expects one accessible for ErrorMessage; current GTK expects a reference list.
-/// Ask the runtime for its value type because gtk-rs always constructs the newer list form.
+/// Older GTK expects one accessible for ErrorMessage.
 fn set_error_message(widget: &gtk4::Widget, feedback: &adw::ActionRow) {
     use glib::translate::{IntoGlib, ToGlibPtr, Uninitialized};
 
@@ -256,8 +246,7 @@ fn set_error_message(widget: &gtk4::Widget, feedback: &adw::ActionRow) {
     }
 }
 
-/// Invalid drafts remain in the entry so they can be corrected, while the saved value stays
-/// in use. Say that visibly and expose the reason alongside the native invalid state.
+/// Invalid drafts remain in the entry so they can be corrected.
 fn show_validation(
     entry: &adw::EntryRow,
     feedback: &adw::ActionRow,
@@ -299,8 +288,7 @@ fn show_validation(
     }
 }
 
-/// The "default agent" dropdown, by index both ways: Automatic, then every driver in registry
-/// order.
+/// The "default agent" dropdown, by index both ways.
 fn default_agent_choices() -> Vec<(Option<Driver>, &'static str)> {
     std::iter::once((None, "Automatic"))
         .chain(
@@ -311,16 +299,14 @@ fn default_agent_choices() -> Vec<(Option<Driver>, &'static str)> {
         .collect()
 }
 
-/// Whether a command field is acceptable: non-empty, one line, and not something an exec would
-/// read as an option.
+/// Whether a command field is acceptable.
 fn command_ok(text: &str) -> bool {
     !text.is_empty() && !text.contains('\n') && !text.starts_with('-')
 }
 
 use super::diff_prefs::parse_argv as parse_args;
 
-/// What the Command row does with `text`, against the `saved` command: validated on every
-/// change, saved only on commit ([`crate::config::field_change`]).
+/// What the Command row does with `text`, against the `saved` command.
 fn command_edit(text: &str, saved: &str, commit: bool) -> FieldChange<String> {
     let text = text.trim();
     let parsed = if command_ok(text) {
@@ -331,7 +317,7 @@ fn command_edit(text: &str, saved: &str, commit: bool) -> FieldChange<String> {
     crate::config::field_change(parsed, &saved.to_owned(), commit)
 }
 
-/// What the Environment File row does with `text` (blank is none), against the `saved` file.
+/// What the Environment File row does with `text`.
 fn env_file_edit(text: &str, saved: Option<&str>, commit: bool) -> FieldChange<Option<String>> {
     let text = text.trim();
     let parsed = if env_file_ok(text) {
@@ -342,16 +328,13 @@ fn env_file_edit(text: &str, saved: Option<&str>, commit: bool) -> FieldChange<O
     crate::config::field_change(parsed, &saved.map(str::to_owned), commit)
 }
 
-/// Whether an env-file field is usable: blank, or a file that exists.
+/// Whether an env-file field is usable.
 fn env_file_ok(text: &str) -> bool {
     let text = text.trim();
     text.is_empty() || std::path::Path::new(&crate::utils::expand_tilde(text)).is_file()
 }
 
-/// Where Codex's rules are, in the environment a Codex thread gets ([`crate::codex_home`]: the
-/// app's environment minus `clear_env`, the shell `PATH`, then the Codex profile's env file),
-/// with the binary that checks the rules. Off the main thread (the env file is sourced by a
-/// shell). `Err`: why it cannot be known.
+/// Where Codex's rules are, in the environment a Codex thread gets.
 async fn codex_target(
     (profile, clear): (Profile, Vec<String>),
 ) -> Result<crate::always_allow::CodexTarget, String> {
@@ -385,7 +368,7 @@ enum RulesSync {
     Export,
 }
 
-/// What one read of the rules sees ([`AgentTerminalWindow::read_rules_snapshot`]).
+/// What one read of the rules sees.
 struct RulesRead {
     path: std::path::PathBuf,
     rules: crate::always_allow::AlwaysRules,
@@ -394,9 +377,7 @@ struct RulesRead {
     codex: Result<crate::always_allow::CodexTarget, String>,
 }
 
-/// What the permissions group shows from one read: the rule count, why the rules file cannot
-/// be used (if it cannot), the sync status, whether Codex's folder is there, the export
-/// confirmation's text and what the Codex row says.
+/// What the permissions group shows from one read.
 type SyncRead = (
     usize,
     Option<String>,
@@ -415,8 +396,7 @@ fn pill_button(label: &str) -> Button {
         .build()
 }
 
-/// A settings entry with its hidden "Not Saved" row below it, shown with `help` until a value
-/// is refused ([`show_validation`]).
+/// A settings entry with a hidden "Not Saved" row below it.
 fn validated_entry(title: &str, help: &str, text: &str) -> (adw::EntryRow, adw::ActionRow) {
     let entry = adw::EntryRow::builder()
         .title(title)
@@ -428,8 +408,7 @@ fn validated_entry(title: &str, help: &str, text: &str) -> (adw::EntryRow, adw::
     (entry, error)
 }
 
-/// What the agent files are called in Settings, Codex included only when it is a source and
-/// target.
+/// What the agent files are called in Settings.
 fn source_names(codex: bool) -> &'static str {
     if codex {
         "Claude, Antigravity, Codex and permissions.toml"
@@ -445,8 +424,7 @@ struct SyncButton {
     sensitive: bool,
 }
 
-/// The import and export buttons for a status. "Synced" is only claimed for what was
-/// checked: when Codex's rules could not be read, the import side says "Not Checked".
+/// The import and export buttons for a status.
 fn sync_button_states(
     status: &crate::always_allow::PermissionSyncStatus,
 ) -> (SyncButton, SyncButton) {
@@ -500,12 +478,7 @@ impl AgentTerminalWindow {
         self.config.borrow().permission_source_paths()
     }
 
-    /// Imports the agent configurations into the rules file, or exports the global rules to
-    /// them (the caller has shown [`crate::always_allow::export_warning`]), off the main thread
-    /// (it takes the store lock and reads files). Codex's file is included when Codex's folder
-    /// resolves; an export says why when it does not. An unusable rules file is named and left
-    /// untouched. `done` runs on the main thread once the job has finished (and its toast is
-    /// shown), whatever the outcome.
+    /// Imports the agent configurations into the rules file, or exports the global rules to them.
     fn run_rules_sync(
         &self,
         path: &std::path::Path,
@@ -565,9 +538,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Resolves Codex's folder (as Codex threads do), then reads the rules file at `path` and
-    /// runs `read` on what it holds, both off the main thread (the sync checks read files too);
-    /// `done` gets the result on the main thread. Nothing runs if the read panicked.
+    /// Resolves Codex's folder.
     fn read_rules_snapshot<T: Send + 'static>(
         &self,
         path: std::path::PathBuf,
@@ -595,9 +566,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Wires an Import or Export button: once the click stands (an export is confirmed first,
-    /// with `export_text`), it says "Syncing…" and runs the job a moment later; the button and
-    /// the sync indicator (`on_sync`) follow the finished job.
+    /// Wires an Import or Export button.
     fn connect_sync_button(
         &self,
         button: &Button,
@@ -640,8 +609,7 @@ impl AgentTerminalWindow {
         ));
     }
 
-    /// What resolving Codex's folder needs from the config: the Codex profile (its command and
-    /// env file) and `clear_env`.
+    /// What resolving Codex's folder needs from the config.
     fn codex_inputs(&self) -> (Profile, Vec<String>) {
         let config = self.config.borrow();
         (
@@ -650,9 +618,7 @@ impl AgentTerminalWindow {
         )
     }
 
-    /// Runs a rules-store `job` on a worker thread (it may wait for the store lock) and
-    /// `finish` on the main thread with its result (`None`: the worker failed). Nothing that
-    /// depends on the job's outcome (a toast, the sync indicator) runs before `finish`.
+    /// Runs a rules-store `job` on a worker thread.
     fn rules_job<T: Send + 'static>(
         job: impl FnOnce() -> T + Send + 'static,
         finish: impl FnOnce(Option<T>) + 'static,
@@ -662,8 +628,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Removes `rule` from the rules file off the main thread (it takes the store lock), then
-    /// calls `done` on the main thread with the outcome.
+    /// Removes `rule` from the rules file off the main thread.
     fn forget_rule(
         path: std::path::PathBuf,
         rule: crate::always_allow::Rule,
@@ -681,8 +646,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// Applies `edit` to `driver`'s profile (created when missing, and recorded as `driver`'s so
-    /// a command edit never detaches it) and schedules the save.
+    /// Applies `edit` to `driver`'s profile.
     fn edit_agent_profile(&self, driver: Driver, edit: impl FnOnce(&mut Profile)) {
         let profile_id = {
             let mut config = self.config.borrow_mut();
@@ -698,9 +662,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// After the user picks `mode` in a thread's header: unless it already is `driver`'s default
-    /// for new threads, a toast offers to make it so (the same setting as Settings → Agents →
-    /// Default Mode, which is easy to miss).
+    /// After the user picks `mode` in a thread's header.
     pub(super) fn offer_default_mode(&self, driver: Driver, mode: Mode) {
         if self
             .agent_profile_now(driver)
@@ -767,9 +729,7 @@ impl AgentTerminalWindow {
         dialog.add(&page);
     }
 
-    /// A dropdown row's selected value is never cut short: the value label stops ellipsizing,
-    /// so a long subtitle wraps instead of squeezing it ("Agent T…" for a theme name). The
-    /// label is made when the row is first shown, so this runs again then and on every change.
+    /// Keeps a dropdown row's selected value from being cut short.
     pub(super) fn keep_value_whole(row: &adw::ComboRow) {
         Self::whole_value_now(row);
         row.connect_map(Self::whole_value_now);
@@ -796,8 +756,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// A dropdown over a fixed list of (value, label) `choices`, by index both ways: it starts at
-    /// `current` (else the first) and hands `changed` the chosen value (none past the end).
+    /// A dropdown over a fixed list of (value, label) choices.
     pub(super) fn choice_row<T: Copy + PartialEq + 'static>(
         &self,
         title: &str,
@@ -825,7 +784,7 @@ impl AgentTerminalWindow {
         row
     }
 
-    /// The "Default Agent for New Threads" dropdown. Applies on change.
+    /// The "Default Agent for New Threads" dropdown.
     pub(super) fn default_agent_row(&self) -> adw::ComboRow {
         let current = self.config.borrow().default_agent;
         let default_row = self.choice_row(
@@ -855,8 +814,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// "Automatic Pattern Approvals": whether saved Always-allow rules approve matching requests.
-    /// Shared by Settings → Agents and setup; applies on change.
+    /// "Automatic Pattern Approvals".
     pub(super) fn pattern_approval_row(&self) -> adw::SwitchRow {
         self.config_switch(
             "Automatic Pattern Approvals",
@@ -1267,8 +1225,7 @@ impl AgentTerminalWindow {
         }
     }
 
-    /// Lists the differences between the rules file and every agent's own (Codex's folder
-    /// included when it resolves), read off the main thread.
+    /// Lists the differences between the rules file and every agent's own.
     fn show_sync_differences_dialog(&self, parent: &gtk4::Widget, _on_sync: Rc<dyn Fn()>) {
         let Some(path) = crate::always_allow::path() else {
             return;
@@ -1294,8 +1251,7 @@ impl AgentTerminalWindow {
         );
     }
 
-    /// The differences dialog. A rules file that cannot be used is named in its body, and the
-    /// rules are then never called synchronised.
+    /// The differences dialog.
     fn present_sync_differences(
         parent: &gtk4::Widget,
         status: &crate::always_allow::PermissionSyncStatus,
@@ -1359,8 +1315,7 @@ impl AgentTerminalWindow {
         dialog.present(Some(parent));
     }
 
-    /// Opens the rules list once the rules file and the agents' files (Codex's folder included
-    /// when it resolves) have been read off the main thread.
+    /// Opens the rules list once the rules file and the agents' files.
     fn show_rules_dialog(&self, parent: &gtk4::Widget, on_changed: Option<Rc<dyn Fn()>>) {
         let Some(path) = crate::always_allow::path() else {
             return;
@@ -1633,9 +1588,7 @@ impl AgentTerminalWindow {
         group
     }
 
-    /// The top of the setup's agents page: who is ready to run a thread (installed, enabled and
-    /// not known to be signed out), and Check Again to scan once more. Follows detection and the
-    /// account checks until `dialog` closes.
+    /// The top of the setup's agents page.
     pub(super) fn agents_ready_group(&self, dialog: &adw::Dialog) -> adw::PreferencesGroup {
         let obj = self.obj();
         let summary = adw::ActionRow::builder()
@@ -1701,14 +1654,12 @@ impl AgentTerminalWindow {
         group
     }
 
-    /// `driver`'s on/off switch, saying what detection found (ready and where, missing and how to
-    /// install, or off). Follows the scan until `dialog` closes.
+    /// `driver`'s on/off switch, saying what detection found.
     pub(super) fn agent_enabled_row(&self, driver: Driver, dialog: &adw::Dialog) -> adw::SwitchRow {
         self.agent_enabled_row_linked(driver, dialog).0
     }
 
-    /// [`Self::agent_enabled_row`], with what the Detected row found (set it, then call the
-    /// returned refresh) so the two never disagree.
+    /// [`Self::agent_enabled_row`], with what the Detected row found.
     fn agent_enabled_row_linked(
         &self,
         driver: Driver,
@@ -1766,9 +1717,7 @@ impl AgentTerminalWindow {
         (enabled, link)
     }
 
-    /// Who is signed in to `driver`, with Sign In (then Check Again) when nobody is: an installed
-    /// agent nobody signed in to cannot run a turn. Shown only while the agent is in use; follows
-    /// detection and the account checks until `dialog` closes.
+    /// Who is signed in to `driver`, with Sign In.
     pub(super) fn agent_account_row(&self, driver: Driver, dialog: &adw::Dialog) -> adw::ActionRow {
         let obj = self.obj();
         let account = adw::ActionRow::builder()
@@ -1843,10 +1792,7 @@ impl AgentTerminalWindow {
         account
     }
 
-    /// The rest of `driver`'s Settings rows: command, arguments, env file, defaults, and agy's
-    /// hook.
-    /// The Model Provider dropdown, and the Server URL and API Key Variable entries it enables.
-    /// Each applies as it is made; a change lists the models again.
+    /// The rest of `driver`'s Settings rows.
     fn add_provider_rows(
         &self,
         group: &adw::PreferencesGroup,
@@ -1956,8 +1902,7 @@ impl AgentTerminalWindow {
         group.add(&key_error);
     }
 
-    /// A debounce for one agent field's edits, flushed (and the config written) when `dialog`
-    /// closes, and by [`Self::flush_agent_edits`] while it lives.
+    /// A debounce for one agent field's edits, flushed.
     fn agent_edit_timer(&self, dialog: &adw::PreferencesDialog) -> Rc<EditDebounce> {
         let obj = self.obj();
         let timer = Rc::new(EditDebounce::default());
@@ -1975,12 +1920,7 @@ impl AgentTerminalWindow {
         timer
     }
 
-    /// Makes `row` a commit-only text entry: validated on every change by `decide` (given the
-    /// text and whether it is a commit), saved only on commit. A commit is Enter, the apply
-    /// button (shown), focus leaving the row, the row's window losing focus (which also writes
-    /// the config at once, so a valid edit left focused survives a crash), or the dialog or app
-    /// window closing (through `timer`, an [`Self::agent_edit_timer`]). On commit `apply` gets
-    /// the value to save, or `None` when the committed text is the value already in use.
+    /// Makes `row` a commit-only text entry.
     fn commit_only_entry<T: 'static>(
         &self,
         row: &adw::EntryRow,
@@ -2090,7 +2030,7 @@ impl AgentTerminalWindow {
         });
     }
 
-    /// The detail rows alone, with no Enabled row to tell: for tests.
+    /// The detail rows alone.
     #[cfg(test)]
     fn add_agent_detail_rows(
         &self,
@@ -2102,8 +2042,7 @@ impl AgentTerminalWindow {
         self.add_agent_detail_rows_linked(group, driver, profile, dialog, None);
     }
 
-    /// [`Self::add_agent_detail_rows`], telling the agent's Enabled row (through `enabled`)
-    /// what the Detected row finds.
+    /// [`Self::add_agent_detail_rows`], telling the agent's Enabled row.
     fn add_agent_detail_rows_linked(
         &self,
         group: &adw::PreferencesGroup,
@@ -2404,8 +2343,7 @@ impl AgentTerminalWindow {
     }
 }
 
-/// One side of the differences dialog: a heading, what it lists, and one row per rule, each
-/// with `icon`. Nothing when there are no rules.
+/// One side of the differences dialog.
 fn differences_section(
     content: &gtk4::Box,
     heading: &str,
@@ -2437,8 +2375,7 @@ fn differences_section(
     content.append(&list);
 }
 
-/// Shows a sync button as done ("✓ Synced", then "Synced" a second later) and then runs
-/// `refresh` (the sync indicator). Called from the background job's completion.
+/// Shows a sync button as done.
 fn mark_synced(button: &glib::WeakRef<Button>, refresh: impl Fn() + 'static) {
     let Some(btn) = button.upgrade() else {
         refresh();
@@ -2457,8 +2394,7 @@ fn mark_synced(button: &glib::WeakRef<Button>, refresh: impl Fn() + 'static) {
     });
 }
 
-/// The question an export asks first: `warning` ([`crate::always_allow::export_warning`]),
-/// answered `export` or `cancel`.
+/// The question an export asks first.
 fn export_confirmation(warning: &str) -> adw::AlertDialog {
     confirm_dialog(
         "Export rules outside agent-terminal?",
@@ -2472,9 +2408,7 @@ fn export_confirmation(warning: &str) -> adw::AlertDialog {
 
 const EXPORT_CONFIRMED: &str = "export-confirmed";
 
-/// Export writes standing grants outside agent-terminal, so it is confirmed first: the first
-/// click shows `warning` ([`crate::always_allow::export_warning`]) and returns false; choosing Export there
-/// clicks `button` again, marked confirmed, and that click returns true.
+/// Export writes standing grants outside agent-terminal.
 fn confirm_export_first(button: &Button, warning: &str) -> bool {
     if button.widget_name() == EXPORT_CONFIRMED {
         button.set_widget_name("");
@@ -2494,8 +2428,7 @@ fn confirm_export_first(button: &Button, warning: &str) -> bool {
     false
 }
 
-/// The rules file for display: its rules, and why it cannot be used, if it cannot (an unusable
-/// file is named, never shown as no rules). Blocking: run it off the main thread.
+/// The rules file for display.
 fn open_rules_for_display(
     path: &std::path::Path,
 ) -> (crate::always_allow::AlwaysRules, Option<String>) {
@@ -2508,13 +2441,12 @@ fn open_rules_for_display(
     }
 }
 
-/// Antigravity's remembered "Always allow" rules, each with a Remove button. A removal is saved at once
-/// and applies to Antigravity sessions started after it (a running one keeps what it already allowed).
+/// Antigravity's remembered "Always allow" rules, each with a Remove button.
 fn always_allowed_rows() -> adw::ExpanderRow {
     always_allowed_rows_at(crate::always_allow::path())
 }
 
-/// [`always_allowed_rows`] over the rules file at `path` (none: no file, so no rules).
+/// [`always_allowed_rows`] over the rules file at `path`.
 pub(in crate::window::imp) fn always_allowed_rows_at(
     path: Option<std::path::PathBuf>,
 ) -> adw::ExpanderRow {
@@ -2606,10 +2538,7 @@ fn catalogue_efforts(driver: Driver) -> Vec<String> {
     out
 }
 
-/// The Enabled row's subtitle: the shared scan's `state`, unless the Detected row's own check
-/// of the saved command (`detected`, `None` while it runs) disagrees with it. The two rows
-/// never contradict each other. Each answer carries when it arrived (`scanned_at`, and the
-/// check's own stamp) on one clock.
+/// The Enabled row's subtitle.
 fn enabled_subtitle(
     driver: Driver,
     (scanned_at, state): (u64, &Availability),
@@ -2629,7 +2558,7 @@ fn enabled_subtitle(
     }
 }
 
-/// "Installed at <path> · <version>", or why not. Blocking: locate + `--version`.
+/// "Installed at <path> · <version>", or why not.
 fn detect_agent(command: &str) -> Result<String, String> {
     let (path, home, shell) = env_triplet();
     let probe = crate::utils::SystemProbe::new(path, home, shell);
@@ -3117,8 +3046,7 @@ pub(super) mod tests {
         }
     }
 
-    /// Called by the window smoke test on GTK's thread. Invalid text must give a lasting
-    /// correction reason and must not change the profile used to launch the agent.
+    /// Called by the window smoke test on GTK's thread.
     pub(crate) fn invalid_agent_drafts_are_not_saved(imp: &AgentTerminalWindow) {
         let saved = imp.agent_profile_now(Driver::Codex);
         let group = adw::PreferencesGroup::new();
@@ -3191,8 +3119,7 @@ pub(super) mod tests {
         }
     }
 
-    /// Every row and group title under `root` is non-empty and, when Pango reads it as markup,
-    /// valid markup: a bare `&` makes the parse fail and the title renders blank.
+    /// Checks that every row and group title under `root` is non-empty and valid markup.
     pub(crate) fn assert_titles_render(root: &impl IsA<gtk4::Widget>, what: &str) {
         let mut checked = 0;
         for widget in crate::testutil::descendants(root.upcast_ref()) {
@@ -3219,8 +3146,7 @@ pub(super) mod tests {
         assert!(checked > 0, "{what}: no titled rows found");
     }
 
-    /// A dropdown row shows its whole selected value, even in a narrow window beside a long
-    /// subtitle (for example, "Agent T…" or "Auto…").
+    /// Checks that a dropdown row shows its whole selected value in a narrow window.
     #[test]
     #[ignore = "native GTK layout; run alone in an isolated display"]
     fn native_dropdown_rows_show_their_whole_value() {
@@ -3262,8 +3188,6 @@ pub(super) mod tests {
     }
 
     /// Called by the window smoke test on GTK's thread.
-    /// The master switch turns every enabled agent's delegation on and off, and their own
-    /// switches follow it. Antigravity is disabled here, so no registration review opens.
     pub(crate) fn the_master_switch_sets_every_enabled_agent(imp: &AgentTerminalWindow) {
         let original = imp.config.borrow().profiles.clone();
         imp.edit_agent_profile(Driver::Agy, |p| p.disabled = true);
@@ -3356,9 +3280,7 @@ pub(super) mod tests {
         assert_titles_render(&page, "setup walkthrough");
     }
 
-    /// A Settings removal never takes the store lock on the GTK thread. While another holder
-    /// keeps the lock, the call returns at once and the loop stays free; the removal finishes
-    /// once the lock is released.
+    /// A Settings removal.
     #[test]
     fn a_settings_removal_never_blocks_the_main_thread_on_the_store_lock() {
         use crate::always_allow::{AlwaysRules, Context, Rule, FILE_NAME};
@@ -3408,8 +3330,7 @@ pub(super) mod tests {
         });
     }
 
-    /// A Settings import's completion (the toast, the sync indicator, `on_changed`) runs
-    /// only once the background job has finished: not while it waits for the store lock.
+    /// A Settings import's completion.
     #[test]
     fn import_completion_waits_for_the_background_job() {
         use crate::always_allow::{AlwaysRules, FILE_NAME};

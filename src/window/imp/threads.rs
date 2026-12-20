@@ -13790,6 +13790,96 @@ pub(super) mod tests {
         imp.refresh_sidebar();
     }
 
+    /// A delegation root with messages from its workers it was not shown carries a badge naming
+    /// the count in words; a root with none, and any other thread, carries none.
+    pub(crate) fn a_roots_unread_reports_badge_is_drawn(
+        window: &crate::window::AgentTerminalWindow,
+    ) {
+        use agent_kit::store::ThreadSummary;
+        let imp = window.imp();
+        let ctx = glib::MainContext::ref_thread_default();
+        // Shown for the screenshot: an unmapped window has no renderer to draw it with.
+        let was_visible = window.is_visible();
+        window.present();
+        assert!(crate::testutil::pump_until(&ctx, 10, || window.is_mapped()
+            && window.width() > 0
+            && window.height() > 0));
+        // A list load still landing would replace the rows set here.
+        assert!(crate::testutil::pump_until(&ctx, 10, || !imp
+            .summaries_loading
+            .get()));
+        let saved = imp.summaries.borrow().clone();
+        let now = now_ms();
+        // Pinned, so they are drawn whatever folder groups are collapsed.
+        let thread = |id: &str, title: &str, minutes: i64, reports: u32| ThreadSummary {
+            id: id.to_owned(),
+            title: title.to_owned(),
+            cwd: "/tmp/project".to_owned(),
+            updated_at: now - minutes * 60_000,
+            driver: Some("claude".to_owned()),
+            model: None,
+            unread: false,
+            archived: false,
+            pin_rank: Some(minutes),
+            tags: Vec::new(),
+            error: Default::default(),
+            unread_reports: reports,
+        };
+        *imp.summaries.borrow_mut() = Some(vec![
+            thread("reports-root", "Coordinate the sprint", 2, 6),
+            thread("reports-one", "Review the parser", 9, 1),
+            thread("reports-read", "Delegated, all read", 15, 0),
+        ]);
+        imp.refresh_sidebar();
+        let sidebar = imp.sidebar.borrow().clone().expect("sidebar");
+        let drawn: Vec<gtk4::Widget> = sidebar
+            .drawn_rows
+            .borrow()
+            .iter()
+            .map(|d| d.row.clone().upcast())
+            .collect();
+        let badges: Vec<gtk4::Label> = drawn
+            .iter()
+            .flat_map(|w| crate::testutil::find_all_by_class::<gtk4::Label>(w, "thread-reports"))
+            .collect();
+        let texts: Vec<String> = badges.iter().map(|b| b.text().to_string()).collect();
+        let shown: Vec<String> = drawn
+            .iter()
+            .flat_map(crate::testutil::label_texts)
+            .collect();
+        assert_eq!(
+            texts,
+            ["6", "1"],
+            "zero shows no badge; drawn: {shown:?}; search {:?}; rows {:?}; model {:?}",
+            sidebar.search.text(),
+            imp.sidebar_rows()
+                .iter()
+                .map(|r| (r.title.clone(), r.unread_reports, r.pin_rank))
+                .collect::<Vec<_>>(),
+            sidebar.drawn.borrow().as_ref().map(|m| (
+                m.pinned.len(),
+                m.active.len(),
+                m.groups.len()
+            )),
+        );
+        assert!(crate::testutil::has_accessible_label(
+            badges[0].upcast_ref(),
+            "6 unread messages from workers"
+        ));
+        assert!(crate::testutil::has_accessible_label(
+            badges[1].upcast_ref(),
+            "1 unread message from workers"
+        ));
+        // Laid out before it is drawn; the rows asserted above stay unless a load replaced them.
+        crate::testutil::settle(&ctx);
+        if imp.sidebar_rows().iter().any(|r| r.unread_reports == 6) {
+            crate::testutil::capture_window(window.upcast_ref(), "sidebar-unread-reports");
+        }
+        *imp.summaries.borrow_mut() = saved;
+        imp.refresh_sidebar();
+        window.set_visible(was_visible);
+    }
+
     /// A thread menu hangs off the sidebar list, so a rebuild while it is open must clear the
     /// rows, return, and leave the menu where it was.
     #[test]

@@ -713,13 +713,14 @@ pub fn changes_marker(files: usize) -> Option<(String, String)> {
     })
 }
 
-/// A delegation root's "unread" badge: its text and what it says to a screen reader. `None`
-/// while the root has been shown every message from its workers.
+/// A delegation root's unread badge: its text, the bare count (a row has little room), and its
+/// tooltip and accessible name in words. `None` while the root has been shown every message
+/// from its workers.
 pub fn reports_marker(count: u32) -> Option<(String, String)> {
     (count > 0).then(|| {
         let noun = if count == 1 { "message" } else { "messages" };
         (
-            format!("{count} unread"),
+            count.to_string(),
             format!("{count} unread {noun} from workers"),
         )
     })
@@ -3571,21 +3572,15 @@ mod message_search_tests {
     }
 
     #[test]
-    fn the_reports_badge_shows_a_count_in_words_and_hides_at_zero() {
+    fn the_reports_badge_shows_a_count_said_in_words_and_hides_at_zero() {
         assert_eq!(reports_marker(0), None);
         assert_eq!(
             reports_marker(1),
-            Some((
-                "1 unread".to_owned(),
-                "1 unread message from workers".to_owned()
-            ))
+            Some(("1".to_owned(), "1 unread message from workers".to_owned()))
         );
         assert_eq!(
             reports_marker(6),
-            Some((
-                "6 unread".to_owned(),
-                "6 unread messages from workers".to_owned()
-            ))
+            Some(("6".to_owned(), "6 unread messages from workers".to_owned()))
         );
     }
 

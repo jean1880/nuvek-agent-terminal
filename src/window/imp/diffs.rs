@@ -190,6 +190,7 @@ pub(super) struct ThreadDiffs {
     /// Counts the turns started, so a snapshot answering late is not taken for a later turn's.
     turn_epoch: Cell<u64>,
     worktree_taker: RefCell<BaselineTaker>,
+    settle_waiters: RefCell<Vec<tokio::sync::oneshot::Sender<()>>>,
     in_turn: Cell<bool>,
     toast: Toast,
     /// Itself, so the async halves of the [`DiffSource`] methods can keep it alive.
@@ -216,6 +217,7 @@ impl ThreadDiffs {
             turn_snapshots: RefCell::default(),
             turn_epoch: Cell::new(0),
             worktree_taker: RefCell::new(off_main_taker()),
+            settle_waiters: RefCell::default(),
             in_turn: Cell::new(false),
             toast,
             remote: agent_core::remote::is_remote_cwd(dir),
@@ -322,6 +324,7 @@ impl ThreadDiffs {
             if let Some(slot) = known {
                 if let Some(rev) = commit.filter(|_| slot.pending()) {
                     *slot.state.borrow_mut() = BaseState::Ready(TurnBase { toplevel, rev });
+                    self.wake_settled();
                 }
                 continue;
             }
@@ -437,6 +440,7 @@ impl ThreadDiffs {
                 *slot.state.borrow_mut() = state;
             }
             let Some(me) = me.upgrade() else { return };
+            me.wake_settled();
             let next = me.worktree_queue.borrow_mut().finished();
             for job in next {
                 me.run_snapshot(job);
@@ -453,19 +457,44 @@ impl ThreadDiffs {
             .map(|base| base.rev)
     }
 
-    /// Waits, at most a bounded time, until no noted worktree's baseline is still being taken.
+    /// Whether any noted worktree's first baseline is still being taken.
+    fn worktree_bases_pending(&self) -> bool {
+        self.worktree_bases
+            .borrow()
+            .values()
+            .any(|slot| slot.pending())
+    }
+
+    /// Whether the worktree at `toplevel` was noted and its first baseline is still being taken.
+    pub(super) fn worktree_base_pending(&self, toplevel: &Path) -> bool {
+        self.worktree_bases
+            .borrow()
+            .get(toplevel)
+            .is_some_and(|slot| slot.pending())
+    }
+
+    /// Resolves once no noted worktree's first baseline is still being taken, or this thread is gone.
     pub(super) fn worktree_bases_settled(&self) -> impl std::future::Future<Output = ()> + 'static {
-        let me = self.me.clone();
+        let waiting = self.worktree_bases_pending().then(|| {
+            let (send, answer) = tokio::sync::oneshot::channel();
+            self.settle_waiters.borrow_mut().push(send);
+            answer
+        });
         async move {
-            wait_until(BASE_WAIT, Duration::from_millis(100), move || {
-                me.upgrade().is_none_or(|d| {
-                    d.worktree_bases
-                        .borrow()
-                        .values()
-                        .all(|slot| !slot.pending())
-                })
-            })
-            .await;
+            if let Some(answer) = waiting {
+                let _ = answer.await;
+            }
+        }
+    }
+
+    /// Wakes every settle waiter once no first baseline is pending.
+    fn wake_settled(&self) {
+        if self.worktree_bases_pending() {
+            return;
+        }
+        let waiters = std::mem::take(&mut *self.settle_waiters.borrow_mut());
+        for waiter in waiters {
+            let _ = waiter.send(());
         }
     }
 
@@ -911,6 +940,61 @@ mod tests {
             gates.asked().len(),
             4,
             "a queued worktree started after the thread went"
+        );
+    }
+
+    /// Spawns `wait` on the default context and returns whether it has finished.
+    fn watch(wait: impl std::future::Future<Output = ()> + 'static) -> Rc<Cell<bool>> {
+        let done = Rc::new(Cell::new(false));
+        let flag = done.clone();
+        glib::MainContext::default().spawn_local(async move {
+            wait.await;
+            flag.set(true);
+        });
+        settle();
+        done
+    }
+
+    #[test]
+    fn settling_waits_for_every_first_baseline_and_no_longer() {
+        let d = diffs();
+        let gates = Rc::new(Gates::default());
+        gates.install(&d);
+        assert!(watch(d.worktree_bases_settled()).get(), "nothing pending");
+        d.note_worktrees(noted(&["/w/a", "/w/b"]));
+        settle();
+        let done = watch(d.worktree_bases_settled());
+        assert!(d.worktree_base_pending(Path::new("/w/a")));
+        gates.answer("/w/a", Ok(Some("abc".into())));
+        assert!(!done.get(), "one still pending");
+        gates.answer("/w/b", Err("failed".into()));
+        assert!(done.get());
+        assert!(!d.worktree_base_pending(Path::new("/w/b")));
+    }
+
+    #[test]
+    fn settling_ends_when_a_lease_fills_the_slot_or_the_thread_goes() {
+        let d = diffs();
+        let gates = Rc::new(Gates::default());
+        gates.install(&d);
+        d.note_worktrees(noted(&["/w/a"]));
+        settle();
+        let done = watch(d.worktree_bases_settled());
+        d.note_worktrees(vec![(PathBuf::from("/w/a"), Some("c0ffee".into()))]);
+        settle();
+        assert!(done.get(), "a lease's commit settles it");
+
+        let d = diffs();
+        gates.install(&d);
+        d.note_worktrees(noted(&["/w/never"]));
+        settle();
+        let done = watch(d.worktree_bases_settled());
+        assert!(!done.get());
+        drop(d);
+        settle();
+        assert!(
+            done.get(),
+            "a snapshot that never answers ends the wait with its thread"
         );
     }
 

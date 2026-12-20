@@ -747,19 +747,22 @@ fn own_title(dir: &std::path::Path) -> String {
     format!("{name} · this thread's folder")
 }
 
-/// The session's worktrees other than `own`, each with its worker lease's base commit if any.
+/// The session's worktrees other than `own`, each with its worker lease's base commit if any, and whether the list may be incomplete.
 async fn session_others(
     thread: String,
     own: std::path::PathBuf,
-) -> Vec<(
-    agent_core::session_worktrees::SessionWorktree,
-    Option<String>,
-)> {
+) -> (
+    Vec<(
+        agent_core::session_worktrees::SessionWorktree,
+        Option<String>,
+    )>,
+    bool,
+) {
     use agent_core::session_worktrees::Source;
     let Some(Ok(inputs)) =
         threads::store_job(move |s| s.session_worktree_inputs(&thread, 2000)).await
     else {
-        return Vec::new();
+        return (Vec::new(), false);
     };
     let found = gtk4::gio::spawn_blocking(move || {
         let own_top = agent_kit::git::discover(&own)
@@ -768,7 +771,8 @@ async fn session_others(
             .map(|r| r.toplevel)
             .unwrap_or_else(|| own.clone());
         let set = agent_kit::session_worktrees::resolve(&own, &inputs);
-        set.list
+        let others = set
+            .list
             .into_iter()
             .filter(|w| !w.sources.contains(&Source::Own) && w.path != own_top)
             .map(|w| {
@@ -778,13 +782,14 @@ async fn session_others(
                 });
                 (w, lease)
             })
-            .collect()
+            .collect();
+        (others, set.incomplete)
     })
     .await;
     found.unwrap_or_default()
 }
 
-/// Records a baseline for each newly found worktree, then counts the page's session again once they are taken.
+/// Records a baseline for each newly found worktree, then refreshes the page's changes once they are taken.
 fn note_session_worktrees(
     diffs: &std::rc::Rc<diffs::ThreadDiffs>,
     found: &[(
@@ -817,7 +822,7 @@ fn note_session_worktrees(
             .find(|t| t.page.child() == child)
             .map(|t| t.page.clone());
         if let Some(page) = page {
-            obj.imp().refresh_session_stat(&page);
+            obj.imp().refresh_diff(&page);
         }
     });
 }
@@ -850,10 +855,30 @@ fn diff_others(
                     baseline.as_deref(),
                     last_turn.as_deref(),
                 ),
+                merge: section_merge(&worktree.path),
                 path: worktree.path,
             }
         })
         .collect()
+}
+
+/// Where the linked worktree at `path` merges back: its branch into the branch its main checkout has out. `None` for a main checkout, a detached HEAD on either side, or the same branch; blocking.
+fn section_merge(path: &std::path::Path) -> Option<super::diff_panel::SectionMerge> {
+    let top = agent_kit::git::discover(path).ok().flatten()?.toplevel;
+    let main = crate::worktree::main_toplevel(&top).ok()?;
+    let same = |a: &std::path::Path, b: &std::path::Path| {
+        a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(a), Ok(b)) if a == b)
+    };
+    if same(&main, &top) {
+        return None;
+    }
+    let branch = crate::worktree::current_branch(&top)?;
+    let base = crate::worktree::current_branch(&main)?;
+    (branch != base).then_some(super::diff_panel::SectionMerge {
+        branch,
+        base,
+        main_toplevel: main,
+    })
 }
 
 /// Adds each other worktree's count since its baseline to the own folder's, `None` when any count is unknown; blocking.
@@ -7249,6 +7274,13 @@ impl AgentTerminalWindow {
             }
         });
 
+        let root = panel.root.clone();
+        panel.connect_section_merge(move |ask| {
+            if let Some(obj) = window_of(&root) {
+                obj.imp().merge_section_from_panel(&root, ask);
+            }
+        });
+
         // Before a review is composed, each comment's lines are looked for in the working file,
         // off the main thread: only files inside the thread's folder, against the panel's repo for
         // diff-panel comments and the thread's folder/repo for file-change-card comments.
@@ -7431,7 +7463,7 @@ impl AgentTerminalWindow {
             if let (Some(thread), Some(diffs)) = (session_thread, diffs) {
                 let child = page.child();
                 glib::MainContext::default().spawn_local(async move {
-                    let found = session_others(thread, dir.into()).await;
+                    let (found, _) = session_others(thread, dir.into()).await;
                     note_session_worktrees(&diffs, &found, child);
                 });
             }
@@ -7505,7 +7537,7 @@ impl AgentTerminalWindow {
             let (Some(thread), Some(diffs)) = (session_thread, diffs) else {
                 return;
             };
-            let found = session_others(thread, repo_dir.clone()).await;
+            let (found, incomplete) = session_others(thread, repo_dir.clone()).await;
             note_session_worktrees(&diffs, &found, page.child());
             let others: Vec<_> = found
                 .into_iter()
@@ -7520,7 +7552,11 @@ impl AgentTerminalWindow {
             } else {
                 blocking_or(move || diff_others(&repo_dir, others, base), Vec::new()).await
             };
-            panel.show_others(generation, sections);
+            panel.show_others(
+                generation,
+                sections,
+                incomplete.then_some(super::diff_panel::INCOMPLETE_WORDS),
+            );
         });
     }
 
@@ -7723,7 +7759,7 @@ impl AgentTerminalWindow {
     /// Counts, off the main thread, what `page`'s session has changed, then shows it: the badge,
     /// the panel's session line, the sidebar marker, and the panel opening on a first change.
     pub(super) fn refresh_session_stat(&self, page: &adw::TabPage) {
-        let Some((dir, key, start, generation, others)) = self
+        let Some((dir, key, start, generation, others, pending)) = self
             .with_page_tab_mut(page, |t| {
                 t.remote.is_none().then(|| {
                     t.session_gen += 1;
@@ -7738,12 +7774,19 @@ impl AgentTerminalWindow {
                                 .collect()
                         })
                         .unwrap_or_default();
+                    let pending = t.chat.as_ref().is_some_and(|c| {
+                        c.diffs
+                            .known_worktrees()
+                            .iter()
+                            .any(|p| c.diffs.worktree_base_pending(p))
+                    });
                     (
                         t.repo_dir(),
                         t.key,
                         page_session_start(t),
                         t.session_gen,
                         others,
+                        pending,
                     )
                 })
             })
@@ -7755,6 +7798,9 @@ impl AgentTerminalWindow {
         glib::MainContext::default().spawn_local(async move {
             let read = blocking_or(
                 move || {
+                    if pending {
+                        return Ok(None);
+                    }
                     let path = std::path::Path::new(&dir);
                     let own = match crate::git::session_stat(path, key, &start)? {
                         None if !others.is_empty()
@@ -8014,9 +8060,13 @@ impl AgentTerminalWindow {
             self.show_toast(crate::diff_tool::NO_TOOL_HINT);
             return;
         };
-        let Some(dir) = self.tab_by_panel(panel_root, TabState::repo_dir) else {
+        let Some(own) = self.tab_by_panel(panel_root, TabState::repo_dir) else {
             return;
         };
+        let dir = file
+            .worktree
+            .as_ref()
+            .map_or(own, |w| w.to_string_lossy().into_owned());
         let new_side = match file.to_checkpoint {
             Some(rev) => crate::diff_tool::NewSide::Rev(rev),
             None => crate::diff_tool::NewSide::Working,
@@ -8048,11 +8098,15 @@ impl AgentTerminalWindow {
         if self.refuse_remote_panel(panel_root) {
             return;
         }
-        let Some((folder, repo, parent)) = self.tab_by_panel(panel_root, |t| {
+        let Some((folder, own, parent)) = self.tab_by_panel(panel_root, |t| {
             (t.dir.clone(), t.repo_dir(), t.diff_panel.dialog_parent())
         }) else {
             return;
         };
+        let repo = file
+            .worktree
+            .as_ref()
+            .map_or(own, |w| w.to_string_lossy().into_owned());
         let obj = self.obj().downgrade();
         glib::MainContext::default().spawn_local(async move {
             let top = blocking_or(

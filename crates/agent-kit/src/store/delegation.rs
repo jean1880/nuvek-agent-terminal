@@ -14,7 +14,9 @@
 //! is stored exactly as given). Free-text columns (names, bodies, reasons, activity) are masked
 //! again here with [`redact`], which leaves already-masked text as it is.
 
-use crate::session_worktrees::WorkerInput;
+use crate::session_worktrees::{
+    lease_of, SessionInputs, ThreadEvents, WorkerInput, MAX_TOTAL_EVENTS, MAX_WORKERS,
+};
 use agent_core::adapter::Driver;
 use agent_core::delegation::authority::TaskMode;
 use agent_core::delegation::ids::{AuthorityEpoch, WorkerId};
@@ -23,6 +25,7 @@ use agent_core::delegation::wire::Delivery;
 use agent_core::event::Envelope;
 use agent_core::redact::redact;
 use rusqlite::{params, OptionalExtension, Row};
+use std::path::PathBuf;
 
 use super::{Result, Store, StoreError};
 
@@ -907,37 +910,60 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
-    /// A thread's newest `max_events_per_thread` events and, when it is a delegation root, every
-    /// worker of its tree with the newest events of each supervised worker's backing thread, in one read.
+    /// The inputs for listing a thread's worktrees, in one read: bounded per thread and in all, at most `MAX_WORKERS` workers.
     pub fn session_worktree_inputs(
         &self,
         thread: &str,
         max_events_per_thread: usize,
-    ) -> Result<(Vec<WorkerInput>, Vec<Envelope>)> {
+    ) -> Result<SessionInputs> {
         let scope = self.scope(rusqlite::TransactionBehavior::Deferred)?;
-        let newest = |id: &str| -> Result<Vec<Envelope>> {
-            let after = self.tail_after(id, max_events_per_thread)?;
-            Ok(self
-                .events(id, after, max_events_per_thread)?
-                .into_iter()
-                .map(|(_, envelope)| envelope)
-                .collect())
+        let mut budget = MAX_TOTAL_EVENTS;
+        let mut read = |id: &str, folder: Option<PathBuf>| -> Result<ThreadEvents> {
+            let limit = max_events_per_thread.min(budget);
+            let events: Vec<Envelope> = if limit == 0 {
+                Vec::new()
+            } else {
+                let after = self.tail_after(id, limit)?;
+                self.events(id, after, limit)?
+                    .into_iter()
+                    .map(|(_, envelope)| envelope)
+                    .collect()
+            };
+            budget -= events.len();
+            Ok(ThreadEvents { folder, events })
         };
-        let mut events = newest(thread)?;
-        let mut workers = Vec::new();
+        let cwd_of = |id: &str| -> Result<Option<PathBuf>> {
+            let cwd: Option<String> = self
+                .conn
+                .query_row("SELECT cwd FROM threads WHERE id = ?1", params![id], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            Ok(cwd.map(PathBuf::from).filter(|path| path.is_absolute()))
+        };
+        let mut inputs = SessionInputs::default();
+        inputs.threads.push(read(thread, cwd_of(thread)?)?);
         if let Some(root) = self.delegation_root_of_thread(thread)? {
-            for worker in self.delegation_workers_of_root(&root.id)? {
+            let mut rows = self.delegation_workers_of_root(&root.id)?;
+            rows.reverse();
+            inputs.workers_left_out = rows.len().saturating_sub(MAX_WORKERS);
+            rows.truncate(MAX_WORKERS);
+            for worker in rows {
                 if let Some(backing) = &worker.backing_thread_id {
-                    events.extend(newest(backing)?);
+                    let folder = match lease_of(&worker.workspace_json) {
+                        Some((path, _)) => Some(path),
+                        None => cwd_of(backing)?,
+                    };
+                    inputs.threads.push(read(backing, folder)?);
                 }
-                workers.push(WorkerInput {
+                inputs.workers.push(WorkerInput {
                     name: worker.name,
                     workspace_json: worker.workspace_json,
                 });
             }
         }
         scope.commit()?;
-        Ok((workers, events))
+        Ok(inputs)
     }
 
     /// Whether `thread` is the hidden backing thread of a supervised child.
@@ -1547,27 +1573,75 @@ mod tests {
         let mut native = worker("w_native", "ro", Some("w_roroot"), "native", 1);
         native.workspace_json = "{\"kind\":\"isolated_worktree\",\"path\":\"/x\"}".into();
         tree.s.insert_delegation_worker(&native).unwrap();
-        let (workers, events) = tree
+        let inputs = tree
             .s
             .session_worktree_inputs(&tree.root_thread, 2)
             .unwrap();
-        let names: Vec<_> = workers.iter().map(|w| w.name.as_str()).collect();
+        let names: Vec<_> = inputs.workers.iter().map(|w| w.name.as_str()).collect();
         assert_eq!(
             names,
-            ["worker w_roroot", "worker w_child", "worker w_native"]
+            ["worker w_native", "worker w_child", "worker w_roroot"]
         );
-        assert_eq!(workers[2].workspace_json, native.workspace_json);
-        let ids: Vec<_> = events.iter().filter_map(|e| e.item.as_deref()).collect();
-        assert_eq!(ids, ["r2", "r3", "child"]);
+        assert_eq!(inputs.workers[0].workspace_json, native.workspace_json);
+        assert_eq!(inputs.workers_left_out, 0);
+        let ids: Vec<Vec<_>> = inputs
+            .threads
+            .iter()
+            .map(|t| t.events.iter().filter_map(|e| e.item.as_deref()).collect())
+            .collect();
+        assert_eq!(ids, [vec!["r2", "r3"], vec!["child"]]);
+        assert_eq!(inputs.threads[0].folder, Some(PathBuf::from("/w")));
+        assert_eq!(inputs.threads[1].folder, Some(PathBuf::from("/w")));
 
-        let (workers, events) = tree
+        let inputs = tree
             .s
             .session_worktree_inputs(&tree.child_thread, 10)
             .unwrap();
-        assert!(workers.is_empty());
-        assert_eq!(events.len(), 1);
-        let (workers, events) = tree.s.session_worktree_inputs("missing", 10).unwrap();
-        assert!(workers.is_empty() && events.is_empty());
+        assert!(inputs.workers.is_empty());
+        assert_eq!(inputs.threads.len(), 1);
+        assert_eq!(inputs.threads[0].events.len(), 1);
+        let inputs = tree.s.session_worktree_inputs("missing", 10).unwrap();
+        assert!(inputs.workers.is_empty() && inputs.threads[0].events.is_empty());
+        assert_eq!(inputs.threads[0].folder, None);
+    }
+
+    #[test]
+    fn session_worktree_inputs_prefer_a_workers_lease_folder_and_cap_workers() {
+        let tree = tree();
+        let mut leased = worker("w_lease", "ro", Some("w_roroot"), "supervised", 1);
+        leased.backing_thread_id = Some(tree.s.create_thread("/elsewhere", Some("l")).unwrap());
+        leased.workspace_json =
+            "{\"kind\":\"isolated_worktree\",\"path\":\"/lease\",\"base_commit\":\"b\"}".into();
+        tree.s.insert_delegation_worker(&leased).unwrap();
+        for n in 0..MAX_WORKERS {
+            let mut extra = worker(&format!("w_x{n}"), "ro", Some("w_roroot"), "native", 1);
+            extra.created_at = 10 + n as i64;
+            tree.s.insert_delegation_worker(&extra).unwrap();
+        }
+        let inputs = tree
+            .s
+            .session_worktree_inputs(&tree.root_thread, 5)
+            .unwrap();
+        assert_eq!(inputs.workers.len(), MAX_WORKERS);
+        assert_eq!(inputs.workers_left_out, 3);
+        assert_eq!(
+            inputs.workers[0].name,
+            format!("worker w_x{}", MAX_WORKERS - 1)
+        );
+        assert_eq!(inputs.threads.len(), 1);
+
+        let tree = self::tree();
+        let mut leased = worker("w_lease", "ro", Some("w_roroot"), "supervised", 1);
+        leased.backing_thread_id = Some(tree.s.create_thread("/elsewhere", Some("l")).unwrap());
+        leased.workspace_json = "{\"kind\":\"isolated_worktree\",\"path\":\"/lease\"}".into();
+        tree.s.insert_delegation_worker(&leased).unwrap();
+        let inputs = tree
+            .s
+            .session_worktree_inputs(&tree.root_thread, 5)
+            .unwrap();
+        let folders: Vec<_> = inputs.threads.iter().map(|t| t.folder.clone()).collect();
+        assert!(folders.contains(&Some(PathBuf::from("/lease"))));
+        assert!(folders.contains(&Some(PathBuf::from("/w"))));
     }
 
     #[test]
